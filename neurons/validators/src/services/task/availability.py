@@ -79,6 +79,8 @@ class AvailabilityErrorCode(StrEnum):
     NODE_ACCOUNT_UNVERIFIED = "NODE_ACCOUNT_UNVERIFIED"
     # DAH-7041: the host answered a kernel.pid_max the create refuses every rental on (HostPidMaxCheck).
     HOST_PID_MAX_UNUSABLE = "HOST_PID_MAX_UNUSABLE"
+    # DAH-6855: an executor that applies the rental egress rules itself runs a rental network without them.
+    RENTAL_EGRESS_RULES_MISSING = "RENTAL_EGRESS_RULES_MISSING"
 
 
 # Faults the node itself proved: never a sign of our own outage, and never silenced with one.
@@ -95,6 +97,8 @@ NODE_GPU_FAULT_CODES = frozenset(
         AvailabilityErrorCode.NODE_ACCOUNT_MISMATCH,
         # the host's own answer to the read, never a read that got none
         AvailabilityErrorCode.HOST_PID_MAX_UNUSABLE,
+        # read back off the host's own iptables after the executor had to apply them (RentalEgressGuardCheck)
+        AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING,
         # only raised for REASONS_THAT_HIDE_AT_ONCE, all read off the node's own report or probe
         AvailabilityErrorCode.VERIFICATION_FAILED,
     }
