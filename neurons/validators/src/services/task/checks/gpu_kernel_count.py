@@ -145,7 +145,8 @@ async def host_view_verdict(
     if ctx.ssh is None:
         return HostViewResult()
     try:
-        host_uuids, host_foreign_mounts = await read_kernel_gpu_view(ctx.ssh, host_view=True)
+        host_view = await read_kernel_gpu_view(ctx.ssh, host_view=True)
+        host_uuids, host_foreign_mounts = host_view.uuids, host_view.foreign_mounts
     except Exception as exc:
         return HostViewResult(host_kernel_view_error=repr(exc)[:300])
     return judge_host_list(
