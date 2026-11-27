@@ -18,6 +18,7 @@ from .banned_provider import (
     kernel_gpu_view_with_source,
     reported_gpu_uuids,
 )
+from .gpu_identity import CARDS_MAX, dev_node_missing
 
 logger = logging.getLogger(__name__)
 
@@ -152,8 +153,9 @@ def gpu_identity_kernel_findings(
                 "identity_pci_mismatch",
                 f"{label}: block pci {pci}, kernel pci {kernel_pci}",
             )
-        if card.get("dev_node_present") is False:
-            add("identity_dev_node_missing", f"{label}: /dev/nvidia{card.get('minor')} missing")
+        minor = dev_node_missing(card)
+        if minor is not None:
+            add("identity_dev_node_missing", f"{label}: /dev/nvidia{minor} missing")
     return found, details[:32]
 
 
@@ -250,7 +252,11 @@ class HardwareIdentityCheck:
     async def run(self, ctx: Context) -> CheckResult:
         reported = sorted(set(reported_gpu_uuids(ctx)))
         gpu_identity = ctx.state.gpu_identity or {}
-        identity_cards = [card for card in (gpu_identity.get("cards") or []) if isinstance(card, dict)]
+        raw_cards = gpu_identity.get("cards")
+        identity_cards = [
+            card for card in (raw_cards[:CARDS_MAX] if isinstance(raw_cards, list) else [])
+            if isinstance(card, dict)
+        ]
         views = await kernel_gpu_view_with_source(ctx)
         view, source, host_all = views.view, views.source, views.host_all_uuids
         kernel_uuids = view.uuids
