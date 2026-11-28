@@ -22,8 +22,9 @@ set -e
 SYSBOX_VERSION="0.7.1"
 # DAH-6804: the boot-time layer reset's version, written into its unit; the validator reinstalls it (--install-layer-reset)
 # on Sysbox hosts whose unit is missing or older. Bump it whenever shift_sysbox_layers_back_at_boot's output changes.
-# 1 is reserved for units written before this marker.
-LAYER_RESET_VERSION=4
+# 1 is reserved for units written before this marker. Two open branches must never ship one number: the one merged
+# second carries both programs at a number above both (the validator also compares the program itself at equal numbers).
+LAYER_RESET_VERSION=5
 # DAH-7354: lium-sysbox-runc's version, written into it; the validator installs it (--install-runtime-wrapper) where it is
 # missing or older, as SYSBOX_RUNTIME_WRAPPER_INSTALL rolls it out. Bump it whenever install_sysbox_runtime_wrapper's
 # output changes.

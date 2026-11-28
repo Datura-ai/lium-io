@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib.util
 import os
 import re
 from pathlib import Path
@@ -11,9 +13,11 @@ from unittest.mock import AsyncMock
 import pytest
 from neurons.validators.src.services.task.checks.sysbox_layer_reset import (
     INSTALL_COMMAND,
+    PROGRAM_HASH_COMMAND,
     REMOVE_COMMAND,
     SysboxLayerResetCheck,
     setup_script,
+    shipped_program_sha256,
 )
 from neurons.validators.src.services.task.messages import SysboxLayerResetMessages as Msg
 from neurons.validators.tests.helpers import build_scrape_namespace
@@ -69,7 +73,20 @@ def test_no_host_view_raises_so_the_scrape_reports_unknown():
 
 def test_the_validator_ships_the_setup_scripts_version():
     assert setup_script() is not None
-    assert setup_script()[1] == CURRENT >= 3
+    # 4 is lio#2457's (DAH-7052) program: one number never names two programs
+    assert setup_script()[1] == CURRENT > 4
+
+
+def test_the_shipped_program_hash_is_the_installed_programs(tmp_path):
+    # the hash compared on the host is of the file the setup script actually writes, byte for byte
+    spec = importlib.util.spec_from_file_location("executor_layer_reset", SETUP_SCRIPT.parent / "tests" / "test_sysbox_setup_layer_reset.py")
+    executor_tests = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(executor_tests)
+
+    executor_tests._install(tmp_path)
+
+    program = (tmp_path / "usr/local/sbin/lium-sysbox-layer-reset").read_bytes()
+    assert shipped_program_sha256() == hashlib.sha256(program).hexdigest()
 
 
 def _ssh(stdout: str):
@@ -183,7 +200,6 @@ async def test_an_ssh_error_in_the_install_never_fails_the_check(context_factory
 @pytest.mark.parametrize(
     "specs,reason",
     [
-        ({"sysbox_layer_reset_version": CURRENT}, Msg.OK.reason),
         ({"sysbox_layer_reset_version": CURRENT + 1}, Msg.OK.reason),  # a newer setup script ran on the host
         ({}, Msg.UNKNOWN.reason),  # not a Sysbox host, or an old scrape
         ({"sysbox_layer_reset_scrape_error": "RuntimeError('no host view')"}, Msg.UNKNOWN.reason),
@@ -198,6 +214,55 @@ async def test_current_or_unknown_hosts_pass_quietly(context_factory, mode, spec
 
     assert (result.passed, result.event.reason_code) == (True, reason)
     ssh.run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hash_stdout",
+    [None, "read_failed\n", "", "not-a-hash  /usr/local/sbin/lium-sysbox-layer-reset\n"],
+)
+async def test_a_host_at_the_shipped_version_with_this_program_or_an_unreadable_one_passes_quietly(
+    context_factory, mode, hash_stdout
+):
+    # an unreadable program is left alone: reinstalling on every read error would never settle
+    mode("all")
+    if hash_stdout is None:
+        hash_stdout = f"{shipped_program_sha256()}  /usr/local/sbin/lium-sysbox-layer-reset\n"
+    ssh = _ssh(hash_stdout)
+
+    result = await _run(context_factory, {"sysbox_layer_reset_version": CURRENT}, ssh)
+
+    assert (result.passed, result.event.reason_code) == (True, Msg.OK.reason)
+    assert [c.args[0] for c in ssh.run.await_args_list] == [PROGRAM_HASH_COMMAND]
+
+
+def _hash_then_install(install_stdout: str):
+    other = SimpleNamespace(exit_status=0, stdout="0" * 64 + "  /usr/local/sbin/lium-sysbox-layer-reset\n", stderr="")
+    installed = SimpleNamespace(exit_status=0, stdout=install_stdout, stderr="")
+    return SimpleNamespace(run=AsyncMock(side_effect=[other, installed]))
+
+
+@pytest.mark.asyncio
+async def test_another_program_under_the_same_version_is_reinstalled(context_factory, mode):
+    # two open branches once both shipped version 4 (lio#2457, lio#2533): the number alone does not say current
+    mode("all")
+    ssh = _hash_then_install(f"layer_reset_installed {CURRENT}\n")
+
+    result = await _run(context_factory, {"sysbox_layer_reset_version": CURRENT}, ssh)
+
+    assert (result.passed, result.event.reason_code) == (True, Msg.INSTALLED.reason)
+    assert [c.args[0] for c in ssh.run.await_args_list] == [PROGRAM_HASH_COMMAND, INSTALL_COMMAND]
+
+
+@pytest.mark.asyncio
+async def test_another_program_under_the_same_version_outside_the_rollout_reports_outdated(context_factory, mode):
+    mode("off")
+    ssh = _hash_then_install("")
+
+    result = await _run(context_factory, {"sysbox_layer_reset_version": CURRENT}, ssh)
+
+    assert (result.passed, result.event.reason_code, result.event.what_we_saw["program"]) == (True, Msg.OUTDATED.reason, "differs")
+    assert ssh.run.await_count == 1
 
 
 @pytest.mark.parametrize("pipeline", ["build_checks", "build_fast_path_checks", "build_dry_run_checks"])
