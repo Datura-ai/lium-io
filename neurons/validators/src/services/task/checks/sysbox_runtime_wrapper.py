@@ -15,13 +15,16 @@ READ_TIMEOUT_SECONDS = 20
 MAX_EVENTS = 20
 WRAPPER = "/usr/local/sbin/lium-sysbox-runc"
 WRAPPER_LOG = "/var/log/lium/sysbox-runc.jsonl"
-# In the host mount namespace: the installed wrapper's version (0 unless Docker's daemon.json points at it: the setup
-# script's own run rewrites that path), then the wrapper's log lines since the last read. The log is moved aside before
-# it is read, so each line is read once; a line written between the cat and the rm is lost.
+# the daemon.json the install changed (dockerd --config-file), recorded by the install
+DAEMON_JSON_FILE = "/etc/lium/sysbox-runc.daemon-json"
+# In the host mount namespace: the installed wrapper's version (0 unless the daemon.json Docker reads points at it: the
+# setup script's own run rewrites that path), then the wrapper's log lines since the last read. The log is moved aside
+# before it is read, so each line is read once; a line written between the cat and the rm is lost.
 READ_COMMAND = (
     "if command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sh -c '"
     f"v=$(sed -n 2p {WRAPPER} 2>/dev/null | sed -n \"s/^# lium-sysbox-runc-version=\\([0-9]\\{{1,5\\}}\\)$/\\1/p\"); "
-    f"grep -qs \"\\\"{WRAPPER}\\\"\" /etc/docker/daemon.json || v=0; echo \"version ${{v:-0}}\"; "
+    f"c=$(cat {DAEMON_JSON_FILE} 2>/dev/null); "
+    f"grep -qs \"\\\"{WRAPPER}\\\"\" \"${{c:-/etc/docker/daemon.json}}\" || v=0; echo \"version ${{v:-0}}\"; "
     f"f={WRAPPER_LOG}; [ -s $f ] && mv -f $f $f.read; cat $f.read 2>/dev/null; rm -f $f.read"
     "' 2>/dev/null || echo read_failed; else echo read_failed; fi"
 )

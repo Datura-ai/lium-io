@@ -171,7 +171,7 @@ def test_it_runs_right_after_the_layer_reset(pipeline):
 
 def _host_read(root: Path) -> str:
     inner = re.search(r"sh -c '(.*)' 2>/dev/null \|\| echo read_failed", READ_COMMAND).group(1)
-    for path in (mod.WRAPPER_LOG, "/etc/docker/daemon.json"):
+    for path in (mod.WRAPPER_LOG, mod.DAEMON_JSON_FILE, "/etc/docker/daemon.json"):
         inner = inner.replace(path, str(root) + path)
     inner = inner.replace(f"sed -n 2p {mod.WRAPPER}", f"sed -n 2p {root}{mod.WRAPPER}")
     return subprocess.run(["sh", "-c", inner], capture_output=True, text=True, check=True).stdout
@@ -192,6 +192,17 @@ def test_the_host_read_reports_the_installed_version_and_each_log_line_once(tmp_
     log.write_text(_line("shifted_back") + "\n")
     assert mod.parse_read(_host_read(tmp_path)) == (CURRENT, [json.loads(_line("shifted_back"))])
     assert not log.exists() and not Path(f"{log}.read").exists()
+    assert mod.parse_read(_host_read(tmp_path)) == (CURRENT, [])
+
+
+def test_the_host_read_follows_a_custom_config_file(tmp_path):
+    # dockerd --config-file: the install changed that file and recorded its path; the default file still has the old path
+    _fake_host(tmp_path, f"# lium-sysbox-runc-version={CURRENT}", "/usr/bin/sysbox-runc")
+    custom = tmp_path / "srv/docker.json"
+    custom.parent.mkdir()
+    custom.write_text(json.dumps({"runtimes": {"sysbox-runc": {"path": mod.WRAPPER}}}))
+    (tmp_path / "etc/lium").mkdir()
+    (tmp_path / mod.DAEMON_JSON_FILE.lstrip("/")).write_text(f"{custom}\n")
     assert mod.parse_read(_host_read(tmp_path)) == (CURRENT, [])
 
 
