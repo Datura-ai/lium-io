@@ -94,8 +94,9 @@ def _reset(root, *args) -> subprocess.CompletedProcess:
 
 
 def _me() -> int:
-    # stands in for the pod's slice base when not root (only the test user's own uid can own a file)
-    return os.getuid()
+    # the pod's slice base: the test user's own uid when not root (only it can own a file); as root a real slice, since
+    # a base of 0 maps every uid back onto itself and nothing is shifted
+    return os.getuid() or 165536
 
 
 # --- the reset's --bundle mode: is this container's layer stale? ---------------------------------------------------
