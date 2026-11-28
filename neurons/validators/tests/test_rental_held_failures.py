@@ -1,7 +1,7 @@
 """DAH-7358: a check that fails a node but does not end the cycle only because a renter's pod is live is kept in
 ContextState.rental_held_failures and reaches the backend as ExecutorSpecRequest.rental_held_failures. The cycle's
-last event is its verdict, so before this the backend never saw such a failure (F-2007: a rented 8x B200 failed GPU
-memory health every cycle for 7 hours and no provider notice went out)."""
+last event is its verdict, so before this the backend never saw such a failure (a rented 8x B200 failed GPU
+memory health every cycle for hours and no provider notice went out)."""
 
 from unittest.mock import AsyncMock
 
