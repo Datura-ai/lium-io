@@ -1131,6 +1131,96 @@ class SysboxLayerResetMessages:
     )
 
 
+class SysboxRuntimeWrapperMessages:
+    OUTDATED = MessageTemplate(
+        event="Host Sysbox runtime wrapper missing or old",
+        reason="SYSBOX_RUNTIME_WRAPPER_OUTDATED",
+        severity="info",
+        category="env",
+        impact="Proceed; score not changed",
+        remediation=(
+            "A Sysbox start that fails can leave a pod's files shifted, so its next start has no sudo or apt. Run "
+            "`sudo bash nvidia_docker_sysbox_setup.sh --install-runtime-wrapper` from lium-io neurons/executor on the "
+            "host: it installs lium-sysbox-runc as Docker's sysbox-runc runtime and reloads Docker; it restarts no "
+            "container."
+        ),
+    )
+    INSTALLED = MessageTemplate(
+        event="Host Sysbox runtime wrapper installed",
+        reason="SYSBOX_RUNTIME_WRAPPER_INSTALLED",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    INSTALL_FAILED = MessageTemplate(
+        event="Host Sysbox runtime wrapper could not be installed",
+        reason="SYSBOX_RUNTIME_WRAPPER_INSTALL_FAILED",
+        severity="warning",
+        category="env",
+        impact="Proceed; score not changed",
+        remediation=OUTDATED.remediation,
+    )
+    REMOVE_PENDING = MessageTemplate(
+        event="Host Sysbox runtime wrapper to be removed",
+        reason="SYSBOX_RUNTIME_WRAPPER_REMOVE_PENDING",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    REMOVED = MessageTemplate(
+        event="Host Sysbox runtime wrapper removed",
+        reason="SYSBOX_RUNTIME_WRAPPER_REMOVED",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    REMOVE_FAILED = MessageTemplate(
+        event="Host Sysbox runtime wrapper could not be removed",
+        reason="SYSBOX_RUNTIME_WRAPPER_REMOVE_FAILED",
+        severity="warning",
+        category="env",
+        impact="Proceed; score not changed",
+        remediation=(
+            "Run `sudo bash nvidia_docker_sysbox_setup.sh --remove-runtime-wrapper` from lium-io neurons/executor on "
+            "the host: it points Docker's sysbox-runc runtime back at sysbox-runc and reloads Docker."
+        ),
+    )
+    SHIFTED_BACK = MessageTemplate(
+        event="A pod's files were shifted back before its start",
+        reason="SYSBOX_RUNTIME_WRAPPER_SHIFTED_BACK",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    CREATE_REFUSED = MessageTemplate(
+        event="A pod start was refused: its files could not be shifted back",
+        reason="SYSBOX_RUNTIME_WRAPPER_CREATE_REFUSED",
+        severity="warning",
+        category="env",
+        impact="Proceed; score not changed",
+    )
+    UNRESOLVED = MessageTemplate(
+        event="The Sysbox runtime wrapper could not check a pod's files",
+        reason="SYSBOX_RUNTIME_WRAPPER_UNRESOLVED",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    UNKNOWN = MessageTemplate(
+        event="Host Sysbox runtime wrapper not reported",
+        reason="SYSBOX_RUNTIME_WRAPPER_UNKNOWN",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    OK = MessageTemplate(
+        event="Host Sysbox runtime wrapper ok",
+        reason="SYSBOX_RUNTIME_WRAPPER_OK",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+
 class PidHostRequiredMessages:
     MISSING = MessageTemplate(
         event="Executor not in the host PID namespace",
