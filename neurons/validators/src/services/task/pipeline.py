@@ -254,6 +254,11 @@ class ContextState:
     # the rented pods this cycle's pod checks judged, by pod id, each with its host-side fault codes ([] = clean);
     # None = no check judged a pod. Reaches the backend as ExecutorSpecRequest.rented_pod_faults
     rented_pod_faults: dict[str, list[str]] | None = None
+    # DAH-7358: the events of checks that failed this cycle but did not stop it only because a renter's pod is live
+    # (fatal by default, `fatal=False` this run); an idle node would have ended the cycle on them. The last event is the
+    # cycle's verdict, so without this the backend never saw them. Reaches the backend as
+    # ExecutorSpecRequest.rental_held_failures
+    rental_held_failures: list[ValidationEvent] = field(default_factory=list)
     # this cycle's outside reading was "blocked" (already recorded): a re-probe in the same cycle never adds a miss
     external_probe_blocked: bool = False
     # DAH-3338: per rented pod, the container state this cycle saw (TenantEnforcementCheck) and
@@ -662,6 +667,13 @@ def _stops_run(chk: Check, res: CheckResult) -> bool:
     return (not res.passed and fatal) or res.halt
 
 
+def _held_by_live_rental(chk: Check, res: CheckResult, ctx: Context) -> bool:
+    """A failure that would have stopped an idle node's cycle and did not here only because a renter's pod is live."""
+    from .checks.banned_provider import has_live_rental  # the checks import this module
+
+    return not res.passed and res.fatal is False and getattr(chk, "fatal", False) and has_live_rental(ctx)
+
+
 def _ended(events: list[ValidationEvent], ctx: Context) -> Tuple[bool, list[ValidationEvent], Context]:
     """A run that got through. A GPU set change under a live rental ran on through the rented-pod checks for
     their reports only: the run still ends as that failure (its event last, score 0, not rented), as it did
@@ -971,6 +983,15 @@ class Pipeline:
                 events.append(res.event)
 
                 current_ctx = self._apply(current_ctx, ran, parallel)
+                if _held_by_live_rental(chk, res, current_ctx):
+                    current_ctx = current_ctx.model_copy(
+                        update={
+                            "state": replace(
+                                current_ctx.state,
+                                rental_held_failures=[*current_ctx.state.rental_held_failures, res.event],
+                            )
+                        }
+                    )
 
                 if failed:
                     return False, events, current_ctx

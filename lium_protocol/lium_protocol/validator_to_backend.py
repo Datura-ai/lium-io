@@ -331,6 +331,10 @@ class ExecutorSpecRequest(ValidatorMessage):
     # it (`RENTED_POD_PROC_FUSE_DISCONNECTED`); [] = judged and clean. A pod not listed was not judged. None = no check
     # judged a pod, or a publisher that predates the field.
     rented_pod_faults: dict[str, list[str]] | None = pydantic.Field(default=None, max_length=POD_STATES_MAX_ITEMS)
+    # The events of checks that failed this cycle and did not end it only because a renter's pod is live: on an idle
+    # node the cycle ends on such a failure and it is `validation_event`; here `validation_event` is the cycle's last
+    # (passing) event. In pipeline order. [] = none; None from a validator that does not send it.
+    rental_held_failures: list[ValidationEvent] | None = None
     # The check_ids of the checks that can reset a node idle-only (`ResetVerifiedJobRequest.unrented_only`) that this
     # cycle ran in full on the node and passed; a skipped run, or a pass reached without that check's own probe, is not
     # listed. [] when none did; None from a validator that does not send it.
