@@ -1,7 +1,5 @@
-"""DAH-7358: a check that fails a node but does not end the cycle only because a renter's pod is live is kept in
-ContextState.rental_held_failures and reaches the backend as ExecutorSpecRequest.rental_held_failures. The cycle's
-last event is its verdict, so before this the backend never saw such a failure (a rented 8x B200 failed GPU
-memory health every cycle for hours and no provider notice went out)."""
+"""DAH-7358: a rented node's check failures in a cycle reach the backend as ExecutorSpecRequest.rental_held_failures,
+so the provider is notified about them."""
 
 from unittest.mock import AsyncMock
 
@@ -16,7 +14,7 @@ from tests.test_gpu_memory_health_check import FLAGS, _live_rental, _report
 
 
 class _NonFatalFailure:
-    """A check that is never fatal (a warning-only failure): not held, rented or not."""
+    """A warning-only check."""
 
     check_id = "test.non_fatal"
     fatal = False
@@ -34,7 +32,7 @@ def _broken(context_factory, rented: bool):
 
 
 @pytest.mark.asyncio
-async def test_a_failure_a_live_rental_keeps_from_ending_the_cycle_is_held(context_factory):
+async def test_a_rented_nodes_check_failure_is_reported(context_factory):
     _, events, end = await Pipeline(checks=[GpuMemoryHealthCheck()], sink=AsyncMock()).run(
         _broken(context_factory, rented=True)
     )
@@ -44,7 +42,7 @@ async def test_a_failure_a_live_rental_keeps_from_ending_the_cycle_is_held(conte
 
 
 @pytest.mark.asyncio
-async def test_an_idle_node_ends_on_the_failure_and_holds_nothing(context_factory):
+async def test_an_idle_node_reports_nothing_extra(context_factory):
     ok, events, end = await Pipeline(checks=[GpuMemoryHealthCheck()], sink=AsyncMock()).run(
         _broken(context_factory, rented=False)
     )
@@ -54,7 +52,7 @@ async def test_an_idle_node_ends_on_the_failure_and_holds_nothing(context_factor
 
 
 @pytest.mark.asyncio
-async def test_a_passing_check_and_a_never_fatal_failure_are_not_held(context_factory):
+async def test_passing_checks_are_not_reported(context_factory):
     ctx = make_ctx(context_factory, FakeRunner(_report("ok")), rented_data=_live_rental())
     healthy = await GpuMemoryHealthCheck().run(ctx)
     checks = [GpuMemoryHealthCheck(), _NonFatalFailure(healthy.event)]
@@ -65,7 +63,7 @@ async def test_a_passing_check_and_a_never_fatal_failure_are_not_held(context_fa
 
 
 @pytest.mark.asyncio
-async def test_the_held_failures_reach_the_spec_request(context_factory):
+async def test_the_reported_failures_validate_in_the_spec_request(context_factory):
     _, _, end = await Pipeline(checks=[GpuMemoryHealthCheck()], sink=AsyncMock()).run(
         _broken(context_factory, rented=True)
     )

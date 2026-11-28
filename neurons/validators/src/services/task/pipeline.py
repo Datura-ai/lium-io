@@ -254,10 +254,8 @@ class ContextState:
     # the rented pods this cycle's pod checks judged, by pod id, each with its host-side fault codes ([] = clean);
     # None = no check judged a pod. Reaches the backend as ExecutorSpecRequest.rented_pod_faults
     rented_pod_faults: dict[str, list[str]] | None = None
-    # DAH-7358: the events of checks that failed this cycle but did not stop it only because a renter's pod is live
-    # (fatal by default, `fatal=False` this run); an idle node would have ended the cycle on them. The last event is the
-    # cycle's verdict, so without this the backend never saw them. Reaches the backend as
-    # ExecutorSpecRequest.rental_held_failures
+    # DAH-7358: a rented node's check failures this cycle (fatal by default, `fatal=False` this run), reported apart
+    # from the cycle's last event. Reaches the backend as ExecutorSpecRequest.rental_held_failures
     rental_held_failures: list[ValidationEvent] = field(default_factory=list)
     # this cycle's outside reading was "blocked" (already recorded): a re-probe in the same cycle never adds a miss
     external_probe_blocked: bool = False
@@ -668,7 +666,7 @@ def _stops_run(chk: Check, res: CheckResult) -> bool:
 
 
 def _held_by_live_rental(chk: Check, res: CheckResult, ctx: Context) -> bool:
-    """A failure that would have stopped an idle node's cycle and did not here only because a renter's pod is live."""
+    """A rented node's failure of a check that is fatal by default: reported in rental_held_failures."""
     from .checks.banned_provider import has_live_rental  # the checks import this module
 
     return not res.passed and res.fatal is False and getattr(chk, "fatal", False) and has_live_rental(ctx)
