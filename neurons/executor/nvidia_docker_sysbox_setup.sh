@@ -551,6 +551,24 @@ def shift_layer(upper, base):
     return n
 
 
+def replay_bundle_journals():
+    # the --bundle mode's per-layer journals (DAH-7354): a create's shift cut off by a power loss is restored here too,
+    # before the walk below, which would skip an entry already chowned back with its setuid bit or capability stripped
+    global JOURNAL
+    boot_journal = JOURNAL
+    try:
+        names = sorted(e.name for e in os.scandir(os.path.dirname(boot_journal)))
+    except FileNotFoundError:
+        names = []
+    try:
+        for name in names:
+            if name.startswith("pending-") and name.endswith(".jsonl"):
+                JOURNAL = os.path.dirname(boot_journal) + "/" + name
+                replay_journal()
+    finally:
+        JOURNAL = boot_journal
+
+
 def main():
     # a running pod's layer is shifted on purpose: only act while Docker is down, before it starts any pod
     if docker_running() and not DRY:
@@ -560,6 +578,7 @@ def main():
         return
     if not DRY:
         replay_journal()
+        replay_bundle_journals()
     uids, gids = subid("/etc/subuid"), subid("/etc/subgid")
     if not uids or not gids:
         print("no sysbox range in /etc/subuid or /etc/subgid; nothing to reset", flush=True)
@@ -659,8 +678,18 @@ def bundle_mode(bundle):
             print(f"unresolved: relative upperdir ...{upper[-100:]} not found once", flush=True)
             return UNRESOLVED
         uids, gids = subid("/etc/subuid"), subid("/etc/subgid")
-        top = os.lstat(ROOT + resolved)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"unresolved: {type(e).__name__}: {e}"[:200], flush=True)
+        return UNRESOLVED
+    # its own journal: other containers may be created at the same time. Replayed before anything is decided: a shift
+    # cut off after its last chown leaves the top unshifted (clean) with setuid bits or capabilities still stripped.
+    # A replay that fails raises, so the wrapper refuses this create rather than start the damaged layer.
+    JOURNAL = ROOT + "/var/lib/lium-sysbox-layer-reset/pending-" + hashlib.sha256(resolved.encode()).hexdigest()[:16] + ".jsonl"
+    if not DRY:
+        replay_journal()
+    try:
+        top = os.lstat(ROOT + resolved)
+    except OSError as e:
         print(f"unresolved: {type(e).__name__}: {e}"[:200], flush=True)
         return UNRESOLVED
     if not uids or not gids:
@@ -673,10 +702,6 @@ def bundle_mode(bundle):
     if bu is None or bg is None or bu - uids[0] != bg - gids[0]:
         print(f"unresolved: top owned {top.st_uid}:{top.st_gid}, not one slice of sysbox's range", flush=True)
         return UNRESOLVED
-    # its own journal: other containers may be created at the same time
-    JOURNAL = ROOT + "/var/lib/lium-sysbox-layer-reset/pending-" + hashlib.sha256(resolved.encode()).hexdigest()[:16] + ".jsonl"
-    if not DRY:
-        replay_journal()
     n = shift_layer(ROOT + resolved, (bu, bg))
     print(f"{'would shift' if DRY else 'shifted'} {n} entries of ...{resolved[-80:]} back from {bu}", flush=True)
     return SHIFTED_BACK
@@ -908,16 +933,22 @@ PY
 }
 
 remove_sysbox_runtime_wrapper() {
-    # the way back: the runtime path it had before the install, a Docker reload, then the wrapper's files
+    # the way back: the runtime path it had before the install and a Docker reload. The wrapper's files stay: every
+    # container created through it has a shim that keeps calling that path (kill, delete, exec) for the container's life,
+    # and the wrapper only passes those through to sysbox-runc.
     local wrapper=/usr/local/sbin/lium-sysbox-runc cfg real_file real
     real_file=$(host_path /etc/lium/sysbox-runc.real)
     cfg=$(cat "$(host_path /etc/lium/sysbox-runc.daemon-json)" 2>/dev/null); cfg=${cfg:-/etc/docker/daemon.json}
     real=$(cat "$real_file" 2>/dev/null); real=${real:-/usr/bin/sysbox-runc}
     if [ "$(sysbox_runtime_path "" "$(host_path "$cfg")" "$real_file" "$wrapper" 2>/dev/null)" = "$wrapper" ]; then
         sysbox_runtime_path "$real" "$(host_path "$cfg")" "$real_file" "$wrapper" >/dev/null || return 1
-        docker_reload_runtime "$real" || return 1
+        if ! docker_reload_runtime "$real"; then
+            # Docker may still run the wrapper: the file says so again, so the validator and a retry see it installed
+            sysbox_runtime_path "$wrapper" "$(host_path "$cfg")" "$real_file" "$wrapper" >/dev/null 2>&1
+            docker_reload_runtime "$wrapper" >/dev/null 2>&1
+            return 1
+        fi
     fi
-    rm -f "$(host_path $wrapper)" "$real_file" "$(host_path /etc/lium/sysbox-runc.daemon-json)"
 }
 
 remove_layer_reset() {
@@ -1808,7 +1839,8 @@ case "${1:-}" in
         ;;
     --remove-runtime-wrapper)
         # DAH-7354: the rollback (SYSBOX_RUNTIME_WRAPPER_INSTALL=remove): Docker's sysbox-runc runtime path as before the
-        # install, a Docker reload, the wrapper's files removed; the boot-time layer reset stays. One result line.
+        # install and a Docker reload; the wrapper's files stay for the containers created through it, and so does the
+        # boot-time layer reset. One result line.
         if [ "$(id -u)" != 0 ]; then echo "runtime_wrapper_skipped not_root"
         elif remove_sysbox_runtime_wrapper >/dev/null 2>&1; then echo "runtime_wrapper_removed"
         else echo "runtime_wrapper_failed remove"; fi
@@ -1823,7 +1855,7 @@ case "${1:-}" in
         echo "  --install-layer-reset  only (re)install the boot-time layer reset unit; runs no reset, restarts nothing"
         echo "  --remove-layer-reset   only remove the boot-time layer reset unit and Docker's drop-in; restarts nothing"
         echo "  --install-runtime-wrapper  only (re)install lium-sysbox-runc as Docker's sysbox-runc runtime; reloads Docker, restarts nothing"
-        echo "  --remove-runtime-wrapper   only put Docker's sysbox-runc runtime back and remove lium-sysbox-runc; reloads Docker"
+        echo "  --remove-runtime-wrapper   only point Docker's sysbox-runc runtime back at sysbox-runc; reloads Docker"
         echo "Env: SYSBOX_SKIP_KERNEL_CHECK=1, EXECUTOR_PORT, SSH_PORT (see the header of this script)"
         exit 0
         ;;

@@ -1,6 +1,7 @@
 """DAH-7354: lium-sysbox-runc shifts back a writable layer a failed Sysbox start left in a pod's uid range, then runs
 sysbox-runc; the reset's --bundle mode decides whether a layer is stale."""
 
+import hashlib
 import json
 import os
 import re
@@ -118,6 +119,54 @@ def test_a_correctly_mapped_layer_is_left_alone(tmp_path):
     assert {p: (s.st_uid, s.st_gid, s.st_mode) for p, s in before.items()} == {
         p: (os.lstat(p).st_uid, os.lstat(p).st_gid, os.lstat(p).st_mode) for p in before
     }
+
+
+def _bundle_journal(root, entries) -> Path:
+    j = root / "var/lib/lium-sysbox-layer-reset" / (
+        "pending-" + hashlib.sha256(UPPER.encode()).hexdigest()[:16] + ".jsonl")
+    j.parent.mkdir(parents=True, exist_ok=True)
+    j.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    return j
+
+
+def test_a_create_cut_off_after_its_last_chown_is_restored_before_the_layer_reads_clean(tmp_path):
+    # the top is back outside the range, but a setuid file's mode was still stripped when the shift stopped
+    _installed(tmp_path)
+    _host(tmp_path, slice_base=_me() + 1_000_000, owner=_me())
+    target = tmp_path / UPPER.lstrip("/") / "etc/sudoers"
+    target.chmod(0o644)
+    j = _bundle_journal(tmp_path, [{"p": os.path.realpath(target), "m": 0o4755, "c": None}])
+    out = _reset(tmp_path, "--bundle", BUNDLE)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert target.stat().st_mode & 0o7777 == 0o4755 and not j.exists()
+
+
+def test_a_journal_that_cannot_be_replayed_refuses_the_create_and_is_kept(tmp_path):
+    _installed(tmp_path)
+    _host(tmp_path, slice_base=_me() + 1_000_000, owner=_me())
+    target = tmp_path / UPPER.lstrip("/") / "etc/sudoers"
+    j = _bundle_journal(tmp_path, [{"p": os.path.realpath(target), "m": "not a mode", "c": None}])
+    out = _reset(tmp_path, "--bundle", BUNDLE)
+    assert out.returncode == 1 and out.stdout.startswith("failed: "), out.stdout + out.stderr
+    assert j.exists()  # the next create, or the next boot, tries again
+
+
+def test_the_boot_reset_replays_a_create_s_journal_before_it_walks_any_layer(tmp_path):
+    _installed(tmp_path)
+    (tmp_path / "etc").mkdir(exist_ok=True)
+    (tmp_path / "etc/subuid").write_text(f"sysbox:{_me()}:65536\n")
+    (tmp_path / "etc/subgid").write_text(f"sysbox:{os.getgid()}:65536\n")
+    target = tmp_path / "usr-bin-sudo"
+    target.write_text("")
+    target.chmod(0o755)
+    j = _bundle_journal(tmp_path, [{"p": os.path.realpath(target), "m": 0o4755, "c": None}])
+    out = subprocess.run(
+        [sys.executable, "-I", str(tmp_path / RESET.lstrip("/"))],
+        env={**os.environ, "LIUM_LAYER_RESET_ROOT": str(tmp_path), "LIUM_DOCKER_DATA_ROOT": "/var/lib/docker"},
+        capture_output=True, text=True,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert target.stat().st_mode & 0o7777 == 0o4755 and not j.exists()
 
 
 def test_a_relative_upperdir_is_found_in_dockers_overlay2_home(tmp_path):
@@ -301,15 +350,26 @@ def test_an_install_without_a_sysbox_runtime_entry_fails_and_writes_no_runtime(t
     assert json.loads((tmp_path / "etc/docker/daemon.json").read_text())["runtimes"] == {"nvidia": {}}
 
 
-def test_remove_puts_the_runtime_back_and_takes_the_wrapper_out(tmp_path):
+def test_remove_puts_the_runtime_back_and_keeps_the_wrapper_for_running_containers(tmp_path):
     _installed(tmp_path)
     out = _bash(tmp_path, "remove_sysbox_runtime_wrapper\n")
     assert out.returncode == 0, out.stderr
     d = json.loads((tmp_path / "etc/docker/daemon.json").read_text())
     assert d["runtimes"]["sysbox-runc"] == {"path": "/usr/bin/sysbox-runc"}
-    assert not (tmp_path / WRAPPER.lstrip("/")).exists() and not (tmp_path / "etc/lium/sysbox-runc.real").exists()
-    # the boot-time reset stays
+    # the shims of containers created through it keep calling it, so it stays (it passes their calls through)
+    assert (tmp_path / WRAPPER.lstrip("/")).exists() and (tmp_path / "etc/lium/sysbox-runc.real").exists()
     assert (tmp_path / RESET.lstrip("/")).exists()
+
+
+def test_a_remove_whose_reload_fails_leaves_docker_on_the_wrapper_and_a_retry_does_the_same(tmp_path):
+    _installed(tmp_path)
+    call = "docker_reload_runtime() { return 1; }\nremove_sysbox_runtime_wrapper\n"
+    for _ in range(2):
+        assert _bash(tmp_path, call).returncode != 0
+        d = json.loads((tmp_path / "etc/docker/daemon.json").read_text())
+        assert d["runtimes"]["sysbox-runc"] == {"path": WRAPPER}
+        assert (tmp_path / WRAPPER.lstrip("/")).exists()
+    assert (tmp_path / "etc/lium/sysbox-runc.real").read_text() == "/usr/bin/sysbox-runc\n"
 
 
 def test_install_runtime_wrapper_mode_answers_one_line_without_root():
