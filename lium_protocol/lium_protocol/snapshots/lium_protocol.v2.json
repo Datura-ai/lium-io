@@ -2615,6 +2615,21 @@
           "default": null,
           "title": "Queue Depth"
         },
+        "rental_held_failures": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ValidationEvent"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rental Held Failures"
+        },
         "rented_pod_faults": {
           "anyOf": [
             {

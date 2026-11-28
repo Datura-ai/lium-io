@@ -237,6 +237,9 @@ class ExecutorSpecRequest(BaseValidatorRequest):
     # lium_protocol 2.17.0: the rented pods this cycle's pod checks judged, each with its host-side fault codes
     # ([] = clean).
     rented_pod_faults: dict[str, list[str]] | None = None
+    # DAH-7358: a rented node's check failures this cycle, apart from `validation_event`. [] = none; None from an
+    # older publisher.
+    rental_held_failures: list[ValidationEvent] | None = None
     # DAH-6784: the check_ids of the idle-only checks this cycle ran in full and passed; None from an older publisher.
     idle_checks_passed: list[str] | None = None
     # When an express recheck outside the cycle started (lium_protocol 2.11.0); None for a cycle's own report.
