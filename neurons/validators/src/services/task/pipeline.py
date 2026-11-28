@@ -254,8 +254,8 @@ class ContextState:
     # the rented pods this cycle's pod checks judged, by pod id, each with its host-side fault codes ([] = clean);
     # None = no check judged a pod. Reaches the backend as ExecutorSpecRequest.rented_pod_faults
     rented_pod_faults: dict[str, list[str]] | None = None
-    # DAH-7358: a rented node's check failures this cycle (fatal by default, `fatal=False` this run), reported apart
-    # from the cycle's last event. Reaches the backend as ExecutorSpecRequest.rental_held_failures
+    # DAH-7358: a rented node's check failures this cycle (fatal by default, `fatal=False` this run), in check order.
+    # Reaches the backend as ExecutorSpecRequest.rental_held_failures
     rental_held_failures: list[ValidationEvent] = field(default_factory=list)
     # this cycle's outside reading was "blocked" (already recorded): a re-probe in the same cycle never adds a miss
     external_probe_blocked: bool = False
