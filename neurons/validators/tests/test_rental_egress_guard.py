@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import os
 import shlex
@@ -1129,14 +1130,12 @@ class _Network:
 
 
 def _reads(events, answer):
-    """An SSH client answering the rules read: True present, False missing, None unreadable, "stalled" a channel
-    that opens and never answers, "unopened" a channel open that never answers."""
+    """The read's own SSH connection: True present, False missing, None unreadable, "stalled" a command that never
+    answers, "unopened" a dial that never answers."""
 
-    class Process:
-        def __init__(self):
-            self.closed = asyncio.Event()
-
-        async def wait(self):
+    class Connection:
+        async def run(self, command):
+            events.append(("read", rental_egress.HOST_LOCK in command))
             if answer == "stalled":
                 await asyncio.Event().wait()
             if answer is None:
@@ -1144,20 +1143,16 @@ def _reads(events, answer):
             listed = f"-N {CHAINS[0]}\n" + (_listed(CHAINS[0], "br-0123456789ab") if answer else "")
             return SimpleNamespace(exit_status=0, stdout=listed, stderr="")
 
-        def close(self):
-            events.append(("closed", True))
-            self.closed.set()
+        def abort(self):
+            events.append(("aborted", True))
 
-        async def wait_closed(self):
-            await self.closed.wait()
-
-    async def create_process(command):
-        events.append(("read", rental_egress.HOST_LOCK in command))
+    @contextlib.asynccontextmanager
+    async def connect():
         if answer == "unopened":
             await asyncio.Event().wait()
-        return Process()
+        yield Connection()
 
-    return SimpleNamespace(create_process=create_process)
+    return connect
 
 
 @pytest.mark.asyncio
@@ -1167,8 +1162,8 @@ def _reads(events, answer):
         (True, True, False, ["network", "apply", "read"]),
         (True, False, True, ["network", "apply", "read"]),  # confirmed missing after the write: never created
         (True, None, False, ["network", "apply", "read"]),  # unreadable: fail-open, as the guard
-        (True, "stalled", False, ["network", "apply", "read", "closed"]),  # bounded, then unread: proceeds
-        (True, "unopened", "session", ["network", "apply", "read"]),  # bounded; the session may be taken
+        (True, "stalled", False, ["network", "apply", "read", "aborted"]),  # bounded, its connection aborted
+        (True, "unopened", False, ["network", "apply"]),  # a dial that never answers: bounded, proceeds
         (False, False, False, []),  # an older executor: the guard writes them, as before, with no wait
     ],
     ids=["written-then-present", "still-missing", "unreadable", "stalled-read", "unopened-channel", "older-executor"],
@@ -1184,16 +1179,17 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
     events = []
     monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, capable))
     monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
-    monkeypatch.setattr(docker_service, "_HOST_TIMEOUT_VALIDATOR_MARGIN_SECONDS", 0)
+    monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
     call = docker_service.require_rental_egress_rules(
         _Network(events), _reads(events, answer), SimpleNamespace(), None, "miner-hk", "lium-rentals"
     )
-    raised = {True: ContainerCreateRefused, "session": docker_service.SshSessionMayStillBeTakenError}.get(refused)
-    if raised:
-        with pytest.raises(raised):
+    if refused:
+        with pytest.raises(ContainerCreateRefused):
             await asyncio.wait_for(call, 5)
     else:
         await asyncio.wait_for(call, 5)
     assert [e[0] for e in events] == expected
     if capable:
-        assert events[:3] == [("network", "lium-rentals"), ("apply", "miner-hk"), ("read", False)]  # read only
+        assert events[:2] == [("network", "lium-rentals"), ("apply", "miner-hk")]
+    if "read" in [e[0] for e in events]:
+        assert events[2] == ("read", False)  # read only

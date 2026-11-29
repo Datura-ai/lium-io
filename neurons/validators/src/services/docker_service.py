@@ -2879,7 +2879,7 @@ class _RentalEgressRulesMissing(ContainerCreateRefused):
 
 async def require_rental_egress_rules(
     docker_client: RentalDockerSdkClient,
-    ssh_client: asyncssh.SSHClientConnection,
+    connect_ssh: Callable[[], AbstractAsyncContextManager[asyncssh.SSHClientConnection]],
     executor_info: ExecutorSSHInfo,
     keypair,
     miner_hotkey: str,
@@ -2905,15 +2905,15 @@ async def require_rental_egress_rules(
     await client.apply_rental_egress(executor_info, miner_hotkey)
 
     async def run(command: str):
-        # the helper's host-side deadline starts only once its channel is open; this one also bounds the open
-        return await _run_closing_channel_on_timeout(
-            ssh_client, command, HELPER_TIMEOUT_SECONDS + _HOST_TIMEOUT_VALIDATOR_MARGIN_SECONDS
-        )
+        # its own connection under one deadline for dial, command and close, aborted when it fires: an unanswered
+        # read never holds the session the create and its cleanup go on with (MaxSessions=1)
+        return await _run_on_own_ssh_connection(connect_ssh, command, HELPER_TIMEOUT_SECONDS)
 
     try:
         found, error = await verify_rules(run, bridges=[bridge])
-    except TimeoutError:
-        return  # an unanswered read is an unread one: the create proceeds, as on a read error
+    except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
+        logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
+        return
     if error is None and found["missing"]:
         raise _RentalEgressRulesMissing("the node's rental network isolation is not in place")
 
@@ -12172,7 +12172,12 @@ class DockerService:
                     await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
                     current_step = "rental_egress"
                     await require_rental_egress_rules(
-                        docker_client, ssh_client, executor_info, keypair, payload.miner_hotkey, run_spec.network
+                        docker_client,
+                        partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
+                        executor_info,
+                        keypair,
+                        payload.miner_hotkey,
+                        run_spec.network,
                     )
                     current_step = "docker_run"
                     # DAH-2728: last look before the host ports get bound.

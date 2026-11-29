@@ -2671,6 +2671,96 @@ async def test_create_customer_rental_starts_inspector_collector(docker_service,
     assert all(p.name != ProfilerStepName.INSPECTOR_START for p in result.profilers)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall", ["dial", "command"])
+async def test_an_unanswered_rental_egress_read_never_holds_up_the_create(docker_service, monkeypatch, stall):
+    # PR review (DAH-6855): the create's rules read runs on its own connection under one deadline, aborted when
+    # it fires, so an unanswered dial or command leaves the create's own session free for the rest and the cleanup
+    from datura.rental_egress import RENTAL_EGRESS_CAPABILITY
+    from services.rental_docker_sdk import RentalDockerSdkClient
+
+    ssh_client = _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_run_inspector_collector_lifecycle", AsyncMock())
+    monkeypatch.setattr(
+        "services.docker_service.apply_host_memory_guard", AsyncMock(return_value={"set": [], "failed": []})
+    )
+
+    class Capable:
+        def __init__(self, keypair, **kwargs):
+            pass
+
+        async def advertised(self, executor_info):
+            return Mock(capabilities={RENTAL_EGRESS_CAPABILITY})
+
+        async def apply_rental_egress(self, executor_info, miner_hotkey):
+            return True
+
+    monkeypatch.setattr(docker_service_module, "LocalVerifyClient", Capable)
+    network_made = AsyncMock(return_value="br-0123456789ab")
+    for client_class in (RentalDockerSdkClient, _FakeRentalDockerClient):
+        monkeypatch.setattr(client_class, "ensure_rental_network", network_made, raising=False)
+    monkeypatch.setattr(docker_service_module, "HELPER_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(docker_service_module, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
+    read_connection = Mock(aborted=False)
+
+    async def never_answers(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    read_connection.run = never_answers
+    read_connection.abort = lambda: setattr(read_connection, "aborted", True)
+
+    @contextlib.asynccontextmanager
+    async def own_connection(*args):
+        if stall == "dial":
+            await never_answers()
+        yield read_connection
+
+    monkeypatch.setattr(docker_service_module, "_connect_own_ssh", own_connection)
+
+    payload = ContainerCreateRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        docker_image="daturaai/dlph:test",
+        user_public_keys=["ssh-ed25519 test-key"],
+        gpu_uuids=["GPU-test"],
+        cpu_count=1,
+        memory_gb=1,
+        volume_limit_gb=2,
+        storage_limit_gb=1,
+        available_ports=[PayloadPortMapping(internal_port=20020, external_port=20020)],
+        pod_mapping=[],
+        active_container_names=[],
+        active_volume_names=[],
+    )
+    executor_info = ExecutorSSHInfo(
+        uuid=payload.executor_id,
+        address="127.0.0.1",
+        port=8080,
+        ssh_username="root",
+        ssh_port=2200,
+        python_path="/usr/bin/python",
+        root_dir="/root/app",
+        ssh_host_key=FAKE_SSH_HOST_KEY,
+    )
+
+    result = await asyncio.wait_for(
+        docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=Mock(ss58_address="validator-hotkey"),
+            private_key="encrypted",
+        ),
+        10,
+    )
+    await _drain_create_steps_after_reply(payload)
+
+    network_made.assert_awaited_once()  # the create reached the rules read
+    assert getattr(result, "error_type", None) is None and result.pod_id == payload.pod_id  # the create went on
+    assert read_connection.aborted is (stall == "command")
+    # the read never went on the create's own connection
+    assert not [c for c in ssh_client.run.await_args_list if "$IPT -S" in str(c)]
+
+
 class RecordingSSHConnectionManager(DummySSHConnectionManager):
     closed = False
 
