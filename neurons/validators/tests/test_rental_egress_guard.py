@@ -895,7 +895,8 @@ def _listed(chain, bridge):
     )
 
 
-_MUTATING = (" -A ", " -I ", " -D ", " -F ", " -N ", " -X ", "flock", "mkdir")
+# the host lock is taken by reads too (a read never interleaves a chain swap), so it is not a write
+_MUTATING = (" -A ", " -I ", " -D ", " -F ", " -N ", " -X ")
 
 
 def _read_only(ssh) -> bool:
@@ -913,7 +914,7 @@ async def test_rules_in_place_on_a_capable_executor_are_read_and_never_written(c
     assert result.event.reason_code == "RENTAL_EGRESS_GUARD_PRESENT"
     assert result.event.what_we_saw["missing"] == [] and result.event.what_we_saw["bridge"] == "br-0123456789ab"
     [read] = _helper_calls(ssh)
-    assert _read_only(ssh) and rental_egress.HOST_LOCK not in read
+    assert _read_only(ssh) and rental_egress.HOST_LOCK in read
     assert check._last_run  # read once per interval while they are in place
 
 
@@ -1081,6 +1082,125 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
     assert read() == bridges
 
 
+def _stub_host(tmp_path, extra: str = ""):
+    """The iptables stub with `-S <chain>` listing that chain; ``extra`` runs first in the stub (a delay, a fault)."""
+    bin_dir, state = tmp_path / "bin", tmp_path / "state"
+    bin_dir.mkdir()
+    state.mkdir()
+    stub = _IPTABLES_STUB.replace(
+        '  -S) echo "-N DOCKER-USER";',
+        '  -S) [ "$chain" != DOCKER-USER ] && { echo "-N $chain"; sed "s/^/-A $chain /" "$STATE/$chain"; exit 0; }; '
+        'echo "-N DOCKER-USER";',
+    ).replace('chain=$2\n', f"chain=$2\n{extra}\n", 1)
+    for name in ("iptables-nft", "iptables-legacy"):
+        (bin_dir / name).write_text(stub)
+        (bin_dir / name).chmod(0o755)
+    (state / "DOCKER-USER").write_text("RETURN\n")
+    return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state)}, state
+
+
+def _local_runner(env):
+    """Runs the helper commands here, with iptables resolved on PATH (the stub) instead of in the host root."""
+
+    async def run(command: str):
+        command = command.replace(f"HOST_NS={shlex.quote(rental_egress.HOST_NS)}", "HOST_NS=")
+        proc = await asyncio.create_subprocess_exec(
+            "sh", "-c", command, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        out, err = await proc.communicate()
+        return SimpleNamespace(exit_status=proc.returncode, stdout=out.decode(), stderr=err.decode())
+
+    return run
+
+
+@pytest.mark.asyncio
+async def test_a_read_during_a_chain_swap_never_reports_rules_that_stayed_in_force_as_missing(tmp_path, monkeypatch):
+    # stand check: a read that picked the chain in force, then listed it after the swap flushed it, saw only its
+    # header; reads take the host lock every swap holds, so one never lands between the swap's steps
+    monkeypatch.setattr(rental_egress, "HOST_LOCK", str(tmp_path / "lock" / "apply.lock"))
+    # the read's listing of our chain is slow, so the swap starts while the read is between its two calls
+    env, _ = _stub_host(tmp_path, '[ "$1" = -S ] && [ "$2" != DOCKER-USER ] && sleep 0.5')
+    bridges = ["br-0123456789ab", "docker0"]
+    run = _local_runner(env)
+    swap = helper_command(link_local_drop_script(*bridges[:1], bridges[1:]))
+    assert (await run(swap)).exit_status == 0  # the first chain in force
+
+    for _ in range(2):  # both swap directions
+        read = asyncio.create_task(rental_egress.verify_rules(run, bridges=bridges))
+        await asyncio.sleep(0.2)
+        swapped = await run(swap)
+        found, error = await read
+        assert swapped.exit_status == 0 and error is None
+        assert found["missing"] == []
+
+
+def test_a_drop_behind_a_rule_that_lets_traffic_through_is_not_in_place(tmp_path):
+    # stand check: an ACCEPT or RETURN ahead of a drop, in our chain or in DOCKER-USER ahead of our jump, lets the
+    # traffic past it, so the drop is not counted; the next apply puts the jump back on top
+    bridges = ["br-0123456789ab", "docker0"]
+    full = _listed(CHAINS[0], "br-0123456789ab") + _listed(CHAINS[0], "docker0")
+    for shadow in (f"-A {CHAINS[0]} -j ACCEPT\n", f"-A {CHAINS[0]} -s 192.0.2.0/24 -j RETURN\n"):
+        assert rental_egress.missing_rules(shadow + full, bridges) == bridges
+    after_return = _listed(CHAINS[0], "br-0123456789ab") + f"-A {CHAINS[0]} -j RETURN\n" + _listed(CHAINS[0], "docker0")
+    assert rental_egress.missing_rules(after_return, bridges) == ["docker0"]
+
+    env, state = _stub_host(tmp_path)
+
+    def read() -> list[str]:
+        done = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return rental_egress.missing_rules(done.stdout, bridges)
+
+    def apply():
+        subprocess.run(["sh", "-c", link_local_drop_script(*bridges[:1], bridges[1:])], env=env, check=True)
+
+    apply()
+    assert read() == []
+    (state / "DOCKER-USER").write_text("ACCEPT\n" + (state / "DOCKER-USER").read_text())  # a provider's rule on top
+    assert read() == bridges
+    apply()
+    assert read() == []
+    (state / "DOCKER-USER").write_text("DROP\n" + (state / "DOCKER-USER").read_text())  # a drop ahead takes nothing
+    assert read() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listing", [SimpleNamespace(exit_status=1, stdout="", stderr="daemon busy"), SimpleNamespace(exit_status=0, stdout="garbage\n", stderr="")]
+)
+async def test_an_unreadable_network_listing_still_repairs_an_older_executors_rules(context_factory, listing):
+    # stand check: a failed or garbled `docker network ls` no longer skips the SSH write; the set written keeps
+    # every bridge the chain in force already drops, so a per-pod network it could not list loses nothing
+    ssh = _ssh(helper_stdout=_listed(CHAINS[0], "br-aaaaaaaaaaaa"))
+    run = ssh.run
+
+    async def listing_fails(cmd, *args, **kwargs):
+        if "network ls" in cmd:
+            ssh.calls.append(cmd)
+            return listing
+        return await run(cmd, *args, **kwargs)
+
+    ssh.run = listing_fails
+    result = await RentalEgressGuardCheck(last_run={}).run(context_factory(ssh=ssh))
+
+    assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
+    *_, write = _helper_calls(ssh)
+    assert "-j DROP" in write and "-i br-0123456789ab " in write and "-i br-aaaaaaaaaaaa " in write
+
+    unread = _ssh(helper_rc=4)  # and when what is in force cannot be read either, nothing is written
+    unread_run = unread.run
+
+    async def both_fail(cmd, *args, **kwargs):
+        if "network ls" in cmd:
+            return listing
+        return await unread_run(cmd, *args, **kwargs)
+
+    unread.run = both_fail
+    skipped = await RentalEgressGuardCheck(last_run={}).run(context_factory(ssh=unread))
+    assert skipped.event.reason_code == "RENTAL_EGRESS_GUARD_SKIPPED"
+    assert not any("-j DROP" in call for call in _helper_calls(unread))
+
+
 @pytest.mark.asyncio
 async def test_an_idle_capable_executor_without_its_rules_is_hidden_by_the_runs_own_events(context_factory, monkeypatch):
     """The idle read is a step of the run, not a completion step, so its error is one the backend hides the node for;
@@ -1101,6 +1221,43 @@ async def test_an_idle_capable_executor_without_its_rules_is_hidden_by_the_runs_
     assert [e.reason_code for e in events] == ["RENTAL_EGRESS_RULES_MISSING"]
     assert [e["reason_code"] for e in run_availability_errors(ok, events)] == ["RENTAL_EGRESS_RULES_MISSING"]
     assert len(_helper_calls(ssh)) == 1 and _read_only(ssh)
+
+
+@pytest.mark.asyncio
+async def test_a_run_ended_early_by_a_fatal_check_still_sends_a_confirmed_miss(context_factory, monkeypatch):
+    # stand check: the in-run read never runs when a fatal check ends the run first, and its empty error list would
+    # list the node again; the completion step carries the held miss into the run's errors, the verdict unchanged
+    from unittest.mock import AsyncMock
+
+    from services.task.availability import run_availability_errors
+    from services.task.messages import GpuCountMessages
+    from services.task.pipeline import CheckResult, Pipeline
+
+    class _Fatal:
+        check_id = "gpu.count"
+        fatal = True
+
+        async def run(self, ctx):
+            return CheckResult(
+                passed=False,
+                event=rental_egress_guard.render_message(
+                    GpuCountMessages.COUNT_EXCEEDS, ctx=ctx, check_id=self.check_id, what={}
+                ),
+            )
+
+    _capable(monkeypatch)
+    ssh = _ssh(helper_stdout="")
+    state = {"last_run": {}, "missing": {}}
+    in_run, at_completion = RentalEgressGuardCheck(on_completion=False, **state), RentalEgressGuardCheck(**state)
+
+    ok, events, _ = await Pipeline([_RootLogin(), in_run, at_completion], AsyncMock()).run(context_factory(ssh=ssh))
+    assert ok is True and state["missing"]  # confirmed missing
+
+    ok, events, _ = await Pipeline([_RootLogin(), _Fatal(), in_run, at_completion], AsyncMock()).run(
+        context_factory(ssh=ssh)
+    )
+    assert ok is False and events[-1].reason_code == "GPU_COUNT_EXCEEDS_MAX"  # still the verdict
+    assert [e["reason_code"] for e in run_availability_errors(ok, events)] == ["RENTAL_EGRESS_RULES_MISSING"]
 
 
 def _executor(events, capable):
@@ -1192,4 +1349,43 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
     if capable:
         assert events[:2] == [("network", "lium-rentals"), ("apply", "miner-hk")]
     if "read" in [e[0] for e in events]:
-        assert events[2] == ("read", False)  # read only
+        assert events[2] == ("read", True)  # read under the host lock
+
+
+@pytest.mark.asyncio
+async def test_a_capable_executor_whose_version_is_briefly_unreadable_still_has_its_rules_read(monkeypatch):
+    # stand check: a /version that cannot be read at the moment never skips the read-back of an executor last seen
+    # applying the rules; a readable answer without the capability (a downgrade) puts it back on the older path
+    from services import docker_service, local_verify_client
+    from services.local_verify_client import Advertised
+    from services.rental_docker_sdk import ContainerCreateRefused
+
+    monkeypatch.setattr(local_verify_client, "_APPLIES_RENTAL_EGRESS", set())
+    monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
+    executor = SimpleNamespace(uuid="e1", address="203.0.113.7", port=8080)
+    answers = iter([
+        Advertised({rental_egress.RENTAL_EGRESS_CAPABILITY}, None, answered=True),
+        Advertised(set(), None),  # unreadable at the moment
+        Advertised(set(), None, answered=True),  # answered without it
+    ])
+    events = []
+
+    class Client(_executor(events, True)):
+        async def advertised(self, executor_info):
+            return next(answers)
+
+    monkeypatch.setattr(docker_service, "LocalVerifyClient", Client)
+
+    async def create():
+        await docker_service.require_rental_egress_rules(
+            _Network(events), _reads(events, False), executor, None, "miner-hk", "lium-rentals"
+        )
+
+    for _ in range(2):  # seen capable, then unreadable: both read back missing and refused
+        with pytest.raises(ContainerCreateRefused):
+            await asyncio.wait_for(create(), 5)
+    assert [e[0] for e in events] == ["network", "apply", "read"] * 2
+    events.clear()
+    await asyncio.wait_for(create(), 5)  # the downgrade: the guard writes them over SSH, as for any older executor
+    assert events == []

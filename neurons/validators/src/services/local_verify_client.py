@@ -32,7 +32,12 @@ from typing import Any
 
 import aiohttp
 import asyncssh
-from datura.rental_egress import HELPER_TIMEOUT_SECONDS, RENTAL_EGRESS_APPLY_PATH, RENTAL_EGRESS_APPLY_PURPOSE
+from datura.rental_egress import (
+    HELPER_TIMEOUT_SECONDS,
+    RENTAL_EGRESS_APPLY_PATH,
+    RENTAL_EGRESS_APPLY_PURPOSE,
+    RENTAL_EGRESS_CAPABILITY,
+)
 from datura.requests.validator_requests import (
     LOCAL_VERIFY_CAPABILITY,
     LOCAL_VERIFY_SCHEMA,
@@ -259,6 +264,26 @@ class Advertised:
 
     capabilities: set[str]
     local_verify_port: int | None
+    # True only when /version answered with a capability list; False when it could not be read at all
+    answered: bool = False
+
+
+# DAH-6855: executors whose last readable /version listed RENTAL_EGRESS_CAPABILITY. One whose /version cannot be
+# read at the moment keeps its last answer, so a brief outage never takes a capable executor off the read-back; an
+# answer without it (a downgrade) moves it back to the older-executor path. Not kept across a validator restart.
+_APPLIES_RENTAL_EGRESS: set[tuple] = set()
+
+
+async def applies_rental_egress(client: "LocalVerifyClient", executor_info) -> bool:
+    """Whether this executor writes the rental egress rules itself, from its /version or, while that cannot be read,
+    from its last answer."""
+    advertised = await client.advertised(executor_info)
+    key = tuple(getattr(executor_info, name, None) for name in ("uuid", "address", "port"))
+    if RENTAL_EGRESS_CAPABILITY in advertised.capabilities:
+        _APPLIES_RENTAL_EGRESS.add(key)
+    elif getattr(advertised, "answered", True):
+        _APPLIES_RENTAL_EGRESS.discard(key)
+    return key in _APPLIES_RENTAL_EGRESS
 
 
 def _wire_port(value: Any) -> int | None:
@@ -345,6 +370,7 @@ class LocalVerifyClient:
                 if isinstance(c, str) and len(c) <= MAX_CAPABILITY_CHARS
             },
             local_verify_port=_wire_port(body.get("local_verify_port")),
+            answered=True,
         )
 
     async def verify(

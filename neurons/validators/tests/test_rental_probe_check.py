@@ -1545,6 +1545,34 @@ async def test_a_create_that_hangs_is_cut_off_and_its_container_removed_by_name(
 
 
 @pytest.mark.asyncio
+async def test_a_create_cut_off_inside_its_rental_egress_step_leaves_no_standing_failure():
+    """Regression (stand 2544-07): the rules step stalled past the create's deadline and the probe stamped a
+    container_start failure; nothing ran on the container's side, and that step's verdict is the guard's."""
+    from services import docker_service
+
+    class StalledInRentalEgress(FakeDocker):
+        async def create_container(self, payload, executor_info, keypair, private_key, **_):
+            self.create_calls.append((payload, executor_info, keypair, private_key))
+            docker_service._PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)  # as the create marks it
+            await asyncio.sleep(30)
+            return created()
+
+    ctx, docker, redis = make_probe_context(docker=StalledInRentalEgress())
+    with (
+        probe_settings(),
+        renter_path(),
+        patch.object(module, "_CREATE_DEADLINE_SECONDS", 0.05),
+        patch.object(module, "_MIN_CREATE_DEADLINE_SECONDS", 0),
+    ):
+        result = await RentalProbeCheck().run(ctx)
+
+    assert result.passed is True and result.event.reason_code == Msg.INCONCLUSIVE.reason
+    assert not redis.stamped() and redis.standing_failure() is None
+    assert result.updates.get("score") != 0.0
+    assert docker_service._PROBE_CREATES_IN_RENTAL_EGRESS == set()
+
+
+@pytest.mark.asyncio
 async def test_teardown_failure_after_a_clean_run_neither_penalises_nor_keeps_the_stamp(caplog):
     """Regression: the container is left on the node binding the verified ports (PortCount then fails the
     next cycle) and the probe keeps a success stamp, so nothing looks at the node again for six hours.

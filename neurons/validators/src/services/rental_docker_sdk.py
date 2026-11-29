@@ -118,6 +118,10 @@ class ContainerCreateRefused(Exception):
     and never started), `before_start` or `before_start_call` (created, never started)."""
 
 
+class RentalNetworkChangedAfterRead(ContainerCreateRefused):
+    """The rental network is no longer on the bridge whose egress rules the create read back: nothing is created."""
+
+
 class RentalDockerOperationError(RuntimeError):
     """Raised when Docker SDK reports a rental Docker operation failure."""
 
@@ -411,6 +415,9 @@ class ContainerRunSpec:
     entrypoint: str | None = None
     # None keeps the daemon's default bridge (the CVM quote broker talks over unix sockets only)
     network: str | None = None
+    # DAH-6855: the host bridge the create read the rental egress rules back on. The container is created only while
+    # `network` is still on it, and on that network by ID, so a network recreated since the read is never joined.
+    rental_bridge: str | None = None
     # DAH-5117: LIUM_POD_ID_LABEL for a pod or filler, so the stale cleanup knows the container is Lium's
     labels: dict[str, str] = field(default_factory=dict)
     # runs in the Docker thread right before the create call (on the resume, once the container exists);
@@ -867,8 +874,7 @@ class RentalDockerSdkClient:
             operation="ensure rental network",
             attempt=lambda: _in_docker_thread(self._ensure_rental_network_sync, name),
         )
-        options = network.get("Options") or {}
-        return rental_bridge(f"{network.get('Id') or ''} {options.get(BRIDGE_NAME_OPTION) or ''}")
+        return _network_bridge(network)
 
     async def container_status(self, *, container_name: str) -> str | None:
         """Return the container's ``State.Status`` (``running``, ``exited``, ``removing``, …), or
@@ -1201,13 +1207,21 @@ class RentalDockerSdkClient:
         return None
 
     def _run_container_sync(self, spec: ContainerRunSpec, *, adopt_existing: bool = False) -> str | None:
+        network_mode = spec.network
         if spec.network:
-            self._ensure_rental_network_sync(spec.network)
+            network = self._ensure_rental_network_sync(spec.network)
+            if spec.rental_bridge is not None:
+                if _network_bridge(network) != spec.rental_bridge:
+                    raise RentalNetworkChangedAfterRead(
+                        f"network {spec.network} is no longer on {spec.rental_bridge}, whose rules were read"
+                    )
+                # by ID: Docker resolves it once, so a network recreated under the name after this is never joined
+                network_mode = network.get("Id") or spec.network
         created = None
         adopted_id = self._adopt_container_by_name_sync(spec) if adopt_existing else None
         if adopted_id is None:
             host_config = self._api_client.create_host_config(
-                **_build_host_config_kwargs(spec)
+                **{**_build_host_config_kwargs(spec), **({"network_mode": network_mode} if network_mode else {})}
             )
             # On the resume dockerd may still hold the name for the first create's container, so the check
             # runs below, once a container exists for the caller's removal by name to find.
@@ -1976,6 +1990,12 @@ def _build_rental_ssh_http_adapter_class(
 
     RentalSSHHTTPAdapter.__name__ = "RentalSSHHTTPAdapter"
     return RentalSSHHTTPAdapter
+
+
+def _network_bridge(network: dict) -> str | None:
+    """The host bridge interface of an inspected network."""
+    options = network.get("Options") or {}
+    return rental_bridge(f"{network.get('Id') or ''} {options.get(BRIDGE_NAME_OPTION) or ''}")
 
 
 def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:

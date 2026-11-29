@@ -6,8 +6,9 @@ itself, at start, when the rental network is created and when a rental container
 reboot and whatever this validator can reach. For it this check only reads them back (it never writes, so it also
 runs while host writes wait), and a host that runs a rental network or a legacy rental without the drop gets the
 ``RENTAL_EGRESS_RULES_MISSING`` availability error: no new rental is placed there, a running one is kept. An
-executor that does not advertise it (an older release, or ``/version`` unreachable) gets the rules applied over SSH
-as before, so no node is ever hidden for running an older executor.
+executor that does not advertise it (an older release, or one never read advertising it) gets the rules applied
+over SSH as before, so no node is ever hidden for running an older executor. One seen advertising it stays on the
+read-back while its ``/version`` cannot be read at the moment, so a brief outage never skips the read.
 
 - Never before a scored step: on a rented node TenantEnforcementCheck runs it in its rented halt
   branch, so only the halt waits for it; on an idle node it runs after ScoreCheck, where a read that finds the
@@ -15,8 +16,8 @@ as before, so no node is ever hidden for running an older executor.
   pipeline ends (a write for a run that ended before reaching it, so it never waits behind a fatal check).
   A first helper run is bounded by ``HELPER_TIMEOUT_SECONDS``, so it is skipped (and retried next cycle) when
   less than that is left before the executor task is cancelled.
-- A confirmed miss stands: the error is reported on every cycle, through unread or skipped ones, until a read
-  finds the rules present or nothing left to guard.
+- A confirmed miss stands: the error is reported on every cycle, through unread or skipped ones and runs that end
+  early, until a read finds the rules present or nothing left to guard.
 - Periodic: at most once per ``APPLY_INTERVAL_SECONDS`` per node, except that rules found missing are read again
   every cycle until they are back, so the availability error stands only while they are missing.
 - Fail-open: a host without a DOCKER-USER chain or without iptables, and no confirmed miss, logs a warning and
@@ -37,7 +38,7 @@ from datura.rental_egress import (
     apply_rules,
     verify_rules,
 )
-from services.local_verify_client import LocalVerifyClient
+from services.local_verify_client import LocalVerifyClient, applies_rental_egress
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -56,13 +57,14 @@ BUDGET_MARGIN_SECONDS = 30
 
 
 async def advertised_capabilities(ctx: Context) -> set[str]:
-    """What the executor's ``/version`` lists; empty on any error, which keeps the SSH write path."""
+    """``RENTAL_EGRESS_CAPABILITY`` when the executor applies the rules itself (its last readable ``/version`` said
+    so), else nothing, which keeps the SSH write path."""
     client = LocalVerifyClient(
         None,
         timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
-    return (await client.advertised(ctx.executor)).capabilities
+    return {RENTAL_EGRESS_CAPABILITY} if await applies_rental_egress(client, ctx.executor) else set()
 
 
 class RentalEgressGuardCheck:
@@ -118,8 +120,9 @@ class RentalEgressGuardCheck:
             return self._skip(ctx, "guarded at the other position")
         result = await self._run(ctx, key)
         held = self._missing.get(key)
-        # a read at completion is no event of the run; in the run a confirmed miss stands until cleared
-        if held is not None and not self.on_completion:
+        # a confirmed miss stands until cleared, at completion too: a run that ended before the in-run read still
+        # carries it (the pipeline adds a completion step's availability error to the run's)
+        if held is not None:
             return self._missing_result(ctx, held)
         return result
 

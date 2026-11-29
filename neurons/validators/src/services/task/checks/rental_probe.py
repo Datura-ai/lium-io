@@ -1242,8 +1242,12 @@ async def _step_container_start(
                 f"create_container did not finish in {int(create_deadline)} s",
             )
         )
-        outcome.failed_step = STEP_CONTAINER_START
         outcome.create_step = "deadline"
+        if _create_was_in_rental_egress(pod_id):
+            # nothing ran on the container's side yet; the rules step's own verdict is the rental egress guard's
+            outcome.inconclusive_reason = "create cut at rental_egress"
+        else:
+            outcome.failed_step = STEP_CONTAINER_START
         return None
     except asyncio.CancelledError:
         # the run's outer timeout: create_container may have left `pod_<id>` half-made; _settle removes it by name
@@ -1258,6 +1262,7 @@ async def _step_container_start(
         outcome.inconclusive_reason = "create_container raised"
         return None
     finally:
+        _create_was_in_rental_egress(pod_id)  # forgotten whichever way the create ended
         await asyncio.shield(create_lock.release(ctx))
 
     if not isinstance(result, ContainerCreated):
@@ -1277,6 +1282,12 @@ async def _step_container_start(
         return None
     outcome.steps.append(_Step(STEP_CONTAINER_START, time.perf_counter() - started, True))
     return result
+
+
+def _create_was_in_rental_egress(pod_id: str) -> bool:
+    from services.docker_service import probe_create_was_in_rental_egress  # docker_service imports this package
+
+    return probe_create_was_in_rental_egress(pod_id)
 
 
 async def _step_sshd_listen(

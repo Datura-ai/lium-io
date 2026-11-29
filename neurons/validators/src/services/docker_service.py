@@ -41,7 +41,6 @@ from core.docker_utils import (
 )
 from datura.rental_egress import (
     HELPER_TIMEOUT_SECONDS,
-    RENTAL_EGRESS_CAPABILITY,
     RULES_MISSING_STEP_DETAIL,
     verify_rules,
 )
@@ -218,7 +217,7 @@ from services.rental_docker_observability import (
     rental_run_spec_log_fields,
     run_logged_rental_docker_sdk_operation,
 )
-from services.local_verify_client import LocalVerifyClient
+from services.local_verify_client import LocalVerifyClient, applies_rental_egress
 from services.rental_docker_sdk import (
     DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     FILLER_VOLUME_LABELS,
@@ -2884,6 +2883,20 @@ class _RentalEgressRulesMissing(ContainerCreateRefused):
     """The rental network's isolation rules were read back missing on the node: the container is never created."""
 
 
+# DAH-6855: rental probe creates (pod ids) inside the rental_egress step; one left here when the probe's deadline cut
+# the create stalled there, on a step whose verdict is the rental egress guard's, not the container start's
+_PROBE_CREATES_IN_RENTAL_EGRESS: set[str] = set()
+
+
+def probe_create_was_in_rental_egress(pod_id: str) -> bool:
+    """Whether the rental probe's create for `pod_id` was still in the rental_egress step; forgets it either way."""
+    try:
+        _PROBE_CREATES_IN_RENTAL_EGRESS.remove(pod_id)
+    except KeyError:
+        return False
+    return True
+
+
 async def require_rental_egress_rules(
     docker_client: RentalDockerSdkClient,
     connect_ssh: Callable[[], AbstractAsyncContextManager[asyncssh.SSHClientConnection]],
@@ -2891,24 +2904,25 @@ async def require_rental_egress_rules(
     keypair,
     miner_hotkey: str,
     network: str | None,
-) -> None:
+) -> str | None:
     """DAH-6855: no rental container starts on a network whose bridge lacks the rental egress rules. The create
     makes the network, so on an executor that writes the rules itself it then has the executor write them
     (synchronously, the executor stays the only writer) and reads the network's bridge back once: a read that
     finds them missing refuses the create. A read that cannot run proceeds (fail-open, as the guard), and an older
-    executor's rules are written by the validator's guard as before."""
+    executor's rules are written by the validator's guard as before. The bridge the rules were written for, which
+    the container is then held to (``ContainerRunSpec.rental_bridge``); None when there is none."""
     if not network:
-        return
+        return None
     client = LocalVerifyClient(
         keypair,
         timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
-    if RENTAL_EGRESS_CAPABILITY not in (await client.advertised(executor_info)).capabilities:
-        return
+    if not await applies_rental_egress(client, executor_info):
+        return None
     bridge = await docker_client.ensure_rental_network(network)
     if bridge is None:
-        return
+        return None
     await client.apply_rental_egress(executor_info, miner_hotkey)
 
     async def run(command: str):
@@ -2920,9 +2934,10 @@ async def require_rental_egress_rules(
         found, error = await verify_rules(run, bridges=[bridge])
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
-        return
+        return bridge
     if error is None and found["missing"]:
         raise _RentalEgressRulesMissing("the node's rental network isolation is not in place")
+    return bridge
 
 
 def _refuse_start_after_delete(payload: ContainerCreateRequest) -> None:
@@ -12178,7 +12193,9 @@ class DockerService:
                     current_step = "gpu_clock_reset"
                     await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
                     current_step = "rental_egress"
-                    await require_rental_egress_rules(
+                    if synthetic_probe:
+                        _PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)
+                    rental_bridge = await require_rental_egress_rules(
                         docker_client,
                         partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
                         executor_info,
@@ -12186,6 +12203,9 @@ class DockerService:
                         payload.miner_hotkey,
                         run_spec.network,
                     )
+                    _PROBE_CREATES_IN_RENTAL_EGRESS.discard(payload.pod_id)
+                    if rental_bridge is not None:
+                        run_spec = dataclasses.replace(run_spec, rental_bridge=rental_bridge)
                     current_step = "docker_run"
                     # DAH-2728: last look before the host ports get bound.
                     await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)

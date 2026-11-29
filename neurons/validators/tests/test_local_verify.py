@@ -556,7 +556,7 @@ async def test_client_against_the_fake_executor(keypair, short_local_verify_time
         client = client_factory(keypair)(None)
         ssh = FakeSSH()
         advertised = await client.advertised(executor.executor_info)
-        assert advertised == Advertised({CAPABILITY}, executor.server.port)
+        assert advertised == Advertised({CAPABILITY}, executor.server.port, answered=True)
         intent = build_intent(
             executor_uuid=EXECUTOR_UUID,
             miner_hotkey=MINER_HOTKEY,

@@ -682,6 +682,29 @@ async def test_run_container_creates_the_icc_off_network_before_the_container():
 
 
 @pytest.mark.asyncio
+async def test_a_rental_never_joins_a_network_recreated_after_its_rules_were_read():
+    # stand check: the create read the rules back on br-0123456789ab; the network recreated since sits on another
+    # bridge, so nothing is created; still on it, the container joins it by ID, which a later recreation cannot take
+    from services.rental_docker_sdk import RentalNetworkChangedAfterRead
+
+    read_id, new_id = "0123456789abcdef" * 4, "bbbbbbbbbbbbbbbb" * 4
+    spec = ContainerRunSpec(
+        image="registry.example/app:tag", name="pod_test", network=RENTAL_NETWORK_NAME, rental_bridge="br-0123456789ab"
+    )
+    api_client = FakeApiClient()
+    api_client.networks[RENTAL_NETWORK_NAME] = {**_bridge_network({RENTAL_NETWORK_ICC_OPTION: "false"}), "Id": new_id}
+
+    with pytest.raises(RentalNetworkChangedAfterRead):
+        await RentalDockerSdkClient(api_client).run_container(spec)
+    assert "create_container" not in api_client.events and api_client.started == []
+
+    api_client = FakeApiClient()
+    api_client.networks[RENTAL_NETWORK_NAME] = {**_bridge_network({RENTAL_NETWORK_ICC_OPTION: "false"}), "Id": read_id}
+    await RentalDockerSdkClient(api_client).run_container(spec)
+    assert api_client.host_config_kwargs["network_mode"] == read_id and api_client.started == ["pod_test"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("bridge_option", "bridge"), [(None, "br-0123456789ab"), ("lium0", "lium0")])
 async def test_ensure_rental_network_creates_it_and_names_its_bridge(bridge_option, bridge):
     # DAH-6855: the create reads a capable executor's rules back on this bridge before the container exists

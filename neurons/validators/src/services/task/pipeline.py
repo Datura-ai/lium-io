@@ -905,6 +905,10 @@ class Pipeline:
                 continue
             # reported, but not one of the run's events: the verdict and its publication read the last of those
             await self.sink.emit(res.event)
+            # except an availability error it holds (a confirmed miss a run that ended early never re-read): the run
+            # sends it too, ahead of the last event, so the node stays hidden and the verdict is unchanged
+            if res.event.is_availability_error and all(e.reason_code != res.event.reason_code for e in events):
+                events.insert(max(len(events) - 1, 0), res.event)
         return passed, events, end_ctx
 
     async def _run_checks(self, ctx: Context) -> Tuple[bool, list[ValidationEvent], Context]:

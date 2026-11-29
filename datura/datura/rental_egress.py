@@ -184,11 +184,18 @@ _NEED_DOCKER_USER = (
     '[ -n "$IPT" ] || { [ -n "$ERRS" ] && { printf %s "$ERRS" >&2; exit 4; }; '
     f'echo "{NO_DOCKER_USER}" >&2; exit 3; }}'
 )
-# The chain in force: the first of our two that DOCKER-USER jumps to (empty when there is none).
+# Targets a DOCKER-USER rule ahead of our jump may have without letting link-local traffic past it.
+_NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG")
+_LETS_THROUGH = " && ".join(f't != "{name}"' for name in _NOT_LETTING_THROUGH)
+# The chain in force: the first of our two that DOCKER-USER jumps to unconditionally, and only when no rule ahead of
+# that jump can let traffic through first (ACCEPT, RETURN, a jump elsewhere); empty otherwise, so a shadowed set
+# reads as missing and the next apply puts its jump back on top.
 _ACTIVE_CHAIN = (
     'RULES=$($IPT -S DOCKER-USER) || { echo "DOCKER-USER not readable" >&2; exit 4; }; '
-    f"ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && $3 == \"-j\" && "
-    f"($4 == \"{CHAINS[0]}\" || $4 == \"{CHAINS[1]}\") {{ print $4; exit }}')"
+    "ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" { "
+    f'if (NF == 4 && $3 == "-j" && ($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}")) {{ print $4; exit }} '
+    't = ""; for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") t = $(i + 1); '
+    f"if (t != \"\" && {_LETS_THROUGH}) exit }}')"
 )
 PROTOCOLS = ("tcp", "udp")
 
@@ -298,13 +305,38 @@ def _chunks(tokens: list[str]) -> frozenset[str] | None:
     return frozenset(chunks)
 
 
+def _target(tokens: list[str]) -> str | None:
+    """What a rule jumps or goes to (``-j``/``-g``), None for a rule with neither."""
+    for i, token in enumerate(tokens[:-1]):
+        if token in ("-j", "-g"):
+            return tokens[i + 1]
+    return None
+
+
+def guarded_bridges(read_stdout: str) -> list[str]:
+    """The bridges the chain in force drops link-local egress for (``iptables -S`` output), each counted only when
+    both its drops are in force and its name is one ``drop_rule`` can take."""
+    named = []
+    for line in (read_stdout or "").splitlines():
+        tokens = line.split()
+        if "-i" in tokens[:-1]:
+            iface = tokens[tokens.index("-i") + 1]
+            if _IFNAME.fullmatch(iface) and iface not in named:
+                named.append(iface)
+    missing = missing_rules(read_stdout, named)
+    return [iface for iface in named if iface not in missing]
+
+
 def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
     """The bridges of ``bridges`` whose drop the chain in force lacks (``iptables -S`` output, either rule order).
-    A rule with any extra condition is not counted: it would drop less than the set's."""
+    A rule with any extra condition is not counted: it would drop less than the set's. Nothing after a rule that is
+    not a DROP is counted either: an ACCEPT or RETURN ahead of a drop lets the traffic past it."""
     present = set()
     for line in (read_stdout or "").splitlines():
         tokens = line.split()
         if len(tokens) > 2 and tokens[0] == "-A":
+            if _target(tokens) != "DROP":
+                break
             chunks = _chunks(tokens[2:])
             if chunks is not None:
                 present.add(chunks)
@@ -316,6 +348,13 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
 
 
 async def inventory(run: Runner) -> tuple[str | None, list[str]]:
+    bridge, legacy, listing_error = await _inventory(run)
+    if listing_error is not None:
+        raise InventoryUnknown(listing_error)
+    return bridge, legacy
+
+
+async def _inventory(run: Runner) -> tuple[str | None, list[str], str | None]:
     """(rental bridge, the other rental bridges) as Docker shows them host-wide; InventoryUnknown when it cannot say.
     The others are those of the per-pod rental networks (``is_rental_network``), listed as soon as they exist so
     their rules can precede their container, and those of running pods still on a pre-rental network. Every
@@ -326,7 +365,14 @@ async def inventory(run: Runner) -> tuple[str | None, list[str]]:
             f"-f '{{{{.Id}}}} {{{{index .Options \"{BRIDGE_NAME_OPTION}\"}}}}'"
         )
     )
-    network_ids = pod_rental_networks(await run("exec /usr/bin/docker network ls --no-trunc --format '{{.ID}} {{.Name}}'"))
+    # an unreadable listing is reported, not raised: an apply can still write what is known and keep what is in force
+    listing_error = None
+    try:
+        network_ids = pod_rental_networks(
+            await run("exec /usr/bin/docker network ls --no-trunc --format '{{.ID}} {{.Name}}'")
+        )
+    except InventoryUnknown as exc:
+        network_ids, listing_error = [], str(exc)
     # host-wide, never one registration's rental: every miner reporting this host must reconcile the same set,
     # or an idle registration would drop the rules of another registration's legacy pod
     names = rental_containers(await run("exec /usr/bin/docker ps --format '{{.Names}}'"))
@@ -351,13 +397,24 @@ async def inventory(run: Runner) -> tuple[str | None, list[str]]:
                 f"{' '.join(network_ids)}"
             )
         )
-    return bridge, legacy
+    return bridge, legacy, listing_error
 
 
 async def apply_rules(run: Runner) -> tuple[dict | None, str | None]:
     """Reconcile the rules to what the host runs: (what was guarded, error); None when there is neither a rental
-    network nor a legacy rental, after removing any rules left from one."""
-    bridge, legacy = await inventory(run)
+    network nor a legacy rental, after removing any rules left from one.
+
+    When ``docker network ls`` cannot be read, the per-pod bridges it would list are unknown, so the set written is
+    what is known plus every bridge the chain in force already drops: nothing in place is removed, and the rental
+    network's own drop is still repaired. InventoryUnknown when even that cannot be read or nothing is known."""
+    bridge, legacy, listing_error = await _inventory(run)
+    if listing_error is not None:
+        read = await run(_helper(link_local_read_script()))
+        if error_of(read) is not None:
+            raise InventoryUnknown(listing_error)
+        legacy += [kept for kept in guarded_bridges(read.stdout) if kept != bridge and kept not in legacy]
+        if bridge is None and not legacy:
+            raise InventoryUnknown(listing_error)
     if bridge is None and not legacy:
         # rules from a rental that has since ended must not outlive it (Docker reuses its address)
         return None, error_of(await run(_helper(link_local_cleanup_script())))
@@ -376,7 +433,8 @@ async def verify_rules(run: Runner, bridges: list[str] | None = None) -> tuple[d
         bridges = list(dict.fromkeys(([bridge] if bridge else []) + legacy))
     else:
         bridge, legacy = bridges[0], bridges[1:]
-    result = await run(_helper(link_local_read_script(), locked=False))
+    # under the host lock, as every apply: a read between a swap's jump change and its flush would see an emptied chain
+    result = await run(_helper(link_local_read_script()))
     error = error_of(result)
     if error is not None:
         return None, error
