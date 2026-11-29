@@ -32,6 +32,7 @@ from typing import Any
 
 import aiohttp
 import asyncssh
+from datura.rental_egress import HELPER_TIMEOUT_SECONDS, RENTAL_EGRESS_APPLY_PATH, RENTAL_EGRESS_APPLY_PURPOSE
 from datura.requests.validator_requests import (
     LOCAL_VERIFY_CAPABILITY,
     LOCAL_VERIFY_SCHEMA,
@@ -286,6 +287,32 @@ class LocalVerifyClient:
     @staticmethod
     def base_url(executor_info) -> str:
         return f"http://{executor_info.address}:{executor_info.port}"
+
+    async def apply_rental_egress(self, executor_info, miner_hotkey: str) -> bool:
+        """DAH-6855: ask the executor to write the rental egress rules now (`RENTAL_EGRESS_APPLY_PATH`), signed with
+        this validator's hotkey for `miner_hotkey`'s nodes. True when it answered that they were applied; False on
+        anything else, and the caller's read-back decides."""
+        timestamp = int(time.time())
+        message = f"{RENTAL_EGRESS_APPLY_PURPOSE}:{miner_hotkey}:{timestamp}"
+        body = {
+            "miner_hotkey": miner_hotkey,
+            "timestamp": timestamp,
+            "bound_signature": "0x" + self.keypair.sign(message).hex(),
+        }
+        # the executor runs one apply at a time: at worst the one in progress, then this one, each bounded by the
+        # helper's own timeout
+        timeout = aiohttp.ClientTimeout(total=2 * HELPER_TIMEOUT_SECONDS, connect=self.connect_timeout_s)
+        try:
+            async with self._session_factory(timeout=timeout) as session:
+                async with session.post(
+                    f"{self.base_url(executor_info)}{RENTAL_EGRESS_APPLY_PATH}", json=body, allow_redirects=False
+                ) as response:
+                    if response.status != 200:
+                        return False
+                    answer = json.loads(await _read_bounded(response, MAX_ANSWER_BYTES))
+        except Exception:
+            return False
+        return isinstance(answer, dict) and answer.get("applied") is True
 
     async def advertised(self, executor_info) -> Advertised:
         """What the executor's `/version` advertises; nothing on any error (an old image has none).

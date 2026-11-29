@@ -9,12 +9,14 @@ from payloads.backend import (
     ContainerUtilizationPayload,
     HardwareUtilizationPayload,
     PingPayload,
+    RentalEgressApplyPayload,
     SignaturePayload,
 )
 from services.local_verify_service import accepted_miner_hotkeys
 from services.validator_trust_service import validator_trust
 
 from core.config import VALIDATOR_HOTKEYS_SS58, settings
+from datura.rental_egress import RENTAL_EGRESS_APPLY_PURPOSE
 
 logger = get_logger(__name__)
 
@@ -139,6 +141,14 @@ async def _verify_bound(payload: BoundSignaturePayload, purpose: str) -> None:
 
 async def verify_allowed_hotkey_signature(payload: HardwareUtilizationPayload):
     await verify_bound_signature(payload, "hardware_utilization_request")
+
+
+async def verify_rental_egress_apply_signature(payload: RentalEgressApplyPayload):
+    """DAH-6855: the same validator-hotkey check as /hardware_utilization, bound form only: a new endpoint has no
+    legacy sender, and a fixed-string signature would stay valid forever."""
+    if payload.bound_signature is None:
+        raise HTTPException(status_code=401, detail="A bound signature is required")
+    await _verify_bound(payload, RENTAL_EGRESS_APPLY_PURPOSE)
 
 
 async def verify_ping_signature(payload: PingPayload):

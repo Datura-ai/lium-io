@@ -20,6 +20,9 @@ logger = get_logger(__name__)
 
 # a failed apply (dockerd still starting after a reboot, a busy xtables lock) is tried again this soon
 RETRY_SECONDS = 30
+# one apply at a time in this executor: the worker's and a create's (POST RENTAL_EGRESS_APPLY_PATH). A create that
+# arrives during the worker's run gets its own run after it, whose inventory has the create's network.
+_APPLY_LOCK = threading.Lock()
 
 
 async def run_local(command: str):
@@ -43,6 +46,11 @@ async def run_local(command: str):
 
 def apply_once() -> bool:
     """Reconcile the rules to what the host runs now. False when it should be tried again soon."""
+    with _APPLY_LOCK:
+        return _apply_once()
+
+
+def _apply_once() -> bool:
     try:
         guarded, error = asyncio.run(rules.apply_rules(run_local))
     except rules.InventoryUnknown as exc:

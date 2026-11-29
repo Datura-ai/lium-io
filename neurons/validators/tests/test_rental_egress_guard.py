@@ -1112,74 +1112,74 @@ def test_the_validator_and_the_executor_share_one_rule_source():
     assert rental_docker_sdk.RENTAL_NETWORK_NAME == rental_egress.RENTAL_NETWORK_NAME
 
 
-class _Advertising:
-    capabilities: set = set()
+def _executor(events, capable):
+    """The executor's /version and its signed apply endpoint, as the create sees them."""
 
-    def __init__(self, *args, **kwargs):
-        pass
+    class Client:
+        def __init__(self, keypair, **kwargs):
+            pass
 
-    async def advertised(self, executor_info):
-        return SimpleNamespace(capabilities=set(type(self).capabilities))
+        async def advertised(self, executor_info):
+            return SimpleNamespace(capabilities={rental_egress.RENTAL_EGRESS_CAPABILITY} if capable else set())
+
+        async def apply_rental_egress(self, executor_info, miner_hotkey):
+            events.append(("apply", miner_hotkey))
+            return True
+
+    return Client
 
 
 class _Network:
-    def __init__(self):
-        self.ensured = []
+    def __init__(self, events):
+        self.events = events
 
     async def ensure_rental_network(self, name):
-        self.ensured.append(name)
+        self.events.append(("network", name))
         return "br-0123456789ab"
 
 
-def _reads(*answers):
-    """An SSH client answering each rules read with the next of `answers`: True present, False missing, None unread."""
-    left = list(answers)
-    calls = []
+def _reads(events, answer):
+    """An SSH client answering the rules read: True present, False missing, None unreadable."""
 
     async def run(command, check=False):
-        calls.append(command)
-        answer = left.pop(0) if len(left) > 1 else left[0]
+        events.append(("read", rental_egress.HOST_LOCK in command))
         if answer is None:
             return SimpleNamespace(exit_status=4, stdout="", stderr="DOCKER-USER not readable")
         listed = f"-N {CHAINS[0]}\n" + (_listed(CHAINS[0], "br-0123456789ab") if answer else "")
         return SimpleNamespace(exit_status=0, stdout=listed, stderr="")
 
-    return SimpleNamespace(run=run, calls=calls)
+    return SimpleNamespace(run=run)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("capable", "answers", "refused", "reads"),
+    ("capable", "answer", "refused", "expected"),
     [
-        (True, (True,), False, 1),
-        (True, (False, False, True), False, 3),  # the executor's write lands while the create waits
-        (True, (False,), True, None),  # confirmed missing until the bound: never created
-        (True, (None,), False, 1),  # unreadable: fail-open, as the guard
-        (False, (False,), False, 0),  # an older executor: the guard writes them, as before
+        (True, True, False, ["network", "apply", "read"]),
+        (True, False, True, ["network", "apply", "read"]),  # confirmed missing after the write: never created
+        (True, None, False, ["network", "apply", "read"]),  # unreadable: fail-open, as the guard
+        (False, False, False, []),  # an older executor: the guard writes them, as before, with no wait
     ],
-    ids=["present", "written-while-waiting", "still-missing", "unreadable", "older-executor"],
+    ids=["written-then-present", "still-missing", "unreadable", "older-executor"],
 )
-async def test_a_rental_container_never_starts_before_a_capable_executors_rules_hold(
-    monkeypatch, capable, answers, refused, reads
+async def test_a_rental_container_never_starts_before_a_capable_executor_has_written_its_rules(
+    monkeypatch, capable, answer, refused, expected
 ):
-    # PR review: the first create on a host makes the network and must not start the pod while the executor's
-    # write is still pending
+    # PR review: the create makes the network, so it has the executor write the rules on it (synchronously, the
+    # executor the only writer) and reads its bridge back before the container exists
     from services import docker_service
     from services.rental_docker_sdk import ContainerCreateRefused
 
-    advertising = type("Advertising", (_Advertising,), {"capabilities": {rental_egress.RENTAL_EGRESS_CAPABILITY} if capable else set()})
-    monkeypatch.setattr(docker_service, "LocalVerifyClient", advertising)
-    monkeypatch.setattr(docker_service, "_RENTAL_EGRESS_PRE_START_WAIT_SECONDS", 0.3)
-    monkeypatch.setattr(docker_service, "_RENTAL_EGRESS_PRE_START_POLL_SECONDS", 0.01)
-    network, ssh = _Network(), _reads(*answers)
-
-    call = docker_service.require_rental_egress_rules(network, ssh, SimpleNamespace(), "lium-rentals")
+    events = []
+    monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, capable))
+    call = docker_service.require_rental_egress_rules(
+        _Network(events), _reads(events, answer), SimpleNamespace(), None, "miner-hk", "lium-rentals"
+    )
     if refused:
         with pytest.raises(ContainerCreateRefused):
             await call
     else:
         await call
-    assert network.ensured == (["lium-rentals"] if capable else [])
-    if reads is not None:
-        assert len(ssh.calls) == reads
-    assert all(rental_egress.HOST_LOCK not in c for c in ssh.calls)  # reads only: the executor stays the writer
+    assert [e[0] for e in events] == expected
+    if capable:
+        assert events[:3] == [("network", "lium-rentals"), ("apply", "miner-hk"), ("read", False)]  # read only

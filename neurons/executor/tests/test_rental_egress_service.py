@@ -173,6 +173,33 @@ def test_local_runner_reports_exit_status_and_output():
     assert (result.exit_status, result.stdout, result.stderr) == (3, "out\n", "err\n")
 
 
+def test_a_creates_apply_runs_after_the_workers_never_beside_it(monkeypatch):
+    # DAH-6855: the signed endpoint and the worker share one lock, so a create arriving mid-run gets its own run
+    # afterwards, whose inventory has the network the create just made
+    order = []
+    worker_running, release = threading.Event(), threading.Event()
+
+    def reconcile():
+        order.append(("start", threading.current_thread().name))
+        if threading.current_thread().name == "worker":
+            worker_running.set()
+            release.wait(2)
+        order.append(("end", threading.current_thread().name))
+        return True
+
+    monkeypatch.setattr(service, "_apply_once", reconcile)
+    worker = threading.Thread(target=service.apply_once, name="worker")
+    worker.start()
+    worker_running.wait(2)
+    create = threading.Thread(target=service.apply_once, name="create")
+    create.start()
+    time.sleep(0.05)
+    release.set()
+    worker.join(2)
+    create.join(2)
+    assert order == [("start", "worker"), ("end", "worker"), ("start", "create"), ("end", "create")]
+
+
 def test_a_stalled_inventory_command_times_out_at_its_deadline(monkeypatch):
     # PR review: a Docker CLI stalled on the daemon must not keep the only apply worker past the deadline
     calls = []

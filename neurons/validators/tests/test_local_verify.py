@@ -671,6 +671,35 @@ async def test_client_reports_absent_route_dead_tunnel_and_dead_host_as_fallback
     assert await client.advertised(dead) == Advertised(set(), None)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "answer", "applied"), [(200, True, True), (200, False, False), (401, True, False)])
+async def test_the_rental_egress_apply_is_signed_for_this_miners_nodes_and_now(
+    keypair, short_local_verify_timeouts, status, answer, applied
+):
+    # DAH-6855: the create's synchronous write on the executor, signed "<purpose>:<miner hotkey>:<timestamp>"
+    from datura.rental_egress import RENTAL_EGRESS_APPLY_PATH, RENTAL_EGRESS_APPLY_PURPOSE
+
+    seen = []
+
+    async def apply(request):
+        seen.append(await request.json())
+        return web.json_response({"applied": answer}, status=status)
+
+    app = web.Application()
+    app.router.add_post(RENTAL_EGRESS_APPLY_PATH, apply)
+    async with TestServer(app, host="127.0.0.1") as server:
+        info = ExecutorSSHInfo(
+            uuid=EXECUTOR_UUID, address="127.0.0.1", port=server.port, ssh_username="r", ssh_port=22,
+            python_path="/p", root_dir="/r",
+        )
+        assert await client_factory(keypair)(None).apply_rental_egress(info, MINER_HOTKEY) is applied
+
+    [body] = seen
+    assert body["miner_hotkey"] == MINER_HOTKEY and abs(body["timestamp"] - time.time()) < 5
+    message = f"{RENTAL_EGRESS_APPLY_PURPOSE}:{MINER_HOTKEY}:{body['timestamp']}"
+    assert keypair.verify(message, body["bound_signature"])
+
+
 # --- the check and its consumers ------------------------------------------------------------------
 
 

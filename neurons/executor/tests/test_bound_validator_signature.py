@@ -7,7 +7,8 @@ import time
 import pytest
 from bittensor_wallet import Keypair
 from fastapi import HTTPException
-from payloads.backend import HardwareUtilizationPayload, PingPayload
+from datura.rental_egress import RENTAL_EGRESS_APPLY_PURPOSE
+from payloads.backend import HardwareUtilizationPayload, PingPayload, RentalEgressApplyPayload
 
 import dependencies.auth as auth
 from core.config import settings
@@ -72,3 +73,23 @@ def test_legacy_form_only_while_accepted(validator, monkeypatch):
     with pytest.raises(HTTPException) as err:
         asyncio.run(auth.verify_ping_signature(legacy))
     assert err.value.status_code == 401
+
+
+def test_the_rental_egress_apply_takes_the_bound_form_only(validator):
+    # DAH-6855: a new endpoint, so the legacy fixed string is never enough, even while it is accepted elsewhere
+    purpose, now = RENTAL_EGRESS_APPLY_PURPOSE, int(time.time())
+    verify = auth.verify_rental_egress_apply_signature
+    asyncio.run(verify(_bound(validator, purpose, OWN, now, RentalEgressApplyPayload)))  # accepted
+
+    stranger = Keypair.create_from_uri("//LiumTestNotAValidator")
+    for refused in (
+        RentalEgressApplyPayload(),  # unsigned
+        RentalEgressApplyPayload(signature=validator.sign(purpose.encode()).hex()),  # legacy form only
+        _bound(stranger, purpose, OWN, now, RentalEgressApplyPayload),  # signed by a key that is no validator's
+        _bound(validator, purpose, OWN, now - 60, RentalEgressApplyPayload),  # stale
+        _bound(validator, purpose, OTHER, now, RentalEgressApplyPayload),  # another miner's nodes
+        _bound(validator, "ping_request", OWN, now, RentalEgressApplyPayload),  # signed for another endpoint
+    ):
+        with pytest.raises(HTTPException) as err:
+            asyncio.run(verify(refused))
+        assert err.value.status_code == 401

@@ -30,16 +30,18 @@ from core.logger import _m
 
 from payloads.miner import UploadSShKeyPayload, GetPodLogsPaylod, MinerIdentityResponse
 from payloads.backend import ContainerUtilizationPayload, SignaturePayload
-from datura.rental_egress import RENTAL_EGRESS_CAPABILITY
+from datura.rental_egress import RENTAL_EGRESS_APPLY_PATH, RENTAL_EGRESS_CAPABILITY
 from payloads.verify import CAPABILITY as LOCAL_VERIFY_CAPABILITY, VerifyIntent
 from dependencies.auth import (
     match_validator_hotkey,
     verify_allowed_hotkey_signature,
     verify_ping_signature,
+    verify_rental_egress_apply_signature,
     verify_container_signature,
     verify_container_logs_signature,
     verify_signature,
 )
+from services import rental_egress_service
 from services.validator_trust_service import validator_trust
 from services.local_verify_service import (
     BusyError,
@@ -417,6 +419,13 @@ async def hardware_utilization(
         dict: Hardware utilization metrics including CPU, memory, storage, and GPU
     """
     return await _run_metrics_call("hardware_utilization", get_system_metrics)
+
+
+@apis_router.post(RENTAL_EGRESS_APPLY_PATH)
+async def rental_egress_apply(_: None = Depends(verify_rental_egress_apply_signature)):
+    """DAH-6855: write the rental egress rules now and answer when done, so a validator's create has them in place
+    on the network it just made before its container exists. The same reconcile as the executor's own worker."""
+    return {"applied": await asyncio.to_thread(rental_egress_service.apply_once)}
 
 
 @apis_router.post("/containers/{container_name}")

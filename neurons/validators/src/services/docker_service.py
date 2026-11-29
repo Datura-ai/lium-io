@@ -2873,11 +2873,6 @@ def _is_filler_create_beside_customer_create(payload: ContainerCreateRequest) ->
     )
 
 
-# DAH-6855: how long a create waits for an executor that writes the rental egress rules itself to have them in place
-_RENTAL_EGRESS_PRE_START_WAIT_SECONDS = 30
-_RENTAL_EGRESS_PRE_START_POLL_SECONDS = 2
-
-
 class _RentalEgressRulesMissing(ContainerCreateRefused):
     """The rental network's isolation rules were read back missing on the node: the container is never created."""
 
@@ -2886,16 +2881,19 @@ async def require_rental_egress_rules(
     docker_client: RentalDockerSdkClient,
     ssh_client: asyncssh.SSHClientConnection,
     executor_info: ExecutorSSHInfo,
+    keypair,
+    miner_hotkey: str,
     network: str | None,
 ) -> None:
-    """DAH-6855: no rental container starts on a network whose bridge lacks the rental egress rules. An executor
-    that writes them itself does so when the network appears, so the network is made here and its bridge read back
-    until they are there, bounded; a read that still finds them missing refuses the create. Unreadable rules
-    proceed (fail-open, as the guard), and an older executor's are written by the validator's guard as before."""
+    """DAH-6855: no rental container starts on a network whose bridge lacks the rental egress rules. The create
+    makes the network, so on an executor that writes the rules itself it then has the executor write them
+    (synchronously, the executor stays the only writer) and reads the network's bridge back once: a read that
+    finds them missing refuses the create. A read that cannot run proceeds (fail-open, as the guard), and an older
+    executor's rules are written by the validator's guard as before."""
     if not network:
         return
     client = LocalVerifyClient(
-        None,
+        keypair,
         timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
@@ -2904,19 +2902,13 @@ async def require_rental_egress_rules(
     bridge = await docker_client.ensure_rental_network(network)
     if bridge is None:
         return
+    await client.apply_rental_egress(executor_info, miner_hotkey)
 
     async def run(command: str):
         return await ssh_client.run(command, check=False)
 
-    guarded = None
-    try:
-        async with asyncio.timeout(_RENTAL_EGRESS_PRE_START_WAIT_SECONDS):
-            while (guarded := await bridge_guarded(run, bridge)) is False:
-                await asyncio.sleep(_RENTAL_EGRESS_PRE_START_POLL_SECONDS)
-    except TimeoutError:
-        pass  # only a read that found them missing refuses; one cut short proves nothing
-    if guarded is False:
-        raise _RentalEgressRulesMissing("the node's rental network isolation is not in place yet")
+    if await bridge_guarded(run, bridge) is False:
+        raise _RentalEgressRulesMissing("the node's rental network isolation is not in place")
 
 
 def _refuse_start_after_delete(payload: ContainerCreateRequest) -> None:
@@ -12172,7 +12164,9 @@ class DockerService:
                     current_step = "gpu_clock_reset"
                     await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
                     current_step = "rental_egress"
-                    await require_rental_egress_rules(docker_client, ssh_client, executor_info, run_spec.network)
+                    await require_rental_egress_rules(
+                        docker_client, ssh_client, executor_info, keypair, payload.miner_hotkey, run_spec.network
+                    )
                     current_step = "docker_run"
                     # DAH-2728: last look before the host ports get bound.
                     await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)

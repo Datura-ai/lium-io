@@ -35,6 +35,10 @@ from typing import Any
 # What `/version` lists when the executor applies these rules itself; the validator then only reads them.
 RENTAL_EGRESS_CAPABILITY = "rental_egress/1"
 RENTAL_NETWORK_NAME = "lium-rentals"
+# A create on a capable executor asks it to write the rules now, before the container exists: this path, signed
+# with the validator hotkey over "<purpose>:<miner hotkey>:<timestamp>", answered once the apply has run.
+RENTAL_EGRESS_APPLY_PATH = "/rental_egress/apply"
+RENTAL_EGRESS_APPLY_PURPOSE = "rental_egress_apply_request"
 # Pod and filler containers, labelled or created before the label (__prev/__stopped: a pod kept across a move).
 RENTAL_CONTAINER_NAME = re.compile(
     r"^(?:pod|filler)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:__prev|__stopped)?$"
