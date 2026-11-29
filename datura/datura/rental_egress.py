@@ -363,27 +363,22 @@ async def apply_rules(run: Runner) -> tuple[dict | None, str | None]:
     return {"bridge": bridge, "legacy_bridges": legacy}, error_of(result)
 
 
-async def verify_rules(run: Runner) -> tuple[dict | None, str | None]:
+async def verify_rules(run: Runner, bridges: list[str] | None = None) -> tuple[dict | None, str | None]:
     """Read the rules back without changing anything: ({bridge, legacy_bridges, missing}, None) once read, (None, None)
-    when there is nothing to guard, (None, error) when the rules could not be read (no DOCKER-USER chain included)."""
-    bridge, legacy = await inventory(run)
-    if bridge is None and not legacy:
-        return None, None
+    when there is nothing to guard, (None, error) when the rules could not be read (no DOCKER-USER chain included).
+    ``bridges`` names the bridges to read and skips the inventory (a create reading the network it just made)."""
+    if bridges is None:
+        bridge, legacy = await inventory(run)
+        if bridge is None and not legacy:
+            return None, None
+        bridges = list(dict.fromkeys(([bridge] if bridge else []) + legacy))
+    else:
+        bridge, legacy = bridges[0], bridges[1:]
     result = await run(_helper(link_local_read_script(), locked=False))
     error = error_of(result)
     if error is not None:
         return None, error
-    bridges = list(dict.fromkeys(([bridge] if bridge else []) + legacy))
     return {"bridge": bridge, "legacy_bridges": legacy, "missing": missing_rules(result.stdout, bridges)}, None
-
-
-async def bridge_guarded(run: Runner, bridge: str) -> bool | None:
-    """Whether the chain in force drops ``bridge``'s link-local egress: read only, no inventory. None when the rules
-    cannot be read (no DOCKER-USER chain included): the caller fails open, as the guard does."""
-    result = await run(_helper(link_local_read_script(), locked=False))
-    if error_of(result) is not None:
-        return None
-    return not missing_rules(result.stdout, [bridge])
 
 
 def error_of(result) -> str | None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import os
 import shlex
@@ -10,12 +11,9 @@ from types import SimpleNamespace
 
 import pytest
 from datura import rental_egress
-from services.task import pipeline_factory
-from services.task.checks import rental_egress_guard
-from services.task.checks.rental_egress_guard import (
+from datura.rental_egress import (
     CHAINS,
     LINK_LOCAL_CIDR,
-    RentalEgressGuardCheck,
     legacy_bridge_inventory,
     legacy_network_ids,
     link_local_cleanup_script,
@@ -24,6 +22,9 @@ from services.task.checks.rental_egress_guard import (
     locked_script,
     rental_bridge,
 )
+from services.task import pipeline_factory
+from services.task.checks import rental_egress_guard
+from services.task.checks.rental_egress_guard import RentalEgressGuardCheck
 from services.task.pipeline_factory import (
     _RENTAL_EGRESS_GUARD_IDLE,
     _RENTAL_EGRESS_GUARD_IDLE_READ,
@@ -126,7 +127,7 @@ def test_bridge_name_and_legacy_sources_are_parsed_safely():
     assert legacy_network_ids(f"{LEGACY_NET_ID} junk;rm {LEGACY_NET_ID} 198.51.100.7 ") == [LEGACY_NET_ID]
     nets = f"{LEGACY_NET_ID} bridge docker0\n{NET_ID} bridge <no value>\n{'a' * 64} host <no value>\n"
     assert legacy_bridge_inventory(SimpleNamespace(exit_status=0, stdout=nets, stderr="")) == ["docker0", "br-0123456789ab"]
-    with pytest.raises(rental_egress_guard.InventoryUnknown):
+    with pytest.raises(rental_egress.InventoryUnknown):
         legacy_bridge_inventory(SimpleNamespace(exit_status=0, stdout="garbage bridge docker0\n", stderr=""))
 
 
@@ -138,7 +139,7 @@ async def test_applies_the_drop_in_the_hosts_namespaces_without_any_image(contex
     assert result.passed is True
     assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
     [helper] = _helper_calls(ssh)
-    assert helper.startswith(f"HOST_NS={shlex.quote(rental_egress_guard.HOST_NS)} exec timeout ")
+    assert helper.startswith(f"HOST_NS={shlex.quote(rental_egress.HOST_NS)} exec timeout ")
     # no container: a registry refusing an anonymous pull (Docker Hub's rate limit) can never leave a node unguarded
     assert not any("docker run" in call or "docker pull" in call for call in ssh.calls)
     assert helper.endswith(helper_command(link_local_drop_script("br-0123456789ab", [])))
@@ -151,8 +152,8 @@ async def test_the_lock_and_iptables_resolve_in_the_hosts_root_not_the_executors
 
     [helper] = _helper_calls(ssh)
     # without the host root two executors on one host take a lock in their own roots: two locks, interleaved swaps
-    assert rental_egress_guard.HOST_LOCK.startswith("/proc/1/root/") and rental_egress_guard.HOST_LOCK in helper
-    assert "-r" in shlex.split(rental_egress_guard.HOST_NS)
+    assert rental_egress.HOST_LOCK.startswith("/proc/1/root/") and rental_egress.HOST_LOCK in helper
+    assert "-r" in shlex.split(rental_egress.HOST_NS)
 
 
 @pytest.mark.asyncio
@@ -486,7 +487,7 @@ async def test_apply_and_cleanup_take_the_same_host_lock(context_factory):
     assert apply_cmd.endswith(helper_command(link_local_drop_script("br-0123456789ab", [])))
     assert cleanup_cmd.endswith(helper_command(link_local_cleanup_script()))
     # the host file the previous release locked too, reached through PID 1's root
-    assert rental_egress_guard.HOST_LOCK == "/proc/1/root/run/lock/lium-rental-egress/apply.lock"
+    assert rental_egress.HOST_LOCK == "/proc/1/root/run/lock/lium-rental-egress/apply.lock"
     assert rental_egress.HELPER_RUN_SECONDS < rental_egress_guard.HELPER_TIMEOUT_SECONDS
 
 
@@ -866,7 +867,7 @@ def test_the_helper_runs_only_iptables_in_the_host_root(tmp_path, monkeypatch, s
     body = link_local_drop_script("br-0123456789ab", []) if script == "apply" else link_local_cleanup_script()
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state)}
 
-    done = subprocess.run(["bash", "-c", rental_egress_guard._helper(body)], env=env, capture_output=True, text=True)
+    done = subprocess.run(["bash", "-c", rental_egress._helper(body)], env=env, capture_output=True, text=True)
 
     assert done.returncode == 0, done.stderr
     assert set((state / "host_exec").read_text().split()) == {"iptables-nft"}
@@ -1101,17 +1102,6 @@ async def test_an_idle_capable_executor_without_its_rules_is_hidden_by_the_runs_
     assert len(_helper_calls(ssh)) == 1 and _read_only(ssh)
 
 
-def test_the_validator_and_the_executor_share_one_rule_source():
-    """The executor imports the same module (neurons/executor/src/services/rental_egress_service.py), so the rules a
-    capable executor applies are exactly the ones read back here and written here for an older one."""
-    from services import const, rental_docker_sdk
-
-    for name in ("link_local_drop_script", "link_local_cleanup_script", "_helper", "apply_rules", "verify_rules"):
-        assert getattr(rental_egress_guard, name) is getattr(rental_egress, name)
-    assert const.LEGACY_LIUM_CONTAINER_NAME is rental_egress.RENTAL_CONTAINER_NAME
-    assert rental_docker_sdk.RENTAL_NETWORK_NAME == rental_egress.RENTAL_NETWORK_NAME
-
-
 def _executor(events, capable):
     """The executor's /version and its signed apply endpoint, as the create sees them."""
 
@@ -1139,16 +1129,35 @@ class _Network:
 
 
 def _reads(events, answer):
-    """An SSH client answering the rules read: True present, False missing, None unreadable."""
+    """An SSH client answering the rules read: True present, False missing, None unreadable, "stalled" a channel
+    that opens and never answers, "unopened" a channel open that never answers."""
 
-    async def run(command, check=False):
+    class Process:
+        def __init__(self):
+            self.closed = asyncio.Event()
+
+        async def wait(self):
+            if answer == "stalled":
+                await asyncio.Event().wait()
+            if answer is None:
+                return SimpleNamespace(exit_status=4, stdout="", stderr="DOCKER-USER not readable")
+            listed = f"-N {CHAINS[0]}\n" + (_listed(CHAINS[0], "br-0123456789ab") if answer else "")
+            return SimpleNamespace(exit_status=0, stdout=listed, stderr="")
+
+        def close(self):
+            events.append(("closed", True))
+            self.closed.set()
+
+        async def wait_closed(self):
+            await self.closed.wait()
+
+    async def create_process(command):
         events.append(("read", rental_egress.HOST_LOCK in command))
-        if answer is None:
-            return SimpleNamespace(exit_status=4, stdout="", stderr="DOCKER-USER not readable")
-        listed = f"-N {CHAINS[0]}\n" + (_listed(CHAINS[0], "br-0123456789ab") if answer else "")
-        return SimpleNamespace(exit_status=0, stdout=listed, stderr="")
+        if answer == "unopened":
+            await asyncio.Event().wait()
+        return Process()
 
-    return SimpleNamespace(run=run)
+    return SimpleNamespace(create_process=create_process)
 
 
 @pytest.mark.asyncio
@@ -1158,28 +1167,33 @@ def _reads(events, answer):
         (True, True, False, ["network", "apply", "read"]),
         (True, False, True, ["network", "apply", "read"]),  # confirmed missing after the write: never created
         (True, None, False, ["network", "apply", "read"]),  # unreadable: fail-open, as the guard
+        (True, "stalled", False, ["network", "apply", "read", "closed"]),  # bounded, then unread: proceeds
+        (True, "unopened", "session", ["network", "apply", "read"]),  # bounded; the session may be taken
         (False, False, False, []),  # an older executor: the guard writes them, as before, with no wait
     ],
-    ids=["written-then-present", "still-missing", "unreadable", "older-executor"],
+    ids=["written-then-present", "still-missing", "unreadable", "stalled-read", "unopened-channel", "older-executor"],
 )
 async def test_a_rental_container_never_starts_before_a_capable_executor_has_written_its_rules(
     monkeypatch, capable, answer, refused, expected
 ):
     # PR review: the create makes the network, so it has the executor write the rules on it (synchronously, the
-    # executor the only writer) and reads its bridge back before the container exists
+    # executor the only writer) and reads its bridge back before the container exists; the read has a deadline
     from services import docker_service
     from services.rental_docker_sdk import ContainerCreateRefused
 
     events = []
     monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, capable))
+    monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(docker_service, "_HOST_TIMEOUT_VALIDATOR_MARGIN_SECONDS", 0)
     call = docker_service.require_rental_egress_rules(
         _Network(events), _reads(events, answer), SimpleNamespace(), None, "miner-hk", "lium-rentals"
     )
-    if refused:
-        with pytest.raises(ContainerCreateRefused):
-            await call
+    raised = {True: ContainerCreateRefused, "session": docker_service.SshSessionMayStillBeTakenError}.get(refused)
+    if raised:
+        with pytest.raises(raised):
+            await asyncio.wait_for(call, 5)
     else:
-        await call
+        await asyncio.wait_for(call, 5)
     assert [e[0] for e in events] == expected
     if capable:
         assert events[:3] == [("network", "lium-rentals"), ("apply", "miner-hk"), ("read", False)]  # read only

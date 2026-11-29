@@ -200,6 +200,31 @@ def test_a_creates_apply_runs_after_the_workers_never_beside_it(monkeypatch):
     assert order == [("start", "worker"), ("end", "worker"), ("start", "create"), ("end", "create")]
 
 
+def test_requested_applies_hold_one_running_and_one_waiting_and_turn_the_rest_away(monkeypatch):
+    # PR review: requests beyond those two answer busy at once instead of each taking a thread to wait in
+    running, release = threading.Event(), threading.Event()
+
+    def reconcile():
+        running.set()
+        release.wait(2)
+        return True
+
+    monkeypatch.setattr(service, "_apply_once", reconcile)
+    assert service.admit_requested_apply() and service.admit_requested_apply()
+    assert not service.admit_requested_apply()
+    applies = [threading.Thread(target=service.requested_apply) for _ in range(2)]
+    for apply in applies:
+        apply.start()
+    running.wait(2)
+    assert not service.admit_requested_apply()
+    release.set()
+    for apply in applies:
+        apply.join(2)
+    assert service.admit_requested_apply() and service.admit_requested_apply()  # both slots free again
+    for _ in range(2):
+        service._REQUESTED_APPLY_SLOTS.release()
+
+
 def test_a_stalled_inventory_command_times_out_at_its_deadline(monkeypatch):
     # PR review: a Docker CLI stalled on the daemon must not keep the only apply worker past the deadline
     calls = []

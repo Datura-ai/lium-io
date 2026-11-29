@@ -39,7 +39,7 @@ from core.docker_utils import (
     df_command,
     parse_df_available_bytes,
 )
-from datura.rental_egress import RENTAL_EGRESS_CAPABILITY, bridge_guarded
+from datura.rental_egress import HELPER_TIMEOUT_SECONDS, RENTAL_EGRESS_CAPABILITY, verify_rules
 from datura.requests.miner_requests import ExecutorSSHInfo
 from fastapi import Depends
 from payload_models.payloads import (
@@ -2905,9 +2905,16 @@ async def require_rental_egress_rules(
     await client.apply_rental_egress(executor_info, miner_hotkey)
 
     async def run(command: str):
-        return await ssh_client.run(command, check=False)
+        # the helper's host-side deadline starts only once its channel is open; this one also bounds the open
+        return await _run_closing_channel_on_timeout(
+            ssh_client, command, HELPER_TIMEOUT_SECONDS + _HOST_TIMEOUT_VALIDATOR_MARGIN_SECONDS
+        )
 
-    if await bridge_guarded(run, bridge) is False:
+    try:
+        found, error = await verify_rules(run, bridges=[bridge])
+    except TimeoutError:
+        return  # an unanswered read is an unread one: the create proceeds, as on a read error
+    if error is None and found["missing"]:
         raise _RentalEgressRulesMissing("the node's rental network isolation is not in place")
 
 

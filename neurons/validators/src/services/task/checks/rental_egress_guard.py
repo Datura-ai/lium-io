@@ -29,24 +29,12 @@ import asyncio
 import logging
 import time
 
-from datura.rental_egress import (  # noqa: F401 — re-exported: the check's tests reach the shared helpers here
+from datura.rental_egress import (
     APPLY_INTERVAL_SECONDS,
-    CHAINS,
     HELPER_TIMEOUT_SECONDS,
-    HOST_LOCK,
-    HOST_NS,
-    LINK_LOCAL_CIDR,
     RENTAL_EGRESS_CAPABILITY,
     InventoryUnknown,
-    _helper,
     apply_rules,
-    helper_command,
-    legacy_bridge_inventory,
-    legacy_network_ids,
-    link_local_cleanup_script,
-    link_local_drop_script,
-    locked_script,
-    rental_bridge,
     verify_rules,
 )
 from services.local_verify_client import LocalVerifyClient

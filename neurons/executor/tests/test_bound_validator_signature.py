@@ -7,7 +7,7 @@ import time
 import pytest
 from bittensor_wallet import Keypair
 from fastapi import HTTPException
-from datura.rental_egress import RENTAL_EGRESS_APPLY_PURPOSE
+from datura.rental_egress import RENTAL_EGRESS_APPLY_PATH, RENTAL_EGRESS_APPLY_PURPOSE
 from payloads.backend import HardwareUtilizationPayload, PingPayload, RentalEgressApplyPayload
 
 import dependencies.auth as auth
@@ -93,3 +93,35 @@ def test_the_rental_egress_apply_takes_the_bound_form_only(validator):
         with pytest.raises(HTTPException) as err:
             asyncio.run(verify(refused))
         assert err.value.status_code == 401
+
+
+def test_the_rental_egress_apply_is_reached_through_the_miner_middleware(validator, monkeypatch):
+    # PR review: the middleware asks every unlisted POST for the miner's signature, which the validator's call
+    # never carries; the route checks the validator's own, so it is on the middleware's self-authenticated list
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from middlewares.miner import MinerMiddleware
+    from routes.apis import apis_router
+    from services import rental_egress_service
+
+    applied = []
+    monkeypatch.setattr(rental_egress_service, "_apply_once", lambda: applied.append(1) or True)
+    app = FastAPI()
+    app.add_middleware(MinerMiddleware)
+    app.include_router(apis_router)
+    client = TestClient(app)
+
+    now = int(time.time())
+    signed = _bound(validator, RENTAL_EGRESS_APPLY_PURPOSE, OWN, now, RentalEgressApplyPayload)
+    wire = {"miner_hotkey": OWN, "timestamp": now, "bound_signature": signed.bound_signature}  # the validator's body
+    answer = client.post(RENTAL_EGRESS_APPLY_PATH, json=wire)
+    assert (answer.status_code, answer.json(), applied) == (200, {"applied": True}, [1])
+
+    other_purpose = _bound(validator, "ping_request", OWN, now, RentalEgressApplyPayload).bound_signature
+    for refused in ({}, {**wire, "bound_signature": other_purpose}):
+        assert client.post(RENTAL_EGRESS_APPLY_PATH, json=refused).status_code == 401
+    assert applied == [1]
+
+    monkeypatch.setattr(rental_egress_service, "admit_requested_apply", lambda: False)
+    assert client.post(RENTAL_EGRESS_APPLY_PATH, json=wire).status_code == 503  # busy: nothing more queued
+    assert applied == [1]

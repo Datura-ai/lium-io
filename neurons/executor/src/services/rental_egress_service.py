@@ -50,6 +50,22 @@ def apply_once() -> bool:
         return _apply_once()
 
 
+# Requested applies: one runs and one waits; any more answer busy, so callers never pile up waiting threads.
+_REQUESTED_APPLY_SLOTS = threading.BoundedSemaphore(2)
+
+
+def admit_requested_apply() -> bool:
+    return _REQUESTED_APPLY_SLOTS.acquire(blocking=False)
+
+
+def requested_apply() -> bool:
+    """apply_once for a call admit_requested_apply let in; the slot frees when the apply ends, in this thread."""
+    try:
+        return apply_once()
+    finally:
+        _REQUESTED_APPLY_SLOTS.release()
+
+
 def _apply_once() -> bool:
     try:
         guarded, error = asyncio.run(rules.apply_rules(run_local))
