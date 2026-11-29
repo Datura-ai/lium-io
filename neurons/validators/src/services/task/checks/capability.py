@@ -13,7 +13,11 @@ from core.config import settings
 from core.utils import _m, get_extra_info
 from services.const import DEFAULT_JOB_OWNER_LIUM, SECONDS_PER_BLOCK
 from services.gpu_spec_table import normalize_gpu_model
-from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UUID_MISMATCH_ERROR_PREFIX
+from services.matrix_validation_service import (
+    ALL_CARDS_FAILED_ERROR_PREFIX,
+    ALLCARDS_MIN_PROOF_SECONDS,
+    UUID_MISMATCH_ERROR_PREFIX,
+)
 
 from ..availability import ReachSource, ReachTarget
 from ..messages import CapabilityMessages as Msg, MessageTemplate, render_message
@@ -33,16 +37,30 @@ from .gpu_model_truth import (
     work_proof_failed,
 )
 from .matmul_speed_log import log_matmul_speed
-from .rental_probe import has_standing_failure
+from .rental_probe import _MIN_TASK_SECONDS_LEFT as RENTAL_PROBE_MIN_SECONDS, has_standing_failure
 from .rental_owner import uuid_listed_under_another_miner, rental_of_this_node
 from .sshd_bootstrap import remove_lium_fillers
 from .task_time import task_seconds_left
+from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS
 
 if TYPE_CHECKING:
     from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
     from services.matrix_validation_service import ValidationResult
 
 logger = logging.getLogger(__name__)
+
+
+def all_cards_proof_seconds_left(ctx: Context, *, recheck_follows: bool = True) -> float:
+    """The task time the all-cards proof may use: what is left, less the declared minimum of each later check whose
+    skip on task time changes a verdict or holds a recovery (DAH-7388 review). A proof the cap cuts short is no
+    verdict; a starved later check would be one. Not read: whether a check is due (its state is in Redis)."""
+    reserve = RENTAL_PROBE_MIN_SECONDS
+    if ctx.state.verifyx_cold_retry is not None:
+        reserve += COLD_RETRY_MARGIN_SECONDS + MIN_COLD_RETRY_SECONDS
+    if recheck_follows:
+        # PostRentalGpuRecheckCheck runs its own all-cards proof; a cut one holds a node back from a GPU loss
+        reserve += ALLCARDS_MIN_PROOF_SECONDS
+    return task_seconds_left(ctx) - reserve
 
 # DAH-6241: each node's last GPU model verdict, one entry per card below its reported model, so a
 # node that runs a filler (no full matmul) is still judged by the last answer each card gave. Keyed
@@ -178,7 +196,7 @@ class CapabilityCheck:
                     machine_spec=specs,
                     **({"probe_all_cards": False} if allcards_deferred else {}),
                     **sizing,
-                    seconds_left=task_seconds_left(ctx),
+                    seconds_left=all_cards_proof_seconds_left(ctx),
                 )
             except Exception as exc:
                 failure_reason = str(exc)

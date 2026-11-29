@@ -52,6 +52,8 @@ MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS = 8
 # card is that, the run is no verdict either way: no pass and no fail (the stored listing stands), and the next cycle
 # runs the proof again; any other card failure is a verdict.
 ALLCARDS_TASK_TIME_REASON = "task_time_ran_out"
+# the least an all-cards proof needs to reach a verdict: a first run and its retry at the transport floor, one wave
+ALLCARDS_MIN_PROOF_SECONDS = 2 * MATRIX_VERIFY_TIMEOUT_SECONDS
 ALLCARDS_TASK_TIME_LOG = "All-cards GPU work-proof cut short by the validator's task time"
 
 # VRAM (MB) the work-proof leaves untouched: a quarter of the card, clamped between the two.

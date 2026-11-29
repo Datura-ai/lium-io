@@ -58,6 +58,7 @@ class DummyValidationService:
             "executor_info": executor_info,
             "default_extra": default_extra,
             "machine_spec": machine_spec,
+            "seconds_left": seconds_left,
         }
 
         # Simulate an exception if requested
@@ -130,6 +131,40 @@ async def test_capability_check(
         assert validation_service.called_with is not None
         assert validation_service.called_with["machine_spec"] == specs
         assert validation_service.called_with["executor_info"] == ctx.executor
+
+
+@pytest.mark.asyncio
+async def test_the_proof_keeps_back_the_time_the_later_checks_declare(context_factory, monkeypatch):
+    # review QA: a hung card in the proof must leave the rental probe (and a pending VerifyX cold retry, and the
+    # post-rental recheck's own proof) the time each declares, so a cut proof is no verdict and they still run
+    import dataclasses
+    from types import SimpleNamespace
+
+    from neurons.validators.src.services.matrix_validation_service import ALLCARDS_MIN_PROOF_SECONDS
+    from neurons.validators.src.services.task.checks import capability
+    from neurons.validators.src.services.task.checks.rental_probe import _MIN_TASK_SECONDS_LEFT
+    from neurons.validators.src.services.task.checks.verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS
+
+    monkeypatch.setattr(capability, "task_seconds_left", lambda ctx: 2000.0)
+    validation_service = DummyValidationService(success=True)
+    ctx = context_factory(
+        services=build_services(validation=validation_service),
+        config=build_context_config(),
+        state=build_state(specs={"gpu": {"count": 8}}),
+    )
+
+    await CapabilityCheck().run(ctx)
+    assert validation_service.called_with["seconds_left"] == 2000.0 - _MIN_TASK_SECONDS_LEFT - ALLCARDS_MIN_PROOF_SECONDS
+
+    ctx_cold = SimpleNamespace(state=dataclasses.replace(ctx.state, verifyx_cold_retry=object()))
+    cold_retry = COLD_RETRY_MARGIN_SECONDS + MIN_COLD_RETRY_SECONDS
+    assert capability.all_cards_proof_seconds_left(ctx_cold) == (
+        2000.0 - _MIN_TASK_SECONDS_LEFT - ALLCARDS_MIN_PROOF_SECONDS - cold_retry
+    )
+    # the recheck's own proof keeps back the later checks' time, not its own
+    assert capability.all_cards_proof_seconds_left(ctx_cold, recheck_follows=False) == (
+        2000.0 - _MIN_TASK_SECONDS_LEFT - cold_retry
+    )
 
 
 class _OutOfTaskTimeService(DummyValidationService):

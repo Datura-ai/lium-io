@@ -448,6 +448,25 @@ async def test_another_cards_own_failure_beside_task_time_is_a_verdict(svc, monk
 
 
 @pytest.mark.asyncio
+async def test_a_hung_card_in_shadow_leaves_the_rental_probe_its_declared_time(svc, monkeypatch):
+    # review QA: with the proof's cap kept back for the later checks, a hung card's first run and retry end before
+    # the rental probe's declared time, so the probe still runs; the cut proof is no verdict
+    from services.task.checks.rental_probe import _MIN_TASK_SECONDS_LEFT
+
+    _flags(monkeypatch, enforce=False)
+    scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
+    ssh, deadlines = _recording(scripted, monkeypatch)
+    task_left = 900.0
+    seconds_left = task_left - _MIN_TASK_SECONDS_LEFT - mvs.ALLCARDS_MIN_PROOF_SECONDS  # as capability passes it
+
+    probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8, "NVIDIA H100 PCIe"), seconds_left=seconds_left)
+
+    spent = deadlines[0] + deadlines[8]
+    assert task_left - spent >= _MIN_TASK_SECONDS_LEFT
+    assert probe.out_of_task_time is True
+
+
+@pytest.mark.asyncio
 async def test_a_deadline_set_by_task_time_fails_as_our_budget_and_both_runs_fit_it(svc, monkeypatch):
     # an uncalibrated model's work limit is longer than the task has left: the task time sets the deadline,
     # both runs fit inside it, and when no card answers under it the timeouts are our budget, never the cards'
