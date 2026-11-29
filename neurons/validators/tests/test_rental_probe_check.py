@@ -2023,6 +2023,33 @@ async def test_a_node_the_validator_cannot_probe_keeps_its_stored_listing():
 
 
 @pytest.mark.asyncio
+async def test_a_node_below_the_minimum_driver_is_unproven_on_its_own_side_not_the_validators():
+    """Node 377b098c (29 Nov): driver 550 runs no default renter image, and the probe reported that as the
+    validator's side ("nothing to do on the node"). The minimum-driver rule decides first, as the node's side."""
+    redis = FakeRedis(last_ok=None)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx.state.specs["gpu"]["driver"] = "550.163.01"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.event.reason_code == Msg.NOT_YET_PROVEN.reason
+    assert result.event.what_we_saw["no_verdict_this_cycle"] == (
+        "skipped: NVIDIA driver 550.163.01 is below the network minimum 580.65.06"
+    )
+    ctx.services.backend.get_default_docker_image.assert_not_awaited()
+    assert redis.standing_failure() is None and not redis.stamped() and docker.create_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_node_below_the_minimum_driver_with_a_pass_on_record_is_skipped_unpenalised():
+    ctx, docker, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 7 * 3600))
+    ctx.state.specs["gpu"]["driver"] = "575.57.08"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True and result.event.reason_code == Msg.SKIPPED.reason
+    assert docker.create_calls == []
+
+
+@pytest.mark.asyncio
 async def test_a_node_with_a_pass_on_record_keeps_a_cycle_without_a_verdict_unpenalised():
     ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 7 * 3600), images=())
     with probe_settings():
