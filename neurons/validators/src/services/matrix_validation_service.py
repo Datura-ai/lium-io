@@ -48,7 +48,8 @@ MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS = 8
 # DAH-7388 review: each card's transport deadline is its wave's bound (allcards_wall_clock_seconds, never under
 # MATRIX_VERIFY_TIMEOUT_SECONDS), unless the executor task's remaining time (task_seconds_left, less the single-card
 # run that follows) cannot fit the runs still to go; then the task time sets it, and a card that times out under it
-# is `task_time_ran_out`: our budget, not the card's speed, and never a silent cancel of the task.
+# is `task_time_ran_out`: our budget, not the card's speed, and never a silent cancel of the task. That outcome is
+# inconclusive and never fails the node: the next cycle runs the proof again.
 ALLCARDS_TASK_TIME_REASON = "task_time_ran_out"
 
 # VRAM (MB) the work-proof leaves untouched: a quarter of the card, clamped between the two.
@@ -924,18 +925,19 @@ class ValidationService:
             all_cards = await self.probe_all_claimed_cards(
                 ssh_client, executor_info, default_extra, machine_spec, seconds_left=seconds_left
             )
+            # our task time running out is inconclusive, never a failure of the node: the single-card run below
+            # decides this cycle, as when the all-cards proof is deferred, and the next cycle runs it again
             if (
                 settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED
                 and all_cards is not None
                 and not all_cards.passed
+                and not all_cards.out_of_task_time
             ):
-                # our task time running out is the validator's side: never a no-answer or wrong answer of a card
                 return ValidationResult(
                     success=False,
                     error_message=f"{ALL_CARDS_FAILED_ERROR_PREFIX}: {all_cards.failure_reason}",
-                    all_cards_no_answer=all_cards.no_card_answered and not all_cards.out_of_task_time,
+                    all_cards_no_answer=all_cards.no_card_answered,
                     all_cards_wrong_answer=any(c.get("reason") == "wrong_answer" for c in all_cards.per_card),
-                    validator_error=all_cards.out_of_task_time,
                 )
 
         # Per-call verifier object: its key MUST survive the SSH round-trip so we can

@@ -408,8 +408,9 @@ async def test_a_hung_card_under_the_work_limit_fails_as_timeout_after_retry(svc
 
     work = max(mvs.MATRIX_VERIFY_TIMEOUT_SECONDS, mvs.allcards_wall_clock_seconds(model, mvs.matmul_probe_vram_mb(model)))
     assert set(deadlines) == {work}
+    assert result.success is False
+    assert result.error_message.startswith("All-cards GPU work-proof failed")
     assert "1/8 card(s) failed" in result.error_message
-    assert result.validator_error is False
 
 
 @pytest.mark.asyncio
@@ -431,13 +432,30 @@ async def test_a_deadline_set_by_task_time_fails_as_our_budget_and_both_runs_fit
     assert probe.per_card[0]["reason"] == mvs.ALLCARDS_TASK_TIME_REASON
     assert probe.failure_reason.startswith(f"not probed: {mvs.ALLCARDS_TASK_TIME_REASON}")
 
+
+@pytest.mark.asyncio
+async def test_a_node_whose_only_failure_is_our_task_time_does_not_fail_under_enforcement(svc, monkeypatch):
+    # inconclusive, never a failure of the node: the single-card run decides this cycle, and the next cycle
+    # runs the all-cards proof again
+    _flags(monkeypatch, enforce=True)
     scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
+    single_card_runs = []
+
+    async def run(cmd, *args, **kwargs):
+        if "CUDA_VISIBLE_DEVICES=" not in cmd and "pkill -9" not in cmd:
+            single_card_runs.append(cmd)  # the single-card capability run, answered right
+            return SimpleNamespace(exit_status=0, stdout=ANSWER, stderr="")
+        return await scripted.run(cmd, *args, **kwargs)
+
+    ssh, _ = _recording(SimpleNamespace(run=run), monkeypatch)
+    model = "NVIDIA H100 PCIe"
+
     result = await svc.validate_gpu_model_and_process_job(
-        ssh_client=scripted, executor_info=_executor(), default_extra={}, machine_spec=_spec(8, model),
-        seconds_left=seconds_left,
+        ssh_client=ssh, executor_info=_executor(), default_extra={}, machine_spec=_spec(8, model), seconds_left=600.0
     )
-    assert result.validator_error is True
-    assert result.all_cards_no_answer is False and result.all_cards_wrong_answer is False
+
+    assert single_card_runs
+    assert result.success is True
 
 
 @pytest.mark.asyncio
