@@ -897,6 +897,20 @@ def test_an_unexpected_error_names_the_step_it_stopped_in_and_nothing_it_read(tm
     )
 
 
+def test_an_error_removing_the_probe_marker_names_that_removal(tmp_path: Path) -> None:
+    # Arrange: the marker path cannot be removed as a file (review 29.11: the removal set no step, so its error
+    # was named after the read before it)
+    arguments = _setup_arguments(tmp_path, {"installed": True, "enabled": True})
+    (tmp_path / "probe-ok").mkdir()
+
+    # Act
+    result = _run_on_a_virtual_clock(arguments)
+
+    # Assert
+    assert result.returncode == 1
+    assert result.stderr.strip().startswith("plugin verification failed during the removal of the probe marker: ")
+
+
 def test_setup_keeps_an_installed_v3_plugin_of_an_earlier_docker_data_root(tmp_path: Path) -> None:
     # Arrange: installed before Docker's data root moved; its volumes may sit on the earlier root's filesystem
     # even when it is unmounted and an empty folder is at its path, so nothing on the host proves them gone
