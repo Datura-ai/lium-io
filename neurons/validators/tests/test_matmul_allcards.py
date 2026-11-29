@@ -377,7 +377,7 @@ async def test_each_cards_transport_deadline_is_its_waves_allowance(svc, monkeyp
 
 def _recording(ssh, monkeypatch):
     # the per-card deadlines each matmul run was given, in order; a hung card uses up its whole deadline on the
-    # validator's clock (one hung card per run here, so the clock moves once per run)
+    # validator's clock (cards run together, so card 0 hanging moves the clock once per run; card 0 hangs in each test)
     deadlines = []
     clock = [0.0]
     monkeypatch.setattr(mvs.time, "monotonic", lambda: clock[0])
@@ -389,7 +389,8 @@ def _recording(ssh, monkeypatch):
         try:
             return await real_run(cmd, *args, timeout=timeout, **kwargs)
         except TimeoutError:
-            clock[0] += timeout
+            if _card_index(cmd) == 0:
+                clock[0] += timeout
             raise
 
     return SimpleNamespace(run=run), deadlines
@@ -414,12 +415,43 @@ async def test_a_hung_card_under_the_work_limit_fails_as_timeout_after_retry(svc
     assert "1/8 card(s) failed" in result.error_message
 
 
+_ALL_EIGHT_HUNG = {card: ["timeout", "timeout"] for card in range(8)}
+
+
+@pytest.mark.asyncio
+async def test_a_card_hung_beside_answered_cards_under_a_task_time_deadline_fails(svc, monkeypatch):
+    # review: the other cards answered under the same deadline, so the time was enough and that card is stuck
+    _flags(monkeypatch, enforce=True)
+    scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
+    ssh, _ = _recording(scripted, monkeypatch)
+
+    probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8, "NVIDIA H100 PCIe"), seconds_left=600.0)
+
+    assert probe.out_of_task_time is False
+    assert probe.per_card[0]["reason"] == "timeout_after_retry"
+    assert probe.passed is False and probe.failure_reason.startswith("1/8 card(s) failed")
+
+
+@pytest.mark.asyncio
+async def test_another_cards_own_failure_beside_task_time_is_a_verdict(svc, monkeypatch):
+    # review: a card's empty output is the node's failure even when the other cards ran out of our task time
+    _flags(monkeypatch, enforce=True)
+    scripted, _ = _ssh_scripted({**_ALL_EIGHT_HUNG, 1: ["", ""]})
+    ssh, _ = _recording(scripted, monkeypatch)
+
+    probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8, "NVIDIA H100 PCIe"), seconds_left=600.0)
+
+    assert probe.per_card[1]["reason"] == "empty_output"
+    assert probe.out_of_task_time is False
+    assert probe.passed is False and probe.failure_reason.startswith("8/8 card(s) failed")
+
+
 @pytest.mark.asyncio
 async def test_a_deadline_set_by_task_time_fails_as_our_budget_and_both_runs_fit_it(svc, monkeypatch):
     # an uncalibrated model's work limit is longer than the task has left: the task time sets the deadline,
-    # both runs fit inside it, and a hung card is our budget running out, never the card's timeout
+    # both runs fit inside it, and when no card answers under it the timeouts are our budget, never the cards'
     _flags(monkeypatch, enforce=True)
-    scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
+    scripted, _ = _ssh_scripted(_ALL_EIGHT_HUNG)
     ssh, deadlines = _recording(scripted, monkeypatch)
     model = "NVIDIA H100 PCIe"
     seconds_left = 600.0
@@ -440,7 +472,7 @@ async def test_a_node_whose_only_failure_is_our_task_time_gets_no_verdict_under_
     # it, a per-node line is logged, and the next cycle runs the proof again
     _flags(monkeypatch, enforce=True)
     caplog.set_level(logging.WARNING, logger=mvs.logger.name)
-    scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
+    scripted, _ = _ssh_scripted(_ALL_EIGHT_HUNG)
     single_card_runs = []
 
     async def run(cmd, *args, **kwargs):

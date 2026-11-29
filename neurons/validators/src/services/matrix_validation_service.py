@@ -47,9 +47,10 @@ MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS = 8
 # the retry decides, and a card that times out again fails (`timeout_after_retry`). Rationale: DAH-6576.
 # DAH-7388 review: each card's transport deadline is its wave's bound (allcards_wall_clock_seconds, never under
 # MATRIX_VERIFY_TIMEOUT_SECONDS), unless the executor task's remaining time (task_seconds_left, less the single-card
-# run that follows) cannot fit the runs still to go; then the task time sets it, and a card that times out under it
-# is `task_time_ran_out`: our budget, not the card's speed, and never a silent cancel of the task. That outcome is
-# no verdict either way: no pass and no fail (the stored listing stands), and the next cycle runs the proof again.
+# run that follows) cannot fit the runs still to go; then the task time sets it, and when no card answers under it
+# the timeouts are `task_time_ran_out`: our budget, not the card's speed, and never a silent cancel of the task. That
+# outcome is no verdict either way: no pass and no fail (the stored listing stands), and the next cycle runs the proof
+# again. A card that times out while another answered under the same deadline is stuck and fails as a timeout.
 ALLCARDS_TASK_TIME_REASON = "task_time_ran_out"
 ALLCARDS_TASK_TIME_LOG = "All-cards GPU work-proof cut short by the validator's task time"
 
@@ -461,13 +462,15 @@ class ValidationService:
                     if outcome["reason"] == "timeout":
                         outcome["reason"] = "timeout_after_retry"
 
-        # a timeout under a deadline the task time set is our budget running out, not the card being slow
-        if by_task_time:
+        # a timeout under a deadline the task time set is our budget running out, not the card being slow; unless
+        # another card answered under the same deadline: then the time was enough and that card is stuck
+        if by_task_time and not any(outcome["ok"] for outcome in per_card):
             for outcome in per_card:
                 if outcome["reason"] in ("timeout", "timeout_after_retry"):
                     outcome["reason"] = ALLCARDS_TASK_TIME_REASON
+        # no verdict only when every failed card ran out of our task time; any other failure is the node's
         out_of_task_time = any(outcome["reason"] == ALLCARDS_TASK_TIME_REASON for outcome in per_card) and all(
-            outcome["reason"] != "wrong_answer" for outcome in per_card
+            outcome["ok"] or outcome["reason"] == ALLCARDS_TASK_TIME_REASON for outcome in per_card
         )
         if out_of_task_time:
             log_cut_by_task_time()
