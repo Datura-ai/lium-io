@@ -455,9 +455,11 @@ async def start_storage_operation(
         # Bootstrap callers consume the terminal files; detached online jobs
         # remove them themselves after the runner has finished reporting.
         wrapper = (
-            # a cancel that landed after the checks above leaves its marker: the runner never starts
+            # a cancel that landed after the checks above leaves its marker: the runner never starts, and nothing it
+            # would have removed on exit stays (the volume file would hold the pod's volume against the delete's wipe)
             f"rm -f {shlex.quote(str(files.status))}; "
-            f"! {{ {files.cancel_marker_test()}; }} || {{ rm -rf -- \"$D\"; rm -f {shlex.quote(str(files.spec))}; exit 0; }}; "
+            f"! {{ {files.cancel_marker_test()}; }} || {{ rm -rf -- \"$D\"; "
+            f"rm -f {shlex.quote(str(files.spec))} {shlex.quote(str(files.volume))}; exit 0; }}; "
             f"{runner} & child=$!; "
             f"printf '%s\\n' \"$child\" > {shlex.quote(str(files.pid))}; "
             "trap 'kill -TERM \"$child\" 2>/dev/null || true' TERM INT; "
