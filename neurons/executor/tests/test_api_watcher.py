@@ -370,6 +370,23 @@ def test_a_pending_restart_is_dropped_when_the_last_look_cannot_reach_the_api():
     assert h.executor.restarts == 0
 
 
+@pytest.mark.parametrize("last_look", [UNREACHABLE, ALIVE])
+def test_a_dropped_restart_does_not_delay_the_next_one(last_look):
+    h = Harness()
+    h.answers = [DOWN]
+    pending = []
+    h.watcher.spawn = pending.append
+    h.ticks(5)
+    h.answers = [last_look]
+    pending[0]()  # the worker's last look drops the restart: nothing was restarted
+    h.watcher.spawn = lambda run: run()
+    h.answers = [DOWN]
+
+    h.ticks(5)
+
+    assert h.executor.restarts == 1  # on the fifth fresh failure, as with no dropped attempt before it
+
+
 def test_probe_http_tells_a_hung_api_from_a_connection_that_never_got_through(monkeypatch):
     silent = socket.socket()
     silent.bind(("127.0.0.1", 0))

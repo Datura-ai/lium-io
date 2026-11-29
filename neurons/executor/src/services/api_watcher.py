@@ -199,8 +199,6 @@ class ExecutorApiWatcher:
         # the worker's own probe right before it calls Docker is the last look: a second one here only cost another
         # probe timeout before the restart (review 6058311232)
         self.restarting = True
-        self.next_restart_at = self.monotonic() + self.backoff
-        self.backoff = min(self.backoff * 2, BACKOFF_MAX_S)
         decided_at = self.answers
         self.spawn(lambda: self._restart(current, decided_at))
         return "restart"
@@ -212,6 +210,9 @@ class ExecutorApiWatcher:
             if self.answers != decided_at or self.probe(self._url(target)) != DOWN:
                 self.report("executor_api_restart_skipped", f"{target.name}: the API answered again or was unreachable")
                 return
+            # the backoff paces restarts that happen: a skipped one restarted nothing, so the next one is not delayed
+            self.next_restart_at = self.monotonic() + self.backoff
+            self.backoff = min(self.backoff * 2, BACKOFF_MAX_S)
             container.restart(timeout=RESTART_STOP_TIMEOUT_S)
             self.report("executor_api_restart", f"{target.name}: API did not answer for {self.failures} probes")
         except Exception as ex:
