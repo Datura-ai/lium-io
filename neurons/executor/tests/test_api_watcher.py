@@ -2,6 +2,7 @@
 could not start an exec (the healthcheck + autoheal path restarted live nodes under host disk stalls)."""
 
 import http.server
+import os
 import socket
 import threading
 import urllib.request
@@ -421,6 +422,7 @@ def test_a_refused_connect_to_a_running_healthy_executor_is_the_paths_and_never_
     as a stopped API. A running container whose healthcheck does not say unhealthy is up: the restart rests on its
     state, not the errno."""
     h = Harness()
+    h.executor.attrs["State"]["Health"] = {"Status": "healthy"}  # the in-container probe answers on the loopback
     h.answers = [REFUSED]
 
     results = h.ticks(20)
@@ -428,6 +430,51 @@ def test_a_refused_connect_to_a_running_healthy_executor_is_the_paths_and_never_
     assert results == [None] * 20
     assert h.executor.restarts == 0
     assert h.reports == ["executor_api_probe_refused_executor_up"]
+
+
+def test_a_refused_connect_to_an_executor_without_a_healthcheck_never_restarts_and_is_reported_once():
+    """A stack started before the compose healthcheck has no health status until it is recreated: today's behaviour,
+    no restart on a refused connect, logged once."""
+    h = Harness()
+    h.answers = [REFUSED]
+
+    results = h.ticks(20)
+
+    assert results == [None] * 20
+    assert h.executor.restarts == 0
+    assert h.reports == ["executor_api_probe_refused_no_healthcheck"]
+
+
+def test_an_api_whose_port_never_opens_is_restarted_once_its_healthcheck_turns_unhealthy():
+    """Review of 29 Nov 2026, 17:09Z: a running executor that never opens its port. Its compose healthcheck probes the
+    loopback from inside, goes from starting to unhealthy, and the refused port then restarts it."""
+    h = Harness()
+    h.executor.attrs["State"]["Health"] = {"Status": "starting"}
+    h.answers = [REFUSED]
+
+    assert h.ticks(9) == [None] * 9
+    h.executor.attrs["State"]["Health"] = {"Status": "unhealthy"}
+    results = h.ticks(5)
+
+    assert results == [None, None, None, None, "restart"]
+    assert h.executor.restarts == 1
+    assert h.reports == ["executor_api_probe_refused_executor_up", "executor_api_restart"]
+
+
+@pytest.mark.parametrize(
+    "compose", ["docker-compose.app.yml", "docker-compose.app.dev.yml", "docker-compose.app.local.yml"]
+)
+def test_every_executor_compose_file_gives_the_executor_a_loopback_healthcheck_with_the_watchers_start_period(compose):
+    yaml = pytest.importorskip("yaml")
+    path = os.path.join(os.path.dirname(__file__), "..", compose)
+    with open(path) as f:
+        services = yaml.safe_load(f)["services"]
+    check = services["executor"]["healthcheck"]
+
+    assert "http://127.0.0.1:${INTERNAL_PORT}/version" in check["test"][1]
+    assert check["start_period"] == f"{api_watcher.START_PERIOD_S}s"
+    assert "healthcheck" not in services["monitor"]
+    assert "autoheal" not in services
 
 
 def test_a_refused_connect_restarts_when_the_containers_own_healthcheck_says_unhealthy():

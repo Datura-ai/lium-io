@@ -11,6 +11,10 @@ A Docker that does not answer is "unknown" and never counts toward a restart. A 
 counted failures past the container's start period, as the healthcheck did (~2.5 min). Only one restart runs at a time,
 the next one waits out an exponential backoff, and the node is probed once more right before acting, so an API that
 recovered meanwhile is never restarted.
+
+The compose healthcheck is back, as evidence only (no autoheal): it probes the API on the loopback from inside the
+container, so a firewall on the path cannot fail it. A refused port counts only when it says unhealthy. A stalled exec
+can mark a live executor unhealthy, but that API still answers here, so the stall never restarts it.
 """
 
 import socket
@@ -70,6 +74,7 @@ class Target:
     running: bool
     started_at: float  # epoch seconds of State.StartedAt
     unhealthy: bool = False  # the container's own healthcheck says so, where it has one
+    has_healthcheck: bool = False  # a stack started before the compose healthcheck has none
 
 
 def _epoch(started_at: str) -> float:
@@ -94,6 +99,7 @@ def target_of(container, project: str | None) -> Target | None:
         running=state.get("Status") == "running",
         started_at=_epoch(state.get("StartedAt") or "1970-01-01T00:00:00Z"),
         unhealthy=(state.get("Health") or {}).get("Status") == "unhealthy",
+        has_healthcheck=bool(state.get("Health")),
     )
 
 
@@ -212,10 +218,14 @@ class ExecutorApiWatcher:
             self.failures = 0
             return None
         if not self._down(result, current):
-            # the executor is up and healthy by Docker's own account while its port refuses: never a restart
+            # the executor is up and healthy by Docker's own account while its port refuses: never a restart. A stack
+            # from before the compose healthcheck has no account to give: no restart either, until it is recreated
             self.failures = 0
             address = f"{current.name}: {current.ip}:{self.port}"
-            self._report_path_once("executor_api_probe_refused_executor_up", f"{address} refused")
+            if current.has_healthcheck:
+                self._report_path_once("executor_api_probe_refused_executor_up", f"{address} refused")
+            else:
+                self._report_path_once("executor_api_probe_refused_no_healthcheck", f"{address} refused")
             return None
         self.failures += 1
         if self.failures < FAILURES_BEFORE_RESTART or self.restarting or self.monotonic() < self.next_restart_at:
