@@ -30,8 +30,9 @@ async def run_local(command: str):
     try:
         out, err = await asyncio.wait_for(proc.communicate(), rules.HELPER_TIMEOUT_SECONDS)
     except TimeoutError:
+        # the commands exec their program, so this kill reaches it and the pipes close with it
         proc.kill()
-        await proc.wait()
+        await proc.communicate()
         return SimpleNamespace(exit_status=124, stdout="", stderr="timed out")
     return SimpleNamespace(
         exit_status=proc.returncode,
@@ -58,10 +59,10 @@ def apply_once() -> bool:
 
 
 def is_rental_event(event: dict) -> bool:
-    """The rental network created, or a rental container started."""
+    """A rental network (the shared one or a per-pod one) created, or a rental container started."""
     name = ((event.get("Actor") or {}).get("Attributes") or {}).get("name") or ""
     if event.get("Type") == "network":
-        return event.get("Action") == "create" and name == rules.RENTAL_NETWORK_NAME
+        return event.get("Action") == "create" and rules.is_rental_network(name)
     return (
         event.get("Type") == "container"
         and event.get("Action") == "start"

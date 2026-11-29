@@ -19,6 +19,7 @@ import requests
 import urllib3
 
 from core.utils import _m, get_extra_info
+from datura.rental_egress import BRIDGE_NAME_OPTION, rental_bridge
 from datura.rental_egress import RENTAL_NETWORK_NAME as SHARED_RENTAL_NETWORK_NAME
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.const import RENTAL_CPU_COUNT_LABEL
@@ -857,6 +858,12 @@ class RentalDockerSdkClient:
             ) from exc
         return str(info.get("Image") or "")
 
+    async def ensure_rental_network(self, name: str) -> str | None:
+        """The rental network exists as `_ensure_rental_network_sync` makes it; its host bridge interface."""
+        network = await _in_docker_thread(self._ensure_rental_network_sync, name)
+        options = network.get("Options") or {}
+        return rental_bridge(f"{network.get('Id') or ''} {options.get(BRIDGE_NAME_OPTION) or ''}")
+
     async def container_status(self, *, container_name: str) -> str | None:
         """Return the container's ``State.Status`` (``running``, ``exited``, ``removing``, …), or
         None when dockerd no longer knows the name (404)."""
@@ -1259,7 +1266,7 @@ class RentalDockerSdkClient:
             f"{spec.name} already exists with image {existing_image!r}, not {spec.image!r}"
         )
 
-    def _ensure_rental_network_sync(self, name: str) -> None:
+    def _ensure_rental_network_sync(self, name: str) -> dict:
         """The container's network exists on the host and has inter-container traffic off.
 
         Runs before every rental `create_container`, so the isolation holds on a host that has never
@@ -1290,6 +1297,7 @@ class RentalDockerSdkClient:
                         f"Docker network {name} was created but cannot be inspected"
                     )
         _require_icc_off(name, network)
+        return network
 
     def _move_stopped_container_to_network_sync(self, container_name: str, network: str) -> bool:
         """Move a stopped container that predates `network` from docker0 onto it; True when it moved.

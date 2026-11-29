@@ -11,12 +11,15 @@ as before, so no node is ever hidden for running an older executor.
 
 - Never before a scored step: on a rented node TenantEnforcementCheck runs it in its rented halt
   branch, so only the halt waits for it; on an idle node it runs after ScoreCheck, where a read that finds the
-  rules missing is one of the run's events, and again when the pipeline ends (an older executor's rules then
-  never wait behind a fatal check). A first helper run is bounded by ``HELPER_TIMEOUT_SECONDS``, so it is skipped
-  (and retried next cycle) when less than that is left before the executor task is cancelled.
+  rules missing is one of the run's events and an older executor's rules are written, and again when the
+  pipeline ends (a write for a run that ended before reaching it, so it never waits behind a fatal check).
+  A first helper run is bounded by ``HELPER_TIMEOUT_SECONDS``, so it is skipped (and retried next cycle) when
+  less than that is left before the executor task is cancelled.
+- A confirmed miss stands: the error is reported on every cycle, through unread or skipped ones, until a read
+  finds the rules present or nothing left to guard.
 - Periodic: at most once per ``APPLY_INTERVAL_SECONDS`` per node, except that rules found missing are read again
   every cycle until they are back, so the availability error stands only while they are missing.
-- Fail-open: a host without a DOCKER-USER chain or without iptables logs a warning and
+- Fail-open: a host without a DOCKER-USER chain or without iptables, and no confirmed miss, logs a warning and
   validation proceeds; a hardening rule must not take a provider's node out of rotation.
 """
 
@@ -88,18 +91,24 @@ class RentalEgressGuardCheck:
         rented_only: bool = False,
         on_completion: bool | None = None,
         last_run: dict[tuple, float] | None = None,
+        missing: dict[tuple, dict] | None = None,
     ) -> None:
         self._interval = interval_seconds
         # rented_only: the instance before TenantEnforcementCheck, rented nodes only. The completion instance runs
         # when the pipeline ends, whichever way, for every node: neither a running rental after a reboot nor the
         # cleanup after the last legacy rental may wait behind a fatal check that ends every cycle early. It only
-        # writes: a read there is no event of the run, so the idle read is the in-run instance after ScoreCheck
-        # (on_completion=False), which only reads.
+        # writes, and only when the in-run instance after ScoreCheck (on_completion=False) did not: that one reads
+        # an executor's own rules back (a read at completion is no event of the run) and writes an older
+        # executor's within the same deadline as the capability read, so the completion one is the fallback for a
+        # run that ended before reaching it.
         self._rented_only = rented_only
         self.on_completion = (not rented_only) if on_completion is None else on_completion
         # shared by every instance so a node is guarded once per interval whichever one it reaches; keyed by
         # the miner and the endpoint too, since two miners can report one UUID for different hosts
         self._last_run: dict[tuple, float] = {} if last_run is None else last_run
+        # the last read that found rules missing, per node, shared too: its error stands on every cycle until a
+        # definitive read finds them present or nothing to guard; an unread or skipped cycle never clears it
+        self._missing: dict[tuple, dict] = {} if missing is None else missing
 
     def _skip(self, ctx: Context, reason: str) -> CheckResult:
         return CheckResult(
@@ -115,16 +124,25 @@ class RentalEgressGuardCheck:
             self._last_run[key] = last
 
     async def run(self, ctx: Context) -> CheckResult:
-        executor_uuid = ctx.executor.uuid
-        key = (ctx.miner_hotkey, executor_uuid, ctx.executor.address, ctx.executor.ssh_port)
+        key = (ctx.miner_hotkey, ctx.executor.uuid, ctx.executor.address, ctx.executor.ssh_port)
         rental = rental_of_this_node(ctx)
         if self._rented_only and not (rental and rental.pods):
             return self._skip(ctx, "guarded at the other position")
+        result = await self._run(ctx, key)
+        held = self._missing.get(key)
+        # a read at completion is no event of the run; in the run a confirmed miss stands until cleared
+        if held is not None and not self.on_completion:
+            return self._missing_result(ctx, held)
+        return result
+
+    async def _run(self, ctx: Context, key: tuple) -> CheckResult:
+        executor_uuid = ctx.executor.uuid
         if task_seconds_left(ctx) < HELPER_TIMEOUT_SECONDS + BUDGET_MARGIN_SECONDS:
             return self._skip(ctx, "not enough task time left")
         now = time.monotonic()
         last = self._last_run.get(key)
-        if last is not None and now - last < self._interval:
+        # a confirmed miss is read every cycle until it clears, whatever an unread cycle stamped
+        if last is not None and now - last < self._interval and key not in self._missing:
             return self._skip(ctx, "within cadence window")
         # Retry on the next interval whatever happens below, never every cycle.
         self._last_run[key] = now
@@ -138,10 +156,6 @@ class RentalEgressGuardCheck:
                 if reads_only and self.on_completion:
                     self._not_a_run(key, last)
                     return self._skip(ctx, "applied by the executor; read in the run")
-                if not reads_only and not (self.on_completion or self._rented_only):
-                    # an older executor's idle rules are written when the run ends, as before
-                    self._not_a_run(key, last)
-                    return self._skip(ctx, "written when the run ends")
                 run = self._runner(ctx)
                 guarded, error = await (verify_rules(run) if reads_only else apply_rules(run))
         except InventoryUnknown as exc:
@@ -165,6 +179,7 @@ class RentalEgressGuardCheck:
         if guarded is None:
             # No rental network and no legacy rental: nothing to guard; the next interval checks again.
             if error is None:
+                self._missing.pop(key, None)
                 return self._skip(ctx, "no rental network")
             # A failed cleanup may have left stale rules: not a run, so the next cycle retries.
             self._not_a_run(key, last)
@@ -187,6 +202,7 @@ class RentalEgressGuardCheck:
                 passed=True,
                 event=render_message(Msg.NOT_APPLIED, ctx=ctx, check_id=self.check_id, what={"error": error}),
             )
+        self._missing.pop(key, None)
         return CheckResult(
             passed=True,
             event=render_message(Msg.APPLIED, ctx=ctx, check_id=self.check_id, what=guarded),
@@ -208,26 +224,28 @@ class RentalEgressGuardCheck:
                 event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what={"error": error}),
             )
         if read is None:
+            self._missing.pop(key, None)
             return self._skip(ctx, "no rental network")
         if read["missing"]:
             # read again every cycle until they are back: the error must stand on each cycle they are missing
             self._not_a_run(key, last)
-            return CheckResult(
-                passed=True,
-                event=render_message(
-                    Msg.MISSING,
-                    ctx=ctx,
-                    check_id=self.check_id,
-                    what={
-                        **read,
-                        "reach_source": str(ReachSource.VALIDATOR),
-                        "reach_target": str(ReachTarget.NODE),
-                    },
-                ),
-            )
+            self._missing[key] = read
+            return self._missing_result(ctx, read)
+        self._missing.pop(key, None)
         return CheckResult(
             passed=True,
             event=render_message(Msg.PRESENT, ctx=ctx, check_id=self.check_id, what=read),
+        )
+
+    def _missing_result(self, ctx: Context, read: dict) -> CheckResult:
+        return CheckResult(
+            passed=True,
+            event=render_message(
+                Msg.MISSING,
+                ctx=ctx,
+                check_id=self.check_id,
+                what={**read, "reach_source": str(ReachSource.VALIDATOR), "reach_target": str(ReachTarget.NODE)},
+            ),
         )
 
     @staticmethod

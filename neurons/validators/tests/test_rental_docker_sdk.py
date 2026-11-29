@@ -682,6 +682,26 @@ async def test_run_container_creates_the_icc_off_network_before_the_container():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("bridge_option", "bridge"), [(None, "br-0123456789ab"), ("lium0", "lium0")])
+async def test_ensure_rental_network_creates_it_and_names_its_bridge(bridge_option, bridge):
+    # DAH-6855: the create reads a capable executor's rules back on this bridge before the container exists
+    api_client = FakeApiClient()
+    created = api_client.create_network
+
+    def create_network(name, **kwargs):
+        result = created(name, **kwargs)
+        api_client.networks[name]["Id"] = "0123456789abcdef" * 4
+        if bridge_option:
+            api_client.networks[name]["Options"]["com.docker.network.bridge.name"] = bridge_option
+        return result
+
+    api_client.create_network = create_network
+
+    assert await RentalDockerSdkClient(api_client).ensure_rental_network(RENTAL_NETWORK_NAME) == bridge
+    assert api_client.events == ["inspect_network", "create_network", "inspect_network"]
+
+
+@pytest.mark.asyncio
 async def test_run_container_reuses_the_existing_icc_off_network():
     api_client = FakeApiClient()
     api_client.networks[RENTAL_NETWORK_NAME] = _bridge_network({RENTAL_NETWORK_ICC_OPTION: "false"})

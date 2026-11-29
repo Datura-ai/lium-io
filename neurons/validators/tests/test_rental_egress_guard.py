@@ -65,6 +65,7 @@ def _ssh(
     legacy_nets_rc=0,
     legacy_nets_stderr="",
     helper_stdout="",
+    pod_nets="",
 ):
     calls: list[str] = []
     if network_stderr is None:
@@ -74,6 +75,8 @@ def _ssh(
         calls.append(cmd)
         if "docker ps" in cmd:
             return SimpleNamespace(exit_status=ps_rc, stdout=names, stderr="Cannot connect to the Docker daemon" if ps_rc else "")
+        if "network ls" in cmd:
+            return SimpleNamespace(exit_status=0, stdout=pod_nets, stderr="")
         if "network inspect" in cmd and ".Driver" in cmd:
             return SimpleNamespace(exit_status=legacy_nets_rc, stdout=legacy_nets, stderr=legacy_nets_stderr)
         if "network inspect" in cmd:
@@ -429,12 +432,32 @@ async def test_a_running_legacy_rental_off_the_rental_network_is_guarded(context
 
     result = await RentalEgressGuardCheck(rented_only=True).run(context_factory(ssh=ssh))
 
-    [inspect] = [c for c in ssh.calls if c.startswith("/usr/bin/docker inspect")]
+    [inspect] = [c for c in ssh.calls if c.startswith("exec /usr/bin/docker inspect")]
     assert inspect.endswith(f"{POD_A} filler_00000000-0000-4000-8000-00000000000c {POD_B}__prev")
     assert ".State.Running" in inspect
     [helper] = _helper_calls(ssh)
     assert helper_command(link_local_drop_script(None, ["docker0"])) in helper
     assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
+
+
+@pytest.mark.asyncio
+async def test_a_per_pod_rental_network_is_guarded_before_any_container_runs_on_it(context_factory):
+    # PR review: a lium-rentals-<pod> network gets its rules as soon as it exists, not once its pod has started
+    listed = f"{NET_ID} lium-rentals\n{LEGACY_NET_ID} lium-rentals-{POD_A[4:]}\n{'ab' * 32} lium-rentalsx\n"
+    ssh = _ssh(pod_nets=listed, legacy_nets=f"{LEGACY_NET_ID} bridge br-fedcba987654")
+
+    result = await RentalEgressGuardCheck().run(context_factory(ssh=ssh))
+
+    [inspect] = [c for c in ssh.calls if ".Driver" in c]
+    assert inspect.endswith(f" {LEGACY_NET_ID}")  # the shared network and a mere prefix match are not listed
+    [helper] = _helper_calls(ssh)
+    assert helper_command(link_local_drop_script("br-0123456789ab", ["br-fedcba987654"])) in helper
+    assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
+
+
+def test_an_unread_network_listing_is_unknown_never_empty():
+    with pytest.raises(rental_egress.InventoryUnknown):
+        rental_egress.pod_rental_networks(SimpleNamespace(exit_status=1, stdout="", stderr="daemon down"))
 
 
 @pytest.mark.asyncio
@@ -917,6 +940,21 @@ async def test_rules_missing_on_a_capable_executor_are_an_availability_error_rea
     assert _read_only(ssh)
     assert check._last_run == {}  # read again on the next cycle, so the error stands only while they are missing
 
+    # PR review: the confirmed miss stands through an unread cycle and a skipped one, and only a read that finds
+    # the rules present clears it
+    def reported(result):
+        return [e.reason_code for e in availability_errors([result.event])]
+
+    unread = await check.run(context_factory(ssh=_ssh(helper_rc=4)))
+    monkeypatch.setattr(rental_egress_guard, "task_seconds_left", lambda ctx: 0)
+    skipped = await check.run(context_factory(ssh=_ssh()))
+    monkeypatch.setattr(rental_egress_guard, "task_seconds_left", lambda ctx: 600)
+    present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
+    recovered = await check.run(context_factory(ssh=_ssh(helper_stdout=present)))
+    missing = [AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING]
+    assert [reported(r) for r in (result, unread, skipped, recovered)] == [missing, missing, missing, []]
+    assert check._missing == {}
+
 
 @pytest.mark.asyncio
 async def test_a_failed_read_is_fail_open_and_never_hides_the_node(context_factory, monkeypatch):
@@ -960,21 +998,38 @@ async def test_an_older_executor_keeps_the_ssh_write_path_and_is_never_hidden_fo
 ):
     from services.task.availability import availability_errors
 
-    _capable(monkeypatch, capabilities)
+    # PR review: a slow /version (10 s of a 125 s budget) must not cost the older executor its write, so the
+    # in-run check writes within the capability read's deadline and the completion one only falls back
+    left = [125]
+
+    async def slow_advertised(ctx):
+        left[0] -= 10
+        return set(capabilities)
+
+    monkeypatch.setattr(rental_egress_guard, "advertised_capabilities", slow_advertised)
+    monkeypatch.setattr(rental_egress_guard, "task_seconds_left", lambda ctx: left[0])
     last_run: dict = {}
     in_run = RentalEgressGuardCheck(on_completion=False, last_run=last_run)
     at_completion = RentalEgressGuardCheck(last_run=last_run)
     ssh = _ssh()
     ctx = context_factory(ssh=ssh)
 
-    read = await in_run.run(ctx)
-    assert read.event.what_we_saw["reason"] == "written when the run ends" and ssh.calls == [] and last_run == {}
-    written = await at_completion.run(ctx)
+    written = await in_run.run(ctx)
+    fallback = await at_completion.run(ctx)
 
     assert written.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
+    assert fallback.event.reason_code == "RENTAL_EGRESS_GUARD_SKIPPED"
     [helper] = _helper_calls(ssh)
     assert "-j DROP" in helper and rental_egress.HOST_LOCK in helper
-    assert availability_errors([read.event, written.event]) == []
+    assert availability_errors([written.event, fallback.event]) == []
+
+
+@pytest.mark.asyncio
+async def test_the_completion_check_writes_when_the_run_ended_before_the_in_run_one(context_factory, monkeypatch):
+    _capable(monkeypatch, ())
+    ssh = _ssh()
+    written = await RentalEgressGuardCheck(last_run={}).run(context_factory(ssh=ssh))
+    assert written.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED" and len(_helper_calls(ssh)) == 1
 
 
 def test_missing_rules_accepts_the_hosts_listing_and_nothing_weaker():
@@ -1055,3 +1110,76 @@ def test_the_validator_and_the_executor_share_one_rule_source():
         assert getattr(rental_egress_guard, name) is getattr(rental_egress, name)
     assert const.LEGACY_LIUM_CONTAINER_NAME is rental_egress.RENTAL_CONTAINER_NAME
     assert rental_docker_sdk.RENTAL_NETWORK_NAME == rental_egress.RENTAL_NETWORK_NAME
+
+
+class _Advertising:
+    capabilities: set = set()
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def advertised(self, executor_info):
+        return SimpleNamespace(capabilities=set(type(self).capabilities))
+
+
+class _Network:
+    def __init__(self):
+        self.ensured = []
+
+    async def ensure_rental_network(self, name):
+        self.ensured.append(name)
+        return "br-0123456789ab"
+
+
+def _reads(*answers):
+    """An SSH client answering each rules read with the next of `answers`: True present, False missing, None unread."""
+    left = list(answers)
+    calls = []
+
+    async def run(command, check=False):
+        calls.append(command)
+        answer = left.pop(0) if len(left) > 1 else left[0]
+        if answer is None:
+            return SimpleNamespace(exit_status=4, stdout="", stderr="DOCKER-USER not readable")
+        listed = f"-N {CHAINS[0]}\n" + (_listed(CHAINS[0], "br-0123456789ab") if answer else "")
+        return SimpleNamespace(exit_status=0, stdout=listed, stderr="")
+
+    return SimpleNamespace(run=run, calls=calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("capable", "answers", "refused", "reads"),
+    [
+        (True, (True,), False, 1),
+        (True, (False, False, True), False, 3),  # the executor's write lands while the create waits
+        (True, (False,), True, None),  # confirmed missing until the bound: never created
+        (True, (None,), False, 1),  # unreadable: fail-open, as the guard
+        (False, (False,), False, 0),  # an older executor: the guard writes them, as before
+    ],
+    ids=["present", "written-while-waiting", "still-missing", "unreadable", "older-executor"],
+)
+async def test_a_rental_container_never_starts_before_a_capable_executors_rules_hold(
+    monkeypatch, capable, answers, refused, reads
+):
+    # PR review: the first create on a host makes the network and must not start the pod while the executor's
+    # write is still pending
+    from services import docker_service
+    from services.rental_docker_sdk import ContainerCreateRefused
+
+    advertising = type("Advertising", (_Advertising,), {"capabilities": {rental_egress.RENTAL_EGRESS_CAPABILITY} if capable else set()})
+    monkeypatch.setattr(docker_service, "LocalVerifyClient", advertising)
+    monkeypatch.setattr(docker_service, "_RENTAL_EGRESS_PRE_START_WAIT_SECONDS", 0.3)
+    monkeypatch.setattr(docker_service, "_RENTAL_EGRESS_PRE_START_POLL_SECONDS", 0.01)
+    network, ssh = _Network(), _reads(*answers)
+
+    call = docker_service.require_rental_egress_rules(network, ssh, SimpleNamespace(), "lium-rentals")
+    if refused:
+        with pytest.raises(ContainerCreateRefused):
+            await call
+    else:
+        await call
+    assert network.ensured == (["lium-rentals"] if capable else [])
+    if reads is not None:
+        assert len(ssh.calls) == reads
+    assert all(rental_egress.HOST_LOCK not in c for c in ssh.calls)  # reads only: the executor stays the writer

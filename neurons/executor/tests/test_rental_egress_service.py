@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -120,11 +121,22 @@ def test_at_start_the_rules_are_applied_at_once(monkeypatch):
         ({"Type": "network", "Action": "create", "Actor": {"Attributes": {"name": "lium-rentals"}}}, True),
         ({"Type": "container", "Action": "start", "Actor": {"Attributes": {"name": POD}}}, True),
         ({"Type": "container", "Action": "start", "Actor": {"Attributes": {"name": POD.replace("pod_", "filler_")}}}, True),
+        ({"Type": "network", "Action": "create", "Actor": {"Attributes": {"name": f"lium-rentals-{POD[4:]}"}}}, True),
         ({"Type": "network", "Action": "create", "Actor": {"Attributes": {"name": "bridge2"}}}, False),
+        ({"Type": "network", "Action": "create", "Actor": {"Attributes": {"name": "lium-rentalsx"}}}, False),
         ({"Type": "container", "Action": "start", "Actor": {"Attributes": {"name": "executor"}}}, False),
         ({"Type": "container", "Action": "create", "Actor": {"Attributes": {"name": POD}}}, False),
     ],
-    ids=["rental-network-created", "pod-started", "filler-started", "other-network", "other-container", "pod-created"],
+    ids=[
+        "rental-network-created",
+        "pod-started",
+        "filler-started",
+        "per-pod-rental-network-created",
+        "other-network",
+        "name-sharing-the-prefix",
+        "other-container",
+        "pod-created",
+    ],
 )
 def test_the_rental_network_or_a_rental_container_coming_up_triggers_an_apply(monkeypatch, event, due):
     flag = threading.Event()
@@ -159,6 +171,19 @@ def test_a_dropped_event_stream_reconciles_again(monkeypatch):
 def test_local_runner_reports_exit_status_and_output():
     result = asyncio.run(service.run_local("echo out; echo err >&2; exit 3"))
     assert (result.exit_status, result.stdout, result.stderr) == (3, "out\n", "err\n")
+
+
+def test_a_stalled_inventory_command_times_out_at_its_deadline(monkeypatch):
+    # PR review: a Docker CLI stalled on the daemon must not keep the only apply worker past the deadline
+    calls = []
+    asyncio.run(rules.inventory(_host(calls, names=f"{POD} ")))
+    assert calls and all(c.startswith("exec /usr/bin/docker ") for c in calls)
+
+    monkeypatch.setattr(service.rules, "HELPER_TIMEOUT_SECONDS", 0.2)
+    started = time.monotonic()
+    result = asyncio.run(service.run_local("exec sleep 5"))
+    assert result.exit_status == 124
+    assert time.monotonic() - started < 2
 
 
 def test_version_advertises_that_the_executor_applies_the_rules():

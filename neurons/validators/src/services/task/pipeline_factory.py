@@ -131,10 +131,15 @@ _CUSTOM_BUILD_ORPHAN_SWEEP_SINGLETON = CustomBuildOrphanSweepCheck()
 # Same reason: per-executor cadence state, shared by the two positions. Never before a scored step:
 # a rented node is guarded inside TenantEnforcementCheck's rented halt, an idle node after ScoreCheck.
 _RENTAL_EGRESS_GUARD_LAST_RUN: dict[tuple, float] = {}
-_RENTAL_EGRESS_GUARD_RENTED = RentalEgressGuardCheck(rented_only=True, last_run=_RENTAL_EGRESS_GUARD_LAST_RUN)
-_RENTAL_EGRESS_GUARD_IDLE = RentalEgressGuardCheck(last_run=_RENTAL_EGRESS_GUARD_LAST_RUN)
-# DAH-6855: the idle read of an executor that applies the rules itself, in the run so a missing drop is its event
-_RENTAL_EGRESS_GUARD_IDLE_READ = RentalEgressGuardCheck(on_completion=False, last_run=_RENTAL_EGRESS_GUARD_LAST_RUN)
+# DAH-6855: and the confirmed misses, so the error stands whichever position reads the node next
+_RENTAL_EGRESS_GUARD_MISSING: dict[tuple, dict] = {}
+_RENTAL_EGRESS_GUARD_STATE = {"last_run": _RENTAL_EGRESS_GUARD_LAST_RUN, "missing": _RENTAL_EGRESS_GUARD_MISSING}
+_RENTAL_EGRESS_GUARD_RENTED = RentalEgressGuardCheck(rented_only=True, **_RENTAL_EGRESS_GUARD_STATE)
+# the fallback write when the pipeline ends before the in-run one
+_RENTAL_EGRESS_GUARD_IDLE = RentalEgressGuardCheck(**_RENTAL_EGRESS_GUARD_STATE)
+# DAH-6855: the idle read (an executor that applies the rules itself) or write (an older one), in the run so a
+# missing drop is its event
+_RENTAL_EGRESS_GUARD_IDLE_READ = RentalEgressGuardCheck(on_completion=False, **_RENTAL_EGRESS_GUARD_STATE)
 
 # DAH-2805: same reason — the download-temporary sweep inside this check carries its own per-executor
 # cadence, and a fresh instance every cycle would sweep every cycle.

@@ -10,8 +10,8 @@ returns an object with ``exit_status``, ``stdout`` and ``stderr``.
 Builds drop egress to blocked ranges through host DOCKER-USER rules. These rules use the host's own iptables in the
 host's namespaces (``nsenter -t 1 -m -n -r``), so they need no image and no registry. The shell, lock and time bound
 are the executor's: only iptables runs in the host root, which may have no ``/bin/sh`` or ``timeout``. Traffic
-entering from the ``lium-rentals`` bridge, and from a running legacy rental still on another network (the default
-bridge; a running pod is never moved), to link-local 169.254/16 is dropped, except DNS (port 53), because a rental
+entering from the ``lium-rentals`` bridge or a per-pod ``lium-rentals-<pod>`` one, and from a running legacy
+rental still on another network (the default bridge; a running pod is never moved), to link-local 169.254/16 is dropped, except DNS (port 53), because a rental
 container's embedded resolver forwards from the container's network namespace and some hosts use a link-local
 resolver.
 
@@ -141,6 +141,25 @@ def legacy_network_ids(inspect_stdout: str) -> list[str]:
     for raw in (inspect_stdout or "").split():
         if _NETWORK_ID.fullmatch(raw) and raw not in ids:
             ids.append(raw)
+    return ids
+
+
+def is_rental_network(name: str) -> bool:
+    """The shared rental network, or a per-pod one (``lium-rentals-<pod>``)."""
+    return name == RENTAL_NETWORK_NAME or name.startswith(f"{RENTAL_NETWORK_NAME}-")
+
+
+def pod_rental_networks(result) -> list[str]:
+    """IDs of the per-pod rental networks from ``docker network ls`` ("<id> <name>" per line); failure is unknown."""
+    if result.exit_status != 0:
+        raise InventoryUnknown(error_of(result) or "docker network ls failed")
+    ids: list[str] = []
+    for line in (result.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not _NETWORK_ID.fullmatch(parts[0]):
+            raise InventoryUnknown(f"unreadable network ls: {line.strip()[:100]}")
+        if parts[1] != RENTAL_NETWORK_NAME and is_rental_network(parts[1]) and parts[0] not in ids:
+            ids.append(parts[0])
     return ids
 
 
@@ -291,34 +310,41 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
 
 
 async def inventory(run: Runner) -> tuple[str | None, list[str]]:
-    """(rental bridge, legacy rentals' bridges) as Docker shows them host-wide; InventoryUnknown when it cannot say."""
+    """(rental bridge, the other rental bridges) as Docker shows them host-wide; InventoryUnknown when it cannot say.
+    The others are those of the per-pod rental networks (``is_rental_network``), listed as soon as they exist so
+    their rules can precede their container, and those of running pods still on a pre-rental network. Every
+    command ``exec``s Docker, so a timeout's kill reaches the CLI itself and no stalled child holds the output."""
     bridge = network_inventory(
         await run(
-            f"/usr/bin/docker network inspect {RENTAL_NETWORK_NAME} "
+            f"exec /usr/bin/docker network inspect {RENTAL_NETWORK_NAME} "
             f"-f '{{{{.Id}}}} {{{{index .Options \"{BRIDGE_NAME_OPTION}\"}}}}'"
         )
     )
-    legacy: list[str] = []
+    network_ids = pod_rental_networks(await run("exec /usr/bin/docker network ls --no-trunc --format '{{.ID}} {{.Name}}'"))
     # host-wide, never one registration's rental: every miner reporting this host must reconcile the same set,
     # or an idle registration would drop the rules of another registration's legacy pod
-    names = rental_containers(await run("/usr/bin/docker ps --format '{{.Names}}'"))
+    names = rental_containers(await run("exec /usr/bin/docker ps --format '{{.Names}}'"))
     if names:
         # running pods created before the rental network stay on their own network until they stop
-        network_ids = pod_inventory(
+        for network_id in pod_inventory(
             await run(
-                "/usr/bin/docker inspect -f '{{if .State.Running}}{{range $k, $v := .NetworkSettings.Networks}}"
+                "exec /usr/bin/docker inspect -f '{{if .State.Running}}{{range $k, $v := .NetworkSettings.Networks}}"
                 f"{{{{if ne $k \"{RENTAL_NETWORK_NAME}\"}}}}{{{{$v.NetworkID}}}} {{{{end}}}}{{{{end}}}}{{{{end}}}}' "
                 f"{' '.join(shlex.quote(name) for name in names)}"
             )
-        )
-        if network_ids:
-            legacy = legacy_bridge_inventory(
-                await run(
-                    "/usr/bin/docker network inspect "
-                    f"-f '{{{{.Id}}}} {{{{.Driver}}}} {{{{index .Options \"{BRIDGE_NAME_OPTION}\"}}}}' "
-                    f"{' '.join(network_ids)}"
-                )
+        ):
+            # `docker inspect` gives full IDs, as `network ls --no-trunc` does
+            if network_id not in network_ids:
+                network_ids.append(network_id)
+    legacy: list[str] = []
+    if network_ids:
+        legacy = legacy_bridge_inventory(
+            await run(
+                "exec /usr/bin/docker network inspect "
+                f"-f '{{{{.Id}}}} {{{{.Driver}}}} {{{{index .Options \"{BRIDGE_NAME_OPTION}\"}}}}' "
+                f"{' '.join(network_ids)}"
             )
+        )
     return bridge, legacy
 
 
@@ -345,6 +371,15 @@ async def verify_rules(run: Runner) -> tuple[dict | None, str | None]:
         return None, error
     bridges = list(dict.fromkeys(([bridge] if bridge else []) + legacy))
     return {"bridge": bridge, "legacy_bridges": legacy, "missing": missing_rules(result.stdout, bridges)}, None
+
+
+async def bridge_guarded(run: Runner, bridge: str) -> bool | None:
+    """Whether the chain in force drops ``bridge``'s link-local egress: read only, no inventory. None when the rules
+    cannot be read (no DOCKER-USER chain included): the caller fails open, as the guard does."""
+    result = await run(_helper(link_local_read_script(), locked=False))
+    if error_of(result) is not None:
+        return None
+    return not missing_rules(result.stdout, [bridge])
 
 
 def error_of(result) -> str | None:
