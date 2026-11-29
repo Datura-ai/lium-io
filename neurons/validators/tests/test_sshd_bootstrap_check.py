@@ -7,7 +7,7 @@ import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 
 from core.config import settings
-from services.docker_service import DockerService, SshdBootstrapFailed
+from services.docker_service import DockerService, SshdBootstrapFailed, is_host_fault_create_failure
 from services.redis_service import (
     SSHD_BOOTSTRAP_FAILED_TTL_SECONDS,
     sshd_bootstrap_failed_key,
@@ -503,7 +503,11 @@ async def test_a_failed_script_copy_keeps_the_transport_error_in_the_create_fail
         "services.docker_service.exec_logged_rental_docker_sdk_operation",
         AsyncMock(side_effect=ConnectionResetError("SSH transport closed by the peer")),
     ):
-        with pytest.raises(SshdBootstrapFailed, match="copied into the container: SSH transport closed by the peer"):
+        with pytest.raises(
+            SshdBootstrapFailed, match="copied into the container: SSH transport closed by the peer"
+        ) as raised:
             await service.install_open_ssh_server_and_start_ssh_service_with_rental_docker(
                 Mock(), container_name="pod_x", log_tag="t", log_extra={}, fail_unless_image_lacks_sshd=True
             )
+    # second review: the typed drop stays the cause, so the create is a host fault as for a drop during the run
+    assert is_host_fault_create_failure("ssh_bootstrap", raised.value)

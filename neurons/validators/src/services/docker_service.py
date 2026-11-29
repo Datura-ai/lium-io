@@ -7948,9 +7948,10 @@ class DockerService:
         # raise_if_container_gone: the create path wants the ContainerGoneBeforeExec (with the
         # State it carries) rather than a False it never read; the start path keeps its
         # "did not complete cleanly" warning for every failure of the first exec.
-        def failed(reason: str, output: str = "") -> bool:
+        def failed(reason: str, output: str = "", cause: BaseException | None = None) -> bool:
             if fail_unless_image_lacks_sshd and SSHD_NO_PACKAGE_MANAGER_MARKER not in output:
-                raise SshdBootstrapFailed(f"SSH setup in the container failed: {reason}")
+                # chained, so a dropped transport still classes the create as a host fault (is_host_fault_create_failure)
+                raise SshdBootstrapFailed(f"SSH setup in the container failed: {reason}") from cause
             return False
 
         local_script_path = self._ssh_bootstrap_script_path()
@@ -7972,7 +7973,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return failed(f"the SSH bootstrap script could not be read: {exc}")
+            return failed(f"the SSH bootstrap script could not be read: {exc}", cause=exc)
 
         # both execs may run twice after a dropped SSH transport: the copy overwrites the file,
         # the script ends with sshd listening on its port whichever run got there first
@@ -8021,7 +8022,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return failed(f"the SSH bootstrap script could not be copied into the container: {exc}")
+            return failed(f"the SSH bootstrap script could not be copied into the container: {exc}", cause=exc)
 
         if create_result.exit_status != 0:
             if raise_if_container_gone:
