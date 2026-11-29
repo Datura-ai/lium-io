@@ -859,8 +859,14 @@ class RentalDockerSdkClient:
         return str(info.get("Image") or "")
 
     async def ensure_rental_network(self, name: str) -> str | None:
-        """The rental network exists as `_ensure_rental_network_sync` makes it; its host bridge interface."""
-        network = await _in_docker_thread(self._ensure_rental_network_sync, name)
+        """The rental network exists as `_ensure_rental_network_sync` makes it; its host bridge interface.
+
+        Runs before run_container, so it gets run_container's one re-open on a dropped SSH transport: inspect,
+        create and re-inspect are safe to run twice (a create that landed conflicts and is inspected)."""
+        network = await self._retry_once_on_transport_drop(
+            operation="ensure rental network",
+            attempt=lambda: _in_docker_thread(self._ensure_rental_network_sync, name),
+        )
         options = network.get("Options") or {}
         return rental_bridge(f"{network.get('Id') or ''} {options.get(BRIDGE_NAME_OPTION) or ''}")
 

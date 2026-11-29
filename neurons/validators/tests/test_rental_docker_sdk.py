@@ -6,7 +6,7 @@ import socket
 import struct
 import subprocess
 import threading
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from docker import auth as docker_auth
@@ -699,6 +699,33 @@ async def test_ensure_rental_network_creates_it_and_names_its_bridge(bridge_opti
 
     assert await RentalDockerSdkClient(api_client).ensure_rental_network(RENTAL_NETWORK_NAME) == bridge
     assert api_client.events == ["inspect_network", "create_network", "inspect_network"]
+
+
+@pytest.mark.asyncio
+async def test_ensure_rental_network_reopens_once_after_the_first_inspect_drops():
+    # PR review (DAH-6855): it runs before run_container, so a dropped SSH channel on its first inspect failed the
+    # create that run_container's own one re-open would have recovered
+    api_client = FakeApiClient()
+    api_client.networks[RENTAL_NETWORK_NAME] = {
+        **_bridge_network({RENTAL_NETWORK_ICC_OPTION: "false"}),
+        "Id": "0123456789abcdef" * 4,
+    }
+    inspect = api_client.inspect_network
+
+    def inspect_network(net_id, **kwargs):
+        if api_client.events.count("inspect_network") == 0:
+            api_client.events.append("inspect_network")
+            raise EOFError()
+        return inspect(net_id, **kwargs)
+
+    api_client.inspect_network = inspect_network
+    client = RentalDockerSdkClient(api_client)
+    client._reopen_transport = AsyncMock(return_value=True)
+
+    assert await client.ensure_rental_network(RENTAL_NETWORK_NAME) == "br-0123456789ab"
+    assert api_client.events == ["inspect_network", "inspect_network"]
+    client._reopen_transport.assert_awaited_once()
+    assert api_client.created_networks == []
 
 
 @pytest.mark.asyncio
