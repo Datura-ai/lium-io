@@ -11,11 +11,11 @@ A Docker that does not answer is "unknown" and never counts toward a restart. A 
 counted failures past the container's start period, as the healthcheck did (~2.5 min). Only one restart runs at a time,
 and the node is probed once more right before acting, so an API that recovered meanwhile is never restarted.
 
-A failed probe counts only after this monitor has seen the API answer on the same path, since its own start or the last
-restart. A path that never answered proves nothing about the API: a host firewall or network that blocks the monitor
-from the executor's address while the validator reaches the node restarted a live executor every hour, killing its
-rentals (node 8e3437c7, 27-29 Nov). After a restart the watcher waits for an answer before it can restart again, so a
-restart that did not bring the API back is never repeated.
+A failed probe counts only after this monitor has seen the API answer since the container's current start (Docker's
+State.StartedAt). A path that never answered proves nothing about the API: a host firewall or network that blocks the
+monitor from the executor's address while the validator reaches the node restarted a live executor every hour, killing
+its rentals (node 8e3437c7, 27-29 Nov). Any restart (this watcher's, acknowledged by Docker or not, the restart policy's
+or the provider's) moves StartedAt past the last answer, so a restart that did not bring the API back is never repeated.
 """
 
 import socket
@@ -109,7 +109,7 @@ class ExecutorApiWatcher:
         self.project: str | None = None
         self.target: Target | None = None
         self.failures = 0
-        self.answered = False  # the API answered this monitor since its start or the last restart
+        self.last_answer_at = 0.0  # wall clock of the API's last answer to this monitor
         self.restarting = False
         self.legacy_autoheal_gone = False
         self.answers = 0
@@ -151,7 +151,7 @@ class ExecutorApiWatcher:
     def _healthy(self) -> None:
         self.answers += 1  # a restart decided before this answer is void
         self.failures = 0
-        self.answered = True
+        self.last_answer_at = self.wall_clock()
 
     def tick(self) -> str | None:
         """One probe. Returns "restart" when it started a restart, else None."""
@@ -177,10 +177,12 @@ class ExecutorApiWatcher:
             self.failures = 0
             return None
         self.failures += 1
-        if self.failures == FAILURES_BEFORE_RESTART and not self.answered:
-            withheld = f"{current.name}: {self._url(current)} never answered this monitor"
+        # an answer before the current start belongs to an earlier run: it says nothing about this one
+        answered = self.last_answer_at > current.started_at
+        if self.failures == FAILURES_BEFORE_RESTART and not answered:
+            withheld = f"{current.name}: {self._url(current)} has not answered this monitor since the container started"
             self.report("executor_api_restart_withheld", withheld)
-        if self.failures < FAILURES_BEFORE_RESTART or self.restarting or not self.answered:
+        if self.failures < FAILURES_BEFORE_RESTART or self.restarting or not answered:
             return None
         # the worker's own probe right before it calls Docker is the last look: a second one here only cost another
         # probe timeout before the restart (review 6058311232)
@@ -197,7 +199,6 @@ class ExecutorApiWatcher:
                 self.report("executor_api_restart_skipped", f"{target.name}: the API answered again")
                 return
             container.restart(timeout=RESTART_STOP_TIMEOUT_S)
-            self.answered = False  # the next restart needs an answer first: one that did not help is not repeated
             self.report("executor_api_restart", f"{target.name}: API did not answer for {self.failures} probes")
         except Exception as ex:
             self.report("executor_api_restart_failed", f"{target.name}: {ex}")

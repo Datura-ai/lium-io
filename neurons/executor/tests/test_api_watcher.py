@@ -24,9 +24,16 @@ class FakeExecutor:
             "NetworkSettings": {"Networks": {"executor_default": {"IPAddress": ip}}},
         }
         self.restarts = 0
+        self.clock = None  # the harness's wall clock: a restart moves StartedAt to it, as Docker does
+        self.ack_fails = False  # Docker applies the restart but the call times out before acknowledging it
 
     def restart(self, timeout):
         self.restarts += 1
+        if self.clock:
+            started = datetime.fromtimestamp(self.clock(), timezone.utc)
+            self.attrs["State"]["StartedAt"] = started.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        if self.ack_fails:
+            raise TimeoutError("docker applied the restart but did not answer in time")
 
 
 class FakeContainers:
@@ -73,6 +80,7 @@ class Harness:
         self.containers = FakeContainers(self.executor)
         self.answers = []  # ALIVE/DOWN per probe, the last one repeats
         self.now = STARTED_EPOCH + 3600
+        self.executor.clock = lambda: self.now
         self.reports = []
         self.watcher = ExecutorApiWatcher(
             type("Client", (), {"containers": self.containers})(),
@@ -184,7 +192,6 @@ def test_a_restart_that_did_not_bring_the_api_back_is_not_repeated():
 
     h.ticks(5)
     assert h.executor.restarts == 1
-    h.now += 3600  # past the new container's start period
     h.ticks(24 * 120)
     assert h.executor.restarts == 1
 
@@ -193,6 +200,21 @@ def test_a_restart_that_did_not_bring_the_api_back_is_not_repeated():
     h.ticks(5)
     assert h.executor.restarts == 2
 
+
+def test_a_restart_docker_applied_without_acknowledging_it_is_not_repeated():
+    """Review 6101858341: Docker applied each restart but timed out before acknowledging it, and the watcher, which
+    cleared its last answer only on an acknowledged restart, restarted the silent API five times in 960 s."""
+    h = Harness()
+    h.executor.ack_fails = True
+    h.answered()
+    h.answers = [DOWN]
+
+    h.ticks(5)
+    assert h.executor.restarts == 1
+    assert h.reports == ["executor_api_restart_failed"]
+    h.ticks(960 // 30)
+
+    assert h.executor.restarts == 1
 
 def test_one_restart_at_a_time():
     h = Harness()
