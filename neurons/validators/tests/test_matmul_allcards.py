@@ -305,18 +305,14 @@ async def test_the_wall_clock_is_the_wave_bound_times_the_waves(svc, monkeypatch
 @pytest.mark.parametrize(
     ("model", "cards", "elapsed", "over"),
     [
-        # B300 runs ~84.5 s for its sized work: the slowest honest pass seen (89.98 s) no longer sits on a 90 s line
         ("NVIDIA B300 SXM6 AC", 8, 89.98, False),
         ("NVIDIA B300 SXM6 AC", 8, 2 * 84.5, True),  # half the cards, two runs each
         ("NVIDIA B300 SXM6 AC", 12, 2 * 89.98, False),  # two waves
-        # H200 runs ~29 s: the claim served by half its cards (~58 s) was inside 90 s and is now over
         ("NVIDIA H200", 8, 34.0, False),
         ("NVIDIA H200", 8, 2 * 28.8, True),
-        # H100 runs ~22.9 s (median) with honest passes up to ~42.6 s: its rate covers the slowest one, and the
-        # claim served by half its cards (2 x the median) is over
         ("NVIDIA H100 80GB HBM3", 8, 42.6, False),
         ("NVIDIA H100 80GB HBM3", 8, 2 * 22.9, True),
-        # a model with no shadow run (H100 PCIe) is bounded by the slowest calibrated rate x its own sized work, not 90 s
+        # an uncalibrated model is bounded by the slowest calibrated rate x its own sized work
         ("NVIDIA H100 PCIe", 8, 900.0, False),
         ("NVIDIA H100 PCIe", 8, 1000.0, True),
     ],
@@ -393,7 +389,7 @@ async def test_a_hung_card_costs_at_most_a_run_and_its_retry_at_the_fixed_timeou
 @pytest.mark.parametrize(
     ("reported", "canonical"),
     [
-        # the names the shadow data holds, as the driver reports them, reach their model's rate
+        # names as the driver reports them reach their model's rate
         ("NVIDIA H100 80GB HBM3", "NVIDIA H100 80GB HBM3"),
         ("Tesla V100-SXM2-32GB", "NVIDIA Tesla V100 Tensor Core GPU"),
         ("NVIDIA A100-SXM4-80GB", "NVIDIA A100-SXM4-80GB"),
