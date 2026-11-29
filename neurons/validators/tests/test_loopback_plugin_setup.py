@@ -111,7 +111,8 @@ generation = state["generation"]
 
 def plugin():
     data_dir = "/srv" + str(root) + "/vloopback-" + generation
-    if state.get("root_mismatch"):
+    # root_mismatch_installed: the plugin found installed was set up under an earlier data root; a reinstall fixes it
+    if state.get("root_mismatch") or state.get("root_mismatch_installed"):
         data_dir += "-wrong"
     env = ["DATA_DIR=" + data_dir, "STATE_DIR=/srv/run/docker-volume-loopback-" + generation]
     if state.get("duplicate_env"):
@@ -129,6 +130,7 @@ if action == "install":
     hold(state.get("install_delay", 0))
     state["installed"] = True
     state["enabled"] = False
+    state.pop("root_mismatch_installed", None)
     folder = root / "plugins" / plugin_id
     folder.mkdir(exist_ok=True)
     (folder / "config.json").write_text(json.dumps({
@@ -554,6 +556,51 @@ def test_setup_keeps_an_earlier_v3_build_that_still_owns_volumes(tmp_path: Path)
     assert not (tmp_path / "probe-ok").exists()
 
 
+def test_setup_replaces_a_v3_plugin_installed_under_an_earlier_data_root_that_owns_no_volumes(tmp_path: Path) -> None:
+    # Arrange: this build, installed before Docker's data root moved: every setup refused its directories (29 Nov,
+    # 2 prod hosts on v2 every create)
+    arguments = _setup_arguments(
+        tmp_path, {"installed": True, "enabled": True, "root_mismatch_installed": True, "marker_before": "old"}
+    )
+
+    # Act
+    result = _run_on_a_virtual_clock(arguments)
+
+    # Assert: removed, installed again for this root, verified and probed
+    assert result.returncode == 0, result.stderr
+    plugin_actions = [call[1] for call in _plugin_calls(tmp_path)]
+    assert plugin_actions.index("disable") < plugin_actions.index("rm") < plugin_actions.index("install")
+    assert (tmp_path / "probe-ok").read_text() == _probe_proof(tmp_path)
+
+
+def test_setup_keeps_a_v3_plugin_of_an_earlier_data_root_that_still_owns_volumes(tmp_path: Path) -> None:
+    # Arrange: a rental volume still lives on it
+    arguments = _setup_arguments(
+        tmp_path,
+        {"installed": True, "enabled": True, "root_mismatch_installed": True, "volume_drivers": ["vloopback:v3"]},
+    )
+
+    # Act
+    result = _run_on_a_virtual_clock(arguments)
+
+    # Assert: nothing is disabled, removed or installed; new volumes fall back until it drains
+    assert result.returncode == 1
+    assert "still owns volumes" in result.stderr
+    assert [call[1] for call in _plugin_calls(tmp_path)] == ["inspect"]
+
+
+def test_v2_setup_never_replaces_a_plugin_of_an_earlier_data_root(tmp_path: Path) -> None:
+    arguments = _setup_arguments(
+        tmp_path, {"installed": True, "enabled": True, "root_mismatch_installed": True}, "vloopback:v2"
+    )
+
+    result = _run_on_a_virtual_clock(arguments)
+
+    assert result.returncode == 1
+    assert "do not match this Docker data root" in result.stderr
+    assert [call[1] for call in _plugin_calls(tmp_path)] == ["inspect"]
+
+
 def test_v2_setup_never_replaces_a_plugin_of_another_build(tmp_path: Path) -> None:
     # Arrange
     arguments = _setup_arguments(
@@ -877,6 +924,24 @@ def test_setup_cut_short_by_the_validators_deadline_says_so_on_stderr(tmp_path: 
     assert "setup cut short by the validator's deadline during docker run --rm" in stderr
     assert not (tmp_path / "probe-ok").exists()
 
+
+
+def test_an_unexpected_error_names_the_step_it_stopped_in_and_nothing_it_read(tmp_path: Path) -> None:
+    # Arrange: the saved config cannot be read as a file (29 Nov a prod host said only "PermissionError"); a
+    # directory fails for root too
+    arguments = _setup_arguments(tmp_path, {"installed": True, "enabled": True})
+    config = tmp_path / "plugins" / ("a" * 64) / "config.json"
+    config.unlink()
+    config.mkdir()
+
+    # Act
+    result = _run_on_a_virtual_clock(arguments)
+
+    # Assert
+    assert result.returncode == 1
+    assert result.stderr.strip() == (
+        "plugin verification failed during the read of the plugin's saved config: IsADirectoryError"
+    )
 
 
 def test_setup_cut_short_while_reading_the_plugins_saved_config_names_that_read(tmp_path: Path) -> None:

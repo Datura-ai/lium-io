@@ -285,11 +285,17 @@ def remove_plugin_of_another_build(plugin):
     if leftovers:
         raise RuntimeError("an earlier probe left " + ", ".join(leftovers))
     if volumes_on_plugin(plugin):
-        raise RuntimeError("an earlier build of the plugin still owns volumes")
+        raise RuntimeError("an earlier installation of the plugin still owns volumes")
     if plugin["Enabled"]:
         disable_plugin(plugin["Id"])
     if call("rm", plugin["Id"]).returncode:
         raise RuntimeError("the earlier build of the plugin could not be removed")
+
+def dirs_match(plugin):
+    # the plugin keeps its volumes in exactly this root's data and state directories
+    env = plugin.get("Settings", {}).get("Env", [])
+    return all([entry for entry in env if entry.startswith(name + "=")] == [name + "=" + value]
+               for name, value in (("DATA_DIR", data_dir), ("STATE_DIR", state_dir)))
 
 def probe_proof():
     # what a passed probe proved: this build, this installation of it, mounting in this data directory
@@ -327,9 +333,12 @@ try:
         plugin = inspect()
         if probe_image and os.path.exists(marker_path) and (plugin is None or read_probe_marker() != probe_proof()):
             os.remove(marker_path)
-        if plugin is not None and probe_image and read_saved_config(plugin["Id"]).get("Manifest") != digest:
-            # an earlier pinned build under this alias (lium7 once lium8 is pinned) is replaced once
-            # no volume uses it, else every setup refuses its manifest and the host never moves on
+        if plugin is not None and probe_image and (
+            read_saved_config(plugin["Id"]).get("Manifest") != digest or not dirs_match(plugin)
+        ):
+            # an earlier pinned build under this alias (lium7 once lium8 is pinned), or one installed before
+            # Docker's data root moved, is replaced once no volume uses it, else every setup refuses it and
+            # the host never moves on
             remove_plugin_of_another_build(plugin)
             plugin = None
         if plugin is None:
@@ -344,10 +353,8 @@ try:
         saved = read_saved_config(plugin_id)
         if saved.get("Manifest") != digest or saved.get("plugin", {}).get("Id") != plugin_id:
             raise RuntimeError("downloaded manifest does not match the pinned digest")
-        env = plugin.get("Settings", {}).get("Env", [])
-        for name, value in (("DATA_DIR", data_dir), ("STATE_DIR", state_dir)):
-            if [entry for entry in env if entry.startswith(name + "=")] != [name + "=" + value]:
-                raise RuntimeError("data/state directories do not match this Docker data root")
+        if not dirs_match(plugin):
+            raise RuntimeError("data/state directories do not match this Docker data root")
         enabled = None
         if not plugin["Enabled"]:
             if probe_image and seconds_before_probe_reserve() <= 0:
@@ -379,7 +386,8 @@ except Exception as error:
     if isinstance(error, RuntimeError):
         print(str(error), file=sys.stderr)
     else:
-        print("plugin verification failed: " + type(error).__name__, file=sys.stderr)
+        # the step, never the error's text (a path or a daemon reply): without it a PermissionError names nothing
+        print("plugin verification failed during " + step + ": " + type(error).__name__, file=sys.stderr)
     sys.exit(1)
 '''
 
