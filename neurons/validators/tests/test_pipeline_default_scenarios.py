@@ -221,7 +221,9 @@ class DummyRedisService:
 class DummyValidationService:
     """Mock validation service for GPU capability checks."""
 
-    async def validate_gpu_model_and_process_job(self, *, ssh_client, executor_info, default_extra, machine_spec):
+    async def validate_gpu_model_and_process_job(
+        self, *, ssh_client, executor_info, default_extra, machine_spec, seconds_left=None
+    ):
         return ValidationResult(
             success=True,
             expected_uuid="test-uuid-123",

@@ -49,6 +49,7 @@ class DummyValidationService:
         executor_info,
         default_extra,
         machine_spec,
+        seconds_left=None,
     ):
         """Mock method that mimics the real validation service."""
         # Store the call parameters so we can verify them in tests

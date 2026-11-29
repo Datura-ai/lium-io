@@ -46,6 +46,7 @@ from .gpu_model_truth import (
     reported_gpu_model,
 )
 from .sshd_bootstrap import remove_lium_fillers
+from .task_time import task_seconds_left
 
 if TYPE_CHECKING:
     from services.matrix_validation_service import AllCardsProbe
@@ -128,6 +129,9 @@ def _all_cards_no_verdict(probe: AllCardsProbe) -> bool:
     # a card that timed out again on the probe's retry (`timeout_after_retry`) is a verdict and fails the recheck
     if not probe.per_card:
         # not probed (no card details or size, our own cipher failed): no card was run, inconclusive as before
+        return True
+    if probe.out_of_task_time:
+        # our task time set the deadline and ran out: says nothing about the cards (DAH-7388 review)
         return True
     reasons = [c.get("reason") or "" for c in probe.per_card if not c.get("ok")]
     if not reasons:
@@ -256,7 +260,7 @@ class PostRentalGpuRecheckCheck:
         """The all-cards matmul and the kernel-fault probe, whatever their own flags say."""
         failures: list[str] = []
         all_cards_probe = await ctx.services.validation.probe_all_claimed_cards(
-            ctx.ssh, ctx.executor, ctx.default_extra, ctx.state.specs or {}
+            ctx.ssh, ctx.executor, ctx.default_extra, ctx.state.specs or {}, seconds_left=task_seconds_left(ctx)
         )
         # None: one card (the capability matmul covers it); an unsized multi-card claim is a failed probe
         what["all_cards_matmul"] = (

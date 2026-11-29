@@ -374,6 +374,85 @@ async def test_each_cards_transport_deadline_is_its_waves_allowance(svc, monkeyp
     assert probe.passed is True
 
 
+def _recording(ssh, monkeypatch):
+    # the per-card deadlines each matmul run was given, in order; a hung card uses up its whole deadline on the
+    # validator's clock (one hung card per run here, so the clock moves once per run)
+    deadlines = []
+    clock = [0.0]
+    monkeypatch.setattr(mvs.time, "monotonic", lambda: clock[0])
+    real_run = ssh.run
+
+    async def run(cmd, *args, timeout=None, **kwargs):
+        if "CUDA_VISIBLE_DEVICES=" in cmd:
+            deadlines.append(timeout)
+        try:
+            return await real_run(cmd, *args, timeout=timeout, **kwargs)
+        except TimeoutError:
+            clock[0] += timeout
+            raise
+
+    return SimpleNamespace(run=run), deadlines
+
+
+@pytest.mark.asyncio
+async def test_a_hung_card_under_the_work_limit_fails_as_timeout_after_retry(svc, monkeypatch):
+    # plenty of task time: the card's own work limit sets the deadline, so a hung card is the card's doing
+    _flags(monkeypatch, enforce=True)
+    scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
+    ssh, deadlines = _recording(scripted, monkeypatch)
+    model = "NVIDIA H100 PCIe"
+
+    result = await svc.validate_gpu_model_and_process_job(
+        ssh_client=ssh, executor_info=_executor(), default_extra={}, machine_spec=_spec(8, model), seconds_left=10_000
+    )
+
+    work = max(mvs.MATRIX_VERIFY_TIMEOUT_SECONDS, mvs.allcards_wall_clock_seconds(model, mvs.matmul_probe_vram_mb(model)))
+    assert set(deadlines) == {work}
+    assert "1/8 card(s) failed" in result.error_message
+    assert result.validator_error is False
+
+
+@pytest.mark.asyncio
+async def test_a_deadline_set_by_task_time_fails_as_our_budget_and_both_runs_fit_it(svc, monkeypatch):
+    # an uncalibrated model's work limit is longer than the task has left: the task time sets the deadline,
+    # both runs fit inside it, and a hung card is our budget running out, never the card's timeout
+    _flags(monkeypatch, enforce=True)
+    scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
+    ssh, deadlines = _recording(scripted, monkeypatch)
+    model = "NVIDIA H100 PCIe"
+    seconds_left = 600.0
+    assert mvs.allcards_wall_clock_seconds(model, mvs.matmul_probe_vram_mb(model)) > seconds_left
+
+    probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8, model), seconds_left=seconds_left)
+
+    first, retry = deadlines[0], deadlines[8]
+    assert first + retry <= seconds_left - mvs.MATRIX_VERIFY_TIMEOUT_SECONDS
+    assert probe.out_of_task_time is True
+    assert probe.per_card[0]["reason"] == mvs.ALLCARDS_TASK_TIME_REASON
+    assert probe.failure_reason.startswith(f"not probed: {mvs.ALLCARDS_TASK_TIME_REASON}")
+
+    scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
+    result = await svc.validate_gpu_model_and_process_job(
+        ssh_client=scripted, executor_info=_executor(), default_extra={}, machine_spec=_spec(8, model),
+        seconds_left=seconds_left,
+    )
+    assert result.validator_error is True
+    assert result.all_cards_no_answer is False and result.all_cards_wrong_answer is False
+
+
+@pytest.mark.asyncio
+async def test_no_task_time_left_runs_no_card_and_is_our_budget(svc, monkeypatch):
+    _flags(monkeypatch, enforce=True)
+    scripted, calls = _ssh_scripted({})
+
+    probe = await svc.probe_all_claimed_cards(
+        scripted, _executor(), {}, _spec(8), seconds_left=mvs.MATRIX_VERIFY_TIMEOUT_SECONDS
+    )
+
+    assert calls["matmuls"] == []
+    assert probe.passed is False and probe.out_of_task_time is True
+
+
 @pytest.mark.parametrize(
     ("reported", "canonical"),
     [

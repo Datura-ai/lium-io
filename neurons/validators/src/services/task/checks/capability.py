@@ -36,6 +36,7 @@ from .matmul_speed_log import log_matmul_speed
 from .rental_probe import has_standing_failure
 from .rental_owner import uuid_listed_under_another_miner, rental_of_this_node
 from .sshd_bootstrap import remove_lium_fillers
+from .task_time import task_seconds_left
 
 if TYPE_CHECKING:
     from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
@@ -177,6 +178,7 @@ class CapabilityCheck:
                     machine_spec=specs,
                     **({"probe_all_cards": False} if allcards_deferred else {}),
                     **sizing,
+                    seconds_left=task_seconds_left(ctx),
                 )
             except Exception as exc:
                 failure_reason = str(exc)
