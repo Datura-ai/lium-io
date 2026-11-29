@@ -14,7 +14,12 @@ import asyncssh
 from core.config import settings
 from core.utils import _m, get_extra_info
 from services import executor_payload
-from services.gpu_spec_table import matmul_proof_seconds_per_gb, name_reported_by_driver, matmul_probe_vram_mb
+from services.gpu_spec_table import (
+    MATMUL_PROOF_SECONDS_PER_GB,
+    matmul_proof_seconds_per_gb,
+    name_reported_by_driver,
+    matmul_probe_vram_mb,
+)
 
 logger = logging.getLogger(__name__)
 _rng = secrets.SystemRandom()
@@ -27,7 +32,8 @@ MATRIX_VERIFY_TIMEOUT_SECONDS = 120
 # DAH-2671 item 3: aggregate wall-clock (seconds) per wave of MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS cards for the
 # all-claimed-cards work-proof; a 9-14 card host runs in two waves (the gate below). Rationale: DAH-6576.
 # DAH-7388: a calibrated model's wave gets MARGIN x its measured time for the work it is sized to
-# (gpu_spec_table.MATMUL_PROOF_SECONDS_PER_GB); only an uncalibrated model keeps the fixed 90 s. The margin stays
+# (gpu_spec_table.MATMUL_PROOF_SECONDS_PER_GB); an uncalibrated model uses the slowest calibrated rate, with 90 s
+# only as its floor. The margin stays
 # under 2: a host running the claim on half the cards serialises two runs per card and takes twice as long.
 MATMUL_ALLCARDS_WALL_CLOCK_SECONDS = 90
 MATMUL_ALLCARDS_WALL_CLOCK_MARGIN = 1.5
@@ -248,11 +254,13 @@ def _not_probed(reason: str) -> AllCardsProbe:
 
 def allcards_wall_clock_seconds(gpu_model: str, sized_vram_mb: int) -> float:
     """Wall-clock bound for one wave of the all-cards work-proof: the time this model's card takes for the work it is
-    sized to, with the margin; the fixed bound for a model without a calibrated rate (DAH-7388)."""
+    sized to, with the margin (DAH-7388). A model without a calibrated rate gets the slowest calibrated rate, so its
+    bound still grows with its work; for it the fixed 90 s is only a floor."""
     rate = matmul_proof_seconds_per_gb(gpu_model)
-    if rate is None:
-        return MATMUL_ALLCARDS_WALL_CLOCK_SECONDS
-    return round(MATMUL_ALLCARDS_WALL_CLOCK_MARGIN * rate * sized_vram_mb / 1024, 1)
+    if rate is not None:
+        return round(MATMUL_ALLCARDS_WALL_CLOCK_MARGIN * rate * sized_vram_mb / 1024, 1)
+    slowest = max(MATMUL_PROOF_SECONDS_PER_GB.values())
+    return max(MATMUL_ALLCARDS_WALL_CLOCK_SECONDS, round(MATMUL_ALLCARDS_WALL_CLOCK_MARGIN * slowest * sized_vram_mb / 1024, 1))
 
 
 class ValidationService:

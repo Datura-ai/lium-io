@@ -288,8 +288,9 @@ async def test_a_single_card_host_is_proven_by_the_single_card_run(svc):
 @pytest.mark.parametrize(("cards", "threshold"), [(8, 90), (12, 180), (14, 180)])
 @pytest.mark.parametrize("over", [False, True])
 @pytest.mark.asyncio
-async def test_the_wall_clock_is_the_flat_90_s_per_wave(svc, monkeypatch, cards, threshold, over):
+async def test_the_wall_clock_is_the_wave_bound_times_the_waves(svc, monkeypatch, cards, threshold, over):
     _flags(monkeypatch, enforce=True)
+    monkeypatch.setattr(mvs, "allcards_wall_clock_seconds", lambda *_: 90)  # one wave's bound; its value is tested below
     # over: the first run and its retry are both over the limit
     elapsed = threshold + (1.0 if over else -1.0)
     ticks = iter([0.0, elapsed, 0.0, elapsed])
@@ -311,9 +312,9 @@ async def test_the_wall_clock_is_the_flat_90_s_per_wave(svc, monkeypatch, cards,
         # H200 runs ~29 s: the claim served by half its cards (~58 s) was inside 90 s and is now over
         ("NVIDIA H200", 8, 34.0, False),
         ("NVIDIA H200", 8, 2 * 28.8, True),
-        # an uncalibrated model keeps the fixed 90 s per wave
-        ("NVIDIA GeForce RTX 5080", 8, 89.0, False),
-        ("NVIDIA GeForce RTX 5080", 8, 91.0, True),
+        # an uncalibrated large-VRAM model is bounded by the slowest calibrated rate x its own sized work, not 90 s
+        ("NVIDIA H100 80GB HBM3", 8, 900.0, False),
+        ("NVIDIA H100 80GB HBM3", 8, 1000.0, True),
     ],
 )
 @pytest.mark.asyncio
@@ -326,6 +327,18 @@ async def test_the_wall_clock_follows_the_work_a_calibrated_model_is_sized_to(sv
 
     assert probe.over_wall_clock is over
     assert probe.passed is not over
+
+
+def test_an_uncalibrated_model_gets_the_slowest_rate_with_90_s_only_as_a_floor():
+    from services.gpu_spec_table import MATMUL_PROOF_SECONDS_PER_GB
+
+    slowest = max(MATMUL_PROOF_SECONDS_PER_GB.values())
+    h100 = "NVIDIA H100 80GB HBM3"
+    assert h100 not in MATMUL_PROOF_SECONDS_PER_GB
+    sized = mvs.matmul_probe_vram_mb(h100)
+    bound = mvs.allcards_wall_clock_seconds(h100, sized)
+    assert bound == round(mvs.MATMUL_ALLCARDS_WALL_CLOCK_MARGIN * slowest * sized / 1024, 1) > 90
+    assert mvs.allcards_wall_clock_seconds("NVIDIA GeForce RTX 5080", 1024) == mvs.MATMUL_ALLCARDS_WALL_CLOCK_SECONDS
 
 
 def test_every_calibrated_model_is_a_scored_model_with_a_work_proof_size():
@@ -467,6 +480,7 @@ async def test_a_wrong_answer_anywhere_fails_with_no_retry_even_beside_a_timeout
 @pytest.mark.asyncio
 async def test_the_retry_run_is_timed_on_its_own_against_the_same_wall_clock(svc, monkeypatch):
     _flags(monkeypatch, enforce=True)
+    monkeypatch.setattr(mvs, "allcards_wall_clock_seconds", lambda *_: 90)
     # first run 0 -> 130 s (timed out), retry 130 -> 221 s: 91 s, over the 90 s of one wave
     ticks = iter([0.0, 130.0, 130.0, 221.0])
     monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
@@ -483,6 +497,7 @@ async def test_a_run_over_the_wall_clock_with_every_card_right_is_run_again_and_
     svc, monkeypatch, retry_elapsed, passed
 ):
     _flags(monkeypatch, enforce=True)
+    monkeypatch.setattr(mvs, "allcards_wall_clock_seconds", lambda *_: 90)
     ticks = iter([0.0, 92.0, 0.0, retry_elapsed])
     monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
     ssh, calls = _ssh_scripted({0: [ANSWER, ANSWER]})

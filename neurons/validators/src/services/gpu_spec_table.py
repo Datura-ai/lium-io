@@ -369,7 +369,7 @@ def matmul_probe_vram_mb(model: str | None, reported_vram_mb: int | None = None)
 # canonical model: the work is sized from VRAM and runs at the card's FP64 rate, so it differs ~40x by model.
 # Median of honest passes on the prod validator, 27 Nov 14:07Z - 29 Nov 12:44Z (DAH-7388). Only models with
 # n >= 10 passes whose slowest pass stayed within MATMUL_ALLCARDS_WALL_CLOCK_MARGIN x the median are listed;
-# any other model keeps the fixed MATMUL_ALLCARDS_WALL_CLOCK_SECONDS per wave.
+# any other model is bounded with the slowest rate listed here (matrix_validation_service.allcards_wall_clock_seconds).
 MATMUL_PROOF_SECONDS_PER_GB: dict[str, float] = {
     "NVIDIA B300 SXM6 AC": 0.326,  # n=242, max 1.06x median
     "NVIDIA GeForce GTX 1660 Ti": 5.934,  # n=182, max 1.05x median
