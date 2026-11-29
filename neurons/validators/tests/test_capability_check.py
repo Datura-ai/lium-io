@@ -132,3 +132,23 @@ async def test_capability_check(
         assert validation_service.called_with["executor_info"] == ctx.executor
 
 
+class _OutOfTaskTimeService(DummyValidationService):
+    async def validate_gpu_model_and_process_job(self, **kwargs):
+        return ValidationResult(success=False, error_message="all cards: not probed", all_cards_out_of_task_time=True)
+
+
+@pytest.mark.asyncio
+async def test_all_cards_cut_by_our_task_time_is_no_pass_and_keeps_the_stored_listing(context_factory):
+    from neurons.validators.src.services.task.availability import REASONS_THAT_KEEP_STORED, run_availability_errors
+
+    services = build_services(validation=_OutOfTaskTimeService(success=False))
+    for _ in range(3):  # repeated cycles never pass
+        ctx = context_factory(services=services, config=build_context_config(), state=build_state(specs={"gpu": {"count": 8}}))
+        result = await CapabilityCheck().run(ctx)
+        assert result.passed is False
+        assert result.event.reason_code == Msg.ALLCARDS_NOT_RUN_ON_VALIDATOR.reason
+        assert result.updates["score"] == 0.0 and result.updates["job_score"] == 0.0
+        assert result.event.reason_code in REASONS_THAT_KEEP_STORED
+        assert run_availability_errors(False, [result.event]) is None
+
+

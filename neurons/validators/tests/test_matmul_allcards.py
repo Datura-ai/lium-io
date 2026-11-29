@@ -12,6 +12,7 @@ own challenge, pinned with CUDA_VISIBLE_DEVICES=<card UUID>, timed in aggregate 
 """
 import re
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -434,10 +435,11 @@ async def test_a_deadline_set_by_task_time_fails_as_our_budget_and_both_runs_fit
 
 
 @pytest.mark.asyncio
-async def test_a_node_whose_only_failure_is_our_task_time_does_not_fail_under_enforcement(svc, monkeypatch):
-    # inconclusive, never a failure of the node: the single-card run decides this cycle, and the next cycle
-    # runs the all-cards proof again
+async def test_a_node_whose_only_failure_is_our_task_time_gets_no_verdict_under_enforcement(svc, monkeypatch, caplog):
+    # no pass and no fail: the single-card run never stands in for the proof, the result says our task time cut
+    # it, a per-node line is logged, and the next cycle runs the proof again
     _flags(monkeypatch, enforce=True)
+    caplog.set_level(logging.WARNING, logger=mvs.logger.name)
     scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
     single_card_runs = []
 
@@ -454,8 +456,11 @@ async def test_a_node_whose_only_failure_is_our_task_time_does_not_fail_under_en
         ssh_client=ssh, executor_info=_executor(), default_extra={}, machine_spec=_spec(8, model), seconds_left=600.0
     )
 
-    assert single_card_runs
-    assert result.success is True
+    assert single_card_runs == []
+    assert result.success is False
+    assert result.all_cards_out_of_task_time is True
+    assert result.all_cards_no_answer is False
+    assert any(mvs.ALLCARDS_TASK_TIME_LOG in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio

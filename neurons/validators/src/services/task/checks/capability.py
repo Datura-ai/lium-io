@@ -248,6 +248,13 @@ class CapabilityCheck:
             }
         elif failure_reason:
             failure_details = {"error": failure_reason}
+        if result is not None and result.all_cards_out_of_task_time:
+            # DAH-7388: our task time cut the all-cards proof short: no pass and no fail; the reason keeps the stored
+            # listing (REASONS_THAT_KEEP_STORED) and the proof runs again next cycle
+            event = render_message(
+                Msg.ALLCARDS_NOT_RUN_ON_VALIDATOR, ctx=ctx, check_id=self.check_id, what=failure_details
+            )
+            return CheckResult(passed=False, event=event, updates={"score": 0.0, "job_score": 0.0})
         if stop.fillers:
             failure_details["stopped_fillers_for_full_check"] = list(stop.fillers)
             if _probe_gave_wrong_answer(result):

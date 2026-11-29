@@ -49,8 +49,9 @@ MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS = 8
 # MATRIX_VERIFY_TIMEOUT_SECONDS), unless the executor task's remaining time (task_seconds_left, less the single-card
 # run that follows) cannot fit the runs still to go; then the task time sets it, and a card that times out under it
 # is `task_time_ran_out`: our budget, not the card's speed, and never a silent cancel of the task. That outcome is
-# inconclusive and never fails the node: the next cycle runs the proof again.
+# no verdict either way: no pass and no fail (the stored listing stands), and the next cycle runs the proof again.
 ALLCARDS_TASK_TIME_REASON = "task_time_ran_out"
+ALLCARDS_TASK_TIME_LOG = "All-cards GPU work-proof cut short by the validator's task time"
 
 # VRAM (MB) the work-proof leaves untouched: a quarter of the card, clamped between the two.
 # The reserve must clear what an idle card may legally hold (GPU_HELD_VRAM_MB_LIMIT, 2048 MB —
@@ -219,6 +220,8 @@ class ValidationResult:
     all_cards_no_answer: bool = False
     # The all-cards work-proof failed and at least one card gave a wrong answer (DAH-6332).
     all_cards_wrong_answer: bool = False
+    # DAH-7388: the validator's task time cut the all-cards work-proof short: no verdict either way
+    all_cards_out_of_task_time: bool = False
 
     def __bool__(self) -> bool:
         """Allow using ValidationResult in boolean context for backward compatibility."""
@@ -395,8 +398,27 @@ class ValidationService:
             fits = (task_ends - time.monotonic()) / (runs_to_go * waves)
             return (fits, True) if fits < work_deadline else (work_deadline, False)
 
+        def log_cut_by_task_time() -> None:
+            # one line per node and occurrence, so a node that keeps hitting it is visible before enforcement
+            logger.warning(
+                _m(
+                    ALLCARDS_TASK_TIME_LOG,
+                    extra=get_extra_info(
+                        {
+                            **default_extra,
+                            "gpu_model": gpu_model,
+                            "gpu_count_claimed": gpu_count,
+                            "task_seconds_left_at_start": None if seconds_left is None else round(seconds_left, 1),
+                            "work_deadline_seconds": work_deadline,
+                            "waves": waves,
+                        }
+                    ),
+                )
+            )
+
         card_timeout, by_task_time = card_deadline(runs_to_go=2)
         if card_timeout <= 0:
+            log_cut_by_task_time()
             return AllCardsProbe(
                 passed=False,
                 failure_reason=f"not probed: {ALLCARDS_TASK_TIME_REASON} before the run",
@@ -447,6 +469,8 @@ class ValidationService:
         out_of_task_time = any(outcome["reason"] == ALLCARDS_TASK_TIME_REASON for outcome in per_card) and all(
             outcome["reason"] != "wrong_answer" for outcome in per_card
         )
+        if out_of_task_time:
+            log_cut_by_task_time()
 
         failed_cards = [outcome for outcome in per_card if not outcome["ok"]]
         over_wall_clock = elapsed > wall_clock_threshold
@@ -925,19 +949,19 @@ class ValidationService:
             all_cards = await self.probe_all_claimed_cards(
                 ssh_client, executor_info, default_extra, machine_spec, seconds_left=seconds_left
             )
-            # our task time running out is inconclusive, never a failure of the node: the single-card run below
-            # decides this cycle, as when the all-cards proof is deferred, and the next cycle runs it again
             if (
                 settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED
                 and all_cards is not None
                 and not all_cards.passed
-                and not all_cards.out_of_task_time
             ):
+                # cut short by our own task time: no verdict either way, never a pass on the single-card run
+                # (capability reports it as not run on the validator, and the stored listing stands)
                 return ValidationResult(
                     success=False,
                     error_message=f"{ALL_CARDS_FAILED_ERROR_PREFIX}: {all_cards.failure_reason}",
-                    all_cards_no_answer=all_cards.no_card_answered,
+                    all_cards_no_answer=all_cards.no_card_answered and not all_cards.out_of_task_time,
                     all_cards_wrong_answer=any(c.get("reason") == "wrong_answer" for c in all_cards.per_card),
+                    all_cards_out_of_task_time=all_cards.out_of_task_time,
                 )
 
         # Per-call verifier object: its key MUST survive the SSH round-trip so we can

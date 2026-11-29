@@ -2328,6 +2328,15 @@ class CapabilityMessages:
         ),
         remediation="No action needed.",
     )
+    # DAH-7388: the validator's own time for this run ran out before the all-cards work proof could finish
+    ALLCARDS_NOT_RUN_ON_VALIDATOR = MessageTemplate(
+        event="All-cards GPU work proof could not finish in the validator's time for this run",
+        reason="GPU_VERIFY_ALLCARDS_NOT_RUN_ON_VALIDATOR",
+        severity="warning",
+        category="runtime",
+        impact="No score this cycle; the listing stays as the last cycle left it",
+        remediation="Nothing to do on the node; the proof runs again next cycle.",
+    )
     VERIFY_FAILED = MessageTemplate(
         event="GPU capability verification failed",
         reason="GPU_VERIFY_FAILED",
