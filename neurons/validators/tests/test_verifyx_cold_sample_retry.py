@@ -5,6 +5,7 @@ better one."""
 import asyncio
 import dataclasses
 import os
+import shutil
 import stat
 import time
 from types import SimpleNamespace
@@ -421,6 +422,42 @@ async def test_killing_a_cut_off_retry_during_the_disk_test_spares_other_process
     await decoy.wait()
 
 
+@pytest.mark.asyncio
+async def test_a_cleanup_that_lands_before_the_run_recorded_its_pid_still_stops_the_run(tmp_path, monkeypatch):
+    # the cut can land while the wrapper is still installing: the cleanup finds no pid, removes the dir and reports
+    # the run gone, so the run that starts next must stop itself
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "base64"  # holds the install's last write until the cleanup has run
+    stub.write_text(
+        f"#!/bin/sh\n[ \"$1\" = -d ] && {{ touch {tmp_path}/installing; "
+        f"while [ ! -e {tmp_path}/go ]; do sleep 0.02; done; }}\nexec {shutil.which('base64')} \"$@\"\n"
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    executor = _fake_python(tmp_path, f"echo $$ > {tmp_path}/started; exec sleep 60", monkeypatch)
+    service = VerifyXValidationService()
+    shell = _LocalShell(tmp_path)
+    command = service._verifyx_command(executor, SimpleNamespace(seed=1, cipher_text="c"), "lib", ".vx-run")
+    run = asyncio.create_task(service._run_ssh_command(shell, command))
+    for _ in range(200):
+        if (tmp_path / "installing").exists():
+            break
+        await asyncio.sleep(0.05)
+    else:
+        pytest.fail("the run never reached its install")
+
+    assert await service.kill_remote_verifyx(shell, ".vx-run", {}) is True
+    (tmp_path / "go").touch()
+
+    capture = await asyncio.wait_for(run, 10)
+    assert capture.exit_status == 137
+    assert not (tmp_path / ".vx-run").exists()
+    if (tmp_path / "started").exists():
+        with pytest.raises(ProcessLookupError):
+            os.kill(int((tmp_path / "started").read_text()), 0)
+
+
 class _StalledChannelShell:
     """An SSH channel that never opens: run() ignores its own timeout, as AsyncSSH does before create_process returns."""
 
@@ -494,6 +531,11 @@ async def test_a_cut_off_retry_whose_cleanup_timed_out_is_reaped_on_the_next_run
 
     assert result.event.what_we_saw["cold_sample_retry"]["timed_out"] is True
     run_dir = tmp_path / service.run_dirs[0]
+    # the 1 s cut can land before a loaded host got the run to its disk test; it gets there, as nothing kills it
+    for _ in range(200):
+        if (run_dir / "pid").exists() and (run_dir / "temp_1.dat").exists():
+            break
+        await asyncio.sleep(0.05)
     pid = int((run_dir / "pid").read_text())
     os.kill(pid, 0)  # the cut-off run lives on: its cleanup never reached the node
     assert (run_dir / "temp_1.dat").exists()

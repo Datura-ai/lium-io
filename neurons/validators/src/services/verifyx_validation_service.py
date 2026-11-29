@@ -720,7 +720,12 @@ class VerifyXValidationService:
                 f"mkdir {d} && cd {d} || exit 1; {install}; timeout -k 10 {int(seconds)} {command} & "
             )
         # a remote deadline of its own: the run cannot outlive its budget even if the kill never lands
-        return f"{start}echo $! > pid; wait $!; rc=$?; cd .. && rm -rf {d}; exit $rc"
+        # the pid appears whole (mv), and a run whose dir a cleanup already removed cannot record itself: it stops
+        # itself, since that cleanup found no pid to kill and reported it gone
+        return (
+            f"{start}{{ echo $! > pid.new && mv pid.new pid; }} 2>/dev/null || kill -KILL -$! $! 2>/dev/null; "
+            f"wait $!; rc=$?; cd .. && rm -rf {d}; exit $rc"
+        )
 
     async def kill_remote_verifyx(self, shell, run_dir: str, default_extra: dict) -> bool:
         """Kill a VerifyX run started with `run_dir` and cut off by the validator; True once it is gone.
