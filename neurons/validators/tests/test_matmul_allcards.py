@@ -312,9 +312,13 @@ async def test_the_wall_clock_is_the_wave_bound_times_the_waves(svc, monkeypatch
         # H200 runs ~29 s: the claim served by half its cards (~58 s) was inside 90 s and is now over
         ("NVIDIA H200", 8, 34.0, False),
         ("NVIDIA H200", 8, 2 * 28.8, True),
-        # an uncalibrated large-VRAM model is bounded by the slowest calibrated rate x its own sized work, not 90 s
-        ("NVIDIA H100 80GB HBM3", 8, 900.0, False),
-        ("NVIDIA H100 80GB HBM3", 8, 1000.0, True),
+        # H100 runs ~22.9 s (median) with honest passes up to ~42.6 s: its rate covers the slowest one, and the
+        # claim served by half its cards (2 x the median) is over
+        ("NVIDIA H100 80GB HBM3", 8, 42.6, False),
+        ("NVIDIA H100 80GB HBM3", 8, 2 * 22.9, True),
+        # a model with no shadow run (H100 PCIe) is bounded by the slowest calibrated rate x its own sized work, not 90 s
+        ("NVIDIA H100 PCIe", 8, 900.0, False),
+        ("NVIDIA H100 PCIe", 8, 1000.0, True),
     ],
 )
 @pytest.mark.asyncio
@@ -333,12 +337,29 @@ def test_an_uncalibrated_model_gets_the_slowest_rate_with_90_s_only_as_a_floor()
     from services.gpu_spec_table import MATMUL_PROOF_SECONDS_PER_GB
 
     slowest = max(MATMUL_PROOF_SECONDS_PER_GB.values())
-    h100 = "NVIDIA H100 80GB HBM3"
-    assert h100 not in MATMUL_PROOF_SECONDS_PER_GB
-    sized = mvs.matmul_probe_vram_mb(h100)
-    bound = mvs.allcards_wall_clock_seconds(h100, sized)
+    h100_pcie = "NVIDIA H100 PCIe"
+    assert h100_pcie not in MATMUL_PROOF_SECONDS_PER_GB
+    sized = mvs.matmul_probe_vram_mb(h100_pcie)
+    bound = mvs.allcards_wall_clock_seconds(h100_pcie, sized)
     assert bound == round(mvs.MATMUL_ALLCARDS_WALL_CLOCK_MARGIN * slowest * sized / 1024, 1) > 90
-    assert mvs.allcards_wall_clock_seconds("NVIDIA GeForce RTX 5080", 1024) == mvs.MATMUL_ALLCARDS_WALL_CLOCK_SECONDS
+    assert "NVIDIA L4" not in MATMUL_PROOF_SECONDS_PER_GB
+    assert mvs.allcards_wall_clock_seconds("NVIDIA L4", 1024) == mvs.MATMUL_ALLCARDS_WALL_CLOCK_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("reported", "canonical"),
+    [
+        # the names the shadow data holds, as the driver reports them, reach their model's rate
+        ("NVIDIA H100 80GB HBM3", "NVIDIA H100 80GB HBM3"),
+        ("Tesla V100-SXM2-32GB", "NVIDIA Tesla V100 Tensor Core GPU"),
+        ("NVIDIA A100-SXM4-80GB", "NVIDIA A100-SXM4-80GB"),
+        ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA RTX PRO 6000 Blackwell Server Edition"),
+    ],
+)
+def test_a_reported_name_gets_its_canonical_models_rate(reported, canonical):
+    from services.gpu_spec_table import MATMUL_PROOF_SECONDS_PER_GB, matmul_proof_seconds_per_gb
+
+    assert matmul_proof_seconds_per_gb(reported) == MATMUL_PROOF_SECONDS_PER_GB[canonical]
 
 
 def test_every_calibrated_model_is_a_scored_model_with_a_work_proof_size():

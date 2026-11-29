@@ -367,22 +367,40 @@ def matmul_probe_vram_mb(model: str | None, reported_vram_mb: int | None = None)
 
 # Seconds one wave of the all-cards work-proof takes per GB of its sized VRAM (matmul_probe_vram_mb), per
 # canonical model: the work is sized from VRAM and runs at the card's FP64 rate, so it differs ~40x by model.
-# Median of honest passes on the prod validator, 27 Nov 14:07Z - 29 Nov 12:44Z (DAH-7388). Only models with
-# n >= 10 passes whose slowest pass stayed within MATMUL_ALLCARDS_WALL_CLOCK_MARGIN x the median are listed;
-# any other model is bounded with the slowest rate listed here (matrix_validation_service.allcards_wall_clock_seconds).
+# Every model with an honest pass on the prod validator, 27 Nov 14:07Z - 29 Nov 12:44Z (DAH-7388), keyed by its
+# normalize_gpu_model name: the median, or the slowest pass / MATMUL_ALLCARDS_WALL_CLOCK_MARGIN where that is higher,
+# so every honest pass in the window is inside its bound. A model with no pass in the window is bounded with the
+# slowest rate listed here (matrix_validation_service.allcards_wall_clock_seconds).
 MATMUL_PROOF_SECONDS_PER_GB: dict[str, float] = {
-    "NVIDIA B300 SXM6 AC": 0.326,  # n=242, max 1.06x median
-    "NVIDIA GeForce GTX 1660 Ti": 5.934,  # n=182, max 1.05x median
-    "NVIDIA GeForce GTX 1080": 8.915,  # n=168, max 1.03x median
-    "NVIDIA B300 SXM6 PC": 0.308,  # n=121, max 1.04x median
-    "NVIDIA L40S": 0.616,  # n=45, max 1.26x median
-    "NVIDIA GeForce RTX 5060 Ti": 4.173,  # n=37, max 1.18x median
-    "NVIDIA GeForce RTX 3080": 3.054,  # n=24, max 1.05x median
-    "NVIDIA H200": 0.227,  # n=17, max 1.19x median
-    "NVIDIA L40": 0.962,  # n=17, max 1.23x median
-    "NVIDIA GB300": 0.324,  # n=16, max 1.04x median
-    "NVIDIA B200": 0.363,  # n=12, max 1.04x median
-    "NVIDIA RTX A6000": 1.495,  # n=10, max 1.31x median
+    "NVIDIA GeForce RTX 5090": 0.843,  # n=272, slowest 1.86x median: slowest / margin (median 0.679)
+    "NVIDIA GeForce RTX 3090": 2.537,  # n=251, slowest 2.21x median: slowest / margin (median 1.719)
+    "NVIDIA B300 SXM6 AC": 0.326,  # n=242, slowest 1.06x median: median
+    "NVIDIA GeForce GTX 1660 Ti": 5.934,  # n=182, slowest 1.05x median: median
+    "NVIDIA GeForce GTX 1080": 8.915,  # n=168, slowest 1.03x median: median
+    "NVIDIA B300 SXM6 PC": 0.308,  # n=121, slowest 1.04x median: median
+    "NVIDIA GeForce RTX 4090": 1.46,  # n=72, slowest 1.95x median: slowest / margin (median 1.122)
+    "NVIDIA H100 80GB HBM3": 0.396,  # n=69, slowest 1.86x median: slowest / margin (median 0.318)
+    "NVIDIA L40S": 0.616,  # n=45, slowest 1.26x median: median
+    "NVIDIA GeForce RTX 5060 Ti": 4.173,  # n=37, slowest 1.18x median: median
+    "NVIDIA GeForce RTX 3080": 3.054,  # n=24, slowest 1.05x median: median
+    "NVIDIA H200": 0.227,  # n=17, slowest 1.19x median: median
+    "NVIDIA L40": 0.962,  # n=17, slowest 1.23x median: median
+    "NVIDIA GB300": 0.324,  # n=16, slowest 1.04x median: median
+    "NVIDIA RTX PRO 6000 Blackwell Server Edition": 0.572,  # n=15, slowest 1.50x median: slowest / margin (median 0.571)
+    "NVIDIA RTX A4000": 3.044,  # n=14, slowest 1.74x median: slowest / margin (median 2.617)
+    "NVIDIA B200": 0.363,  # n=12, slowest 1.04x median: median
+    "NVIDIA RTX A6000": 1.495,  # n=10, slowest 1.31x median: median
+    "NVIDIA RTX PRO 6000 Blackwell Workstation Edition": 0.56,  # n=8, slowest 2.62x median: slowest / margin (median 0.321)
+    "NVIDIA RTX 6000 Ada Generation": 0.96,  # n=8, slowest 2.36x median: slowest / margin (median 0.610)
+    "NVIDIA Tesla V100 Tensor Core GPU": 2.025,  # n=8, slowest 1.31x median: median
+    "NVIDIA GeForce RTX 5080": 0.871,  # n=8, slowest 1.03x median: median
+    "NVIDIA GeForce RTX 3060": 3.437,  # n=3, slowest 1.53x median: slowest / margin (median 3.366)
+    "NVIDIA A100-SXM4-80GB": 0.604,  # n=3, slowest 1.28x median: median
+    "NVIDIA GeForce RTX 4060 Ti": 2.777,  # n=2, slowest 1.09x median: median
+    "NVIDIA CMP 170HX": 3.607,  # n=2, slowest 1.05x median: median
+    "NVIDIA GeForce RTX 4070 Ti SUPER": 2.153,  # n=2, slowest 1.02x median: median
+    "NVIDIA GeForce RTX 4080 SUPER": 1.49,  # n=1, slowest 1.00x median: median
+    "NVIDIA RTX PRO 2000 Blackwell": 1.225,  # n=1, slowest 1.00x median: median
 }
 
 
