@@ -12,13 +12,15 @@ from payloads.backend import (
     RentalEgressApplyPayload,
     SignaturePayload,
 )
-from services.local_verify_service import accepted_miner_hotkeys
+from services.local_verify_service import NonceCache, accepted_miner_hotkeys
 from services.validator_trust_service import validator_trust
 
 from core.config import VALIDATOR_HOTKEYS_SS58, settings
 from datura.rental_egress import RENTAL_EGRESS_APPLY_PURPOSE
 
 logger = get_logger(__name__)
+
+_rental_egress_apply_signatures = NonceCache()
 
 
 def match_validator_hotkey(message: str | bytes, signature: str) -> str | None:
@@ -149,6 +151,12 @@ async def verify_rental_egress_apply_signature(payload: RentalEgressApplyPayload
     if payload.bound_signature is None:
         raise HTTPException(status_code=401, detail="A bound signature is required")
     await _verify_bound(payload, RENTAL_EGRESS_APPLY_PURPOSE)
+    # each signed call is accepted once, as /verify's nonce: spent until its timestamp leaves the window
+    spent = bytes.fromhex(payload.bound_signature.removeprefix("0x")).hex()
+    if not _rental_egress_apply_signatures.claim(
+        spent, payload.timestamp + settings.CONTAINER_SIGNATURE_MAX_AGE_SECONDS
+    ):
+        raise HTTPException(status_code=401, detail="Signed request already used")
 
 
 async def verify_ping_signature(payload: PingPayload):

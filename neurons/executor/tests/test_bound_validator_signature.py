@@ -122,6 +122,14 @@ def test_the_rental_egress_apply_is_reached_through_the_miner_middleware(validat
         assert client.post(RENTAL_EGRESS_APPLY_PATH, json=refused).status_code == 401
     assert applied == [1]
 
+    # the same signed call again, as sent or re-encoded, is refused: each signed call is accepted once
+    for replayed in (wire, {**wire, "bound_signature": "0x" + wire["bound_signature"].upper()}):
+        answer = client.post(RENTAL_EGRESS_APPLY_PATH, json=replayed)
+        assert (answer.status_code, answer.json()["detail"]) == (401, "Signed request already used")
+    assert applied == [1]
+
+    fresh = _bound(validator, RENTAL_EGRESS_APPLY_PURPOSE, OWN, now, RentalEgressApplyPayload).bound_signature
     monkeypatch.setattr(rental_egress_service, "admit_requested_apply", lambda: False)
-    assert client.post(RENTAL_EGRESS_APPLY_PATH, json=wire).status_code == 503  # busy: nothing more queued
+    busy = client.post(RENTAL_EGRESS_APPLY_PATH, json={**wire, "bound_signature": fresh})
+    assert busy.status_code == 503  # busy: nothing more queued
     assert applied == [1]
