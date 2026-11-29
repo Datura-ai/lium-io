@@ -46,8 +46,8 @@ MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS = 8
 # A run with a timeout and no wrong answer is retried once as a whole, after the first run's processes are killed;
 # the retry decides, and a card that times out again fails (`timeout_after_retry`). Rationale: DAH-6576.
 # DAH-7388 review: each card's transport deadline is its wave's bound (allcards_wall_clock_seconds, never under
-# MATRIX_VERIFY_TIMEOUT_SECONDS), unless the executor task's remaining time (task_seconds_left, less the single-card
-# run that follows) cannot fit the runs still to go; then the task time sets it, and a card that times out under it
+# MATRIX_VERIFY_TIMEOUT_SECONDS), unless the task time the caller gives the proof (task_seconds_left, less what the
+# caller runs after it) cannot fit the runs still to go; then the task time sets it, and a card that times out under it
 # is `task_time_ran_out`: our budget, not the card's speed, and never a silent cancel of the task. When every failed
 # card is that, the run is no verdict either way: no pass and no fail (the stored listing stands), and the next cycle
 # runs the proof again; any other card failure is a verdict.
@@ -391,8 +391,8 @@ class ValidationService:
         waves = -(-gpu_count // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
         wave_bound = allcards_wall_clock_seconds(gpu_model, sized_vram_mb)
         work_deadline = max(MATRIX_VERIFY_TIMEOUT_SECONDS, wave_bound)
-        # the single-card run follows in the same task, so its own timeout is kept out of ours
-        task_ends = None if seconds_left is None else time.monotonic() + seconds_left - MATRIX_VERIFY_TIMEOUT_SECONDS
+        # the caller keeps back what runs after the proof (capability's single-card run and later checks)
+        task_ends = None if seconds_left is None else time.monotonic() + seconds_left
 
         def card_deadline(runs_to_go: int) -> tuple[float, bool]:
             """(per-card deadline, set by task time rather than the card's work)."""

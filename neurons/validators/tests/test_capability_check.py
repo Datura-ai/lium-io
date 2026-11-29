@@ -140,7 +140,10 @@ async def test_the_proof_keeps_back_the_time_the_later_checks_declare(context_fa
     import dataclasses
     from types import SimpleNamespace
 
-    from neurons.validators.src.services.matrix_validation_service import ALLCARDS_MIN_PROOF_SECONDS
+    from neurons.validators.src.services.matrix_validation_service import (
+        ALLCARDS_MIN_PROOF_SECONDS,
+        MATRIX_VERIFY_TIMEOUT_SECONDS,
+    )
     from neurons.validators.src.services.task.checks import capability
     from neurons.validators.src.services.task.checks.rental_probe import _MIN_TASK_SECONDS_LEFT
     from neurons.validators.src.services.task.checks.verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS
@@ -154,17 +157,15 @@ async def test_the_proof_keeps_back_the_time_the_later_checks_declare(context_fa
     )
 
     await CapabilityCheck().run(ctx)
-    assert validation_service.called_with["seconds_left"] == 2000.0 - _MIN_TASK_SECONDS_LEFT - ALLCARDS_MIN_PROOF_SECONDS
+    after = MATRIX_VERIFY_TIMEOUT_SECONDS + _MIN_TASK_SECONDS_LEFT + ALLCARDS_MIN_PROOF_SECONDS
+    assert validation_service.called_with["seconds_left"] == 2000.0 - after
 
     ctx_cold = SimpleNamespace(state=dataclasses.replace(ctx.state, verifyx_cold_retry=object()))
     cold_retry = COLD_RETRY_MARGIN_SECONDS + MIN_COLD_RETRY_SECONDS
-    assert capability.all_cards_proof_seconds_left(ctx_cold) == (
-        2000.0 - _MIN_TASK_SECONDS_LEFT - ALLCARDS_MIN_PROOF_SECONDS - cold_retry
-    )
-    # the recheck's own proof keeps back the later checks' time, not its own
-    assert capability.all_cards_proof_seconds_left(ctx_cold, recheck_follows=False) == (
-        2000.0 - _MIN_TASK_SECONDS_LEFT - cold_retry
-    )
+    assert capability.all_cards_proof_seconds_left(ctx_cold) == 2000.0 - after - cold_retry
+    # review QA: the recheck clears a hold, so its own proof gets all that is left (a starved recheck would be
+    # starved every cycle and the hold would never clear)
+    assert capability.all_cards_proof_seconds_left(ctx_cold, for_recheck=True) == 2000.0
 
 
 class _OutOfTaskTimeService(DummyValidationService):

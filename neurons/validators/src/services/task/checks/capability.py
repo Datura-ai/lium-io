@@ -16,6 +16,7 @@ from services.gpu_spec_table import normalize_gpu_model
 from services.matrix_validation_service import (
     ALL_CARDS_FAILED_ERROR_PREFIX,
     ALLCARDS_MIN_PROOF_SECONDS,
+    MATRIX_VERIFY_TIMEOUT_SECONDS,
     UUID_MISMATCH_ERROR_PREFIX,
 )
 
@@ -50,16 +51,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def all_cards_proof_seconds_left(ctx: Context, *, recheck_follows: bool = True) -> float:
-    """The task time the all-cards proof may use: what is left, less the declared minimum of each later check whose
-    skip on task time changes a verdict or holds a recovery (DAH-7388 review). A proof the cap cuts short is no
-    verdict; a starved later check would be one. Not read: whether a check is due (its state is in Redis)."""
-    reserve = RENTAL_PROBE_MIN_SECONDS
+def all_cards_proof_seconds_left(ctx: Context, *, for_recheck: bool = False) -> float:
+    """The task time the all-cards proof may use (DAH-7388 review). In capability: what is left, less the single-card
+    run after it and the declared minimum of each later check whose skip on task time changes a verdict or holds a
+    recovery; a proof the cap cuts short is no verdict, a starved later check would be one. Not read: whether a check
+    is due (its state is in Redis).
+
+    In the post-rental recheck: all that is left. The recheck is what clears a hold, and a recheck starved of time is
+    starved the same way every cycle, so the hold would never clear; a later check it leaves short runs again next
+    cycle, once the hold has cleared and the recheck no longer runs."""
+    if for_recheck:
+        return task_seconds_left(ctx)
+    reserve = MATRIX_VERIFY_TIMEOUT_SECONDS + RENTAL_PROBE_MIN_SECONDS + ALLCARDS_MIN_PROOF_SECONDS
     if ctx.state.verifyx_cold_retry is not None:
         reserve += COLD_RETRY_MARGIN_SECONDS + MIN_COLD_RETRY_SECONDS
-    if recheck_follows:
-        # PostRentalGpuRecheckCheck runs its own all-cards proof; a cut one holds a node back from a GPU loss
-        reserve += ALLCARDS_MIN_PROOF_SECONDS
     return task_seconds_left(ctx) - reserve
 
 # DAH-6241: each node's last GPU model verdict, one entry per card below its reported model, so a

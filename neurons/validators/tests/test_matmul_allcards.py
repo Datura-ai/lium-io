@@ -457,13 +457,29 @@ async def test_a_hung_card_in_shadow_leaves_the_rental_probe_its_declared_time(s
     scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
     ssh, deadlines = _recording(scripted, monkeypatch)
     task_left = 900.0
-    seconds_left = task_left - _MIN_TASK_SECONDS_LEFT - mvs.ALLCARDS_MIN_PROOF_SECONDS  # as capability passes it
+    single_card = mvs.MATRIX_VERIFY_TIMEOUT_SECONDS
+    # as capability passes it
+    seconds_left = task_left - single_card - _MIN_TASK_SECONDS_LEFT - mvs.ALLCARDS_MIN_PROOF_SECONDS
 
     probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8, "NVIDIA H100 PCIe"), seconds_left=seconds_left)
 
     spent = deadlines[0] + deadlines[8]
-    assert task_left - spent >= _MIN_TASK_SECONDS_LEFT
+    assert task_left - spent - single_card >= _MIN_TASK_SECONDS_LEFT
     assert probe.out_of_task_time is True
+
+
+@pytest.mark.asyncio
+async def test_the_recheck_with_little_time_left_still_proves_healthy_cards(svc, monkeypatch):
+    # review QA: the recheck passes all that is left and the proof keeps nothing back for a single-card run that
+    # does not follow it, so healthy cards are run and pass, and the hold can clear
+    _flags(monkeypatch, enforce=False)
+    scripted, calls = _ssh_scripted({})
+    ssh, deadlines = _recording(scripted, monkeypatch)
+
+    probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(2), seconds_left=465.0)
+
+    assert len(calls["matmuls"]) == 2 and all(deadline > 0 for deadline in deadlines)
+    assert probe.passed is True
 
 
 @pytest.mark.asyncio
@@ -480,7 +496,7 @@ async def test_a_deadline_set_by_task_time_fails_as_our_budget_and_both_runs_fit
     probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8, model), seconds_left=seconds_left)
 
     first, retry = deadlines[0], deadlines[8]
-    assert first + retry <= seconds_left - mvs.MATRIX_VERIFY_TIMEOUT_SECONDS
+    assert first + retry <= seconds_left
     assert probe.out_of_task_time is True
     assert probe.per_card[0]["reason"] == mvs.ALLCARDS_TASK_TIME_REASON
     assert probe.failure_reason.startswith(f"not probed: {mvs.ALLCARDS_TASK_TIME_REASON}")
@@ -521,7 +537,7 @@ async def test_no_task_time_left_runs_no_card_and_is_our_budget(svc, monkeypatch
     scripted, calls = _ssh_scripted({})
 
     probe = await svc.probe_all_claimed_cards(
-        scripted, _executor(), {}, _spec(8), seconds_left=mvs.MATRIX_VERIFY_TIMEOUT_SECONDS
+        scripted, _executor(), {}, _spec(8), seconds_left=0.0
     )
 
     assert calls["matmuls"] == []

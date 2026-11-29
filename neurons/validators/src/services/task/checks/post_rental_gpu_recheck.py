@@ -263,7 +263,7 @@ class PostRentalGpuRecheckCheck:
             ctx.executor,
             ctx.default_extra,
             ctx.state.specs or {},
-            seconds_left=all_cards_proof_seconds_left(ctx, recheck_follows=False),
+            seconds_left=all_cards_proof_seconds_left(ctx, for_recheck=True),
         )
         # None: one card (the capability matmul covers it); an unsized multi-card claim is a failed probe
         what["all_cards_matmul"] = (
