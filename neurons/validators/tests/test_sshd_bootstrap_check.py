@@ -7,7 +7,7 @@ import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 
 from core.config import settings
-from services.docker_service import DockerService
+from services.docker_service import DockerService, SshdBootstrapFailed
 from services.redis_service import (
     SSHD_BOOTSTRAP_FAILED_TTL_SECONDS,
     sshd_bootstrap_failed_key,
@@ -457,3 +457,37 @@ def test_the_fresh_container_runs_the_bootstrap_it_is_fed(tmp_path):
     assert subprocess.run(["sh", "-c", probe], timeout=10, env=os.environ).returncode == 0
     assert fed.read_bytes() == _BOOTSTRAP_SCRIPT.read_bytes()
     assert "sysbox" not in (tmp_path / "args").read_text()
+
+
+APT_MIRROR_DOWN = SimpleNamespace(
+    exit_status=1,
+    stdout="Install from the main package lists failed; retrying with all of the image's apt sources\n",
+    stderr="E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble-updates/InRelease  522\n",
+)
+NO_PACKAGE_MANAGER = SimpleNamespace(
+    exit_status=1, stdout="No supported package manager found to install sshd\n", stderr=""
+)
+
+
+async def _create_bootstrap(service, run_result):
+    ok = SimpleNamespace(exit_status=0, stdout="", stderr="")
+    with patch(
+        "services.docker_service.exec_logged_rental_docker_sdk_operation",
+        AsyncMock(side_effect=[ok, run_result]),
+    ):
+        return await service.install_open_ssh_server_and_start_ssh_service_with_rental_docker(
+            Mock(), container_name="pod_x", log_tag="t", log_extra={}, fail_unless_image_lacks_sshd=True
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_renters_create_fails_when_sshd_could_not_be_installed():
+    """29 Nov: an Ubuntu mirror outage failed the apt install of sshd, and the create still rented
+    (and billed) the pod with no SSH. Only an image with no package manager may rent without SSH."""
+    service = _service(FakeRedis())
+
+    with pytest.raises(SshdBootstrapFailed, match="exited 1"):
+        await _create_bootstrap(service, APT_MIRROR_DOWN)
+    assert await _create_bootstrap(service, NO_PACKAGE_MANAGER) is False
+    # the start and reboot path keeps its False
+    assert await _bootstrap(service, APT_MIRROR_DOWN, key=None) is False

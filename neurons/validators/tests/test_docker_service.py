@@ -33,6 +33,7 @@ from services.docker_service import (
     CONTAINER_STOP_GRACE_SECONDS,
     FILLER_CONTAINER_STOP_GRACE_SECONDS,
     DockerService,
+    SshdBootstrapFailed,
     NoUsableLoopbackPluginError,
     VolumeHostProbe,
     VolumeMinSizeError,
@@ -5930,8 +5931,10 @@ async def test_create_container_login_failure_does_not_block_successful_pull(
         (WorkloadKind.CUSTOMER_RENTAL, True, "created"),
         (WorkloadKind.CUSTOMER_RENTAL, False, "failed at ssh_ready"),  # F-1679: a reboot said success
         (WorkloadKind.FILLER, False, "created, not checked"),
-        # an image our bootstrap cannot give sshd: the renter may run it without SSH (never turned away)
+        # an image with no package manager: the renter may run it without SSH (never turned away)
         (WorkloadKind.CUSTOMER_RENTAL, False, "created, no sshd, not checked"),
+        # sshd could not be installed (29 Nov: Ubuntu mirrors down): no pod, nothing bills
+        (WorkloadKind.CUSTOMER_RENTAL, False, "failed at ssh_bootstrap, not checked"),
     ],
 )
 async def test_a_create_succeeds_only_once_the_pods_ssh_port_answers(
@@ -5941,11 +5944,10 @@ async def test_a_create_succeeds_only_once_the_pods_ssh_port_answers(
     SSH is expected (our bootstrap left sshd listening)."""
     _patch_create_container_happy_path(docker_service, monkeypatch)
     monkeypatch.setattr(docker_service, "generate_portMappings", AsyncMock(return_value=([(22, 20001, 20001)], None)))
-    monkeypatch.setattr(
-        docker_service,
-        "install_open_ssh_server_and_start_ssh_service_with_rental_docker",
-        AsyncMock(return_value="no sshd" not in outcome),
-    )
+    bootstrap = AsyncMock(return_value="no sshd" not in outcome)
+    if outcome.startswith("failed at ssh_bootstrap"):
+        bootstrap.side_effect = SshdBootstrapFailed("SSH setup in the container failed: the script exited 1")
+    monkeypatch.setattr(docker_service, "install_open_ssh_server_and_start_ssh_service_with_rental_docker", bootstrap)
     if not answers:
         pod_ssh_answers_on_create_path.side_effect = RuntimeError("the pod's SSH port 20001 did not answer")
     payload = _private_registry_create_payload().model_copy(update={"workload_kind": workload_kind})
@@ -5967,9 +5969,13 @@ async def test_a_create_succeeds_only_once_the_pods_ssh_port_answers(
         private_key="encrypted",
     )
 
+    assert bootstrap.await_args.kwargs["fail_unless_image_lacks_sshd"] is (workload_kind != WorkloadKind.FILLER)
     if outcome == "failed at ssh_ready":
         assert isinstance(result, FailedContainerRequest)
         assert result.failure_step == "ssh_ready" and "did not answer" in result.detail
+    elif outcome.startswith("failed at ssh_bootstrap"):
+        assert isinstance(result, FailedContainerRequest)
+        assert result.failure_step == "ssh_bootstrap" and "SSH setup in the container failed" in result.detail
     else:
         assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
     if "not checked" in outcome:

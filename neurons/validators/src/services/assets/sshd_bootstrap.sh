@@ -19,8 +19,9 @@
 #   4. verify: sshd running AND listening on port 22 — the exit code of this
 #      script reflects the invariant, not individual command exit codes.
 #
-# Callers treat a non-zero exit as bootstrap failure (fatal for templates
-# with ships_sshd=True), so exit 1 only when sshd is genuinely not serving.
+# Callers treat a non-zero exit as bootstrap failure (fatal for a renter's
+# create unless the image has no package manager), so exit 1 only when sshd
+# is genuinely not serving.
 set -eu
 
 # LIUM_* environment overrides exist for tests (which cannot write /run or
