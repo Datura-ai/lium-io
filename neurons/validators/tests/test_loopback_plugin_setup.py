@@ -113,7 +113,7 @@ def plugin():
     data_dir = "/srv" + str(root) + "/vloopback-" + generation
     # root_mismatch_installed: the plugin found installed was set up under an earlier data root; a reinstall fixes it
     if state.get("root_mismatch") or state.get("root_mismatch_installed"):
-        data_dir += "-wrong"
+        data_dir = "/srv" + str(root) + "/earlier-root/vloopback-" + generation
     env = ["DATA_DIR=" + data_dir, "STATE_DIR=/srv/run/docker-volume-loopback-" + generation]
     if state.get("duplicate_env"):
         env.append("DATA_DIR=/wrong")
@@ -559,6 +559,7 @@ def test_setup_keeps_an_earlier_v3_build_that_still_owns_volumes(tmp_path: Path)
 def test_setup_replaces_a_v3_plugin_installed_under_an_earlier_data_root_that_owns_no_volumes(tmp_path: Path) -> None:
     # Arrange: this build, installed before Docker's data root moved: every setup refused its directories (29 Nov,
     # 2 prod hosts on v2 every create)
+    (tmp_path / "earlier-root" / "vloopback-v3").mkdir(parents=True)
     arguments = _setup_arguments(
         tmp_path, {"installed": True, "enabled": True, "root_mismatch_installed": True, "marker_before": "old"}
     )
@@ -575,6 +576,7 @@ def test_setup_replaces_a_v3_plugin_installed_under_an_earlier_data_root_that_ow
 
 def test_setup_keeps_a_v3_plugin_of_an_earlier_data_root_that_still_owns_volumes(tmp_path: Path) -> None:
     # Arrange: a rental volume still lives on it
+    (tmp_path / "earlier-root" / "vloopback-v3").mkdir(parents=True)
     arguments = _setup_arguments(
         tmp_path,
         {"installed": True, "enabled": True, "root_mismatch_installed": True, "volume_drivers": ["vloopback:v3"]},
@@ -586,6 +588,20 @@ def test_setup_keeps_a_v3_plugin_of_an_earlier_data_root_that_still_owns_volumes
     # Assert: nothing is disabled, removed or installed; new volumes fall back until it drains
     assert result.returncode == 1
     assert "still owns volumes" in result.stderr
+    assert [call[1] for call in _plugin_calls(tmp_path)] == ["inspect"]
+
+
+def test_setup_keeps_a_v3_plugin_whose_earlier_data_root_folder_is_missing(tmp_path: Path) -> None:
+    # Arrange: the earlier root's filesystem is unmounted, so its volumes are neither listed nor in a folder
+    # (review, 29.11: replacing the plugin lost the original volume after a remount)
+    arguments = _setup_arguments(tmp_path, {"installed": True, "enabled": True, "root_mismatch_installed": True})
+
+    # Act
+    result = _run_on_a_virtual_clock(arguments)
+
+    # Assert: nothing is disabled, removed or installed; new volumes fall back to v2
+    assert result.returncode == 1
+    assert "data directory under an earlier Docker data root is missing" in result.stderr
     assert [call[1] for call in _plugin_calls(tmp_path)] == ["inspect"]
 
 
@@ -795,9 +811,9 @@ def test_setup_keeps_a_disabled_earlier_v3_build_whose_disk_files_are_still_ther
     tmp_path: Path, earlier_root: bool
 ) -> None:
     # Arrange: Docker lists no volume of a disabled plugin, but the data directory it was set up with still
-    # holds a disk, also when Docker has since moved to another data root (the fake's "-wrong" DATA_DIR)
-    data_dir = tmp_path / ("vloopback-v3-wrong" if earlier_root else "vloopback-v3")
-    data_dir.mkdir()
+    # holds a disk, also when Docker has since moved to another data root (the fake's "earlier-root" DATA_DIR)
+    data_dir = tmp_path / ("earlier-root/vloopback-v3" if earlier_root else "vloopback-v3")
+    data_dir.mkdir(parents=True)
     (data_dir / "volume_rental").write_bytes(b"")
     arguments = _setup_arguments(
         tmp_path,

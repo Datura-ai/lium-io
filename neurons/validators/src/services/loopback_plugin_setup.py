@@ -240,6 +240,10 @@ def volumes_on_plugin(plugin):
         names = {entry.name for entry in os.scandir(host_root + data_dirs[0][len("/srv"):])
                  if entry.is_file(follow_symlinks=False)}
     except FileNotFoundError:
+        # under this root the folder is only not created yet; under an earlier root its filesystem may be
+        # unmounted, and its volumes would be lost with the plugin (review, 29.11)
+        if os.path.dirname(data_dirs[0]) != "/srv" + root:
+            raise RuntimeError("the plugin's data directory under an earlier Docker data root is missing") from None
         names = set()
     except OSError:
         raise RuntimeError("cannot list the plugin's data directory") from None
