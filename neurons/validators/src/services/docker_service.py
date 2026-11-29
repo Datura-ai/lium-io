@@ -12462,7 +12462,10 @@ class DockerService:
                         log_tag=log_tag,
                         log_extra=default_extra,
                         raise_if_container_gone=True,
-                        fail_unless_image_lacks_sshd=payload.workload_kind != WorkloadKind.FILLER,
+                        # a reboot or edit parked the pod's live container: keep its soft failure, as before
+                        fail_unless_image_lacks_sshd=(
+                            payload.workload_kind != WorkloadKind.FILLER and edit_swap.parked_name is None
+                        ),
                         sshd_verdict_key=(
                             sshd_bootstrap_failed_key(payload.miner_hotkey, payload.executor_id)
                             if payload.workload_kind == WorkloadKind.FILLER
