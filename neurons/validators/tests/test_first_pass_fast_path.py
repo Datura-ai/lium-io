@@ -97,10 +97,7 @@ def test_context_config_default_is_not_a_first_pass():
 
 
 class _SizingAwareValidationService(DummyValidationService):
-    async def validate_gpu_model_and_process_job(
-        self, *, ssh_client, executor_info, default_extra, machine_spec, seconds_left=None, **kw
-    ):
-        # the task's remaining time is not sizing (DAH-7388)
+    async def validate_gpu_model_and_process_job(self, *, ssh_client, executor_info, default_extra, machine_spec, **kw):
         self.sizing_kwargs = kw
         return await super().validate_gpu_model_and_process_job(
             ssh_client=ssh_client, executor_info=executor_info, default_extra=default_extra, machine_spec=machine_spec

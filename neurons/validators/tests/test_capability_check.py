@@ -49,7 +49,6 @@ class DummyValidationService:
         executor_info,
         default_extra,
         machine_spec,
-        seconds_left=None,
     ):
         """Mock method that mimics the real validation service."""
         # Store the call parameters so we can verify them in tests
@@ -58,7 +57,6 @@ class DummyValidationService:
             "executor_info": executor_info,
             "default_extra": default_extra,
             "machine_spec": machine_spec,
-            "seconds_left": seconds_left,
         }
 
         # Simulate an exception if requested
@@ -131,60 +129,5 @@ async def test_capability_check(
         assert validation_service.called_with is not None
         assert validation_service.called_with["machine_spec"] == specs
         assert validation_service.called_with["executor_info"] == ctx.executor
-
-
-@pytest.mark.asyncio
-async def test_the_proof_keeps_back_the_time_the_later_checks_declare(context_factory, monkeypatch):
-    # review QA: a hung card in the proof must leave the rental probe (and a pending VerifyX cold retry, and the
-    # post-rental recheck's own proof) the time each declares, so a cut proof is no verdict and they still run
-    import dataclasses
-    from types import SimpleNamespace
-
-    from neurons.validators.src.services.matrix_validation_service import (
-        ALLCARDS_MIN_PROOF_SECONDS,
-        MATRIX_VERIFY_TIMEOUT_SECONDS,
-    )
-    from neurons.validators.src.services.task.checks import capability
-    from neurons.validators.src.services.task.checks.rental_probe import _MIN_TASK_SECONDS_LEFT
-    from neurons.validators.src.services.task.checks.verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS
-
-    monkeypatch.setattr(capability, "task_seconds_left", lambda ctx: 2000.0)
-    validation_service = DummyValidationService(success=True)
-    ctx = context_factory(
-        services=build_services(validation=validation_service),
-        config=build_context_config(),
-        state=build_state(specs={"gpu": {"count": 8}}),
-    )
-
-    await CapabilityCheck().run(ctx)
-    after = MATRIX_VERIFY_TIMEOUT_SECONDS + _MIN_TASK_SECONDS_LEFT + ALLCARDS_MIN_PROOF_SECONDS
-    assert validation_service.called_with["seconds_left"] == 2000.0 - after
-
-    ctx_cold = SimpleNamespace(state=dataclasses.replace(ctx.state, verifyx_cold_retry=object()))
-    cold_retry = COLD_RETRY_MARGIN_SECONDS + MIN_COLD_RETRY_SECONDS
-    assert capability.all_cards_proof_seconds_left(ctx_cold) == 2000.0 - after - cold_retry
-    # review QA: the recheck clears a hold, so its own proof gets all that is left (a starved recheck would be
-    # starved every cycle and the hold would never clear)
-    assert capability.all_cards_proof_seconds_left(ctx_cold, for_recheck=True) == 2000.0
-
-
-class _OutOfTaskTimeService(DummyValidationService):
-    async def validate_gpu_model_and_process_job(self, **kwargs):
-        return ValidationResult(success=False, error_message="all cards: not probed", all_cards_out_of_task_time=True)
-
-
-@pytest.mark.asyncio
-async def test_all_cards_cut_by_our_task_time_is_no_pass_and_keeps_the_stored_listing(context_factory):
-    from neurons.validators.src.services.task.availability import REASONS_THAT_KEEP_STORED, run_availability_errors
-
-    services = build_services(validation=_OutOfTaskTimeService(success=False))
-    for _ in range(3):  # repeated cycles never pass
-        ctx = context_factory(services=services, config=build_context_config(), state=build_state(specs={"gpu": {"count": 8}}))
-        result = await CapabilityCheck().run(ctx)
-        assert result.passed is False
-        assert result.event.reason_code == Msg.ALLCARDS_NOT_RUN_ON_VALIDATOR.reason
-        assert result.updates["score"] == 0.0 and result.updates["job_score"] == 0.0
-        assert result.event.reason_code in REASONS_THAT_KEEP_STORED
-        assert run_availability_errors(False, [result.event]) is None
 
 

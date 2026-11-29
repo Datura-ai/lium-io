@@ -44,17 +44,8 @@ MATMUL_ALLCARDS_WALL_CLOCK_MARGIN = 1.5
 MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS = 8
 
 # A run with a timeout and no wrong answer is retried once as a whole, after the first run's processes are killed;
-# the retry decides, and a card that times out again fails (`timeout_after_retry`). Rationale: DAH-6576.
-# DAH-7388 review: each card's transport deadline is its wave's bound (allcards_wall_clock_seconds, never under
-# MATRIX_VERIFY_TIMEOUT_SECONDS), unless the task time the caller gives the proof (task_seconds_left, less what the
-# caller runs after it) cannot fit the runs still to go; then the task time sets it, and a card that times out under it
-# is `task_time_ran_out`: our budget, not the card's speed, and never a silent cancel of the task. When every failed
-# card is that, the run is no verdict either way: no pass and no fail (the stored listing stands), and the next cycle
-# runs the proof again; any other card failure is a verdict.
-ALLCARDS_TASK_TIME_REASON = "task_time_ran_out"
-# the least an all-cards proof needs to reach a verdict: a first run and its retry at the transport floor, one wave
-ALLCARDS_MIN_PROOF_SECONDS = 2 * MATRIX_VERIFY_TIMEOUT_SECONDS
-ALLCARDS_TASK_TIME_LOG = "All-cards GPU work-proof cut short by the validator's task time"
+# the retry decides, and a card that times out again fails (`timeout_after_retry`). Worst case: two runs of
+# MATRIX_VERIFY_TIMEOUT_SECONDS per wave plus the kill in between. Rationale: DAH-6576.
 
 # VRAM (MB) the work-proof leaves untouched: a quarter of the card, clamped between the two.
 # The reserve must clear what an idle card may legally hold (GPU_HELD_VRAM_MB_LIMIT, 2048 MB —
@@ -223,8 +214,6 @@ class ValidationResult:
     all_cards_no_answer: bool = False
     # The all-cards work-proof failed and at least one card gave a wrong answer (DAH-6332).
     all_cards_wrong_answer: bool = False
-    # DAH-7388: the validator's task time cut the all-cards work-proof short: no verdict either way
-    all_cards_out_of_task_time: bool = False
 
     def __bool__(self) -> bool:
         """Allow using ValidationResult in boolean context for backward compatibility."""
@@ -246,8 +235,6 @@ class AllCardsProbe:
     elapsed_seconds: float
     over_wall_clock: bool
     per_card: list[dict]
-    # the validator's task time, not the cards' work, ended the run: our budget, never charged to a card
-    out_of_task_time: bool = False
 
     @property
     def no_card_answered(self) -> bool:
@@ -358,7 +345,7 @@ class ValidationService:
             return False
 
     async def probe_all_claimed_cards(
-        self, ssh_client, executor_info, default_extra: dict, machine_spec: dict, seconds_left: float | None = None
+        self, ssh_client, executor_info, default_extra: dict, machine_spec: dict
     ) -> AllCardsProbe | None:
         # concurrent per-card work-proof: one independent challenge per claimed card (own seed + own
         # uuid + own cipher), each pinned with CUDA_VISIBLE_DEVICES=<card UUID>, sized from the registry
@@ -388,55 +375,14 @@ class ValidationService:
             (details[index].get("uuid", "") or "") if index < len(details) else ""
             for index in range(gpu_count)
         ]
-        waves = -(-gpu_count // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
-        wave_bound = allcards_wall_clock_seconds(gpu_model, sized_vram_mb)
-        work_deadline = max(MATRIX_VERIFY_TIMEOUT_SECONDS, wave_bound)
-        # the caller keeps back what runs after the proof (capability's single-card run and later checks)
-        task_ends = None if seconds_left is None else time.monotonic() + seconds_left
-
-        def card_deadline(runs_to_go: int) -> tuple[float, bool]:
-            """(per-card deadline, set by task time rather than the card's work)."""
-            if task_ends is None:
-                return work_deadline, False
-            fits = (task_ends - time.monotonic()) / (runs_to_go * waves)
-            return (fits, True) if fits < work_deadline else (work_deadline, False)
-
-        def log_cut_by_task_time() -> None:
-            # one line per node and occurrence, so a node that keeps hitting it is visible before enforcement
-            logger.warning(
-                _m(
-                    ALLCARDS_TASK_TIME_LOG,
-                    extra=get_extra_info(
-                        {
-                            **default_extra,
-                            "gpu_model": gpu_model,
-                            "gpu_count_claimed": gpu_count,
-                            "task_seconds_left_at_start": None if seconds_left is None else round(seconds_left, 1),
-                            "work_deadline_seconds": work_deadline,
-                            "waves": waves,
-                        }
-                    ),
-                )
-            )
-
-        card_timeout, by_task_time = card_deadline(runs_to_go=2)
-        if card_timeout <= 0:
-            log_cut_by_task_time()
-            return AllCardsProbe(
-                passed=False,
-                failure_reason=f"not probed: {ALLCARDS_TASK_TIME_REASON} before the run",
-                elapsed_seconds=0.0,
-                over_wall_clock=False,
-                per_card=[],
-                out_of_task_time=True,
-            )
         run = await self._run_all_cards(
-            ssh_client, executor_info, run_tag, gpu_model, sized_vram_mb, card_uuids, default_extra, card_timeout
+            ssh_client, executor_info, run_tag, gpu_model, sized_vram_mb, card_uuids, default_extra
         )
         if run is None:
             return _not_probed("cipher text generation failed (native error)")
         per_card, elapsed = run
-        wall_clock_threshold = wave_bound * waves
+        waves = -(-gpu_count // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
+        wall_clock_threshold = allcards_wall_clock_seconds(gpu_model, sized_vram_mb) * waves
         timed_out = any(outcome["reason"] == "timeout" for outcome in per_card)
         # a slow run where every card answered right is retried the same way (DAH-6576)
         slow = elapsed > wall_clock_threshold and all(outcome["ok"] for outcome in per_card)
@@ -450,39 +396,21 @@ class ValidationService:
         ):
             # a fresh tag: the kill left the first one's cancel marker, which stops any run started under it
             run_tag = executor_payload.new_run_tag()
-            card_timeout, by_task_time = card_deadline(runs_to_go=1)
-            # no task time left for the retry the card is owed: the first run's timeouts are then ours too
-            if card_timeout > 0:
-                retry = await self._run_all_cards(
-                    ssh_client, executor_info, run_tag, gpu_model, sized_vram_mb, card_uuids, default_extra, card_timeout
-                )
-                if retry is None:
-                    return _not_probed("cipher text generation failed (native error)")
-                per_card, elapsed = retry
-                for outcome in per_card:
-                    outcome["retried"] = True
-                    if outcome["reason"] == "timeout":
-                        outcome["reason"] = "timeout_after_retry"
-
-        # a timeout under a deadline the task time set is our budget running out, not the card being slow: another
-        # card answering in time does not prove this one stuck, since an honest card can be slower than its peers
-        if by_task_time:
+            retry = await self._run_all_cards(
+                ssh_client, executor_info, run_tag, gpu_model, sized_vram_mb, card_uuids, default_extra
+            )
+            if retry is None:
+                return _not_probed("cipher text generation failed (native error)")
+            per_card, elapsed = retry
             for outcome in per_card:
-                if outcome["reason"] in ("timeout", "timeout_after_retry"):
-                    outcome["reason"] = ALLCARDS_TASK_TIME_REASON
-        # no verdict only when every failed card ran out of our task time; any other failure is the node's
-        out_of_task_time = any(outcome["reason"] == ALLCARDS_TASK_TIME_REASON for outcome in per_card) and all(
-            outcome["ok"] or outcome["reason"] == ALLCARDS_TASK_TIME_REASON for outcome in per_card
-        )
-        if out_of_task_time:
-            log_cut_by_task_time()
+                outcome["retried"] = True
+                if outcome["reason"] == "timeout":
+                    outcome["reason"] = "timeout_after_retry"
 
         failed_cards = [outcome for outcome in per_card if not outcome["ok"]]
         over_wall_clock = elapsed > wall_clock_threshold
         passed = not failed_cards and not over_wall_clock
-        if out_of_task_time:
-            failure_reason = f"not probed: {ALLCARDS_TASK_TIME_REASON} ({len(failed_cards)}/{gpu_count} card(s) unanswered)"
-        elif failed_cards:
+        if failed_cards:
             failure_reason = f"{len(failed_cards)}/{gpu_count} card(s) failed device work-proof"
         elif over_wall_clock:
             failure_reason = (
@@ -502,7 +430,6 @@ class ValidationService:
             "over_wall_clock": over_wall_clock,
             "per_card": per_card,
             "passed": passed,
-            "out_of_task_time": out_of_task_time,
             "enforced": settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED,
         }
         log = logger.info if passed else logger.warning
@@ -520,7 +447,6 @@ class ValidationService:
             elapsed_seconds=elapsed,
             over_wall_clock=over_wall_clock,
             per_card=per_card,
-            out_of_task_time=out_of_task_time,
         )
 
     async def _run_all_cards(
@@ -532,7 +458,6 @@ class ValidationService:
         sized_vram_mb: int,
         card_uuids: list[str],
         default_extra: dict,
-        card_timeout: float,
     ) -> tuple[list[dict], float] | None:
         """Every claimed card's own challenge, concurrently, timed on the validator: (per-card
         outcomes, elapsed seconds), or None when our own cipher failed (nothing was sent)."""
@@ -561,7 +486,7 @@ class ValidationService:
         async def run_gated(index: int, challenge: MatmulChallenge) -> dict:
             async with gate:
                 return await self._run_one_card(
-                    ssh_client, executor_info, run_tag, index, challenge, card_uuids[index], timeout=card_timeout
+                    ssh_client, executor_info, run_tag, index, challenge, card_uuids[index]
                 )
 
         start = time.perf_counter()
@@ -587,7 +512,7 @@ class ValidationService:
         # the per-card failures where the remote matmul may still hold VRAM: a timeout abandons only
         # the local wait, and a channel that dies mid-run (ssh_error) leaves the process untouched
         reason = outcome.get("reason") or ""
-        return reason in ("timeout", "timeout_after_retry", ALLCARDS_TASK_TIME_REASON) or reason.startswith("ssh_error")
+        return reason in ("timeout", "timeout_after_retry") or reason.startswith("ssh_error")
 
     def _card_challenge(
         self, gpu_model: str, sized_vram_mb: int, card_uuid: str, default_extra: dict
@@ -629,7 +554,6 @@ class ValidationService:
         index: int,
         challenge: "MatmulChallenge",
         card_uuid: str = "",
-        timeout: float = MATRIX_VERIFY_TIMEOUT_SECONDS,
     ) -> dict:
         # run the challenge pinned to one card (its UUID; the index when the card has none); a count
         # lie fails device selection here or serialises onto the one real card, caught by the
@@ -640,7 +564,7 @@ class ValidationService:
             "matrix", executor_payload.MATRIX, str(challenge.params), env=f"CUDA_VISIBLE_DEVICES={pin} ", tag=run_tag
         )
         try:
-            result = await ssh_client.run(command, timeout=timeout)
+            result = await ssh_client.run(command, timeout=MATRIX_VERIFY_TIMEOUT_SECONDS)
         except (TimeoutError, asyncssh.TimeoutError):
             return {"card_index": index, "ok": False, "reason": "timeout"}
         except Exception as e:
@@ -938,7 +862,6 @@ class ValidationService:
         vram_budget_mb: int | None = None,
         probe_all_cards: bool = True,
         gpu_uuid: str | None = None,
-        seconds_left: float | None = None,
     ) -> ValidationResult:
         # The SSH transport of the capability matmul: prepare_matmul_challenge → one remote
         # `decrypt_challenge.py` run → evaluate_matmul_output. The local transport (checks/
@@ -952,21 +875,18 @@ class ValidationService:
         all_cards = None
         if settings.MATMUL_ALLCARDS_CHECK_ENABLED and probe_all_cards:
             all_cards = await self.probe_all_claimed_cards(
-                ssh_client, executor_info, default_extra, machine_spec, seconds_left=seconds_left
+                ssh_client, executor_info, default_extra, machine_spec
             )
             if (
                 settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED
                 and all_cards is not None
                 and not all_cards.passed
             ):
-                # cut short by our own task time: no verdict either way, never a pass on the single-card run
-                # (capability reports it as not run on the validator, and the stored listing stands)
                 return ValidationResult(
                     success=False,
                     error_message=f"{ALL_CARDS_FAILED_ERROR_PREFIX}: {all_cards.failure_reason}",
-                    all_cards_no_answer=all_cards.no_card_answered and not all_cards.out_of_task_time,
+                    all_cards_no_answer=all_cards.no_card_answered,
                     all_cards_wrong_answer=any(c.get("reason") == "wrong_answer" for c in all_cards.per_card),
-                    all_cards_out_of_task_time=all_cards.out_of_task_time,
                 )
 
         # Per-call verifier object: its key MUST survive the SSH round-trip so we can

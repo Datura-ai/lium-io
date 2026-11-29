@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from neurons.validators.src.protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from neurons.validators.src.services.matrix_validation_service import AllCardsProbe
 from neurons.validators.src.services.task.checks import (
     GpuFaultProbeCheck,
     GpuModelValidCheck,
@@ -36,21 +35,19 @@ class FakeValidation:
         self.all_cards = all_cards
         self.calls = 0
 
-    async def probe_all_claimed_cards(self, ssh_client, executor_info, default_extra, machine_spec, seconds_left=None):
+    async def probe_all_claimed_cards(self, ssh_client, executor_info, default_extra, machine_spec):
         self.calls += 1
         return self.all_cards
 
 
-def _all_cards(*reasons, over_wall_clock=False, out_of_task_time=False):
+def _all_cards(*reasons, over_wall_clock=False):
     per_card = [{"card_index": i, "ok": not r, "reason": r} for i, r in enumerate(reasons)]
     passed = not any(reasons) and not over_wall_clock
-    return AllCardsProbe(
+    return SimpleNamespace(
         passed=passed,
         failure_reason="" if passed else "1/2 card(s) failed device work-proof",
-        elapsed_seconds=0.0,
         over_wall_clock=over_wall_clock,
         per_card=per_card,
-        out_of_task_time=out_of_task_time,
     )
 
 
@@ -221,12 +218,9 @@ async def test_no_all_cards_matmul_is_inconclusive_on_a_multi_card_node(
         _all_cards("", "", over_wall_clock=True),
         # review (17 Nov): a multi-card claim the probe could not run (no card details or size, our own cipher
         # failed) ran no card, so it says nothing about them: inconclusive as before, whatever the flags
-        AllCardsProbe(
-            passed=False, failure_reason="not probed: no card details", elapsed_seconds=0.0, over_wall_clock=False,
-            per_card=[],
+        SimpleNamespace(
+            passed=False, failure_reason="not probed: no card details", over_wall_clock=False, per_card=[]
         ),
-        # DAH-7388 review: our task time set the deadline and ran out, even beside a card that finished
-        _all_cards("", "task_time_ran_out", out_of_task_time=True),
     ],
 )
 @pytest.mark.asyncio

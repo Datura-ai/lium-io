@@ -464,15 +464,8 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
 # mismatch not confirmed)
 # (DAH-7044: an unreadable rental-probe record, or a probe the validator cannot run for a reason on its own side,
 # neither lists an unproven node nor hides a proven one)
-# (DAH-7388: an all-cards work proof cut short by the validator's own task time is no verdict either way)
 REASONS_THAT_KEEP_STORED = frozenset(
-    {
-        "GPU_LOST_POD_UNREAD",
-        "NVML_DIGEST_UNREAD",
-        "RENTAL_PROBE_PROOF_UNREADABLE",
-        "RENTAL_PROBE_NOT_RUN_ON_VALIDATOR",
-        "GPU_VERIFY_ALLCARDS_NOT_RUN_ON_VALIDATOR",
-    }
+    {"GPU_LOST_POD_UNREAD", "NVML_DIGEST_UNREAD", "RENTAL_PROBE_PROOF_UNREADABLE", "RENTAL_PROBE_NOT_RUN_ON_VALIDATOR"}
 )
 
 
