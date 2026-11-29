@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 import pytest
 
 from services import api_watcher
-from services.api_watcher import ALIVE, DOWN, UNREACHABLE, ExecutorApiWatcher, probe_http
+from services.api_watcher import ALIVE, DOWN, REFUSED, UNREACHABLE, ExecutorApiWatcher, probe_http
 
 STARTED = "2026-11-25T00:00:00.123456789Z"
 STARTED_EPOCH = datetime(2026, 11, 25, 0, 0, 0, 123456, tzinfo=timezone.utc).timestamp()
@@ -233,7 +233,7 @@ def test_probe_http_counts_any_answer_as_alive():
     finally:
         server.shutdown()
         server.server_close()
-    assert probe_http(f"http://127.0.0.1:{port}/version", timeout=1) == DOWN
+    assert probe_http(f"http://127.0.0.1:{port}/version", timeout=1) == REFUSED
 
 
 def test_the_stacks_own_old_autoheal_is_removed_and_retried_until_gone_but_a_neighbours_stays():
@@ -273,7 +273,7 @@ def test_an_environment_proxy_never_answers_for_the_executor(monkeypatch):
     monkeypatch.setenv("no_proxy", "")
     monkeypatch.setattr(urllib.request, "_opener", None)  # urlopen caches the opener (and its proxies) at first use
     try:
-        assert probe_http(f"http://127.0.0.1:{port}/version", timeout=1) == DOWN
+        assert probe_http(f"http://127.0.0.1:{port}/version", timeout=1) == REFUSED
     finally:
         proxy.shutdown()
         proxy.server_close()
@@ -414,3 +414,44 @@ def test_probe_http_tells_a_hung_api_from_a_connection_that_never_got_through(mo
 
     monkeypatch.setattr(api_watcher.socket, "create_connection", dropped)
     assert probe_http(f"http://127.0.0.1:{port}/version", timeout=1) == UNREACHABLE
+
+
+def test_a_refused_connect_to_a_running_healthy_executor_is_the_paths_and_never_restarts():
+    """Review of 29 Nov 2026, 15:58Z: a firewall REJECT on the path surfaces as a refused connect, the same errno
+    as a stopped API. A running container whose healthcheck does not say unhealthy is up: the restart rests on its
+    state, not the errno."""
+    h = Harness()
+    h.answers = [REFUSED]
+
+    results = h.ticks(20)
+
+    assert results == [None] * 20
+    assert h.executor.restarts == 0
+    assert h.reports == ["executor_api_probe_refused_executor_up"]
+
+
+def test_a_refused_connect_restarts_when_the_containers_own_healthcheck_says_unhealthy():
+    h = Harness()
+    h.executor.attrs["State"]["Health"] = {"Status": "unhealthy"}
+    h.answers = [REFUSED]
+
+    results = h.ticks(5)
+
+    assert results == [None, None, None, None, "restart"]
+    assert h.executor.restarts == 1
+    assert h.reports == ["executor_api_restart"]
+
+
+def test_a_pending_restart_is_dropped_when_the_container_is_healthy_again_at_the_last_look():
+    h = Harness()
+    h.executor.attrs["State"]["Health"] = {"Status": "unhealthy"}
+    h.answers = [REFUSED]
+    pending = []
+    h.watcher.spawn = pending.append
+    h.ticks(5)
+    h.executor.attrs["State"]["Health"] = {"Status": "healthy"}
+
+    pending[0]()
+
+    assert h.executor.restarts == 0
+    assert h.reports == ["executor_api_restart_skipped"]

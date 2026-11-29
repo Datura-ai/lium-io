@@ -36,11 +36,14 @@ ALIVE = "alive"
 DOWN = "down"
 # the connection never got through: the path between the two containers, not the API
 UNREACHABLE = "unreachable"
+# refused: nothing listens, or a firewall on the path rejects (a TCP reset or ICMP port-unreachable looks the same)
+REFUSED = "refused"
 AUTOHEAL_SERVICE_LABEL = "com.docker.compose.service=autoheal"
 
 def probe_http(url: str, timeout: float = PROBE_TIMEOUT_S) -> str:
-    """ALIVE when the API answers at all (an error status is still an answer). DOWN only on the executor's own evidence:
-    nothing listens (refused), or it took the connection and never answered (a hung API). UNREACHABLE when the
+    """ALIVE when the API answers at all (an error status is still an answer). DOWN when it took the connection and
+    never answered (a hung API): the handshake reached the executor's own kernel. REFUSED says nothing listens or the
+    path rejects; the watcher asks Docker which one it is (ExecutorApiWatcher._down). UNREACHABLE when the
     connection never got through: a host firewall that drops container-to-container traffic (29 Nov 2026, node
     8aa3ceb8: restarted every few minutes while the validator reached it) looks like that, never like a dead API.
     A plain socket, so no environment proxy can answer for the executor."""
@@ -48,7 +51,7 @@ def probe_http(url: str, timeout: float = PROBE_TIMEOUT_S) -> str:
     try:
         sock = socket.create_connection((parts.hostname, parts.port), timeout=timeout)
     except ConnectionRefusedError:
-        return DOWN
+        return REFUSED
     except OSError:
         return UNREACHABLE
     with sock:
@@ -66,6 +69,7 @@ class Target:
     ip: str
     running: bool
     started_at: float  # epoch seconds of State.StartedAt
+    unhealthy: bool = False  # the container's own healthcheck says so, where it has one
 
 
 def _epoch(started_at: str) -> float:
@@ -89,6 +93,7 @@ def target_of(container, project: str | None) -> Target | None:
         ip=ip,
         running=state.get("Status") == "running",
         started_at=_epoch(state.get("StartedAt") or "1970-01-01T00:00:00Z"),
+        unhealthy=(state.get("Health") or {}).get("Status") == "unhealthy",
     )
 
 
@@ -120,7 +125,7 @@ class ExecutorApiWatcher:
         self.restarting = False
         self.legacy_autoheal_gone = False
         self.answers = 0
-        self.unreachable_reported = False
+        self.path_reported = False
 
     def _url(self, target: Target) -> str:
         return f"http://{target.ip}:{self.port}/version"
@@ -158,10 +163,22 @@ class ExecutorApiWatcher:
 
     def _healthy(self) -> None:
         self.answers += 1  # a restart decided before this answer is void
-        self.unreachable_reported = False
+        self.path_reported = False
         self.failures = 0
         self.backoff = BACKOFF_FIRST_S
         self.next_restart_at = 0.0
+
+    @staticmethod
+    def _down(result: str, target: Target) -> bool:
+        """A refused connect from a running container is the path's: run.sh runs the executor in the foreground, so an
+        executor that stopped listening has exited its container. It counts only when the container's own healthcheck
+        agrees, evidence that does not go through the path."""
+        return result == DOWN or (result == REFUSED and target.unhealthy)
+
+    def _report_path_once(self, event: str, reason: str) -> None:
+        if not self.path_reported:
+            self.path_reported = True
+            self.report(event, reason)
 
     def tick(self) -> str | None:
         """One probe. Returns "restart" when it started a restart, else None."""
@@ -187,13 +204,18 @@ class ExecutorApiWatcher:
             # the validator reaches the executor on its published port, not this path: never a restart, and it breaks
             # the run, so DOWNs hours apart on a lossy path never add up to five (review 4732096169)
             self.failures = 0
-            if not self.unreachable_reported:
-                self.unreachable_reported = True
-                self.report("executor_api_probe_unreachable", f"{current.name}: {current.ip}:{self.port} not reachable")
+            address = f"{current.name}: {current.ip}:{self.port}"
+            self._report_path_once("executor_api_probe_unreachable", f"{address} not reachable")
             return None
         if not current.running or self.wall_clock() - current.started_at < START_PERIOD_S:
             # a stopped container is the restart policy's (and the stale-task recovery's); a young one is starting
             self.failures = 0
+            return None
+        if not self._down(result, current):
+            # the executor is up and healthy by Docker's own account while its port refuses: never a restart
+            self.failures = 0
+            address = f"{current.name}: {current.ip}:{self.port}"
+            self._report_path_once("executor_api_probe_refused_executor_up", f"{address} refused")
             return None
         self.failures += 1
         if self.failures < FAILURES_BEFORE_RESTART or self.restarting or self.monotonic() < self.next_restart_at:
@@ -209,7 +231,8 @@ class ExecutorApiWatcher:
         try:
             container = self.client.containers.get(target.container_id)
             # the worker can run long after the decision (a slow Docker): an answer seen since, or one now, voids it
-            if self.answers != decided_at or self.probe(self._url(target)) != DOWN:
+            now = target_of(container, self.project) or target
+            if self.answers != decided_at or not self._down(self.probe(self._url(target)), now):
                 self.report("executor_api_restart_skipped", f"{target.name}: the API answered again or was unreachable")
                 return
             # the backoff paces restarts that happen: a skipped one restarted nothing, so the next one is not delayed
