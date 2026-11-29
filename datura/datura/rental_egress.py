@@ -10,7 +10,7 @@ returns an object with ``exit_status``, ``stdout`` and ``stderr``.
 Builds drop egress to blocked ranges through host DOCKER-USER rules. These rules use the host's own iptables in the
 host's namespaces (``nsenter -t 1 -m -n -r``), so they need no image and no registry. The shell, lock and time bound
 are the executor's: only iptables runs in the host root, which may have no ``/bin/sh`` or ``timeout``. Traffic
-entering from the ``lium-rentals`` bridge or a per-pod ``lium-rentals-<pod>`` one, and from a running legacy
+entering from the ``lium-rentals`` bridge, and from a running legacy
 rental still on another network (the default bridge; a running pod is never moved), to link-local 169.254/16 is dropped, except DNS (port 53), because a rental
 container's embedded resolver forwards from the container's network namespace and some hosts use a link-local
 resolver.
@@ -153,20 +153,6 @@ def legacy_network_ids(inspect_stdout: str) -> list[str]:
 def is_rental_network(name: str) -> bool:
     """The shared rental network, or a per-pod one (``lium-rentals-<pod>``)."""
     return name == RENTAL_NETWORK_NAME or name.startswith(f"{RENTAL_NETWORK_NAME}-")
-
-
-def pod_rental_networks(result) -> list[str]:
-    """IDs of the per-pod rental networks from ``docker network ls`` ("<id> <name>" per line); failure is unknown."""
-    if result.exit_status != 0:
-        raise InventoryUnknown(error_of(result) or "docker network ls failed")
-    ids: list[str] = []
-    for line in (result.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) != 2 or not _NETWORK_ID.fullmatch(parts[0]):
-            raise InventoryUnknown(f"unreadable network ls: {line.strip()[:100]}")
-        if parts[1] != RENTAL_NETWORK_NAME and is_rental_network(parts[1]) and parts[0] not in ids:
-            ids.append(parts[0])
-    return ids
 
 
 # The host's iptables whose DOCKER-USER reads, tried in order (plain `iptables` for a host without -nft/-legacy).
@@ -313,20 +299,6 @@ def _target(tokens: list[str]) -> str | None:
     return None
 
 
-def guarded_bridges(read_stdout: str) -> list[str]:
-    """The bridges the chain in force drops link-local egress for (``iptables -S`` output), each counted only when
-    both its drops are in force and its name is one ``drop_rule`` can take."""
-    named = []
-    for line in (read_stdout or "").splitlines():
-        tokens = line.split()
-        if "-i" in tokens[:-1]:
-            iface = tokens[tokens.index("-i") + 1]
-            if _IFNAME.fullmatch(iface) and iface not in named:
-                named.append(iface)
-    missing = missing_rules(read_stdout, named)
-    return [iface for iface in named if iface not in missing]
-
-
 def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
     """The bridges of ``bridges`` whose drop the chain in force lacks (``iptables -S`` output, either rule order).
     A rule with any extra condition is not counted: it would drop less than the set's. Nothing after a rule that is
@@ -348,31 +320,16 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
 
 
 async def inventory(run: Runner) -> tuple[str | None, list[str]]:
-    bridge, legacy, listing_error = await _inventory(run)
-    if listing_error is not None:
-        raise InventoryUnknown(listing_error)
-    return bridge, legacy
-
-
-async def _inventory(run: Runner) -> tuple[str | None, list[str], str | None]:
     """(rental bridge, the other rental bridges) as Docker shows them host-wide; InventoryUnknown when it cannot say.
-    The others are those of the per-pod rental networks (``is_rental_network``), listed as soon as they exist so
-    their rules can precede their container, and those of running pods still on a pre-rental network. Every
-    command ``exec``s Docker, so a timeout's kill reaches the CLI itself and no stalled child holds the output."""
+    The others are those of running pods on any other network. Every command ``exec``s Docker, so a timeout's kill
+    reaches the CLI itself and no stalled child holds the output."""
     bridge = network_inventory(
         await run(
             f"exec /usr/bin/docker network inspect {RENTAL_NETWORK_NAME} "
             f"-f '{{{{.Id}}}} {{{{index .Options \"{BRIDGE_NAME_OPTION}\"}}}}'"
         )
     )
-    # an unreadable listing is reported, not raised: an apply can still write what is known and keep what is in force
-    listing_error = None
-    try:
-        network_ids = pod_rental_networks(
-            await run("exec /usr/bin/docker network ls --no-trunc --format '{{.ID}} {{.Name}}'")
-        )
-    except InventoryUnknown as exc:
-        network_ids, listing_error = [], str(exc)
+    network_ids: list[str] = []
     # host-wide, never one registration's rental: every miner reporting this host must reconcile the same set,
     # or an idle registration would drop the rules of another registration's legacy pod
     names = rental_containers(await run("exec /usr/bin/docker ps --format '{{.Names}}'"))
@@ -385,7 +342,6 @@ async def _inventory(run: Runner) -> tuple[str | None, list[str], str | None]:
                 f"{' '.join(shlex.quote(name) for name in names)}"
             )
         ):
-            # `docker inspect` gives full IDs, as `network ls --no-trunc` does
             if network_id not in network_ids:
                 network_ids.append(network_id)
     legacy: list[str] = []
@@ -397,24 +353,13 @@ async def _inventory(run: Runner) -> tuple[str | None, list[str], str | None]:
                 f"{' '.join(network_ids)}"
             )
         )
-    return bridge, legacy, listing_error
+    return bridge, legacy
 
 
 async def apply_rules(run: Runner) -> tuple[dict | None, str | None]:
     """Reconcile the rules to what the host runs: (what was guarded, error); None when there is neither a rental
-    network nor a legacy rental, after removing any rules left from one.
-
-    When ``docker network ls`` cannot be read, the per-pod bridges it would list are unknown, so the set written is
-    what is known plus every bridge the chain in force already drops: nothing in place is removed, and the rental
-    network's own drop is still repaired. InventoryUnknown when even that cannot be read or nothing is known."""
-    bridge, legacy, listing_error = await _inventory(run)
-    if listing_error is not None:
-        read = await run(_helper(link_local_read_script()))
-        if error_of(read) is not None:
-            raise InventoryUnknown(listing_error)
-        legacy += [kept for kept in guarded_bridges(read.stdout) if kept != bridge and kept not in legacy]
-        if bridge is None and not legacy:
-            raise InventoryUnknown(listing_error)
+    network nor a legacy rental, after removing any rules left from one."""
+    bridge, legacy = await inventory(run)
     if bridge is None and not legacy:
         # rules from a rental that has since ended must not outlive it (Docker reuses its address)
         return None, error_of(await run(_helper(link_local_cleanup_script())))

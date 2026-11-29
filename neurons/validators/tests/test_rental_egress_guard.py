@@ -67,7 +67,6 @@ def _ssh(
     legacy_nets_rc=0,
     legacy_nets_stderr="",
     helper_stdout="",
-    pod_nets="",
 ):
     calls: list[str] = []
     if network_stderr is None:
@@ -77,8 +76,6 @@ def _ssh(
         calls.append(cmd)
         if "docker ps" in cmd:
             return SimpleNamespace(exit_status=ps_rc, stdout=names, stderr="Cannot connect to the Docker daemon" if ps_rc else "")
-        if "network ls" in cmd:
-            return SimpleNamespace(exit_status=0, stdout=pod_nets, stderr="")
         if "network inspect" in cmd and ".Driver" in cmd:
             return SimpleNamespace(exit_status=legacy_nets_rc, stdout=legacy_nets, stderr=legacy_nets_stderr)
         if "network inspect" in cmd:
@@ -440,26 +437,6 @@ async def test_a_running_legacy_rental_off_the_rental_network_is_guarded(context
     [helper] = _helper_calls(ssh)
     assert helper_command(link_local_drop_script(None, ["docker0"])) in helper
     assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
-
-
-@pytest.mark.asyncio
-async def test_a_per_pod_rental_network_is_guarded_before_any_container_runs_on_it(context_factory):
-    # PR review: a lium-rentals-<pod> network gets its rules as soon as it exists, not once its pod has started
-    listed = f"{NET_ID} lium-rentals\n{LEGACY_NET_ID} lium-rentals-{POD_A[4:]}\n{'ab' * 32} lium-rentalsx\n"
-    ssh = _ssh(pod_nets=listed, legacy_nets=f"{LEGACY_NET_ID} bridge br-fedcba987654")
-
-    result = await RentalEgressGuardCheck().run(context_factory(ssh=ssh))
-
-    [inspect] = [c for c in ssh.calls if ".Driver" in c]
-    assert inspect.endswith(f" {LEGACY_NET_ID}")  # the shared network and a mere prefix match are not listed
-    [helper] = _helper_calls(ssh)
-    assert helper_command(link_local_drop_script("br-0123456789ab", ["br-fedcba987654"])) in helper
-    assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
-
-
-def test_an_unread_network_listing_is_unknown_never_empty():
-    with pytest.raises(rental_egress.InventoryUnknown):
-        rental_egress.pod_rental_networks(SimpleNamespace(exit_status=1, stdout="", stderr="daemon down"))
 
 
 @pytest.mark.asyncio
@@ -1049,23 +1026,17 @@ def test_missing_rules_accepts_the_hosts_listing_and_nothing_weaker():
     assert rental_egress.missing_rules(narrowed, bridges) == ["docker0"]
     wider_dns = full.replace("! --dport 53", "! --dport 443", 1)
     assert rental_egress.missing_rules(wider_dns, bridges) == ["br-0123456789ab"]
+    # a rule that lets traffic through ahead of a drop takes it out of force (stand check)
+    for shadow in (f"-A {CHAINS[0]} -j ACCEPT\n", f"-A {CHAINS[0]} -s 192.0.2.0/24 -j RETURN\n"):
+        assert rental_egress.missing_rules(shadow + full, bridges) == bridges
+    between = _listed(CHAINS[0], "br-0123456789ab") + f"-A {CHAINS[0]} -j RETURN\n" + _listed(CHAINS[0], "docker0")
+    assert rental_egress.missing_rules(between, bridges) == ["docker0"]
 
 
 def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
-    """The two scripts share one source: whatever the apply leaves in force, the read reports as present."""
-    bin_dir, state = tmp_path / "bin", tmp_path / "state"
-    bin_dir.mkdir()
-    state.mkdir()
-    stub = _IPTABLES_STUB.replace(
-        '  -S) echo "-N DOCKER-USER";',
-        '  -S) [ "$chain" != DOCKER-USER ] && { echo "-N $chain"; sed "s/^/-A $chain /" "$STATE/$chain"; exit 0; }; '
-        'echo "-N DOCKER-USER";',
-    )
-    for name in ("iptables-nft", "iptables-legacy"):
-        (bin_dir / name).write_text(stub)
-        (bin_dir / name).chmod(0o755)
-    (state / "DOCKER-USER").write_text("RETURN\n")
-    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state)}
+    """The two scripts share one source: whatever the apply leaves in force, the read reports as present; a
+    DOCKER-USER rule ahead of our jump that lets traffic through takes it out of force until the next apply."""
+    env, state = _stub_host(tmp_path)
     bridges = ["br-0123456789ab", "docker0"]
 
     def read() -> list[str]:
@@ -1073,10 +1044,17 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
         assert done.returncode == 0, done.stderr
         return rental_egress.missing_rules(done.stdout, bridges)
 
+    def apply():
+        subprocess.run(["sh", "-c", link_local_drop_script(*bridges[:1], bridges[1:])], env=env, check=True)
+
     assert read() == bridges  # nothing applied yet
     for _ in range(2):  # the first apply and a swap to the other chain
-        applied = subprocess.run(["sh", "-c", link_local_drop_script(*bridges[:1], bridges[1:])], env=env)
-        assert applied.returncode == 0
+        apply()
+        assert read() == []
+    for ahead, missing in (("ACCEPT", bridges), ("DROP", [])):
+        (state / "DOCKER-USER").write_text(f"{ahead}\n" + (state / "DOCKER-USER").read_text())
+        assert read() == missing
+        apply()  # our jump goes back on top
         assert read() == []
     subprocess.run(["sh", "-c", link_local_cleanup_script()], env=env, check=True)
     assert read() == bridges
@@ -1132,73 +1110,6 @@ async def test_a_read_during_a_chain_swap_never_reports_rules_that_stayed_in_for
         found, error = await read
         assert swapped.exit_status == 0 and error is None
         assert found["missing"] == []
-
-
-def test_a_drop_behind_a_rule_that_lets_traffic_through_is_not_in_place(tmp_path):
-    # stand check: an ACCEPT or RETURN ahead of a drop, in our chain or in DOCKER-USER ahead of our jump, lets the
-    # traffic past it, so the drop is not counted; the next apply puts the jump back on top
-    bridges = ["br-0123456789ab", "docker0"]
-    full = _listed(CHAINS[0], "br-0123456789ab") + _listed(CHAINS[0], "docker0")
-    for shadow in (f"-A {CHAINS[0]} -j ACCEPT\n", f"-A {CHAINS[0]} -s 192.0.2.0/24 -j RETURN\n"):
-        assert rental_egress.missing_rules(shadow + full, bridges) == bridges
-    after_return = _listed(CHAINS[0], "br-0123456789ab") + f"-A {CHAINS[0]} -j RETURN\n" + _listed(CHAINS[0], "docker0")
-    assert rental_egress.missing_rules(after_return, bridges) == ["docker0"]
-
-    env, state = _stub_host(tmp_path)
-
-    def read() -> list[str]:
-        done = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
-        assert done.returncode == 0, done.stderr
-        return rental_egress.missing_rules(done.stdout, bridges)
-
-    def apply():
-        subprocess.run(["sh", "-c", link_local_drop_script(*bridges[:1], bridges[1:])], env=env, check=True)
-
-    apply()
-    assert read() == []
-    (state / "DOCKER-USER").write_text("ACCEPT\n" + (state / "DOCKER-USER").read_text())  # a provider's rule on top
-    assert read() == bridges
-    apply()
-    assert read() == []
-    (state / "DOCKER-USER").write_text("DROP\n" + (state / "DOCKER-USER").read_text())  # a drop ahead takes nothing
-    assert read() == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "listing", [SimpleNamespace(exit_status=1, stdout="", stderr="daemon busy"), SimpleNamespace(exit_status=0, stdout="garbage\n", stderr="")]
-)
-async def test_an_unreadable_network_listing_still_repairs_an_older_executors_rules(context_factory, listing):
-    # stand check: a failed or garbled `docker network ls` no longer skips the SSH write; the set written keeps
-    # every bridge the chain in force already drops, so a per-pod network it could not list loses nothing
-    ssh = _ssh(helper_stdout=_listed(CHAINS[0], "br-aaaaaaaaaaaa"))
-    run = ssh.run
-
-    async def listing_fails(cmd, *args, **kwargs):
-        if "network ls" in cmd:
-            ssh.calls.append(cmd)
-            return listing
-        return await run(cmd, *args, **kwargs)
-
-    ssh.run = listing_fails
-    result = await RentalEgressGuardCheck(last_run={}).run(context_factory(ssh=ssh))
-
-    assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
-    *_, write = _helper_calls(ssh)
-    assert "-j DROP" in write and "-i br-0123456789ab " in write and "-i br-aaaaaaaaaaaa " in write
-
-    unread = _ssh(helper_rc=4)  # and when what is in force cannot be read either, nothing is written
-    unread_run = unread.run
-
-    async def both_fail(cmd, *args, **kwargs):
-        if "network ls" in cmd:
-            return listing
-        return await unread_run(cmd, *args, **kwargs)
-
-    unread.run = both_fail
-    skipped = await RentalEgressGuardCheck(last_run={}).run(context_factory(ssh=unread))
-    assert skipped.event.reason_code == "RENTAL_EGRESS_GUARD_SKIPPED"
-    assert not any("-j DROP" in call for call in _helper_calls(unread))
 
 
 @pytest.mark.asyncio
