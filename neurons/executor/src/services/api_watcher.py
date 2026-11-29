@@ -184,7 +184,9 @@ class ExecutorApiWatcher:
             return None
         self.target = current
         if result == UNREACHABLE:
-            # the validator reaches the executor on its published port, not this path: never a restart
+            # the validator reaches the executor on its published port, not this path: never a restart, and it breaks
+            # the run, so DOWNs hours apart on a lossy path never add up to five (review 4732096169)
+            self.failures = 0
             if not self.unreachable_reported:
                 self.unreachable_reported = True
                 self.report("executor_api_probe_unreachable", f"{current.name}: {current.ip}:{self.port} not reachable")

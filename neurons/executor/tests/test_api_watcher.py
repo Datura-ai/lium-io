@@ -357,6 +357,18 @@ def test_an_executor_the_probe_cannot_reach_is_never_restarted_and_reported_once
     assert h.reports == ["executor_api_probe_unreachable"]
 
 
+def test_only_five_failed_probes_in_a_row_restart_an_unreachable_probe_breaks_the_run():
+    # review 4732096169: 4 DOWN, hours of UNREACHABLE, 2 DOWN added up to five on a lossy path
+    h = Harness()
+    for answer, count in ((DOWN, 4), (UNREACHABLE, 200), (DOWN, 4)):
+        h.answers = [answer]
+        h.ticks(count)
+
+    assert h.executor.restarts == 0
+    h.ticks(1)  # the fifth DOWN in a row
+    assert h.executor.restarts == 1
+
+
 def test_a_pending_restart_is_dropped_when_the_last_look_cannot_reach_the_api():
     h = Harness()
     h.answers = [DOWN]
