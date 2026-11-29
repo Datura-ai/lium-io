@@ -10,6 +10,9 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from core.utils import _m
+# A pod or filler container created before the label: reaped only when the backend's record of
+# that pod or filler run confirms it ended. One pattern with the executor's rental egress rules.
+from datura.rental_egress import RENTAL_CONTAINER_NAME as LEGACY_LIUM_CONTAINER_NAME
 from protocol.vc_protocol.compute_requests import (
     LIVE_FILLER_RUN_STATUSES,
     FillerRunActiveResponse,
@@ -22,7 +25,6 @@ from services.redis_service import CLEANUP_SEEN_EXECUTORS_SET
 from ...const import (
     unparked_name,
     FILLER_CONTAINER_PREFIX,
-    LEGACY_LIUM_CONTAINER_NAME,
     LIUM_WORKLOAD_LOOKUPS_PER_CYCLE,
     POD_CONTAINER_PREFIX,
 )
