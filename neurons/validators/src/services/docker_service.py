@@ -11568,6 +11568,8 @@ class DockerService:
                 removed_containers = list(
                     dict.fromkeys([*fillers_removed_at_ssh_connect.listed_id_by_filler_name, *removed_containers])
                 )
+                # a recreate of a pod with no local volume removes its container here instead of parking it
+                replaced_pod_container = edit_swap.parked_name is not None or container_name in removed_containers
                 if removed_containers and not removed_only_fillers_cleanly:
                     docker_listing_probe = None
                 elif removed_containers and docker_listing_probe is not None:
@@ -12463,9 +12465,10 @@ class DockerService:
                         log_tag=log_tag,
                         log_extra=default_extra,
                         raise_if_container_gone=True,
-                        # a reboot or edit parked the pod's live container: keep its soft failure, as before
+                        # a reboot, edit or recreate replaced the pod's live container (parked or removed): keep
+                        # its soft failure, as before; a failed create there leaves the renter no container at all
                         fail_unless_image_lacks_sshd=(
-                            payload.workload_kind != WorkloadKind.FILLER and edit_swap.parked_name is None
+                            payload.workload_kind != WorkloadKind.FILLER and not replaced_pod_container
                         ),
                         sshd_verdict_key=(
                             sshd_bootstrap_failed_key(payload.miner_hotkey, payload.executor_id)

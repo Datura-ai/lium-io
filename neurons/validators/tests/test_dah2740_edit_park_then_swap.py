@@ -734,13 +734,20 @@ async def test_a_fresh_create_never_parks_anything(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("edit", [True, False], ids=["reboot_or_edit_of_a_live_pod", "fresh_rent"])
-async def test_an_sshd_install_failure_fails_only_a_fresh_rent(svc, monkeypatch, edit):
-    """DAH-7376 review: with the package mirrors down, a reboot or edit of a live pod keeps the base
-    soft failure (ContainerCreated); only a fresh rent, which has no pod yet, fails at ssh_bootstrap."""
+@pytest.mark.parametrize(
+    "edit, recreate",
+    [(True, False), (False, True), (False, False)],
+    ids=["reboot_or_edit_of_a_live_pod", "recreate_of_a_live_pod_without_a_volume", "fresh_rent"],
+)
+async def test_an_sshd_install_failure_fails_only_a_fresh_rent(svc, monkeypatch, edit, recreate):
+    """DAH-7376 review: with the package mirrors down, a reboot, edit or recreate of a live pod keeps the base
+    soft failure (ContainerCreated); only a fresh rent, which has no pod yet, fails at ssh_bootstrap. A pod
+    with no local volume is not parked: the cleanup removes its live container."""
     payload = _edit_payload() if edit else _payload(active_container_names=["pod_someone_else"])
     ssh = _ssh_recording()
     _patch_happy(svc, monkeypatch, ssh)
+    if recreate:
+        monkeypatch.setattr(svc, "clean_existing_containers", AsyncMock(return_value=[_pod_name(payload)]))
 
     async def mirror_down(*args, fail_unless_image_lacks_sshd=False, **kwargs):
         if fail_unless_image_lacks_sshd:
@@ -751,9 +758,10 @@ async def test_an_sshd_install_failure_fails_only_a_fresh_rent(svc, monkeypatch,
 
     result = await _run(svc, payload)
 
-    if edit:
+    if edit or recreate:
         assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
-        assert _docker(ssh.commands, "rename")  # the live container really was parked
+        # the live container really was parked, or (no volume) removed by the cleanup
+        assert bool(_docker(ssh.commands, "rename")) is edit
     else:
         assert isinstance(result, FailedContainerRequest)
         assert result.failure_step == "ssh_bootstrap"
