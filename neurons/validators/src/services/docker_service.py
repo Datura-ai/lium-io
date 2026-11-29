@@ -1666,6 +1666,9 @@ class RequestedCapabilityUnavailable(RuntimeError):
 
 # sshd_bootstrap.sh's line when the image has no apt-get, apk, dnf or yum: our bootstrap can never give it sshd
 SSHD_NO_PACKAGE_MANAGER_MARKER = "No supported package manager found to install sshd"
+# sshd_bootstrap.sh's line when the image's package manager could not install sshd (its mirrors down): the reason
+# carries it to the backend, which counts it as neither the host's fault nor the renter's (creation_failure_run.py)
+SSHD_PACKAGE_INSTALL_FAILED_MARKER = "sshd package install failed"
 
 
 class SshdBootstrapFailed(RuntimeError):
@@ -7951,6 +7954,8 @@ class DockerService:
         def failed(reason: str, output: str = "", cause: BaseException | None = None) -> bool:
             if fail_unless_image_lacks_sshd and SSHD_NO_PACKAGE_MANAGER_MARKER not in output:
                 # chained, so a dropped transport still classes the create as a host fault (is_host_fault_create_failure)
+                if SSHD_PACKAGE_INSTALL_FAILED_MARKER in output:
+                    reason = f"{reason}: {SSHD_PACKAGE_INSTALL_FAILED_MARKER}"
                 raise SshdBootstrapFailed(f"SSH setup in the container failed: {reason}") from cause
             return False
 

@@ -238,23 +238,23 @@ install_sshd() {
             rm -rf "$main_dir"
             log "Install from the main package lists failed; retrying with all of the image's apt sources"
         fi
-        apt_get update
-        apt_get install -y --no-install-recommends $APT_PACKAGES
+        apt_get update || return 1
+        apt_get install -y --no-install-recommends $APT_PACKAGES || return 1
         return 0
     fi
 
     if command -v apk >/dev/null 2>&1; then
-        apk add --no-cache openssh
+        apk add --no-cache openssh || return 1
         return 0
     fi
 
     if command -v dnf >/dev/null 2>&1; then
-        dnf install -y openssh-server
+        dnf install -y openssh-server || return 1
         return 0
     fi
 
     if command -v yum >/dev/null 2>&1; then
-        yum install -y openssh-server
+        yum install -y openssh-server || return 1
         return 0
     fi
 
@@ -267,7 +267,11 @@ ensure_sshd_installed() {
         return 0
     fi
 
-    install_sshd
+    # named, so the validator can tell a package install that failed (the image's mirrors) from the node's fault
+    if ! install_sshd; then
+        log "sshd package install failed"
+        return 1
+    fi
 
     if get_sshd_binary >/dev/null 2>&1; then
         return 0

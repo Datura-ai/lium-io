@@ -461,7 +461,8 @@ def test_the_fresh_container_runs_the_bootstrap_it_is_fed(tmp_path):
 
 APT_MIRROR_DOWN = SimpleNamespace(
     exit_status=1,
-    stdout="Install from the main package lists failed; retrying with all of the image's apt sources\n",
+    stdout="Install from the main package lists failed; retrying with all of the image's apt sources\n"
+    "sshd package install failed\n",
     stderr="E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble-updates/InRelease  522\n",
 )
 NO_PACKAGE_MANAGER = SimpleNamespace(
@@ -486,7 +487,8 @@ async def test_a_renters_create_fails_when_sshd_could_not_be_installed():
     (and billed) the pod with no SSH. Only an image with no package manager may rent without SSH."""
     service = _service(FakeRedis())
 
-    with pytest.raises(SshdBootstrapFailed, match="exited 1"):
+    # the reason names the failed install, so the backend does not count a mirror outage as the host's fault
+    with pytest.raises(SshdBootstrapFailed, match="exited 1: sshd package install failed"):
         await _create_bootstrap(service, APT_MIRROR_DOWN)
     assert await _create_bootstrap(service, NO_PACKAGE_MANAGER) is False
     # the start and reboot path keeps its False
