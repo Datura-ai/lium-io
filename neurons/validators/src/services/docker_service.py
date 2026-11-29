@@ -7972,7 +7972,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return failed("the SSH bootstrap script could not be read")
+            return failed(f"the SSH bootstrap script could not be read: {exc}")
 
         # both execs may run twice after a dropped SSH transport: the copy overwrites the file,
         # the script ends with sshd listening on its port whichever run got there first
@@ -8021,7 +8021,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return failed("the SSH bootstrap script could not be copied into the container")
+            return failed(f"the SSH bootstrap script could not be copied into the container: {exc}")
 
         if create_result.exit_status != 0:
             if raise_if_container_gone:

@@ -491,3 +491,19 @@ async def test_a_renters_create_fails_when_sshd_could_not_be_installed():
     assert await _create_bootstrap(service, NO_PACKAGE_MANAGER) is False
     # the start and reboot path keeps its False
     assert await _bootstrap(service, APT_MIRROR_DOWN, key=None) is False
+
+
+@pytest.mark.asyncio
+async def test_a_failed_script_copy_keeps_the_transport_error_in_the_create_failure():
+    """Review on lio#2538: a transport error while copying the script lost its text, while the same error
+    during the run kept it (it propagates)."""
+    service = _service(FakeRedis())
+
+    with patch(
+        "services.docker_service.exec_logged_rental_docker_sdk_operation",
+        AsyncMock(side_effect=ConnectionResetError("SSH transport closed by the peer")),
+    ):
+        with pytest.raises(SshdBootstrapFailed, match="copied into the container: SSH transport closed by the peer"):
+            await service.install_open_ssh_server_and_start_ssh_service_with_rental_docker(
+                Mock(), container_name="pod_x", log_tag="t", log_extra={}, fail_unless_image_lacks_sshd=True
+            )
