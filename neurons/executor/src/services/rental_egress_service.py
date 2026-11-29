@@ -58,6 +58,11 @@ def admit_requested_apply() -> bool:
     return _REQUESTED_APPLY_SLOTS.acquire(blocking=False)
 
 
+def release_requested_apply() -> None:
+    """Frees the slot of an admitted call that is refused before its apply runs."""
+    _REQUESTED_APPLY_SLOTS.release()
+
+
 def requested_apply() -> bool:
     """apply_once for a call admit_requested_apply let in; the slot frees when the apply ends, in this thread."""
     try:

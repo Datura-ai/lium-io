@@ -29,13 +29,14 @@ from core.config import settings
 from core.logger import _m
 
 from payloads.miner import UploadSShKeyPayload, GetPodLogsPaylod, MinerIdentityResponse
-from payloads.backend import ContainerUtilizationPayload, SignaturePayload
+from payloads.backend import ContainerUtilizationPayload, RentalEgressApplyPayload, SignaturePayload
 from datura.rental_egress import RENTAL_EGRESS_APPLY_PATH, RENTAL_EGRESS_CAPABILITY
 from payloads.verify import CAPABILITY as LOCAL_VERIFY_CAPABILITY, VerifyIntent
 from dependencies.auth import (
     match_validator_hotkey,
     verify_allowed_hotkey_signature,
     verify_ping_signature,
+    spend_rental_egress_apply_signature,
     verify_rental_egress_apply_signature,
     verify_container_signature,
     verify_container_logs_signature,
@@ -422,12 +423,17 @@ async def hardware_utilization(
 
 
 @apis_router.post(RENTAL_EGRESS_APPLY_PATH)
-async def rental_egress_apply(_: None = Depends(verify_rental_egress_apply_signature)):
+async def rental_egress_apply(payload: RentalEgressApplyPayload = Depends(verify_rental_egress_apply_signature)):
     """DAH-6855: write the rental egress rules now and answer when done, so a validator's create has them in place
     on the network it just made before its container exists. The same reconcile as the executor's own worker.
     Busy answers 503: the validator reads the rules back either way."""
     if not rental_egress_service.admit_requested_apply():
         raise HTTPException(status_code=503, detail="busy")
+    try:
+        spend_rental_egress_apply_signature(payload)
+    except HTTPException:
+        rental_egress_service.release_requested_apply()
+        raise
     return {"applied": await asyncio.to_thread(rental_egress_service.requested_apply)}
 
 

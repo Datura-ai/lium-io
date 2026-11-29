@@ -145,17 +145,22 @@ async def verify_allowed_hotkey_signature(payload: HardwareUtilizationPayload):
     await verify_bound_signature(payload, "hardware_utilization_request")
 
 
-async def verify_rental_egress_apply_signature(payload: RentalEgressApplyPayload):
+async def verify_rental_egress_apply_signature(payload: RentalEgressApplyPayload) -> RentalEgressApplyPayload:
     """DAH-6855: the same validator-hotkey check as /hardware_utilization, bound form only: a new endpoint has no
     legacy sender, and a fixed-string signature would stay valid forever."""
     if payload.bound_signature is None:
         raise HTTPException(status_code=401, detail="A bound signature is required")
     await _verify_bound(payload, RENTAL_EGRESS_APPLY_PURPOSE)
-    # each signed call is accepted once, as /verify's nonce: spent until its timestamp leaves the window
+    return payload
+
+
+def spend_rental_egress_apply_signature(payload: RentalEgressApplyPayload) -> None:
+    """Each signed call is accepted once, as /verify's nonce. The route spends it only once admitted, so a call
+    turned away busy can be sent again."""
     spent = bytes.fromhex(payload.bound_signature.removeprefix("0x")).hex()
-    if not _rental_egress_apply_signatures.claim(
-        spent, payload.timestamp + settings.CONTAINER_SIGNATURE_MAX_AGE_SECONDS
-    ):
+    # held through the last whole second require_fresh_timestamp still accepts (claim drops it at expires_at)
+    expires_at = payload.timestamp + settings.CONTAINER_SIGNATURE_MAX_AGE_SECONDS + 1
+    if not _rental_egress_apply_signatures.claim(spent, expires_at):
         raise HTTPException(status_code=401, detail="Signed request already used")
 
 

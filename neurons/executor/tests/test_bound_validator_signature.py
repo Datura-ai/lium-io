@@ -129,7 +129,34 @@ def test_the_rental_egress_apply_is_reached_through_the_miner_middleware(validat
     assert applied == [1]
 
     fresh = _bound(validator, RENTAL_EGRESS_APPLY_PURPOSE, OWN, now, RentalEgressApplyPayload).bound_signature
+    admit = rental_egress_service.admit_requested_apply
     monkeypatch.setattr(rental_egress_service, "admit_requested_apply", lambda: False)
     busy = client.post(RENTAL_EGRESS_APPLY_PATH, json={**wire, "bound_signature": fresh})
     assert busy.status_code == 503  # busy: nothing more queued
     assert applied == [1]
+
+    # stand check: a call turned away busy keeps its signature unspent, so the same call is taken once capacity frees
+    monkeypatch.setattr(rental_egress_service, "admit_requested_apply", admit)
+    resent = client.post(RENTAL_EGRESS_APPLY_PATH, json={**wire, "bound_signature": fresh})
+    assert (resent.status_code, applied) == (200, [1, 1])
+    # and a refused replay frees the slot it was admitted to: both slots still take a new call
+    for _ in range(3):
+        client.post(RENTAL_EGRESS_APPLY_PATH, json={**wire, "bound_signature": fresh})
+    assert rental_egress_service.admit_requested_apply() and rental_egress_service.admit_requested_apply()
+    rental_egress_service.release_requested_apply()
+    rental_egress_service.release_requested_apply()
+
+
+def test_a_spent_signature_stays_spent_through_the_last_second_it_is_fresh(validator, monkeypatch):
+    # stand check: the window is whole seconds, so at T+max_age+0.5 the timestamp still passes; the replay must not
+    signed_at = int(time.time())
+    payload = _bound(validator, RENTAL_EGRESS_APPLY_PURPOSE, OWN, signed_at, RentalEgressApplyPayload)
+    monkeypatch.setattr(auth, "_rental_egress_apply_signatures", auth.NonceCache())
+    auth.spend_rental_egress_apply_signature(payload)
+
+    late = signed_at + settings.CONTAINER_SIGNATURE_MAX_AGE_SECONDS + 0.5
+    monkeypatch.setattr(time, "time", lambda: late)
+    asyncio.run(auth.verify_rental_egress_apply_signature(payload))  # still fresh
+    with pytest.raises(HTTPException) as err:
+        auth.spend_rental_egress_apply_signature(payload)
+    assert (err.value.status_code, err.value.detail) == (401, "Signed request already used")
