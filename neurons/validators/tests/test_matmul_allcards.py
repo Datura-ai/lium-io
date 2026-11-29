@@ -347,6 +347,34 @@ def test_an_uncalibrated_model_gets_the_slowest_rate_with_90_s_only_as_a_floor()
 
 
 @pytest.mark.parametrize(
+    ("model", "arrives_after"),
+    [
+        # review case: an uncalibrated model's valid answer after the old fixed 120 s, still inside its allowance
+        ("NVIDIA H100 PCIe", 130.0),
+        # a fast model whose allowance is under 120 s keeps the 120 s transport floor
+        ("NVIDIA H200", 110.0),
+    ],
+)
+@pytest.mark.asyncio
+async def test_each_cards_transport_deadline_is_its_waves_allowance(svc, monkeypatch, model, arrives_after):
+    _flags(monkeypatch, enforce=True)
+    deadlines = []
+
+    async def run(cmd, *args, timeout=None, **kwargs):
+        # the transport gives up at `timeout`; the card's answer is scheduled `arrives_after` seconds in
+        deadlines.append(timeout)
+        if arrives_after > timeout:
+            raise TimeoutError
+        return SimpleNamespace(exit_status=0, stdout=ANSWER, stderr="")
+
+    probe = await svc.probe_all_claimed_cards(SimpleNamespace(run=run), _executor(), {}, _spec(8, model))
+
+    allowance = mvs.allcards_wall_clock_seconds(model, mvs.matmul_probe_vram_mb(model))
+    assert set(deadlines) == {max(mvs.MATRIX_VERIFY_TIMEOUT_SECONDS, allowance)}
+    assert probe.passed is True
+
+
+@pytest.mark.parametrize(
     ("reported", "canonical"),
     [
         # the names the shadow data holds, as the driver reports them, reach their model's rate

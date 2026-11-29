@@ -44,8 +44,10 @@ MATMUL_ALLCARDS_WALL_CLOCK_MARGIN = 1.5
 MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS = 8
 
 # A run with a timeout and no wrong answer is retried once as a whole, after the first run's processes are killed;
-# the retry decides, and a card that times out again fails (`timeout_after_retry`). Worst case: two runs of
-# MATRIX_VERIFY_TIMEOUT_SECONDS per wave plus the kill in between. Rationale: DAH-6576.
+# the retry decides, and a card that times out again fails (`timeout_after_retry`). Each card's transport deadline is
+# its wave's bound (allcards_wall_clock_seconds, never under MATRIX_VERIFY_TIMEOUT_SECONDS), so a response inside the
+# allowance is never cut off by the transport (DAH-7388 review). Worst case: two such runs per wave plus the kill in
+# between. Rationale: DAH-6576.
 
 # VRAM (MB) the work-proof leaves untouched: a quarter of the card, clamped between the two.
 # The reserve must clear what an idle card may legally hold (GPU_HELD_VRAM_MB_LIMIT, 2048 MB —
@@ -482,11 +484,12 @@ class ValidationService:
         # executor's sshd MaxSessions (OpenSSH defaults to 10). A 12-14 card host would otherwise
         # push the tail channels into the ssh_error branch and read as a failed work-proof.
         gate = asyncio.Semaphore(MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
+        card_timeout = max(MATRIX_VERIFY_TIMEOUT_SECONDS, allcards_wall_clock_seconds(gpu_model, sized_vram_mb))
 
         async def run_gated(index: int, challenge: MatmulChallenge) -> dict:
             async with gate:
                 return await self._run_one_card(
-                    ssh_client, executor_info, run_tag, index, challenge, card_uuids[index]
+                    ssh_client, executor_info, run_tag, index, challenge, card_uuids[index], timeout=card_timeout
                 )
 
         start = time.perf_counter()
@@ -554,6 +557,7 @@ class ValidationService:
         index: int,
         challenge: "MatmulChallenge",
         card_uuid: str = "",
+        timeout: float = MATRIX_VERIFY_TIMEOUT_SECONDS,
     ) -> dict:
         # run the challenge pinned to one card (its UUID; the index when the card has none); a count
         # lie fails device selection here or serialises onto the one real card, caught by the
@@ -564,7 +568,7 @@ class ValidationService:
             "matrix", executor_payload.MATRIX, str(challenge.params), env=f"CUDA_VISIBLE_DEVICES={pin} ", tag=run_tag
         )
         try:
-            result = await ssh_client.run(command, timeout=MATRIX_VERIFY_TIMEOUT_SECONDS)
+            result = await ssh_client.run(command, timeout=timeout)
         except (TimeoutError, asyncssh.TimeoutError):
             return {"card_index": index, "ok": False, "reason": "timeout"}
         except Exception as e:
