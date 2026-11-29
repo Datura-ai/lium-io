@@ -2671,6 +2671,17 @@ async def test_create_customer_rental_starts_inspector_collector(docker_service,
     assert all(p.name != ProfilerStepName.INSPECTOR_START for p in result.profilers)
 
 
+def test_only_rules_read_back_missing_tag_the_rental_egress_step():
+    # PR review (DAH-6855): the probe holds no verdict on this tag alone; a refused rental network keeps none
+    from datura.rental_egress import RULES_MISSING_STEP_DETAIL
+    from services.docker_service import _RentalEgressRulesMissing, failure_step_detail
+
+    missing = _RentalEgressRulesMissing("the node's rental network isolation is not in place")
+    assert failure_step_detail(missing, "rental_egress") == RULES_MISSING_STEP_DETAIL
+    network_refused = RentalDockerOperationError("Docker SDK rental network check failed")
+    assert failure_step_detail(network_refused, "rental_egress") != RULES_MISSING_STEP_DETAIL
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stall", ["dial", "command"])
 async def test_an_unanswered_rental_egress_read_never_holds_up_the_create(docker_service, monkeypatch, stall):

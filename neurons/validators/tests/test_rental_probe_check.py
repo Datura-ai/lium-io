@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
 import pytest
+from datura.rental_egress import RULES_MISSING_STEP_DETAIL
 from neurons.validators.src.services.task import pipeline_factory
 from neurons.validators.src.services.task.checks import rental_probe as module
 from neurons.validators.src.services.task.checks.rental_probe import (
@@ -1060,9 +1061,8 @@ async def test_a_create_that_cannot_open_its_ssh_session_is_inconclusive():
 async def test_a_create_refused_for_missing_rental_egress_rules_leaves_no_standing_failure():
     """Regression (stand 2544-04): the refusal only stops new rentals until the rules read back; the probe
     stamped it as a container_start failure, a standing score 0 on the node."""
-    ctx, docker, redis = make_probe_context(
-        docker=FakeDocker(create_result=create_failed("rental_egress"))
-    )
+    refused = create_failed("rental_egress").model_copy(update={"step_detail": RULES_MISSING_STEP_DETAIL})
+    ctx, docker, redis = make_probe_context(docker=FakeDocker(create_result=refused))
     with probe_settings(), renter_path():
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is True
@@ -1070,6 +1070,17 @@ async def test_a_create_refused_for_missing_rental_egress_rules_leaves_no_standi
     assert not redis.stamped() and redis.standing_failure() is None
     assert result.updates.get("score") != 0.0
     assert len(redis.removed_pending) == 1
+
+
+@pytest.mark.asyncio
+async def test_any_other_failure_at_the_rental_egress_step_still_fails_the_probe():
+    """Regression (review): the rental network refused at the same step (no rules-missing tag) stays the node's."""
+    ctx, docker, redis = make_probe_context(docker=FakeDocker(create_result=create_failed("rental_egress")))
+    with probe_settings(), renter_path():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == Msg.PROBE_FAILED.reason
+    assert redis.standing_failure() == STEP_CONTAINER_START
+    assert result.updates["score"] == 0.0
 
 
 @pytest.mark.asyncio

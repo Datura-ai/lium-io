@@ -13,6 +13,7 @@ from typing import Any
 
 import asyncssh
 from core.docker_utils import DockerCommand
+from datura.rental_egress import RULES_MISSING_STEP_DETAIL
 from payload_models.payloads import (
     ContainerCreated,
     ContainerCreateRequest,
@@ -75,9 +76,10 @@ _CREATE_STEPS_BEFORE_THE_HOST = frozenset(
         "ssh_connect",
     }
 )
-# create_container refusals whose verdict on the node is another check's: rental_egress (the rules read back
-# missing) only stops new rentals until a later cycle reads them back, so the probe reaches no verdict
-_CREATE_REFUSALS_JUDGED_ELSEWHERE = frozenset({"rental_egress"})
+# create_container refusals whose verdict on the node is another check's, by (failure_step, step_detail): rules
+# read back missing only stop new rentals until a later cycle reads them back, so the probe reaches no verdict.
+# Any other failure at the same step (the rental network itself refused) stays the node's.
+_CREATE_REFUSALS_JUDGED_ELSEWHERE = frozenset({("rental_egress", RULES_MISSING_STEP_DETAIL)})
 
 # What the provider is told for each failed step, in plain words. The mapped port is filled in.
 _REMEDIATION_BY_STEP: dict[str, str] = {
@@ -1268,7 +1270,7 @@ async def _step_container_start(
             outcome.inconclusive_reason = "create returned a result without a failure step"
         elif create_step in _CREATE_STEPS_BEFORE_THE_HOST:
             outcome.inconclusive_reason = f"create failed on the validator's side at {create_step}"
-        elif create_step in _CREATE_REFUSALS_JUDGED_ELSEWHERE:
+        elif (create_step, result.step_detail) in _CREATE_REFUSALS_JUDGED_ELSEWHERE:
             outcome.inconclusive_reason = f"create refused at {create_step}"
         else:
             outcome.failed_step = STEP_CONTAINER_START

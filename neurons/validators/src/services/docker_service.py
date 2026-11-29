@@ -39,7 +39,12 @@ from core.docker_utils import (
     df_command,
     parse_df_available_bytes,
 )
-from datura.rental_egress import HELPER_TIMEOUT_SECONDS, RENTAL_EGRESS_CAPABILITY, verify_rules
+from datura.rental_egress import (
+    HELPER_TIMEOUT_SECONDS,
+    RENTAL_EGRESS_CAPABILITY,
+    RULES_MISSING_STEP_DETAIL,
+    verify_rules,
+)
 from datura.requests.miner_requests import ExecutorSSHInfo
 from fastapi import Depends
 from payload_models.payloads import (
@@ -1399,6 +1404,8 @@ def failure_step_detail(exc: BaseException, current_step: str | None) -> str | N
         return FLATTEN_WAIT_FAILED_STEP_DETAIL
     if isinstance(exc, CustomBuildFailed):
         return None
+    if isinstance(exc, _RentalEgressRulesMissing):
+        return RULES_MISSING_STEP_DETAIL
     if _is_dead_docker_ssh_session(exc):
         return DEAD_DOCKER_SSH_SESSION_HINT
     return None
