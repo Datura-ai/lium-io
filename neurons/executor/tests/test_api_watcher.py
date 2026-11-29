@@ -2,6 +2,7 @@
 could not start an exec (the healthcheck + autoheal path restarted live nodes under host disk stalls)."""
 
 import http.server
+import socket
 import threading
 import urllib.request
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ from datetime import datetime, timezone
 import pytest
 
 from services import api_watcher
-from services.api_watcher import ALIVE, DOWN, ExecutorApiWatcher, probe_http
+from services.api_watcher import ALIVE, DOWN, UNREACHABLE, ExecutorApiWatcher, probe_http
 
 STARTED = "2026-11-25T00:00:00.123456789Z"
 STARTED_EPOCH = datetime(2026, 11, 25, 0, 0, 0, 123456, tzinfo=timezone.utc).timestamp()
@@ -341,3 +342,46 @@ def test_a_hung_api_is_restarted_within_two_and_a_half_minutes_although_each_pro
 
     # five probes 30 s apart from the first one's start, then the worker's own last probe
     assert restarted_at == [4 * api_watcher.PROBE_INTERVAL_S + 2 * api_watcher.PROBE_TIMEOUT_S]
+
+
+def test_an_executor_the_probe_cannot_reach_is_never_restarted_and_reported_once():
+    """29 Nov 2026, node 8aa3ceb8: the monitor's probe never reached the executor over the stack's network while the
+    validator reached it on its published port, and the watcher restarted it every few minutes."""
+    h = Harness()
+    h.answers = [UNREACHABLE]
+
+    results = h.ticks(20)
+
+    assert results == [None] * 20
+    assert h.executor.restarts == 0
+    assert h.reports == ["executor_api_probe_unreachable"]
+
+
+def test_a_pending_restart_is_dropped_when_the_last_look_cannot_reach_the_api():
+    h = Harness()
+    h.answers = [DOWN]
+    pending = []
+    h.watcher.spawn = pending.append
+
+    h.ticks(5)
+    h.answers = [UNREACHABLE]
+    pending[0]()
+
+    assert h.executor.restarts == 0
+
+
+def test_probe_http_tells_a_hung_api_from_a_connection_that_never_got_through(monkeypatch):
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(1)  # the kernel takes the connection, nothing ever answers: a hung API
+    port = silent.getsockname()[1]
+    try:
+        assert probe_http(f"http://127.0.0.1:{port}/version", timeout=1) == DOWN
+    finally:
+        silent.close()
+
+    def dropped(address, timeout):
+        raise TimeoutError("timed out")  # a firewall that drops the SYN
+
+    monkeypatch.setattr(api_watcher.socket, "create_connection", dropped)
+    assert probe_http(f"http://127.0.0.1:{port}/version", timeout=1) == UNREACHABLE
