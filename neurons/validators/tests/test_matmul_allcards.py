@@ -419,17 +419,18 @@ _ALL_EIGHT_HUNG = {card: ["timeout", "timeout"] for card in range(8)}
 
 
 @pytest.mark.asyncio
-async def test_a_card_hung_beside_answered_cards_under_a_task_time_deadline_fails(svc, monkeypatch):
-    # review: the other cards answered under the same deadline, so the time was enough and that card is stuck
+async def test_a_slower_card_cut_by_task_time_beside_answered_cards_gets_no_verdict(svc, monkeypatch):
+    # review QA: an honest card can be slower than its peers, so the others answering in time does not make the
+    # one our task time cut short a failure
     _flags(monkeypatch, enforce=True)
     scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
     ssh, _ = _recording(scripted, monkeypatch)
 
     probe = await svc.probe_all_claimed_cards(ssh, _executor(), {}, _spec(8, "NVIDIA H100 PCIe"), seconds_left=600.0)
 
-    assert probe.out_of_task_time is False
-    assert probe.per_card[0]["reason"] == "timeout_after_retry"
-    assert probe.passed is False and probe.failure_reason.startswith("1/8 card(s) failed")
+    assert probe.out_of_task_time is True
+    assert probe.per_card[0]["reason"] == mvs.ALLCARDS_TASK_TIME_REASON
+    assert probe.passed is False and probe.failure_reason.startswith(f"not probed: {mvs.ALLCARDS_TASK_TIME_REASON}")
 
 
 @pytest.mark.asyncio
