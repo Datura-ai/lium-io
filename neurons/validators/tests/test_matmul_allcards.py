@@ -301,6 +301,42 @@ async def test_the_wall_clock_is_the_flat_90_s_per_wave(svc, monkeypatch, cards,
     assert probe.passed is not over
 
 
+@pytest.mark.parametrize(
+    ("model", "cards", "elapsed", "over"),
+    [
+        # B300 runs ~84.5 s for its sized work: the slowest honest pass seen (89.98 s) no longer sits on a 90 s line
+        ("NVIDIA B300 SXM6 AC", 8, 89.98, False),
+        ("NVIDIA B300 SXM6 AC", 8, 2 * 84.5, True),  # half the cards, two runs each
+        ("NVIDIA B300 SXM6 AC", 12, 2 * 89.98, False),  # two waves
+        # H200 runs ~29 s: the claim served by half its cards (~58 s) was inside 90 s and is now over
+        ("NVIDIA H200", 8, 34.0, False),
+        ("NVIDIA H200", 8, 2 * 28.8, True),
+        # an uncalibrated model keeps the fixed 90 s per wave
+        ("NVIDIA GeForce RTX 5080", 8, 89.0, False),
+        ("NVIDIA GeForce RTX 5080", 8, 91.0, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_wall_clock_follows_the_work_a_calibrated_model_is_sized_to(svc, monkeypatch, model, cards, elapsed, over):
+    _flags(monkeypatch, enforce=True)
+    ticks = iter([0.0, elapsed, 0.0, elapsed])
+    monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
+
+    probe = await svc.probe_all_claimed_cards(_ssh(real_cards=cards), _executor(), {}, _spec(cards, model))
+
+    assert probe.over_wall_clock is over
+    assert probe.passed is not over
+
+
+def test_every_calibrated_model_is_a_scored_model_with_a_work_proof_size():
+    # a rate keyed under a name normalize_gpu_model never returns would silently leave that model on 90 s
+    from services.const import GPU_MODEL_RATES
+    from services.gpu_spec_table import MATMUL_PROOF_SECONDS_PER_GB
+
+    assert [m for m in MATMUL_PROOF_SECONDS_PER_GB if m not in GPU_MODEL_RATES or not mvs.matmul_probe_vram_mb(m)] == []
+    assert mvs.MATMUL_ALLCARDS_WALL_CLOCK_MARGIN < 2  # half the cards doubles the time: it must stay over the bound
+
+
 def test_both_flags_default_off():
     # validators on the public image pull a release at once: they must not enforce before prod's shadow step
     from core.config import Settings

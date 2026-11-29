@@ -365,6 +365,32 @@ def matmul_probe_vram_mb(model: str | None, reported_vram_mb: int | None = None)
     return round(min(sizes) * VRAM_FLOOR_RATIO)
 
 
+# Seconds one wave of the all-cards work-proof takes per GB of its sized VRAM (matmul_probe_vram_mb), per
+# canonical model: the work is sized from VRAM and runs at the card's FP64 rate, so it differs ~40x by model.
+# Median of honest passes on the prod validator, 27 Nov 14:07Z - 29 Nov 12:44Z (DAH-7388). Only models with
+# n >= 10 passes whose slowest pass stayed within MATMUL_ALLCARDS_WALL_CLOCK_MARGIN x the median are listed;
+# any other model keeps the fixed MATMUL_ALLCARDS_WALL_CLOCK_SECONDS per wave.
+MATMUL_PROOF_SECONDS_PER_GB: dict[str, float] = {
+    "NVIDIA B300 SXM6 AC": 0.326,  # n=242, max 1.06x median
+    "NVIDIA GeForce GTX 1660 Ti": 5.934,  # n=182, max 1.05x median
+    "NVIDIA GeForce GTX 1080": 8.915,  # n=168, max 1.03x median
+    "NVIDIA B300 SXM6 PC": 0.308,  # n=121, max 1.04x median
+    "NVIDIA L40S": 0.616,  # n=45, max 1.26x median
+    "NVIDIA GeForce RTX 5060 Ti": 4.173,  # n=37, max 1.18x median
+    "NVIDIA GeForce RTX 3080": 3.054,  # n=24, max 1.05x median
+    "NVIDIA H200": 0.227,  # n=17, max 1.19x median
+    "NVIDIA L40": 0.962,  # n=17, max 1.23x median
+    "NVIDIA GB300": 0.324,  # n=16, max 1.04x median
+    "NVIDIA B200": 0.363,  # n=12, max 1.04x median
+    "NVIDIA RTX A6000": 1.495,  # n=10, max 1.31x median
+}
+
+
+def matmul_proof_seconds_per_gb(model: str | None) -> float | None:
+    """The calibrated seconds per GB per wave of the all-cards work-proof for this model, or None if uncalibrated."""
+    return MATMUL_PROOF_SECONDS_PER_GB.get(normalize_gpu_model(model))
+
+
 def get_expected_vram_windows(canonical_model: str) -> list[tuple[int, int]] | None:
     """Return the list of (vram_mb_min, vram_mb_max) windows for `canonical_model`.
 
