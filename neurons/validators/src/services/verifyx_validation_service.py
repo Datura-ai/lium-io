@@ -721,9 +721,10 @@ class VerifyXValidationService:
             )
         # a remote deadline of its own: the run cannot outlive its budget even if the kill never lands
         # the pid appears whole (mv), and a run whose dir a cleanup already removed cannot record itself: it stops
-        # itself, since that cleanup found no pid to kill and reported it gone
+        # itself, since that cleanup found no pid to kill and reported it gone. The leader first: one that has not
+        # made its group yet dies before it can start the run, and the group signal then takes any run it started
         return (
-            f"{start}{{ echo $! > pid.new && mv pid.new pid; }} 2>/dev/null || kill -KILL -$! $! 2>/dev/null; "
+            f"{start}{{ echo $! > pid.new && mv pid.new pid; }} 2>/dev/null || kill -KILL $! -$! 2>/dev/null; "
             f"wait $!; rc=$?; cd .. && rm -rf {d}; exit $rc"
         )
 

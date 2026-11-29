@@ -6,7 +6,9 @@ import asyncio
 import dataclasses
 import os
 import shutil
+import signal
 import stat
+import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -456,6 +458,58 @@ async def test_a_cleanup_that_lands_before_the_run_recorded_its_pid_still_stops_
     if (tmp_path / "started").exists():
         with pytest.raises(ProcessLookupError):
             os.kill(int((tmp_path / "started").read_text()), 0)
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_cannot_record_its_pid_stops_even_if_its_group_appears_between_the_two_signals(
+    tmp_path, monkeypatch
+):
+    # the record fails (a full disk after the install) before the watchdog made its process group: a group signal
+    # first misses, the watchdog then makes the group and starts the run, and a leader-only signal would leave the run
+    # going without its deadline. The leader goes first, so it never gets to start one.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "base64"  # the install runs in the run's dir: its pid record cannot be written there
+    stub.write_text(f"#!/bin/sh\n[ \"$1\" = -d ] && mkdir -p pid.new\nexec {shutil.which('base64')} \"$@\"\n")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    child = tmp_path / "child"
+    watchdog = (
+        "import os, subprocess; os.setpgid(0, 0); "
+        "p = subprocess.Popen(['sleep', '60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+        "stderr=subprocess.DEVNULL); "
+        f"open({str(child)!r}, 'w').write(str(p.pid)); p.wait()"
+    )
+    # stands in for the watchdog: it makes its group and starts the run only once `go` exists
+    executor = _fake_python(
+        tmp_path,
+        f"while [ ! -e {tmp_path}/go ]; do sleep 0.02; done; exec {sys.executable} -c \"{watchdog}\"",
+        monkeypatch,
+    )
+    # the shell's kill, with the group made and the run started between its two signals
+    between = (
+        "kill() { shift; n=0; for a in \"$@\"; do "
+        f"if [ $n = 1 ]; then touch {tmp_path}/go; i=0; "
+        f"while [ ! -e {child} ] && [ $i -lt 50 ]; do sleep 0.02; i=$((i+1)); done; fi; "
+        "n=1; command kill -KILL $a; done; }; "
+    )
+    service = VerifyXValidationService()
+    command = service._verifyx_command(
+        executor, SimpleNamespace(seed=1, cipher_text="c"), "lib", ".vx-run", python_watchdog=True
+    )
+
+    capture = await asyncio.wait_for(service._run_ssh_command(_LocalShell(tmp_path), between + command), 10)
+
+    assert capture.exit_status == 137
+    if child.exists():
+        pid = int(child.read_text())
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            os.kill(pid, signal.SIGKILL)
+            pytest.fail("the run kept going without its watchdog")
 
 
 class _StalledChannelShell:
