@@ -131,9 +131,12 @@ class CapabilityCheck:
         )
         return CheckResult(passed=True, event=event)
 
-    async def _lium_workload_waiver(self, ctx: Context, probe: dict) -> CheckResult | None:
-        """A pass when a Lium workload holds the cards again right now, else None."""
-        lium_workload = await lium_workload_live_now(ctx)
+    async def _lium_workload_waiver(
+        self, ctx: Context, probe: dict, stopped: tuple[str, ...] = ()
+    ) -> CheckResult | None:
+        """A pass when a Lium workload holds the cards again right now, else None. `stopped`: fillers this cycle
+        removed, which the backend still lists for a while after, so they never count as holding the cards."""
+        lium_workload = await lium_workload_live_now(ctx, ignore=stopped)
         if lium_workload is None:
             return None
         event = render_message(
@@ -176,7 +179,7 @@ class CapabilityCheck:
                 # DAH-7279
                 if stop.due_card is None and (owed or await _count_busy_turn(ctx)):
                     await _set_regular_turn_owed(ctx, True)
-                    waived = await self._lium_workload_waiver(ctx, what)
+                    waived = await self._lium_workload_waiver(ctx, what, stop.fillers)
                     if waived is not None:
                         return waived
                     event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
@@ -305,7 +308,7 @@ class CapabilityCheck:
                 await _set_regular_turn_owed(ctx, True)
 
         if _probe_gave_no_answer(result):
-            waived = await self._lium_workload_waiver(ctx, failure_details)
+            waived = await self._lium_workload_waiver(ctx, failure_details, stop.fillers)
             if waived is not None:
                 return waived
 
@@ -360,7 +363,7 @@ class _LiumWorkload:
     snapshot: RentedExecutorsResponse
 
 
-async def lium_workload_live_now(ctx: Context) -> _LiumWorkload | None:
+async def lium_workload_live_now(ctx: Context, ignore: tuple[str, ...] = ()) -> _LiumWorkload | None:
     """Ask the backend whether a workload it started holds this node's cards right now.
 
     `rented_data` is read once, at cycle start. A filler the backend starts right after a rental
@@ -385,7 +388,7 @@ async def lium_workload_live_now(ctx: Context) -> _LiumWorkload | None:
     if fresh is None:
         return None
     executor_uuid = ctx.executor.uuid
-    filler_containers = fresh.get_filler_containers(executor_uuid)
+    filler_containers = [name for name in fresh.get_filler_containers(executor_uuid) if name not in ignore]
     if filler_containers and not uuid_listed_under_another_miner(ctx, fresh):
         return _LiumWorkload(
             kind="filler", container_names=tuple(sorted(filler_containers)), snapshot=fresh
@@ -716,7 +719,7 @@ class _FullCheckStop:
 
 async def _stop_filler_for_count_proof(ctx: Context) -> _FullCheckStop:
     """Stop Lium's filler for the full check (DAH-7279). Another owner's filler is never stopped."""
-    if settings.DRY_RUN or not allcards_enforced() or not _lium_filler(ctx):
+    if settings.DRY_RUN or not allcards_enforced() or not _lium_owns_the_filler(ctx):
         return _FullCheckStop()
     # DAH-7279
     _, _, _, read_ok = await _read_gpu_model_verdict(ctx)

@@ -488,7 +488,7 @@ async def test_the_regular_turn_full_check_on_a_busy_node(context_factory, monke
 async def test_the_regular_turn_full_check_when_a_lium_workload_returns(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
 
-    async def filler_back(ctx):
+    async def filler_back(ctx, ignore=()):
         return capability._LiumWorkload(kind="filler", container_names=("filler_active",), snapshot=None)
 
     monkeypatch.setattr(capability, "lium_workload_live_now", filler_back)
@@ -497,8 +497,15 @@ async def test_the_regular_turn_full_check_when_a_lium_workload_returns(context_
     assert _stored_kinds(redis) == []
 
 
-async def _filler_back(ctx):
+async def _filler_back(ctx, ignore=()):
     return capability._LiumWorkload(kind="filler", container_names=("filler_active",), snapshot=None)
+
+
+async def _only_the_stopped_filler_listed(ctx, ignore=()):
+    # the backend still lists the filler this cycle removed
+    if "filler_active" in ignore:
+        return None
+    return await _filler_back(ctx)
 
 
 @pytest.mark.asyncio
@@ -517,6 +524,21 @@ async def test_dah7279_review_item_1(context_factory, monkeypatch, workload_back
         result = await CapabilityCheck().run(_lium_filler(ctx, memory_used=4000))
         assert service.budgets == []
         assert result.passed is workload_back
+
+
+@pytest.mark.asyncio
+async def test_dah7279_review_item_4(context_factory, monkeypatch):
+    """Details on DAH-7279."""
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
+    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
+
+    monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
+    monkeypatch.setattr(capability, "lium_workload_live_now", _only_the_stopped_filler_listed)
+    ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
+    result = await CapabilityCheck().run(_lium_filler(ctx, memory_used=4000))
+    assert service.budgets == []
+    assert result.passed is False
 
 
 @pytest.mark.asyncio
