@@ -940,6 +940,40 @@ async def _delete_pod_index(
         _log(logging.ERROR, f"gpu power restore: could not clear pod index for {pod_id}: {exc}", {}, log_extra)
 
 
+async def _clear_records_from_an_earlier_boot(
+    ssh: asyncssh.SSHClientConnection,
+    redis: RedisService,
+    records: list[GpuPowerRestoreRecord],
+    log_extra: dict[str, object] | None,
+) -> tuple[list[GpuPowerRestoreRecord], int, bool]:
+    """The records still to restore, how many earlier-boot records were cleared, and whether a clear failed.
+
+    A reboot put the host back at its own boot limit: a record from an earlier boot no longer says what the host
+    allows, and setting it would leave the next renter on that limit (lio#2238 review), so it is cleared unapplied."""
+    host_boot_id = await _read_host_boot_id(ssh) if any(record.boot_id for record in records) else None
+    if not host_boot_id:
+        return records, 0, False
+    current: list[GpuPowerRestoreRecord] = []
+    cleared = 0
+    clear_failed = False
+    for record in records:
+        if record.boot_id in (None, host_boot_id):
+            current.append(record)
+            continue
+        try:
+            await redis.delete(_restore_key(record.gpu_uuid))
+            cleared += 1
+        except Exception as exc:
+            clear_failed = True
+            _log(
+                logging.ERROR,
+                f"gpu power restore: could not clear {record.gpu_uuid}'s record from an earlier boot: {exc}",
+                {"gpu_uuid": record.gpu_uuid},
+                log_extra,
+            )
+    return current, cleared, clear_failed
+
+
 async def _restore_records(
     ssh: asyncssh.SSHClientConnection,
     redis: RedisService,
@@ -959,31 +993,8 @@ async def _restore_records(
     session the host refused is retried alone): each GPU is its own device, and the delete that
     calls this holds the customer's rent until it answers."""
 
-    clear_failed = False
     host_failed = False
-
-    # a reboot put the host back at its own boot limit: a record from an earlier boot no longer says what the host
-    # allows, and setting it would leave the next renter on that limit (lio#2238 review), so it is cleared unapplied
-    cleared_stale = 0
-    host_boot_id = await _read_host_boot_id(ssh) if any(record.boot_id for record in records) else None
-    if host_boot_id:
-        current: list[GpuPowerRestoreRecord] = []
-        for record in records:
-            if record.boot_id in (None, host_boot_id):
-                current.append(record)
-                continue
-            try:
-                await redis.delete(_restore_key(record.gpu_uuid))
-                cleared_stale += 1
-            except Exception as exc:
-                clear_failed = True
-                _log(
-                    logging.ERROR,
-                    f"gpu power restore: could not clear {record.gpu_uuid}'s record from an earlier boot: {exc}",
-                    {"gpu_uuid": record.gpu_uuid},
-                    log_extra,
-                )
-        records = current
+    records, cleared_stale, clear_failed = await _clear_records_from_an_earlier_boot(ssh, redis, records, log_extra)
 
     async def restore_one(record: GpuPowerRestoreRecord, setter: _Setter) -> bool:
         nonlocal clear_failed, host_failed
