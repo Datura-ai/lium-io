@@ -35,6 +35,8 @@ _DOCKER_EXEC_TRANSIENT_RETRY_DELAYS_SECONDS = (1, 2, 4, 8)
 # Docker's default pools give each bridge a /16 or /20, about 30 per host; past that every create fails
 # "fully subnetted". A pod bridge then gets a /28 of its own from this range, never one a host route uses.
 POD_NETWORK_FALLBACK_RANGE = ipaddress.ip_network("10.200.0.0/16")
+# then the next /16s of this block, as rarely used: a LAN reached through the default route has no route here to avoid
+_POD_NETWORK_FALLBACK_SPACE = ipaddress.ip_network("10.200.0.0/13")
 _POD_NETWORK_FALLBACK_PREFIX = 28
 _POD_NETWORK_FALLBACK_ATTEMPTS = 8
 _POOLS_EXHAUSTED_MARKERS = ("fully subnetted", "non-overlapping")
@@ -1401,17 +1403,15 @@ class RentalDockerSdkClient:
         lost = []
         for attempt in range(1, _POD_NETWORK_FALLBACK_ATTEMPTS + 1):
             # a lost subnet is never tried again: a create still in flight holds it before any listing shows it
-            taken = host + lost + self._docker_subnets()
-            subnet = next(
-                (
-                    candidate
-                    for candidate in POD_NETWORK_FALLBACK_RANGE.subnets(new_prefix=_POD_NETWORK_FALLBACK_PREFIX)
-                    if not any(candidate.overlaps(net) for net in taken if net.version == 4)
-                ),
-                None,
-            )
+            docker = self._docker_subnets()
+            subnet = _free_fallback_subnet(host + lost + docker)
             if subnet is None:
-                return None
+                widest = sorted((net for net in host + docker if net.version == 4), key=lambda net: net.prefixlen)[:3]
+                raise RentalDockerOperationError(
+                    f"Docker SDK create network {name}: Docker's address pools are used up and no /28 of "
+                    f"{_POD_NETWORK_FALLBACK_SPACE} is free of the host's {len(host)} routes and Docker's "
+                    f"{len(docker)} subnets (widest: {', '.join(map(str, widest))})"
+                )
             try:
                 self._api_client.create_network(
                     name,
@@ -2197,6 +2197,18 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     return {key: value for key, value in kwargs.items() if value is not None}
 
 
+def _free_fallback_subnet(taken: list) -> ipaddress.IPv4Network | None:
+    taken = [net for net in taken if net.version == 4]
+    for block in _POD_NETWORK_FALLBACK_SPACE.subnets(new_prefix=16):
+        near = [net for net in taken if net.overlaps(block)]
+        if any(net.supernet_of(block) for net in near):
+            continue
+        for candidate in block.subnets(new_prefix=_POD_NETWORK_FALLBACK_PREFIX):
+            if not any(candidate.overlaps(net) for net in near):
+                return candidate
+    return None
+
+
 def pools_exhausted(exc: Exception) -> bool:
     text = str(exc)
     return any(marker in text for marker in _POOLS_EXHAUSTED_MARKERS)
@@ -2209,10 +2221,11 @@ def parse_host_ipv4_networks(ip_route_output: str) -> list[str]:
         # a resolver reached through the gateway has no route of its own; a bridge over it would take the host's DNS
         if tokens and tokens[0] in _ROUTE_TYPES or tokens[:1] == ["nameserver"]:
             tokens = tokens[1:]
-        if not tokens or tokens[0] == "default":
-            continue
-        with suppress(ValueError):
-            networks.append(str(ipaddress.ip_network(tokens[0], strict=False)))
+        # an onlink gateway, default route's too, sits in no route of its own
+        gateways = [tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token == "via"]
+        for address in ([] if not tokens or tokens[0] == "default" else tokens[:1]) + gateways:
+            with suppress(ValueError):
+                networks.append(str(ipaddress.ip_network(address, strict=False)))
     return networks
 
 
