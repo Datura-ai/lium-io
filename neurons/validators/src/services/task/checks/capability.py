@@ -53,8 +53,10 @@ GPU_MODEL_VERDICT_KEY = "gpu_model_verdict:{miner_hotkey}:{executor_uuid}"
 GPU_MODEL_VERDICT_TTL_SECONDS = 7 * 24 * 60 * 60
 GPU_MODEL_NO_VERDICT_TTL_SECONDS = 24 * 60 * 60
 GPU_MODEL_FULL_CHECK_DUE_KEY = "gpu_model_full_check_due:{miner_hotkey}:{executor_uuid}"
-# a regular-turn full check that failed without a wrong answer: every cycle takes the turn again until one passes
+# DAH-7279
 GPU_MODEL_REGULAR_TURN_OWED_KEY = "gpu_model_regular_turn_owed:{miner_hotkey}:{executor_uuid}"
+GPU_MODEL_BUSY_TURNS_KEY = "gpu_model_busy_turns:{miner_hotkey}:{executor_uuid}"
+GPU_MODEL_BUSY_TURNS_BOUND = 3
 
 
 class CapabilityCheck:
@@ -129,6 +131,23 @@ class CapabilityCheck:
         )
         return CheckResult(passed=True, event=event)
 
+    async def _lium_workload_waiver(self, ctx: Context, probe: dict) -> CheckResult | None:
+        """A pass when a Lium workload holds the cards again right now, else None."""
+        lium_workload = await lium_workload_live_now(ctx)
+        if lium_workload is None:
+            return None
+        event = render_message(
+            Msg.RENTED_SKIPPED,
+            ctx=ctx,
+            check_id=self.check_id,
+            what={"workload": lium_workload.kind, "containers": list(lium_workload.container_names), "probe": probe},
+        )
+        # The fresh snapshot replaces the stale one, so RentalVerificationCheck and
+        # GpuFaultProbeCheck later in the cycle see the same workload this waiver saw.
+        return CheckResult(
+            passed=True, event=event, updates={"state": replace(ctx.state, rented_data=lium_workload.snapshot)}
+        )
+
     async def run(self, ctx: Context) -> CheckResult:
         specs = ctx.state.specs
         if not specs:
@@ -143,17 +162,25 @@ class CapabilityCheck:
         stop = _FullCheckStop()
         if filler_container:
             seen, mismatches = await stored_gpu_model_verdict(ctx)
+            owed = False
             if not seen:
                 stop = await _stop_filler_when_full_check_due(ctx)
-            elif not mismatches and (
-                _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)) or await _regular_turn_owed(ctx)
-            ):
-                stop = await _stop_filler_for_count_proof(ctx)
+            elif not mismatches:
+                owed = await _regular_turn_owed(ctx)
+                if owed or _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)):
+                    stop = await _stop_filler_for_count_proof(ctx)
             if not stop.fillers:
                 return await self._filler_sample(ctx, specs, filler_container, seen, mismatches)
             if not stop.cards_free:
-                # the cards are not free yet: no verdict this turn
                 what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_busy": True}
+                # DAH-7279
+                if stop.due_card is None and (owed or await _count_busy_turn(ctx)):
+                    await _set_regular_turn_owed(ctx, True)
+                    waived = await self._lium_workload_waiver(ctx, what)
+                    if waived is not None:
+                        return waived
+                    event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
+                    return CheckResult(passed=False, event=event)
                 event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=what)
                 return CheckResult(passed=True, event=event)
 
@@ -212,8 +239,6 @@ class CapabilityCheck:
             logged = {"no_numbers_cards": no_numbers} if no_numbers else {}
             if stop.fillers:
                 logged["stopped_fillers_for_full_check"] = list(stop.fillers)
-                if stop.due_card is None:
-                    await _set_regular_turn_owed(ctx, False)
                 if stop.due_card is not None and stop.due_card not in measured_cards and not mismatches:
                     # the full check proved other cards (card 0 with all-cards off): the card whose sample failed
                     # is judged now, while its filler is stopped
@@ -226,6 +251,8 @@ class CapabilityCheck:
                     self.check_id,
                     {**mismatches[0].as_dict(), "sealed": result.sealed, "transport": transport, **logged},
                 )
+            if stop.fillers and stop.due_card is None and not allcards_deferred:
+                await _set_regular_turn_owed(ctx, False)  # DAH-7279
             what: dict = {"metrics": result.metrics, "transport": transport, **logged}
             if sizing:
                 what["first_pass_vram_budget_mb"] = sizing["vram_budget_mb"]
@@ -270,34 +297,17 @@ class CapabilityCheck:
                     ctx, self.check_id, {**failed.as_dict(), "transport": transport, **failure_details}
                 )
             if stop.due_card is not None:
-                # DAH-6332: only a wrong answer proves a mismatch; the day entry stored at the stop retries the node
+                # DAH-6332
                 event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=failure_details)
                 return CheckResult(passed=True, event=event)
-            # any other regular-turn failure is judged as on the ordinary path below, and the turn is taken again
-            # every cycle until a full check passes; an error on our side owes nothing (reviews of lio#2511)
+            # DAH-7279
             if result is not None and not result.validator_error:
                 await _set_regular_turn_owed(ctx, True)
 
         if _probe_gave_no_answer(result):
-            lium_workload = await lium_workload_live_now(ctx)
-            if lium_workload is not None:
-                event = render_message(
-                    Msg.RENTED_SKIPPED,
-                    ctx=ctx,
-                    check_id=self.check_id,
-                    what={
-                        "workload": lium_workload.kind,
-                        "containers": list(lium_workload.container_names),
-                        "probe": failure_details,
-                    },
-                )
-                # The fresh snapshot replaces the stale one, so RentalVerificationCheck and
-                # GpuFaultProbeCheck later in the cycle see the same workload this waiver saw.
-                return CheckResult(
-                    passed=True,
-                    event=event,
-                    updates={"state": replace(ctx.state, rented_data=lium_workload.snapshot)},
-                )
+            waived = await self._lium_workload_waiver(ctx, failure_details)
+            if waived is not None:
+                return waived
 
         template = _failure_template(result)
         event = render_message(
@@ -637,8 +647,26 @@ async def _set_regular_turn_owed(ctx: Context, owed: bool) -> None:
             await ctx.services.redis.set(_regular_turn_owed_key(ctx), "1", ex=GPU_MODEL_VERDICT_TTL_SECONDS)
         else:
             await ctx.services.redis.delete(_regular_turn_owed_key(ctx))
+            await ctx.services.redis.delete(_busy_turns_key(ctx))
     except Exception as exc:
         logger.warning(_m("GPU regular-turn mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+
+
+def _busy_turns_key(ctx: Context) -> str:
+    return GPU_MODEL_BUSY_TURNS_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
+
+
+async def _count_busy_turn(ctx: Context) -> bool:
+    """See DAH-7279."""
+    if settings.DRY_RUN:
+        return False
+    try:
+        turns = int(await ctx.services.redis.get(_busy_turns_key(ctx)) or 0) + 1
+        await ctx.services.redis.set(_busy_turns_key(ctx), str(turns), ex=GPU_MODEL_VERDICT_TTL_SECONDS)
+    except Exception as exc:
+        logger.warning(_m("GPU busy-turn count failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+        return False
+    return turns >= GPU_MODEL_BUSY_TURNS_BOUND
 
 
 async def _full_check_due_card(ctx: Context) -> int | None:
@@ -687,11 +715,10 @@ class _FullCheckStop:
 
 
 async def _stop_filler_for_count_proof(ctx: Context) -> _FullCheckStop:
-    """On the node's sample turn Lium's filler stops so the full check runs instead of the one-card sample; the
-    default job places a filler again afterwards. Another owner's filler is never stopped."""
+    """Stop Lium's filler for the full check (DAH-7279). Another owner's filler is never stopped."""
     if settings.DRY_RUN or not allcards_enforced() or not _lium_filler(ctx):
         return _FullCheckStop()
-    # a failed Redis read comes back as a stored pass; with Redis down the stop could not be marked as ours either
+    # DAH-7279
     _, _, _, read_ok = await _read_gpu_model_verdict(ctx)
     if not read_ok:
         return _FullCheckStop()
@@ -702,7 +729,7 @@ async def _stop_filler_for_count_proof(ctx: Context) -> _FullCheckStop:
 
 
 async def _cards_free(ctx: Context) -> bool:
-    """True when nvidia-smi reads every card's memory as released."""
+    """See DAH-7279."""
     try:
         out = await ctx.ssh.run(GPU_QUERY_COMMAND, timeout=NVIDIA_SMI_QUERY_TIMEOUT_SECONDS)
     except Exception:

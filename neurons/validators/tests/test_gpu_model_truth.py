@@ -367,7 +367,6 @@ async def test_a_judged_filler_node_gets_the_all_cards_proof_on_its_sample_turn(
     result = await CapabilityCheck().run(ctx)
 
     if not enforced:
-        # enforcement off: the filler keeps running
         assert service.budgets == [capability.settings.FILLER_MATMUL_SAMPLE_VRAM_MB]
         ctx.ssh.run.assert_not_awaited()
         return
@@ -416,8 +415,7 @@ def _failed_proof():
     ids=["card_failed", "card_timeout"],
 )
 async def test_a_failed_full_check_on_the_regular_turn(context_factory, monkeypatch, failure):
-    """Reviews of lio#2511 (30 Nov): the failure fails the cycle as on the ordinary path, not as a stored
-    mismatch, and the full check is taken again every cycle until one passes."""
+    """Details on DAH-7279."""
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=failure)
     result = await CapabilityCheck().run(_lium_filler(ctx))
@@ -426,7 +424,6 @@ async def test_a_failed_full_check_on_the_regular_turn(context_factory, monkeypa
     assert result.event.reason_code != Msg.GPU_MODEL_MISMATCH.reason
     assert _stored_kinds(redis) == []
 
-    # the next cycles are off the regular turn, yet the full check runs again instead of the filler sample
     monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
     for _ in range(2):
         ctx, service = _filler_ctx(context_factory, redis, None, success=False, failure=failure)
@@ -443,8 +440,8 @@ async def test_a_failed_full_check_on_the_regular_turn(context_factory, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_a_validator_side_error_on_the_regular_turn_owes_nothing(context_factory, monkeypatch):
-    """Review of lio#2511: an error on our side fails the cycle as on the ordinary path and is never stored."""
+async def test_dah7279_review_case_validator_error(context_factory, monkeypatch):
+    """Details on DAH-7279."""
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=VALIDATOR_ERROR)
     result = await CapabilityCheck().run(_lium_filler(ctx))
@@ -455,7 +452,7 @@ async def test_a_validator_side_error_on_the_regular_turn_owes_nothing(context_f
     monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
     ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
     assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is True
-    assert service.budgets == []  # no full check owed: the plain filler path
+    assert service.budgets == []
 
 
 async def _judged_filler_node(context_factory, monkeypatch):
@@ -500,8 +497,68 @@ async def test_the_regular_turn_full_check_when_a_lium_workload_returns(context_
     assert _stored_kinds(redis) == []
 
 
+async def _filler_back(ctx):
+    return capability._LiumWorkload(kind="filler", container_names=("filler_active",), snapshot=None)
+
+
 @pytest.mark.asyncio
-async def test_a_redis_outage_never_stops_the_filler_for_the_all_cards_proof(context_factory, monkeypatch):
+@pytest.mark.parametrize("workload_back", [False, True], ids=["plain", "lium_workload"])
+async def test_dah7279_review_item_1(context_factory, monkeypatch, workload_back):
+    """Details on DAH-7279."""
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
+    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
+
+    monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
+    if workload_back:
+        monkeypatch.setattr(capability, "lium_workload_live_now", _filler_back)
+    for _ in range(2):
+        ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
+        result = await CapabilityCheck().run(_lium_filler(ctx, memory_used=4000))
+        assert service.budgets == []
+        assert result.passed is workload_back
+
+
+@pytest.mark.asyncio
+async def test_dah7279_review_item_2(context_factory, monkeypatch):
+    """Details on DAH-7279."""
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+    bound = 3
+
+    async def turn(memory_used):
+        ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
+        return (await CapabilityCheck().run(_lium_filler(ctx, memory_used=memory_used))).passed, service.budgets
+
+    assert [await turn(4000) for _ in range(bound - 1)] == [(True, [])] * (bound - 1)
+    assert await turn(0) == (True, [None])
+    assert [await turn(4000) for _ in range(bound)] == [(True, [])] * (bound - 1) + [(False, [])]
+
+    monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
+    assert await turn(0) == (True, [None])
+    assert await turn(0) == (True, [])
+    assert capability.GPU_MODEL_BUSY_TURNS_BOUND == bound
+
+
+@pytest.mark.asyncio
+async def test_dah7279_review_item_3(context_factory, monkeypatch):
+    """Details on DAH-7279."""
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
+    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
+    monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
+
+    async def standing(ctx):
+        return True
+
+    monkeypatch.setattr(capability, "has_standing_failure", standing)
+    ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
+    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is True
+    assert service.probe_all_cards == [False]
+    assert await capability._regular_turn_owed(ctx) is True
+
+
+@pytest.mark.asyncio
+async def test_dah7279_review_case_redis_outage(context_factory, monkeypatch):
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: True)
