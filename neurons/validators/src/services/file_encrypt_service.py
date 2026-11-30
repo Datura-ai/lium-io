@@ -79,6 +79,9 @@ ORIGINAL_KEYS = {
     "gpu.temperature": "temperature",
     "gpu.max_graphics_speed": "max_graphics_speed",
     "gpu.clocks_event_reasons": "clocks_event_reasons",
+    # DAH-7289: liumd only; the PCI ids identify a card whose driver name is generic
+    "gpu.pci_device_id": "pci_device_id",
+    "gpu.pci_sub_device_id": "pci_sub_device_id",
     '<default>': "<default>",
     'c_nvmlMemory_t_total': "total",
     'c_nvmlMemory_t_free': "free",
@@ -124,10 +127,19 @@ ORIGINAL_KEYS = {
     'hard_disk_volumes': "volumes",
     'hard_disk_scrape_error': "hard_disk_scrape_error",
     'hard_disk_docker_scrape_error': "hard_disk_docker_scrape_error",
+    'hard_disk_content_scrape_error': "hard_disk_content_scrape_error",
     # DAH-3674: nvme | ssd | hdd | unknown for the disk under docker's data root
     'hard_disk_disk_type': "disk_type",
     # DAH-5045: used size of the engy_cache_* volumes, in GB
     'hard_disk_engy_cache_used_gb': "engy_cache_used_gb",
+    # the part of that cache counted as free disk (a non-filler container's mount stays used)
+    'hard_disk_engy_cache_released_gb': "engy_cache_released_gb",
+    # data-root's own used kB: the docker breakdown is measured there, whatever disk the reading above folds in
+    'hard_disk_data_root_used': "data_root_used",
+    # the part of the docker breakdown on data-root's filesystem: all of it, or volumes only when the store is apart
+    'hard_disk_data_root_docker_used': "data_root_docker_used",
+    # data-root's own free kB, only when a store apart folds in: a volume grow takes from data-root alone
+    'hard_disk_data_root_free': "data_root_free",
     # DAH-5059: kB per container name (writable layer + its anonymous volumes) and per volume name
     'hard_disk_by_container': "by_container",
     'hard_disk_by_volume': "by_volume",
@@ -326,6 +338,8 @@ class FileEncryptService:
             "gpu.temperature": "",
             "gpu.max_graphics_speed": "",
             "gpu.clocks_event_reasons": "",
+            "gpu.pci_device_id": "",
+            "gpu.pci_sub_device_id": "",
             "gpu_count": "",
             "gpu_driver": "",
             "gpu_cuda_driver": "",
@@ -366,8 +380,13 @@ class FileEncryptService:
             'hard_disk_volumes': "",
             'hard_disk_scrape_error': "",
             'hard_disk_docker_scrape_error': "",
+            'hard_disk_content_scrape_error': "",
             'hard_disk_disk_type': "",
             'hard_disk_engy_cache_used_gb': "",
+            'hard_disk_engy_cache_released_gb': "",
+            'hard_disk_data_root_used': "",
+            'hard_disk_data_root_docker_used': "",
+            'hard_disk_data_root_free': "",
             'hard_disk_by_container': "",
             'hard_disk_by_volume': "",
             'hard_disk_unsized_containers': "",

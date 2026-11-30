@@ -29,7 +29,9 @@ from workspace_mount import (
 )
 
 from services import docker_service as docker_service_module
+from services import executor_payload
 from services import miner_service as miner_service_module
+from tests.test_storage_volume_lock import VolumeLockRedis
 
 
 def _restore_args() -> SimpleNamespace:
@@ -309,6 +311,8 @@ async def test_cancel_storage_operation_pins_the_host_key(monkeypatch):
 @pytest.mark.asyncio
 async def test_legacy_bootstrap_restore_keeps_secrets_off_the_command_line():
     ssh_client = AsyncMock()
+    # the staging command prints the job's fresh directory
+    ssh_client.run.return_value = SimpleNamespace(stdout=executor_payload.service_dir_glob("restore") + "AbCd1234")
     sftp_context = _FakeSftpContext()
     ssh_client.start_sftp_client = Mock(return_value=sftp_context)
     payload = _restore_payload()
@@ -367,9 +371,9 @@ async def test_restic_backup_with_excludes_stops_on_an_executor_that_cannot_appl
     payload.exclude_patterns = [".ssh"]
 
     with pytest.raises(RuntimeError, match="exclude_patterns"):
-        await MinerService.__new__(MinerService).handle_backup_container_req(
-            _executor_info(), payload, Mock(), _docker_service_with_pinned_hosts()
-        )
+        miner = MinerService.__new__(MinerService)
+        miner.redis_service = VolumeLockRedis()
+        await miner.handle_backup_container_req(_executor_info(), payload, Mock(), _docker_service_with_pinned_hosts())
     start.assert_not_awaited()
 
 
@@ -450,7 +454,6 @@ async def test_encrypted_bootstrap_restore_spec_never_carries_the_passphrase(mon
     assert spec["workspace"]["requested_path"] == "/root"
     # create-time: the entrypoint may have touched the fresh mount already; the backup wins
     assert spec["workspace"]["bootstrap"] is True
-
 
 
 

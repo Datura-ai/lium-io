@@ -227,10 +227,13 @@ from services.rental_docker_sdk import (
     DeviceMount,
     DriverVolumeMount,
     PortBinding,
-    RENTAL_NETWORK_NAME,
+    rental_network_for,
     RentalDockerConnectionError,
     RentalDockerContainerRestartingError,
     RentalDockerOperationError,
+    RentalPodBridgeGone,
+    created_container_id,
+    RentalPodNetworkMoveFailed,
     RentalDockerSdkClient,
     RentalDockerSdkClientFactory,
     VolumeMount,
@@ -249,12 +252,19 @@ from services.rental_docker_sdk import (
 )
 from services.ssh_connect_timing import connect_with_phase_timing
 from services.storage_operations import (
+    REMOTE_OPERATION_DIRECTORY,
+    StorageOperationLaunchError,
     forget_storage_helper,
+    new_wipe_token,
+    release_storage_volume_lock,
+    take_storage_volume_lock,
     note_started_storage_helper,
+    run_job_with_secrets,
+    remove_finished_helpers_mounting,
+    report_storage_operation_failed,
     start_storage_operation,
     supports_bootstrap_restore,
     supports_storage_operation,
-    upload_secrets_file,
     wait_for_storage_operation,
 )
 from services.task.runner import SSHCommandRunner
@@ -843,6 +853,14 @@ def _current_loopback_plugin_state_command() -> str:
     return _loopback_plugin_state_command(current_loopback_plugin_alias())
 
 
+# the failure_step of a restart whose kept workspace volume Docker no longer has: retrying cannot bring it back
+WORKSPACE_VOLUME_MISSING_STEP = "workspace_volume_missing"
+
+
+class WorkspaceVolumeMissingError(RuntimeError):
+    """Docker answered that the pod's kept workspace volume does not exist on the host."""
+
+
 class NoUsableLoopbackPluginError(Exception):
     """The current plugin cannot be used and no fallback plugin can be: the validator never installs
     or enables the legacy plugin, so the rent fails naming the fallbacks' states."""
@@ -1283,11 +1301,147 @@ _RENTAL_PROBE_CONTAINER_START_STEP = "container_start"
 _CREATE_STEPS_BEFORE_THE_HOST = frozenset({"ssh_connect", "docker_sdk_ssh_host_key"})
 
 
+class RentalEgressGuardRefused(RuntimeError):
+    """The host's link-local egress drop could not be applied to a pod's bridge, so the pod was not started.
+
+    A host fault: its reply carries ExecutorUnreachable (the backend's no-billing code for a failed reboot) whenever no
+    original of the pod is running; ``pod_running`` is set by a start of an already running container."""
+
+    pod_running = False
+
+
+# the pod's guarded bridge lost before `docker start` (DAH-6737): gone, or Docker refusing to move the stopped pod onto
+# it. Our reaper, in every validator process, keeps every bridge a create or start holds (_pod_bridge_held), so only
+# the host removes it: a host fault, never PodDownNotHostFault (review on lium-platform#3246)
+_BRIDGE_LOST = (RentalPodBridgeGone, RentalPodNetworkMoveFailed)
+
+
+# the pod's pre-start egress guard, all of it (DAH-6737)
+PRE_START_GUARD_SECONDS = 180
+# a guard inside a caller's deadline (an edit's undo) ends this long before it, so its refusal is what the caller sees
+_PRE_START_GUARD_DEADLINE_MARGIN_SECONDS = 5
+# one renewal or release of a bridge reservation: dial, command and close, well inside the renewal period
+BRIDGE_HOLD_COMMAND_SECONDS = 30
+
+
+@dataclasses.dataclass
+class _PodBridgeHold:
+    """A pod bridge's host-side reservation (DAH-6737): taken by its guard before the bridge is ensured, released when
+    the create or start that holds it ends, after its container references the bridge."""
+
+    network: str
+    # opens an SSH connection of the hold's own (the node's pinned host key): the guard, the renewals and the release
+    # never take a session of the connection the create or undo runs its other commands on (MaxSessions=1)
+    connect: Callable[[], Any] | None = None
+    token: str = dataclasses.field(default_factory=lambda: secrets.token_hex(8))
+    # set by the guard once the drop is confirmed on the reserved bridge. Only then is the reservation renewed and
+    # released; a refused guard's reservation, which may never have been written, is left to expire unrenewed
+    guarded: bool = False
+    # the connection the guard ran on, for a hold with no `connect` of its own
+    borrowed: Any = None
+    # the caller's deadline (event loop time, an edit's undo): the release ends before it, so a stalled release never
+    # turns the undo's own result into its timeout
+    deadline: float | None = None
+
+
+async def _on_own_ssh(connect: Callable[[], Any], work: Callable[[Any], Awaitable[Any]]) -> Any:
+    """``work`` on a connection ``connect`` opens, aborted on any exit but a return: a command cancelled at its
+    deadline never keeps the connection's only session, and the close never waits on a host that stopped answering."""
+    async with connect() as own_ssh:
+        try:
+            return await work(own_ssh)
+        except BaseException:
+            if (abort := getattr(own_ssh, "abort", None)) is not None:
+                abort()
+            raise
+
+
+def _hold_command_seconds(hold: _PodBridgeHold) -> float:
+    if hold.deadline is None:
+        return BRIDGE_HOLD_COMMAND_SECONDS
+    left = hold.deadline - asyncio.get_running_loop().time() - _PRE_START_GUARD_DEADLINE_MARGIN_SECONDS
+    return max(0.0, min(BRIDGE_HOLD_COMMAND_SECONDS, left))
+
+
+async def _on_hold_session(hold: _PodBridgeHold, command: Callable[..., Awaitable[None]]) -> None:
+    async with asyncio.timeout(_hold_command_seconds(hold)):
+        if hold.connect is None:
+            await command(hold.borrowed, hold.network, hold.token)
+        else:
+            await _on_own_ssh(hold.connect, lambda ssh: command(ssh, hold.network, hold.token))
+
+
+async def _renew_pod_bridge_hold(hold: _PodBridgeHold) -> None:
+    """Keeps the hold's reservation from expiring while its create or start is live: one that stops (this process
+    restarted) lets the bridge be reaped once no container references it."""
+    from services.task.checks.rental_egress_guard import BRIDGE_RESERVATION_RENEW_SECONDS, renew_pod_bridge
+
+    while True:
+        await asyncio.sleep(BRIDGE_RESERVATION_RENEW_SECONDS)
+        if not hold.guarded:
+            continue
+        try:
+            await _on_hold_session(hold, renew_pod_bridge)
+        except Exception as exc:  # noqa: BLE001 — the next renewal tries again before the reservation expires
+            logger.warning(_m("Pod bridge reservation not renewed", extra={"network": hold.network, "error": str(exc)}))
+
+
+@contextlib.asynccontextmanager
+async def _pod_bridge_held(
+    network: str | None, connect: Callable[[], Any] | None = None, deadline: float | None = None
+):
+    """``connect`` opens a connection of the hold's own; without it (a caller with no pinned host key to dial
+    with) the hold uses the connection its guard ran on. ``deadline``: the caller's, which the release ends before."""
+    from services.task.checks.rental_egress_guard import release_pod_bridge
+
+    hold = _PodBridgeHold(network, connect, deadline=deadline) if network else None
+    renewal = asyncio.create_task(_renew_pod_bridge_hold(hold)) if hold is not None else None
+    try:
+        yield hold
+    finally:
+        if renewal is not None:
+            renewal.cancel()  # not awaited: a renewal mid-flight can at most leave a reservation that then expires
+        # no time left before the caller's deadline: the reservation expires, unrenewed
+        if hold is not None and hold.guarded and _hold_command_seconds(hold) > 0:
+            try:
+                await _on_hold_session(hold, release_pod_bridge)
+            except Exception as exc:  # noqa: BLE001 — a reservation left behind expires, unrenewed
+                logger.warning(_m("Pod bridge reservation not released", extra={"network": network, "error": str(exc)}))
+
+
+def failed_create_error_code(
+    last_exc: BaseException | None,
+    *,
+    container_vanished: bool,
+    filler_refused: bool,
+    undo_guard_refused: bool,
+    pod_left_down: bool,
+    undo_bridge_lost: bool = False,
+) -> FailedContainerErrorCodes:
+    """The error code of a failed create, edit or reboot (DAH-6737). `pod_left_down`: Docker reported no container of
+    the pod running afterwards (nothing was there to restore counts as down); a running or unread pod stays billed.
+
+    Down after the host's egress guard refused the replacement, or after the pod's guarded bridge was lost (removed
+    on the host, or Docker refusing to move the stopped pod onto it, at the start or at the undo): ExecutorUnreachable,
+    the host's. Down after the undo's own guard was refused, the one refusal the validator can prove is its own:
+    PodDownNotHostFault, not billed and not the host's, whatever the replacement failed on, a vanished replacement
+    included (F-26)."""
+    if pod_left_down and (isinstance(last_exc, (RentalEgressGuardRefused, *_BRIDGE_LOST)) or undo_bridge_lost):
+        return FailedContainerErrorCodes.ExecutorUnreachable
+    if pod_left_down and undo_guard_refused:
+        return FailedContainerErrorCodes.PodDownNotHostFault
+    if container_vanished:
+        return FailedContainerErrorCodes.ContainerVanished
+    if filler_refused:
+        return FailedContainerErrorCodes.RentingInProgress
+    return FailedContainerErrorCodes.UnknownError
+
+
 def is_host_fault_create_failure(current_step: str | None, error: BaseException | None = None) -> bool:
     """A failure on the node itself, or the node's Docker connection over SSH dropping on a step past the connect
     (after the SDK call's own retry, where it has one): a node whose link keeps dropping fails every create,
     renter's or filler's, while its checks pass. The probe this stamps decides: one clean create clears it."""
-    if current_step in _HOST_FAULT_CREATE_STEPS:
+    if current_step in _HOST_FAULT_CREATE_STEPS or isinstance(error, (RentalEgressGuardRefused, *_BRIDGE_LOST)):
         return True
     return (
         error is not None
@@ -1412,8 +1566,9 @@ def _last_attempt_exception(exc: Exception) -> BaseException:
     return exc
 
 
-class _CreateCancelledByDelete(Exception):
-    """Raised at a create checkpoint when this pod's delete has already reported it gone."""
+class _CreateCancelledByDelete(ContainerCreateRefused):
+    """Raised at a create checkpoint when this pod's delete has already reported it gone; also by the run spec's
+    `before_start_call`, so the container is never started."""
 
 
 class _SameNameContainerKept(Exception):
@@ -1650,6 +1805,18 @@ class RequestedCapabilityUnavailable(RuntimeError):
     def __init__(self, renter_sentence: str):
         self.renter_sentence = renter_sentence
         super().__init__(renter_sentence)
+
+
+# sshd_bootstrap.sh's line when the image has no apt-get, apk, dnf or yum: our bootstrap can never give it sshd
+SSHD_NO_PACKAGE_MANAGER_MARKER = "No supported package manager found to install sshd"
+# sshd_bootstrap.sh's line when the image's package manager could not install sshd (its mirrors down): the reason
+# carries it to the backend, which counts it as neither the host's fault nor the renter's (creation_failure_run.py)
+SSHD_PACKAGE_INSTALL_FAILED_MARKER = "sshd package install failed"
+
+
+class SshdBootstrapFailed(RuntimeError):
+    """A create's SSH bootstrap failed on an image that can have sshd (a package mirror down, an install or
+    sshd start that failed). The create fails under ssh_bootstrap, so the node is released and nothing bills."""
 
 
 class ContainerKilledDuringBootstrap(Exception):
@@ -1889,6 +2056,11 @@ _RESTORE_BRING_UP_TIMEOUT_SECONDS = 300
 _KEPT_COPY_TIMEOUT_SECONDS = 900
 
 
+def _seconds_left(deadline: float) -> int:
+    # a host-side `timeout 0` means no limit, so never below one second
+    return max(1, math.floor(deadline - time.monotonic()))
+
+
 class KeptContainersNotRemoved(RuntimeError):
     """The pod's kept containers were found but `docker rm -fv` failed: they stay until a delete removes them."""
 
@@ -1914,9 +2086,22 @@ async def _remove_kept_containers(ssh_client: asyncssh.SSHClientConnection, cont
         if len(fields) == 2 and fields[0].startswith(prefix)
     ]
     if ids:
-        removed = await _run_with_host_timeout(
-            ssh_client, f"/usr/bin/docker rm -fv {' '.join(map(shlex.quote, ids))}", _PARK_COMMAND_TIMEOUT_SECONDS
-        )
+        rm = f"/usr/bin/docker rm -fv {' '.join(map(shlex.quote, ids))}"
+        # once kept containers are found, only an rm that answered 0 removed them: a step that timed out or failed
+        # leaves them in place, and nothing but a re-asked delete ever removes them
+        try:
+            removed = await _run_with_host_timeout(ssh_client, rm, _PARK_COMMAND_TIMEOUT_SECONDS)
+            if removed.exit_status != 0:
+                # a parked container whose exit event dockerd lost (an edit's direct kill cut off by this delete)
+                # fails `rm -f` forever: kill its init and shim directly and try once more, as container_cleanup
+                # does (DAH-2991)
+                for container_id in ids:
+                    await _run_with_host_timeout(
+                        ssh_client, DockerCommand.kill_container_processes(container_id), _PARK_COMMAND_TIMEOUT_SECONDS
+                    )
+                removed = await _run_with_host_timeout(ssh_client, rm, _PARK_COMMAND_TIMEOUT_SECONDS)
+        except Exception as exc:
+            raise KeptContainersNotRemoved(f"docker rm did not answer: {exc!r}") from exc
         if removed.exit_status != 0:
             raise KeptContainersNotRemoved(f"docker rm exited {removed.exit_status}: {(removed.stderr or '').strip()}")
     return ids
@@ -2068,8 +2253,15 @@ class _EditSwap:
         docker_client=None,
         redis: RedisService | None = None,
         executor_id: str | None = None,
+        deleted: Callable[[], Awaitable[None]] | None = None,
     ):
         self.ssh_client = ssh_client
+        # returns once the pod's delete cancels this edit: a wait on dockerd gives way to it (DAH-7025 review)
+        self.deleted = deleted
+        # the delete arrived while the parked container was being stopped: it removes the pod's kept containers itself
+        self.left_to_delete = False
+        # the wait after `docker kill` ended with Docker answering that the container still runs
+        self.running_after_kill = False
         # the create's Docker SDK connection, independent of the SSH session: stops a renamed pod a dead SSH lost track of
         self.docker_client = docker_client
         self.container_name = container_name
@@ -2087,11 +2279,19 @@ class _EditSwap:
         # the pod's volume path: a bare `docker start` drops the gocryptfs plaintext mount and the
         # sshd, so the restore goes through the same steps as start_existing_container
         # (start, remount with allow_init=False, sshd bootstrap). None falls back to `docker start`.
-        # (container name, remount the encrypted volume)
-        self.bring_up: Callable[[str, bool], Awaitable[None]] | None = None
+        # (container name, remount the encrypted volume, the undo's deadline in event loop time)
+        self.bring_up: Callable[[str, bool, float | None], Awaitable[None]] | None = None
         # set once the reply went to the backend: from then on the edit stands, whatever ends the
         # steps after the reply (a delete's wait timing out cancels them)
         self.replacement_is_up = False
+        # what Docker reports for the pod after a failed edit's undo (DAH-6737): "running", "down" or "unknown". Only
+        # "down" lets the failure reply carry the no-billing host-fault code; set by __aexit__
+        self.pod_state_after_undo = "unknown"
+        # the undo's own guard, or its move onto the pod's bridge, refused to start the parked original: the pod may be
+        # down whatever the edit failed on
+        self.undo_guard_refused = False
+        # the undo's bridge-lost refusal (the host's), kept to hold the node on it
+        self.undo_bridge_lost: BaseException | None = None
         # The replacement's own Docker ID, once `docker run` returned it. The undo removes by this ID:
         # a concurrent retry may hold the pod name by then, and removing by name would delete it.
         self.replacement_id: str | None = None
@@ -2111,10 +2311,10 @@ class _EditSwap:
     async def __aenter__(self) -> "_EditSwap":
         return self
 
-    async def _run(self, command: str) -> asyncssh.SSHCompletedProcess:
+    async def _run(self, command: str, timeout: float | None = None) -> asyncssh.SSHCompletedProcess:
         # a wedged dockerd can hang `docker stop`/`kill`/`inspect` forever (a reboot hung until the
         # connector pod was replaced): the host ends each command (exit 124), the validator bounds the rest
-        return await _run_with_host_timeout(self.ssh_client, command, _PARK_COMMAND_TIMEOUT_SECONDS)
+        return await _run_with_host_timeout(self.ssh_client, command, timeout or _PARK_COMMAND_TIMEOUT_SECONDS)
 
     async def park(self) -> str | None:
         """Rename the running container aside and stop it. None when there is nothing to park."""
@@ -2236,9 +2436,10 @@ class _EditSwap:
             # after a destructive `docker rm -fv`. If even the rename back fails, parked_name
             # stays set so __aexit__ tries the full restore once more. The kill can still land after
             # the wait, so rename back only while Docker still says it runs; a stopped or unreadable
-            # container stays parked for __aexit__ to restore.
-            running = await self._run(f"/usr/bin/docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(parked)}")
-            if running.exit_status == 0 and (running.stdout or "").strip() == "true":
+            # container stays parked for __aexit__ to restore. The wait's own last read decides: no new read, so the
+            # park ends inside the budget a cancelling delete waits for.
+            if self.running_after_kill:
+                # a write keeps the full timeout: cut short after dockerd applied it, the restore would remove the pod
                 renamed_back = await self._run(
                     f"/usr/bin/docker rename {shlex.quote(parked)} {shlex.quote(self.container_name)}"
                 )
@@ -2341,18 +2542,14 @@ class _EditSwap:
         """DinD (sysbox) pods often fail the first `docker stop` while a retry seconds later works (prod 15-21 Oct
         2026: 12 park failures on 10 hosts, all on dind-lium1). Kill it once; True when Docker reports it stopped within _PARK_KILL_WAIT_SECONDS."""
         killed = await self._run(f"/usr/bin/docker kill {shlex.quote(parked)}")
-        for _ in range(max(1, _PARK_KILL_WAIT_SECONDS // max(_PARK_KILL_SETTLE_SECONDS, 1))):
-            await asyncio.sleep(_PARK_KILL_SETTLE_SECONDS)
-            running = await self._run(f"/usr/bin/docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(parked)}")
-            is_stopped = running.exit_status == 0 and (running.stdout or "").strip() == "false"
-            if is_stopped:
-                break
-        if not is_stopped and _DOCKER_COULD_NOT_KILL_PHRASES[1] in (killed.stderr or "").lower():
-            # dockerd lost the exit event (F-1633): kill init + shim directly, as the delete path does (DAH-2991)
-            await self._run(DockerCommand.kill_container_processes(parked))
-            running = await self._run(f"/usr/bin/docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(parked)}")
-            is_stopped = running.exit_status == 0 and (running.stdout or "").strip() == "false"
-            self.unkillable = not is_stopped
+        # every wait after the kill shares one budget: a delete waits CANCELLED_CREATE_ABORT_TIMEOUT_SECONDS for
+        # the edit it cancels, so a slow dockerd must not stretch the park past it (DAH-7025 review)
+        deadline = time.monotonic() + _PARK_KILL_WAIT_SECONDS
+        direct, is_stopped = await self._unless_deleted(self._wait_after_kill(parked, killed, deadline))
+        if direct is not None:
+            # the host's fault (counted against the node) only when Docker still reports it running and the process
+            # was not seen gone: a teardown dockerd has not finished yet is not a wedge, and its retry parks (DAH-7025)
+            self.unkillable = not is_stopped and "init=gone" not in direct
         logger.warning(
             _m(
                 "docker stop failed while parking the current container; tried docker kill",
@@ -2363,11 +2560,66 @@ class _EditSwap:
                         "stop_stderr": (stopped.stderr or "").strip(),
                         "kill_stderr": (killed.stderr or "").strip(),
                         "stopped_after_kill": is_stopped,
+                        "direct_kill": direct.strip() if direct is not None else None,
                     }
                 ),
             )
         )
         return is_stopped
+
+    async def _wait_after_kill(self, parked: str, killed, deadline: float) -> tuple[str | None, bool]:
+        direct = None
+        if _DOCKER_COULD_NOT_KILL_PHRASES[1] in (killed.stderr or "").lower():
+            # dockerd lost the exit event (F-1633), so waiting for it to report one first waits for nothing:
+            # kill init + shim directly now, as the delete path does (DAH-2991)
+            direct = (await self._run(DockerCommand.kill_container_processes(parked), _seconds_left(deadline))).stdout or ""
+        # init=alive waits too: a pid-namespace init still reaping its dying children reads alive for a moment,
+        # so init is re-read with each State.Running read and the verdict uses the last reading (DAH-7025 review)
+        probe = DockerCommand.init_state(direct) if direct else None
+        stopped, init_gone = await self._docker_reports_stopped(parked, deadline, probe)
+        if init_gone:
+            direct = re.sub(r"init=\w+", "init=gone", direct)
+        return direct, stopped
+
+    async def _unless_deleted(self, work: Awaitable):
+        """The work's result, unless the pod's delete cancels this edit first: a delete waits
+        CANCELLED_CREATE_ABORT_TIMEOUT_SECONDS for it, so the edit then ends at once and leaves the parked container
+        to the delete, which removes the pod's kept containers (DAH-5773)."""
+        if self.deleted is None:
+            return await work
+        working, deleted = asyncio.ensure_future(work), asyncio.ensure_future(self.deleted())
+        try:
+            done, _ = await asyncio.wait({working, deleted}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for pending in (working, deleted):
+                if not pending.done():
+                    pending.cancel()
+        if working in done:
+            return working.result()
+        self.left_to_delete = True
+        raise _CreateCancelledByDelete("the pod's delete arrived while its container was being stopped for the edit")
+
+    async def _docker_reports_stopped(self, parked: str, deadline: float, init_probe: str | None = None) -> tuple[bool, bool]:
+        """Re-read the container's state every _PARK_KILL_SETTLE_SECONDS until the deadline; each read ends by it.
+        Leaves running_after_kill set when the last read answered that the container still runs. With init_probe,
+        init is re-read after each read that still finds it running; returns (stopped, init seen gone)."""
+        self.running_after_kill = False
+        init_gone = False
+        for _ in range(max(1, _PARK_KILL_WAIT_SECONDS // max(_PARK_KILL_SETTLE_SECONDS, 1))):
+            await asyncio.sleep(_PARK_KILL_SETTLE_SECONDS)
+            if time.monotonic() >= deadline:
+                break
+            running = await self._run(
+                f"/usr/bin/docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(parked)}", _seconds_left(deadline)
+            )
+            answered = (running.stdout or "").strip() if running.exit_status == 0 else None
+            if answered == "false":
+                return True, init_gone
+            self.running_after_kill = answered == "true"
+            if init_probe is not None and not init_gone and time.monotonic() < deadline:
+                read = await self._run(init_probe, _seconds_left(deadline))
+                init_gone = (read.stdout or "").strip() == "init=gone"
+        return False, init_gone
 
     async def _record_parked(self, parked: bool) -> None:
         """Best effort: unrecorded, a parked container's GPU load counts as the provider's."""
@@ -2393,6 +2645,32 @@ class _EditSwap:
         finally:
             # after the parked container is gone or renamed back, never before
             await self._record_parked(False)
+            # read only where it decides the reply's code: a guard refusal (the replacement's or the undo's) or the pod's
+            # bridge lost before its start are the failures that can leave the pod down
+            ours_may_leave_it_down = (
+                isinstance(_last_attempt_exception(exc), (RentalEgressGuardRefused, *_BRIDGE_LOST))
+                or self.undo_guard_refused
+                or self.undo_bridge_lost is not None
+            )
+            if ours_may_leave_it_down and not self.replacement_is_up:
+                self.pod_state_after_undo = await self._observed_pod_state()
+
+    async def _observed_pod_state(self) -> str:
+        """What Docker reports for the pod after a failed edit, by its own name and its parked name: "running" when
+        a container of the pod runs, restarts or is paused (a fenced stop's freeze it may undo), "down" when Docker answered and none does, "unknown" when it
+        could not be read. Read, not inferred from the undo's steps: a stop that could not be confirmed leaves it
+        maybe running, and an entrypoint can exit after Docker acknowledged the start (DAH-6737)."""
+        names = [n for n in (self.container_name, self.parked_name) if n]
+        filters = " ".join(f"--filter name=^{shlex.quote(n)}$" for n in names)
+        try:
+            listed = await self._run(
+                f"/usr/bin/docker ps --format '{{{{.Names}}}}' --filter status=running --filter status=restarting --filter status=paused {filters}"
+            )
+        except Exception:  # noqa: BLE001 — unread is unknown, never down
+            return "unknown"
+        if listed.exit_status != 0:
+            return "unknown"
+        return "running" if (listed.stdout or "").strip() else "down"
 
     async def _finish(self, exc) -> bool:
         # Nothing here may change the create's own outcome: the cleanup and the undo are best effort,
@@ -2401,6 +2679,9 @@ class _EditSwap:
         if self.parked_name is None:
             return False
         try:
+            if self.left_to_delete:
+                # a wedged `docker rm` here would hold the delete that is waiting for this edit
+                return False
             if exc is None or self.replacement_is_up or isinstance(exc, _CreateCancelledByDelete):
                 # Replacement is up (or the pod was deleted meanwhile): the old container is now the
                 # stale one. Best effort — a wedged remove is left to the next edit's clean-leftover removal.
@@ -2447,9 +2728,9 @@ class _EditSwap:
             # stopped, it keeps the kept name's protection
             try:
                 if self.bring_up is not None:
-                    async with asyncio.timeout(_RESTORE_BRING_UP_TIMEOUT_SECONDS):
+                    async with asyncio.timeout(_RESTORE_BRING_UP_TIMEOUT_SECONDS) as budget:
                         # mounted when parked: remounted (its older layer files stay, hidden, in the kept copy)
-                        await self.bring_up(self.parked_name, self.was_mounted is True)
+                        await self.bring_up(self.parked_name, self.was_mounted is True, budget.when())
                 elif (started := await self._run(f"/usr/bin/docker start {q_parked}")).exit_status != 0:
                     raise RuntimeError(f"docker start: {(started.stderr or '').strip()}")
                 # a start can return 0 while the entrypoint has already exited; Status is "restarting", not
@@ -2461,6 +2742,9 @@ class _EditSwap:
                     raise RuntimeError(f"docker rename: {(renamed.stderr or '').strip()}")
             except Exception as exc:  # noqa: BLE001 — the undo is best effort; the error is what we log
                 error = f"{type(exc).__name__}: {exc}"
+                self.undo_guard_refused = isinstance(_last_attempt_exception(exc), RentalEgressGuardRefused)
+                if isinstance(_last_attempt_exception(exc), _BRIDGE_LOST):
+                    self.undo_bridge_lost = _last_attempt_exception(exc)
                 # left running under its kept name, nothing would ever stop it or free the pod's GPUs: stopped,
                 # the next edit recovers it as the crashed-edit kept copy
                 stopped = await self._run(f"/usr/bin/docker stop -t 10 {q_parked}")
@@ -2480,10 +2764,14 @@ class _EditSwap:
             return
         elif self.bring_up is not None:
             try:
-                async with asyncio.timeout(_RESTORE_BRING_UP_TIMEOUT_SECONDS):
-                    await self.bring_up(self.container_name, True)
+                async with asyncio.timeout(_RESTORE_BRING_UP_TIMEOUT_SECONDS) as budget:
+                    # its deadline goes in: the guard inside ends before it, so a stall there is the guard's refusal
+                    await self.bring_up(self.container_name, True, budget.when())
             except Exception as exc:  # noqa: BLE001 — the undo is best effort; the error is what we log
                 error = f"{type(exc).__name__}: {exc}"
+                self.undo_guard_refused = isinstance(_last_attempt_exception(exc), RentalEgressGuardRefused)
+                if isinstance(_last_attempt_exception(exc), _BRIDGE_LOST):
+                    self.undo_bridge_lost = _last_attempt_exception(exc)
         else:
             started = await self._run(f"/usr/bin/docker start {q_name}")
             if started.exit_status != 0:
@@ -2503,7 +2791,16 @@ class _InflightCreate:
     # entry outlives any single one of them and only the last to leave clears it.
     running: int = 0
     cancelled_by_delete: bool = False
+    # attempts in their run step, which removes its own container after a delete (`removes_own_container`)
+    removing_own: int = 0
+    # set once a delete need not wait for this create: every attempt left, or each is in its run step
     done: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def settle(self) -> None:
+        if self.running <= 0 or self.removing_own >= self.running:
+            self.done.set()
+        else:
+            self.done.clear()
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -2547,6 +2844,7 @@ class _InflightCreateRegistry:
         key = (pod_id, executor)
         create = self._creates.setdefault(key, _InflightCreate())
         create.running += 1
+        create.settle()
         try:
             yield
         finally:
@@ -2554,7 +2852,22 @@ class _InflightCreateRegistry:
             create.running -= 1
             if create.running <= 0:
                 self._creates.pop(key, None)
-                create.done.set()
+            create.settle()
+
+    @contextlib.contextmanager
+    def removes_own_container(self, pod_id: str, executor: ExecutorKey) -> Iterator[None]:
+        """The create's run step: dockerd's `containers/create` cannot be cancelled, and the create removes the
+        container itself (never started) after a delete, so a delete need not wait for it and answers at once."""
+        creates = self._matching(pod_id, executor)
+        for create in creates:
+            create.removing_own += 1
+            create.settle()
+        try:
+            yield
+        finally:
+            for create in creates:
+                create.removing_own -= 1
+                create.settle()
 
     def _matching(self, pod_id: str, executor: ExecutorKey | None) -> list[_InflightCreate]:
         executor = executor or self._held.get().get(pod_id)
@@ -2587,7 +2900,8 @@ class _InflightCreateRegistry:
         return sum(create.running for create in self._matching(pod_id, executor)) == 1
 
     async def wait_until_done(self, pod_id: str, timeout: float, executor: ExecutorKey | None = None) -> bool:
-        """Wait for the create(s) on this pod to leave. False when the wait ran out."""
+        """Wait for the create(s) on this pod to leave, or to be in the run step that removes its own container
+        (`removes_own_container`). False when the wait ran out."""
         creates = self._matching(pod_id, executor)
         if not creates:
             return True
@@ -2635,7 +2949,11 @@ class _CreateStepsAfterReplyRegistry:
     async def wait_until_all_done(self) -> bool:
         """The same for every pod's steps, bounded as a delete's wait: the connector's shutdown, so it does
         not cut a key removal."""
-        return await self._wait_or_cancel(set().union(*self._tasks.values()), _INSPECTOR_LIFECYCLE_TIMEOUT_SECONDS)
+        return await self._wait_or_cancel(self.pending(), _INSPECTOR_LIFECYCLE_TIMEOUT_SECONDS)
+
+    def pending(self) -> set[asyncio.Task]:
+        """Every pod's steps not yet done."""
+        return set().union(*self._tasks.values())
 
     @staticmethod
     async def _wait_or_cancel(tasks: set[asyncio.Task], timeout: float) -> bool:
@@ -2747,6 +3065,13 @@ def _is_filler_create_beside_customer_create(payload: ContainerCreateRequest) ->
         payload.workload_kind == WorkloadKind.FILLER
         and customer_creates.ran_since_filler_started(payload)
     )
+
+
+def _refuse_start_after_delete(payload: ContainerCreateRequest) -> None:
+    """In the Docker thread, right before the start: a delete that overtook dockerd's create leaves the container
+    unstarted for the create's own removal. The executor is named: the thread does not carry the create's context."""
+    if inflight_creates.is_cancelled(payload.pod_id, executor_key(payload)):
+        raise _CreateCancelledByDelete(f"delete for pod {payload.pod_id} arrived before its container started")
 
 
 def _refuse_filler_during_customer_create(payload: ContainerCreateRequest) -> None:
@@ -3551,8 +3876,12 @@ def _wipe_volume_cmd(local_volume: str, *container_names: str) -> str:
     # from the validated name and each lookup must answer, so a failed or empty answer can never
     # widen the rm to the host root or to the other volumes (review, 27.10). A volume another
     # container still mounts (a running backup's lium-storage-* helper) is left alone: exit 6.
-    # Only `container_names` may mount it (docker names never hold a space).
+    # Only `container_names` may mount it (docker names never hold a space). A backup or restore
+    # on the volume holds it from launch to the wrapper's end, before and after its helper mounts it:
+    # its `<op>.volume` marker names it (the spec loses the name once the runner reads it), and a
+    # legacy tar job names it on its command line, so exit 7 (DAH-7077).
     volume = shlex.quote(local_volume)
+    specs = shlex.quote(str(REMOTE_OPERATION_DIRECTORY))
     allowed = shlex.quote(f" {' '.join(container_names)} ")
     docker = "/usr/bin/docker"
     return (
@@ -3560,6 +3889,9 @@ def _wipe_volume_cmd(local_volume: str, *container_names: str) -> str:
         'd=${dm%% *}; m=${dm#* }; '
         f"users=$({docker} ps -a --filter volume=\"$v\" --format '{{{{.Names}}}}') || exit 2; "
         f'ok={allowed}; for u in $users; do case "$ok" in *" $u "*) ;; *) echo "volume in use by $u"; exit 6;; esac; done; '
+        f'{{ grep -qsxF -- "$v" {specs}/*.volume || grep -qsF "\\"volume_name\\":\\"$v\\"" {specs}/*.json || '
+        'pgrep -f -- "[-]-source-volume $v --" >/dev/null || pgrep -f -- "[-]-target-volume $v --" >/dev/null; } && '
+        '{ echo "volume has a storage operation"; exit 7; }; '
         'case "$d" in '
         'local) case "$m" in */volumes/"$v"/_data) p=$m;; *) echo "unexpected mountpoint $m"; exit 5;; esac;; '
         f'vloopback|vloopback:*) [ "$m" = "/mnt/$v" ] || {{ echo "unexpected mountpoint $m"; exit 5; }}; '
@@ -3986,29 +4318,35 @@ class DockerService:
         before_flatten_retry: Callable[[], Awaitable[None]] | None = None,
         flatten_beside_other_create: Callable[[], bool] | None = None,
         pod_id: str | None = None,
+        connect_own_ssh: Callable[[], Any] | None = None,
     ) -> str | None:
         """`_run_rental_docker_create_attempts`, then the release of the flattened copy's lease (when a
         flatten ran) however the create ended: success (the container now keeps the copy), failure or
         cancel (the copy is free for the next flatten's cleanup)."""
         flatten_lease: list[str] = []
         try:
-            container_id = await self._run_rental_docker_create_attempts(
-                docker_client=docker_client,
-                ssh_client=ssh_client,
-                run_spec=run_spec,
-                container_name=container_name,
-                default_extra=default_extra,
-                local_volume=local_volume,
-                log_tag=log_tag,
-                port_maps=port_maps,
-                spare_port_pairs=spare_port_pairs,
-                remove_port_checks_listed_live=remove_port_checks_listed_live,
-                flatten_reserved_bytes=flatten_reserved_bytes,
-                before_flatten_retry=before_flatten_retry,
-                flatten_beside_other_create=flatten_beside_other_create,
-                flatten_lease=flatten_lease,
-                pod_id=pod_id,
-            )
+            # the pod's bridge is guarded inside, then unreferenced until its container exists: kept from our reaper
+            # on a connection of its own (`connect_own_ssh`): never a session of ssh_client, which the create's other
+            # steps use meanwhile
+            async with _pod_bridge_held(run_spec.network, connect_own_ssh) as bridge_hold:
+                container_id = await self._run_rental_docker_create_attempts(
+                    docker_client=docker_client,
+                    ssh_client=ssh_client,
+                    run_spec=run_spec,
+                    container_name=container_name,
+                    default_extra=default_extra,
+                    local_volume=local_volume,
+                    log_tag=log_tag,
+                    port_maps=port_maps,
+                    spare_port_pairs=spare_port_pairs,
+                    remove_port_checks_listed_live=remove_port_checks_listed_live,
+                    flatten_reserved_bytes=flatten_reserved_bytes,
+                    before_flatten_retry=before_flatten_retry,
+                    flatten_beside_other_create=flatten_beside_other_create,
+                    flatten_lease=flatten_lease,
+                    pod_id=pod_id,
+                    bridge_hold=bridge_hold,
+                )
             return container_id
         finally:
             for lease in flatten_lease:
@@ -4028,6 +4366,85 @@ class DockerService:
             return False
         return status in ("created", "exited", "dead")
 
+    async def _guard_pod_network_before_start(
+        self,
+        *,
+        docker_client: RentalDockerSdkClient,
+        ssh_client: asyncssh.SSHClientConnection | None,
+        network: str,
+        default_extra: dict,
+        connect: Callable[[], Any] | None = None,
+        executor_uuid: str | None = None,
+        hold: _PodBridgeHold | None = None,
+        deadline: float | None = None,
+    ) -> str | None:
+        """The pod's own bridge exists and is in the host's link-local egress drop before the pod starts (DAH-6737),
+        under the same host lock as the periodic guard. Fail closed: a bridge the drop could not be confirmed on is
+        never started on, and the refusal is a host fault (the node holds until a rental probe passes; a restart path,
+        which has no create failure handler, passes ``executor_uuid`` and the hold is stamped here; a create or an
+        edit's undo leaves the hold to its failure handler). Without ``ssh_client`` it opens its own session with
+        ``connect``. Returns the guarded bridge's ID: the pod is created on or moved to that ID only, never a same-name
+        bridge made after the drop. With ``hold``, the bridge is reserved on the host before it is ensured, so no
+        validator process's reaper removes it until the hold's release; a hold with a connection of its own runs the
+        whole guard on one it opens, aborted when the guard's deadline fires, so a stalled command never keeps the
+        session the caller's next commands need (MaxSessions=1). ``deadline`` (event loop time): the caller's own, which
+        the guard ends before, so a stall in it is the guard's refusal, never the caller's timeout."""
+        from services.rental_docker_sdk import pools_exhausted
+        from services.task.checks.rental_egress_guard import (
+            apply_rental_egress_guard,
+            read_host_ipv4_networks,
+            reserve_pod_bridge,
+        )
+
+        async def _ensure_and_apply(ssh) -> tuple[str, str | None]:
+            if hold is not None:
+                await reserve_pod_bridge(ssh, network, hold.token)
+            try:
+                ensured = await docker_client.ensure_network(network)
+            except RentalDockerOperationError as exc:
+                if not pools_exhausted(exc):
+                    raise
+                ensured = await docker_client.ensure_network(network, await read_host_ipv4_networks(ssh))
+            # the pod's bridge is required in the applied rules, whatever the host's labels say
+            _, failed = await apply_rental_egress_guard(ssh, attempts=None, required_network_id=ensured)
+            return ensured, failed
+
+        own = hold.connect if hold is not None and hold.connect is not None else connect
+
+        async def _guard() -> tuple[str, str | None]:
+            if own is not None:
+                # its own session: a start_existing_container (which opens SSH only after the start), or a hold's
+                return await _on_own_ssh(own, _ensure_and_apply)
+            return await _ensure_and_apply(ssh_client)
+
+        timeout = PRE_START_GUARD_SECONDS
+        if deadline is not None:
+            left = deadline - asyncio.get_running_loop().time() - _PRE_START_GUARD_DEADLINE_MARGIN_SECONDS
+            timeout = max(0.0, min(timeout, left))
+        network_id = None
+        try:
+            # one deadline over the whole guard (session, reservation, bridge, rules): a stall anywhere is this
+            # guard's refusal, never the caller's own outer timeout
+            network_id, error = await asyncio.wait_for(_guard(), timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 — every failure refuses the start
+            error = str(exc) or type(exc).__name__
+        if error:
+            logger.warning(
+                _m(
+                    "Rental egress guard not applied: pod not started",
+                    extra={**default_extra, "network": network, "error": error[:300]},
+                )
+            )
+            refused = RentalEgressGuardRefused(f"rental network guard not applied on this node: {error[:300]}")
+            if executor_uuid:
+                await self.hold_node_until_probe_passes(executor_uuid, "rental_egress_guard", default_extra, refused)
+            raise refused
+        if hold is not None:
+            # renewed and released from here on; a refused guard's reservation expires
+            hold.borrowed = ssh_client
+            hold.guarded = True
+        return network_id
+
     async def _run_rental_docker_create_attempts(
         self,
         *,
@@ -4046,6 +4463,7 @@ class DockerService:
         flatten_beside_other_create: Callable[[], bool] | None = None,
         flatten_lease: list[str],
         pod_id: str | None = None,
+        bridge_hold: _PodBridgeHold | None = None,
     ) -> str | None:
         """`docker run` through the SDK with the same-command retry on known Docker races.
 
@@ -4076,12 +4494,21 @@ class DockerService:
         `remove_port_checks_listed_live` runs once, on the first bind refusal, before either retry;
         when it removed a port check, the run is retried at once on the same mapping.
         """
-        deadline = time.monotonic() + _PORT_ALLOCATED_RETRY_BUDGET_SEC
         attempt = 0
         vloopback_mount_repair_attempted = False
         image_flattened = False
         remaps = 0
         own_leftover_removed = False
+        if run_spec.network:
+            run_spec.network_id = await self._guard_pod_network_before_start(
+                docker_client=docker_client,
+                ssh_client=ssh_client,
+                network=run_spec.network,
+                default_extra=default_extra,
+                hold=bridge_hold,
+            )
+        # after the guard: its own time never uses up the port retries' budget
+        deadline = time.monotonic() + _PORT_ALLOCATED_RETRY_BUDGET_SEC
         while True:
             try:
                 container_id = await run_logged_rental_docker_sdk_operation(
@@ -4157,7 +4584,7 @@ class DockerService:
                         # name and the retry would fail on a 409 name conflict
                         await self._remove_failed_rental_container_for_retry(
                             docker_client=docker_client,
-                            container_name=container_name,
+                            container_name=created_container_id(exc) or container_name,
                             default_extra=default_extra,
                             warning_event="STALE_MOUNT_RETRY_RM_FAILED",
                         )
@@ -4182,7 +4609,7 @@ class DockerService:
                     if flat_image is not None:
                         await self._remove_failed_rental_container_for_retry(
                             docker_client=docker_client,
-                            container_name=container_name,
+                            container_name=created_container_id(exc) or container_name,
                             default_extra=default_extra,
                             warning_event="FLATTEN_RETRY_RM_FAILED",
                         )
@@ -4204,7 +4631,7 @@ class DockerService:
                         attempt += 1
                         await self._remove_failed_rental_container_for_retry(
                             docker_client=docker_client,
-                            container_name=container_name,
+                            container_name=created_container_id(exc) or container_name,
                             default_extra=default_extra,
                             warning_event="PORT_RETRY_STALE_RM_FAILED",
                         )
@@ -4240,7 +4667,7 @@ class DockerService:
                         attempt += 1
                         await self._remove_failed_rental_container_for_retry(
                             docker_client=docker_client,
-                            container_name=container_name,
+                            container_name=created_container_id(exc) or container_name,
                             default_extra=default_extra,
                             warning_event="PORT_COLLISION_STALE_RM_FAILED",
                         )
@@ -4264,7 +4691,7 @@ class DockerService:
                     await asyncio.sleep(_PORT_ALLOCATED_RETRY_SLEEP_SEC)
                     await self._remove_failed_rental_container_for_retry(
                         docker_client=docker_client,
-                        container_name=container_name,
+                        container_name=created_container_id(exc) or container_name,
                         default_extra=default_extra,
                         warning_event="PORT_RETRY_STALE_RM_FAILED",
                     )
@@ -4692,7 +5119,7 @@ class DockerService:
             # pod printing to stdout could fill the host disk under the Docker root
             log_opts={"max-size": settings.RENTAL_LOG_MAX_SIZE, "max-file": str(settings.RENTAL_LOG_MAX_FILE)},
             entrypoint=custom_options.entrypoint,
-            network=RENTAL_NETWORK_NAME,
+            network=rental_network_for(container_name),
             labels={LIUM_POD_ID_LABEL: payload.pod_id},
             before_create=lambda: _refuse_filler_during_customer_create(payload),
             # a customer pod created since the cleanup's listing is seen here, before the filler starts
@@ -4701,6 +5128,7 @@ class DockerService:
                 if payload.workload_kind == WorkloadKind.FILLER
                 else None
             ),
+            before_start_call=lambda: _refuse_start_after_delete(payload),
         )
 
     async def _ensure_pod_quote_socket(
@@ -4812,6 +5240,20 @@ class DockerService:
                 return value
         logger.warning(_m(f"Host kernel.pid_max could not be read: {why}"))
         return None
+
+    @staticmethod
+    def _dind_build_cpus(cpu_count: int | None) -> str:
+        """The custom-Dockerfile build container's --cpus: CUSTOM_DOCKERFILE_DIND_CPUS, but never more than the
+        pod's own cores (``_rental_cpu_count``), so the build runs inside the share the pod was rented with and
+        a host with fewer CPUs than the setting no longer refuses it at start ("range of CPUs is from 0.01 to
+        2.00"). No per-pod count (None) keeps the setting, as before."""
+        from core.config import settings
+
+        cpus = float(settings.CUSTOM_DOCKERFILE_DIND_CPUS)
+        pod_cpus = DockerService._rental_cpu_count(cpu_count)
+        if pod_cpus is not None:
+            cpus = min(cpus, pod_cpus)
+        return f"{cpus:g}"
 
     @staticmethod
     def _rental_cpu_count(cpu_count: int | None) -> int | None:
@@ -4952,12 +5394,13 @@ class DockerService:
                 )
             )
 
-    async def _vloopback_driver_of_volume(
+    async def _driver_of_reused_volume(
         self,
         ssh_client: asyncssh.SSHClientConnection,
         local_volume: str,
-        log_extra: dict,
     ) -> str | None:
+        """The driver of a workspace volume a restart or edit reuses; refuses one Docker no longer has or cannot read,
+        since `docker run` would bind its name to a new empty local volume."""
         if not _is_safe_docker_volume_name(local_volume):
             return None
         volume = shlex.quote(local_volume)
@@ -4966,20 +5409,15 @@ class DockerService:
             timeout=_VLOOPBACK_REPAIR_COMMAND_TIMEOUT_SEC,
         )
         if getattr(result, "exit_status", 0) != 0:
-            # the recorded workspace is gone: Docker would recreate it as an uncapped local volume
+            # Docker's own answer for a volume it does not have; a plugin or SSH fault reads differently
+            if "no such volume" in f"{result.stderr or ''}{result.stdout or ''}".lower():
+                raise WorkspaceVolumeMissingError(
+                    f"workspace volume {local_volume} is no longer on the host; the pod's kept disk is gone"
+                )
             raise RuntimeError(
-                f"workspace volume {local_volume} could not be inspected; refusing an uncapped recreate"
+                f"workspace volume {local_volume} could not be inspected; refusing an empty recreate"
             )
-        driver = (result.stdout or "").strip()
-        if _is_vloopback_driver(driver):
-            return driver
-        logger.warning(
-            _m(
-                "Reused volume is not on a loopback plugin; sysbox /var/lib/docker stays uncapped",
-                extra=get_extra_info({**log_extra, "local_volume": local_volume, "driver": driver}),
-            )
-        )
-        return None
+        return (result.stdout or "").strip()
 
     async def repair_stale_vloopback_mountpoint(
         self,
@@ -7294,6 +7732,8 @@ class DockerService:
             # the pod's volume is shared by name too: another live create of the pod may have restored into it (F-78)
             if remove_volume and volume_name and (pod_id is None or inflight_creates.is_only_create(pod_id)):
                 volume = shlex.quote(volume_name)
+                # a failed bootstrap restore's exited helper still mounts the volume
+                await remove_finished_helpers_mounting(ssh_client, volume_name)
                 await retry_ssh_command(
                     ssh_client,
                     f"/usr/bin/docker volume rm {volume} 2>/dev/null || true",
@@ -7805,13 +8245,24 @@ class DockerService:
         raise_if_container_gone: bool = False,
         sshd_verdict_key: str | None = None,
         sshd_failed_stamp: str = "1",
+        fail_unless_image_lacks_sshd: bool = False,
     ) -> bool:
+        # fail_unless_image_lacks_sshd: the create path raises SshdBootstrapFailed for every failure except an
+        # image with no package manager (False, the pod rents without SSH), so a pod with no SSH never bills.
         # sshd_verdict_key: a filler create (Lium's own image) records the executor's sshd
         # verdict for SshdBootstrapCheck; a renter's image can break sshd itself, so it records nothing.
         # sshd_failed_stamp: the value a failed verdict saves (sshd_bootstrap_failed_stamp), what the check re-probes.
         # raise_if_container_gone: the create path wants the ContainerGoneBeforeExec (with the
         # State it carries) rather than a False it never read; the start path keeps its
         # "did not complete cleanly" warning for every failure of the first exec.
+        def failed(reason: str, output: str = "", cause: BaseException | None = None) -> bool:
+            if fail_unless_image_lacks_sshd and SSHD_NO_PACKAGE_MANAGER_MARKER not in output:
+                # chained, so a dropped transport still classes the create as a host fault (is_host_fault_create_failure)
+                if SSHD_PACKAGE_INSTALL_FAILED_MARKER in output:
+                    reason = f"{reason}: {SSHD_PACKAGE_INSTALL_FAILED_MARKER}"
+                raise SshdBootstrapFailed(f"SSH setup in the container failed: {reason}") from cause
+            return False
+
         local_script_path = self._ssh_bootstrap_script_path()
         container_path = IN_CONTAINER_SSH_BOOTSTRAP_PATH
 
@@ -7831,7 +8282,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return False
+            return failed(f"the SSH bootstrap script could not be read: {exc}", cause=exc)
 
         # both execs may run twice after a dropped SSH transport: the copy overwrites the file,
         # the script ends with sshd listening on its port whichever run got there first
@@ -7880,7 +8331,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return False
+            return failed(f"the SSH bootstrap script could not be copied into the container: {exc}", cause=exc)
 
         if create_result.exit_status != 0:
             if raise_if_container_gone:
@@ -7905,7 +8356,7 @@ class DockerService:
                     }),
                 )
             )
-            return False
+            return failed(f"copying the SSH bootstrap script exited {create_result.exit_status}")
 
         run_result = await exec_logged_rental_docker_sdk_operation(
             docker_client=docker_client,
@@ -7940,7 +8391,10 @@ class DockerService:
                 await self._record_sshd_verdict(
                     sshd_verdict_key, failed=True, stamp=sshd_failed_stamp, log_extra=log_extra
                 )
-            return False
+            return failed(
+                f"the SSH bootstrap script exited {run_result.exit_status}",
+                f"{run_result.stdout}{run_result.stderr}",
+            )
 
         await self._record_sshd_verdict(sshd_verdict_key, failed=False, log_extra=log_extra)
         return True
@@ -8397,6 +8851,7 @@ class DockerService:
                 )
                 await self.remove_s3fs_volume_plugin(ssh_client, external_volume_name)
             if local_volume:
+                await remove_finished_helpers_mounting(ssh_client, local_volume)
                 await retry_ssh_command(
                     ssh_client,
                     f"/usr/bin/docker volume rm {shlex.quote(local_volume)} 2>/dev/null || true",
@@ -9556,7 +10011,7 @@ class DockerService:
                 f"timeout -k 5 {setup_timeout_s} "
                 f"/usr/bin/docker run -d --runtime=sysbox-runc "
                 f"--name {shlex.quote(dind_name)} "
-                f"--cpus={shlex.quote(str(settings.CUSTOM_DOCKERFILE_DIND_CPUS))} "
+                f"--cpus={shlex.quote(self._dind_build_cpus(payload.cpu_count))} "
                 f"--memory={shlex.quote(str(settings.CUSTOM_DOCKERFILE_DIND_MEMORY))} "
                 f"{shlex.quote(dind_image)}"
             )
@@ -10487,6 +10942,7 @@ class DockerService:
         container_created = False
         container_id: str | None = None
         container_vanished = False
+        edit_swap: _EditSwap | None = None
         login_error: str | None = None
         volume_encryption_status = VolumeEncryptionStatus.DISABLED
 
@@ -10878,6 +11334,8 @@ class DockerService:
                     on_ssh_connected=start_early_probes,
                     log_extra=default_extra,
                 )
+                # DAH-6737: the pod bridge's guard, renewals and release dial their own, with the same pinned key
+                connect_own_ssh = partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy)
                 # DAH-2740: undoes a failed edit while this SSH session is still open
                 edit_swap = await connections.enter_async_context(
                     _EditSwap(
@@ -10887,6 +11345,7 @@ class DockerService:
                         docker_client=docker_client,
                         redis=self.redis_service,
                         executor_id=str(executor_info.uuid),
+                        deleted=lambda: inflight_creates.wait_cancelled(payload.pod_id, executor_key(payload)),
                     )
                 )
                 # Add profiler for ssh connection
@@ -11325,7 +11784,7 @@ class DockerService:
                     # the sweep below must not treat the parked name as stale. A failed edit brings
                     # the parked container back the way start_container does (remount, sshd), at the
                     # pod's volume path.
-                    edit_swap.bring_up = lambda name, remount: self._bring_up_existing_container(
+                    edit_swap.bring_up = lambda name, remount, deadline: self._bring_up_existing_container(
                         executor_info=executor_info,
                         private_key=private_key,
                         docker_client=docker_client,
@@ -11335,6 +11794,10 @@ class DockerService:
                         pod_id=payload.pod_id,
                         default_extra=default_extra,
                         remount=remount,
+                        # the pod's bridge, also when the undo starts the original by its kept name (F-39)
+                        network=rental_network_for(container_name),
+                        connect_own_ssh=connect_own_ssh,
+                        deadline=deadline,
                     )
                     edit_swap.plaintext_path = local_volume_path
                     current_step = "park_current_container"
@@ -11421,6 +11884,8 @@ class DockerService:
                 removed_containers = list(
                     dict.fromkeys([*fillers_removed_at_ssh_connect.listed_id_by_filler_name, *removed_containers])
                 )
+                # a recreate of a pod with no local volume removes its container here instead of parking it
+                replaced_pod_container = edit_swap.parked_name is not None or container_name in removed_containers
                 if removed_containers and not removed_only_fillers_cleanly:
                     docker_listing_probe = None
                 elif removed_containers and docker_listing_probe is not None:
@@ -11578,7 +12043,7 @@ class DockerService:
                     # would put the backup's plaintext on a disk the renter asked to encrypt, and
                     # the old encrypted mode would hand the executor the passphrase.
                     current_step = "bootstrap_restore_probe"
-                    if not await supports_bootstrap_restore(ssh_client, executor_info.python_path):
+                    if not await supports_bootstrap_restore(ssh_client, executor_payload.EXECUTOR_PYTHON):
                         raise RuntimeError(
                             "executor image cannot restore into an encrypted volume at create time "
                             "(no workspace.bootstrap); the provider must update the executor image"
@@ -11890,13 +12355,27 @@ class DockerService:
                                 extra=get_extra_info(default_extra),
                             )
                         )
-                if payload.is_sysbox and effective_storage_limit_gb and not created_local_volume:
-                    # restart/edit reuses the workspace volume: inner Docker goes on the same
-                    # loopback plugin, read from the volume itself
+                if local_volume and not created_local_volume:
+                    # restart/edit reuses the workspace volume: checked for every pod before the run spec binds its name
                     current_step = "docker_data_volume_driver"
-                    local_volume_driver = await self._vloopback_driver_of_volume(
-                        ssh_client, local_volume, default_extra
-                    )
+                    try:
+                        reused_driver = await self._driver_of_reused_volume(ssh_client, local_volume)
+                    except WorkspaceVolumeMissingError:
+                        current_step = WORKSPACE_VOLUME_MISSING_STEP
+                        raise
+                    if payload.is_sysbox and effective_storage_limit_gb:
+                        # inner Docker goes on the same loopback plugin, read from the volume itself
+                        if reused_driver and _is_vloopback_driver(reused_driver):
+                            local_volume_driver = reused_driver
+                        else:
+                            logger.warning(
+                                _m(
+                                    "Reused volume is not on a loopback plugin; sysbox /var/lib/docker stays uncapped",
+                                    extra=get_extra_info(
+                                        {**default_extra, "local_volume": local_volume, "driver": reused_driver}
+                                    ),
+                                )
+                            )
                 # host_pid_max was read and validated fail-closed before any host side-effect above
                 # (review finding on PR #1531); here it only sizes the container's pids.max.
                 run_spec = self._build_rental_container_run_spec(
@@ -11980,43 +12459,48 @@ class DockerService:
                     # again right before the create: a customer create may register while the run
                     # waits for a thread.
                     _refuse_filler_during_customer_create(payload)
-                    container_id = await self._run_rental_docker_create_with_port_retry(
-                        docker_client=docker_client,
-                        ssh_client=ssh_client,
-                        run_spec=run_spec,
-                        container_name=container_name,
-                        default_extra=default_extra,
-                        local_volume=local_volume,
-                        log_tag=log_tag,
-                        port_maps=port_maps,
-                        spare_port_pairs=_spare_port_pairs(payload.available_ports, port_maps),
-                        pod_id=payload.pod_id,
-                        # a filler removes no probe, so it has no live re-removal to run on a bind refusal
-                        remove_port_checks_listed_live=(
-                            None
-                            if probed_port_check_names is None or payload.workload_kind == WorkloadKind.FILLER
-                            else lambda: self.wait_for_port_check_containers(
-                                executor_info=executor_info,
-                                miner_hotkey=payload.miner_hotkey,
-                                keypair=keypair,
-                                private_key=private_key,
-                                ssh_client=ssh_client,
-                            )
-                        ),
-                        # fillers keep no RepoDigests on a flattened copy, so their image check would be skipped
-                        flatten_reserved_bytes=(
-                            _flatten_reserved_bytes(
-                                effective_storage_limit_gb, effective_volume_limit_gb, payload.disk_share
-                            )
-                            if payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL
-                            else None
-                        ),
-                        before_flatten_retry=lambda: self._abort_if_cancelled_by_delete(
-                            ssh_client, payload, default_extra, settle_early_probes
-                        ),
-                        flatten_beside_other_create=lambda: customer_creates.others_running(payload),
-                    )
+                    with inflight_creates.removes_own_container(payload.pod_id, executor_key(payload)):
+                        container_id = await self._run_rental_docker_create_with_port_retry(
+                            docker_client=docker_client,
+                            ssh_client=ssh_client,
+                            run_spec=run_spec,
+                            container_name=container_name,
+                            default_extra=default_extra,
+                            local_volume=local_volume,
+                            log_tag=log_tag,
+                            port_maps=port_maps,
+                            spare_port_pairs=_spare_port_pairs(payload.available_ports, port_maps),
+                            pod_id=payload.pod_id,
+                            connect_own_ssh=connect_own_ssh,
+                            # a filler removes no probe, so it has no live re-removal to run on a bind refusal
+                            remove_port_checks_listed_live=(
+                                None
+                                if probed_port_check_names is None or payload.workload_kind == WorkloadKind.FILLER
+                                else lambda: self.wait_for_port_check_containers(
+                                    executor_info=executor_info,
+                                    miner_hotkey=payload.miner_hotkey,
+                                    keypair=keypair,
+                                    private_key=private_key,
+                                    ssh_client=ssh_client,
+                                )
+                            ),
+                            # fillers keep no RepoDigests on a flattened copy, so their image check would be skipped
+                            flatten_reserved_bytes=(
+                                _flatten_reserved_bytes(
+                                    effective_storage_limit_gb, effective_volume_limit_gb, payload.disk_share
+                                )
+                                if payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL
+                                else None
+                            ),
+                            before_flatten_retry=lambda: self._abort_if_cancelled_by_delete(
+                                ssh_client, payload, default_extra, settle_early_probes
+                            ),
+                            flatten_beside_other_create=lambda: customer_creates.others_running(payload),
+                        )
                     edit_swap.replacement_id = container_id
+                    # the run waited for dockerd's outcome, which a delete may have overtaken: the handler
+                    # below removes the container and its volume
+                    await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
                     # A customer create that ran while the daemon created this container may have
                     # swept the host before it was listed: remove it by its ID (handler below).
                     _refuse_filler_during_customer_create(payload)
@@ -12106,7 +12590,7 @@ class DockerService:
                         container_name=container_name,
                         volume_name=local_volume,
                         remove_volume=created_local_volume,
-                        container_id=container_id,
+                        container_id=container_id or created_container_id(docker_run_error),
                         pod_id=payload.pod_id,
                         keep_container=isinstance(docker_run_error, _SameNameContainerKept),
                     )
@@ -12120,7 +12604,7 @@ class DockerService:
                             default_extra=default_extra,
                         )
                     if isinstance(
-                        docker_run_error, _FillerRefusedForCustomerCreate
+                        docker_run_error, (_FillerRefusedForCustomerCreate, _CreateCancelledByDelete)
                     ) or _is_filler_create_beside_customer_create(payload):
                         # DAH-2356: the PEARL cap applied above must not stay on the GPUs the customer
                         # is about to get; lifted only after the container is removed.
@@ -12264,8 +12748,9 @@ class DockerService:
                         )
                         raise explained from keys_exc
 
-                    # a bootstrap that failed without a kill goes on (inherited soft failure); the final
-                    # State check fails the create under this step if the container has stopped since
+                    # a failed bootstrap fails the create (SshdBootstrapFailed), except on an image with no package
+                    # manager, which goes on without SSH (soft failure); the final State check then fails the
+                    # create under this step if the container has stopped since
                     soft_failed_step: str | None = None
                     current_step = "ssh_bootstrap"
                     if image_manages_services:
@@ -12297,6 +12782,11 @@ class DockerService:
                         log_tag=log_tag,
                         log_extra=default_extra,
                         raise_if_container_gone=True,
+                        # a reboot, edit or recreate replaced the pod's live container (parked or removed): keep
+                        # its soft failure, as before; a failed create there leaves the renter no container at all
+                        fail_unless_image_lacks_sshd=(
+                            payload.workload_kind != WorkloadKind.FILLER and not replaced_pod_container
+                        ),
                         sshd_verdict_key=(
                             sshd_bootstrap_failed_key(payload.miner_hotkey, payload.executor_id)
                             if payload.workload_kind == WorkloadKind.FILLER
@@ -12404,7 +12894,7 @@ class DockerService:
                         docker_client, container_name=container_name, container_id=container_id
                     )
                     # SSH is expected only when our bootstrap left sshd listening or the template starts its own:
-                    # an image our bootstrap cannot give sshd still rents (soft failure), and a filler has no renter
+                    # an image with no package manager still rents without SSH (soft failure), and a filler has no renter
                     ssh_expected = soft_failed_step is None
                     # a port collision may have moved port 22 since ssh_port_map was read: probe the port the pod got
                     ssh_mapping = self._find_mapping_by_docker_port(port_maps, 22)
@@ -12697,9 +13187,22 @@ class DockerService:
             await self.redis_service.remove_pending_pod(
                 payload.miner_hotkey, payload.executor_id, payload.pod_id, command_id=payload.command_id
             )
-            await self.hold_node_until_probe_passes(
-                payload.executor_id, current_step, default_extra, error=_last_attempt_exception(e)
+            error_code = failed_create_error_code(
+                last_exc,
+                container_vanished=container_vanished,
+                filler_refused=isinstance(e, _FillerRefusedForCustomerCreate),
+                undo_guard_refused=edit_swap is not None and edit_swap.undo_guard_refused,
+                undo_bridge_lost=edit_swap is not None and edit_swap.undo_bridge_lost is not None,
+                pod_left_down=edit_swap is None or edit_swap.pod_state_after_undo == "down",
             )
+            # a pod our own step left down is not the host's fault: no hold (DAH-6737)
+            if error_code != FailedContainerErrorCodes.PodDownNotHostFault:
+                await self.hold_node_until_probe_passes(
+                    payload.executor_id,
+                    current_step,
+                    default_extra,
+                    error=(edit_swap is not None and edit_swap.undo_bridge_lost) or _last_attempt_exception(e),
+                )
 
             # Port release now handled by backend.
             # DAH-2475: msg carries the renter-safe headline; detail carries the FULL text (headline +
@@ -12732,13 +13235,7 @@ class DockerService:
                 ),
                 detail=failure_detail,
                 error_type=FailedContainerErrorTypes.ContainerCreationFailed,
-                error_code=(
-                    FailedContainerErrorCodes.ContainerVanished
-                    if container_vanished
-                    else FailedContainerErrorCodes.RentingInProgress
-                    if isinstance(e, _FillerRefusedForCustomerCreate)
-                    else FailedContainerErrorCodes.UnknownError
-                ),
+                error_code=error_code,
                 failure_step=current_step,
                 volume_encryption_status=(
                     VolumeEncryptionStatus.FAILED
@@ -12858,16 +13355,21 @@ class DockerService:
                 "failure_timeout_seconds": restore.failure_timeout_seconds,
             },
         }
-        await note_started_storage_helper(self.redis_service, executor_info.uuid, operation_id)
+        await note_started_storage_helper(self.redis_service, executor_info.uuid, operation_id, spec)
         try:
             files = await start_storage_operation(
                 ssh_client,
-                executor_info.python_path,
+                executor_payload.EXECUTOR_PYTHON,
                 operation_id,
                 spec,
                 retain_terminal_artifacts=True,
             )
-            await wait_for_storage_operation(ssh_client, files)
+            try:
+                await wait_for_storage_operation(ssh_client, files)
+            except StorageOperationLaunchError as error:
+                # a killed or crashed helper could not report; its record is dropped below, so report it now
+                await report_storage_operation_failed(operation_id, spec, str(error))
+                raise
         finally:
             # the restore ended (or never started) here: its helper is no longer Lium's
             await forget_storage_helper(self.redis_service, executor_info.uuid, operation_id)
@@ -12881,33 +13383,32 @@ class DockerService:
         local_volume: str,
         local_volume_path: str,
     ) -> None:
-        local_jobs = Path(__file__).resolve().parent.parent / "miner_jobs"
-        remote_script = "/root/app/restore_storage.py"
-        remote_helper = "/root/app/workspace_mount.py"
-        async with ssh_client.start_sftp_client() as sftp:
-            await sftp.put(str(local_jobs / "restore_storage.py"), remote_script)
-            await sftp.put(str(local_jobs / "workspace_mount.py"), remote_helper)
-        command = [
-            executor_info.python_path,
-            remote_script,
-            "--api-url",
-            settings.COMPUTE_REST_API_URL_EXTERNAL,
-            "--target-volume",
-            local_volume,
-            "--restore-path",
-            restore.restore_path or local_volume_path,
-            "--backup-source-path",
-            restore.legacy_object_key or "",
-            "--secrets-file",
-            await upload_secrets_file(ssh_client, restore.auth_token, restore.backup_volume_info),
-            "--restore-log-id",
-            restore.restore_log_id,
-            "--backup-volume-name",
-            restore.backup_volume_info.name,
-            "--target-volume-path",
-            local_volume_path,
-        ]
-        await ssh_client.run(shlex.join(command), check=True)
+        # the validator's restore job, staged first; its credentials file only then (run_job_with_secrets)
+        await run_job_with_secrets(
+            ssh_client,
+            "restore",
+            executor_payload.RESTORE_JOB,
+            restore.auth_token,
+            restore.backup_volume_info,
+            lambda secrets_file: [
+                "--api-url",
+                settings.COMPUTE_REST_API_URL_EXTERNAL,
+                "--target-volume",
+                local_volume,
+                "--restore-path",
+                restore.restore_path or local_volume_path,
+                "--backup-source-path",
+                restore.legacy_object_key or "",
+                "--secrets-file",
+                secrets_file,
+                "--restore-log-id",
+                restore.restore_log_id,
+                "--backup-volume-name",
+                restore.backup_volume_info.name,
+                "--target-volume-path",
+                local_volume_path,
+            ],
+        )
 
     async def _report_pull_progress(self, docker_client, image: str, log_tag: str, every: float = 15) -> None:
         """DAH-6025: a big pull showed one 'Pulling' line for minutes, and renters cancelled pods that were
@@ -13149,7 +13650,15 @@ class DockerService:
                 workload_kind=payload.workload_kind,
                 msg=str(log_text),
                 error_type=FailedContainerErrorTypes.ContainerStartFailed,
-                error_code=FailedContainerErrorCodes.UnknownError,
+                error_code=(
+                    FailedContainerErrorCodes.ExecutorUnreachable
+                    if isinstance(exc, RentalEgressGuardRefused) and not exc.pod_running
+                    # the bridge guarded for this start was lost on the host: refused on a stopped pod, which the
+                    # cleanup keeps down; the host's, not billed (DAH-6737, review on lium-platform#3246)
+                    else FailedContainerErrorCodes.ExecutorUnreachable
+                    if isinstance(_last_attempt_exception(exc), _BRIDGE_LOST)
+                    else FailedContainerErrorCodes.UnknownError
+                ),
             )
         return ContainerStarted(
             miner_hotkey=payload.miner_hotkey,
@@ -13182,99 +13691,122 @@ class DockerService:
         slot = _half_started_stop_slot(executor_info, pod_id)
         # held through the start, so a pending stop's retry (here or in the other process) can neither act mid-start nor
         # on a run checked before it
-        async with self._pod_start_exclusion(executor_info, private_key, pod_id), self.rental_docker_client_factory.connect(
-            executor_info=executor_info,
-            private_key=private_key,
-        ) as docker_client:
-            # the id a failed start's pending stop follows (a start keeps it; an edit's park renames the container). Read
-            # first, and everything after goes by it: a container that takes the name meanwhile is not this start's
-            container_id = await _container_id_to_start(docker_client, container_name)
-            # an unreadable state fails the request before any start: cleanup could otherwise stop a running pod
-            before = await docker_client.inspect_container_state(container_name=container_id)
-            stopped_before = not before.running and not before.restarting
-            # Docker accepts a start of a running container as a no-op: a failure after it is not this start's to undo
-            running_before = not stopped_before
-            starts: list[asyncio.Future] = []
-            # the start goes through the docker SDK; the SSH session is opened only once it
-            # succeeded, for the remount (no shell fallback for a failed start), or for the
-            # stale-mountpoint repair below
-            async def _start() -> None:
-                # shielded: the SDK call runs in a thread a cancel cannot stop, so cleanup waits for it (below)
-                starts.append(
-                    asyncio.ensure_future(
-                        run_logged_rental_docker_sdk_operation(
-                            operation="start_container",
-                            log_extra=default_extra,
-                            # a pod created before rentals ran on RENTAL_NETWORK_NAME would keep docker0 across
-                            # every `docker start`; start moves it onto the rental network
-                            # by id: a container that took the name since the read is not this start's to run
-                            call=lambda: docker_client.start(
-                                container_name=container_id, network=RENTAL_NETWORK_NAME
-                            ),
-                            container_name=container_name,
+        # DAH-6737: the pod bridge is kept from every reaper from its guard until the started container references it
+        guard_ssh = partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy)
+        async with _pod_bridge_held(rental_network_for(container_name), guard_ssh) as bridge_hold:
+            async with self._pod_start_exclusion(executor_info, private_key, pod_id), self.rental_docker_client_factory.connect(
+                executor_info=executor_info,
+                private_key=private_key,
+            ) as docker_client:
+                # the id a failed start's pending stop follows (a start keeps it; an edit's park renames the container). Read
+                # first, and everything after goes by it: a container that takes the name meanwhile is not this start's
+                container_id = await _container_id_to_start(docker_client, container_name)
+                # an unreadable state fails the request before any start: cleanup could otherwise stop a running pod
+                before = await docker_client.inspect_container_state(container_name=container_id)
+                stopped_before = not before.running and not before.restarting
+                # Docker accepts a start of a running container as a no-op: a failure after it is not this start's to undo
+                running_before = not stopped_before
+                starts: list[asyncio.Future] = []
+                # the start goes through the docker SDK; the SSH session is opened only once it
+                # succeeded, for the remount (no shell fallback for a failed start), or for the
+                # stale-mountpoint repair below
+                async def _start() -> None:
+                    # shielded: the SDK call runs in a thread a cancel cannot stop, so cleanup waits for it (below)
+                    starts.append(
+                        asyncio.ensure_future(
+                            run_logged_rental_docker_sdk_operation(
+                                operation="start_container",
+                                log_extra=default_extra,
+                                # a pod created before it had a bridge of its own (DAH-6737) would keep a shared one
+                                # across every `docker start`; start moves it onto its own
+                                # by id: a container that took the name since the read is not this start's to run
+                                call=lambda: docker_client.start(
+                                    container_name=container_id,
+                                    network=rental_network_for(container_name),
+                                    network_id=network_id,
+                                ),
+                                container_name=container_name,
+                            )
                         )
                     )
-                )
-                await asyncio.shield(starts[-1])
+                    await asyncio.shield(starts[-1])
 
-            stale_mount_error: Exception | None = None
-            try:
-                # inside the cleanup: the SDK call runs in a thread, so a cancel can land after Docker started the pod
+                # before any start, outside the cleanup: a refused guard leaves the pod as it was (DAH-6737)
                 try:
-                    await _start()
-                except Exception as exc:
-                    if not _is_stale_vloopback_mountpoint_error(str(exc)):
-                        raise
-                    stale_mount_error = exc
-                async with asyncssh.connect(
-                    host=executor_info.address,
-                    port=executor_info.ssh_port,
-                    **await public_host_sock(executor_info.address, executor_info.ssh_port),
-                    username=executor_info.ssh_username,
-                    client_keys=[pkey],
-                    known_hosts=known_hosts_policy,
-                ) as ssh_client:
-                    if stale_mount_error is not None:
-                        # a GPU reset's restart of a stopped pod hit "file exists" and left the pod down
-                        # (5 Nov): the same repair as the edit undo, rmdir only an empty, unmounted
-                        # mountpoint, then start once more
-                        if not await self._repair_stale_mountpoint_of_container_volume(
-                            ssh_client, container_id, default_extra
-                        ):
-                            raise stale_mount_error
-                        await _start()
-                    await self._restore_mount_and_sshd_after_start(
+                    network_id = await self._guard_pod_network_before_start(
                         docker_client=docker_client,
-                        ssh_client=ssh_client,
-                        container_name=container_id,
-                        local_volume_path=local_volume_path,
-                        pod_id=pod_id,
+                        ssh_client=None,
+                        network=rental_network_for(container_name),
                         default_extra=default_extra,
-                        record_start=stopped_before,
+                        connect=guard_ssh,
+                        executor_uuid=executor_info.uuid,
+                        hold=bridge_hold,
                     )
-            except (asyncio.CancelledError, Exception):
-                # a pod left up without its plaintext mount writes the renter's data unencrypted into the
-                # container layer: put it back down, even when the start is cancelled
-                if not running_before:
-                    await _cleanup_to_completion(
-                        self._stop_after_failed_start(
+                except RentalEgressGuardRefused as refused:
+                    refused.pod_running = running_before
+                    raise
+                stale_mount_error: Exception | None = None
+                try:
+                    # inside the cleanup: the SDK call runs in a thread, so a cancel can land after Docker started the pod
+                    try:
+                        await _start()
+                    except Exception as exc:
+                        if not _is_stale_vloopback_mountpoint_error(str(exc)):
+                            raise
+                        stale_mount_error = exc
+                    async with asyncssh.connect(
+                        host=executor_info.address,
+                        port=executor_info.ssh_port,
+                        **await public_host_sock(executor_info.address, executor_info.ssh_port),
+                        username=executor_info.ssh_username,
+                        client_keys=[pkey],
+                        known_hosts=known_hosts_policy,
+                    ) as ssh_client:
+                        if stale_mount_error is not None:
+                            # a GPU reset's restart of a stopped pod hit "file exists" and left the pod down
+                            # (5 Nov): the same repair as the edit undo, rmdir only an empty, unmounted
+                            # mountpoint, then start once more
+                            if not await self._repair_stale_mountpoint_of_container_volume(
+                                ssh_client, container_id, default_extra
+                            ):
+                                raise stale_mount_error
+                            await _start()
+                        await self._restore_mount_and_sshd_after_start(
                             docker_client=docker_client,
-                            executor_info=executor_info,
-                            private_key=private_key,
-                            container_id=container_id,
-                            container_name=container_name,
+                            ssh_client=ssh_client,
+                            container_name=container_id,
                             local_volume_path=local_volume_path,
                             pod_id=pod_id,
-                            starts=starts,
                             default_extra=default_extra,
+                            record_start=stopped_before,
                         )
-                    )
-                raise
-            # a start that mounted this container ends only this container's pending stop; another container's (a
-            # replacement, an edit's park) stays until its own run is proven stopped, gone or mounted
-            if task := _HALF_STARTED_STOP_LATER.pop(f"{slot}:{container_id}", None):
-                task.cancel()
-            await self._forget_half_started_stop(executor_info, pod_id, container_id, default_extra)
+                except (asyncio.CancelledError, Exception) as exc:
+                    # a pod left up without its plaintext mount writes the renter's data unencrypted into the
+                    # container layer: put it back down, even when the start is cancelled
+                    if not running_before:
+                        await _cleanup_to_completion(
+                            self._stop_after_failed_start(
+                                docker_client=docker_client,
+                                executor_info=executor_info,
+                                private_key=private_key,
+                                container_id=container_id,
+                                container_name=container_name,
+                                local_volume_path=local_volume_path,
+                                pod_id=pod_id,
+                                starts=starts,
+                                default_extra=default_extra,
+                            )
+                        )
+                    if isinstance(exc, Exception) and isinstance(_last_attempt_exception(exc), _BRIDGE_LOST):
+                        # the bridge guarded for this start was lost on the host after the guard passed: the node's
+                        # last passing probe no longer holds, as when the guard itself is refused
+                        await self.hold_node_until_probe_passes(executor_info.uuid, "rental_egress_guard", default_extra, exc)
+                    raise
+                # a start that mounted this container ends only this container's pending stop; another container's (a
+                # replacement, an edit's park) stays until its own run is proven stopped, gone or mounted
+                if task := _HALF_STARTED_STOP_LATER.pop(f"{slot}:{container_id}", None):
+                    task.cancel()
+                await self._forget_half_started_stop(executor_info, pod_id, container_id, default_extra)
 
     async def _stop_after_failed_start(
         self,
@@ -13726,9 +14258,17 @@ class DockerService:
         pod_id: str,
         default_extra: dict[str, Any],
         remount: bool = True,
+        network: str | None = None,
+        connect_own_ssh: Callable[[], Any] | None = None,
+        deadline: float | None = None,
     ) -> None:
         """`docker start` plus :meth:`_restore_mount_and_sshd_after_start`, on clients the caller already
-        holds — the undo of a failed edit (``_EditSwap.restore``), whose SSH session is open anyway."""
+        holds — the undo of a failed edit (``_EditSwap.restore``), whose SSH session is open anyway. ``network``: the
+        pod's own bridge, named after the pod, never after the kept name the undo starts the container by (F-39).
+        ``connect_own_ssh``: the pod bridge's guard, renewals and release run on connections it opens, so the undo's
+        own reads (what Docker reports for the pod) keep ``ssh_client``'s session. ``deadline``: the undo's, which the
+        guard ends before."""
+        network = network or rental_network_for(container_name)
         starts: list[asyncio.Future] = []
 
         async def _start() -> None:
@@ -13739,7 +14279,11 @@ class DockerService:
                         operation="start_container",
                         log_extra=default_extra,
                         # by id: a container that took the name since the read is not this undo's to run
-                        call=lambda: docker_client.start(container_name=container_id, network=RENTAL_NETWORK_NAME),
+                        call=lambda: docker_client.start(
+                            container_name=container_id,
+                            network=network,
+                            network_id=network_id,
+                        ),
                         container_name=container_name,
                     )
                 )
@@ -13748,56 +14292,70 @@ class DockerService:
 
         # under the pod's lock like start_existing_container: a pending stop's retry cannot probe the container
         # unmounted and then stop it after this undo restarted and remounted it
-        async with self._pod_start_exclusion(executor_info, private_key, pod_id):
-            # unreadable state or id fails the undo before any start, like start_existing_container: a start the
-            # cleanup below could not follow by id would leave the pod up without its remount. The id is read first and
-            # everything after goes by it, so a container that takes the name meanwhile is neither judged nor remounted
-            container_id = await _container_id_to_start(docker_client, container_name)
-            before = await docker_client.inspect_container_state(container_name=container_id)
-            stopped_before = not before.running and not before.restarting
-            try:
-                try:
-                    await _start()
-                except Exception as exc:
-                    # park's `docker stop` can leave the vloopback mountpoint dir behind, so the parked
-                    # container's own start fails on "file exists" and the customer's pod stays down
-                    # (pod 6577912c, 22 Oct). Same repair as the create retry: rmdir only an empty,
-                    # unmounted mountpoint, then start once more.
-                    if not _is_stale_vloopback_mountpoint_error(str(exc)):
-                        raise
-                    if not await self._repair_stale_mountpoint_of_container_volume(
-                        ssh_client, container_id, default_extra
-                    ):
-                        raise
-                    await _start()
-                await self._restore_mount_and_sshd_after_start(
+        # kept from every reaper from its guard until the started container references it
+        async with _pod_bridge_held(network, connect_own_ssh, deadline) as bridge_hold:
+            async with self._pod_start_exclusion(executor_info, private_key, pod_id):
+                # unreadable state or id fails the undo before any start, like start_existing_container: a start the
+                # cleanup below could not follow by id would leave the pod up without its remount. The id is read first and
+                # everything after goes by it, so a container that takes the name meanwhile is neither judged nor remounted
+                container_id = await _container_id_to_start(docker_client, container_name)
+                before = await docker_client.inspect_container_state(container_name=container_id)
+                stopped_before = not before.running and not before.restarting
+                # before any start, outside the cleanup: a refused guard leaves the pod as it was (DAH-6737). No hold here:
+                # the edit's failure handler decides it with the reply's code (a pod our undo left down is not the host's)
+                network_id = await self._guard_pod_network_before_start(
                     docker_client=docker_client,
                     ssh_client=ssh_client,
-                    container_name=container_id,
-                    local_volume_path=local_volume_path,
-                    pod_id=pod_id,
+                    network=network,
                     default_extra=default_extra,
-                    remount=remount,
-                    record_start=stopped_before,
+                    hold=bridge_hold,
+                    deadline=deadline,
                 )
-            except (asyncio.CancelledError, Exception):
-                # a start that lands after the cancel would leave the pod up without its remount: drained and put
-                # back down before the lock is released, like start_existing_container
-                if stopped_before:
-                    await _cleanup_to_completion(
-                        self._stop_after_failed_start(
-                            docker_client=docker_client,
-                            executor_info=executor_info,
-                            private_key=private_key,
-                            container_id=container_id,
-                            container_name=container_name,
-                            local_volume_path=local_volume_path,
-                            pod_id=pod_id,
-                            starts=starts,
-                            default_extra=default_extra,
-                        )
+                try:
+                    try:
+                        await _start()
+                    except Exception as exc:
+                        # park's `docker stop` can leave the vloopback mountpoint dir behind, so the parked
+                        # container's own start fails on "file exists" and the customer's pod stays down
+                        # (pod 6577912c, 22 Oct). Same repair as the create retry: rmdir only an empty,
+                        # unmounted mountpoint, then start once more.
+                        if not _is_stale_vloopback_mountpoint_error(str(exc)):
+                            raise
+                        if not await self._repair_stale_mountpoint_of_container_volume(
+                            ssh_client, container_id, default_extra
+                        ):
+                            raise
+                        await _start()
+                    # a failed SSH bootstrap is logged, not undone: the original may still serve its workload or its own
+                    # sshd, and billing follows what Docker reports for the pod (_observed_pod_state), not this step
+                    await self._restore_mount_and_sshd_after_start(
+                        docker_client=docker_client,
+                        ssh_client=ssh_client,
+                        container_name=container_id,
+                        local_volume_path=local_volume_path,
+                        pod_id=pod_id,
+                        default_extra=default_extra,
+                        remount=remount,
+                        record_start=stopped_before,
                     )
-                raise
+                except (asyncio.CancelledError, Exception):
+                    # a start that lands after the cancel would leave the pod up without its remount: drained and put
+                    # back down before the lock is released, like start_existing_container
+                    if stopped_before:
+                        await _cleanup_to_completion(
+                            self._stop_after_failed_start(
+                                docker_client=docker_client,
+                                executor_info=executor_info,
+                                private_key=private_key,
+                                container_id=container_id,
+                                container_name=container_name,
+                                local_volume_path=local_volume_path,
+                                pod_id=pod_id,
+                                starts=starts,
+                                default_extra=default_extra,
+                            )
+                        )
+                    raise
 
     async def _restore_mount_and_sshd_after_start(
         self,
@@ -14824,6 +15382,7 @@ class DockerService:
         connect_ssh: Callable[[], AbstractAsyncContextManager[asyncssh.SSHClientConnection]],
         payload: ContainerDeleteRequest,
         log: _BoundLog,
+        token: str,
         stage: str,
     ) -> None:
         # DAH-5101: a pod whose volume holds gigabytes of unwritten data stalls its delete for as
@@ -14832,6 +15391,35 @@ class DockerService:
         # its files are unlinked first (_wipe_volume_cmd). Never fatal: a failure leaves the delete
         # as it always was.
         fields = dict(container_name=payload.container_name, local_volume=payload.local_volume, stage=stage)
+        # DAH-7077: a backup or restore dispatched on the volume holds it until its marker is on the executor;
+        # the command's marker check covers it from there. The wipe's own token, taken only when no dispatch
+        # holds the volume, refuses every dispatch from now on.
+        try:
+            locked = await take_storage_volume_lock(self.redis_service, payload.local_volume, token, exclusive=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Skipped the volume wipe: its storage lock could not be read", error=f"{type(exc).__name__}: {exc}", **fields)
+            return
+        if not locked:
+            log.info("Skipped the volume wipe: a backup or restore is starting on it", **fields)
+            return
+        wiped = False
+        try:
+            wiped = await self._run_volume_wipe(connect_ssh, payload, log, fields)
+        finally:
+            if not wiped:
+                # the volume keeps its files: a backup may start on it again
+                try:
+                    await release_storage_volume_lock(self.redis_service, payload.local_volume, token)
+                except Exception as exc:  # noqa: BLE001 -- never fatal; the lock's TTL ends it
+                    log.warning("Releasing the volume's storage lock failed", error=f"{type(exc).__name__}: {exc}", **fields)
+
+    async def _run_volume_wipe(
+        self,
+        connect_ssh: Callable[[], AbstractAsyncContextManager[asyncssh.SSHClientConnection]],
+        payload: ContainerDeleteRequest,
+        log: _BoundLog,
+        fields: dict,
+    ) -> bool:
         started = time.monotonic()
         try:
             result = await _run_on_own_ssh_connection(
@@ -14847,7 +15435,7 @@ class DockerService:
                 error=f"{type(exc).__name__}: {exc}",
                 **fields,
             )
-            return
+            return False
         fields["duration_ms"] = int((time.monotonic() - started) * 1000)
         fields["result"] = (result.stdout or "").strip()
         if getattr(result, "exit_status", 0) != 0:
@@ -14857,8 +15445,9 @@ class DockerService:
                 stderr=(result.stderr or "").strip(),
                 **fields,
             )
-        else:
-            log.info("Wiped the volume's files", **fields)
+            return False
+        log.info("Wiped the volume's files", **fields)
+        return True
 
     async def _terminate_and_wait(
         self,
@@ -15148,7 +15737,7 @@ class DockerService:
                 # the pod's own lock survives its edit or reboot (review)
                 still_locked = await reset_leftover_clock_locks(
                     SSHCommandRunner(ssh_client, max_retries=0), self.redis_service, payload.gpu_uuids,
-                    keep_pod_id=payload.pod_id,
+                    keep_pod_id=payload.pod_id, purpose="create", node_id=payload.executor_id,
                 )
             except Exception as exc:
                 logger.warning(
@@ -15157,7 +15746,10 @@ class DockerService:
                 return
         if still_locked:
             # never hand a renter locked clocks, whoever locked them
-            raise RuntimeError(f"GPU clocks could not be reset to default: {', '.join(still_locked)}")
+            raise RuntimeError(
+                f"GPU clocks could not be confirmed reset to default (the reset failed or gave no answer): "
+                f"{', '.join(still_locked)}"
+            )
 
     async def delete_container(
         self,
@@ -15289,10 +15881,11 @@ class DockerService:
                     image_id = await docker_client.container_image_id(container=payload.container_name)
 
                 if self._wipes_volume_before_stop(payload):
-                    await self._wipe_volume(connect_ssh, payload, log, stage="before the stop")
+                    wipe_token = new_wipe_token()
+                    await self._wipe_volume(connect_ssh, payload, log, wipe_token, stage="before the stop")
                     stopped = not await self._terminate_and_wait(connect_ssh, payload, log)
                     if not stopped:
-                        await self._wipe_volume(connect_ssh, payload, log, stage="before the kill")
+                        await self._wipe_volume(connect_ssh, payload, log, wipe_token, stage="before the kill")
                 else:
                     stopped = await self._stop_container_gracefully(docker_client, payload, log)
 
@@ -15404,6 +15997,7 @@ class DockerService:
                     with _best_effort_delete_step(
                         log, "remove_volume_local", volume_name=payload.local_volume
                     ):
+                        await remove_finished_helpers_mounting(ssh_client, payload.local_volume)
                         await self._remove_named_volume(
                             docker_client,
                             payload.local_volume,
@@ -15416,6 +16010,7 @@ class DockerService:
                     with _best_effort_delete_step(
                         log, "remove_volume_external", volume_name=payload.external_volume
                     ):
+                        await remove_finished_helpers_mounting(ssh_client, payload.external_volume)
                         await self._remove_named_volume(
                             docker_client,
                             payload.external_volume,
@@ -15850,8 +16445,9 @@ class DockerService:
             kind=GPU_RESET_PENDING_KIND,
             operate=operate,
             after=mark_recent,
+            # a reset that timed out or lost its session may have stopped the pod: not known
             failed=lambda detail: GpuResetReport(
-                ok=False, error_code=GpuResetErrorCode.ExecutorUnreachable, detail=detail
+                ok=False, error_code=GpuResetErrorCode.ExecutorUnreachable, detail=detail, stopped_during_reset=None
             ),
             gpu_uuids=payload.gpu_uuids,
         )
@@ -15866,6 +16462,7 @@ class DockerService:
             container_restarted=report.container_restarted,
             gpus=report.gpus,
             detail=report.detail,
+            pod_stopped=report.stopped_during_reset,
         )
 
     async def lock_pod_gpu_clocks(
