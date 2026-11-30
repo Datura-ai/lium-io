@@ -205,6 +205,9 @@ class RentedExecutorsResponse(BaseModel):
     # executor_ids inside a running provider maintenance window (DAH-4709): no incentive from either pool,
     # rented or not. Additive with an empty default: an older backend names nobody.
     maintenance_executor_ids: list[str] = []
+    # executor_ids the backend reports with low filler output (DAH-7419): no unrented incentive while unrented,
+    # a rented node is untouched. Additive with an empty default: an older backend names nobody.
+    filler_low_output_executor_ids: list[str] = []
     # executor_id → its maintenance window (DAH-4709): a node whose cycle started inside it fails
     # PROVIDER_MAINTENANCE. Additive with an empty default: an older backend names no window.
     maintenance_windows_by_executor: dict[str, MaintenanceWindow] = {}

@@ -132,6 +132,10 @@ def test_rented_executors_response_parses_new_rentals_paused_executor_ids():
     assert result.new_rentals_paused_executor_ids == ["paused-executor"]
 
 
+def test_a_reply_without_the_low_filler_output_list_flags_no_node():
+    assert RentedExecutorsResponse.model_validate({"executors": {}}).filler_low_output_executor_ids == []
+
+
 def test_rented_executors_response_defaults_provider_discord_connected_executor_ids_to_unknown():
     """Older backend responses without Discord executor IDs remain non-penalizing."""
     result = RentedExecutorsResponse.model_validate({"executors": {}})

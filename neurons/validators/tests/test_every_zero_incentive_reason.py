@@ -483,3 +483,24 @@ async def test_a_node_in_a_maintenance_window_earns_nothing_rented_or_not(is_ren
     assert _codes(result)[0] == "provider_maintenance"
     assert result.mining_score == 0
     assert result.eligible_for_rental_share is False
+
+
+# ── the backend reports low filler output (DAH-7419) ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_an_unrented_node_the_backend_reports_with_low_filler_output_gets_no_unrented_incentive():
+    result = await _incentive().calculate_executor_score(_idle_full_8x(gpu_count=4, is_filler_low_output=True))
+
+    assert _codes(result)[0] == "filler_low_output"
+    assert result.zero_incentive_reasons[0].message_for_miner.startswith("Pearl output far below normal")
+    assert result.mining_score == 0
+
+
+@pytest.mark.asyncio
+async def test_a_rented_node_the_backend_reports_with_low_filler_output_is_paid_as_before():
+    flagged = await _score_one_cycle(_rented(sysbox_runtime=True, is_filler_low_output=True))
+    unflagged = await _score_one_cycle(_rented(sysbox_runtime=True))
+
+    assert _codes(flagged) == []
+    assert flagged.mining_score == unflagged.mining_score > 0

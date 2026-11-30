@@ -5342,6 +5342,14 @@
           "title": "Filler Create Kill Executor Ids",
           "type": "array"
         },
+        "filler_low_output_executor_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Filler Low Output Executor Ids",
+          "type": "array"
+        },
         "filler_ports_by_executor": {
           "additionalProperties": {
             "items": {

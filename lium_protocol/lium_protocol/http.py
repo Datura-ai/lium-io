@@ -105,6 +105,8 @@ class RentedExecutorsResponse(pydantic.BaseModel):
     provider_email_held_executor_ids: list[str] = []
     # executor_ids inside a running provider maintenance window: no incentive from either pool, rented or not
     maintenance_executor_ids: list[str] = []
+    # executor_ids the backend reports with low filler output: no unrented incentive while unrented
+    filler_low_output_executor_ids: list[str] = []
     # executor_id → its maintenance window; the validator fails a node whose cycle started inside it
     maintenance_windows_by_executor: dict[str, MaintenanceWindow] = {}
     default_job_owner_by_executor: dict[str, str] = {}  # executor_id → "miner" | "lium"
