@@ -28,7 +28,7 @@ MATRIX_VERIFY_TIMEOUT_SECONDS = 120
 # all-claimed-cards work-proof; a 9-14 card host runs in two waves (the gate below). Rationale: DAH-6576.
 # DAH-7388: a calibrated model's wave gets MARGIN x its slowest honest pass for the work it is sized to
 # (gpu_spec_table.MATMUL_PROOF_SECONDS_PER_GB), never more than the fixed bound; an uncalibrated model keeps the fixed
-# bound. The margin stays under 2: a host running the claim on half the cards serialises two runs per card.
+# bound. The margin is under 2 (reasoning on the ticket).
 MATMUL_ALLCARDS_WALL_CLOCK_SECONDS = 90
 MATMUL_ALLCARDS_WALL_CLOCK_MARGIN = 1.5
 

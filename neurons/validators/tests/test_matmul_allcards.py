@@ -311,7 +311,7 @@ async def test_the_wall_clock_is_the_wave_bound_times_the_waves(svc, monkeypatch
         ("NVIDIA B300 SXM6 AC", 12, 2 * 89.98, False),  # two waves
         ("NVIDIA H200", 8, 36.8, False),
         ("NVIDIA H200", 8, 55.0, False),
-        ("NVIDIA H200", 8, 2 * 29.8, True),  # half the cards, two runs each
+        ("NVIDIA H200", 8, 2 * 29.8, True),
         ("NVIDIA H100 80GB HBM3", 8, 64.0, False),
         ("NVIDIA H100 80GB HBM3", 8, 64.5, True),
         # an uncalibrated model keeps the fixed bound
@@ -411,7 +411,7 @@ def test_every_calibrated_model_is_a_scored_model_with_a_work_proof_size():
     from services.gpu_spec_table import MATMUL_PROOF_SECONDS_PER_GB
 
     assert [m for m in MATMUL_PROOF_SECONDS_PER_GB if m not in GPU_MODEL_RATES or not mvs.matmul_probe_vram_mb(m)] == []
-    assert mvs.MATMUL_ALLCARDS_WALL_CLOCK_MARGIN < 2  # half the cards doubles the time: it must stay over the bound
+    assert mvs.MATMUL_ALLCARDS_WALL_CLOCK_MARGIN < 2
 
 
 def test_both_flags_default_off():
