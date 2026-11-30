@@ -333,8 +333,8 @@ def _lets_through_from(tokens: list[str], bridge: str) -> bool:
 
 def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
     """The bridges of ``bridges`` whose drop the chain in force lacks (``iptables -S`` output, either rule order).
-    A rule with any extra condition is not counted: it would drop less than the set's. Nothing after a rule that is
-    not a DROP is counted either: an ACCEPT or RETURN ahead of a drop lets the traffic past it. With the read's
+    A rule with any extra condition is not counted: it would drop less than the set's. Nothing after a rule that can
+    let traffic through is counted either: an ACCEPT or RETURN ahead of a drop lets the traffic past it. With the read's
     DOCKER-USER listing ahead of the chain's, a bridge whose traffic a rule ahead of our jump can let through is
     missing too."""
     ahead: list[list[str]] = []
@@ -353,6 +353,8 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
         tokens = line.split()
         if len(tokens) > 2 and tokens[0] == "-A":
             if _target(tokens) != "DROP":
+                if _target(tokens) in (None, *_NOT_LETTING_THROUGH):
+                    continue  # a log, count or reject lets nothing past the drops after it
                 break
             chunks = _chunks(tokens[2:])
             if chunks is not None:

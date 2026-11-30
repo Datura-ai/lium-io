@@ -1059,6 +1059,9 @@ def test_missing_rules_accepts_the_hosts_listing_and_nothing_weaker():
         assert rental_egress.missing_rules(shadow + full, bridges) == bridges
     between = _listed(CHAINS[0], "br-0123456789ab") + f"-A {CHAINS[0]} -j RETURN\n" + _listed(CHAINS[0], "docker0")
     assert rental_egress.missing_rules(between, bridges) == ["docker0"]
+    # a rule that only logs or counts lets nothing past the drops after it (stand check 2544-09 at ffee9f6)
+    for logged in ("-j LOG", "-j NFLOG", '-j LOG --log-prefix "egress "', "-i docker0"):
+        assert rental_egress.missing_rules(f"-A {CHAINS[0]} {logged}\n" + full, bridges) == []
 
 
 _LINK_LOCAL = ipaddress.ip_network(rental_egress.LINK_LOCAL_CIDR)
