@@ -2,7 +2,7 @@ import enum
 import posixpath
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from datura.requests.base import BaseRequest
 from datura.requests.miner_requests import PodLog
@@ -198,6 +198,8 @@ class MinerJobEnryptedFiles(BaseModel):
     # DAH-2794: the same obfuscated source the binary was frozen from, so a pipeline that can
     # deliver it over stdin needs no upload and one that cannot still has the binary.
     machine_scrape_source: str
+    # DAH-5899: file_encrypt_service.ScrapeBinaryBuild; None when the binary is already in tmp_directory
+    machine_scrape_binary_build: Any = None
     # score_file_name: str
 
 
@@ -822,6 +824,10 @@ class FailedContainerErrorCodes(enum.Enum):
     # DAH-2703: the container we created was gone from the host before creation finished — a
     # host-side reaper, not a container that failed on its own.
     ContainerVanished = "ContainerVanished"
+    # DAH-6737: our own step (the undo's egress guard refused) left no container of the pod running, as Docker
+    # reports it: not billed, and not the host's fault (no hold, no provider penalty). A pod bridge lost on the host
+    # is ExecutorUnreachable, the host's
+    PodDownNotHostFault = "PodDownNotHostFault"
 
 
 class FailedContainerErrorTypes(enum.Enum):
@@ -918,6 +924,7 @@ class PodGpuResetResult(ContainerBaseResponse):
     container_restarted: bool = False
     gpus: list[GpuResetOutcome] = []
     detail: str | None = None
+    pod_stopped: bool | None = None
 
 
 class GpuClockOutcome(BaseModel):

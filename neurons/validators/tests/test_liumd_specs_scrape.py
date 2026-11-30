@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from helpers import build_context_config, build_services, build_state, make_context
+from services.liumd_exec_client import LiumdRefusal
 from services.local_verify_client import LocalVerifyAnswer, LocalVerifyUnavailable
 from services.task import liumd_shadow
 from services.task.checks import machine_spec_scrape
@@ -153,6 +154,23 @@ async def test_a_failed_python_fallback_reports_the_liumd_reason(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_liumd_refusal_keeps_its_error_and_detail_as_the_fallback_reason(monkeypatch):
+    _liumd_on(monkeypatch)
+    refusal = LiumdRefusal(
+        exit_status=3, error="docker_unavailable", detail="cannot reach the docker daemon",
+        echoed=True, round_trip_ms=15,
+    )
+    _start_reading(monkeypatch, refusal)
+    runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    assert result.event.what_we_saw["liumd_fallback_reason"] == "docker_unavailable"
+    assert result.event.what_we_saw["liumd_fallback_detail"] == "cannot reach the docker daemon"
+
+
+@pytest.mark.asyncio
 async def test_a_slow_liumd_read_times_out_and_falls_back(monkeypatch):
     _liumd_on(monkeypatch)
     monkeypatch.setattr(machine_spec_scrape, "LIUMD_SPECS_MIN_READ_SECONDS", 0.01)
@@ -252,7 +270,15 @@ def test_normalization_maps_the_liumd_contract_without_mutating_the_snapshot():
     raw = {
         "data_gpu": {
             "gpu_count": 1,
-            "gpu_details": [{"gpu.name": "NVIDIA A10", "gpu.uuid": "GPU-1", "gpu.capacity": 24576.0}],
+            "gpu_details": [
+                {
+                    "gpu.name": "NVIDIA A10",
+                    "gpu.uuid": "GPU-1",
+                    "gpu.capacity": 24576.0,
+                    "gpu.pci_device_id": "0x223610DE",
+                    "gpu.pci_sub_device_id": None,
+                }
+            ],
         },
         "data_processes": [{"processes_pid": 7, "processes_info": "info", "processes_container_name": None}],
         "data_ram": {"ram_total": 1024.0, "ram_free": 512.0, "ram_used": 512.0, "ram_available": 900.0, "ram_utilization": 12.5},
@@ -266,7 +292,13 @@ def test_normalization_maps_the_liumd_contract_without_mutating_the_snapshot():
 
     assert "data_gpu" not in normalized
     assert normalized["gpu"]["count"] == 1
-    assert normalized["gpu"]["details"][0] == {"name": "NVIDIA A10", "uuid": "GPU-1", "capacity": 24576.0}
+    assert normalized["gpu"]["details"][0] == {
+        "name": "NVIDIA A10",
+        "uuid": "GPU-1",
+        "capacity": 24576.0,
+        "pci_device_id": "0x223610DE",
+        "pci_sub_device_id": None,
+    }
     assert normalized["gpu_processes"][0]["pid"] == 7
     assert normalized["gpu_processes"][0]["container_name"] is None
     assert normalized["ram"]["total"] == 1024.0

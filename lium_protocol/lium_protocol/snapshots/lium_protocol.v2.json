@@ -2392,6 +2392,21 @@
           "default": null,
           "title": "Host Runtime Fault"
         },
+        "idle_checks_passed": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Idle Checks Passed"
+        },
         "incentive": {
           "anyOf": [
             {
@@ -2599,6 +2614,22 @@
           ],
           "default": null,
           "title": "Queue Depth"
+        },
+        "rental_held_failures": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ValidationEvent"
+              },
+              "maxItems": 128,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rental Held Failures"
         },
         "rented_pod_faults": {
           "anyOf": [
@@ -2895,7 +2926,8 @@
         "NoJupyterPortMapping",
         "AttestationError",
         "ContainerVanished",
-        "ExecutorUnreachable"
+        "ExecutorUnreachable",
+        "PodDownNotHostFault"
       ],
       "title": "FailedContainerErrorCodes",
       "type": "string"
@@ -3505,7 +3537,8 @@
         "OperationInProgress",
         "ExecutorUnreachable",
         "ClockLockNotSupported",
-        "GpusLostOnHost"
+        "GpusLostOnHost",
+        "ResetUnconfirmed"
       ],
       "title": "GpuResetErrorCode",
       "type": "string"
@@ -4617,6 +4650,18 @@
         "pod_id": {
           "title": "Pod Id",
           "type": "string"
+        },
+        "pod_stopped": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pod Stopped"
         },
         "queue_depth": {
           "anyOf": [
@@ -5831,6 +5876,11 @@
           ],
           "default": null,
           "title": "Sent At"
+        },
+        "unrented_only": {
+          "default": false,
+          "title": "Unrented Only",
+          "type": "boolean"
         },
         "validator_hotkey": {
           "title": "Validator Hotkey",
