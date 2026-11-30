@@ -12013,6 +12013,36 @@ async def test_create_failure_before_the_container_exists_is_not_a_host_kill(
     cleanup.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        docker_service_module.RentalEgressGuardRefused("rental network guard not applied on this node: timeout"),
+        docker_service_module._RentalEgressRulesMissing("the node's rental network isolation is not in place"),
+    ],
+)
+async def test_a_pre_start_guard_refusal_never_removes_a_container_by_the_pods_name(docker_service, monkeypatch, refusal):
+    # stand 2544-28: the guard refuses before this create made any container, so one by the pod's name is a re-sent
+    # create's running pod
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(
+        docker_service, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=refusal)
+    )
+    cleanup = AsyncMock(return_value=False)
+    monkeypatch.setattr(docker_service, "cleanup_failed_container_creation", cleanup)
+    payload = _filler_create_payload()
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=_filler_executor_info(payload),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert cleanup.await_args.kwargs["keep_container"] is True
+
+
 # DAH-3678: the backend turns an `add_public_keys` failure into the DAH-2624 renter text ("the image's
 # default command exits right after start … restarting while the SSH keys were being installed") only
 # when the validator's failure text carries one of its markers (`is not running`, `is restarting`,
@@ -13161,15 +13191,79 @@ async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_bac
         ssh_client=Mock(),
         network=rental_network_for("pod_a"),
         default_extra={},
+        executor_uuid="exec-1",
         executor_apply=executor_apply,
     )
 
     if read_error is None:
         assert await guard == "guarded-id"
     else:
-        with pytest.raises(docker_service_module.RentalEgressGuardRefused):
+        # stand 2544-25: the executor's rules read back missing stop the start, with no hold on the node
+        with pytest.raises(docker_service_module._RentalEgressRulesMissing):
             await guard
+        docker_service.redis_service.set.assert_not_awaited()
     assert events == [("executor_apply",), ("read_back", "guarded-id")]
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+async def test_a_stalled_executor_apply_still_leaves_the_read_back_its_time(docker_service, monkeypatch):
+    # stand 2544-29: an executor that never answers its apply does not use up the guard's deadline; rules already in
+    # place are read back and the pod starts
+    monkeypatch.setattr(docker_service_module, "PRE_START_GUARD_SECONDS", 0.4)
+    monkeypatch.setattr(docker_service_module, "HELPER_TIMEOUT_SECONDS", 0.2)
+    read = []
+
+    async def read_back(ssh, required_network_id):
+        read.append(required_network_id)
+        return {}, None
+
+    async def stalled_apply():
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.read_back_rental_egress", read_back)
+    client = Mock(ensure_network=AsyncMock(return_value="guarded-id"))
+
+    assert (
+        await docker_service._guard_pod_network_before_start(
+            docker_client=client,
+            ssh_client=Mock(),
+            network=rental_network_for("pod_a"),
+            default_extra={},
+            executor_apply=stalled_apply,
+        )
+        == "guarded-id"
+    )
+    assert read == ["guarded-id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answered", [True, False])
+async def test_a_command_that_answered_keeps_its_answer_when_the_close_stalls(monkeypatch, answered):
+    # stand 2544-22: a read that already returned is not lost to a close that stalls (the preflight acts on it); a
+    # command that never answered still times out
+    monkeypatch.setattr(docker_service_module, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
+    listing = Mock(name="listing")
+    conn = Mock()
+
+    async def run(command):
+        if not answered:
+            await asyncio.sleep(5)
+        return listing
+
+    conn.run = run
+
+    @contextlib.asynccontextmanager
+    async def connect():
+        yield conn
+        await asyncio.sleep(5)  # the close never ends
+
+    if answered:
+        assert await docker_service_module._run_on_own_ssh_connection(connect, "true", 0.1) is listing
+    else:
+        with pytest.raises(TimeoutError):
+            await docker_service_module._run_on_own_ssh_connection(connect, "true", 0.1)
+    conn.abort.assert_called()
 
 
 @pytest.mark.real_egress_guard

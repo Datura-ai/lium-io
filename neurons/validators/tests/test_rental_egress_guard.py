@@ -1154,6 +1154,11 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
         assert read() == missing
         apply()  # our jump goes back on top
         assert read() == []
+    # stand 2544-27: with no FORWARD jump to DOCKER-USER no forwarded packet meets our drops, so none is in force
+    (state / "FORWARD").write_text("")
+    assert read() == bridges
+    apply()  # the apply puts the jump back
+    assert read() == []
     subprocess.run(["sh", "-c", link_local_cleanup_script()], env=env, check=True)
     assert read() == bridges
 
@@ -1820,6 +1825,31 @@ def test_docker_user_always_has_a_forward_jump_whoever_made_the_chain(tmp_path, 
     assert rules == [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
 
 
+def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
+    # stand 2544-26: the read-back sees the boot copy the validator's own apply installs, read only
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    bridges = ["br-0123456789ab", "docker0"]
+
+    def boot_read(names=bridges) -> list[str]:
+        done = subprocess.run(
+            ["sh", "-c", rental_egress.boot_restore_read_script(names, str(root))], env=env, capture_output=True, text=True
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stdout.splitlines()
+
+    assert boot_read() == ["boot restore not installed: boot rules not written"]
+    applied = subprocess.run(
+        ["sh", "-c", link_local_drop_script(bridges[0], bridges[1:], str(root))], env=env, capture_output=True, text=True
+    )
+    assert applied.returncode == 0, applied.stderr
+    reloads = (state / "reloads").read_text()
+    assert boot_read() == []
+    assert boot_read([*bridges, "br-fedcba987654"]) == ["boot restore not installed: boot rules lack br-fedcba987654"]
+    (root / rental_egress_guard.BOOT_DROPIN.lstrip("/")).unlink()
+    assert boot_read() == ["boot restore not installed: drop-in not written"]
+    assert (state / "reloads").read_text() == reloads  # nothing written or reloaded by the read
+
+
 def test_the_rules_are_back_before_dockerd_starts_a_container_after_a_reboot(tmp_path):
     state, root, env = _modelled_host(tmp_path, docker_user=True)
     script = link_local_drop_script("br-0123456789ab", ["docker0"], str(root))
@@ -2211,6 +2241,12 @@ def test_the_shared_helper_image_is_the_validators():
         (({"bridge": "br-t", "legacy_bridges": ["br-pod"], "missing": ["br-pod"]}, None), "rental egress rules missing on br-pod"),
         ((None, None), "the pod's bridge pod-network- is not in the read rules"),
         ((None, "DOCKER-USER chain not found"), "DOCKER-USER chain not found"),
+        # stand 2544-26: a pod Docker restarts at boot is not started where the boot copy is not in place
+        (
+            ({"bridge": "br-t", "legacy_bridges": [], "missing": [], "boot": ["boot restore not installed: drop-in not written"]}, None),
+            "boot restore not installed: drop-in not written",
+        ),
+        (({"bridge": "br-t", "legacy_bridges": [], "missing": [], "boot": [rental_egress.NO_BOOT_UNIT]}, None), None),
     ],
 )
 async def test_the_pre_start_read_back_passes_only_a_full_read_naming_the_pods_bridge(monkeypatch, read, expected):

@@ -310,6 +310,9 @@ async def read_back_rental_egress(ssh, required_network_id: str) -> tuple[dict |
         error = f"the pod's bridge {required_network_id[:12]} is not in the read rules"
     if error is None and found["missing"]:
         error = f"rental egress rules missing on {', '.join(found['missing'])}"
+    # Docker restarts a started pod at boot on its own (unless-stopped), past this check: as apply_rules
+    if error is None and (not_installed := [b for b in found.get("boot", []) if b != rental_egress.NO_BOOT_UNIT]):
+        error = not_installed[0]
     return found, error
 
 

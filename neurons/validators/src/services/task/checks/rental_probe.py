@@ -79,7 +79,9 @@ _CREATE_STEPS_BEFORE_THE_HOST = frozenset(
 # create_container refusals whose verdict on the node is another check's, by (failure_step, step_detail): rules
 # read back missing only stop new rentals until a later cycle reads them back, so the probe reaches no verdict.
 # Any other failure at the same step (the rental network itself refused) stays the node's.
-_CREATE_REFUSALS_JUDGED_ELSEWHERE = frozenset({("rental_egress", RULES_MISSING_STEP_DETAIL)})
+_CREATE_REFUSALS_JUDGED_ELSEWHERE = frozenset(
+    {("rental_egress", RULES_MISSING_STEP_DETAIL), ("docker_run", RULES_MISSING_STEP_DETAIL)}
+)
 
 # What the provider is told for each failed step, in plain words. The mapped port is filled in.
 _REMEDIATION_BY_STEP: dict[str, str] = {

@@ -1095,10 +1095,11 @@ async def test_a_create_that_cannot_open_its_ssh_session_is_inconclusive():
 
 
 @pytest.mark.asyncio
-async def test_a_create_refused_for_missing_rental_egress_rules_leaves_no_standing_failure():
-    """Regression (stand 2544-04): the refusal only stops new rentals until the rules read back; the probe
-    stamped it as a container_start failure, a standing score 0 on the node."""
-    refused = create_failed("rental_egress").model_copy(update={"step_detail": RULES_MISSING_STEP_DETAIL})
+@pytest.mark.parametrize("step", ["rental_egress", "docker_run"])
+async def test_a_create_refused_for_missing_rental_egress_rules_leaves_no_standing_failure(step):
+    """Regression (stand 2544-04, 2544-25 for the pre-start read-back at docker_run): the refusal only stops new
+    rentals until the rules read back; the probe stamped it as a container_start failure, a standing score 0."""
+    refused = create_failed(step).model_copy(update={"step_detail": RULES_MISSING_STEP_DETAIL})
     ctx, docker, redis = make_probe_context(docker=FakeDocker(create_result=refused))
     with probe_settings(), renter_path():
         result = await RentalProbeCheck().run(ctx)

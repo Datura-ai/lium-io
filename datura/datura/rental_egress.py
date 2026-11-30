@@ -382,6 +382,29 @@ def _boot_restore(boot: str, host_root: str) -> str:
     )
 
 
+def boot_restore_read_script(bridges: list[str], host_root: str = HOST_ROOT) -> str:
+    """Read only: one ``boot restore not installed: ...`` line for each way the boot copy ``_boot_restore`` installs is
+    not in place for ``bridges`` (``NO_BOOT_UNIT`` on a host without a systemd docker.service), nothing when it is."""
+    script, dropin, own = (shlex.quote(host_root + p) for p in (BOOT_SCRIPT, BOOT_DROPIN, BOOT_UNIT))
+    name = BOOT_UNIT.rsplit("/", 1)[1]
+    need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
+    lacks = "; ".join(
+        f"grep -qF -- {shlex.quote(f'-i {bridge} ')} {script} || echo {shlex.quote(f'boot restore not installed: boot rules lack {bridge}')}"
+        for bridge in bridges
+    )
+    return (
+        f"if [ ! -d {shlex.quote(host_root + '/run/systemd/system')} ]; then echo '{NO_BOOT_UNIT}'; "
+        "elif ! boot_unit_state=$($HOST_NS systemctl show -p LoadState --value docker.service 2>/dev/null) || "
+        '[ -z "$boot_unit_state" ]; then echo \'boot restore not installed: docker.service state not read\'; '
+        f'elif [ "$boot_unit_state" != loaded ]; then echo \'{NO_BOOT_UNIT}\'; '
+        f"elif [ ! -f {script} ]; then echo 'boot restore not installed: boot rules not written'; "
+        f"elif [ ! -f {own} ] || [ ! -f {dropin} ]; then echo 'boot restore not installed: drop-in not written'; "
+        f'elif ! R=$({need} {name} 2>/dev/null) || [ "$R" != no ] || ! R=$({need} docker.service 2>/dev/null) || '
+        "[ \"$R\" != no ]; then echo 'boot restore not installed: docker.service drop-in not loaded'; "
+        f"else {lacks or ':'}; fi"
+    )
+
+
 def _boot_clear(host_root: str) -> str:
     """Replace an installed boot copy with a no-op: the drop-in keeps naming it, and a Docker start never brings back
     the rules of a rental that has ended."""
@@ -501,6 +524,9 @@ def link_local_read_script() -> str:
             _NEED_DOCKER_USER,
             _ACTIVE_CHAIN,
             '[ -n "$ACTIVE" ] || exit 0',
+            # rules no forwarded packet reaches are not in force: no FORWARD jump to DOCKER-USER reads as none of ours
+            "$IPT -C FORWARD -j DOCKER-USER 2>/dev/null; RC=$?; "
+            '[ $RC -eq 0 ] || { [ $RC -eq 1 ] && exit 0; } || { echo "FORWARD not readable" >&2; exit 4; }',
             "printf '%s\\n' \"$RULES\"",
             f"echo '{_CHAIN_MARK}'",
             "$IPT -S $ACTIVE || exit 4",
@@ -717,7 +743,14 @@ async def verify_rules(
     error = error_of(result)
     if error is not None:
         return None, error
-    return {"bridge": bridge, "legacy_bridges": legacy, "missing": missing_rules(result.stdout, bridges)}, None
+    found = {"bridge": bridge, "legacy_bridges": legacy, "missing": missing_rules(result.stdout, bridges)}
+    if required_network_id is not None:
+        # a pod Docker restarts at boot (unless-stopped) never starts where the boot copy is not in place, as apply_rules
+        boot = await run(_helper(boot_restore_read_script(bridges)))
+        if (error := error_of(boot)) is not None:
+            return None, error
+        found["boot"] = [line for line in (boot.stdout or "").splitlines() if line.startswith("boot restore")]
+    return found, None
 
 
 def error_of(result) -> str | None:

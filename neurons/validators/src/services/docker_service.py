@@ -3891,13 +3891,21 @@ async def _run_on_own_ssh_connection(
     # one deadline for the dial, the command and the close, and the connection is aborted when it
     # fires: a command the host cannot end (rm in D state, a wait on a wedged container) never holds
     # the session (MaxSessions=1) of the connection the forced removal and its kill run on
-    async with asyncio.timeout(host_timeout + _OWN_SSH_CONNECTION_MARGIN_SEC):
-        async with connect_ssh() as own_ssh:
-            try:
-                return await own_ssh.run(_host_bounded_command(command, host_timeout))
-            except BaseException:
-                own_ssh.abort()
-                raise
+    own_ssh = result = None
+    try:
+        async with asyncio.timeout(host_timeout + _OWN_SSH_CONNECTION_MARGIN_SEC):
+            async with connect_ssh() as own_ssh:
+                try:
+                    result = await own_ssh.run(_host_bounded_command(command, host_timeout))
+                except BaseException:
+                    own_ssh.abort()
+                    raise
+    except Exception:
+        if result is None:
+            raise
+        # the command already answered: a close that stalls or fails afterwards does not undo what it read
+        own_ssh.abort()
+    return result
 
 
 def _is_vloopback_driver(driver: str) -> bool:
@@ -4478,8 +4486,16 @@ class DockerService:
                     raise
                 ensured = await docker_client.ensure_network(network, await read_host_ipv4_networks(ssh))
             if executor_apply is not None:
-                # its answer is not trusted: the read-back below decides
-                await executor_apply()
+                # its answer is not trusted: the read-back below decides. A stalled answer gets only the part of the
+                # guard's deadline the read-back does not need, so rules already in place are still read
+                try:
+                    async with asyncio.timeout_at(guard_ends - HELPER_TIMEOUT_SECONDS):
+                        await executor_apply()
+                except Exception as exc:  # noqa: BLE001 - a failed or stalled answer is checked by the read-back too
+                    logger.warning(
+                        _m("Executor rental egress apply did not answer: reading back", extra={**default_extra, "error": repr(exc)[:300]})
+                    )
+                reading_back.append(True)
                 _, failed = await read_back_rental_egress(ssh, ensured)
                 return ensured, failed
             # the pod's bridge is required in the applied rules, whatever the host's labels say
@@ -4499,6 +4515,8 @@ class DockerService:
             left = deadline - asyncio.get_running_loop().time() - _PRE_START_GUARD_DEADLINE_MARGIN_SECONDS
             timeout = max(0.0, min(timeout, left))
         network_id = None
+        guard_ends = asyncio.get_running_loop().time() + timeout
+        reading_back: list[bool] = []
         try:
             # one deadline over the whole guard (session, reservation, bridge, rules): a stall anywhere is this
             # guard's refusal, never the caller's own outer timeout
@@ -4512,6 +4530,10 @@ class DockerService:
                     extra={**default_extra, "network": network, "error": error[:300]},
                 )
             )
+            if reading_back:
+                # the executor's own rules read back missing or unread: new rentals stop until a later read finds them,
+                # as the create's preflight; not a host fault, so no hold (DAH-6855)
+                raise _RentalEgressRulesMissing(f"the node's rental network isolation is not in place: {error[:300]}")
             refused = RentalEgressGuardRefused(f"rental network guard not applied on this node: {error[:300]}")
             if executor_uuid:
                 await self.hold_node_until_probe_passes(executor_uuid, "rental_egress_guard", default_extra, refused)
@@ -12685,7 +12707,11 @@ class DockerService:
                         remove_volume=created_local_volume,
                         container_id=container_id or created_container_id(docker_run_error),
                         pod_id=payload.pod_id,
-                        keep_container=isinstance(docker_run_error, _SameNameContainerKept),
+                        # a pre-start guard refusal comes before this create made any container: one by the pod's
+                        # name is a re-sent create's running pod, never removed
+                        keep_container=isinstance(
+                            docker_run_error, (_SameNameContainerKept, RentalEgressGuardRefused, _RentalEgressRulesMissing)
+                        ),
                     )
                     container_vanished = container_created and container_missing
                     # DAH-2211: inline cleanup of custom-build artifacts on docker_run failure; named by pod, so
