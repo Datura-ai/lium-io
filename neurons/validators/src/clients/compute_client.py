@@ -163,9 +163,14 @@ class OutgoingMessages(list[DeliveryStamps]):
         self.appended.set()
 
 
-# DAH-5592: the backend's billing exemption for a failed reboot (lium-platform utils/reboot_fault.py PROVIDER_ERROR_CODES)
+# DAH-5592: the backend's billing exemption for a failed reboot (its PROVIDER_ERROR_CODES), and DAH-6737's pod our own
+# step left down: each stops the renter's billing, so a reply the backend lost is kept and sent again on a new socket
 HOST_FAULT_ERROR_CODES = frozenset(
-    {FailedContainerErrorCodes.ExecutorUnreachable.value, FailedContainerErrorCodes.InvalidExecutorId.value}
+    {
+        FailedContainerErrorCodes.ExecutorUnreachable.value,
+        FailedContainerErrorCodes.InvalidExecutorId.value,
+        FailedContainerErrorCodes.PodDownNotHostFault.value,
+    }
 )
 
 
@@ -533,6 +538,7 @@ class ComputeClient:
                             pod_ssh=data.get("pod_ssh"),
                             host_runtime_fault=data.get("host_runtime_fault"),
                             rented_pod_faults=data.get("rented_pod_faults"),
+                            rental_held_failures=data.get("rental_held_failures"),
                             idle_checks_passed=data.get("idle_checks_passed"),
                             check_started_at=data.get("check_started_at"),
                             ssh_host_key=data.get("ssh_host_key"),
