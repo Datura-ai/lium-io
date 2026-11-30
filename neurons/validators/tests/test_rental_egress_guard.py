@@ -1061,6 +1061,28 @@ def test_missing_rules_accepts_the_hosts_listing_and_nothing_weaker():
     assert rental_egress.missing_rules(between, bridges) == ["docker0"]
 
 
+@pytest.mark.parametrize(
+    ("ahead", "missing"),
+    [
+        # a custom build's DNS rule, as its own script inserts it at the top: DNS only, which the drops leave through
+        ("-s 172.17.0.5/32 -d 169.254.169.253/32 -p udp -m udp --dport 53 -m comment --comment lium-dind-dns", []),
+        ("-s 172.17.0.5/32 -d 10.0.0.2/32 -p tcp -m tcp --dport 443", []),  # nowhere near link-local
+        ("-s 172.17.0.5/32 -d 169.254.169.254/32 -p tcp -m tcp --dport 80", ["br-0123456789ab"]),
+        ("-p udp -m udp ! --dport 53", ["br-0123456789ab"]),
+        ("! -d 10.0.0.0/8", ["br-0123456789ab"]),
+    ],
+)
+def test_a_rule_ahead_of_our_jump_counts_only_if_it_can_pass_what_our_drops_drop(ahead, missing):
+    from services.docker_service import DIND_DNS_RULE_TAG
+
+    assert DIND_DNS_RULE_TAG == "lium-dind-dns"  # the build's tag as written above
+    read = (
+        f"-N DOCKER-USER\n-A DOCKER-USER {ahead} -j ACCEPT\n-A DOCKER-USER -j {CHAINS[0]}\n"
+        f"{rental_egress._CHAIN_MARK}\n" + _listed(CHAINS[0], "br-0123456789ab")
+    )
+    assert rental_egress.missing_rules(read, ["br-0123456789ab"]) == missing
+
+
 def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
     """The two scripts share one source: whatever the apply leaves in force, the read reports as present; a
     DOCKER-USER rule ahead of our jump that lets traffic through takes it out of force until the next apply."""

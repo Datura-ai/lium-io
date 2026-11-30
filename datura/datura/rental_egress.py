@@ -308,14 +308,26 @@ def _target(tokens: list[str]) -> str | None:
 
 
 def _lets_through_from(tokens: list[str], bridge: str) -> bool:
-    """Whether a DOCKER-USER rule ahead of our jump can let traffic coming in on ``bridge`` past it: any rule that
-    jumps elsewhere, unless it only matches another in-interface (``-i``, ``+`` a prefix as iptables reads it)."""
+    """Whether a DOCKER-USER rule ahead of our jump can let past it traffic our drops for ``bridge`` would drop: any
+    rule that jumps elsewhere, unless one of its conditions keeps it off that traffic: another in-interface (``-i``,
+    ``+`` a prefix as iptables reads it), DNS only (``--dport 53``, which the drops leave through anyway) or a
+    destination outside link-local."""
     if _target(tokens) in (None, *_NOT_LETTING_THROUGH):
         return False
     for i, token in enumerate(tokens[:-1]):
-        if token == "-i" and (i == 0 or tokens[i - 1] != "!"):
-            iface = tokens[i + 1]
-            return bridge.startswith(iface[:-1]) if iface.endswith("+") else bridge == iface
+        if i > 0 and tokens[i - 1] == "!":
+            continue
+        value = tokens[i + 1]
+        if token == "-i" and not (bridge.startswith(value[:-1]) if value.endswith("+") else bridge == value):
+            return False
+        if token == "--dport" and value == "53":
+            return False
+        if token == "-d":
+            try:
+                if not ipaddress.ip_network(value, strict=False).overlaps(ipaddress.ip_network(LINK_LOCAL_CIDR)):
+                    return False
+            except (TypeError, ValueError):  # an IPv6 or unparsable address: taken as able to match
+                pass
     return True
 
 
