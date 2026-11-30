@@ -69,8 +69,8 @@ def restore_failure_message(
     return message
 
 
-def run_command_args(command: list[str], command_label: str = "command"):
-    result = subprocess.run(command, capture_output=True, text=True)
+def run_command_args(command: list[str], input_data: str | None = None, command_label: str = "command"):
+    result = subprocess.run(command, input=input_data, capture_output=True, text=True)
     if result.returncode != 0:
         logger.error(f"Command failed: {command_label}")
         raise RuntimeError(

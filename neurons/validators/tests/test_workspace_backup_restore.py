@@ -326,6 +326,18 @@ def test_s3_keys_never_reach_docker_run_and_aws_reads_them_then_the_stream_on_st
     assert out == f"{ACCESS_KEY}|{SECRET_KEY}|s3 cp - s3://b/k\n".encode() + stream
 
 
+def test_both_head_object_checks_hand_aws_its_keys_on_stdin(monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+    args = SimpleNamespace(backup_volume_name="b", backup_target_path="k", backup_source_path="k")
+    for script in (backup_storage, restore_storage):
+        seen = {}
+        monkeypatch.setattr(script.subprocess, "run",
+                            lambda cmd, **kw: seen.update(kw) or SimpleNamespace(returncode=0, stdout="{}", stderr=""))
+        script.aws_head_object(args)
+        assert seen["input"] == f"{ACCESS_KEY}\n{SECRET_KEY}\n", script.__name__
+
+
 def test_the_upload_feeds_aws_its_keys_then_the_whole_tar_stream(monkeypatch):
     import subprocess
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)
