@@ -240,8 +240,8 @@ async def test_a_claimed_card_cuda_cannot_see_fails_even_though_its_run_exits_ze
     ],
 )
 @pytest.mark.asyncio
-async def test_a_card_another_workload_holds_is_busy_not_refused(svc, monkeypatch, answer):
-    # review on lium-io#2515: a background job took card 3's memory after the workload snapshot
+async def test_a_card_another_workload_holds_is_busy_and_still_refused(svc, monkeypatch, answer):
+    # reviews on lium-io#2515: a busy card is named as such, and it is still a refusal
     _flags(monkeypatch, enforce=False)
 
     async def run(cmd, *args, **kwargs):
@@ -252,7 +252,7 @@ async def test_a_card_another_workload_holds_is_busy_not_refused(svc, monkeypatc
     probe = await svc.probe_all_claimed_cards(SimpleNamespace(run=run), _executor(), {}, _spec(8))
 
     assert probe.per_card[3]["reason"] == "vram_busy"
-    assert probe.card_refused is False
+    assert probe.card_refused is True
     # a card CUDA cannot see is still a refusal
     blind = await svc.probe_all_claimed_cards(_ssh_cuda_blind(real_cards=1), _executor(), {}, _spec(8))
     assert blind.card_refused is True

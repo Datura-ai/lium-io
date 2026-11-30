@@ -519,9 +519,10 @@ class RentalProbeCheck:
                 ctx, f"validator has no {missing} for this executor", steps=[], standing=standing, validator_side=True
             )
 
-        image_ref, none_listed = await _default_renter_image(ctx)
+        lookup = await _default_renter_image(ctx)
+        image_ref = lookup.image_ref
         if image_ref is None:
-            if standing is _PASS_REVOKED and none_listed:
+            if standing is _PASS_REVOKED and lookup.none_listed:
                 # no probe exists for this GPU and driver, so none can ever re-prove a revoked pass: holding the node
                 # would hide it for good with nothing the provider can do (review of lio#2515). It is judged on the
                 # rest of the cycle as before the revocation; the revocation stands, so the probe runs once an image
@@ -840,23 +841,30 @@ def _expected_gpu_count(ctx: Context) -> int:
     return ctx.state.gpu_count or len(_gpu_uuids(ctx))
 
 
-async def _default_renter_image(ctx: Context) -> tuple[str | None, bool]:
+@dataclass(frozen=True)
+class RenterImageLookup:
     """The default renter image for the node's GPU and driver, and whether the backend answered that it lists none
     (False when there was nothing to ask with or the lookup failed)."""
+
+    image_ref: str | None
+    none_listed: bool = False
+
+
+async def _default_renter_image(ctx: Context) -> RenterImageLookup:
     gpu_model = ctx.state.gpu_model
     driver_version = str((ctx.state.specs or {}).get("gpu", {}).get("driver") or "")
     if not gpu_model or not driver_version:
-        return None, False
+        return RenterImageLookup(None)
     try:
         images = await ctx.services.backend.get_default_docker_image(gpu_model, driver_version)
     except Exception:
         _read_failed(ctx, "the default renter image from the backend")
-        return None, False
+        return RenterImageLookup(None)
     if images is None:
-        return None, False  # the client answers None on any error or non-200: not an answer of none
+        return RenterImageLookup(None)  # the client answers None on any error or non-200: not an answer of none
     if not images:
-        return None, True
-    return images[0].image_ref, False
+        return RenterImageLookup(None, none_listed=True)
+    return RenterImageLookup(images[0].image_ref)
 
 
 async def _image_present_on_host(ctx: Context, image_ref: str) -> bool | None:
@@ -1057,7 +1065,7 @@ async def require_probe_pass_for_card_refusal(ctx: Context, why: str) -> None:
     if not await require_probe_pass(ctx, why):
         return
     try:
-        await ctx.services.redis.set(key, str(time.time()), ex=settings.RENTAL_PROBE_INTERVAL_HOURS * 3600)
+        await ctx.services.redis.set(key, str(time.time()), ex=int(settings.RENTAL_PROBE_INTERVAL_HOURS * 3600))
     except Exception:
         logger.warning(
             _m("Rental probe could not record when its pass was dropped for a refused card",
