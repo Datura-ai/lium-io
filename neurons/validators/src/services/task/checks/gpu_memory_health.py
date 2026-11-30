@@ -308,13 +308,13 @@ def _counted_streaks(ctx: Context, cards: dict[str, list[Any]]) -> dict[str, int
 
 
 def reset_unread_streaks(ctx: Context, report: dict[str, Any]) -> dict[str, int]:
-    """The stored reset runs of cards this read neither names nor read the recovery action of: no proof either way,
-    so the run stands and an incident it opened stays open."""
+    """The stored reset runs of listed cards whose recovery action this read could not read: no proof either way, so
+    the run stands and an incident it opened stays open. A card no longer listed (a re-anchored GPU set) ends its run."""
     gpus = (report.get("nvml") or {}).get("gpus") or []
-    read = {g.get("uuid") for g in gpus if isinstance(g, dict) and g.get("recovery_action") is not None}
+    unread = {g.get("uuid") for g in gpus if isinstance(g, dict) and g.get("recovery_action") is None}
     named = _reset_required_by_card(report)
     before = _reset_required_streak.get((ctx.miner_hotkey, ctx.executor.uuid), {})
-    return {card: n for card, n in before.items() if card != "None" and card not in named and card not in read}
+    return {card: n for card, n in before.items() if card in unread and card not in named}
 
 
 class GpuMemoryHealthCheck:

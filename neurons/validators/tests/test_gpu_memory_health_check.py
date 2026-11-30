@@ -296,6 +296,31 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
 
 
 @pytest.mark.asyncio
+async def test_a_reset_run_of_a_card_no_longer_listed_ends(context_factory):
+    # review on lio#2548: after the GPU set is re-anchored the old card is gone, so its run must not stand forever
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    gpu_memory_health._reset_required_streak.clear()
+    check = GpuMemoryHealthCheck()
+
+    def ctx(out):
+        return make_ctx(context_factory, FakeRunner(out), rented_data=_live_rental())
+
+    for _ in range(2):
+        await check.run(ctx(_report("ok", flags=[], warnings=RESET_REQUIRED)))
+    key = (ctx("").miner_hotkey, ctx("").executor.uuid)
+    assert gpu_memory_health._reset_required_streak[key] == {"GPU-4": 2}
+
+    unread = {"available": True, "gpus": [{"index": 4, "uuid": "GPU-4", "recovery_action": None}]}
+    await check.run(ctx(_report("ok", flags=[], nvml=unread)))
+    assert gpu_memory_health._reset_required_streak[key] == {"GPU-4": 2}
+
+    swapped = {"available": True, "gpus": [{"index": 0, "uuid": "GPU-new", "recovery_action": None}]}
+    await check.run(ctx(_report("ok", flags=[], nvml=swapped)))
+    assert key not in gpu_memory_health._reset_required_streak
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "start, replays, streak_after, outcome",
     [
