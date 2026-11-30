@@ -353,12 +353,15 @@ def _alive(pid: int) -> bool:
     return True
 
 
-# uutils timeout (Ubuntu 26.04, the CI image) signals only its direct child, never the process group
+# uutils timeout (Ubuntu 26.04, the CI image) signals only its direct child, never the process group, and exits
+# 124 for a kill where GNU exits 137 (review lio#2499)
 _CHILD_ONLY_TIMEOUT = """#!/bin/sh
 shift 2; t=$1; shift
 "$@" & c=$!
 ( sleep "$t"; kill -KILL "$c" ) >/dev/null 2>&1 &
-wait "$c"
+wait "$c"; r=$?
+[ "$r" -eq 137 ] && exit 124
+exit "$r"
 """
 
 
@@ -386,10 +389,15 @@ async def test_a_stalled_reset_is_killed_on_the_host_and_every_other_line_still_
     )
     out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
     elapsed = time.monotonic() - t0
-    expected = {f"{u} {'137' if stalls == '-rgc' else '0'}" for u in (U[0], U[1])} | {
-        f"{u} {flag} {'137' if flag == stalls else '0'}" for u in (U[0], U[1]) for flag in ("-rac", "-rmc")
+    expected = {f"{u} {'killed' if stalls == '-rgc' else '0'}" for u in (U[0], U[1])} | {
+        f"{u} {flag} {'killed' if flag == stalls else '0'}" for u in (U[0], U[1]) for flag in ("-rac", "-rmc")
     }
-    assert set(out.decode().split("\n")[:-1]) == expected
+    # review (lio#2499): the system timeout exits 137 (GNU) or 124 (uutils, Ubuntu 26.04) for a kill
+    got = {
+        " ".join(p[:-1] + ["killed" if p[-1] in gpu_clocks._KILLED_EXITS else p[-1]])
+        for p in (line.split() for line in out.decode().split("\n")[:-1])
+    }
+    assert got == expected
     assert elapsed < 2.5, f"{elapsed:.1f} s: the stalled reset was not killed on the host"
     started = [int(pid) for pid in pids.read_text().split()]
     assert len(started) == 2  # the stalled reset on both GPUs
@@ -445,6 +453,22 @@ async def test_an_application_or_memory_reset_that_gave_no_answer_refuses_the_cr
     assert len(logged) == (1 if recorded else 2)
     assert logged[-1].startswith(f"gpu_clock_action=reset_no_answer_unrecorded purpose=create node=node7 pod=pod9 gpu={U[1]} ")
     assert f"gpu_clock_action=rgc_failed node=node7 pod=pod9 gpu={U[1]} recorded=false" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("app_mem_exit", [None, 137, 124], ids=["no-line", "killed-gnu", "killed-uutils"])
+async def test_the_validation_check_keeps_mains_rule_an_unanswered_application_or_memory_reset_does_not_fail_it(
+    app_mem_exit,
+):
+    """Review (lio#2499): the clock-lock check judges a recorded GPU by its -rgc alone, as on main: an -rgc that
+    succeeded resets it and drops its record whatever -rac/-rmc answered."""
+    host, redis = FakeHost(rgc_exit=0, app_mem_exit=app_mem_exit), FakeRedis()
+    redis.store[f"gpu_clock_lock:{U[0]}"] = json.dumps({"pod_id": "old"})
+    assert await reset_leftover_clock_locks(host, redis, [U[0], U[1]]) == []
+    assert f"gpu_clock_lock:{U[0]}" not in redis.store
+    host.rgc_exit = 1  # an answered -rgc failure still fails it
+    redis.store[f"gpu_clock_lock:{U[0]}"] = json.dumps({"pod_id": "old"})
+    assert await reset_leftover_clock_locks(host, redis, [U[0], U[1]]) == [U[0], U[1]]
 
 
 @pytest.mark.asyncio
@@ -795,7 +819,7 @@ async def test_a_partial_answer_counts_its_lines_whatever_the_calls_exit_code(ca
         return await fake_run(cmd, **kw)
 
     host.run = run
-    assert await reset_leftover_clock_locks(host, redis, [U[0], U[1]]) == [U[1]]
+    assert await reset_leftover_clock_locks(host, redis, [U[0], U[1]], purpose="create") == [U[1]]
     assert f"gpu_clock_lock:{U[0]}" not in redis.store
     assert f"gpu_clock_lock:{U[1]}" in redis.store
 

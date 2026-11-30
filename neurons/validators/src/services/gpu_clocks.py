@@ -309,9 +309,10 @@ async def _reset_gpu_clocks(
     }
     _log_reset_outcome(purpose, pod_id, uuids, lines, failures, result)
     # a -rac/-rmc that gave no answer leaves that GPU's application or memory clocks unknown: the GPU fails closed as a
-    # no-answer -rgc does. An answered failure or not-found (exit 6 beside an -rgc exit 0/3/4) stays logged only
+    # no-answer -rgc does. An answered failure or not-found (exit 6 beside an -rgc exit 0/3/4) stays logged only.
+    # The validation check (purpose "check") keeps main's rule, only its -rgc verdict counts there (review lio#2499)
     for (uuid, flag), (outcome, _code) in _app_mem_outcomes(uuids, lines).items():
-        if outcome == "no_answer" and (failures[uuid] is None or failures[uuid] in _NO_CLOCK_CONTROL):
+        if purpose != "check" and outcome == "no_answer" and (failures[uuid] is None or failures[uuid] in _NO_CLOCK_CONTROL):
             failures[uuid] = f"nvidia-smi {flag} gave no answer"
     if forget:
         await _forget(redis, [uuid for uuid, failure in failures.items() if failure is None])
