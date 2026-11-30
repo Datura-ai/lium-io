@@ -2162,3 +2162,23 @@ async def test_a_create_refused_by_the_rental_egress_read_has_changed_nothing_on
     svc.clean_existing_containers.assert_not_awaited()
     assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_create_refused_because_the_rental_network_moved_leaves_the_running_pod_alone(svc, monkeypatch):
+    # stand check 2544-14: refused before any container was created, so nothing under the pod's name is ours
+    from services.rental_docker_sdk import RentalNetworkChangedAfterRead
+
+    payload = _payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    svc._run_rental_docker_create_with_port_retry.side_effect = RentalNetworkChangedAfterRead("moved")
+    cleanup = AsyncMock(return_value=False)
+    monkeypatch.setattr(svc, "cleanup_failed_container_creation", cleanup)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "docker_run"
+    assert cleanup.await_args.kwargs["keep_container"] is True and cleanup.await_args.kwargs["container_id"] is None
+    name = _pod_name(payload)
+    assert [c for c in ssh.commands if name in c and any(v in c for v in ("rm -f", "stop", "kill"))] == []

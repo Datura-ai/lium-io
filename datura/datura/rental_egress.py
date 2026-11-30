@@ -172,17 +172,15 @@ _NEED_DOCKER_USER = (
 )
 # Targets a DOCKER-USER rule ahead of our jump may have without letting link-local traffic past it.
 _NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG")
-_LETS_THROUGH = " && ".join(f't != "{name}"' for name in _NOT_LETTING_THROUGH)
-# The chain in force: the first of our two that DOCKER-USER jumps to unconditionally, and only when no rule ahead of
-# that jump can let traffic through first (ACCEPT, RETURN, a jump elsewhere); empty otherwise, so a shadowed set
-# reads as missing and the next apply puts its jump back on top.
+# The chain in force: the first of our two that DOCKER-USER jumps to unconditionally, whatever is ahead of it. The swap
+# keeps that jump until the other chain is ready; the read decides, per bridge, whether a rule ahead lets traffic past.
 _ACTIVE_CHAIN = (
     'RULES=$($IPT -S DOCKER-USER) || { echo "DOCKER-USER not readable" >&2; exit 4; }; '
-    "ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" { "
-    f'if (NF == 4 && $3 == "-j" && ($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}")) {{ print $4; exit }} '
-    't = ""; for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") t = $(i + 1); '
-    f"if (t != \"\" && {_LETS_THROUGH}) exit }}')"
+    "ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && NF == 4 && $3 == \"-j\" && "
+    f'($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}") {{ print $4; exit }}\')'
 )
+# between the DOCKER-USER listing and the chain's in the read's output
+_CHAIN_MARK = "# chain in force"
 PROTOCOLS = ("tcp", "udp")
 
 
@@ -270,7 +268,17 @@ def _helper(script: str, *, locked: bool = True) -> str:
 
 def link_local_read_script() -> str:
     """Print the rules of the chain in force (nothing when DOCKER-USER jumps to neither of ours). Reads only."""
-    return "; ".join([_BACKEND_PROBE, _NEED_DOCKER_USER, _ACTIVE_CHAIN, '[ -n "$ACTIVE" ] || exit 0', "$IPT -S $ACTIVE || exit 4"])
+    return "; ".join(
+        [
+            _BACKEND_PROBE,
+            _NEED_DOCKER_USER,
+            _ACTIVE_CHAIN,
+            '[ -n "$ACTIVE" ] || exit 0',
+            "printf '%s\\n' \"$RULES\"",
+            f"echo '{_CHAIN_MARK}'",
+            "$IPT -S $ACTIVE || exit 4",
+        ]
+    )
 
 
 def _chunks(tokens: list[str]) -> frozenset[str] | None:
@@ -299,12 +307,37 @@ def _target(tokens: list[str]) -> str | None:
     return None
 
 
+def _lets_through_from(tokens: list[str], bridge: str) -> bool:
+    """Whether a DOCKER-USER rule ahead of our jump can let traffic coming in on ``bridge`` past it: any rule that
+    jumps elsewhere, unless it only matches another in-interface (``-i``, ``+`` a prefix as iptables reads it)."""
+    if _target(tokens) in (None, *_NOT_LETTING_THROUGH):
+        return False
+    for i, token in enumerate(tokens[:-1]):
+        if token == "-i" and (i == 0 or tokens[i - 1] != "!"):
+            iface = tokens[i + 1]
+            return bridge.startswith(iface[:-1]) if iface.endswith("+") else bridge == iface
+    return True
+
+
 def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
     """The bridges of ``bridges`` whose drop the chain in force lacks (``iptables -S`` output, either rule order).
     A rule with any extra condition is not counted: it would drop less than the set's. Nothing after a rule that is
-    not a DROP is counted either: an ACCEPT or RETURN ahead of a drop lets the traffic past it."""
+    not a DROP is counted either: an ACCEPT or RETURN ahead of a drop lets the traffic past it. With the read's
+    DOCKER-USER listing ahead of the chain's, a bridge whose traffic a rule ahead of our jump can let through is
+    missing too."""
+    ahead: list[list[str]] = []
+    listing, mark, chain = (read_stdout or "").partition(_CHAIN_MARK)
+    if not mark:
+        listing, chain = "", listing
+    for line in listing.splitlines():
+        tokens = line.split()
+        if tokens[:2] != ["-A", "DOCKER-USER"]:
+            continue
+        if len(tokens) == 4 and tokens[2] == "-j" and tokens[3] in CHAINS:
+            break
+        ahead.append(tokens[2:])
     present = set()
-    for line in (read_stdout or "").splitlines():
+    for line in chain.splitlines():
         tokens = line.split()
         if len(tokens) > 2 and tokens[0] == "-A":
             if _target(tokens) != "DROP":
@@ -316,6 +349,7 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
         bridge
         for bridge in bridges
         if any(_chunks(drop_rule(bridge, proto).split()) not in present for proto in PROTOCOLS)
+        or any(_lets_through_from(rule, bridge) for rule in ahead)
     ]
 
 

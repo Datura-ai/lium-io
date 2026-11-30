@@ -264,7 +264,7 @@ class Advertised:
 
     capabilities: set[str]
     local_verify_port: int | None
-    # True only when /version answered with a capability list; False when it could not be read at all
+    # True when /version answered 200 with a JSON body (a list or none); False when it could not be read at all
     answered: bool = False
 
 
@@ -361,7 +361,8 @@ class LocalVerifyClient:
             return nothing
         caps = body.get("capabilities") if isinstance(body, dict) else None
         if not isinstance(caps, list):
-            return nothing
+            # a 200 the executor answered in full, with no capability list: an image that has none (a downgrade)
+            return Advertised(capabilities=set(), local_verify_port=None, answered=True)
         # A closed-size set: the event that lists them is a log sink, not a place for a novel.
         return Advertised(
             capabilities={

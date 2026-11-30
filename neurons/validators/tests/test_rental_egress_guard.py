@@ -719,6 +719,34 @@ def test_a_swap_killed_after_any_mutation_is_recovered_without_flushing_the_prot
     assert rules == new_rules
 
 
+@pytest.mark.parametrize("ahead", ["ACCEPT -i eth9", "ACCEPT"])
+@pytest.mark.parametrize("die_after", range(1, 9))
+def test_a_swap_behind_a_rule_ahead_of_our_jump_never_leaves_the_host_without_one(tmp_path, ahead, die_after):
+    """stand check 2544-15: a rule ahead of the jump in force (scoped to another interface, or not) does not make the
+    apply take that jump out before the other chain is ready: after any mutation one of our jumps is still there."""
+    bin_dir, state = tmp_path / "bin", tmp_path / "state"
+    bin_dir.mkdir()
+    state.mkdir()
+    for name in ("iptables-nft", "iptables-legacy"):
+        (bin_dir / name).write_text(_IPTABLES_STUB)
+        (bin_dir / name).chmod(0o755)
+    a, _b = CHAINS
+    rules = [f"-i br-bbbbbbbbbbbb -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+    (state / "DOCKER-USER").write_text(f"{ahead}\n{a}\nRETURN\n")
+    (state / a).write_text("".join(f"{r}\n" for r in rules))
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state)}
+    script = link_local_drop_script("br-bbbbbbbbbbbb", [])
+
+    killable = f'echo $$ > "$STATE/run_pid"; {script}'
+    subprocess.run(["sh", "-c", killable], env={**env, "DIE_AFTER": str(die_after)}, capture_output=True)
+
+    assert _jumps_and_rules(state)  # still protected after the kill
+    assert not (state / "FLUSHED_ACTIVE").exists()
+    subprocess.run(["sh", "-c", script], env=env, check=True)
+    [(_, in_force)] = _jumps_and_rules(state)
+    assert in_force == rules and (state / "DOCKER-USER").read_text().split("\n")[0] in CHAINS  # back on top
+
+
 def test_a_failed_read_of_docker_user_changes_nothing(tmp_path):
     bin_dir, state = tmp_path / "bin", tmp_path / "state"
     bin_dir.mkdir()
@@ -1051,7 +1079,14 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
     for _ in range(2):  # the first apply and a swap to the other chain
         apply()
         assert read() == []
-    for ahead, missing in (("ACCEPT", bridges), ("DROP", [])):
+    # a rule matching only another in-interface leaves every bridge protected; one on a bridge's own leaves it open
+    for ahead, missing in (
+        ("ACCEPT", bridges),
+        ("DROP", []),
+        ("ACCEPT -i eth9", []),
+        ("ACCEPT -i docker+", ["docker0"]),
+        ("ACCEPT ! -i eth9", bridges),
+    ):
         (state / "DOCKER-USER").write_text(f"{ahead}\n" + (state / "DOCKER-USER").read_text())
         assert read() == missing
         apply()  # our jump goes back on top

@@ -550,6 +550,48 @@ def empty_intent() -> dict:
     )
 
 
+@pytest.mark.parametrize("body", [b'{"version": "1.2.3"}', b"[]", b'"ok"', b'{"capabilities": "x"}'])
+@pytest.mark.asyncio
+async def test_a_version_answered_without_a_capability_list_is_an_answer_without_any(keypair, body):
+    # stand checks 2544-03/04: an older image's 200 is a downgrade answer, so a remembered capability is dropped
+    from types import SimpleNamespace
+
+    from services import local_verify_client
+    from services.local_verify_client import applies_rental_egress
+
+    class _Content:
+        async def iter_chunked(self, _n):
+            yield body
+
+    class _Get:
+        async def __aenter__(self):
+            return SimpleNamespace(status=200, content=_Content())
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def get(self, *_a, **_k):
+            return _Get()
+
+    client = LocalVerifyClient(keypair, timeout_s=5, connect_timeout_s=2, session_factory=lambda **_k: _Session())
+    executor = SimpleNamespace(uuid="e1", address="203.0.113.7", port=8080)
+    key = ("e1", "203.0.113.7", 8080)
+    local_verify_client._APPLIES_RENTAL_EGRESS.add(key)
+    try:
+        assert await client.advertised(executor) == Advertised(set(), None, answered=True)
+        assert await applies_rental_egress(client, executor) is False
+        assert key not in local_verify_client._APPLIES_RENTAL_EGRESS
+    finally:
+        local_verify_client._APPLIES_RENTAL_EGRESS.discard(key)
+
+
 @pytest.mark.asyncio
 async def test_client_against_the_fake_executor(keypair, short_local_verify_timeouts):
     async with FakeExecutor(keypair) as executor:

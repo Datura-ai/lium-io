@@ -230,6 +230,7 @@ from services.rental_docker_sdk import (
     ContainerStateSnapshot,
     docker_size,
     ContainerUlimit,
+    RentalNetworkChangedAfterRead,
     DeviceMount,
     DriverVolumeMount,
     PortBinding,
@@ -12349,7 +12350,10 @@ class DockerService:
                         remove_volume=created_local_volume,
                         container_id=container_id,
                         pod_id=payload.pod_id,
-                        keep_container=isinstance(docker_run_error, _SameNameContainerKept),
+                        # the pod already running, or (a network moved off the bridge read) no container created
+                        keep_container=isinstance(
+                            docker_run_error, (_SameNameContainerKept, RentalNetworkChangedAfterRead)
+                        ),
                     )
                     container_vanished = container_created and container_missing
                     # DAH-2211: inline cleanup of custom-build artifacts on docker_run failure; named by pod, so
