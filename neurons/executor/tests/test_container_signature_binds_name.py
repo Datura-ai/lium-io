@@ -53,9 +53,26 @@ def test_a_signature_for_one_container_is_refused_for_another(validator_keypair)
     assert refused.value.status_code == 401
 
 
-def test_the_legacy_signature_alone_is_refused(validator_keypair):
-    # the old message has no container name, so it is never enough on its own
+def test_the_legacy_signature_alone_is_accepted_during_the_transition(validator_keypair):
+    # the backend in production sends only the legacy form until its bound form is deployed
     payload = _payload(validator_keypair, None, int(time.time()))
+
+    asyncio.run(auth.verify_container_signature("container_a", payload))
+
+
+def test_the_legacy_signature_alone_is_refused_once_the_transition_ends(validator_keypair, monkeypatch):
+    monkeypatch.setattr(auth, "ACCEPT_UNBOUND_SIGNATURES", False)
+    payload = _payload(validator_keypair, None, int(time.time()))
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(auth.verify_container_signature("container_a", payload))
+
+    assert refused.value.status_code == 401
+
+
+def test_a_forged_legacy_signature_is_refused_during_the_transition(validator_keypair):
+    payload = _payload(validator_keypair, None, int(time.time()))
+    payload.signature = Keypair.create_from_uri("//NotAValidator").sign(b"x").hex()
 
     with pytest.raises(HTTPException) as refused:
         asyncio.run(auth.verify_container_signature("container_a", payload))
