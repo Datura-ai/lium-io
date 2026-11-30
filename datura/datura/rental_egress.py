@@ -696,12 +696,17 @@ async def apply_rules(
     return guarded, error
 
 
-async def verify_rules(run: Runner, bridges: list[str] | None = None) -> tuple[dict | None, str | None]:
+async def verify_rules(
+    run: Runner, bridges: list[str] | None = None, required_network_id: str | None = None
+) -> tuple[dict | None, str | None]:
     """Read the rules back without changing anything: ({bridge, legacy_bridges, missing}, None) once read, (None, None)
     when there is nothing to guard, (None, error) when the rules could not be read (no DOCKER-USER chain included).
-    ``bridges`` names the bridges to read and skips the inventory."""
+    ``bridges`` names the bridges to read and skips the inventory. ``required_network_id`` (a pod's own bridge, read
+    back before its start) is inventoried whatever its labels, and is an error when it resolves to no bridge."""
     if bridges is None:
-        bridge, legacy, _ = await inventory(run)
+        bridge, legacy, required_missing = await inventory(run, required_network_id)
+        if required_missing:
+            return None, f"the pod's bridge {required_network_id[:12]} is not a rental bridge on the host"
         if bridge is None and not legacy:
             return None, None
         bridges = list(dict.fromkeys(([bridge] if bridge else []) + legacy))

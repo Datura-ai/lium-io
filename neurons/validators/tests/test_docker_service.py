@@ -13136,6 +13136,44 @@ async def test_a_reboot_the_guard_refused_holds_the_node_where_it_refused(docker
 
 @pytest.mark.real_egress_guard
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_error", [None, "rental egress rules missing on br-pod"])
+async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_back(docker_service, monkeypatch, read_error):
+    # DAH-6855: the executor writes the rules, the new bridge included; the validator writes none before the start
+    events = []
+
+    async def validator_apply(ssh, attempts=None, required_network_id=None):
+        events.append(("validator_apply", required_network_id))
+        return {}, None
+
+    async def read_back(ssh, required_network_id):
+        events.append(("read_back", required_network_id))
+        return {}, read_error
+
+    async def executor_apply():
+        events.append(("executor_apply",))
+        return False  # its answer is not trusted: the read-back decides
+
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", validator_apply)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.read_back_rental_egress", read_back)
+    client = Mock(ensure_network=AsyncMock(return_value="guarded-id"))
+    guard = docker_service._guard_pod_network_before_start(
+        docker_client=client,
+        ssh_client=Mock(),
+        network=rental_network_for("pod_a"),
+        default_extra={},
+        executor_apply=executor_apply,
+    )
+
+    if read_error is None:
+        assert await guard == "guarded-id"
+    else:
+        with pytest.raises(docker_service_module.RentalEgressGuardRefused):
+            await guard
+    assert events == [("executor_apply",), ("read_back", "guarded-id")]
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
 async def test_a_bridge_reservation_that_stalls_is_the_guards_refusal(docker_service, monkeypatch):
     # gateway review at 98b4318: one deadline covers the whole guard, the reservation included, so a stall there is
     # a guard refusal the edit's undo records, not its own outer timeout

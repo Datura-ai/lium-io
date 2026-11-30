@@ -2201,3 +2201,27 @@ def test_the_shared_helper_image_is_the_validators():
 
     assert rental_egress.ALPINE_HELPER_IMAGE == ALPINE_HELPER_IMAGE
     assert rental_egress.NON_ROOT_HELPER.endswith(f" {ALPINE_HELPER_IMAGE}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read, expected",
+    [
+        (({"bridge": "br-t", "legacy_bridges": ["br-pod"], "missing": []}, None), None),
+        (({"bridge": "br-t", "legacy_bridges": ["br-pod"], "missing": ["br-pod"]}, None), "rental egress rules missing on br-pod"),
+        ((None, None), "the pod's bridge pod-network- is not in the read rules"),
+        ((None, "DOCKER-USER chain not found"), "DOCKER-USER chain not found"),
+    ],
+)
+async def test_the_pre_start_read_back_passes_only_a_full_read_naming_the_pods_bridge(monkeypatch, read, expected):
+    # DAH-6855: on an executor that writes its own rules the validator reads them back before a pod starts, never writes
+    seen = {}
+
+    async def verify_rules(run, bridges=None, required_network_id=None):
+        seen["required"] = required_network_id
+        return read
+
+    monkeypatch.setattr(rental_egress, "verify_rules", verify_rules)
+    _, error = await rental_egress_guard.read_back_rental_egress(SimpleNamespace(), "pod-network-id")
+    assert error == expected
+    assert seen["required"] == "pod-network-id"

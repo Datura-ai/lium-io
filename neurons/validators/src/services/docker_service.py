@@ -3098,21 +3098,24 @@ async def require_rental_egress_rules(
     executor_info: ExecutorSSHInfo,
     keypair,
     miner_hotkey: str,
-) -> None:
+) -> Callable[[], Awaitable[bool]] | None:
     """DAH-6855: no rental is placed on a host whose rental bridges lack the rental egress rules. On an executor that
     writes the rules itself, the create has the executor write them now (synchronously) and reads them back once for
     every rental bridge the host has (the template, every pod's own, a legacy pod's): a read that finds any missing
     refuses the create before anything on the node changes. A read that cannot run proceeds (fail-open, as the guard),
     and an older executor's rules are written by the validator's guard as before. The pod's own bridge is made and
-    guarded right before its start (``_guard_pod_network_before_start``), which binds the container to it by ID."""
+    guarded right before its start (``_guard_pod_network_before_start``), which binds the container to it by ID.
+    Returns the executor's own apply when it writes the rules, for that pre-start guard to call then read back (the
+    validator writes no rule there); None for an older executor, whose rules the guard writes."""
     client = LocalVerifyClient(
         keypair,
         timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
     if not await applies_rental_egress(client, executor_info):
-        return
-    await client.apply_rental_egress(executor_info, miner_hotkey)
+        return None
+    executor_apply = partial(client.apply_rental_egress, executor_info, miner_hotkey)
+    await executor_apply()
 
     async def run(command: str):
         # its own connection under one deadline for dial, command and close, aborted when it fires: an unanswered
@@ -3123,9 +3126,10 @@ async def require_rental_egress_rules(
         found, error = await verify_rules(run)
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
-        return
+        return executor_apply
     if error is None and found is not None and found["missing"]:
         raise _RentalEgressRulesMissing("the node's rental network isolation is not in place")
+    return executor_apply
 
 
 def _refuse_start_after_delete(payload: ContainerCreateRequest) -> None:
@@ -4380,6 +4384,7 @@ class DockerService:
         flatten_beside_other_create: Callable[[], bool] | None = None,
         pod_id: str | None = None,
         connect_own_ssh: Callable[[], Any] | None = None,
+        executor_apply: Callable[[], Awaitable[bool]] | None = None,
     ) -> str | None:
         """`_run_rental_docker_create_attempts`, then the release of the flattened copy's lease (when a
         flatten ran) however the create ended: success (the container now keeps the copy), failure or
@@ -4407,6 +4412,7 @@ class DockerService:
                     flatten_lease=flatten_lease,
                     pod_id=pod_id,
                     bridge_hold=bridge_hold,
+                    executor_apply=executor_apply,
                 )
             return container_id
         finally:
@@ -4438,6 +4444,7 @@ class DockerService:
         executor_uuid: str | None = None,
         hold: _PodBridgeHold | None = None,
         deadline: float | None = None,
+        executor_apply: Callable[[], Awaitable[bool]] | None = None,
     ) -> str | None:
         """The pod's own bridge exists and is in the host's link-local egress drop before the pod starts (DAH-6737),
         under the same host lock as the periodic guard. Fail closed: a bridge the drop could not be confirmed on is
@@ -4449,10 +4456,14 @@ class DockerService:
         validator process's reaper removes it until the hold's release; a hold with a connection of its own runs the
         whole guard on one it opens, aborted when the guard's deadline fires, so a stalled command never keeps the
         session the caller's next commands need (MaxSessions=1). ``deadline`` (event loop time): the caller's own, which
-        the guard ends before, so a stall in it is the guard's refusal, never the caller's timeout."""
+        the guard ends before, so a stall in it is the guard's refusal, never the caller's timeout. ``executor_apply``
+        (DAH-6855, a create on an executor that writes its own rules): the executor writes them, covering the new bridge,
+        and the validator only reads them back, the same fail-closed way; restart and an edit's undo have no executor
+        keypair and keep the validator's own apply."""
         from services.rental_docker_sdk import pools_exhausted
         from services.task.checks.rental_egress_guard import (
             apply_rental_egress_guard,
+            read_back_rental_egress,
             read_host_ipv4_networks,
             reserve_pod_bridge,
         )
@@ -4466,6 +4477,11 @@ class DockerService:
                 if not pools_exhausted(exc):
                     raise
                 ensured = await docker_client.ensure_network(network, await read_host_ipv4_networks(ssh))
+            if executor_apply is not None:
+                # its answer is not trusted: the read-back below decides
+                await executor_apply()
+                _, failed = await read_back_rental_egress(ssh, ensured)
+                return ensured, failed
             # the pod's bridge is required in the applied rules, whatever the host's labels say
             _, failed = await apply_rental_egress_guard(ssh, attempts=None, required_network_id=ensured)
             return ensured, failed
@@ -4525,6 +4541,7 @@ class DockerService:
         flatten_lease: list[str],
         pod_id: str | None = None,
         bridge_hold: _PodBridgeHold | None = None,
+        executor_apply: Callable[[], Awaitable[bool]] | None = None,
     ) -> str | None:
         """`docker run` through the SDK with the same-command retry on known Docker races.
 
@@ -4567,6 +4584,7 @@ class DockerService:
                 network=run_spec.network,
                 default_extra=default_extra,
                 hold=bridge_hold,
+                executor_apply=executor_apply,
             )
         # after the guard: its own time never uses up the port retries' budget
         deadline = time.monotonic() + _PORT_ALLOCATED_RETRY_BUDGET_SEC
@@ -11486,7 +11504,7 @@ class DockerService:
                 current_step = "rental_egress"
                 if synthetic_probe:
                     _PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)
-                await require_rental_egress_rules(
+                executor_apply = await require_rental_egress_rules(
                     partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
                     executor_info,
                     keypair,
@@ -12546,6 +12564,7 @@ class DockerService:
                             spare_port_pairs=_spare_port_pairs(payload.available_ports, port_maps),
                             pod_id=payload.pod_id,
                             connect_own_ssh=connect_own_ssh,
+                            executor_apply=executor_apply,
                             # a filler removes no probe, so it has no live re-removal to run on a bind refusal
                             remove_port_checks_listed_live=(
                                 None

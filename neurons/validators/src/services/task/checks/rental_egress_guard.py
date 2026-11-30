@@ -302,6 +302,17 @@ async def apply_rental_egress_guard(
     return await apply_rules(_ssh_runner(ssh), attempts=attempts, required_network_id=required_network_id)
 
 
+async def read_back_rental_egress(ssh, required_network_id: str) -> tuple[dict | None, str | None]:
+    """DAH-6855: the pre-start check on an executor that writes its own rules: nothing is written, the rules are read
+    back. (what was read, error): an error unless the pod's bridge resolved and no rental bridge lacks its rules."""
+    found, error = await rental_egress.verify_rules(_ssh_runner(ssh), required_network_id=required_network_id)
+    if error is None and found is None:
+        error = f"the pod's bridge {required_network_id[:12]} is not in the read rules"
+    if error is None and found["missing"]:
+        error = f"rental egress rules missing on {', '.join(found['missing'])}"
+    return found, error
+
+
 # a reservation its holder stopped renewing (its validator process restarted) expires after this, so its bridge is
 # reaped once no container references it; a live holder renews it every BRIDGE_RESERVATION_RENEW_SECONDS
 BRIDGE_RESERVATION_TTL_MINUTES = 10
