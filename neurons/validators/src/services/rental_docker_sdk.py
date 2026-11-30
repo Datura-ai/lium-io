@@ -2218,6 +2218,7 @@ def parse_host_ipv4_networks(ip_route_output: str) -> list[str]:
     networks = []
     for line in ip_route_output.splitlines():
         tokens = line.split()
+        unicast = not tokens or tokens[0] not in _ROUTE_TYPES or tokens[0] == "unicast"
         # a resolver reached through the gateway has no route of its own; a bridge over it would take the host's DNS
         if tokens and tokens[0] in _ROUTE_TYPES or tokens[:1] == ["nameserver"]:
             tokens = tokens[1:]
@@ -2225,7 +2226,11 @@ def parse_host_ipv4_networks(ip_route_output: str) -> list[str]:
         gateways = [tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token == "via"]
         for address in ([] if not tokens or tokens[0] == "default" else tokens[:1]) + gateways:
             with suppress(ValueError):
-                networks.append(str(ipaddress.ip_network(address, strict=False)))
+                network = ipaddress.ip_network(address, strict=False)
+                # a full-tunnel VPN's 0.0.0.0/1 + 128.0.0.0/1 is a default route: more specific bridges win over it.
+                # A blackhole or unreachable /1 is a deliberate drop and stays avoided
+                if network.prefixlen > 1 or not unicast:
+                    networks.append(str(network))
     return networks
 
 
