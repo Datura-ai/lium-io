@@ -632,6 +632,8 @@ class _RanCheck:
     finished: float
     # False for the run's end on a dead session, which reuses the check's id and took no time of its own
     in_steps: bool = True
+    # made non-fatal because the run ends on a lost session, not held by a live rental
+    relabelled: bool = False
 
 
 def merge_state(current: ContextState, before: ContextState, after: ContextState) -> ContextState:
@@ -698,7 +700,7 @@ _TRANSPORT_REASONS = frozenset(
 
 
 def _not_terminal(ran: _RanCheck) -> _RanCheck:
-    return replace(ran, result=ran.result.model_copy(update={"fatal": False, "halt": False}))
+    return replace(ran, result=ran.result.model_copy(update={"fatal": False, "halt": False}), relabelled=True)
 
 
 _NOT_THE_ACCOUNTS_MACHINE = frozenset(
@@ -981,7 +983,7 @@ class Pipeline:
                 events.append(res.event)
 
                 current_ctx = self._apply(current_ctx, ran, parallel)
-                if _held_by_live_rental(chk, res, current_ctx):
+                if not ran.relabelled and _held_by_live_rental(chk, res, current_ctx):
                     current_ctx = current_ctx.model_copy(
                         update={
                             "state": replace(
