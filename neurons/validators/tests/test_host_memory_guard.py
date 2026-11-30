@@ -121,7 +121,8 @@ def _run_memory_min(
         host.mkdir(exist_ok=True)
         for d in path.split(":"):
             for f in Path(d).iterdir() if Path(d).is_dir() else ():
-                if f.name not in without and not (host / f.name).exists():
+                # lexists: a dangling link on the host (e.g. grub-ntldr-img) already took the name
+                if f.name not in without and not os.path.lexists(host / f.name):
                     (host / f.name).symlink_to(f.resolve())
         path = str(host)
     env = {**os.environ, "PATH": path}
