@@ -2138,3 +2138,27 @@ async def test_a_probe_that_may_still_hold_the_session_stops_the_edit_before_it_
     assert _docker(ssh.commands, "rename") == []
     assert _docker(ssh.commands, "stop") == []
     svc._bring_up_existing_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [True, False])
+async def test_a_create_refused_by_the_rental_egress_read_has_changed_nothing_on_the_node(svc, monkeypatch, edit):
+    # stand check 2544-10: no filler removed, no edited pod parked before the refusal
+    payload = _edit_payload() if edit else _payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    remove_fillers = AsyncMock()
+    monkeypatch.setattr(svc, "remove_fillers_at_ssh_connect", remove_fillers)
+    monkeypatch.setattr(
+        docker_service,
+        "require_rental_egress_rules",
+        AsyncMock(side_effect=docker_service._RentalEgressRulesMissing("isolation not in place")),
+    )
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+    remove_fillers.assert_not_awaited()
+    svc.clean_existing_containers.assert_not_awaited()
+    assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
+    svc._run_rental_docker_create_with_port_retry.assert_not_awaited()

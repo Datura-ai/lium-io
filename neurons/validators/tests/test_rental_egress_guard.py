@@ -1171,6 +1171,55 @@ async def test_a_run_ended_early_by_a_fatal_check_still_sends_a_confirmed_miss(c
     assert [e["reason_code"] for e in run_availability_errors(ok, events)] == ["RENTAL_EGRESS_RULES_MISSING"]
 
 
+@pytest.mark.parametrize(
+    ("template_name", "published"),
+    [
+        # hidden at once: its own VERIFICATION_FAILED entry, not replaced by the held miss
+        ("GpuFingerprintMessages.UUID_CHANGED", ["VERIFICATION_FAILED"]),
+        # keeps the stored list (None), which the held miss would have replaced
+        ("GpuLossHoldMessages.POD_UNREAD", None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_held_miss_leaves_a_run_whose_own_end_decides_its_publication(
+    context_factory, monkeypatch, template_name, published
+):
+    # stand check 2544-11
+    from unittest.mock import AsyncMock
+
+    from services.task import messages
+    from services.task.availability import run_availability_errors
+    from services.task.pipeline import CheckResult, Pipeline
+
+    holder, attr = template_name.split(".")
+    template = getattr(getattr(messages, holder), attr)
+
+    class _Fatal:
+        check_id = "gpu.fault"
+        fatal = True
+
+        async def run(self, ctx):
+            return CheckResult(
+                passed=False,
+                event=rental_egress_guard.render_message(template, ctx=ctx, check_id=self.check_id, what={}),
+            )
+
+    _capable(monkeypatch)
+    ssh = _ssh(helper_stdout="")
+    state = {"last_run": {}, "missing": {}}
+    in_run, at_completion = RentalEgressGuardCheck(on_completion=False, **state), RentalEgressGuardCheck(**state)
+
+    ok, events, _ = await Pipeline([_RootLogin(), in_run, at_completion], AsyncMock()).run(context_factory(ssh=ssh))
+    assert ok is True and state["missing"]  # confirmed missing
+
+    ok, events, _ = await Pipeline([_RootLogin(), _Fatal(), in_run, at_completion], AsyncMock()).run(
+        context_factory(ssh=ssh)
+    )
+    assert ok is False and events[-1].reason_code == template.reason
+    errors = run_availability_errors(ok, events)
+    assert (None if errors is None else [e["reason_code"] for e in errors]) == published
+
+
 def _executor(events, capable):
     """The executor's /version and its signed apply endpoint, as the create sees them."""
 

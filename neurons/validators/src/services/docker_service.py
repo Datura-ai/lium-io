@@ -11167,6 +11167,21 @@ class DockerService:
                             "refusing to start a split rental sent without a memory limit"
                         )
 
+                # DAH-6855: before anything changes the node (a filler removed, an edited pod parked), so a
+                # refusal here leaves it as it was
+                current_step = "rental_egress"
+                if synthetic_probe:
+                    _PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)
+                rental_bridge = await require_rental_egress_rules(
+                    docker_client,
+                    partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
+                    executor_info,
+                    keypair,
+                    payload.miner_hotkey,
+                    RENTAL_NETWORK_NAME,
+                )
+                _PROBE_CREATES_IN_RENTAL_EGRESS.discard(payload.pod_id)
+
                 # No logout counterpart below: the SDK login is a POST /auth to the executor's
                 # Docker daemon and the credential stays in this validator's client, so nothing is
                 # written to the executor's ~/.docker/config.json for a `docker logout` to clear.
@@ -12192,18 +12207,6 @@ class DockerService:
                     # without leaving its new volume or build artifacts behind
                     current_step = "gpu_clock_reset"
                     await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
-                    current_step = "rental_egress"
-                    if synthetic_probe:
-                        _PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)
-                    rental_bridge = await require_rental_egress_rules(
-                        docker_client,
-                        partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
-                        executor_info,
-                        keypair,
-                        payload.miner_hotkey,
-                        run_spec.network,
-                    )
-                    _PROBE_CREATES_IN_RENTAL_EGRESS.discard(payload.pod_id)
                     if rental_bridge is not None:
                         run_spec = dataclasses.replace(run_spec, rental_bridge=rental_bridge)
                     current_step = "docker_run"

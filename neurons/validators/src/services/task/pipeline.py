@@ -27,7 +27,7 @@ from services.inspector_validation_service import InspectorValidationService
 from services.container_cleanup import ContainerCleanup
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodContainerState
-from .availability import REASONS_THAT_HIDE_AT_ONCE, AvailabilityErrorCode
+from .availability import REASONS_THAT_HIDE_AT_ONCE, REASONS_THAT_KEEP_STORED, AvailabilityErrorCode
 from .messages import (
     LoginUserMessages,
     NodeAccountMessages,
@@ -687,6 +687,13 @@ _TRANSPORT_REASONS = frozenset(
 )
 
 
+def _ending_decides_publication(passed: bool, events: list[ValidationEvent]) -> bool:
+    """A failed run ended by a reason that hides the node at once or keeps the stored list: its publication."""
+    return (
+        not passed and bool(events) and events[-1].reason_code in REASONS_THAT_HIDE_AT_ONCE | REASONS_THAT_KEEP_STORED
+    )
+
+
 def _not_terminal(ran: _RanCheck) -> _RanCheck:
     return replace(ran, result=ran.result.model_copy(update={"fatal": False, "halt": False}))
 
@@ -906,8 +913,13 @@ class Pipeline:
             # reported, but not one of the run's events: the verdict and its publication read the last of those
             await self.sink.emit(res.event)
             # except an availability error it holds (a confirmed miss a run that ended early never re-read): the run
-            # sends it too, ahead of the last event, so the node stays hidden and the verdict is unchanged
-            if res.event.is_availability_error and all(e.reason_code != res.event.reason_code for e in events):
+            # sends it too, ahead of the last event, so the node stays hidden and the verdict is unchanged. A run whose
+            # own end already decides what is published (hidden at once, or the stored list kept) is left as it is.
+            if (
+                res.event.is_availability_error
+                and all(e.reason_code != res.event.reason_code for e in events)
+                and not _ending_decides_publication(passed, events)
+            ):
                 events.insert(max(len(events) - 1, 0), res.event)
         return passed, events, end_ctx
 
