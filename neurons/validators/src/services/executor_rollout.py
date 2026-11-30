@@ -58,7 +58,6 @@ from services.task.messages import (
     TenantEnforcementMessages,
     UploadFilesMessages,
 )
-from services.const import DEFAULT_JOB_OWNER_LIUM
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE, JobResult
 from services.task.result_handler import rental_gpu_count
 
@@ -692,10 +691,8 @@ async def withhold_rental_change_verdicts(
             field = f"{miner_hotkey}:{result.executor_info.uuid}"
             change = None
             if result.carried_for_rental_change:
-                # DAH-7118: a credited cycle counts toward the cap like a withheld one, and is no pass
-                batches = state.get(field, {}).get("batches", [])
-                state[field] = {"batches": list(dict.fromkeys([*batches, result.job_batch_id])), "at": now}
-                writes.hset(RENTAL_CHANGE_STATE_KEY, field, json.dumps(state[field]))
+                # DAH-7118: the carry already counted this cycle toward the cap; a credit is no pass, so nothing resets
+                pass
             elif result.is_successful and not result.carried_for_renter_gpu_reset:
                 if field in state:
                     writes.hdel(RENTAL_CHANGE_STATE_KEY, field)
@@ -948,19 +945,16 @@ def _carried_row(
     )
 
 
-def _only_lium_filler_started(
-    result: JobResult, before: frozenset[str], after: frozenset[str], at_end: RentedExecutorsResponse
-) -> bool:
-    """DAH-7118: the node went from no filler to exactly one filler the backend owns as Lium's, and nothing else
-    changed. A diff proves occupancy changed, not who changed it: only an added, positively Lium filler explains the
-    failure. The node-wide default_job_owner names the newest run only, so it vouches for one added filler, never two.
-    shortcut: 0 -> 1 Lium filler only, until the backend names each Lium filler (DAH-7117)."""
-    added = after - before
-    if not before <= after or len(added) != 1 or not next(iter(added)).startswith("filler:"):
+def _same_layout_at_start(previous: JobResult, rental_at_start: RentedExecutor | None) -> bool:
+    """DAH-7118 point 3: the pass was scored on the node's cycle-start layout: the same rental pods holding the same
+    known GPU count, or no rental."""
+    at_start = rental_pod_ids(rental_at_start)
+    if at_start is None or previous.rental_pod_ids is None or at_start != frozenset(previous.rental_pod_ids):
         return False
-    if any(entry.startswith("filler:") for entry in before):
-        return False
-    return at_end.get_default_job_owner(str(result.executor_info.uuid)) == DEFAULT_JOB_OWNER_LIUM
+    if not at_start:
+        return not previous.is_rented
+    count = rental_gpu_count(rental_at_start)
+    return previous.is_rented and count is not None and count == previous.rented_gpu_count
 
 
 async def carry_rental_change_passes(
@@ -974,14 +968,14 @@ async def carry_rental_change_passes(
     *,
     job_block: int,
 ) -> list[tuple[str, JobResult, dict]]:
-    """DAH-7118: a failure `withhold_rental_change_verdicts` would withhold, on a node whose only change during the
-    cycle was a Lium filler starting, takes the node's pass of the cycle right before (rented: the vouched Redis copy;
-    idle: `_take_idle_pass`), in place, before duplicates and GPU counts are settled. Lium started the filler; the
-    provider does not lose the cycle for it. A rollout or session-lost hold comes first, and the rental-change cap
-    still applies (a credit counts toward it). The pass must be a real one (not a carry), with the same rental state
-    (`rental_state_unchanged`), used once: the credited row is never kept or vouched for again. Anything else is
-    withheld as before. RENTAL_CHANGE_CARRY_ENABLED off: consumes nothing and returns the rows it would credit, for
-    `log_would_credit` to score once the cycle is scored."""
+    """DAH-7118: every failure `withhold_rental_change_verdicts` would withhold (its reasons and exceptions; a rollout
+    or session-lost hold comes first) takes the node's real pass of the cycle right before (rented: the vouched Redis
+    copy; idle: `_take_idle_pass`), in place, before duplicates and GPU counts are settled. The pass must be one this
+    process scored itself (a validator restart waits for a new one), never a carry, on this cycle's start layout, and
+    is used once. The credited row is scored with this cycle's pay flags and end layout (a busy GPU count nobody
+    knows: no credit). The cycle counts toward the rental-change cap once, written before the swap: cap reached or
+    write failed, the original verdict stands. RENTAL_CHANGE_CARRY_ENABLED off: consumes and writes nothing and
+    returns the rows it would credit, for `log_would_credit` to score once the cycle is scored."""
     would_credit: list[tuple[str, JobResult, dict]] = []
     if rented_at_start is None or rented_at_end is None or not has_rental_change_candidates(job_results):
         return would_credit
@@ -999,19 +993,15 @@ async def carry_rental_change_passes(
             if failed.session_lost_in_port_check or rollout_grace_reason(failed, rollout_window, job_block):
                 continue
             change = _rental_change(failed, miner_hotkey, rented_at_start, rented_at_end, published_early)
-            if change is None or not _only_lium_filler_started(failed, *change, rented_at_end):
+            if change is None:
                 continue
             uuid = str(failed.executor_info.uuid)
             field = f"{miner_hotkey}:{failed.executor_info.uuid}"
-            if len(state.get(field, {}).get("batches", [])) >= MAX_RENTAL_CHANGE_WITHHELD_CYCLES:
+            batches = state.get(field, {}).get("batches", [])
+            if failed.job_batch_id not in batches and len(batches) >= MAX_RENTAL_CHANGE_WITHHELD_CYCLES:
                 continue
-            # a carry vouches for a rented pass too: only a node the cycle before really passed is credited
+            # a Redis vouch alone is no proof: only a node this process saw really pass the cycle before is credited
             if (miner_hotkey, failed.executor_info.uuid) not in _passed_last_cycle:
-                continue
-            previous = _take_idle_pass(miner_hotkey, failed, job_block, take=enabled)
-            if previous is None:
-                previous = await _last_scored_result(redis_service, miner_hotkey, failed, job_block, take=enabled)
-            if previous is None:
                 continue
             rental_at_start = rental_owned_by(
                 rented_at_start.executors.get(uuid), miner_hotkey, failed.executor_info.address, failed.executor_info.port
@@ -1019,7 +1009,14 @@ async def carry_rental_change_passes(
             rental_at_end = rental_owned_by(
                 rented_at_end.executors.get(uuid), miner_hotkey, failed.executor_info.address, failed.executor_info.port
             )
-            if not rental_state_unchanged(failed, previous, rental_at_start, rental_at_end):
+            pods_at_end = rental_pod_ids(rental_at_end)
+            rented_gpus_at_end = rental_gpu_count(rental_at_end) if pods_at_end else 0
+            if pods_at_end is None or rented_gpus_at_end is None:
+                continue
+            previous = _take_idle_pass(miner_hotkey, failed, job_block, take=False)
+            if previous is None:
+                previous = await _last_scored_result(redis_service, miner_hotkey, failed, job_block, take=False)
+            if previous is None or not _same_layout_at_start(previous, rental_at_start):
                 continue
             extra = {
                 "miner_hotkey": miner_hotkey,
@@ -1029,6 +1026,7 @@ async def carry_rental_change_passes(
                 "carried_from_job_batch_id": previous.job_batch_id,
                 "carried_score": previous.score,
                 "started": sorted(change[1] - change[0]),
+                "ended": sorted(change[0] - change[1]),
             }
             credited = _carried_row(
                 previous,
@@ -1037,17 +1035,28 @@ async def carry_rental_change_passes(
                 miner_hotkey,
                 miner_coldkeys.get(miner_hotkey),
                 carried_for_rental_change=True,
-                # the end state: a Lium filler runs on the node now; no rented GPU was added
-                default_job_owner=DEFAULT_JOB_OWNER_LIUM,
-                has_lium_filler=True,
                 is_in_maintenance=failed.is_in_maintenance,
-                rented_gpu_count=previous.rented_gpu_count,
+                is_rented=bool(pods_at_end),
+                rental_pod_ids=sorted(pods_at_end),
+                rented_gpu_count=rented_gpus_at_end,
             )
             if not enabled:
                 would_credit.append((miner_hotkey, credited, extra))
                 continue
+            entry = {"batches": list(dict.fromkeys([*batches, failed.job_batch_id])), "at": time.time()}
+            try:
+                await redis_service.write_atomically(
+                    RedisWrites().hset(RENTAL_CHANGE_STATE_KEY, field, json.dumps(entry))
+                )
+            except Exception as exc:
+                logger.warning(_m("Rental-change credit: cap not written; the verdict stands", extra={**extra, "error": str(exc)}))
+                continue
+            state[field] = entry
+            # spent only now: a cycle that could not count the credit keeps its pass for the withhold rule as before
+            if _take_idle_pass(miner_hotkey, failed, job_block) is None:
+                await _last_scored_result(redis_service, miner_hotkey, failed, job_block)
             results[index] = credited
-            logger.info(_m("Score carried: only a Lium filler started on the node during the cycle", extra=extra))
+            logger.info(_m("Score carried: the node's rentals or fillers changed during the cycle", extra=extra))
     return would_credit
 
 

@@ -1,6 +1,8 @@
-"""DAH-7118: a node whose only change during the cycle was a Lium filler starting keeps its last pass instead of
-losing the cycle to the rental-change rule (DAH-6564)."""
+"""DAH-7118: a cycle the rental-change rule (DAH-6564) withholds credits the node's last real pass instead, under the
+ticket's spec of 30 Nov 15:32Z: (1) only what the rule withholds, (3) a real pass of the cycle before on the same
+cycle-start layout, (4) the cap counted once and written before the swap, (5) this cycle's pay flags and layout."""
 
+import json
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
@@ -9,7 +11,9 @@ import pytest
 from core.config import settings
 from core.validator import settle_cycle_results, specs_to_publish
 from incentive import rental_price
+from services import executor_rollout
 from services.executor_rollout import (
+    MAX_RENTAL_CHANGE_WITHHELD_CYCLES,
     RENTAL_CHANGE_STATE_KEY,
     RolloutWindow,
     carry_rental_change_passes,
@@ -76,8 +80,7 @@ async def test_a_lium_filler_started_on_an_idle_node_credits_its_last_pass():
     [credited] = await _carry([_fail(GPU_USAGE)], start, end, service)
 
     assert credited.carried_for_rental_change and credited.is_successful
-    assert (credited.job_batch_id, credited.score, credited.has_lium_filler) == ("batch-1", 1.0, True)
-    assert credited.default_job_owner == "lium"
+    assert (credited.job_batch_id, credited.score) == ("batch-1", 1.0)
     standing, withheld = await withhold_rental_change_verdicts({MINER: [credited]}, start, end, service, set())
     assert (standing, withheld) == ({MINER: [credited]}, [])
     # the credit counts toward the cap
@@ -99,29 +102,138 @@ async def test_a_lium_filler_started_on_a_rented_node_credits_its_vouched_pass()
 @pytest.mark.parametrize(
     ("start", "end"),
     [
-        pytest.param(*_filler_started(owner="miner"), id="default-job"),
+        pytest.param(*_filler_started(owner="miner"), id="provider-filler"),
         pytest.param(*_filler_started(owner=None), id="unknown-owner"),
         pytest.param(_owned(_listed(fillers={NODE: ["filler_a"]}), "lium"), _listed(), id="removal"),
-        pytest.param(*_filler_started(pods={NODE: ["p9"]}), id="pod-change"),
         pytest.param(
             _owned(_listed(fillers={NODE: ["filler_a"]}), "lium"),
             _owned(_listed(fillers={NODE: ["filler_a", "filler_b"]}), "lium"),
             id="mixed",
         ),
-        pytest.param(_listed(), _owned(_listed(pods={NODE: ["p1"]}, fillers={NODE: ["filler_a"]}), "lium"), id="pod-and-filler"),
-        # the node-wide owner names the newest run only: two added fillers may be one provider job and one Lium job
-        pytest.param(_listed(), _owned(_listed(fillers={NODE: ["filler_a", "filler_b"]}), "lium"), id="two-fillers"),
+        pytest.param(_listed(), _owned(_listed(fillers={NODE: ["filler_a", "filler_b"]}), "miner"), id="two-fillers"),
     ],
 )
 @pytest.mark.asyncio
-async def test_anything_but_an_added_lium_filler_is_withheld_as_before(start, end):
+async def test_any_filler_change_the_rule_withholds_is_credited(start, end):
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+
+    [credited] = await _carry([_fail(GPU_USAGE)], start, end, service)
+
+    assert credited.carried_for_rental_change and not credited.is_rented
+
+
+@pytest.mark.asyncio
+async def test_a_failure_the_rule_does_not_withhold_is_not_credited():
     service = _redis_service()
     await _previous_cycle(service, _idle_pass())
     failed = _fail(GPU_USAGE)
 
-    assert await _carry([failed], start, end, service) == [failed]
-    _, withheld = await withhold_rental_change_verdicts({MINER: [failed]}, start, end, service, set())
-    assert [w.result for w in withheld] == [failed]
+    assert await _carry([failed], _listed(), _listed(), service) == [failed]
+
+
+@pytest.mark.asyncio
+async def test_a_pod_that_started_on_an_idle_node_is_credited_on_this_cycles_split():
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+    end = _listed(pods={NODE: ["p1"]}, pod_fields={"gpu_count": 2})
+
+    [credited] = await _carry([_fail(GPU_USAGE)], _listed(), end, service)
+
+    assert credited.carried_for_rental_change
+    assert (credited.is_rented, credited.rental_pod_ids, credited.rented_gpu_count) == (True, ["p1"], 2)
+
+
+@pytest.mark.asyncio
+async def test_a_pod_that_ended_on_a_rented_node_is_credited_as_idle():
+    service = _redis_service()
+    await _previous_cycle(service, _rented_pass())
+    start = _listed(pods={NODE: ["p1"]}, pod_fields={"gpu_count": 8})
+
+    [credited] = await _carry([_fail(GPU_USAGE)], start, _listed(), service)
+
+    assert (credited.is_rented, credited.rental_pod_ids, credited.rented_gpu_count) == (False, [], 0)
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_busy_gpu_count_at_cycle_end_gets_no_credit():
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+    failed = _fail(GPU_USAGE)
+
+    assert await _carry([failed], _listed(), _listed(pods={NODE: ["p1"]}), service) == [failed]
+
+
+@pytest.mark.asyncio
+async def test_the_credit_takes_this_cycles_pay_flags():
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+    failed = _fail(GPU_USAGE, default_job_owner="miner", has_lium_filler=False)
+
+    [credited] = await _carry([failed], *_filler_started(owner="miner"), service)
+
+    assert credited.carried_for_rental_change
+    assert (credited.default_job_owner, credited.has_lium_filler) == ("miner", False)
+
+
+@pytest.mark.asyncio
+async def test_a_pass_on_another_cycle_start_layout_is_not_credited():
+    service = _redis_service()
+    await _previous_cycle(service, _rented_pass())
+    start = _listed(pods={NODE: ["p1"]}, pod_fields={"gpu_count": 4})
+    failed = _fail(GPU_USAGE)
+
+    assert await _carry([failed], start, _listed(), service) == [failed]
+
+
+@pytest.mark.asyncio
+async def test_after_a_validator_restart_a_redis_vouch_alone_is_not_credited(monkeypatch):
+    service = _redis_service()
+    await _previous_cycle(service, _rented_pass())
+    monkeypatch.setattr(executor_rollout, "_passed_last_cycle", set())
+    start = _listed(pods={NODE: ["p1"]}, pod_fields={"gpu_count": 8})
+    failed = _fail(GPU_USAGE)
+
+    assert await _carry([failed], start, _listed(), service) == [failed]
+
+
+@pytest.mark.asyncio
+async def test_the_cap_is_counted_once_by_the_carry_itself():
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+    start, end = _filler_started()
+
+    [credited] = await _carry([_fail(GPU_USAGE)], start, end, service)
+    counted = json.loads((await service.hgetall(RENTAL_CHANGE_STATE_KEY))[f"{MINER}:{NODE}".encode()])
+    await withhold_rental_change_verdicts({MINER: [credited]}, start, end, service, set())
+    recounted = json.loads((await service.hgetall(RENTAL_CHANGE_STATE_KEY))[f"{MINER}:{NODE}".encode()])
+
+    assert counted["batches"] == recounted["batches"] == ["batch-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_reached_cap_leaves_the_verdict_to_the_rule():
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+    full = {"batches": [f"b{i}" for i in range(MAX_RENTAL_CHANGE_WITHHELD_CYCLES)], "at": 0}
+    await service.hset(RENTAL_CHANGE_STATE_KEY, f"{MINER}:{NODE}", json.dumps(full))
+    failed = _fail(GPU_USAGE)
+
+    assert await _carry([failed], *_filler_started(), service) == [failed]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_cap_write_keeps_the_verdict_and_the_pass():
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+    failed = _fail(GPU_USAGE)
+    write = service.write_atomically
+    service.write_atomically = AsyncMock(side_effect=ConnectionError("down"))
+
+    assert await _carry([failed], *_filler_started(), service) == [failed]
+    service.write_atomically = write
+    [credited] = await _carry([_fail(GPU_USAGE)], *_filler_started(), service)
+    assert credited.carried_for_rental_change
 
 
 @pytest.mark.asyncio
