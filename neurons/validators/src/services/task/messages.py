@@ -1090,6 +1090,15 @@ class SysboxLayerResetMessages:
         impact="Proceed; score not changed",
         remediation=OUTDATED.remediation,
     )
+    # the setup script's own "skipped <reason>": the host cannot run it (no systemd, ...), so installing again would
+    # skip again; the reason is in what_we_saw["install"]
+    INSTALL_SKIPPED = MessageTemplate(
+        event="Host boot-time layer reset not installable on this host",
+        reason="SYSBOX_LAYER_RESET_INSTALL_SKIPPED",
+        severity="info",
+        category="env",
+        impact="Proceed; score not changed",
+    )
     REMOVE_PENDING = MessageTemplate(
         event="Host boot-time layer reset to be removed",
         reason="SYSBOX_LAYER_RESET_REMOVE_PENDING",
@@ -1112,7 +1121,9 @@ class SysboxLayerResetMessages:
         impact="Proceed; score not changed",
         remediation=(
             "Run `sudo bash nvidia_docker_sysbox_setup.sh --remove-layer-reset` from lium-io neurons/executor on the "
-            "host: it removes lium-sysbox-layer-reset.service and Docker's drop-in for it, and restarts nothing."
+            "host: it removes lium-sysbox-layer-reset.service and Docker's drop-in for it, and restarts nothing. If it "
+            "reports recovery_needed, a cut-off reset left setuid bits to restore: with Docker stopped, run "
+            "`sudo python3 -I /usr/local/sbin/lium-sysbox-layer-reset --replay-only`, then remove again."
         ),
     )
     UNKNOWN = MessageTemplate(
