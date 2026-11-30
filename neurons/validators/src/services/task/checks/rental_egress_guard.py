@@ -43,7 +43,7 @@ import time
 
 from core.docker_utils import ALPINE_HELPER_IMAGE
 from services.const import LEGACY_LIUM_CONTAINER_NAME
-from services.rental_docker_sdk import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME
+from services.rental_docker_sdk import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME, parse_host_ipv4_networks
 
 from core.utils import _m, get_extra_info
 
@@ -409,6 +409,16 @@ async def reserve_pod_bridge(ssh, network: str, token: str) -> None:
         raise InventoryUnknown(_error(result) or "pod bridge not reserved")
     if left := [line for line in (result.stdout or "").splitlines() if line.startswith("bridge not removed")]:
         logger.warning(_m("Rental egress guard: an ended rental's bridge was not removed", extra={"bridges": left}))
+
+
+async def read_host_ipv4_networks(ssh) -> list[str] | None:
+    """Every IPv4 route of the host's own namespace, all tables; None when unread, which refuses the /28 fallback.
+
+    The SSH session is the executor container's, whose network namespace is its own: only the helper reaches the host's."""
+    result = await ssh.run(_helper("$HOST_NS ip -4 route show table all"), check=False)
+    if result.exit_status != 0:
+        return None
+    return parse_host_ipv4_networks(str(result.stdout or ""))
 
 
 async def release_pod_bridge(ssh, network: str, token: str) -> None:

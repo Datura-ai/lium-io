@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 from docker.errors import APIError, NotFound
 
@@ -8,6 +10,7 @@ from services.rental_docker_sdk import (
     RentalDockerSdkClient,
     parse_host_ipv4_networks,
 )
+from services.task.checks.rental_egress_guard import read_host_ipv4_networks
 
 POD = "lium-rentals-pod_a"
 EXHAUSTED = APIError('400 Client Error: Bad Request ("all predefined address pools have been fully subnetted")')
@@ -98,3 +101,17 @@ def test_host_routes_parse_every_table_and_skip_default():
         "10.0.0.255/32",
         "10.201.0.0/16",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_status, expected", [(0, ["10.200.0.0/16"]), (1, None)])
+async def test_host_routes_are_read_in_the_hosts_network_namespace(exit_status, expected):
+    commands = []
+
+    class Ssh:
+        async def run(self, command, check):
+            commands.append(command)
+            return SimpleNamespace(exit_status=exit_status, stdout="10.200.0.0/16 dev eth1 scope link\n")
+
+    assert await read_host_ipv4_networks(Ssh()) == expected
+    assert "nsenter -t 1 -m -n -r --" in commands[0] and "$HOST_NS ip -4 route show table all" in commands[0]

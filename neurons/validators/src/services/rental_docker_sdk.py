@@ -2203,14 +2203,6 @@ def parse_host_ipv4_networks(ip_route_output: str) -> list[str]:
     return networks
 
 
-async def read_host_ipv4_networks(ssh) -> list[str] | None:
-    """Every IPv4 route on the host, all tables; None when they cannot be read, which refuses the /28 fallback."""
-    result = await ssh.run("ip -4 route show table all", check=False)
-    if result.exit_status != 0:
-        return None
-    return parse_host_ipv4_networks(str(result.stdout or ""))
-
-
 def _require_icc_off(name: str, network: dict) -> None:
     options = network.get("Options") or {}
     if network.get("Driver") == "bridge" and options.get(RENTAL_NETWORK_ICC_OPTION) == "false":

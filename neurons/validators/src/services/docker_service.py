@@ -4389,8 +4389,12 @@ class DockerService:
         whole guard on one it opens, aborted when the guard's deadline fires, so a stalled command never keeps the
         session the caller's next commands need (MaxSessions=1). ``deadline`` (event loop time): the caller's own, which
         the guard ends before, so a stall in it is the guard's refusal, never the caller's timeout."""
-        from services.rental_docker_sdk import pools_exhausted, read_host_ipv4_networks
-        from services.task.checks.rental_egress_guard import apply_rental_egress_guard, reserve_pod_bridge
+        from services.rental_docker_sdk import pools_exhausted
+        from services.task.checks.rental_egress_guard import (
+            apply_rental_egress_guard,
+            read_host_ipv4_networks,
+            reserve_pod_bridge,
+        )
 
         async def _ensure_and_apply(ssh) -> tuple[str, str | None]:
             if hold is not None:
