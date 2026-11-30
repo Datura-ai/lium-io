@@ -1090,6 +1090,15 @@ class SysboxLayerResetMessages:
         impact="Proceed; score not changed",
         remediation=OUTDATED.remediation,
     )
+    # the setup script's own "skipped <reason>": the host cannot run it (no systemd, ...), so installing again would
+    # skip again; the reason is in what_we_saw["install"]
+    INSTALL_SKIPPED = MessageTemplate(
+        event="Host boot-time layer reset not installable on this host",
+        reason="SYSBOX_LAYER_RESET_INSTALL_SKIPPED",
+        severity="info",
+        category="env",
+        impact="Proceed; score not changed",
+    )
     REMOVE_PENDING = MessageTemplate(
         event="Host boot-time layer reset to be removed",
         reason="SYSBOX_LAYER_RESET_REMOVE_PENDING",
