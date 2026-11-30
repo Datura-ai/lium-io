@@ -412,10 +412,15 @@ async def reserve_pod_bridge(ssh, network: str, token: str) -> None:
 
 
 async def read_host_ipv4_networks(ssh) -> list[str] | None:
-    """Every IPv4 route of the host's own namespace, all tables; None when unread, which refuses the /28 fallback.
+    """Every IPv4 route of the host's own namespace, all tables, and its resolvers; None when the routes are unread,
+    which refuses the /28 fallback.
 
     The SSH session is the executor container's, whose network namespace is its own: only the helper reaches the host's."""
-    result = await ssh.run(_helper("$HOST_NS ip -4 route show table all"), check=False)
+    script = (
+        "$HOST_NS ip -4 route show table all && "
+        "{ $HOST_NS cat /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null; true; }"
+    )
+    result = await ssh.run(_helper(script), check=False)
     if result.exit_status != 0:
         return None
     return parse_host_ipv4_networks(str(result.stdout or ""))

@@ -44,6 +44,8 @@ class ExhaustedApi:
         if subnet is None:
             raise EXHAUSTED
         if subnet in self.taken_by_race:
+            self.taken_by_race.discard(subnet)
+            self.networks_by_name[f"rival-{subnet}"] = {"IPAM": {"Config": [{"Subnet": subnet}]}}
             raise APIError("invalid pool request: Pool overlaps with other one on this address space")
         self.networks_by_name[name] = {
             "Id": f"id-{name}",
@@ -93,6 +95,9 @@ def test_host_routes_parse_every_table_and_skip_default():
         "local 10.0.0.5 dev eth0 table local proto kernel scope host src 10.0.0.5\n"
         "broadcast 10.0.0.255 dev eth0 table local proto kernel scope link src 10.0.0.5\n"
         "unreachable 10.201.0.0/16\n"
+        "nameserver 10.200.0.2\n"
+        "nameserver 127.0.0.53\n"
+        "nameserver fd00::1\n"
     )
 
     assert parse_host_ipv4_networks(output) == [
@@ -100,6 +105,9 @@ def test_host_routes_parse_every_table_and_skip_default():
         "10.0.0.5/32",
         "10.0.0.255/32",
         "10.201.0.0/16",
+        "10.200.0.2/32",
+        "127.0.0.53/32",
+        "fd00::1/128",
     ]
 
 
@@ -115,3 +123,22 @@ async def test_host_routes_are_read_in_the_hosts_network_namespace(exit_status, 
 
     assert await read_host_ipv4_networks(Ssh()) == expected
     assert "nsenter -t 1 -m -n -r --" in commands[0] and "$HOST_NS ip -4 route show table all" in commands[0]
+    assert "$HOST_NS cat /etc/resolv.conf" in commands[0]
+
+
+@pytest.mark.asyncio
+async def test_pod_bridge_lists_networks_again_after_losing_a_subnet():
+    api = ExhaustedApi()
+    original = api.create_network
+
+    def create_while_another_takes_a_24(name, **kwargs):
+        if kwargs.get("ipam") and "rival" not in api.networks_by_name:
+            api.networks_by_name["rival"] = {"IPAM": {"Config": [{"Subnet": "10.200.0.0/24"}]}}
+            raise APIError("invalid pool request: Pool overlaps with other one on this address space")
+        return original(name, **kwargs)
+
+    api.create_network = create_while_another_takes_a_24
+
+    await RentalDockerSdkClient(api).ensure_network(POD, [])
+
+    assert api.networks_by_name[POD]["IPAM"]["Config"] == [{"Subnet": "10.200.1.0/28"}]

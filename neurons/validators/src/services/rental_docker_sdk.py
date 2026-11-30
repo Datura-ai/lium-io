@@ -1397,16 +1397,21 @@ class RentalDockerSdkClient:
     ) -> dict | None:
         from docker.types import IPAMConfig, IPAMPool
 
-        taken = [ipaddress.ip_network(net, strict=False) for net in host_networks]
-        for existing in self._api_client.networks():
-            for config in (existing.get("IPAM") or {}).get("Config") or []:
-                with suppress(ValueError):
-                    taken.append(ipaddress.ip_network(config.get("Subnet") or "", strict=False))
-        taken = [net for net in taken if net.version == 4]
-        attempts = 0
-        for subnet in POD_NETWORK_FALLBACK_RANGE.subnets(new_prefix=_POD_NETWORK_FALLBACK_PREFIX):
-            if any(subnet.overlaps(net) for net in taken):
-                continue
+        host = [ipaddress.ip_network(net, strict=False) for net in host_networks]
+        lost = []
+        for attempt in range(1, _POD_NETWORK_FALLBACK_ATTEMPTS + 1):
+            # a lost subnet is never tried again: a create still in flight holds it before any listing shows it
+            taken = host + lost + self._docker_subnets()
+            subnet = next(
+                (
+                    candidate
+                    for candidate in POD_NETWORK_FALLBACK_RANGE.subnets(new_prefix=_POD_NETWORK_FALLBACK_PREFIX)
+                    if not any(candidate.overlaps(net) for net in taken if net.version == 4)
+                ),
+                None,
+            )
+            if subnet is None:
+                return None
             try:
                 self._api_client.create_network(
                     name,
@@ -1419,15 +1424,22 @@ class RentalDockerSdkClient:
                 network = self._inspect_network_or_none(name)
                 if network is not None:
                     return network
-                # a concurrent create took this subnet since the listing
-                attempts += 1
-                if attempts >= _POD_NETWORK_FALLBACK_ATTEMPTS:
+                if attempt == _POD_NETWORK_FALLBACK_ATTEMPTS:
                     raise RentalDockerOperationError(
                         _wrap_error_message(f"Docker SDK create network {name} on {subnet} failed", exc)
                     ) from exc
+                lost.append(subnet)
                 continue
             return self._inspect_network_or_none(name)
         return None
+
+    def _docker_subnets(self) -> list:
+        subnets = []
+        for existing in self._api_client.networks():
+            for config in (existing.get("IPAM") or {}).get("Config") or []:
+                with suppress(ValueError):
+                    subnets.append(ipaddress.ip_network(config.get("Subnet") or "", strict=False))
+        return subnets
 
     def _guarded_pod_network_sync(self, name: str, network_id: str | None) -> dict:
         """The pod's own bridge as its egress drop was applied to it, inspected only: never created after the drop.
@@ -2194,7 +2206,8 @@ def parse_host_ipv4_networks(ip_route_output: str) -> list[str]:
     networks = []
     for line in ip_route_output.splitlines():
         tokens = line.split()
-        if tokens and tokens[0] in _ROUTE_TYPES:
+        # a resolver reached through the gateway has no route of its own; a bridge over it would take the host's DNS
+        if tokens and tokens[0] in _ROUTE_TYPES or tokens[:1] == ["nameserver"]:
             tokens = tokens[1:]
         if not tokens or tokens[0] == "default":
             continue
