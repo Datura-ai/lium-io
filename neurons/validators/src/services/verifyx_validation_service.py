@@ -318,8 +318,8 @@ class VerifyXValidationService:
             "storage_min_available_gb": settings.verifyx.STORAGE_MIN_AVAILABLE_GB,
             "storage_throughput_test_gb": settings.verifyx.STORAGE_THROUGHPUT_TEST_GB,
             "network_timeout_seconds": settings.verifyx.NETWORK_TIMEOUT_SECONDS,
-            # every run, not only the first pass: without the floor each network step waits the whole timeout
-            # (package try + retry, speed test) and one slow leg stretches the test far past it
+            # every run, not only the first pass: without the floor each speed-test direction waits the whole
+            # timeout and one slow leg stretches the test far past it (package tries keep the full timeout)
             "network_floor_mbps": min(
                 settings.verifyx.NETWORK_MIN_DOWNLOAD_SPEED_MBPS, settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS
             ),
@@ -720,7 +720,13 @@ class VerifyXValidationService:
                 f"mkdir {d} && cd {d} || exit 1; {install}; timeout -k 10 {int(seconds)} {command} & "
             )
         # a remote deadline of its own: the run cannot outlive its budget even if the kill never lands
-        return f"{start}echo $! > pid; wait $!; rc=$?; cd .. && rm -rf {d}; exit $rc"
+        # the pid appears whole (mv), and a run whose dir a cleanup already removed cannot record itself: it stops
+        # itself, since that cleanup found no pid to kill and reported it gone. The leader first: one that has not
+        # made its group yet dies before it can start the run, and the group signal then takes any run it started
+        return (
+            f"{start}{{ echo $! > pid.new && mv pid.new pid; }} 2>/dev/null || kill -KILL $! -$! 2>/dev/null; "
+            f"wait $!; rc=$?; cd .. && rm -rf {d}; exit $rc"
+        )
 
     async def kill_remote_verifyx(self, shell, run_dir: str, default_extra: dict) -> bool:
         """Kill a VerifyX run started with `run_dir` and cut off by the validator; True once it is gone.

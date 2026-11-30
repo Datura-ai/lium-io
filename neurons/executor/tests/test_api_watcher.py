@@ -24,9 +24,16 @@ class FakeExecutor:
             "NetworkSettings": {"Networks": {"executor_default": {"IPAddress": ip}}},
         }
         self.restarts = 0
+        self.clock = None  # the harness's wall clock: a restart moves StartedAt to it, as Docker does
+        self.ack_fails = False  # Docker applies the restart but the call times out before acknowledging it
 
     def restart(self, timeout):
         self.restarts += 1
+        if self.clock:
+            started = datetime.fromtimestamp(self.clock(), timezone.utc)
+            self.attrs["State"]["StartedAt"] = started.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        if self.ack_fails:
+            raise TimeoutError("docker applied the restart but did not answer in time")
 
 
 class FakeContainers:
@@ -73,14 +80,13 @@ class Harness:
         self.containers = FakeContainers(self.executor)
         self.answers = []  # ALIVE/DOWN per probe, the last one repeats
         self.now = STARTED_EPOCH + 3600
-        self.mono = 1000.0
+        self.executor.clock = lambda: self.now
         self.reports = []
         self.watcher = ExecutorApiWatcher(
             type("Client", (), {"containers": self.containers})(),
             8001,
             probe=self.probe,
             wall_clock=lambda: self.now,
-            monotonic=lambda: self.mono,
             spawn=lambda run: run(),
             report=lambda event, reason: self.reports.append(event),
             own_container="monitor",
@@ -95,8 +101,12 @@ class Harness:
         for _ in range(n):
             out.append(self.watcher.tick())
             self.now += 30
-            self.mono += 30
         return out
+
+    def answered(self):
+        """The API answered this monitor once: a later failure on the same path counts toward a restart."""
+        self.answers = [ALIVE]
+        self.ticks(1)
 
 
 def test_a_live_api_is_never_restarted_while_docker_is_stalled():
@@ -112,6 +122,7 @@ def test_a_live_api_is_never_restarted_while_docker_is_stalled():
 
 def test_a_hung_api_is_restarted_after_five_failed_probes_about_two_and_a_half_minutes():
     h = Harness()
+    h.answered()
     h.answers = [DOWN]
 
     results = h.ticks(5)
@@ -138,6 +149,7 @@ def test_failures_while_docker_does_not_answer_are_unknown_not_unhealthy():
 
 def test_an_api_that_recovers_before_the_restart_runs_is_left_alone():
     h = Harness()
+    h.answered()
     h.answers = [DOWN, DOWN, DOWN, DOWN, DOWN, ALIVE]  # the last look right before acting answers
 
     h.ticks(5)
@@ -148,6 +160,7 @@ def test_an_api_that_recovers_before_the_restart_runs_is_left_alone():
 
 def test_a_container_inside_its_start_period_is_not_counted():
     h = Harness()
+    h.answered()
     h.now = STARTED_EPOCH + 10
     h.answers = [DOWN]
 
@@ -160,31 +173,57 @@ def test_a_container_inside_its_start_period_is_not_counted():
     assert h.executor.restarts == 1
 
 
-def test_restarts_back_off_and_reset_once_the_api_answers():
+def test_an_executor_this_monitor_never_reached_is_never_restarted():
+    """Node 8e3437c7 (27-29 Nov): the monitor could not reach the executor's address while the validator reached the
+    node, and the watcher restarted the live executor every hour at the same second, killing three rentals."""
     h = Harness()
+    h.answers = [DOWN]
+
+    h.ticks(24 * 120)  # a day of probes
+
+    assert h.executor.restarts == 0
+    assert h.reports == ["executor_api_restart_withheld"]
+
+
+def test_a_restart_that_did_not_bring_the_api_back_is_not_repeated():
+    h = Harness()
+    h.answered()
     h.answers = [DOWN]
 
     h.ticks(5)
     assert h.executor.restarts == 1
-    h.ticks(9)  # 4.5 min: the 5 min backoff holds the second restart
+    h.ticks(24 * 120)
     assert h.executor.restarts == 1
-    h.ticks(2)
+
+    h.answered()  # it answers again, then hangs again: that is a new hang, restarted again
+    h.answers = [DOWN]
+    h.ticks(5)
     assert h.executor.restarts == 2
-    assert h.watcher.backoff == 1200  # 5, 10, then 20 minutes
 
-    h.answers = [ALIVE]
-    h.ticks(1)
-    assert h.watcher.backoff == api_watcher.BACKOFF_FIRST_S
 
+def test_a_restart_docker_applied_without_acknowledging_it_is_not_repeated():
+    """Review 6101858341: Docker applied each restart but timed out before acknowledging it, and the watcher, which
+    cleared its last answer only on an acknowledged restart, restarted the silent API five times in 960 s."""
+    h = Harness()
+    h.executor.ack_fails = True
+    h.answered()
+    h.answers = [DOWN]
+
+    h.ticks(5)
+    assert h.executor.restarts == 1
+    assert h.reports == ["executor_api_restart_failed"]
+    h.ticks(960 // 30)
+
+    assert h.executor.restarts == 1
 
 def test_one_restart_at_a_time():
     h = Harness()
+    h.answered()
     h.answers = [DOWN]
     pending = []
     h.watcher.spawn = pending.append  # the restart has not finished
 
     h.ticks(5)
-    h.mono += 10_000
     h.ticks(5)
 
     assert len(pending) == 1
@@ -281,6 +320,7 @@ def test_an_environment_proxy_never_answers_for_the_executor(monkeypatch):
 def test_a_pending_restart_is_dropped_once_the_watcher_saw_the_api_answer():
     """Review 6057409851: a worker held up (a slow Docker) restarted a node whose API had answered meanwhile."""
     h = Harness()
+    h.answered()
     h.answers = [DOWN]
     pending = []
     h.watcher.spawn = pending.append
@@ -297,6 +337,7 @@ def test_a_pending_restart_is_dropped_once_the_watcher_saw_the_api_answer():
 
 def test_a_pending_restart_probes_once_more_before_it_calls_docker():
     h = Harness()
+    h.answered()
     h.answers = [DOWN]
     pending = []
     h.watcher.spawn = pending.append
@@ -315,7 +356,12 @@ def test_a_hung_api_is_restarted_within_two_and_a_half_minutes_although_each_pro
     clock = [0.0]
     restarted_at = []
 
+    probes = []
+
     def hung_probe(url):
+        probes.append(url)
+        if len(probes) == 1:
+            return ALIVE  # it answered once, then hung
         clock[0] += api_watcher.PROBE_TIMEOUT_S  # the API accepts the connection and never answers
         return DOWN
 
@@ -339,5 +385,5 @@ def test_a_hung_api_is_restarted_within_two_and_a_half_minutes_although_each_pro
             own_container="monitor",
         )
 
-    # five probes 30 s apart from the first one's start, then the worker's own last probe
-    assert restarted_at == [4 * api_watcher.PROBE_INTERVAL_S + 2 * api_watcher.PROBE_TIMEOUT_S]
+    # the answer, five failed probes 30 s apart from the first one's start, then the worker's own last probe
+    assert restarted_at == [5 * api_watcher.PROBE_INTERVAL_S + 2 * api_watcher.PROBE_TIMEOUT_S]

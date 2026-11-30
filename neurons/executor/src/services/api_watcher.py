@@ -9,8 +9,13 @@ The watcher runs in the monitor container. The probe is a plain HTTP request to 
 no inspect and no write. Docker is asked only after a probe fails, to confirm which container and address to probe.
 A Docker that does not answer is "unknown" and never counts toward a restart. A restart needs FAILURES_BEFORE_RESTART
 counted failures past the container's start period, as the healthcheck did (~2.5 min). Only one restart runs at a time,
-the next one waits out an exponential backoff, and the node is probed once more right before acting, so an API that
-recovered meanwhile is never restarted.
+and the node is probed once more right before acting, so an API that recovered meanwhile is never restarted.
+
+A failed probe counts only after this monitor has seen the API answer since the container's current start (Docker's
+State.StartedAt). A path that never answered proves nothing about the API: a host firewall or network that blocks the
+monitor from the executor's address while the validator reaches the node restarted a live executor every hour, killing
+its rentals (node 8e3437c7, 27-29 Nov). Any restart (this watcher's, acknowledged by Docker or not, the restart policy's
+or the provider's) moves StartedAt past the last answer, so a restart that did not bring the API back is never repeated.
 """
 
 import socket
@@ -29,8 +34,6 @@ PROBE_INTERVAL_S = 30
 PROBE_TIMEOUT_S = 10
 FAILURES_BEFORE_RESTART = 5
 START_PERIOD_S = 120
-BACKOFF_FIRST_S = 300
-BACKOFF_MAX_S = 3600
 RESTART_STOP_TIMEOUT_S = 30
 
 ALIVE = "alive"
@@ -92,7 +95,6 @@ class ExecutorApiWatcher:
         port: int,
         probe: Callable[[str], str] = probe_http,
         wall_clock: Callable[[], float] = time.time,
-        monotonic: Callable[[], float] = time.monotonic,
         spawn: Callable[[Callable[[], None]], None] = lambda run: threading.Thread(target=run, daemon=True).start(),
         report: Callable[[str, str], None] = lambda event, reason: None,
         own_container: str | None = None,
@@ -101,15 +103,13 @@ class ExecutorApiWatcher:
         self.port = port
         self.probe = probe
         self.wall_clock = wall_clock
-        self.monotonic = monotonic
         self.spawn = spawn
         self.report = report
         self.own_container = own_container or socket.gethostname()
         self.project: str | None = None
         self.target: Target | None = None
         self.failures = 0
-        self.backoff = BACKOFF_FIRST_S
-        self.next_restart_at = 0.0
+        self.last_answer_at = 0.0  # wall clock of the API's last answer to this monitor
         self.restarting = False
         self.legacy_autoheal_gone = False
         self.answers = 0
@@ -151,8 +151,7 @@ class ExecutorApiWatcher:
     def _healthy(self) -> None:
         self.answers += 1  # a restart decided before this answer is void
         self.failures = 0
-        self.backoff = BACKOFF_FIRST_S
-        self.next_restart_at = 0.0
+        self.last_answer_at = self.wall_clock()
 
     def tick(self) -> str | None:
         """One probe. Returns "restart" when it started a restart, else None."""
@@ -178,13 +177,16 @@ class ExecutorApiWatcher:
             self.failures = 0
             return None
         self.failures += 1
-        if self.failures < FAILURES_BEFORE_RESTART or self.restarting or self.monotonic() < self.next_restart_at:
+        # an answer before the current start belongs to an earlier run: it says nothing about this one
+        answered = self.last_answer_at > current.started_at
+        if self.failures == FAILURES_BEFORE_RESTART and not answered:
+            withheld = f"{current.name}: {self._url(current)} has not answered this monitor since the container started"
+            self.report("executor_api_restart_withheld", withheld)
+        if self.failures < FAILURES_BEFORE_RESTART or self.restarting or not answered:
             return None
         # the worker's own probe right before it calls Docker is the last look: a second one here only cost another
         # probe timeout before the restart (review 6058311232)
         self.restarting = True
-        self.next_restart_at = self.monotonic() + self.backoff
-        self.backoff = min(self.backoff * 2, BACKOFF_MAX_S)
         decided_at = self.answers
         self.spawn(lambda: self._restart(current, decided_at))
         return "restart"
@@ -214,7 +216,7 @@ def watch_executor_api_forever(
     monotonic: Callable[[], float] = time.monotonic,
     **watcher_args,
 ) -> None:
-    watcher = ExecutorApiWatcher(client, port, report=report, monotonic=monotonic, **watcher_args)
+    watcher = ExecutorApiWatcher(client, port, report=report, **watcher_args)
     while True:
         started = monotonic()
         try:

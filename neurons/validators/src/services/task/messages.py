@@ -1090,6 +1090,15 @@ class SysboxLayerResetMessages:
         impact="Proceed; score not changed",
         remediation=OUTDATED.remediation,
     )
+    # the setup script's own "skipped <reason>": the host cannot run it (no systemd, ...), so installing again would
+    # skip again; the reason is in what_we_saw["install"]
+    INSTALL_SKIPPED = MessageTemplate(
+        event="Host boot-time layer reset not installable on this host",
+        reason="SYSBOX_LAYER_RESET_INSTALL_SKIPPED",
+        severity="info",
+        category="env",
+        impact="Proceed; score not changed",
+    )
     REMOVE_PENDING = MessageTemplate(
         event="Host boot-time layer reset to be removed",
         reason="SYSBOX_LAYER_RESET_REMOVE_PENDING",
@@ -2316,6 +2325,18 @@ class CapabilityMessages:
         ),
         remediation="No action needed.",
     )
+    # DAH-6332: the full check run with Lium's filler stopped gave no verdict
+    FULL_CHECK_INCONCLUSIVE = MessageTemplate(
+        event="GPU capability check after the filler stop gave no verdict",
+        reason="GPU_VERIFY_FULL_CHECK_INCONCLUSIVE",
+        severity="warning",
+        category="policy",
+        impact=(
+            "Score unchanged; no answer, a timeout or a validator-side error proves no GPU model mismatch. "
+            "The node is checked again in a day."
+        ),
+        remediation="No action needed.",
+    )
     VERIFY_FAILED = MessageTemplate(
         event="GPU capability verification failed",
         reason="GPU_VERIFY_FAILED",
@@ -2890,6 +2911,33 @@ class RentalProbeMessages:
         severity="error",
         category="runtime",
         impact="Score set to 0 and the verified job cleared until a probe passes; the node is probed again next cycle while it stays idle",
+    )
+    NOT_YET_PROVEN = MessageTemplate(
+        event="Not listed yet: no rental probe has passed on this node",
+        reason="RENTAL_PROBE_NOT_YET_PROVEN",
+        severity="warning",
+        category="runtime",
+        impact="Score set to 0 until a rental probe passes; the probe runs on the node while it is idle",
+        remediation=(
+            "Keep the node idle with the default renter image for its GPU and driver pulled; "
+            "it is listed after the first rental probe that passes."
+        ),
+    )
+    NOT_RUN_ON_VALIDATOR = MessageTemplate(
+        event="Rental probe could not run: the validator lacks what it needs for this node",
+        reason="RENTAL_PROBE_NOT_RUN_ON_VALIDATOR",
+        severity="warning",
+        category="runtime",
+        impact="No score this cycle; the listing stays as the last cycle left it",
+        remediation="Nothing to do on the node; the probe runs once the validator has what it needs.",
+    )
+    PROOF_UNREADABLE = MessageTemplate(
+        event="Rental probe record could not be read",
+        reason="RENTAL_PROBE_PROOF_UNREADABLE",
+        severity="warning",
+        category="runtime",
+        impact="No score this cycle; the listing stays as the last cycle that could read the record left it",
+        remediation="Nothing to do on the node; the record is read again next cycle.",
     )
     INCONCLUSIVE = MessageTemplate(
         event="Rental probe could not reach a verdict",
