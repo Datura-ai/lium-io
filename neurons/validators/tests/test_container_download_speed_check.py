@@ -392,6 +392,26 @@ async def test_an_upload_the_receiver_refuses_keeps_the_streak_only_when_enforce
         assert saved["failures_in_a_row"] == 0 and saved["measured"] is True
 
 
+async def test_an_upload_the_receiver_keeps_refusing_holds_the_streak_only_for_a_bounded_number_of_readings():
+    # DAH-6887: a Cloudflare 429 on every upload must not keep a node whose downloads are fast at CONTAINER_DOWNLOAD_SLOW
+    refused = line("cf_up", 0, 0.1, 1, "wget: server returned error: HTTP/1.1 429 Too Many Requests")
+    fast_downloads = RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", CAP_BYTES, 1.0, 0) + refused
+    held = module.UPLOAD_HTTP_ERROR_READINGS_HELD
+    with flags(enforced=True) as clock:
+        ctx, runner, redis = make_ctx(SLOW, *[fast_downloads] * (held + 1))
+        check = ContainerDownloadSpeedCheck()
+        await check.run(ctx)
+        for _ in range(held):
+            clock.now += 31 * 60
+            await check.run(ctx)
+            assert json.loads(next(iter(redis.store.values())))["failures_in_a_row"] == 1
+        clock.now += 31 * 60
+        res = await check.run(ctx)
+    saved = json.loads(next(iter(redis.store.values())))
+    assert res.passed and res.event.reason_code == Msg.OK.reason
+    assert saved["failures_in_a_row"] == 0 and saved["upload_http_errors_in_a_row"] == held + 1
+
+
 async def test_fast_downloads_and_upload_clear_a_failure():
     with flags() as clock:
         ctx, runner, redis = make_ctx(SLOW, FAST)

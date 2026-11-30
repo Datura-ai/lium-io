@@ -33,6 +33,7 @@ from .container_download_speed import (
     _FETCH_SCRIPT,
     _TIMEOUT_EXITS,
     _UPLOAD_NAMES,
+    UPLOAD_HTTP_ERROR_READINGS_HELD,
     ContainerDownloadSpeedCheck,
     _is_slow,
     download_speed_command,
@@ -528,6 +529,12 @@ class RentedThroughputCheck:
 
         skip_under_pressure = await self._reserve_probe_skip(ctx, key, state)
         reading, net, disk = await self._measure_and_judge(ctx, skip_under_pressure=skip_under_pressure)
+        if reading.pop("upload_refused", False) and net == "none":
+            # DAH-6887: the upload endpoint's HTTP errors hold the network side for a bounded number of readings
+            held = int(state.reading.get("upload_http_errors_in_a_row", 0)) + 1
+            reading["upload_http_errors_in_a_row"] = held
+            if held > UPLOAD_HTTP_ERROR_READINGS_HELD:
+                net = reading["network_verdict"] = "pass"
         reading["inconclusive"] = "inconclusive" in (net, disk)
         net_failures, disk_failures = state.net_failures, state.disk_failures
         if now - state.at > STREAK_GAP_SECONDS:
@@ -652,6 +659,7 @@ class RentedThroughputCheck:
             [] if net_unsure or net_incomplete or partial else [r for r in endpoints if not (loaded and _is_slow(r))]
         )
         judged = await ContainerDownloadSpeedCheck()._judge(ctx, endpoints, fleet=judged_here)
+        upload_refused = False
         if judged.is_failing:
             net = "fail"
         elif partial:
@@ -660,6 +668,9 @@ class RentedThroughputCheck:
         elif judged.has_no_verdict:
             # the validator cannot reach that endpoint either, or it answered with an HTTP error: not the node's doing
             net = "none"
+            upload_refused = not net_unsure and all(
+                r.endpoint in _UPLOAD_NAMES and r.error == "http_error" for r in endpoints if r.mbps is None
+            )
         else:
             net = "none" if net_unsure else "pass"
 
@@ -692,6 +703,7 @@ class RentedThroughputCheck:
             "pod_provenance": [net_provenance, disk_provenance],
             "network_verdict": net,
             "disk_verdict": disk_side,
+            "upload_refused": upload_refused,
             "min_mbps": settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS,
             "min_upload_mbps": settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS,
             "disk_min_mb_per_s": settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S,
