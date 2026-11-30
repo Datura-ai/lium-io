@@ -5228,6 +5228,20 @@ class DockerService:
         return None
 
     @staticmethod
+    def _dind_build_cpus(cpu_count: int | None) -> str:
+        """The custom-Dockerfile build container's --cpus: CUSTOM_DOCKERFILE_DIND_CPUS, but never more than the
+        pod's own cores (``_rental_cpu_count``), so the build runs inside the share the pod was rented with and
+        a host with fewer CPUs than the setting no longer refuses it at start ("range of CPUs is from 0.01 to
+        2.00"). No per-pod count (None) keeps the setting, as before."""
+        from core.config import settings
+
+        cpus = float(settings.CUSTOM_DOCKERFILE_DIND_CPUS)
+        pod_cpus = DockerService._rental_cpu_count(cpu_count)
+        if pod_cpus is not None:
+            cpus = min(cpus, pod_cpus)
+        return f"{cpus:g}"
+
+    @staticmethod
     def _rental_cpu_count(cpu_count: int | None) -> int | None:
         """The rental's --cpus: exactly the count the backend sent for this pod (DAH-5951).
 
@@ -9983,7 +9997,7 @@ class DockerService:
                 f"timeout -k 5 {setup_timeout_s} "
                 f"/usr/bin/docker run -d --runtime=sysbox-runc "
                 f"--name {shlex.quote(dind_name)} "
-                f"--cpus={shlex.quote(str(settings.CUSTOM_DOCKERFILE_DIND_CPUS))} "
+                f"--cpus={shlex.quote(self._dind_build_cpus(payload.cpu_count))} "
                 f"--memory={shlex.quote(str(settings.CUSTOM_DOCKERFILE_DIND_MEMORY))} "
                 f"{shlex.quote(dind_image)}"
             )
