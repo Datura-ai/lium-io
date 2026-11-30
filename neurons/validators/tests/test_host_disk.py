@@ -165,7 +165,7 @@ def test_probe_shell_reports_the_sync_duration_and_sets_dp(tmp_path, sync_takes,
     ids=["image-on-disk", "no-backing-file"],
 )
 def test_a_loop_docker_root_resolves_the_disk_holding_its_image(tmp_path, backing, expected):
-    # review on lio#2530: a loop device has no slaves, so its IO is found through the mount holding its image
+    # a loop device has no slaves, so its IO is found through the mount holding its image
     devices = tmp_path / "devices"
     (devices / "nvme0n1" / "nvme0n1p1").mkdir(parents=True)
     (devices / "nvme0n1" / "nvme0n1p1" / "partition").write_text("1\n")

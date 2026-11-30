@@ -81,10 +81,7 @@ DISK_MARKER = "lium_disk"
 SNAP_MARKER = "lium_tp"
 _REDIS_PREFIX = "rented_throughput"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
-# The disk streak is saved under this name, read with a fallback to the earlier "disk_failures". Code from before the
-# loop/dm docker root was measured reads only "disk_failures" and, with no busy reading on such a root, never passes
-# its disk side, so after a revert it would hold a disk SLOW from here forever; under a name it cannot read, its disk
-# streak starts at zero and only the stored failures_in_a_row stands until its next reading (RETRY_SECONDS).
+# renamed from "disk_failures" (still read once), so a revert starts the disk streak at zero
 _DISK_STREAK_FIELD = "disk_strikes"
 # The rented pods' own traffic while the probe measured a side (their network namespace's interfaces around the fetch
 # container, their container cgroup's io.stat around the disk container) at or above these is renter load on what the
