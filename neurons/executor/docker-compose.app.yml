@@ -28,15 +28,6 @@ services:
     oom_score_adj: -900
     environment:
       - NVIDIA_DRIVER_CAPABILITIES=all
-    healthcheck:
-      # The API on the loopback, from inside: a host firewall between the monitor and the executor cannot fail it.
-      # Nothing restarts on this alone (no autoheal). The monitor's API watcher restarts on a refused port only
-      # when this says unhealthy (services/api_watcher.py). Any HTTP answer is healthy, as in the watcher's probe.
-      test: [ "CMD-SHELL", "curl -sS -o /dev/null --max-time 5 http://127.0.0.1:${INTERNAL_PORT}/version || exit 1" ]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 120s  # api_watcher.START_PERIOD_S
     deploy:
       resources:
         reservations:
