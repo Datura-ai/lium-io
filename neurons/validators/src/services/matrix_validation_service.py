@@ -374,7 +374,13 @@ class ValidationService:
             return _not_probed("cipher text generation failed (native error)")
         per_card, elapsed = run
         waves = -(-gpu_count // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
-        wall_clock_threshold = allcards_wall_clock_seconds(gpu_model, sized_vram_mb) * waves
+        model_wall_clock_threshold = allcards_wall_clock_seconds(gpu_model, sized_vram_mb) * waves
+        # the per-model bound decides only under enforcement; until then the fixed bound does and the per-model one is logged
+        wall_clock_threshold = (
+            model_wall_clock_threshold
+            if settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED
+            else MATMUL_ALLCARDS_WALL_CLOCK_SECONDS * waves
+        )
         timed_out = any(outcome["reason"] == "timeout" for outcome in per_card)
         # a slow run where every card answered right is retried the same way (DAH-6576)
         slow = elapsed > wall_clock_threshold and all(outcome["ok"] for outcome in per_card)
@@ -420,6 +426,8 @@ class ValidationService:
             "elapsed_seconds": round(elapsed, 3),
             "wall_clock_threshold_seconds": wall_clock_threshold,
             "over_wall_clock": over_wall_clock,
+            "model_wall_clock_threshold_seconds": model_wall_clock_threshold,
+            "over_model_wall_clock": elapsed > model_wall_clock_threshold,
             "per_card": per_card,
             "passed": passed,
             "enforced": settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED,

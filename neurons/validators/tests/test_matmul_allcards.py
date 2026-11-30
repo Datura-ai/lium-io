@@ -331,6 +331,24 @@ async def test_the_wall_clock_follows_the_work_a_calibrated_model_is_sized_to(sv
     assert probe.passed is not over
 
 
+@pytest.mark.parametrize(("elapsed", "over"), [(60.0, False), (90.5, True)])
+@pytest.mark.asyncio
+async def test_without_enforcement_the_fixed_bound_decides_and_the_per_model_bound_is_only_logged(
+    svc, monkeypatch, elapsed, over
+):
+    _flags(monkeypatch, enforce=False)
+    ticks = iter([0.0, elapsed, 0.0, elapsed])
+    monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
+    logged = []
+    monkeypatch.setattr(mvs, "_m", lambda msg, extra=None: logged.append(extra or {}) or msg)
+
+    probe = await svc.probe_all_claimed_cards(_ssh(real_cards=8), _executor(), {}, _spec(8, "NVIDIA H200"))
+
+    assert probe.over_wall_clock is over
+    assert probe.passed is not over
+    assert any(extra.get("over_model_wall_clock") is True for extra in logged)
+
+
 def test_a_wave_bound_is_the_margin_over_the_slowest_pass_never_over_the_fixed_bound():
     from services.gpu_spec_table import MATMUL_PROOF_SECONDS_PER_GB
 
