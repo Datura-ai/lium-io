@@ -1061,24 +1061,42 @@ def test_missing_rules_accepts_the_hosts_listing_and_nothing_weaker():
     assert rental_egress.missing_rules(between, bridges) == ["docker0"]
 
 
+_LINK_LOCAL = ipaddress.ip_network(rental_egress.LINK_LOCAL_CIDR)
+
+
+def _build_dns_rules(dns_server: str) -> list[str]:
+    """The DNS rules a custom build inserts ahead of our jump, as its own egress script writes them."""
+    from services.docker_service import DockerService
+
+    script = DockerService._egress_filter_script("192.0.2.5", [], True, [dns_server])
+    return [part.split("-I DOCKER-USER ", 1)[1] for part in script.split("; ") if "--dport 53" in part]
+
+
 @pytest.mark.parametrize(
-    ("ahead", "missing"),
+    ("case", "missing"),
     [
-        # a custom build's DNS rule, as its own script inserts it at the top: DNS only, which the drops leave through
-        ("-s 172.17.0.5/32 -d 169.254.169.253/32 -p udp -m udp --dport 53 -m comment --comment lium-dind-dns", []),
-        ("-s 172.17.0.5/32 -d 10.0.0.2/32 -p tcp -m tcp --dport 443", []),  # nowhere near link-local
-        ("-s 172.17.0.5/32 -d 169.254.169.254/32 -p tcp -m tcp --dport 80", ["br-0123456789ab"]),
-        ("-p udp -m udp ! --dport 53", ["br-0123456789ab"]),
-        ("! -d 10.0.0.0/8", ["br-0123456789ab"]),
+        ("build_dns", []),  # a custom build's DNS rule to a link-local resolver: DNS only, which the drops let through
+        ("outside_link_local", []),  # nowhere near link-local
+        ("link_local_http", ["br-0123456789ab"]),
+        ("any_but_dns", ["br-0123456789ab"]),
+        ("not_a_private_range", ["br-0123456789ab"]),
     ],
 )
-def test_a_rule_ahead_of_our_jump_counts_only_if_it_can_pass_what_our_drops_drop(ahead, missing):
-    from services.docker_service import DIND_DNS_RULE_TAG
-
-    assert DIND_DNS_RULE_TAG == "lium-dind-dns"  # the build's tag as written above
+def test_a_rule_ahead_of_our_jump_counts_only_if_it_can_pass_what_our_drops_drop(case, missing):
+    dns, metadata = _LINK_LOCAL[1], _LINK_LOCAL[2]
+    ahead = {
+        "build_dns": _build_dns_rules(str(dns)),
+        "outside_link_local": ["-s 192.0.2.5/32 -d 192.0.2.80/32 -p tcp -m tcp --dport 443 -j ACCEPT"],
+        "link_local_http": [f"-s 192.0.2.5/32 -d {metadata}/32 -p tcp -m tcp --dport 80 -j ACCEPT"],
+        "any_but_dns": ["-p udp -m udp ! --dport 53 -j ACCEPT"],
+        "not_a_private_range": ["! -d 192.0.2.0/24 -j ACCEPT"],
+    }[case]
+    assert ahead and all(rule.endswith(" -j ACCEPT") for rule in ahead)
     read = (
-        f"-N DOCKER-USER\n-A DOCKER-USER {ahead} -j ACCEPT\n-A DOCKER-USER -j {CHAINS[0]}\n"
-        f"{rental_egress._CHAIN_MARK}\n" + _listed(CHAINS[0], "br-0123456789ab")
+        "-N DOCKER-USER\n"
+        + "".join(f"-A DOCKER-USER {rule}\n" for rule in ahead)
+        + f"-A DOCKER-USER -j {CHAINS[0]}\n{rental_egress._CHAIN_MARK}\n"
+        + _listed(CHAINS[0], "br-0123456789ab")
     )
     assert rental_egress.missing_rules(read, ["br-0123456789ab"]) == missing
 
