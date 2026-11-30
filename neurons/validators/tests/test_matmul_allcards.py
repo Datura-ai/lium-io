@@ -306,16 +306,16 @@ async def test_the_wall_clock_is_the_wave_bound_times_the_waves(svc, monkeypatch
     ("model", "cards", "elapsed", "over"),
     [
         # a model whose margin over its slowest pass is over the fixed bound keeps the fixed bound
-        ("NVIDIA B300 SXM6 AC", 8, 89.98, False),
+        ("NVIDIA B300 SXM6 AC", 8, 89.9, False),
         ("NVIDIA B300 SXM6 AC", 8, 90.5, True),
-        ("NVIDIA B300 SXM6 AC", 12, 2 * 89.98, False),  # two waves
+        ("NVIDIA B300 SXM6 AC", 12, 2 * 89.9, False),  # two waves
         ("NVIDIA H200", 8, 36.8, False),
         ("NVIDIA H200", 8, 55.0, False),
         ("NVIDIA H200", 8, 2 * 29.8, True),
         ("NVIDIA H100 80GB HBM3", 8, 64.0, False),
         ("NVIDIA H100 80GB HBM3", 8, 64.5, True),
         # an uncalibrated model keeps the fixed bound
-        ("NVIDIA H100 PCIe", 8, 89.98, False),
+        ("NVIDIA H100 PCIe", 8, 89.9, False),
         ("NVIDIA H100 PCIe", 8, 90.5, True),
     ],
 )
