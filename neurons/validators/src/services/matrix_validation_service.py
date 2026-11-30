@@ -252,7 +252,7 @@ class AllCardsProbe:
 
 
 # per-card outcomes that say nothing against the card being there: slowness, the transport, our own error. A busy
-# card is a refusal too; it costs at most one probe per interval (require_probe_pass_for_card_refusal)
+# card is a refusal too; it costs at most one probe per interval (revoke_rental_probe_pass_for_card_refusal)
 _NOT_THE_NODES_REFUSAL = frozenset({"timeout", "timeout_after_retry", "validator_error"})
 
 

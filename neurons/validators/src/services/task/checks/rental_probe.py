@@ -966,7 +966,7 @@ class _Failure:
 _NEVER_PASSED = _Failure("never_passed")
 # The stamp could not be read: whether a pass is on record is unknown, so the node is not scored on it.
 _PROOF_UNREADABLE = _Failure("proof_unreadable")
-# The last pass proves another machine (require_probe_pass): written over the stamp, so it reads as no pass for
+# The last pass proves another machine (revoke_rental_probe_pass): written over the stamp, so it reads as no pass for
 # the interval, and unlike _NEVER_PASSED it hides the node even when the validator cannot start a probe (review of
 # lio#2515). The next passed probe's stamp ends it.
 _PASS_REVOKED_VALUE = "revoked"
@@ -1019,7 +1019,7 @@ async def has_standing_failure(ctx: Context) -> bool:
     return await _standing_failure(ctx) is not None
 
 
-async def require_probe_pass(ctx: Context, why: str) -> bool:
+async def revoke_rental_probe_pass(ctx: Context, why: str) -> bool:
     """The machine may no longer be the one the last probe proved: revoke that pass.
 
     The node then stands as revoked (`_PASS_REVOKED`): it scores nothing and is hidden until a probe passes on the
@@ -1045,7 +1045,7 @@ async def require_probe_pass(ctx: Context, why: str) -> bool:
     return True
 
 
-async def require_probe_pass_for_card_refusal(ctx: Context, why: str) -> None:
+async def revoke_rental_probe_pass_for_card_refusal(ctx: Context, why: str) -> None:
     """A claimed card the all-cards work-proof could not run on revokes the pass at most once per probe interval.
 
     The same machine refuses the same card every cycle (unenforced, the run does not fail the node), and the probe
@@ -1062,7 +1062,7 @@ async def require_probe_pass_for_card_refusal(ctx: Context, why: str) -> None:
     except Exception:
         _read_failed(ctx, "when its pass was last dropped for a refused card")
         return
-    if not await require_probe_pass(ctx, why):
+    if not await revoke_rental_probe_pass(ctx, why):
         return
     try:
         await ctx.services.redis.set(key, str(time.time()), ex=int(settings.RENTAL_PROBE_INTERVAL_HOURS * 3600))
