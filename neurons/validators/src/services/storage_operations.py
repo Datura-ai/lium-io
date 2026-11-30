@@ -258,8 +258,8 @@ class StorageOperationFiles:
     pid: PurePosixPath
     status: PurePosixPath
     cancel: PurePosixPath
-    # the volume the operation works on, for the delete's wipe (DAH-7077): the runner strips the
-    # spec once it has read it, so the spec cannot say which volume a running operation holds
+    # the volume the operation works on, for the delete's wipe (DAH-7077): the spec reaches the
+    # runner on stdin and its file is an empty launch marker, so only this file names the volume
     volume: PurePosixPath
     # the operation's helper container: it, not the files above, outlives an executor restart
     helper: str = ""
