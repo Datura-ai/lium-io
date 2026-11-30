@@ -717,7 +717,9 @@ def test_huge_sibling_claims_make_system_slice_infinity_not_a_wrapped_total(tmp_
 
     assert out["failed"] == []
     assert _read(state / "system.slice") == "infinity"
-    assert [_read(root / "system.slice" / name / "memory.min") for name in ("a.scope", "b.scope")] == [claim] * 2
+    assert [
+        _read(root / "system.slice" / name / "memory.min") for name in ("a.scope", "b.scope")
+    ] == [claim] * 2
 
 
 @HUGE_CLAIMS

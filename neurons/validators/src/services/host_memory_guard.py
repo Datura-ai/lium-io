@@ -66,7 +66,7 @@ def _host_memory_min_script() -> str:
         # hold, each up to 19 digits, never wrap the shell's 64-bit arithmetic into a small or negative total
         'pl() { case "$1 $2" in *max*) echo max; return;; esac; '
         '{ [ ${#1} -le 18 ] && [ ${#2} -le 18 ] && r=$(($1 + $2)) && [ "$r" -lt 1000000000000000000 ] && echo "$r"; } '
-        '|| echo max; }; '
+        "|| echo max; }; "
         # a cgroup's children, dot-named ones included, one per line with prefix $2
         'kids() { for c in "/sys/fs/cgroup$1"/*/ "/sys/fs/cgroup$1"/.[!.]*/ "/sys/fs/cgroup$1"/..?*/; do '
         '[ -f "${c}memory.min" ] || continue; c=${c%/}; printf \'%s%s\\n\' "$2" "${c#/sys/fs/cgroup}"; done; }; '
