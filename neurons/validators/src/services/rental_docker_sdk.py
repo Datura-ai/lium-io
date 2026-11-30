@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import ipaddress
 import logging
 import socket as socket_module
 import tempfile
@@ -31,6 +32,13 @@ _REGISTRY_DIGEST_TIMEOUT_SECONDS = 10
 _DOCKER_EXEC_READY_TIMEOUT_SECONDS = 15
 _DOCKER_EXEC_READY_POLL_INTERVAL_SECONDS = 0.5
 _DOCKER_EXEC_TRANSIENT_RETRY_DELAYS_SECONDS = (1, 2, 4, 8)
+# Docker's default pools give each bridge a /16 or /20, about 30 per host; past that every create fails
+# "fully subnetted". A pod bridge then gets a /28 of its own from this range, never one a host route uses.
+POD_NETWORK_FALLBACK_RANGE = ipaddress.ip_network("10.200.0.0/16")
+_POD_NETWORK_FALLBACK_PREFIX = 28
+_POD_NETWORK_FALLBACK_ATTEMPTS = 8
+_POOLS_EXHAUSTED_MARKERS = ("fully subnetted", "non-overlapping")
+_ROUTE_TYPES = {"unicast", "local", "broadcast", "multicast", "anycast", "unreachable", "blackhole", "prohibit", "throw", "nat"}
 # Guards only the swap of docker-py's module-global SSHHTTPAdapter while an APIClient is built. The
 # SSH connect and the daemon's version request run after it is released: under it, one host that
 # never answers a channel open (paramiko waits up to 1 h) held every other rental's client build.
@@ -794,9 +802,11 @@ class RentalDockerSdkClient:
             exit_code = None
         return f"exit_code={exit_code}"
 
-    async def ensure_network(self, name: str) -> str:
-        """The rental network `name` exists with ICC off (and the template with it), as before a create or start; its ID."""
-        return await _in_docker_thread(self._ensure_rental_network_sync, name)
+    async def ensure_network(self, name: str, host_networks: list[str] | None = None) -> str:
+        """The rental network `name` exists with ICC off (and the template with it), as before a create or start; its ID.
+
+        `host_networks` (the host's IPv4 routes) allows a /28 of its own when Docker's pools are used up."""
+        return await _in_docker_thread(self._ensure_rental_network_sync, name, host_networks)
 
     async def start(self, *, container_name: str, network: str | None = None, network_id: str | None = None) -> None:
         # starting a running container answers 304, so a second start after a drop is safe
@@ -1329,7 +1339,7 @@ class RentalDockerSdkClient:
             f"{spec.name} already exists with image {existing_image!r}, not {spec.image!r}"
         )
 
-    def _ensure_rental_network_sync(self, name: str) -> str:
+    def _ensure_rental_network_sync(self, name: str, host_networks: list[str] | None = None) -> str:
         """The container's network exists on the host and has inter-container traffic off.
 
         Runs before every rental `create_container`, so the isolation holds on a host that has never
@@ -1344,7 +1354,7 @@ class RentalDockerSdkClient:
         """
         options, labels = dict(RENTAL_NETWORK_OPTIONS), dict(RENTAL_NETWORK_LABELS)
         if name != RENTAL_NETWORK_NAME:
-            self._ensure_rental_network_sync(RENTAL_NETWORK_NAME)
+            self._ensure_rental_network_sync(RENTAL_NETWORK_NAME, host_networks)
             labels = dict(POD_NETWORK_LABELS)
         network = self._inspect_network_or_none(name)
         if network is None:
@@ -1361,6 +1371,8 @@ class RentalDockerSdkClient:
                 )
             except Exception as exc:
                 network = self._inspect_network_or_none(name)
+                if network is None and host_networks is not None and pools_exhausted(exc):
+                    network = self._create_network_on_free_subnet_sync(name, options, labels, host_networks)
                 if network is None:
                     raise RentalDockerOperationError(
                         _wrap_error_message(f"Docker SDK create network {name} failed", exc)
@@ -1379,6 +1391,43 @@ class RentalDockerSdkClient:
                 "refusing to run the rental on it. Remove the network once it is empty."
             )
         return network.get("Id") or name
+
+    def _create_network_on_free_subnet_sync(
+        self, name: str, options: dict, labels: dict, host_networks: list[str]
+    ) -> dict | None:
+        from docker.types import IPAMConfig, IPAMPool
+
+        taken = [ipaddress.ip_network(net, strict=False) for net in host_networks]
+        for existing in self._api_client.networks():
+            for config in (existing.get("IPAM") or {}).get("Config") or []:
+                with suppress(ValueError):
+                    taken.append(ipaddress.ip_network(config.get("Subnet") or "", strict=False))
+        taken = [net for net in taken if net.version == 4]
+        attempts = 0
+        for subnet in POD_NETWORK_FALLBACK_RANGE.subnets(new_prefix=_POD_NETWORK_FALLBACK_PREFIX):
+            if any(subnet.overlaps(net) for net in taken):
+                continue
+            try:
+                self._api_client.create_network(
+                    name,
+                    driver="bridge",
+                    options=options,
+                    labels=labels,
+                    ipam=IPAMConfig(pool_configs=[IPAMPool(subnet=str(subnet))]),
+                )
+            except Exception as exc:
+                network = self._inspect_network_or_none(name)
+                if network is not None:
+                    return network
+                # a concurrent create took this subnet since the listing
+                attempts += 1
+                if attempts >= _POD_NETWORK_FALLBACK_ATTEMPTS:
+                    raise RentalDockerOperationError(
+                        _wrap_error_message(f"Docker SDK create network {name} on {subnet} failed", exc)
+                    ) from exc
+                continue
+            return self._inspect_network_or_none(name)
+        return None
 
     def _guarded_pod_network_sync(self, name: str, network_id: str | None) -> dict:
         """The pod's own bridge as its egress drop was applied to it, inspected only: never created after the drop.
@@ -2134,6 +2183,32 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
         "network_mode": spec.network_id or spec.network,
     }
     return {key: value for key, value in kwargs.items() if value is not None}
+
+
+def pools_exhausted(exc: Exception) -> bool:
+    text = str(exc)
+    return any(marker in text for marker in _POOLS_EXHAUSTED_MARKERS)
+
+
+def parse_host_ipv4_networks(ip_route_output: str) -> list[str]:
+    networks = []
+    for line in ip_route_output.splitlines():
+        tokens = line.split()
+        if tokens and tokens[0] in _ROUTE_TYPES:
+            tokens = tokens[1:]
+        if not tokens or tokens[0] == "default":
+            continue
+        with suppress(ValueError):
+            networks.append(str(ipaddress.ip_network(tokens[0], strict=False)))
+    return networks
+
+
+async def read_host_ipv4_networks(ssh) -> list[str] | None:
+    """Every IPv4 route on the host, all tables; None when they cannot be read, which refuses the /28 fallback."""
+    result = await ssh.run("ip -4 route show table all", check=False)
+    if result.exit_status != 0:
+        return None
+    return parse_host_ipv4_networks(str(result.stdout or ""))
 
 
 def _require_icc_off(name: str, network: dict) -> None:
