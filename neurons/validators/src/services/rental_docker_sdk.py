@@ -35,8 +35,8 @@ _DOCKER_EXEC_TRANSIENT_RETRY_DELAYS_SECONDS = (1, 2, 4, 8)
 # Docker's default pools give each bridge a /16 or /20, about 30 per host; past that every create fails
 # "fully subnetted". A pod bridge then gets a /28 of its own from this range, never one a host route uses.
 POD_NETWORK_FALLBACK_RANGE = ipaddress.ip_network("10.200.0.0/16")
-# then any other /16 of 10.0.0.0/8 a host route or Docker network leaves a /28 free in
-_POD_NETWORK_FALLBACK_SPACE = ipaddress.ip_network("10.0.0.0/8")
+# then the next /16s of this block, as rarely used: a LAN reached through the default route has no route here to avoid
+_POD_NETWORK_FALLBACK_SPACE = ipaddress.ip_network("10.200.0.0/13")
 _POD_NETWORK_FALLBACK_PREFIX = 28
 _POD_NETWORK_FALLBACK_ATTEMPTS = 8
 _POOLS_EXHAUSTED_MARKERS = ("fully subnetted", "non-overlapping")
@@ -2199,10 +2199,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
 
 def _free_fallback_subnet(taken: list) -> ipaddress.IPv4Network | None:
     taken = [net for net in taken if net.version == 4]
-    blocks = [POD_NETWORK_FALLBACK_RANGE] + [
-        block for block in _POD_NETWORK_FALLBACK_SPACE.subnets(new_prefix=16) if block != POD_NETWORK_FALLBACK_RANGE
-    ]
-    for block in blocks:
+    for block in _POD_NETWORK_FALLBACK_SPACE.subnets(new_prefix=16):
         near = [net for net in taken if net.overlaps(block)]
         if any(net.supernet_of(block) for net in near):
             continue

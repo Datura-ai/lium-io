@@ -155,27 +155,27 @@ async def test_unread_host_routes_refuse_with_the_helpers_error():
 
 
 @pytest.mark.asyncio
-async def test_a_host_route_over_the_first_range_moves_the_bridge_to_another_16_of_10_8():
+async def test_a_host_route_over_the_first_range_moves_the_bridge_to_the_next_rare_16():
     api = ExhaustedApi()
 
     await RentalDockerSdkClient(api).ensure_network(POD, ["10.200.0.0/16", "10.0.0.0/16"])
 
-    assert api.networks_by_name[POD]["IPAM"]["Config"] == [{"Subnet": "10.1.0.0/28"}]
+    assert api.networks_by_name[POD]["IPAM"]["Config"] == [{"Subnet": "10.201.0.0/28"}]
 
 
 @pytest.mark.asyncio
-async def test_no_free_28_in_10_8_names_the_widest_routes():
+async def test_no_free_28_in_the_fallback_space_names_the_widest_routes():
     api = ExhaustedApi()
 
-    with pytest.raises(RentalDockerOperationError, match=r"no /28 of 10\.0\.0\.0/8 is free.*widest: 10\.0\.0\.0/8"):
+    with pytest.raises(RentalDockerOperationError, match=r"no /28 of 10\.200\.0\.0/13 is free.*widest: 10\.0\.0\.0/8"):
         await RentalDockerSdkClient(api).ensure_network(POD, ["10.0.0.0/8"])
 
 
 @pytest.mark.asyncio
 async def test_an_onlink_gateway_is_never_inside_the_bridge():
     api = ExhaustedApi()
-    routes = parse_host_ipv4_networks("default via 10.0.0.1 dev eth0 onlink\n10.200.0.0/16 dev eth1\n")
+    routes = parse_host_ipv4_networks("default via 10.201.0.1 dev eth0 onlink\n10.200.0.0/16 dev eth1\n")
 
     await RentalDockerSdkClient(api).ensure_network(POD, routes)
 
-    assert api.networks_by_name[POD]["IPAM"]["Config"] == [{"Subnet": "10.0.0.16/28"}]
+    assert api.networks_by_name[POD]["IPAM"]["Config"] == [{"Subnet": "10.201.0.16/28"}]
