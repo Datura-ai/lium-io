@@ -115,5 +115,8 @@ class SysboxLayerResetCheck:
         if not (self.write and install_wanted(mode, ctx.miner_hotkey)):
             return CheckResult(passed=True, event=render_message(Msg.OUTDATED, ctx=ctx, check_id=self.check_id, what=what))
         what["install"] = await run_setup_option(ctx.ssh, shipped[0], INSTALL_COMMAND)
-        template = Msg.INSTALLED if what["install"] == f"installed {shipped[1]}" else Msg.INSTALL_FAILED
+        if what["install"] == f"installed {shipped[1]}":
+            template = Msg.INSTALLED
+        else:
+            template = Msg.INSTALL_SKIPPED if what["install"].startswith("skipped ") else Msg.INSTALL_FAILED
         return CheckResult(passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))
