@@ -256,9 +256,11 @@ class CapabilityCheck:
             failure_details = {"error": failure_reason}
         if stop.fillers:
             failure_details["stopped_fillers_for_full_check"] = list(stop.fillers)
-            # the sample-turn stop is judged as on the ordinary path below (review of lio#2511)
-            refused = stop.due_card is None and _card_refused(result) and await lium_workload_live_now(ctx) is None
-            if _probe_gave_wrong_answer(result) or refused:
+            # on the regular turn any failure stands until a full check passes, unless a Lium workload came back
+            # meanwhile: then it is judged as on the ordinary path below (review of lio#2511)
+            if _probe_gave_wrong_answer(result) or (
+                stop.due_card is None and await lium_workload_live_now(ctx) is None
+            ):
                 # stored like any mismatch: until a full check passes, the node fails and Lium's filler is removed
                 failed = full_check_failed(specs, 0)
                 await judge_gpu_model(ctx, [failed], {0})
@@ -320,11 +322,6 @@ def _probe_gave_no_answer(result: ValidationResult | None) -> bool:
     if not (result.error_message or "").startswith(UUID_MISMATCH_ERROR_PREFIX):
         return False
     return (result.returned_uuid or "").strip().lower() in _NO_UUID
-
-
-def _card_refused(result: ValidationResult | None) -> bool:
-    """True when the all-cards proof reports a claimed card the node could not run it on."""
-    return result is not None and not result.validator_error and bool(getattr(result, "all_cards_card_refused", False))
 
 
 def _probe_gave_wrong_answer(result: ValidationResult | None) -> bool:

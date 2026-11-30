@@ -403,22 +403,36 @@ async def test_a_failed_all_cards_proof_keeps_failing_the_node_once_the_filler_i
     assert result.passed is False
 
 
+def _failed_proof():
+    return ValidationResult(
+        success=False, error_message="All-cards GPU work-proof failed: 1/2 card(s) failed device work-proof"
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("card_refused", [True, False], ids=["card_no_answer", "card_timeout"])
-async def test_a_failed_full_check_on_the_regular_turn(
-    context_factory, monkeypatch, card_refused
-):
+@pytest.mark.parametrize(
+    "failure",
+    [_failed_proof(), ValidationResult(success=False, timed_out=True, error_message="timeout"), VALIDATOR_ERROR],
+    ids=["card_failed", "card_timeout", "validator_side_error"],
+)
+async def test_a_failed_full_check_on_the_regular_turn(context_factory, monkeypatch, failure):
+    """Review of lio#2511 (30 Nov 05:19Z): the failed verdict changed on the next cycle with no new full check."""
     redis = await _judged_filler_node(context_factory, monkeypatch)
-    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof(card_refused))
+    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=failure)
     result = await CapabilityCheck().run(_lium_filler(ctx))
     assert result.event.what_we_saw["stopped_fillers_for_full_check"] == ["filler_active"]
     assert result.passed is False
-    assert _stored_kinds(redis) == ([(0, "full_check_failed")] if card_refused else [])
+    assert _stored_kinds(redis) == [(0, "full_check_failed")]
 
-    # the next cycle is off the sample turn and the filler runs again
+    # the next cycles are off the regular turn and the filler runs again: no full check, so the failure stands
     monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
-    ctx, _ = _filler_ctx(context_factory, redis, REAL_H100[1])
-    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is not card_refused
+    for _ in range(2):
+        ctx, _ = _filler_ctx(context_factory, redis, REAL_H100[1])
+        assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
+
+    # a full check that passes clears it
+    assert (await _run(context_factory, *REAL_H100[:1], "9.0", 132, redis=redis)).passed is True
+    assert _stored_kinds(redis) == []
 
 
 async def _judged_filler_node(context_factory, monkeypatch):
@@ -428,14 +442,6 @@ async def _judged_filler_node(context_factory, monkeypatch):
     await _run(context_factory, *REAL_H100[:1], "9.0", 132, redis=redis)  # a stored passing verdict
     monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: True)
     return redis
-
-
-def _failed_proof(card_refused=True):
-    return ValidationResult(
-        success=False,
-        error_message="All-cards GPU work-proof failed: 1/2 card(s) failed device work-proof",
-        all_cards_card_refused=card_refused,
-    )
 
 
 @pytest.mark.asyncio
