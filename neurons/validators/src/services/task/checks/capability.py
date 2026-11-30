@@ -53,6 +53,8 @@ GPU_MODEL_VERDICT_KEY = "gpu_model_verdict:{miner_hotkey}:{executor_uuid}"
 GPU_MODEL_VERDICT_TTL_SECONDS = 7 * 24 * 60 * 60
 GPU_MODEL_NO_VERDICT_TTL_SECONDS = 24 * 60 * 60
 GPU_MODEL_FULL_CHECK_DUE_KEY = "gpu_model_full_check_due:{miner_hotkey}:{executor_uuid}"
+# a regular-turn full check that failed without a wrong answer: every cycle takes the turn again until one passes
+GPU_MODEL_REGULAR_TURN_OWED_KEY = "gpu_model_regular_turn_owed:{miner_hotkey}:{executor_uuid}"
 
 
 class CapabilityCheck:
@@ -143,7 +145,9 @@ class CapabilityCheck:
             seen, mismatches = await stored_gpu_model_verdict(ctx)
             if not seen:
                 stop = await _stop_filler_when_full_check_due(ctx)
-            elif not mismatches and _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)):
+            elif not mismatches and (
+                _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)) or await _regular_turn_owed(ctx)
+            ):
                 stop = await _stop_filler_for_count_proof(ctx)
             if not stop.fillers:
                 return await self._filler_sample(ctx, specs, filler_container, seen, mismatches)
@@ -208,6 +212,8 @@ class CapabilityCheck:
             logged = {"no_numbers_cards": no_numbers} if no_numbers else {}
             if stop.fillers:
                 logged["stopped_fillers_for_full_check"] = list(stop.fillers)
+                if stop.due_card is None:
+                    await _set_regular_turn_owed(ctx, False)
                 if stop.due_card is not None and stop.due_card not in measured_cards and not mismatches:
                     # the full check proved other cards (card 0 with all-cards off): the card whose sample failed
                     # is judged now, while its filler is stopped
@@ -256,11 +262,7 @@ class CapabilityCheck:
             failure_details = {"error": failure_reason}
         if stop.fillers:
             failure_details["stopped_fillers_for_full_check"] = list(stop.fillers)
-            # on the regular turn any failure stands until a full check passes, unless a Lium workload came back
-            # meanwhile: then it is judged as on the ordinary path below (review of lio#2511)
-            if _probe_gave_wrong_answer(result) or (
-                stop.due_card is None and await lium_workload_live_now(ctx) is None
-            ):
+            if _probe_gave_wrong_answer(result):
                 # stored like any mismatch: until a full check passes, the node fails and Lium's filler is removed
                 failed = full_check_failed(specs, 0)
                 await judge_gpu_model(ctx, [failed], {0})
@@ -271,6 +273,10 @@ class CapabilityCheck:
                 # DAH-6332: only a wrong answer proves a mismatch; the day entry stored at the stop retries the node
                 event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=failure_details)
                 return CheckResult(passed=True, event=event)
+            # any other regular-turn failure is judged as on the ordinary path below, and the turn is taken again
+            # every cycle until a full check passes; an error on our side owes nothing (reviews of lio#2511)
+            if result is not None and not result.validator_error:
+                await _set_regular_turn_owed(ctx, True)
 
         if _probe_gave_no_answer(result):
             lium_workload = await lium_workload_live_now(ctx)
@@ -610,6 +616,29 @@ async def _mark_full_check_due(ctx: Context, card_index: int) -> None:
         await ctx.services.redis.set(_full_check_due_key(ctx), str(card_index), ex=GPU_MODEL_NO_VERDICT_TTL_SECONDS)
     except Exception as exc:
         logger.warning(_m("GPU full check mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+
+
+def _regular_turn_owed_key(ctx: Context) -> str:
+    return GPU_MODEL_REGULAR_TURN_OWED_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
+
+
+async def _regular_turn_owed(ctx: Context) -> bool:
+    try:
+        return await ctx.services.redis.get(_regular_turn_owed_key(ctx)) is not None
+    except Exception:
+        return False
+
+
+async def _set_regular_turn_owed(ctx: Context, owed: bool) -> None:
+    if settings.DRY_RUN:
+        return
+    try:
+        if owed:
+            await ctx.services.redis.set(_regular_turn_owed_key(ctx), "1", ex=GPU_MODEL_VERDICT_TTL_SECONDS)
+        else:
+            await ctx.services.redis.delete(_regular_turn_owed_key(ctx))
+    except Exception as exc:
+        logger.warning(_m("GPU regular-turn mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
 
 
 async def _full_check_due_card(ctx: Context) -> int | None:

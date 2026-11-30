@@ -412,27 +412,50 @@ def _failed_proof():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
-    [_failed_proof(), ValidationResult(success=False, timed_out=True, error_message="timeout"), VALIDATOR_ERROR],
-    ids=["card_failed", "card_timeout", "validator_side_error"],
+    [_failed_proof(), ValidationResult(success=False, timed_out=True, error_message="timeout")],
+    ids=["card_failed", "card_timeout"],
 )
 async def test_a_failed_full_check_on_the_regular_turn(context_factory, monkeypatch, failure):
-    """Review of lio#2511 (30 Nov 05:19Z): the failed verdict changed on the next cycle with no new full check."""
+    """Reviews of lio#2511 (30 Nov): the failure fails the cycle as on the ordinary path, not as a stored
+    mismatch, and the full check is taken again every cycle until one passes."""
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=failure)
     result = await CapabilityCheck().run(_lium_filler(ctx))
     assert result.event.what_we_saw["stopped_fillers_for_full_check"] == ["filler_active"]
     assert result.passed is False
-    assert _stored_kinds(redis) == [(0, "full_check_failed")]
+    assert result.event.reason_code != Msg.GPU_MODEL_MISMATCH.reason
+    assert _stored_kinds(redis) == []
 
-    # the next cycles are off the regular turn and the filler runs again: no full check, so the failure stands
+    # the next cycles are off the regular turn, yet the full check runs again instead of the filler sample
     monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
     for _ in range(2):
-        ctx, _ = _filler_ctx(context_factory, redis, REAL_H100[1])
+        ctx, service = _filler_ctx(context_factory, redis, None, success=False, failure=failure)
         assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
+        assert service.budgets == [None]
 
-    # a full check that passes clears it
-    assert (await _run(context_factory, *REAL_H100[:1], "9.0", 132, redis=redis)).passed is True
+    # a full check that passes ends it: the cycle after is the plain filler path again, with no full check
+    ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
+    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is True
+    assert service.budgets == [None]
+    ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
+    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is True
+    assert service.budgets == []
+
+
+@pytest.mark.asyncio
+async def test_a_validator_side_error_on_the_regular_turn_owes_nothing(context_factory, monkeypatch):
+    """Review of lio#2511: an error on our side fails the cycle as on the ordinary path and is never stored."""
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=VALIDATOR_ERROR)
+    result = await CapabilityCheck().run(_lium_filler(ctx))
+    assert result.passed is False
+    assert result.event.reason_code != Msg.GPU_MODEL_MISMATCH.reason
     assert _stored_kinds(redis) == []
+
+    monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
+    ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
+    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is True
+    assert service.budgets == []  # no full check owed: the plain filler path
 
 
 async def _judged_filler_node(context_factory, monkeypatch):
