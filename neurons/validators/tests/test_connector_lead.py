@@ -300,6 +300,25 @@ async def test_a_driver_started_while_a_reply_is_sent_is_waited_for() -> None:
     assert ran == [1]
 
 
+@pytest.mark.asyncio
+async def test_the_drain_waits_for_a_key_removal_after_a_stop_retry(monkeypatch) -> None:
+    """A stop retry's SSH key removal runs after its reply: an exit before it ends leaves the key on the node."""
+    client = _client(FakeServer())
+    removals: set[asyncio.Task] = set()
+    monkeypatch.setattr(compute_client, "_KEY_REMOVALS_AFTER_STOP_RETRY", removals)
+    removed = []
+
+    async def remove_key() -> None:
+        await asyncio.sleep(0.2)
+        removed.append(1)
+
+    removals.add(asyncio.create_task(remove_key()))
+
+    await client._finish_in_flight_work(asyncio.get_running_loop().time() + 3)
+
+    assert removed == [1]
+
+
 def test_run_sh_execs_the_connector() -> None:
     """Without exec the shell is PID 1 and swallows the rollout's SIGTERM, so the kubelet SIGKILLs the pod."""
     run_sh = (Path(__file__).parents[1] / "run.sh").read_text()
