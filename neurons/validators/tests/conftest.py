@@ -186,6 +186,23 @@ def pod_ssh_answers_on_create_path(request):
 
 
 @pytest.fixture(autouse=True)
+def pod_bridge_guarded_on_fake_hosts(request):
+    """A pod starts only once its bridge has the host's egress drop (DAH-6737); fake hosts have no iptables.
+    test_docker_service.py covers the guard itself (marker real_egress_guard)."""
+    if request.node.get_closest_marker("real_egress_guard"):
+        # the host-side bridge reservation runs a host script; test_rental_egress_guard.py covers it
+        with patch("services.task.checks.rental_egress_guard.reserve_pod_bridge", AsyncMock()), patch(
+            "services.task.checks.rental_egress_guard.release_pod_bridge", AsyncMock()
+        ):
+            yield None
+        return
+    with patch(
+        "services.docker_service.DockerService._guard_pod_network_before_start", AsyncMock(return_value=None)
+    ) as guard:
+        yield guard
+
+
+@pytest.fixture(autouse=True)
 def first_owner_hotkeys_read_already_done():
     """Signed uploads wait for the validator's first owner-hotkeys read (DAH-6740); tests start past it.
     test_ssh_key_signing.py covers the wait itself."""
@@ -414,3 +431,46 @@ def port_mapping_dao(mock_async_session_maker):
     from daos.port_mapping_dao import PortMappingDao
 
     return PortMappingDao()
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "real_rental_probe_proof: read the rental-probe proof from Redis instead of assuming a pass on record"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _a_rental_probe_pass_on_record(request):
+    """Every node has a rental-probe pass on record unless a test asks for the real read (DAH-7229): VerifyX and the
+    all-cards run defer on a node no probe has passed on, which tests of those checks are not about."""
+    import importlib
+
+    if request.node.get_closest_marker("real_rental_probe_proof"):
+        # the proof and unrecorded-failure memos are process state: one test's node must not carry into the next
+        memos = []
+        for name in ("services.task.checks.rental_probe", "neurons.validators.src.services.task.checks.rental_probe"):
+            try:
+                module = importlib.import_module(name)
+            except ImportError:
+                continue
+            memos += [module._PROVEN_SEEN, module._UNRECORDED_FAILURE]
+        for memo in memos:
+            memo.clear()
+        yield
+        for memo in memos:
+            memo.clear()
+        return
+
+    async def proven(ctx):
+        return None
+
+    # its own MonkeyPatch, not the shared fixture: requesting that one in an autouse fixture sets it up before the
+    # event loop, so a test's own patches (time.monotonic in test_docker_service.py) would outlive the loop's teardown
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("services.task.checks.rental_probe", "neurons.validators.src.services.task.checks.rental_probe"):
+            try:
+                module = importlib.import_module(name)
+            except ImportError:
+                continue
+            patch.setattr(module, "_never_passed", proven)
+        yield

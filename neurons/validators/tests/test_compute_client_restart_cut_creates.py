@@ -69,6 +69,7 @@ def _client(redis_service: RedisService) -> ComputeClient:
     client.deleted_pod_ids = set()
     client.unrecorded_create_acceptances = {}
     client.miner_drivers = asyncio.Queue()
+    client.in_flight_drivers = set()
     client.resumed_creates_report = None
     client.report_awaiting = {}
     client.create_accepted_while_report_pending = False
@@ -1459,14 +1460,17 @@ async def test_a_restart_releases_the_create_lock_its_cut_off_create_held() -> N
 async def test_a_restart_keeps_a_create_lock_held_by_another_create(holder: str) -> None:
     redis_service = _fakeredis_service()
     lock = redis_service.executor_create_lock("exec-1")
+    held_cm = None  # keep the exclusion referenced: once collected, its finally releases the lock
     if holder == "probe":
         assert await lock.acquire(blocking=False)
     elif holder == "other-pod":
-        assert await redis_service.executor_create_exclusion("exec-1", "pod-2").__aenter__()
+        held_cm = redis_service.executor_create_exclusion("exec-1", "pod-2")
+        assert await held_cm.__aenter__()
     else:
         token = renter_create_id.set("live-create")
         try:
-            assert await redis_service.executor_create_exclusion("exec-1", "pod-1").__aenter__()
+            held_cm = redis_service.executor_create_exclusion("exec-1", "pod-1")
+            assert await held_cm.__aenter__()
         finally:
             renter_create_id.reset(token)
     await redis_service.add_inflight_backend_create(
