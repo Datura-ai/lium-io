@@ -173,6 +173,11 @@ class CapabilityCheck:
                 if owed or _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)):
                     stop = await _stop_filler_for_count_proof(ctx)
             if not stop.fillers:
+                if owed and allcards_enforced():
+                    # DAH-7279
+                    what = {"filler_container": filler_container, "full_check_owed": True}
+                    event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
+                    return CheckResult(passed=False, event=event)
                 return await self._filler_sample(ctx, specs, filler_container, seen, mismatches)
             if not stop.cards_free:
                 what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_busy": True}
