@@ -69,6 +69,18 @@ def test_a_detached_job_logs_and_its_worker_removes_the_directory(jobs: Path, tm
     assert sorted(p.name for p in jobs.iterdir()) == ["helper.py"]
 
 
+def test_a_detached_job_survives_the_hangup_of_its_ssh_session(jobs: Path, tmp_path: Path) -> None:
+    (executor_payload.MINER_JOBS / "job.py").write_text(
+        "import os, signal\nos.kill(os.getpid(), signal.SIGHUP)\nprint('survived')\n"
+    )
+    log = tmp_path / "job.log"
+    assert _stage_and_run("backup", [], jobs, log=str(log)).returncode == 0
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and len(list(jobs.iterdir())) > 1:
+        time.sleep(0.1)
+    assert log.read_text().strip() == "survived"
+
+
 def test_a_failed_staging_leaves_no_partial_directory(jobs: Path) -> None:
     command = executor_payload.stage_job("backup", ("job.py", "helper.py"))
     broken = command.replace("base64 -d >", "false >", 1)   # the first write fails after mktemp

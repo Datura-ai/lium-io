@@ -144,10 +144,10 @@ def run_job(staged: str, files: tuple[str, ...], args: list[str], log: str | Non
     The job's credentials (one JSON line) arrive on this command's stdin and reach the job through a pipe from the
     launching shell's memory: S is never exported and printf is a builtin, so they are in no file, argv or environ."""
     command = f'printf \'%s\\n\' "$S" | {shlex.quote(EXECUTOR_PYTHON)} -E -s "$D"/{shlex.quote(files[0])} {shlex.join(args)}'
-    worker = "trap 'rm -rf \"$D\"' EXIT; trap 'exit 1' HUP INT TERM; " + command
+    cleanup = "trap 'rm -rf \"$D\"' EXIT; "
     read = 'IFS= read -r S || { rm -rf "$D"; exit 1; }; '
     if log is None:
-        launcher = read + worker
+        launcher = read + cleanup + "trap 'exit 1' HUP INT TERM; " + command
     else:
         log_q = shlex.quote(log)
         # the log is opened before detaching: a detached job that could not open it would never start the shell that
@@ -155,7 +155,8 @@ def run_job(staged: str, files: tuple[str, ...], args: list[str], log: str | Non
         launcher = (
             f"{read}if ( : > {log_q} ) 2>/dev/null; then exec 8>>{log_q}; "
             'else rm -rf "$D"; exit 1; fi; '
-            f"( trap '' HUP; {worker} ) >&8 2>&8 < /dev/null 8>&- &"
+            # no HUP trap here: it would undo trap '' HUP and end the job when the SSH session closes
+            f"( trap '' HUP; {cleanup}trap 'exit 1' INT TERM; {command} ) >&8 2>&8 < /dev/null 8>&- &"
         )
     return f"D={shlex.quote(staged)} /bin/sh -c {shlex.quote(launcher)}"
 
