@@ -5,11 +5,12 @@ import json
 import logging
 import shlex
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import aiohttp
 import asyncssh
@@ -22,6 +23,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 REMOTE_OPERATION_DIRECTORY = PurePosixPath("/root/app/storage-operations")
+# cancel markers live on the executor's reserve_data volume: the container's own filesystem does not survive an
+# executor restart, and a marker lost there lets a dispatch that arrives later run the cancelled operation
+CANCEL_MARKER_DIRECTORY = PurePosixPath("/var/lium-reserve/storage-cancels")
 # the executor image's own runner: its presence marks an image that supports storage operations. It is never run; the
 # validator runs its own copy (executor_payload.STORAGE)
 REMOTE_RUNNER_PATH = "/root/app/src/storage_runner.py"
@@ -45,6 +49,11 @@ STORAGE_HELPER_KEY_MARK = "helper:"
 # legitimately outlives that, so no record does either
 STARTED_STORAGE_HELPERS_TTL_SECONDS = 4 * 3600
 _STARTED_STORAGE_HELPERS_REDIS_TIMEOUT_SEC = 2
+# DAH-7077: one lock per volume between a storage dispatch and the delete's wipe. A dispatch holds it until its
+# spec is on the executor (the wipe's own spec check covers the run from there); a wipe that ran keeps it, as
+# the volume is going away. The TTL only clears a holder that died.
+STORAGE_VOLUME_LOCK_PREFIX = "storage_volume_holders:"
+STORAGE_VOLUME_LOCK_TTL_SECONDS = 3600
 
 
 def storage_helper_name(operation_id: UUID | str) -> str:
@@ -72,6 +81,52 @@ class StorageHelperRecord:
             return cls(str(UUID(operation_id)), int(started))
         except ValueError:
             return None
+
+
+class StorageVolumeBeingWiped(RuntimeError):
+    """The volume's pod is being deleted and its files are being unlinked: no storage operation may start on it."""
+
+
+def _volume_lock_key(volume: str) -> str:
+    return f"{STORAGE_VOLUME_LOCK_PREFIX}{volume}"
+
+
+def new_wipe_token() -> str:
+    """One token per delete, passed to both its wipes: the second (before the kill) runs under the hold the first kept."""
+    return f"wipe:{uuid4().hex}"
+
+
+async def take_storage_volume_lock(redis: RedisService, volume: str, token: str, *, exclusive: bool) -> bool:
+    """True when `token` now holds the volume. Every acquire brings its own token, so one attempt's release can
+    never drop another's hold; a wipe (`exclusive`) holds it only when nothing else does, and refuses every
+    dispatch while it does."""
+    return await redis.add_volume_hold(_volume_lock_key(volume), token, exclusive, STORAGE_VOLUME_LOCK_TTL_SECONDS)
+
+
+async def release_storage_volume_lock(redis: RedisService, volume: str, token: str) -> None:
+    await redis.remove_volume_hold(_volume_lock_key(volume), token)
+
+
+@asynccontextmanager
+async def storage_dispatch_holds_volume(
+    redis: RedisService, volume: str | None, operation_id: UUID | str
+) -> AsyncIterator[None]:
+    """Holds the volume against the delete's wipe from the dispatch until its marker is on the executor (the block's end)."""
+    if not volume:
+        yield
+        return
+    # each attempt its own token: a failed retry releases only itself (review, Pixel)
+    token = f"operation:{operation_id}:{uuid4().hex}"
+    if not await take_storage_volume_lock(redis, volume, token, exclusive=False):
+        raise StorageVolumeBeingWiped(f"the pod is being deleted; volume {volume} is being wiped")
+    try:
+        yield
+    finally:
+        try:
+            await release_storage_volume_lock(redis, volume, token)
+        except Exception as exc:  # noqa: BLE001
+            # the operation already started: a lost release only lets the token lapse at its deadline
+            logger.warning("Storage volume %s: releasing hold %s failed: %s", volume, token, exc)
 
 
 def _key(executor_id: str) -> str:
@@ -191,6 +246,11 @@ class StorageOperationLaunchError(RuntimeError):
     pass
 
 
+class StorageOperationCancelled(RuntimeError):
+    """The operation's cancel marker is on the node: it ended, or never started, because it was cancelled. Not a
+    launch error, so a waiting caller never reports FAILED over the CANCELLED the cancel already reported."""
+
+
 @dataclass(frozen=True)
 class StorageOperationFiles:
     spec: PurePosixPath
@@ -198,8 +258,19 @@ class StorageOperationFiles:
     pid: PurePosixPath
     status: PurePosixPath
     cancel: PurePosixPath
+    # the volume the operation works on, for the delete's wipe (DAH-7077): the runner strips the
+    # spec once it has read it, so the spec cannot say which volume a running operation holds
+    volume: PurePosixPath
     # the operation's helper container: it, not the files above, outlives an executor restart
     helper: str = ""
+    # where a validator release before CANCEL_MARKER_DIRECTORY writes its marker: during a rolling release its
+    # in-flight cancel must still stop this release's launch
+    legacy_cancel: PurePosixPath | None = None
+
+    def cancel_marker_test(self) -> str:
+        """Shell test that succeeds when either release's cancel marker is on the node."""
+        markers = (self.cancel, self.legacy_cancel) if self.legacy_cancel else (self.cancel,)
+        return " || ".join(f"test -e {shlex.quote(str(marker))}" for marker in markers)
 
     @classmethod
     def for_operation(cls, operation_id: UUID) -> StorageOperationFiles:
@@ -209,8 +280,10 @@ class StorageOperationFiles:
             log=REMOTE_OPERATION_DIRECTORY / f"{stem}.log",
             pid=REMOTE_OPERATION_DIRECTORY / f"{stem}.pid",
             status=REMOTE_OPERATION_DIRECTORY / f"{stem}.status",
-            cancel=REMOTE_OPERATION_DIRECTORY / f"{stem}.cancel",
+            cancel=CANCEL_MARKER_DIRECTORY / f"{stem}.cancel",
+            volume=REMOTE_OPERATION_DIRECTORY / f"{stem}.volume",
             helper=helper_container_name(operation_id),
+            legacy_cancel=REMOTE_OPERATION_DIRECTORY / f"{stem}.cancel",
         )
 
 
@@ -301,6 +374,9 @@ async def start_storage_operation(
             f"install -d -m 0700 {shlex.quote(str(REMOTE_OPERATION_DIRECTORY))}",
             check=True,
         )
+        if await _cancel_marker_present(ssh_client, files):
+            # cancelled before this dispatch reached the node: a cancelled operation never runs
+            return files
         existing_state = await _operation_state(ssh_client, files)
         if existing_state == "STARTING" and await _remote_file_exists(ssh_client, files.spec):
             # A repeated backend dispatch can arrive while the first wrapper is between
@@ -331,6 +407,8 @@ async def start_storage_operation(
             await _remove_operation_artifacts(ssh_client, files)
         await _remove_stale_helper_container(ssh_client, operation_id)
 
+        workspace = spec.get("workspace")
+        volume = workspace.get("volume_name") if isinstance(workspace, Mapping) else None
         # the validator's own runner, staged and checked before the spec (which carries the repository credentials) is
         # written; its imports are tried with the launch's interpreter and flags, so a runner that cannot start fails
         # this dispatch, which still reports, instead of ending before it reads its operation
@@ -351,6 +429,10 @@ async def start_storage_operation(
         stage_dir = _staged_directory(staged.stdout)
 
         async with ssh_client.start_sftp_client() as sftp:
+            if volume:
+                # written before the runner exists, removed by the wrapper only after it exits
+                async with sftp.open(str(files.volume), "w") as remote_volume:
+                    await remote_volume.write(f"{volume}\n")
             async with sftp.open(str(files.spec), "w") as remote_spec:
                 await remote_spec.write(
                     json.dumps({**spec, "detach": True}, separators=(",", ":"), sort_keys=True)
@@ -373,7 +455,11 @@ async def start_storage_operation(
         # Bootstrap callers consume the terminal files; detached online jobs
         # remove them themselves after the runner has finished reporting.
         wrapper = (
-            f"rm -f {shlex.quote(str(files.status))} {shlex.quote(str(files.cancel))}; "
+            # a cancel that landed after the checks above leaves its marker: the runner never starts, and nothing it
+            # would have removed on exit stays (the volume file would hold the pod's volume against the delete's wipe)
+            f"rm -f {shlex.quote(str(files.status))}; "
+            f"! {{ {files.cancel_marker_test()}; }} || {{ rm -rf -- \"$D\"; "
+            f"rm -f {shlex.quote(str(files.spec))} {shlex.quote(str(files.volume))}; exit 0; }}; "
             f"{runner} & child=$!; "
             f"printf '%s\\n' \"$child\" > {shlex.quote(str(files.pid))}; "
             "trap 'kill -TERM \"$child\" 2>/dev/null || true' TERM INT; "
@@ -381,7 +467,7 @@ async def start_storage_operation(
             f"printf '%s\\n' \"$result\" > {shlex.quote(str(files.status))}; "
             'rm -rf -- "$D"; '
             f"rm -f {shlex.quote(str(files.spec))} {shlex.quote(str(files.pid))} "
-            f"{shlex.quote(str(files.cancel))}{terminal_cleanup}"
+            f"{shlex.quote(str(files.volume))}{terminal_cleanup}"
         )
         launch_command = (
             f"D={shlex.quote(stage_dir)} nohup /bin/sh -c {shlex.quote(wrapper)} "
@@ -453,6 +539,7 @@ async def wait_for_storage_operation(
                     "storage operation returned an invalid status"
                 ) from error
             if exit_code != 0:
+                await _raise_if_cancelled(ssh_client, files)
                 detail = await _tail_operation_log(ssh_client, files.log, files.helper)
                 await _remove_operation_artifacts(ssh_client, files)
                 raise StorageOperationLaunchError(
@@ -463,6 +550,7 @@ async def wait_for_storage_operation(
         if state == "RUNNING":
             runner_seen = True
         elif state in {"EXITED", "INVALID"} or runner_seen:
+            await _raise_if_cancelled(ssh_client, files)
             detail = await _tail_operation_log(ssh_client, files.log, files.helper)
             await _remove_operation_artifacts(ssh_client, files)
             raise StorageOperationLaunchError(
@@ -471,12 +559,25 @@ async def wait_for_storage_operation(
         else:
             starting_polls += 1
             if starting_polls >= launch_grace_polls:
+                # a launch that found the cancel marker returned without starting anything
+                await _raise_if_cancelled(ssh_client, files)
                 detail = await _tail_operation_log(ssh_client, files.log, files.helper)
                 await _remove_operation_artifacts(ssh_client, files)
                 raise StorageOperationLaunchError(
                     f"storage operation runner did not start: {detail}"
                 )
         await asyncio.sleep(poll_interval_seconds)
+
+
+async def _raise_if_cancelled(ssh_client: asyncssh.SSHClientConnection, files: StorageOperationFiles) -> None:
+    if await _cancel_marker_present(ssh_client, files):
+        await _remove_operation_artifacts(ssh_client, files)
+        raise StorageOperationCancelled("storage operation was cancelled")
+
+
+async def _cancel_marker_present(ssh_client: asyncssh.SSHClientConnection, files: StorageOperationFiles) -> bool:
+    result = await ssh_client.run(files.cancel_marker_test(), check=False)
+    return result.exit_status == 0
 
 
 async def _operation_state(
@@ -556,7 +657,11 @@ async def cancel_storage_operation(
     # Targets are named, never a stored PID (the executor shares the host's PID namespace, so a stale PID
     # could be an unrelated process). SIGTERM to the helper: its storage_runner.py stops restic and reports CANCELLED.
     command = (
-        f"touch {shlex.quote(str(files.cancel))}; "
+        # the marker stays for good (an empty file per cancelled operation; ids are never reused): nothing bounds how
+        # late a dispatch still in flight reaches the node, so no age makes removing it safe
+        # a cancel ahead of the launch may find no directory yet; without its marker the cancel has failed
+        f"m=0; {{ install -d -m 0700 {shlex.quote(str(CANCEL_MARKER_DIRECTORY))} "
+        f"&& touch {shlex.quote(str(files.cancel))}; }} || m=1; "
         f"/usr/bin/docker kill --signal TERM {helper} >/dev/null 2>&1 || true; "
         f'attempt=0; while test "$(/usr/bin/docker inspect -f {{{{.State.Running}}}} {helper} 2>/dev/null)" = true '
         '&& test "$attempt" -lt 120; do sleep 0.25; attempt=$((attempt + 1)); done; '
@@ -570,7 +675,7 @@ async def cancel_storage_operation(
         f"/usr/bin/docker rm -f -- {helper} >/dev/null 2>&1 || true; "
         f'attempt=0; while pgrep -f -- {legacy_runner} >/dev/null && test "$attempt" -lt 40; do '
         "sleep 0.25; attempt=$((attempt + 1)); done; "
-        f"! pgrep -f -- {legacy_runner} >/dev/null"
+        f'! pgrep -f -- {legacy_runner} >/dev/null && test "$m" = 0'
     )
     result = await ssh_client.run(command, check=False)
     if result.exit_status != 0:
@@ -671,7 +776,8 @@ def _remove_operation_artifacts_command(files: StorageOperationFiles) -> str:
         "rm -f "
         + " ".join(
             shlex.quote(str(path))
-            for path in (files.status, files.log, files.pid, files.spec, files.cancel)
+            # never the cancel marker: it is what keeps a later dispatch of a cancelled operation from running it
+            for path in (files.status, files.log, files.pid, files.spec, files.volume)
         )
         + (
             f"; /usr/bin/docker rm -f -- {shlex.quote(files.helper)} >/dev/null 2>&1 || true"
