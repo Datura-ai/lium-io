@@ -2225,7 +2225,10 @@ def parse_host_ipv4_networks(ip_route_output: str) -> list[str]:
         gateways = [tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token == "via"]
         for address in ([] if not tokens or tokens[0] == "default" else tokens[:1]) + gateways:
             with suppress(ValueError):
-                networks.append(str(ipaddress.ip_network(address, strict=False)))
+                network = ipaddress.ip_network(address, strict=False)
+                # a full-tunnel VPN's 0.0.0.0/1 + 128.0.0.0/1 is a default route: more specific bridges win over it
+                if network.prefixlen > 1:
+                    networks.append(str(network))
     return networks
 
 
