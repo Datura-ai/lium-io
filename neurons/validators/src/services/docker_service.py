@@ -1807,18 +1807,6 @@ class RequestedCapabilityUnavailable(RuntimeError):
         super().__init__(renter_sentence)
 
 
-# sshd_bootstrap.sh's line when the image has no apt-get, apk, dnf or yum: our bootstrap can never give it sshd
-SSHD_NO_PACKAGE_MANAGER_MARKER = "No supported package manager found to install sshd"
-# sshd_bootstrap.sh's line when the image's package manager could not install sshd (its mirrors down): the reason
-# carries it to the backend, which counts it as neither the host's fault nor the renter's (creation_failure_run.py)
-SSHD_PACKAGE_INSTALL_FAILED_MARKER = "sshd package install failed"
-
-
-class SshdBootstrapFailed(RuntimeError):
-    """A create's SSH bootstrap failed on an image that can have sshd (a package mirror down, an install or
-    sshd start that failed). The create fails under ssh_bootstrap, so the node is released and nothing bills."""
-
-
 class ContainerKilledDuringBootstrap(Exception):
     """The container `docker run` started was killed before the bootstrap finished, and no delete of
     ours was in flight (that case is _CreateCancelledByDelete). ``cause`` is `oom`, `killed`,
@@ -8245,24 +8233,13 @@ class DockerService:
         raise_if_container_gone: bool = False,
         sshd_verdict_key: str | None = None,
         sshd_failed_stamp: str = "1",
-        fail_unless_image_lacks_sshd: bool = False,
     ) -> bool:
-        # fail_unless_image_lacks_sshd: the create path raises SshdBootstrapFailed for every failure except an
-        # image with no package manager (False, the pod rents without SSH), so a pod with no SSH never bills.
         # sshd_verdict_key: a filler create (Lium's own image) records the executor's sshd
         # verdict for SshdBootstrapCheck; a renter's image can break sshd itself, so it records nothing.
         # sshd_failed_stamp: the value a failed verdict saves (sshd_bootstrap_failed_stamp), what the check re-probes.
         # raise_if_container_gone: the create path wants the ContainerGoneBeforeExec (with the
         # State it carries) rather than a False it never read; the start path keeps its
         # "did not complete cleanly" warning for every failure of the first exec.
-        def failed(reason: str, output: str = "", cause: BaseException | None = None) -> bool:
-            if fail_unless_image_lacks_sshd and SSHD_NO_PACKAGE_MANAGER_MARKER not in output:
-                # chained, so a dropped transport still classes the create as a host fault (is_host_fault_create_failure)
-                if SSHD_PACKAGE_INSTALL_FAILED_MARKER in output:
-                    reason = f"{reason}: {SSHD_PACKAGE_INSTALL_FAILED_MARKER}"
-                raise SshdBootstrapFailed(f"SSH setup in the container failed: {reason}") from cause
-            return False
-
         local_script_path = self._ssh_bootstrap_script_path()
         container_path = IN_CONTAINER_SSH_BOOTSTRAP_PATH
 
@@ -8282,7 +8259,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return failed(f"the SSH bootstrap script could not be read: {exc}", cause=exc)
+            return False
 
         # both execs may run twice after a dropped SSH transport: the copy overwrites the file,
         # the script ends with sshd listening on its port whichever run got there first
@@ -8331,7 +8308,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return failed(f"the SSH bootstrap script could not be copied into the container: {exc}", cause=exc)
+            return False
 
         if create_result.exit_status != 0:
             if raise_if_container_gone:
@@ -8356,7 +8333,7 @@ class DockerService:
                     }),
                 )
             )
-            return failed(f"copying the SSH bootstrap script exited {create_result.exit_status}")
+            return False
 
         run_result = await exec_logged_rental_docker_sdk_operation(
             docker_client=docker_client,
@@ -8391,10 +8368,7 @@ class DockerService:
                 await self._record_sshd_verdict(
                     sshd_verdict_key, failed=True, stamp=sshd_failed_stamp, log_extra=log_extra
                 )
-            return failed(
-                f"the SSH bootstrap script exited {run_result.exit_status}",
-                f"{run_result.stdout}{run_result.stderr}",
-            )
+            return False
 
         await self._record_sshd_verdict(sshd_verdict_key, failed=False, log_extra=log_extra)
         return True
@@ -11884,8 +11858,6 @@ class DockerService:
                 removed_containers = list(
                     dict.fromkeys([*fillers_removed_at_ssh_connect.listed_id_by_filler_name, *removed_containers])
                 )
-                # a recreate of a pod with no local volume removes its container here instead of parking it
-                replaced_pod_container = edit_swap.parked_name is not None or container_name in removed_containers
                 if removed_containers and not removed_only_fillers_cleanly:
                     docker_listing_probe = None
                 elif removed_containers and docker_listing_probe is not None:
@@ -12748,9 +12720,8 @@ class DockerService:
                         )
                         raise explained from keys_exc
 
-                    # a failed bootstrap fails the create (SshdBootstrapFailed), except on an image with no package
-                    # manager, which goes on without SSH (soft failure); the final State check then fails the
-                    # create under this step if the container has stopped since
+                    # a bootstrap that failed without a kill goes on (inherited soft failure); the final
+                    # State check fails the create under this step if the container has stopped since
                     soft_failed_step: str | None = None
                     current_step = "ssh_bootstrap"
                     if image_manages_services:
@@ -12782,11 +12753,6 @@ class DockerService:
                         log_tag=log_tag,
                         log_extra=default_extra,
                         raise_if_container_gone=True,
-                        # a reboot, edit or recreate replaced the pod's live container (parked or removed): keep
-                        # its soft failure, as before; a failed create there leaves the renter no container at all
-                        fail_unless_image_lacks_sshd=(
-                            payload.workload_kind != WorkloadKind.FILLER and not replaced_pod_container
-                        ),
                         sshd_verdict_key=(
                             sshd_bootstrap_failed_key(payload.miner_hotkey, payload.executor_id)
                             if payload.workload_kind == WorkloadKind.FILLER
@@ -12894,7 +12860,7 @@ class DockerService:
                         docker_client, container_name=container_name, container_id=container_id
                     )
                     # SSH is expected only when our bootstrap left sshd listening or the template starts its own:
-                    # an image with no package manager still rents without SSH (soft failure), and a filler has no renter
+                    # an image our bootstrap cannot give sshd still rents (soft failure), and a filler has no renter
                     ssh_expected = soft_failed_step is None
                     # a port collision may have moved port 22 since ssh_port_map was read: probe the port the pod got
                     ssh_mapping = self._find_mapping_by_docker_port(port_maps, 22)
