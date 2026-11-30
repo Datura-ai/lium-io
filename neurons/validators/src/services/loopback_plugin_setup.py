@@ -145,6 +145,8 @@ def read_probe_marker():
         return ""
 
 def remove_probe_marker():
+    global step
+    step = "the removal of the probe marker"
     if os.path.exists(marker_path):
         os.remove(marker_path)
 
@@ -326,7 +328,7 @@ try:
             remove_probe_marker()
         plugin = inspect()
         if probe_image and os.path.exists(marker_path) and (plugin is None or read_probe_marker() != probe_proof()):
-            os.remove(marker_path)
+            remove_probe_marker()
         if plugin is not None and probe_image and read_saved_config(plugin["Id"]).get("Manifest") != digest:
             # an earlier pinned build under this alias (lium7 once lium8 is pinned) is replaced once
             # no volume uses it, else every setup refuses its manifest and the host never moves on
@@ -379,7 +381,8 @@ except Exception as error:
     if isinstance(error, RuntimeError):
         print(str(error), file=sys.stderr)
     else:
-        print("plugin verification failed: " + type(error).__name__, file=sys.stderr)
+        # the step, never the error's text (a path or a daemon reply): without it a PermissionError names nothing
+        print("plugin verification failed during " + step + ": " + type(error).__name__, file=sys.stderr)
     sys.exit(1)
 '''
 
