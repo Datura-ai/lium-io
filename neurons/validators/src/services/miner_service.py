@@ -1507,6 +1507,9 @@ class MinerService:
                         ),
                         "host_runtime_fault": result.host_runtime_fault,
                         "rented_pod_faults": result.rented_pod_faults,
+                        "rental_held_failures": [
+                            event.model_dump(mode="json") for event in result.rental_held_failures
+                        ],
                         "idle_checks_passed": result.idle_checks_passed,
                         "check_started_at": (
                             result.check_started_at.isoformat() if result.check_started_at else None

@@ -183,6 +183,8 @@ class PodContainerState(pydantic.BaseModel):
 
 # The backend bounds `ExecutorSpecRequest.pod_states` and one `PodStatesReport` chunk at this many entries.
 POD_STATES_MAX_ITEMS = 256
+# `ExecutorSpecRequest.rental_held_failures`: at most one entry per check in a cycle, and a cycle runs fewer checks.
+RENTAL_HELD_FAILURES_MAX_ITEMS = 128
 
 
 class PodSshResult(enum.StrEnum):
@@ -333,6 +335,11 @@ class ExecutorSpecRequest(ValidatorMessage):
     # it (`RENTED_POD_PROC_FUSE_DISCONNECTED`); [] = judged and clean. A pod not listed was not judged. None = no check
     # judged a pod, or a publisher that predates the field.
     rented_pod_faults: dict[str, list[str]] | None = pydantic.Field(default=None, max_length=POD_STATES_MAX_ITEMS)
+    # A rented node's check failures this cycle, in check order. [] = none; None from a validator that does not
+    # send it.
+    rental_held_failures: list[ValidationEvent] | None = pydantic.Field(
+        default=None, max_length=RENTAL_HELD_FAILURES_MAX_ITEMS
+    )
     # The check_ids of the checks that can reset a node idle-only (`ResetVerifiedJobRequest.unrented_only`) that this
     # cycle ran in full on the node and passed; a skipped run, or a pass reached without that check's own probe, is not
     # listed. [] when none did; None from a validator that does not send it.
