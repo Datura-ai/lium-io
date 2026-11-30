@@ -13311,8 +13311,8 @@ class DockerService:
                 f"executor does not support bootstrap restore engine {restore.backup_engine}"
             )
         operation_id = UUID(restore.restore_log_id)
-        # The spec is SFTP'd into the executor container (mode 0600) and carries the repository
-        # credentials and password; once read, the runner leaves only the progress reporter in it (DAH-6463).
+        # The spec carries the repository credentials and password and reaches the runner on stdin; the
+        # executor keeps only an empty spec file, the marker that the operation was launched.
         # `encrypted_running` restores through the pod's live gocryptfs mount; the volume passphrase
         # never appears here (DAH-3274 — the former `encrypted_bootstrap` mode put it in the
         # helper's `docker run -e`, i.e. in `docker inspect` for the life of the pod).
@@ -13383,14 +13383,14 @@ class DockerService:
         local_volume: str,
         local_volume_path: str,
     ) -> None:
-        # the validator's restore job, staged first; its credentials file only then (run_job_with_secrets)
+        # the validator's restore job, staged first; its credentials on stdin (run_job_with_secrets)
         await run_job_with_secrets(
             ssh_client,
             "restore",
             executor_payload.RESTORE_JOB,
             restore.auth_token,
             restore.backup_volume_info,
-            lambda secrets_file: [
+            [
                 "--api-url",
                 settings.COMPUTE_REST_API_URL_EXTERNAL,
                 "--target-volume",
@@ -13399,8 +13399,6 @@ class DockerService:
                 restore.restore_path or local_volume_path,
                 "--backup-source-path",
                 restore.legacy_object_key or "",
-                "--secrets-file",
-                secrets_file,
                 "--restore-log-id",
                 restore.restore_log_id,
                 "--backup-volume-name",
