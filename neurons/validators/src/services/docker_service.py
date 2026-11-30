@@ -6939,7 +6939,9 @@ class DockerService:
                     return (
                         f"for attempt in $(seq {_LOOP_CACHE_REMOVE_ATTEMPTS}); do "
                         f"/usr/bin/docker volume rm {shlex.quote(name)} 2>/dev/null && break; "
-                        f'[ -n "$(/usr/bin/docker ps -aq --filter volume={shlex.quote(name)})" ] || break; '
+                        # the holder may exit between the refused rm and this listing: rm once more before stopping
+                        f'[ -n "$(/usr/bin/docker ps -aq --filter volume={shlex.quote(name)})" ] || '
+                        f"{{ /usr/bin/docker volume rm {shlex.quote(name)} 2>/dev/null; break; }}; "
                         "sleep 1; done; true"
                     )
                 return (
@@ -7114,8 +7116,15 @@ class DockerService:
         # volume anyway and is fetched again on every launch (prod 26 Oct: kimi-k3 on an 8xB300).
         # Granted for that reason only while the node still fits the model beside it (ENGY_CACHE_MIN_FREE_BESIDE_GB).
         # No volume limit (no --storage-opt): the run writes the weights to the same disk anyway.
+        # Only the Engy model download gets that exception; any other cache keeps the free-disk share.
+        engy_download: bool = any(
+            volume.name.startswith(ENGY_CACHE_VOLUME_PREFIX)
+            for volume in payload.cache_volumes
+            if volume.name not in {kept.name for kept in present}
+        )
         over_share: bool = download_gb > free_gb * FILLER_CACHE_MAX_FREE_DISK_SHARE and (
-            (payload.volume_limit_gb is not None and download_gb > payload.volume_limit_gb)
+            not engy_download
+            or (payload.volume_limit_gb is not None and download_gb > payload.volume_limit_gb)
             or free_gb - download_gb < ENGY_CACHE_MIN_FREE_BESIDE_GB
         )
         if over_share or free_after_gb <= floor_gb:

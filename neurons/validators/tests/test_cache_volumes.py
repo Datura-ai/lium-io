@@ -1044,6 +1044,7 @@ async def test_a_job_cache_of_a_size_no_loop_volume_can_have_is_never_granted(do
         (1000, 150, 400, True),
         (600, 150, 400, False),  # within 30% of free disk, but cache + run volume leave under the listing floor
         (1000, 400, 400, False),  # over 30% of free disk
+        (3000, 1000, None, False),  # over 30% of free disk: the Engy exception for an unlimited run is not a job cache's
     ],
 )
 async def test_a_new_job_cache_needs_the_free_disk_floor_like_every_filler_cache(
@@ -1215,6 +1216,8 @@ async def test_a_job_cache_a_killed_job_still_holds_is_removed_again_not_wiped(d
     assert "rm -rf" in engy_removal
     assert "rm -rf" not in job_removal
     assert f"ps -aq --filter volume={_JOB_CACHE}" in job_removal and "sleep" in job_removal
+    # a holder that exits between the refused rm and the listing still gets its cache removed
+    assert job_removal.count(f"volume rm {_JOB_CACHE}") == 2
 
 
 class HangingDuHostSshClient(RemovingHostSshClient):
