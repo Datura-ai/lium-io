@@ -135,7 +135,7 @@ class ZeroIncentiveReason(StrEnum):
     # Group B (appended): the free splits' pay was capped by a port check deferred for disk pressure (DAH-5851), not
     # by the node's ports; not a listing gate, the free GPUs stay listed on the last completed check's ports
     PORT_CHECK_DEFERRED_REMAINDER = "port_check_deferred_remainder"
-    # Group A (appended): unrented, and the backend reports the node's filler output as low (DAH-7419)
+    # Group A (appended): unrented, and the backend reports a problem on the node's filler entry (DAH-7419)
     FILLER_LOW_OUTPUT = "filler_low_output"
 
 
@@ -308,9 +308,9 @@ class MinerLogLine(BaseModel):
                 "Pearl output far below normal: Pearl on this node mines far below what this GPU model normally "
                 "does, so the node gets no idle pay. Remove anything on the host that slows the GPUs while Pearl "
                 "runs (clock locks, power limits, paused processes) and check the connection to the mining pool. "
-                "Idle pay comes back on its own about an hour after Pearl is back to normal."
+                "Idle pay comes back on its own once Pearl is back to normal."
             ),
-            internal_message="Executor excluded from both pools - the backend reports low filler output",
+            internal_message="Executor excluded from both pools - the backend reports a problem on a filler entry",
         )
 
     @staticmethod

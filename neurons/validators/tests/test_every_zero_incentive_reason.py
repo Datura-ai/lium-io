@@ -485,22 +485,71 @@ async def test_a_node_in_a_maintenance_window_earns_nothing_rented_or_not(is_ren
     assert result.eligible_for_rental_share is False
 
 
-# ── the backend reports low filler output (DAH-7419) ─────────────────────────
+# ── the backend reports a problem on a filler entry (DAH-7419) ───────────────
 
 
 @pytest.mark.asyncio
-async def test_an_unrented_node_the_backend_reports_with_low_filler_output_gets_no_unrented_incentive():
-    result = await _incentive().calculate_executor_score(_idle_full_8x(gpu_count=4, is_filler_low_output=True))
+@pytest.mark.parametrize(
+    "tier", [{}, {"is_spot": True, "is_on_spot_pay_list": True}], ids=["secure", "spot"]
+)
+async def test_an_unrented_node_with_a_reported_filler_problem_gets_no_unrented_incentive(tier):
+    result = await _incentive().calculate_executor_score(
+        _idle_full_8x(gpu_count=4, is_filler_low_output=True, **tier)
+    )
 
-    assert _codes(result)[0] == "filler_low_output"
+    assert _codes(result) == ["filler_low_output"]
     assert result.zero_incentive_reasons[0].message_for_miner.startswith("Pearl output far below normal")
     assert result.mining_score == 0
+    assert result.eligible_for_rental_share is False
 
 
 @pytest.mark.asyncio
-async def test_a_rented_node_the_backend_reports_with_low_filler_output_is_paid_as_before():
+@pytest.mark.parametrize(
+    "tier", [{}, {"is_spot": True, "is_on_spot_pay_list": True}], ids=["secure", "spot"]
+)
+async def test_an_unrented_node_without_a_reported_filler_problem_keeps_its_unrented_incentive(tier):
+    result = await _incentive().calculate_executor_score(_idle_full_8x(gpu_count=4, **tier))
+
+    assert "filler_low_output" not in _codes(result)
+
+
+@pytest.mark.asyncio
+async def test_a_rented_node_with_a_reported_filler_problem_is_paid_as_before():
     flagged = await _score_one_cycle(_rented(sysbox_runtime=True, is_filler_low_output=True))
     unflagged = await _score_one_cycle(_rented(sysbox_runtime=True))
 
     assert _codes(flagged) == []
     assert flagged.mining_score == unflagged.mining_score > 0
+
+
+async def _score_partly_rented(monkeypatch, **overrides) -> JobResult:
+    # 8 GPUs, 2 rented: scored as a rented and a free portion, merged back into one result
+    result = _idle_full_8x(
+        gpu_count=8,
+        spec=None,
+        is_rented=True,
+        rented_gpu_count=2,
+        supports_gpu_splitting=True,
+        gpu_splitting_min_count=1,
+        rental_created_at=datetime(2030, 1, 1),
+        **overrides,
+    )
+    redis = AsyncMock(get_portion_per_gpu_type=AsyncMock(return_value=0.3))
+    incentive = RentalPriceIncentive(IncentiveConfig(), redis, {"hk": [result]}, {H200: 8})
+    monkeypatch.setattr(incentive, "_calculate_rental_share", AsyncMock(return_value=0.1))
+    await incentive.calculate_mining_scores()
+    return result
+
+
+@pytest.mark.asyncio
+async def test_a_partly_rented_node_with_a_reported_filler_problem_loses_only_the_free_part(monkeypatch):
+    flagged = await _score_partly_rented(monkeypatch, is_filler_low_output=True)
+    unflagged = await _score_partly_rented(monkeypatch)
+
+    assert unflagged.incentive_idle > 0
+    assert flagged.incentive_idle == 0
+    assert unflagged.incentive_rented > 0
+    assert flagged.incentive_rented == pytest.approx(unflagged.incentive_rented)
+    assert flagged.mining_score == pytest.approx(unflagged.mining_score)
+    assert _codes(flagged) == ["filler_low_output"]
+    assert flagged.gpu_count == 8
