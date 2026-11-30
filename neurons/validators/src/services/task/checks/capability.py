@@ -259,8 +259,9 @@ class CapabilityCheck:
                     self.check_id,
                     {**mismatches[0].as_dict(), "sealed": result.sealed, "transport": transport, **logged},
                 )
-            if stop.fillers and stop.due_card is None and not allcards_deferred:
-                await _set_regular_turn_owed(ctx, False)  # DAH-7279
+            if not allcards_deferred:
+                # DAH-7279: any completed full check settles the owed turn, whichever path stopped the filler
+                await _set_regular_turn_owed(ctx, False)
             what: dict = {"metrics": result.metrics, "transport": transport, **logged}
             if sizing:
                 what["first_pass_vram_budget_mb"] = sizing["vram_budget_mb"]

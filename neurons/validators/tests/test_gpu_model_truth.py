@@ -580,6 +580,18 @@ async def test_dah7279_review_item_3(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_dah7279_review_item_6(context_factory, monkeypatch):
+    """Details on DAH-7279: a full check that passes with no filler to stop settles the owed turn too."""
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
+    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
+    assert await capability._regular_turn_owed(ctx) is True
+
+    assert (await _run(context_factory, *REAL_H100[:1], "9.0", 132, redis=redis)).passed is True
+    assert await capability._regular_turn_owed(ctx) is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["remove_fails", "verdict_read_fails", "not_lium"])
 async def test_dah7279_review_item_5(context_factory, monkeypatch, how):
     """Details on DAH-7279."""
