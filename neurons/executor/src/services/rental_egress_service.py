@@ -1,10 +1,11 @@
 """DAH-6855: the executor keeps the rental egress rules (datura.rental_egress) in place itself.
 
-They are applied when the executor starts, when the rental network is created, when a rental container starts and
-every APPLY_INTERVAL_SECONDS, with the same scripts, chains and host lock the validator uses over SSH. So they come
-back with the rentals after a reboot without waiting for a validator to reach the host, and `/version` advertises
-RENTAL_EGRESS_CAPABILITY so the validator only reads them back. Fail-open as on the validator side: a host without a
-DOCKER-USER chain or without iptables logs it and keeps running.
+They are applied when the executor starts, when a rental network (the `lium-rentals` template or a pod's own
+`lium-rentals-<pod>` bridge) is created, when a rental container starts and every APPLY_INTERVAL_SECONDS, with the
+same scripts, chains, host lock and rule generation the validator uses over SSH; every apply covers every pod's own
+bridge and installs the boot copy. So they come back with the rentals after a reboot without waiting for a validator to
+reach the host, and `/version` advertises RENTAL_EGRESS_CAPABILITY so the validator's periodic check only reads them
+back. Fail-open as on the validator side: a host without iptables logs it and keeps running.
 """
 
 import asyncio
@@ -84,7 +85,8 @@ def _apply_once() -> bool:
         logger.info(f"RENTAL_EGRESS_APPLIED {guarded or 'nothing to guard'}")
         return True
     logger.warning(f"RENTAL_EGRESS_NOT_APPLIED {error}")
-    return rules.NO_DOCKER_USER in error
+    # an apply creates a missing DOCKER-USER chain itself; only a host without any iptables has nothing to retry
+    return rules.NO_IPTABLES in error
 
 
 def is_rental_event(event: dict) -> bool:

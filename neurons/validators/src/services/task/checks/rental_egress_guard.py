@@ -22,23 +22,62 @@ read-back while its ``/version`` cannot be read at the moment, so a brief outage
   every cycle until they are back, so the availability error stands only while they are missing.
 - Fail-open: a host without a DOCKER-USER chain or without iptables, and no confirmed miss, logs a warning and
   validation proceeds; a hardening rule must not take a provider's node out of rotation.
+
+Right before a pod starts on the create and start paths (DAH-6737), ``apply_rental_egress_guard`` applies the rules
+over SSH with the pod's own bridge required, whichever executor runs: fail closed, a pod never starts on a bridge
+the drop is not confirmed on, nor where the boot copy is not installed. It runs the same shared scripts under the same
+host lock and rule generation as the executor, so the two writers converge on one rule set. The pod bridge
+reservations that keep a bridge from the reaper until its container references it are here too.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import shlex
 import time
 
-from datura.rental_egress import (
+# The scripts, chains, lock and inventory are datura.rental_egress's, shared with the executor; the names below are
+# re-exported for this module's callers and tests.
+from datura.rental_egress import (  # noqa: F401
     APPLY_INTERVAL_SECONDS,
+    BOOT_AFTER,
+    BOOT_DROPIN,
+    BOOT_LATE,
+    BOOT_LATE_LINE,
+    BOOT_SCRIPT,
+    BOOT_UNIT,
+    BOOT_WAIT_SECONDS,
+    CHAINS,
+    HELPER_RUN_SECONDS,
     HELPER_TIMEOUT_SECONDS,
+    HOST_GENERATION,
+    HOST_LOCK,
+    HOST_NS,
+    INVENTORY_ATTEMPTS,
+    LINK_LOCAL_CIDR,
+    NO_BOOT_UNIT,
+    OLD_CHAINS,
     RENTAL_EGRESS_CAPABILITY,
+    RENTAL_NETWORK_NAME,
+    STALE_INVENTORY_EXIT,
     InventoryUnknown,
+    _helper,
+    _reporting_exit,
     apply_rules,
+    helper_command,
+    legacy_bridge_inventory,
+    legacy_network_ids,
+    link_local_cleanup_script,
+    link_local_drop_script,
+    locked_script,
+    rental_bridge,
     verify_rules,
 )
+from datura import rental_egress
+from datura.rental_egress import error_of as _error
 from services.local_verify_client import LocalVerifyClient, applies_rental_egress
+from services.rental_docker_sdk import POD_NETWORK_LABEL, parse_host_ipv4_networks
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -241,7 +280,103 @@ class RentalEgressGuardCheck:
 
     @staticmethod
     def _runner(ctx: Context):
-        async def run(command: str):
-            return await ctx.ssh.run(command, check=False)
+        return _ssh_runner(ctx.ssh)
 
-        return run
+
+def _ssh_runner(ssh):
+    async def run(command: str):
+        return await ssh.run(command, check=False)
+
+    return run
+
+
+async def apply_rental_egress_guard(
+    ssh, attempts: int | None = INVENTORY_ATTEMPTS, required_network_id: str | None = None
+) -> tuple[dict | None, str | None]:
+    """(what was guarded, error); None when there is neither a rental network nor a legacy rental.
+
+    Run on the create and start paths right before a pod starts (DAH-6737), so a pod's own bridge is guarded before
+    its first packet, not at the next periodic run. The pre-start path passes ``attempts=None`` (concurrent guards on
+    one host always settle; its caller's timeout is the bound) and the pod's bridge as ``required_network_id``: an
+    error unless it resolved to a bridge in the applied rules and the boot copy is installed (``apply_rules``)."""
+    return await apply_rules(_ssh_runner(ssh), attempts=attempts, required_network_id=required_network_id)
+
+
+# a reservation its holder stopped renewing (its validator process restarted) expires after this, so its bridge is
+# reaped once no container references it; a live holder renews it every BRIDGE_RESERVATION_RENEW_SECONDS
+BRIDGE_RESERVATION_TTL_MINUTES = 10
+BRIDGE_RESERVATION_RENEW_SECONDS = 60
+
+
+def _reservations_dir() -> str:
+    # read at call time, next to the shared host lock wherever it is
+    return rental_egress.HOST_LOCK.rsplit("/", 1)[0] + "/bridges"
+
+
+def _reservation(network: str, token: str) -> str:
+    return f"{shlex.quote(_reservations_dir())}/{shlex.quote(f'{network}.{token}')}"
+
+
+def reserve_pod_bridge_script(network: str, token: str) -> str:
+    """Under the host lock (DAH-6737): reserve the pod bridge ``network`` for this holder, then remove every other pod
+    bridge that no holder reserves and no container references, checked right before its removal. Every validator
+    process reserves through this one host lock, so a bridge is never removed between a holder's reservation (taken
+    before it is ensured) and its container's reference to it, whichever process holds it."""
+    d = shlex.quote(_reservations_dir())
+    return (
+        f"mkdir -p {d} && : > {_reservation(network, token)} || {{ echo 'bridge not reserved' >&2; exit 4; }}; "
+        # a failed cleanup never blocks the create: unread expired reservations only keep their bridges longer
+        f"find {d} -type f -mmin +{BRIDGE_RESERVATION_TTL_MINUTES} -exec rm -f {{}} + || "
+        "echo 'bridge not removed: expired reservations not read'; "
+        f"for ID in $($HOST_NS docker network ls -q --no-trunc --filter label={POD_NETWORK_LABEL}=pod); do "
+        "N=$($HOST_NS docker network inspect -f '{{.Name}}' \"$ID\") || continue; "
+        f'case "$N" in {RENTAL_NETWORK_NAME}-*) ;; *) continue ;; esac; '
+        f'ls {d}/"$N".* >/dev/null 2>&1 && continue; '
+        # a created container holds its network by ID (our creates) or by name, started or not
+        'U=$($HOST_NS docker ps -aq --filter network="$ID" --filter network="$N") || continue; [ -z "$U" ] || continue; '
+        '$HOST_NS docker network rm "$ID" >/dev/null 2>&1 || echo "bridge not removed: $N"; '
+        "done; exit 0"
+    )
+
+
+def release_pod_bridge_script(network: str, token: str) -> str:
+    return f"rm -f {_reservation(network, token)}"
+
+
+def renew_pod_bridge_script(network: str, token: str) -> str:
+    return f"touch {_reservation(network, token)}"
+
+
+async def reserve_pod_bridge(ssh, network: str, token: str) -> None:
+    result = await ssh.run(_helper(reserve_pod_bridge_script(network, token)), check=False)
+    if result.exit_status != 0:
+        raise InventoryUnknown(_error(result) or "pod bridge not reserved")
+    if left := [line for line in (result.stdout or "").splitlines() if line.startswith("bridge not removed")]:
+        logger.warning(_m("Rental egress guard: an ended rental's bridge was not removed", extra={"bridges": left}))
+
+
+async def read_host_ipv4_networks(ssh) -> list[str]:
+    """Every IPv4 route of the host's own namespace, all tables, and its resolvers; unread routes refuse the /28
+    fallback with the helper's error.
+
+    The SSH session is the executor container's, whose network namespace is its own: only the helper reaches the host's."""
+    script = (
+        "$HOST_NS ip -4 route show table all && "
+        "{ $HOST_NS cat /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null; true; }"
+    )
+    result = await ssh.run(_helper(script), check=False)
+    if result.exit_status != 0:
+        raise InventoryUnknown(f"host routes not read: {_error(result) or 'no output'}")
+    return parse_host_ipv4_networks(str(result.stdout or ""))
+
+
+async def release_pod_bridge(ssh, network: str, token: str) -> None:
+    result = await ssh.run(_helper(release_pod_bridge_script(network, token)), check=False)
+    if result.exit_status != 0:
+        raise InventoryUnknown(_error(result) or "pod bridge not released")
+
+
+async def renew_pod_bridge(ssh, network: str, token: str) -> None:
+    result = await ssh.run(_helper(renew_pod_bridge_script(network, token)), check=False)
+    if result.exit_status != 0:
+        raise InventoryUnknown(_error(result) or "pod bridge reservation not renewed")

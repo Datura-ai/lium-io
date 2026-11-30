@@ -18,11 +18,25 @@ class _Stop(BaseException):
     """Ends one of the service's forever loops in a test."""
 
 
-def _host(calls, *, network=f"{NET_ID} <no value>", network_rc=0, names=""):
-    """The commands the shared apply runs, answered as a host with the rental network and `names` running."""
+POD_NET_ID = "fedcba9876543210" * 4
+
+
+def _is_generation_read(command: str) -> bool:
+    return rules.HOST_GENERATION in command and "G=$(cat" not in command
+
+
+def _host(calls, *, network=f"{NET_ID} <no value>", network_rc=0, names="", labelled=""):
+    """The commands the shared apply runs, answered as a host with the rental network, `names` running and the pod
+    bridges `labelled` (network IDs)."""
 
     async def run(command):
         calls.append(command)
+        if _is_generation_read(command):
+            return SimpleNamespace(exit_status=0, stdout="0\n", stderr="")
+        if "network ls" in command:
+            return SimpleNamespace(exit_status=0, stdout=labelled, stderr="")
+        if "network inspect" in command and ".Driver" in command:
+            return SimpleNamespace(exit_status=0, stdout=f"{POD_NET_ID} bridge <no value>\n", stderr="")
         if "docker ps" in command:
             return SimpleNamespace(exit_status=0, stdout=names, stderr="")
         if "network inspect" in command:
@@ -44,9 +58,20 @@ def test_the_executor_runs_the_same_rule_commands_the_validator_sends(monkeypatc
     assert service.apply_once() is True
 
     helper = calls[-1]
-    assert helper == rules._helper(rules.link_local_drop_script("br-0123456789ab", []))
+    # applied only if no other writer (a validator's pre-start guard) changed the rules since this inventory
+    assert helper == rules._helper(rules.link_local_drop_script("br-0123456789ab", []), "0")
     assert rules.HOST_LOCK in helper and all(chain in helper for chain in rules.CHAINS)
     assert f"-d {rules.LINK_LOCAL_CIDR}" in helper and "! --dport 53 -j DROP" in helper
+
+
+def test_every_pods_own_bridge_is_in_the_executors_rules_its_pod_running_or_not(monkeypatch):
+    # DAH-6737 per-pod bridges: a stopped or not yet started pod's bridge is guarded before its first packet
+    calls: list[str] = []
+    monkeypatch.setattr(service, "run_local", _host(calls, labelled=f"{POD_NET_ID}\n"))
+
+    assert service.apply_once() is True
+    assert any(f"label={rules.POD_NETWORK_LABEL}=pod" in c for c in calls)
+    assert calls[-1] == rules._helper(rules.link_local_drop_script("br-0123456789ab", [f"br-{POD_NET_ID[:12]}"]), "0")
 
 
 def test_nothing_to_guard_removes_stale_rules_like_the_validator(monkeypatch):
@@ -54,19 +79,19 @@ def test_nothing_to_guard_removes_stale_rules_like_the_validator(monkeypatch):
     monkeypatch.setattr(service, "run_local", _host(calls, network="", network_rc=1))
 
     assert service.apply_once() is True
-    assert calls[-1] == rules._helper(rules.link_local_cleanup_script())
+    assert calls[-1] == rules._helper(rules.link_local_cleanup_script(), "0")
 
 
 @pytest.mark.parametrize(
     ("stderr", "rc", "done"),
-    [(rules.NO_DOCKER_USER, 3, True), ("host lock not taken", 5, False), ("iptables: Resource busy", 4, False)],
-    ids=["no-docker-user-fail-open", "lock-busy-retried", "iptables-error-retried"],
+    [(rules.NO_IPTABLES, 3, True), ("host lock not taken", 5, False), ("iptables: Resource busy", 4, False)],
+    ids=["no-iptables-fail-open", "lock-busy-retried", "iptables-error-retried"],
 )
 def test_a_failed_apply_never_stops_the_executor_and_is_retried_unless_the_host_cannot_have_it(
     monkeypatch, stderr, rc, done
 ):
     async def run(command):
-        if "nsenter" in command:
+        if "nsenter" in command and not _is_generation_read(command):
             return SimpleNamespace(exit_status=rc, stdout="", stderr=stderr)
         return await _host([])(command)
 
@@ -79,11 +104,13 @@ def test_an_unread_docker_inventory_keeps_the_rules_and_is_retried(monkeypatch):
 
     async def run(command):
         calls.append(command)
+        if _is_generation_read(command):
+            return SimpleNamespace(exit_status=0, stdout="0\n", stderr="")
         return SimpleNamespace(exit_status=1, stdout="", stderr="Cannot connect to the Docker daemon")
 
     monkeypatch.setattr(service, "run_local", run)
     assert service.apply_once() is False
-    assert not any("nsenter" in c for c in calls)
+    assert not any(rules.CHAINS[0] in c for c in calls)  # nothing written, nothing removed
 
 
 def test_at_start_the_rules_are_applied_at_once(monkeypatch):
