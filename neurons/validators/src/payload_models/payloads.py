@@ -838,6 +838,10 @@ class FailedContainerErrorCodes(enum.Enum):
     ContainerVanished = "ContainerVanished"
     # a delete for the node a moved pod left found another placement's container or another boot; nothing deleted
     NotTheNodeLeft = "NotTheNodeLeft"
+    # DAH-6737: our own step (the undo's egress guard refused) left no container of the pod running, as Docker
+    # reports it: not billed, and not the host's fault (no hold, no provider penalty). A pod bridge lost on the host
+    # is ExecutorUnreachable, the host's
+    PodDownNotHostFault = "PodDownNotHostFault"
 
 
 class FailedContainerErrorTypes(enum.Enum):

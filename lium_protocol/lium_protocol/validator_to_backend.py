@@ -98,6 +98,8 @@ class FailedContainerErrorCodes(enum.Enum):
     # a ContainerDeleteOnNodeLeftRequest found a container under the pod's name that the left placement did not
     # make, or reached another boot; nothing was deleted
     NotTheNodeLeft = "NotTheNodeLeft"
+    # DAH-6737: the validator's own step left no container of the pod running: not billed, not a host fault
+    PodDownNotHostFault = "PodDownNotHostFault"
 
 
 class FailedContainerErrorTypes(enum.Enum):

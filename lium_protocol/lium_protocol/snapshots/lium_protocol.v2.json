@@ -3012,7 +3012,8 @@
         "AttestationError",
         "ContainerVanished",
         "ExecutorUnreachable",
-        "NotTheNodeLeft"
+        "NotTheNodeLeft",
+        "PodDownNotHostFault"
       ],
       "title": "FailedContainerErrorCodes",
       "type": "string"

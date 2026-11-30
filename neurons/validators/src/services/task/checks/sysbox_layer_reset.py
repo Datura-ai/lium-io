@@ -64,7 +64,8 @@ async def run_setup_option(ssh, script: str, command: str) -> str:
     if not lines:
         return "failed no_answer"
     verb, _, reason = lines[-1].partition(" ")
-    return f"{verb.removeprefix('layer_reset_')} {reason}".strip()
+    # the host writes this line (a failed install adds its step and stderr): printable ASCII only, bounded
+    return re.sub(r"[^\x20-\x7e]", "?", f"{verb.removeprefix('layer_reset_')} {reason}".strip())[:200]
 
 
 class SysboxLayerResetCheck:
@@ -114,5 +115,8 @@ class SysboxLayerResetCheck:
         if not (self.write and install_wanted(mode, ctx.miner_hotkey)):
             return CheckResult(passed=True, event=render_message(Msg.OUTDATED, ctx=ctx, check_id=self.check_id, what=what))
         what["install"] = await run_setup_option(ctx.ssh, shipped[0], INSTALL_COMMAND)
-        template = Msg.INSTALLED if what["install"] == f"installed {shipped[1]}" else Msg.INSTALL_FAILED
+        if what["install"] == f"installed {shipped[1]}":
+            template = Msg.INSTALLED
+        else:
+            template = Msg.INSTALL_SKIPPED if what["install"].startswith("skipped ") else Msg.INSTALL_FAILED
         return CheckResult(passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))
