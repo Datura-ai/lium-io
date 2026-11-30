@@ -30,8 +30,8 @@ PROGRAM_HASH_COMMAND = (
     f"if command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sha256sum {RESET_PROGRAM} 2>/dev/null "
     "|| echo read_failed; else echo read_failed; fi"
 )
-# the reset program as shift_sysbox_layers_back_at_boot writes it: its heredoc, byte for byte
-PROGRAM_HEREDOC = re.compile(r"""cat > "\$bin" <<'PY' \|\| layer_reset_step program \|\| return 1\n(.*?\n)PY\n""", re.S)
+# the reset program as the install writes it (layer_reset_program > "$bin"): its heredoc, byte for byte
+PROGRAM_HEREDOC = re.compile(r"""^layer_reset_program\(\) \{\n(?:    #[^\n]*\n)*    cat <<'PY'\n(.*?\n)PY\n""", re.S | re.M)
 
 
 @cache
@@ -147,5 +147,8 @@ class SysboxLayerResetCheck:
         if not (self.write and install_wanted(mode, ctx.miner_hotkey)):
             return CheckResult(passed=True, event=render_message(Msg.OUTDATED, ctx=ctx, check_id=self.check_id, what=what))
         what["install"] = await run_setup_option(ctx.ssh, shipped[0], INSTALL_COMMAND)
-        template = Msg.INSTALLED if what["install"] == f"installed {shipped[1]}" else Msg.INSTALL_FAILED
+        if what["install"] == f"installed {shipped[1]}":
+            template = Msg.INSTALLED
+        else:
+            template = Msg.INSTALL_SKIPPED if what["install"].startswith("skipped ") else Msg.INSTALL_FAILED
         return CheckResult(passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))

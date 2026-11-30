@@ -37,7 +37,7 @@ def _bash(root, call: str) -> subprocess.CompletedProcess:
         + "".join(
             _function(n)
             for n in (
-                "docker_containerd_address", "systemd_quote", "systemd_env", "layer_reset_step",
+                "docker_containerd_address", "systemd_quote", "systemd_env", "layer_reset_step", "layer_reset_program",
                 "shift_sysbox_layers_back_at_boot", "sysbox_runtime_path", "docker_reload_runtime",
                 "install_sysbox_runtime_wrapper", "remove_sysbox_runtime_wrapper",
             )

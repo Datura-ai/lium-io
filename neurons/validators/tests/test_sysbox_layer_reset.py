@@ -157,8 +157,6 @@ async def test_dry_run_installs_nothing(context_factory, mode):
 @pytest.mark.parametrize(
     "stdout",
     [
-        "layer_reset_skipped no_python3\n",
-        "layer_reset_skipped no_systemd\n",
         "layer_reset_failed install\n",
         "layer_reset_failed nsenter_failed\n",
         "layer_reset_installed 1\n",  # an older script answered: not this validator's version
@@ -172,6 +170,19 @@ async def test_a_host_the_install_does_not_reach_warns_and_keeps_its_score(conte
 
     assert (result.passed, result.event.reason_code, result.event.severity) == (True, Msg.INSTALL_FAILED.reason, "warning")
     assert "--install-layer-reset" in Msg.INSTALL_FAILED.remediation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stdout", ["layer_reset_skipped no_python3\n", "layer_reset_skipped no_systemd\n"])
+async def test_a_host_the_script_skips_is_told_apart_from_a_failed_install(context_factory, mode, stdout):
+    # the script refused this host, so another install would skip again: not "could not be installed" + install steps
+    mode("all")
+
+    result = await _run(context_factory, {"sysbox_layer_reset_version": 0}, _ssh(stdout))
+
+    assert (result.passed, result.event.reason_code, result.event.severity) == (True, Msg.INSTALL_SKIPPED.reason, "info")
+    assert result.event.what_we_saw["install"] == "skipped " + stdout.split()[1]
+    assert not Msg.INSTALL_SKIPPED.remediation
 
 
 @pytest.mark.asyncio
@@ -368,7 +379,14 @@ async def test_remove_waits_for_an_idle_host_and_skips_dry_run(context_factory, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stdout", ["layer_reset_failed remove\n", "layer_reset_skipped not_root\n", "layer_reset_failed nsenter_failed\n", ""]
+    "stdout",
+    [
+        "layer_reset_failed remove\n",
+        "layer_reset_failed recovery_needed\n",
+        "layer_reset_skipped not_root\n",
+        "layer_reset_failed nsenter_failed\n",
+        "",
+    ],
 )
 async def test_a_remove_that_does_not_work_warns_and_keeps_the_score(context_factory, mode, stdout):
     mode("remove")
