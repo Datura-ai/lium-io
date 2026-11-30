@@ -81,6 +81,11 @@ DISK_MARKER = "lium_disk"
 SNAP_MARKER = "lium_tp"
 _REDIS_PREFIX = "rented_throughput"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
+# The disk streak is saved under this name, read with a fallback to the earlier "disk_failures". Code from before the
+# loop/dm docker root was measured reads only "disk_failures" and, with no busy reading on such a root, never passes
+# its disk side, so after a revert it would hold a disk SLOW from here forever; under a name it cannot read, its disk
+# streak starts at zero and only the stored failures_in_a_row stands until its next reading (RETRY_SECONDS).
+_DISK_STREAK_FIELD = "disk_strikes"
 # The rented pods' own traffic while the probe measured a side (their network namespace's interfaces around the fetch
 # container, their container cgroup's io.stat around the disk container) at or above these is renter load on what the
 # probe measured. Only the pods' own counters count, so traffic the host makes anywhere else cannot excuse a slow node.
@@ -436,7 +441,7 @@ class _State:
                 at=float(data["at"]),
                 failures_in_a_row=int(data.get("failures_in_a_row", 0)),
                 net_failures=int(data.get("net_failures", 0)),
-                disk_failures=int(data.get("disk_failures", 0)),
+                disk_failures=int(data.get(_DISK_STREAK_FIELD, data.get("disk_failures", 0))),
                 reading=dict(data.get("reading") or {}),
                 measured=bool(data.get("measured")),
                 probe_skips_in_a_row=int(data.get("probe_skips_in_a_row", 0)),
@@ -800,7 +805,7 @@ class RentedThroughputCheck:
             "at": state.at,
             "failures_in_a_row": state.failures_in_a_row,
             "net_failures": state.net_failures,
-            "disk_failures": state.disk_failures,
+            _DISK_STREAK_FIELD: state.disk_failures,
             "reading": state.reading,
             "measured": state.measured,
             "probe_skips_in_a_row": state.probe_skips_in_a_row,

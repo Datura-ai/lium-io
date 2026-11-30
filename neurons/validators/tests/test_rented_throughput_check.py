@@ -375,8 +375,20 @@ async def test_stale_strikes_expire_per_side(before, after, counts, reason):
             clock.now += 31 * 60
         clock.now += 5 * 3600
         assert (await check.run(ctx)).event.reason_code == reason
-        assert (stored(ctx)["net_failures"], stored(ctx)["disk_failures"]) == counts
+        assert (stored(ctx)["net_failures"], stored(ctx)["disk_strikes"]) == counts
         assert stored(ctx)["failures_in_a_row"] == max(counts)
+
+
+# a disk streak saved before the field was renamed still counts; the old name is never written again, so code that
+# reads only it (a revert to before the loop/dm root was measured) starts its disk streak over
+async def test_the_disk_streak_reads_the_old_field_and_saves_only_the_new_one():
+    with flags() as clock:
+        ctx, _ = make_ctx(SLOW_DISK)
+        # one disk strike, its retry due (RETRY_SECONDS) and still in a row (STREAK_GAP_SECONDS)
+        old = {"at": clock.now - 31 * 60, "failures_in_a_row": 1, "net_failures": 0, "disk_failures": 1, "reading": {}}
+        ctx.services.redis.store[f"rented_throughput:{ctx.executor.uuid}"] = json.dumps(old)
+        assert (await RentedThroughputCheck().run(ctx)).event.reason_code == Msg.SLOW.reason
+        assert stored(ctx)["disk_strikes"] == 2 and "disk_failures" not in stored(ctx)
 
 
 # the host NICs busy either way (inconclusive), or their counters unreadable (no verdict): no strike, the streak stays
@@ -830,9 +842,13 @@ def test_busy_snapshot_reads_the_resolved_docker_root_devices(tmp_path, dv):
         .replace(f"sleep {module.BUSY_WINDOW_SECONDS}; ", f"cp {second} {first}; ")
     )
     out = subprocess.run(["sh", "-c", f'dv="{dv}"; {script}'], capture_output=True, text=True, timeout=30).stdout
+    # exactly the resolved devices are printed, never every diskstats row (parse_busy's own filter would hide that)
+    names = [sorted(e.split(":")[0] for e in ln.split("io=")[1].split()[0].split(",") if e) for ln in out.splitlines() if "io=" in ln]
+    assert names == [sorted(dv.split())] * 2, out
     devices = "".join(f"lium_tp_device name={d}\n" for d in dv.split())
     # 2,000,000 sectors in the snapshots' own window: an idle nvme0n1 next to it never stands in for the busy device
-    assert parse_busy(devices + out)[1] is not None and parse_busy(devices + out)[1] > 0, out
+    busy = parse_busy(devices + out)[1]
+    assert busy is not None and busy > 0, out
 
 
 # own(): a process is the container's when it descends from the init; a host process attached to the cgroup is not,
