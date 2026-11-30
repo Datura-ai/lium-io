@@ -13364,3 +13364,47 @@ def test_a_start_holding_the_host_start_lock_fails_the_fence_whatever_the_redis_
 
     code, calls, _, running = _run_fence(tmp_path / "after", expected_mount=2)
     assert code == 0 and "kill cid" in calls and running == "false"
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+async def test_a_pod_bridge_with_docker_pools_used_up_is_retried_with_the_hosts_own_routes(docker_service, monkeypatch):
+    events: list = []
+
+    async def guard(ssh, attempts=None, required_network_id=None):
+        return {}, None
+
+    async def host_routes(ssh):
+        events.append("host_routes")
+        return ["10.200.0.0/24"]
+
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", guard)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.read_host_ipv4_networks", host_routes)
+
+    class Client:
+        async def ensure_network(self, name, host_networks=None):
+            events.append(("ensure_network", host_networks))
+            if host_networks is None:
+                raise RentalDockerOperationError("all predefined address pools have been fully subnetted")
+            return "guarded-id"
+
+        async def run_container(self, spec):
+            events.append(("run_container", spec.network_id))
+            return "cid"
+
+    spec = ContainerRunSpec(name="pod_a", image="img", network=rental_network_for("pod_a"))
+    await docker_service._run_rental_docker_create_attempts(
+        docker_client=Client(),
+        ssh_client=Mock(),
+        run_spec=spec,
+        container_name="pod_a",
+        default_extra={},
+        flatten_lease=None,
+    )
+
+    assert events == [
+        ("ensure_network", None),
+        "host_routes",
+        ("ensure_network", ["10.200.0.0/24"]),
+        ("run_container", "guarded-id"),
+    ]
