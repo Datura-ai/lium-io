@@ -30,9 +30,10 @@ _FLAG_UUID = re.compile(r"^gpu \S+ \(([^()]+)\): ")
 # A recovery action from correctable errors alone is a warning once, but a card whose NVML still
 # asks for a reset this many cycles in a row is not being reset, and a renter on it sees faults
 # (NVLink crashes on a B300 under GPU_RESET, 27 Oct): from here it is judged like a flagged card.
+# Counted per card (DAH-7421): one card's run never fails another card that asked only once.
 # shortcut: counted per validator process, so a restart starts the count over; persist if it bites
 RESET_REQUIRED_STREAK_LIMIT = 3
-_reset_required_streak: dict[tuple[str, str], int] = {}
+_reset_required_streak: dict[tuple[str, str], dict[str, int]] = {}
 
 # DAH-5869: per executor, the kernel time of the last Xid line already judged, the host's boot id and one held Xid fault per
 # card: it closes only on proof it healed
@@ -288,12 +289,22 @@ def reset_required_uuids(ctx: Context, report: dict[str, Any]) -> list[str]:
     """DAH-7421: the cards GpuMemoryHealthCheck judges like flagged ones once it counts this cycle's read, because
     NVML has asked for their reset RESET_REQUIRED_STREAK_LIMIT reads in a row. For RentedGpuDropCheck, which reads
     the cycle's report before GpuMemoryHealthCheck counts it."""
-    reset_required = reset_required_warnings(report)
-    streak = _reset_required_streak.get((ctx.miner_hotkey, ctx.executor.uuid), 0) + 1
-    if not reset_required or streak < RESET_REQUIRED_STREAK_LIMIT:
-        return []
-    found = (_FLAG_UUID.match(w) for w in reset_required if isinstance(w, str))
-    return sorted({match.group(1) for match in found if match and match.group(1) != "None"})
+    streaks = _counted_streaks(ctx, _reset_required_by_card(report))
+    return sorted(card for card, n in streaks.items() if n >= RESET_REQUIRED_STREAK_LIMIT and card != "None")
+
+
+def _reset_required_by_card(report: dict[str, Any]) -> dict[str, list[Any]]:
+    cards: dict[str, list[Any]] = {}
+    for warning in reset_required_warnings(report):
+        match = _FLAG_UUID.match(warning) if isinstance(warning, str) else None
+        cards.setdefault(match.group(1) if match else "None", []).append(warning)
+    return cards
+
+
+def _counted_streaks(ctx: Context, cards: dict[str, list[Any]]) -> dict[str, int]:
+    """Each card's reset streak once this read is counted: a card the read does not name starts over."""
+    before = _reset_required_streak.get((ctx.miner_hotkey, ctx.executor.uuid), {})
+    return {card: before.get(card, 0) + 1 for card in cards}
 
 
 class GpuMemoryHealthCheck:
@@ -330,16 +341,19 @@ class GpuMemoryHealthCheck:
         status = report.get("status")
         warnings = _cap(report.get("warnings")) if status == "ok" else None
         warnings = warnings if isinstance(warnings, list) else []
-        reset_required = reset_required_warnings(report)
+        cards = _reset_required_by_card(report)
+        streaks = _counted_streaks(ctx, cards)
         key = (ctx.miner_hotkey, ctx.executor.uuid)
-        streak = 0
-        if reset_required:
-            streak = _reset_required_streak[key] = _reset_required_streak.get(key, 0) + 1
-        elif status in ("ok", "flagged"):
-            # a clean or flagged read ends the run; an unread cycle leaves it as it is
-            _reset_required_streak.pop(key, None)
-        if status == "flagged" or streak >= RESET_REQUIRED_STREAK_LIMIT:
-            flags = _cap(report.get("flags")) if status == "flagged" else reset_required
+        if status in ("ok", "flagged"):
+            # a read ends the run of every card it does not name; an unread cycle leaves them as they are
+            if streaks:
+                _reset_required_streak[key] = streaks
+            else:
+                _reset_required_streak.pop(key, None)
+        failing = [card for card, n in streaks.items() if n >= RESET_REQUIRED_STREAK_LIMIT]
+        streak = max((streaks[card] for card in failing), default=0)
+        if status == "flagged" or failing:
+            flags = _cap(report.get("flags")) if status == "flagged" else [w for card in failing for w in cards[card]]
             if status != "flagged":
                 what["reset_required_streak"] = streak
             what["flags"] = flags if isinstance(flags, list) else []

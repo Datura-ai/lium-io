@@ -325,7 +325,7 @@ async def test_a_dropped_session_counts_a_reset_required_cycle_once(
     key = (ctx.miner_hotkey, ctx.executor.uuid)
     gpu_memory_health._reset_required_streak.clear()
     if start:
-        gpu_memory_health._reset_required_streak[key] = start
+        gpu_memory_health._reset_required_streak[key] = {"GPU-4": start}
     monkeypatch.setattr(GpuMemoryHealthCheck, "replays_after_session_drop", replays)
     monkeypatch.setattr(pipeline, "SSHCommandRunner", lambda *a, **k: runner)
 
@@ -341,7 +341,7 @@ async def test_a_dropped_session_counts_a_reset_required_cycle_once(
     run = Pipeline([GpuMemoryHealthCheck()], _Sink(), reconnect=reconnect).run(ctx)
     _, events, _ = await run
     assert events[-1].reason_code == outcome
-    assert gpu_memory_health._reset_required_streak[key] == streak_after
+    assert gpu_memory_health._reset_required_streak[key] == {"GPU-4": streak_after}
 
 
 @pytest.mark.asyncio

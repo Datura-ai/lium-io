@@ -244,7 +244,7 @@ async def test_a_card_nvml_keeps_asking_to_reset_is_lost_once_the_memory_check_w
     )
     gpu_memory_health._reset_required_streak.clear()
     if counted_before:
-        gpu_memory_health._reset_required_streak[(ctx.miner_hotkey, ctx.executor.uuid)] = counted_before
+        gpu_memory_health._reset_required_streak[(ctx.miner_hotkey, ctx.executor.uuid)] = {UUIDS[3]: counted_before}
 
     result = await RentedGpuDropCheck().run(ctx)
     failed = await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
@@ -256,6 +256,25 @@ async def test_a_card_nvml_keeps_asking_to_reset_is_lost_once_the_memory_check_w
         assert (call.kwargs["faults"], call.kwargs["missing_uuids"]) == ([FAULT_ECC_UNCORRECTED], [UUIDS[3]])
     else:
         services.backend.report_rented_gpu_drop.assert_not_awaited()
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_the_reset_streak_is_counted_per_card(context_factory):
+    # review on lio#2548: cards taking turns to ask for a reset never build one streak, so neither is failed
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    other = [f"gpu 5 ({UUIDS[5]}): NVML recovery action GPU_RESET required"]
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    for warnings in (RESET_WARNINGS, other, RESET_WARNINGS, other):
+        ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(
+            update={"runner": FakeRunner(_report("ok", flags=[], warnings=warnings, nvml=NVML_CLEAN))}
+        )
+        result = await RentedGpuDropCheck().run(ctx)
+        memory = await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+        assert (result.event.reason_code, memory.passed) == (Msg.OK.reason, True)
+    services.backend.report_rented_gpu_drop.assert_not_awaited()
     gpu_memory_health._reset_required_streak.clear()
 
 
