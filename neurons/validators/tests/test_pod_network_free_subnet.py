@@ -10,7 +10,7 @@ from services.rental_docker_sdk import (
     RentalDockerSdkClient,
     parse_host_ipv4_networks,
 )
-from services.task.checks.rental_egress_guard import read_host_ipv4_networks
+from services.task.checks.rental_egress_guard import InventoryUnknown, read_host_ipv4_networks
 
 POD = "lium-rentals-pod_a"
 EXHAUSTED = APIError('400 Client Error: Bad Request ("all predefined address pools have been fully subnetted")')
@@ -112,16 +112,15 @@ def test_host_routes_parse_every_table_and_skip_default():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exit_status, expected", [(0, ["10.200.0.0/16"]), (1, None)])
-async def test_host_routes_are_read_in_the_hosts_network_namespace(exit_status, expected):
+async def test_host_routes_are_read_in_the_hosts_network_namespace():
     commands = []
 
     class Ssh:
         async def run(self, command, check):
             commands.append(command)
-            return SimpleNamespace(exit_status=exit_status, stdout="10.200.0.0/16 dev eth1 scope link\n")
+            return SimpleNamespace(exit_status=0, stdout="10.200.0.0/16 dev eth1 scope link\n", stderr="")
 
-    assert await read_host_ipv4_networks(Ssh()) == expected
+    assert await read_host_ipv4_networks(Ssh()) == ["10.200.0.0/16"]
     assert "nsenter -t 1 -m -n -r --" in commands[0] and "$HOST_NS ip -4 route show table all" in commands[0]
     assert "$HOST_NS cat /etc/resolv.conf" in commands[0]
 
@@ -142,3 +141,30 @@ async def test_pod_bridge_lists_networks_again_after_losing_a_subnet():
     await RentalDockerSdkClient(api).ensure_network(POD, [])
 
     assert api.networks_by_name[POD]["IPAM"]["Config"] == [{"Subnet": "10.200.1.0/28"}]
+
+
+@pytest.mark.asyncio
+async def test_unread_host_routes_refuse_with_the_helpers_error():
+    class Ssh:
+        async def run(self, command, check):
+            return SimpleNamespace(exit_status=127, stdout="", stderr="ip: not found")
+
+    with pytest.raises(InventoryUnknown, match="host routes not read: .*ip: not found"):
+        await read_host_ipv4_networks(Ssh())
+
+
+@pytest.mark.asyncio
+async def test_a_host_route_over_the_first_range_moves_the_bridge_to_another_16_of_10_8():
+    api = ExhaustedApi()
+
+    await RentalDockerSdkClient(api).ensure_network(POD, ["10.200.0.0/16", "10.0.0.0/16"])
+
+    assert api.networks_by_name[POD]["IPAM"]["Config"] == [{"Subnet": "10.1.0.0/28"}]
+
+
+@pytest.mark.asyncio
+async def test_no_free_28_in_10_8_names_the_widest_routes():
+    api = ExhaustedApi()
+
+    with pytest.raises(RentalDockerOperationError, match=r"no /28 of 10\.0\.0\.0/8 is free.*widest: 10\.0\.0\.0/8"):
+        await RentalDockerSdkClient(api).ensure_network(POD, ["10.0.0.0/8"])
