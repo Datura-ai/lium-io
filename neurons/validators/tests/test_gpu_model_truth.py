@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from neurons.validators.src.services.matrix_validation_service import UUID_MISMATCH_ERROR_PREFIX, ValidationResult
+from neurons.validators.src.services.gpu_wedge import GPU_QUERY_COMMAND
 from neurons.validators.src.services.task.availability import availability_errors
 from neurons.validators.src.services.task.checks import capability
 from neurons.validators.src.services.task.checks.capability import CapabilityCheck
@@ -241,11 +242,16 @@ async def test_a_first_sample_with_no_room_or_a_timeout_is_not_retried_every_cyc
     assert service.budgets == []
 
 
-def _lium_filler(ctx, owner="lium"):
+def _lium_filler(ctx, owner="lium", memory_used=0):
     ctx.state.rented_data.all_filler_containers_by_executor = {"executor-123": ["filler_active"]}
     ctx.state.rented_data.default_job_owner_by_executor = {"executor-123": owner}
     ssh = AsyncMock()
-    ssh.run.return_value = SimpleNamespace(exit_status=0, stdout="filler_active", stderr="")
+
+    async def run(command, **_):
+        stdout = f"GPU-x, 0, {memory_used}" if command == GPU_QUERY_COMMAND else "filler_active"
+        return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
+
+    ssh.run.side_effect = run
     return ctx.model_copy(update={"ssh": ssh})
 
 
@@ -361,13 +367,12 @@ async def test_a_judged_filler_node_gets_the_all_cards_proof_on_its_sample_turn(
     result = await CapabilityCheck().run(ctx)
 
     if not enforced:
-        # the proof would decide nothing: the filler keeps running and the one-card sample runs as before
+        # enforcement off: the filler keeps running
         assert service.budgets == [capability.settings.FILLER_MATMUL_SAMPLE_VRAM_MB]
         ctx.ssh.run.assert_not_awaited()
         return
     assert service.budgets == [None]  # the full check, not a sample
     assert result.event.what_we_saw["stopped_fillers_for_full_check"] == ["filler_active"]
-    # a failed proof is the node's own: the stopped filler the backend still lists waives nothing
     assert result.passed is (full_check is not None)
 
 
@@ -376,7 +381,6 @@ async def test_a_judged_filler_node_gets_the_all_cards_proof_on_its_sample_turn(
 async def test_a_failed_all_cards_proof_keeps_failing_the_node_once_the_filler_is_back(
     context_factory, monkeypatch, card_back
 ):
-    # review: the failed proof left the earlier passing verdict standing, so the next filler turn passed the node
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     redis = FakeRedis()
@@ -395,39 +399,77 @@ async def test_a_failed_all_cards_proof_keeps_failing_the_node_once_the_filler_i
         failure=WRONG_ANSWER,
     )
     result = await CapabilityCheck().run(_lium_filler(ctx))
-    # DAH-6332: only a passing full check clears the stored failure; no filler sample re-runs the card meanwhile
     assert service.budgets == []
     assert result.passed is False
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("card_refused, passed", [(True, False), (False, True)], ids=["card_no_answer", "card_timeout"])
-async def test_a_card_that_does_not_answer_on_the_sample_turn_fails_the_node_and_is_stored(
-    context_factory, monkeypatch, card_refused, passed
+@pytest.mark.parametrize("card_refused", [True, False], ids=["card_no_answer", "card_timeout"])
+async def test_a_failed_proof_on_the_sample_turn_fails_as_on_the_ordinary_path(
+    context_factory, monkeypatch, card_refused
 ):
-    # review of lio#2511: Lium's filler was stopped for the sample turn, so the cards are idle; a card that did not
-    # answer is the node's own failure, stored so the node keeps failing once the filler is back. A card that only
-    # timed out (a slow model) proves nothing either way.
+    # review of lio#2511: the same outcomes as on the ordinary path; only a refusal is kept for the next cycles
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof(card_refused))
+    result = await CapabilityCheck().run(_lium_filler(ctx))
+    assert result.event.what_we_saw["stopped_fillers_for_full_check"] == ["filler_active"]
+    assert result.passed is False
+    assert _stored_kinds(redis) == ([(0, "full_check_failed")] if card_refused else [])
+
+    # the next cycle is off the sample turn and the filler runs again
+    monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
+    ctx, _ = _filler_ctx(context_factory, redis, REAL_H100[1])
+    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is not card_refused
+
+
+async def _judged_filler_node(context_factory, monkeypatch):
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     redis = FakeRedis()
     await _run(context_factory, *REAL_H100[:1], "9.0", 132, redis=redis)  # a stored passing verdict
     monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: True)
-    failed = ValidationResult(
+    return redis
+
+
+def _failed_proof(card_refused=True):
+    return ValidationResult(
         success=False,
         error_message="All-cards GPU work-proof failed: 1/2 card(s) failed device work-proof",
         all_cards_card_refused=card_refused,
     )
-    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=failed)
-    result = await CapabilityCheck().run(_lium_filler(ctx))
-    assert result.event.what_we_saw["stopped_fillers_for_full_check"] == ["filler_active"]
-    assert result.passed is passed
-    assert _stored_kinds(redis) == ([] if passed else [(0, "full_check_failed")])
 
-    # the next cycle is off the sample turn and the filler runs again
-    monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
-    ctx, _ = _filler_ctx(context_factory, redis, REAL_H100[1])
-    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is passed
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", ["memory_held", "a_filler_left"])
+async def test_the_proof_does_not_run_until_the_cards_are_free(context_factory, monkeypatch, busy):
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+    ctx, service = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
+    ctx = _lium_filler(ctx, memory_used=4000 if busy == "memory_held" else 0)
+    if busy == "a_filler_left":
+        ctx.state.rented_data.all_filler_containers_by_executor = {"executor-123": ["filler_active", "filler_two"]}
+
+        async def remove_first(ctx, fillers):
+            return fillers[:1]
+
+        monkeypatch.setattr(capability, "remove_lium_fillers", remove_first)
+    result = await CapabilityCheck().run(ctx)
+    assert result.passed is True
+    assert result.event.reason_code == Msg.FULL_CHECK_INCONCLUSIVE.reason
+    assert service.budgets == []
+    assert _stored_kinds(redis) == []
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_while_a_lium_workload_came_back_is_not_kept(context_factory, monkeypatch):
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+
+    async def filler_back(ctx):
+        return capability._LiumWorkload(kind="filler", container_names=("filler_active",), snapshot=None)
+
+    monkeypatch.setattr(capability, "lium_workload_live_now", filler_back)
+    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
+    await CapabilityCheck().run(_lium_filler(ctx))
+    assert _stored_kinds(redis) == []
 
 
 @pytest.mark.asyncio

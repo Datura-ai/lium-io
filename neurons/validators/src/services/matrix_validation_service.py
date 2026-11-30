@@ -202,8 +202,7 @@ class ValidationResult:
     card_metrics: dict[int, dict] | None = None
     # The all-cards work-proof failed with no card answering at all (see AllCardsProbe.no_card_answered).
     all_cards_no_answer: bool = False
-    # The all-cards work-proof found a claimed card the node could not run it on (AllCardsProbe.card_refused),
-    # whether or not that run was enforced.
+    # The all-cards work-proof found a claimed card the node could not run it on (AllCardsProbe.card_refused).
     all_cards_card_refused: bool = False
     # The all-cards work-proof failed and at least one card gave a wrong answer (DAH-6332).
     all_cards_wrong_answer: bool = False
@@ -239,8 +238,7 @@ class AllCardsProbe:
 
     @property
     def card_refused(self) -> bool:
-        """A claimed card the node itself could not run the challenge on (CUDA cannot select it, it gave no or a
-        wrong answer), as a card it lists but does not have does. Not a timeout (a slow model) or our side."""
+        """A claimed card the node itself could not run the challenge on."""
         return any(
             not c.get("ok") and c.get("reason") not in _NOT_THE_NODES_REFUSAL
             and not str(c.get("reason", "")).startswith("ssh_error")
@@ -248,9 +246,8 @@ class AllCardsProbe:
         )
 
 
-# per-card outcomes that say nothing against the card being there: slowness, the transport, our own error, and a
-# card whose memory another workload holds (it ran far enough to allocate)
-_NOT_THE_NODES_REFUSAL = frozenset({"timeout", "timeout_after_retry", "validator_error", "vram_busy"})
+# per-card outcomes that are not the node's refusal
+_NOT_THE_NODES_REFUSAL = frozenset({"timeout", "timeout_after_retry", "validator_error"})
 
 
 def _not_probed(reason: str) -> AllCardsProbe:

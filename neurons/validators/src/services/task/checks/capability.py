@@ -11,8 +11,9 @@ from typing import TYPE_CHECKING, Literal
 
 from core.config import settings
 from core.utils import _m, get_extra_info
-from services.const import DEFAULT_JOB_OWNER_LIUM, SECONDS_PER_BLOCK
+from services.const import DEFAULT_JOB_OWNER_LIUM, GPU_WEDGE_SWEEP_MEMORY_MAX_MIB, SECONDS_PER_BLOCK
 from services.gpu_spec_table import normalize_gpu_model
+from services.gpu_wedge import GPU_QUERY_COMMAND, NVIDIA_SMI_QUERY_TIMEOUT_SECONDS
 from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UUID_MISMATCH_ERROR_PREFIX
 
 from ..availability import ReachSource, ReachTarget
@@ -146,6 +147,11 @@ class CapabilityCheck:
                 stop = await _stop_filler_for_count_proof(ctx)
             if not stop.fillers:
                 return await self._filler_sample(ctx, specs, filler_container, seen, mismatches)
+            if not stop.cards_free:
+                # the cards are not free yet: no verdict this turn
+                what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_busy": True}
+                event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=what)
+                return CheckResult(passed=True, event=event)
 
         validation_service = ctx.services.validation
 
@@ -250,20 +256,19 @@ class CapabilityCheck:
             failure_details = {"error": failure_reason}
         if stop.fillers:
             failure_details["stopped_fillers_for_full_check"] = list(stop.fillers)
-            # on the sample-turn stop (no due card) the node had a passing verdict and its cards are idle, so a card
-            # that could not run the all-cards proof is the node's own failure (review of lio#2511); the DAH-6332
-            # stop keeps its rule that only a wrong answer is a verdict
-            idle_card_refused = stop.due_card is None and _card_refused(result)
-            if _probe_gave_wrong_answer(result) or idle_card_refused:
+            # the sample-turn stop is judged as on the ordinary path below (review of lio#2511)
+            refused = stop.due_card is None and _card_refused(result) and await lium_workload_live_now(ctx) is None
+            if _probe_gave_wrong_answer(result) or refused:
                 # stored like any mismatch: until a full check passes, the node fails and Lium's filler is removed
                 failed = full_check_failed(specs, 0)
                 await judge_gpu_model(ctx, [failed], {0})
                 return gpu_model_mismatch_result(
                     ctx, self.check_id, {**failed.as_dict(), "transport": transport, **failure_details}
                 )
-            # DAH-6332: only a wrong answer proves a mismatch; the day entry stored at the stop retries the node
-            event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=failure_details)
-            return CheckResult(passed=True, event=event)
+            if stop.due_card is not None:
+                # DAH-6332: only a wrong answer proves a mismatch; the day entry stored at the stop retries the node
+                event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=failure_details)
+                return CheckResult(passed=True, event=event)
 
         if _probe_gave_no_answer(result):
             lium_workload = await lium_workload_live_now(ctx)
@@ -318,8 +323,7 @@ def _probe_gave_no_answer(result: ValidationResult | None) -> bool:
 
 
 def _card_refused(result: ValidationResult | None) -> bool:
-    """True when the all-cards proof found a claimed card that could not run it (no answer, a failed run, an empty
-    output). A timeout, the transport or an error on the validator's side is not."""
+    """True when the all-cards proof reports a claimed card the node could not run it on."""
     return result is not None and not result.validator_error and bool(getattr(result, "all_cards_card_refused", False))
 
 
@@ -653,20 +657,34 @@ class _FullCheckStop:
 
     fillers: tuple[str, ...] = ()
     due_card: int | None = None
+    cards_free: bool = True
 
 
 async def _stop_filler_for_count_proof(ctx: Context) -> _FullCheckStop:
-    """On the node's sample turn Lium's filler stops and the full check runs on the idle cards instead of the
-    one-card sample; the default job places a filler again afterwards. Only with all-cards enforcement on. Another
-    owner's filler is not ours to stop: that node keeps its sample. Empty when the filler path runs as before."""
+    """On the node's sample turn Lium's filler stops so the full check runs instead of the one-card sample; the
+    default job places a filler again afterwards. Another owner's filler is never stopped."""
     if settings.DRY_RUN or not allcards_enforced() or not _lium_filler(ctx):
         return _FullCheckStop()
     # a failed Redis read comes back as a stored pass; with Redis down the stop could not be marked as ours either
     _, _, _, read_ok = await _read_gpu_model_verdict(ctx)
     if not read_ok:
         return _FullCheckStop()
-    rented_data = ctx.state.rented_data
-    return _FullCheckStop(tuple(await remove_lium_fillers(ctx, rented_data.get_filler_containers(ctx.executor.uuid))))
+    fillers = ctx.state.rented_data.get_filler_containers(ctx.executor.uuid)
+    removed = tuple(await remove_lium_fillers(ctx, fillers))
+    cards_free = bool(removed) and set(removed) == set(fillers) and await _cards_free(ctx)
+    return _FullCheckStop(removed, cards_free=cards_free)
+
+
+async def _cards_free(ctx: Context) -> bool:
+    """True when nvidia-smi reads every card's memory as released."""
+    try:
+        out = await ctx.ssh.run(GPU_QUERY_COMMAND, timeout=NVIDIA_SMI_QUERY_TIMEOUT_SECONDS)
+    except Exception:
+        return False
+    rows = [line.split(",") for line in (out.stdout or "").splitlines() if line.strip()]
+    if out.exit_status != 0 or not rows:
+        return False
+    return all(len(row) == 3 and row[2].strip().isdigit() and int(row[2]) <= GPU_WEDGE_SWEEP_MEMORY_MAX_MIB for row in rows)
 
 
 async def _stop_filler_when_full_check_due(ctx: Context) -> _FullCheckStop:
