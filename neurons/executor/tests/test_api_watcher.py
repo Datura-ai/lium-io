@@ -286,8 +286,8 @@ def test_probe_http_a_connection_that_gets_no_answer_is_down():
 
 
 def test_an_intermittent_path_never_adds_up_to_a_restart():
-    """Node 8aa3ceb8 (29 Nov): the path answered, then refused and timed out on connect, and the executor was
-    restarted every few minutes while the validator reached it."""
+    """The path answered, then refused and timed out on connect, and the executor was restarted every few minutes
+    while the validator reached it."""
     h = Harness()
     h.answered()
     for _ in range(50):
@@ -296,6 +296,15 @@ def test_an_intermittent_path_never_adds_up_to_a_restart():
 
     assert h.executor.restarts == 0
     assert h.reports == []
+
+
+def test_an_unreachable_probe_resets_the_count():
+    # review of lium-io#2545: four DOWNs, then UNREACHABLE, then one more DOWN must not add up to five
+    h = Harness()
+    h.answered()
+    h.answers = [DOWN, DOWN, DOWN, DOWN, UNREACHABLE, DOWN]
+    assert h.ticks(6) == [None] * 6
+    assert h.executor.restarts == 0
 
 
 def test_a_hung_api_still_restarts_after_an_unreachable_probe():
