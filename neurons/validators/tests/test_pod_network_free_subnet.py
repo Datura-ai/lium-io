@@ -192,3 +192,7 @@ async def test_a_full_tunnel_vpns_split_default_route_leaves_the_fallback_range_
 
     assert "0.0.0.0/1" not in routes and "128.0.0.0/1" not in routes
     assert api.networks_by_name[POD]["IPAM"]["Config"] == [{"Subnet": "10.200.0.16/28"}]
+
+
+def test_a_blackhole_half_of_the_space_is_still_avoided():
+    assert parse_host_ipv4_networks("blackhole 0.0.0.0/1\n0.0.0.0/1 dev tun0\n") == ["0.0.0.0/1"]
