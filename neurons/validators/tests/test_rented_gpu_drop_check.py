@@ -279,6 +279,39 @@ async def test_the_reset_streak_is_counted_per_card(context_factory):
 
 
 @pytest.mark.asyncio
+async def test_an_unread_recovery_action_neither_recovers_nor_ends_the_reset_run(context_factory):
+    # review on lio#2548: NVML could not read the card's recovery action, so the read proves nothing either way
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+
+    async def cycle(report):
+        ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(update={"runner": FakeRunner(report)})
+        result = await RentedGpuDropCheck().run(ctx)
+        await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+        return result
+
+    for _ in range(3):
+        await cycle(_report("ok", flags=[], warnings=RESET_WARNINGS, nvml=NVML_CLEAN))
+    assert _states(services) == ["fault"]
+    probe = _ctx(context_factory, services, listed=UUIDS)
+    key = (probe.miner_hotkey, probe.executor.uuid)
+
+    unread = await cycle(_report("ok", flags=[], nvml=NVML_CLEAN))
+    assert unread.event.reason_code == Msg.OK.reason
+    assert _states(services) == ["fault"]
+    assert gpu_memory_health._reset_required_streak[key] == {UUIDS[3]: 3}
+
+    read = {"available": True, "gpus": [{**NVML_CLEAN["gpus"][0], "recovery_action": 0}]}
+    healed = await cycle(_report("ok", flags=[], nvml=read))
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+    assert key not in gpu_memory_health._reset_required_streak
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
 async def test_a_card_still_asking_to_reset_below_the_streak_keeps_an_incident_open(context_factory):
     # a validator restart starts the streak over: the card is not healed, so no recovery is posted
     from neurons.validators.src.services.task.checks import gpu_memory_health

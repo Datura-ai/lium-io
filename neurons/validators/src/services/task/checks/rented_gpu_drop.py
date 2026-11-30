@@ -90,6 +90,7 @@ from .gpu_memory_health import (
     read_memory_health,
     reset_required_uuids,
     reset_required_warnings,
+    reset_unread_streaks,
 )
 
 logger = logging.getLogger(__name__)
@@ -383,9 +384,11 @@ async def _read_broken_uuids(ctx: Context) -> BrokenCardsRead:
     ecc_unread = not gpus or any(
         isinstance(gpu, dict) and gpu.get("ecc_uncorrected") is None for gpu in gpus
     )
-    # a flag naming no card, a card whose ECC NVML could not read, or one NVML still asks to reset before the streak
-    # names it, is no proof a broken card healed
-    if not uuids and (status == "flagged" or ecc_unread or reset_required_warnings(read.report)):
+    # a flag naming no card, a card whose ECC NVML could not read, one NVML still asks to reset before the streak
+    # names it, or a card with a reset run whose recovery action NVML could not read, is no proof a broken card healed
+    if not uuids and (
+        status == "flagged" or ecc_unread or reset_required_warnings(read.report) or reset_unread_streaks(ctx, read.report)
+    ):
         return BrokenCardsRead(None, updates, hw_uuids)
     return BrokenCardsRead(uuids, updates, hw_uuids)
 

@@ -285,8 +285,9 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
     assert entry.what_we_saw["flags"] == RESET_REQUIRED
     assert entry.what_we_saw["reset_required_streak"] == limit
 
-    # a clean read ends the run: the next reset-required read is a warning again
-    assert (await check.run(ctx(_report("ok", flags=[])))).event.reason_code == Msg.OK.reason
+    # a read of the card with no recovery action ends the run: the next reset-required read is a warning again
+    read = {"available": True, "gpus": [{"index": 4, "uuid": "GPU-4", "recovery_action": 0}]}
+    assert (await check.run(ctx(_report("ok", flags=[], nvml=read)))).event.reason_code == Msg.OK.reason
     assert (await check.run(ctx())).event.reason_code == Msg.RESET_ADVISED.reason
     # a pending remap alone is never escalated
     remap = _report("ok", flags=[], warnings=["gpu 1 (GPU-1): row remap pending"])

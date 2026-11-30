@@ -307,6 +307,16 @@ def _counted_streaks(ctx: Context, cards: dict[str, list[Any]]) -> dict[str, int
     return {card: before.get(card, 0) + 1 for card in cards}
 
 
+def reset_unread_streaks(ctx: Context, report: dict[str, Any]) -> dict[str, int]:
+    """The stored reset runs of cards this read neither names nor read the recovery action of: no proof either way,
+    so the run stands and an incident it opened stays open."""
+    gpus = (report.get("nvml") or {}).get("gpus") or []
+    read = {g.get("uuid") for g in gpus if isinstance(g, dict) and g.get("recovery_action") is not None}
+    named = _reset_required_by_card(report)
+    before = _reset_required_streak.get((ctx.miner_hotkey, ctx.executor.uuid), {})
+    return {card: n for card, n in before.items() if card != "None" and card not in named and card not in read}
+
+
 class GpuMemoryHealthCheck:
     """Flag a card whose memory NVML reports broken (DAH-3110): uncorrected ECC errors since the
     driver loaded, a failed row remap, or a pending remap / required recovery action on a card with
@@ -345,9 +355,9 @@ class GpuMemoryHealthCheck:
         streaks = _counted_streaks(ctx, cards)
         key = (ctx.miner_hotkey, ctx.executor.uuid)
         if status in ("ok", "flagged"):
-            # a read ends the run of every card it does not name; an unread cycle leaves them as they are
-            if streaks:
-                _reset_required_streak[key] = streaks
+            # a read ends the run of every card it does not name and did read; an unread card or cycle leaves it as it is
+            if kept := {**reset_unread_streaks(ctx, report), **streaks}:
+                _reset_required_streak[key] = kept
             else:
                 _reset_required_streak.pop(key, None)
         failing = [card for card, n in streaks.items() if n >= RESET_REQUIRED_STREAK_LIMIT]
