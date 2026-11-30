@@ -2081,7 +2081,8 @@ def _node_left_delete_command(payload: ContainerDeleteOnNodeLeftRequest) -> str:
         f'[ "${{found#* }}" = {shlex.quote(f"{payload.pod_id} {payload.create_command_id}")} ] '
         f"|| exit {_NOT_THE_NODE_LEFT_EXIT}",
         'id="${found%% *}"',
-        '/usr/bin/docker rm -fv "$id" >/dev/null 2>&1',
+        # no -v: the container's anonymous volumes are pod data, kept until the pod ends
+        '/usr/bin/docker rm -f "$id" >/dev/null 2>&1',
         # done only when a listing that succeeded no longer shows it
         'left=$(/usr/bin/docker ps -aq --no-trunc) || exit 1',
         'case "$left" in *"$id"*) exit 1;; esac',
