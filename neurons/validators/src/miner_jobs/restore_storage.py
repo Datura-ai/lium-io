@@ -3,7 +3,7 @@ import subprocess
 import tempfile
 import re
 
-from workspace_mount import VolumeAccess, detect_volume_access, load_secrets
+from workspace_mount import VolumeAccess, aws_command, aws_credentials, detect_volume_access, load_secrets
 
 # Setup logger
 logging.basicConfig(level=logging.INFO)
@@ -134,10 +134,6 @@ def docker_base_command(args, volumes=None, volume_args=None, entrypoint=None, i
         command.extend(["--entrypoint", entrypoint])
     command.extend(
         [
-            # values come from this process's env (load_secrets), never the command line
-            "-e", "AWS_ACCESS_KEY_ID",
-            "-e", "AWS_SECRET_ACCESS_KEY",
-            "-e", "AWS_DEFAULT_REGION=us-east-1",
             "daturaai/aws-cli",
         ]
     )
@@ -156,17 +152,8 @@ def workspace_command(args, volume_access: VolumeAccess, entrypoint: str, intera
 
 
 def aws_head_object(args):
-    command = docker_base_command(args, entrypoint="aws") + [
-        "s3api",
-        "head-object",
-        "--bucket",
-        args.backup_volume_name,
-        "--key",
-        args.backup_source_path,
-        "--output",
-        "json",
-    ]
-    run_command_args(command, command_label="docker run aws s3api head-object")
+    command = aws_command("s3api", "head-object", "--bucket", args.backup_volume_name, "--key", args.backup_source_path, "--output", "json")
+    run_command_args(command, input_data=aws_credentials().decode(), command_label="docker run aws s3api head-object")
 
 
 def ensure_restore_path(args, volume_access: VolumeAccess, restore_path: str):
@@ -193,12 +180,7 @@ def ensure_restore_path(args, volume_access: VolumeAccess, restore_path: str):
 def aws_restore(args, volume_access: VolumeAccess, restore_path: str):
     # aws s3 cp s3://$BUCKET_NAME/backups/my-folder-2025-09-02.tar.gz - \
     # | tar -xzpf - -C $RESTORE_PATH
-    aws_command = docker_base_command(args, entrypoint="aws") + [
-        "s3",
-        "cp",
-        f"s3://{args.backup_volume_name}/{args.backup_source_path}",
-        "-",
-    ]
+    aws_cmd = aws_command("s3", "cp", f"s3://{args.backup_volume_name}/{args.backup_source_path}", "-")
     tar_command = workspace_command(args, volume_access, "tar", interactive=True) + [
         "--xattrs",
         "--acls",
@@ -212,8 +194,10 @@ def aws_restore(args, volume_access: VolumeAccess, restore_path: str):
     logger.info("Starting S3-to-tar streaming restore")
     tar_proc = None
     with tempfile.TemporaryFile() as aws_stderr_file:
-        aws_proc = subprocess.Popen(aws_command, stdout=subprocess.PIPE, stderr=aws_stderr_file)
+        aws_proc = subprocess.Popen(aws_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=aws_stderr_file)
         try:
+            aws_proc.stdin.write(aws_credentials())   # its keys, on stdin only
+            aws_proc.stdin.close()
             # tar reads the S3 object stream directly; no local archive is written.
             tar_proc = subprocess.Popen(
                 tar_command,
