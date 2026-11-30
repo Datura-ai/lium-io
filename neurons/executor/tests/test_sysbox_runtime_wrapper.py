@@ -39,7 +39,7 @@ def _bash(root, call: str) -> subprocess.CompletedProcess:
             for n in (
                 "docker_containerd_address", "systemd_quote", "systemd_env", "layer_reset_step", "layer_reset_program",
                 "shift_sysbox_layers_back_at_boot", "sysbox_runtime_path", "docker_reload_runtime",
-                "install_sysbox_runtime_wrapper", "remove_sysbox_runtime_wrapper",
+                "install_sysbox_runtime_wrapper", "remove_sysbox_runtime_wrapper", "remove_layer_reset",
             )
         )
         + call
@@ -371,6 +371,38 @@ def test_a_remove_whose_reload_fails_leaves_docker_on_the_wrapper_and_a_retry_do
         assert d["runtimes"]["sysbox-runc"] == {"path": WRAPPER}
         assert (tmp_path / WRAPPER.lstrip("/")).exists()
     assert (tmp_path / "etc/lium/sysbox-runc.real").read_text() == "/usr/bin/sysbox-runc\n"
+
+
+def test_removing_the_layer_reset_keeps_the_program_the_installed_wrapper_runs(tmp_path):
+    _installed(tmp_path)
+    program = (tmp_path / RESET.lstrip("/")).read_bytes()
+    out = _bash(tmp_path, "remove_layer_reset\n")
+    assert out.returncode == 0, out.stderr
+    assert not (tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service").exists()
+    assert (tmp_path / RESET.lstrip("/")).read_bytes() == program
+
+
+def test_removing_the_layer_reset_without_the_wrapper_removes_the_program(tmp_path):
+    _installed(tmp_path)
+    (tmp_path / WRAPPER.lstrip("/")).unlink()
+    assert _bash(tmp_path, "remove_layer_reset\n").returncode == 0
+    assert not (tmp_path / RESET.lstrip("/")).exists()
+
+
+@pytest.mark.parametrize("reads_before_applied, ok", [(0, True), (3, True), (100, False)])
+def test_the_reload_waits_for_docker_to_report_the_new_runtime(tmp_path, reads_before_applied, ok):
+    # `systemctl reload docker` only sends dockerd a SIGHUP: `docker info` shows the old path until dockerd applies it
+    reads = tmp_path / "reads"
+    stubs = (
+        "systemctl() { return 0; }\nsleep() { :; }\n"
+        f"docker() {{ n=$(($(cat {reads} 2>/dev/null || echo 0) + 1)); echo $n > {reads}; "
+        f"[ $n -gt {reads_before_applied} ] && p=/new || p=/old; "
+        "echo '{\"sysbox-runc\": {\"path\": \"'$p'\"}}'; }\n"
+    )
+    script = stubs + _function("docker_reload_runtime") + "docker_reload_runtime /new\n"
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                         env={k: v for k, v in os.environ.items() if k != "SYSBOX_SETUP_HOST_ROOT"})
+    assert (out.returncode == 0) == ok, out.stderr
 
 
 def test_install_runtime_wrapper_mode_answers_one_line_without_root():

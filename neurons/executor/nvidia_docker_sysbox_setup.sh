@@ -887,8 +887,15 @@ docker_reload_runtime() {
     [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] && return 0
     systemctl is-active -q docker || return 0
     systemctl reload docker || return 1
-    docker info --format '{{json .Runtimes}}' 2>/dev/null | python3 -Ic \
-        'import json, sys; sys.exit(json.load(sys.stdin).get("sysbox-runc", {}).get("path") != sys.argv[1])' "$1"
+    # the reload only signals dockerd, which applies it a moment later: until then `docker info` shows the old path
+    local i
+    for i in $(seq 20); do
+        docker info --format '{{json .Runtimes}}' 2>/dev/null | python3 -Ic \
+            'import json, sys; sys.exit(json.load(sys.stdin).get("sysbox-runc", {}).get("path") != sys.argv[1])' "$1" \
+            && return 0
+        sleep 0.5
+    done
+    return 1
 }
 
 install_sysbox_runtime_wrapper() {
@@ -1057,7 +1064,11 @@ remove_layer_reset() {
         [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload
         return 3
     fi
-    rm -f "$unit" "$(host_path /usr/local/sbin/lium-sysbox-layer-reset)" || return 1
+    rm -f "$unit" || return 1
+    # DAH-7354: lium-sysbox-runc runs the program before every create, and its file outlives its install (see
+    # remove_sysbox_runtime_wrapper); without the program a stale layer would start with sudo and apt broken
+    [ -e "$(host_path /usr/local/sbin/lium-sysbox-runc)" ] || rm -f "$(host_path /usr/local/sbin/lium-sysbox-layer-reset)" \
+        || return 1
     [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload
 }
 
