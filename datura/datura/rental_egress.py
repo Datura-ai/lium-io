@@ -264,6 +264,8 @@ _ACTIVE_CHAIN = (
 )
 # between the DOCKER-USER listing and the chain's in the read's output
 _CHAIN_MARK = "# chain in force"
+# between the FORWARD listing and the DOCKER-USER one
+_FORWARD_MARK = "# docker-user listing"
 PROTOCOLS = ("tcp", "udp")
 
 
@@ -389,8 +391,10 @@ def boot_restore_read_script(bridges: list[str], host_root: str = HOST_ROOT) -> 
     name = BOOT_UNIT.rsplit("/", 1)[1]
     need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
     lacks = "; ".join(
-        f"grep -qF -- {shlex.quote(f'-i {bridge} ')} {script} || echo {shlex.quote(f'boot restore not installed: boot rules lack {bridge}')}"
+        f"grep -qF -- {shlex.quote(drop_rule(bridge, proto))} {script} || "
+        f"echo {shlex.quote(f'boot restore not installed: boot rules lack the {proto} drop of {bridge}')}"
         for bridge in bridges
+        for proto in PROTOCOLS
     )
     return (
         f"if [ ! -d {shlex.quote(host_root + '/run/systemd/system')} ]; then echo '{NO_BOOT_UNIT}'; "
@@ -524,9 +528,12 @@ def link_local_read_script() -> str:
             _NEED_DOCKER_USER,
             _ACTIVE_CHAIN,
             '[ -n "$ACTIVE" ] || exit 0',
-            # rules no forwarded packet reaches are not in force: no FORWARD jump to DOCKER-USER reads as none of ours
-            "$IPT -C FORWARD -j DOCKER-USER 2>/dev/null; RC=$?; "
-            '[ $RC -eq 0 ] || { [ $RC -eq 1 ] && exit 0; } || { echo "FORWARD not readable" >&2; exit 4; }',
+            # rules no forwarded packet reaches are not in force: no FORWARD jump to DOCKER-USER reads as none of ours,
+            # and the FORWARD rules ahead of the jump are judged as those ahead of ours in DOCKER-USER
+            'FWD=$($IPT -S FORWARD) || { echo "FORWARD not readable" >&2; exit 4; }',
+            "printf '%s\\n' \"$FWD\" | grep -qx -- '-A FORWARD -j DOCKER-USER' || exit 0",
+            "printf '%s\\n' \"$FWD\"",
+            f"echo '{_FORWARD_MARK}'",
             "printf '%s\\n' \"$RULES\"",
             f"echo '{_CHAIN_MARK}'",
             "$IPT -S $ACTIVE || exit 4",
@@ -584,23 +591,36 @@ def _lets_through_from(tokens: list[str], bridge: str) -> bool:
     return True
 
 
+def _ahead_of(listing: str, chain: str, targets, ahead: list[list[str]]) -> bool:
+    """Add to ``ahead`` the rules of ``chain`` (``iptables -S`` lines) before its first unconditional jump to one of
+    ``targets``; whether there is such a jump."""
+    for line in listing.splitlines():
+        tokens = line.split()
+        if tokens[:2] != ["-A", chain]:
+            continue
+        if len(tokens) == 4 and tokens[2] == "-j" and tokens[3] in targets:
+            return True
+        ahead.append(tokens[2:])
+    return False
+
+
 def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
     """The bridges of ``bridges`` whose drop the chain in force lacks (``iptables -S`` output, either rule order).
     A rule with any extra condition is not counted: it would drop less than the set's. Nothing after a rule that can
     let traffic through is counted either: an ACCEPT or RETURN ahead of a drop lets the traffic past it. With the read's
     DOCKER-USER listing ahead of the chain's, a bridge whose traffic a rule ahead of our jump can let through is
-    missing too."""
+    missing too; with the FORWARD listing ahead of both, so is one a FORWARD rule ahead of the DOCKER-USER jump can let
+    through, and every bridge when FORWARD has no such jump."""
     ahead: list[list[str]] = []
-    listing, mark, chain = (read_stdout or "").partition(_CHAIN_MARK)
+    forward, mark, rest = (read_stdout or "").partition(_FORWARD_MARK)
+    if not mark:
+        forward, rest = "", forward
+    elif not _ahead_of(forward, "FORWARD", ("DOCKER-USER",), ahead):
+        return list(bridges)  # no jump to DOCKER-USER: none of our drops sees a forwarded packet
+    listing, mark, chain = rest.partition(_CHAIN_MARK)
     if not mark:
         listing, chain = "", listing
-    for line in listing.splitlines():
-        tokens = line.split()
-        if tokens[:2] != ["-A", "DOCKER-USER"]:
-            continue
-        if len(tokens) == 4 and tokens[2] == "-j" and tokens[3] in CHAINS:
-            break
-        ahead.append(tokens[2:])
+    _ahead_of(listing, "DOCKER-USER", CHAINS, ahead)
     present = set()
     for line in chain.splitlines():
         tokens = line.split()

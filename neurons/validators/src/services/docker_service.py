@@ -1432,12 +1432,13 @@ def failed_create_error_code(
     the host's. Down after the undo's own guard was refused, the one refusal the validator can prove is its own:
     PodDownNotHostFault, not billed and not the host's, whatever the replacement failed on, a vanished replacement
     included (F-26)."""
-    if pod_left_down and (
-        isinstance(last_exc, (RentalEgressGuardRefused, _RentalEgressRulesMissing, *_BRIDGE_LOST)) or undo_bridge_lost
-    ):
+    if pod_left_down and (isinstance(last_exc, (RentalEgressGuardRefused, *_BRIDGE_LOST)) or undo_bridge_lost):
         return FailedContainerErrorCodes.ExecutorUnreachable
     if pod_left_down and undo_guard_refused:
         return FailedContainerErrorCodes.PodDownNotHostFault
+    # rules read back missing: no host fault was proven, so the undo's own refusal above decides first
+    if pod_left_down and isinstance(last_exc, _RentalEgressRulesMissing):
+        return FailedContainerErrorCodes.ExecutorUnreachable
     if container_vanished:
         return FailedContainerErrorCodes.ContainerVanished
     if filler_refused:
@@ -4397,6 +4398,7 @@ class DockerService:
         pod_id: str | None = None,
         connect_own_ssh: Callable[[], Any] | None = None,
         executor_apply: Callable[[], Awaitable[bool]] | None = None,
+        synthetic_probe: bool = False,
     ) -> str | None:
         """`_run_rental_docker_create_attempts`, then the release of the flattened copy's lease (when a
         flatten ran) however the create ended: success (the container now keeps the copy), failure or
@@ -4425,6 +4427,7 @@ class DockerService:
                     pod_id=pod_id,
                     bridge_hold=bridge_hold,
                     executor_apply=executor_apply,
+                    synthetic_probe=synthetic_probe,
                 )
             return container_id
         finally:
@@ -4568,6 +4571,7 @@ class DockerService:
         pod_id: str | None = None,
         bridge_hold: _PodBridgeHold | None = None,
         executor_apply: Callable[[], Awaitable[bool]] | None = None,
+        synthetic_probe: bool = False,
     ) -> str | None:
         """`docker run` through the SDK with the same-command retry on known Docker races.
 
@@ -4604,6 +4608,10 @@ class DockerService:
         remaps = 0
         own_leftover_removed = False
         if run_spec.network:
+            # a probe deadline cut inside the read-back is the rental egress guard's verdict, as in the preflight;
+            # not discarded on a cancel, so the probe still sees it (it forgets it however the create ended)
+            if synthetic_probe and pod_id:
+                _PROBE_CREATES_IN_RENTAL_EGRESS.add(pod_id)
             run_spec.network_id = await self._guard_pod_network_before_start(
                 docker_client=docker_client,
                 ssh_client=ssh_client,
@@ -4612,6 +4620,8 @@ class DockerService:
                 hold=bridge_hold,
                 executor_apply=executor_apply,
             )
+            if pod_id:
+                _PROBE_CREATES_IN_RENTAL_EGRESS.discard(pod_id)
         # after the guard: its own time never uses up the port retries' budget
         deadline = time.monotonic() + _PORT_ALLOCATED_RETRY_BUDGET_SEC
         while True:
@@ -12591,6 +12601,7 @@ class DockerService:
                             pod_id=payload.pod_id,
                             connect_own_ssh=connect_own_ssh,
                             executor_apply=executor_apply,
+                            synthetic_probe=synthetic_probe,
                             # a filler removes no probe, so it has no live re-removal to run on a bind refusal
                             remove_port_checks_listed_live=(
                                 None

@@ -575,6 +575,7 @@ chain=$2
 case "$op" in
   -N|-F|-A|-I|-D|-X) mutating=1 ;;
 esac
+[ "$op $chain" = "-S FORWARD" ] && { echo "-N FORWARD"; sed 's/^/-A FORWARD -j /' "$STATE/FORWARD" 2>/dev/null; exit 0; }
 case "$op" in
   -L) [ -f "$STATE/$chain" ] || { echo "iptables: No chain/target/match by that name." >&2; exit 1; } ;;
   -S) echo "-N DOCKER-USER"; grep -v RETURN "$STATE/DOCKER-USER" | sed 's/^/-A DOCKER-USER -j /' ;;
@@ -966,7 +967,7 @@ async def test_rules_missing_on_a_capable_executor_are_an_availability_error_rea
     assert error.reason_code == AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING
     assert error.what_we_saw["missing"] == ["br-0123456789ab"]
     assert _read_only(ssh)
-    assert check._last_run == {}  # read again on the next cycle, so the error stands only while they are missing
+    assert check._missing  # the in-run read comes back next cycle, so the error stands only while they are missing
 
     # PR review: the confirmed miss stands through an unread cycle and a skipped one, and only a read that finds
     # the rules present clears it
@@ -1008,15 +1009,21 @@ async def test_a_capable_executor_with_nothing_to_guard_reads_nothing_and_cleans
 
 
 @pytest.mark.asyncio
-async def test_the_completion_instance_never_touches_a_capable_executors_host(context_factory, monkeypatch):
+async def test_the_completion_instance_reads_a_capable_executor_the_run_never_reached(context_factory, monkeypatch):
+    # PR review 2544-30: a run that ended before the in-run guard must still be read, only read
     _capable(monkeypatch)
     ssh = _ssh()
     check = RentalEgressGuardCheck()
 
     result = await check.run(context_factory(ssh=ssh))
 
-    assert result.event.what_we_saw["reason"] == "applied by the executor; read in the run"
-    assert ssh.calls == [] and check._last_run == {}
+    assert result.event.reason_code != "RENTAL_EGRESS_GUARD_SKIPPED" and _read_only(ssh) and _helper_calls(ssh)
+    assert check._last_run != {}
+
+    # read once per interval at completion, a held miss too (the in-run instance re-reads that every cycle)
+    again_ssh = _ssh()
+    again = await check.run(context_factory(ssh=again_ssh))
+    assert again.event.reason_code == result.event.reason_code and _helper_calls(again_ssh) == []
 
 
 @pytest.mark.asyncio
@@ -1159,6 +1166,13 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
     assert read() == bridges
     apply()  # the apply puts the jump back
     assert read() == []
+    # stand 2544-27 at e855c68: a FORWARD rule ahead of the jump that lets traffic through shadows our drops; one that
+    # drops, or matches another in-interface, does not
+    jump = (state / "FORWARD").read_text()
+    for ahead, missing in (("ACCEPT", bridges), ("DROP", []), ("ACCEPT -i eth9", []), ("ACCEPT -i docker+", ["docker0"])):
+        (state / "FORWARD").write_text(f"{ahead}\n{jump}")
+        assert read() == missing
+    (state / "FORWARD").write_text(jump)
     subprocess.run(["sh", "-c", link_local_cleanup_script()], env=env, check=True)
     assert read() == bridges
 
@@ -1283,6 +1297,10 @@ async def test_a_run_ended_early_by_a_fatal_check_still_sends_a_confirmed_miss(c
         ("GpuFingerprintMessages.UUID_CHANGED", ["VERIFICATION_FAILED"]),
         # keeps the stored list (None), which the held miss would have replaced
         ("GpuLossHoldMessages.POD_UNREAD", None),
+        # stand check 2544-34: a lost transport read nothing, so the held miss is not published alone (the
+        # service sends a transport-ended run's empty list as None)
+        ("TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE", []),
+        ("RentalVerificationMessages.FILLER_TRANSPORT_UNREACHABLE", []),
     ],
 )
 @pytest.mark.asyncio
@@ -1844,7 +1862,15 @@ def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
     assert applied.returncode == 0, applied.stderr
     reloads = (state / "reloads").read_text()
     assert boot_read() == []
-    assert boot_read([*bridges, "br-fedcba987654"]) == ["boot restore not installed: boot rules lack br-fedcba987654"]
+    assert boot_read([*bridges, "br-fedcba987654"]) == [
+        f"boot restore not installed: boot rules lack the {proto} drop of br-fedcba987654" for proto in ("tcp", "udp")
+    ]
+    # stand 2544-26 at e855c68: one protocol's drop gone while the bridge is still named elsewhere is not installed
+    boot = root / rental_egress_guard.BOOT_SCRIPT.lstrip("/")
+    full = boot.read_text()
+    boot.write_text(full.replace(rental_egress.drop_rule(bridges[0], "udp"), "", 1))
+    assert boot_read() == [f"boot restore not installed: boot rules lack the udp drop of {bridges[0]}"]
+    boot.write_text(full)
     (root / rental_egress_guard.BOOT_DROPIN.lstrip("/")).unlink()
     assert boot_read() == ["boot restore not installed: drop-in not written"]
     assert (state / "reloads").read_text() == reloads  # nothing written or reloaded by the read

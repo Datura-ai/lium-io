@@ -125,11 +125,10 @@ class RentalEgressGuardCheck:
         self._interval = interval_seconds
         # rented_only: the instance before TenantEnforcementCheck, rented nodes only. The completion instance runs
         # when the pipeline ends, whichever way, for every node: neither a running rental after a reboot nor the
-        # cleanup after the last legacy rental may wait behind a fatal check that ends every cycle early. It only
-        # writes, and only when the in-run instance after ScoreCheck (on_completion=False) did not: that one reads
-        # an executor's own rules back (a read at completion is no event of the run) and writes an older
-        # executor's within the same deadline as the capability read, so the completion one is the fallback for a
-        # run that ended before reaching it.
+        # cleanup after the last legacy rental may wait behind a fatal check that ends every cycle early. It reads or
+        # writes only when the in-run instance after ScoreCheck (on_completion=False) did not within the interval:
+        # that one reads an executor's own rules back and writes an older executor's, so the completion one is the
+        # fallback for a run that ended before reaching it (its held miss joins the run's errors in the pipeline).
         self._rented_only = rented_only
         self.on_completion = (not rented_only) if on_completion is None else on_completion
         # shared by every instance so a node is guarded once per interval whichever one it reaches; keyed by
@@ -171,8 +170,9 @@ class RentalEgressGuardCheck:
             return self._skip(ctx, "not enough task time left")
         now = time.monotonic()
         last = self._last_run.get(key)
-        # a confirmed miss is read every cycle until it clears, whatever an unread cycle stamped
-        if last is not None and now - last < self._interval and key not in self._missing:
+        # a confirmed miss is read every cycle until it clears, whatever an unread cycle stamped; by the in-run
+        # instance only, so a cycle whose run read it is not read twice at completion
+        if last is not None and now - last < self._interval and (self.on_completion or key not in self._missing):
             return self._skip(ctx, "within cadence window")
         # Retry on the next interval whatever happens below, never every cycle.
         self._last_run[key] = now
@@ -183,9 +183,7 @@ class RentalEgressGuardCheck:
             # cancelled, so a stalled SSH call can never cost the cycle its validation result.
             async with asyncio.timeout(task_seconds_left(ctx) - BUDGET_MARGIN_SECONDS):
                 reads_only = RENTAL_EGRESS_CAPABILITY in await advertised_capabilities(ctx)
-                if reads_only and self.on_completion:
-                    self._not_a_run(key, last)
-                    return self._skip(ctx, "applied by the executor; read in the run")
+                # completion reads too: a run that ended before the in-run guard would otherwise never read
                 run = self._runner(ctx)
                 guarded, error = await (verify_rules(run) if reads_only else apply_rules(run))
         except InventoryUnknown as exc:
@@ -257,8 +255,7 @@ class RentalEgressGuardCheck:
             self._missing.pop(key, None)
             return self._skip(ctx, "no rental network")
         if read["missing"]:
-            # read again every cycle until they are back: the error must stand on each cycle they are missing
-            self._not_a_run(key, last)
+            # the in-run instance reads again every cycle until they are back (the cadence lets a held miss through)
             self._missing[key] = read
             return self._missing_result(ctx, read)
         self._missing.pop(key, None)

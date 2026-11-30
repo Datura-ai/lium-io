@@ -13596,6 +13596,46 @@ def test_a_start_holding_the_host_start_lock_fails_the_fence_whatever_the_redis_
     assert code == 0 and "kill cid" in calls and running == "false"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("synthetic_probe", [True, False])
+async def test_a_probe_cut_inside_the_pre_start_read_back_is_marked_as_in_rental_egress(
+    docker_service, monkeypatch, synthetic_probe
+):
+    # PR review 2544-33: the probe's deadline cutting the pre-start read-back is the guard's verdict, not the start's
+    from services import docker_service as module
+
+    async def stalled_guard(**kwargs):
+        await asyncio.sleep(3600)
+
+    async def answered_guard(**kwargs):
+        return "guarded-id"
+
+    class Client:
+        async def run_container(self, spec):
+            return "cid"
+
+    def attempts(pod_id):
+        return docker_service._run_rental_docker_create_attempts(
+            docker_client=Client(),
+            ssh_client=Mock(),
+            run_spec=ContainerRunSpec(name=f"pod_{pod_id}", image="img", network=rental_network_for(f"pod_{pod_id}")),
+            container_name=f"pod_{pod_id}",
+            default_extra={},
+            flatten_lease=[],
+            pod_id=pod_id,
+            synthetic_probe=synthetic_probe,
+        )
+
+    monkeypatch.setattr(docker_service, "_guard_pod_network_before_start", stalled_guard)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(attempts("cut"), timeout=0.05)
+    assert module.probe_create_was_in_rental_egress("cut") is synthetic_probe
+
+    monkeypatch.setattr(docker_service, "_guard_pod_network_before_start", answered_guard)
+    assert await attempts("done") == "cid"
+    assert module._PROBE_CREATES_IN_RENTAL_EGRESS == set()  # left behind only when the deadline cut the read-back
+
+
 @pytest.mark.real_egress_guard
 @pytest.mark.asyncio
 async def test_a_pod_bridge_with_docker_pools_used_up_is_retried_with_the_hosts_own_routes(docker_service, monkeypatch):

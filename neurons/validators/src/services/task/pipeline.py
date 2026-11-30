@@ -700,9 +700,12 @@ _TRANSPORT_REASONS = frozenset(
 
 
 def _ending_decides_publication(passed: bool, events: list[ValidationEvent]) -> bool:
-    """A failed run ended by a reason that hides the node at once or keeps the stored list: its publication."""
+    """A failed run ended by a reason that hides the node at once, keeps the stored list, or lost the transport
+    (nothing was read, so nothing is published): its publication."""
     return (
-        not passed and bool(events) and events[-1].reason_code in REASONS_THAT_HIDE_AT_ONCE | REASONS_THAT_KEEP_STORED
+        not passed
+        and bool(events)
+        and events[-1].reason_code in REASONS_THAT_HIDE_AT_ONCE | REASONS_THAT_KEEP_STORED | _TRANSPORT_REASONS
     )
 
 

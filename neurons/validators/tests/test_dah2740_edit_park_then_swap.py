@@ -413,6 +413,8 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
         # the guard's refusal does: Docker's state is read, never UnknownError for a pod the reboot left down
         (False, "readback", False, "down", "ExecutorUnreachable"),
         (True, "readback", False, "running", "UnknownError"),
+        # stand 2544-31: the undo's own guard refused too and the pod is down: neutral, as after any other failure
+        (True, "readback", "guard", "down", "PodDownNotHostFault"),
     ],
     ids=[
         "absent_guard",
@@ -435,6 +437,7 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
         "undo_move_refused_running",
         "readback_refused_absent",
         "readback_refused_restored",
+        "readback_refused_undo_guard_refused_down",
     ],
 )
 @pytest.mark.asyncio
