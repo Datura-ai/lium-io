@@ -2224,10 +2224,11 @@ def parse_host_ipv4_networks(ip_route_output: str) -> list[str]:
         # a resolver reached through the gateway has no route of its own; a bridge over it would take the host's DNS
         if tokens and tokens[0] in _ROUTE_TYPES or tokens[:1] == ["nameserver"]:
             tokens = tokens[1:]
-        if not tokens or tokens[0] == "default":
-            continue
-        with suppress(ValueError):
-            networks.append(str(ipaddress.ip_network(tokens[0], strict=False)))
+        # an onlink gateway, default route's too, sits in no route of its own
+        gateways = [tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token == "via"]
+        for address in ([] if not tokens or tokens[0] == "default" else tokens[:1]) + gateways:
+            with suppress(ValueError):
+                networks.append(str(ipaddress.ip_network(address, strict=False)))
     return networks
 
 

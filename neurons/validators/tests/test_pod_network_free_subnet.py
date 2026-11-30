@@ -101,6 +101,7 @@ def test_host_routes_parse_every_table_and_skip_default():
     )
 
     assert parse_host_ipv4_networks(output) == [
+        "10.0.0.1/32",
         "10.200.0.0/16",
         "10.0.0.5/32",
         "10.0.0.255/32",
@@ -168,3 +169,13 @@ async def test_no_free_28_in_10_8_names_the_widest_routes():
 
     with pytest.raises(RentalDockerOperationError, match=r"no /28 of 10\.0\.0\.0/8 is free.*widest: 10\.0\.0\.0/8"):
         await RentalDockerSdkClient(api).ensure_network(POD, ["10.0.0.0/8"])
+
+
+@pytest.mark.asyncio
+async def test_an_onlink_gateway_is_never_inside_the_bridge():
+    api = ExhaustedApi()
+    routes = parse_host_ipv4_networks("default via 10.0.0.1 dev eth0 onlink\n10.200.0.0/16 dev eth1\n")
+
+    await RentalDockerSdkClient(api).ensure_network(POD, routes)
+
+    assert api.networks_by_name[POD]["IPAM"]["Config"] == [{"Subnet": "10.0.0.16/28"}]
