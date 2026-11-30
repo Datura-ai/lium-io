@@ -405,10 +405,9 @@ async def test_a_failed_all_cards_proof_keeps_failing_the_node_once_the_filler_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("card_refused", [True, False], ids=["card_no_answer", "card_timeout"])
-async def test_a_failed_proof_on_the_sample_turn_fails_as_on_the_ordinary_path(
+async def test_a_failed_full_check_on_the_regular_turn(
     context_factory, monkeypatch, card_refused
 ):
-    # review of lio#2511: the same outcomes as on the ordinary path; only a refusal is kept for the next cycles
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof(card_refused))
     result = await CapabilityCheck().run(_lium_filler(ctx))
@@ -441,7 +440,7 @@ def _failed_proof(card_refused=True):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("busy", ["memory_held", "a_filler_left"])
-async def test_the_proof_does_not_run_until_the_cards_are_free(context_factory, monkeypatch, busy):
+async def test_the_regular_turn_full_check_on_a_busy_node(context_factory, monkeypatch, busy):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, service = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
     ctx = _lium_filler(ctx, memory_used=4000 if busy == "memory_held" else 0)
@@ -460,7 +459,7 @@ async def test_the_proof_does_not_run_until_the_cards_are_free(context_factory, 
 
 
 @pytest.mark.asyncio
-async def test_a_refusal_while_a_lium_workload_came_back_is_not_kept(context_factory, monkeypatch):
+async def test_the_regular_turn_full_check_when_a_lium_workload_returns(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
 
     async def filler_back(ctx):
