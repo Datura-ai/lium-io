@@ -69,6 +69,7 @@ from protocol.vc_protocol.validator_requests import (
     AuthenticateRequest,
     DuplicateExecutorsRequest,
     EstimateResponse,
+    ExecutorReachedReport,
     ExecutorSpecRequest,
     GpuEstimatesRequest,
     InspectorEventRequest,
@@ -95,6 +96,7 @@ from incentive.rental_price import ExecutorEstimateParams, RentalPriceSnapshot, 
 from services.redis_service import (
     BackendCommand,
     DUPLICATED_MACHINE_SET,
+    EXECUTOR_REACHED_CHANNEL,
     EXECUTORS_UPTIME_PREFIX,
     GPU_ESTIMATES_CHANNEL,
     InflightBackendCreate,
@@ -461,6 +463,7 @@ class ComputeClient:
                     NORMALIZED_SCORE_CHANNEL,
                     GPU_ESTIMATES_CHANNEL,
                     POD_STATES_CHANNEL,
+                    EXECUTOR_REACHED_CHANNEL,
                 )
                 async for message in pubsub.listen():
                     try:
@@ -555,6 +558,18 @@ class ComputeClient:
 
                         async with self.lock:
                             self.message_queue.append(report)
+                    elif channel == EXECUTOR_REACHED_CHANNEL:
+                        reached = ExecutorReachedReport(
+                            validator_hotkey=validator_hotkey,
+                            miner_hotkey=data["miner_hotkey"],
+                            executor_uuid=data["executor_uuid"],
+                            job_batch_id=data["job_batch_id"],
+                            reason_code=data["reason_code"],
+                            sent_at=data.get("sent_at"),
+                        )
+
+                        async with self.lock:
+                            self.message_queue.append(reached)
                     elif channel == STREAMING_LOG_CHANNEL:
                         log_stream = LogStreamRequest(
                             logs=data["logs"],

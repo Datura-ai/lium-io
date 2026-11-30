@@ -50,6 +50,7 @@ from services.file_encrypt_service import FileEncryptService
 from services.matrix_validation_service import ValidationService
 from services.miner_service import MinerService
 from services.redis_service import (
+    EXECUTOR_REACHED_CHANNEL,
     GPU_ESTIMATES_CHANNEL,
     PENDING_PODS_PREFIX,
     RedisService,
@@ -60,6 +61,7 @@ from services.rented_pod_watch import RentedPodWatch
 from services.task.availability import RunningOutageTally, silence_availability_errors_on_our_own_outage
 from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, keep_one_miner_per_executor
 from services.task.checks.verifyx import MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
+from services.task.messages import RENTED_AFTER_START_REASONS
 from services.task_service import JobResult, TaskService
 from services.verifyx_validation_service import NETWORK_GATE_TALLY, VerifyXValidationService
 
@@ -889,6 +891,7 @@ class Validator:
                     # the express lane below.
                     await self.publish_result_missing(result_missing, miners, miner_coldkeys, job_batch_id)
                     await self.publish_session_lost_findings(withheld_results, miner_coldkeys, pod_ssh)
+                    await self.publish_reached_reports(withheld_results)
 
                     # DAH-3405: a withheld executor was handled by this cycle too — the express
                     # lane must not treat it as never validated and run a first pass on it.
@@ -1671,6 +1674,35 @@ class Validator:
                 standing, rented_at_start, rented_at_end, self.redis_service, tally.published_early if tally else set()
             )
         return standing, withheld_results + held_for_gpu_reset + session_lost + rental_changed
+
+    async def publish_reached_reports(self, withheld_results: list[WithheldVerdict]) -> None:
+        """DAH-7343: a verdict withheld for a renter's pod that started during the cycle still reached the node. Only a
+        published verdict refreshes the backend's last contact, so a node rented again in every cycle was swept as
+        offline; each such hold sends an ExecutorReachedReport, which changes nothing but that contact."""
+        for withheld in withheld_results:
+            result = withheld.result
+            if result.failure_reason_code not in RENTED_AFTER_START_REASONS:
+                continue
+            try:
+                await self.redis_service.publish(
+                    EXECUTOR_REACHED_CHANNEL,
+                    {
+                        "miner_hotkey": withheld.miner_hotkey,
+                        "executor_uuid": result.executor_info.uuid,
+                        "job_batch_id": result.job_batch_id,
+                        "reason_code": result.failure_reason_code,
+                        "sent_at": time.time(),
+                    },
+                )
+            except Exception as exc:
+                logger.error(
+                    _m(
+                        "Error publishing the reached report",
+                        extra=get_extra_info(
+                            {**self.default_extra, "executor_uuid": result.executor_info.uuid, "error": str(exc)}
+                        ),
+                    )
+                )
 
     async def publish_session_lost_findings(
         self,

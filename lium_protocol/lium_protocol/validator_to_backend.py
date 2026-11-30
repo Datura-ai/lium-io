@@ -62,6 +62,8 @@ class ValidatorMessageType(enum.Enum):
     PodGpuClocksResult = "PodGpuClocksResult"
     # 2.5.0: after its start sweep, the creates a new connector runs again (DAH-5437)
     ResumedCreatesReport = "ResumedCreatesReport"
+    # DAH-7343: a cycle reached the node and withheld its verdict for a renter's new pod; refreshes last contact only
+    ExecutorReachedReport = "ExecutorReachedReport"
 
 
 VALIDATOR_MESSAGES: Registry[ValidatorMessage] = Registry(ValidatorMessageType)
@@ -268,6 +270,21 @@ class ResumedCreatesReport(ValidatorMessage):
 
     message_type: ValidatorMessageType = ValidatorMessageType.ResumedCreatesReport
     pod_ids: list[str] = pydantic.Field(default_factory=list)
+
+
+@VALIDATOR_MESSAGES.register
+class ExecutorReachedReport(ValidatorMessage):
+    """DAH-7343: a cycle reached the node but gave no verdict because a renter's pod started on it during the cycle
+    (`reason_code` names which hold). No score, no pay, no availability change: the backend only records that the
+    validator reached the node, so a node rented again in every cycle is not swept as offline. An older backend
+    refuses the unknown type and changes nothing."""
+
+    message_type: ValidatorMessageType = ValidatorMessageType.ExecutorReachedReport
+    validator_hotkey: str
+    miner_hotkey: str
+    executor_uuid: str
+    job_batch_id: str
+    reason_code: str
 
 
 @VALIDATOR_MESSAGES.register

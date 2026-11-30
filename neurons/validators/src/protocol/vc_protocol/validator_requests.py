@@ -28,6 +28,7 @@ class RequestType(enum.Enum):
     EstimateResponse = "EstimateResponse"
     PodStatesReport = "PodStatesReport"
     ResumedCreatesReport = "ResumedCreatesReport"
+    ExecutorReachedReport = "ExecutorReachedReport"
 
 
 class BaseValidatorRequest(BaseRequest, DeliveryStamps):
@@ -173,6 +174,19 @@ class ResumedCreatesReport(BaseValidatorRequest):
 
     message_type: RequestType = RequestType.ResumedCreatesReport
     pod_ids: list[str] = pydantic.Field(default_factory=list)
+
+
+class ExecutorReachedReport(BaseValidatorRequest):
+    """DAH-7343 (lium_protocol ExecutorReachedReport): the cycle reached the node and withheld its verdict for a renter's
+    pod that started during it (`reason_code`). The backend records only the contact, so a node rented again in every
+    cycle is not swept as offline; no score, pay or availability change."""
+
+    message_type: RequestType = RequestType.ExecutorReachedReport
+    validator_hotkey: str
+    miner_hotkey: str
+    executor_uuid: str
+    job_batch_id: str
+    reason_code: str
 
 
 class ExecutorSpecRequest(BaseValidatorRequest):

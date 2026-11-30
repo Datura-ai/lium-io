@@ -23,8 +23,15 @@ from services.executor_rollout import (
     session_kept_hotkeys,
     withhold_rollout_verdicts,
 )
-from protocol.vc_protocol.validator_requests import ContainerState, PodContainerState, PodSshObservation, PodSshResult
+from protocol.vc_protocol.validator_requests import (
+    ContainerState,
+    ExecutorReachedReport,
+    PodContainerState,
+    PodSshObservation,
+    PodSshResult,
+)
 from services.miner_service import MinerService
+from services.redis_service import EXECUTOR_REACHED_CHANNEL
 from services.task.models import JobResult
 
 
@@ -472,3 +479,39 @@ def test_a_withheld_verdict_log_says_whether_the_node_was_rented(caplog) -> None
     # Assert
     [record] = [r for r in caplog.records if "[rollout-grace]" in r.getMessage()]
     assert record.msg.extra["is_rented"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_withheld_for_a_new_rental_reports_the_node_reached_and_nothing_else_does() -> None:
+    # Arrange
+    validator_process = _validator_process(_tracker(_FakeRedis()))
+    validator_process.redis_service = MagicMock(publish=AsyncMock())
+    withheld = [
+        WithheldVerdict(miner_hotkey="5Miner", result=_failed("node-1", "RENTED_SINCE_CYCLE_START")),
+        WithheldVerdict(miner_hotkey="5Miner", result=_failed("node-2", "RENTAL_STARTED_DURING_CHECK")),
+        WithheldVerdict(miner_hotkey="5Miner", result=_failed("node-3", "VALIDATOR_REDIS_UNAVAILABLE")),
+    ]
+
+    # Act
+    await validator_process.publish_reached_reports(withheld)
+
+    # Assert
+    sent = [call.args for call in validator_process.redis_service.publish.await_args_list]
+    assert [(channel, body["executor_uuid"], body["reason_code"]) for channel, body in sent] == [
+        (EXECUTOR_REACHED_CHANNEL, "node-1", "RENTED_SINCE_CYCLE_START"),
+        (EXECUTOR_REACHED_CHANNEL, "node-2", "RENTAL_STARTED_DURING_CHECK"),
+    ]
+    for _, body in sent:
+        report = ExecutorReachedReport(validator_hotkey="5Validator", **body)
+        assert report.miner_hotkey == "5Miner" and report.job_batch_id == "batch-1"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_reached_report_publish_does_not_end_the_cycle() -> None:
+    # Arrange
+    validator_process = _validator_process(_tracker(_FakeRedis()))
+    validator_process.redis_service = MagicMock(publish=AsyncMock(side_effect=ConnectionError("down")))
+    held = WithheldVerdict(miner_hotkey="5Miner", result=_failed("node-1", "RENTED_SINCE_CYCLE_START"))
+
+    # Act / Assert: no exception
+    await validator_process.publish_reached_reports([held])

@@ -688,6 +688,20 @@
           "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9"
         ]
       }
+    },
+    {
+      "expect": "ExecutorReachedReport",
+      "message": {
+        "message_type": "ExecutorReachedReport",
+        "sent_at": null,
+        "forwarded_at": null,
+        "queue_depth": null,
+        "validator_hotkey": "5ValidatorHotkey",
+        "miner_hotkey": "5MinerHotkey",
+        "executor_uuid": "0b1c2d3e-4f50-4617-8293-a4b5c6d7e8f9",
+        "job_batch_id": "batch-1",
+        "reason_code": "RENTED_SINCE_CYCLE_START"
+      }
     }
   ]
 }

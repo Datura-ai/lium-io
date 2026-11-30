@@ -1,0 +1,2 @@
+minor
+`ExecutorReachedReport` (`validator_hotkey`, `miner_hotkey`, `executor_uuid`, `job_batch_id`, `reason_code`): a cycle reached the node and withheld its verdict because a renter's pod started on it during the cycle. The backend records only that the validator reached the node (its last contact); no score, pay or availability change. An older validator never sends it; an older backend refuses the unknown type and changes nothing.

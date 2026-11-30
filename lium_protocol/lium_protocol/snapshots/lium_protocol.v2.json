@@ -2202,6 +2202,80 @@
       "title": "ExecutorHealthCheckResponse",
       "type": "object"
     },
+    "ExecutorReachedReport": {
+      "description": "DAH-7343: a cycle reached the node but gave no verdict because a renter's pod started on it during the cycle\n(`reason_code` names which hold). No score, no pay, no availability change: the backend only records that the\nvalidator reached the node, so a node rented again in every cycle is not swept as offline. An older backend\nrefuses the unknown type and changes nothing.",
+      "properties": {
+        "executor_uuid": {
+          "title": "Executor Uuid",
+          "type": "string"
+        },
+        "forwarded_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Forwarded At"
+        },
+        "job_batch_id": {
+          "title": "Job Batch Id",
+          "type": "string"
+        },
+        "message_type": {
+          "$ref": "#/$defs/ValidatorMessageType",
+          "default": "ExecutorReachedReport"
+        },
+        "miner_hotkey": {
+          "title": "Miner Hotkey",
+          "type": "string"
+        },
+        "queue_depth": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Queue Depth"
+        },
+        "reason_code": {
+          "title": "Reason Code",
+          "type": "string"
+        },
+        "sent_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sent At"
+        },
+        "validator_hotkey": {
+          "title": "Validator Hotkey",
+          "type": "string"
+        }
+      },
+      "required": [
+        "validator_hotkey",
+        "miner_hotkey",
+        "executor_uuid",
+        "job_batch_id",
+        "reason_code"
+      ],
+      "title": "ExecutorReachedReport",
+      "type": "object"
+    },
     "ExecutorRentFinishedRequest": {
       "properties": {
         "command_id": {
@@ -6549,7 +6623,8 @@
         "JupyterInstallationFailed",
         "PodGpuResetResult",
         "PodGpuClocksResult",
-        "ResumedCreatesReport"
+        "ResumedCreatesReport",
+        "ExecutorReachedReport"
       ],
       "title": "ValidatorMessageType",
       "type": "string"
@@ -6701,6 +6776,9 @@
     },
     "EstimateResponse": {
       "$ref": "#/$defs/EstimateResponse"
+    },
+    "ExecutorReachedReport": {
+      "$ref": "#/$defs/ExecutorReachedReport"
     },
     "ExecutorSpecRequest": {
       "$ref": "#/$defs/ExecutorSpecRequest"
