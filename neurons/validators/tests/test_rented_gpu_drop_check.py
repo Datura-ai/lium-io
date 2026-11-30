@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 from neurons.validators.src.services.task.checks import (
+    GpuMemoryHealthCheck,
     MachineSpecScrapeCheck,
     RentedGpuDropCheck,
     rented_gpu_drop,
@@ -224,6 +225,56 @@ async def test_a_failed_memory_read_does_not_recover_an_uncorrected_ecc_incident
 
 
 ECC_FLAGS = [f"gpu 3 ({UUIDS[3]}): 1 uncorrected ECC error(s) since the driver loaded"]
+RESET_WARNINGS = [f"gpu 3 ({UUIDS[3]}): NVML recovery action GPU_RESET required"]
+NVML_CLEAN = {"available": True, "gpus": [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counted_before, reported", [(0, False), (1, False), (2, True)])
+async def test_a_card_nvml_keeps_asking_to_reset_is_lost_once_the_memory_check_would_fail_it(
+    context_factory, counted_before, reported
+):
+    """DAH-7421 (F-2007): no uncorrected ECC and no new Xid, but a recovery action still required on the read where
+    GpuMemoryHealthCheck's streak reaches RESET_REQUIRED_STREAK_LIMIT: the same verdict here, on that cycle."""
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(
+        update={"runner": FakeRunner(_report("ok", flags=[], warnings=RESET_WARNINGS, nvml=NVML_CLEAN))}
+    )
+    gpu_memory_health._reset_required_streak.clear()
+    if counted_before:
+        gpu_memory_health._reset_required_streak[(ctx.miner_hotkey, ctx.executor.uuid)] = counted_before
+
+    result = await RentedGpuDropCheck().run(ctx)
+    failed = await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+
+    assert (result.event.reason_code == Msg.DROP.reason) is reported
+    assert failed.passed is not reported
+    if reported:
+        call = services.backend.report_rented_gpu_drop.await_args
+        assert (call.kwargs["faults"], call.kwargs["missing_uuids"]) == ([FAULT_ECC_UNCORRECTED], [UUIDS[3]])
+    else:
+        services.backend.report_rented_gpu_drop.assert_not_awaited()
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_card_still_asking_to_reset_below_the_streak_keeps_an_incident_open(context_factory):
+    # a validator restart starts the streak over: the card is not healed, so no recovery is posted
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    await _run_with_memory_read(context_factory, services, _report("flagged", flags=ECC_FLAGS))
+    gpu_memory_health._reset_required_streak.clear()
+
+    pending, _ = await _run_with_memory_read(
+        context_factory, services, _report("ok", flags=[], warnings=RESET_WARNINGS, nvml=NVML_CLEAN)
+    )
+
+    assert pending.event.reason_code == Msg.OK.reason
+    assert _states(services) == ["fault"]
+    gpu_memory_health._reset_required_streak.clear()
 
 
 @pytest.mark.asyncio

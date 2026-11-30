@@ -20,7 +20,8 @@ fails the cycle. For a rented executor it compares what the scrape listed with:
 and reads the NVML error code out of `gpu_scrape_error`. A GPU-loss code (NVML_GPU_LOSS_CODES) is a fault
 on its own; any other NVML code only rides along with a count fault, and a scrape error with no NVML code
 adds no `nvml_error` label. A card NVML still lists but reports its memory broken (uncorrected ECC, a
-failed row remap: GpuMemoryHealthCheck's NVML read, done here first on a rented node) is
+failed row remap, or, DAH-7421, a recovery action NVML still asks for on the read where GpuMemoryHealthCheck's
+reset streak fails the card: its NVML read, done here first on a rented node) is
 `ecc_uncorrected`, even when every card is listed; its UUID goes into `missing_uuids` on a part-rented
 node too: the backend knows which cards each pod holds, and a fault naming no card is refused there.
 DAH-5869: a card NVML still lists but that logged a new hardware Xid (the same memory read) is
@@ -83,7 +84,13 @@ from ..messages import RentedGpuDropMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context, ContextState
 from .gpu_fingerprint import split_uuids
-from .gpu_memory_health import card_fault_uuids, flagged_uuids, read_memory_health
+from .gpu_memory_health import (
+    card_fault_uuids,
+    flagged_uuids,
+    read_memory_health,
+    reset_required_uuids,
+    reset_required_warnings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -370,13 +377,15 @@ async def _read_broken_uuids(ctx: Context) -> BrokenCardsRead:
     if status not in ("ok", "flagged"):
         return BrokenCardsRead(None, updates)
     hw_uuids = card_fault_uuids(read.report)
-    uuids = flagged_uuids(read.report)
+    # DAH-7421: a card NVML still asks to reset after GpuMemoryHealthCheck's streak is broken here too, as there
+    uuids = sorted(set(flagged_uuids(read.report)) | set(reset_required_uuids(ctx, read.report)))
     gpus = (read.report.get("nvml") or {}).get("gpus") or []
     ecc_unread = not gpus or any(
         isinstance(gpu, dict) and gpu.get("ecc_uncorrected") is None for gpu in gpus
     )
-    # a flag naming no card, or a card whose ECC NVML could not read, is no proof a broken card healed
-    if not uuids and (status == "flagged" or ecc_unread):
+    # a flag naming no card, a card whose ECC NVML could not read, or one NVML still asks to reset before the streak
+    # names it, is no proof a broken card healed
+    if not uuids and (status == "flagged" or ecc_unread or reset_required_warnings(read.report)):
         return BrokenCardsRead(None, updates, hw_uuids)
     return BrokenCardsRead(uuids, updates, hw_uuids)
 

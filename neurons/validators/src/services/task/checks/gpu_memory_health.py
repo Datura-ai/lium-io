@@ -279,6 +279,23 @@ def card_fault_uuids(report: dict[str, Any]) -> list[str] | None:
     return sorted({u for f in report["card_faults"] if isinstance(f, str) and (u := _card_uuid(f))})
 
 
+def reset_required_warnings(report: dict[str, Any]) -> list[Any]:
+    warnings = _cap(report.get("warnings")) if report.get("status") == "ok" else None
+    return [w for w in warnings if " NVML recovery action " in str(w)] if isinstance(warnings, list) else []
+
+
+def reset_required_uuids(ctx: Context, report: dict[str, Any]) -> list[str]:
+    """DAH-7421: the cards GpuMemoryHealthCheck judges like flagged ones once it counts this cycle's read, because
+    NVML has asked for their reset RESET_REQUIRED_STREAK_LIMIT reads in a row. For RentedGpuDropCheck, which reads
+    the cycle's report before GpuMemoryHealthCheck counts it."""
+    reset_required = reset_required_warnings(report)
+    streak = _reset_required_streak.get((ctx.miner_hotkey, ctx.executor.uuid), 0) + 1
+    if not reset_required or streak < RESET_REQUIRED_STREAK_LIMIT:
+        return []
+    found = (_FLAG_UUID.match(w) for w in reset_required if isinstance(w, str))
+    return sorted({match.group(1) for match in found if match and match.group(1) != "None"})
+
+
 class GpuMemoryHealthCheck:
     """Flag a card whose memory NVML reports broken (DAH-3110): uncorrected ECC errors since the
     driver loaded, a failed row remap, or a pending remap / required recovery action on a card with
@@ -313,7 +330,7 @@ class GpuMemoryHealthCheck:
         status = report.get("status")
         warnings = _cap(report.get("warnings")) if status == "ok" else None
         warnings = warnings if isinstance(warnings, list) else []
-        reset_required = [w for w in warnings if " NVML recovery action " in str(w)]
+        reset_required = reset_required_warnings(report)
         key = (ctx.miner_hotkey, ctx.executor.uuid)
         streak = 0
         if reset_required:
