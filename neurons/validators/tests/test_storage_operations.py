@@ -1,5 +1,5 @@
 import json
-import os
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -43,7 +43,7 @@ def _local_ssh(fake_docker: Path) -> SimpleNamespace:
 
 
 def _legacy_runner(tmp_path: Path) -> subprocess.Popen:
-    # an executor before the wrapper helper: its runner is a local process named by its spec path
+    # an executor before the wrapper helper: its runner is a local process named by its cancel-file path
     return subprocess.Popen(
         [
             sys.executable,
@@ -51,6 +51,8 @@ def _legacy_runner(tmp_path: Path) -> subprocess.Popen:
             "import time; time.sleep(60)",
             "--spec",
             str(tmp_path / f"{OPERATION_ID}.json"),
+            "--cancel-file",
+            str(tmp_path / f"{OPERATION_ID}.cancel"),
         ]
     )
 
@@ -62,6 +64,7 @@ async def test_cancel_signals_the_helper_by_name_never_a_stored_pid(
 ) -> None:
     # Runs the real cancel shell with a fake docker. A stale PID file names a live unrelated process.
     monkeypatch.setattr(storage_operations, "REMOTE_OPERATION_DIRECTORY", tmp_path)
+    monkeypatch.setattr(storage_operations, "CANCEL_MARKER_DIRECTORY", tmp_path / "reserve")
     monkeypatch.setattr(storage_operations, "_report_cancelled", AsyncMock(return_value=True))
     fake_docker, docker_log = _fake_docker(tmp_path, "false")  # stopped once signalled
     unrelated = subprocess.Popen(["sleep", "60"])
@@ -110,6 +113,7 @@ async def test_state_is_read_from_the_wrapper_helper(
     expected: str,
 ) -> None:
     monkeypatch.setattr(storage_operations, "REMOTE_OPERATION_DIRECTORY", tmp_path)
+    monkeypatch.setattr(storage_operations, "CANCEL_MARKER_DIRECTORY", tmp_path / "reserve")
     fake_docker, _ = _fake_docker(tmp_path, helper_state)
     if status_file is not None:
         (tmp_path / f"{OPERATION_ID}.status").write_text(status_file + "\n")
@@ -127,6 +131,7 @@ async def test_redispatch_keeps_a_running_helper_and_relaunches_a_finished_one(
     # Real state shell with a fake docker. A running helper owns the run; a finished one is removed and run again,
     # and a killed one is first reported, since it could not report for itself.
     monkeypatch.setattr(storage_operations, "REMOTE_OPERATION_DIRECTORY", tmp_path)
+    monkeypatch.setattr(storage_operations, "CANCEL_MARKER_DIRECTORY", tmp_path / "reserve")
     monkeypatch.setattr(
         storage_operations, "supports_storage_operation", AsyncMock(return_value=True)
     )
@@ -161,15 +166,18 @@ async def test_redispatch_keeps_a_running_helper_and_relaunches_a_finished_one(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner_alive", [True, False])
+@pytest.mark.parametrize("runner_directory", ["", "previous-release"])
 async def test_an_older_executor_s_running_helper_is_owned_only_by_a_live_runner(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, runner_alive: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, runner_alive: bool, runner_directory: str
 ) -> None:
     # Runs the real ownership shell: docker lists the running helper; pgrep looks for the runner's command line.
     fake_docker = tmp_path / "docker"
     fake_docker.write_text(f'#!/bin/sh\ncase "$*" in *"name=^{HELPER}$"*) echo abc123;; esac\n')
     fake_docker.chmod(0o755)
     monkeypatch.setattr(storage_operations, "REMOTE_OPERATION_DIRECTORY", tmp_path)
-    runner = _legacy_runner(tmp_path) if runner_alive else None
+    monkeypatch.setattr(storage_operations, "CANCEL_MARKER_DIRECTORY", tmp_path / "reserve")
+    # a runner a previous release launched keeps its cancel marker in that release's directory
+    runner = _legacy_runner(tmp_path / runner_directory) if runner_alive else None
     try:
         files = storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
         owned = await storage_operations._runner_alive(_local_ssh(fake_docker), files)
@@ -221,6 +229,7 @@ async def test_a_cancel_reports_through_the_reporter_this_validator_launched_wit
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(storage_operations, "REMOTE_OPERATION_DIRECTORY", tmp_path)
+    monkeypatch.setattr(storage_operations, "CANCEL_MARKER_DIRECTORY", tmp_path / "reserve")
     report = AsyncMock(return_value=True)
     monkeypatch.setattr(storage_operations, "_report_cancelled", report)
     _planted_node_spec()
@@ -239,6 +248,7 @@ async def test_a_cancel_with_no_held_reporter_sends_nothing_even_with_a_node_spe
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(storage_operations, "REMOTE_OPERATION_DIRECTORY", tmp_path)
+    monkeypatch.setattr(storage_operations, "CANCEL_MARKER_DIRECTORY", tmp_path / "reserve")
     report = AsyncMock(return_value=True)
     monkeypatch.setattr(storage_operations, "_report_operation_status", report)
     _planted_node_spec()
@@ -273,8 +283,9 @@ async def test_a_repeated_dispatch_never_starts_a_second_runner(monkeypatch: pyt
     )
     assert files == storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
     probe = next(c for c in commands if c.startswith("pgrep -f"))
-    assert f"[-]-spec {files.spec}" in probe
-    assert not any("docker rm -f" in c or "nohup" in c for c in commands)  # never a second wrapper, the helper stays
+    assert shlex.quote(storage_operations._runner_pattern(files)) in probe
+    # never a second wrapper, the helper stays
+    assert not any("docker rm -f" in c or "IFS= read -r S" in c for c in commands)
 
 
 @pytest.fixture
@@ -282,6 +293,8 @@ def node(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A stand-in executor: the operation directory, the staging parent and the validator's runner payload (a script
     the test writes per case), with every remote command run by a local shell."""
     monkeypatch.setattr(storage_operations, "REMOTE_OPERATION_DIRECTORY", storage_operations.PurePosixPath(str(tmp_path)))
+    # the executor's reserve_data volume, outside the operation directory an executor restart wipes
+    monkeypatch.setattr(storage_operations, "CANCEL_MARKER_DIRECTORY", storage_operations.PurePosixPath(str(tmp_path / "reserve")))
     monkeypatch.setattr(storage_operations, "supports_storage_operation", AsyncMock(return_value=True))
     monkeypatch.setattr(storage_operations, "report_launch_failure", AsyncMock())
     payloads = tmp_path / "payloads"
@@ -307,35 +320,8 @@ async def _run_locally(command: str, check: bool = False, input: str | None = No
     return SimpleNamespace(exit_status=done.returncode, stdout=done.stdout, stderr=done.stderr)
 
 
-class _LocalSFTP:
-    """The spec upload's SFTP, on the local disk."""
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    def open(self, path: str, mode: str):
-        class _File:
-            async def __aenter__(self):
-                self.f = open(path, mode)
-                return self
-
-            async def __aexit__(self, *exc):
-                self.f.close()
-
-            async def write(self, data):
-                self.f.write(data)
-
-        return _File()
-
-    async def chmod(self, path: str, mode: int):
-        os.chmod(path, mode)
-
-
 def _node_client(run=None) -> SimpleNamespace:
-    return SimpleNamespace(run=run or _run_locally, start_sftp_client=_LocalSFTP)
+    return SimpleNamespace(run=run or _run_locally, start_sftp_client=None)
 
 
 def _dispatch(spec: dict | None = None, retain: bool = False) -> storage_operations.StorageOperationFiles:
@@ -489,30 +475,47 @@ def test_a_runner_that_cannot_start_fails_the_dispatch_while_it_can_report(node:
     assert not Path(str(files.spec)).exists() and _staged(node) == []
 
 
-def test_a_dispatch_with_no_live_run_removes_the_stale_helper_then_writes_the_spec_then_starts_the_runner(
+def test_a_dispatch_with_no_live_run_removes_the_stale_helper_then_hands_the_runner_its_spec_on_stdin_only(
     node: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # the spec carries the repository credentials: it reaches the runner through the launch's stdin, never a file
     import asyncio as aio
+    import json
 
     runs = node / "runs"
-    _runner(node, f"open({str(runs)!r}, 'a').write('run\\n')\n")
+    _runner(node, f"import sys\nopen({str(runs)!r}, 'a').write(sys.stdin.read())\n")
     steps: list[str] = []
+    seen_on_disk: list[str] = []
 
     async def run(command: str, check: bool = False, input: str | None = None) -> SimpleNamespace:
-        steps.extend(s for s, hit in (("helper", "docker rm -f" in command), ("launch", "nohup" in command)) if hit)
-        return await _run_locally(command, check, input)
+        steps.extend(s for s, hit in (("helper", "docker rm -f" in command), ("launch", "IFS= read -r S" in command)) if hit)
+        result = await _run_locally(command, check, input)
+        seen_on_disk.extend(p.read_text() for p in node.glob("*.json"))
+        return result
 
-    class _Recording(_LocalSFTP):
-        def open(self, path: str, mode: str):
-            steps.append("spec")
-            return super().open(path, mode)
-
+    spec = {"engine": "restic", "repository": {"password": "restic-test"}}
     aio.run(storage_operations.start_storage_operation(
-        SimpleNamespace(run=run, start_sftp_client=_Recording), sys.executable, OPERATION_ID, {"engine": "restic"},
+        SimpleNamespace(run=run, start_sftp_client=None), sys.executable, OPERATION_ID, spec,
         retain_terminal_artifacts=False,
     ))
     _wait_for(runs)
-    assert steps == ["helper", "spec", "launch"]
+    assert steps == ["helper", "launch"]
+    assert json.loads(runs.read_text()) == {**spec, "detach": True}
+    assert set(seen_on_disk) <= {""}  # the launch marker at files.spec stays empty
+
+
+def test_a_launch_marker_that_cannot_be_written_aborts_the_launch_and_reports_it(node: Path) -> None:
+    runs = node / "runs"
+    _runner(node, f"open({str(runs)!r}, 'a').write('run\\n')\n")
+    files = storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
+    Path(str(files.spec)).mkdir()
+    with pytest.raises(RuntimeError):
+        _dispatch()
+    storage_operations.report_launch_failure.assert_awaited_once()
+    import time
+
+    time.sleep(0.5)
+    assert not runs.exists() and _staged(node) == []
 
 
 def test_the_runner_start_check_never_imports_from_the_working_directory(node: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -596,3 +599,149 @@ async def test_forget_matches_the_record_and_reporter_whatever_the_id_case():
 
     assert removed == [f"{OPERATION_ID}|1"]
     assert redis.values == {}
+
+
+# a pod's volume: the launch writes its `<op>.volume` file, which holds the volume against the pod delete's wipe
+VOLUME_SPEC = {"engine": "restic", "workspace": {"volume_name": "vol-2392"}}
+LAUNCH = "IFS= read -r S"   # the launch: the one command that reads the spec from stdin and starts the wrapper
+
+
+@pytest.mark.parametrize("cancel_lands", ["before_launch", "before_the_files_are_written", "before_the_wrapper_starts"])
+def test_a_cancelled_operation_never_runs(node: Path, monkeypatch: pytest.MonkeyPatch, cancel_lands: str) -> None:
+    """The backend's cancel and its dispatch are separate validator tasks: the cancel can finish on the node before
+    the launch reaches it, or between the launch's checks and its wrapper starting. Either way the runner never runs,
+    and neither the spec (the repository credentials) nor the staged runner stays."""
+    import asyncio as aio
+
+    monkeypatch.setattr(storage_operations, "_report_cancelled", AsyncMock(return_value=True))
+    ran = node / "ran"
+    _runner(node, f"open({str(ran)!r}, 'w').close()\n")
+    files = storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
+
+    async def cancel() -> None:
+        await storage_operations.cancel_storage_operation(_node_client(), await _held(), OPERATION_ID)
+
+    async def run(command: str, check: bool = False, input: str | None = None) -> SimpleNamespace:
+        if LAUNCH in command and cancel_lands == "before_the_wrapper_starts":
+            await cancel()
+        result = await _run_locally(command, check, input)
+        # staging the runner comes after the marker check, before the launch writes the spec and volume markers
+        if input is not None and LAUNCH not in command and cancel_lands == "before_the_files_are_written":
+            await cancel()
+        return result
+
+    async def dispatch() -> None:
+        if cancel_lands == "before_launch":
+            await cancel()
+        await storage_operations.start_storage_operation(
+            _node_client(run), sys.executable, OPERATION_ID, VOLUME_SPEC, retain_terminal_artifacts=False
+        )
+
+    aio.run(dispatch())
+    for staged in (node / "service").iterdir():
+        _wait_for(staged, gone=True)  # a launched wrapper removes its staged runner as it ends
+
+    assert not ran.exists()
+    assert not Path(str(files.spec)).exists()
+    assert not Path(str(files.volume)).exists()
+    assert Path(str(files.cancel)).exists()  # the marker stays for any later dispatch of the operation
+
+
+@pytest.mark.parametrize("marker_lands", ["before_launch", "before_the_wrapper_starts"])
+def test_an_earlier_releases_in_flight_cancel_stops_the_launch(
+    node: Path, monkeypatch: pytest.MonkeyPatch, marker_lands: str
+) -> None:
+    """During a rolling validator release the earlier release cancels by its marker in the operation directory and
+    is still stopping the operation when this release's dispatch reaches the node: the runner never starts."""
+    import asyncio as aio
+
+    ran = node / "ran"
+    _runner(node, f"open({str(ran)!r}, 'w').close()\n")
+    files = storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
+    legacy = node / f"{OPERATION_ID}.cancel"  # the earlier release's marker, in the operation directory
+
+    async def run(command: str, check: bool = False, input: str | None = None) -> SimpleNamespace:
+        if LAUNCH in command and marker_lands == "before_the_wrapper_starts":
+            legacy.touch()
+        return await _run_locally(command, check, input)
+
+    if marker_lands == "before_launch":
+        legacy.touch()
+    aio.run(
+        storage_operations.start_storage_operation(
+            _node_client(run), sys.executable, OPERATION_ID, VOLUME_SPEC, retain_terminal_artifacts=False
+        )
+    )
+    for staged in (node / "service").iterdir():
+        _wait_for(staged, gone=True)
+
+    assert not ran.exists()
+    assert not Path(str(files.spec)).exists()
+    assert not Path(str(files.volume)).exists()
+
+
+def test_a_cancel_survives_an_executor_restart_before_a_late_dispatch(node: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An executor restart wipes the container's own files, the operation directory with them. A cancel that
+    finished before it still keeps a dispatch reaching the node afterwards from running the operation."""
+    import asyncio as aio
+
+    monkeypatch.setattr(storage_operations, "_report_cancelled", AsyncMock(return_value=True))
+    ran = node / "ran"
+    _runner(node, f"open({str(ran)!r}, 'w').close()\n")
+    files = storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
+
+    async def cancel_restart_then_dispatch() -> None:
+        await storage_operations.cancel_storage_operation(_node_client(), await _held(), OPERATION_ID)
+        for path in node.glob(f"{OPERATION_ID}.*"):  # the restart wipes the operation directory
+            path.unlink()
+        await storage_operations.start_storage_operation(
+            _node_client(), sys.executable, OPERATION_ID, VOLUME_SPEC, retain_terminal_artifacts=False
+        )
+
+    aio.run(cancel_restart_then_dispatch())
+    for staged in (node / "service").iterdir():
+        _wait_for(staged, gone=True)  # a launched wrapper removes its staged runner as it ends
+
+    assert not ran.exists()
+    assert not Path(str(files.spec)).exists()
+    assert not Path(str(files.volume)).exists()
+    assert Path(str(files.cancel)).exists()
+
+
+@pytest.mark.parametrize("cancel_lands", ["before_launch", "before_the_wrapper_starts", "while_it_runs"])
+def test_a_bootstrap_wait_on_a_cancelled_operation_ends_cancelled_not_failed(
+    node: Path, monkeypatch: pytest.MonkeyPatch, cancel_lands: str
+) -> None:
+    """The bootstrap restore waits for its operation and reports FAILED on a launch error. A cancelled operation
+    (never started, or stopped by its runner with exit 130) must end the wait as cancelled, so that report never
+    overwrites the CANCELLED the cancel already sent."""
+    import asyncio as aio
+
+    monkeypatch.setattr(storage_operations, "_report_cancelled", AsyncMock(return_value=True))
+    files = storage_operations.StorageOperationFiles.for_operation(OPERATION_ID)
+    # the real runner sees the marker through its cancellation probe and exits 130
+    _runner(node, f"import os, sys, time\nwhile not os.path.exists({str(files.cancel)!r}): time.sleep(0.05)\nsys.exit(130)\n")
+
+    async def cancel() -> None:
+        await storage_operations.cancel_storage_operation(_node_client(), await _held(), OPERATION_ID)
+
+    async def run(command: str, check: bool = False, input: str | None = None) -> SimpleNamespace:
+        if LAUNCH in command and cancel_lands == "before_the_wrapper_starts":
+            await cancel()
+        return await _run_locally(command, check, input)
+
+    async def bootstrap() -> None:
+        if cancel_lands == "before_launch":
+            await cancel()
+        launched = await storage_operations.start_storage_operation(
+            _node_client(run), sys.executable, OPERATION_ID, {"engine": "restic"}, retain_terminal_artifacts=True
+        )
+        if cancel_lands == "while_it_runs":
+            Path(str(files.cancel)).parent.mkdir(exist_ok=True)  # the cancel creates the marker directory
+            Path(str(files.cancel)).touch()  # the marker a cancel leaves while the runner works
+        await storage_operations.wait_for_storage_operation(
+            _node_client(), launched, poll_interval_seconds=0.05, launch_grace_polls=4
+        )
+
+    with pytest.raises(storage_operations.StorageOperationCancelled):
+        aio.run(bootstrap())

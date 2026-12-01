@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 import pydantic
 
@@ -77,6 +78,17 @@ class FillerRevenueByGpuConfig(pydantic.BaseModel):
     gpu_hours: float
 
 
+class FillerInfo(pydantic.BaseModel):
+    """One active filler run on a node, as the backend reports it."""
+
+    filler_id: UUID
+    container_name: str
+    # the run's own GPU count (the node's for a whole-node run); null when unknown
+    gpu_count: int | None = None
+    # a problem the backend reports on this filler; a plain string so a new value never fails the response
+    error_type: str | None = None
+
+
 class RentedExecutorsResponse(pydantic.BaseModel):
     """`GET /internal/executors/rented`: every rented executor, the fillers to protect, the bans."""
 
@@ -105,6 +117,8 @@ class RentedExecutorsResponse(pydantic.BaseModel):
     provider_email_held_executor_ids: list[str] = []
     # executor_ids inside a running provider maintenance window: no incentive from either pool, rented or not
     maintenance_executor_ids: list[str] = []
+    # executor_id → its active filler runs; an entry may carry a problem the backend reports on that filler
+    fillers_by_executor: dict[str, list[FillerInfo]] = {}
     # executor_id → its maintenance window; the validator fails a node whose cycle started inside it
     maintenance_windows_by_executor: dict[str, MaintenanceWindow] = {}
     default_job_owner_by_executor: dict[str, str] = {}  # executor_id → "miner" | "lium"
