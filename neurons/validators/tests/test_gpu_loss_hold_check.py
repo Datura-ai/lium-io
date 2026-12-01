@@ -602,6 +602,21 @@ async def test_a_set_change_under_a_rental_posts_the_renters_incident_and_a_pod_
 
 
 @pytest.mark.asyncio
+async def test_other_cards_under_a_live_rental_reset_the_verified_job_so_the_rental_end_is_penalised(context_factory):
+    """The rented node's GPUs changed under the renter's pod: the cycle resets the verified job (as a missing card
+    does), so the backend marks the node inactive and the rental ending on it is judged for a penalty."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,), pod_gpus=UUIDS)
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    assert result.event.event == Msg.POD_GPUS_GONE.event and _fatal(result)
+    assert result.updates["clear_verified_job_info"] is True
+    assert not result.updates.get("clear_verified_job_unrented_only")
+    evidence = result.updates["clear_verified_job_evidence"]
+    assert evidence["pod_id"] == _pod(1, 4).pod_id and evidence["missing_uuids"] == sorted(UUIDS)
+
+
+@pytest.mark.asyncio
 async def test_a_pod_left_on_the_old_cards_asks_for_a_recheck_once_instead_of_waiting_a_cycle(context_factory):
     """DAH-6137 (d1a7498a, 10 Nov): the backend recreated the pod on the new cards seconds after this cycle failed,
     and the node waited 15 min for the next one. Ask the express lane to check it again, once per window."""
