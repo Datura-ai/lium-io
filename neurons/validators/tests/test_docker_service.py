@@ -10,7 +10,6 @@ import os
 import shutil
 import stat
 import subprocess
-from types import SimpleNamespace
 import sys
 import tempfile
 import time
