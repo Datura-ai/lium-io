@@ -35,10 +35,11 @@ COPY_SCRIPT = (
 # written last: a pod's stamp only names a build whose every file is in place
 STAMP_SCRIPT = 'set -eu; cat > "$1/SHA256SUMS.new"; mv -f "$1/SHA256SUMS.new" "$1/SHA256SUMS"'
 # SIGHUP makes the listener re-exec itself from the new file; open sessions keep the old one until they end.
-# /proc/PID/exe reads "<path> (deleted)" once the file was replaced, hence the prefix match.
+# /proc/PID/exe reads "<path> (deleted)" once the file was replaced, hence the prefix match. Prints "reloaded" and
+# exits 0 only when the signal reached our sshd; any other case exits non-zero so the push is retried.
 RELOAD_SCRIPT = (
-    f'p=$(cat /run/sshd.pid 2>/dev/null) || exit 0; case "$(readlink /proc/$p/exe 2>/dev/null)" in '
-    f'{IN_CONTAINER_DIR}/sshd|"{IN_CONTAINER_DIR}/sshd (deleted)") kill -HUP "$p"; echo reloaded;; esac'
+    f'p=$(cat /run/sshd.pid 2>/dev/null) || exit 3; case "$(readlink /proc/$p/exe 2>/dev/null)" in '
+    f'{IN_CONTAINER_DIR}/sshd|"{IN_CONTAINER_DIR}/sshd (deleted)") kill -HUP "$p" && echo reloaded;; *) exit 4;; esac'
 )
 
 

@@ -50,13 +50,14 @@ What reaches pods:
 
 - `CRITICAL=0`: new and restarted pods get the new build. Running pods keep theirs until their next create or restart.
 - `CRITICAL=1`: also running pods. `StaticSshdPushCheck` runs on every rented node's check: for each running rented pod
-  that carries an older stamp, it copies the new files, writes the stamp, and sends SIGHUP to the pod's sshd, which
-  re-executes itself from the new file. Open sessions keep the old binary until they end; new logins get the new
+  that carries an older stamp, it copies the new files and sends SIGHUP to the pod's sshd, which re-executes itself
+  from the new file. The stamp is written only after the reload is confirmed, so a pod whose reload did not happen
+  stays on the older stamp and is pushed again on the next check. Open sessions keep the old binary until they end; new logins get the new
   one. Pods on their image's own sshd have no stamp and are never touched. The push is not scored and is skipped on a
   dry-run validator. Set `CRITICAL` back to 0 in the next pin change.
 
 ## Rollout and rollback
 
-`STATIC_SSHD_ENABLED` (validator setting, default off). Off: behaviour is as before (apt install from the image's
-mirrors) and no push runs. Turning it off again stops new copies and pushes; pods that already run the static build
+`STATIC_SSHD_ENABLED` (validator setting, default on, so a critical pin reaches pods with no per-deployment step).
+Off is the rollback: behaviour is as before (apt install from the image's mirrors) and no push runs. Turning it off again stops new copies and pushes; pods that already run the static build
 keep it until their next restart, when they go back to the apt path.

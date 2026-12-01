@@ -160,13 +160,15 @@ def _ctx(context_factory, ssh):
     return context_factory(state=build_state(rented_data=rented), ssh=ssh)
 
 
-def _ssh(stamp, copy_status=0):
+def _ssh(stamp, copy_status=0, reload=(0, "reloaded\n")):
     commands = []
 
     async def run(cmd, *args, **kwargs):
         commands.append(cmd)
         if static_sshd.PROBE_SCRIPT.split(";")[0] in cmd:
             return SimpleNamespace(exit_status=0, stdout=f"arch=x86_64\nimage_sshd=0\n{stamp}", stderr="")
+        if "kill -HUP" in cmd:
+            return SimpleNamespace(exit_status=reload[0], stdout=reload[1], stderr="")
         status = copy_status if "lium-static-sshd" in cmd else 0
         return SimpleNamespace(exit_status=status, stdout="", stderr="")
 
@@ -193,8 +195,57 @@ async def test_a_critical_pin_is_pushed_into_a_pod_on_an_older_build_and_sshd_re
     assert result.passed is True
     assert result.event.reason_code == Msg.PUSHED.reason
     assert sum("lium-static-sshd" in c for c in commands) == 6
-    assert "kill -HUP" in commands[-1]
+    assert "kill -HUP" in commands[-2] and "SHA256SUMS.new" in commands[-1]  # the stamp only after the reload
     assert all(c.startswith("/usr/bin/docker exec -i -u 0 pod_1 ") for c in commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", [(3, ""), (4, ""), (1, ""), (0, "")])
+async def test_a_reload_that_did_not_happen_is_a_failed_push_and_leaves_the_old_stamp(
+    context_factory, tmp_path, reload
+):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+    ssh, commands = _ssh("old  sshd\n", reload=reload)
+
+    result = await _push(_ctx(context_factory, ssh), build)
+
+    assert result.event.reason_code == Msg.PUSH_FAILED.reason
+    assert not any("SHA256SUMS.new" in c for c in commands)  # still reads as older, so the next check retries
+
+
+def _run_reload(tmp_path, *, pid, exe, kill_fails=False):
+    pidfile = tmp_path / "sshd.pid"
+    if pid is not None:
+        pidfile.write_text(str(pid))
+    script = static_sshd.RELOAD_SCRIPT.replace("/run/sshd.pid", str(pidfile)).replace(
+        f"{static_sshd.IN_CONTAINER_DIR}/sshd", exe
+    )
+    if kill_fails:
+        script = "kill() { return 1; }; " + script
+    return subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/exe"), reason="needs /proc")
+@pytest.mark.parametrize(
+    "case,status",
+    [("ok", 0), ("missing pid", 3), ("wrong executable", 4), ("failed signal", 1)],
+)
+def test_the_reload_script_says_reloaded_only_when_the_signal_reached_our_sshd(tmp_path, case, status):
+    proc = subprocess.Popen(["sleep", "30"])
+    try:
+        exe = os.readlink(f"/proc/{proc.pid}/exe")
+        res = _run_reload(
+            tmp_path,
+            pid=None if case == "missing pid" else proc.pid,
+            exe="/nonexistent/sshd" if case == "wrong executable" else exe,
+            kill_fails=case == "failed signal",
+        )
+    finally:
+        proc.kill()
+        proc.wait()
+
+    assert res.returncode == status, res
+    assert (res.stdout.strip() == "reloaded") is (case == "ok")
 
 
 @pytest.mark.asyncio

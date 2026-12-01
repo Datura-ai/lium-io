@@ -71,11 +71,19 @@ class StaticSshdPushCheck:
             return f"no pinned build for arch {probe.arch}"
         if not static_sshd.needs_push(probe, build):
             return "current"
-        for argv, data in build.copy_steps():
+        *files, stamp = build.copy_steps()
+        for argv, data in files:
             res = await ssh.run(
                 _docker_exec(container, argv), input=data, encoding=None, timeout=EXEC_TIMEOUT_SECONDS
             )
             if res.exit_status != 0:
-                return f"copy failed: {argv[5] if len(argv) > 5 else 'SHA256SUMS'}"
-        await ssh.run(_docker_exec(container, ("sh", "-c", static_sshd.RELOAD_SCRIPT)), timeout=EXEC_TIMEOUT_SECONDS)
-        return "pushed"
+                return f"copy failed: {argv[5]}"
+        reload = await ssh.run(
+            _docker_exec(container, ("sh", "-c", static_sshd.RELOAD_SCRIPT)), timeout=EXEC_TIMEOUT_SECONDS
+        )
+        if reload.exit_status != 0 or (reload.stdout or "").strip() != "reloaded":
+            # no stamp: the pod still reads as on the older build, so the next check pushes again
+            return f"reload failed: exit {reload.exit_status}"
+        argv, data = stamp
+        res = await ssh.run(_docker_exec(container, argv), input=data, encoding=None, timeout=EXEC_TIMEOUT_SECONDS)
+        return "pushed" if res.exit_status == 0 else "stamp failed"

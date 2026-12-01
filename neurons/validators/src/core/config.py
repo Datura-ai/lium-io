@@ -484,7 +484,8 @@ class Settings(BaseSettings):
     RENTED_POD_RESOURCES_CHECK_ENABLED: bool = Field(env="RENTED_POD_RESOURCES_CHECK_ENABLED", default=True)
     # DAH-7425: a rented image without sshd gets the pinned static OpenSSH (services/static_sshd.py) instead of an
     # apt install from public mirrors; with CRITICAL=1 in its versions.env, running pods on it get the new build too.
-    STATIC_SSHD_ENABLED: bool = Field(env="STATIC_SSHD_ENABLED", default=False)
+    # On by default so a critical pin reaches pods without a per-deployment step; set false only to roll back.
+    STATIC_SSHD_ENABLED: bool = Field(env="STATIC_SSHD_ENABLED", default=True)
     # RentedPodNetworkCheck logs a pod's network summary as a warning for review from this count up.
     RENTED_POD_OUTBOUND_FANOUT_DESTINATIONS: int = Field(
         env="RENTED_POD_OUTBOUND_FANOUT_DESTINATIONS", default=256, gt=0
