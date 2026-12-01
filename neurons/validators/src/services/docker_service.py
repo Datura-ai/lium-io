@@ -41,6 +41,7 @@ from core.docker_utils import (
 )
 from datura.rental_egress import (
     HELPER_TIMEOUT_SECONDS,
+    NO_BOOT_UNIT,
     RULES_MISSING_STEP_DETAIL,
     verify_rules,
 )
@@ -3132,7 +3133,10 @@ async def require_rental_egress_rules(
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
-    if error is None and found is not None and found["missing"]:
+    # a boot copy not in place is refused here too, before anything changes, as the pre-start read-back would
+    if error is None and found is not None and (
+        found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
+    ):
         raise _RentalEgressRulesMissing("the node's rental network isolation is not in place")
     return executor_apply
 

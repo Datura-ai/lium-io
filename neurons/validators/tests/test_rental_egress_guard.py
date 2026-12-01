@@ -939,9 +939,30 @@ async def test_rules_in_place_on_a_capable_executor_are_read_and_never_written(c
 
     assert result.event.reason_code == "RENTAL_EGRESS_GUARD_PRESENT"
     assert result.event.what_we_saw["missing"] == [] and result.event.what_we_saw["bridge"] == "br-0123456789ab"
-    [read] = _helper_calls(ssh)
-    assert _read_only(ssh) and rental_egress.HOST_LOCK in read
+    [read, boot] = _helper_calls(ssh)
+    assert _read_only(ssh) and rental_egress.HOST_LOCK in read and "boot restore not installed" in boot
     assert check._last_run  # read once per interval while they are in place
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("boot_line", "reason_code"),
+    [
+        # PR review: live rules in place, boot copy not installable: every create's read-back refuses, so it is hidden
+        ("boot restore not installed: docker.service drop-in not loaded", "RENTAL_EGRESS_RULES_MISSING"),
+        # no systemd docker.service: nothing to install the boot copy into, as the pre-start read-back
+        (rental_egress.NO_BOOT_UNIT, "RENTAL_EGRESS_GUARD_PRESENT"),
+    ],
+)
+async def test_a_capable_executor_without_its_boot_copy_is_hidden_as_its_creates_are_refused(
+    context_factory, monkeypatch, boot_line, reason_code
+):
+    _capable(monkeypatch)
+    ssh = _ssh(helper_stdout=f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab") + f"{boot_line}\n")
+
+    result = await RentalEgressGuardCheck(on_completion=False).run(context_factory(ssh=ssh))
+
+    assert result.event.reason_code == reason_code and _read_only(ssh)
 
 
 @pytest.mark.asyncio
@@ -1250,7 +1271,7 @@ async def test_an_idle_capable_executor_without_its_rules_is_hidden_by_the_runs_
     assert ok is True
     assert [e.reason_code for e in events] == ["RENTAL_EGRESS_RULES_MISSING"]
     assert [e["reason_code"] for e in run_availability_errors(ok, events)] == ["RENTAL_EGRESS_RULES_MISSING"]
-    assert len(_helper_calls(ssh)) == 1 and _read_only(ssh)
+    assert len(_helper_calls(ssh)) == 2 and _read_only(ssh)  # the rules and their boot copy, once
 
 
 @pytest.mark.asyncio
@@ -1375,6 +1396,10 @@ def _reads(events, answer):
                 return SimpleNamespace(exit_status=0, stdout=f"{NET_ID} <no value>", stderr="")
             if "docker ps" in command:
                 return SimpleNamespace(exit_status=0, stdout="", stderr="")
+            if "boot restore not installed" in command and answer is not None and answer != "stalled":
+                # the boot copy is in place, except on "no-boot": live rules present, the boot copy not loaded
+                line = "boot restore not installed: docker.service drop-in not loaded\n" if answer == "no-boot" else ""
+                return SimpleNamespace(exit_status=0, stdout=line, stderr="")
             events.append(("read", rental_egress.HOST_LOCK in command))
             if answer == "stalled":
                 await asyncio.Event().wait()
@@ -1407,8 +1432,17 @@ def _reads(events, answer):
         (True, "stalled", False, ["apply", "read", "aborted"]),  # bounded, its connection aborted
         (True, "unopened", False, ["apply"]),  # a dial that never answers: bounded, proceeds
         (False, False, False, []),  # an older executor: the guard writes them, as before, with no wait
+        (True, "no-boot", True, ["apply", "read"]),  # PR review: live rules, boot copy not in place: refused here too
     ],
-    ids=["written-then-present", "still-missing", "unreadable", "stalled-read", "unopened-channel", "older-executor"],
+    ids=[
+        "written-then-present",
+        "still-missing",
+        "unreadable",
+        "stalled-read",
+        "unopened-channel",
+        "older-executor",
+        "boot-copy-missing",
+    ],
 )
 async def test_a_rental_container_never_starts_before_a_capable_executor_has_written_its_rules(
     monkeypatch, capable, answer, refused, expected

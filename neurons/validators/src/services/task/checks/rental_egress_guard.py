@@ -254,7 +254,8 @@ class RentalEgressGuardCheck:
         if read is None:
             self._missing.pop(key, None)
             return self._skip(ctx, "no rental network")
-        if read["missing"]:
+        # a boot copy not in place refuses every create's read-back (read_back_rental_egress): the node is hidden too
+        if read["missing"] or [b for b in read.get("boot", []) if b != NO_BOOT_UNIT]:
             # the in-run instance reads again every cycle until they are back (the cadence lets a held miss through)
             self._missing[key] = read
             return self._missing_result(ctx, read)

@@ -764,12 +764,12 @@ async def verify_rules(
     if error is not None:
         return None, error
     found = {"bridge": bridge, "legacy_bridges": legacy, "missing": missing_rules(result.stdout, bridges)}
-    if required_network_id is not None:
-        # a pod Docker restarts at boot (unless-stopped) never starts where the boot copy is not in place, as apply_rules
-        boot = await run(_helper(boot_restore_read_script(bridges)))
-        if (error := error_of(boot)) is not None:
-            return None, error
-        found["boot"] = [line for line in (boot.stdout or "").splitlines() if line.startswith("boot restore")]
+    # a pod Docker restarts at boot (unless-stopped) never starts where the boot copy is not in place, as apply_rules;
+    # read on every read, so the periodic one hides a node the pre-start one would refuse every create on
+    boot = await run(_helper(boot_restore_read_script(bridges)))
+    if (error := error_of(boot)) is not None:
+        return None, error
+    found["boot"] = [line for line in (boot.stdout or "").splitlines() if line.startswith("boot restore")]
     return found, None
 
 
