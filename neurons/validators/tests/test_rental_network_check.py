@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from services.rental_docker_sdk import RentalDockerOperationError, _require_icc_off
 from services.task.availability import AvailabilityErrorCode, run_availability_errors
+from services.task.checks import rental_network
 from services.task.checks.rental_network import RentalNetworkCheck
 from services.task.checks.score import ScoreCheck
 from services.task.pipeline import LoggerSink, Pipeline
@@ -31,6 +32,11 @@ ACCEPTED = [
 
 
 NOT_FOUND = "Error response from daemon: network lium-rentals not found"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process():
+    rental_network._LAST_READ_UNUSABLE.clear()
 
 
 def _ctx(ssh, rented: bool = False, services=None):
@@ -149,6 +155,22 @@ async def test_a_refused_network_stays_hidden_until_a_read_clears_it(exit_status
     seen = [(await RentalNetworkCheck().run(_ctx(ssh, services=services))).passed for ssh, _ in steps]
 
     assert seen == [listed for _, listed in steps]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clean", [_inspect(ACCEPTED[0]), _ssh(1, "[]\n", NOT_FOUND)])
+async def test_a_clean_read_ends_the_hold_even_when_its_record_was_not_deleted(clean):
+    """Stand 2529-06 (lio#2529 at ee5c29e): the record survived a failed delete and held the next unreadable cycle."""
+    services = build_services()
+    assert (await RentalNetworkCheck().run(_ctx(_inspect(REFUSED[0]), services=services))).passed is False
+    services.redis.delete = AsyncMock(side_effect=ConnectionError("redis down"))
+    assert (await RentalNetworkCheck().run(_ctx(clean, services=services))).passed is True
+
+    result = await RentalNetworkCheck().run(_ctx(_ssh(1, "", ""), services=services))
+
+    assert result.passed is True
+    assert result.event.reason_code == "RENTAL_NETWORK_NOT_READ"
+    assert "held_from_last_read" not in result.event.what_we_saw
 
 
 @pytest.mark.asyncio

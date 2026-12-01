@@ -1919,6 +1919,21 @@ async def test_a_cycle_the_probe_create_cannot_use_rents_nothing(state, reason):
 
 
 @pytest.mark.asyncio
+async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_score():
+    """Stand 2529-07 (lio#2529 at ee5c29e): the network skip took the unproven hold, zeroing the score that
+    RentalNetworkCheck keeps (it already hides the node) and adding a second hold."""
+    redis = FakeRedis(last_ok=None)
+    ctx, docker, _ = make_probe_context(redis=redis, rental_network_usable=False)
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+
+    assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
+    assert result.event.what_we_saw["reason"] == "lium-rentals network not usable for a rental"
+    assert not result.updates and result.extra_events == []
+    assert docker.create_calls == [] and not redis.stamped()
+
+
+@pytest.mark.asyncio
 async def test_a_probe_on_a_node_without_a_filler_creates_with_beside_fillers_off():
     ctx, docker, _ = make_probe_context()
     with probe_settings(), renter_path():

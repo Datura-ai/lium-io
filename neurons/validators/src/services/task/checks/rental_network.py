@@ -8,7 +8,8 @@ next clean cycle. This inspects the same network and judges it with the create's
 A host without the network passes: the create makes it with the right options. Absence counts only on Docker's own
 not-found answer; a daemon failure can also print `[]` and exit 1. Only a read decides: a refused network is recorded,
 and every cycle whose read times out or fails keeps the node hidden until a read finds the network isolated or absent.
-A failure is an availability error, never fatal: the node is hidden and new rentals on it are refused, while the
+The last read this process made decides before the Redis record (a clean read whose record delete failed is not
+overruled by it). A failure is an availability error, never fatal: the node is hidden and new rentals on it are refused, while the
 cycle runs on to ScoreCheck, so the node keeps its score and a rental already on it runs on. The rental probe reads
 `rental_network_usable` and skips its create, which the create would refuse on this network.
 """
@@ -37,6 +38,11 @@ NOT_FOUND = re.compile(
 )
 
 logger = logging.getLogger(__name__)
+
+# What this process last read of each node's network (refusal key -> unusable). It decides an unreadable cycle before
+# Redis does, so a clean read whose record delete failed is not overruled by that stale record.
+# shortcut: in-process only, so after a validator restart the Redis record alone decides until the next read.
+_LAST_READ_UNUSABLE: dict[str, bool] = {}
 
 
 def inspected_network(exit_code: int, stdout: str, stderr: str = "") -> tuple[dict | None, bool]:
@@ -69,13 +75,15 @@ class RentalNetworkCheck:
         )
         if not read:
             what["read_error"] = result.error_type or f"exit {result.exit_code}"
-            try:
-                held = bool(await ctx.services.redis.get(key))
-            except Exception:
-                # shortcut: with Redis down the last refusal is unknown, so this cycle proceeds; the create's own
-                # inspect still refuses the rental
-                logger.warning("rental network refusal record unavailable", exc_info=True, extra=ctx.default_extra)
-                held = False
+            held = _LAST_READ_UNUSABLE.get(key)
+            if held is None:
+                try:
+                    held = bool(await ctx.services.redis.get(key))
+                except Exception:
+                    # shortcut: with Redis down the last refusal is unknown, so this cycle proceeds; the create's own
+                    # inspect still refuses the rental
+                    logger.warning("rental network refusal record unavailable", exc_info=True, extra=ctx.default_extra)
+                    held = False
             if not held:
                 return CheckResult(
                     passed=True, event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what=what)
@@ -83,12 +91,14 @@ class RentalNetworkCheck:
             what["held_from_last_read"] = True
             return self._unusable(ctx, what)
         if network is None or rental_network_isolated(network):
+            _LAST_READ_UNUSABLE[key] = False
             try:
                 await ctx.services.redis.delete(key)
             except Exception:
                 logger.warning("rental network refusal record not cleared", exc_info=True, extra=ctx.default_extra)
             what["present"] = network is not None
             return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
+        _LAST_READ_UNUSABLE[key] = True
         try:
             await ctx.services.redis.set(key, "1", ex=UNUSABLE_TTL_SECONDS)
         except Exception:
