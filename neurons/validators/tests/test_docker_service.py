@@ -11612,7 +11612,12 @@ def _run_shim_kill_on_this_host(tmp_path, fake_docker_body: str) -> str:
         "/usr/bin/docker", str(fake_docker)
     )
     return subprocess.run(
-        ["sh", "-c", command.replace("sleep 3", "true")], capture_output=True, text=True, timeout=60
+        ["sh", "-c", command.replace("sleep 3", "true")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        # the replacement shim a test starts in fake_docker_body needs its stdlib too
+        env={**os.environ, "PYTHONHOME": sys.base_prefix},
     ).stdout
 
 
