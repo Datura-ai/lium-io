@@ -205,6 +205,15 @@ class ContextState:
     # mounts that are not procfs at or under /proc/driver/nvidia/gpus ("<mount point> <fstype>");
     # non-empty = the kernel list above was withheld because it was read through them
     kernel_gpu_foreign_mounts: list[str] = field(default_factory=list)
+    # which view the list above came from: "host_pid1_root" or "container" (DAH-7076)
+    kernel_gpu_view_source: str = "container"
+    # with the host's list: the container view's own list and foreign mounts (a stale bind after a reset);
+    # the mounts are evidence only, a short container list still fails a short host list
+    container_kernel_gpu_uuids: list[str] | None = None
+    container_kernel_gpu_foreign_mounts: list[str] = field(default_factory=list)
+    # with the host's list: the same read's list of every card on the host (a shared host has other executors' cards);
+    # the subset-container check (DAH-6273) and the identity evidence use it, never the bans or specs
+    host_all_kernel_gpu_uuids: list[str] | None = None
     verified_port_count: int = 0
     # verified_port_count is out of the ports probed this cycle (at most BATCH_PORT_VERIFICATION_SIZE,
     # the lowest free ones), never the declared range: declared - probed were not probed at all,
@@ -245,6 +254,9 @@ class ContextState:
     # the rented pods this cycle's pod checks judged, by pod id, each with its host-side fault codes ([] = clean);
     # None = no check judged a pod. Reaches the backend as ExecutorSpecRequest.rented_pod_faults
     rented_pod_faults: dict[str, list[str]] | None = None
+    # DAH-7358: a rented node's check failures this cycle (fatal by default, `fatal=False` this run), in check order.
+    # Reaches the backend as ExecutorSpecRequest.rental_held_failures
+    rental_held_failures: list[ValidationEvent] = field(default_factory=list)
     # this cycle's outside reading was "blocked" (already recorded): a re-probe in the same cycle never adds a miss
     external_probe_blocked: bool = False
     # DAH-3338: per rented pod, the container state this cycle saw (TenantEnforcementCheck) and
@@ -393,6 +405,8 @@ class Context(BaseModel):
     # False once GpuKernelCountCheck finds a kernel list shorter than the reported count; the
     # check is non-fatal on a live rental, so the score gate lives in calculate_scores.
     gpu_kernel_count_passed: bool = True
+    # set with it when the finding is a reported card the create step cannot attach (every card listed)
+    gpu_kernel_unattachable: bool = False
     # False once a card is below its reported GPU model (DAH-6241); non-fatal on a live rental, so the score
     # gate lives in calculate_scores.
     gpu_model_passed: bool = True
@@ -618,6 +632,8 @@ class _RanCheck:
     finished: float
     # False for the run's end on a dead session, which reuses the check's id and took no time of its own
     in_steps: bool = True
+    # made non-fatal because the run ends on a lost session, not held by a live rental
+    relabelled: bool = False
 
 
 def merge_state(current: ContextState, before: ContextState, after: ContextState) -> ContextState:
@@ -651,6 +667,13 @@ def _stops_run(chk: Check, res: CheckResult) -> bool:
     return (not res.passed and fatal) or res.halt
 
 
+def _held_by_live_rental(chk: Check, res: CheckResult, ctx: Context) -> bool:
+    """A rented node's failure of a check that is fatal by default: reported in rental_held_failures."""
+    from .checks.banned_provider import has_live_rental  # the checks import this module
+
+    return not res.passed and res.fatal is False and getattr(chk, "fatal", False) and has_live_rental(ctx)
+
+
 def _ended(events: list[ValidationEvent], ctx: Context) -> Tuple[bool, list[ValidationEvent], Context]:
     """A run that got through. A GPU set change under a live rental ran on through the rented-pod checks for
     their reports only: the run still ends as that failure (its event last, score 0, not rented), as it did
@@ -677,7 +700,7 @@ _TRANSPORT_REASONS = frozenset(
 
 
 def _not_terminal(ran: _RanCheck) -> _RanCheck:
-    return replace(ran, result=ran.result.model_copy(update={"fatal": False, "halt": False}))
+    return replace(ran, result=ran.result.model_copy(update={"fatal": False, "halt": False}), relabelled=True)
 
 
 _NOT_THE_ACCOUNTS_MACHINE = frozenset(
@@ -960,6 +983,15 @@ class Pipeline:
                 events.append(res.event)
 
                 current_ctx = self._apply(current_ctx, ran, parallel)
+                if not ran.relabelled and _held_by_live_rental(chk, res, current_ctx):
+                    current_ctx = current_ctx.model_copy(
+                        update={
+                            "state": replace(
+                                current_ctx.state,
+                                rental_held_failures=[*current_ctx.state.rental_held_failures, res.event],
+                            )
+                        }
+                    )
 
                 if failed:
                     return False, events, current_ctx

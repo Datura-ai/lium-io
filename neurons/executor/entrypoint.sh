@@ -6,7 +6,7 @@ set -eu
 # which pull by tag (DAH-3419); the runner is the one container every updater recreates. Only an updater
 # container of the runner's own compose project is replaced, never created: a stack without one (the dstack
 # TEE) is left alone. If the new updater cannot start, the old one is put back.
-UPDATER_IMAGE="daturaai/lium-watchtower:1.2.4"
+UPDATER_IMAGE="daturaai/lium-watchtower:1.2.5"
 ensure_updater() {
     # The runner's own container, by the ID in its mount paths (/var/lib/docker/containers/<id>/hostname), not
     # $HOSTNAME (an updater that recreates the runner copies the old hostname) and not a label lookup (that can
@@ -173,7 +173,7 @@ tries=0
 until docker compose exec -T executor sh -c 'curl -fsS --max-time 5 "http://127.0.0.1:$INTERNAL_PORT/version"' >/dev/null 2>&1; do
     tries=$((tries + 1))
     if [ "$tries" -ge "${RUNNER_READY_MAX_TRIES:-36}" ]; then
-        echo "The executor API did not answer yet; the monitor restarts it if it stays down."
+        echo "The executor API did not answer yet; the monitor restarts it only if it hangs after it has answered."
         break
     fi
     sleep 5

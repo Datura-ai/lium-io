@@ -1090,6 +1090,15 @@ class SysboxLayerResetMessages:
         impact="Proceed; score not changed",
         remediation=OUTDATED.remediation,
     )
+    # the setup script's own "skipped <reason>": the host cannot run it (no systemd, ...), so installing again would
+    # skip again; the reason is in what_we_saw["install"]
+    INSTALL_SKIPPED = MessageTemplate(
+        event="Host boot-time layer reset not installable on this host",
+        reason="SYSBOX_LAYER_RESET_INSTALL_SKIPPED",
+        severity="info",
+        category="env",
+        impact="Proceed; score not changed",
+    )
     REMOVE_PENDING = MessageTemplate(
         event="Host boot-time layer reset to be removed",
         reason="SYSBOX_LAYER_RESET_REMOVE_PENDING",
@@ -1112,7 +1121,9 @@ class SysboxLayerResetMessages:
         impact="Proceed; score not changed",
         remediation=(
             "Run `sudo bash nvidia_docker_sysbox_setup.sh --remove-layer-reset` from lium-io neurons/executor on the "
-            "host: it removes lium-sysbox-layer-reset.service and Docker's drop-in for it, and restarts nothing."
+            "host: it removes lium-sysbox-layer-reset.service and Docker's drop-in for it, and restarts nothing. If it "
+            "reports recovery_needed, a cut-off reset left setuid bits to restore: with Docker stopped, run "
+            "`sudo python3 -I /usr/local/sbin/lium-sysbox-layer-reset --replay-only`, then remove again."
         ),
     )
     UNKNOWN = MessageTemplate(
@@ -2313,6 +2324,18 @@ class CapabilityMessages:
         impact=(
             "Score unchanged; the probe could not get the GPU because a Lium pod or default job "
             "started after this cycle's rental snapshot. The next cycle verifies again."
+        ),
+        remediation="No action needed.",
+    )
+    # DAH-6332: the full check run with Lium's filler stopped gave no verdict
+    FULL_CHECK_INCONCLUSIVE = MessageTemplate(
+        event="GPU capability check after the filler stop gave no verdict",
+        reason="GPU_VERIFY_FULL_CHECK_INCONCLUSIVE",
+        severity="warning",
+        category="policy",
+        impact=(
+            "Score unchanged; no answer, a timeout or a validator-side error proves no GPU model mismatch. "
+            "The node is checked again in a day."
         ),
         remediation="No action needed.",
     )

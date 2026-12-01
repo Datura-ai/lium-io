@@ -111,6 +111,7 @@ from services.storage_operations import (
     forget_storage_helper,
     note_started_storage_helper,
     start_storage_operation,
+    storage_dispatch_holds_volume,
     supports_workspace_field,
 )
 from services.storage_operations import run_job_with_secrets
@@ -1506,6 +1507,9 @@ class MinerService:
                         ),
                         "host_runtime_fault": result.host_runtime_fault,
                         "rented_pod_faults": result.rented_pod_faults,
+                        "rental_held_failures": [
+                            event.model_dump(mode="json") for event in result.rental_held_failures
+                        ],
                         "idle_checks_passed": result.idle_checks_passed,
                         "check_started_at": (
                             result.check_started_at.isoformat() if result.check_started_at else None
@@ -1692,6 +1696,7 @@ class MinerService:
                 if error_code == FailedContainerErrorCodes.RentingInProgress
                 else GpuResetErrorCode.ExecutorUnreachable,
                 detail=headline,
+                pod_stopped=None,  # its state was never read: an earlier reset may have left it stopped
             )
         elif isinstance(payload, LockPodGpuClocksRequest):
             # nothing on the host changed: the request never reached the executor
@@ -1788,6 +1793,11 @@ class MinerService:
 
     async def handle_backup_container_req(self, executor_info: ExecutorSSHInfo, payload: BackupContainerRequest, pkey: SSHKey, docker_service: DockerService):
         """Handle backup container request."""
+        # DAH-7077: the delete's wipe never runs between this dispatch and the operation's spec on the executor
+        async with storage_dispatch_holds_volume(self.redis_service, payload.source_volume, payload.backup_log_id):
+            return await self._handle_backup_container_req(executor_info, payload, pkey, docker_service)
+
+    async def _handle_backup_container_req(self, executor_info: ExecutorSSHInfo, payload: BackupContainerRequest, pkey: SSHKey, docker_service: DockerService):
         async with asyncssh.connect(
             host=executor_info.address,
             port=executor_info.ssh_port,
@@ -1835,11 +1845,10 @@ class MinerService:
             logger.info(_m("Starting the backup job on the executor", extra=get_extra_info({"backup_log_id": payload.backup_log_id})))
             await run_job_with_secrets(
                 ssh_client, "backup", executor_payload.BACKUP_JOB, payload.auth_token, payload.backup_volume_info,
-                lambda secrets_file: [
+                [
                     "--api-url", settings.COMPUTE_REST_API_URL_EXTERNAL,
                     "--source-volume", payload.source_volume,
                     "--backup-path", payload.backup_path,
-                    "--secrets-file", secrets_file,
                     "--backup-log-id", payload.backup_log_id,
                     "--backup-volume-name", payload.backup_volume_info.name,
                     "--source-volume-path", payload.source_volume_path,
@@ -1851,6 +1860,10 @@ class MinerService:
 
     async def handle_restore_container_req(self, executor_info: ExecutorSSHInfo, payload: RestoreContainerRequest, pkey: SSHKey, docker_service: DockerService):
         """Handle restore container request."""
+        async with storage_dispatch_holds_volume(self.redis_service, payload.target_volume, payload.restore_log_id):
+            return await self._handle_restore_container_req(executor_info, payload, pkey, docker_service)
+
+    async def _handle_restore_container_req(self, executor_info: ExecutorSSHInfo, payload: RestoreContainerRequest, pkey: SSHKey, docker_service: DockerService):
         async with asyncssh.connect(
             host=executor_info.address,
             port=executor_info.ssh_port,
@@ -1885,12 +1898,11 @@ class MinerService:
             logger.info(_m("Starting the restore job on the executor", extra=get_extra_info({"restore_log_id": payload.restore_log_id})))
             await run_job_with_secrets(
                 ssh_client, "restore", executor_payload.RESTORE_JOB, payload.auth_token, payload.backup_volume_info,
-                lambda secrets_file: [
+                [
                     "--api-url", settings.COMPUTE_REST_API_URL_EXTERNAL,
                     "--target-volume", payload.target_volume,
                     "--restore-path", payload.restore_path,
                     "--backup-source-path", payload.backup_source_path,
-                    "--secrets-file", secrets_file,
                     "--restore-log-id", payload.restore_log_id,
                     "--backup-volume-name", payload.backup_volume_info.name,
                     "--target-volume-path", payload.target_volume_path,
