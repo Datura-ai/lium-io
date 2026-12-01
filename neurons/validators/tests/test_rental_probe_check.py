@@ -2099,7 +2099,9 @@ async def test_a_revoke_after_a_pass_clears_the_proof():
     redis.store[f"rental_probe_proven:{EXECUTOR.uuid}"] = "1"
     assert await module.revoke_rental_probe_pass(ctx, "machine changed") is True
     assert f"rental_probe_proven:{EXECUTOR.uuid}" not in redis.store
-    assert await module._never_passed(ctx) is module._PASS_REVOKED
+    assert await module._unproven_standing(ctx) is module._PASS_REVOKED
+    # review of lio#2515: no TTL on the mark, like the proof, so it cannot lapse
+    assert redis.expiries[f"{module._REDIS_LAST_OK_PREFIX}:{EXECUTOR.uuid}"] is None
 
 
 @pytest.mark.asyncio
@@ -2110,7 +2112,7 @@ async def test_a_node_with_no_pass_has_nothing_to_revoke():
     module._PROVEN_SEEN.pop(ctx.executor.uuid, None)
     assert await module.revoke_rental_probe_pass(ctx, "card refused") is False
     assert f"{module._REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}" not in redis.store
-    assert await module._never_passed(ctx) is module._NEVER_PASSED
+    assert await module._unproven_standing(ctx) is module._NEVER_PASSED
 
 
 @pytest.mark.asyncio

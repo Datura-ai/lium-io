@@ -511,7 +511,7 @@ class RentalProbeCheck:
         # Redis could not be read (then this cycle behaves as if there were none, and logs why). A node
         # no probe has passed on yet stands the same way: it is first listed by a pass, not by a skip;
         # so does one whose pass record cannot be read (an unknown record is not a pass).
-        standing = await _standing_failure(ctx) or await _never_passed(ctx)
+        standing = await _standing_failure(ctx) or await _unproven_standing(ctx)
 
         skip_reason, skip_what = await _skip_reason(ctx, standing)
         if skip_reason == "rented":
@@ -1017,7 +1017,7 @@ async def _proven(ctx: Context) -> bool:
     return False
 
 
-async def _never_passed(ctx: Context) -> _Failure | None:
+async def _unproven_standing(ctx: Context) -> _Failure | None:
     try:
         proven = await _proven(ctx)
         revoked = not proven and await _pass_revoked(ctx)
@@ -1074,7 +1074,7 @@ async def has_standing_failure(ctx: Context) -> bool:
 async def _held_unproven(ctx: Context) -> bool:
     """No pass on record that the probe could re-prove: never passed, or revoked with an image to probe it with (a
     revoked node whose GPU and driver have no listed image is judged without the probe, see RentalProbeCheck)."""
-    standing = await _never_passed(ctx)
+    standing = await _unproven_standing(ctx)
     if standing is _PASS_REVOKED:
         return not (await _default_renter_image(ctx)).none_listed
     return standing is _NEVER_PASSED
@@ -1126,8 +1126,10 @@ async def revoke_rental_probe_pass(ctx: Context, why: str) -> bool:
     try:
         if not await _proven(ctx):
             return False
+        # no TTL, like the proof: only a passed probe's stamp ends it; an expiry would
+        # hide a node no probe can reach for good
         await ctx.services.redis.set(
-            f"{_REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}", _PASS_REVOKED_VALUE, ex=_REDIS_STAMP_TTL_SECONDS
+            f"{_REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}", _PASS_REVOKED_VALUE
         )
         # the proof outlives the stamp, so it goes too, or _proven would still read the node as passed
         await ctx.services.redis.delete(f"{_REDIS_PROVEN_PREFIX}:{ctx.executor.uuid}")
