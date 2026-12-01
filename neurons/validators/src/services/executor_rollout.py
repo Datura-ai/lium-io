@@ -1025,12 +1025,15 @@ async def carry_rental_change_passes(
                 "started": sorted(change[1] - change[0]),
                 "ended": sorted(change[0] - change[1]),
             }
+            report = failed.executor_image_report or previous.executor_image_report
             credited = _carried_row(
                 previous,
                 failed,
                 rented_at_end,
                 miner_hotkey,
                 miner_coldkeys.get(miner_hotkey),
+                # the row is the end layout, so the image is judged as a pass read now would be (DAH-6845)
+                executor_image_report={**report, "rented_when_read": bool(pods_at_end)} if report else report,
                 carried_for_rental_change=True,
                 is_rented=bool(pods_at_end),
                 rental_pod_ids=sorted(pods_at_end),

@@ -11,6 +11,7 @@ import pytest
 from core.config import settings
 from core.validator import settle_cycle_results, specs_to_publish
 from incentive import rental_price
+from incentive.default import DefaultIncentive
 from services import executor_rollout
 from services.executor_rollout import (
     MAX_RENTAL_CHANGE_WITHHELD_CYCLES,
@@ -222,16 +223,19 @@ async def test_an_outdated_image_on_a_node_free_at_the_end_is_not_credited():
 
 
 @pytest.mark.asyncio
-async def test_a_credited_row_carries_this_cycles_image_report():
+async def test_a_credited_row_carries_this_cycles_image_report_judged_on_the_end_layout():
+    """Review scenario 3 at e761f1d8: the image was read while the node was free, a pod started after; the rented
+    node at the end keeps its share as a pass read now would (DAH-6845), so the report counts as read rented."""
     service = _redis_service()
     await _previous_cycle(service, _idle_pass())
-    report = {**_OUTDATED_REPORT, "rented_when_read": True}
-    failed = _fail(ExecutorImageMessages.OUTDATED.reason, executor_image_report=report)
+    failed = _fail(ExecutorImageMessages.OUTDATED.reason, executor_image_report=_OUTDATED_REPORT)
     end = _listed(pods={NODE: ["p1"]}, pod_fields={"gpu_count": 2})
 
     [credited] = await _carry([failed], _listed(), end, service)
 
-    assert credited.carried_for_rental_change and credited.executor_image_report == report
+    assert credited.carried_for_rental_change
+    assert credited.executor_image_report == {**_OUTDATED_REPORT, "rented_when_read": True}
+    assert not DefaultIncentive._record_outdated_image_reason(credited)
 
 
 @pytest.mark.asyncio
