@@ -8,6 +8,7 @@ import os
 import runpy
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -48,6 +49,7 @@ from storage.restic import (
     RestoreStats,
     StorageOperationCancelled,
     restic_restore_helper_memory,
+    upload_failure_diagnostic,
 )
 from storage.safe_path import SAFE_ENTER_SCRIPT, SYMLINK_EXIT
 from storage.workspace import (
@@ -1937,6 +1939,7 @@ def test_backup_reruns_once_after_an_s3_upload_timeout(
 ) -> None:
     runner, _ = _renewing_runner(monkeypatch, tmp_path, _RenewalSession(), expired_runs=0)
     calls: list[list[str]] = []
+    logged: list[str] = []
 
     class _Popen(_FakePopen):
         def __init__(self, command: list[str], *args: object, **kwargs: object) -> None:
@@ -1950,6 +1953,8 @@ def test_backup_reruns_once_after_an_s3_upload_timeout(
             return 1 if self._failed else 0
 
     monkeypatch.setattr("storage.restic.subprocess.Popen", _Popen)
+    monkeypatch.setattr("storage.restic.upload_failure_diagnostic", lambda *a, **k: "upload failure: probed")
+    monkeypatch.setattr(runner._events, "log", logged.append)
 
     if completed:
         assert (runner.run().status, len(calls)) == ("COMPLETED", runs)
@@ -1959,9 +1964,66 @@ def test_backup_reruns_once_after_an_s3_upload_timeout(
         assert len(calls) == runs
         # the reported cause is the last run's own fatal error, not the first run's timeout
         assert first_runs[-1].split('"message":"')[1][:30] in runner._events._reporter._restic_failure_detail
+    # every upload timeout, and nothing else, logs the network diagnostic
+    assert logged.count("upload failure: probed") == first_runs.count(TIMEOUT_EXIT)
 
 
-_ENOENT = "open : no such file or directory"
+def test_an_upload_failure_diagnostic_names_the_families_that_connect_and_never_the_host() -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        text = upload_failure_diagnostic(f"http://127.0.0.1:{port}", 225.7, 734003200, 16 * 1024 * 1024)
+
+    assert text == (
+        "upload failure: endpoint families in resolver order: v4 connects; pack size 16777216 bytes; "
+        "734003200 bytes sent in 225 s"
+    )
+    assert "127.0.0.1" not in text and str(port) not in text
+
+
+def test_an_upload_failure_diagnostic_gives_only_the_error_type_of_a_family_that_does_not_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    v6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", 443, 0, 0))
+    v4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))
+    monkeypatch.setattr("storage.restic.socket.getaddrinfo", lambda *a, **k: [v6, v4, v6])
+
+    class _Socket:
+        def __init__(self, family: int, *_a: object) -> None:
+            self._family = family
+
+        def __enter__(self) -> "_Socket":
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def settimeout(self, _t: float) -> None:
+            return None
+
+        def connect(self, address: tuple) -> None:
+            if self._family == socket.AF_INET6:
+                raise TimeoutError(f"connect to {address[0]} timed out")
+
+    monkeypatch.setattr("storage.restic.socket.socket", _Socket)
+
+    text = upload_failure_diagnostic("s3.example.test", 1.0, 0, 1)
+
+    assert "families in resolver order: v6 TimeoutError, v4 connects;" in text
+    assert "2001:db8" not in text and "192.0.2" not in text and "example" not in text
+
+
+def test_an_upload_failure_diagnostic_survives_an_endpoint_that_does_not_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_a: object, **_k: object) -> list:
+        raise socket.gaierror("Name or service not known")
+
+    monkeypatch.setattr("storage.restic.socket.getaddrinfo", refuse)
+
+    assert "families in resolver order: none resolved gaierror;" in upload_failure_diagnostic("s3.example.test", 0, 0, 1)
+
+
+_ENOENT ="open : no such file or directory"
 _SUMMARY = {"message_type": "summary", "files_restored": 38373, "total_files": 38374}
 
 

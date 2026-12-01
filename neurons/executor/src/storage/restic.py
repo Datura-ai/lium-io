@@ -7,6 +7,7 @@ import os
 import queue
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -17,6 +18,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import IO
+from urllib.parse import urlsplit
 
 from storage.models import (
     OperationResultQuality,
@@ -287,6 +289,7 @@ class ResticStorageRunner:
         self._environment = self._build_environment()
         self._snapshot_empty = False
         self._last_error_text = ""
+        self._bytes_done = 0
         self._restore_errors: list[tuple[str, str]] = []  # (item, message without the item)
 
     def run(self) -> ResticResult:
@@ -516,6 +519,8 @@ class ResticStorageRunner:
         renewals = reruns = 0
         while True:
             self._last_error_text = ""
+            self._bytes_done = 0
+            started_at = time.monotonic()
             try:
                 exit_code, summary = self._stream(command, working_directory=True)
             except CredentialsExpired:
@@ -525,6 +530,15 @@ class ResticStorageRunner:
                 # restic resumes from the blobs its repository already indexed
                 self._renew_credentials()
                 continue
+            if not _snapshot_id(summary) and _transient_upload_failure(self._last_error_text):
+                self._events.log(
+                    upload_failure_diagnostic(
+                        self._operation.repository.endpoint,
+                        time.monotonic() - started_at,
+                        self._bytes_done,
+                        _pack_size_bytes(self._environment),
+                    )
+                )
             if (
                 exit_code not in (0, 3, SIGKILL_EXIT)
                 and not _snapshot_id(summary)
@@ -717,6 +731,8 @@ class ResticStorageRunner:
                 self._cancel_if_requested(process)
                 if payload.get("message_type") == "summary":
                     summary = payload
+                if payload.get("message_type") == "status" and isinstance(payload.get("bytes_done"), int):
+                    self._bytes_done = payload["bytes_done"]
 
             exit_code = process.wait()
             # a child killed by a signal (inside the helper restic is a direct child): the shell's 128+N form
@@ -1061,6 +1077,45 @@ def _transient_upload_failure(error_text: str) -> bool:
     text = error_text.casefold()
     return "unable to save snapshot" in text and any(
         marker in text for marker in ("request timeout", "i/o timeout", "connection reset", "tls handshake timeout")
+    )
+
+
+def _pack_size_bytes(environment: Mapping[str, str]) -> int:
+    # restic's --pack-size / RESTIC_PACK_SIZE is in MiB; 16 is its default
+    try:
+        return int(environment.get("RESTIC_PACK_SIZE") or 16) * 1024 * 1024
+    except ValueError:
+        return 16 * 1024 * 1024
+
+
+def upload_failure_diagnostic(
+    endpoint: str, elapsed_seconds: float, bytes_done: int, pack_size_bytes: int, connect_timeout: float = 5.0
+) -> str:
+    """Diagnostic only (zero-pack node 8775059d): which address families reach the repository endpoint from
+    here, plus the failed attempt's pack size, bytes sent and elapsed time. Never the host, address or creds."""
+    parts = urlsplit(endpoint if "//" in endpoint else f"//{endpoint}")
+    reach: dict[str, str] = {}
+    try:
+        addresses = socket.getaddrinfo(parts.hostname or "", parts.port or 443, type=socket.SOCK_STREAM)
+    except OSError as error:
+        addresses, resolve_error = [], type(error).__name__
+    else:
+        resolve_error = ""
+    for family, kind, proto, _, address in addresses:
+        name = {socket.AF_INET: "v4", socket.AF_INET6: "v6"}.get(family)
+        if name is None or name in reach:
+            continue
+        try:
+            with socket.socket(family, kind, proto) as probe:
+                probe.settimeout(connect_timeout)
+                probe.connect(address)
+            reach[name] = "connects"
+        except OSError as error:
+            reach[name] = type(error).__name__  # the type only: a socket error message can carry the address
+    families = ", ".join(f"{name} {result}" for name, result in reach.items()) or f"none resolved {resolve_error}".strip()
+    return (
+        f"upload failure: endpoint families in resolver order: {families}; pack size {pack_size_bytes} bytes; "
+        f"{bytes_done} bytes sent in {int(elapsed_seconds)} s"
     )
 
 
