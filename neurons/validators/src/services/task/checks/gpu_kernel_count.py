@@ -254,7 +254,9 @@ class GpuKernelCountCheck:
     async def _evaluate(self, ctx: Context) -> CheckResult:
         reported_uuids = reported_gpu_uuids(ctx)
         reported_count = reported_gpu_count(ctx, reported_uuids)
-        (kernel_uuids, foreign_mounts), source, container, host_all = await kernel_gpu_view_with_source(ctx)
+        views = await kernel_gpu_view_with_source(ctx)
+        view, source, container, host_all = views.view, views.source, views.container, views.host_all_uuids
+        kernel_uuids, foreign_mounts = view.uuids, view.foreign_mounts
 
         kernel_check_fields = evaluate_kernel_view(
             reported_count=reported_count,
