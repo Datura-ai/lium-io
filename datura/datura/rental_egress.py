@@ -262,6 +262,27 @@ _ACTIVE_CHAIN = (
     "ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && NF == 4 && $3 == \"-j\" && "
     f'($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}") {{ print $4; exit }}\')'
 )
+# The host's own chains a FORWARD or DOCKER-USER rule ahead of ours jumps to, and those they jump to, each listed on its
+# own so a rule ahead is judged by what its chain does. Never the whole table: a chain elsewhere that this iptables
+# cannot list (an older release's, another tool's) must not fail the read. A chain it cannot list is left out, and a
+# jump to it counts as letting traffic through. A target that is no chain (ACCEPT, MARK) lists nothing.
+# built-in verdicts, never a chain of the host's
+_VERDICTS = ("ACCEPT", "RETURN", "QUEUE", "NFQUEUE")
+_JUMPS = '{for (i = 3; i < NF; i++) if ($i == "-j") print $(i + 1)}'
+_AHEAD_CHAINS = (
+    "TODO=$({ printf '%s\\n' \"$FWD\" | awk '$0 == \"-A FORWARD -j DOCKER-USER\" {exit} $1 == \"-A\" "
+    + _JUMPS
+    + "'; printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && NF == 4 && $3 == \"-j\" && "
+    + f'($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}") {{exit}} $1 == "-A" '
+    + _JUMPS
+    + "'; }); SEEN=' '; "
+    "while [ -n \"$TODO\" ]; do NEXT=''; for C in $TODO; do "
+    'case "$SEEN" in *" $C "*) continue ;; esac; SEEN="$SEEN$C "; '
+    'L=$($IPT -S "$C" 2>/dev/null) || continue; '
+    "printf '%s\\n' \"$L\"; "
+    "NEXT=\"$NEXT $(printf '%s\\n' \"$L\" | awk '$1 == \"-A\" " + _JUMPS + "')\"; "
+    'done; TODO=$NEXT; done'
+)
 # between the DOCKER-USER listing and the chain's in the read's output
 _CHAIN_MARK = "# chain in force"
 # between the FORWARD listing and the DOCKER-USER one
@@ -529,11 +550,11 @@ def link_local_read_script() -> str:
             _ACTIVE_CHAIN,
             '[ -n "$ACTIVE" ] || exit 0',
             # rules no forwarded packet reaches are not in force: no FORWARD jump to DOCKER-USER reads as none of ours,
-            # and the FORWARD rules ahead of the jump are judged as those ahead of ours in DOCKER-USER. Every chain, in
-            # one listing: a rule ahead that jumps to a chain of the host's own is judged by what that chain does
-            'ALL=$($IPT -S) || { echo "rules not readable" >&2; exit 4; }',
-            "printf '%s\\n' \"$ALL\" | grep -qx -- '-A FORWARD -j DOCKER-USER' || exit 0",
-            "printf '%s\\n' \"$ALL\"",
+            # and the FORWARD rules ahead of the jump are judged as those ahead of ours in DOCKER-USER
+            'FWD=$($IPT -S FORWARD) || { echo "FORWARD not readable" >&2; exit 4; }',
+            "printf '%s\\n' \"$FWD\" | grep -qx -- '-A FORWARD -j DOCKER-USER' || exit 0",
+            "printf '%s\\n' \"$FWD\"",
+            _AHEAD_CHAINS,
             f"echo '{_FORWARD_MARK}'",
             "printf '%s\\n' \"$RULES\"",
             f"echo '{_CHAIN_MARK}'",
@@ -598,7 +619,7 @@ def _lets_through_from(
                     return False
             except (TypeError, ValueError):  # an IPv6 or unparsable address: taken as able to match
                 pass
-    if chains and target in chains and "-j" in tokens and target not in seen:
+    if chains and target in chains and target not in _VERDICTS and "-j" in tokens and target not in seen:
         return any(
             _target(rule) != "RETURN" and _lets_through_from(rule, bridge, chains, seen | {target})
             for rule in chains[target]

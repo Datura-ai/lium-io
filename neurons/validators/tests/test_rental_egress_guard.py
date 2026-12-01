@@ -575,10 +575,7 @@ chain=$2
 case "$op" in
   -N|-F|-A|-I|-D|-X) mutating=1 ;;
 esac
-[ "$op" = -S ] && [ -z "$chain" ] && {
-  for c in FORWARD DOCKER-USER $(ls "$STATE" | grep -vx 'FORWARD\|DOCKER-USER\|count\|run_pid\|t\|FLUSHED_ACTIVE'); do
-    "$0" -S "$c"
-  done; exit 0; }
+[ "$op" = -S ] && [ -z "$chain" ] && { echo "iptables: table \`filter' is incompatible, use 'nft' tool." >&2; exit 1; }
 [ "$op $chain" = "-S FORWARD" ] && { echo "-N FORWARD"; sed 's/^/-A FORWARD -j /' "$STATE/FORWARD" 2>/dev/null; exit 0; }
 case "$op" in
   -L) [ -f "$STATE/$chain" ] || { echo "iptables: No chain/target/match by that name." >&2; exit 1; } ;;
@@ -1258,6 +1255,10 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
         assert read() == missing, rules
     (state / "PROVIDER").unlink()
     (state / "PROVIDER-INNER").unlink()
+    # review at eed06b6: the read never lists the whole table (the stub refuses it, as an older release's chain can
+    # make iptables do); a chain ahead of ours that cannot be listed counts as letting traffic through
+    (state / "FORWARD").write_text(f"UNLISTABLE\n{jump}")
+    assert read() == bridges
     (state / "FORWARD").write_text(jump)
     subprocess.run(["sh", "-c", link_local_cleanup_script()], env=env, check=True)
     assert read() == bridges
@@ -1270,7 +1271,8 @@ def _stub_host(tmp_path, extra: str = ""):
     state.mkdir()
     stub = _IPTABLES_STUB.replace(
         '  -S) echo "-N DOCKER-USER";',
-        '  -S) [ "$chain" != DOCKER-USER ] && { echo "-N $chain"; sed "s/^/-A $chain /" "$STATE/$chain"; exit 0; }; '
+        '  -S) [ "$chain" != DOCKER-USER ] && { [ -f "$STATE/$chain" ] || exit 1; echo "-N $chain"; '
+        'sed "s/^/-A $chain /" "$STATE/$chain"; exit 0; }; '
         'echo "-N DOCKER-USER";',
     ).replace('chain=$2\n', f"chain=$2\n{extra}\n", 1)
     for name in ("iptables-nft", "iptables-legacy"):
