@@ -822,9 +822,12 @@ def test_pod_counters_come_from_the_pods_netns_and_cgroup(tmp_path):
         module._SNAPSHOT.replace("[ /proc/1/root/ -ef / ] && return; ", "")
         .replace("[ /proc/$p/ns/net -ef /proc/1/ns/net ] || ", "")
         .replace("/proc/$p/net/dev", f"{tmp_path}/net/dev")
+        # the pods' netns is a fixture path too: PIDs 4242/4343 are real on the runner and may sit in a container's netns
+        .replace("[ -e /proc/$p/ns/net ]", f"[ -e {tmp_path}/ns/net ]")
         .replace("/proc/1/root/sys/fs/cgroup", f"{tmp_path}/cg")
         .split("snap() {")[0]
     )
+    assert f"[ -e {tmp_path}/ns/net ]" in script  # the stub took: a renamed check would silently read the runner's /proc again
     out = subprocess.run(
         ["sh", "-c", f"pp='4242/abc 4343/gone'; {script} pods"],
         capture_output=True,
