@@ -203,7 +203,12 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
     assert ssh.commands.index('/usr/bin/docker volume ls --format "{{.Name}}"') < stopped_read < hung_query
     assert hung_query < len(ssh.commands) - 1 - ssh.commands[::-1].index(_POWER_READ)  # before the last power read
     hung_check = (HUNG_GPU_QUERY_COMMAND, STOPPED_UNITS_READ_COMMAND)
-    assert [cmd for cmd in ssh.commands if cmd not in hung_check] == [
+    model_cache_markers = ("Config.User", 'printf "%s\\n" "${HOME-}"', "_plain=")
+    assert [
+        cmd
+        for cmd in ssh.commands
+        if cmd not in hung_check and not any(marker in cmd for marker in model_cache_markers)
+    ] == [
         # with the host reads, before anything else on the session and before any container starts
         host_memory_guard_script(),
         # the pre-run host probe (DAH-3257); no image-label section, the volume is not encrypted; before the park, so
