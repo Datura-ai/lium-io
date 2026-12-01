@@ -98,6 +98,26 @@ def test_copy_script_refuses_any_file_on_an_image_without_sha256sum(tmp_path, pa
     assert not (dest / "sshd").exists() and not (dest / "sshd.new").exists()
 
 
+@pytest.mark.parametrize("static", [True, False])
+def test_environment_reaches_the_static_sshd_without_pam(tmp_path, static):
+    # the script's fixed in-pod paths, moved under tmp_path
+    stamp_dir, etc, root_ssh = tmp_path / "opt", tmp_path / "etc", tmp_path / "root" / ".ssh"
+    stamp_dir.mkdir()
+    etc.mkdir()
+    if static:
+        (stamp_dir / "SHA256SUMS").write_text("sums\n")
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(stamp_dir))
+              .replace("/etc/environment", str(etc / "environment")).replace("/root/.ssh", str(root_ssh)))
+
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30)
+
+    assert result.returncode == 0, result.stderr
+    assert (etc / "environment").read_text() == "HF_TOKEN=x\n"
+    assert (root_ssh / "environment").exists() is static
+    if static:
+        assert (root_ssh / "environment").read_text() == "HF_TOKEN=x\n"
+
+
 # --- create: an image without sshd gets the build
 
 

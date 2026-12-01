@@ -3,7 +3,8 @@
 Usage: static_sshd_smoke.py ASSETS_DIR ARCH IMAGE  (ASSETS_DIR/ARCH holds a build and its SHA256SUMS)
 
 Copies the build in with the validator's own exec steps (services/static_sshd.py), runs sshd_bootstrap.sh with
---static-dir, then checks: key login works, password login is refused, sftp works. Then it plays a CRITICAL push onto
+--static-dir, then checks: key login works, password login is refused, sftp works, the renter's environment reaches
+a session. Then it plays a CRITICAL push onto
 the running pod (older stamp, copy again, reload) and checks that login still works.
 """
 
@@ -80,6 +81,10 @@ def main(assets_dir, arch, image):
         sftp = sh("sftp", "-b", "-", "-P", port, "-i", key, "-o", "StrictHostKeyChecking=no",
                   "-o", "UserKnownHostsFile=/dev/null", "root@localhost", input=b"ls /opt/lium/ssh\n")
         assert b"sshd-session" in sftp.stdout, sftp.stdout
+        # the renter's environment, written the validator's way after the bootstrap, reaches an SSH session
+        in_pod("sh", "-c", static_sshd.ENVIRONMENT_SCRIPT, input=b"LIUM_SMOKE_ENV=from-rent\n")
+        env = sh(*ssh_args(key, port, "-i", key, "-o", "IdentitiesOnly=yes"), "echo $LIUM_SMOKE_ENV")
+        assert env.stdout.strip() == b"from-rent", env.stdout
 
         # a CRITICAL pin reaching a running pod: an older stamp, the copy over the running binaries, the reload
         in_pod("sh", "-c", f"echo old > {static_sshd.IN_CONTAINER_DIR}/SHA256SUMS")
@@ -92,7 +97,7 @@ def main(assets_dir, arch, image):
         key_login(key, port)
         probe = static_sshd.parse_probe(in_pod("sh", "-c", static_sshd.PROBE_SCRIPT).stdout.decode())
         assert not static_sshd.needs_push(probe, build), probe
-        print(f"{image} {arch}: key login, no password, sftp, critical push and reload: ok")
+        print(f"{image} {arch}: key login, no password, sftp, renter environment, critical push and reload: ok")
     finally:
         sh("docker", "logs", NAME, check=False)
         sh("docker", "rm", "-f", NAME, check=False)

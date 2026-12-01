@@ -23,6 +23,7 @@ from core.utils import _m, get_extra_info
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.const import RENTAL_CPU_COUNT_LABEL
 from services.node_host import NodeHostError, dial_validated, reports_registered_host_key, resolve_node_host
+from services.static_sshd import ENVIRONMENT_SCRIPT
 
 
 # 1 h: no rental pull that succeeded in 30 days took more than 44 min (DAH-3720).
@@ -1917,7 +1918,7 @@ def build_environment_exec_spec(
         return None
     return ContainerExecSpec(
         container_name=container_name,
-        argv=("sh", "-c", "cat >> /etc/environment"),
+        argv=("sh", "-c", ENVIRONMENT_SCRIPT),
         stdin="".join(f"{line}\n" for line in env_lines),
     )
 

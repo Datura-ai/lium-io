@@ -41,6 +41,14 @@ RELOAD_SCRIPT = (
     f'p=$(cat /run/sshd.pid 2>/dev/null) || exit 3; case "$(readlink /proc/$p/exe 2>/dev/null)" in '
     f'{IN_CONTAINER_DIR}/sshd|"{IN_CONTAINER_DIR}/sshd (deleted)") kill -HUP "$p" && echo reloaded;; *) exit 4;; esac'
 )
+# The renter's environment lines from stdin. An image's own sshd loads /etc/environment through PAM (pam_env); the
+# static build has no PAM, so on a pod that runs it (stamp present) the same lines also go to root's
+# ~/.ssh/environment, which it reads with PermitUserEnvironment (sshd_bootstrap.sh write_static_sshd_config).
+ENVIRONMENT_SCRIPT = (
+    f"if [ -f {IN_CONTAINER_DIR}/SHA256SUMS ]; then "
+    "mkdir -p /root/.ssh && tee -a /etc/environment >> /root/.ssh/environment; "
+    "else cat >> /etc/environment; fi"
+)
 
 
 @dataclass(frozen=True)

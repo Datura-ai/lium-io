@@ -402,6 +402,8 @@ KbdInteractiveAuthentication no
 PermitEmptyPasswords no
 PermitRootLogin prohibit-password
 AuthorizedKeysFile .ssh/authorized_keys
+# no PAM in this build: the renter's environment reaches sessions through ~/.ssh/environment (static_sshd.ENVIRONMENT_SCRIPT)
+PermitUserEnvironment yes
 X11Forwarding no
 AllowTcpForwarding yes
 Subsystem sftp $STATIC_DIR/sftp-server
