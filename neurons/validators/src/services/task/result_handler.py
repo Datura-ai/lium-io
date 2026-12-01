@@ -73,6 +73,25 @@ def rental_gpu_count(rented_executor: RentedExecutor | None) -> int | None:
     return sum(pod_gpu_counts)
 
 
+def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid) -> dict[str, Any]:
+    """The pay flags one rental list gives a node. A result and a row credited in its place (DAH-7118) both read
+    them here, so a credited row's flags come from the same list as its layout."""
+    uuid = str(executor_uuid)
+    is_spot = bool(rented_data and executor_uuid in rented_data.spot_executor_ids)
+    connected = rented_data.provider_discord_connected_executor_ids if rented_data else None
+    return {
+        "is_spot": is_spot,
+        "is_on_spot_pay_list": bool(is_spot and executor_uuid in rented_data.provider_spot_executor_ids),
+        "is_new_rentals_paused": bool(rented_data and executor_uuid in rented_data.new_rentals_paused_executor_ids),
+        "is_provider_email_held": bool(
+            rented_data and executor_uuid in rented_data.provider_email_held_executor_ids
+        ),
+        "provider_discord_connected": connected is None or uuid in connected,
+        "default_job_owner": rented_data.get_default_job_owner(executor_uuid) if rented_data else None,
+        "has_lium_filler": bool(rented_data and rented_data.get_filler_containers(executor_uuid)),
+    }
+
+
 class ResultHandler:
     """Handles post-pipeline result processing and persistence."""
 
@@ -166,35 +185,12 @@ class ResultHandler:
         capacity_mb = gpu_details[0].get("capacity") if gpu_details else None
         gpu_model = reference_gpu_model(gpu_model, capacity_mb) or gpu_model
 
-        is_spot = bool(
-            context.state.rented_data
-            and executor_info.uuid in context.state.rented_data.spot_executor_ids
-        )
-        is_on_spot_pay_list = bool(
-            is_spot
-            and executor_info.uuid in context.state.rented_data.provider_spot_executor_ids
-        )
-        is_new_rentals_paused = bool(
-            context.state.rented_data
-            and executor_info.uuid in context.state.rented_data.new_rentals_paused_executor_ids
-        )
+        rented_data = context.state.rented_data
+        pay_flags = rental_pay_flags(rented_data, executor_info.uuid)
+        is_spot = pay_flags["is_spot"]
         is_in_maintenance = bool(
             context.state.rented_data
             and executor_info.uuid in context.state.rented_data.maintenance_executor_ids
-        )
-        is_provider_email_held = bool(
-            context.state.rented_data
-            and executor_info.uuid in context.state.rented_data.provider_email_held_executor_ids
-        )
-        default_job_owner = (
-            context.state.rented_data.get_default_job_owner(executor_info.uuid)
-            if context.state.rented_data
-            else None
-        )
-        provider_discord_connected = self._get_provider_discord_connected(context)
-        rented_data = context.state.rented_data
-        has_lium_filler = bool(
-            rented_data and rented_data.get_filler_containers(executor_info.uuid)
         )
         filler_revenue_per_gpu_hour = (
             rented_data.get_filler_revenue_per_gpu_hour(
@@ -287,16 +283,10 @@ class ResultHandler:
             is_rented=context.rented,
             rented_gpu_count=self._get_rented_gpu_count(context),
             rental_pod_ids=self._get_rental_pod_ids(context),
-            is_spot=is_spot,
-            is_on_spot_pay_list=is_on_spot_pay_list,
-            is_new_rentals_paused=is_new_rentals_paused,
+            **pay_flags,
             is_in_maintenance=is_in_maintenance,
             is_provider_banned=context.is_provider_banned,
-            provider_discord_connected=provider_discord_connected,
-            is_provider_email_held=is_provider_email_held,
             rental_created_at=self._get_rental_created_at(context),
-            default_job_owner=default_job_owner,
-            has_lium_filler=has_lium_filler,
             filler_revenue_per_gpu_hour=filler_revenue_per_gpu_hour,
             filler_revenue_usd_per_hour=filler_revenue_usd_per_hour,
             tdx_attestation_passed=context.tdx_attestation_passed,
@@ -377,15 +367,7 @@ class ResultHandler:
 
     @staticmethod
     def _get_provider_discord_connected(context: Context) -> bool:
-        rented_data = context.state.rented_data
-        if not rented_data:
-            return True
-
-        connected_executor_ids = rented_data.provider_discord_connected_executor_ids
-        if connected_executor_ids is None:
-            return True
-
-        return str(context.executor.uuid) in connected_executor_ids
+        return rental_pay_flags(context.state.rented_data, context.executor.uuid)["provider_discord_connected"]
 
     async def _persist_verification_data(
         self,

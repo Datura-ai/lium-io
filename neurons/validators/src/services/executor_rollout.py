@@ -59,7 +59,7 @@ from services.task.messages import (
     UploadFilesMessages,
 )
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE, JobResult
-from services.task.result_handler import rental_gpu_count
+from services.task.result_handler import rental_gpu_count, rental_pay_flags
 
 logger = logging.getLogger(__name__)
 
@@ -773,18 +773,6 @@ def _held_for_renter_gpu_reset(result: JobResult) -> bool:
     return result.failure_reason_code in _HELD_REASONS
 
 
-# rental and pay flags the held result of this cycle reads fresh from the cycle's rental snapshot
-_FRESH_PAY_FIELDS = (
-    "is_spot",
-    "is_on_spot_pay_list",
-    "is_provider_email_held",
-    "provider_discord_connected",
-    "is_new_rentals_paused",
-    "default_job_owner",
-    "has_lium_filler",
-)
-
-
 def rental_pod_ids(rental: RentedExecutor | None) -> frozenset[str] | None:
     """The rental state a carry compares: no rental -> empty, a rental -> its pod ids, one listed with no pod -> None."""
     if rental is None:
@@ -924,15 +912,20 @@ def _carried_row(
     miner_coldkey: str | None,
     **update,
 ) -> JobResult:
-    """The kept result standing in for this cycle's: scored as in the cycle it came from, with this cycle's pay flags,
-    a fresh ban lookup and this cycle's filler averages."""
+    """The kept result standing in for this cycle's: scored as in the cycle it came from, with the pay flags, ban
+    lookup and filler averages of `rented_data` (the list the caller takes the row's layout from), and this cycle's
+    image report when its run read one."""
+    pay_flags = rental_pay_flags(rented_data, held.executor_info.uuid) if rented_data else {}
     return previous.model_copy(
         update={
             "executor_info": held.executor_info,
             "job_batch_id": held.job_batch_id,
-            **{field: getattr(held, field) for field in _FRESH_PAY_FIELDS},
+            **pay_flags,
+            "executor_image_report": held.executor_image_report or previous.executor_image_report,
             "is_provider_banned": _banned_now(rented_data, miner_hotkey, miner_coldkey, previous, held),
-            "filler_revenue_per_gpu_hour": _filler_revenue_now(rented_data, previous),
+            "filler_revenue_per_gpu_hour": _filler_revenue_now(
+                rented_data, previous, pay_flags.get("is_spot", previous.is_spot)
+            ),
             "filler_revenue_usd_per_hour": (
                 rented_data.get_filler_revenue_usd_per_hour(
                     BASE_GPU_MAP.get(previous.gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
@@ -972,8 +965,9 @@ async def carry_rental_change_passes(
     or session-lost hold comes first) takes the node's real pass of the cycle right before (rented: the vouched Redis
     copy; idle: `_take_idle_pass`), in place, before duplicates and GPU counts are settled. The pass must be one this
     process scored itself (a validator restart waits for a new one), never a carry, on this cycle's start layout, and
-    is used once. The credited row is scored with this cycle's pay flags and end layout (a busy GPU count nobody
-    knows: no credit). The cycle counts toward the rental-change cap once, written before the swap: cap reached or
+    is used once. The credited row takes its layout, pay flags, ban, filler averages and (when read) image report
+    from the end of this cycle (a busy GPU count nobody knows, or an outdated image on a node free at the end: no
+    credit). The cycle counts toward the rental-change cap once, written before the swap: cap reached or
     write failed, the original verdict stands. RENTAL_CHANGE_CARRY_ENABLED off: consumes and writes nothing and
     returns the rows it would credit, for `log_would_credit` to score once the cycle is scored."""
     would_credit: list[tuple[str, JobResult, dict]] = []
@@ -1012,6 +1006,9 @@ async def carry_rental_change_passes(
             pods_at_end = rental_pod_ids(rental_at_end)
             rented_gpus_at_end = rental_gpu_count(rental_at_end) if pods_at_end else 0
             if pods_at_end is None or rented_gpus_at_end is None:
+                continue
+            # an outdated image on a node free at the end earns nothing (DAH-6845); a pass from before cannot vouch
+            if failed.failure_reason_code == _OUTDATED and not pods_at_end:
                 continue
             previous = _take_idle_pass(miner_hotkey, failed, job_block, take=False)
             if previous is None:
@@ -1102,14 +1099,14 @@ def _banned_now(
     )
 
 
-def _filler_revenue_now(rented_data: RentedExecutorsResponse | None, previous: JobResult) -> float | None:
+def _filler_revenue_now(rented_data: RentedExecutorsResponse | None, previous: JobResult, is_spot: bool) -> float | None:
     """This cycle's filler average for the carried GPU configuration (the held scrape may list none)."""
     if rented_data is None:
         return previous.filler_revenue_per_gpu_hour
     return rented_data.get_filler_revenue_per_gpu_hour(
         BASE_GPU_MAP.get(previous.gpu_model or ""),
         previous.gpu_count,
-        settings.get_filler_revenue_min_gpu_hours(previous.is_spot),
+        settings.get_filler_revenue_min_gpu_hours(is_spot),
     )
 
 

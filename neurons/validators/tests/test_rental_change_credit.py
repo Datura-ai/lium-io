@@ -1,6 +1,6 @@
 """DAH-7118: a cycle the rental-change rule (DAH-6564) withholds credits the node's last real pass instead, under the
 ticket's spec of 30 Nov 15:32Z: (1) only what the rule withholds, (3) a real pass of the cycle before on the same
-cycle-start layout, (4) the cap counted once and written before the swap, (5) this cycle's pay flags and layout."""
+cycle-start layout, (4) the cap counted once and written before the swap, (5) the cycle-end pay flags and layout."""
 
 import json
 from dataclasses import replace
@@ -165,15 +165,59 @@ async def test_an_unknown_busy_gpu_count_at_cycle_end_gets_no_credit():
 
 
 @pytest.mark.asyncio
-async def test_the_credit_takes_this_cycles_pay_flags():
+async def test_the_providers_own_job_started_in_the_cycle_is_on_the_credited_row():
+    """Review 6126431084 case 1: the held row read no owner at the cycle start; paid as idle without the end's."""
     service = _redis_service()
     await _previous_cycle(service, _idle_pass())
-    failed = _fail(GPU_USAGE, default_job_owner="miner", has_lium_filler=False)
+    failed = _fail(GPU_USAGE, default_job_owner=None, has_lium_filler=False)
 
     [credited] = await _carry([failed], *_filler_started(owner="miner"), service)
 
     assert credited.carried_for_rental_change
-    assert (credited.default_job_owner, credited.has_lium_filler) == ("miner", False)
+    assert (credited.default_job_owner, credited.has_lium_filler) == ("miner", True)
+
+
+@pytest.mark.asyncio
+async def test_a_lium_filler_started_on_a_spot_node_is_on_the_credited_row():
+    """Review case 2: a Spot node pays only with a Lium filler, which the cycle-start row did not see."""
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+    start, end = _filler_started()
+    start.spot_executor_ids = end.spot_executor_ids = [NODE]
+    end.provider_spot_executor_ids = [NODE]
+    failed = _fail(GPU_USAGE, is_spot=True, has_lium_filler=False)
+
+    [credited] = await _carry([failed], start, end, service)
+
+    assert (credited.is_spot, credited.is_on_spot_pay_list, credited.has_lium_filler) == (True, True, True)
+    assert credited.default_job_owner == "lium"
+
+
+_OUTDATED_REPORT = {"status": "OUTDATED", "rented_when_read": False}
+
+
+@pytest.mark.asyncio
+async def test_an_outdated_image_on_a_node_free_at_the_end_is_not_credited():
+    """Review case 3: the pass before read a current image; the free node's outdated one earns nothing."""
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+    failed = _fail(ExecutorImageMessages.OUTDATED.reason, executor_image_report=_OUTDATED_REPORT)
+    filler_stopped = (_owned(_listed(fillers={NODE: ["filler_a"]}), "lium"), _listed())
+
+    assert await _carry([failed], *filler_stopped, service) == [failed]
+
+
+@pytest.mark.asyncio
+async def test_a_credited_row_carries_this_cycles_image_report():
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+    report = {**_OUTDATED_REPORT, "rented_when_read": True}
+    failed = _fail(ExecutorImageMessages.OUTDATED.reason, executor_image_report=report)
+    end = _listed(pods={NODE: ["p1"]}, pod_fields={"gpu_count": 2})
+
+    [credited] = await _carry([failed], _listed(), end, service)
+
+    assert credited.carried_for_rental_change and credited.executor_image_report == report
 
 
 @pytest.mark.asyncio
