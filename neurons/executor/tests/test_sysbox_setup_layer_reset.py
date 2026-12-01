@@ -1104,3 +1104,62 @@ def test_a_batch_is_on_disk_before_its_point_says_it_is_done(tmp_path):
     reset["main"]()
     first = events.index("replace")
     assert events[:first].count("chown") == 1 and events[first - 1] == "sync"
+
+
+VOLUME = "volume_3c90289e-0000-4000-8000-000000000001"
+
+
+def _plugin_volume_dirs(root):
+    # DAH-7542: what an unclean stop leaves in a volume plugin's propagated-mount dir
+    top = root / "var/lib/docker/plugins" / ("p" * 64) / "propagated-mount"
+    (top / VOLUME).mkdir(parents=True)  # empty leftover
+    kept = top / "volume_3c90289e-0000-4000-8000-000000000002"
+    kept.mkdir()
+    (kept / "data").write_text("renter file\n")  # anything inside: never removed
+    (top / "volume_not-a-pod-volume").mkdir()  # not a pod volume name
+    (top / "volume_3c90289e-0000-4000-8000-000000000003").write_text("")  # not a folder
+    return top
+
+
+def test_an_empty_leftover_volume_folder_is_removed_before_docker_and_nothing_else(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    out = _run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert f"removed empty volume folder {VOLUME}" in out.stdout.splitlines()
+    assert sorted(p.name for p in top.iterdir()) == [
+        "volume_3c90289e-0000-4000-8000-000000000002",
+        "volume_3c90289e-0000-4000-8000-000000000003",
+        "volume_not-a-pod-volume",
+    ]
+    assert (top / "volume_3c90289e-0000-4000-8000-000000000002/data").read_text() == "renter file\n"
+
+
+def test_a_dry_run_names_the_empty_volume_folder_and_removes_nothing(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    out = _run(tmp_path, "--dry-run")
+    assert out.returncode == 0, out.stderr
+    assert f"would remove empty volume folder {VOLUME}" in out.stdout.splitlines()
+    assert (top / VOLUME).is_dir()
+
+
+def test_no_volume_folder_is_touched_while_docker_runs_or_after_it_started_this_boot(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    (tmp_path / "var/run").mkdir(parents=True)
+    (tmp_path / "var/run/docker.pid").write_text(str(os.getpid()))
+    assert _run(tmp_path).returncode != 0
+    assert (top / VOLUME).is_dir()
+    (tmp_path / "var/run/docker.pid").unlink()
+    (tmp_path / "run").mkdir(parents=True)
+    (tmp_path / "run/lium-docker-started").write_text("")
+    assert _run(tmp_path).returncode == 0
+    assert (top / VOLUME).is_dir()
+
+
+def test_a_host_with_no_volume_plugin_resets_as_before(tmp_path):
+    _install(tmp_path)
+    out = _run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert "volume folder" not in out.stdout + out.stderr
