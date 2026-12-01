@@ -193,6 +193,20 @@ async def test_a_lium_filler_started_on_a_spot_node_is_on_the_credited_row():
     assert credited.default_job_owner == "lium"
 
 
+@pytest.mark.asyncio
+async def test_maintenance_started_in_the_cycle_is_on_the_credited_row():
+    """Review 6128575479: a node put into maintenance during the cycle earns no idle pay, as a fresh pass would."""
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+    start, end = _filler_started()
+    end.maintenance_executor_ids = [NODE]
+    failed = _fail(GPU_USAGE, is_in_maintenance=False)
+
+    [credited] = await _carry([failed], start, end, service)
+
+    assert credited.carried_for_rental_change and credited.is_in_maintenance
+
+
 _OUTDATED_REPORT = {"status": "OUTDATED", "rented_when_read": False}
 
 

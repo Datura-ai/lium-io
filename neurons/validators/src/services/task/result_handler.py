@@ -83,6 +83,7 @@ def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid)
         "is_spot": is_spot,
         "is_on_spot_pay_list": bool(is_spot and executor_uuid in rented_data.provider_spot_executor_ids),
         "is_new_rentals_paused": bool(rented_data and executor_uuid in rented_data.new_rentals_paused_executor_ids),
+        "is_in_maintenance": bool(rented_data and executor_uuid in rented_data.maintenance_executor_ids),
         "is_provider_email_held": bool(
             rented_data and executor_uuid in rented_data.provider_email_held_executor_ids
         ),
@@ -188,10 +189,6 @@ class ResultHandler:
         rented_data = context.state.rented_data
         pay_flags = rental_pay_flags(rented_data, executor_info.uuid)
         is_spot = pay_flags["is_spot"]
-        is_in_maintenance = bool(
-            context.state.rented_data
-            and executor_info.uuid in context.state.rented_data.maintenance_executor_ids
-        )
         filler_revenue_per_gpu_hour = (
             rented_data.get_filler_revenue_per_gpu_hour(
                 BASE_GPU_MAP.get(gpu_model or ""),
@@ -284,7 +281,6 @@ class ResultHandler:
             rented_gpu_count=self._get_rented_gpu_count(context),
             rental_pod_ids=self._get_rental_pod_ids(context),
             **pay_flags,
-            is_in_maintenance=is_in_maintenance,
             is_provider_banned=context.is_provider_banned,
             rental_created_at=self._get_rental_created_at(context),
             filler_revenue_per_gpu_hour=filler_revenue_per_gpu_hour,

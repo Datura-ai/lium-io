@@ -1032,7 +1032,6 @@ async def carry_rental_change_passes(
                 miner_hotkey,
                 miner_coldkeys.get(miner_hotkey),
                 carried_for_rental_change=True,
-                is_in_maintenance=failed.is_in_maintenance,
                 is_rented=bool(pods_at_end),
                 rental_pod_ids=sorted(pods_at_end),
                 rented_gpu_count=rented_gpus_at_end,
