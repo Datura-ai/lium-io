@@ -49,6 +49,7 @@ from storage.restic import (
     RestoreStats,
     StorageOperationCancelled,
     restic_restore_helper_memory,
+    probe_in_network_of,
     upload_failure_diagnostic,
 )
 from storage.safe_path import SAFE_ENTER_SCRIPT, SYMLINK_EXIT
@@ -1977,7 +1978,7 @@ def test_an_upload_failure_diagnostic_names_the_families_that_connect_and_never_
 
     assert text == (
         "upload failure: endpoint families in resolver order: v4 connects; pack size 16777216 bytes; "
-        "734003200 bytes sent in 225 s"
+        "734003200 bytes processed in 225 s"
     )
     assert "127.0.0.1" not in text and str(port) not in text
 
@@ -2023,7 +2024,33 @@ def test_an_upload_failure_diagnostic_survives_an_endpoint_that_does_not_resolve
     assert "families in resolver order: none resolved gaierror;" in upload_failure_diagnostic("s3.example.test", 0, 0, 1)
 
 
-_ENOENT ="open : no such file or directory"
+def test_an_encrypted_rentals_probe_runs_in_a_child_that_joined_the_rentals_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    joined: list[int] = []
+    monkeypatch.setattr("storage.restic._libc_call", lambda *_a: lambda _fd, flag: joined.append(flag))
+
+    # the child's own namespace join and probe; the parent only reads what it wrote
+    assert probe_in_network_of(os.getpid(), lambda: f"probed after {len(joined)} join") == "probed after 1 join"
+    assert joined == []  # never in this process
+
+
+def test_a_refused_namespace_join_logs_its_error_type_and_no_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_a: object) -> None:
+        raise PermissionError(1, "setns: Operation not permitted")
+
+    monkeypatch.setattr("storage.restic._libc_call", lambda *_a: refuse)
+
+    assert probe_in_network_of(os.getpid(), lambda: "probed") == (
+        "upload failure: the rental's network was not joined (PermissionError)"
+    )
+
+
+def test_a_volume_backup_probes_in_its_own_network() -> None:
+    assert probe_in_network_of(None, lambda: "probed here") == "probed here"
+
+
+_ENOENT = "open : no such file or directory"
 _SUMMARY = {"message_type": "summary", "files_restored": 38373, "total_files": 38374}
 
 

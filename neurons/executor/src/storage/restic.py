@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import io
 import json
 import os
@@ -26,6 +27,7 @@ from storage.models import (
     StorageEngine,
     StorageOperationSpec,
 )
+from storage.rental_exec import CLONE_NEWNET, _libc_call
 from storage.reporting import StorageEventReporter
 from storage.safe_path import NOT_A_DIRECTORY_EXIT, SYMLINK_EXIT, safe_enter_command
 from storage.workspace import (
@@ -531,12 +533,16 @@ class ResticStorageRunner:
                 self._renew_credentials()
                 continue
             if not _snapshot_id(summary) and _transient_upload_failure(self._last_error_text):
+                elapsed, bytes_done = time.monotonic() - started_at, self._bytes_done
                 self._events.log(
-                    upload_failure_diagnostic(
-                        self._operation.repository.endpoint,
-                        time.monotonic() - started_at,
-                        self._bytes_done,
-                        _pack_size_bytes(self._environment),
+                    probe_in_network_of(
+                        self._workspace.pid if isinstance(self._workspace, NamespaceWorkspace) else None,
+                        lambda: upload_failure_diagnostic(
+                            self._operation.repository.endpoint,
+                            elapsed,
+                            bytes_done,
+                            _pack_size_bytes(self._environment),
+                        ),
                     )
                 )
             if (
@@ -1115,8 +1121,34 @@ def upload_failure_diagnostic(
     families = ", ".join(f"{name} {result}" for name, result in reach.items()) or f"none resolved {resolve_error}".strip()
     return (
         f"upload failure: endpoint families in resolver order: {families}; pack size {pack_size_bytes} bytes; "
-        f"{bytes_done} bytes sent in {int(elapsed_seconds)} s"
+        f"{bytes_done} bytes processed in {int(elapsed_seconds)} s"
     )
+
+
+def probe_in_network_of(pid: int | None, probe: Callable[[], str]) -> str:
+    """Runs `probe` where restic's connections go: an encrypted rental's restic joins the rental's network namespace
+    (rental_exec.py), so the probe does too, in a forked child, leaving this process's own namespace untouched."""
+    if pid is None:
+        return probe()
+    # shortcut: the child joins only the network namespace, so names resolve with the helper's resolv.conf, not the
+    # rental's; the A/AAAA records of a public S3 name are the same unless the rental's resolver filters a family
+    read_end, write_end = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(read_end)
+        try:
+            setns = _libc_call(ctypes.CDLL(None, use_errno=True), "setns", [ctypes.c_int, ctypes.c_int])
+            setns(os.open(f"/proc/{pid}/ns/net", os.O_RDONLY | os.O_CLOEXEC), CLONE_NEWNET)
+            text = probe()
+        except Exception as error:  # the child must reach _exit whatever happens
+            text = f"upload failure: the rental's network was not joined ({type(error).__name__})"
+        os.write(write_end, text.encode())
+        os._exit(0)
+    os.close(write_end)
+    with os.fdopen(read_end, "rb") as pipe:
+        text = pipe.read().decode()
+    os.waitpid(child, 0)
+    return text
 
 
 def _credentials_expired(error_text: str) -> bool:
