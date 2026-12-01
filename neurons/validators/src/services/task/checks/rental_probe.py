@@ -1023,6 +1023,10 @@ async def _proven(ctx: Context) -> bool:
     """Has a probe ever passed on the node? Raises when Redis cannot be read."""
     if await ctx.services.redis.get(f"{_REDIS_PROVEN_PREFIX}:{ctx.executor.uuid}") is not None:
         return True
+    # a revocation on record outranks a pass any process remembers: another validator on this Redis (a dry run, or the
+    # old one during a deploy) would otherwise write the proof back from its _PROVEN_SEEN (review of lio#2515)
+    if await _pass_revoked(ctx):
+        return False
     # a pass this process saw whose proof write failed, or one stamped before the proof key existed: the proof is
     # never cleared, so either is proven, and the write is retried best-effort (a failed write proves nothing missing)
     if _PROVEN_SEEN.get(ctx.executor.uuid) or await _last_ok_at(ctx) is not None:

@@ -2105,6 +2105,19 @@ async def test_a_revoke_after_a_pass_clears_the_proof():
 
 
 @pytest.mark.asyncio
+async def test_another_validator_that_remembers_the_pass_cannot_undo_a_revoke(monkeypatch):
+    """Review of lio#2515: a second validator on the same Redis (a dry run, or the old one during a deploy) still has
+    the pass in its _PROVEN_SEEN. Reading the node must not write the proof back over the revocation."""
+    redis = FakeRedis(last_ok=time.time() - 7 * 3600)
+    ctx, _, _ = make_probe_context(redis=redis)
+    redis.store[f"rental_probe_proven:{EXECUTOR.uuid}"] = "1"
+    assert await module.revoke_rental_probe_pass(ctx, "machine changed") is True
+    monkeypatch.setitem(module._PROVEN_SEEN, ctx.executor.uuid, True)  # what the other process last read
+    assert await module._unproven_standing(ctx) is module._PASS_REVOKED
+    assert f"rental_probe_proven:{EXECUTOR.uuid}" not in redis.store
+
+
+@pytest.mark.asyncio
 async def test_a_node_with_no_pass_has_nothing_to_revoke():
     """Review of lio#2515: a revocation on a never-probed node would let the no-image branch list it unprobed."""
     redis = FakeRedis(last_ok=None)
