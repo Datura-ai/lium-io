@@ -90,6 +90,11 @@ def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid)
         "provider_discord_connected": connected is None or uuid in connected,
         "default_job_owner": rented_data.get_default_job_owner(executor_uuid) if rented_data else None,
         "has_lium_filler": bool(rented_data and rented_data.get_filler_containers(executor_uuid)),
+        # DAH-7419: only the exact value the validator acts on counts; another, a null or a missing error_type does not
+        "is_filler_low_output": bool(
+            rented_data
+            and any(filler.error_type == "low_output" for filler in rented_data.fillers_by_executor.get(uuid, []))
+        ),
     }
 
 
@@ -294,6 +299,7 @@ class ResultHandler:
             pod_states=list(context.state.pod_states) or None,
             host_runtime_fault=context.state.host_runtime_fault,
             rented_pod_faults=context.state.rented_pod_faults,
+            rental_held_failures=list(context.state.rental_held_failures),
             idle_checks_passed=list(dict.fromkeys(context.idle_checks_passed)),
         )
 
@@ -360,6 +366,11 @@ class ResultHandler:
             return None
         created_dates = [p.created_at for p in rented_executor.pods if p.created_at]
         return max(created_dates) if created_dates else None
+
+    @staticmethod
+    def _is_filler_low_output(context: Context, executor_info: ExecutorSSHInfo) -> bool:
+        """The backend reports a problem on one of the node's filler entries (DAH-7419)."""
+        return rental_pay_flags(context.state.rented_data, executor_info.uuid)["is_filler_low_output"]
 
     @staticmethod
     def _get_provider_discord_connected(context: Context) -> bool:

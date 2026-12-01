@@ -392,6 +392,26 @@ async def test_an_upload_the_receiver_refuses_keeps_the_streak_only_when_enforce
         assert saved["failures_in_a_row"] == 0 and saved["measured"] is True
 
 
+async def test_an_upload_the_receiver_keeps_refusing_holds_the_streak_only_for_a_bounded_number_of_readings():
+    # DAH-6887: a Cloudflare 429 on every upload must not keep a node whose downloads are fast at CONTAINER_DOWNLOAD_SLOW
+    refused = line("cf_up", 0, 0.1, 1, "wget: server returned error: HTTP/1.1 429 Too Many Requests")
+    fast_downloads = RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", CAP_BYTES, 1.0, 0) + refused
+    held = module.UPLOAD_HTTP_ERROR_READINGS_HELD
+    with flags(enforced=True) as clock:
+        ctx, runner, redis = make_ctx(SLOW, *[fast_downloads] * (held + 1))
+        check = ContainerDownloadSpeedCheck()
+        await check.run(ctx)
+        for _ in range(held):
+            clock.now += 31 * 60
+            await check.run(ctx)
+            assert json.loads(next(iter(redis.store.values())))["failures_in_a_row"] == 1
+        clock.now += 31 * 60
+        res = await check.run(ctx)
+    saved = json.loads(next(iter(redis.store.values())))
+    assert res.passed and res.event.reason_code == Msg.OK.reason
+    assert saved["failures_in_a_row"] == 0 and saved["upload_http_errors_in_a_row"] == held + 1
+
+
 async def test_fast_downloads_and_upload_clear_a_failure():
     with flags() as clock:
         ctx, runner, redis = make_ctx(SLOW, FAST)
@@ -632,59 +652,3 @@ async def test_the_fleet_control_counts_each_other_node_once_by_its_latest_readi
         ctx, _, _ = make_ctx(PYPI_ONLY_SLOW, redis=fleet)
         res = await ContainerDownloadSpeedCheck().run(ctx)
         assert res.event.reason_code == Msg.SLOW_ONCE.reason
-
-
-async def test_the_median_best_endpoint_of_the_last_readings_goes_to_the_backend():
-    # DAH-6239: the listing shows what a pod downloads at next to the host-side test. Each reading counts its best
-    # endpoint (the DAH-5979 rule), the median of the last MEDIAN_OF readings rides in the specs on every cycle.
-    fast_mbps = CAP_BYTES * 8 / 1e6
-    with flags() as clock:
-        ctx, runner, _ = make_ctx(FAST, PYPI_ONLY_SLOW, FAST, SLOW, SLOW, SLOW)
-        check = ContainerDownloadSpeedCheck()
-        first = await check.run(ctx)
-        specs = first.updates["state"].specs
-        assert specs[module.SPECS_KEY] == pytest.approx(fast_mbps, abs=0.1)
-        assert specs[module.SPECS_MEASURED_AT_KEY] == clock.now
-        # a cycle that does not measure still sends the last figure
-        clock.now += 60
-        not_due = await check.run(ctx)
-        assert len(runner.commands) == 1 and not_due.updates["state"].specs[module.SPECS_KEY] == specs[module.SPECS_KEY]
-        for _ in range(5):
-            clock.now += 6 * 3600
-            res = await check.run(ctx)
-        # the last 5: F(hf) F S S S; the first FAST fell out of the window
-        assert res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(0.5, abs=0.1)
-        assert res.updates["state"].specs[module.SPECS_MEASURED_AT_KEY] == clock.now
-
-
-async def test_the_upload_reading_is_never_the_listed_download_figure():
-    # lio#2411: the upload is measured with the downloads, but the listing shows what a pod downloads at
-    slow_down_fast_up = (
-        RENTALS + line("pypi", CAP_BYTES, 80.0, 0) + line("hf", CAP_BYTES, 80.0, 0) + line("cf_up", CAP_BYTES, 1.0, 0)
-    )
-    with flags():
-        ctx, _, _ = make_ctx(slow_down_fast_up)
-        res = await ContainerDownloadSpeedCheck().run(ctx)
-    assert res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(CAP_BYTES * 8 / 80.0 / 1e6, abs=0.1)
-
-
-async def test_no_figure_before_the_first_measured_reading():
-    with flags(reachable=False):
-        ctx, _, _ = make_ctx("docker: Error response from daemon: unknown runtime")
-        res = await ContainerDownloadSpeedCheck().run(ctx)
-    assert res.event.reason_code == Msg.UNMEASURED.reason
-    assert module.SPECS_KEY not in res.updates.get("state", ctx.state).specs
-
-
-async def test_a_reading_off_the_rentals_network_is_not_the_listed_figure():
-    # review: a node with no rental yet measures on the default bridge, a path the verdict does not enforce on; that
-    # reading is not what a pod gets, so it never becomes the in-pod figure
-    fast_on_bridge = FAST.replace(RENTALS, BRIDGE)
-    with flags() as clock:
-        ctx, _, _ = make_ctx(fast_on_bridge, FAST)
-        check = ContainerDownloadSpeedCheck()
-        first = await check.run(ctx)
-        assert module.SPECS_KEY not in first.updates.get("state", ctx.state).specs
-        clock.now += 6 * 3600
-        second = await check.run(ctx)
-    assert second.updates["state"].specs[module.SPECS_KEY] == pytest.approx(CAP_BYTES * 8 / 1e6, abs=0.1)

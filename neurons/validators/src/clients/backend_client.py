@@ -34,6 +34,7 @@ from tenacity import retry, retry_if_result, stop_after_attempt, wait_fixed
 
 from clients.validator_portal_api import portal_owner_hotkeys
 from core.utils import _m, get_extra_info
+from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +107,7 @@ class HealthCheckTimedOut(Exception):
 class BackendClient:
     """HTTP client with session pooling and validator signature headers."""
 
-    _session: ClassVar[aiohttp.ClientSession | None] = None
+    _session: ClassVar[aiohttp.ClientSession | None] = None  # type only  # noqa: TID251
     _session_lock: ClassVar[asyncio.Lock] = asyncio.Lock()
 
     # DAH-2360: writing to a stale pooled keep-alive connection fails with
@@ -130,18 +131,17 @@ class BackendClient:
         self.keypair = keypair
 
     @classmethod
-    async def get_session(cls) -> aiohttp.ClientSession:
+    async def get_session(cls) -> aiohttp.ClientSession:  # type only  # noqa: TID251
         if cls._session is None or cls._session.closed:
             async with cls._session_lock:
                 if cls._session is None or cls._session.closed:
-                    connector = aiohttp.TCPConnector(
-                        limit=100,
-                        limit_per_host=10,
-                        keepalive_timeout=cls.KEEPALIVE_TIMEOUT_SECONDS,
-                    )
-                    cls._session = aiohttp.ClientSession(
+                    cls._session = trusted_session(
+                        connector_kwargs=dict(
+                            limit=100,
+                            limit_per_host=10,
+                            keepalive_timeout=cls.KEEPALIVE_TIMEOUT_SECONDS,
+                        ),
                         timeout=aiohttp.ClientTimeout(total=None),
-                        connector=connector,
                     )
         return cls._session
 
@@ -581,6 +581,7 @@ class BackendClient:
         miner_port: int,
         miner_hotkey: str,
         container_port: int,
+        host_port: int | None = None,
         executor_id: str | None = None,
         rental_in_progress: bool = False,
         gpu_uuids: list[str] | None = None,
@@ -595,7 +596,9 @@ class BackendClient:
             miner_address: Miner IP address
             miner_port: Miner SSH port
             miner_hotkey: Miner hotkey (SS58 address)
-            container_port: Container port to check
+            container_port: The outside port the backend connects to over SSH
+            host_port: The host port the router forwards container_port to (the mapping's internal side,
+                DAH-6946); the backend publishes the test container there. None omits it (same number).
             executor_id: Executor ID (optional)
             rental_in_progress: True if this validator already sees an active customer rental for the
                 executor. Lets the backend skip the container-creating check immediately; the backend
@@ -643,6 +646,9 @@ class BackendClient:
 
         if loopback_plugin is not None:
             json_data["loopback_plugin"] = loopback_plugin
+
+        if host_port is not None:
+            json_data["host_port"] = host_port
 
         if executor_id:
             json_data["executor_id"] = executor_id

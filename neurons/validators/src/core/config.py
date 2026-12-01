@@ -341,13 +341,12 @@ class Settings(BaseSettings):
     # measurements are still taken and published; only the amount of RAM/disk written shrinks.
     FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB: int = Field(env="FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB", default=16)
     FIRST_PASS_VERIFYX_STORAGE_TEST_GB: int = Field(env="FIRST_PASS_VERIFYX_STORAGE_TEST_GB", default=1)
-    # The first pass's shortest VerifyX network wait (package try, each speed-test direction). The
-    # library sizes each wait from its transfer at the acceptance floor plus a margin, between this and
-    # VERIFYX NETWORK_TIMEOUT_SECONDS, and gives a failed package one sized try plus a 10 s retry: a slow
-    # mirror cost a new node 4 min at two 120 s tries, while a healthy node at the floor still has time
-    # for a 500 MiB package. Cycle challenges send no floor and keep the full wait. A library without
-    # sizing ignores the keys and waits the full time.
-    FIRST_PASS_VERIFYX_NETWORK_TIMEOUT_SECONDS: int = Field(env="FIRST_PASS_VERIFYX_NETWORK_TIMEOUT_SECONDS", default=45)
+    # The shortest VerifyX speed-test wait (each direction), sent in every challenge, first pass and cycle
+    # alike. The library sizes each speed-test direction from its transfer at the acceptance floor plus a
+    # margin, between this and VERIFYX NETWORK_TIMEOUT_SECONDS. Package download tries are not sized: they
+    # keep the full NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
+    # (DAH-7126). A library without sizing ignores the keys and waits the full time.
+    VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45)
     # liumd phase 1 (DAH-2834): for an executor whose `/version` advertises `local_verify/1`, run the
     # capability matmul and VerifyX with ONE signed `POST /verify` instead of the SSH commands, and
     # judge the answer with the same unseal/verify code. The POST travels through a direct-tcpip
@@ -367,6 +366,15 @@ class Settings(BaseSettings):
     # `[liumd_shadow] comparison` line per node (per-step verdicts, agreement, durations). Nothing
     # it finds is scored or stored: the result is built before it starts. Off: nothing new runs.
     VALIDATOR_LIUMD_SHADOW: bool = Field(env="VALIDATOR_LIUMD_SHADOW", default=False)
+    # DAH-2834: hardware identity from the machine scrape's `gpu_identity` block (NVML, driver
+    # procfs, PCI sysfs). Requires VALIDATOR_LIUMD_SPECS. `shadow` logs one `[liumd_evidence]`
+    # line per node and never scores; `enforce` fails the scrape check on a mismatch, or when
+    # liumd cannot produce the scrape at all (fail-closed; the Python fallback would bypass the
+    # gate), which ends the run at score 0. Timing, clocks, TFLOPS and bandwidth stay
+    # measurements on the run and are never judged here.
+    VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(
+        env="VALIDATOR_LIUMD_EVIDENCE_MODE", default="shadow"
+    )
     # Use the full machine-scrape document returned by the same early `liumd run` instead of
     # running the Python machine scrape. Off: Python remains authoritative and the early run is
     # only compared in the shadow. On: a liumd document that cannot be read (unavailable, empty,
@@ -567,8 +575,8 @@ class Settings(BaseSettings):
     CONTAINER_DOWNLOAD_SPEED_MIN_MBPS: float = Field(env="CONTAINER_DOWNLOAD_SPEED_MIN_MBPS", default=10.0, gt=0)
     # the same container's upload of 16 MiB to Cloudflare's speed-test sink (what a pod sends: checkpoints, results)
     CONTAINER_UPLOAD_SPEED_MIN_MBPS: float = Field(env="CONTAINER_UPLOAD_SPEED_MIN_MBPS", default=10.0, gt=0)
-    # DAH-6887 rollout switch, off by default
-    CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=False)
+    # DAH-6887 rollout switch: on (30 Nov 2026); set false in the validator env to turn it off
+    CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=True)
     CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS: float = Field(
         env="CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS", default=6.0, gt=0
     )

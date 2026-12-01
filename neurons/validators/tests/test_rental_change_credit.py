@@ -5,6 +5,7 @@ cycle-start layout, (4) the cap counted once and written before the swap, (5) th
 import json
 from dataclasses import replace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -12,6 +13,7 @@ from core.config import settings
 from core.validator import settle_cycle_results, specs_to_publish
 from incentive import rental_price
 from incentive.default import DefaultIncentive
+from protocol.vc_protocol.compute_requests import FillerInfo
 from services import executor_rollout
 from services.executor_rollout import (
     MAX_RENTAL_CHANGE_WITHHELD_CYCLES,
@@ -192,6 +194,22 @@ async def test_a_lium_filler_started_on_a_spot_node_is_on_the_credited_row():
 
     assert (credited.is_spot, credited.is_on_spot_pay_list, credited.has_lium_filler) == (True, True, True)
     assert credited.default_job_owner == "lium"
+
+
+@pytest.mark.asyncio
+async def test_a_low_output_filler_at_the_end_is_on_the_credited_row():
+    """Review 6131013095: DAH-7419's flag comes from the list the row takes its layout from, as a fresh pass's would."""
+    service = _redis_service()
+    await _previous_cycle(service, _idle_pass())
+    start, end = _filler_started()
+    end.fillers_by_executor = {
+        NODE: [FillerInfo(filler_id=uuid4(), container_name="filler_a", gpu_count=8, error_type="low_output")]
+    }
+    failed = _fail(GPU_USAGE, is_filler_low_output=False)
+
+    [credited] = await _carry([failed], start, end, service)
+
+    assert credited.carried_for_rental_change and credited.is_filler_low_output
 
 
 @pytest.mark.asyncio

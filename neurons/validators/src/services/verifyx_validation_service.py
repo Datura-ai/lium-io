@@ -318,6 +318,12 @@ class VerifyXValidationService:
             "storage_min_available_gb": settings.verifyx.STORAGE_MIN_AVAILABLE_GB,
             "storage_throughput_test_gb": settings.verifyx.STORAGE_THROUGHPUT_TEST_GB,
             "network_timeout_seconds": settings.verifyx.NETWORK_TIMEOUT_SECONDS,
+            # every run, not only the first pass: without the floor each speed-test direction waits the whole
+            # timeout and one slow leg stretches the test far past it (package tries keep the full timeout)
+            "network_floor_mbps": min(
+                settings.verifyx.NETWORK_MIN_DOWNLOAD_SPEED_MBPS, settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS
+            ),
+            "network_min_timeout_seconds": settings.VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS,
             "enable_xet_challenge": True,
         }
         if challenge_config_overrides:
@@ -700,11 +706,12 @@ class VerifyXValidationService:
             # DAH-5933 review F-29/F-32: the bounded first sample runs under the executor's own Python watchdog, the
             # backstop that stops it after the validator's own cut if that cut's kill never landed. Its marker,
             # written right before its kill, is a diagnostic in the stderr tail only: nothing decides on it.
-            # the watchdog runs under the validator's interpreter, never the executor's reported python_path (DAH-6681)
+            # the watchdog runs under the validator's interpreter, never the executor's reported python_path (DAH-6681).
+            # -I: a `-c` program puts its working dir first on sys.path, so a look-alike stdlib module there would run
             start = (
                 f"mkdir {d} && cd {d} || exit 1; "
                 f"{install}; "
-                f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -E -s -c {shlex.quote(_PYTHON_WATCHDOG)} "
+                f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -I -c {shlex.quote(_PYTHON_WATCHDOG)} "
                 f"{int(seconds)} {command} & "
             )
         else:
@@ -714,22 +721,33 @@ class VerifyXValidationService:
                 f"mkdir {d} && cd {d} || exit 1; {install}; timeout -k 10 {int(seconds)} {command} & "
             )
         # a remote deadline of its own: the run cannot outlive its budget even if the kill never lands
-        return f"{start}echo $! > pid; wait $!; rc=$?; cd .. && rm -rf {d}; exit $rc"
+        # the pid appears whole (mv), then the run reads the cleanup's `gone` mark: a cleanup writes that mark before
+        # it reads the pid, so either it reads this pid and kills the run, or the run reads its mark and stops itself.
+        # A run that cannot record itself stops too. The leader first: one that has not made its group yet dies
+        # before it can start the run, and the group signal then takes any run it started
+        return (
+            f"{start}{{ echo $! > pid.new && mv pid.new pid && [ ! -e gone ]; }} 2>/dev/null || kill -KILL $! -$! 2>/dev/null; "
+            f"wait $!; rc=$?; cd .. && rm -rf {d}; exit $rc"
+        )
 
     async def kill_remote_verifyx(self, shell, run_dir: str, default_extra: dict) -> bool:
-        """Kill a VerifyX run started with `run_dir` and cut off by the validator; True once it is gone.
+        """Kill a VerifyX run started with `run_dir` and cut off by the validator; True once it is gone or bound to stop.
 
-        Kills only the recorded PID's process group (the executor runs with the host PID namespace,
-        so a pattern kill could hit a renter's process), and only while that PID still works in the
-        run's dir (a reused PID is spared), then removes the scratch dir with any half-written
-        disk-test file, which a SIGKILL leaves behind."""
+        First it marks the run's dir `gone`, making the dir if the run has not yet: a run not yet at its own mkdir
+        then fails it and never starts, and one past it reads the mark right after recording its pid. Then it kills
+        only the recorded PID's process group (the executor runs with the host PID namespace, so a pattern kill could
+        hit a renter's process), and only while that PID still works in the run's dir (a reused PID is spared), and
+        removes the scratch dir with any half-written disk-test file, which a SIGKILL leaves behind. With no pid it
+        leaves the dir: the run removes it when it stops, and a mark no run took is cleared 30 min on."""
         d = shlex.quote(run_dir)
         try:
             capture = await asyncio.wait_for(
                 self._run_ssh_command(
                     shell,
-                    f'p=$(cat {d}/pid 2>/dev/null); [ -n "$p" ] && [ /proc/"$p"/cwd -ef {d} ] '
-                    f'&& kill -KILL -"$p" "$p" 2>/dev/null; rm -rf {d} && [ ! -e {d} ]',
+                    "find . -maxdepth 2 -path './.verifyx-*/gone' -mmin +30 2>/dev/null "
+                    '| while read -r g; do rm -rf "${g%/gone}"; done; '
+                    f'mkdir {d} 2>/dev/null; : > {d}/gone || exit 1; p=$(cat {d}/pid 2>/dev/null); [ -n "$p" ] || exit 0; '
+                    f'[ /proc/"$p"/cwd -ef {d} ] && kill -KILL -"$p" "$p" 2>/dev/null; rm -rf {d} && [ ! -e {d} ]',
                     timeout=VERIFYX_KILL_TIMEOUT_SECONDS,
                 ),
                 timeout=VERIFYX_KILL_TIMEOUT_SECONDS,
