@@ -735,6 +735,36 @@ async def test_a_run_stopped_for_a_renters_create_on_an_idle_node_keeps_its_idle
 
 
 @pytest.mark.asyncio
+async def test_a_create_stop_keeps_its_idle_pass_when_the_cycle_end_read_gave_no_answer():
+    """The create stop is scored on the cycle-start snapshot, so a backend that does not answer at the cycle end
+    costs the node nothing."""
+    service = _redis_service()
+    await remember_rented_scored_results({"5Miner": [_idle_scored("node-1")]}, service, job_block=PREV_BLOCK)
+    job_results = {"5Miner": [_stopped_for_a_renters_create("node-1")]}
+
+    await carry_renter_gpu_reset_results(job_results, service, set(), _listed(), {}, None, job_block=JOB_BLOCK)
+
+    [carried] = job_results["5Miner"]
+    assert carried.carried_for_renter_gpu_reset is True and not carried.is_rented
+
+
+@pytest.mark.asyncio
+async def test_a_create_stop_for_the_providers_own_rental_is_withheld():
+    """A provider can start a create on his own node, so his own rental earns no carried idle pass."""
+    service = _redis_service()
+    await remember_rented_scored_results({"5Miner": [_idle_scored("node-1")]}, service, job_block=PREV_BLOCK)
+    job_results = {"5Miner": [_stopped_for_a_renters_create("node-1")]}
+    own_rental_at_end = _listed(**{"pod-new": 8})
+    own_rental_at_end.executors["node-1"].self_rent = True
+
+    await carry_renter_gpu_reset_results(
+        job_results, service, set(), _listed(), {}, own_rental_at_end, job_block=JOB_BLOCK
+    )
+
+    assert job_results["5Miner"][0].carried_for_renter_gpu_reset is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("previous", "rented_at_start"),
     [

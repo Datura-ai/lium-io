@@ -1676,13 +1676,13 @@ class TenantEnforcementMessages:
         category="policy",
         impact="Proceed",
     )
-    # the run gives no verdict and its kept result is dropped: the cycle saw the rental state change
+    # the run gives no verdict of its own: the idle pass of the cycle before stands in, else the run is withheld
     RENTED_SINCE_CYCLE_START = MessageTemplate(
         event="Executor rented since the cycle started",
         reason="RENTED_SINCE_CYCLE_START",
         severity="info",
         category="policy",
-        impact="Validation halted — no verdict this cycle",
+        impact="Validation halted — the last idle result stands, or no verdict this cycle",
     )
 
 

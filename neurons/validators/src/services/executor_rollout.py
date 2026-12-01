@@ -808,12 +808,19 @@ def rental_state_unchanged(
     after its start (RENTED_AFTER_START_REASONS: found during the check, or a renter's create it stopped for) saw a
     change. Anything else is withheld: never scored or paid.
     DAH-7343, the one exception: a run stopped for a renter's create on a node the snapshot has idle is scored as the
-    snapshot scores every other node, idle for the whole cycle, so the idle pass of the cycle before stands in.
+    snapshot scores every other node, idle for the whole cycle, so the idle pass of the cycle before stands in. Not
+    for a rental the cycle-end read has as the provider's own: he can start a create on his own node.
     `rental_at_start` / `rental_at_end` are the node's own rentals (rental_owned_by), None for none."""
     if previous is None or previous.rental_pod_ids is None:
         return False
     if _stopped_for_a_renters_create(held):
-        return rental_at_start is None and not previous.is_rented and not previous.rental_pod_ids
+        rented_by_the_provider = rental_at_end is not None and rental_at_end.self_rent
+        return (
+            rental_at_start is None
+            and not rented_by_the_provider
+            and not previous.is_rented
+            and not previous.rental_pod_ids
+        )
     if held.failure_reason_code in RENTED_AFTER_START_REASONS:
         return False
     at_start, at_end = rental_pod_ids(rental_at_start), rental_pod_ids(rental_at_end)
@@ -843,7 +850,7 @@ async def carry_renter_gpu_reset_results(
     last scored result, in place, scored as in the cycle it came from with this cycle's pay flags and a fresh ban
     lookup. It carries only by `rental_state_unchanged`, on the cycle-start snapshot `rented_data` and the cycle-end
     read `rented_at_end`. With no end read (None: the backend gave none) a GPU-reset or power-tier hold still carries,
-    on the start snapshot: its own scrape ran inside that rental; a no-task-time or rented-during-check one does not. A kept result that fails the rule is
+    on the start snapshot: its own scrape ran inside that rental, and so does a create stop; a no-task-time or rented-during-check one does not. A kept result that fails the rule is
     dropped, and so is one a cycle saw rented after its start even when a read is missing: the rental state it was
     scored with is gone. A held result not carried is taken out by
     `withhold_renter_gpu_reset_verdicts`. The GPU-reset and power-tier holds carry a rented node only; a no-task-time
@@ -867,8 +874,10 @@ async def carry_renter_gpu_reset_results(
             if previous is None:
                 continue
             # a GPU-reset or power-tier hold carries a rented node only, on its start snapshot as before this change:
-            # its own scrape ran inside that rental. A no-task-time or rented-during-check cycle needs the end read
-            needs_end_read = held.failure_reason_code in CYCLE_END_READ_REASONS
+            # its own scrape ran inside that rental. A no-task-time or rented-during-check cycle needs the end read;
+            # a create stop is scored on the start snapshot, so it does not
+            idle_for_the_cycle = _stopped_for_a_renters_create(held)
+            needs_end_read = held.failure_reason_code in CYCLE_END_READ_REASONS and not idle_for_the_cycle
             if rentals_at_start is None or (rentals_at_end is None and needs_end_read):
                 # a rental state that cannot be read carries nothing; one the cycle saw change still drops the kept result
                 seen_rented = held.failure_reason_code in RENTED_AFTER_START_REASONS
@@ -890,11 +899,10 @@ async def carry_renter_gpu_reset_results(
                     await _spend_kept_result(redis_service, miner_hotkey, held)
                 continue
             no_task_time = held.failure_reason_code in NO_TASK_TIME_REASONS
-            idle_for_the_cycle = _stopped_for_a_renters_create(held)
-            rented_now = rental_at_end is not None and not idle_for_the_cycle
-            if not no_task_time and not idle_for_the_cycle and not rented_now:
+            carried_as_rented = rental_at_end is not None and not idle_for_the_cycle
+            if not no_task_time and not idle_for_the_cycle and not carried_as_rented:
                 continue
-            rented_gpu_count = rental_gpu_count(rental_at_end) if rented_now else 0
+            rented_gpu_count = rental_gpu_count(rental_at_end) if carried_as_rented else 0
             if no_task_time and in_redis and not await _spend_kept_result(redis_service, miner_hotkey, held):
                 continue
             results[index] = previous.model_copy(

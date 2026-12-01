@@ -56,9 +56,11 @@ def rented_since_cycle_start_event(ctx: Context, pod: str):
 
 
 class RentedMidCycleCheck:
-    """Right before the GPU and network tests: a renter's create since cycle start ends the run with no verdict.
+    """Right before the GPU and network tests: a renter's create since cycle start ends the run with no verdict of
+    its own.
 
-    The run is withheld and its kept result is dropped: the pod is still starting, so it is not judged here.
+    The pod is still starting, so it is not judged here: the run takes the node's idle pass of the cycle before, or
+    is withheld when there is none (`executor_rollout.rental_state_unchanged`).
     A test already running is not stopped: it is read again only before the next one starts.
     """
 
