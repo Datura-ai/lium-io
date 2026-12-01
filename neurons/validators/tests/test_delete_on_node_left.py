@@ -98,10 +98,10 @@ def test_no_container_under_the_name_is_done(tmp_path):
     assert _run(tmp_path, _payload(), {}) == (0, set())
 
 
-def test_the_removal_keeps_the_containers_volumes():
+def test_the_removal_frees_the_containers_anonymous_volumes():
     removal = [line for line in _node_left_delete_command(_payload()).splitlines() if " rm " in line]
 
-    assert removal and all(" -v" not in line and "-fv" not in line for line in removal)
+    assert removal and all(" rm -fv " in line for line in removal)
 
 
 def test_a_container_still_there_after_the_removal_fails_the_delete(tmp_path):

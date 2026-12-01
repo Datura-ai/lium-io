@@ -2066,8 +2066,9 @@ _NOT_THE_NODE_LEFT_EXIT = 97
 def _node_left_delete_command(payload: ContainerDeleteOnNodeLeftRequest) -> str:
     """Exits 97 when the pod's container there is not labelled with this pod and `create_command_id` (a later
     placement of the pod on this node has another create id); 0 once the left placement's container is gone, removed
-    by the inspected ID. Kept or parked edit containers are never touched. The pod's volume stays until the pod ends,
-    as before this delete."""
+    by the inspected ID. Kept or parked edit containers are never touched. The container's anonymous volumes are freed
+    with it: no later container can attach them again. The pod's named volume is not removed by `-v` and stays until
+    the pod ends, as before this delete."""
     if not payload.create_command_id:
         raise ValueError("the delete names no placement")
     if payload.container_name != DockerService.get_container_name(payload):
@@ -2081,8 +2082,8 @@ def _node_left_delete_command(payload: ContainerDeleteOnNodeLeftRequest) -> str:
         f'[ "${{found#* }}" = {shlex.quote(f"{payload.pod_id} {payload.create_command_id}")} ] '
         f"|| exit {_NOT_THE_NODE_LEFT_EXIT}",
         'id="${found%% *}"',
-        # no -v: the container's anonymous volumes are pod data, kept until the pod ends
-        '/usr/bin/docker rm -f "$id" >/dev/null 2>&1',
+        # -v frees its anonymous volumes: nothing can attach them once the container is gone
+        '/usr/bin/docker rm -fv "$id" >/dev/null 2>&1',
         # done only when a listing that succeeded no longer shows it
         'left=$(/usr/bin/docker ps -aq --no-trunc) || exit 1',
         'case "$left" in *"$id"*) exit 1;; esac',
