@@ -222,6 +222,7 @@ class PortTester:
         try:
             results, _ = await self._wave(host, [port], token)
         except ProbeChildGone:
+            logger.warning(_m("port probe process exited mid-wave", extra=get_extra_info({})))
             return False
         return results[0]
 

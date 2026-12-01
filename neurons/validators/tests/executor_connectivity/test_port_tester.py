@@ -128,6 +128,17 @@ async def test_a_crashed_probe_process_fails_its_wave_clean_and_the_next_wave_ge
 
 
 @pytest.mark.asyncio
+async def test_a_single_probe_logs_a_warning_when_its_probe_process_crashes(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(port_tester.logger, "warning", lambda msg, *a, **k: warnings.append(str(msg)))
+    tester = CrashingOnce()
+
+    assert not await tester.test_one("127.0.0.1", PortPair(1, 1), TOKEN)
+
+    assert any("exited mid-wave" in w for w in warnings)
+
+
+@pytest.mark.asyncio
 async def test_a_probe_process_answering_garbage_fails_its_wave_clean():
     class Garbage(PortTester):
         def _child_argv(self):
