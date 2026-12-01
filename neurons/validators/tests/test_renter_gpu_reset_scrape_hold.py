@@ -413,14 +413,8 @@ async def test_a_carried_score_takes_the_pay_flags_of_this_cycle_and_a_fresh_ban
     held.is_provider_email_held = held.is_new_rentals_paused = True
     held.default_job_owner, held.has_lium_filler = "lium", True
     job_results = {"5Miner": [held]}
-    # the held row's flags as the cycle's list gives them (DAH-7118: the carry reads them from that list)
     rented_data = _rented_executors(
         "node-1",
-        provider_discord_connected_executor_ids=[],
-        provider_email_held_executor_ids=["node-1"],
-        new_rentals_paused_executor_ids=["node-1"],
-        default_job_owner_by_executor={"node-1": "lium"},
-        all_filler_containers_by_executor={"node-1": ["filler_a"]},
         banned_provider_guids=["GPU-banned"],
         filler_revenue_by_gpu_config=[
             FillerRevenueByGpuConfig(base_model="H100", gpu_count=8, usd_per_gpu_hour=2.5, gpu_hours=10_000)

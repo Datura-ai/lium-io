@@ -773,6 +773,19 @@ def _held_for_renter_gpu_reset(result: JobResult) -> bool:
     return result.failure_reason_code in _HELD_REASONS
 
 
+# rental and pay flags the held result of this cycle reads fresh from the cycle's rental snapshot
+_FRESH_PAY_FIELDS = (
+    "is_spot",
+    "is_on_spot_pay_list",
+    "is_provider_email_held",
+    "provider_discord_connected",
+    "is_new_rentals_paused",
+    "is_filler_low_output",
+    "default_job_owner",
+    "has_lium_filler",
+)
+
+
 def rental_pod_ids(rental: RentedExecutor | None) -> frozenset[str] | None:
     """The rental state a carry compares: no rental -> empty, a rental -> its pod ids, one listed with no pod -> None."""
     if rental is None:
@@ -877,14 +890,26 @@ async def carry_renter_gpu_reset_results(
             rented_gpu_count = rental_gpu_count(rental_at_end) if rented_now else 0
             if no_task_time and in_redis and not await _spend_kept_result(redis_service, miner_hotkey, held):
                 continue
-            results[index] = _carried_row(
-                previous,
-                held,
-                rented_data,
-                miner_hotkey,
-                miner_coldkeys.get(miner_hotkey),
-                carried_for_renter_gpu_reset=True,
-                rented_gpu_count=rented_gpu_count or previous.rented_gpu_count,
+            # the held run's own pay flags (its checks may have read a fresher list than the cycle-start one)
+            results[index] = previous.model_copy(
+                update={
+                    "executor_info": held.executor_info,
+                    "job_batch_id": held.job_batch_id,
+                    "carried_for_renter_gpu_reset": True,
+                    **{field: getattr(held, field) for field in _FRESH_PAY_FIELDS},
+                    "is_provider_banned": _banned_now(
+                        rented_data, miner_hotkey, miner_coldkeys.get(miner_hotkey), previous, held
+                    ),
+                    "filler_revenue_per_gpu_hour": _filler_revenue_now(rented_data, previous, previous.is_spot),
+                    "filler_revenue_usd_per_hour": (
+                        rented_data.get_filler_revenue_usd_per_hour(
+                            BASE_GPU_MAP.get(previous.gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
+                        )
+                        if rented_data
+                        else previous.filler_revenue_usd_per_hour
+                    ),
+                    "rented_gpu_count": rented_gpu_count or previous.rented_gpu_count,
+                }
             )
             logger.info(
                 _m(
@@ -912,9 +937,9 @@ def _carried_row(
     miner_coldkey: str | None,
     **update,
 ) -> JobResult:
-    """The kept result standing in for this cycle's: scored as in the cycle it came from, with the pay flags, ban
-    lookup and filler averages of `rented_data` (the list the caller takes the row's layout from), and this cycle's
-    image report when its run read one."""
+    """DAH-7118: the pass credited in this cycle's place: scored as in the cycle it came from, with the pay flags, ban
+    lookup and filler averages of `rented_data` (the cycle-end list it takes its layout from), and this cycle's
+    image report when its run read one. The renter GPU reset carry keeps its own fields (the held run's flags)."""
     pay_flags = rental_pay_flags(rented_data, held.executor_info.uuid) if rented_data else {}
     return previous.model_copy(
         update={
