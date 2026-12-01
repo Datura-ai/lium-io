@@ -89,15 +89,18 @@ EXPECTED_CC_ONLY: dict[str, str] = {
     "NVIDIA GeForce RTX 2070 SUPER": "7.5",
     "NVIDIA GeForce RTX 2080 SUPER": "7.5",
     "NVIDIA GeForce RTX 2080 Ti": "7.5",
+    "NVIDIA GeForce RTX 2080 Ti 22GB": "7.5",  # memory-modded: the base card's entry
     "NVIDIA GeForce RTX 3050": "8.6",
     "NVIDIA GeForce RTX 3060": "8.6",
     "NVIDIA GeForce RTX 3060 Laptop GPU": "8.6",
     "NVIDIA GeForce RTX 3060 Ti": "8.6",
     "NVIDIA GeForce RTX 3080": "8.6",
+    "NVIDIA GeForce RTX 3080 20GB": "8.6",
     "NVIDIA GeForce RTX 3080 Ti": "8.6",
     "NVIDIA GeForce RTX 4060": "8.9",
     "NVIDIA GeForce RTX 4070": "8.9",
     "NVIDIA GeForce RTX 4090 D": "8.9",
+    "NVIDIA GeForce RTX 4090 D 48GB": "8.9",
     "NVIDIA GeForce RTX 5060": "12.0",
     "NVIDIA GeForce RTX 5090 D": "12.0",
     "NVIDIA H100 NVL": "9.0",
@@ -132,6 +135,8 @@ BELOW_MODEL = "below_model"
 NOT_MEASURED = "not_measured"
 # a filler sample pinned to the card got no right answer from it (a card CUDA cannot see, or a wrong answer)
 WORK_PROOF_FAILED = "work_proof_failed"
+# the full check, run with Lium's filler stopped, got a wrong answer from the card (DAH-6332)
+FULL_CHECK_FAILED = "full_check_failed"
 
 
 @dataclass(frozen=True)
@@ -223,6 +228,12 @@ def work_proof_failed(machine_spec: Any, card_index: int) -> GpuModelMismatch:
     """A card whose pinned work-proof gave no right answer: stored like a mismatch, so the node fails on every
     cycle until a run on that card passes, not only on the cycle that sampled it (lio#2305 review)."""
     return replace(not_measured(machine_spec, card_index), kind=WORK_PROOF_FAILED)
+
+
+def full_check_failed(machine_spec: Any, card_index: int) -> GpuModelMismatch:
+    """A card that gave a wrong answer to the full check run with Lium's filler stopped: the node fails on every
+    cycle until a full check on that card passes, with all-cards enforcement on or off."""
+    return replace(not_measured(machine_spec, card_index), kind=FULL_CHECK_FAILED)
 
 
 def gpu_model_mismatches(

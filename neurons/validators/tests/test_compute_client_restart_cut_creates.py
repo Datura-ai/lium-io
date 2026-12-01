@@ -32,6 +32,7 @@ from services.redis_service import (
     RedisService,
     create_started_at_key,
     renter_create_id,
+    resumed_create,
 )
 
 
@@ -68,6 +69,7 @@ def _client(redis_service: RedisService) -> ComputeClient:
     client.deleted_pod_ids = set()
     client.unrecorded_create_acceptances = {}
     client.miner_drivers = asyncio.Queue()
+    client.in_flight_drivers = set()
     client.resumed_creates_report = None
     client.report_awaiting = {}
     client.create_accepted_while_report_pending = False
@@ -483,6 +485,26 @@ async def test_the_backends_resend_is_tracked_with_its_resume_counted() -> None:
     # the re-sent create takes over the resumed record: one record, its resume counted
     assert [c.resumes for c in seen[0]] == [1]
     assert await redis_service.inflight_backend_creates() == {}
+
+
+@pytest.mark.asyncio
+async def test_only_the_backends_resend_runs_as_a_resumed_create() -> None:
+    # DAH-6992: the docker create replaces the cut-off attempt's container only on the re-send
+    redis_service = _redis_service()
+    await redis_service.add_inflight_backend_create("pod-1", "miner-hk", "exec-1", WorkloadKind.FILLER)
+    client = _client(redis_service)
+    await client.fail_creates_cut_off_by_restart()
+    resumed_flag_per_create: list[bool] = []
+
+    async def fake_drive_miner_job(job_request: ContainerCreateRequest) -> None:
+        resumed_flag_per_create.append(resumed_create.get())
+
+    client._drive_miner_job = fake_drive_miner_job
+    await client._run_miner_job(_create_request())  # the re-send
+    await client._run_miner_job(_create_request())  # a later fresh create of the pod
+
+    assert resumed_flag_per_create == [True, False]
+    assert resumed_create.get() is False
 
 
 @pytest.mark.asyncio
@@ -1438,14 +1460,17 @@ async def test_a_restart_releases_the_create_lock_its_cut_off_create_held() -> N
 async def test_a_restart_keeps_a_create_lock_held_by_another_create(holder: str) -> None:
     redis_service = _fakeredis_service()
     lock = redis_service.executor_create_lock("exec-1")
+    held_cm = None  # keep the exclusion referenced: once collected, its finally releases the lock
     if holder == "probe":
         assert await lock.acquire(blocking=False)
     elif holder == "other-pod":
-        assert await redis_service.executor_create_exclusion("exec-1", "pod-2").__aenter__()
+        held_cm = redis_service.executor_create_exclusion("exec-1", "pod-2")
+        assert await held_cm.__aenter__()
     else:
         token = renter_create_id.set("live-create")
         try:
-            assert await redis_service.executor_create_exclusion("exec-1", "pod-1").__aenter__()
+            held_cm = redis_service.executor_create_exclusion("exec-1", "pod-1")
+            assert await held_cm.__aenter__()
         finally:
             renter_create_id.reset(token)
     await redis_service.add_inflight_backend_create(

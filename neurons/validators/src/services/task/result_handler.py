@@ -5,12 +5,13 @@ and converting the validation context into a JobResult for reporting.
 """
 
 import logging
+import time
 from datetime import datetime
 from typing import Any, Callable, Optional
 
 from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import MinerJobRequestPayload
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import ResetVerifiedJobReason, ValidationEvent
 from services.gpu_spec_table import (
     classify_gpu_model,
@@ -23,6 +24,7 @@ from core.config import settings
 from core.utils import _m, get_extra_info
 from incentive.config import BASE_GPU_MAP
 
+from .checks.rental_owner import rental_of_this_node
 from .checks.verifyx import hold_verifyx_ema, verifyx_ema_hold_reason
 from .event_report_fit import fit_event_report
 from .models import JobResult
@@ -58,7 +60,11 @@ def _canonicalize_published_gpu_names(specs: dict) -> dict:
 
 def pods_rented_gpu_count(rented_data: RentedExecutorsResponse | None, executor_uuid: str) -> int | None:
     """GPUs the node's rented pods hold, or None when a pod does not report its count."""
-    rented_executor = rented_data.executors.get(executor_uuid) if rented_data else None
+    return rental_gpu_count(rented_data.executors.get(executor_uuid) if rented_data else None)
+
+
+def rental_gpu_count(rented_executor: RentedExecutor | None) -> int | None:
+    """GPUs one rental record's pods hold, or None when it has no pod or a pod does not report its count."""
     if not rented_executor or not rented_executor.pods:
         return None
     pod_gpu_counts: list[int | None] = [pod.gpu_count for pod in rented_executor.pods]
@@ -117,6 +123,9 @@ class ResultHandler:
                     "success": success,
                     "score": context.score,
                     "job_score": context.job_score,
+                    "job_batch_id": miner_info.job_batch_id,
+                    # counted from the executor task's start, as the per-node task limit is
+                    "pipeline_elapsed_s": round(time.monotonic() - context.started_at_monotonic, 1),
                 },
             )
         )
@@ -173,6 +182,7 @@ class ResultHandler:
             context.state.rented_data
             and executor_info.uuid in context.state.rented_data.new_rentals_paused_executor_ids
         )
+        is_filler_low_output = self._is_filler_low_output(context, executor_info)
         is_in_maintenance = bool(
             context.state.rented_data
             and executor_info.uuid in context.state.rented_data.maintenance_executor_ids
@@ -281,9 +291,11 @@ class ResultHandler:
             ssh_pub_keys=context.ssh_pub_keys,
             is_rented=context.rented,
             rented_gpu_count=self._get_rented_gpu_count(context),
+            rental_pod_ids=self._get_rental_pod_ids(context),
             is_spot=is_spot,
             is_on_spot_pay_list=is_on_spot_pay_list,
             is_new_rentals_paused=is_new_rentals_paused,
+            is_filler_low_output=is_filler_low_output,
             is_in_maintenance=is_in_maintenance,
             is_provider_banned=context.is_provider_banned,
             provider_discord_connected=provider_discord_connected,
@@ -301,6 +313,9 @@ class ResultHandler:
             # and cuts the PodStatesReport chunks.
             pod_states=list(context.state.pod_states) or None,
             host_runtime_fault=context.state.host_runtime_fault,
+            rented_pod_faults=context.state.rented_pod_faults,
+            rental_held_failures=list(context.state.rental_held_failures),
+            idle_checks_passed=list(dict.fromkeys(context.idle_checks_passed)),
         )
 
     @staticmethod
@@ -346,6 +361,17 @@ class ResultHandler:
         return pods_rented_gpu_count(context.state.rented_data, context.executor.uuid)
 
     @staticmethod
+    def _get_rental_pod_ids(context: Context) -> list[str] | None:
+        """The snapshot's rental of this node as the verdict read it: [] idle, its pod ids rented, None when the two
+        disagree or the rental lists no pod."""
+        rental = rental_of_this_node(context)
+        if not context.rented:
+            return [] if rental is None else None
+        if rental is None or not rental.pods:
+            return None
+        return sorted(str(pod.pod_id) for pod in rental.pods)
+
+    @staticmethod
     def _get_rental_created_at(context: Context) -> datetime | None:
         rented_data = context.state.rented_data
         if not rented_data or not context.rented:
@@ -355,6 +381,18 @@ class ResultHandler:
             return None
         created_dates = [p.created_at for p in rented_executor.pods if p.created_at]
         return max(created_dates) if created_dates else None
+
+    @staticmethod
+    def _is_filler_low_output(context: Context, executor_info: ExecutorSSHInfo) -> bool:
+        """The backend reports a problem on one of the node's filler entries (DAH-7419).
+
+        Only the exact value the validator acts on counts; another, a null or a missing error_type changes nothing.
+        """
+        rented_data = context.state.rented_data
+        if not rented_data:
+            return False
+        fillers = rented_data.fillers_by_executor.get(str(executor_info.uuid), [])
+        return any(filler.error_type == "low_output" for filler in fillers)
 
     @staticmethod
     def _get_provider_discord_connected(context: Context) -> bool:
@@ -420,6 +458,7 @@ class ResultHandler:
                     prev_info=verified_job_info,
                     reason=reason,
                     evidence=evidence,
+                    unrented_only=context.clear_verified_job_unrented_only,
                     reanchor_uuids=(context.state.gpu_uuids or '') if context.gpu_reanchor else '',
                     respec=(context.state.gpu_model_count or '') if context.gpu_respec else '',
                 )

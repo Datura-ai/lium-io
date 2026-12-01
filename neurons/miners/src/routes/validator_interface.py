@@ -26,6 +26,7 @@ from dependencies.auth import (
 )
 from services.executor_service import RENTAL_REQUEST_HOOK_TIMEOUT_SECONDS, ExecutorService
 from services.ssh_service import MinerSSHService
+from services.node_address import trusted_session
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +116,7 @@ async def submit_ssh_pubkey(
             request.executor_id,
             nonce=request.nonce,
             validator_miner_signature=request.validator_miner_signature,
+            owner_hotkey_signatures=request.owner_hotkey_signatures,
             is_rental_request=request.is_rental_request,
             # verify_validator_auth_from_headers accepted it; > 1e12 is milliseconds there too
             requested_at=x_timestamp / 1000 if x_timestamp > 1e12 else x_timestamp,
@@ -126,7 +128,7 @@ async def submit_ssh_pubkey(
             if settings.RENTAL_REQUEST_HOOK:
                 import aiohttp
                 try:
-                    async with aiohttp.ClientSession() as session:
+                    async with trusted_session() as session:
                         async with session.post(
                             settings.RENTAL_REQUEST_HOOK,
                             json={
@@ -147,7 +149,8 @@ async def submit_ssh_pubkey(
             len(executors),
         )
         return AcceptSSHKeyRequest(
-            executors=executors, known_executor_ids=registration.known_executor_ids
+            executors=executors, known_executor_ids=registration.known_executor_ids,
+            refused_executors=registration.refused,
         )
     except Exception as e:
         logger.error("Storing SSH key or Sending AcceptSSHKeyRequest failed: %s", str(e), exc_info=True)

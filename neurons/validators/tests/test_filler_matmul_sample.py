@@ -284,8 +284,9 @@ async def test_a_failed_card_is_stored_and_resampled_every_cycle_until_it_passes
 
     results = await _filler_cycles(context_factory, service, 4, specs=_cards(8))
 
-    # cycle 1 samples the unjudged node (card 0) and fails it; cycles 2-3 resample card 0, the 3rd answers right
-    assert service.gpu_uuids == ["GPU-0", "GPU-0", "GPU-0"]
+    # cycle 1 samples the unjudged node (its out-of-turn card) and fails it; cycles 2-3 resample that card, the 3rd
+    # answers right
+    assert len(service.gpu_uuids) == 3 and len(set(service.gpu_uuids)) == 1
     assert [r.passed for r in results] == [False, False, True, True]
     assert results[1].event.reason_code == Msg.GPU_WORK_PROOF_FAILED.reason
 
@@ -308,7 +309,7 @@ async def test_a_pinned_run_targets_one_card_and_keys_on_it(monkeypatch):
         gpu_uuid="GPU-1",
     )
 
-    assert ssh.run.call_args.args[0].startswith("CUDA_VISIBLE_DEVICES=GPU-1 python ")
+    assert "; CUDA_VISIBLE_DEVICES=GPU-1 " + mvs.executor_payload.run(mvs.executor_payload.MATRIX) + " " in ssh.run.call_args.args[0]
     machine_info = json.loads(wrapper.generateChallenge.call_args.args[2])
     assert machine_info == {"uuids": "GPU-1", "gpu_count": 1, "gpu_model": "NVIDIA H100 80GB HBM3"}
 
@@ -375,6 +376,7 @@ class _AllCardsService(SamplingValidationService):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("standing", "enforced"), [(True, True), (False, True), (True, False)])
+@pytest.mark.real_rental_probe_proof
 async def test_a_standing_rental_probe_failure_defers_the_all_cards_run_and_marks_the_cycle(
     context_factory, monkeypatch, standing, enforced
 ):
@@ -388,6 +390,8 @@ async def test_a_standing_rental_probe_failure_defers_the_all_cards_run_and_mark
     redis = FakeRedis()
     if standing:
         await redis.set("rental_probe_failed:executor-123", "gpu_count")
+    else:
+        await redis.set("rental_probe_proven:executor-123", "1")  # a pass on record, no failure standing
     service = _AllCardsService()
     ctx = context_factory(
         services=build_services(validation=service, redis=redis), state=build_state(specs=_cards(8))
@@ -399,3 +403,22 @@ async def test_a_standing_rental_probe_failure_defers_the_all_cards_run_and_mark
     assert result.passed is True
     assert service.probe_all_cards == [not standing]
     assert result.updates.get("state", ctx.state).allcards_skipped_for_standing_probe_failure is (standing and enforced)
+
+
+@pytest.mark.asyncio
+@pytest.mark.real_rental_probe_proof
+async def test_a_node_no_probe_has_passed_on_defers_the_all_cards_run(context_factory, monkeypatch):
+    """Follow-up of lio#2442: a node no probe has passed on had no time reserved for its first probe, so a slow
+    all-cards run could keep it hidden for good. It defers like a standing failure; the cycle still does not relist."""
+    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
+    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+    monkeypatch.setattr(capability, "unmeasured_cards", lambda *_a, **_kw: set())
+    service = _AllCardsService()
+    ctx = context_factory(
+        services=build_services(validation=service, redis=FakeRedis()), state=build_state(specs=_cards(8))
+    )
+
+    result = await CapabilityCheck().run(ctx)
+
+    assert service.probe_all_cards == [False]
+    assert result.updates["state"].allcards_skipped_for_standing_probe_failure is True

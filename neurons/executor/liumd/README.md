@@ -3,12 +3,21 @@
 The executor image installs the vendored `liumd-amd64` or `liumd-arm64` binary at
 `/usr/local/bin/liumd`.
 
-Both files are the unsigned build artifacts built from the liumd merged source `6ea408d468b9`:
+Both files are the unsigned build artifacts built from the liumd merged source `ece5adf0f9ae`:
 
 | binary | sha256 |
 | --- | --- |
-| `liumd-amd64` | `23ce96f5486a7a19e9dff0a4acbe8f6558cce7d681e1ed3d12ecc1375bde7b56` |
-| `liumd-arm64` | `d6e4755f749116a8347b3ab1a0869e0db2fc7b047c9151e2809f085d86de347d` |
+| `liumd-amd64` | `eb78474b217d9d32497f86252a144220a08cc7dcdf5fea2779da5d37e1cd0e7c` |
+| `liumd-arm64` | `1f4bdad5443d3986f37a9863c2cbdaf0fa76220e1c23aa07df43e4227a2ab305` |
+
+This build is the single prover-only artifact (lium-platform#3453): the executor carries one
+`liumd` binary that embeds the verifyx, matmul and gpusig provers, with no separate prover
+libraries beside it.
+
+It also adds the GPU identity facts to the machine scrape: `gpu_identity` with per-card UUID,
+PCI address, the NVML and kernel source devices, and `nvml_error` when a card could not be read
+fully. The validator consumes it only for the shadow comparison until the new binary is on the
+fleet.
 
 `provenance-amd64.json`/`provenance-arm64.json` are the same run's metadata, kept beside the
 binaries for traceability. `manifest.json` is the validator refresh manifest: it names the

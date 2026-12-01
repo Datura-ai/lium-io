@@ -19,6 +19,7 @@ from neurons.validators.src.services.task.checks.rented_machine import (
     HalfStartedStopRetryCheck,
     TenantEnforcementCheck,
     _collect_pod_diagnostics,
+    _penalty_evidence_from_diagnostics,
 )
 from neurons.validators.src.services.const import POD_CONTAINER_NAME_GRACE_MINUTES
 from neurons.validators.src.services.task.messages import TenantEnforcementMessages as Msg
@@ -466,6 +467,90 @@ async def test_tenant_enforcement_skips_pod_not_running_when_backend_says_inacti
     assert backend.called_with == ["pod-1"]
     assert "clear_verified_job_info" not in result.updates
     assert "clear_verified_job_reason" not in result.updates
+
+
+@pytest.mark.asyncio
+async def test_a_pod_a_halt_judged_closed_is_not_judged_again_later_in_the_run(context_factory):
+    """DAH-5933 review: a later rented halt in the same run looked the closed pod up again, and an unanswered lookup
+    then read as a live rental. A pod an earlier halt judged closed is not judged again."""
+    from neurons.validators.src.services.task.checks.rented_machine import RentedSinceStartCheck
+
+    rented_data = build_rented_data(
+        "executor-123", {"containers": [{"name": "tenant-123", "pod_id": "pod-1"}], "owner_flag": False}
+    )
+    backend = DummyBackendClient(active=False)
+    services = build_services(
+        score_calculator=DummyScoreCalculator(actual_score=1.0, job_score=1.0, warning=""),
+        container_cleanup=MockContainerCleanup(),
+        backend=backend,
+    )
+    ctx = context_factory(
+        services=services,
+        config=build_context_config(),
+        state=build_state(gpu_processes=[], gpu_details=[], gpu_model="NVIDIA RTX 4090", rented_data=rented_data),
+        ssh=DummySSHClient(pod_running=False),
+        collateral_deposited=True,
+        is_rental_succeed=True,
+        contract_version="v1.0.0",
+    )
+    halt = RentedSinceStartCheck(TenantEnforcementCheck())
+
+    first = await halt.run(ctx)
+    assert first.event.reason_code == Msg.STALE_POD_NOT_RUNNING.reason
+    ctx = ctx.model_copy(update=first.updates)
+    backend.active = None  # the next lookup would go unanswered
+
+    second = await halt.run(ctx)
+
+    assert second.passed is True and not second.halt
+    assert second.event.reason_code == "EXECUTOR_STILL_NOT_RENTED"
+    assert ctx.rented is False
+    assert backend.called_with == ["pod-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_pod_judged_closed_that_a_fresh_rental_read_lists_again_is_halted(context_factory):
+    """DAH-5933 review: a pod judged closed (rental active, pod stopped) that the renter restarts during the run, and
+    that a later rental read lists again running, must be halted before the next GPU workload; the earlier verdict
+    stands only for the listing it judged."""
+    from dataclasses import replace
+
+    from neurons.validators.src.services.task.checks.rented_machine import RentedSinceStartCheck
+
+    rented_data = build_rented_data(
+        "executor-123", {"containers": [{"name": "tenant-123", "pod_id": "pod-1"}], "owner_flag": False}
+    )
+    backend = DummyBackendClient(active=False)
+    services = build_services(
+        score_calculator=DummyScoreCalculator(actual_score=1.0, job_score=1.0, warning=""),
+        container_cleanup=MockContainerCleanup(),
+        backend=backend,
+    )
+    ctx = context_factory(
+        services=services,
+        config=build_context_config(),
+        state=build_state(gpu_processes=[], gpu_details=[], gpu_model="NVIDIA RTX 4090", rented_data=rented_data),
+        ssh=DummySSHClient(pod_running=False),
+        collateral_deposited=True,
+        is_rental_succeed=True,
+        contract_version="v1.0.0",
+    )
+    halt = RentedSinceStartCheck(TenantEnforcementCheck())
+
+    first = await halt.run(ctx)
+    assert first.event.reason_code == Msg.STALE_POD_NOT_RUNNING.reason
+    ctx = ctx.model_copy(update=first.updates)
+    # the renter restarted the pod; a later check's rental read lists it again, running
+    backend.active = True
+    fresh_read = rented_data.model_copy(deep=True)
+    ctx = ctx.model_copy(
+        update={"state": replace(ctx.state, rented_data=fresh_read), "ssh": DummySSHClient(pod_running=True)}
+    )
+
+    second = await halt.run(ctx)
+
+    assert second.halt is True
+    assert second.event.reason_code != "EXECUTOR_STILL_NOT_RENTED"
 
 
 @pytest.mark.asyncio
@@ -2784,3 +2869,21 @@ async def test_egress_guard_runs_only_in_the_rented_halt(context_factory, contai
     assert result.halt is guarded
     assert guard.calls == int(guarded)
     assert [e.reason_code for e in result.extra_events] == (["RENTAL_EGRESS_GUARD_APPLIED"] if guarded else [])
+
+
+def test_a_sysbox_refused_registration_is_flagged_from_the_whole_error():
+    # DAH-7436: the refusal sits past the 256-char cut of container_error (shaped like pod 4dae8e63's, 25 Nov)
+    error = (
+        "OCI runtime create failed: container_linux.go:439: starting container process caused: process_linux.go:608: "
+        "container init caused: rootfs_linux.go:61: preparing rootfs caused: failed to register with sysbox-mgr: "
+        "failed to invoke Register via grpc: rpc error: code = Unknown desc = redundant container registration for "
+        "container 7cc34cbdb1e8: unknown"
+    )
+
+    flagged = _penalty_evidence_from_diagnostics({"container_status": "exited", "container_error": error})
+    plain = _penalty_evidence_from_diagnostics({"container_status": "exited", "container_error": "exit status 1"})
+
+    assert len(flagged["container_error"]) == 256
+    assert "redundant container registration" not in flagged["container_error"]
+    assert flagged["container_sysbox_registration_refused"] is True
+    assert "container_sysbox_registration_refused" not in plain

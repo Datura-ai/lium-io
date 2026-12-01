@@ -35,6 +35,8 @@ PENDING_PODS_PREFIX = "pending_pods_prefix"
 # VerifyX cold retry sees a create whose pending-pod marker came and went between two of its reads
 CREATE_STARTED_AT_PREFIX = "create_started_at"
 CREATE_STARTED_AT_TTL_SECONDS = 900
+# set on the pending-pod entry of a renter's create (not a filler's, a probe's or a GPU operation's)
+PENDING_RENTER_CREATE = "renter"
 GPU_RESET_PENDING_KIND = "gpu_reset"
 # DAH-4663: a renter's own GPU clock lock in progress (a second lock, reset or create is declined meanwhile)
 GPU_CLOCKS_PENDING_KIND = "gpu_clocks"
@@ -93,6 +95,9 @@ STOPPED_BY_RECOVERY_STOPPED = "stopped"
 # so no record exists that the node check cannot find. No expiry: dropped only once that run is confirmed stopped or
 # changed. Every node check retries them, rented or not, so a pod deleted or reassigned since never strands one
 HALF_STARTED_STOP_INDEX_PREFIX = "half_started_stop_index:"
+# the executor uuids whose index above holds a record: written and dropped with the record, so one read a cycle tells
+# every node check whether it has a pending stop, instead of one index read per node in the cycle's Redis burst
+HALF_STARTED_STOP_EXECUTORS_KEY = "half_started_stop_executors"
 # DAH-5904: "<executor uuid>:<filler container name>" while the cycle snapshot lists that filler on that node
 RECENT_FILLER_PREFIX = "recent_filler:"
 # a filler stopped for a customer rent leaves the snapshot at once but stays on the host until its delete lands:
@@ -213,6 +218,8 @@ RECHECK_POP_ATTEMPTS = 5
 # an in-memory stamp restarted with every rollout and logged discovery waits of up to 25 min (5 Nov).
 EXPRESS_LANE_FIRST_SEEN_PREFIX = "express_lane:first_seen"
 EXPRESS_LANE_FIRST_SEEN_TTL_SECONDS = 2 * 3600
+# every node's in-container reading of each endpoint, scored by time: the fleet control for that endpoint
+ENDPOINT_SPEED_FLEET_PREFIX = "endpoint_speed_fleet"
 
 # Distributed lock settings
 EXECUTOR_LOCK_TIMEOUT = 30  # TTL for lock auto-release (seconds)
@@ -234,12 +241,30 @@ EXECUTOR_CREATE_LOCK_TIMEOUT = 360  # TTL (seconds)
 EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT = 360  # a renter's create waits at most this long
 
 
+# DAH-7077: one sorted set of holder tokens per volume, each scored by its own deadline: a token whose holder
+# died (a validator crash or restart) lapses and is dropped before the next decision; a wipe's token starts
+# with "wipe:" and holds the volume alone
+_ADD_VOLUME_HOLD = """
+local now = tonumber(ARGV[4])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+for _, holder in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+  if holder ~= ARGV[1] and (ARGV[2] == '1' or string.sub(holder, 1, 5) == 'wipe:') then return 0 end
+end
+redis.call('ZADD', KEYS[1], now + tonumber(ARGV[3]), ARGV[1])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return 1
+"""
+
+
 def _executor_create_lock_key(executor_id: str) -> str:
     return f"lock:executor-create:{executor_id}"
 
 
 # the connector's id of the create execution being run (InflightBackendCreate.create_id), set around the create
 renter_create_id: ContextVar[str] = ContextVar("renter_create_id", default="")
+# DAH-6992: the create being run is the backend's re-send of one a connector restart cut off (it never replied), so a
+# container under the pod's name is that cut-off attempt's, started or not, and nobody was handed it
+resumed_create: ContextVar[bool] = ContextVar("resumed_create", default=False)
 
 
 def _renter_create_lock_token(pod_id: str, create_id: str = "") -> str:
@@ -369,6 +394,10 @@ class RedisWrites:
         self.ops.append(RedisWrite("hdel", (key, field), {}))
         return self
 
+    def sadd(self, key: str, elem: str) -> "RedisWrites":
+        self.ops.append(RedisWrite("sadd", (key, elem), {}))
+        return self
+
     def expire(self, key: str, seconds: int) -> "RedisWrites":
         self.ops.append(RedisWrite("expire", (key, seconds), {}))
         return self
@@ -386,6 +415,11 @@ class RecentGpuReset(BaseModel):
 
 def last_scored_result_key(miner_hotkey: str, executor_id: str) -> str:
     return f"{LAST_SCORED_RESULT_PREFIX}:{miner_hotkey}:{executor_id}"
+
+
+def last_scored_result_vouch_key(miner_hotkey: str, executor_id: str) -> str:
+    """The job block of the last cycle that kept the node's last scored result eligible (DAH-5933)."""
+    return f"{LAST_SCORED_RESULT_PREFIX}_vouch:{miner_hotkey}:{executor_id}"
 
 
 def _verified_job_field(miner_hotkey: str, executor_id: str) -> str:
@@ -730,6 +764,19 @@ class RedisService:
             if value is not None
         }
 
+    async def record_endpoint_speed(self, endpoint: str, member: str, now: float, window_seconds: float) -> None:
+        """One node's reading of an endpoint into that endpoint's fleet window; older readings drop out."""
+        key = f"{ENDPOINT_SPEED_FLEET_PREFIX}:{endpoint}"
+        async with self.redis.pipeline(transaction=False) as pipe:
+            pipe.zadd(key, {member: now})
+            pipe.zremrangebyscore(key, "-inf", now - window_seconds)
+            pipe.expire(key, int(window_seconds * 2))
+            await pipe.execute()
+
+    async def endpoint_speeds_since(self, endpoint: str, since: float) -> list[str]:
+        members = await self.redis.zrangebyscore(f"{ENDPOINT_SPEED_FLEET_PREFIX}:{endpoint}", since, "+inf")
+        return [m.decode() if isinstance(m, bytes) else m for m in members]
+
     async def is_forced_validation_cycle_requested(self) -> bool:
         return await self.get(FORCED_VALIDATION_CYCLE_KEY) is not None
 
@@ -896,6 +943,17 @@ class RedisService:
         """Set a key-value pair in Redis; `ex` is the key's lifetime in seconds (none = no expiry)."""
         await self.redis.set(key, value, ex=ex)
 
+    async def add_volume_hold(self, key: str, token: str, exclusive: bool, ex: int, now: float | None = None) -> bool:
+        """Adds `token` with a deadline `ex` seconds on (or renews its own) in one atomic step and returns True,
+        unless another live token that is a wipe holds the volume, or `exclusive` is asked and any other live
+        token does. Tokens past their deadline are dropped first."""
+        now = time.time() if now is None else now
+        return bool(await self.redis.eval(_ADD_VOLUME_HOLD, 1, key, token, "1" if exclusive else "0", ex, now))
+
+    async def remove_volume_hold(self, key: str, token: str) -> None:
+        """Drops only this token: the other holders keep the volume."""
+        await self.redis.zrem(key, token)
+
     async def get(self, key: str):
         """Get a value by key from Redis."""
         return await self.redis.get(key)
@@ -909,6 +967,15 @@ class RedisService:
         if not keys:
             return []
         return await self.redis.mget(keys)
+
+    async def read_and_take(self, key: str, taken_key: str) -> tuple:
+        """`key` and `taken_key` read in one MULTI that also deletes `taken_key`: a value read is never read again."""
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.get(key)
+            pipe.get(taken_key)
+            pipe.delete(taken_key)
+            value, taken, _ = await pipe.execute()
+        return value, taken
 
     async def delete(self, key: str):
         """Remove a key from Redis."""
@@ -976,6 +1043,49 @@ class RedisService:
 
     async def hdel(self, key: str, *fields: str):
         await self.redis.hdel(key, *fields)
+
+    async def mark_half_started_stop(self, executor_uuid: str, field: str, record: str) -> None:
+        """The pending stop's record and its executor's entry in the pending set, in one MULTI/EXEC."""
+        await self.write_atomically(
+            RedisWrites()
+            .hset(f"{HALF_STARTED_STOP_INDEX_PREFIX}{executor_uuid}", field, record)
+            .sadd(HALF_STARTED_STOP_EXECUTORS_KEY, executor_uuid)
+        )
+
+    async def forget_half_started_stop(self, executor_uuid: str, field: str | None) -> None:
+        """Drops the record (none: only a stale set entry) and, when it was the executor's last one, its set entry.
+        Watched: a record written meanwhile aborts the drop of the set entry and the step is redone."""
+        index = f"{HALF_STARTED_STOP_INDEX_PREFIX}{executor_uuid}"
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(index)
+                    remaining = await pipe.hlen(index) - (1 if field and await pipe.hexists(index, field) else 0)
+                    pipe.multi()
+                    if field:
+                        pipe.hdel(index, field)
+                    if remaining == 0:
+                        pipe.srem(HALF_STARTED_STOP_EXECUTORS_KEY, executor_uuid)
+                    await pipe.execute()
+                    return
+                except redis.exceptions.WatchError:
+                    continue
+
+    async def half_started_stop_executors(self) -> frozenset[str]:
+        """The executors with a pending half-started stop, in one round trip; complete only once this process has run
+        backfill_half_started_stop_executors."""
+        members = await self.redis.smembers(HALF_STARTED_STOP_EXECUTORS_KEY)
+        return frozenset(m.decode() if isinstance(m, bytes) else m for m in members)
+
+    async def backfill_half_started_stop_executors(self) -> None:
+        """Adds every executor whose index holds a record to the pending set (records written before the set
+        existed or by an earlier release run since, e.g. a rollback). Run once per process, no stored marker: a marker
+        would outlive a rollback whose release writes records without set entries. Idempotent: an entry for an index
+        emptied meanwhile only costs that node one index read, which drops it."""
+        async for key in self.redis.scan_iter(match=f"{HALF_STARTED_STOP_INDEX_PREFIX}*", count=1000):
+            key = key.decode() if isinstance(key, bytes) else key
+            if await self.redis.hlen(key):
+                await self.redis.sadd(HALF_STARTED_STOP_EXECUTORS_KEY, key.removeprefix(HALF_STARTED_STOP_INDEX_PREFIX))
 
     async def write_atomically(self, writes: RedisWrites) -> None:
         """Apply every write in `writes` as one MULTI/EXEC, or none of them.
@@ -1104,10 +1214,16 @@ class RedisService:
         gpu_uuids: list[str] | None = None,
         command_id: str = "",
         synthetic_probe: bool = False,
+        is_filler_create: bool = False,
     ):
         now = int(time.time())
+        # a renter's pod being created: the validation cycle on the node stops its GPU and network tests for it
+        # (RentedMidCycleCheck); the validator's own probe, a filler and a GPU reset or clock operation are not one
+        is_renter_create = kind is None and not synthetic_probe and not is_filler_create
 
         item: dict = {"time": now, "pod_id": pod_id}
+        if is_renter_create:
+            item[PENDING_RENTER_CREATE] = True
         if kind:
             # DAH-4658: "gpu_reset" marks a renter's own GPU reset, which the rented GPU checks skip
             item["kind"] = kind
@@ -1119,9 +1235,9 @@ class RedisService:
         def stamp() -> RedisWrites:
             # read at each try: a retry after a newer create's EXEC must not write an older time over its stamp
             writes = RedisWrites()
-            if kind is None and not synthetic_probe:
-                # only a rental create stamps: the validator's own rental probe and a GPU reset or clock operation
-                # keep their marker but leave no stamp, since neither is a rental being created
+            if is_renter_create:
+                # only a renter's create stamps: the validator's own rental probe, a filler and a GPU reset or clock
+                # operation keep their marker but leave no stamp, since none is a rental being created
                 writes.set(
                     create_started_at_key(miner_hotkey, executor_id), str(time.time()), ex=CREATE_STARTED_AT_TTL_SECONDS
                 )
@@ -1468,6 +1584,7 @@ class RedisService:
         reanchor_uuids: str = '',
         respec: str = '',
         current_info: dict | None = None,
+        unrented_only: bool = False,
     ):
         # a changed model:count is reset once, then verified from scratch as it is now
         spec = respec or prev_info.get('spec', '')
@@ -1498,6 +1615,8 @@ class RedisService:
                 "reason_code": reason_code,
                 "check_id": check_id,
                 "evidence": evidence or None,
+                # DAH-6784: idle-only reset; an older backend ignores the key
+                "unrented_only": unrented_only is True,
             },
         )
 

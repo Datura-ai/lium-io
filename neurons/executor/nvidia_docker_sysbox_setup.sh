@@ -6,6 +6,8 @@ set -e
 #   curl -fsSL https://raw.githubusercontent.com/Datura-ai/lium-io/main/neurons/executor/nvidia_docker_sysbox_setup.sh | sudo bash
 #   or: cd lium-io/neurons/executor && sudo bash nvidia_docker_sysbox_setup.sh
 #   sudo bash nvidia_docker_sysbox_setup.sh --check   only the preflight, one PASS/FIX line per requirement; exit 1 on any FIX
+#   sudo bash nvidia_docker_sysbox_setup.sh --install-layer-reset   only (re)install the boot-time layer reset (validators run it)
+#   sudo bash nvidia_docker_sysbox_setup.sh --remove-layer-reset    only take the boot-time layer reset out (validators run it)
 # After sysbox works, install mode also sets up the vloopback volume plugin (pinned by digest,
 # DATA_DIR=<Docker data-root>/loopback) and mounts a 1 GB test volume into a sysbox container; the run exits 1
 # with a doc link when that fails.
@@ -18,6 +20,10 @@ set -e
 # 0.7.1 (DAH-3833): 0.6.6 cannot start an image with 44+ layers under Docker 29's containerd image store,
 # and 0.7.0 brings the runc container-escape fixes (CVE-2025-52565, CVE-2025-52881)
 SYSBOX_VERSION="0.7.1"
+# DAH-6804: the boot-time layer reset's version, written into its unit; the validator reinstalls it (--install-layer-reset)
+# on Sysbox hosts whose unit is missing or older. Bump it whenever shift_sysbox_layers_back_at_boot's output changes.
+# 1 is reserved for units written before this marker.
+LAYER_RESET_VERSION=4
 # nestybox publishes amd64 and arm64 .debs; arm64 is for GB300 / Grace hosts (check_arch refuses the rest)
 case "$(uname -m)" in
     aarch64|arm64) SYSBOX_ARCH=arm64; SYSBOX_SHA="04ca894ae0b53f0fa54eaacc173ce40363c9a95ea5450f773716a84ef650a69b" ;;
@@ -260,24 +266,15 @@ systemd_env() {
     printf 'Environment=%s\n' "$(systemd_quote "$1=$2")"
 }
 
-shift_sysbox_layers_back_at_boot() {
-    # Sysbox chowns a pod's writable layer into its uid range on start and back on a stop it sees. After an unclean
-    # stop (power loss, hard reset) the layer stays shifted, and the restart-policy start at boot mounts the image
-    # layers unmapped: every image file is host uid 0, nobody inside the pod, so sudo and apt break (DAH-6503;
-    # reproduced: a hard reset always, a clean reboot never). A boot oneshot before Docker shifts such a layer back.
-    local bin unit dropin address mounts root=""
-    address=$(docker_containerd_address)
-    # Docker's effective data-root (its --data-root flag or --config-file included), as check_total_disk_for_vram reads it
-    [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ] && root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
-    # the disk the reset reads: Docker's own unit waits for a nofail data-disk mount, local-fs.target does not
-    mounts=$root
-    [ -n "$mounts" ] || mounts=$(python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1])).get("data-root") or "")' \
-        "$(host_path /etc/docker/daemon.json)" 2>/dev/null)
-    bin=$(host_path /usr/local/sbin/lium-sysbox-layer-reset)
-    unit=$(host_path /etc/systemd/system/lium-sysbox-layer-reset.service)
-    dropin=$(host_path /etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf)
-    mkdir -p "$(dirname "$bin")" "$(dirname "$unit")" "$(dirname "$dropin")" || return 1
-    cat > "$bin" <<'PY' || return 1
+layer_reset_step() {
+    # names the step an --install-layer-reset stopped at, for its one answer line
+    LAYER_RESET_FAILED_STEP=$1
+    return 1
+}
+
+layer_reset_program() {
+    # the boot reset program; also what removal leaves for a pending journal
+    cat <<'PY'
 #!/usr/bin/python3 -I
 # Lium (nvidia_docker_sysbox_setup.sh): shift back the writable layer a sysbox pod kept after an unclean stop, the way
 # sysbox's own stop does. Runs at boot before Docker; --dry-run only prints. Setuid bits and file capabilities kept.
@@ -424,7 +421,12 @@ def journal(entries):
 
 
 def restore(e):
-    os.chmod(e["p"], e["m"])
+    p = e["p"]
+    # Docker may have run since the journal was written: never follow a path a pod replaced with a link
+    if os.path.realpath(p) != p or stat.S_ISLNK(os.lstat(p).st_mode):
+        print(f"skipped ...{p[-80:]}: replaced since journaled", file=sys.stderr, flush=True)
+        return
+    os.chmod(p, e["m"])
     if e["c"]:
         os.setxattr(e["p"], "security.capability", bytes.fromhex(e["c"]), follow_symlinks=False)
 
@@ -434,6 +436,9 @@ def replay_journal():
     try:
         lines = open(JOURNAL).read().splitlines()
     except FileNotFoundError:
+        return
+    if DRY:  # a dry run writes nothing: no mode or capability restored, the journal kept
+        print(f"would restore {len(lines)} journaled entries; journal kept", flush=True)
         return
     for line in lines:
         try:
@@ -458,8 +463,8 @@ def shift_batch(paths, base):
             link = stat.S_ISLNK(st.st_mode)
             changed = 0 if link else shift_acls(path, base)
         except OSError as e:
-            # a renter's path past PATH_MAX on the host (ENAMETOOLONG) stays as it is in that pod and must not hold
-            # Docker down for every pod; any other error fails the unit, so the next boot retries the layer
+            # a renter's path past PATH_MAX on the host (ENAMETOOLONG) stays as it is in that pod and must not fail
+            # the reset for every pod; any other error fails the unit, so the next boot retries the layer
             if e.errno != errno.ENAMETOOLONG:
                 raise
             print(f"skipped ...{path[-80:]}: {e.strerror}", file=sys.stderr, flush=True)
@@ -471,7 +476,9 @@ def shift_batch(paths, base):
                 caps = None if link else xattr(path, "security.capability")
                 todo.append((path, uid, gid, link, stat.S_IMODE(st.st_mode), caps))
         n += changed
-    entries = [{"p": p, "m": m, "c": c.hex() if c else None}
+    # journaled resolved (Docker is down now), so replay's check holds for a data root behind a link and for layers
+    # outside it (containerd's image store)
+    entries = [{"p": os.path.realpath(p), "m": m, "c": c.hex() if c else None}
                for p, _, _, link, m, c in todo if not link and (c or m & (stat.S_ISUID | stat.S_ISGID))]
     if entries:
         journal(entries)
@@ -487,10 +494,80 @@ def shift_batch(paths, base):
     return n
 
 
+def started_at(d, cid):
+    # when Docker last started the container; None when unreadable (then no walk is resumed)
+    try:
+        return json.load(open(f"{d}/containers/{cid}/config.v2.json"))["State"]["StartedAt"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def resume_point(cursor, key):
+    # how far an earlier, cut-off run walked this layer: (entries done, the last of them), or (0, None) to walk it whole.
+    # Only a pod started since can change its layer (Docker is down while this runs): a new StartedAt drops the point
+    try:
+        saved = json.load(open(cursor))
+        if key["started"] and all(saved[k] == v for k, v in key.items()):
+            return saved["n"], saved["last"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return 0, None
+
+
+def save_point(cursor, key, n, last):
+    # written after its batch is done, so it never claims more than was shifted; a torn file reads as no point
+    os.makedirs(os.path.dirname(cursor), exist_ok=True)  # a batch with nothing journaled never made it
+    os.sync()  # the batch's chowns are on disk before a point that says they are done
+    tmp = cursor + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({**key, "n": n, "last": last}, f)
+    os.replace(tmp, cursor)
+
+
+def unreadable(e):
+    if e.errno != errno.ENAMETOOLONG:
+        raise e
+    print(f"skipped ...{(e.filename or '')[-80:]}: {e.strerror}", file=sys.stderr, flush=True)
+
+
+def walk(top):
+    # every entry under top, a directory before its contents. One open directory per level, read entry by entry:
+    # memory stays at the depth, however many entries a directory holds, and no recursion (os.walk before Python 3.12
+    # recursed once per level). Unchanged directories list in the same order, which resume_point relies on
+    dirs = []
+
+    def enter(path):
+        try:
+            dirs.append(os.scandir(path))
+        except OSError as e:
+            unreadable(e)
+
+    enter(top)
+    try:
+        while dirs:
+            try:
+                entry = next(dirs[-1], None)
+            except OSError as e:
+                unreadable(e)
+                entry = None
+            if entry is None:
+                dirs.pop().close()
+                continue
+            yield entry.path
+            if entry.is_dir(follow_symlinks=False):
+                enter(entry.path)
+    finally:
+        for it in dirs:
+            it.close()
+
+
 def main():
     # a running pod's layer is shifted on purpose: only act while Docker is down, before it starts any pod
     if docker_running() and not DRY:
         sys.exit("Docker is running; not touching any layer")
+    if "--replay-only" in sys.argv:
+        replay_journal()  # offline recovery of the journal --remove-layer-reset kept
+        return
     if os.path.exists(STARTED) and not DRY:
         print("Docker already ran this boot (its pods may still run under live-restore); nothing to reset", flush=True)
         return
@@ -536,48 +613,67 @@ def main():
             continue
         base = (bu, pod_base(top.st_gid, gids) or gids[0] + (bu - uids[0]))
         n = 0
-        batch = []
-
-        def unreadable(e):
-            if e.errno != errno.ENAMETOOLONG:
-                raise e
-            print(f"skipped ...{(e.filename or '')[-80:]}: {e.strerror}", file=sys.stderr, flush=True)
-
-        # one open directory per level, read entry by entry: memory stays at the depth plus one batch, however many
-        # entries a directory holds, and no recursion (os.walk before Python 3.12 recursed once per level)
-        dirs = []
-
-        def enter(path):
-            try:
-                dirs.append(os.scandir(path))
-            except OSError as e:
-                unreadable(e)
-
-        enter(upper)
-        while dirs:
-            try:
-                entry = next(dirs[-1], None)
-            except OSError as e:
-                unreadable(e)
-                entry = None
-            if entry is None:
-                dirs.pop().close()
-                continue
-            batch.append(entry.path)
-            if len(batch) >= BATCH:
-                n += shift_batch(batch, base)
-                batch = []
-            if entry.is_dir(follow_symlinks=False):
-                enter(entry.path)
+        # a walk cut off with no start of the pod since (a power loss mid-walk, or Docker not starting it) resumes where
+        # it stopped. Once Docker started the pod (after a timeout, Docker starts anyway), sysbox re-shifted its layer:
+        # the point no longer says which entries are done, so the layer is walked whole again
+        cursor = f"{os.path.dirname(JOURNAL)}/walk-{cid}.json"
+        key = {"upper": upper, "started": started_at(d, cid)}
+        skip, last = resume_point(cursor, key)
+        while True:
+            seen, batch, same = 0, [], True
+            entries = walk(upper)
+            for path in entries:
+                seen += 1
+                if seen < skip:
+                    continue  # listed only: shifted by an earlier run
+                if seen == skip:
+                    same = path == last
+                    if not same:
+                        break
+                    continue
+                batch.append(path)
+                if len(batch) >= BATCH:
+                    n += shift_batch(batch, base)
+                    batch = []
+                    if key["started"] and not DRY:
+                        save_point(cursor, key, seen, path)
+            entries.close()
+            if same and seen >= skip:
+                break
+            skip, last = 0, None  # the layer is not the one the point was saved on: walk it whole
         batch.append(upper)  # last: its owner marks the layer done, so a cut-off run is redone next boot
         n += shift_batch(batch, base)
+        if not DRY and os.path.exists(cursor):
+            os.remove(cursor)
         print(f"{'would shift' if DRY else 'shifted'} {n} entries of {cid[:12]} back from {bu}", flush=True)
 
 
 main()
 PY
-    chmod 755 "$bin" || return 1
-    cat > "$unit" <<UNIT || return 1
+}
+
+shift_sysbox_layers_back_at_boot() {
+    # Sysbox chowns a pod's writable layer into its uid range on start and back on a stop it sees. After an unclean
+    # stop (power loss, hard reset) the layer stays shifted, and the restart-policy start at boot mounts the image
+    # layers unmapped: every image file is host uid 0, nobody inside the pod, so sudo and apt break (DAH-6503;
+    # reproduced: a hard reset always, a clean reboot never). A boot oneshot before Docker shifts such a layer back.
+    local bin unit dropin address mounts root=""
+    address=$(docker_containerd_address)
+    # Docker's effective data-root (its --data-root flag or --config-file included), as check_total_disk_for_vram reads it
+    [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ] && root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+    # the disk the reset reads: Docker's own unit waits for a nofail data-disk mount, local-fs.target does not
+    mounts=$root
+    [ -n "$mounts" ] || mounts=$(python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1])).get("data-root") or "")' \
+        "$(host_path /etc/docker/daemon.json)" 2>/dev/null)
+    bin=$(host_path /usr/local/sbin/lium-sysbox-layer-reset)
+    unit=$(host_path /etc/systemd/system/lium-sysbox-layer-reset.service)
+    dropin=$(host_path /etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf)
+    mkdir -p "$(dirname "$bin")" "$(dirname "$unit")" "$(dirname "$dropin")" || layer_reset_step mkdir || return 1
+    layer_reset_program > "$bin" || layer_reset_step program || return 1
+    chmod 755 "$bin" || layer_reset_step program || return 1
+    # the version line goes in last, once the unit is enabled and Docker's drop-in is in place: a cut-off or failed
+    # install reads as an old version (no line), so the validator installs again next check
+    cat > "$unit" <<UNIT || layer_reset_step unit || return 1
 [Unit]
 Description=Lium: shift sysbox pods' layers back after an unclean stop
 After=local-fs.target sysbox.service sysbox-mgr.service containerd.service
@@ -590,6 +686,9 @@ Type=oneshot
 RemainAfterExit=yes
 # the walk holds one open directory per level of a layer (PATH_MAX allows ~2048)
 LimitNOFILE=65536
+# a oneshot has no start timeout by default: a reset that hangs must not hold Docker's start for the whole boot. A
+# reset cut off here gets its journal replayed on the next boot, and is redone there
+TimeoutStartSec=15min
 $(systemd_env LIUM_CONTAINERD_ADDRESS "$address")
 $(systemd_env LIUM_DOCKER_DATA_ROOT "$root")
 ExecStart=/usr/bin/python3 -I /usr/local/sbin/lium-sysbox-layer-reset
@@ -597,12 +696,116 @@ ExecStart=/usr/bin/python3 -I /usr/local/sbin/lium-sysbox-layer-reset
 [Install]
 WantedBy=multi-user.target
 UNIT
-    # Docker starts only after a successful reset: never a pod on a half-reset layer (the reset log names the failure)
-    printf '[Unit]\nRequires=lium-sysbox-layer-reset.service\nAfter=lium-sysbox-layer-reset.service\n[Service]\nExecStartPost=/bin/touch /run/lium-docker-started\n' \
-        > "$dropin" || return 1
+    if [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ]; then
+        systemctl is-active -q docker && touch /run/lium-docker-started  # this boot's Docker already started
+        # Docker must never depend on a unit that is not enabled: no drop-in until enable succeeded, none left after
+        # a failure (an older install's drop-in included)
+        if ! systemctl daemon-reload; then
+            layer_reset_step daemon-reload
+        elif ! systemctl enable lium-sysbox-layer-reset.service >/dev/null; then
+            layer_reset_step enable
+        fi || { rm -f "$dropin"; systemctl daemon-reload >/dev/null 2>&1; return 1; }
+    fi
+    # DAH-7052: Docker starts after the reset (After=), whether it worked or not (Wants=, not Requires=): a reset that
+    # fails or times out costs the pods it did not shift their sudo/apt until the next boot, never Docker and the
+    # executor on the whole host (the reset log names the failure)
+    if ! printf '[Unit]\nWants=lium-sysbox-layer-reset.service\nAfter=lium-sysbox-layer-reset.service\n[Service]\nExecStartPost=/bin/touch /run/lium-docker-started\n' \
+        > "$dropin"; then
+        layer_reset_step drop-in
+    elif ! sed -i "1i # lium-layer-reset-version=$LAYER_RESET_VERSION" "$unit"; then
+        layer_reset_step version-line
+    fi || { rm -f "$dropin"; [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload >/dev/null 2>&1; return 1; }
+    [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload || layer_reset_step daemon-reload
+}
+
+remove_layer_reset() {
+    # DAH-7052: the way back from shift_sysbox_layers_back_at_boot. Docker's drop-in goes first (it is what ties
+    # Docker's start to the reset), then the unit is disabled and its files removed, so the scrape reads it as not
+    # installed and the validator stops; a daemon-reload, never a Docker stop or restart, so running pods are untouched
+    local unit
+    unit=$(host_path /etc/systemd/system/lium-sysbox-layer-reset.service)
+    rm -f "$(host_path /etc/systemd/system/docker.service.d/lium-sysbox-layer-reset.conf)" || return 1
+    if [ -z "${SYSBOX_SETUP_HOST_ROOT:-}" ] && [ -e "$unit" ]; then
+        systemctl disable lium-sysbox-layer-reset.service >/dev/null 2>&1 || return 1
+    fi
+    if [ -e "$(host_path /var/lib/lium-sysbox-layer-reset/pending.jsonl)" ]; then
+        # a cut-off reset left setuid bits and capabilities only the program restores: it stays, and so does the unit
+        # file (disabled, it never runs; the scrape keeps reporting it, so the validator retries) until a --replay-only.
+        # The program is rewritten from this script: an older one (version 2 or 3) has no --replay-only
+        local bin
+        bin=$(host_path /usr/local/sbin/lium-sysbox-layer-reset)
+        layer_reset_program > "$bin" && chmod 755 "$bin" || return 1
+        [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload
+        return 3
+    fi
+    rm -f "$unit" "$(host_path /usr/local/sbin/lium-sysbox-layer-reset)" || return 1
+    [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] || systemctl daemon-reload
+}
+
+create_nvidia_device_nodes_before_docker() {
+    # A pod is created with every GPU device node it uses as an explicit --device (they keep the GPUs readable across a
+    # systemd daemon-reload). The driver makes those nodes only when something first opens a GPU, so at boot Docker's
+    # restart-policy start can come before them and fails "error gathering device information while adding custom
+    # device /dev/nvidiaN": the pod stays down until it is recreated. A boot oneshot before Docker makes them first.
+    local bin unit dropin
+    bin=$(host_path /usr/local/sbin/lium-nvidia-device-nodes)
+    unit=$(host_path /etc/systemd/system/lium-nvidia-device-nodes.service)
+    dropin=$(host_path /etc/systemd/system/docker.service.d/lium-nvidia-device-nodes.conf)
+    mkdir -p "$(dirname "$bin")" "$(dirname "$unit")" "$(dirname "$dropin")" || return 1
+    cat > "$bin" <<'SH' || return 1
+#!/bin/sh
+# Lium (nvidia_docker_sysbox_setup.sh): create the NVIDIA device nodes at boot, before Docker starts the pods that
+# use them. nvidia-modprobe only loads the modules and makes the nodes; it does not touch the GPUs.
+gpus="${LIUM_NVIDIA_GPUS_DIR:-/proc/driver/nvidia/gpus}"
+minors() {
+    for info in "$gpus"/*/information; do
+        [ -r "$info" ] && sed -n 's/^Device Minor:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$info"
+    done; }
+if command -v nvidia-modprobe >/dev/null 2>&1; then
+    nvidia-modprobe -c=255  # loads nvidia, makes /dev/nvidiactl
+    for minor in $(minors); do nvidia-modprobe -c="$minor"; done  # /dev/nvidia<minor>
+    nvidia-modprobe -u -c=0  # /dev/nvidia-uvm and /dev/nvidia-uvm-tools
+    nvidia-modprobe -m  # /dev/nvidia-modeset
+    exit 0
+fi
+# No nvidia-modprobe (Ubuntu's nvidia-utils-*-server do not ship it): load the modules and make the nodes from their
+# numbers, as nvidia-modprobe does. 195 is the driver's fixed major; 255 nvidiactl, 254 modeset; mode 0666 its default.
+dev="${LIUM_NVIDIA_DEV_DIR:-/dev}"
+mk() { [ -e "$dev/$1" ] || mknod -m 666 "$dev/$1" c "$2" "$3"; }
+modprobe nvidia || exit 0
+mk nvidiactl 195 255
+for minor in $(minors); do mk "nvidia$minor" 195 "$minor"; done
+if modprobe nvidia-uvm; then
+    uvm=$(awk '$2 == "nvidia-uvm" {print $1}' "${LIUM_NVIDIA_PROC_DEVICES:-/proc/devices}")
+    [ -n "$uvm" ] && mk nvidia-uvm "$uvm" 0 && mk nvidia-uvm-tools "$uvm" 1
+fi
+modprobe nvidia-modeset && mk nvidia-modeset 195 254
+exit 0
+SH
+    chmod 755 "$bin" || return 1
+    cat > "$unit" <<'UNIT' || return 1
+[Unit]
+Description=Lium: create the NVIDIA device nodes before Docker starts the pods
+After=systemd-modules-load.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# a hung nvidia-modprobe is killed here, so Docker (which only Wants this unit) still starts:
+# SIGKILL at the start timeout (systemd 246+), and a short stop wait bounds it on older systemd
+TimeoutStartSec=60
+TimeoutStartFailureMode=kill
+TimeoutStopSec=5
+ExecStart=/usr/local/sbin/lium-nvidia-device-nodes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    # Wants, not Requires: a node it could not make fails only the pod that needs it, never Docker itself
+    printf '[Unit]\nWants=lium-nvidia-device-nodes.service\nAfter=lium-nvidia-device-nodes.service\n' > "$dropin" || return 1
     [ -n "${SYSBOX_SETUP_HOST_ROOT:-}" ] && return 0
-    systemctl is-active -q docker && touch /run/lium-docker-started  # this boot's Docker already started
-    systemctl daemon-reload && systemctl enable lium-sysbox-layer-reset.service >/dev/null 2>&1
+    systemctl daemon-reload && systemctl enable lium-nvidia-device-nodes.service >/dev/null 2>&1
 }
 
 self_cmd() {
@@ -766,24 +969,43 @@ check_fuse3() {
 FUSERMOUNT3_PROFILE=/etc/apparmor.d/fusermount3
 FUSERMOUNT3_LOCAL=/etc/apparmor.d/local/fusermount3
 FUSERMOUNT3_RULE='mount fstype=@{fuse_types} -> /var/lib/sysboxfs/**,'
+# without it a stopped container's sysbox-fs mount stays behind and the next sysbox container start fails
+FUSERMOUNT3_UMOUNT_RULE='umount /var/lib/sysboxfs/**,'
 
-# the profile only binds when AppArmor is on: with apparmor=0 there is nothing to fix and apparmor_parser fails
+# only a profile the kernel holds in enforce mode binds. A file on disk is not enough: with apparmor=0 there is nothing to
+# fix (apparmor_parser fails), and a profile the provider unloaded (aa-disable) must not be loaded back by a reload
 fusermount3_profile_enforced() {
-    [ -f "$(host_path "$FUSERMOUNT3_PROFILE")" ] && grep -q Y "$(host_path /sys/module/apparmor/parameters/enabled)" 2>/dev/null
+    [ -f "$(host_path "$FUSERMOUNT3_PROFILE")" ] \
+        && grep -qxF 'fusermount3 (enforce)' "$(host_path /sys/kernel/security/apparmor/profiles)" 2>/dev/null
+}
+
+# the rules missing from the local profile, one per line (both are needed: a host with only the mount rule, e.g. added
+# by hand, cannot unmount sysbox-fs)
+# the local profile's active rules, one per line: AppArmor ignores everything after a '#'
+fusermount3_local_rules() {
+    sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$(host_path "$FUSERMOUNT3_LOCAL")" 2>/dev/null | grep -v '^$'
+}
+
+fusermount3_missing_sysboxfs_rules() {
+    local rule
+    for rule in "$FUSERMOUNT3_RULE" "$FUSERMOUNT3_UMOUNT_RULE"; do
+        # only the allow rule itself counts, not a line that merely contains it (e.g. "deny <rule>")
+        fusermount3_local_rules | sed 's/^allow[[:space:]]\+//' | grep -qxF "$rule" || printf '%s\n' "$rule"
+    done
 }
 
 fusermount3_needs_sysboxfs_rule() {
-    fusermount3_profile_enforced && ! grep -qF "$FUSERMOUNT3_RULE" "$(host_path "$FUSERMOUNT3_LOCAL")" 2>/dev/null
+    fusermount3_profile_enforced && [ -n "$(fusermount3_missing_sysboxfs_rules)" ]
 }
 
 check_fusermount3_apparmor() {
     if ! fusermount3_needs_sysboxfs_rule; then
-        pf_pass "fusermount3 may mount sysbox-fs under /var/lib/sysboxfs (no enforced AppArmor profile, or the rule is in $FUSERMOUNT3_LOCAL)."
+        pf_pass "fusermount3 may mount and unmount sysbox-fs under /var/lib/sysboxfs (no enforced AppArmor profile, or both rules are in $FUSERMOUNT3_LOCAL)."
         return 0
     fi
     pf_fix "The AppArmor profile $FUSERMOUNT3_PROFILE (Ubuntu 26.04) stops sysbox-fs mounting under /var/lib/sysboxfs — every sysbox container fails." \
-        "$(self_cmd)   # adds the rule below and reloads the profile" \
-        "or by hand: printf '%s\\n' '$FUSERMOUNT3_RULE' 'umount /var/lib/sysboxfs/**,' | sudo tee -a $FUSERMOUNT3_LOCAL && sudo apparmor_parser -r $FUSERMOUNT3_PROFILE"
+        "$(self_cmd)   # adds the rules below and reloads the profile" \
+        "or by hand: printf '%s\\n' '$FUSERMOUNT3_RULE' '$FUSERMOUNT3_UMOUNT_RULE' | sudo tee -a $FUSERMOUNT3_LOCAL && sudo apparmor_parser -r $FUSERMOUNT3_PROFILE"
 }
 
 # sysbox-ce 0.7.1 ships sysbox-fs (10 s) and sysbox-mgr (45 s) start timeouts and no Restart=: a slow boot leaves
@@ -804,8 +1026,8 @@ allow_sysboxfs_in_fusermount3_apparmor() {
     fusermount3_profile_enforced || return 0
     if fusermount3_needs_sysboxfs_rule; then
         mkdir -p "$(dirname "$(host_path "$FUSERMOUNT3_LOCAL")")"
-        printf '%s\n' "# lium: sysbox-fs mounts its FUSE file systems under /var/lib/sysboxfs" \
-            "$FUSERMOUNT3_RULE" 'umount /var/lib/sysboxfs/**,' >> "$(host_path "$FUSERMOUNT3_LOCAL")"
+        { echo "# lium: sysbox-fs mounts its FUSE file systems under /var/lib/sysboxfs"; fusermount3_missing_sysboxfs_rules; } \
+            >> "$(host_path "$FUSERMOUNT3_LOCAL")"
     fi
     # reload even when the rule was already on disk: an earlier run may have written it and then failed to reload
     apparmor_parser -r "$FUSERMOUNT3_PROFILE" || { fail "Could not reload $FUSERMOUNT3_PROFILE with the sysbox-fs rule."; return 1; }
@@ -1340,16 +1562,56 @@ CHECK_MODE_OPTION=""
 case "${1:-}" in
     "") ;;
     --check) CHECK_MODE_OPTION="--check" ;;
+    --install-layer-reset)
+        # DAH-6804: what the validator runs on Sysbox hosts whose layer reset is missing or old. Installs the unit and
+        # Docker's drop-in only: never runs the reset, never restarts Docker, so running pods are not touched. One
+        # result line for the validator. Without python3 the unit's ExecStart could never work, and without systemd
+        # nothing would ever run the unit (the install failed at its daemon-reload on every check), so it installs
+        # nothing there.
+        if [ "$(id -u)" != 0 ]; then echo "layer_reset_skipped not_root"
+        elif [ ! -x /usr/bin/python3 ]; then echo "layer_reset_skipped no_python3"
+        elif ! command -v sysbox-runc >/dev/null 2>&1; then echo "layer_reset_skipped no_sysbox"
+        elif ! command -v systemctl >/dev/null 2>&1; then echo "layer_reset_skipped no_systemd"
+        else
+            # the failing step and the last line it wrote to stderr: one line, printable, bounded
+            err=$(mktemp) || { echo "layer_reset_failed install mktemp"; exit 0; }
+            LAYER_RESET_FAILED_STEP=""
+            if shift_sysbox_layers_back_at_boot >/dev/null 2>"$err"; then echo "layer_reset_installed $LAYER_RESET_VERSION"
+            else
+                why=$(grep -v '^[[:space:]]*$' "$err" | tail -n 1 | tr -d '\n' | tr -c '[:print:]' ' ' | cut -c1-120)
+                echo "layer_reset_failed ${LAYER_RESET_FAILED_STEP:-install} $why"
+            fi
+            rm -f "$err"
+        fi
+        exit 0
+        ;;
+    --remove-layer-reset)
+        # DAH-7052: what the validator runs on hosts with the layer reset when its rollout is set to remove. One result
+        # line, like --install-layer-reset; never stops or restarts Docker, never runs the reset.
+        if [ "$(id -u)" != 0 ]; then echo "layer_reset_skipped not_root"
+        else
+            # `|| rc=$?`: under `set -e` a bare failing call would end the script before it answers
+            rc=0; remove_layer_reset >/dev/null 2>&1 || rc=$?
+            case $rc in
+                0) echo "layer_reset_removed" ;;
+                3) echo "layer_reset_failed recovery_needed" ;;
+                *) echo "layer_reset_failed remove" ;;
+            esac
+        fi
+        exit 0
+        ;;
     -h|--help)
-        echo "Usage: sudo bash nvidia_docker_sysbox_setup.sh [--check]"
+        echo "Usage: sudo bash nvidia_docker_sysbox_setup.sh [--check | --install-layer-reset | --remove-layer-reset]"
         echo "  (no option)  preflight the host, then install sysbox + NVIDIA container toolkit, configure Docker, verify;"
         echo "               a FIX on root, architecture, kernel or Docker stops the install, any other FIX is printed and the install goes on;"
         echo "               then sets up the vloopback volume plugin and mounts a test volume into a sysbox container (exit 1 if it fails)"
         echo "  --check      preflight only: host requirements and what this script installs, PASS/FIX per line, exit 1 on any FIX"
+        echo "  --install-layer-reset  only (re)install the boot-time layer reset unit; runs no reset, restarts nothing"
+        echo "  --remove-layer-reset   only remove the boot-time layer reset unit and Docker's drop-in; restarts nothing"
         echo "Env: SYSBOX_SKIP_KERNEL_CHECK=1, EXECUTOR_PORT, SSH_PORT (see the header of this script)"
         exit 0
         ;;
-    *)  fail "Unknown option: $1 (use --check or --help)"; exit 2 ;;
+    *)  fail "Unknown option: $1 (use --check, --install-layer-reset, --remove-layer-reset or --help)"; exit 2 ;;
 esac
 
 # ── 1. Pre-flight ────────────────────────────────────────
@@ -1394,6 +1656,14 @@ keep_needrestart_off_the_container_runtime && ok "apt (needrestart) never restar
 
 shift_sysbox_layers_back_at_boot && ok "After an unclean stop, each pod's files are shifted back at boot before Docker starts it." \
     || warn "Could not install lium-sysbox-layer-reset.service; after a power loss rented pods may lose sudo and apt."
+
+create_nvidia_device_nodes_before_docker && ok "At boot the NVIDIA device nodes are made before Docker starts the pods." \
+    || warn "Could not install lium-nvidia-device-nodes.service; after a reboot a pod may fail to start (missing /dev/nvidiaN)."
+
+# before "Already working?" and its active-rental and image exits: a host whose profile already exists may hold a
+# hand-added mount-only rule. Only appends missing rules and reloads the profile, so it is safe under rentals; the
+# call after fuse3 is installed covers a profile that appears only then.
+allow_sysboxfs_in_fusermount3_apparmor || exit 1
 
 # ── 2. Already working? ─────────────────────────────────
 

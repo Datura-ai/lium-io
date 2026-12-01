@@ -45,6 +45,9 @@ GPU_MODEL_RATES = {
     "NVIDIA GeForce RTX 4090 48GB": 0.0,
     "NVIDIA GeForce RTX 4080 32GB": 0.0,
     "NVIDIA GeForce RTX 4080 SUPER 32GB": 0.0,
+    "NVIDIA GeForce RTX 4090 D 48GB": 0.0,
+    "NVIDIA GeForce RTX 3080 20GB": 0.0,
+    "NVIDIA GeForce RTX 2080 Ti 22GB": 0.0,
     # "NVIDIA RTX 4000 Ada Generation": 0.005,
     "NVIDIA RTX PRO 2000 Blackwell": 0.0,
     "NVIDIA RTX PRO 4000 Blackwell": 0.0,
@@ -374,6 +377,9 @@ ENGY_CACHE_MIN_FREE_BESIDE_GB = 2000
 # by file, but what is still missing is charged like a download.
 ENGY_CACHE_COMPLETE_SHARE = 0.98
 FILLER_CONTAINER_GRACE_MINUTES = 15
+# DAH-7071: a filler_ container created this long before the cycle's rented list was read, and absent
+# from it, is no live run: the backend writes the run row before it creates the container.
+FILLER_LIST_READ_MARGIN_MINUTES = 2
 # DAH-2757: how long after a rental closes a BROKEN pod's container still counts as ours. The
 # container lives until the sweep above collects it, so the bound follows that grace with one cycle
 # of margin. It must stay SHORT: the pod row itself survives 24 h, and an exemption that long would
@@ -508,6 +514,9 @@ TDX_WHITELIST = {
             # DAH-6549 — the same runner digest with pre_launch_script.sh keeping the guest's own rsync (the
             # sysbox installer's static rsync crashed in __libc_early_init). Version 8.
             "24ddd0868ee11bb38981420c157f00013651491002333c7f90d0ffc30d56377e": 8,
+            # The same runner digest with pre_launch_script.sh stopping the boot when the sysbox install or its
+            # sysbox-runc + --gpus test run fails, the installer pulled only when not cached. Version 9.
+            "fa664c7e89ef0dbbf313673b9bb18c642bf404ec0bf6c97d7210d24575f53ebc": 9,
             # Version 3 (ab4d1433…, July runner sha256:f85b948b…) is gone and its number burned:
             # that runner bakes the STAGING validator hotkey via config_override.py and answers every
             # prod validator with 401. Removed, not demoted: TDX_MINIMUM_COMPOSE_VERSION defaults to 0.
