@@ -173,7 +173,7 @@ tries=0
 until docker compose exec -T executor sh -c 'curl -fsS --max-time 5 "http://127.0.0.1:$INTERNAL_PORT/version"' >/dev/null 2>&1; do
     tries=$((tries + 1))
     if [ "$tries" -ge "${RUNNER_READY_MAX_TRIES:-36}" ]; then
-        echo "The executor API did not answer yet; the monitor restarts it if it stays down."
+        echo "The executor API did not answer yet; the monitor restarts it only if it hangs after it has answered."
         break
     fi
     sleep 5

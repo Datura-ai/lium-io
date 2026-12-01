@@ -11,7 +11,7 @@ import aiohttp
 
 from core.utils import _m, get_extra_info
 from services.executor_connectivity.models import PortPair
-from services.node_host import public_host_connector
+from services.node_host import node_session
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ class ProbeEngine:
 
     def __init__(self, max_sockets: int | None = None):
         self._max_sockets = max_sockets
-        self._session: aiohttp.ClientSession | None = None
+        self._session: aiohttp.ClientSession | None = None  # type only  # noqa: TID251
         # a probe waits here before it opens its socket, and the probe budget (per connect and per read) starts only
         # after that, so waiting never fails a port
         self._sockets: asyncio.Semaphore | None = None
@@ -77,8 +77,8 @@ class ProbeEngine:
             # the bound is the semaphore in `probe`, taken before the probe budget starts; a connector limit would
             # start the budget while the probe waits for a socket.
             # No cookie jar: a node's Set-Cookie would be kept for the life of the process
-            self._session = aiohttp.ClientSession(
-                connector=public_host_connector(limit=0, force_close=True), cookie_jar=aiohttp.DummyCookieJar()
+            self._session = node_session(
+                connector_kwargs={"limit": 0, "force_close": True}, cookie_jar=aiohttp.DummyCookieJar()
             )
         url = f"http://{host}:{port.external}/"
         expected = f"{token}:{port.internal}"

@@ -777,6 +777,7 @@ _FRESH_PAY_FIELDS = (
     "is_provider_email_held",
     "provider_discord_connected",
     "is_new_rentals_paused",
+    "is_filler_low_output",
     "default_job_owner",
     "has_lium_filler",
 )

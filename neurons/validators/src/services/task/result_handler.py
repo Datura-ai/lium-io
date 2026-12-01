@@ -178,6 +178,7 @@ class ResultHandler:
             context.state.rented_data
             and executor_info.uuid in context.state.rented_data.new_rentals_paused_executor_ids
         )
+        is_filler_low_output = self._is_filler_low_output(context, executor_info)
         is_in_maintenance = bool(
             context.state.rented_data
             and executor_info.uuid in context.state.rented_data.maintenance_executor_ids
@@ -290,6 +291,7 @@ class ResultHandler:
             is_spot=is_spot,
             is_on_spot_pay_list=is_on_spot_pay_list,
             is_new_rentals_paused=is_new_rentals_paused,
+            is_filler_low_output=is_filler_low_output,
             is_in_maintenance=is_in_maintenance,
             is_provider_banned=context.is_provider_banned,
             provider_discord_connected=provider_discord_connected,
@@ -308,6 +310,7 @@ class ResultHandler:
             pod_states=list(context.state.pod_states) or None,
             host_runtime_fault=context.state.host_runtime_fault,
             rented_pod_faults=context.state.rented_pod_faults,
+            rental_held_failures=list(context.state.rental_held_failures),
             idle_checks_passed=list(dict.fromkeys(context.idle_checks_passed)),
         )
 
@@ -374,6 +377,18 @@ class ResultHandler:
             return None
         created_dates = [p.created_at for p in rented_executor.pods if p.created_at]
         return max(created_dates) if created_dates else None
+
+    @staticmethod
+    def _is_filler_low_output(context: Context, executor_info: ExecutorSSHInfo) -> bool:
+        """The backend reports a problem on one of the node's filler entries (DAH-7419).
+
+        Only the exact value the validator acts on counts; another, a null or a missing error_type changes nothing.
+        """
+        rented_data = context.state.rented_data
+        if not rented_data:
+            return False
+        fillers = rented_data.fillers_by_executor.get(str(executor_info.uuid), [])
+        return any(filler.error_type == "low_output" for filler in fillers)
 
     @staticmethod
     def _get_provider_discord_connected(context: Context) -> bool:
