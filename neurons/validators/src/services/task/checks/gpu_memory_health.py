@@ -281,7 +281,8 @@ def card_fault_uuids(report: dict[str, Any]) -> list[str] | None:
 
 
 def reset_required_warnings(report: dict[str, Any]) -> list[Any]:
-    warnings = _cap(report.get("warnings")) if report.get("status") == "ok" else None
+    # a flagged read still carries the other cards' warnings: a reset-required card keeps its run beside a flagged one
+    warnings = _cap(report.get("warnings")) if report.get("status") in ("ok", "flagged") else None
     return [w for w in warnings if " NVML recovery action " in str(w)] if isinstance(warnings, list) else []
 
 

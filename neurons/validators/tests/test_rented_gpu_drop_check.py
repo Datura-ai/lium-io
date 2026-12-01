@@ -279,6 +279,26 @@ async def test_the_reset_streak_is_counted_per_card(context_factory):
 
 
 @pytest.mark.asyncio
+async def test_a_reset_required_card_stays_reported_when_another_card_is_flagged(context_factory):
+    # review on lio#2548 at e34f081: a flagged read still carries the warnings of the other cards
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    flagged = [f"gpu 5 ({UUIDS[5]}): 1 uncorrected ECC error(s) since the driver loaded"]
+    for report in [_report("ok", flags=[], warnings=RESET_WARNINGS, nvml=NVML_CLEAN)] * 3 + [
+        _report("flagged", flags=flagged, warnings=RESET_WARNINGS, nvml=NVML_CLEAN)
+    ]:
+        ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(update={"runner": FakeRunner(report)})
+        result = await RentedGpuDropCheck().run(ctx)
+        await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    assert gpu_memory_health._reset_required_streak[(ctx.miner_hotkey, ctx.executor.uuid)] == {UUIDS[3]: 4}
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
 async def test_an_unread_recovery_action_neither_recovers_nor_ends_the_reset_run(context_factory):
     # review on lio#2548: NVML could not read the card's recovery action, so the read proves nothing either way
     from neurons.validators.src.services.task.checks import gpu_memory_health
