@@ -3550,7 +3550,8 @@ NO_TASK_TIME_REASONS = (RentalVerificationMessages.NO_TASK_TIME.reason, VerifyXM
 # results the cycle's snapshot cannot score, held for the cycle-end rented read: a budget stop (above), or a node the
 # backend found rented after the snapshot listed it idle (its GPU count and pool come from that read, never the snapshot)
 # a rental that started after the cycle-start snapshot: one the backend found during the check, or a renter's create
-# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it
+# the run stopped for (DAH-5750). The cycle saw the rental state change, so its kept result never stands in for it,
+# but for an idle pass before a create stop (DAH-7343, executor_rollout.rental_state_unchanged)
 RENTED_AFTER_START_REASONS = (
     RentalVerificationMessages.RENTED_SINCE_THE_SNAPSHOT.reason,
     TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason,

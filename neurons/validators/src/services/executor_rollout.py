@@ -792,6 +792,10 @@ def rental_pod_ids(rental: RentedExecutor | None) -> frozenset[str] | None:
     return frozenset(str(pod.pod_id) for pod in rental.pods)
 
 
+def _stopped_for_a_renters_create(held: JobResult) -> bool:
+    return held.failure_reason_code == TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason
+
+
 def rental_state_unchanged(
     held: JobResult,
     previous: JobResult | None,
@@ -803,10 +807,14 @@ def rental_state_unchanged(
     no rental, or the same rental pod ids holding the same known GPU count. A cycle that itself saw the node rented
     after its start (RENTED_AFTER_START_REASONS: found during the check, or a renter's create it stopped for) saw a
     change. Anything else is withheld: never scored or paid.
+    DAH-7343, the one exception: a run stopped for a renter's create on a node the snapshot has idle is scored as the
+    snapshot scores every other node, idle for the whole cycle, so the idle pass of the cycle before stands in.
     `rental_at_start` / `rental_at_end` are the node's own rentals (rental_owned_by), None for none."""
-    if held.failure_reason_code in RENTED_AFTER_START_REASONS:
-        return False
     if previous is None or previous.rental_pod_ids is None:
+        return False
+    if _stopped_for_a_renters_create(held):
+        return rental_at_start is None and not previous.is_rented and not previous.rental_pod_ids
+    if held.failure_reason_code in RENTED_AFTER_START_REASONS:
         return False
     at_start, at_end = rental_pod_ids(rental_at_start), rental_pod_ids(rental_at_end)
     if at_start is None or at_end is None or not at_start == at_end == frozenset(previous.rental_pod_ids):
@@ -839,7 +847,8 @@ async def carry_renter_gpu_reset_results(
     dropped, and so is one a cycle saw rented after its start even when a read is missing: the rental state it was
     scored with is gone. A held result not carried is taken out by
     `withhold_renter_gpu_reset_verdicts`. The GPU-reset and power-tier holds carry a rented node only; a no-task-time
-    hold carries a rented or an idle node once (`_spend_kept_result`, `_take_idle_pass`). A kept result is eligible
+    hold carries a rented or an idle node once (`_spend_kept_result`, `_take_idle_pass`), and a run stopped for a
+    renter's create carries an idle pass once, as idle (DAH-7343). A kept result is eligible
     only while every cycle since it was scored vouched for it (`_last_scored_result`, `_take_idle_pass`).
     `rented_executor_ids` is kept for the caller's signature.
     """
@@ -881,8 +890,9 @@ async def carry_renter_gpu_reset_results(
                     await _spend_kept_result(redis_service, miner_hotkey, held)
                 continue
             no_task_time = held.failure_reason_code in NO_TASK_TIME_REASONS
-            rented_now = rental_at_end is not None
-            if not no_task_time and not rented_now:
+            idle_for_the_cycle = _stopped_for_a_renters_create(held)
+            rented_now = rental_at_end is not None and not idle_for_the_cycle
+            if not no_task_time and not idle_for_the_cycle and not rented_now:
                 continue
             rented_gpu_count = rental_gpu_count(rental_at_end) if rented_now else 0
             if no_task_time and in_redis and not await _spend_kept_result(redis_service, miner_hotkey, held):
@@ -911,6 +921,8 @@ async def carry_renter_gpu_reset_results(
                 _m(
                     "Score carried: the task had no time left for a check, the last scored result stands"
                     if no_task_time
+                    else "Score carried: the run stopped for a renter's create, the last idle pass stands"
+                    if idle_for_the_cycle
                     else "Score carried: the renter is resetting the node's GPUs, the last scored result stands",
                     extra={
                         "miner_hotkey": miner_hotkey,
