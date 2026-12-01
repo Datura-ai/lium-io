@@ -53,6 +53,9 @@ FLEET_MIN_READINGS = 20
 # a slow reading is confirmed by a second one this soon, not one interval later
 RETRY_SECONDS = 30 * 60
 READINGS_BEFORE_VERDICT = 2
+# an upload the endpoint answers with an HTTP error (a Cloudflare 429) is the endpoint's: it holds a standing failure
+# for at most this many readings in a row, then the downloads decide (DAH-6887)
+UPLOAD_HTTP_ERROR_READINGS_HELD = 3
 MARKER = "lium_dl"
 _REDIS_PREFIX = "container_download_speed"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
@@ -281,6 +284,7 @@ class _State:
     failing_readings_on_rentals_network: int = 0
     # (best endpoint Mbps, taken at) of the last MEDIAN_OF readings that measured an endpoint; oldest first
     recent_best: list[tuple[float, float]] = field(default_factory=list)
+    upload_http_errors_in_a_row: int = 0
 
     def next_due_at(self) -> float:
         if self.failures_in_a_row > 0:
@@ -298,6 +302,7 @@ class _State:
                 measured=bool(data.get("measured")),
                 failing_readings_on_rentals_network=int(data.get("failing_readings_on_rentals_network", 0)),
                 recent_best=[(float(mbps), float(at)) for mbps, at in data.get("recent_best") or []],
+                upload_http_errors_in_a_row=int(data.get("upload_http_errors_in_a_row", 0)),
             )
         except (TypeError, ValueError, KeyError, AttributeError):
             return None
@@ -361,6 +366,11 @@ class ContainerDownloadSpeedCheck:
         readings = await self._measure(ctx)
         judgement = await self._judge(ctx, readings)
         failing, no_verdict = judgement.is_failing, judgement.has_no_verdict
+        unmeasured = [r for r in readings if r.mbps is None]
+        upload_refused = no_verdict and all(r.endpoint in _UPLOAD_NAMES and r.error == "http_error" for r in unmeasured)
+        upload_http_errors = state.upload_http_errors_in_a_row + 1 if upload_refused else 0
+        if upload_http_errors > UPLOAD_HTTP_ERROR_READINGS_HELD:
+            no_verdict = False
         on_rentals = all(r.network == RENTAL_NETWORK_NAME for r in readings)
         if failing:
             failures = state.failures_in_a_row + 1
@@ -382,6 +392,7 @@ class ContainerDownloadSpeedCheck:
             measured=not no_verdict,
             failing_readings_on_rentals_network=failing_on_rentals,
             recent_best=recent_best,
+            upload_http_errors_in_a_row=upload_http_errors,
         )
         logger.info(
             _m(
@@ -396,6 +407,7 @@ class ContainerDownloadSpeedCheck:
                         "no_verdict": no_verdict,
                         "would_fail": [r.endpoint for r in judgement.would_fail],
                         "failures_in_a_row": failures,
+                        "upload_http_errors_in_a_row": upload_http_errors,
                     }
                 ),
             )
@@ -498,6 +510,7 @@ class ContainerDownloadSpeedCheck:
             "measured": state.measured,
             "failing_readings_on_rentals_network": state.failing_readings_on_rentals_network,
             "recent_best": state.recent_best,
+            "upload_http_errors_in_a_row": state.upload_http_errors_in_a_row,
         }
         try:
             await ctx.services.redis.set(key, json.dumps(payload), ex=_REDIS_TTL_SECONDS)
