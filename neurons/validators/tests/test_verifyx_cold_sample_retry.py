@@ -5,7 +5,10 @@ better one."""
 import asyncio
 import dataclasses
 import os
+import shutil
+import signal
 import stat
+import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -33,6 +36,7 @@ from neurons.validators.src.services.verifyx_validation_service import (
 )
 from protocol.vc_protocol.compute_requests import NetworkEMA, RentedExecutorsResponse
 
+from services import executor_payload
 from tests.helpers import FakeRedis, build_context_config, build_services, build_state
 from tests.test_verifyx_check import MockVerifyXResponse
 
@@ -346,16 +350,18 @@ class _LocalShell:
         return SimpleNamespace(stdout=out.decode(), stderr=err.decode(), exit_status=proc.returncode)
 
 
-def _fake_python(tmp_path, body: str):
+def _fake_python(tmp_path, body: str, monkeypatch):
+    # the interpreter the validator names (services.executor_payload), never the executor's python_path
     path = tmp_path / "python"
     path.write_text(f"#!/bin/sh\n{body}\n")
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setattr(executor_payload, "EXECUTOR_PYTHON", str(path))
     return SimpleNamespace(python_path=str(path), root_dir=str(tmp_path / "app"))
 
 
 @pytest.mark.asyncio
-async def test_a_retry_run_cleans_its_scratch_dir_and_keeps_its_exit_status(tmp_path):
-    executor = _fake_python(tmp_path, "touch temp_1.dat; echo answer; exit 3")
+async def test_a_retry_run_cleans_its_scratch_dir_and_keeps_its_exit_status(tmp_path, monkeypatch):
+    executor = _fake_python(tmp_path, "touch temp_1.dat; echo answer; exit 3", monkeypatch)
     service = VerifyXValidationService()
     command = service._verifyx_command(executor, SimpleNamespace(seed=1, cipher_text="c"), "lib", ".vx-run")
 
@@ -379,7 +385,7 @@ def _timeout_without_k(tmp_path, monkeypatch):
 async def test_a_retry_run_does_not_start_on_a_host_whose_timeout_lacks_k(tmp_path, monkeypatch):
     # without a remote deadline a run whose cleanup failed could outlive every reap
     _timeout_without_k(tmp_path, monkeypatch)
-    executor = _fake_python(tmp_path, f"touch {tmp_path}/started")
+    executor = _fake_python(tmp_path, f"touch {tmp_path}/started", monkeypatch)
     service = VerifyXValidationService()
     command = service._verifyx_command(executor, SimpleNamespace(seed=1, cipher_text="c"), "lib", ".vx-run")
 
@@ -391,9 +397,9 @@ async def test_a_retry_run_does_not_start_on_a_host_whose_timeout_lacks_k(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_killing_a_cut_off_retry_during_the_disk_test_spares_other_processes(tmp_path):
+async def test_killing_a_cut_off_retry_during_the_disk_test_spares_other_processes(tmp_path, monkeypatch):
     # the disk test writes ./temp_<ts>.dat and removes it only when it finishes; SIGKILL skips that
-    executor = _fake_python(tmp_path, "touch temp_1.dat; exec sleep 60")
+    executor = _fake_python(tmp_path, "touch temp_1.dat; exec sleep 60", monkeypatch)
     service = VerifyXValidationService()
     shell = _LocalShell(tmp_path)
     # the same command line in another container (the executor shares the host PID namespace)
@@ -416,6 +422,94 @@ async def test_killing_a_cut_off_retry_during_the_disk_test_spares_other_process
     assert decoy.returncode is None
     decoy.kill()
     await decoy.wait()
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_that_lands_before_the_run_recorded_its_pid_still_stops_the_run(tmp_path, monkeypatch):
+    # the cut can land while the wrapper is still installing: the cleanup finds no pid, removes the dir and reports
+    # the run gone, so the run that starts next must stop itself
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "base64"  # holds the install's last write until the cleanup has run
+    stub.write_text(
+        f"#!/bin/sh\n[ \"$1\" = -d ] && {{ touch {tmp_path}/installing; "
+        f"while [ ! -e {tmp_path}/go ]; do sleep 0.02; done; }}\nexec {shutil.which('base64')} \"$@\"\n"
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    executor = _fake_python(tmp_path, f"echo $$ > {tmp_path}/started; exec sleep 60", monkeypatch)
+    service = VerifyXValidationService()
+    shell = _LocalShell(tmp_path)
+    command = service._verifyx_command(executor, SimpleNamespace(seed=1, cipher_text="c"), "lib", ".vx-run")
+    run = asyncio.create_task(service._run_ssh_command(shell, command))
+    for _ in range(200):
+        if (tmp_path / "installing").exists():
+            break
+        await asyncio.sleep(0.05)
+    else:
+        pytest.fail("the run never reached its install")
+
+    assert await service.kill_remote_verifyx(shell, ".vx-run", {}) is True
+    (tmp_path / "go").touch()
+
+    capture = await asyncio.wait_for(run, 10)
+    assert capture.exit_status == 137
+    assert not (tmp_path / ".vx-run").exists()
+    if (tmp_path / "started").exists():
+        with pytest.raises(ProcessLookupError):
+            os.kill(int((tmp_path / "started").read_text()), 0)
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_cannot_record_its_pid_stops_even_if_its_group_appears_between_the_two_signals(
+    tmp_path, monkeypatch
+):
+    # the record fails (a full disk after the install) before the watchdog made its process group: a group signal
+    # first misses, the watchdog then makes the group and starts the run, and a leader-only signal would leave the run
+    # going without its deadline. The leader goes first, so it never gets to start one.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "base64"  # the install runs in the run's dir: its pid record cannot be written there
+    stub.write_text(f"#!/bin/sh\n[ \"$1\" = -d ] && mkdir -p pid.new\nexec {shutil.which('base64')} \"$@\"\n")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    child = tmp_path / "child"
+    watchdog = (
+        "import os, subprocess; os.setpgid(0, 0); "
+        "p = subprocess.Popen(['sleep', '60'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+        "stderr=subprocess.DEVNULL); "
+        f"open({str(child)!r}, 'w').write(str(p.pid)); p.wait()"
+    )
+    # stands in for the watchdog: it makes its group and starts the run only once `go` exists
+    executor = _fake_python(
+        tmp_path,
+        f"while [ ! -e {tmp_path}/go ]; do sleep 0.02; done; exec {sys.executable} -c \"{watchdog}\"",
+        monkeypatch,
+    )
+    # the shell's kill, with the group made and the run started between its two signals
+    between = (
+        "kill() { shift; n=0; for a in \"$@\"; do "
+        f"if [ $n = 1 ]; then touch {tmp_path}/go; i=0; "
+        f"while [ ! -e {child} ] && [ $i -lt 50 ]; do sleep 0.02; i=$((i+1)); done; fi; "
+        "n=1; command kill -KILL $a; done; }; "
+    )
+    service = VerifyXValidationService()
+    command = service._verifyx_command(
+        executor, SimpleNamespace(seed=1, cipher_text="c"), "lib", ".vx-run", python_watchdog=True
+    )
+
+    capture = await asyncio.wait_for(service._run_ssh_command(_LocalShell(tmp_path), between + command), 10)
+
+    assert capture.exit_status == 137
+    if child.exists():
+        pid = int(child.read_text())
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            os.kill(pid, signal.SIGKILL)
+            pytest.fail("the run kept going without its watchdog")
 
 
 class _StalledChannelShell:
@@ -478,7 +572,7 @@ async def test_a_cut_off_retry_whose_cleanup_timed_out_is_reaped_on_the_next_run
     monkeypatch.setattr(verifyx_check, "task_seconds_left", lambda ctx: 900.0)
     monkeypatch.setattr(verifyx_check, "VERIFYX_COMMAND_TIMEOUT_SECONDS", 1.0)
     monkeypatch.setattr(verifyx_validation_service, "VERIFYX_KILL_TIMEOUT_SECONDS", 0.2)
-    executor = _fake_python(tmp_path, "touch temp_1.dat; exec sleep 60")
+    executor = _fake_python(tmp_path, "touch temp_1.dat; exec sleep 60", monkeypatch)
     service = _HungRetryService(executor, _probe(88.0), _probe(900.0))
     shell = _FlakyCleanupShell(tmp_path)
     ctx = context_factory(
@@ -491,6 +585,11 @@ async def test_a_cut_off_retry_whose_cleanup_timed_out_is_reaped_on_the_next_run
 
     assert result.event.what_we_saw["cold_sample_retry"]["timed_out"] is True
     run_dir = tmp_path / service.run_dirs[0]
+    # the 1 s cut can land before a loaded host got the run to its disk test; it gets there, as nothing kills it
+    for _ in range(200):
+        if (run_dir / "pid").exists() and (run_dir / "temp_1.dat").exists():
+            break
+        await asyncio.sleep(0.05)
     pid = int((run_dir / "pid").read_text())
     os.kill(pid, 0)  # the cut-off run lives on: its cleanup never reached the node
     assert (run_dir / "temp_1.dat").exists()
@@ -520,7 +619,7 @@ async def test_no_timeout_k_with_failed_cleanup_and_pruning_leaves_no_forgotten_
     monkeypatch.setattr(verifyx_check, "task_seconds_left", lambda ctx: 900.0)
     monkeypatch.setattr(verifyx_validation_service, "VERIFYX_KILL_TIMEOUT_SECONDS", 0.2)
     _timeout_without_k(tmp_path, monkeypatch)
-    executor = _fake_python(tmp_path, f"touch {tmp_path}/started; exec sleep 60")
+    executor = _fake_python(tmp_path, f"touch {tmp_path}/started; exec sleep 60", monkeypatch)
     service = _HungRetryService(executor, _probe(88.0))
     ctx = context_factory(
         services=build_services(verifyx=service, shell=_FlakyCleanupShell(tmp_path)),
