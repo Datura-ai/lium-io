@@ -26,11 +26,13 @@ class _Response:
 class _Session:
     def __init__(self):
         self.accepts: list[str] = []
+        self.urls: list[str] = []
 
     def get(self, url, params=None):
         return _Response(payload={"token": "t"})
 
     def head(self, url, headers=None):
+        self.urls.append(url)
         self.accepts.append(headers["Accept"])
         return _Response(headers={"Docker-Content-Digest": "sha256:" + "a" * 64})
 
@@ -51,10 +53,15 @@ async def test_template_digests_keep_the_docker_types_only():
 
 
 @pytest.mark.asyncio
-async def test_the_executor_image_digest_accepts_an_oci_index(monkeypatch):
+@pytest.mark.parametrize(
+    ("ref", "repository"),
+    [("daturaai/compute-subnet-executor:latest", "daturaai/compute-subnet-executor"), ("nginx:latest", "library/nginx")],
+)
+async def test_the_executor_image_digest_accepts_an_oci_index(monkeypatch, ref, repository):
     session = _Session()
     monkeypatch.setattr(module.aiohttp, "ClientSession", lambda **kwargs: session)
-    monkeypatch.setattr(module.settings, "EXECUTOR_IMAGE_REF", "daturaai/compute-subnet-executor:latest")
+    monkeypatch.setattr(module.settings, "EXECUTOR_IMAGE_REF", ref)
     assert await module.fetch_executor_image_digest() == "sha256:" + "a" * 64
+    assert session.urls == [f"https://registry-1.docker.io/v2/{repository}/manifests/latest"]
     assert session.accepts[0].startswith(OCI_INDEX)
     assert "application/vnd.docker.distribution.manifest.v2+json" in session.accepts[0]
