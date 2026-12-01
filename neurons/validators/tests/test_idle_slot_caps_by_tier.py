@@ -198,7 +198,7 @@ CMP_170HX = "NVIDIA CMP 170HX"
 
 @pytest.mark.parametrize(
     ("gpu_model", "base_model"),
-    [(CMP_170HX, "CMP 170HX"), (RTX_6000_ADA, "RTX 6000 Ada Generation"), (A100, "A100")],
+    [(RTX_6000_ADA, "RTX 6000 Ada Generation"), (A100, "A100")],
 )
 @pytest.mark.asyncio
 async def test_five_idle_8_card_nodes_share_the_pay_of_four_chassis(gpu_model: str, base_model: str):
@@ -214,3 +214,22 @@ async def test_five_idle_8_card_nodes_share_the_pay_of_four_chassis(gpu_model: s
         result = jobs[f"miner_{i}"][0]
         assert result.max_cap == 32
         assert result.effective_rate == pytest.approx(result.hourly_rate * 32 / 40)
+
+
+@pytest.mark.asyncio
+async def test_idle_cmp_170hx_nodes_share_one_slot_per_bucket():
+    """CMP 170HX pays one 8-card chassis and one single card (DAH-7495); more idle nodes share that pay."""
+    jobs = {f"miner_8x_{i}": [_make_pcc_job(f"cmp-8x-{i}", CMP_170HX, 8)] for i in range(2)}
+    jobs.update({f"miner_1x_{i}": [_make_pcc_job(f"cmp-1x-{i}", CMP_170HX, 1)] for i in range(3)})
+
+    incentive = await _run_with_production_config(jobs)
+
+    assert MAX_UNRENTED_GPUS_BY_TYPE["CMP 170HX"] == {1: 1, 8: 8}
+    assert incentive.cap_multiplier_by_bucket[("CMP 170HX", 8)] == pytest.approx(8 / 16)
+    assert incentive.cap_multiplier_by_bucket[("CMP 170HX", 1)] == pytest.approx(1 / 3)
+    for i in range(2):
+        result = jobs[f"miner_8x_{i}"][0]
+        assert result.effective_rate == pytest.approx(result.hourly_rate / 2)
+    for i in range(3):
+        result = jobs[f"miner_1x_{i}"][0]
+        assert result.effective_rate == pytest.approx(result.hourly_rate / 3)
