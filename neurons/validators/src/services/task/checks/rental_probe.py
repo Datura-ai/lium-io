@@ -23,7 +23,7 @@ from payload_models.payloads import (
 )
 
 from core.config import settings
-from core.nvidia_driver import driver_below_minimum
+from core.nvidia_driver import driver_below_minimum, parse_driver_version
 from core.utils import _m, get_extra_info
 from services.container_cleanup import retained_volume_pod_ids
 from services.nvidia_devices import PROC_GPU_INFO_CMD, _parse_uuid_minor_csv
@@ -892,9 +892,22 @@ async def _default_renter_image(ctx: Context) -> RenterImageLookup:
         return RenterImageLookup(None)
     if images is None:
         return RenterImageLookup(None)  # the client answers None on any error or non-200: not an answer of none
+    key = (gpu_model, driver_version)
     if not images:
-        return RenterImageLookup(None, none_listed=True)
+        # the backend also answers [] on its own failure and for a driver it cannot read (review of lio#2515): it is
+        # "none listed" only for a driver we can read, answered [] since at least _EMPTY_ANSWER_CONFIRM_SECONDS
+        first_empty = _FIRST_EMPTY_ANSWER.setdefault(key, time.time())
+        confirmed = time.time() - first_empty >= _EMPTY_ANSWER_CONFIRM_SECONDS
+        return RenterImageLookup(None, none_listed=confirmed and parse_driver_version(driver_version) is not None)
+    _FIRST_EMPTY_ANSWER.pop(key, None)
     return RenterImageLookup(images[0].image_ref)
+
+
+# (GPU model, driver) -> when the backend first answered [] for it with no image since. In-process: after a restart a
+# revoked node with no listed image is held for one more confirm window.
+_FIRST_EMPTY_ANSWER: dict[tuple[str, str], float] = {}
+# one failed read never releases a hold; still far shorter than the RENTAL_PROBE_INTERVAL_HOURS between probes
+_EMPTY_ANSWER_CONFIRM_SECONDS = 600
 
 
 async def _image_present_on_host(ctx: Context, image_ref: str) -> bool | None:

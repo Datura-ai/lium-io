@@ -2076,10 +2076,11 @@ async def test_a_revoked_pass_hides_the_node_even_when_the_validator_cannot_prob
 
 
 @pytest.mark.asyncio
-async def test_a_revoked_pass_with_no_image_listed_for_the_gpu_does_not_hide_the_node_for_good():
+async def test_a_revoked_pass_with_no_image_listed_for_the_gpu_does_not_hide_the_node_for_good(monkeypatch):
     """Review of lio#2515: the backend answers that it lists no default renter image for this GPU and driver, so
     no probe can ever run to end the revocation. Holding the node would hide it for good, with nothing the
     provider can do: the probe check does not hold it, and the revocation stays for when an image is listed."""
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
     redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
     ctx, docker, _ = make_probe_context(redis=redis)
     ctx.services.backend.get_default_docker_image.return_value = []
@@ -2089,6 +2090,30 @@ async def test_a_revoked_pass_with_no_image_listed_for_the_gpu_does_not_hide_the
     assert result.event.what_we_saw["reason"] == "no default renter image for this GPU and driver"
     assert result.extra_events == [] and docker.create_calls == []
     assert redis.store[f"{module._REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}"] == module._PASS_REVOKED_VALUE
+
+
+@pytest.mark.asyncio
+async def test_one_empty_image_answer_does_not_release_a_revoked_node(monkeypatch):
+    """Review of lio#2515: the backend also answers [] on its own failure, so a first [] (or one after an image was
+    listed) keeps the revoked node held until the empty answer has stood for the confirm window."""
+    monkeypatch.setattr(module, "_FIRST_EMPTY_ANSWER", {})
+    redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
+    ctx, _, _ = make_probe_context(redis=redis)
+    ctx.services.backend.get_default_docker_image.return_value = []
+    assert (await module._default_renter_image(ctx)).none_listed is False
+    assert await module.has_standing_failure(ctx) is True
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
+    assert (await module._default_renter_image(ctx)).none_listed is True
+
+
+@pytest.mark.asyncio
+async def test_an_empty_image_answer_for_a_driver_we_cannot_read_never_means_none_listed(monkeypatch):
+    """Review of lio#2515: the backend answers [] for a driver it cannot parse, and the node reports the driver."""
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=module._PASS_REVOKED_VALUE))
+    ctx.state.specs["gpu"]["driver"] = "not-a-driver"
+    ctx.services.backend.get_default_docker_image.return_value = []
+    assert (await module._default_renter_image(ctx)).none_listed is False
 
 
 @pytest.mark.asyncio
@@ -2638,9 +2663,12 @@ async def test_the_unproven_hold_is_added_only_to_a_run_that_skipped_the_probe_o
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("image_listed", [True, False])
-async def test_a_revoked_pass_gets_the_probe_time_and_keeps_its_hold_unless_no_image_is_listed(image_listed):
+async def test_a_revoked_pass_gets_the_probe_time_and_keeps_its_hold_unless_no_image_is_listed(
+    image_listed, monkeypatch
+):
     """Review of lio#2515: a revoked node deferred nothing and an early stop relisted it. It now counts as unproven
     in both, except where no image is listed for its GPU and driver, which no probe can ever re-prove."""
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
     redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
     ctx, _, _ = make_probe_context(redis=redis)
     if not image_listed:
