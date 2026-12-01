@@ -74,6 +74,24 @@ def test_encrypted_restore_hands_the_target_dir_back_to_the_renter(monkeypatch):
     assert chown_commands[0][-2:] == ["renter", "/root/restored"]
 
 
+def test_a_restore_whose_aws_is_gone_before_it_reads_its_keys_reports_the_aws_failure(monkeypatch):
+    # stand 2561-03: the key write hit a closed pipe and "[Errno 32] Broken pipe" hid aws_status=127 and its stderr
+    import time
+
+    monkeypatch.setattr(
+        restore_storage, "aws_command",
+        lambda *_: ["sh", "-c", "exec 0<&-; echo 'exec: \"aws\": executable file not found in $PATH' >&2; exit 127"],
+    )
+    monkeypatch.setattr(restore_storage, "aws_credentials", lambda: (time.sleep(0.3), b"k\ns\n")[1])
+    monkeypatch.setattr(restore_storage, "workspace_command", lambda *_, **__: ["sh", "-c", "cat >/dev/null", "sh"])
+
+    with pytest.raises(RuntimeError) as failure:
+        restore_storage.aws_restore(_restore_args(), VolumeAccess("vol", "/root"), "/root/restored")
+
+    assert "aws_status=127" in str(failure.value) and "executable file not found" in str(failure.value)
+    assert "Broken pipe" not in str(failure.value)
+
+
 def test_unreadable_image_user_fails_the_restore_instead_of_skipping_chown(monkeypatch):
     # returning None here would look exactly like a root image and silently skip
     # the hand-back, leaving the renter with an unwritable restore target

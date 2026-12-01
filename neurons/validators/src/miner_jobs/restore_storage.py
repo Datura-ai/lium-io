@@ -196,8 +196,11 @@ def aws_restore(args, volume_access: VolumeAccess, restore_path: str):
     with tempfile.TemporaryFile() as aws_stderr_file:
         aws_proc = subprocess.Popen(aws_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=aws_stderr_file)
         try:
-            aws_proc.stdin.write(aws_credentials())   # its keys, on stdin only
-            aws_proc.stdin.close()
+            try:
+                aws_proc.stdin.write(aws_credentials())   # its keys, on stdin only
+                aws_proc.stdin.close()
+            except BrokenPipeError:
+                pass   # aws exited before reading them; its exit status and stderr below carry the reason
             # tar reads the S3 object stream directly; no local archive is written.
             tar_proc = subprocess.Popen(
                 tar_command,
