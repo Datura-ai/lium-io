@@ -6764,7 +6764,8 @@ class DockerService:
         Before failing, `docker rm -fv` is sent again with the listing until ``cleanup_deadline``: a filler gone
         from it is removed (28 Oct, 8x B300: its processes sat in D state on a FUSE lookup, SIGKILL still
         pending). dockerd gives up an rm whose kill does not land in time and never retries it: the killed
-        filler stays listed, stopped, until another rm, which then removes it in seconds."""
+        filler stays listed, stopped, until another rm, which then removes it in seconds. A probe that cannot
+        be read at all (its SSH exec not answered in time) takes the same re-list: it proves nothing either way."""
         error = (
             f"[clean_existing_containers] docker rm -fv of filler {fillers} did not finish in time"
         )
@@ -6787,7 +6788,17 @@ class DockerService:
                     }),
                 )
             )
-            raise _FillerRemovalStuck(f"{error}; its processes could not be read") from timeout_error
+            # an unread probe says nothing about the filler: the listing at the deadline decides, as below
+            listing = await self._listing_once_gone(ssh_client, targets, cleanup_deadline)
+            if listing is None:
+                raise _FillerRemovalStuck(f"{error}; its processes could not be read") from timeout_error
+            logger.info(
+                _m(
+                    "Stuck filler removed by dockerd before the customer create's cleanup deadline",
+                    extra=get_extra_info({**default_extra, "container_names": fillers}),
+                )
+            )
+            return CustomerContainerRemoval(False, listing)
         lines = (result.stdout or "").splitlines()
         host_pid_view, processes = _parse_stuck_filler_processes(result.stdout or "")
         # a filler listed without an ID cannot be found by its cgroup
