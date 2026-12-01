@@ -3106,7 +3106,11 @@ def read_gpu_details(device_count, gpu_process_ids):
                     ),
                     "gpu.graphics_speed": nvmlDeviceGetClockInfo(handle, NVML_CLOCK_GRAPHICS),
                     # DGX Spark (GB10) reports its memory clock as N/A: None instead of dropping the card's row
-                    "gpu.memory_speed": safeNvmlValue(lambda: nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM)),
+                    "gpu.memory_speed": (
+                        safeNvmlValue(lambda: nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM))
+                        if name in UNIFIED_MEMORY_GPU_NAMES
+                        else nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM)
+                    ),
                     "gpu.pcie": nvmlDeviceGetCurrPcieLinkWidth(handle),
                     "gpu.speed_pcie": nvmlDeviceGetPcieSpeed(handle),
                     "gpu.utilization": utilization.c_nvmlUtilization_t_gpu,

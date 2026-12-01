@@ -31,10 +31,13 @@ LOOPBACK_PLUGIN_BUILDS = {
 
 # the same builds for aarch64 hosts (GB10 / Grace): plugin images are single-arch, so each has its own tag.
 # Only the direct-I/O generation has one; an aarch64 host gets no v2 and never the x86 build.
-# shortcut: the arm64 tag is unpinned (no digest) until it is published to Docker Hub; until then an
-# aarch64 host gets no plugin at all. Pin its digest here once it is pushed.
+# 1.0.0-lium11-arm64: built from docker-volume-loopback main 353b42b, the lium11 driver code built for arm64.
 LOOPBACK_PLUGIN_ARM64_BUILDS = {
-    LOOPBACK_PLUGIN_V3_ALIAS: LoopbackPluginBuild("daturaai/docker-volume-loopback:1.0.0-lium11-arm64", "", "v3"),
+    LOOPBACK_PLUGIN_V3_ALIAS: LoopbackPluginBuild(
+        "daturaai/docker-volume-loopback:1.0.0-lium11-arm64",
+        "sha256:f842dbe5da6005f6c575296b017b37ae4bed7e0c54ed37452860659b7e30e19a",
+        "v3",
+    ),
 }
 
 

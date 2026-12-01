@@ -117,6 +117,19 @@ def test_only_a_gb10_not_supported_falls_back_to_the_host_ram(handle, code):
         scrape["read_gpu_memory_mb"](handle, scrape["nvmlDeviceGetName"](handle))
 
 
+def test_another_card_with_an_unreadable_memory_clock_still_fails_its_row():
+    # only a GB10's memory clock may be N/A; on any other card the error must reach the scrape
+    scrape = _scrape(
+        lambda handle: SimpleNamespace(c_nvmlMemory_t_total=80 * 1024**3, c_nvmlMemory_t_used=1024**3),
+        clock=lambda handle, kind: _raise(999) if kind == 1 else 2_400,
+    )
+
+    details, error = scrape["read_gpu_details"](2, set())
+
+    assert [detail["gpu.name"] for detail in details] == [GB10]
+    assert error is not None
+
+
 def test_a_card_with_its_own_memory_reads_nvml():
     scrape = _scrape(
         lambda handle: SimpleNamespace(c_nvmlMemory_t_total=80 * 1024**3, c_nvmlMemory_t_used=1024**3)

@@ -823,6 +823,12 @@ async def test_plugin_setup_runs_under_the_probed_budget_only_for_the_generation
     assert shlex.split(shlex.split(setup_commands[0])[-1])[9] == budget
 
 
+def test_the_v3_plugin_has_a_pinned_arm64_build():
+    build = loopback_plugin_setup_module.loopback_plugin_build("vloopback:v3", "aarch64")
+
+    assert build is not None and build.tag.endswith("-arm64") and build.digest.startswith("sha256:")
+
+
 def _on_aarch64(ssh_client: Mock) -> Mock:
     # the same host, answering `uname -m` as a GB10 / Grace executor does
     inner = ssh_client.run

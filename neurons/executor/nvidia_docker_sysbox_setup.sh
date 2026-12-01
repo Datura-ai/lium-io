@@ -38,8 +38,8 @@ DOWNLOADED_DEB=""
 # as root with the host's / mounted, so setup installs it by digest: the manifest of :latest (pushed 2019-02-13).
 VLOOPBACK_PLUGIN="vloopback"
 VLOOPBACK_PLUGIN_IMAGE="ashald/docker-volume-loopback@sha256:caafc80c60c3630812433c6e5ebb4df5ca514333cbec4af6a3a5164c150fd170"
-# the image above is x86-only and there is no arm64 build yet, so a rental with a disk limit fails on aarch64
-VLOOPBACK_ARM64_SKIP="the pinned plugin is x86-only and there is no arm64 build yet, so a rental with a disk limit fails on this host."
+# the image above is x86-only; on aarch64 the validator installs the arm64 build of vloopback:v3 itself
+VLOOPBACK_ARM64_SKIP="the pinned plugin is x86-only. The validator installs the arm64 build of vloopback:v3 at the first rental with a disk limit."
 VLOOPBACK_DOC_URL="https://github.com/Datura-ai/lium-io/blob/main/neurons/executor/README.md#volume-plugin-vloopback"
 VLOOPBACK_INSTALL_TIMEOUT=300
 VLOOPBACK_RUN_TIMEOUT=120
