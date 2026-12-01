@@ -52,13 +52,13 @@ async def test_idle_8_card_a100_nodes_over_the_cap_share_the_capped_pay():
     incentive = await _run_with_production_config(jobs)
 
     assert incentive.unrented_count_by_bucket[("A100", 8)] == 48
-    assert incentive.cap_multiplier_by_bucket[("A100", 8)] == pytest.approx(40 / 48)
+    assert incentive.cap_multiplier_by_bucket[("A100", 8)] == pytest.approx(32 / 48)
     for i in range(6):
         result = jobs[f"miner_{i}"][0]
         assert result.count_bucket == 8
-        assert result.max_cap == 40
+        assert result.max_cap == 32
         assert result.cap_dilution_applied is True
-        assert result.effective_rate == pytest.approx(result.hourly_rate * 40 / 48)
+        assert result.effective_rate == pytest.approx(result.hourly_rate * 32 / 48)
 
     single = jobs["miner_1x"][0]
     assert single.count_bucket == 1
@@ -171,9 +171,9 @@ RTX_6000_ADA = "NVIDIA RTX 6000 Ada Generation"
 
 
 def test_rtx_6000_ada_single_card_idle_cap_is_five():
-    """Only the 1× bucket is cut; the 8× bucket keeps the default cap (DAH-7495)."""
-    assert MAX_UNRENTED_GPUS_BY_TYPE["RTX 6000 Ada Generation"] == {1: 5, 8: 64}
-    assert IncentiveConfig().max_unrented_gpus["RTX 6000 Ada Generation"] == {1: 5, 8: 64}
+    """Five single cards and four full 8-card chassis (DAH-7495)."""
+    assert MAX_UNRENTED_GPUS_BY_TYPE["RTX 6000 Ada Generation"] == {1: 5, 8: 32}
+    assert IncentiveConfig().max_unrented_gpus["RTX 6000 Ada Generation"] == {1: 5, 8: 32}
 
 
 @pytest.mark.asyncio
@@ -191,3 +191,26 @@ async def test_idle_single_rtx_6000_ada_nodes_over_the_cap_share_five_slots():
         assert jobs[f"miner_1x_{i}"][0].unrented_cap_multiplier == pytest.approx(5 / 7)
     for i in range(2):
         assert jobs[f"miner_8x_{i}"][0].unrented_cap_multiplier == 1.0
+
+
+CMP_170HX = "NVIDIA CMP 170HX"
+
+
+@pytest.mark.parametrize(
+    ("gpu_model", "base_model"),
+    [(CMP_170HX, "CMP 170HX"), (RTX_6000_ADA, "RTX 6000 Ada Generation"), (A100, "A100")],
+)
+@pytest.mark.asyncio
+async def test_five_idle_8_card_nodes_share_the_pay_of_four_chassis(gpu_model: str, base_model: str):
+    """The 8× bucket of these families pays four chassis (DAH-7495); a fifth idle node dilutes all five."""
+    jobs = {f"miner_{i}": [_make_pcc_job(f"node-8x-{i}", gpu_model, 8)] for i in range(5)}
+
+    incentive = await _run_with_production_config(jobs)
+
+    assert MAX_UNRENTED_GPUS_BY_TYPE[base_model][8] == 32
+    assert incentive.unrented_count_by_bucket[(base_model, 8)] == 40
+    assert incentive.cap_multiplier_by_bucket[(base_model, 8)] == pytest.approx(32 / 40)
+    for i in range(5):
+        result = jobs[f"miner_{i}"][0]
+        assert result.max_cap == 32
+        assert result.effective_rate == pytest.approx(result.hourly_rate * 32 / 40)
