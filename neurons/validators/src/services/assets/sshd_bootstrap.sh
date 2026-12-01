@@ -274,8 +274,12 @@ install_sshd() {
     return 1
 }
 
+# every file of static_sshd.FILES: sshd execs sshd-session and sshd-auth per login, the config names sftp-server
 static_sshd_ready() {
-    [ -n "$STATIC_DIR" ] && [ -x "$STATIC_DIR/sshd" ] && [ -x "$STATIC_DIR/sshd-session" ] && [ -x "$STATIC_DIR/ssh-keygen" ]
+    [ -n "$STATIC_DIR" ] || return 1
+    for f in sshd sshd-session sshd-auth sftp-server ssh-keygen; do
+        [ -x "$STATIC_DIR/$f" ] || return 1
+    done
 }
 
 # The image has no sshd and the validator gave the pinned build: no package manager runs, whatever the image's

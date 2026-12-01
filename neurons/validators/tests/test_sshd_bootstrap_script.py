@@ -745,7 +745,7 @@ exit 0
 """
 
 
-def _static(harness, *, files=("sshd", "sshd-session", "ssh-keygen", "sftp-server")) -> tuple[Path, dict]:
+def _static(harness, *, files=("sshd", "sshd-session", "sshd-auth", "ssh-keygen", "sftp-server")) -> tuple[Path, dict]:
     static_dir = harness.root / "opt-lium-ssh"
     static_dir.mkdir()
     for name in files:
@@ -786,8 +786,9 @@ def test_an_image_without_sshd_gets_the_pinned_build_and_no_package_manager(harn
     assert f"--watchdog-loop --static-dir {static_dir}" in (harness.state / "nohup_calls").read_text()
 
 
-def test_a_missing_pinned_build_fails_without_falling_back_to_the_mirrors(harness):
-    static_dir, env = _static(harness, files=("sshd",))
+@pytest.mark.parametrize("files", [("sshd",), ("sshd", "sshd-session", "ssh-keygen")])
+def test_a_missing_pinned_build_fails_without_falling_back_to_the_mirrors(harness, files):
+    static_dir, env = _static(harness, files=files)
 
     result = harness.run("--static-dir", str(static_dir), **env)
 

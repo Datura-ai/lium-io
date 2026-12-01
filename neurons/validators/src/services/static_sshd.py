@@ -24,12 +24,12 @@ PROBE_SCRIPT = (
     "if [ -x /usr/sbin/sshd ] || command -v sshd >/dev/null 2>&1; then echo image_sshd=1; else echo image_sshd=0; fi; "
     f"cat {IN_CONTAINER_DIR}/SHA256SUMS 2>/dev/null || true"
 )
-# one file from stdin: checked, then moved into place (a running sshd keeps its old inode). sha256sum is in coreutils
-# and busybox; an image with neither still gets the byte count checked.
+# one file from stdin: checked, then moved into place (a running sshd keeps its old inode). Only a matching sha256
+# installs it: an image with no sha256sum (coreutils, busybox) is refused, never trusted on a weaker check.
 COPY_SCRIPT = (
-    'set -eu; d="$1"; n="$2"; h="$3"; s="$4"; mkdir -p "$d"; cat > "$d/$n.new"; '
-    'if command -v sha256sum >/dev/null 2>&1; then set -- $(sha256sum "$d/$n.new"); [ "$1" = "$h" ]; '
-    'else set -- $(wc -c < "$d/$n.new"); [ "$1" = "$s" ]; fi; '
+    'set -eu; d="$1"; n="$2"; h="$3"; mkdir -p "$d"; cat > "$d/$n.new"; '
+    'set -- $(sha256sum "$d/$n.new" 2>/dev/null) ""; '
+    'if [ "$1" != "$h" ]; then rm -f "$d/$n.new"; exit 1; fi; '
     'chmod 755 "$d/$n.new"; mv -f "$d/$n.new" "$d/$n"'
 )
 # written last: a pod's stamp only names a build whose every file is in place
@@ -53,8 +53,7 @@ class StaticSshdBuild:
         """(argv, stdin) for each in-container exec that installs this build; the stamp goes last."""
         steps = [
             (
-                ("sh", "-c", COPY_SCRIPT, "lium-static-sshd", IN_CONTAINER_DIR, name,
-                 hashlib.sha256(data).hexdigest(), str(len(data))),
+                ("sh", "-c", COPY_SCRIPT, "lium-static-sshd", IN_CONTAINER_DIR, name, hashlib.sha256(data).hexdigest()),
                 data,
             )
             for name, data in self.files.items()

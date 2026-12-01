@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -68,17 +69,33 @@ def test_copy_script_installs_a_checked_file_and_refuses_a_bad_one(tmp_path):
     dest = tmp_path / "opt"
 
     def copy(digest):
-        argv = ["sh", "-c", static_sshd.COPY_SCRIPT, "x", str(dest), "sshd", digest, str(len(data))]
+        argv = ["sh", "-c", static_sshd.COPY_SCRIPT, "x", str(dest), "sshd", digest]
         return subprocess.run(argv, input=data, capture_output=True, timeout=30)
 
     assert copy("0" * 64).returncode != 0
-    assert not (dest / "sshd").exists()
+    assert not (dest / "sshd").exists() and not (dest / "sshd.new").exists()
     assert copy(hashlib.sha256(data).hexdigest()).returncode == 0
     assert (dest / "sshd").read_bytes() == data
     assert os.access(dest / "sshd", os.X_OK)
 
     stamp = subprocess.run(["sh", "-c", static_sshd.STAMP_SCRIPT, "x", str(dest)], input=b"sums\n", timeout=30)
     assert stamp.returncode == 0 and (dest / "SHA256SUMS").read_text() == "sums\n"
+
+
+@pytest.mark.parametrize("payload", [b"\x7fELF static", b"B" * 11])
+def test_copy_script_refuses_any_file_on_an_image_without_sha256sum(tmp_path, payload):
+    good = b"\x7fELF static"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("cat", "mkdir", "rm", "chmod", "mv", "wc"):
+        os.symlink(shutil.which(tool), bin_dir / tool)
+    dest = tmp_path / "opt"
+    argv = [shutil.which("sh"), "-c", static_sshd.COPY_SCRIPT, "x", str(dest), "sshd", hashlib.sha256(good).hexdigest()]
+
+    result = subprocess.run(argv, input=payload, capture_output=True, timeout=30, env={"PATH": str(bin_dir)})
+
+    assert result.returncode != 0
+    assert not (dest / "sshd").exists() and not (dest / "sshd.new").exists()
 
 
 # --- create: an image without sshd gets the build
