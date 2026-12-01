@@ -61,7 +61,8 @@ class RentalNetworkCheck:
         what: dict = {"executor_uuid": ctx.executor.uuid}
         if ctx.runner is None:
             return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
-        key = f"{UNUSABLE_KEY_PREFIX}:{ctx.executor.uuid}"
+        # executor uuids are unique only within a miner
+        key = f"{UNUSABLE_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         result = await ctx.runner.run(INSPECT_COMMAND, timeout=READ_TIMEOUT_SECONDS, retryable=True)
         network, read = (None, False) if result.error_type is not None else inspected_network(
             result.exit_code, result.stdout, result.stderr

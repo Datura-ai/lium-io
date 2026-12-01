@@ -152,6 +152,25 @@ async def test_a_refused_network_stays_hidden_until_a_read_clears_it(exit_status
 
 
 @pytest.mark.asyncio
+async def test_a_refusal_holds_only_the_node_of_its_own_miner():
+    """Review (lio#2529 at a18c08e): executor uuids are unique only within a miner."""
+    services = build_services()
+
+    async def run(ssh, miner_hotkey):
+        state = build_state()
+        ctx = make_context(
+            ssh=ssh, runner=SSHCommandRunner(ssh), state=state, services=services, miner_hotkey=miner_hotkey
+        )
+        return (await RentalNetworkCheck().run(ctx)).passed
+
+    unread = _ssh(1, "", "")
+    assert await run(_inspect(REFUSED[0]), "miner-a") is False
+    assert await run(unread, "miner-b") is True  # B's unreadable cycle is not held by A's record
+    assert await run(_inspect(ACCEPTED[0]), "miner-b") is True
+    assert await run(unread, "miner-a") is False  # B's clean read did not clear A's record
+
+
+@pytest.mark.asyncio
 async def test_a_read_with_no_answer_passes():
     ssh = AsyncMock()
     ssh.run = AsyncMock(side_effect=asyncio.TimeoutError)
