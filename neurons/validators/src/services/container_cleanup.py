@@ -19,6 +19,8 @@ from services.const import (
     CACHE_SWEEP_CONTAINER_NAME,
     PARKED_SUFFIXES,
     unparked_name,
+    DPHN_CACHE_VOLUME_PREFIX,
+    ENGY_CACHE_VOLUME_PREFIX,
     FILLER_CACHE_VOLUME_PREFIXES,
     FILLER_CONTAINER_GRACE_MINUTES,
     FILLER_CONTAINER_PREFIX,
@@ -865,7 +867,10 @@ class ContainerCleanup:
         """
         extra = {"executor_uuid": executor_uuid}
         try:
-            cache_volumes: list[str] = await self._get_cache_volumes(ssh_client, FILLER_CACHE_VOLUME_PREFIXES)
+            # Lium's own downloads only: a provider job's cache holds the provider's files (DAH-6406)
+            cache_volumes: list[str] = await self._get_cache_volumes(
+                ssh_client, (DPHN_CACHE_VOLUME_PREFIX, ENGY_CACHE_VOLUME_PREFIX)
+            )
             if not cache_volumes:
                 return 0
             if self.dry_run:
