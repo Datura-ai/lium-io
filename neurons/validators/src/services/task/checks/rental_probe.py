@@ -23,6 +23,7 @@ from payload_models.payloads import (
 )
 
 from core.config import settings
+from core.nvidia_driver import driver_below_minimum
 from core.utils import _m, get_extra_info
 from services.container_cleanup import retained_volume_pod_ids
 from services.nvidia_devices import PROC_GPU_INFO_CMD, _parse_uuid_minor_csv
@@ -501,7 +502,8 @@ class RentalProbeCheck:
         """May the probe run on this node now? The gate, or the verdict-less result that stops the cycle.
 
         In order: the standing failure, the cycle's skip reasons (rented, the port check deferred for
-        disk pressure, interval), the validator's inputs, the default renter image and its presence on the node, the
+        disk pressure, interval), the validator's inputs, the node's driver against the network minimum (the node's
+        side, before the image lookup), the default renter image and its presence on the node, the
         per-executor create lock, and the node's idleness re-read under that lock. A gate is returned
         with the lock held; every refusal after the lock was taken releases it first.
         """
@@ -525,6 +527,14 @@ class RentalProbeCheck:
         if missing:
             return self._inconclusive(
                 ctx, f"validator has no {missing} for this executor", steps=[], standing=standing, validator_side=True
+            )
+
+        driver = _node_driver(ctx)
+        if minimum := driver_below_minimum(driver):
+            # the node's own driver, the provider's to upgrade: no default renter image runs below the minimum, and
+            # the image lookup's empty answer would read as the validator's side ("nothing to do on the node")
+            return self._skipped(
+                ctx, f"NVIDIA driver {driver} is below the network minimum {minimum}", standing=standing
             )
 
         image_ref = await _default_renter_image(ctx)
@@ -847,9 +857,13 @@ def _expected_gpu_count(ctx: Context) -> int:
     return ctx.state.gpu_count or len(_gpu_uuids(ctx))
 
 
+def _node_driver(ctx: Context) -> str:
+    return str((ctx.state.specs or {}).get("gpu", {}).get("driver") or "")
+
+
 async def _default_renter_image(ctx: Context) -> str | None:
     gpu_model = ctx.state.gpu_model
-    driver_version = str((ctx.state.specs or {}).get("gpu", {}).get("driver") or "")
+    driver_version = _node_driver(ctx)
     if not gpu_model or not driver_version:
         return None
     try:
