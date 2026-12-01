@@ -14,14 +14,18 @@ already on it runs on (not fatal there, score unchanged).
 
 from __future__ import annotations
 
+import asyncio
+
+import asyncssh
 from services.host_pid_max import READ_HOST_PID_MAX_COMMAND, parse_host_pid_max, pid_max_refused
 
 from core.config import settings
 
 from ..availability import ReachSource, ReachTarget
 from ..messages import HostPidMaxMessages as Msg
-from ..messages import render_message
+from ..messages import TenantEnforcementMessages, render_message
 from ..pipeline import CheckResult, Context
+from ..runner import NO_EXIT_STATUS
 from .banned_provider import has_live_rental
 
 # the create's own bound on this read (docker_service _HOST_READ_TIMEOUT_SECONDS)
@@ -37,12 +41,30 @@ class HostPidMaxCheck:
         if settings.RENTAL_PIDS_LIMIT_PER_CPU <= 0 or ctx.runner is None:
             # the create sets no pids limit then, so it reads nothing and refuses nothing
             return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id))
-        result = await ctx.runner.run(READ_HOST_PID_MAX_COMMAND, timeout=READ_TIMEOUT_SECONDS, retryable=True)
+        from services.docker_service import (  # docker_service imports this package
+            SshSessionMayStillBeTakenError,
+            _run_closing_channel_on_timeout,
+        )
+
         what: dict = {"executor_uuid": ctx.executor.uuid}
-        if result.error_type is not None:
-            what["read_error"] = result.error_type
+        # the create's own read: a read that times out closes its channel, so the host's only SSH session
+        # (MaxSessions=1) is free for the checks after this one
+        try:
+            result = await _run_closing_channel_on_timeout(ctx.ssh, READ_HOST_PID_MAX_COMMAND, READ_TIMEOUT_SECONDS)
+        except SshSessionMayStillBeTakenError as exc:
+            # no later check could open a channel: the run ends on the transport, as on a dropped session
+            what["transport_error"] = str(exc)
+            event = render_message(
+                TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE, ctx=ctx, check_id=self.check_id, what=what
+            )
+            return CheckResult(passed=False, event=event, fatal=True)
+        except (asyncssh.Error, asyncio.TimeoutError, OSError) as exc:
+            what["read_error"] = type(exc).__name__
             return CheckResult(passed=True, event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what=what))
-        host_pid_max, why = parse_host_pid_max(result.exit_code, result.stdout)
+        if result.exit_status is None:
+            what["read_error"] = NO_EXIT_STATUS
+            return CheckResult(passed=True, event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what=what))
+        host_pid_max, why = parse_host_pid_max(result.exit_status, result.stdout)
         what["host_pid_max"] = host_pid_max
         if not pid_max_refused(host_pid_max):
             return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))

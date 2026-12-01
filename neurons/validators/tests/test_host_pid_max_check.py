@@ -40,7 +40,20 @@ def _ctx(ssh, rented: bool = False):
 def _ssh(exit_status: int, stdout: str):
     ssh = AsyncMock()
     ssh.run = AsyncMock(return_value=_answer(exit_status, stdout))
+    ssh.create_process = create_process_answering_through(lambda command: ssh.run(command))
     return ssh
+
+
+def _hanging_ssh(close_confirmed: bool):
+    """A host whose read never answers, with one SSH session (MaxSessions=1) held until the channel is closed."""
+    async def never() -> None:
+        await asyncio.Event().wait()
+
+    process = Mock(wait=AsyncMock(side_effect=never), close=Mock())
+    process.wait_closed = AsyncMock(side_effect=None if close_confirmed else never)
+    ssh = AsyncMock()
+    ssh.create_process = AsyncMock(return_value=process)
+    return ssh, process
 
 
 @pytest.mark.asyncio
@@ -77,11 +90,38 @@ async def test_a_usable_pid_max_passes(exit_status, stdout):
 async def test_a_read_with_no_answer_says_nothing_about_the_host():
     ssh = AsyncMock()
     ssh.run = AsyncMock(side_effect=asyncio.TimeoutError)
+    ssh.create_process = create_process_answering_through(lambda command: ssh.run(command))
 
     result = await HostPidMaxCheck().run(_ctx(ssh))
 
     assert result.passed is True
     assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_read_frees_the_only_session_before_the_next_check(monkeypatch):
+    monkeypatch.setattr("services.task.checks.host_pid_max.READ_TIMEOUT_SECONDS", 0.05)
+    ssh, process = _hanging_ssh(close_confirmed=True)
+
+    result = await asyncio.wait_for(HostPidMaxCheck().run(_ctx(ssh)), timeout=5)
+
+    assert result.passed is True
+    assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
+    process.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_read_whose_close_is_not_confirmed_ends_the_run(monkeypatch):
+    """The only session may still be taken: every later check's command would fail, so the run stops here."""
+    monkeypatch.setattr("services.task.checks.host_pid_max.READ_TIMEOUT_SECONDS", 0.05)
+    ssh, process = _hanging_ssh(close_confirmed=False)
+
+    result = await asyncio.wait_for(HostPidMaxCheck().run(_ctx(ssh)), timeout=5)
+
+    assert result.passed is False
+    assert result.fatal is True
+    assert result.event.reason_code == "EXECUTOR_TRANSPORT_UNREACHABLE"
+    process.close.assert_called_once()
 
 
 @pytest.mark.asyncio
