@@ -57,6 +57,7 @@ class FakeHost:
         reset_exit=0,
         inspect_exit=0,
         stop_exit=0,
+        stop_error_type=None,
         main_pid=4242,
         mounts=(),
         own_cgroup="0::/user.slice/user-0.slice/session-7.scope",
@@ -104,6 +105,7 @@ class FakeHost:
         self.apps, self.apps_after_stop = list(apps), list(apps_after_stop)
         self.cgroups = {main_pid: f"0::/../docker-{CID}.scope", **(cgroups or {})}
         self.reset_exit, self.inspect_exit, self.stop_exit = reset_exit, inspect_exit, stop_exit
+        self.stop_error_type = stop_error_type  # the stop's error_type: a channel that never delivered it
         self.own_cgroup = own_cgroup
         self.active = {"nvidia-fabricmanager": fabric_manager, "nvidia-nvlsm": nvlsm, **(holders or {})}
         self.ps = ps
@@ -137,7 +139,9 @@ class FakeHost:
             return make_command_result(ok, stderr="" if ok else "no such container", exit_code=0 if ok else 1)
         if cmd.startswith("/usr/bin/docker stop"):
             self.stopped = self.stop_exit == 0
-            return make_command_result(self.stop_exit == 0, stderr="boom", exit_code=self.stop_exit)
+            return make_command_result(
+                self.stop_exit == 0, stderr="boom", exit_code=self.stop_exit, error_type=self.stop_error_type
+            )
         if cmd.startswith("nvidia-smi --query-gpu="):
             return make_command_result(True, self.gpus) if self.gpus_result is None else self.gpus_result
         if cmd.startswith("nvidia-smi --query-compute-apps="):
@@ -602,8 +606,8 @@ async def test_an_unreadable_reset_unit_cgroup_skips_the_fallback_and_the_contai
 
 
 # a fake stat: each fake fd links to ".../dev-<major>-<minor>" (tests cannot make device nodes); a link to
-# "denied" fails the way an fd the scan may not read does. Prints "<major> <minor> <path>" for "%t %T %n" and
-# "<major> <path>" for "%t %n", in hex like stat
+# "denied" fails the way an fd the scan may not read does. Fills %t (major), %T (minor), %f (raw mode: 21b6 for a
+# character device, 61b0 for a "-block" one) and %n (path) of the format, in hex like stat
 FAKE_STAT = """#!/bin/sh
 for f; do
   case "$f" in -L|-c) continue;; %*) fmt=$f; continue;; esac
@@ -611,7 +615,8 @@ for f; do
   case "$t" in
     */denied) echo "stat: cannot statx '$f': Permission denied" >&2; ok=1;;
     *dev-*) t=$(echo "$t" | sed 's/.*dev-//'); maj=$(printf '%x' "$(echo "$t" | cut -d- -f1)")
-      if [ "$fmt" = "%t %n" ]; then echo "$maj $f"; else printf '%s %x %s\\n' "$maj" "$(echo "$t" | cut -d- -f2)" "$f"; fi;;
+      min=$(printf '%x' "$(echo "$t" | cut -d- -f2)"); mode=21b6; case "$t" in *-block) mode=61b0;; esac
+      echo "$fmt" | sed "s#%t#$maj#; s#%T#$min#; s#%f#$mode#; s#%n#$f#";;
   esac
 done
 exit ${ok:-0}
@@ -623,10 +628,14 @@ STALLING_STAT = (
 PROC_DEVICES = "Character devices:\n  1 mem\n195 nvidia-frontend\n226 drm\n510 nvidia-uvm\n\nBlock devices:\n  8 sd\n"
 
 
-def _fake_fd(proc, pid: int, device: str) -> None:
-    """pid holds "<major>:<minor>" open ("denied": an fd the scan cannot read)."""
+def _fake_fd(proc, pid: int, device: str, flags: str | None = None) -> None:
+    """pid holds "<major>:<minor>" open ("denied": an fd the scan cannot read; a "-block" suffix: a block device);
+    flags, when given, is its fdinfo flags line (octal, as the kernel prints it)."""
     (proc / str(pid) / "fd").mkdir(parents=True, exist_ok=True)
     (proc / str(pid) / "fd" / "5").symlink_to("denied" if device == "denied" else "/dev/x/dev-" + device.replace(":", "-"))
+    if flags is not None:
+        (proc / str(pid) / "fdinfo").mkdir(exist_ok=True)
+        (proc / str(pid) / "fdinfo" / "5").write_text(f"pos:\t0\nflags:\t{flags}\nmnt_id:\t25\n")
 
 
 def _unit_script(cmd: str, tmp_path) -> str:
@@ -653,6 +662,7 @@ def _run_fabric_script(
     (proc / "devices").write_text(PROC_DEVICES)
     for node, numbers in (("nvidia0", "195-0"), ("gpu0", "195-0"), ("dri-card0", "226-0")):
         (dev / node).symlink_to(f"x/dev-{numbers}")  # a character device FAKE_STAT reads the numbers of
+    (proc / "1" / "fd").mkdir(parents=True)  # a host always has a process; it holds nothing open here
     for pid, (comm, cgroup, *node) in (procs or {}).items():
         (proc / str(pid) / "fd").mkdir(parents=True)
         target = (node or ["nvidia0"])[0]
@@ -715,6 +725,7 @@ def test_the_host_unit_stops_every_gpu_holder_and_starts_them_again_in_reverse(t
         "stop nvidia-dcgm",
         f"stop {FM}",
         "stop nvidia-persistenced",
+        "stop some-gpu-agent.service",  # still on a GPU in the second look (this fake's process never exits)
         f"reset -r -i {U[0]}",
         "start nvidia-persistenced",
         f"start {FM}",
@@ -784,7 +795,7 @@ def test_the_host_units_list_of_stopped_services_is_never_truncated(tmp_path):
 
 def test_the_host_unit_stops_a_service_that_opened_a_gpu_after_the_scan_and_starts_it_last(tmp_path):
     # DAH-6741 review: a monitor started after the validator's scan, holding the GPU under another node name (same
-    # device number); the given services and the unit are not stopped twice, a process outside system.slice
+    # device number); the unit never stops itself, a process outside system.slice
     # services (a container) is not a unit to stop, and another driver's device is no GPU holder
     procs = {
         4242: ("monitor", "0::/system.slice/late-monitor.service", "gpu0"),
@@ -799,6 +810,7 @@ def test_the_host_unit_stops_a_service_that_opened_a_gpu_after_the_scan_and_star
         "stop nvidia-dcgm",
         f"stop {FM}",
         "stop late-monitor.service",
+        "stop nvidia-dcgm.service",  # a given service still on a GPU is stopped again, listed and started once
         f"reset -r -i {U[0]}",
         f"start {FM}",
         "start nvidia-dcgm",
@@ -815,17 +827,37 @@ def test_the_host_unit_skips_the_reset_when_a_late_service_does_not_stop_and_sta
     assert log == [f"stop {FM}", "stop late-monitor.service", f"start {FM}", "start late-monitor.service"]
 
 
-def _run_holder_units_scan(tmp_path, procs: dict[int, tuple[str, str]]) -> subprocess.CompletedProcess:
-    """GPU_HOLDER_UNITS_SCRIPT over a fake /proc: procs maps pid -> (cgroup, "<major>:<minor>" held open)."""
+def test_the_host_unit_stops_again_a_planned_service_back_on_a_gpu(tmp_path):
+    # socket or dependency activation brought a stopped service back: stopped again, listed and started once
+    procs = {4242: ("agent", f"0::/system.slice/{AGENT}")}
+    done, log = _run_fabric_script(tmp_path, units=(AGENT, FM), procs=procs)
+    assert done.returncode == 0
+    assert log == [f"stop {AGENT}", f"stop {FM}", f"stop {AGENT}", f"reset -r -i {U[0]}", f"start {FM}", f"start {AGENT}"]
+    assert (tmp_path / "stopped").read_text().split() == [AGENT, FM]
+
+
+def test_the_host_unit_skips_the_reset_when_a_user_session_holds_a_gpu(tmp_path):
+    procs = {4242: ("compositor", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/compositor.service")}
+    done, log = _run_fabric_script(tmp_path, units=(FM,), procs=procs)
+    assert done.returncode == gpu_reset._FABRIC_STOP_FAILED_EXIT
+    assert f"a user session process holds a GPU (host PID): {gpu_reset.USER_SESSION_HOLDER}4242" in done.stderr
+    assert log == [f"stop {FM}", f"start {FM}"]
+
+
+def _run_holder_units_scan(
+    tmp_path, procs: dict[int, tuple], stat: str = FAKE_STAT
+) -> subprocess.CompletedProcess:
+    """GPU_HOLDER_UNITS_SCRIPT over a fake /proc: procs maps pid -> (cgroup, "<major>:<minor>" held open[, fdinfo
+    flags])."""
     proc = tmp_path / "proc"
     proc.mkdir()
     (proc / "devices").write_text(PROC_DEVICES)
-    for pid, (cgroup, device) in procs.items():
-        _fake_fd(proc, pid, device)
+    for pid, (cgroup, device, *flags) in procs.items():
+        _fake_fd(proc, pid, device, *flags)
         if cgroup is not None:  # None: a live process whose cgroup cannot be read
             (proc / str(pid) / "cgroup").write_text(f"{cgroup}\n")
     (tmp_path / "bin").mkdir()
-    (tmp_path / "bin/stat").write_text(FAKE_STAT)
+    (tmp_path / "bin/stat").write_text(stat)
     (tmp_path / "bin/stat").chmod(0o755)
     script = gpu_reset.GPU_HOLDER_UNITS_SCRIPT.replace("/proc/", f"{proc}/")
     env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"}
@@ -862,6 +894,34 @@ def test_the_host_holder_scan_exits_3_when_a_live_holders_cgroup_cannot_be_read(
 def test_the_host_holder_scan_exits_3_when_an_open_file_cannot_be_read(tmp_path):
     done = _run_holder_units_scan(tmp_path, {4242: (f"0::/system.slice/{AGENT}", "195:0"), 4250: ("0::/", "denied")})
     assert done.returncode == 3
+
+
+def test_the_host_holder_scan_names_a_holder_in_a_user_session(tmp_path):
+    # a compositor in a user service is no host service the reset can stop: named so the reset refuses
+    done = _run_holder_units_scan(tmp_path, {
+        4242: ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/compositor.service", "195:0"),
+        4243: (f"0::/system.slice/{AGENT}", "195:0"),
+    })
+    assert done.returncode == 0 and done.stdout.split() == [AGENT, f"{gpu_reset.USER_SESSION_HOLDER}4242"]
+
+
+def test_the_host_holder_scan_is_not_whole_without_stat(tmp_path):
+    # find reports a missing stat as "No such file or directory" too: only a vanished /proc entry keeps it whole
+    no_stat = "#!/bin/sh\necho \"find: 'stat': No such file or directory\" >&2\nexit 1\n"
+    done = _run_holder_units_scan(tmp_path, {4242: (f"0::/system.slice/{AGENT}", "195:0")}, stat=no_stat)
+    assert done.returncode == 3
+
+
+def test_the_host_holder_scan_counts_only_a_character_device_really_opened(tmp_path):
+    # an O_PATH descriptor names the node without opening it; a block device may share the major number. An
+    # unreadable fdinfo still counts (fail closed)
+    done = _run_holder_units_scan(tmp_path, {
+        4242: ("0::/system.slice/o-path.service", "195:0", "012100000"),
+        4243: ("0::/system.slice/block.service", "195:0-block"),
+        4244: ("0::/system.slice/opened.service", "195:0", "0100002"),
+        4245: ("0::/system.slice/no-fdinfo.service", "195:0"),
+    })
+    assert done.returncode == 0 and done.stdout.split() == ["no-fdinfo.service", "opened.service"]
 
 
 def test_the_host_unit_skips_the_reset_when_a_stop_fails_and_still_starts_the_fabric(tmp_path):
@@ -1292,6 +1352,17 @@ async def test_a_host_holder_scan_that_is_not_whole_refuses_before_anything_stop
 
 
 @pytest.mark.asyncio
+async def test_a_user_session_holding_a_gpu_refuses_before_anything_stops():
+    # a compositor in a user service: no host service to stop, so the driver would refuse with the pod stopped
+    host = _b300(host_holder_units=f"{AGENT}\n{gpu_reset.USER_SESSION_HOLDER}777\n")
+    report, start = await _reset(host, backend=U)
+    assert not report.ok and report.error_code == GpuResetErrorCode.GpuInUseOutsidePod
+    assert "user session" in report.detail and "777" in report.detail and "nothing was stopped" in report.detail
+    assert report.stopped_during_reset is False
+    _no_change(host, start)
+
+
+@pytest.mark.asyncio
 async def test_fabric_manager_not_coming_back_fails_the_reset():
     host = FakeHost(device_ids=(), count=-1, fabric_manager=True, fm_start_ok=False)
     report, _ = await _reset(host, backend=U)
@@ -1619,6 +1690,30 @@ async def test_a_failed_docker_stop_does_not_report_the_pod_stopped():
     assert not any(cmd.startswith("nvidia-smi -r") for cmd in host.commands)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop_exit, error_type, found_stopped, expected",
+    [
+        # the channel never opened: docker may never have had the stop, so it is not known
+        (-1, "ChannelOpenError", False, None),
+        # docker ran the stop and failed: the pod may be down
+        (1, None, False, True),
+        (0, None, False, True),
+        # found stopped before (an earlier reset): that observed stop stays, whatever the channel does now
+        (-1, "ChannelOpenError", True, True),
+    ],
+)
+async def test_the_answers_pod_stopped_follows_what_docker_received(stop_exit, error_type, found_stopped, expected):
+    host = FakeHost(stop_exit=stop_exit, stop_error_type=error_type, main_pid=0 if found_stopped else 4242)
+    running = FakeHost()
+
+    async def start_it():
+        host.inspect, host.cgroups = running.inspect, running.cgroups
+
+    report, _ = await _reset(host, start=AsyncMock(side_effect=start_it))
+    assert report.stopped_during_reset is expected
+
+
 def _waited(host: FakeHost) -> bool:
     return any(cmd.startswith("timeout 90 /usr/bin/docker wait") for cmd in host.commands)
 
@@ -1857,11 +1952,11 @@ def _run_holder_scan(tmp_path, holders: dict[int, str], minors: dict[str, int], 
         (root / "driver/nvidia/gpus" / bus).mkdir(parents=True)
         (root / "driver/nvidia/gpus" / bus / "information").write_text(f"Model: x\nDevice Minor: \t {minor}\n")
     for pid, device in holders.items():
-        _fake_fd(root, pid, device)
+        _fake_fd(root, pid, *(device if isinstance(device, tuple) else (device,)))  # (device, fdinfo flags)
         (root / str(pid) / "comm").write_text(f"proc{pid}\n")
     command = gpu_reset.device_holders_command(["00000000:1b:00.0", "00000000:0a:00.0"])
     command = command.replace("/proc/driver", f"{root}/driver").replace("/proc/[0-9]*", f"{root}/[0-9]*")
-    command = command.replace("/proc/$k/comm", f"{root}/$k/comm")
+    command = command.replace("/proc/$k/comm", f"{root}/$k/comm").replace("/proc/$p/fdinfo", f"{root}/$p/fdinfo")
     done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, env=env)
     assert done.returncode == 0, done.stderr
     return done.stdout.splitlines()
@@ -1869,7 +1964,7 @@ def _run_holder_scan(tmp_path, holders: dict[int, str], minors: dict[str, int], 
 
 def test_a_find_error_other_than_an_exited_process_leaves_the_gpu_unread(tmp_path):
     # Arrange: find lists Xorg, then fails on a /proc entry it could not read
-    find = """printf 'c3 3 %s\\n' "$ROOT/1500/fd/5"; echo "find: '/proc/9/fd': Permission denied" >&2; exit 1"""
+    find = """printf 'c3 3 21b6 %s\\n' "$ROOT/1500/fd/5"; echo "find: '/proc/9/fd': Permission denied" >&2; exit 1"""
 
     # Act
     lines = _run_holder_scan(tmp_path, {1500: "195:3"}, {"0000:1b:00.0": 3}, find=find)
@@ -1888,7 +1983,7 @@ def test_a_find_killed_without_a_message_leaves_the_gpu_unread(tmp_path):
 
 def test_a_process_that_exits_mid_scan_keeps_the_gpu_read(tmp_path):
     # Arrange
-    find = """printf 'c3 3 %s\\n' "$ROOT/1500/fd/5"; echo "find: '/proc/9/fd': No such file or directory" >&2; exit 1"""
+    find = """printf 'c3 3 21b6 %s\\n' "$ROOT/1500/fd/5"; echo "find: '/proc/9/fd': No such file or directory" >&2; exit 1"""
 
     # Act
     lines = _run_holder_scan(tmp_path, {1500: "195:3"}, {"0000:1b:00.0": 3}, find=find)
@@ -1911,6 +2006,14 @@ def test_the_holder_scan_matches_the_gpus_device_number_whatever_the_node_is_cal
     lines = _run_holder_scan(tmp_path, {1500: "195:10"}, {"0000:1b:00.0": 10})
 
     assert sorted(lines) == ["1500 proc1500", "gpu 0000:1b:00.0"]
+
+
+def test_the_holder_scan_ignores_a_descriptor_that_never_opened_the_gpu(tmp_path):
+    # an O_PATH descriptor only names the node (the driver never saw an open), and a block device is no GPU
+    holders = {41: ("195:3", "012100000"), 42: "195:3-block", 43: ("195:3", "0100002")}
+    lines = _run_holder_scan(tmp_path, holders, {"0000:1b:00.0": 3})
+
+    assert sorted(lines) == ["43 proc43", "gpu 0000:1b:00.0"]
 
 
 def test_an_open_file_whose_device_cannot_be_read_leaves_the_gpu_unread(tmp_path):
