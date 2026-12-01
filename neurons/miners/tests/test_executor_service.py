@@ -289,6 +289,11 @@ async def test_the_executors_binding_answer_reaches_the_validator_and_an_older_o
         _post_answers(session, _response(200, _SSH_ANSWER))
         info = await executor_service.send_pubkey_to_executor(test_executor, _SSH_KEY, "0xaa")
         assert info is not None and info.ssh_key_miner_binding is None
+        # an answer of another JSON type still accepts the upload
+        odd = json.dumps({**json.loads(_SSH_ANSWER), "ssh_key_miner_binding": 0}).encode()
+        _post_answers(session, _response(200, odd))
+        info = await executor_service.send_pubkey_to_executor(test_executor, _SSH_KEY, "0xaa")
+        assert info is not None and info.ssh_key_miner_binding == "0"
 
 
 @pytest.mark.asyncio

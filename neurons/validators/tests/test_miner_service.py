@@ -605,16 +605,20 @@ def test_each_executors_binding_answer_is_logged_and_an_older_or_odd_one_never_f
     # DAH-6740: counted before the check is enforced; an older executor sends none, a bad one anything
     logger = MagicMock()
     monkeypatch.setattr(miner_service_module, "logger", logger)
-    executors = [_make_executor_info(f"e{i}") for i in range(4)]
+    executors = [_make_executor_info(f"e{i}") for i in range(6)]
     for executor, answer in zip(executors, ["bound", "legacy", None, "x" * 500]):
         executor.ssh_key_miner_binding = answer
-    msg = AcceptSSHKeyRequest(executors=executors)
+    # a miner relays the executor's answer as parsed JSON: a value of another type is unrecognised, never a drop
+    raw = [{**executors[4].model_dump(), "ssh_key_miner_binding": 0}, {**executors[5].model_dump(), "ssh_key_miner_binding": ["bound"]}]
+    msg = AcceptSSHKeyRequest.model_validate({"executors": executors[:4] + raw})
 
     miner_service_module._log_miner_bindings(msg, {"miner_hotkey": "5TestMiner"})
 
     [call] = logger.info.call_args_list
     assert str(call.args[0]) == "ssh_key_miner_binding"
-    assert call.args[0].extra["bindings"] == {"e0": "bound", "e1": "legacy", "e2": "unknown", "e3": "unrecognised"}
+    assert call.args[0].extra["bindings"] == {
+        "e0": "bound", "e1": "legacy", "e2": "unknown", "e3": "unrecognised", "e4": "unrecognised", "e5": "unrecognised"
+    }
     assert call.args[0].extra["miner_hotkey"] == "5TestMiner"
     # a miner with no executors in the answer logs nothing
     miner_service_module._log_miner_bindings(AcceptSSHKeyRequest(executors=[]), {})

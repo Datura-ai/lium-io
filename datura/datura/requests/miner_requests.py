@@ -100,6 +100,12 @@ class ExecutorSSHInfo(pydantic.BaseModel):
     # executor or miner.
     ssh_key_miner_binding: str | None = None
 
+    @pydantic.field_validator("ssh_key_miner_binding", mode="before")
+    @classmethod
+    def _binding_never_rejects(cls, value: object) -> str | None:
+        # only logged, so a value of any JSON type must never fail the upload answer it rides on
+        return value if value is None or isinstance(value, str) else str(value)
+
     @pydantic.field_validator("ssh_username")
     @classmethod
     def _plain_user_name(cls, value: str) -> str:
