@@ -529,10 +529,11 @@ def link_local_read_script() -> str:
             _ACTIVE_CHAIN,
             '[ -n "$ACTIVE" ] || exit 0',
             # rules no forwarded packet reaches are not in force: no FORWARD jump to DOCKER-USER reads as none of ours,
-            # and the FORWARD rules ahead of the jump are judged as those ahead of ours in DOCKER-USER
-            'FWD=$($IPT -S FORWARD) || { echo "FORWARD not readable" >&2; exit 4; }',
-            "printf '%s\\n' \"$FWD\" | grep -qx -- '-A FORWARD -j DOCKER-USER' || exit 0",
-            "printf '%s\\n' \"$FWD\"",
+            # and the FORWARD rules ahead of the jump are judged as those ahead of ours in DOCKER-USER. Every chain, in
+            # one listing: a rule ahead that jumps to a chain of the host's own is judged by what that chain does
+            'ALL=$($IPT -S) || { echo "rules not readable" >&2; exit 4; }',
+            "printf '%s\\n' \"$ALL\" | grep -qx -- '-A FORWARD -j DOCKER-USER' || exit 0",
+            "printf '%s\\n' \"$ALL\"",
             f"echo '{_FORWARD_MARK}'",
             "printf '%s\\n' \"$RULES\"",
             f"echo '{_CHAIN_MARK}'",
@@ -567,12 +568,17 @@ def _target(tokens: list[str]) -> str | None:
     return None
 
 
-def _lets_through_from(tokens: list[str], bridge: str) -> bool:
+def _lets_through_from(
+    tokens: list[str], bridge: str, chains: dict[str, list[list[str]]] | None = None, seen: frozenset[str] = frozenset()
+) -> bool:
     """Whether a DOCKER-USER rule ahead of our jump can let past it traffic our drops for ``bridge`` would drop: any
     rule that jumps elsewhere, unless one of its conditions keeps it off that traffic: another in-interface (``-i``,
     ``+`` a prefix as iptables reads it), DNS only (``--dport 53``, which the drops leave through anyway) or a
-    destination outside link-local, or only RELATED/ESTABLISHED connection states."""
-    if _target(tokens) in (None, *_NOT_LETTING_THROUGH):
+    destination outside link-local, or only RELATED/ESTABLISHED connection states. A ``-j`` to a chain of ``chains``
+    (rules by chain) comes back to the next rule on that chain's RETURN or end, so it lets through only what a rule of
+    that chain does; a ``-g`` never comes back, so it counts as letting through."""
+    target = _target(tokens)
+    if target in (None, *_NOT_LETTING_THROUGH):
         return False
     for i, token in enumerate(tokens[:-1]):
         if i > 0 and tokens[i - 1] == "!":
@@ -592,6 +598,11 @@ def _lets_through_from(tokens: list[str], bridge: str) -> bool:
                     return False
             except (TypeError, ValueError):  # an IPv6 or unparsable address: taken as able to match
                 pass
+    if chains and target in chains and "-j" in tokens and target not in seen:
+        return any(
+            _target(rule) != "RETURN" and _lets_through_from(rule, bridge, chains, seen | {target})
+            for rule in chains[target]
+        )
     return True
 
 
@@ -621,6 +632,11 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
         forward, rest = "", forward
     elif not _ahead_of(forward, "FORWARD", ("DOCKER-USER",), ahead):
         return list(bridges)  # no jump to DOCKER-USER: none of our drops sees a forwarded packet
+    chains: dict[str, list[list[str]]] = {}  # every chain of the listing, an empty one too
+    for line in forward.splitlines():
+        tokens = line.split()
+        if len(tokens) > 1 and tokens[0] in ("-N", "-A"):
+            chains.setdefault(tokens[1], []).extend([tokens[2:]] if tokens[0] == "-A" else [])
     listing, mark, chain = rest.partition(_CHAIN_MARK)
     if not mark:
         listing, chain = "", listing
@@ -640,7 +656,7 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
         bridge
         for bridge in bridges
         if any(_chunks(drop_rule(bridge, proto).split()) not in present for proto in PROTOCOLS)
-        or any(_lets_through_from(rule, bridge) for rule in ahead)
+        or any(_lets_through_from(rule, bridge, chains) for rule in ahead)
     ]
 
 

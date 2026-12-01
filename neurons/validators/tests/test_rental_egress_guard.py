@@ -575,6 +575,10 @@ chain=$2
 case "$op" in
   -N|-F|-A|-I|-D|-X) mutating=1 ;;
 esac
+[ "$op" = -S ] && [ -z "$chain" ] && {
+  for c in FORWARD DOCKER-USER $(ls "$STATE" | grep -vx 'FORWARD\|DOCKER-USER\|count\|run_pid\|t\|FLUSHED_ACTIVE'); do
+    "$0" -S "$c"
+  done; exit 0; }
 [ "$op $chain" = "-S FORWARD" ] && { echo "-N FORWARD"; sed 's/^/-A FORWARD -j /' "$STATE/FORWARD" 2>/dev/null; exit 0; }
 case "$op" in
   -L) [ -f "$STATE/$chain" ] || { echo "iptables: No chain/target/match by that name." >&2; exit 1; } ;;
@@ -1166,6 +1170,27 @@ def test_a_rule_ahead_of_our_jump_counts_only_if_it_can_pass_what_our_drops_drop
     assert rental_egress.missing_rules(read, ["br-0123456789ab"]) == missing
 
 
+@pytest.mark.parametrize(
+    ("jump", "provider", "missing"),
+    [
+        ("-j PROVIDER", ["-j LOG", "-j RETURN"], []),  # review at 0770b76: logs and comes back
+        ("-j PROVIDER", ["-j ACCEPT"], ["br-0123456789ab"]),
+        ("-g PROVIDER", ["-j LOG"], ["br-0123456789ab"]),  # a goto never comes back to DOCKER-USER
+        ("-j UNLISTED", [], ["br-0123456789ab"]),  # a chain the listing does not show: taken as letting through
+    ],
+)
+def test_a_jump_ahead_of_ours_into_a_host_chain_counts_by_what_that_chain_does(jump, provider, missing):
+    bridge = "br-0123456789ab"
+    read = (
+        "-P FORWARD DROP\n-N PROVIDER\n"
+        + "".join(f"-A PROVIDER {rule}\n" for rule in provider)
+        + f"-A FORWARD {jump}\n-A FORWARD -j DOCKER-USER\n{rental_egress._FORWARD_MARK}\n"
+        + f"-N DOCKER-USER\n-A DOCKER-USER {jump}\n-A DOCKER-USER -j {CHAINS[0]}\n{rental_egress._CHAIN_MARK}\n"
+        + _listed(CHAINS[0], bridge)
+    )
+    assert rental_egress.missing_rules(read, [bridge]) == missing
+
+
 def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
     """The two scripts share one source: whatever the apply leaves in force, the read reports as present; a
     DOCKER-USER rule ahead of our jump that lets traffic through takes it out of force until the next apply."""
@@ -1218,6 +1243,21 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
     ):
         (state / "FORWARD").write_text(f"{ahead}\n{jump}")
         assert read() == missing
+    # review at 0770b76: a jump to a host chain comes back on its RETURN or end, so only what that chain lets through
+    # counts: one that logs and returns shadows nothing, one that accepts this bridge's traffic does
+    for rules, missing in (
+        ("-j LOG\n-j RETURN", []),
+        ("", []),
+        ("-i docker0 -j RETURN\n-j ACCEPT", bridges),
+        ("-i docker0 -j ACCEPT", ["docker0"]),
+        ("-j PROVIDER-INNER", []),  # nested: PROVIDER-INNER only logs
+    ):
+        (state / "PROVIDER").write_text(rules + "\n" if rules else "")
+        (state / "PROVIDER-INNER").write_text("-j LOG\n")
+        (state / "FORWARD").write_text(f"PROVIDER\n{jump}")
+        assert read() == missing, rules
+    (state / "PROVIDER").unlink()
+    (state / "PROVIDER-INNER").unlink()
     (state / "FORWARD").write_text(jump)
     subprocess.run(["sh", "-c", link_local_cleanup_script()], env=env, check=True)
     assert read() == bridges
