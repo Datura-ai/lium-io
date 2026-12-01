@@ -60,9 +60,10 @@ RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 4080 SUPER 32GB"] = 0.26
 RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 4090 D 48GB"] = 0.16
 RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 3080 20GB"] = 0.09
 RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 2080 Ti 22GB"] = 0.08
-# DAH-5863: `NVIDIA GB10` (DGX Spark), its own model and idle tier. Anchor = the backend's MACHINE_PRICES (DAH-5864):
-# 0.25, the 5 Nov Vast median 0.376 x the median Lium/Vast ratio 0.668.
-RENTAL_PRICES_PER_HOUR["NVIDIA GB10"] = 0.25
+# DAH-5863: `NVIDIA GB10` (DGX Spark), its own model and idle tier. Idle rate 0.20 (owner, 1 Dec 2026), below the
+# backend's listing price 0.25 (DAH-5864): 53% of the 5 Nov Vast median 0.376, the share an idle RTX 4090 is paid
+# of its rented price. The host is arm64 and no Lium filler has an arm64 build, so nothing earns this pay back.
+RENTAL_PRICES_PER_HOUR["NVIDIA GB10"] = 0.20
 
 # Unrented incentive for more GPU types (DAH-4042). Anchors are the backend's MACHINE_PRICES, the listing
 # price renters see; the rows are in lium-core's defaults too, so this override drops on the next lium-core release.
