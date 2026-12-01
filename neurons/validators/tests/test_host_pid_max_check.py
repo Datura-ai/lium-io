@@ -99,6 +99,19 @@ async def test_a_read_with_no_answer_says_nothing_about_the_host():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("boom"), ValueError("bad")])
+async def test_an_unexpected_read_error_says_nothing_about_the_host(error):
+    ssh = AsyncMock()
+    ssh.create_process = AsyncMock(side_effect=error)
+
+    result = await HostPidMaxCheck().run(_ctx(ssh))
+
+    assert result.passed is True
+    assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
+    assert ssh.create_process.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_a_hanging_read_frees_the_only_session_before_the_next_check(monkeypatch):
     monkeypatch.setattr("services.task.checks.host_pid_max.READ_TIMEOUT_SECONDS", 0.05)
     ssh, process = _hanging_ssh(close_confirmed=True)

@@ -65,6 +65,10 @@ class HostPidMaxCheck:
                 result = None
                 what["read_error"] = type(exc).__name__
                 continue
+            except Exception as exc:  # noqa: BLE001 - says nothing about the host's setting; never aborts the cycle
+                result = None
+                what["read_error"] = type(exc).__name__
+                break
             if result.exit_status is not None:
                 break
             what["read_error"] = NO_EXIT_STATUS
