@@ -23,7 +23,7 @@ SYSBOX_VERSION="0.7.1"
 # DAH-6804: the boot-time layer reset's version, written into its unit; the validator reinstalls it (--install-layer-reset)
 # on Sysbox hosts whose unit is missing or older. Bump it whenever shift_sysbox_layers_back_at_boot's output changes.
 # 1 is reserved for units written before this marker.
-LAYER_RESET_VERSION=5
+LAYER_RESET_VERSION=6
 # nestybox publishes amd64 and arm64 .debs; arm64 is for GB300 / Grace hosts (check_arch refuses the rest)
 case "$(uname -m)" in
     aarch64|arm64) SYSBOX_ARCH=arm64; SYSBOX_SHA="04ca894ae0b53f0fa54eaacc173ce40363c9a95ea5450f773716a84ef650a69b" ;;
@@ -568,21 +568,32 @@ def clear_empty_volume_dirs(d):
     # DAH-7542: an unclean stop leaves a pod volume's empty mount folder in the volume plugin's propagated-mount dir,
     # and the older plugin builds refuse to create it again, so Docker's restart of the pod at boot fails. Before
     # Docker nothing is mounted there, so an empty folder is only that leftover; rmdir never removes one with content.
+    # A read error here is logged and skipped, never fatal: the layer reset after it must still run.
     try:
         tops = sorted(f"{e.path}/propagated-mount" for e in os.scandir(f"{d}/plugins") if e.is_dir(follow_symlinks=False))
     except FileNotFoundError:
+        return
+    except OSError as e:
+        print(f"could not list volume plugins: {e}", file=sys.stderr, flush=True)
         return
     for top in tops:
         try:
             names = sorted(e.name for e in os.scandir(top) if VOLUME_DIR.fullmatch(e.name))
         except (FileNotFoundError, NotADirectoryError):
             continue
+        except OSError as e:
+            print(f"could not list volume folders of a plugin: {e}", file=sys.stderr, flush=True)
+            continue
         for name in names:
             path = f"{top}/{name}"
             if os.path.islink(path) or not os.path.isdir(path) or os.path.ismount(path):
                 continue
             if DRY:
-                if not os.listdir(path):
+                try:
+                    empty = not os.listdir(path)
+                except OSError:
+                    empty = False
+                if empty:
                     print(f"would remove empty volume folder {name}", flush=True)
                 continue
             try:

@@ -1163,3 +1163,41 @@ def test_a_host_with_no_volume_plugin_resets_as_before(tmp_path):
     out = _run(tmp_path)
     assert out.returncode == 0, out.stderr
     assert "volume folder" not in out.stdout + out.stderr
+
+
+def test_the_volume_step_ships_under_a_version_above_every_earlier_program():
+    # a host already on 4, or on another branch's 5, counts as outdated only if this program's number is higher:
+    # a merge that resolves the version line back down fails here
+    assert _layer_reset_version() >= 6
+    assert "clear_empty_volume_dirs(data_root())" in _function("layer_reset_program")
+
+
+@pytest.mark.parametrize("installed", [4, 5])
+def test_an_install_over_an_older_version_writes_the_current_program_and_version(tmp_path, installed):
+    unit = tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(f"# lium-layer-reset-version={installed}\n[Unit]\n")
+    program = tmp_path / "usr/local/sbin/lium-sysbox-layer-reset"
+    program.parent.mkdir(parents=True)
+    program.write_text("#!/usr/bin/python3 -I\n# an older program\n")
+    _install(tmp_path)
+    assert unit.read_text().splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
+    assert "def clear_empty_volume_dirs(d):" in program.read_text()
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root reads through the unreadable directory")
+@pytest.mark.parametrize("unreadable", ["plugins", "propagated-mount"])
+def test_a_plugin_folder_that_cannot_be_read_still_lets_the_layer_reset_run(tmp_path, unreadable):
+    _install(tmp_path)
+    cid = "f" * 64
+    _container(tmp_path, cid, "sysbox-runc", "m1")
+    top = _plugin_volume_dirs(tmp_path)
+    blocked = top.parent.parent if unreadable == "plugins" else top
+    blocked.chmod(0)
+    try:
+        out = _run(tmp_path, "--dry-run")
+    finally:
+        blocked.chmod(0o755)
+    assert out.returncode == 0, out.stderr
+    assert f"would shift 4 entries of {'f' * 12} back from {_base()}" in out.stdout.splitlines()
+    assert "could not list volume" in out.stderr
