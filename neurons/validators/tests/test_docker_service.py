@@ -38,13 +38,16 @@ from services.docker_service import (
     VolumeHostProbe,
     VolumeMinSizeError,
     _LIUM_CIPHER_MOUNT,
+    _MODEL_CACHE_ROOT,
     _build_gocryptfs_setup_and_mount_script,
+    _build_model_cache_passthrough_script,
     _docker_root_dir_shell,
     _is_docker_container_removal_in_progress_error,
     _is_docker_read_timeout_error,
     _is_docker_volume_in_use_error,
     _parse_volume_size_to_bytes,
     _pod_volume_path,
+    _resolve_model_cache_targets,
     _should_encrypt_local_volume,
 )
 from services.rental_docker_sdk import (
@@ -9716,6 +9719,8 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
     async def one_session_host(cmd, *args, **kwargs):
         nonlocal session_in_use
         command = "setup" if kwargs.get("input") is not None else "inspect"
+        if "link_cache" in cmd or 'printf "%s\\n" "${HOME-}"' in cmd:
+            command = "cache"
         if command == "setup" and setup_opens_second and not commands:
             await asyncio.sleep(0)
         if command == "inspect" and isinstance(inspect_error, Exception):
@@ -9746,7 +9751,7 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
         )
 
     assert setup_states == ["started", "completed"] * ("setup" in commands_run)
-    assert commands == commands_run
+    assert [command for command in commands if command != "cache"] == commands_run
 
 
 @pytest.mark.asyncio
@@ -11409,6 +11414,221 @@ def test_gocryptfs_mount_keeps_the_page_cache_on_open():
     )
 
     assert "-kernel_cache" in script
+
+
+def test_gocryptfs_setup_script_creates_the_plain_model_cache_dir():
+    script = _build_gocryptfs_setup_and_mount_script(
+        "/workspace", pad_hex="00", wrapped_hex="00", pad_var="_a", wrapped_var="_b", passfile_path="/tmp/pf"
+    )
+
+    assert f"mkdir -p {_MODEL_CACHE_ROOT}" in script
+
+
+def test_model_cache_targets_for_a_root_volume():
+    assert _resolve_model_cache_targets("/root", home="/root") == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+        ("/root/.cache/huggingface/hub", "hf-hub"),
+        ("/root/.cache/huggingface/xet", "hf-xet"),
+    ]
+
+
+def test_model_cache_targets_follow_the_lium1_hf_home_on_a_workspace_volume():
+    assert _resolve_model_cache_targets(
+        "/workspace", home="/root", hf_home="/workspace/hf"
+    ) == [
+        ("/workspace/hf/hub", "hf-hub"),
+        ("/workspace/hf/xet", "hf-xet"),
+    ]
+
+
+def test_model_cache_targets_skip_a_cache_outside_the_encrypted_workspace():
+    assert _resolve_model_cache_targets("/root", home="/root", hf_home="/workspace/hf") == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+    ]
+
+
+def test_model_cache_targets_honour_custom_tool_paths_and_deduplicate():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        ollama_models="/root/models",
+        hf_home="/root/hf",
+        hf_hub_cache="/root/hf/cache",
+        hf_xet_cache="/root/hf/cache",
+    ) == [
+        ("/root/models/blobs", "ollama-blobs"),
+        ("/root/hf/cache", "hf-hub"),
+    ]
+
+
+def test_model_cache_targets_reject_relative_and_escaping_paths():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        ollama_models="models",
+        hf_home="/tmp/hf",
+        hf_hub_cache="/root/../etc/hub",
+    ) == []
+
+
+def test_model_cache_passthrough_links_new_and_empty_paths_and_skips_non_empty(tmp_path):
+    plaintext = tmp_path / "root"
+    cipher = tmp_path / "cipher"
+    cache_root = cipher / "cache"
+    (plaintext / ".cache/huggingface/xet").mkdir(parents=True)
+    (plaintext / ".cache/huggingface/xet/keep").write_text("upload staging")
+    targets = [
+        (str(plaintext / ".ollama/models/blobs"), "ollama-blobs"),
+        (str(plaintext / ".cache/huggingface/hub"), "hf-hub"),
+        (str(plaintext / ".cache/huggingface/xet"), "hf-xet"),
+    ]
+    script = _build_model_cache_passthrough_script(
+        str(plaintext), targets, image_user=f"{os.getuid()}:{os.getgid()}", cache_root=str(cache_root)
+    )
+
+    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+
+    blobs = plaintext / ".ollama/models/blobs"
+    hub = plaintext / ".cache/huggingface/hub"
+    xet = plaintext / ".cache/huggingface/xet"
+    assert blobs.is_symlink() and os.readlink(blobs) == str(cache_root / "ollama-blobs")
+    assert hub.is_symlink() and os.readlink(hub) == str(cache_root / "hf-hub")
+    assert not xet.is_symlink() and (xet / "keep").read_text() == "upload staging"
+    assert (cache_root / "ollama-blobs").is_dir()
+    assert (cache_root / "hf-hub").is_dir()
+
+    second = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert second.returncode == 0, second.stderr
+    assert blobs.is_symlink() and os.readlink(blobs) == str(cache_root / "ollama-blobs")
+    assert hub.is_symlink() and os.readlink(hub) == str(cache_root / "hf-hub")
+    assert "kept" in second.stdout
+
+
+def test_model_cache_passthrough_leaves_a_foreign_symlink_alone(tmp_path):
+    plaintext = tmp_path / "root"
+    target = plaintext / ".ollama/models/blobs"
+    target.parent.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    target.symlink_to(elsewhere)
+    script = _build_model_cache_passthrough_script(
+        str(plaintext),
+        [(str(target), "ollama-blobs")],
+        image_user=f"{os.getuid()}:{os.getgid()}",
+        cache_root=str(tmp_path / "cipher/cache"),
+    )
+
+    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert target.is_symlink() and os.readlink(target) == str(elsewhere)
+    assert "existing-link" in completed.stdout
+
+
+def test_model_cache_passthrough_refuses_a_symlinked_parent(tmp_path):
+    plaintext = tmp_path / "root"
+    plaintext.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (plaintext / ".ollama").symlink_to(outside)
+    target = plaintext / ".ollama/models/blobs"
+    script = _build_model_cache_passthrough_script(
+        str(plaintext),
+        [(str(target), "ollama-blobs")],
+        image_user=f"{os.getuid()}:{os.getgid()}",
+        cache_root=str(tmp_path / "cipher/cache"),
+    )
+
+    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert not (outside / "models").exists()
+    assert "symlink-parent" in completed.stdout
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_uses_the_image_users_paths(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        side_effect=[
+            _make_ssh_command_result(stdout="/root\n\n\n\n\n"),
+            _make_ssh_command_result(
+                stdout=(
+                    "created /root/.ollama/models/blobs\n"
+                    "created /root/.cache/huggingface/hub\n"
+                    "created /root/.cache/huggingface/xet\n"
+                )
+            ),
+        ]
+    )
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        image_user="root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    commands = [call.args[0] for call in ssh_client.run.await_args_list]
+    assert len(commands) == 2
+    assert "printf" in commands[0]
+    assert "link_cache" in commands[1]
+    assert "/root/.ollama/models/blobs" in commands[1]
+    assert "/root/.cache/huggingface/hub" in commands[1]
+    assert "/root/.cache/huggingface/xet" in commands[1]
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_probes_and_keeps_nonroot_links(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        side_effect=[
+            _make_ssh_command_result(stdout="/root\n\n\n\n\n"),
+            _make_ssh_command_result(stdout="created /root/.ollama/models/blobs\n"),
+            _make_ssh_command_result(exit_status=0),
+        ]
+    )
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        image_user="1000:1000",
+        log_tag="test",
+        log_extra={},
+    )
+
+    commands = [call.args[0] for call in ssh_client.run.await_args_list]
+    assert len(commands) == 3
+    assert "/usr/bin/docker exec -u 1000:1000" in commands[2]
+    assert "touch" in commands[2]
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_rolls_back_a_failed_nonroot_probe(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        side_effect=[
+            _make_ssh_command_result(stdout="/root\n\n\n\n\n"),
+            _make_ssh_command_result(stdout="created /root/.ollama/models/blobs\n"),
+            _make_ssh_command_result(exit_status=1),
+            _make_ssh_command_result(exit_status=0),
+        ]
+    )
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        image_user="1000:1000",
+        log_tag="test",
+        log_extra={},
+    )
+
+    commands = [call.args[0] for call in ssh_client.run.await_args_list]
+    assert len(commands) == 4
+    assert "rm -f /root/.ollama/models/blobs" in commands[3]
 
 
 @pytest.mark.asyncio

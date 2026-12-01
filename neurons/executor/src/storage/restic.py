@@ -116,6 +116,27 @@ CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 # restic 0.19.1 prints this as the exit_error JSON "message" with --json, else as a plain stderr line
 SNAPSHOT_EMPTY_MESSAGE = "Fatal: unable to save snapshot: snapshot is empty"
 
+def remove_stale_model_cache_links(root: Path) -> int:
+    """Delete symlinks under root that point into a gocryptfs cipherdir a plain restore cannot see."""
+    removed = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in (*dirnames, *filenames):
+            path = Path(dirpath, name)
+            if not path.is_symlink():
+                continue
+            try:
+                target = os.readlink(path)
+            except OSError:
+                continue
+            if target.startswith("/lium-cipher/"):
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+                removed += 1
+    return removed
+
+
 def restic_restore_helper_memory(meminfo_path: str = MEMINFO_PATH) -> str:
     try:
         with open(meminfo_path, encoding="ascii") as meminfo:
@@ -299,6 +320,12 @@ class ResticStorageRunner:
             result = self._backup()
         else:
             result = self._restore()
+            if isinstance(self._workspace, LocalWorkspace):
+                removed = remove_stale_model_cache_links(self._workspace.path)
+                if removed:
+                    self._events.diagnostic(
+                        f"removed {removed} model-cache symlink(s) that point into /lium-cipher"
+                    )
         self._events.result(result)
         return result
 

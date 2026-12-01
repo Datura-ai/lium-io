@@ -47,6 +47,7 @@ from storage.restic import (
     ResticStorageRunner,
     RestoreStats,
     StorageOperationCancelled,
+    remove_stale_model_cache_links,
     restic_restore_helper_memory,
 )
 from storage.safe_path import SAFE_ENTER_SCRIPT, SYMLINK_EXIT
@@ -135,6 +136,21 @@ def test_restore_rejects_snapshot_id_options() -> None:
 
     with pytest.raises(OperationSpecError, match="hexadecimal restic snapshot ID"):
         StorageOperationSpec.from_mapping(payload)
+
+
+def test_remove_stale_model_cache_links_removes_only_cipherdir_links(tmp_path: Path) -> None:
+    blobs = tmp_path / ".ollama/models/blobs"
+    blobs.parent.mkdir(parents=True)
+    blobs.symlink_to("/lium-cipher/gocryptfs.longname.abc/ollama-blobs")
+    foreign = tmp_path / "foreign"
+    foreign.symlink_to("/tmp/not-the-cipherdir")
+    real = tmp_path / "real"
+    real.mkdir()
+
+    assert remove_stale_model_cache_links(tmp_path) == 1
+    assert not blobs.is_symlink()
+    assert foreign.is_symlink()
+    assert real.is_dir()
 
 
 def test_restore_missing_repository_never_initializes_it(
