@@ -9698,8 +9698,9 @@ async def test_run_jupyter_with_encrypted_volume_installs_into_plaintext_mount(
     ("setup_opens_second", "inspect_error", "raised", "commands_run"),
     [
         # an sshd with MaxSessions=1 refuses whichever channel opens second: it runs again alone
-        (False, None, contextlib.nullcontext(), ["setup", "inspect"]),
-        (True, None, contextlib.nullcontext(), ["inspect", "setup"]),
+        # then, on a root image's /root workspace, the model cache links (DAH-7461)
+        (False, None, contextlib.nullcontext(), ["setup", "inspect", "link"]),
+        (True, None, contextlib.nullcontext(), ["inspect", "setup", "link"]),
         (False, asyncssh.ConnectionLost("lost"), pytest.raises(asyncssh.ConnectionLost), ["setup"]),
         # the inspect failed: the create fails, the refused setup never runs
         (True, 1, pytest.raises(asyncssh.ChannelOpenError), ["inspect"]),
@@ -9715,7 +9716,7 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
 
     async def one_session_host(cmd, *args, **kwargs):
         nonlocal session_in_use
-        command = "setup" if kwargs.get("input") is not None else "inspect"
+        command = "setup" if kwargs.get("input") is not None else "link" if "lium-cache" in cmd else "inspect"
         if command == "setup" and setup_opens_second and not commands:
             await asyncio.sleep(0)
         if command == "inspect" and isinstance(inspect_error, Exception):

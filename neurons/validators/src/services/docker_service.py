@@ -3983,6 +3983,10 @@ def _gocryptfs_mount_check(plaintext_path: str, mounts_file: str = "/proc/mounts
     )
 
 
+def _is_root_user(image_user: str | None) -> bool:
+    return (image_user or "").strip() in ("", "0", "root", "0:0", "root:root")
+
+
 def _build_gocryptfs_setup_and_mount_script(
     plaintext_path: str,
     *,
@@ -4032,7 +4036,28 @@ fi
 if ! {mount_check}; then
   gocryptfs {_LIUM_CIPHER_MOUNT} {plaintext} -passfile "$_pf" -kernel_cache -o allow_other -nonempty
 fi
-"""
+{_MODEL_CACHE_MKDIR if plaintext_path == _MODEL_CACHE_WORKSPACE else ""}"""
+
+
+# DAH-7461: gocryptfs takes one write per file at a time, and ollama and hf download write one file from many threads
+# (26-44 MB/s through gocryptfs, 1074 MB/s into a plain folder). The model caches of a /root workspace live in a plain
+# folder inside the volume's ciphertext dir instead: it shares the volume's size and lifetime, and the decrypted view,
+# so backups, never lists it. The folders are made on every mount, so a link restored from a backup finds its target.
+_MODEL_CACHE_WORKSPACE = "/root"
+_MODEL_CACHE_DIR = f"{_LIUM_CIPHER_MOUNT}/lium-cache"
+_MODEL_CACHE_LINKS = {
+    ".ollama/models": "ollama-models",
+    ".cache/huggingface/hub": "hf-hub",
+    ".cache/huggingface/xet": "hf-xet",
+}
+_MODEL_CACHE_MKDIR = "mkdir -p " + " ".join(f"{_MODEL_CACHE_DIR}/{name}" for name in _MODEL_CACHE_LINKS.values()) + "\n"
+# at pod creation, root images only (another user's home is not /root, and a root-owned ~/.ollama would lock it out);
+# never over a path the image already has
+_MODEL_CACHE_LINK_SCRIPT = "; ".join(
+    f'[ -e /root/{link} ] || [ -L /root/{link} ] || {{ mkdir -p "$(dirname /root/{link})"'
+    f" && ln -s {_MODEL_CACHE_DIR}/{name} /root/{link}; }}"
+    for link, name in _MODEL_CACHE_LINKS.items()
+)
 
 
 # exit status of the volume setup exec -> the step that failed and its log message; any other
@@ -8011,6 +8036,24 @@ class DockerService:
         if unwritable_workspace_error:
             await fail_step("chown_workspace", unwritable_workspace_error)
 
+        if allow_init and plaintext_path == _MODEL_CACHE_WORKSPACE and _is_root_user(user_inspect_result.stdout):
+            link_result = await ssh_client.run(
+                f"/usr/bin/docker exec -u 0 {container_q} sh -c {shlex.quote(_MODEL_CACHE_LINK_SCRIPT)}", check=False
+            )
+            # no links only means slow downloads, never a broken pod
+            if link_result.exit_status != 0:
+                logger.warning(
+                    _m(
+                        "Model cache links not created; downloads stay on the encrypted volume",
+                        extra=get_extra_info({
+                            **log_extra,
+                            "container_name": container_name,
+                            "pod_id": pod_id,
+                            "stderr": (link_result.stderr or "")[-300:],
+                        }),
+                    )
+                )
+
         await self.stream_log("Encrypted local volume mounted", "success", log_tag)
 
         logger.info(
@@ -8059,7 +8102,7 @@ class DockerService:
             )
 
         image_user: str = (user_inspect_result.stdout or "").strip()
-        if image_user in ("", "0", "root", "0:0", "root:root"):
+        if _is_root_user(image_user):
             return None
 
         user_q: str = shlex.quote(image_user)
