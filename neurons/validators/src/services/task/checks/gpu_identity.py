@@ -61,6 +61,8 @@ DETAIL_MAX = 32
 DETAIL_CHARS = 240
 # no host has this many cards; a longer block is junk and is rejected before it is walked
 CARDS_MAX = 128
+# a partial card read is the loss pipeline's to hold and report; the gate still fails it
+PARTIAL_READ_REASONS = frozenset({"missing_card", "nvml_error"})
 
 
 def _card_label(index: int, card: dict[str, Any]) -> str:
