@@ -117,7 +117,7 @@ from services.container_cleanup import (
     image_repository,
 )
 from services.cvm_quote_broker import ensure_quote_broker, quote_socket_pod_mount
-from services.node_host import node_owner, public_host_sock
+from services.node_host import node_owner, node_ssh_connect
 from services.default_docker_image_digest_service import fetch_docker_hub_digest
 from services.gpu_power_limit import (
     NVIDIA_SMI_TIMEOUT_SECONDS,
@@ -1812,18 +1812,6 @@ class RequestedCapabilityUnavailable(RuntimeError):
     def __init__(self, renter_sentence: str):
         self.renter_sentence = renter_sentence
         super().__init__(renter_sentence)
-
-
-# sshd_bootstrap.sh's line when the image has no apt-get, apk, dnf or yum: our bootstrap can never give it sshd
-SSHD_NO_PACKAGE_MANAGER_MARKER = "No supported package manager found to install sshd"
-# sshd_bootstrap.sh's line when the image's package manager could not install sshd (its mirrors down): the reason
-# carries it to the backend, which counts it as neither the host's fault nor the renter's (creation_failure_run.py)
-SSHD_PACKAGE_INSTALL_FAILED_MARKER = "sshd package install failed"
-
-
-class SshdBootstrapFailed(RuntimeError):
-    """A create's SSH bootstrap failed on an image that can have sshd (a package mirror down, an install or
-    sshd start that failed). The create fails under ssh_bootstrap, so the node is released and nothing bills."""
 
 
 class ContainerKilledDuringBootstrap(Exception):
@@ -3807,12 +3795,10 @@ def _host_bounded_command(command: str, host_timeout: float) -> str:
 
 
 async def _ssh_connect_kwargs(executor_info: ExecutorSSHInfo, pkey: Any, known_hosts_policy: Any) -> dict:
-    # a fresh call per connection: public_host_sock pins a name to one dialled socket, which
-    # asyncssh consumes, so the kwargs of one connection cannot open another
+    # node_ssh_connect pins a name to one dialled socket per connection
     return dict(
         host=executor_info.address,
         port=executor_info.ssh_port,
-        **await public_host_sock(executor_info.address, executor_info.ssh_port),
         username=executor_info.ssh_username,
         client_keys=[pkey],
         known_hosts=known_hosts_policy,
@@ -3821,7 +3807,7 @@ async def _ssh_connect_kwargs(executor_info: ExecutorSSHInfo, pkey: Any, known_h
 
 @contextlib.asynccontextmanager
 async def _connect_own_ssh(executor_info: ExecutorSSHInfo, pkey: Any, known_hosts_policy: Any):
-    async with asyncssh.connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as own_ssh:
+    async with node_ssh_connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as own_ssh:
         yield own_ssh
 
 
@@ -6783,7 +6769,8 @@ class DockerService:
         Before failing, `docker rm -fv` is sent again with the listing until ``cleanup_deadline``: a filler gone
         from it is removed (28 Oct, 8x B300: its processes sat in D state on a FUSE lookup, SIGKILL still
         pending). dockerd gives up an rm whose kill does not land in time and never retries it: the killed
-        filler stays listed, stopped, until another rm, which then removes it in seconds."""
+        filler stays listed, stopped, until another rm, which then removes it in seconds. A probe that cannot
+        be read at all (its SSH exec not answered in time) takes the same re-list: it proves nothing either way."""
         error = (
             f"[clean_existing_containers] docker rm -fv of filler {fillers} did not finish in time"
         )
@@ -6806,7 +6793,17 @@ class DockerService:
                     }),
                 )
             )
-            raise _FillerRemovalStuck(f"{error}; its processes could not be read") from timeout_error
+            # an unread probe says nothing about the filler: the listing at the deadline decides, as below
+            listing = await self._listing_once_gone(ssh_client, targets, cleanup_deadline)
+            if listing is None:
+                raise _FillerRemovalStuck(f"{error}; its processes could not be read") from timeout_error
+            logger.info(
+                _m(
+                    "Stuck filler removed by dockerd before the customer create's cleanup deadline",
+                    extra=get_extra_info({**default_extra, "container_names": fillers}),
+                )
+            )
+            return CustomerContainerRemoval(False, listing)
         lines = (result.stdout or "").splitlines()
         host_pid_view, processes = _parse_stuck_filler_processes(result.stdout or "")
         # a filler listed without an ID cannot be found by its cgroup
@@ -8252,24 +8249,13 @@ class DockerService:
         raise_if_container_gone: bool = False,
         sshd_verdict_key: str | None = None,
         sshd_failed_stamp: str = "1",
-        fail_unless_image_lacks_sshd: bool = False,
     ) -> bool:
-        # fail_unless_image_lacks_sshd: the create path raises SshdBootstrapFailed for every failure except an
-        # image with no package manager (False, the pod rents without SSH), so a pod with no SSH never bills.
         # sshd_verdict_key: a filler create (Lium's own image) records the executor's sshd
         # verdict for SshdBootstrapCheck; a renter's image can break sshd itself, so it records nothing.
         # sshd_failed_stamp: the value a failed verdict saves (sshd_bootstrap_failed_stamp), what the check re-probes.
         # raise_if_container_gone: the create path wants the ContainerGoneBeforeExec (with the
         # State it carries) rather than a False it never read; the start path keeps its
         # "did not complete cleanly" warning for every failure of the first exec.
-        def failed(reason: str, output: str = "", cause: BaseException | None = None) -> bool:
-            if fail_unless_image_lacks_sshd and SSHD_NO_PACKAGE_MANAGER_MARKER not in output:
-                # chained, so a dropped transport still classes the create as a host fault (is_host_fault_create_failure)
-                if SSHD_PACKAGE_INSTALL_FAILED_MARKER in output:
-                    reason = f"{reason}: {SSHD_PACKAGE_INSTALL_FAILED_MARKER}"
-                raise SshdBootstrapFailed(f"SSH setup in the container failed: {reason}") from cause
-            return False
-
         local_script_path = self._ssh_bootstrap_script_path()
         container_path = IN_CONTAINER_SSH_BOOTSTRAP_PATH
 
@@ -8289,7 +8275,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return failed(f"the SSH bootstrap script could not be read: {exc}", cause=exc)
+            return False
 
         # both execs may run twice after a dropped SSH transport: the copy overwrites the file,
         # the script ends with sshd listening on its port whichever run got there first
@@ -8338,7 +8324,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return failed(f"the SSH bootstrap script could not be copied into the container: {exc}", cause=exc)
+            return False
 
         if create_result.exit_status != 0:
             if raise_if_container_gone:
@@ -8363,7 +8349,7 @@ class DockerService:
                     }),
                 )
             )
-            return failed(f"copying the SSH bootstrap script exited {create_result.exit_status}")
+            return False
 
         run_result = await exec_logged_rental_docker_sdk_operation(
             docker_client=docker_client,
@@ -8398,10 +8384,7 @@ class DockerService:
                 await self._record_sshd_verdict(
                     sshd_verdict_key, failed=True, stamp=sshd_failed_stamp, log_extra=log_extra
                 )
-            return failed(
-                f"the SSH bootstrap script exited {run_result.exit_status}",
-                f"{run_result.stdout}{run_result.stderr}",
-            )
+            return False
 
         await self._record_sshd_verdict(sshd_verdict_key, failed=False, log_extra=log_extra)
         return True
@@ -11897,8 +11880,6 @@ class DockerService:
                 removed_containers = list(
                     dict.fromkeys([*fillers_removed_at_ssh_connect.listed_id_by_filler_name, *removed_containers])
                 )
-                # a recreate of a pod with no local volume removes its container here instead of parking it
-                replaced_pod_container = edit_swap.parked_name is not None or container_name in removed_containers
                 if removed_containers and not removed_only_fillers_cleanly:
                     docker_listing_probe = None
                 elif removed_containers and docker_listing_probe is not None:
@@ -12761,9 +12742,8 @@ class DockerService:
                         )
                         raise explained from keys_exc
 
-                    # a failed bootstrap fails the create (SshdBootstrapFailed), except on an image with no package
-                    # manager, which goes on without SSH (soft failure); the final State check then fails the
-                    # create under this step if the container has stopped since
+                    # a bootstrap that failed without a kill goes on (inherited soft failure); the final
+                    # State check fails the create under this step if the container has stopped since
                     soft_failed_step: str | None = None
                     current_step = "ssh_bootstrap"
                     if image_manages_services:
@@ -12795,11 +12775,6 @@ class DockerService:
                         log_tag=log_tag,
                         log_extra=default_extra,
                         raise_if_container_gone=True,
-                        # a reboot, edit or recreate replaced the pod's live container (parked or removed): keep
-                        # its soft failure, as before; a failed create there leaves the renter no container at all
-                        fail_unless_image_lacks_sshd=(
-                            payload.workload_kind != WorkloadKind.FILLER and not replaced_pod_container
-                        ),
                         sshd_verdict_key=(
                             sshd_bootstrap_failed_key(payload.miner_hotkey, payload.executor_id)
                             if payload.workload_kind == WorkloadKind.FILLER
@@ -12907,7 +12882,7 @@ class DockerService:
                         docker_client, container_name=container_name, container_id=container_id
                     )
                     # SSH is expected only when our bootstrap left sshd listening or the template starts its own:
-                    # an image with no package manager still rents without SSH (soft failure), and a filler has no renter
+                    # an image our bootstrap cannot give sshd still rents (soft failure), and a filler has no renter
                     ssh_expected = soft_failed_step is None
                     # a port collision may have moved port 22 since ssh_port_map was read: probe the port the pod got
                     ssh_mapping = self._find_mapping_by_docker_port(port_maps, 22)
@@ -13324,8 +13299,8 @@ class DockerService:
                 f"executor does not support bootstrap restore engine {restore.backup_engine}"
             )
         operation_id = UUID(restore.restore_log_id)
-        # The spec is SFTP'd into the executor container (mode 0600) and carries the repository
-        # credentials and password; once read, the runner leaves only the progress reporter in it (DAH-6463).
+        # The spec carries the repository credentials and password and reaches the runner on stdin; the
+        # executor keeps only an empty spec file, the marker that the operation was launched.
         # `encrypted_running` restores through the pod's live gocryptfs mount; the volume passphrase
         # never appears here (DAH-3274 — the former `encrypted_bootstrap` mode put it in the
         # helper's `docker run -e`, i.e. in `docker inspect` for the life of the pod).
@@ -13396,14 +13371,14 @@ class DockerService:
         local_volume: str,
         local_volume_path: str,
     ) -> None:
-        # the validator's restore job, staged first; its credentials file only then (run_job_with_secrets)
+        # the validator's restore job, staged first; its credentials on stdin (run_job_with_secrets)
         await run_job_with_secrets(
             ssh_client,
             "restore",
             executor_payload.RESTORE_JOB,
             restore.auth_token,
             restore.backup_volume_info,
-            lambda secrets_file: [
+            [
                 "--api-url",
                 settings.COMPUTE_REST_API_URL_EXTERNAL,
                 "--target-volume",
@@ -13412,8 +13387,6 @@ class DockerService:
                 restore.restore_path or local_volume_path,
                 "--backup-source-path",
                 restore.legacy_object_key or "",
-                "--secrets-file",
-                secrets_file,
                 "--restore-log-id",
                 restore.restore_log_id,
                 "--backup-volume-name",
@@ -13767,10 +13740,9 @@ class DockerService:
                         if not _is_stale_vloopback_mountpoint_error(str(exc)):
                             raise
                         stale_mount_error = exc
-                    async with asyncssh.connect(
+                    async with node_ssh_connect(
                         host=executor_info.address,
                         port=executor_info.ssh_port,
-                        **await public_host_sock(executor_info.address, executor_info.ssh_port),
                         username=executor_info.ssh_username,
                         client_keys=[pkey],
                         known_hosts=known_hosts_policy,
@@ -15866,7 +15838,7 @@ class DockerService:
             # the removal and its kill share ssh_client
             connect_ssh = partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy)
             async with (
-                asyncssh.connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as ssh_client,
+                node_ssh_connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as ssh_client,
                 self.rental_docker_client_factory.connect(
                     executor_info=executor_info,
                     private_key=private_key,
@@ -16125,10 +16097,9 @@ class DockerService:
             )
 
         try:
-            async with asyncssh.connect(
+            async with node_ssh_connect(
                 host=executor_info.address,
                 port=executor_info.ssh_port,
-                **await public_host_sock(executor_info.address, executor_info.ssh_port),
                 username=executor_info.ssh_username,
                 client_keys=[pkey],
                 known_hosts=known_hosts_policy,
@@ -16345,10 +16316,9 @@ class DockerService:
         )
         report: _PodGpuReport | None = None
         try:
-            async with asyncssh.connect(
+            async with node_ssh_connect(
                 host=executor_info.address,
                 port=executor_info.ssh_port,
-                **await public_host_sock(executor_info.address, executor_info.ssh_port),
                 username=executor_info.ssh_username,
                 client_keys=[pkey],
                 known_hosts=known_hosts_policy,
