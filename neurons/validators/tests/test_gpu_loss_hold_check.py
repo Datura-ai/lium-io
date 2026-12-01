@@ -616,6 +616,60 @@ async def test_other_cards_under_a_live_rental_reset_the_verified_job_so_the_ren
     assert evidence["pod_id"] == _pod(1, 4).pod_id and evidence["missing_uuids"] == sorted(UUIDS)
 
 
+class _PerPodDockerHost:
+    """`docker inspect` giving each container its own GPU requests."""
+
+    def __init__(self, gpus_by_name: dict[str, list[str]]):
+        self.gpus_by_name, self.calls = gpus_by_name, []
+
+    async def run(self, cmd, timeout=None):
+        self.calls.append(cmd)
+        return SimpleNamespace(
+            stdout="".join(
+                f'"/{name}" "running" '
+                f'{json.dumps([{"Driver": "nvidia", "DeviceIDs": gpus, "Capabilities": [["gpu"]]}])}\n'
+                for name, gpus in self.gpus_by_name.items()
+            )
+        )
+
+
+SWAPPED = UUIDS[:3] + OTHER_CARDS[:1]  # the host replaced the fourth card
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gpus_by_name, reset, affected",
+    [
+        # pod 1 on the first two cards (still listed), pod 2 on the last two (one replaced): pod 1 keeps billing
+        pytest.param(
+            {"container_pod1": UUIDS[:2], "container_pod2": UUIDS[2:]}, False, None, id="healthy-and-stranded"
+        ),
+        # both pods made for a replaced card: the node resets, naming the stranded pods only
+        pytest.param(
+            {"container_pod1": UUIDS[3:], "container_pod2": UUIDS[3:]}, True, [1, 2], id="every-pod-stranded"
+        ),
+    ],
+)
+async def test_a_split_node_resets_only_when_every_rental_lost_its_own_gpus(
+    context_factory, gpus_by_name, reset, affected
+):
+    ctx = _ctx(context_factory, FakeRedis(), listed=SWAPPED, pods=(2, 2))
+    ctx.ssh.run = _PerPodDockerHost(gpus_by_name).run
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    assert result.event.event == Msg.POD_GPUS_GONE.event and _hidden(result)
+    assert result.event.what_we_saw["missing_uuids"] == [UUIDS[3]]
+    if not reset:
+        assert "clear_verified_job_info" not in result.updates
+        assert result.event.what_we_saw["affected_pod_ids"] == [_pod(2, 2).pod_id]
+        return
+    evidence = result.updates["clear_verified_job_evidence"]
+    assert result.updates["clear_verified_job_info"] is True
+    assert evidence["rented_pod_ids"] == [_pod(n, 2).pod_id for n in affected]
+    assert evidence["pod_id"] == _pod(affected[0], 2).pod_id
+
+
 @pytest.mark.asyncio
 async def test_a_pod_left_on_the_old_cards_asks_for_a_recheck_once_instead_of_waiting_a_cycle(context_factory):
     """DAH-6137 (d1a7498a, 10 Nov): the backend recreated the pod on the new cards seconds after this cycle failed,

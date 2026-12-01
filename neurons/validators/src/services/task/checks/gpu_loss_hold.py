@@ -245,16 +245,21 @@ class GpuLossHoldCheck:
                     fatal=True,
                     template=Msg.POD_GPUS_GONE,
                 )
-                # the renter's pod lost the GPUs it was made for: a reset, as GPU_MISSING, so the backend marks the
-                # node inactive and the rental ending on it is judged for a penalty (a pod recreated on the new
-                # cards is excused there)
+                affected = stranded["affected_pod_ids"]
+                if set(affected) != {pod.pod_id for pod in pods}:
+                    # a mixed node: a healthy rental shares it, so no node-wide reset (it would stop the healthy
+                    # pod's billing); the GPU_LOST hold above still stands for the affected pod
+                    return _with_pod_states(lost, ctx, pod_states)
+                # every rental on the node lost the GPUs it was made for: a reset, as GPU_MISSING, so the backend
+                # marks the node inactive and the rental ending on it is judged for a penalty (a pod recreated on
+                # the new cards is excused there)
                 lost = lost.model_copy(
                     update={
                         "updates": {
                             "clear_verified_job_info": True,
                             "clear_verified_job_evidence": {
-                                "pod_id": pods[0].pod_id,
-                                "rented_pod_ids": [pod.pod_id for pod in pods],
+                                "pod_id": affected[0],
+                                "rented_pod_ids": affected,
                                 "missing_uuids": stranded["missing_uuids"],
                             },
                         }
@@ -327,7 +332,13 @@ class GpuLossHoldCheck:
         )
         if not gone and not unread:
             return None, []
-        stranded = {"missing_uuids": gone, "pods_unread": unread}
+        # each pod judged on its own container's GPU requests: one pod's lost card is not its neighbour's
+        affected = [
+            pod.pod_id
+            for pod in pods
+            if pod.container_name in read and set(container_gpu_uuids(read[pod.container_name], [])) - set(listed)
+        ]
+        stranded = {"missing_uuids": gone, "pods_unread": unread, "affected_pod_ids": affected}
         stderr = str(getattr(res, "stderr", "") or "")
         if unread:
             stranded["inspect_exit_status"] = getattr(res, "exit_status", None)
