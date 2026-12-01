@@ -147,17 +147,10 @@ async def verify_ping_signature(payload: PingPayload):
 
 async def verify_container_signature(container_name: str, payload: ContainerUtilizationPayload):
     """The signed message names the container from the path, so a request signed for one container
-    cannot be sent for another (DAH-7442). While ACCEPT_UNBOUND_SIGNATURES, a backend that does not send
-    the bound form yet is still served with the legacy one."""
+    cannot be sent for another (DAH-7442). The unbound form is never accepted: it names no container."""
     require_fresh_timestamp(payload.timestamp)
     if payload.container_signature is None:
-        if not ACCEPT_UNBOUND_SIGNATURES:
-            raise HTTPException(status_code=401, detail="A container-bound signature is required")
-        # counted before the legacy path is turned off: each line is a caller that would then be refused
-        logger.warning("Container utilization request without a container-bound signature; accepting the legacy one")
-        legacy = json.dumps({"gpu_uuids": payload.gpu_uuids, "timestamp": payload.timestamp}, sort_keys=True)
-        await verify_signature(payload, legacy)
-        return
+        raise HTTPException(status_code=401, detail="A container-bound signature is required")
     signing_data = {
         "container_name": container_name,
         "gpu_uuids": payload.gpu_uuids,
