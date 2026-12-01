@@ -107,7 +107,19 @@ async def test_a_hanging_read_frees_the_only_session_before_the_next_check(monke
 
     assert result.passed is True
     assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
-    process.close.assert_called_once()
+    assert process.close.call_count == 2  # the read and its one retry each free the channel
+
+
+@pytest.mark.asyncio
+async def test_a_first_answer_with_no_exit_status_is_read_again():
+    ssh = _ssh(0, "")
+    ssh.run = AsyncMock(side_effect=[_answer(None, ""), _answer(0, "4096\n")])
+
+    result = await HostPidMaxCheck().run(_ctx(ssh))
+
+    assert result.passed is False
+    assert result.event.reason_code == AvailabilityErrorCode.HOST_PID_MAX_UNUSABLE
+    assert ssh.run.await_count == 2
 
 
 @pytest.mark.asyncio

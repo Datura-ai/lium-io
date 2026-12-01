@@ -14,8 +14,6 @@ already on it runs on (not fatal there, score unchanged).
 
 from __future__ import annotations
 
-import asyncio
-
 import asyncssh
 from services.host_pid_max import READ_HOST_PID_MAX_COMMAND, parse_host_pid_max, pid_max_refused
 
@@ -49,21 +47,30 @@ class HostPidMaxCheck:
         what: dict = {"executor_uuid": ctx.executor.uuid}
         # the create's own read: a read that times out closes its channel, so the host's only SSH session
         # (MaxSessions=1) is free for the checks after this one
-        try:
-            result = await _run_closing_channel_on_timeout(ctx.ssh, READ_HOST_PID_MAX_COMMAND, READ_TIMEOUT_SECONDS)
-        except SshSessionMayStillBeTakenError as exc:
-            # no later check could open a channel: the run ends on the transport, as on a dropped session
-            what["transport_error"] = str(exc)
-            event = render_message(
-                TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE, ctx=ctx, check_id=self.check_id, what=what
-            )
-            return CheckResult(passed=False, event=event, fatal=True)
-        except (asyncssh.Error, asyncio.TimeoutError, OSError) as exc:
-            what["read_error"] = type(exc).__name__
-            return CheckResult(passed=True, event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what=what))
-        if result.exit_status is None:
+        result = None
+        # a transient miss is read once more on the freed channel, as the runner's retryable read did
+        for _ in range(2):
+            try:
+                result = await _run_closing_channel_on_timeout(
+                    ctx.ssh, READ_HOST_PID_MAX_COMMAND, READ_TIMEOUT_SECONDS
+                )
+            except SshSessionMayStillBeTakenError as exc:
+                # no later check could open a channel: the run ends on the transport, as on a dropped session
+                what["transport_error"] = str(exc)
+                event = render_message(
+                    TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE, ctx=ctx, check_id=self.check_id, what=what
+                )
+                return CheckResult(passed=False, event=event, fatal=True)
+            except (asyncssh.Error, TimeoutError, OSError) as exc:
+                result = None
+                what["read_error"] = type(exc).__name__
+                continue
+            if result.exit_status is not None:
+                break
             what["read_error"] = NO_EXIT_STATUS
+        if result is None or result.exit_status is None:
             return CheckResult(passed=True, event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what=what))
+        what.pop("read_error", None)
         host_pid_max, why = parse_host_pid_max(result.exit_status, result.stdout)
         what["host_pid_max"] = host_pid_max
         if not pid_max_refused(host_pid_max):
