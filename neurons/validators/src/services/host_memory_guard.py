@@ -62,6 +62,11 @@ def _host_memory_min_script() -> str:
         '{ echo "$2" > "$f"; } 2>/dev/null && echo "memory_min_set $1" || echo "memory_min_failed $1 write_denied"; }; '
         # nothing is written once a calculation fails
         'fail() { echo "memory_min_failed $1"; exit 0; }; '
+        # a sum of byte counts, "max" once it reaches 10^18 bytes (more than any host's memory): two values a host can
+        # hold, each up to 19 digits, never wrap the shell's 64-bit arithmetic into a small or negative total
+        'pl() { case "$1 $2" in *max*) echo max; return;; esac; '
+        '{ [ ${#1} -le 18 ] && [ ${#2} -le 18 ] && r=$(($1 + $2)) && [ "$r" -lt 1000000000000000000 ] && echo "$r"; } '
+        "|| echo max; }; "
         # a cgroup's children, dot-named ones included, one per line with prefix $2
         'kids() { for c in "/sys/fs/cgroup$1"/*/ "/sys/fs/cgroup$1"/.[!.]*/ "/sys/fs/cgroup$1"/..?*/; do '
         '[ -f "${c}memory.min" ] || continue; c=${c%/}; printf \'%s%s\\n\' "$2" "${c#/sys/fs/cgroup}"; done; }; '
@@ -79,7 +84,7 @@ def _host_memory_min_script() -> str:
         'while [ -n "$p" ] && [ "$p" != "$1" ]; do u=${p%/*}; [ -n "$u" ] && [ "$u" != "$1" ] && kids "$u" "s "; '
         "p=$u; done; done; }; "
         'tree() { { printf \'%s\' "$acc"; sib "$1"; } | awk -v k="$1" \''
-        'function sum(a,b){return (a=="max"||b=="max")?"max":a+b} '
+        'function sum(a,b){return (a=="max"||b=="max"||a+b>=1e18)?"max":a+b} '
         'function big(a,b){return (a=="max"||b=="max")?"max":(a+0>b+0?a:b)} ' + _AWK_RD +
         # byte totals always print as digits: a 32-bit mawk prints 2 GiB as 2.14748e+09 otherwise
         'BEGIN{OFMT=CONVFMT="%.0f"} '
@@ -98,7 +103,7 @@ def _host_memory_min_script() -> str:
         # denied), each gets less than it claims, so that parent is reported
         'over() { kids "$1" | { g=$(cat "/sys/fs/cgroup$1/memory.min" 2>/dev/null); n=0; while IFS= read -r c; do '
         'v=$(cat "/sys/fs/cgroup$c/memory.min" 2>/dev/null); case "$v" in max) n=max;; ""|*[!0-9]*) ;; '
-        '*) [ "$n" = max ] || n=$((n + v));; esac; done; [ "$g" != max ] && { [ "$n" = max ] || [ "$n" -gt "$g" ]; } '
+        '*) n=$(pl "$n" "$v");; esac; done; [ "$g" != max ] && { [ "$n" = max ] || [ "$n" -gt "$g" ]; } '
         '2>/dev/null && echo "memory_min_failed $1 overcommitted"; }; }; '
         # this shell sits in the executor's cgroup; with the host cgroup namespace its path is absolute
         "ex=$(sed -n 's#^0::##p' /proc/self/cgroup); "
@@ -119,7 +124,7 @@ def _host_memory_min_script() -> str:
         # an alias (sshd.service for ssh.service) is the same unit: counted once
         'i=$(systemctl show -p Id --value "$u"); i=${i:-$u}; case "$ids" in *" $i "*) continue;; esac; ids="$ids$i "; '
         'v=$(systemctl show -p MemoryMin --value "$u"); '
-        'if [ "$v" = infinity ]; then e=max; inf=1; elif [ "$v" -gt "$d" ] 2>/dev/null; then e=$v; sl=$((sl + v - d)); fi; '
+        'if [ "$v" = infinity ]; then e=max; inf=1; elif [ "$v" -gt "$d" ] 2>/dev/null; then e=$v; sl=$(pl "$sl" $((v - d))); fi; '
         'todo="$todo $u=$d"; '
         # the executor in the unit's own cgroup or below it (wherever Slice= put the unit) shares that cgroup's total
         'c=$(systemctl show -p ControlGroup --value "$u"); '
@@ -127,18 +132,18 @@ def _host_memory_min_script() -> str:
         # the executor's scope counts with its larger existing MemoryMin ("infinity" included); an executor directly
         # in system.slice adds its own share to the slice; one nested deeper (even under a docker scope) is written directly
         'case "$ex" in '
-        f"/system.slice) sl=$((sl + {ex_min}));; "
+        f'/system.slice) sl=$(pl "$sl" {ex_min});; '
         f'/system.slice/*/*) add "$ex" {ex_min};; '
         '/system.slice/docker-*.scope) s=${ex#/system.slice/}; v=$(systemctl show -p MemoryMin --value "$s"); '
-        f'if [ "$v" = infinity ]; then inf=1; elif [ "$v" -gt {ex_min} ] 2>/dev/null; then sl=$((sl + v)); '
-        f'else sl=$((sl + {ex_min})); fi; todo="$todo $s={ex_min}";; '
+        f'if [ "$v" = infinity ]; then inf=1; elif [ "$v" -gt {ex_min} ] 2>/dev/null; then sl=$(pl "$sl" "$v"); '
+        f'else sl=$(pl "$sl" {ex_min}); fi; todo="$todo $s={ex_min}";; '
         f'?*) add "$ex" {ex_min};; esac; '
         # the cgroups under system.slice written here count with their full totals (an existing larger memory.min
         # included), in place of the share already counted for the unit holding the executor
         'recs=$(tree /system.slice) || fail "cgroups calculation_failed"; '
         "ts=$(printf '%s\\n' \"$recs\" | sed -n 's/ =$//p'); "
         'case "$ts" in max) ;; ""|*[!0-9]*) fail "cgroups calculation_failed";; esac; '
-        'if [ "$ts" = max ] || [ "$hs" = max ]; then inf=1; else sl=$((sl - ${hs:-0} + ts)); fi; '
+        'if [ "$ts" = max ] || [ "$hs" = max ] || [ "$sl" = max ]; then inf=1; else sl=$(pl $((sl - ${hs:-0})) "$ts"); fi; '
         # the slice's other children (services this guard does not set, rentals' scopes) count with their full
         # memory.min, as for a written parent's children; one claiming "max" makes the slice infinity
         "ss=0; "
@@ -146,10 +151,10 @@ def _host_memory_min_script() -> str:
         '[ -f "${c}memory.min" ] || continue; n=${c%/}; n=${n##*/}; '
         f'case " {unit_names} " in *" $n "*) continue;; esac; case "$ex/" in "/system.slice/$n/"*) continue;; esac; '
         'v=$(cat "${c}memory.min" 2>/dev/null); '
-        'if [ "$v" = max ]; then ss=max; elif [ "$ss" != max ] && [ "$v" -gt 0 ] 2>/dev/null; then ss=$((ss + v)); fi; done; '
-        'if [ "$ss" = max ]; then inf=1; else sl=$((sl + ss)); fi; '
+        'if [ "$v" = max ]; then ss=max; elif [ "$ss" != max ] && [ "$v" -gt 0 ] 2>/dev/null; then ss=$(pl "$ss" "$v"); fi; done; '
+        'if [ "$ss" = max ]; then inf=1; else sl=$(pl "$sl" "$ss"); fi; '
         'for kv in $todo; do set_min "${kv%=*}" "${kv#*=}"; done; wr set_cg_min; '
-        '[ -n "$inf" ] && sl=infinity; set_min system.slice "$sl"; wr over; over /system.slice; '
+        '{ [ -n "$inf" ] || [ "$sl" = max ]; } && sl=infinity; set_min system.slice "$sl"; wr over; over /system.slice; '
         "else "
         # no systemd (another init, a container as PID 1): the services' own cgroups, found from /proc. A host service
         # shares PID 1's PID namespace (its mount namespace may be its own); a rental's processes have their own PID

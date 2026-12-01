@@ -559,6 +559,26 @@ async def test_an_upload_the_receiver_refuses_is_no_verdict():
     assert net == "none"
 
 
+# DAH-6887: an upload refused reading after reading holds a network strike only for a bounded number of readings
+async def test_an_upload_the_receiver_keeps_refusing_ends_the_network_streak_after_the_cap():
+    refused = RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", CAP_BYTES, 1.0, 0)
+    refused += line("cf_up", 0, 0.1, 1, "wget: server returned error: HTTP/1.1 429 Too Many Requests")
+    held = module.UPLOAD_HTTP_ERROR_READINGS_HELD
+    with flags() as clock:
+        ctx, _ = make_ctx(snaps() + disk() + SLOW, *[snaps() + disk() + refused] * (held + 1))
+        check = RentedThroughputCheck()
+        await check.run(ctx)
+        assert stored(ctx)["net_failures"] == 1
+        for n in range(1, held + 1):
+            clock.now += 31 * 60
+            await check.run(ctx)
+            assert (stored(ctx)["net_failures"], stored(ctx)["reading"]["upload_http_errors_in_a_row"]) == (1, n)
+        clock.now += 31 * 60
+        await check.run(ctx)
+    assert stored(ctx)["net_failures"] == 0
+    assert stored(ctx)["reading"]["network_verdict"] == "pass"
+
+
 # record-only, the rented reading sends no upload and keeps the cycle budget it had without one (lio#2411)
 @pytest.mark.parametrize("enforced", [True, False])
 async def test_the_rented_upload_and_its_time_come_only_with_the_enforced_rule(enforced):

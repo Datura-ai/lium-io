@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from services.liumd_exec_client import liumd_paths_sh
 
 from core.config import settings
+from services.node_host import trusted_session
 
 ARCH_KEYS = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
 TARGET_ARCH = {"x86_64": "x86_64", "aarch64": "aarch64"}
@@ -166,7 +167,7 @@ async def _read_version(ctx: Any) -> LiumdVersion:
 async def _fetch_bytes(url: str, timeout: float, limit: int) -> tuple[bytes | None, str | None]:
     try:
         client_timeout = aiohttp.ClientTimeout(total=timeout)
-        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+        async with trusted_session(timeout=client_timeout) as session:
             async with session.get(url, allow_redirects=False) as response:
                 if response.status != 200:
                     return None, f"fetch status {response.status}"
