@@ -4464,6 +4464,7 @@ class DockerService:
         hold: _PodBridgeHold | None = None,
         deadline: float | None = None,
         executor_apply: Callable[[], Awaitable[bool]] | None = None,
+        probe_pod_id: str | None = None,
     ) -> str | None:
         """The pod's own bridge exists and is in the host's link-local egress drop before the pod starts (DAH-6737),
         under the same host lock as the periodic guard. Fail closed: a bridge the drop could not be confirmed on is
@@ -4507,7 +4508,13 @@ class DockerService:
                         _m("Executor rental egress apply did not answer: reading back", extra={**default_extra, "error": repr(exc)[:300]})
                     )
                 reading_back.append(True)
+                # a probe deadline cut here (and only here) is the rental egress guard's verdict, as in the preflight;
+                # not discarded on a cancel, so the probe still sees it (it forgets it however the create ended)
+                if probe_pod_id:
+                    _PROBE_CREATES_IN_RENTAL_EGRESS.add(probe_pod_id)
                 _, failed = await read_back_rental_egress(ssh, ensured)
+                if probe_pod_id:
+                    _PROBE_CREATES_IN_RENTAL_EGRESS.discard(probe_pod_id)
                 return ensured, failed
             # the pod's bridge is required in the applied rules, whatever the host's labels say
             _, failed = await apply_rental_egress_guard(ssh, attempts=None, required_network_id=ensured)
@@ -4612,10 +4619,6 @@ class DockerService:
         remaps = 0
         own_leftover_removed = False
         if run_spec.network:
-            # a probe deadline cut inside the read-back is the rental egress guard's verdict, as in the preflight;
-            # not discarded on a cancel, so the probe still sees it (it forgets it however the create ended)
-            if synthetic_probe and pod_id:
-                _PROBE_CREATES_IN_RENTAL_EGRESS.add(pod_id)
             run_spec.network_id = await self._guard_pod_network_before_start(
                 docker_client=docker_client,
                 ssh_client=ssh_client,
@@ -4623,9 +4626,8 @@ class DockerService:
                 default_extra=default_extra,
                 hold=bridge_hold,
                 executor_apply=executor_apply,
+                probe_pod_id=pod_id if synthetic_probe else None,
             )
-            if pod_id:
-                _PROBE_CREATES_IN_RENTAL_EGRESS.discard(pod_id)
         # after the guard: its own time never uses up the port retries' budget
         deadline = time.monotonic() + _PORT_ALLOCATED_RETRY_BUDGET_SEC
         while True:

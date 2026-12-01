@@ -571,7 +571,7 @@ def _lets_through_from(tokens: list[str], bridge: str) -> bool:
     """Whether a DOCKER-USER rule ahead of our jump can let past it traffic our drops for ``bridge`` would drop: any
     rule that jumps elsewhere, unless one of its conditions keeps it off that traffic: another in-interface (``-i``,
     ``+`` a prefix as iptables reads it), DNS only (``--dport 53``, which the drops leave through anyway) or a
-    destination outside link-local."""
+    destination outside link-local, or only RELATED/ESTABLISHED connection states."""
     if _target(tokens) in (None, *_NOT_LETTING_THROUGH):
         return False
     for i, token in enumerate(tokens[:-1]):
@@ -581,6 +581,10 @@ def _lets_through_from(tokens: list[str], bridge: str) -> bool:
         if token == "-i" and not (bridge.startswith(value[:-1]) if value.endswith("+") else bridge == value):
             return False
         if token == "--dport" and value == "53":
+            return False
+        # replies of flows already let through: a new link-local connection is never RELATED or ESTABLISHED, so it
+        # still reaches the drops
+        if token in ("--ctstate", "--state") and set(value.split(",")) <= {"RELATED", "ESTABLISHED"}:
             return False
         if token == "-d":
             try:
@@ -764,6 +768,9 @@ async def verify_rules(
     if error is not None:
         return None, error
     found = {"bridge": bridge, "legacy_bridges": legacy, "missing": missing_rules(result.stdout, bridges)}
+    if found["missing"]:
+        # already a miss: no boot-copy read can make it a present or an unread one
+        return found, None
     # a pod Docker restarts at boot (unless-stopped) never starts where the boot copy is not in place, as apply_rules;
     # read on every read, so the periodic one hides a node the pre-start one would refuse every create on
     boot = await run(_helper(boot_restore_read_script(bridges)))

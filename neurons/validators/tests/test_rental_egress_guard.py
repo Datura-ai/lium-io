@@ -966,6 +966,20 @@ async def test_a_capable_executor_without_its_boot_copy_is_hidden_as_its_creates
 
 
 @pytest.mark.asyncio
+async def test_a_rules_listing_that_shows_them_missing_stands_when_the_boot_copy_read_after_it_fails(
+    context_factory, monkeypatch
+):
+    # stand 2544-37 at 2d32b30: the listing reads fine and shows no rules; the boot read then fails
+    _capable(monkeypatch)
+    ssh = _ssh(helper_rc=[0, 4], helper_stdout="")
+
+    result = await RentalEgressGuardCheck(on_completion=False).run(context_factory(ssh=ssh))
+
+    assert result.event.reason_code == "RENTAL_EGRESS_RULES_MISSING"
+    assert len(_helper_calls(ssh)) == 1  # the boot read is not even run on a miss
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("listed", ["", f"-N {CHAINS[1]}\n", _listed(CHAINS[0], "br-ffffffffffff")])
 async def test_rules_missing_on_a_capable_executor_are_an_availability_error_read_again_next_cycle(
     context_factory, monkeypatch, listed
@@ -1177,6 +1191,11 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
         ("ACCEPT -i eth9", []),
         ("ACCEPT -i docker+", ["docker0"]),
         ("ACCEPT ! -i eth9", bridges),
+        # stand 2544-15: replies only; a new link-local connection still reaches our drops. NEW among them does not
+        ("ACCEPT -m conntrack --ctstate RELATED,ESTABLISHED", []),
+        ("ACCEPT -m state --state ESTABLISHED", []),
+        ("ACCEPT -m conntrack --ctstate NEW,ESTABLISHED", bridges),
+        ("ACCEPT -m conntrack ! --ctstate RELATED,ESTABLISHED", bridges),
     ):
         (state / "DOCKER-USER").write_text(f"{ahead}\n" + (state / "DOCKER-USER").read_text())
         assert read() == missing
@@ -1190,7 +1209,13 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
     # stand 2544-27 at e855c68: a FORWARD rule ahead of the jump that lets traffic through shadows our drops; one that
     # drops, or matches another in-interface, does not
     jump = (state / "FORWARD").read_text()
-    for ahead, missing in (("ACCEPT", bridges), ("DROP", []), ("ACCEPT -i eth9", []), ("ACCEPT -i docker+", ["docker0"])):
+    for ahead, missing in (
+        ("ACCEPT", bridges),
+        ("DROP", []),
+        ("ACCEPT -i eth9", []),
+        ("ACCEPT -i docker+", ["docker0"]),
+        ("ACCEPT -m conntrack --ctstate RELATED,ESTABLISHED", []),  # stand 2544-27 at 2d32b30: replies only
+    ):
         (state / "FORWARD").write_text(f"{ahead}\n{jump}")
         assert read() == missing
     (state / "FORWARD").write_text(jump)
@@ -1271,7 +1296,7 @@ async def test_an_idle_capable_executor_without_its_rules_is_hidden_by_the_runs_
     assert ok is True
     assert [e.reason_code for e in events] == ["RENTAL_EGRESS_RULES_MISSING"]
     assert [e["reason_code"] for e in run_availability_errors(ok, events)] == ["RENTAL_EGRESS_RULES_MISSING"]
-    assert len(_helper_calls(ssh)) == 2 and _read_only(ssh)  # the rules and their boot copy, once
+    assert len(_helper_calls(ssh)) == 1 and _read_only(ssh)  # the rules, once; a miss needs no boot-copy read
 
 
 @pytest.mark.asyncio
