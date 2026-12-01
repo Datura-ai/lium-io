@@ -731,3 +731,90 @@ def test_a_failed_step_never_ends_the_watchdog(harness):
     # under the script's `set -e` the failed keygen used to end the loop on its first pass
     assert result.returncode == 0, result.stdout + result.stderr
     assert harness.sshd_start_attempts() == ["failed"] * 3
+
+
+# DAH-7425: the pinned static OpenSSH the validator copied in. The shims record their arguments.
+STATIC_SSHD = """#!/bin/sh
+touch "$SHIM_STATE/sshd_running"
+printf '%s\\n' "$*" >> "$SHIM_STATE/static_sshd_started"
+exit 0
+"""
+STATIC_KEYGEN = """#!/bin/sh
+printf '%s\\n' "$*" >> "$SHIM_STATE/static_keygen_calls"
+exit 0
+"""
+
+
+def _static(harness, *, files=("sshd", "sshd-session", "ssh-keygen", "sftp-server")) -> tuple[Path, dict]:
+    static_dir = harness.root / "opt-lium-ssh"
+    static_dir.mkdir()
+    for name in files:
+        body = STATIC_SSHD if name == "sshd" else STATIC_KEYGEN if name == "ssh-keygen" else "#!/bin/sh\n"
+        harness._write_executable(static_dir / name, body)
+    passwd = harness.root / "passwd"
+    passwd.write_text("root:x:0:0:root:/root:/bin/sh\nmessagebus:x:74:74::/:/bin/false\n")
+    env = {
+        "LIUM_PASSWD_FILE": str(passwd),
+        "LIUM_PRIVSEP_DIR": str(harness.root / "empty"),
+        "LIUM_SSH_HOST_KEY_DIR": str(harness.root / "etc-ssh"),
+    }
+    return static_dir, env
+
+
+def _lines(path: Path) -> list[str]:
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def test_an_image_without_sshd_gets_the_pinned_build_and_no_package_manager(harness):
+    static_dir, env = _static(harness)
+
+    result = harness.run("--static-dir", str(static_dir), **env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert harness.apt_calls() == []
+    assert harness.keygen_calls() == []
+    assert _lines(harness.state / "static_keygen_calls") == ["-A"]
+    assert _lines(harness.state / "static_sshd_started") == [f"-f {static_dir}/sshd_config"]
+    config = (static_dir / "sshd_config").read_text()
+    for line in ("AuthenticationMethods publickey", "PasswordAuthentication no", "KbdInteractiveAuthentication no",
+                 f"Subsystem sftp {static_dir}/sftp-server", f"PidFile {harness.run_dir}/sshd.pid"):
+        assert f"\n{line}\n" in config
+    # the privilege separation user, at the first uid the image does not use
+    assert "sshd:x:75:65534:" in (harness.root / "passwd").read_text()
+    assert (harness.root / "empty").is_dir()
+    # the watchdog restarts the same build
+    assert f"--watchdog-loop --static-dir {static_dir}" in (harness.state / "nohup_calls").read_text()
+
+
+def test_a_missing_pinned_build_fails_without_falling_back_to_the_mirrors(harness):
+    static_dir, env = _static(harness, files=("sshd",))
+
+    result = harness.run("--static-dir", str(static_dir), **env)
+
+    assert result.returncode != 0
+    assert "The pinned sshd is missing" in result.stdout
+    assert harness.apt_calls() == []
+
+
+def test_an_image_with_its_own_sshd_keeps_it_when_given_the_pinned_build(harness):
+    harness.install_sshd_bin(SSHD_STARTS)
+    static_dir, env = _static(harness)
+
+    result = harness.run("--grace", "0", "--static-dir", str(static_dir), **env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert harness.sshd_start_attempts() == ["started"]
+    assert not (harness.state / "static_sshd_started").exists()
+    assert not (static_dir / "sshd_config").exists()
+    assert "sshd:" not in (harness.root / "passwd").read_text()
+
+
+def test_watchdog_restarts_the_pinned_build(harness):
+    static_dir, env = _static(harness)
+    harness.proc_tcp.write_text(PROC_TCP_WITHOUT_LISTENER)
+
+    result = harness.run("--watchdog-loop", "--static-dir", str(static_dir), LIUM_WATCHDOG_PASSES="1", **env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _lines(harness.state / "static_sshd_started") == [f"-f {static_dir}/sshd_config"]
+    assert harness.apt_calls() == []

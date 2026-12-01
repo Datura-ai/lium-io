@@ -47,6 +47,7 @@ from .rental_verification import RentalVerificationCheck
 from .rented_pod_network import RentedPodNetworkCheck
 from .rented_pod_ownership import RentedPodOwnershipCheck
 from .rented_pod_resources import RentedPodResourcesCheck
+from .static_sshd_push import StaticSshdPushCheck
 from .rented_throughput import RentedThroughputCheck
 from .rented_gpu_drop import RentedGpuDropCheck
 from .provider_maintenance import ProviderMaintenanceCheck
@@ -104,6 +105,7 @@ __all__ = [
     "RentedPodNetworkCheck",
     "RentedPodOwnershipCheck",
     "RentedPodResourcesCheck",
+    "StaticSshdPushCheck",
     "RentedThroughputCheck",
     "SshdAuthLogCheck",
     "LocalVerifyCheck",

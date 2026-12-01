@@ -28,6 +28,11 @@ set -eu
 RUN_DIR="${LIUM_RUN_DIR:-/run}"
 SSH_DIR="${LIUM_SSH_DIR:-/root/.ssh}"
 SSHD_CONFIG="${LIUM_SSHD_CONFIG:-/etc/ssh/sshd_config}"
+PASSWD_FILE="${LIUM_PASSWD_FILE:-/etc/passwd}"
+PRIVSEP_DIR="${LIUM_PRIVSEP_DIR:-/var/empty}"
+# DAH-7425: --static-dir DIR names the pinned static OpenSSH the validator copied into the container. With it, an
+# image without sshd gets that build and no package manager runs; without it, the image's package manager installs sshd.
+STATIC_DIR=""
 
 WATCHDOG_PIDFILE="$RUN_DIR/sshd-watchdog.pid"
 WATCHDOG_LOG="/tmp/sshd-watchdog.log"
@@ -85,8 +90,16 @@ is_sshd_running() {
         if ps 2>/dev/null | grep '[s]shd' >/dev/null 2>&1; then
             return 0
         fi
+        return 1
     fi
 
+    # no pgrep and no ps (a slim image on the static sshd, which brings no procps): read /proc
+    command -v pgrep >/dev/null 2>&1 && return 1
+    for comm in "${LIUM_PROC_DIR:-/proc}"/[0-9]*/comm; do
+        if [ "$(cat "$comm" 2>/dev/null)" = sshd ]; then
+            return 0
+        fi
+    done
     return 1
 }
 
@@ -261,9 +274,27 @@ install_sshd() {
     return 1
 }
 
+static_sshd_ready() {
+    [ -n "$STATIC_DIR" ] && [ -x "$STATIC_DIR/sshd" ] && [ -x "$STATIC_DIR/sshd-session" ] && [ -x "$STATIC_DIR/ssh-keygen" ]
+}
+
+# The image has no sshd and the validator gave the pinned build: no package manager runs, whatever the image's
+# mirrors are doing (DAH-7425)
+uses_static_sshd() {
+    ! get_sshd_binary >/dev/null 2>&1 && static_sshd_ready
+}
+
 ensure_sshd_installed() {
     if get_sshd_binary >/dev/null 2>&1; then
         return 0
+    fi
+
+    if [ -n "$STATIC_DIR" ]; then
+        if static_sshd_ready; then
+            return 0
+        fi
+        log "The pinned sshd is missing from $STATIC_DIR"
+        return 1
     fi
 
     install_sshd
@@ -351,10 +382,62 @@ prepare_ssh_dir() {
     chmod 700 "$SSH_DIR"
 }
 
+# The static build's own config, key-only. Host keys stay in /etc/ssh, where pod_ssh_host_key.sh writes the pod's key.
+write_static_sshd_config() {
+    cat > "$STATIC_DIR/sshd_config" << EOF
+# written by the Lium SSH bootstrap for the pinned static OpenSSH
+Port 22
+HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_ed25519_key
+HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_ecdsa_key
+HostKey ${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}/ssh_host_rsa_key
+PidFile $RUN_DIR/sshd.pid
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PermitRootLogin prohibit-password
+AuthorizedKeysFile .ssh/authorized_keys
+X11Forwarding no
+AllowTcpForwarding yes
+Subsystem sftp $STATIC_DIR/sftp-server
+LogLevel INFO
+EOF
+}
+
+# sshd refuses to start without its privilege separation user and an empty root-owned directory
+prepare_static_runtime() {
+    mkdir -p "$PRIVSEP_DIR" "${LIUM_SSH_HOST_KEY_DIR:-/etc/ssh}"
+    chmod 755 "$PRIVSEP_DIR"
+    if ! grep -q '^sshd:' "$PASSWD_FILE" 2>/dev/null; then
+        uid=74
+        while cut -d: -f3 "$PASSWD_FILE" 2>/dev/null | grep -qx "$uid"; do
+            uid=$((uid + 1))
+        done
+        printf 'sshd:x:%s:65534:sshd privilege separation:%s:/bin/false\n' "$uid" "$PRIVSEP_DIR" >> "$PASSWD_FILE"
+    fi
+    "$STATIC_DIR/ssh-keygen" -A
+    write_static_sshd_config
+}
+
 prepare_sshd_runtime() {
     prepare_ssh_dir
+    if uses_static_sshd; then
+        prepare_static_runtime
+        return 0
+    fi
     ssh-keygen -A
     harden_sshd_config
+}
+
+# The image's sshd when it has one, else the pinned build with its own config. Absolute path: sshd re-executes
+# itself from argv[0] on SIGHUP.
+start_sshd() {
+    if sshd_bin="$(get_sshd_binary)"; then
+        "$sshd_bin"
+    else
+        "$STATIC_DIR/sshd" -f "$STATIC_DIR/sshd_config"
+    fi
 }
 
 start_sshd_if_needed() {
@@ -362,8 +445,7 @@ start_sshd_if_needed() {
         return 0
     fi
 
-    sshd_bin="$(get_sshd_binary)"
-    if ! "$sshd_bin"; then
+    if ! start_sshd; then
         # Lost a benign start race (the image's sshd bound :22 between our
         # check and our start) — only a real failure if sshd is still down.
         if is_sshd_running; then
@@ -440,7 +522,7 @@ watchdog_loop() {
                 prepare_sshd_runtime
                 if is_sshd_listening && is_sshd_running; then
                     :
-                elif ! "$(get_sshd_binary)"; then
+                elif ! start_sshd; then
                     log "Failed to restart sshd from watchdog"
                 else
                     log "Watchdog restarted sshd"
@@ -468,10 +550,11 @@ spawn_watchdog() {
 
     rm -f "$WATCHDOG_PIDFILE"
 
+    # the watchdog restarts the same sshd the bootstrap chose, the pinned build included
     if command -v nohup >/dev/null 2>&1; then
-        nohup sh "$SCRIPT_PATH" --watchdog-loop >> "$WATCHDOG_LOG" 2>&1 &
+        nohup sh "$SCRIPT_PATH" --watchdog-loop ${STATIC_DIR:+--static-dir "$STATIC_DIR"} >> "$WATCHDOG_LOG" 2>&1 &
     else
-        sh "$SCRIPT_PATH" --watchdog-loop >> "$WATCHDOG_LOG" 2>&1 &
+        sh "$SCRIPT_PATH" --watchdog-loop ${STATIC_DIR:+--static-dir "$STATIC_DIR"} >> "$WATCHDOG_LOG" 2>&1 &
     fi
 
     watchdog_pid=$!
@@ -480,6 +563,9 @@ spawn_watchdog() {
 }
 
 if [ "${1:-}" = "--watchdog-loop" ]; then
+    if [ "${2:-}" = "--static-dir" ]; then
+        STATIC_DIR="${3:-}"
+    fi
     printf '%s\n' "$$" > "$WATCHDOG_PIDFILE"
     watchdog_loop
     exit 0
@@ -495,6 +581,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --vulkan-icd-only)
             VULKAN_ICD_ONLY=1
+            ;;
+        --static-dir)
+            shift
+            STATIC_DIR="${1:-}"
             ;;
         *)
             log "Ignoring unknown argument: $1"

@@ -482,6 +482,9 @@ class Settings(BaseSettings):
     # pinned or throttled the renter below 95% of its advertised cores, and zero its score. A raised
     # oom_score_adj is recorded only, never scored.
     RENTED_POD_RESOURCES_CHECK_ENABLED: bool = Field(env="RENTED_POD_RESOURCES_CHECK_ENABLED", default=True)
+    # DAH-7425: a rented image without sshd gets the pinned static OpenSSH (services/static_sshd.py) instead of an
+    # apt install from public mirrors; with CRITICAL=1 in its versions.env, running pods on it get the new build too.
+    STATIC_SSHD_ENABLED: bool = Field(env="STATIC_SSHD_ENABLED", default=False)
     # RentedPodNetworkCheck logs a pod's network summary as a warning for review from this count up.
     RENTED_POD_OUTBOUND_FANOUT_DESTINATIONS: int = Field(
         env="RENTED_POD_OUTBOUND_FANOUT_DESTINATIONS", default=256, gt=0

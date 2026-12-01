@@ -83,6 +83,7 @@ from .checks import (
     RentedPodNetworkCheck,
     RentedPodOwnershipCheck,
     RentedPodResourcesCheck,
+    StaticSshdPushCheck,
     RentedThroughputCheck,
     ScoreCheck,
     SpecChangeCheck,
@@ -448,6 +449,8 @@ class PipelineFactory:
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
+                # DAH-7425: a critical pinned sshd into running pods; it writes into them, so never in the dry run
+                StaticSshdPushCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
@@ -606,6 +609,8 @@ class PipelineFactory:
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
+                # DAH-7425: a critical pinned sshd into running pods; it writes into them, so never in the dry run
+                StaticSshdPushCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.

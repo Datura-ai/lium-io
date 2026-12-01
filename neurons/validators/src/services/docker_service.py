@@ -251,6 +251,7 @@ from services.rental_docker_sdk import (
     require_rental_docker_ssh_host_key,
 )
 from services.ssh_connect_timing import connect_with_phase_timing
+from services import static_sshd
 from services.storage_operations import (
     REMOTE_OPERATION_DIRECTORY,
     StorageOperationLaunchError,
@@ -8285,9 +8286,14 @@ class DockerService:
             stdin=script_content,
             idempotent=True,
         )
+        static_dir = (
+            await self._copy_static_sshd(docker_client, container_name=container_name, log_extra=log_extra)
+            if settings.STATIC_SSHD_ENABLED
+            else None
+        )
         run_spec = ContainerExecSpec(
             container_name=container_name,
-            argv=("sh", container_path),
+            argv=("sh", container_path, *(("--static-dir", static_dir) if static_dir else ())),
             idempotent=True,
         )
 
@@ -8383,6 +8389,60 @@ class DockerService:
 
         await self._record_sshd_verdict(sshd_verdict_key, failed=False, log_extra=log_extra)
         return True
+
+    async def _copy_static_sshd(
+        self, docker_client: RentalDockerSdkClient, *, container_name: str, log_extra: dict
+    ) -> str | None:
+        """DAH-7425: copy the pinned static sshd into an image that has none, so no package mirror is needed at rent.
+        Returns the in-container dir for the bootstrap's --static-dir; None leaves the image's own sshd (or, with no
+        committed build for its arch, the package install). A failed copy still returns the dir: the bootstrap then
+        fails on the missing build rather than falling back to the mirrors."""
+        try:
+            probe_result = await exec_logged_rental_docker_sdk_operation(
+                docker_client=docker_client,
+                operation="exec_probe_static_sshd",
+                exec_spec=ContainerExecSpec(
+                    container_name=container_name, argv=("sh", "-c", static_sshd.PROBE_SCRIPT), idempotent=True
+                ),
+                log_extra=log_extra,
+            )
+        except Exception as exc:
+            # the bootstrap's own execs report a container that is gone
+            logger.warning(_m("Static sshd probe failed", extra=get_extra_info({**log_extra, "error": str(exc)})))
+            return None
+        probe = static_sshd.parse_probe(probe_result.stdout if probe_result.exit_status == 0 else "")
+        if probe.image_sshd:
+            return None
+        build = static_sshd.load_build(probe.arch)
+        if build is None:
+            logger.warning(_m(
+                "No pinned static sshd for this pod's architecture",
+                extra=get_extra_info({**log_extra, "arch": probe.arch}),
+            ))
+            return None
+        if probe.stamp == build.sums.strip():
+            # a restarted container keeps the copy it got at create
+            return static_sshd.IN_CONTAINER_DIR
+        for argv, data in build.copy_steps():
+            try:
+                result = await exec_logged_rental_docker_sdk_operation(
+                    docker_client=docker_client,
+                    operation="exec_copy_static_sshd",
+                    exec_spec=ContainerExecSpec(container_name=container_name, argv=argv, stdin=data, idempotent=True),
+                    log_extra=log_extra,
+                )
+                failed = result.exit_status != 0
+                error = result.stderr
+            except Exception as exc:
+                failed, error = True, str(exc)
+            if failed:
+                logger.warning(_m(
+                    "Copying the pinned static sshd failed",
+                    extra=get_extra_info({**log_extra, "file": argv[5] if len(argv) > 5 else "SHA256SUMS",
+                                          "error": error}),
+                ))
+                break
+        return static_sshd.IN_CONTAINER_DIR
 
     def _pod_ssh_host_key_script_path(self) -> Path:
         return Path(__file__).resolve().parent / "assets" / "pod_ssh_host_key.sh"
