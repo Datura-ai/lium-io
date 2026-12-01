@@ -2392,6 +2392,21 @@
           "default": null,
           "title": "Host Runtime Fault"
         },
+        "idle_checks_passed": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Idle Checks Passed"
+        },
         "incentive": {
           "anyOf": [
             {
@@ -2599,6 +2614,22 @@
           ],
           "default": null,
           "title": "Queue Depth"
+        },
+        "rental_held_failures": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ValidationEvent"
+              },
+              "maxItems": 128,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rental Held Failures"
         },
         "rented_pod_faults": {
           "anyOf": [
@@ -2895,7 +2926,8 @@
         "NoJupyterPortMapping",
         "AttestationError",
         "ContainerVanished",
-        "ExecutorUnreachable"
+        "ExecutorUnreachable",
+        "PodDownNotHostFault"
       ],
       "title": "FailedContainerErrorCodes",
       "type": "string"
@@ -3138,6 +3170,50 @@
         "msg"
       ],
       "title": "FailedGetPodLogs",
+      "type": "object"
+    },
+    "FillerInfo": {
+      "description": "One active filler run on a node, as the backend reports it.",
+      "properties": {
+        "container_name": {
+          "title": "Container Name",
+          "type": "string"
+        },
+        "error_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Type"
+        },
+        "filler_id": {
+          "format": "uuid",
+          "title": "Filler Id",
+          "type": "string"
+        },
+        "gpu_count": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gpu Count"
+        }
+      },
+      "required": [
+        "filler_id",
+        "container_name"
+      ],
+      "title": "FillerInfo",
       "type": "object"
     },
     "FillerRevenueByGpuConfig": {
@@ -3505,7 +3581,8 @@
         "OperationInProgress",
         "ExecutorUnreachable",
         "ClockLockNotSupported",
-        "GpusLostOnHost"
+        "GpusLostOnHost",
+        "ResetUnconfirmed"
       ],
       "title": "GpuResetErrorCode",
       "type": "string"
@@ -4618,6 +4695,18 @@
           "title": "Pod Id",
           "type": "string"
         },
+        "pod_stopped": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pod Stopped"
+        },
         "queue_depth": {
           "anyOf": [
             {
@@ -5346,6 +5435,17 @@
           "title": "Filler Revenue By Gpu Config",
           "type": "array"
         },
+        "fillers_by_executor": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/FillerInfo"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "title": "Fillers By Executor",
+          "type": "object"
+        },
         "gpu_splitting_config": {
           "additionalProperties": {
             "type": "integer"
@@ -5831,6 +5931,11 @@
           ],
           "default": null,
           "title": "Sent At"
+        },
+        "unrented_only": {
+          "default": false,
+          "title": "Unrented Only",
+          "type": "boolean"
         },
         "validator_hotkey": {
           "title": "Validator Hotkey",

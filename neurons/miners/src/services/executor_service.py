@@ -152,7 +152,7 @@ async def _read_capped(response: aiohttp.ClientResponse, limit: int = MAX_EXECUT
     return bytes(body)
 
 
-async def _executor_own_hotkey(session: aiohttp.ClientSession, executor: Executor, deadline: float) -> str | None:
+async def _executor_own_hotkey(session: aiohttp.ClientSession, executor: Executor, deadline: float) -> str | None:  # type only  # noqa: TID251
     """The miner hotkey the executor says it is set up for (its public /miner-identity), None when it does not answer.
 
     Not trusted for anything but picking which owner signature to relay: the executor checks that signature against its
@@ -288,6 +288,14 @@ class ExecutorService:
             # only the fields the portal sent: an address edit (DAH-2865) carries no price or validator, and must keep
             # the ones this miner has, which may be newer than the portal's
             executor = self.executor_dao.find_by_uuid(sent.uuid)
+            if executor is None:
+                logger.warning("update for executor (id=%s): not on this miner, nothing updated", str(sent.uuid))
+                return ExecutorUpdateFailed(
+                    executor_id=sent.uuid,
+                    error="executor is not on this miner",
+                    not_on_miner=True,
+                    edit_id=payload.edit_id,
+                )
             for name in ("validator", "address", "port", "price_per_gpu"):
                 if name in sent.model_fields_set:
                     setattr(executor, name, getattr(sent, name))

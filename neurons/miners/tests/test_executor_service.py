@@ -673,6 +673,20 @@ def test_an_update_writes_only_the_fields_the_portal_sent(tmp_path, messages, ex
         assert (node.address, node.port, node.validator, node.price_per_gpu) == expected
 
 
+def test_an_update_for_a_node_not_on_this_miner_is_answered_as_such(executor_service, test_executor):
+    from protocol.miner_portal_request import ExecutorUpdateFailed, UpdateExecutorRequest
+
+    executor_service.executor_dao.find_by_uuid.return_value = None
+
+    result = executor_service.update(UpdateExecutorRequest(executor=_payload(test_executor), edit_id="edit-1"))
+
+    assert isinstance(result, ExecutorUpdateFailed)
+    assert result.not_on_miner is True
+    assert result.edit_id == "edit-1"
+    assert result.executor_id == test_executor.uuid
+    executor_service.executor_dao.session.commit.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_central_miner_lists_each_node_with_its_registered_host_key_from_one_portal_read(executor_service):
     """DAH-5729: the host key comes from the portal read the node list came from. The snapshot expiring while the
@@ -774,3 +788,20 @@ async def test_register_pubkey_relays_the_answer_of_a_node_that_refused_the_key(
 def test_a_refusal_that_is_no_fastapi_error_is_its_body_cut_short():
     assert es._refusal_text(500, "Internal\n  Server Error") == "HTTP 500: Internal Server Error"
     assert len(es._refusal_text(502, "x" * 5000)) == es.MAX_REFUSAL_CHARS
+
+
+@pytest.mark.asyncio
+async def test_a_node_answering_a_field_outside_its_format_is_not_accepted(executor_service, test_executor):
+    """The miner parses the node's answer with the shared model, so a node whose SSH fields are not a plain user
+    name, absolute path, port list or SSH key is left out of the answer, and asked once."""
+    answer = json.dumps({"ssh_username": "root", "ssh_port": 22, "python_path": "/bin/true; id", "root_dir": "/r"})
+    session = _make_mock_session()
+    session.post.return_value.__aenter__ = AsyncMock(return_value=_response(200, answer.encode()))
+
+    with patch("services.executor_service.aiohttp.ClientSession", return_value=session):
+        assert await executor_service.send_pubkey_to_executor(test_executor, _SSH_KEY, "0xaa") is None
+    assert session.post.call_count == 1
+
+    session.post.return_value.__aenter__ = AsyncMock(return_value=_response(200, _SSH_ANSWER))
+    with patch("services.executor_service.aiohttp.ClientSession", return_value=session):
+        assert (await executor_service.send_pubkey_to_executor(test_executor, _SSH_KEY, "0xaa")).python_path == "/p"

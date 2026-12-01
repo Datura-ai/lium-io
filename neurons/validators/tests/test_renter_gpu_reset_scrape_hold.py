@@ -81,6 +81,7 @@ from neurons.validators.src.services.task.checks.machine_spec_scrape import Mach
 from neurons.validators.src.services.task.checks.rented_machine import TenantEnforcementCheck
 from neurons.validators.src.services.task.messages import MachineSpecMessages as Msg
 from neurons.validators.src.services.task.messages import RentalVerificationMessages
+from neurons.validators.src.services.task.messages import TenantEnforcementMessages as TenantMsg
 from neurons.validators.src.services.task.pipeline import Pipeline
 from neurons.validators.src.services.task.result_handler import ResultHandler
 
@@ -701,6 +702,24 @@ async def test_the_gpu_reset_carry_still_needs_the_node_rented():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("previous", ["idle", "rented"])
+@pytest.mark.parametrize("rented_at_end", [frozenset({"node-1"}), frozenset()])
+async def test_a_run_stopped_for_a_renters_create_is_withheld_and_spends_the_kept_result(previous, rented_at_end):
+    # review at 588cafb: the create stop goes through rental_state_unchanged as RENTED_SINCE_THE_SNAPSHOT does; the
+    # node's rentals changed during the cycle (or the create failed), so no verdict, and nothing is left to carry later
+    service = _redis_service()
+    kept_result = _idle_scored("node-1") if previous == "idle" else _rented_scored("node-1")
+    await remember_rented_scored_results({"5Miner": [kept_result]}, service, job_block=PREV_BLOCK)
+    held = _failed("node-1", TenantMsg.RENTED_SINCE_CYCLE_START.reason)
+
+    kept, withheld = await _carry_then_withhold(service, [held], rented_executor_ids=rented_at_end)
+
+    assert kept == {"5Miner": []}
+    assert [w.result.executor_info.uuid for w in withheld] == ["node-1"]
+    assert ("5Miner", "node-1") not in _idle_passes
+
+
+@pytest.mark.asyncio
 async def test_a_failure_of_its_own_after_the_last_score_leaves_nothing_to_carry():
     service = _redis_service()
     await remember_rented_scored_results({"5Miner": [_rented_scored("node-1")]}, service, job_block=PREV_BLOCK)
@@ -782,9 +801,45 @@ async def _run_reset(service, backend=None, **connect):
     executor_info = MagicMock(address="203.0.113.5", ssh_port=22, tdx_quote=None)
     with patch("services.docker_service.asyncssh.import_private_key"), \
             patch("services.docker_service.require_rental_docker_ssh_host_key"), \
-            patch("services.docker_service.public_host_sock", AsyncMock(return_value={})), \
+            patch("services.node_host.public_host_sock", AsyncMock(return_value={})), \
             patch("services.docker_service.asyncssh.connect", **connect):
         return await _reset_service(service, backend).reset_pod_gpus(payload, executor_info, MagicMock(), "encrypted")
+
+
+@pytest.mark.asyncio
+async def test_a_container_that_did_not_start_goes_with_no_code():
+    # DAH-6741 review: a code the backend does not know drops the whole result; no code reads as the container not restarting
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    report = GpuResetReport(ok=False, error_code=None, detail="did not start")
+
+    with patch("services.docker_service.reset_pod_gpus", AsyncMock(return_value=report)):
+        result = await _run_reset(_redis_service(), return_value=connection)
+
+    assert (result.ok, result.error_code, result.container_restarted) == (
+        False,
+        None,
+        False,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [True, False, None])
+async def test_the_answer_says_whether_the_reset_stopped_the_pod(stopped):
+    # DAH-6741: a refusal before the stop has container_restarted false on a pod that still runs
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    report = GpuResetReport(ok=False, error_code=GpuResetErrorCode.GpuInUseOutsidePod, stopped_during_reset=stopped)
+
+    with patch("services.docker_service.reset_pod_gpus", AsyncMock(return_value=report)):
+        result = await _run_reset(_redis_service(), return_value=connection)
+
+    assert (result.pod_stopped, result.container_restarted) == (stopped, False)
+
+
+@pytest.mark.asyncio
+async def test_a_reset_whose_session_failed_does_not_say_the_pod_was_not_stopped():
+    result = await _run_reset(_redis_service(), side_effect=OSError("dropped"))
+
+    assert result.error_code == GpuResetErrorCode.ExecutorUnreachable and result.pod_stopped is None
 
 
 @pytest.mark.asyncio

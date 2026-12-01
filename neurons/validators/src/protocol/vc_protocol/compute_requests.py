@@ -2,6 +2,7 @@ import logging
 import math
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, RootModel, ValidationError, field_validator
 
@@ -162,8 +163,21 @@ class MaintenanceWindow(BaseModel):
     expiring_at: datetime
 
 
+class FillerInfo(BaseModel):
+    """One active filler run on a node, as the backend reports it."""
+
+    filler_id: UUID
+    container_name: str
+    gpu_count: int | None = None  # the run's own GPU count (the node's for a whole-node run); null when unknown
+    # a problem the backend reports on this filler; a plain string so a new value never fails the response
+    error_type: str | None = None
+
+
 class RentedExecutorsResponse(BaseModel):
     """Response with executors dict and banned GUIDs."""
+    # epoch s when the backend client sent this read (set by the client, never by the backend): a create stamped
+    # after it may have a pod this list does not hold
+    read_at: float | None = None
     executors: dict[str, RentedExecutor]  # key = executor_id
     # Legacy single-filler map (one container per executor), kept for a backend that predates the
     # list field. Read via get_filler_containers' fallback, never directly.
@@ -202,6 +216,9 @@ class RentedExecutorsResponse(BaseModel):
     # executor_ids inside a running provider maintenance window (DAH-4709): no incentive from either pool,
     # rented or not. Additive with an empty default: an older backend names nobody.
     maintenance_executor_ids: list[str] = []
+    # executor_id → its active filler runs (DAH-7419); an entry may carry a problem the backend reports on that
+    # filler. Additive with an empty default: an older backend names no filler.
+    fillers_by_executor: dict[str, list[FillerInfo]] = {}
     # executor_id → its maintenance window (DAH-4709): a node whose cycle started inside it fails
     # PROVIDER_MAINTENANCE. Additive with an empty default: an older backend names no window.
     maintenance_windows_by_executor: dict[str, MaintenanceWindow] = {}

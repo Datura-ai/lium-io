@@ -456,9 +456,10 @@ async def _compare(
             }
         if not isinstance(facts_answer, LocalVerifyAnswer):
             facts_answer = answer
-        return _judged(
+        record = _judged(
             ctx, answer, today, steps, matmul_challenge, verifyx_challenge, extra, facts_answer
         )
+        return record
     finally:
         if matmul_challenge is not None:
             matmul_challenge.close()
@@ -600,6 +601,13 @@ NOT_COMPARABLE_SPEC_PATHS = frozenset(
         "hard_disk.free",
         "hard_disk.utilization",
         "hard_disk.engy_cache_used_gb",
+        # DAH-5238: data-root apart from a containerd store; only liumd reads these (no Python scrape field)
+        "hard_disk.engy_cache_released_gb",
+        "hard_disk.data_root_used",
+        "hard_disk.data_root_docker_used",
+        "hard_disk.data_root_free",
+        # liumd emits it at the top level, next to hard_disk_docker_scrape_error
+        "hard_disk_content_scrape_error",
         "hard_disk.images",
         "hard_disk.containers",
         "hard_disk.volumes",
@@ -631,6 +639,8 @@ LIVE_GPU_DETAIL_FIELDS = frozenset(
         "clocks_event_reasons",
     }
 )
+# DAH-7289: only liumd reads the PCI ids (machine_scrape is deprecated and gets no new fields)
+LIUMD_ONLY_GPU_DETAIL_FIELDS = frozenset({"pci_device_id", "pci_sub_device_id"})
 
 
 def _is_not_comparable(path: str, extra: frozenset[str] = frozenset()) -> bool:
@@ -645,7 +655,7 @@ def _is_not_comparable(path: str, extra: frozenset[str] = frozenset()) -> bool:
     parent, _, leaf = path.rpartition(".")
     if not parent.endswith("]"):
         return False
-    return leaf in LIVE_GPU_DETAIL_FIELDS and parent.startswith("gpu.details[")
+    return leaf in (LIVE_GPU_DETAIL_FIELDS | LIUMD_ONLY_GPU_DETAIL_FIELDS) and parent.startswith("gpu.details[")
 
 
 def _spec_diffs(

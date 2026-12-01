@@ -18,6 +18,7 @@ from core.utils import _m, get_extra_info
 from services.const import TDX_WHITELIST
 from services.node_host import reports_registered_host_key
 from services.redis_service import RedisService
+from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +136,7 @@ class AttestationService:
         logger.info(f"[VERIFIER REQUEST] Posting to {url} for {executor.address}:{executor.port}")
 
         timeout = aiohttp.ClientTimeout(total=self.quote_timeout)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with trusted_session(timeout=timeout) as session:
             async with session.post(
                 url,
                 data=quote_json.encode("utf-8"),
@@ -375,7 +376,7 @@ class AttestationService:
     async def _post_nras(self, payload: dict, executor: ExecutorSSHInfo) -> Any:
         timeout = aiohttp.ClientTimeout(total=self.quote_timeout)
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with trusted_session(timeout=timeout) as session:
                 async with session.post(settings.NVIDIA_NRAS_URL, json=payload) as response:
                     if response.status >= 400:
                         snippet = (await response.text())[:200]
@@ -740,6 +741,12 @@ class AttestationService:
                 tee_type = "dstack/tdx+nvcc"
 
         known_hosts = self._build_known_hosts(executor)
+        if known_hosts is None and executor.ssh_host_key.strip():
+            # asyncssh reads known_hosts=None as "verify nothing": a reported key that builds no policy is refused for
+            # every caller (rental SSH and validation alike), not connected unchecked
+            raise AttestationError(
+                f"Executor {executor.address}:{executor.port} reported an SSH host key that builds no host-key policy"
+            )
         return HostPolicyResult(
             known_hosts=known_hosts,
             attestation_digest=attestation_digest,
