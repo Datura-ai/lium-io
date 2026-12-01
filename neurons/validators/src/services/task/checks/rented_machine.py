@@ -1591,6 +1591,7 @@ _PENALTY_EVIDENCE_FIELDS = (
 # Every value came from the provider's host (`docker inspect` stdout/stderr); the backend writes the dict into a
 # JSONB row and a log line, so each one is typed and bounded here (PR_PROCESS §5 bounded input).
 _PENALTY_EVIDENCE_STR_MAX = 256
+SYSBOX_STALE_REGISTRATION_MARKER = "redundant container registration"
 
 
 def _penalty_evidence_from_diagnostics(diagnostics: dict[str, object]) -> dict[str, object]:
@@ -1614,6 +1615,11 @@ def _penalty_evidence_from_diagnostics(diagnostics: dict[str, object]) -> dict[s
             evidence[key] = value[:_PENALTY_EVIDENCE_STR_MAX]
         elif value is None:
             evidence[key] = None
+    # DAH-7436: sysbox-mgr refuses every start of this container id for good, so the backend recreates the pod at
+    # once; read from the whole error, as the marker sits past the cut above
+    error = diagnostics.get("container_error")
+    if isinstance(error, str) and SYSBOX_STALE_REGISTRATION_MARKER in error:
+        evidence["container_sysbox_registration_refused"] = True
     return evidence
 
 

@@ -34,7 +34,6 @@ from services.docker_service import (
     CONTAINER_STOP_GRACE_SECONDS,
     FILLER_CONTAINER_STOP_GRACE_SECONDS,
     DockerService,
-    SshdBootstrapFailed,
     NoUsableLoopbackPluginError,
     VolumeHostProbe,
     VolumeMinSizeError,
@@ -3182,7 +3181,7 @@ async def test_start_container_sdk_failure_returns_failed_request_without_shell_
     ssh = Mock(run=_run)
     connect_mock = Mock(return_value=contextlib.nullcontext(ssh))
     monkeypatch.setattr("services.docker_service.asyncssh.connect", connect_mock)
-    monkeypatch.setattr("services.docker_service.public_host_sock", AsyncMock(return_value={}))
+    monkeypatch.setattr("services.node_host.public_host_sock", AsyncMock(return_value={}))
 
     payload = ContainerStartRequest(
         miner_hotkey="miner-hotkey",
@@ -3875,7 +3874,7 @@ def _let_starts_succeed(docker_service, monkeypatch):
     monkeypatch.setattr(
         "services.docker_service.asyncssh.connect", Mock(return_value=DummySSHConnectionManager(AsyncMock()))
     )
-    monkeypatch.setattr("services.docker_service.public_host_sock", AsyncMock(return_value={}))
+    monkeypatch.setattr("services.node_host.public_host_sock", AsyncMock(return_value={}))
     docker_service._restore_mount_and_sshd_after_start = AsyncMock()
 
 
@@ -6087,10 +6086,8 @@ async def test_create_container_login_failure_does_not_block_successful_pull(
         (WorkloadKind.CUSTOMER_RENTAL, True, "created"),
         (WorkloadKind.CUSTOMER_RENTAL, False, "failed at ssh_ready"),  # F-1679: a reboot said success
         (WorkloadKind.FILLER, False, "created, not checked"),
-        # an image with no package manager: the renter may run it without SSH (never turned away)
+        # an image our bootstrap cannot give sshd: the renter may run it without SSH (never turned away)
         (WorkloadKind.CUSTOMER_RENTAL, False, "created, no sshd, not checked"),
-        # sshd could not be installed (29 Nov: Ubuntu mirrors down): no pod, nothing bills
-        (WorkloadKind.CUSTOMER_RENTAL, False, "failed at ssh_bootstrap, not checked"),
     ],
 )
 async def test_a_create_succeeds_only_once_the_pods_ssh_port_answers(
@@ -6100,10 +6097,11 @@ async def test_a_create_succeeds_only_once_the_pods_ssh_port_answers(
     SSH is expected (our bootstrap left sshd listening)."""
     _patch_create_container_happy_path(docker_service, monkeypatch)
     monkeypatch.setattr(docker_service, "generate_portMappings", AsyncMock(return_value=([(22, 20001, 20001)], None)))
-    bootstrap = AsyncMock(return_value="no sshd" not in outcome)
-    if outcome.startswith("failed at ssh_bootstrap"):
-        bootstrap.side_effect = SshdBootstrapFailed("SSH setup in the container failed: the script exited 1")
-    monkeypatch.setattr(docker_service, "install_open_ssh_server_and_start_ssh_service_with_rental_docker", bootstrap)
+    monkeypatch.setattr(
+        docker_service,
+        "install_open_ssh_server_and_start_ssh_service_with_rental_docker",
+        AsyncMock(return_value="no sshd" not in outcome),
+    )
     if not answers:
         pod_ssh_answers_on_create_path.side_effect = RuntimeError("the pod's SSH port 20001 did not answer")
     payload = _private_registry_create_payload().model_copy(update={"workload_kind": workload_kind})
@@ -6125,13 +6123,9 @@ async def test_a_create_succeeds_only_once_the_pods_ssh_port_answers(
         private_key="encrypted",
     )
 
-    assert bootstrap.await_args.kwargs["fail_unless_image_lacks_sshd"] is (workload_kind != WorkloadKind.FILLER)
     if outcome == "failed at ssh_ready":
         assert isinstance(result, FailedContainerRequest)
         assert result.failure_step == "ssh_ready" and "did not answer" in result.detail
-    elif outcome.startswith("failed at ssh_bootstrap"):
-        assert isinstance(result, FailedContainerRequest)
-        assert result.failure_step == "ssh_bootstrap" and "SSH setup in the container failed" in result.detail
     else:
         assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
     if "not checked" in outcome:
@@ -11174,7 +11168,7 @@ async def test_recover_pod_keeps_the_exit_code_when_the_encrypted_remount_hits_a
         Mock(return_value=DummySSHConnectionManager(ssh_client)),
     )
     monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock())
-    monkeypatch.setattr("services.docker_service.public_host_sock", AsyncMock(return_value={}))
+    monkeypatch.setattr("services.node_host.public_host_sock", AsyncMock(return_value={}))
     docker_service.rental_docker_client_factory.client.mount_source_for_destination = AsyncMock(
         return_value="volume_pod-1"
     )
@@ -13364,3 +13358,47 @@ def test_a_start_holding_the_host_start_lock_fails_the_fence_whatever_the_redis_
 
     code, calls, _, running = _run_fence(tmp_path / "after", expected_mount=2)
     assert code == 0 and "kill cid" in calls and running == "false"
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+async def test_a_pod_bridge_with_docker_pools_used_up_is_retried_with_the_hosts_own_routes(docker_service, monkeypatch):
+    events: list = []
+
+    async def guard(ssh, attempts=None, required_network_id=None):
+        return {}, None
+
+    async def host_routes(ssh):
+        events.append("host_routes")
+        return ["10.200.0.0/24"]
+
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", guard)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.read_host_ipv4_networks", host_routes)
+
+    class Client:
+        async def ensure_network(self, name, host_networks=None):
+            events.append(("ensure_network", host_networks))
+            if host_networks is None:
+                raise RentalDockerOperationError("all predefined address pools have been fully subnetted")
+            return "guarded-id"
+
+        async def run_container(self, spec):
+            events.append(("run_container", spec.network_id))
+            return "cid"
+
+    spec = ContainerRunSpec(name="pod_a", image="img", network=rental_network_for("pod_a"))
+    await docker_service._run_rental_docker_create_attempts(
+        docker_client=Client(),
+        ssh_client=Mock(),
+        run_spec=spec,
+        container_name="pod_a",
+        default_extra={},
+        flatten_lease=None,
+    )
+
+    assert events == [
+        ("ensure_network", None),
+        "host_routes",
+        ("ensure_network", ["10.200.0.0/24"]),
+        ("run_container", "guarded-id"),
+    ]

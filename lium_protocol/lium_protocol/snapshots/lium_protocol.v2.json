@@ -3172,6 +3172,50 @@
       "title": "FailedGetPodLogs",
       "type": "object"
     },
+    "FillerInfo": {
+      "description": "One active filler run on a node, as the backend reports it.",
+      "properties": {
+        "container_name": {
+          "title": "Container Name",
+          "type": "string"
+        },
+        "error_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Type"
+        },
+        "filler_id": {
+          "format": "uuid",
+          "title": "Filler Id",
+          "type": "string"
+        },
+        "gpu_count": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gpu Count"
+        }
+      },
+      "required": [
+        "filler_id",
+        "container_name"
+      ],
+      "title": "FillerInfo",
+      "type": "object"
+    },
     "FillerRevenueByGpuConfig": {
       "description": "What Lium's fillers earned per GPU-hour, on average, on one GPU configuration (\"8x B200\"),\nover the trailing 24 hours: usd_per_gpu_hour = filler revenue / filler GPU-hours, per\n(base model, GPU count).",
       "properties": {
@@ -5390,6 +5434,17 @@
           },
           "title": "Filler Revenue By Gpu Config",
           "type": "array"
+        },
+        "fillers_by_executor": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/FillerInfo"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "title": "Fillers By Executor",
+          "type": "object"
         },
         "gpu_splitting_config": {
           "additionalProperties": {

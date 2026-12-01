@@ -1,0 +1,2 @@
+minor
+`RentedExecutorsResponse.fillers_by_executor` (optional, default empty): executor_id → its active filler runs as `FillerInfo` (`filler_id`, `container_name`, `gpu_count`, optional `error_type`). `error_type` is a plain string: a value the validator does not know changes nothing. When an entry carries `low_output`, the validator pays the node's unrented GPUs no unrented incentive, under the reason `filler_low_output`; rented pay is untouched.
