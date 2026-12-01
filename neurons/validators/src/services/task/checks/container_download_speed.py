@@ -300,6 +300,30 @@ class _State:
             return None
 
 
+async def rented_reading_failed_since(ctx: Context, since: float) -> bool:
+    """Whether the rented throughput check's last reading of this node, taken after `since`, failed its network side
+    by this check's minimums on the rentals network. Read only: that check's state is never written here."""
+    # imported here: rented_throughput imports this module
+    from .rented_throughput import _REDIS_PREFIX as RENTED_PREFIX
+    from .rented_throughput import _State as RentedState
+
+    try:
+        raw = await ctx.services.redis.get(f"{RENTED_PREFIX}:{ctx.executor.uuid}")
+    except Exception:
+        return False
+    rented = RentedState.from_raw(raw) if raw is not None else None
+    if rented is None or rented.at <= since:
+        return False
+    reading, endpoints = rented.reading, rented.reading.get("endpoints") or []
+    return (
+        reading.get("network_verdict") == "fail"
+        and reading.get("min_mbps") == settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS
+        and reading.get("min_upload_mbps") == settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS
+        and bool(endpoints)
+        and all(isinstance(e, dict) and e.get("network") == RENTAL_NETWORK_NAME for e in endpoints)
+    )
+
+
 class ContainerDownloadSpeedCheck:
     """Measure what a renter's container gets from PyPI and Hugging Face, not what the host gets (CONTAINER_DOWNLOAD_SLOW).
 
@@ -319,7 +343,9 @@ class ContainerDownloadSpeedCheck:
     RETRY_SECONDS after the first) are the finding: a fail (CONTAINER_DOWNLOAD_SLOW, score 0) that stands
     until a reading passes, or CONTAINER_DOWNLOAD_SLOW_OBSERVED (logged only) when a failing reading in the
     streak was not taken on the rentals network. Idle nodes only (no pod, no filler: both would share the link), once per
-    CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS at a per-node phase.
+    CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS at a per-node phase, and at once when the rented throughput check's last
+    reading of the node failed its network side by these minimums since this check's last reading (that reading is
+    reading 1 of the streak).
     """
 
     check_id = "executor.validate.container_download_speed"
@@ -351,7 +377,15 @@ class ContainerDownloadSpeedCheck:
             # first sight: due at the node's phase within the next interval
             state = _State(at=now - phase_offset_seconds(ctx.executor.uuid))
             await self._save(ctx, key, state)
-        if now < state.next_due_at():
+        if await rented_reading_failed_since(ctx, state.at):
+            # a failing reading while rented is reading 1 of this streak, so the renter's slow link is confirmed
+            # (or cleared) now rather than an interval later; this reading's own .at moves past it, so it counts once
+            state = replace(
+                state,
+                failures_in_a_row=state.failures_in_a_row + 1,
+                failing_readings_on_rentals_network=state.failing_readings_on_rentals_network + 1,
+            )
+        elif now < state.next_due_at():
             return self._verdict(ctx, state, probed=False)
 
         readings = await self._measure(ctx)

@@ -224,6 +224,66 @@ async def test_slow_twice_fails_the_node():
         assert len(runner.commands) == 2 and third.passed is False
 
 
+def rented_reading(at: float, *, verdict="fail", min_mbps=10.0, network="lium-rentals") -> str:
+    """The rented throughput check's saved state after one reading, as that check writes it."""
+    endpoint = {"endpoint": "pypi", "mbps": 0.4, "error": None, "network": network}
+    reading = {"endpoints": [endpoint], "network_verdict": verdict, "min_mbps": min_mbps, "min_upload_mbps": 10.0}
+    return json.dumps({"at": at, "failures_in_a_row": int(verdict == "fail"), "net_failures": 1, "reading": reading})
+
+
+async def idle_and_not_due(clock, *answers: str):
+    """A node measured fast while idle, an hour into its interval (not due)."""
+    ctx, runner, redis = make_ctx(FAST, *answers)
+    check = ContainerDownloadSpeedCheck()
+    assert (await check.run(ctx)).passed
+    clock.now += 3600
+    assert (await check.run(ctx)).passed and len(runner.commands) == 1
+    return ctx, runner, redis, check
+
+
+async def test_slow_rented_reading_makes_the_idle_check_due_and_counts_as_reading_one():
+    # slow while rented, the renter left before the confirming reading, and the idle check was hours off
+    with flags() as clock:
+        ctx, runner, redis, check = await idle_and_not_due(clock, SLOW)
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now - 60)
+        res = await check.run(ctx)
+        assert len(runner.commands) == 2  # probed now, not at the interval
+        assert not res.passed and res.event.reason_code == Msg.SLOW.reason
+        state = json.loads(redis.store[f"container_download_speed:{ctx.miner_hotkey}:{EXECUTOR.uuid}"])
+        assert state["failures_in_a_row"] == 2 and state["failing_readings_on_rentals_network"] == 2
+        # the rented reading is not counted again
+        clock.now += 60
+        assert (await check.run(ctx)).passed is False and len(runner.commands) == 2
+
+
+async def test_fast_idle_reading_after_a_slow_rented_one_clears_it_once():
+    with flags() as clock:
+        ctx, runner, redis, check = await idle_and_not_due(clock, FAST)
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now - 60)
+        res = await check.run(ctx)
+        assert len(runner.commands) == 2 and res.passed and res.event.reason_code == Msg.OK.reason
+        clock.now += 60
+        assert (await check.run(ctx)).passed and len(runner.commands) == 2  # back on its interval
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        {"verdict": "pass"},
+        {"verdict": "none"},
+        {"min_mbps": 5.0},  # judged by other minimums
+        {"network": "bridge"},  # not the renter's path
+        {"older": True},  # taken before the idle check's last reading
+    ],
+)
+async def test_other_rented_readings_leave_the_idle_check_on_its_interval(variant):
+    with flags() as clock:
+        ctx, runner, redis, check = await idle_and_not_due(clock, SLOW)
+        at = clock.now - (2 * 3600 if variant.pop("older", False) else 60)
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(at, **variant)
+        assert (await check.run(ctx)).passed and len(runner.commands) == 1
+
+
 async def test_one_slow_cdn_while_the_other_endpoint_is_fast_passes():
     # DAH-5979: PyPI's CDN alone crawled on unrelated networks at once while Hugging Face read 20-80 Mbps
     with flags() as clock:
