@@ -599,3 +599,23 @@ def test_a_refused_axon_address_is_an_unreachable_miner_whether_literal_or_name(
 
 def test_a_bug_in_the_validator_is_not_an_unreachable_miner():
     assert not miner_service_module._is_miner_unreachable_error(KeyError("results"))
+
+
+def test_each_executors_binding_answer_is_logged_and_an_older_or_odd_one_never_fails(monkeypatch):
+    # DAH-6740: counted before the check is enforced; an older executor sends none, a bad one anything
+    logger = MagicMock()
+    monkeypatch.setattr(miner_service_module, "logger", logger)
+    executors = [_make_executor_info(f"e{i}") for i in range(4)]
+    for executor, answer in zip(executors, ["bound", "legacy", None, "x" * 500]):
+        executor.ssh_key_miner_binding = answer
+    msg = AcceptSSHKeyRequest(executors=executors)
+
+    miner_service_module._log_miner_bindings(msg, {"miner_hotkey": "5TestMiner"})
+
+    [call] = logger.info.call_args_list
+    assert str(call.args[0]) == "ssh_key_miner_binding"
+    assert call.args[0].extra["bindings"] == {"e0": "bound", "e1": "legacy", "e2": "unknown", "e3": "unrecognised"}
+    assert call.args[0].extra["miner_hotkey"] == "5TestMiner"
+    # a miner with no executors in the answer logs nothing
+    miner_service_module._log_miner_bindings(AcceptSSHKeyRequest(executors=[]), {})
+    assert logger.info.call_count == 1

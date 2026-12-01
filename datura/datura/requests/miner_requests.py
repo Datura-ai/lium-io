@@ -95,6 +95,10 @@ class ExecutorSSHInfo(pydantic.BaseModel):
     # registration. The validator requires the machine it reached to be set up for them. None from an older miner.
     expected_node_hotkeys: list[str] | None = None
     expected_account_claim: str | None = None
+    # DAH-6740: the executor's own check of whether this key was issued for its miner (bound, owner_set, legacy,
+    # bad_signature, mismatch), as it answered the upload. Not enforced; the validator only logs it. None from an older
+    # executor or miner.
+    ssh_key_miner_binding: str | None = None
 
     @pydantic.field_validator("ssh_username")
     @classmethod

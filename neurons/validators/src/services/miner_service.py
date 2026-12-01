@@ -220,6 +220,24 @@ def _missing_executor_failure(
     return _ssh_key_not_accepted_text(msg.executors, default_extra), FailedContainerErrorCodes.InvalidExecutorId
 
 
+SSH_KEY_MINER_BINDINGS = frozenset({"bound", "owner_set", "legacy", "bad_signature", "mismatch"})
+
+
+def _log_miner_bindings(msg: AcceptSSHKeyRequest, default_extra: dict) -> None:
+    """DAH-6740: log each executor's answer on whether our key was issued for its miner, to count before it is
+    enforced. unknown: an older executor or miner sent none; unrecognised: a value outside the known set."""
+    bindings = {
+        str(executor.uuid): (
+            "unknown" if executor.ssh_key_miner_binding is None
+            else executor.ssh_key_miner_binding if executor.ssh_key_miner_binding in SSH_KEY_MINER_BINDINGS
+            else "unrecognised"
+        )
+        for executor in msg.executors
+    }
+    if bindings:
+        logger.info(_m("ssh_key_miner_binding", extra=get_extra_info({**default_extra, "bindings": bindings})))
+
+
 def _parse_miner_response(response_data: dict) -> AcceptSSHKeyRequest | FailedRequest | PodLogsResponse:
     """Parse miner REST API response based on message_type field.
 
@@ -2333,6 +2351,7 @@ class MinerService:
                         ),
                     ),
                 )
+                _log_miner_bindings(msg, default_extra)
                 if (
                     len(msg.executors) == 0
                     and not self._has_manual_rental_executors(payload, rented_data)
