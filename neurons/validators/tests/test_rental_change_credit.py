@@ -480,7 +480,7 @@ async def _one_cycle(enabled, monkeypatch, config, redis, prices, previous, star
     ids=["lium_filler_started", "pod_started", "pod_ended"],
 )
 async def test_the_would_credit_reward_is_what_the_enabled_cycle_pays(
-    monkeypatch, rental_config, mock_redis, mock_price_provider, start, end, previous
+    monkeypatch, rental_config, mock_redis, mock_price_provider, start, end, previous  # noqa: F811
 ):
     inputs = (rental_config, mock_redis, mock_price_provider)
     forecast = await _one_cycle(False, monkeypatch, *inputs, previous(), start, end)
