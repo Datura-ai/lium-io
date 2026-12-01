@@ -20,7 +20,7 @@ def _docker_exec(container: str, argv: tuple[str, ...]) -> str:
 
 
 class StaticSshdPushCheck:
-    """DAH-7425, Sergej's condition on the static sshd: a pin marked CRITICAL=1 (a critical OpenSSH/OpenSSL CVE) is
+    """DAH-7425, the security condition on the static sshd: a pin marked CRITICAL=1 (a critical OpenSSH/OpenSSL CVE) is
     copied into every running rented pod that runs an older pinned build, and the pod's sshd is reloaded onto it (the
     pod's watchdog restarts sshd from the same path if it is ever down). Any other pin reaches a pod on its next create
     or restart. Pods on their image's own sshd carry no stamp and are never touched. Never fails the node."""

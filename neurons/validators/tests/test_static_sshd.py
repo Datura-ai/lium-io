@@ -143,7 +143,7 @@ async def test_a_restarted_pod_on_the_current_build_is_not_copied_again(tmp_path
     assert calls[-1][1].argv[-2:] == ("--static-dir", static_sshd.IN_CONTAINER_DIR)
 
 
-# --- Sergej's condition: a CRITICAL pin goes into running pods
+# --- the security condition: a CRITICAL pin goes into running pods
 
 
 def _ctx(context_factory, ssh):

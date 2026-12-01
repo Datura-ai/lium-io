@@ -30,7 +30,7 @@ again. If the copy fails, the bootstrap fails on the missing build; it never fal
 
 ## CVE updates
 
-Owner: Pixel (pixel29913). Cover: Rustam (taiberium).
+One named owner and one named cover, recorded on the DAH-7425 ticket, watch OpenSSH and OpenSSL security releases.
 
 - Critical OpenSSH or OpenSSL CVE (remote code execution or authentication bypass reachable before login, or as the
   security reviewer rates it): a merged fix within 72 hours of the upstream release.
