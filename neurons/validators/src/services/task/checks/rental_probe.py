@@ -1068,7 +1068,16 @@ async def has_standing_failure(ctx: Context) -> bool:
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return False
-    return await _standing_failure(ctx) is not None or await _never_passed(ctx) is _NEVER_PASSED
+    return await _standing_failure(ctx) is not None or await _held_unproven(ctx)
+
+
+async def _held_unproven(ctx: Context) -> bool:
+    """No pass on record that the probe could re-prove: never passed, or revoked with an image to probe it with (a
+    revoked node whose GPU and driver have no listed image is judged without the probe, see RentalProbeCheck)."""
+    standing = await _never_passed(ctx)
+    if standing is _PASS_REVOKED:
+        return not (await _default_renter_image(ctx)).none_listed
+    return standing is _NEVER_PASSED
 
 
 async def with_the_unproven_hold(
@@ -1085,7 +1094,7 @@ async def with_the_unproven_hold(
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return errors
-    if await _never_passed(ctx) is not _NEVER_PASSED:
+    if not await _held_unproven(ctx):
         return errors
     event = render_message(
         Msg.NOT_YET_PROVEN,

@@ -2576,6 +2576,20 @@ async def test_the_unproven_hold_is_added_only_to_a_run_that_skipped_the_probe_o
     assert await module.with_the_unproven_hold(ctx, checks, events, errors) == errors
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_listed", [True, False])
+async def test_a_revoked_pass_gets_the_probe_time_and_keeps_its_hold_unless_no_image_is_listed(image_listed):
+    """Review of lio#2515: a revoked node deferred nothing and an early stop relisted it. It now counts as unproven
+    in both, except where no image is listed for its GPU and driver, which no probe can ever re-prove."""
+    redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
+    ctx, _, _ = make_probe_context(redis=redis)
+    if not image_listed:
+        ctx.services.backend.get_default_docker_image.return_value = []
+    assert await module.has_standing_failure(ctx) is image_listed
+    errors = await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), [])
+    assert [e["reason_code"] for e in errors] == (["VERIFICATION_FAILED"] if image_listed else [])
+
+
 
 # A node of this shape: 8 listed cards, every device node and kernel minor in place, but CUDA cannot use
 # them as listed
