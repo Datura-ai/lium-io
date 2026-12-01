@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -174,7 +174,12 @@ class PostRentalGpuRecheckCheck:
             what["skipped"] = "rented_at_snapshot"
             await self._refresh_marker(ctx, key, what)
             self._log(ctx, "POST_RENTAL_GPU_RECHECK_INCONCLUSIVE", what, logging.INFO)
-            return self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
+            result = self._not_run(ctx, marker, Msg.INCONCLUSIVE, what)
+            if result.passed:
+                # the flagged cards are unproven: RentalProbeCheck keeps the node off new offers this cycle,
+                # whatever MATMUL_ALLCARDS_ENFORCEMENT_ENABLED says (off, CapabilityCheck's skip keeps nothing back)
+                result.updates = {"state": replace(ctx.state, allcards_not_proven=True)}
+            return result
 
         if get_filler_only_container(ctx):
             # both probes would compete with the filler for VRAM

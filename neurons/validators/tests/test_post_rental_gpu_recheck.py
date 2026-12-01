@@ -317,7 +317,8 @@ async def test_a_channel_cut_on_a_live_connection_fails_even_on_a_card_our_workl
 @pytest.mark.asyncio
 async def test_a_node_rented_at_the_cycle_snapshot_is_not_probed_this_cycle(context_factory):
     """The A6000 case (DAH-6978): the rental ended mid-cycle and its workload still loaded the cards. The cards prove
-    themselves in the first idle cycle; this one is inconclusive and the marker stays."""
+    themselves in the first idle cycle; this one is inconclusive, the marker stays and the node is not offered
+    (review 4751901215: with all-cards enforcement off nothing else holds it back)."""
     validation = FakeValidation(_all_cards("timeout_after_retry", "timeout_after_retry"))
     ctx = _idle_ctx(context_factory, FakeRunner(probe_stdout("ok")), validation)
     ctx = ctx.model_copy(update={"state": build_state(specs={"gpu": {"count": 2}}, rented_data=_live_rental())})
@@ -328,6 +329,7 @@ async def test_a_node_rented_at_the_cycle_snapshot_is_not_probed_this_cycle(cont
     assert result.passed and result.event.reason_code == Msg.INCONCLUSIVE.reason
     assert result.event.what_we_saw["skipped"] == "rented_at_snapshot"
     assert KEY in ctx.services.redis.store
+    assert result.updates["state"].allcards_not_proven is True
 
 
 @pytest.mark.asyncio
