@@ -197,6 +197,8 @@ class ValidationResult:
     # True when the run failed on the validator's side (SSH, our cipher, our own exception), not
     # because of the executor's answer.
     validator_error: bool = False
+    # The SSH run of the probe itself raised (the node's connection), a validator_error the node can cause.
+    ssh_run_failed: bool = False
     # DAH-6241: card index -> the sealed metrics the all-cards probe read off that card alone
     # (None when the probe did not run); device 0's own are in `metrics`.
     card_metrics: dict[int, dict] | None = None
@@ -933,6 +935,7 @@ class ValidationService:
                     expected_uuid=verifier_params.uuid,
                     error_message=error_msg,
                     validator_error=True,
+                    ssh_run_failed=True,
                 )
 
             logger.info(f"matmul run {run_tag}: {result}")

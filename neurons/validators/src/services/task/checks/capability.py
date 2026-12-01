@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -13,7 +14,7 @@ from core.config import settings
 from core.utils import _m, get_extra_info
 from services.const import DEFAULT_JOB_OWNER_LIUM, GPU_WEDGE_SWEEP_MEMORY_MAX_MIB, SECONDS_PER_BLOCK
 from services.gpu_spec_table import normalize_gpu_model
-from services.gpu_wedge import GPU_QUERY_COMMAND, NVIDIA_SMI_QUERY_TIMEOUT_SECONDS
+from services.gpu_wedge import COMPUTE_APPS_QUERY_COMMAND, GPU_QUERY_COMMAND, NVIDIA_SMI_QUERY_TIMEOUT_SECONDS
 from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UUID_MISMATCH_ERROR_PREFIX
 
 from ..availability import ReachSource, ReachTarget
@@ -54,9 +55,9 @@ GPU_MODEL_VERDICT_TTL_SECONDS = 7 * 24 * 60 * 60
 GPU_MODEL_NO_VERDICT_TTL_SECONDS = 24 * 60 * 60
 GPU_MODEL_FULL_CHECK_DUE_KEY = "gpu_model_full_check_due:{miner_hotkey}:{executor_uuid}"
 # DAH-7279
-GPU_MODEL_REGULAR_TURN_OWED_KEY = "gpu_model_regular_turn_owed:{miner_hotkey}:{executor_uuid}"
-GPU_MODEL_BUSY_TURNS_KEY = "gpu_model_busy_turns:{miner_hotkey}:{executor_uuid}"
-GPU_MODEL_BUSY_TURNS_BOUND = 3
+GPU_MODEL_FULL_CHECK_PENDING_KEY = "gpu_model_full_check_pending:{miner_hotkey}:{executor_uuid}"
+GPU_MODEL_PRECONDITION_MISSES_KEY = "gpu_model_precondition_misses:{miner_hotkey}:{executor_uuid}"
+GPU_MODEL_PRECONDITION_MISS_LIMIT = 3
 
 
 class CapabilityCheck:
@@ -131,11 +132,10 @@ class CapabilityCheck:
         )
         return CheckResult(passed=True, event=event)
 
-    async def _lium_workload_waiver(
+    async def _lium_workload_result(
         self, ctx: Context, probe: dict, stopped: tuple[str, ...] = ()
     ) -> CheckResult | None:
-        """Returns a passed RENTED_SKIPPED result when a Lium workload runs on the cards now, else None. Containers
-        named in `stopped` are ignored."""
+        """See DAH-7279."""
         lium_workload = await lium_workload_live_now(ctx, ignore=stopped)
         if lium_workload is None:
             return None
@@ -165,26 +165,32 @@ class CapabilityCheck:
         stop = _FullCheckStop()
         if filler_container:
             seen, mismatches = await stored_gpu_model_verdict(ctx)
-            owed = False
+            pending = False
             if not seen:
                 stop = await _stop_filler_when_full_check_due(ctx)
             elif not mismatches:
-                owed = await _regular_turn_owed(ctx)
-                if owed or _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)):
-                    stop = await _stop_filler_for_count_proof(ctx)
+                pending = await _full_check_pending(ctx)
+                if pending or _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)):
+                    stop = await _stop_filler_for_full_check(ctx)
             if not stop.fillers:
-                if owed and allcards_enforced():
+                if pending and allcards_enforced():
                     # DAH-7279
-                    what = {"filler_container": filler_container, "full_check_owed": True}
+                    what = {"filler_container": filler_container, "full_check_pending": True}
                     event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
                     return CheckResult(passed=False, event=event)
                 return await self._filler_sample(ctx, specs, filler_container, seen, mismatches)
+            if stop.cards_free is None:
+                # DAH-7279: a read error is not a busy card; the full check stays pending
+                await _set_full_check_pending(ctx, True)
+                what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_unread": True}
+                event = render_message(Msg.VERIFY_FAILED, ctx=ctx, check_id=self.check_id, what=what)
+                return CheckResult(passed=False, event=event)
             if not stop.cards_free:
                 what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_busy": True}
                 # DAH-7279
-                if stop.due_card is None and (owed or await _count_busy_turn(ctx)):
-                    await _set_regular_turn_owed(ctx, True)
-                    waived = await self._lium_workload_waiver(ctx, what, stop.fillers)
+                if stop.due_card is None and (pending or await _count_precondition_miss(ctx)):
+                    await _set_full_check_pending(ctx, True)
+                    waived = await self._lium_workload_result(ctx, what, stop.fillers)
                     if waived is not None:
                         return waived
                     event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
@@ -260,8 +266,8 @@ class CapabilityCheck:
                     {**mismatches[0].as_dict(), "sealed": result.sealed, "transport": transport, **logged},
                 )
             if not allcards_deferred:
-                # DAH-7279: any completed full check settles the owed turn, whichever path stopped the filler
-                await _set_regular_turn_owed(ctx, False)
+                # DAH-7279
+                await _set_full_check_pending(ctx, False)
             what: dict = {"metrics": result.metrics, "transport": transport, **logged}
             if sizing:
                 what["first_pass_vram_budget_mb"] = sizing["vram_budget_mb"]
@@ -310,11 +316,11 @@ class CapabilityCheck:
                 event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=failure_details)
                 return CheckResult(passed=True, event=event)
             # DAH-7279
-            if result is not None and not result.validator_error:
-                await _set_regular_turn_owed(ctx, True)
+            if result is not None and (not result.validator_error or result.ssh_run_failed):
+                await _set_full_check_pending(ctx, True)
 
         if _probe_gave_no_answer(result):
-            waived = await self._lium_workload_waiver(ctx, failure_details, stop.fillers)
+            waived = await self._lium_workload_result(ctx, failure_details, stop.fillers)
             if waived is not None:
                 return waived
 
@@ -637,45 +643,45 @@ async def _mark_full_check_due(ctx: Context, card_index: int) -> None:
         logger.warning(_m("GPU full check mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
 
 
-def _regular_turn_owed_key(ctx: Context) -> str:
-    return GPU_MODEL_REGULAR_TURN_OWED_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
+def _full_check_pending_key(ctx: Context) -> str:
+    return GPU_MODEL_FULL_CHECK_PENDING_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
 
 
-async def _regular_turn_owed(ctx: Context) -> bool:
+async def _full_check_pending(ctx: Context) -> bool:
     try:
-        return await ctx.services.redis.get(_regular_turn_owed_key(ctx)) is not None
+        return await ctx.services.redis.get(_full_check_pending_key(ctx)) is not None
     except Exception:
         return False
 
 
-async def _set_regular_turn_owed(ctx: Context, owed: bool) -> None:
+async def _set_full_check_pending(ctx: Context, pending: bool) -> None:
     if settings.DRY_RUN:
         return
     try:
-        if owed:
-            await ctx.services.redis.set(_regular_turn_owed_key(ctx), "1", ex=GPU_MODEL_VERDICT_TTL_SECONDS)
+        if pending:
+            await ctx.services.redis.set(_full_check_pending_key(ctx), "1", ex=GPU_MODEL_VERDICT_TTL_SECONDS)
         else:
-            await ctx.services.redis.delete(_regular_turn_owed_key(ctx))
-            await ctx.services.redis.delete(_busy_turns_key(ctx))
+            await ctx.services.redis.delete(_full_check_pending_key(ctx))
+            await ctx.services.redis.delete(_precondition_misses_key(ctx))
     except Exception as exc:
-        logger.warning(_m("GPU regular-turn mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+        logger.warning(_m("GPU pending mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
 
 
-def _busy_turns_key(ctx: Context) -> str:
-    return GPU_MODEL_BUSY_TURNS_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
+def _precondition_misses_key(ctx: Context) -> str:
+    return GPU_MODEL_PRECONDITION_MISSES_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
 
 
-async def _count_busy_turn(ctx: Context) -> bool:
+async def _count_precondition_miss(ctx: Context) -> bool:
     """See DAH-7279."""
     if settings.DRY_RUN:
         return False
     try:
-        turns = int(await ctx.services.redis.get(_busy_turns_key(ctx)) or 0) + 1
-        await ctx.services.redis.set(_busy_turns_key(ctx), str(turns), ex=GPU_MODEL_VERDICT_TTL_SECONDS)
+        turns = int(await ctx.services.redis.get(_precondition_misses_key(ctx)) or 0) + 1
+        await ctx.services.redis.set(_precondition_misses_key(ctx), str(turns), ex=GPU_MODEL_VERDICT_TTL_SECONDS)
     except Exception as exc:
-        logger.warning(_m("GPU busy-turn count failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+        logger.warning(_m("GPU precondition count failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
         return False
-    return turns >= GPU_MODEL_BUSY_TURNS_BOUND
+    return turns >= GPU_MODEL_PRECONDITION_MISS_LIMIT
 
 
 async def _full_check_due_card(ctx: Context) -> int | None:
@@ -720,11 +726,11 @@ class _FullCheckStop:
 
     fillers: tuple[str, ...] = ()
     due_card: int | None = None
-    cards_free: bool = True
+    cards_free: bool | None = True
 
 
-async def _stop_filler_for_count_proof(ctx: Context) -> _FullCheckStop:
-    """Stop Lium's filler for the full check (DAH-7279). Another owner's filler is never stopped."""
+async def _stop_filler_for_full_check(ctx: Context) -> _FullCheckStop:
+    """See DAH-7279."""
     if settings.DRY_RUN or not allcards_enforced() or not _lium_owns_the_filler(ctx):
         return _FullCheckStop()
     # DAH-7279
@@ -737,16 +743,33 @@ async def _stop_filler_for_count_proof(ctx: Context) -> _FullCheckStop:
     return _FullCheckStop(removed, cards_free=cards_free)
 
 
-async def _cards_free(ctx: Context) -> bool:
-    """See DAH-7279."""
-    try:
-        out = await ctx.ssh.run(GPU_QUERY_COMMAND, timeout=NVIDIA_SMI_QUERY_TIMEOUT_SECONDS)
-    except Exception:
-        return False
-    rows = [line.split(",") for line in (out.stdout or "").splitlines() if line.strip()]
-    if out.exit_status != 0 or not rows:
-        return False
-    return all(len(row) == 3 and row[2].strip().isdigit() and int(row[2]) <= GPU_WEDGE_SWEEP_MEMORY_MAX_MIB for row in rows)
+# DAH-7279
+_CARDS_FREE_WAIT_SECONDS = 10
+_CARDS_FREE_POLL_SECONDS = 2
+
+
+async def _cards_free(ctx: Context) -> bool | None:
+    """See DAH-7279. None when the cards could not be read."""
+    deadline = time.monotonic() + _CARDS_FREE_WAIT_SECONDS
+    while True:
+        try:
+            gpus = await ctx.ssh.run(GPU_QUERY_COMMAND, timeout=NVIDIA_SMI_QUERY_TIMEOUT_SECONDS)
+            rows = [line.split(",") for line in (gpus.stdout or "").splitlines() if line.strip()]
+            if gpus.exit_status == 0 and rows:
+                if all(_card_memory_free(row) for row in rows):
+                    return True
+                apps = await ctx.ssh.run(COMPUTE_APPS_QUERY_COMMAND, timeout=NVIDIA_SMI_QUERY_TIMEOUT_SECONDS)
+                if apps.exit_status == 0 and not (apps.stdout or "").strip():
+                    return True  # memory the driver has not released yet, with no process on the cards
+        except Exception:
+            return None
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(_CARDS_FREE_POLL_SECONDS)
+
+
+def _card_memory_free(row: list[str]) -> bool:
+    return len(row) == 3 and row[2].strip().isdigit() and int(row[2]) <= GPU_WEDGE_SWEEP_MEMORY_MAX_MIB
 
 
 async def _stop_filler_when_full_check_due(ctx: Context) -> _FullCheckStop:
