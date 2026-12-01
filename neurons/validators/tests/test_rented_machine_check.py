@@ -19,6 +19,7 @@ from neurons.validators.src.services.task.checks.rented_machine import (
     HalfStartedStopRetryCheck,
     TenantEnforcementCheck,
     _collect_pod_diagnostics,
+    _penalty_evidence_from_diagnostics,
 )
 from neurons.validators.src.services.const import POD_CONTAINER_NAME_GRACE_MINUTES
 from neurons.validators.src.services.task.messages import TenantEnforcementMessages as Msg
@@ -2868,3 +2869,21 @@ async def test_egress_guard_runs_only_in_the_rented_halt(context_factory, contai
     assert result.halt is guarded
     assert guard.calls == int(guarded)
     assert [e.reason_code for e in result.extra_events] == (["RENTAL_EGRESS_GUARD_APPLIED"] if guarded else [])
+
+
+def test_a_sysbox_refused_registration_is_flagged_from_the_whole_error():
+    # DAH-7436: the refusal sits past the 256-char cut of container_error (shaped like pod 4dae8e63's, 25 Nov)
+    error = (
+        "OCI runtime create failed: container_linux.go:439: starting container process caused: process_linux.go:608: "
+        "container init caused: rootfs_linux.go:61: preparing rootfs caused: failed to register with sysbox-mgr: "
+        "failed to invoke Register via grpc: rpc error: code = Unknown desc = redundant container registration for "
+        "container 7cc34cbdb1e8: unknown"
+    )
+
+    flagged = _penalty_evidence_from_diagnostics({"container_status": "exited", "container_error": error})
+    plain = _penalty_evidence_from_diagnostics({"container_status": "exited", "container_error": "exit status 1"})
+
+    assert len(flagged["container_error"]) == 256
+    assert "redundant container registration" not in flagged["container_error"]
+    assert flagged["container_sysbox_registration_refused"] is True
+    assert "container_sysbox_registration_refused" not in plain

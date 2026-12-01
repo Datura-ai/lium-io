@@ -634,6 +634,63 @@ async def test_a_not_exiting_filler_removed_by_a_later_rm_does_not_fail_the_crea
     assert len([cmd for cmd in _commands(ssh_client) if "docker rm -fv" in cmd]) == 3
 
 
+def _unread_probe_host(rm_answers):
+    """The filler rm and the kill+read probe both go unanswered (30 Nov, 8x node: the SSH exec stalled); later
+    rms answer from ``rm_answers``."""
+    answers = iter(rm_answers)
+
+    async def run(cmd, *args, **kwargs):
+        if cmd.startswith("pgrep -x dockerd") or ("docker rm -fv" in cmd and (answer := next(answers)) is None):
+            await asyncio.Event().wait()
+        if "docker rm -fv" in cmd:
+            return _listing(answer)
+        if cmd == ds_module.DOCKER_PS_ALL_NAMES_IDS_CMD:
+            return _listing(f"filler_stuck {_STUCK_ID}\n")
+        raise AssertionError(cmd)
+
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(side_effect=run)
+    return ssh_client
+
+
+@pytest.mark.asyncio
+async def test_an_unread_probe_does_not_fail_the_create_when_the_filler_goes_before_the_deadline(
+    docker_service, retry_ssh_mock, _short_filler_only_bound, monkeypatch
+):
+    """30 Nov 15:16Z: the probe timed out and the create failed with 40 s of its cleanup deadline left; the
+    filler was gone by the node's next create."""
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_PROBE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_RELIST_SECONDS", 0.01)
+    ssh_client = _unread_probe_host([None, f"RM\t1\nNAME\tfiller_stuck {_STUCK_ID}\nPS\t0\n", "RM\t0\nPS\t0\n"])
+
+    # its volume kept (renter's), so the filler-only rm bound applies
+    removed = await asyncio.wait_for(
+        docker_service.remove_fillers_at_ssh_connect(
+            ssh_client, {"executor_uuid": "exec-1"}, "pod_target", ["volume_stuck"]
+        ),
+        timeout=2,
+    )
+
+    assert removed.listed_id_by_filler_name == {"filler_stuck": _STUCK_ID}
+    assert len([cmd for cmd in _commands(ssh_client) if "docker rm -fv" in cmd]) == 3
+
+
+@pytest.mark.asyncio
+async def test_an_unread_probe_with_the_filler_still_listed_at_the_deadline_fails_at_its_own_step(
+    docker_service, retry_ssh_mock, _short_removal_bound, monkeypatch
+):
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_PROBE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(ds_module, "_STUCK_FILLER_RELIST_SECONDS", 0.01)
+    still_listed = f"RM\t1\nNAME\tfiller_stuck {_STUCK_ID}\nPS\t0\n"
+    ssh_client = _unread_probe_host([None] + [still_listed] * 100)
+
+    with pytest.raises(ds_module._FillerRemovalStuck, match="could not be read"):
+        await asyncio.wait_for(
+            docker_service.remove_fillers_at_ssh_connect(ssh_client, {"executor_uuid": "exec-1"}, "pod_target", []),
+            timeout=2,
+        )
+
+
 @pytest.mark.asyncio
 async def test_a_stuck_filler_fails_the_create_at_filler_removal_stuck_not_container_cleanup(svc, monkeypatch):
     _customer_create_host(svc, monkeypatch, listing_at_running_check="PS\t0\n", listing_after_rm="")
