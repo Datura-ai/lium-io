@@ -11599,6 +11599,8 @@ def _start_fake_shim(container_id: str) -> subprocess.Popen:
     return subprocess.Popen(
         ["containerd-shim-runc-v2", "-c", "import time; time.sleep(60)", "-id", container_id, "-a"],
         executable=sys.executable,
+        # a relocatable (uv-managed) python finds its stdlib from argv0, which is the shim name here
+        env={**os.environ, "PYTHONHOME": sys.base_prefix},
     )
 
 
