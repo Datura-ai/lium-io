@@ -2479,6 +2479,27 @@ def test_load_operation_reads_the_spec_from_stdin_and_refuses_a_spec_file(
         storage_runner._load_operation(str(spec))
 
 
+def test_a_cancel_that_finished_before_the_runner_started_starts_no_helper(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The cancel found no runner to signal: its marker alone must keep the helper from starting."""
+    marker = tmp_path / "op.cancel"
+    marker.touch()
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({**_operation_payload(), "detach": True})))
+    monkeypatch.setattr("sys.argv", ["storage_runner.py", "--spec", "-", "--cancel-file", str(marker)])
+    workspace = DockerVolumeWorkspace(IMAGE, "customer-volume", PurePosixPath("/workspace/checkpoints"), True)
+    monkeypatch.setattr(storage_runner.WorkspaceResolver, "resolve", lambda self, operation: workspace)
+    monkeypatch.setattr("storage.restic.subprocess.run", lambda *a, **k: pytest.fail("a helper was started"))
+    output = io.StringIO()
+    monkeypatch.setattr(storage_runner, "JsonEventWriter", lambda *a, **k: JsonEventWriter(*a, **{**k, "output": output}))
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert storage_runner.main() == 130
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert '"status":"CANCELLED"' in output.getvalue()
+
+
 def test_without_detach_the_executor_returns_only_when_the_helper_ends(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
