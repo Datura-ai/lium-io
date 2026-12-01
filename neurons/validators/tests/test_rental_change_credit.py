@@ -13,6 +13,7 @@ from core.config import settings
 from core.validator import settle_cycle_results, specs_to_publish
 from incentive import rental_price
 from incentive.default import DefaultIncentive
+from incentive.rental_price import score_added_result
 from protocol.vc_protocol.compute_requests import FillerInfo
 from services import executor_rollout
 from services.executor_rollout import (
@@ -29,6 +30,13 @@ from services.redis_service import last_scored_result_key, last_scored_result_vo
 from services.task.messages import ExecutorImageMessages
 from test_executor_rollout_grace import J0, _FakeRedis, _open_window, _scored, _tracker, _validator_process
 from test_rental_change_withheld import GPU_USAGE, MINER, NODE, _fail, _listed
+from test_rental_price_estimate import (  # noqa: F401
+    _make_incentive,
+    _make_job,
+    mock_price_provider,
+    mock_redis,
+    rental_config,
+)
 from test_rented_host_gpu_fault_reset import _redis_service
 
 BLOCK = 1000
@@ -438,3 +446,45 @@ async def test_the_flag_off_changes_nothing_and_consumes_nothing(monkeypatch, ca
 
     logged = [r for r in caplog.records if "would credit" in r.getMessage()]
     assert [r.msg.extra["would_add_incentive"] for r in logged] == [0.25, None]
+
+
+async def _one_cycle(enabled, monkeypatch, config, redis, prices, previous, start, end):
+    """One cycle from the same state: the node's real pass before it, then this cycle's rule failure and a control."""
+    monkeypatch.setattr(settings, "RENTAL_CHANGE_CARRY_ENABLED", enabled)
+    service = _redis_service()
+    previous.sysbox_runtime = True
+    await _previous_cycle(service, previous)
+    cycle = {MINER: [_fail(GPU_USAGE)], "5Other": [_make_job("node-2", "H100", 8, is_rented=False)]}
+    coldkeys = {MINER: None, "5Other": None}
+    would_credit = await carry_rental_change_passes(
+        cycle, service, start, end, coldkeys, set(), NO_ROLLOUT, job_block=BLOCK
+    )
+    standing, _withheld = await withhold_rental_change_verdicts(cycle, start, end, service, set())
+    incentive = _make_incentive(config, redis, prices, standing, monkeypatch)
+    incentive.total_gpu_model_count_map = settle_cycle_results(standing, {})
+    await incentive.calculate_mining_scores()
+    if enabled:
+        return incentive.miner_incentives[MINER]
+    [(hotkey, credited, _extra)] = would_credit
+    return (await score_added_result(config, redis, incentive.get_snapshot(), hotkey, credited)).incentive
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start,end,previous",
+    [
+        (_listed(), _owned(_listed(fillers={NODE: ["filler_a"]}), "lium"), _idle_pass),
+        (_listed(), _listed(pods={NODE: ["p1"]}, pod_fields={"gpu_count": 8}), _idle_pass),
+        (_listed(pods={NODE: ["p1"]}, pod_fields={"gpu_count": 8}), _listed(), _rented_pass),
+    ],
+    ids=["lium_filler_started", "pod_started", "pod_ended"],
+)
+async def test_the_would_credit_reward_is_what_the_enabled_cycle_pays(
+    monkeypatch, rental_config, mock_redis, mock_price_provider, start, end, previous
+):
+    inputs = (rental_config, mock_redis, mock_price_provider)
+    forecast = await _one_cycle(False, monkeypatch, *inputs, previous(), start, end)
+    paid = await _one_cycle(True, monkeypatch, *inputs, previous(), start, end)
+
+    assert forecast > 0
+    assert paid == pytest.approx(forecast)
