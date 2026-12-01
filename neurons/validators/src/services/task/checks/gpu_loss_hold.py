@@ -226,6 +226,8 @@ class GpuLossHoldCheck:
             # the node may take its new cards, but a pod made for the old ones has no GPU: it stays unavailable
             stranded, pod_states = await self._pods_without_their_gpus(ctx, pods, listed)
             if stranded is not None:
+                # only for the reset decision below: renter pod ids stay out of the event
+                affected = stranded.pop("affected_pod_ids", [])
                 if mark is not None and replaced_all:
                     await self._forget(ctx, key)
                 await self._recheck_soon(ctx)
@@ -245,7 +247,6 @@ class GpuLossHoldCheck:
                     fatal=True,
                     template=Msg.POD_GPUS_GONE,
                 )
-                affected = stranded["affected_pod_ids"]
                 if set(affected) != {pod.pod_id for pod in pods}:
                     # a mixed node: a healthy rental shares it, so no node-wide reset (it would stop the healthy
                     # pod's billing); the GPU_LOST hold above still stands for the affected pod
@@ -327,17 +328,12 @@ class GpuLossHoldCheck:
             except (ValueError, AttributeError):
                 continue
         unread = [name for name in names if name not in read]
-        gone = sorted(
-            {uuid for requests in read.values() for uuid in container_gpu_uuids(requests, [])} - set(listed)
-        )
+        # each pod judged on its own container's GPU requests: one pod's lost card is not its neighbour's
+        missing = {name: set(container_gpu_uuids(requests, [])) - set(listed) for name, requests in read.items()}
+        gone = sorted(set().union(*missing.values()))
         if not gone and not unread:
             return None, []
-        # each pod judged on its own container's GPU requests: one pod's lost card is not its neighbour's
-        affected = [
-            pod.pod_id
-            for pod in pods
-            if pod.container_name in read and set(container_gpu_uuids(read[pod.container_name], [])) - set(listed)
-        ]
+        affected = [pod.pod_id for pod in pods if missing.get(pod.container_name)]
         stranded = {"missing_uuids": gone, "pods_unread": unread, "affected_pod_ids": affected}
         stderr = str(getattr(res, "stderr", "") or "")
         if unread:

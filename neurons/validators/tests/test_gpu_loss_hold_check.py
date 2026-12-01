@@ -112,7 +112,8 @@ def _ctx(
 
 
 class _DockerHost:
-    """The host's `docker inspect` of the pods' containers: each given `gpus` (None = cannot be read)."""
+    """The host's `docker inspect` of the pods' containers: each given `gpus`, or its own list when `gpus` is a list
+    of lists, one per container (None = cannot be read)."""
 
     def __init__(self, gpus, names, status="running"):
         self.gpus, self.names, self.status, self.calls = gpus, names, status, []
@@ -121,9 +122,13 @@ class _DockerHost:
         self.calls.append(cmd)
         if self.gpus is None:
             raise OSError("ssh lost")
-        request = [{"Driver": "nvidia", "DeviceIDs": list(self.gpus), "Capabilities": [["gpu"]]}]
+        per_pod = self.gpus if self.gpus and isinstance(self.gpus[0], list) else [self.gpus] * len(self.names)
         return SimpleNamespace(
-            stdout="".join(f'"/{n}" "{self.status}" {json.dumps(request)}\n' for n in self.names)
+            stdout="".join(
+                f'"/{n}" "{self.status}" '
+                f'{json.dumps([{"Driver": "nvidia", "DeviceIDs": list(gpus), "Capabilities": [["gpu"]]}])}\n'
+                for n, gpus in zip(self.names, per_pod)
+            )
         )
 
 
@@ -602,72 +607,38 @@ async def test_a_set_change_under_a_rental_posts_the_renters_incident_and_a_pod_
 
 
 @pytest.mark.asyncio
-async def test_other_cards_under_a_live_rental_reset_the_verified_job_so_the_rental_end_is_penalised(context_factory):
+@pytest.mark.parametrize(
+    "listed, pods, pod_gpus, reset_for",
+    [
+        pytest.param(OTHER_CARDS, (4,), UUIDS, [1], id="one-rental"),
+        # two rentals, each made for its own replaced card: the node resets, naming both
+        pytest.param(UUIDS[:2] + OTHER_CARDS[:2], (1, 1), [UUIDS[2:3], UUIDS[3:]], [1, 2], id="every-pod-stranded"),
+        # pod 1 on cards still listed, pod 2 on replaced ones: no reset, pod 1 keeps running and billing
+        pytest.param(UUIDS[:2] + OTHER_CARDS[:2], (2, 2), [UUIDS[:2], UUIDS[2:]], None, id="healthy-and-stranded"),
+    ],
+)
+async def test_other_cards_under_a_live_rental_reset_the_verified_job_so_the_rental_end_is_penalised(
+    context_factory, listed, pods, pod_gpus, reset_for
+):
     """The rented node's GPUs changed under the renter's pod: the cycle resets the verified job (as a missing card
-    does), so the backend marks the node inactive and the rental ending on it is judged for a penalty."""
-    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,), pod_gpus=UUIDS)
+    does), so the backend marks the node inactive and the rental ending on it is judged for a penalty. Only when every
+    rental lost its own cards: a healthy rental on the same node is never taken down with it."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=listed, pods=pods, pod_gpus=pod_gpus)
 
     result = await GpuLossHoldCheck().run(ctx)
 
-    assert result.event.event == Msg.POD_GPUS_GONE.event and _fatal(result)
+    assert result.event.event == Msg.POD_GPUS_GONE.event and _fatal(result) and _hidden(result)
+    assert result.event.what_we_saw["missing_uuids"] == sorted(set(UUIDS) - set(listed))
+    assert "affected_pod_ids" not in result.event.what_we_saw  # renter pod ids stay out of the event
+    if reset_for is None:
+        assert "clear_verified_job_info" not in result.updates
+        return
     assert result.updates["clear_verified_job_info"] is True
     assert not result.updates.get("clear_verified_job_unrented_only")
     evidence = result.updates["clear_verified_job_evidence"]
-    assert evidence["pod_id"] == _pod(1, 4).pod_id and evidence["missing_uuids"] == sorted(UUIDS)
-
-
-class _PerPodDockerHost:
-    """`docker inspect` giving each container its own GPU requests."""
-
-    def __init__(self, gpus_by_name: dict[str, list[str]]):
-        self.gpus_by_name, self.calls = gpus_by_name, []
-
-    async def run(self, cmd, timeout=None):
-        self.calls.append(cmd)
-        return SimpleNamespace(
-            stdout="".join(
-                f'"/{name}" "running" '
-                f'{json.dumps([{"Driver": "nvidia", "DeviceIDs": gpus, "Capabilities": [["gpu"]]}])}\n'
-                for name, gpus in self.gpus_by_name.items()
-            )
-        )
-
-
-SWAPPED = UUIDS[:3] + OTHER_CARDS[:1]  # the host replaced the fourth card
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "gpus_by_name, reset, affected",
-    [
-        # pod 1 on the first two cards (still listed), pod 2 on the last two (one replaced): pod 1 keeps billing
-        pytest.param(
-            {"container_pod1": UUIDS[:2], "container_pod2": UUIDS[2:]}, False, None, id="healthy-and-stranded"
-        ),
-        # both pods made for a replaced card: the node resets, naming the stranded pods only
-        pytest.param(
-            {"container_pod1": UUIDS[3:], "container_pod2": UUIDS[3:]}, True, [1, 2], id="every-pod-stranded"
-        ),
-    ],
-)
-async def test_a_split_node_resets_only_when_every_rental_lost_its_own_gpus(
-    context_factory, gpus_by_name, reset, affected
-):
-    ctx = _ctx(context_factory, FakeRedis(), listed=SWAPPED, pods=(2, 2))
-    ctx.ssh.run = _PerPodDockerHost(gpus_by_name).run
-
-    result = await GpuLossHoldCheck().run(ctx)
-
-    assert result.event.event == Msg.POD_GPUS_GONE.event and _hidden(result)
-    assert result.event.what_we_saw["missing_uuids"] == [UUIDS[3]]
-    if not reset:
-        assert "clear_verified_job_info" not in result.updates
-        assert result.event.what_we_saw["affected_pod_ids"] == [_pod(2, 2).pod_id]
-        return
-    evidence = result.updates["clear_verified_job_evidence"]
-    assert result.updates["clear_verified_job_info"] is True
-    assert evidence["rented_pod_ids"] == [_pod(n, 2).pod_id for n in affected]
-    assert evidence["pod_id"] == _pod(affected[0], 2).pod_id
+    assert evidence["rented_pod_ids"] == [_pod(n, pods[n - 1]).pod_id for n in reset_for]
+    assert evidence["pod_id"] == evidence["rented_pod_ids"][0]
+    assert evidence["missing_uuids"] == sorted(set(UUIDS) - set(listed))
 
 
 @pytest.mark.asyncio
