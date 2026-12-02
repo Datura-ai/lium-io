@@ -4498,6 +4498,11 @@ class DockerService:
                     raise
                 ensured = await docker_client.ensure_network(network, await read_host_ipv4_networks(ssh))
             if executor_apply is not None:
+                # a probe deadline cut from here until the whole guard returned (the signed apply, the read-back, its
+                # own connection's close) is the rental egress guard's verdict, as in the preflight; not discarded on a
+                # cancel, so the probe still sees it (it forgets it however the create ended)
+                if probe_pod_id:
+                    _PROBE_CREATES_IN_RENTAL_EGRESS.add(probe_pod_id)
                 # its answer is not trusted: the read-back below decides. A stalled answer gets only the part of the
                 # guard's deadline the read-back does not need, so rules already in place are still read
                 try:
@@ -4508,13 +4513,7 @@ class DockerService:
                         _m("Executor rental egress apply did not answer: reading back", extra={**default_extra, "error": repr(exc)[:300]})
                     )
                 reading_back.append(True)
-                # a probe deadline cut here (and only here) is the rental egress guard's verdict, as in the preflight;
-                # not discarded on a cancel, so the probe still sees it (it forgets it however the create ended)
-                if probe_pod_id:
-                    _PROBE_CREATES_IN_RENTAL_EGRESS.add(probe_pod_id)
                 _, failed = await read_back_rental_egress(ssh, ensured)
-                if probe_pod_id:
-                    _PROBE_CREATES_IN_RENTAL_EGRESS.discard(probe_pod_id)
                 return ensured, failed
             # the pod's bridge is required in the applied rules, whatever the host's labels say
             _, failed = await apply_rental_egress_guard(ssh, attempts=None, required_network_id=ensured)
@@ -4539,6 +4538,9 @@ class DockerService:
             # one deadline over the whole guard (session, reservation, bridge, rules): a stall anywhere is this
             # guard's refusal, never the caller's own outer timeout
             network_id, error = await asyncio.wait_for(_guard(), timeout=timeout)
+            if executor_apply is not None and probe_pod_id:
+                # the guard returned (its own connection closed): a later cut is the container start's
+                _PROBE_CREATES_IN_RENTAL_EGRESS.discard(probe_pod_id)
         except Exception as exc:  # noqa: BLE001 — every failure refuses the start
             error = str(exc) or type(exc).__name__
         if error:

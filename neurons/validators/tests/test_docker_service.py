@@ -13601,13 +13601,15 @@ def test_a_start_holding_the_host_start_lock_fails_the_fence_whatever_the_redis_
 @pytest.mark.parametrize(
     ("stall", "capable", "synthetic_probe", "marked"),
     [
-        ("read_back", True, True, True),  # PR review 2544-33: only a cut inside the executor's read-back
+        ("read_back", True, True, True),  # PR review 2544-33: a cut inside the executor's read-back
+        ("executor_apply", True, True, True),  # stand 1201n 33-b: a cut inside the executor's signed apply
+        ("run_container", True, True, False),  # stand 1201n 33-d: the guard returned; the start's own stall
         ("read_back", True, False, False),  # a customer create is no probe
         ("ensure_network", True, True, False),  # 2544-39: the bridge set-up fails the probe as on main
         ("validator_write", False, True, False),  # 2544-39: an older executor's validator-side write, as on main
     ],
 )
-async def test_only_a_probe_cut_inside_the_pre_start_read_back_is_marked_as_in_rental_egress(
+async def test_only_a_probe_cut_inside_the_executors_pre_start_guard_is_marked_as_in_rental_egress(
     docker_service, monkeypatch, stall, capable, synthetic_probe, marked
 ):
     from services import docker_service as module
@@ -13626,6 +13628,8 @@ async def test_only_a_probe_cut_inside_the_pre_start_read_back_is_marked_as_in_r
         return {}, None
 
     async def executor_apply():
+        if stall == "executor_apply":
+            await hang()
         return True
 
     monkeypatch.setattr("services.task.checks.rental_egress_guard.read_back_rental_egress", read_back)
@@ -13638,6 +13642,8 @@ async def test_only_a_probe_cut_inside_the_pre_start_read_back_is_marked_as_in_r
             return "guarded-id"
 
         async def run_container(self, spec):
+            if stall == "run_container":
+                await hang()
             return "cid"
 
     with pytest.raises(TimeoutError):
@@ -13656,6 +13662,50 @@ async def test_only_a_probe_cut_inside_the_pre_start_read_back_is_marked_as_in_r
             timeout=0.05,
         )
     assert module.probe_create_was_in_rental_egress("cut") is marked
+    assert module._PROBE_CREATES_IN_RENTAL_EGRESS == set()
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+async def test_a_probe_cut_while_the_guards_own_connection_closes_is_marked_as_in_rental_egress(
+    docker_service, monkeypatch
+):
+    """stand 1201n 33-c: the read-back returned, then the guard's own SSH connection's close stalls."""
+    from services import docker_service as module
+
+    async def read_back(ssh, network_id):
+        return {}, None
+
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.read_back_rental_egress", read_back)
+
+    class SlowClose:
+        async def __aenter__(self):
+            return Mock()
+
+        async def __aexit__(self, *exc):
+            await asyncio.sleep(3600)
+
+    class Client:
+        async def ensure_network(self, name, host_networks=None):
+            return "guarded-id"
+
+    async def executor_apply():
+        return True
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            docker_service._guard_pod_network_before_start(
+                docker_client=Client(),
+                ssh_client=None,
+                network=rental_network_for("pod_cut"),
+                default_extra={},
+                connect=SlowClose,
+                executor_apply=executor_apply,
+                probe_pod_id="cut",
+            ),
+            timeout=0.05,
+        )
+    assert module.probe_create_was_in_rental_egress("cut") is True
     assert module._PROBE_CREATES_IN_RENTAL_EGRESS == set()
 
 
