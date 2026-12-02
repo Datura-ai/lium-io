@@ -14,7 +14,7 @@ import asyncssh
 from core.config import settings
 from core.utils import _m, get_extra_info
 from services import executor_payload
-from services.gpu_spec_table import name_reported_by_driver, matmul_probe_vram_mb
+from services.gpu_spec_table import matmul_memory_mb, matmul_probe_vram_mb, name_reported_by_driver
 
 logger = logging.getLogger(__name__)
 _rng = secrets.SystemRandom()
@@ -166,6 +166,9 @@ class VerifierParams:
 # only this failure by the probe's output (stderr and stdout): the other empty-uuid results (a sealed blob that failed
 # authentication, a stdout that could not be parsed) are not the probe's answer.
 UUID_MISMATCH_ERROR_PREFIX = "UUID mismatch"
+# CUDA's messages for a card that is there but held by another workload: its memory (cudaErrorMemoryAllocation) or,
+# in EXCLUSIVE_PROCESS compute mode, the whole card (cudaErrorDevicesUnavailable). Lowercase.
+GPU_HELD_BY_ANOTHER_WORKLOAD_MARKERS = ("out of memory", "busy or unavailable")
 ALL_CARDS_FAILED_ERROR_PREFIX = "All-cards GPU work-proof failed"
 
 # Whose clock `ValidationResult.elapsed_seconds` is: the validator's around the SSH run, or the
@@ -201,7 +204,8 @@ class ValidationResult:
     # (None when the probe did not run); device 0's own are in `metrics`.
     card_metrics: dict[int, dict] | None = None
     # The all-cards work-proof this run made (None: one card, or not asked for); CapabilityCheck judges a failed one
-    # card by card (checks/capability.py `judge_all_cards`), and DAH-6332 reads its `wrong_answer`.
+    # card by card (checks/capability.py `judge_all_cards`), DAH-6332 reads its `wrong_answer`, and its `card_refused`
+    # (enforced or not) revokes the rental probe pass.
     all_cards: "AllCardsProbe | None" = None
 
     def __bool__(self) -> bool:
@@ -259,6 +263,21 @@ class AllCardsProbe:
         if not self.connection_closed:
             return len(failed) == len(self.per_card) and all(r.startswith("ssh_error") for r in reasons)
         return all(r.startswith("ssh_error") or r == "exit_status=None" for r in reasons)
+
+    @property
+    def card_refused(self) -> bool:
+        """A claimed card the node itself could not run the challenge on (CUDA cannot select it, it gave no or a
+        wrong answer), as a card it lists but does not have does. Not a timeout (a slow model) or our side."""
+        return any(
+            not c.get("ok") and c.get("reason") not in _NOT_THE_NODES_REFUSAL
+            and not str(c.get("reason", "")).startswith("ssh_error")
+            for c in self.per_card
+        )
+
+
+# per-card outcomes that say nothing against the card being there: slowness, the transport, our own error. A busy
+# card is a refusal too; it costs at most one probe per interval (revoke_rental_probe_pass_for_card_refusal)
+_NOT_THE_NODES_REFUSAL = frozenset({"timeout", "timeout_after_retry", "validator_error"})
 
 
 def _not_probed(reason: str) -> AllCardsProbe:
@@ -580,8 +599,12 @@ class ValidationService:
 
         exit_status = getattr(result, "exit_status", 0)
         stdout = getattr(result, "stdout", "") or ""
+        # the card is there and another workload holds it (the capability check reads it the same way,
+        # VERIFY_FAILED_VRAM_UNAVAILABLE); a card CUDA cannot see says "no CUDA-capable device" instead
+        output = f"{getattr(result, 'stderr', '') or ''}\n{stdout}".lower()
+        vram_busy = any(marker in output for marker in GPU_HELD_BY_ANOTHER_WORKLOAD_MARKERS)
         if exit_status != 0:
-            return {"card_index": index, "ok": False, "reason": f"exit_status={exit_status}"}
+            return {"card_index": index, "ok": False, "reason": "vram_busy" if vram_busy else f"exit_status={exit_status}"}
         if not stdout.strip():
             return {"card_index": index, "ok": False, "reason": "empty_output"}
         # The card passes only with the right answer to its own challenge (evaluate_matmul_output
@@ -601,7 +624,7 @@ class ValidationService:
             return {
                 "card_index": index,
                 "ok": False,
-                "reason": "no_answer" if no_answer else "wrong_answer",
+                "reason": ("vram_busy" if vram_busy else "no_answer") if no_answer else "wrong_answer",
                 "error": (judged.error_message or "")[:200],
                 "stderr_tail": (judged.stderr or "")[-200:],
             }
@@ -661,7 +684,7 @@ class ValidationService:
         # GPU model<->VRAM consistency is gated earlier in the pipeline by
         # GpuVramPrecheck (before the rented short-circuit), so it is NOT
         # repeated here. gpu_capacity_mb is still needed to size the matmul.
-        gpu_capacity_mb = self.get_gpu_memory(machine_spec)
+        gpu_capacity_mb = matmul_memory_mb(gpu_model, self.get_gpu_memory(machine_spec))
         if vram_budget_mb and gpu_capacity_mb:
             gpu_capacity_mb = min(gpu_capacity_mb, vram_budget_mb)
 

@@ -411,9 +411,9 @@ async def reserve_pod_bridge(ssh, network: str, token: str) -> None:
         logger.warning(_m("Rental egress guard: an ended rental's bridge was not removed", extra={"bridges": left}))
 
 
-async def read_host_ipv4_networks(ssh) -> list[str] | None:
-    """Every IPv4 route of the host's own namespace, all tables, and its resolvers; None when the routes are unread,
-    which refuses the /28 fallback.
+async def read_host_ipv4_networks(ssh) -> list[str]:
+    """Every IPv4 route of the host's own namespace, all tables, and its resolvers; unread routes refuse the /28
+    fallback with the helper's error.
 
     The SSH session is the executor container's, whose network namespace is its own: only the helper reaches the host's."""
     script = (
@@ -422,7 +422,7 @@ async def read_host_ipv4_networks(ssh) -> list[str] | None:
     )
     result = await ssh.run(_helper(script), check=False)
     if result.exit_status != 0:
-        return None
+        raise InventoryUnknown(f"host routes not read: {_error(result) or 'no output'}")
     return parse_host_ipv4_networks(str(result.stdout or ""))
 
 

@@ -74,6 +74,7 @@ EXPECTED_CC_ONLY: dict[str, str] = {
     "NVIDIA A100-PCIE-40GB": "8.0",
     "NVIDIA A800 80GB PCIe": "8.0",
     "NVIDIA CMP 170HX": "8.0",
+    "NVIDIA GB10": "12.1",  # DAH-5863: DGX Spark, sm_121
     "NVIDIA GB200": "10.0",
     "NVIDIA GB300": "10.3",
     "NVIDIA GeForce GTX 1060": "6.1",
