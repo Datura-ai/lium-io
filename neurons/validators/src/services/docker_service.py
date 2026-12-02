@@ -117,7 +117,7 @@ from services.container_cleanup import (
     image_repository,
 )
 from services.cvm_quote_broker import ensure_quote_broker, quote_socket_pod_mount
-from services.node_host import node_owner, public_host_sock
+from services.node_host import node_owner, node_ssh_connect
 from services.default_docker_image_digest_service import fetch_docker_hub_digest
 from services.gpu_power_limit import (
     NVIDIA_SMI_TIMEOUT_SECONDS,
@@ -176,8 +176,10 @@ from services.image_flatten import (
 from services.loopback_plugin_setup import (
     LOOPBACK_PLUGIN_BUILDS,
     current_loopback_plugin_alias,
+    loopback_plugin_build,
     loopback_plugin_probe_marker_path,
     loopback_plugin_setup_command,
+    pinned_loopback_plugin_digests,
 )
 from services.nvidia_devices import MissingRentedGpuError, build_gpu_docker_config_for_executor
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT, cluster_pod_networking
@@ -619,6 +621,14 @@ _LOCAL_VOLUME_TIMEOUT_GB_PER_SEC = 10
 _LOCAL_VOLUME_TIMEOUT_MAX_SEC = 180
 _FILLER_EXTERNAL_PORT_OFFSET = 20
 _LIUM_CIPHER_MOUNT = "/lium-cipher"
+# gocryptfs ignores names that start with gocryptfs.longname. and end with .name in readdir and
+# fsck. The plain model cache lives under that name so it never shows in the decrypted view.
+_MODEL_CACHE_DIR_NAME = (
+    "gocryptfs.longname.758139df67d8fdd832288937f3845209c042538d94ae796615edad405a4c32d9.name"
+)
+_MODEL_CACHE_ROOT = f"{_LIUM_CIPHER_MOUNT}/{_MODEL_CACHE_DIR_NAME}"
+# a wedged dockerd must not hold the create: every model-cache probe and exec is bounded
+_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS = 30
 _ENCRYPTED_VOLUME_IMAGE_LABEL = "lium.volume_encryption.enable"
 DOCKER_FILLER_VOLUME_LS_NAME_DRIVER_CMD = DOCKER_VOLUME_LS_NAME_DRIVER_CMD.replace(
     "volume ls",
@@ -812,6 +822,7 @@ class VolumeSizingResult:
 # `_is_vloopback_driver` matches both. The untagged name resolves to the old `vloopback:latest`,
 # whose volumes live inside its rootfs, so only `_fall_back_to_old_loopback_plugin` may name it.
 _LOOPBACK_PLUGIN_INSTALL_TIMEOUT_SECONDS = 60
+_LOOPBACK_PLUGIN_UNAME_TIMEOUT_SECONDS = 10
 # the direct-I/O generation also mounts a probe volume (volume create + mkfs, a helper-image run that
 # may pull, a sync) before it writes its marker; on a host whose dockerd starts containers slowly the
 # install budget alone cut the probe short, and every new-volume rental re-ran it until one finished
@@ -837,14 +848,18 @@ def _loopback_plugin_state_command(loopback_plugin_alias: str) -> str:
     # prints them); an enabled plugin still being probed, whose probe was cut short, probed as an
     # earlier build, installed again or set to another data directory reads "unverified" and goes
     # through setup
-    digest = LOOPBACK_PLUGIN_BUILDS[loopback_plugin_alias].digest
     installation_command = (
         "/usr/bin/docker plugin inspect --format '{{.Id}} {{json .Settings.Env}}' "
         f"{shlex.quote(loopback_plugin_alias)} 2>/dev/null"
     )
+    # a marker of any pinned build of this alias counts: the setup wrote it for the build of this host's CPU
+    marker_differs = " && ".join(
+        f'[ "$(cat {shlex.quote(marker_path)} 2>/dev/null)" != "{digest} $({installation_command})" ]'
+        for digest in pinned_loopback_plugin_digests(loopback_plugin_alias)
+    )
     return (
         f'state="$( {plugin_state_command})"; '
-        f'if [ "$state" = true ] && [ "$(cat {shlex.quote(marker_path)} 2>/dev/null)" != "{digest} $({installation_command})" ]; '
+        f'if [ "$state" = true ] && {marker_differs}; '
         'then echo unverified; else echo "$state"; fi'
     )
 
@@ -1805,18 +1820,6 @@ class RequestedCapabilityUnavailable(RuntimeError):
     def __init__(self, renter_sentence: str):
         self.renter_sentence = renter_sentence
         super().__init__(renter_sentence)
-
-
-# sshd_bootstrap.sh's line when the image has no apt-get, apk, dnf or yum: our bootstrap can never give it sshd
-SSHD_NO_PACKAGE_MANAGER_MARKER = "No supported package manager found to install sshd"
-# sshd_bootstrap.sh's line when the image's package manager could not install sshd (its mirrors down): the reason
-# carries it to the backend, which counts it as neither the host's fault nor the renter's (creation_failure_run.py)
-SSHD_PACKAGE_INSTALL_FAILED_MARKER = "sshd package install failed"
-
-
-class SshdBootstrapFailed(RuntimeError):
-    """A create's SSH bootstrap failed on an image that can have sshd (a package mirror down, an install or
-    sshd start that failed). The create fails under ssh_bootstrap, so the node is released and nothing bills."""
 
 
 class ContainerKilledDuringBootstrap(Exception):
@@ -3800,12 +3803,10 @@ def _host_bounded_command(command: str, host_timeout: float) -> str:
 
 
 async def _ssh_connect_kwargs(executor_info: ExecutorSSHInfo, pkey: Any, known_hosts_policy: Any) -> dict:
-    # a fresh call per connection: public_host_sock pins a name to one dialled socket, which
-    # asyncssh consumes, so the kwargs of one connection cannot open another
+    # node_ssh_connect pins a name to one dialled socket per connection
     return dict(
         host=executor_info.address,
         port=executor_info.ssh_port,
-        **await public_host_sock(executor_info.address, executor_info.ssh_port),
         username=executor_info.ssh_username,
         client_keys=[pkey],
         known_hosts=known_hosts_policy,
@@ -3814,7 +3815,7 @@ async def _ssh_connect_kwargs(executor_info: ExecutorSSHInfo, pkey: Any, known_h
 
 @contextlib.asynccontextmanager
 async def _connect_own_ssh(executor_info: ExecutorSSHInfo, pkey: Any, known_hosts_policy: Any):
-    async with asyncssh.connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as own_ssh:
+    async with node_ssh_connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as own_ssh:
         yield own_ssh
 
 
@@ -4006,6 +4007,7 @@ def _build_gocryptfs_setup_and_mount_script(
     wrapped_var: str,
     passfile_path: str,
     allow_init: bool = True,
+    create_model_cache: bool = True,
 ) -> str:
     # allow_init=False belongs to every start of a container that already exists — stale-mount
     # recovery and the backend's own start_container alike: such a volume was initialised at create
@@ -4016,6 +4018,7 @@ def _build_gocryptfs_setup_and_mount_script(
     # a backup read of the same file spun forever in invalidate_inode_pages2 and hung the host (DAH-5363). Only this
     # mount writes the ciphertext, so the kept cache cannot go stale.
     plaintext = shlex.quote(plaintext_path)
+    cache_root = shlex.quote(_MODEL_CACHE_ROOT)
     passfile = shlex.quote(passfile_path)
     mount_check = _gocryptfs_mount_check(plaintext_path)
     # Random pad XOR'd into the script as hex. Opaque names. The script itself reads nothing from
@@ -4046,7 +4049,133 @@ fi
 if ! {mount_check}; then
   gocryptfs {_LIUM_CIPHER_MOUNT} {plaintext} -passfile "$_pf" -kernel_cache -o allow_other -nonempty
 fi
-"""
+""" + (f"mkdir -p {cache_root} 2>/dev/null || true\n" if create_model_cache else "")
+
+
+def _is_under_plaintext(path: str, plaintext_path: str) -> bool:
+    if not path or not path.startswith("/"):
+        return False
+    normalized = posixpath.normpath(path)
+    root = posixpath.normpath(plaintext_path)
+    return normalized != root and normalized.startswith(f"{root.rstrip('/')}/")
+
+
+def _resolve_model_cache_targets(
+    plaintext_path: str,
+    *,
+    home: str,
+    ollama_models: str = "",
+    hf_home: str = "",
+    hf_hub_cache: str = "",
+    hf_xet_cache: str = "",
+    hf_token_path: str = "",
+    protect_credentials: bool = True,
+) -> list[tuple[str, str]]:
+    """(path the tool writes to, cache subdirectory) pairs that sit inside plaintext_path.
+
+    HF_HOME and the Hugging Face token path are never linked: the token must stay encrypted.
+    """
+    if not home.startswith("/"):
+        return []
+    ollama_models = ollama_models or posixpath.join(home, ".ollama/models")
+    hf_home = hf_home or posixpath.join(home, ".cache/huggingface")
+    protected: tuple[str, ...] = ()
+    if protect_credentials and hf_home.startswith("/"):
+        token_path = hf_token_path if hf_token_path.startswith("/") else posixpath.join(hf_home, "token")
+        protected = (posixpath.normpath(hf_home), posixpath.normpath(token_path))
+    candidates = (
+        ("ollama-blobs", posixpath.join(ollama_models, "blobs")),
+        ("hf-hub", hf_hub_cache or posixpath.join(hf_home, "hub")),
+        ("hf-xet", hf_xet_cache or posixpath.join(hf_home, "xet")),
+    )
+    targets: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for subdir, path in candidates:
+        if not _is_under_plaintext(path, plaintext_path):
+            continue
+        normalized = posixpath.normpath(path)
+        if any(normalized == path_ or _is_under_plaintext(path_, normalized) for path_ in protected):
+            continue
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        targets.append((normalized, subdir))
+    return targets
+
+
+def _build_model_cache_passthrough_script(
+    plaintext_path: str,
+    targets: Sequence[tuple[str, str]],
+    *,
+    image_user: str,
+    cache_root: str = _MODEL_CACHE_ROOT,
+) -> str:
+    """Root shell script that creates the plain cache and links the tool paths into it."""
+    cache = shlex.quote(cache_root)
+    plain = shlex.quote(plaintext_path)
+    user = shlex.quote(image_user or "0")
+    nonroot = image_user not in ("", "0", "root", "0:0", "root:root")
+    lines = [
+        "set +e",
+        f"_cache={cache}",
+        f"_plain={plain}",
+        f"_user={user}",
+        'mkdir -p "$_cache" 2>/dev/null || exit 0',
+        'chmod 700 "$_cache" 2>/dev/null || true',
+    ]
+    if nonroot:
+        lines += [
+            'if [ ! -x /lium-cipher ]; then chmod o+x /lium-cipher 2>/dev/null || true; fi',
+            'chown "$_user" "$_cache" 2>/dev/null || true',
+        ]
+    lines += [
+        "own_parents() {",
+        "  _p=$1",
+        '  while [ "$_p" != "$_plain" ] && [ "$_p" != "/" ] && [ -n "$_p" ]; do',
+        '    if [ -L "$_p" ]; then return 1; fi',
+        '    chown "$_user" "$_p" 2>/dev/null || true',
+        '    _p=$(dirname "$_p")',
+        "  done",
+        "  return 0",
+        "}",
+        "link_cache() {",
+        "  _target=$1",
+        "  _dest=$2",
+        '  _parent=$(dirname "$_target")',
+        '  if [ -L "$_target" ]; then',
+        '    _cur=$(readlink "$_target" 2>/dev/null)',
+        "    case \"$_cur\" in",
+        '      "$_dest"|"$_dest"/*) echo "kept $_target"; return 0;;',
+        '      *) echo "skipped $_target existing-link"; return 0;;',
+        "    esac",
+        "  fi",
+        '  if [ -d "$_target" ]; then',
+        '    rmdir "$_target" 2>/dev/null || { echo "skipped $_target non-empty"; return 0; }',
+        '  elif [ -e "$_target" ]; then',
+        '    echo "skipped $_target exists"; return 0',
+        "  fi",
+        '  _p=$_parent',
+        '  while [ "$_p" != "$_plain" ] && [ "$_p" != "/" ] && [ -n "$_p" ]; do',
+        '    if [ -L "$_p" ]; then echo "skipped $_target symlink-parent"; return 0; fi',
+        '    _p=$(dirname "$_p")',
+        "  done",
+        '  mkdir -p "$_parent" 2>/dev/null || { echo "skipped $_target no-parent"; return 0; }',
+        '  if [ "$_user" != "0" ] && [ "$_user" != "root" ] && [ "$_user" != "0:0" ] && [ "$_user" != "root:root" ]; then',
+        '    own_parents "$_parent" || { echo "skipped $_target chown-parent"; return 0; }',
+        "  fi",
+        '  ln -s "$_dest" "$_target" 2>/dev/null && echo "created $_target" || echo "skipped $_target link-failed"',
+        "}",
+    ]
+    for target, subdir in targets:
+        destination = f"{cache_root}/{subdir}"
+        lines += [
+            f"mkdir -p {shlex.quote(destination)} 2>/dev/null || true",
+            f"chmod 700 {shlex.quote(destination)} 2>/dev/null || true",
+        ]
+        if nonroot:
+            lines.append(f'chown "$_user" {shlex.quote(destination)} 2>/dev/null || true')
+        lines.append(f"link_cache {shlex.quote(target)} {shlex.quote(destination)}")
+    return "\n".join(lines) + "\n"
 
 
 # exit status of the volume setup exec -> the step that failed and its log message; any other
@@ -6776,7 +6905,8 @@ class DockerService:
         Before failing, `docker rm -fv` is sent again with the listing until ``cleanup_deadline``: a filler gone
         from it is removed (28 Oct, 8x B300: its processes sat in D state on a FUSE lookup, SIGKILL still
         pending). dockerd gives up an rm whose kill does not land in time and never retries it: the killed
-        filler stays listed, stopped, until another rm, which then removes it in seconds."""
+        filler stays listed, stopped, until another rm, which then removes it in seconds. A probe that cannot
+        be read at all (its SSH exec not answered in time) takes the same re-list: it proves nothing either way."""
         error = (
             f"[clean_existing_containers] docker rm -fv of filler {fillers} did not finish in time"
         )
@@ -6799,7 +6929,17 @@ class DockerService:
                     }),
                 )
             )
-            raise _FillerRemovalStuck(f"{error}; its processes could not be read") from timeout_error
+            # an unread probe says nothing about the filler: the listing at the deadline decides, as below
+            listing = await self._listing_once_gone(ssh_client, targets, cleanup_deadline)
+            if listing is None:
+                raise _FillerRemovalStuck(f"{error}; its processes could not be read") from timeout_error
+            logger.info(
+                _m(
+                    "Stuck filler removed by dockerd before the customer create's cleanup deadline",
+                    extra=get_extra_info({**default_extra, "container_names": fillers}),
+                )
+            )
+            return CustomerContainerRemoval(False, listing)
         lines = (result.stdout or "").splitlines()
         host_pid_view, processes = _parse_stuck_filler_processes(result.stdout or "")
         # a filler listed without an ID cannot be found by its cgroup
@@ -7871,8 +8011,10 @@ class DockerService:
         log_extra: dict,
         allow_init: bool = True,
         authorized_keys: Sequence[str] = (),
+        setup_model_cache: bool = False,
     ) -> None:
         # authorized_keys: the renter's public keys, appended to /root/.ssh once the mount is up
+        # setup_model_cache: creation only; a remount of an existing volume leaves its caches as they are
         passphrase = VolumeKeyDeriver.from_settings(settings).material(pod_id).passphrase
 
         container_q = shlex.quote(container_name)
@@ -7944,6 +8086,7 @@ class DockerService:
             wrapped_var=wrapped_var,
             passfile_path=passfile_path,
             allow_init=allow_init,
+            create_model_cache=setup_model_cache and settings.ENABLE_MODEL_CACHE_PASSTHROUGH,
         )
         key_data = "".join(f"{public_key}\n" for public_key in authorized_keys)
         # The script goes over the SSH channel's stdin, never in the command string: sshd hands
@@ -8013,6 +8156,16 @@ class DockerService:
         )
         if unwritable_workspace_error:
             await fail_step("chown_workspace", unwritable_workspace_error)
+
+        if setup_model_cache:
+            await self._setup_model_cache_passthrough(
+                ssh_client=ssh_client,
+                container_q=container_q,
+                plaintext_path=plaintext_path,
+                image_user=(user_inspect_result.stdout or "").strip(),
+                log_tag=log_tag,
+                log_extra={**log_extra, "container_name": container_name, "pod_id": pod_id},
+            )
 
         await self.stream_log("Encrypted local volume mounted", "success", log_tag)
 
@@ -8099,6 +8252,306 @@ class DockerService:
                 f"stderr={(probe_result.stderr or '')[-300:]!r})"
             )
         return None
+
+    async def _read_model_cache_paths(
+        self,
+        *,
+        ssh_client: asyncssh.SSHClientConnection,
+        container_q: str,
+        image_user: str,
+    ) -> tuple[str, str, str, str, str, str] | None:
+        user_q = shlex.quote(image_user or "0")
+        env_probe = (
+            '[ -r /etc/environment ] && . /etc/environment 2>/dev/null; '
+            'printf "%s\\n" "${HOME-}" "${OLLAMA_MODELS-}" "${HF_HOME-}" '
+            '"${HF_HUB_CACHE-}" "${HF_XET_CACHE-}" "${HF_TOKEN_PATH-}"'
+        )
+        env_result = await ssh_client.run(
+            f"/usr/bin/docker exec -u {user_q} {container_q} sh -c {shlex.quote(env_probe)}",
+            check=False,
+            timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
+        )
+        if env_result.exit_status != 0:
+            return None
+        lines = (env_result.stdout or "").splitlines()
+        while len(lines) < 6:
+            lines.append("")
+        return (
+            lines[0].strip(),
+            lines[1].strip(),
+            lines[2].strip(),
+            lines[3].strip(),
+            lines[4].strip(),
+            lines[5].strip(),
+        )
+
+    async def _setup_model_cache_passthrough(
+        self,
+        *,
+        ssh_client: asyncssh.SSHClientConnection,
+        container_q: str,
+        plaintext_path: str,
+        log_tag: str,
+        log_extra: dict,
+        image_user: str | None = None,
+    ) -> None:
+        """Point the image's Ollama and Hugging Face caches at the plain cipherdir directory.
+
+        Best effort: a failure here leaves the caches where they were, so the rental works
+        exactly as before, only slower. It must never fail the create.
+        """
+        if not settings.ENABLE_MODEL_CACHE_PASSTHROUGH:
+            return
+        try:
+            if image_user is None:
+                image_user = await self._container_image_user(
+                    ssh_client=ssh_client,
+                    container_q=container_q,
+                )
+            paths = await self._read_model_cache_paths(
+                ssh_client=ssh_client,
+                container_q=container_q,
+                image_user=image_user,
+            )
+            if paths is None:
+                logger.warning(
+                    _m(
+                        "Model cache passthrough skipped: could not read the image user's cache paths",
+                        extra=get_extra_info({**log_extra, "image_user": image_user}),
+                    )
+                )
+                return
+            home, ollama_models, hf_home, hf_hub_cache, hf_xet_cache, hf_token_path = paths
+            if not home:
+                if image_user in ("", "0", "root", "0:0", "root:root"):
+                    home = "/root"
+                else:
+                    logger.info(
+                        _m(
+                            "Model cache passthrough skipped: image user has no HOME",
+                            extra=get_extra_info({**log_extra, "image_user": image_user}),
+                        )
+                    )
+                    return
+            targets = _resolve_model_cache_targets(
+                plaintext_path,
+                home=home,
+                ollama_models=ollama_models,
+                hf_home=hf_home,
+                hf_hub_cache=hf_hub_cache,
+                hf_xet_cache=hf_xet_cache,
+                hf_token_path=hf_token_path,
+            )
+            if not targets:
+                logger.info(
+                    _m(
+                        "Model cache passthrough skipped: no cache path inside the encrypted workspace",
+                        extra=get_extra_info({
+                            **log_extra,
+                            "plaintext_path": plaintext_path,
+                            "home": home,
+                        }),
+                    )
+                )
+                return
+
+            script = _build_model_cache_passthrough_script(
+                plaintext_path,
+                targets,
+                image_user=image_user,
+            )
+            apply_result = await ssh_client.run(
+                f"/usr/bin/docker exec -u 0 {container_q} sh -c {shlex.quote(script)}",
+                check=False,
+                timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
+            )
+            if apply_result.exit_status != 0:
+                logger.warning(
+                    _m(
+                        "Model cache passthrough could not create the plain cache",
+                        extra=get_extra_info({
+                            **log_extra,
+                            "stderr": (apply_result.stderr or "")[-500:],
+                        }),
+                    )
+                )
+                return
+
+            created = [
+                line[len("created "):]
+                for line in (apply_result.stdout or "").splitlines()
+                if line.startswith("created ")
+            ]
+            nonroot = image_user not in ("", "0", "root", "0:0", "root:root")
+            user_q = shlex.quote(image_user or "0")
+            if created and nonroot:
+                probes = [f"{target}/.lium-cache-probe-{uuid4().hex}" for target in created]
+                probe_script = " && ".join(f"touch {shlex.quote(p)}" for p in probes)
+                probe_script += " && rm -f " + " ".join(shlex.quote(p) for p in probes)
+                probe_result = await ssh_client.run(
+                    f"/usr/bin/docker exec -u {user_q} {container_q} sh -c {shlex.quote(probe_script)}",
+                    check=False,
+                    timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
+                )
+                if probe_result.exit_status != 0:
+                    cleanup = "rm -f " + " ".join(shlex.quote(target) for target in created)
+                    await ssh_client.run(
+                        f"/usr/bin/docker exec -u 0 {container_q} sh -c {shlex.quote(cleanup)}",
+                        check=False,
+                        timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
+                    )
+                    logger.warning(
+                        _m(
+                            "Model cache passthrough rolled back: the image user cannot write the plain cache",
+                            extra=get_extra_info({
+                                **log_extra,
+                                "image_user": image_user,
+                                "targets": ",".join(created),
+                                "stderr": (probe_result.stderr or "")[-500:],
+                            }),
+                        )
+                    )
+                    return
+
+            logger.info(
+                _m(
+                    "Model cache passthrough ready",
+                    extra=get_extra_info({
+                        **log_extra,
+                        "image_user": image_user,
+                        "plaintext_path": plaintext_path,
+                        "targets": ",".join(target for target, _ in targets),
+                        "created": len(created),
+                    }),
+                )
+            )
+            await self.stream_log("Model caches are stored unencrypted for speed", "info", log_tag)
+        except Exception as exc:  # noqa: BLE001 — cache setup is best effort, never fail the rental
+            logger.warning(
+                _m(
+                    "Model cache passthrough failed; the pod keeps its encrypted caches",
+                    extra=get_extra_info({
+                        **log_extra,
+                        "image_user": image_user,
+                        "error": str(exc),
+                    }),
+                ),
+                exc_info=True,
+            )
+
+    async def _container_image_user(
+        self,
+        *,
+        ssh_client: asyncssh.SSHClientConnection,
+        container_q: str,
+    ) -> str:
+        result = await ssh_client.run(
+            f"/usr/bin/docker inspect -f '{{{{.Config.User}}}}' {container_q}",
+            check=False,
+            timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
+        )
+        if result.exit_status != 0:
+            return ""
+        return (result.stdout or "").strip()
+
+    async def _remove_model_cache_links(
+        self,
+        *,
+        ssh_client: asyncssh.SSHClientConnection,
+        container_q: str,
+        plaintext_path: str,
+        log_tag: str,
+        log_extra: dict,
+        image_user: str | None = None,
+    ) -> None:
+        """Remove links this feature created when their plain-cache target is no longer there."""
+        if not settings.ENABLE_MODEL_CACHE_PASSTHROUGH:
+            return
+        try:
+            if image_user is None:
+                image_user = await self._container_image_user(
+                    ssh_client=ssh_client,
+                    container_q=container_q,
+                )
+            paths = await self._read_model_cache_paths(
+                ssh_client=ssh_client,
+                container_q=container_q,
+                image_user=image_user,
+            )
+            if paths is None:
+                return
+            home, ollama_models, hf_home, hf_hub_cache, hf_xet_cache, _ = paths
+            if not home:
+                if image_user in ("", "0", "root", "0:0", "root:root"):
+                    home = "/root"
+                else:
+                    return
+            # an unsafe link is exactly the one to delete, so cleanup ignores the credential guard
+            targets = _resolve_model_cache_targets(
+                plaintext_path,
+                home=home,
+                ollama_models=ollama_models,
+                hf_home=hf_home,
+                hf_hub_cache=hf_hub_cache,
+                hf_xet_cache=hf_xet_cache,
+                protect_credentials=False,
+            )
+            if not targets:
+                return
+            cache_q = shlex.quote(_MODEL_CACHE_ROOT)
+            lines = ["set +e", f"_plain={shlex.quote(plaintext_path)}"]
+            for target, _ in targets:
+                target_q = shlex.quote(target)
+                parent_q = shlex.quote(posixpath.dirname(target))
+                lines += [
+                    f"_p={parent_q}",
+                    'while [ "$_p" != "$_plain" ] && [ "$_p" != "/" ] && [ -n "$_p" ]; do',
+                    '  if [ -L "$_p" ]; then _p=""; break; fi',
+                    '  _p=$(dirname "$_p")',
+                    "done",
+                    f'if [ -n "$_p" ] && [ -L {target_q} ]; then '
+                    f'_cur=$(readlink {target_q} 2>/dev/null); '
+                    f'case "$_cur" in {cache_q}|{cache_q}/*) rm -f {target_q}; '
+                    f'echo {shlex.quote("removed " + target)};; esac; fi',
+                ]
+            script = "\n".join(lines)
+            result = await ssh_client.run(
+                f"/usr/bin/docker exec -u 0 {container_q} sh -c {shlex.quote(script)}",
+                check=False,
+                timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
+            )
+            if result.exit_status != 0:
+                logger.warning(
+                    _m(
+                        "Could not remove stale model cache links",
+                        extra=get_extra_info({
+                            **log_extra,
+                            "stderr": (result.stderr or "")[-500:],
+                        }),
+                    )
+                )
+                return
+            removed = [
+                line.strip()
+                for line in (result.stdout or "").splitlines()
+                if line.strip()
+            ]
+            if removed:
+                logger.info(
+                    _m(
+                        "Removed stale model cache links",
+                        extra=get_extra_info({**log_extra, "removed": ",".join(removed)}),
+                    )
+                )
+                await self.stream_log("Removed stale model cache links", "info", log_tag)
+        except Exception as exc:  # noqa: BLE001 — best effort, never fail the pod
+            logger.warning(
+                _m(
+                    "Could not remove stale model cache links",
+                    extra=get_extra_info({**log_extra, "error": str(exc)}),
+                ),
+                exc_info=True,
+            )
 
     async def install_open_ssh_server_and_start_ssh_service(
         self,
@@ -8245,24 +8698,13 @@ class DockerService:
         raise_if_container_gone: bool = False,
         sshd_verdict_key: str | None = None,
         sshd_failed_stamp: str = "1",
-        fail_unless_image_lacks_sshd: bool = False,
     ) -> bool:
-        # fail_unless_image_lacks_sshd: the create path raises SshdBootstrapFailed for every failure except an
-        # image with no package manager (False, the pod rents without SSH), so a pod with no SSH never bills.
         # sshd_verdict_key: a filler create (Lium's own image) records the executor's sshd
         # verdict for SshdBootstrapCheck; a renter's image can break sshd itself, so it records nothing.
         # sshd_failed_stamp: the value a failed verdict saves (sshd_bootstrap_failed_stamp), what the check re-probes.
         # raise_if_container_gone: the create path wants the ContainerGoneBeforeExec (with the
         # State it carries) rather than a False it never read; the start path keeps its
         # "did not complete cleanly" warning for every failure of the first exec.
-        def failed(reason: str, output: str = "", cause: BaseException | None = None) -> bool:
-            if fail_unless_image_lacks_sshd and SSHD_NO_PACKAGE_MANAGER_MARKER not in output:
-                # chained, so a dropped transport still classes the create as a host fault (is_host_fault_create_failure)
-                if SSHD_PACKAGE_INSTALL_FAILED_MARKER in output:
-                    reason = f"{reason}: {SSHD_PACKAGE_INSTALL_FAILED_MARKER}"
-                raise SshdBootstrapFailed(f"SSH setup in the container failed: {reason}") from cause
-            return False
-
         local_script_path = self._ssh_bootstrap_script_path()
         container_path = IN_CONTAINER_SSH_BOOTSTRAP_PATH
 
@@ -8282,7 +8724,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return failed(f"the SSH bootstrap script could not be read: {exc}", cause=exc)
+            return False
 
         # both execs may run twice after a dropped SSH transport: the copy overwrites the file,
         # the script ends with sshd listening on its port whichever run got there first
@@ -8331,7 +8773,7 @@ class DockerService:
                 ),
                 exc_info=True,
             )
-            return failed(f"the SSH bootstrap script could not be copied into the container: {exc}", cause=exc)
+            return False
 
         if create_result.exit_status != 0:
             if raise_if_container_gone:
@@ -8356,7 +8798,7 @@ class DockerService:
                     }),
                 )
             )
-            return failed(f"copying the SSH bootstrap script exited {create_result.exit_status}")
+            return False
 
         run_result = await exec_logged_rental_docker_sdk_operation(
             docker_client=docker_client,
@@ -8391,10 +8833,7 @@ class DockerService:
                 await self._record_sshd_verdict(
                     sshd_verdict_key, failed=True, stamp=sshd_failed_stamp, log_extra=log_extra
                 )
-            return failed(
-                f"the SSH bootstrap script exited {run_result.exit_status}",
-                f"{run_result.stdout}{run_result.stderr}",
-            )
+            return False
 
         await self._record_sshd_verdict(sshd_verdict_key, failed=False, log_extra=log_extra)
         return True
@@ -9126,6 +9565,12 @@ class DockerService:
         # probed); returns why it cannot be used, None once it can
         generation = LOOPBACK_PLUGIN_BUILDS[alias].generation
         try:
+            # the executor's CPU picks the build; bounded like every host command here. An unread CPU gets
+            # the x86 build, as every host did before aarch64 ones joined
+            uname = await _run_with_host_timeout(ssh_client, "uname -m", _LOOPBACK_PLUGIN_UNAME_TIMEOUT_SECONDS)
+            arch = "aarch64" if (uname.stdout or "").strip() in ("aarch64", "arm64") else None
+            if loopback_plugin_build(alias, arch) is None:
+                return f"{generation} has no published {arch} build"
             setup_timeout_seconds = (
                 _LOOPBACK_PLUGIN_PROBED_SETUP_TIMEOUT_SECONDS
                 if loopback_plugin_probe_marker_path(alias)
@@ -9133,7 +9578,7 @@ class DockerService:
             )
             setup_execution = await _run_with_host_timeout(
                 ssh_client,
-                loopback_plugin_setup_command(docker_root_dir, alias, setup_timeout_seconds),
+                loopback_plugin_setup_command(docker_root_dir, alias, setup_timeout_seconds, arch),
                 setup_timeout_seconds,
             )
             if setup_execution.exit_status == 0:
@@ -11884,8 +12329,6 @@ class DockerService:
                 removed_containers = list(
                     dict.fromkeys([*fillers_removed_at_ssh_connect.listed_id_by_filler_name, *removed_containers])
                 )
-                # a recreate of a pod with no local volume removes its container here instead of parking it
-                replaced_pod_container = edit_swap.parked_name is not None or container_name in removed_containers
                 if removed_containers and not removed_only_fillers_cleanly:
                     docker_listing_probe = None
                 elif removed_containers and docker_listing_probe is not None:
@@ -12653,6 +13096,7 @@ class DockerService:
                                 # would hand the renter a clean disk as a successful reboot
                                 allow_init=created_local_volume,
                                 authorized_keys=payload.user_public_keys if keys_in_volume_setup else (),
+                                setup_model_cache=created_local_volume,
                             )
                             # docker run's start is the validator's own: its entrypoint's files up to here are startup
                             await _record_validator_start(ssh_client, container_name)
@@ -12698,6 +13142,17 @@ class DockerService:
                             # fresh mount, but the restore comes first, so it cannot erase the
                             # keys the injection puts under /root.
                             current_step = "bootstrap_restore"
+                            container_q = shlex.quote(container_name)
+                            # A backup may hold real cache dirs from before this feature. Remove our
+                            # links first so the restore writes them encrypted, then re-link only
+                            # paths the restore left absent or empty.
+                            await self._remove_model_cache_links(
+                                ssh_client=ssh_client,
+                                container_q=container_q,
+                                plaintext_path=local_volume_path,
+                                log_tag=log_tag,
+                                log_extra=default_extra,
+                            )
                             await self._run_bootstrap_restore(
                                 ssh_client=ssh_client,
                                 executor_info=executor_info,
@@ -12708,6 +13163,25 @@ class DockerService:
                                 encrypted=True,
                                 container_name=container_name,
                             )
+                            if created_local_volume:
+                                await self._setup_model_cache_passthrough(
+                                    ssh_client=ssh_client,
+                                    container_q=container_q,
+                                    plaintext_path=local_volume_path,
+                                    log_tag=log_tag,
+                                    log_extra=default_extra,
+                                )
+
+                    if not use_encrypted_volume and local_volume and payload.bootstrap_restore:
+                        # A plain restore runs before the container exists, so the executor cannot
+                        # strip a backed-up link: remove it here, in the pod it now names.
+                        await self._remove_model_cache_links(
+                            ssh_client=ssh_client,
+                            container_q=shlex.quote(container_name),
+                            plaintext_path=local_volume_path,
+                            log_tag=log_tag,
+                            log_extra=default_extra,
+                        )
 
                     # DAH-2341: inject the customer's public keys before the sshd
                     # bootstrap. The keys are plain data (mkdir + append) with no
@@ -12748,9 +13222,8 @@ class DockerService:
                         )
                         raise explained from keys_exc
 
-                    # a failed bootstrap fails the create (SshdBootstrapFailed), except on an image with no package
-                    # manager, which goes on without SSH (soft failure); the final State check then fails the
-                    # create under this step if the container has stopped since
+                    # a bootstrap that failed without a kill goes on (inherited soft failure); the final
+                    # State check fails the create under this step if the container has stopped since
                     soft_failed_step: str | None = None
                     current_step = "ssh_bootstrap"
                     if image_manages_services:
@@ -12782,11 +13255,6 @@ class DockerService:
                         log_tag=log_tag,
                         log_extra=default_extra,
                         raise_if_container_gone=True,
-                        # a reboot, edit or recreate replaced the pod's live container (parked or removed): keep
-                        # its soft failure, as before; a failed create there leaves the renter no container at all
-                        fail_unless_image_lacks_sshd=(
-                            payload.workload_kind != WorkloadKind.FILLER and not replaced_pod_container
-                        ),
                         sshd_verdict_key=(
                             sshd_bootstrap_failed_key(payload.miner_hotkey, payload.executor_id)
                             if payload.workload_kind == WorkloadKind.FILLER
@@ -12894,7 +13362,7 @@ class DockerService:
                         docker_client, container_name=container_name, container_id=container_id
                     )
                     # SSH is expected only when our bootstrap left sshd listening or the template starts its own:
-                    # an image with no package manager still rents without SSH (soft failure), and a filler has no renter
+                    # an image our bootstrap cannot give sshd still rents (soft failure), and a filler has no renter
                     ssh_expected = soft_failed_step is None
                     # a port collision may have moved port 22 since ssh_port_map was read: probe the port the pod got
                     ssh_mapping = self._find_mapping_by_docker_port(port_maps, 22)
@@ -13311,8 +13779,8 @@ class DockerService:
                 f"executor does not support bootstrap restore engine {restore.backup_engine}"
             )
         operation_id = UUID(restore.restore_log_id)
-        # The spec is SFTP'd into the executor container (mode 0600) and carries the repository
-        # credentials and password; once read, the runner leaves only the progress reporter in it (DAH-6463).
+        # The spec carries the repository credentials and password and reaches the runner on stdin; the
+        # executor keeps only an empty spec file, the marker that the operation was launched.
         # `encrypted_running` restores through the pod's live gocryptfs mount; the volume passphrase
         # never appears here (DAH-3274 — the former `encrypted_bootstrap` mode put it in the
         # helper's `docker run -e`, i.e. in `docker inspect` for the life of the pod).
@@ -13383,14 +13851,14 @@ class DockerService:
         local_volume: str,
         local_volume_path: str,
     ) -> None:
-        # the validator's restore job, staged first; its credentials file only then (run_job_with_secrets)
+        # the validator's restore job, staged first; its credentials on stdin (run_job_with_secrets)
         await run_job_with_secrets(
             ssh_client,
             "restore",
             executor_payload.RESTORE_JOB,
             restore.auth_token,
             restore.backup_volume_info,
-            lambda secrets_file: [
+            [
                 "--api-url",
                 settings.COMPUTE_REST_API_URL_EXTERNAL,
                 "--target-volume",
@@ -13399,8 +13867,6 @@ class DockerService:
                 restore.restore_path or local_volume_path,
                 "--backup-source-path",
                 restore.legacy_object_key or "",
-                "--secrets-file",
-                secrets_file,
                 "--restore-log-id",
                 restore.restore_log_id,
                 "--backup-volume-name",
@@ -13754,10 +14220,9 @@ class DockerService:
                         if not _is_stale_vloopback_mountpoint_error(str(exc)):
                             raise
                         stale_mount_error = exc
-                    async with asyncssh.connect(
+                    async with node_ssh_connect(
                         host=executor_info.address,
                         port=executor_info.ssh_port,
-                        **await public_host_sock(executor_info.address, executor_info.ssh_port),
                         username=executor_info.ssh_username,
                         client_keys=[pkey],
                         known_hosts=known_hosts_policy,
@@ -15853,7 +16318,7 @@ class DockerService:
             # the removal and its kill share ssh_client
             connect_ssh = partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy)
             async with (
-                asyncssh.connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as ssh_client,
+                node_ssh_connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as ssh_client,
                 self.rental_docker_client_factory.connect(
                     executor_info=executor_info,
                     private_key=private_key,
@@ -16112,10 +16577,9 @@ class DockerService:
             )
 
         try:
-            async with asyncssh.connect(
+            async with node_ssh_connect(
                 host=executor_info.address,
                 port=executor_info.ssh_port,
-                **await public_host_sock(executor_info.address, executor_info.ssh_port),
                 username=executor_info.ssh_username,
                 client_keys=[pkey],
                 known_hosts=known_hosts_policy,
@@ -16332,10 +16796,9 @@ class DockerService:
         )
         report: _PodGpuReport | None = None
         try:
-            async with asyncssh.connect(
+            async with node_ssh_connect(
                 host=executor_info.address,
                 port=executor_info.ssh_port,
-                **await public_host_sock(executor_info.address, executor_info.ssh_port),
                 username=executor_info.ssh_username,
                 client_keys=[pkey],
                 known_hosts=known_hosts_policy,

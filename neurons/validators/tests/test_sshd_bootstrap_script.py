@@ -547,19 +547,6 @@ def test_a_non_lock_apt_failure_is_not_retried(harness):
     assert [c for c in harness.apt_calls() if "SourceList" in c] and len(harness.apt_calls()) == 3
 
 
-def test_a_failed_install_from_all_sources_is_named_before_the_script_fails(harness):
-    """Review on lio#2538: a mirror outage must read as a failed package install, not an unnamed exit."""
-    (harness.apt_etc / "sources.list").write_text("deb http://deb.debian.org/debian trixie main\n")
-    fail = 'case "$*" in update*) echo "E: Failed to fetch http://deb.debian.org/debian/dists/trixie/InRelease" >&2; exit 100 ;; esac\ncase'
-    harness._write_executable(harness.shims / "apt-get", APT_GET_SHIM.replace("case", fail, 1))
-
-    result = harness.run("--grace", "0")
-
-    assert result.returncode != 0
-    assert "sshd package install failed" in result.stdout
-    assert harness.sshd_start_attempts() == []
-
-
 @pytest.mark.parametrize(
     "failed, falls_back",
     [

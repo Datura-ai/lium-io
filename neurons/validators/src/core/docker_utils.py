@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import asyncssh
 
-from services.const import DOCKER_DIND_IMAGE, LIUM_POD_ID_LABEL
+from services.const import DOCKER_DIND_IMAGE, DOCKER_DIND_IMAGE_AARCH64, LIUM_POD_ID_LABEL
 
 # Bounded so a crash-looping worker can't flood the log line; keep the tail,
 # not the head — a dying entrypoint prints its fatal error last.
@@ -29,6 +29,12 @@ def bound_host_port(text: str) -> int | None:
         return None
     port = int(match.group(1))
     return port if 0 < port <= 65535 else None
+
+
+# the host's CPU picks the DinD probe image when the command runs there (DAH-5863)
+_DIND_IMAGE_FOR_HOST_CPU = (
+    f'"$([ "$(uname -m)" = aarch64 ] && echo {DOCKER_DIND_IMAGE_AARCH64} || echo {DOCKER_DIND_IMAGE})"'
+)
 
 
 class DockerCommand:
@@ -62,7 +68,7 @@ class DockerCommand:
             f"/usr/bin/docker run -d {runtime} --name {shlex.quote(name)} "
             f"--label {shlex.quote(f'{LIUM_POD_ID_LABEL}={name}')} "
             "--gpus all "
-            f"-p {int(port)}:22 {DOCKER_DIND_IMAGE} sh -c {shlex.quote(inner)}"
+            f"-p {int(port)}:22 {_DIND_IMAGE_FOR_HOST_CPU} sh -c {shlex.quote(inner)}"
         )
 
     @staticmethod

@@ -56,6 +56,19 @@ async def test_registry_answer_decides_whether_the_build_is_ours(monkeypatch, he
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ref", "repository"),
+    [("daturaai/compute-subnet-executor:latest", "daturaai/compute-subnet-executor"), ("nginx:latest", "library/nginx")],
+)
+async def test_the_build_is_looked_up_in_the_setting_s_registry_repository(monkeypatch, ref, repository):
+    heads = fake_registry(monkeypatch, 200)
+    monkeypatch.setattr(service.settings, "EXECUTOR_IMAGE_REF", ref)
+
+    assert await service.executor_build_published(DIGEST) is True
+    assert heads == [f"https://registry-1.docker.io/v2/{repository}/manifests/{DIGEST}"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("head_status", [401, 429])
 async def test_a_refused_registry_answer_is_logged_and_left_open(monkeypatch, caplog, head_status):
     fake_registry(monkeypatch, head_status)

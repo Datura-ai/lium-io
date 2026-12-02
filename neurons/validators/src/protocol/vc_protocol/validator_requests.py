@@ -304,6 +304,8 @@ class ResetVerifiedJobContainerEvidence(_AbsentWhenNone):
     container_finished_at: str | None = None
     container_missing: bool | None = None
     diagnostics_capture_error: str | None = None
+    # DAH-7436: sysbox-mgr refuses the container id ("redundant container registration"); only a recreate runs it
+    container_sysbox_registration_refused: bool | None = None
 
 
 class ResetVerifiedJobEvidence(_AbsentWhenNone):

@@ -35,7 +35,7 @@ from .gpu_model_truth import (
     work_proof_failed,
 )
 from .matmul_speed_log import log_matmul_speed
-from .rental_probe import has_standing_failure
+from .rental_probe import has_standing_failure, revoke_rental_probe_pass_for_card_refusal
 from .rental_owner import uuid_listed_under_another_miner, rental_of_this_node
 from .sshd_bootstrap import remove_lium_fillers
 
@@ -268,6 +268,9 @@ class CapabilityCheck:
             if not allcards_deferred:
                 # DAH-7279
                 await _set_full_check_pending(ctx, False)
+            if getattr(result, "all_cards_card_refused", False):
+                # unenforced, the all-cards run does not fail the node; the probe that relists it checks each card
+                await revoke_rental_probe_pass_for_card_refusal(ctx, "a claimed card could not run the all-cards work-proof")
             what: dict = {"metrics": result.metrics, "transport": transport, **logged}
             if sizing:
                 what["first_pass_vram_budget_mb"] = sizing["vram_budget_mb"]

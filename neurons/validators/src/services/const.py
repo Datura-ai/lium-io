@@ -121,6 +121,8 @@ GPU_MODEL_RATES = {
 GPU_MODEL_RATES["NVIDIA B300 SXM6 PC"] = GPU_MODEL_RATES["NVIDIA B300 SXM6 AC"]
 # `NVIDIA GB300` is priced like B300 for now; revisit when GB300 market data exists.
 GPU_MODEL_RATES["NVIDIA GB300"] = GPU_MODEL_RATES["NVIDIA B300 SXM6 AC"]
+# DAH-5863: `NVIDIA GB10` (DGX Spark), no rental history yet, so no share, as the RTX 4090 48GB.
+GPU_MODEL_RATES["NVIDIA GB10"] = 0.0
 # DAH-6008: `NVIDIA GB200` is priced like B200 for now; revisit when GB200 market data exists.
 GPU_MODEL_RATES["NVIDIA GB200"] = GPU_MODEL_RATES["NVIDIA B200"]
 
@@ -183,6 +185,9 @@ SECONDS_PER_BLOCK = 12  # seconds per block
 FIXED_RATIO = 0.50  # miners' share of subnet emission; converts USD pay to emission share
 
 DOCKER_DIND_IMAGE = "daturaai/dind:0.0.3"
+# DAH-5863: 0.0.3 is amd64 only. 0.0.4 holds the same amd64 image plus an arm64 one; only an aarch64 host takes it,
+# so x86 nodes keep the image they have cached and pull nothing new from Docker Hub
+DOCKER_DIND_IMAGE_AARCH64 = "daturaai/dind:0.0.4"
 
 LIB_NVIDIA_ML_DIGESTS = {
     "535.54.03": "49e63c42aa95bba6b9aa562ee57e496c:15a37892671187547b6dd21a07e8149315e529211dc30ca6ee8d8d089a338d53",
@@ -301,11 +306,13 @@ LIB_NVIDIA_ML_DIGESTS_AARCH64 = {
     "590.44.01": "eb0b6919501c6894f02a2a0b753fddf2:8465fbce660ba69f7851ff8630c199216c2503025d3c756c66bacf3cc512d9c7",
     "590.48.01": "20509d316b378be12590c61719eea001:d6f90985f9886521a942cff690aa04d64addf384026b66146ef0651bec90dcec",
     "595.45.04": "a32c0e088ae28512e54e13a5b6fd7158:3380938dbbcce38067b626fceba38ae541c9cfba037292f7d3458975ed504edb",
+    "595.112.07": "ba3ff459eaf78bc954fb490290198a62:b61671a481f5ee917964699a735ca1a1138280d49c6f4be0aa55124287f7ca7a",  # DAH-5863: NVIDIA-Linux-aarch64-595.112.07.run
     "595.58.03": "f4e9e83a1dbd00df8baa29befd9b73a8:36fd2889bf8ae3bb402f4415a1c2f6d2921e9c7a135ad2f74e9f2aeeeea6d9a5",
     "595.71.05": "2f4c1964369bbf03f44a2b1c3476503b:81a588bfd00dd1f1057e223ba31058986a2d6883b0ee17af3cfdfe143c5e817e",
     "595.84": "8d90210dd076ed602f6138012db1bdb2:e8b24d320ffe8a81f6b3d3d28df65f1bc4784d63846018d6d4eefdd37b5b7add",
     "595.91.07": "d9203a180539470dfa0ecbc1e5a542e3:010a3e72716ede40e7d9d5d4c1aac6281fb472a8e1dffa4d4e31b6597c7366b2",
     "610.43.02": "70554053baa7aabad0ed9d1d6cf12ba5:93069270ffa587009eb1535d9b8ae31fa396c22da604f60e0215f310911c4454",
+    "610.57.04": "450a46b8cfd9356560373225f8c317b7:d066e6ccd4c4e4a7716f89bdd105ad040e7ad65f1092bd3f57407b07ca632f58",
 }
 
 # VerifyX Validation Constants
