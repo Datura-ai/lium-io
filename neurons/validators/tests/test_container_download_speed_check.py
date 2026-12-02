@@ -257,6 +257,25 @@ async def test_slow_rented_reading_makes_the_idle_check_due_now_and_its_own_retr
         assert (await check.run(ctx)).passed is False and len(runner.commands) == 3
 
 
+@pytest.mark.parametrize("streak", [False, True], ids=["early-pass", "early-streak-cleared"])
+async def test_probe_brought_forward_by_a_rented_reading_keeps_the_scheduled_measurement(streak):
+    # reviewer scenario 2 at 01e2aabe: the early probe moved the interval, so the scheduled cycle was skipped
+    with flags() as clock:
+        start = clock.now
+        answers = [SLOW, FAST] if streak else [FAST]
+        ctx, runner, redis, check = await idle_and_not_due(clock, *answers, FAST)
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now - 60)
+        assert (await check.run(ctx)).passed and len(runner.commands) == 2  # brought forward
+        if streak:
+            clock.now += 31 * 60
+            assert (await check.run(ctx)).passed and len(runner.commands) == 3  # the streak's retry clears it
+        probes = len(runner.commands)
+        clock.now = start + 6 * 3600 - 1
+        assert (await check.run(ctx)).passed and len(runner.commands) == probes
+        clock.now = start + 6 * 3600  # the base's scheduled measurement
+        assert (await check.run(ctx)).passed and len(runner.commands) == probes + 1
+
+
 async def test_open_streak_and_a_slow_rented_reading_never_fail_without_a_confirming_reading():
     # reviewer case 1: one idle failure, a slow rented reading, then a probe with no verdict
     with flags() as clock:
