@@ -62,6 +62,42 @@ def _withheld_uuids(withheld) -> list[str]:
     return [w.result.executor_info.uuid for w in withheld]
 
 
+UNLISTED_POD_SKIP = "RENTAL_PROBE_SKIPPED_UNLISTED_POD"
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [(_listed(pods={NODE: ["p1"]}), _listed()), (_listed(), _listed(pods={NODE: ["p1"]}))],
+    ids=["pod-in-start-list-only", "pod-in-end-list-only"],
+)
+@pytest.mark.asyncio
+async def test_an_unlisted_pod_probe_skip_is_withheld_when_a_pod_changed_between_the_lists(start, end):
+    _, withheld = await _rule([_fail(UNLISTED_POD_SKIP)], start, end)
+    assert _withheld_uuids(withheld) == [NODE]
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_pod_probe_skip_stands_when_both_lists_are_equal():
+    failed = _fail(UNLISTED_POD_SKIP)
+    standing, withheld = await _rule([failed], _listed(), _listed())
+    assert (standing, withheld) == ({MINER: [failed]}, [])
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_pod_probe_skip_stands_after_the_cap_and_a_pass_resets_it():
+    service = _redis_service()
+    start, end = _listed(pods={NODE: ["p1"]}), _listed()
+    outcomes = []
+    for batch in ["b1", "b2", "b3"]:
+        _, withheld = await _rule([_fail(UNLISTED_POD_SKIP, batch=batch)], start, end, service)
+        outcomes.append(bool(withheld))
+    await _rule([_scored(NODE)], start, end, service)
+    _, after_pass = await _rule([_fail(UNLISTED_POD_SKIP, batch="b5")], start, end, service)
+
+    assert outcomes == [True, True, False]
+    assert _withheld_uuids(after_pass) == [NODE]
+
+
 @pytest.mark.asyncio
 async def test_a_filler_started_between_the_lists_withholds_a_gpu_usage_failure():
     failed = _fail(GPU_USAGE)
