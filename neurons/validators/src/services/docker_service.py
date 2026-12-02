@@ -16307,7 +16307,7 @@ class DockerService:
         try:
             known_hosts_policy = await self._prepare_known_hosts_policy(executor_info, payload.miner_hotkey, log.base_extra)
             require_rental_docker_ssh_host_key(executor_info)
-            async with asyncssh.connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as ssh_client:
+            async with node_ssh_connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as ssh_client:
                 result = await _run_with_host_timeout(ssh_client, command, _PARK_COMMAND_TIMEOUT_SECONDS)
         except (AttestationError, RentalDockerConnectionError) as exc:
             log.error("Delete for the node a moved pod left could not connect", error=str(exc))

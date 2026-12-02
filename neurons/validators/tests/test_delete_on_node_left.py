@@ -151,6 +151,20 @@ async def test_one_host_command_decides_and_no_sdk_call_is_made(docker_service, 
 
 
 @pytest.mark.asyncio
+async def test_the_node_left_is_dialled_through_the_checked_public_address(docker_service, monkeypatch):
+    from tests.test_delete_drops_dirty_volume import _executor_info
+
+    _wire_delete(docker_service, monkeypatch, _host_exits(0))
+    monkeypatch.setattr("services.node_host.public_host_sock", dial := AsyncMock(return_value={}))
+    payload = _payload()
+    executor = _executor_info(payload)
+
+    assert isinstance(await _delete(docker_service, payload), ContainerDeleted)
+    dial.assert_awaited_once()
+    assert dial.await_args.args[:2] == (executor.address, executor.ssh_port)
+
+
+@pytest.mark.asyncio
 async def test_a_create_of_the_pod_running_on_any_registration_refuses_the_delete_and_is_not_cancelled(
     docker_service, monkeypatch
 ):
