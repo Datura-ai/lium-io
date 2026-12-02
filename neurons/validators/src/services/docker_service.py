@@ -98,6 +98,7 @@ from services.const import (
     DPHN_CACHE_SIZE_GB,
     ENGY_CACHE_VOLUME_PREFIX,
     JOB_CACHE_VOLUME_PREFIX,
+    is_cache_volume,
     FILLER_CACHE_MAX_FREE_DISK_SHARE,
     FILLER_RUN_VOLUME_GB_BESIDE_ENGY_CACHE,
     ENGY_CACHE_COMPLETE_SHARE,
@@ -7509,6 +7510,28 @@ class DockerService:
         if is_dphn_cache:
             # du of an empty directory is a few KB
             return expected_gb if int(used_kb) < _DPHN_CACHE_EMPTY_KB else 0
+        if held_gb > expected_gb and volume_name.startswith(JOB_CACHE_VOLUME_PREFIX):
+            # a provider job writes its own cache, so it can outgrow the size it was afforded: mounted again it keeps
+            # growing until the disk is full. It starts again empty and is charged its whole size.
+            try:
+                removed = await ssh_client.run(DockerCommand.volume_remove_strict(volume_name))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                removed = None
+            logger.info(
+                _m(
+                    "Job cache is over its size; removed to start again empty",
+                    extra=get_extra_info({
+                        **default_extra,
+                        "volume": volume_name,
+                        "held_gb": round(held_gb, 1),
+                        "removed": bool(removed and removed.exit_status == 0),
+                    }),
+                )
+            )
+            # one docker would not remove (a container still mounts it) is never granted, so never mounted
+            return expected_gb if removed is not None and removed.exit_status == 0 else math.inf
         if held_gb >= expected_gb * ENGY_CACHE_COMPLETE_SHARE:
             return 0
         logger.info(
@@ -7529,7 +7552,7 @@ class DockerService:
         return tuple(
             prefix
             for prefix in FILLER_CACHE_VOLUME_PREFIXES
-            if any(name.startswith(prefix) for name in volume_names)
+            if any(is_cache_volume(name, (prefix,)) for name in volume_names)
         )
 
     async def _find_cache_volumes_to_sweep(
@@ -7568,7 +7591,7 @@ class DockerService:
         return sorted(
             name
             for name in names
-            if name.startswith(name_prefixes) and name not in keep_names and _is_safe_docker_volume_name(name)
+            if is_cache_volume(name, name_prefixes) and name not in keep_names and _is_safe_docker_volume_name(name)
         )
 
     async def sweep_stale_cache_volumes(

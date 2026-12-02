@@ -31,6 +31,7 @@ from services.const import (
     LIUM_POD_ID_LABEL,
     POD_CONTAINER_PREFIX,
     RENTAL_CONTAINER_PREFIXES,
+    is_cache_volume,
 )
 
 logger = logging.getLogger(__name__)
@@ -865,7 +866,7 @@ class ContainerCleanup:
         return sorted(
             name
             for name in (line.strip() for line in (result.stdout or "").splitlines())
-            if name.startswith(name_prefixes)
+            if is_cache_volume(name, name_prefixes)
         )
 
     async def sweep_abandoned_download_temporaries(

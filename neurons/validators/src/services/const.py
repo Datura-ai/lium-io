@@ -354,6 +354,16 @@ ENGY_CACHE_VOLUME_PREFIX = "engy_cache_"
 # It follows the Engy cache's rules, without the Engy exception to the free-disk share.
 JOB_CACHE_VOLUME_PREFIX = "job_cache_"
 FILLER_CACHE_VOLUME_PREFIXES = (DPHN_CACHE_VOLUME_PREFIX, ENGY_CACHE_VOLUME_PREFIX, JOB_CACHE_VOLUME_PREFIX)
+# the backend names a job cache exactly job_cache_<N>gb_<12 hex>: a provider's own job_cache_backup is never ours
+JOB_CACHE_VOLUME_NAME = re.compile(rf"{JOB_CACHE_VOLUME_PREFIX}\d+gb_[0-9a-f]{{12}}")
+
+
+def is_cache_volume(name: str, prefixes: tuple[str, ...]) -> bool:
+    """Whether `name` is one of our cache volumes in these families; the job family matches whole names only."""
+    return any(
+        JOB_CACHE_VOLUME_NAME.fullmatch(name) if prefix == JOB_CACHE_VOLUME_PREFIX else name.startswith(prefix)
+        for prefix in prefixes
+    )
 # DAH-2475: what one node's DPHN cache costs on disk, and how much room the node must keep free after
 # downloading it. The floor mirrors the backend's EXECUTORS_FILTER_MIN_GB — below it the node drops out
 # of the rental listing, where neither renters nor fillers can reach it — and the margin is headroom

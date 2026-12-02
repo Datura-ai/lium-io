@@ -343,6 +343,16 @@ async def test_the_download_sweep_leaves_a_provider_job_cache_alone(cleanup):
     assert not [c for c in ssh_client.commands if "docker run" in c]
 
 
+@pytest.mark.asyncio
+async def test_the_tight_disk_reclaim_keeps_a_providers_job_cache_lookalike(cleanup):
+    # only job_cache_<N>gb_<12 hex> is ours: a provider's own job_cache_backup is never reclaimed
+    ssh_client = FakeSshClient(containers=[], volumes=["job_cache_backup", "job_cache_50gb_0123456789ab"], free_gb=40)
+
+    assert await cleanup.reclaim_dphn_cache_when_disk_is_tight(ssh_client, "exec-1") == 1
+    assert _removed(ssh_client) == ["job_cache_50gb_0123456789ab"]
+    assert ssh_client._volumes == ["job_cache_backup"]
+
+
 CHECK_ID = "a1" * 32
 
 

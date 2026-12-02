@@ -1053,6 +1053,44 @@ async def test_an_existing_job_cache_is_charged_what_it_can_still_grow_by(docker
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "granted"), [(1700, True), (1600, False)])
+async def test_a_job_cache_over_its_size_is_removed_and_charged_as_new(docker_service, free_gb, granted):
+    # 600 GB held in a 500 GB cache: never mounted again as complete; it goes and its whole 500 GB is charged
+    ssh_client = DuHostSshClient([_JOB], free_gb=free_gb, du_stdout=_kb(600))
+
+    assert bool(await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {})) is granted
+    assert _removed_volumes(ssh_client) == [_JOB]
+
+
+class RefusingRemovalDuHostSshClient(DuHostSshClient):
+    async def run(self, command: str, *args, **kwargs):
+        if "volume rm" in command:
+            self.commands.append(command)
+            return SimpleNamespace(exit_status=1, stdout="", stderr="volume is in use")
+        return await super().run(command, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_over_its_size_that_docker_keeps_is_never_mounted(docker_service):
+    ssh_client = RefusingRemovalDuHostSshClient([_JOB], free_gb=100_000, du_stdout=_kb(600))
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
+@pytest.mark.asyncio
+async def test_a_providers_own_job_cache_lookalike_is_never_swept_or_reclaimed(docker_service):
+    # only job_cache_<N>gb_<12 hex> is ours; a provider's job_cache_backup stays
+    old = "job_cache_100gb_0123456789ab"
+    ssh_client = FakeSshClient([_JOB, old, "job_cache_backup", "job_cache_100gb_mine"])
+
+    assert await docker_service.sweep_stale_cache_volumes(ssh_client, _job_filler(), {}) == [old]
+
+    ssh_client = HostSshClient(["job_cache_backup", "volume_pod"], free_gb=800)
+    assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, _rental(1000), {}) is False
+    assert _removed_volumes(ssh_client) == []
+
+
+@pytest.mark.asyncio
 async def test_a_job_create_sweeps_another_job_cache_and_a_lium_create_keeps_it(docker_service):
     old = "job_cache_100gb_0123456789ab"
     ssh_client = FakeSshClient([_JOB, old, "dphn_cache_hf_x", "volume_pod"])
