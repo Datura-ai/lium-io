@@ -160,6 +160,9 @@ class GpuDrop:
     # UUID is missing only from a scrape that lists another card twice, while the rows (or the driver)
     # still cover every rented and anchored card
     confirm_first: bool
+    # the cards named for uncorrected ECC and for a hardware fault: the mark keeps them named while their read is unread
+    ecc_uuids: list[str] = field(default_factory=list)
+    hw_uuids: list[str] = field(default_factory=list)
 
     def evidence(self, rented_total: int | None, pod_gpu_count: int | None) -> list[Any]:
         """What the report tells the backend about this pod; a change is reported again."""
@@ -253,6 +256,8 @@ def judge_rented_gpus(
         nvml_error_code=code,
         faults=faults,
         confirm_first=code not in NVML_GPU_LOSS_CODES and (cut_short or duplicate_listed),
+        ecc_uuids=sorted(broken_set),
+        hw_uuids=sorted(hw_set),
     )
 
 
@@ -273,6 +278,9 @@ class DropMark:
     hw: bool = False
     # DAH-7421: the cards NVML asked to reset; each stays reported until a read of its recovery action clears it
     reset_uuids: list[str] = field(default_factory=list)
+    # the cards the incident named for uncorrected ECC and for a hardware fault: an unread read keeps them named
+    ecc_uuids: list[str] = field(default_factory=list)
+    hw_uuids: list[str] = field(default_factory=list)
     # when the clean cycle that owes the recovery was seen: a retried recovery reports this, not its retry time
     observed_at: str | None = None
     # latest fault observation: first_seen_at stays the incident's identity, so it cannot fence a renewed loss
@@ -455,7 +463,7 @@ class RentedGpuDropCheck:
         broken_uuids, hw_uuids, updates = memory.uuids, memory.hw_uuids, memory.updates
         reset_uuids = memory.reset_uuids
 
-        def judge(reset: list[str]) -> GpuDrop | None:
+        def judge(reset: list[str], held_ecc: list[str] | None = None, held_hw: list[str] | None = None) -> GpuDrop | None:
             return judge_rented_gpus(
                 rented_gpu_count=rented_total,
                 anchor_uuids=split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or ""),
@@ -463,8 +471,8 @@ class RentedGpuDropCheck:
                 listed_uuids=_listed_uuids(gpu_details),
                 listed_count=len(gpu_details),
                 scrape_error=scrape_error,
-                broken_uuids=broken_uuids or [],
-                hw_fault_uuids=hw_uuids or [],
+                broken_uuids=sorted({*(broken_uuids or ()), *(held_ecc or ())}),
+                hw_fault_uuids=sorted({*(hw_uuids or ()), *(held_hw or ())}),
                 reset_uuids=reset,
             )
 
@@ -555,7 +563,7 @@ class RentedGpuDropCheck:
         memory_unread: bool = False,
         hw_unread: bool = False,
         redis_required: bool = False,
-        judge: Callable[[list[str]], GpuDrop | None] | None = None,
+        judge: Callable[..., GpuDrop | None] | None = None,
         reset_now: list[str] | None = None,
         reset_cleared: frozenset[str] = frozenset(),
         anchor: frozenset[str] = frozenset(),
@@ -588,8 +596,14 @@ class RentedGpuDropCheck:
             if reduced:
                 mark = replace(mark, reset_uuids=pending)
             reset_cards = sorted(set(reset_now or ()) | set(pending))
-            if judge is not None and not set(pending) <= set(reset_now or ()):
-                drop = judge(reset_cards)
+            # an unread memory or NVML read is no proof a card the incident named healed: a fault reported this cycle
+            # keeps it named, so the backend does not lower the lost GPU count for it
+            held_ecc = mark.ecc_uuids if mark is not None and memory_unread else []
+            held_hw = mark.hw_uuids if mark is not None and hw_unread else []
+            if judge is not None and (
+                not set(pending) <= set(reset_now or ()) or (drop is not None and (held_ecc or held_hw))
+            ):
+                drop = judge(reset_cards, held_ecc, held_hw)
 
             if drop is None:
                 if mark is None:
@@ -617,6 +631,8 @@ class RentedGpuDropCheck:
                 ecc=mark.ecc or FAULT_ECC_UNCORRECTED in drop.faults,
                 hw=mark.hw or FAULT_GPU_HW in drop.faults,
                 reset_uuids=reset_cards,
+                ecc_uuids=drop.ecc_uuids,
+                hw_uuids=drop.hw_uuids,
                 fault_seen_at=now_iso,
             )
             answer: RentedGpuDropResponse | None = None

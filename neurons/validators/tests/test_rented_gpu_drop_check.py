@@ -235,8 +235,10 @@ def _no_reset_runs_between_tests():
     # the runs live in process memory: one test's run must not count toward the next test's
     from neurons.validators.src.services.task.checks import gpu_memory_health
 
+    gpu_memory_health._reset_required_streak.clear()
     gpu_memory_health._card_recovery_runs.clear()
     yield
+    gpu_memory_health._reset_required_streak.clear()
     gpu_memory_health._card_recovery_runs.clear()
 
 
@@ -583,6 +585,29 @@ async def test_an_ecc_incident_recovers_beside_an_unread_run_another_card_built_
     assert healed.event.reason_code == Msg.RECOVERED.reason
     assert _states(services) == ["fault", "recovered"]
     _restart_validator()
+
+
+@pytest.mark.asyncio
+async def test_an_ecc_card_stays_named_beside_a_reset_card_while_its_ecc_is_unread(context_factory):
+    # lio#2548 review: re-judging the incident for X's pending reset must not drop Y, whose ECC this read could not read
+    services = _services()
+    ecc_y = [f"gpu 5 ({UUIDS[5]}): 1 uncorrected ECC error(s) since the driver loaded"]
+    both = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 1}]
+    for _ in range(3):
+        await _memory_cycle(
+            context_factory,
+            services,
+            _report("flagged", flags=ecc_y, warnings=RESET_WARNINGS, nvml={"available": True, "gpus": both}),
+        )
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    unread = [both[0], {**both[1], "ecc_uncorrected": None}]
+
+    result = await _memory_cycle(context_factory, services, _report("ok", flags=[], nvml={"available": True, "gpus": unread}))
+
+    assert result.event.reason_code == Msg.DROP.reason
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert call.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    assert call.kwargs["faults"] == [FAULT_ECC_UNCORRECTED, FAULT_GPU_RESET_REQUIRED]
 
 
 @pytest.mark.asyncio
