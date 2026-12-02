@@ -144,14 +144,30 @@ def test_a_gb10_matmul_leaves_the_host_its_share_of_the_memory():
     assert matmul_memory_mb(GB10, None) is None
 
 
-def test_preflight_reads_the_host_ram_for_a_gb10(monkeypatch):
-    def no_memory(handle):
-        raise RuntimeError("Not Supported")
+class _NotSupported(Exception):
+    pass
 
-    pynvml = SimpleNamespace(nvmlDeviceGetMemoryInfo=no_memory)
+
+def _failing_pynvml(error: Exception) -> SimpleNamespace:
+    def read(handle):
+        raise error
+
+    return SimpleNamespace(nvmlDeviceGetMemoryInfo=read, NVMLError_NotSupported=_NotSupported)
+
+
+def test_preflight_reads_the_host_ram_for_a_gb10(monkeypatch):
     monkeypatch.setattr(
         preflight_utils.psutil, "virtual_memory", lambda: SimpleNamespace(total=HOST_RAM_BYTES)
     )
 
-    assert preflight_utils._memory_total_mb(pynvml, None, GB10) == 121_856
-    assert preflight_utils._memory_total_mb(pynvml, None, "NVIDIA H100 80GB HBM3") == 0
+    assert preflight_utils._memory_total_mb(_failing_pynvml(_NotSupported()), None, GB10) == 121_856
+    assert preflight_utils._memory_total_mb(_failing_pynvml(_NotSupported()), None, "NVIDIA H100 80GB HBM3") == 0
+
+
+def test_preflight_takes_the_host_ram_only_on_not_supported(monkeypatch):
+    """As the machine scrape: another NVML error on a GB10 is no unified-memory answer (review, lio#2111)."""
+    monkeypatch.setattr(
+        preflight_utils.psutil, "virtual_memory", lambda: SimpleNamespace(total=HOST_RAM_BYTES)
+    )
+
+    assert preflight_utils._memory_total_mb(_failing_pynvml(RuntimeError("GPU is lost")), None, GB10) == 0

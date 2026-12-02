@@ -47,12 +47,15 @@ def suppress_library_output():
 
 
 def _memory_total_mb(pynvml, handle, name) -> int:
-    """A card's memory in MB, 0 when NVML cannot read it; a unified-memory card (GB10) uses the host RAM."""
+    """A card's memory in MB, 0 when NVML cannot read it; a unified-memory card (GB10), for which NVML answers
+    Not Supported, uses the host RAM, as machine_scrape.read_gpu_memory_mb does."""
     try:
         return pynvml.nvmlDeviceGetMemoryInfo(handle).total // (1024 * 1024)
-    except Exception:
+    except pynvml.NVMLError_NotSupported:
         if normalize_gpu_model(name) in UNIFIED_MEMORY_GPU_MODELS:
             return psutil.virtual_memory().total // (1024 * 1024)
+        return 0
+    except Exception:
         return 0
 
 
