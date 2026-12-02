@@ -203,6 +203,17 @@ async def test_nvml_digest_check_uses_the_host_arch_list(
 
 
 @pytest.mark.asyncio
+async def test_gb10_aarch64_driver_610_57_04_passes(context_factory):
+    # NVIDIA-Linux-aarch64-610.57.04.run, as read on a GB10 (DGX Spark) host
+    digest = "450a46b8cfd9356560373225f8c317b7:d066e6ccd4c4e4a7716f89bdd105ad040e7ad65f1092bd3f57407b07ca632f58"
+    ctx = _ctx(context_factory, "610.57.04", _read(digest), scrape=digest, arch="aarch64")
+
+    result = await NvmlDigestCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.DIGEST_OK.reason
+
+
+@pytest.mark.asyncio
 async def test_unknown_aarch64_driver_is_not_reported_to_the_x86_resolver(context_factory):
     services = build_services()
     ctx = _ctx(context_factory, "999.99", _read(GOOD), scrape="abc", arch="aarch64", services=services)

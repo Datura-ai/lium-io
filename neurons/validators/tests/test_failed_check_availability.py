@@ -327,7 +327,7 @@ async def test_a_lost_session_before_the_rental_probe_keeps_the_stored_restricti
     async def never_passed(ctx):
         return rental_probe._NEVER_PASSED
 
-    monkeypatch.setattr(rental_probe, "_never_passed", never_passed)
+    monkeypatch.setattr(rental_probe, "_unproven_standing", never_passed)
     monkeypatch.setattr(rental_probe, "rental_of_this_node", lambda ctx: None)
     lost = _event("executor.validate.port", TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason)
     node = MagicMock(success=False, pipeline_id="p", default_extra={})
