@@ -472,5 +472,5 @@ def _a_rental_probe_pass_on_record(request):
                 module = importlib.import_module(name)
             except ImportError:
                 continue
-            patch.setattr(module, "_never_passed", proven)
+            patch.setattr(module, "_unproven_standing", proven)
         yield
