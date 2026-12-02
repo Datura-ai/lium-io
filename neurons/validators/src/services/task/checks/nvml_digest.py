@@ -37,6 +37,9 @@ class NvmlDigestCheck:
     check_id = "gpu.validate.nvml_digest"
     fatal = True
 
+    def __init__(self, dry_run: bool = False):
+        self.dry_run = dry_run
+
     async def run(self, ctx: Context) -> CheckResult:
         specs = ctx.state.specs
         is_aarch64 = specs.get("machine_arch") == "aarch64"
@@ -64,7 +67,8 @@ class NvmlDigestCheck:
             # confirmed as spoofs so we don't re-report a known-invalid driver.
             invalid_drivers = ctx.config.nvml_invalid_drivers or []
             is_confirmed_spoof = served_key in invalid_drivers
-            if not is_confirmed_spoof:
+            # a dry run sends nothing to the backend, which would queue a real verification
+            if not is_confirmed_spoof and not self.dry_run:
                 await ctx.services.backend.report_unknown_driver(driver_version, "aarch64" if is_aarch64 else "x86_64")
             event = render_message(
                 Msg.DRIVER_UNKNOWN,

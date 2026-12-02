@@ -273,6 +273,20 @@ async def test_a_known_aarch64_spoof_is_not_reported_and_resets(context_factory)
     assert result.updates["clear_verified_job_info"] is True
 
 
+@pytest.mark.asyncio
+async def test_a_dry_run_reports_no_unknown_driver_to_the_backend(context_factory):
+    services = build_services()
+    ctx = _ctx(
+        context_factory, "999.99", _read(AARCH64_610_57_04), scrape=AARCH64_610_57_04, digest_map={},
+        arch="aarch64", services=services,
+    )
+
+    result = await NvmlDigestCheck(dry_run=True).run(ctx)
+
+    assert result.event.reason_code == Msg.DRIVER_UNKNOWN.reason
+    services.backend.report_unknown_driver.assert_not_awaited()
+
+
 def _fake_usr(tmp_path):
     usr = tmp_path / "usr"
     (usr / "local" / "cuda" / "compat").mkdir(parents=True)
