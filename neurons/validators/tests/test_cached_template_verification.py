@@ -84,8 +84,8 @@ def _config_with_digests(digest_map: dict[str, str]):
 
 @pytest.fixture(autouse=True)
 def live_digest(monkeypatch):
-    """What the registry serves for the tag right now; None = no answer (the snapshot stands)."""
-    served = {"digest": None}
+    """What the registry serves for the tag right now; by default it confirms the snapshot, None = no answer."""
+    served = {"digest": _IMAGE_DIGEST}
 
     async def fetch(image_ref):
         return served["digest"]
@@ -907,19 +907,46 @@ async def test_a_node_that_pulled_a_push_newer_than_the_cycle_snapshot_passes_bo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("served", [_IMAGE_DIGEST, None], ids=["registry-agrees", "no-answer"])
-async def test_a_stale_node_is_still_judged_when_the_registry_confirms_or_cannot_answer(
-    context_factory, live_digest, served
-):
+async def test_a_stale_node_is_still_judged_when_the_registry_confirms_the_snapshot(context_factory, live_digest):
     redis = _fake_redis_service()
     await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
-    live_digest["digest"] = served
+    live_digest["digest"] = _IMAGE_DIGEST
 
     result = await CachedTemplateVerificationCheck().run(_cycle_ctx(context_factory, redis, _IMAGE_DIGEST))
 
     assert result.passed is False
     assert result.event.reason_code == Msg.DIGEST_MISMATCH.reason
     assert "snapshot_digest" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_adjacent_cycles_agree_on_a_loaded_image_when_the_registry_cannot_confirm_the_snapshot(
+    context_factory, live_digest
+):
+    # The node loaded bbb (its executor was told bbb and its pull finished). This cycle's snapshot still
+    # says aaa, a digest judged long ago, and the registry gives no answer: the mismatch is unconfirmed.
+    # The next cycle's snapshot says bbb. No download happens between the cycles.
+    redis = _fake_redis_service()
+    await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
+    live_digest["digest"] = None
+    doc = _prefetch_doc(**_ESTABLISHED, expected_digest="sha256:bbb")
+
+    def cycle(snapshot):
+        return context_factory(
+            services=build_services(backend=_backend(images=[_IMAGE]), redis=redis),
+            config=_config_with_digests({_IMAGE_REF: snapshot}),
+            state=build_state(gpu_model=_GPU, specs=_SPECS),
+            ssh=_ssh_seq(_result(stdout=_LOCAL_MISMATCH), _result(stdout=doc)),
+        )
+
+    first = await CachedTemplateVerificationCheck().run(cycle(_IMAGE_DIGEST))
+    second = await CachedTemplateVerificationCheck().run(cycle("sha256:bbb"))
+
+    assert first.passed is second.passed is True
+    assert first.event.reason_code == Msg.DIGEST_SKIPPED.reason
+    assert first.event.what_we_saw["digest_unconfirmed"] == _IMAGE_DIGEST
+    assert first.updates["state"].recommended_image_digest_match is None
+    assert second.event.reason_code == Msg.DIGEST_MATCH.reason
 
 
 _MISSING = (_result(exit_status=1), _result(exit_status=1))  # both inspects of a not-cached image

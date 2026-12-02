@@ -523,11 +523,15 @@ class CachedTemplateVerificationCheck:
         if cached and backend_digest and local_digest:
             digest_match = local_digest == backend_digest
         snapshot_digest = None
+        unconfirmed_digest = None
         if digest_match is False:
             # The snapshot is read once at cycle start; a node that pulled a newer push since then holds
-            # the current content. Judge against what the tag serves now (no answer keeps the snapshot).
+            # the current content. A mismatch is judged only against what the tag serves now: with no
+            # answer it is unconfirmed, which fails open like every other uncertainty in this check.
             live_digest = await fetch_docker_hub_digest(image_ref)
-            if live_digest and live_digest != backend_digest:
+            if not live_digest:
+                unconfirmed_digest, digest_match = backend_digest, None
+            elif live_digest != backend_digest:
                 snapshot_digest, backend_digest = backend_digest, live_digest
                 digest_match = local_digest == backend_digest
 
@@ -556,6 +560,8 @@ class CachedTemplateVerificationCheck:
             what["first_inspect_miss"] = first_inspect_miss
         if snapshot_digest:
             what["snapshot_digest"] = snapshot_digest
+        if unconfirmed_digest:
+            what["digest_unconfirmed"] = unconfirmed_digest
         # DAH-2470: when we are about to zero this node, also carry what the executor's
         # own prefetch loop was doing at the time, so a reader can tell a provider-side
         # cause (registry rate-limits, disk, network) from ours (loop gave up, never
