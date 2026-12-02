@@ -361,25 +361,9 @@ class Settings(BaseSettings):
     # `GET /version` (connect, and twice this as its whole budget) and the tunnel's local bind and
     # connect; the direct-tcpip channel open on the executor runs inside the whole-call budget.
     LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS: int = Field(env="LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS", default=5)
-    # The liumd shadow: after the pipeline has produced the node's result, run the same
-    # GPU steps again through `liumd run` on an SSH exec channel of the same session and log one
-    # `[liumd_shadow] comparison` line per node (per-step verdicts, agreement, durations). Nothing
-    # it finds is scored or stored: the result is built before it starts. Off: nothing new runs.
-    VALIDATOR_LIUMD_SHADOW: bool = Field(env="VALIDATOR_LIUMD_SHADOW", default=False)
-    # DAH-2834: hardware identity from the machine scrape's `gpu_identity` block (NVML, driver
-    # procfs, PCI sysfs). Requires VALIDATOR_LIUMD_SPECS. `shadow` logs one `[liumd_evidence]`
-    # line per node and never scores; `enforce` fails the scrape check on a mismatch, or when
-    # liumd cannot produce the scrape at all (fail-closed; the Python fallback would bypass the
-    # gate), which ends the run at score 0. Timing, clocks, TFLOPS and bandwidth stay
-    # measurements on the run and are never judged here.
     VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(
         env="VALIDATOR_LIUMD_EVIDENCE_MODE", default="shadow"
     )
-    # Use the full machine-scrape document returned by the same early `liumd run` instead of
-    # running the Python machine scrape. Off: Python remains authoritative and the early run is
-    # only compared in the shadow. On: a liumd document that cannot be read (unavailable, empty,
-    # malformed or timed out) falls back to the Python scrape for that node.
-    VALIDATOR_LIUMD_SPECS: bool = Field(env="VALIDATOR_LIUMD_SPECS", default=False)
     # Prod repair path: fetch the liumd manifest from lium-io main and replace a missing/stale
     # /usr/local/bin/liumd only after the manifest sha256 matches.
     LIUMD_BINARY_REFRESH_ENABLED: bool = Field(env="LIUMD_BINARY_REFRESH_ENABLED", default=False)
@@ -388,19 +372,9 @@ class Settings(BaseSettings):
         default="https://raw.githubusercontent.com/Datura-ai/lium-io/main/neurons/executor/liumd/manifest.json",
     )
     LIUMD_BINARY_PATH: str = Field(env="LIUMD_BINARY_PATH", default="/usr/local/bin/liumd")
-    # The shadow's whole-call budget (seconds), clipped to what the executor task has left; the
-    # intent's `deadline_s` is this − 30. Sized for a scored cycle, where VerifyX (p90 about 150 s)
-    # and the matmul (at most 120 s) run one after the other.
+    # The liumd facts read's whole-call budget (seconds), clipped to what the executor task has
+    # left; the intent's `deadline_s` is this − 30.
     LIUMD_SHADOW_TIMEOUT_SECONDS: int = Field(env="LIUMD_SHADOW_TIMEOUT_SECONDS", default=330)
-    # The executors the shadow runs on: comma-separated
-    # `miner_hotkey/executor_uuid/address/ssh_port` entries, or `all` for every executor. A
-    # listed entry is meant to be a reserved, non-rentable dev executor; `all` can include
-    # rentable nodes, so it refuses to start with GPU steps enabled until the rental-overlap
-    # guard lands. A pod or filler started after the cycle's snapshot is not seen, so on a
-    # rentable node the shadow could run its GPU/RAM/disk/network probe next to a workload.
-    # Executor UUIDs are miner-chosen, so an entry matches only that miner's executor at that SSH
-    # endpoint. Empty = none.
-    LIUMD_SHADOW_RESERVED_EXECUTORS: str = Field(env="LIUMD_SHADOW_RESERVED_EXECUTORS", default="")
     # DAH-6804: the boot-time layer reset (nvidia_docker_sysbox_setup.sh --install-layer-reset) on Sysbox hosts whose
     # unit is missing or older than the setup script's, on hosts with no rental. off (default) = install nothing;
     # allowlist = install on SYSBOX_LAYER_RESET_INSTALL_HOTKEYS (comma-separated miner hotkeys) only; all = every host;
@@ -420,11 +394,6 @@ class Settings(BaseSettings):
         env="SYSBOX_RUNTIME_WRAPPER_INSTALL", default="off"
     )
     SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS: str = Field(env="SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS", default="")
-    # The shadow can run only the fact steps while the Python path still owns VerifyX and matmul.
-    # Flip this on when liumd's GPU checks are the thing being compared again.
-    LIUMD_SHADOW_GPU_STEPS_ENABLED: bool = Field(
-        env="LIUMD_SHADOW_GPU_STEPS_ENABLED", default=False
-    )
     # DAH-2671 spec-truth checks. Each pair follows the shadow-first pattern:
     # CHECK_ENABLED is the master switch — shadow mode computes the signal and emits the event/log
     # but returns passed=True and never changes score; ENFORCEMENT (only effective while
@@ -775,32 +744,6 @@ class Settings(BaseSettings):
 
     def get_allowed_advisory_ids(self) -> set[str]:
         return {s.strip() for s in self.TDX_ALLOWED_ADVISORY_IDS.split(",") if s.strip()}
-
-    def get_liumd_shadow_reserved_executors(self) -> set[tuple[str, str, str, int]] | None:
-        """`LIUMD_SHADOW_RESERVED_EXECUTORS` as (miner_hotkey, executor_uuid, address, ssh_port).
-
-        `all` means every executor. A malformed entry raises ValueError rather than being dropped.
-        """
-        if self.LIUMD_SHADOW_RESERVED_EXECUTORS.strip().lower() == "all":
-            if self.LIUMD_SHADOW_GPU_STEPS_ENABLED:
-                raise ValueError(
-                    "LIUMD_SHADOW_RESERVED_EXECUTORS=all cannot enable GPU steps until the "
-                    "rental-overlap guard exists; list the executors instead"
-                )
-            return None
-        reserved = set()
-        for entry in self.LIUMD_SHADOW_RESERVED_EXECUTORS.split(","):
-            if not entry.strip():
-                continue
-            fields = [f.strip() for f in entry.split("/")]
-            if len(fields) != 4 or not all(fields) or not fields[3].isdigit():
-                raise ValueError(
-                    "LIUMD_SHADOW_RESERVED_EXECUTORS entry is not "
-                    f"miner_hotkey/executor_uuid/address/ssh_port: {entry.strip()!r}"
-                )
-            hotkey, uuid, address, ssh_port = fields
-            reserved.add((hotkey, uuid, address, int(ssh_port)))
-        return reserved
 
     def get_allowed_gpu_hwmodels(self) -> set[str]:
         return {s.strip() for s in self.GPU_ATTESTATION_ALLOWED_HWMODELS.split(",") if s.strip()}

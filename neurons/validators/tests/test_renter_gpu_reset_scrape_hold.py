@@ -70,6 +70,7 @@ from test_rented_host_gpu_fault_reset import (
     _Runner,
     _scrape_result,
     _Sink,
+    _start_liumd_with,
     build_rented_data,
 )
 
@@ -123,7 +124,10 @@ async def _cycle(context_factory, service, *, scrape, pod_gpu_count: int | None 
         is_rental_succeed=True,
         contract_version="v1.0.0",
     )
-    with patch.object(machine_spec_scrape.settings, "RENTED_HOST_GPU_FAULT_RESET_ENABLED", True):
+    with (
+        patch.object(machine_spec_scrape.settings, "RENTED_HOST_GPU_FAULT_RESET_ENABLED", True),
+        patch("neurons.validators.src.services.task.liumd_facts.start_liumd_facts", _start_liumd_with(scrape)),
+    ):
         ok, events, ctx = await Pipeline(
             [MachineSpecScrapeCheck(), GpuLossHoldCheck(), GpuFingerprintCheck(), TenantEnforcementCheck()], _Sink()
         ).run(ctx)

@@ -26,6 +26,7 @@ from neurons.validators.src.services.task.messages import MachineSpecMessages as
 from neurons.validators.src.services.task.pipeline import Pipeline
 from neurons.validators.src.services.task.result_handler import ResultHandler
 from neurons.validators.src.services.task.runner import SSHCommandResult
+from services.local_verify_client import LocalVerifyAnswer
 from services.redis_service import RESET_VERIFIED_JOB_CHANNEL, VERIFIED_JOB_COUNT_KEY, RedisService
 from services.ssh_service import SSHService
 from test_rented_machine_check import (
@@ -97,6 +98,45 @@ def _redis_service() -> RedisService:
     return service
 
 
+
+
+def _liumd_specs(scrape: SSHCommandResult) -> dict:
+    """The specs a liumd answer would carry for this test's legacy scrape result."""
+    if scrape.success and scrape.stdout:
+        try:
+            return json.loads(SSHService().decrypt_payload(ENCRYPT_KEY, scrape.stdout))
+        except Exception:  # noqa: BLE001 - a fixture that does not decrypt is empty specs
+            return {}
+    try:
+        report = json.loads(scrape.stdout)
+    except Exception:  # noqa: BLE001 - a fixture without a report is empty specs
+        return {}
+    data = report.get("data") or {}
+    gpu = data.get("data_gpu") or {}
+    specs = {"gpu": {"count": gpu.get("gpu_count") or 0, "details": gpu.get("gpu_details") or []}}
+    if data.get("gpu_scrape_error"):
+        specs["gpu_scrape_error"] = data["gpu_scrape_error"]
+    return specs
+
+
+def _start_liumd_with(scrape: SSHCommandResult):
+    answer = LocalVerifyAnswer(
+        nonce="nonce",
+        executor_uuid=EXECUTOR,
+        executor_version="liumd/0.1.0",
+        elapsed_ms=1,
+        deadline_hit=False,
+        steps={},
+        round_trip_ms=2,
+        specs=_liumd_specs(scrape),
+    )
+
+    async def done():
+        return answer
+
+    task = asyncio.ensure_future(done())
+    return lambda _ctx: task
+
 async def _cycle(
     context_factory,
     service,
@@ -131,13 +171,18 @@ async def _cycle(
         is_rental_succeed=True,
         contract_version="v1.0.0",
     )
-    with patch.object(machine_spec_scrape.settings, "RENTED_HOST_GPU_FAULT_RESET_ENABLED", enabled):
+    with (
+        patch.object(machine_spec_scrape.settings, "RENTED_HOST_GPU_FAULT_RESET_ENABLED", enabled),
+        patch("neurons.validators.src.services.task.liumd_facts.start_liumd_facts", _start_liumd_with(scrape)),
+    ):
         ok, events, ctx = await Pipeline(
             [MachineSpecScrapeCheck(), GpuFingerprintCheck(), TenantEnforcementCheck()], _Sink()
         ).run(ctx)
     await ResultHandler(redis_service=service, dry_run=False)._persist_verification_data(
         miner_hotkey="hk", executor_id=EXECUTOR, verified_job_info=verified, context=ctx, success=ok
     )
+    if not ok:
+        print("DEBUG EVENT", events[-1].reason_code, events[-1].what_we_saw)
     return ok, events[-1], ctx
 
 
