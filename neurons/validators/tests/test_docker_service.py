@@ -13711,6 +13711,40 @@ async def test_a_probe_cut_while_the_guards_own_connection_closes_is_marked_as_i
 
 @pytest.mark.real_egress_guard
 @pytest.mark.asyncio
+async def test_a_probe_whose_read_back_returns_rules_missing_stays_marked_through_the_failed_create_cleanup(
+    docker_service, monkeypatch
+):
+    """stand 2544-33 variant e: a read-back that returns (not raises) rules-missing refuses the start; a cut in the
+    failed-create cleanup after that refusal is still the guard's verdict, so the mark outlives the guard's return"""
+    from services import docker_service as module
+
+    async def read_back(ssh, network_id):
+        return {}, "rules missing on br-pod"
+
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.read_back_rental_egress", read_back)
+
+    class Client:
+        async def ensure_network(self, name, host_networks=None):
+            return "guarded-id"
+
+    async def executor_apply():
+        return True
+
+    with pytest.raises(module._RentalEgressRulesMissing):
+        await docker_service._guard_pod_network_before_start(
+            docker_client=Client(),
+            ssh_client=Mock(),
+            network=rental_network_for("pod_cut"),
+            default_extra={},
+            executor_apply=executor_apply,
+            probe_pod_id="cut",
+        )
+    assert module.probe_create_was_in_rental_egress("cut") is True
+    assert module._PROBE_CREATES_IN_RENTAL_EGRESS == set()
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
 async def test_a_pod_bridge_with_docker_pools_used_up_is_retried_with_the_hosts_own_routes(docker_service, monkeypatch):
     events: list = []
 

@@ -4538,8 +4538,9 @@ class DockerService:
             # one deadline over the whole guard (session, reservation, bridge, rules): a stall anywhere is this
             # guard's refusal, never the caller's own outer timeout
             network_id, error = await asyncio.wait_for(_guard(), timeout=timeout)
-            if executor_apply is not None and probe_pod_id:
-                # the guard returned (its own connection closed): a later cut is the container start's
+            if executor_apply is not None and probe_pod_id and not error:
+                # the guard passed (its own connection closed): a later cut is the container start's. A refusal
+                # it returned keeps the mark through the failed-create cleanup that follows, as a raised one does
                 _PROBE_CREATES_IN_RENTAL_EGRESS.discard(probe_pod_id)
         except Exception as exc:  # noqa: BLE001 — every failure refuses the start
             error = str(exc) or type(exc).__name__
