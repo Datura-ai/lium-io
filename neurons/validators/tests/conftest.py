@@ -157,6 +157,15 @@ def no_docker_hub_digest_on_rent_path():
 
 
 @pytest.fixture(autouse=True)
+def no_differential_matmul_run(monkeypatch):
+    """The shadow differential run is due on a clock-and-uuid schedule; off by default so a test's matmul
+    mock is called a known number of times. test_matmul_differential_shadow.py turns it on."""
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "MATMUL_DIFFERENTIAL_SHADOW_EVERY_N_CYCLES", 0)
+
+
+@pytest.fixture(autouse=True)
 def no_registry_lookup_for_executor_build():
     """The image check asks the registry whether an outdated digest is ours; no answer keeps tests offline."""
     with patch(

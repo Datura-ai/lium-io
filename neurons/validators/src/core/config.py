@@ -337,6 +337,12 @@ class Settings(BaseSettings):
     )
     # Above the 2048 MB the matmul keeps in reserve, or no matrix fits.
     FILLER_MATMUL_SAMPLE_VRAM_MB: int = Field(env="FILLER_MATMUL_SAMPLE_VRAM_MB", default=4096, ge=4096)
+    # Shadow calibration: every Nth cycle per node, a scored matmul that passed over SSH runs once
+    # more at a quarter of its VRAM (not below FILLER_MATMUL_SAMPLE_VRAM_MB), and the differential
+    # figure is logged (MATMUL_DIFFERENTIAL_SHADOW). Log only. 0 = never. Default 8 = about every 2 h.
+    MATMUL_DIFFERENTIAL_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="MATMUL_DIFFERENTIAL_SHADOW_EVERY_N_CYCLES", default=8, ge=0
+    )
     # VerifyX challenge config for the first pass (defaults 128 GB / 5 GB in VerifyXSettings). The
     # measurements are still taken and published; only the amount of RAM/disk written shrinks.
     FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB: int = Field(env="FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB", default=16)

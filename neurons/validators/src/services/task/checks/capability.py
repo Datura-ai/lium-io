@@ -32,7 +32,7 @@ from .gpu_model_truth import (
     unmeasured_cards,
     work_proof_failed,
 )
-from .matmul_speed_log import log_matmul_speed
+from .matmul_speed_log import log_matmul_differential, log_matmul_speed
 from .rental_probe import has_standing_failure, revoke_rental_probe_pass_for_card_refusal
 from .rental_owner import uuid_listed_under_another_miner, rental_of_this_node
 from .sshd_bootstrap import remove_lium_fillers
@@ -183,6 +183,29 @@ class CapabilityCheck:
 
         # Shadow line: the speed this run measured next to the reported model. Log only.
         log_matmul_speed(specs, result, transport=transport, default_extra=ctx.default_extra)
+        # Shadow calibration: the same challenge again at a smaller size. Log only, result unchanged.
+        if (
+            transport == "ssh"
+            and result
+            and result.success
+            and not stop.fillers
+            and not allcards_deferred
+            and _differential_due(ctx)
+            and (small_vram_mb := _differential_small_vram_mb(validation_service, specs, sizing))
+        ):
+            await log_matmul_differential(
+                specs,
+                result,
+                lambda: validation_service.validate_gpu_model_and_process_job(
+                    ssh_client=ctx.ssh,
+                    executor_info=ctx.executor,
+                    default_extra=ctx.default_extra,
+                    machine_spec=specs,
+                    probe_all_cards=False,
+                    vram_budget_mb=small_vram_mb,
+                ),
+                default_extra=ctx.default_extra,
+            )
 
         if result and result.success:
             # DAH-6241: a correct answer from a card that is not the reported model earns nothing
@@ -455,6 +478,23 @@ def _filler_cycle_index(ctx: Context) -> int:
 
 def _filler_sample_offset(ctx: Context) -> int:
     return zlib.crc32(ctx.executor.uuid.encode())
+
+
+def _differential_due(ctx: Context) -> bool:
+    """Every MATMUL_DIFFERENTIAL_SHADOW_EVERY_N_CYCLES cycles per node, from the clock and the
+    executor uuid like the filler sample; never when 0."""
+    every = settings.MATMUL_DIFFERENTIAL_SHADOW_EVERY_N_CYCLES
+    return every > 0 and (_filler_cycle_index(ctx) + _filler_sample_offset(ctx)) % every == 0
+
+
+def _differential_small_vram_mb(validation_service, specs: dict, sizing: dict) -> int | None:
+    """A quarter of the VRAM the scored run was sized from, not below the smallest budget a matrix
+    fits in; None when that is not smaller than the scored run."""
+    capacity = validation_service.get_gpu_memory(specs) or 0
+    if sizing.get("vram_budget_mb"):
+        capacity = min(capacity, sizing["vram_budget_mb"])
+    small = max(int(capacity) // 4, settings.FILLER_MATMUL_SAMPLE_VRAM_MB)
+    return small if small < capacity else None
 
 
 def _filler_matmul_sample_due(ctx: Context, cycle: int) -> bool:
