@@ -156,28 +156,15 @@ RENTAL_PRICES_PER_HOUR.update({
 # `{1: 10, 8: 64}` — 10 single-GPU machines (10 GPUs) and 8 full chassis (8×8 = 64
 # GPUs), matching `GPU_COUNT_CUSTOM_PRICES` eligibility.
 #
-# B300 1× bucket = 4 (DAH-3601, P157/P164, 17 Sep 2026): renters held at most 6 single
-# B300 cards at once over 3–17 Sep (p95 = 5) while 17 were listed and 12 sat idle.
-# The bucket pays for 4 cards, one below that p95 (Rustam, 18 Sep 2026). The
-# 8× bucket is unchanged. The 1× cap also dilutes the free GPUs of partially rented
-# split 8× nodes: their free portion is scored as a virtual result (DAH-2467) that is
-# always rated at the node's `gpu_splitting_min_count` tier (`_resolve_bucket`: a
-# remainder never claims a bundle tier), the 1× bucket for a 1-card split minimum, so
-# those cards share the 4 with the idle single-card nodes.
+# Lower, demand-based caps: B300 1× (DAH-3601), RTX 6000 Ada 1× and 8×, A100 8× and
+# CMP 170HX (DAH-7495), and L40S 8×. Each follows the renter demand seen for that card,
+# so idle pay does not fund idle capacity beyond it; the values are in the table below.
 #
-# RTX 6000 Ada 1× bucket = 5 (DAH-7495, Rustam, 1 Dec 2026): 11 single cards were listed,
-# renters held 3 to 4 of them (utilisation 31% over 7 days, 38% over 30 days) and 6 to 7 sat
-# idle on full pay.
-#
-# 8× bucket = 32, four chassis, for RTX 6000 Ada and A100 (DAH-7495, Rustam, 1 Dec 2026).
-# Utilisation of the 8-card nodes over 7 and 30 days: RTX 6000 Ada 38% and 58%, A100 54% and 67%.
-#
-# CMP 170HX = one slot per bucket, one single card and one 8-card chassis (DAH-7495, Rustam,
-# 1 Dec 2026): the five 8-card nodes of one provider had 4% utilisation over 7 days and 3%
-# over 30 days, on full idle pay.
-#
-# The A100 and L40S 8-card buckets use lower, demand-based caps than the default
-# 8-card bucket; the values are in the table below.
+# The 1× cap also dilutes the free GPUs of partially rented split 8× nodes: their free
+# portion is scored as a virtual result (DAH-2467) that is always rated at the node's
+# `gpu_splitting_min_count` tier (`_resolve_bucket`: a remainder never claims a bundle
+# tier), the 1× bucket for a 1-card split minimum, so those cards share that cap with
+# the idle single-card nodes.
 MAX_UNRENTED_GPUS_BY_TYPE: dict[str, dict[int, int]] = {
     "B300": {1: 4, 8: 32},
     "B200": {1: 10, 8: 64},
