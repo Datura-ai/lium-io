@@ -372,8 +372,7 @@ class Settings(BaseSettings):
         default="https://raw.githubusercontent.com/Datura-ai/lium-io/main/neurons/executor/liumd/manifest.json",
     )
     LIUMD_BINARY_PATH: str = Field(env="LIUMD_BINARY_PATH", default="/usr/local/bin/liumd")
-    # The liumd facts read's whole-call budget (seconds), clipped to what the executor task has
-    # left; the intent's `deadline_s` is this − 30.
+    # The liumd facts read's whole-call budget (seconds); the intent's `deadline_s` is this - 30.
     LIUMD_SHADOW_TIMEOUT_SECONDS: int = Field(env="LIUMD_SHADOW_TIMEOUT_SECONDS", default=330)
     # DAH-6804: the boot-time layer reset (nvidia_docker_sysbox_setup.sh --install-layer-reset) on Sysbox hosts whose
     # unit is missing or older than the setup script's, on hosts with no rental. off (default) = install nothing;

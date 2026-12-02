@@ -39,7 +39,7 @@ def start_liumd_facts(
         if ctx.config.validator_keypair is None:
             return None
         return asyncio.create_task(_facts_only(ctx, client_factory or _default_client))
-    except Exception as exc:  # noqa: BLE001 — the read is optional; a start failure must never fail the cycle
+    except Exception as exc:  # noqa: BLE001 — a start failure returns None; the scrape check then fails
         logger.warning(
             _m(
                 "liumd facts read not started",

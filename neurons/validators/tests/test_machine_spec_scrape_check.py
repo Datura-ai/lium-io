@@ -132,3 +132,76 @@ async def test_scrape_gpu_details_reads_the_encrypted_scrape_and_leaves_the_stat
     assert runner.called_with.command == f"{EXECUTOR_PYTHON} -I -"
     assert runner.called_with.timeout == 120
     assert ctx.state.gpu_details == [{"uuid": "GPU-before"}]
+
+
+@pytest.mark.asyncio
+async def test_scrape_gpu_details_tries_only_token_shaped_lines_on_a_spammed_stdout(context_factory):
+    # The miner decides how many lines land in front of the payload, and every decrypt runs on the
+    # event loop shared with the rest of the cycle, so only token-shaped lines are tried.
+    ssh_service = DummySSHService(decrypted_data=RAW_SPECS, valid_payload=FERNET_TOKEN)
+    noise = "\n".join(f"chatter {i}" for i in range(10_000))
+    runner = DummySSHCommandRunner(
+        result=make_command_result(success=True, stdout=f"{noise}\n{FERNET_TOKEN}")
+    )
+    ctx = context_factory(
+        services=build_services(ssh=ssh_service),
+        config=build_context_config(machine_scrape_source="print('scrape')"),
+        state=build_state(),
+        runner=runner,
+        encrypt_key="test-encrypt-key",
+    )
+
+    rows = await scrape_gpu_details(ctx, 120)
+
+    assert rows == [{"name": "NVIDIA A10 Tensor Core GPU", "uuid": "GPU-abc123"}]
+    assert ssh_service.decrypt_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_scrape_gpu_details_reads_a_token_longer_than_the_search_window(context_factory):
+    # A byte-wise cut of the tail lands inside a big payload and takes its `gAAAAA` prefix with
+    # it, after which no reader recognises the line. Whole lines are searched instead.
+    long_token = FERNET_TOKEN + "x" * (400 * 1024)
+    ssh_service = DummySSHService(decrypted_data=RAW_SPECS, valid_payload=long_token)
+    runner = DummySSHCommandRunner(
+        result=make_command_result(success=True, stdout=f"chatter\n{long_token}")
+    )
+    ctx = context_factory(
+        services=build_services(ssh=ssh_service),
+        config=build_context_config(machine_scrape_source="print('scrape')"),
+        state=build_state(),
+        runner=runner,
+        encrypt_key="test-encrypt-key",
+    )
+
+    rows = await scrape_gpu_details(ctx, 120)
+
+    assert rows == [{"name": "NVIDIA A10 Tensor Core GPU", "uuid": "GPU-abc123"}]
+    assert ssh_service.decrypt_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_scrape_gpu_details_reverses_the_provider_key_mapping(context_factory):
+    from services.file_encrypt_service import FileEncryptService
+
+    all_keys, _ = FileEncryptService(ssh_service=None).generate_key_mappings()
+    payload = {
+        "gpu": {
+            all_keys["gpu_count"]: 1,
+            all_keys["gpu_details"]: [
+                {all_keys["gpu.name"]: "NVIDIA A10", all_keys["gpu.uuid"]: "GPU-abc123"}
+            ],
+        }
+    }
+    runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
+    ctx = context_factory(
+        services=build_services(ssh=DummySSHService(decrypted_data=payload, valid_payload=FERNET_TOKEN)),
+        config=build_context_config(machine_scrape_source="print('scrape')", obfuscation_keys=all_keys),
+        state=build_state(),
+        runner=runner,
+        encrypt_key="test-encrypt-key",
+    )
+
+    rows = await scrape_gpu_details(ctx, 120)
+
+    assert rows == [{"name": "NVIDIA A10 Tensor Core GPU", "uuid": "GPU-abc123"}]
