@@ -88,7 +88,8 @@ def live_digest(monkeypatch):
     served = {"digest": _IMAGE_DIGEST}
 
     async def fetch(image_ref):
-        return served["digest"]
+        value = served["digest"]
+        return value.pop(0) if isinstance(value, list) else value  # a list: one answer per lookup
 
     monkeypatch.setitem(CachedTemplateVerificationCheck.run.__globals__, "fetch_docker_hub_digest", fetch)
     return served
@@ -950,6 +951,61 @@ async def test_adjacent_cycles_agree_on_a_loaded_image_when_the_registry_cannot_
 
 
 _MISSING = (_result(exit_status=1), _result(exit_status=1))  # both inspects of a not-cached image
+_LOCAL_OLD = '["daturaai/torch@sha256:ccc"]'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_reads", [_MISSING, (_result(stdout=_LOCAL_OLD),)], ids=["missing", "older-image"]
+)
+async def test_a_pull_of_a_newer_push_completed_mid_check_is_judged_against_the_tag_resolved_again(
+    context_factory, live_digest, first_reads
+):
+    # The snapshot and the first registry answer say aaa; the tag then moves to bbb and the executor
+    # finishes pulling bbb before its record is read. The tag is resolved again, the image inspected
+    # again, and the node judged on bbb.
+    redis = _fake_redis_service()
+    await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
+    live_digest["digest"] = [_IMAGE_DIGEST, "sha256:bbb"] if len(first_reads) == 1 else ["sha256:bbb"]
+    doc = _prefetch_doc(**_ESTABLISHED, expected_digest="sha256:bbb")
+    ctx = context_factory(
+        services=build_services(backend=_backend(images=[_IMAGE]), redis=redis),
+        config=_config_with_digests({_IMAGE_REF: _IMAGE_DIGEST}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=_ssh_seq(*first_reads, _result(stdout=doc), _result(stdout=_LOCAL_MISMATCH)),
+    )
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.DIGEST_MATCH.reason
+    saw = result.event.what_we_saw
+    assert (saw["backend_digest"], saw["snapshot_digest"], saw["local_digest"]) == (
+        "sha256:bbb", _IMAGE_DIGEST, "sha256:bbb"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_attempt_at_the_snapshot_digest_keeps_the_snapshot_verdict_without_a_registry_answer(
+    context_factory, live_digest
+):
+    redis = _fake_redis_service()
+    await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
+    live_digest["digest"] = None
+    doc = _prefetch_doc(first_sweep_ok_at="2026-09-20T10:00:00Z")  # pull_failed at sha256:aaa
+    ctx = context_factory(
+        services=build_services(backend=_backend(images=[_IMAGE]), redis=redis),
+        config=_config_with_digests({_IMAGE_REF: _IMAGE_DIGEST}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=_ssh_seq(_result(stdout=_LOCAL_MISMATCH), _result(stdout=doc)),
+    )
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.DIGEST_MISMATCH.reason
+    assert "digest_unconfirmed" not in result.event.what_we_saw
+    assert _PULL_ERROR in result.event.remediation
 
 
 @pytest.mark.asyncio

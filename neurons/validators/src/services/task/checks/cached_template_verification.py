@@ -152,16 +152,27 @@ def _executor_attempted(state: dict | None, image_ref: str, digest: str | None) 
     return digest is None or record.get("expected_digest") == digest
 
 
+_PULL_DONE = ("pull_ok", "up_to_date")
+
+
+def _image_record(state: dict | None, image_ref: str) -> dict:
+    """The executor's record of this image, {} when its document has none."""
+    images = state.get("images") if isinstance(state, dict) else None
+    record = images.get(image_ref) if isinstance(images, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
 def _pull_completed(state: dict | None, image_ref: str, digest: str | None) -> bool:
     """Whether the executor's record shows a finished, successful pull of this image (and digest)."""
-    if not isinstance(state, dict) or not isinstance(state.get("images"), dict):
-        return False
-    record = state["images"].get(image_ref)
-    return (
-        isinstance(record, dict)
-        and record.get("last_outcome") in ("pull_ok", "up_to_date")
-        and (digest is None or record.get("expected_digest") == digest)
-    )
+    record = _image_record(state, image_ref)
+    return record.get("last_outcome") in _PULL_DONE and (digest is None or record.get("expected_digest") == digest)
+
+
+def _pull_failed(state: dict | None, image_ref: str, digest: str | None) -> bool:
+    """Whether the executor's record shows a finished attempt at this digest that did not pull it."""
+    record = _image_record(state, image_ref)
+    outcome = record.get("last_outcome")
+    return bool(digest) and record.get("expected_digest") == digest and outcome not in (*_PULL_DONE, "lock_held", None)
 
 
 def _verdict(cached: bool, digest_match: bool | None, backend_digest: str | None) -> Msg:
@@ -524,13 +535,17 @@ class CachedTemplateVerificationCheck:
             digest_match = local_digest == backend_digest
         snapshot_digest = None
         unconfirmed_digest = None
+        prefetch_state: dict | None = None
         if digest_match is False:
             # The snapshot is read once at cycle start; a node that pulled a newer push since then holds
             # the current content. A mismatch is judged only against what the tag serves now: with no
-            # answer it is unconfirmed, which fails open like every other uncertainty in this check.
+            # answer it is unconfirmed (fails open like every other uncertainty in this check), unless
+            # the executor's own record shows it tried the snapshot digest and failed.
             live_digest = await fetch_docker_hub_digest(image_ref)
             if not live_digest:
-                unconfirmed_digest, digest_match = backend_digest, None
+                prefetch_state = await self._read_prefetch_state(ctx)
+                if not _pull_failed(prefetch_state, image_ref, backend_digest):
+                    unconfirmed_digest, digest_match = backend_digest, None
             elif live_digest != backend_digest:
                 snapshot_digest, backend_digest = backend_digest, live_digest
                 digest_match = local_digest == backend_digest
@@ -569,9 +584,20 @@ class CachedTemplateVerificationCheck:
         # nodes add neither an SSH round trip nor log volume.
         remediation: str | None = None
         if should_fail:
-            prefetch_state = await self._read_prefetch_state(ctx)
+            if prefetch_state is None:
+                prefetch_state = await self._read_prefetch_state(ctx)
             what["prefetch_state"] = prefetch_state
-            if _pull_completed(prefetch_state, image_ref, backend_digest):
+            pulled = _image_record(prefetch_state, image_ref).get("expected_digest")
+            if backend_digest and pulled and pulled != backend_digest and _pull_completed(prefetch_state, image_ref, pulled):
+                # The record names a digest other than the one resolved above: resolve the tag again.
+                live_digest = await fetch_docker_hub_digest(image_ref)
+                if live_digest and live_digest != backend_digest:
+                    snapshot_digest, backend_digest = snapshot_digest or backend_digest, live_digest
+                    digest_match = local_digest == backend_digest if local_digest else None
+                    template = _verdict(cached, digest_match, backend_digest)
+                    should_fail = template in (Msg.NOT_CACHED, Msg.DIGEST_MISMATCH)
+                    what.update(backend_digest=backend_digest, digest_match=digest_match, snapshot_digest=snapshot_digest)
+            if should_fail and _pull_completed(prefetch_state, image_ref, backend_digest):
                 # The pull can finish between the inspect above and this read: judge what the node holds now.
                 try:
                     fresh = await ctx.ssh.run(inspect_cmd, check=False)
