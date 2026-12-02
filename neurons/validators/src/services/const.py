@@ -184,8 +184,10 @@ TEMPO = 360  # blocks per epoch (from subtensor)
 SECONDS_PER_BLOCK = 12  # seconds per block
 FIXED_RATIO = 0.50  # miners' share of subnet emission; converts USD pay to emission share
 
-# 0.0.4: the 0.0.3 amd64 image plus an arm64 one (DAH-5863), so the DinD sysbox probe runs on aarch64 hosts
-DOCKER_DIND_IMAGE = "daturaai/dind:0.0.4"
+DOCKER_DIND_IMAGE = "daturaai/dind:0.0.3"
+# DAH-5863: 0.0.3 is amd64 only. 0.0.4 holds the same amd64 image plus an arm64 one; only an aarch64 host takes it,
+# so x86 nodes keep the image they have cached and pull nothing new from Docker Hub
+DOCKER_DIND_IMAGE_AARCH64 = "daturaai/dind:0.0.4"
 
 LIB_NVIDIA_ML_DIGESTS = {
     "535.54.03": "49e63c42aa95bba6b9aa562ee57e496c:15a37892671187547b6dd21a07e8149315e529211dc30ca6ee8d8d089a338d53",
