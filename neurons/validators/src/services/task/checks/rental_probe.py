@@ -1112,6 +1112,9 @@ async def _held_unproven(ctx: Context) -> bool:
     revoked node whose GPU and driver have no listed image is judged without the probe, see RentalProbeCheck)."""
     standing = await _unproven_standing(ctx)
     if standing is _PASS_REVOKED:
+        # below the minimum driver no image is listed, but the provider can upgrade it: still held
+        if driver_below_minimum(_node_driver(ctx)):
+            return True
         return not (await _default_renter_image(ctx)).none_listed
     return standing is _NEVER_PASSED
 

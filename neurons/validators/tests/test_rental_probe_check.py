@@ -2116,6 +2116,22 @@ async def test_a_revoked_pass_with_no_image_listed_is_not_hidden_by_an_earlier_s
 
 
 @pytest.mark.asyncio
+async def test_a_revoked_pass_on_a_driver_below_the_minimum_stays_held_with_no_image_listed(monkeypatch):
+    """No image runs below the minimum driver, but the provider can upgrade it: that empty list does not release."""
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
+    redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx.state.specs["gpu"]["driver"] = "550.163.01"
+    ctx.services.backend.get_default_docker_image.return_value = []
+    with probe_settings():
+        assert await module._held_unproven(ctx) is True
+        result = await RentalProbeCheck().run(ctx)
+    assert result.event.reason_code == Msg.NOT_YET_PROVEN.reason
+    assert "below the network minimum" in result.event.what_we_saw["no_verdict_this_cycle"]
+    assert docker.create_calls == []
+
+
+@pytest.mark.asyncio
 async def test_one_empty_image_answer_does_not_release_a_revoked_node(monkeypatch):
     """Review of lio#2515: the backend also answers [] on its own failure, so a first [] (or one after an image was
     listed) keeps the revoked node held until the empty answer has stood for the confirm window."""
