@@ -7515,27 +7515,7 @@ class DockerService:
             # du of an empty directory is a few KB
             return expected_gb if int(used_kb) < _DPHN_CACHE_EMPTY_KB else 0
         if held_gb > expected_gb and volume_name.startswith(JOB_CACHE_VOLUME_PREFIX):
-            # a provider job writes its own cache, so it can outgrow the size it was afforded: mounted again it keeps
-            # growing until the disk is full. It starts again empty and is charged its whole size.
-            try:
-                removed = await ssh_client.run(DockerCommand.volume_remove_strict(volume_name))
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                removed = None
-            logger.info(
-                _m(
-                    "Job cache is over its size; removed to start again empty",
-                    extra=get_extra_info({
-                        **default_extra,
-                        "volume": volume_name,
-                        "held_gb": round(held_gb, 1),
-                        "removed": bool(removed and removed.exit_status == 0),
-                    }),
-                )
-            )
-            # one docker would not remove (a container still mounts it) is never granted, so never mounted
-            return expected_gb if removed is not None and removed.exit_status == 0 else math.inf
+            return await self._remove_oversized_job_cache(ssh_client, volume_name, held_gb, expected_gb, default_extra)
         if held_gb >= expected_gb * ENGY_CACHE_COMPLETE_SHARE:
             return 0
         logger.info(
@@ -7545,6 +7525,40 @@ class DockerService:
             )
         )
         return expected_gb - held_gb
+
+    async def _remove_oversized_job_cache(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        volume_name: str,
+        held_gb: float,
+        expected_gb: float,
+        default_extra: dict,
+    ) -> float:
+        """Remove a job cache that outgrew its size and return what the launch is charged: its whole size, or inf
+        (never mounted) when docker would not remove it.
+
+        A provider job writes its own cache, so it can outgrow the size it was afforded: mounted again it keeps
+        growing until the disk is full. It starts again empty and is charged its whole size.
+        """
+        try:
+            removed = await ssh_client.run(DockerCommand.volume_remove_strict(volume_name))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            removed = None
+        logger.info(
+            _m(
+                "Job cache is over its size; removed to start again empty",
+                extra=get_extra_info({
+                    **default_extra,
+                    "volume": volume_name,
+                    "held_gb": round(held_gb, 1),
+                    "removed": bool(removed and removed.exit_status == 0),
+                }),
+            )
+        )
+        # one docker would not remove (a container still mounts it) is never granted, so never mounted
+        return expected_gb if removed is not None and removed.exit_status == 0 else math.inf
 
     @staticmethod
     def _cache_volume_families(volume_names: list[str]) -> tuple[str, ...]:
