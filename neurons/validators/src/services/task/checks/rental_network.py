@@ -23,6 +23,8 @@ from dataclasses import replace
 
 from services.rental_docker_sdk import RENTAL_NETWORK_NAME, rental_network_isolated
 
+from core.config import settings
+
 from ..availability import ReachSource, ReachTarget
 from ..messages import RentalNetworkMessages as Msg
 from ..messages import render_message
@@ -91,20 +93,27 @@ class RentalNetworkCheck:
             what["held_from_last_read"] = True
             return self._unusable(ctx, what)
         if network is None or rental_network_isolated(network):
-            _LAST_READ_UNUSABLE[key] = False
-            try:
-                await ctx.services.redis.delete(key)
-            except Exception:
-                logger.warning("rental network refusal record not cleared", exc_info=True, extra=ctx.default_extra)
+            await self._record(ctx, key, unusable=False)
             what["present"] = network is not None
             return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
-        _LAST_READ_UNUSABLE[key] = True
-        try:
-            await ctx.services.redis.set(key, "1", ex=UNUSABLE_TTL_SECONDS)
-        except Exception:
-            logger.warning("rental network refusal not recorded", exc_info=True, extra=ctx.default_extra)
+        await self._record(ctx, key, unusable=True)
         what.update({"driver": network.get("Driver"), "options": network.get("Options") or {}})
         return self._unusable(ctx, what)
+
+    @staticmethod
+    async def _record(ctx: Context, key: str, unusable: bool) -> None:
+        # A dry run shares Redis and this process with the live validator, so it reads the record and writes none.
+        if settings.DRY_RUN:
+            return
+        _LAST_READ_UNUSABLE[key] = unusable
+        try:
+            if unusable:
+                await ctx.services.redis.set(key, "1", ex=UNUSABLE_TTL_SECONDS)
+            else:
+                await ctx.services.redis.delete(key)
+        except Exception:
+            message = "rental network refusal not recorded" if unusable else "rental network refusal record not cleared"
+            logger.warning(message, exc_info=True, extra=ctx.default_extra)
 
     def _unusable(self, ctx: Context, what: dict) -> CheckResult:
         what.update({"reach_source": str(ReachSource.VALIDATOR), "reach_target": str(ReachTarget.NODE)})

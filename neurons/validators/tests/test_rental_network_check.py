@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from services.rental_docker_sdk import RentalDockerOperationError, _require_icc_off
@@ -167,6 +167,28 @@ async def test_a_clean_read_ends_the_hold_even_when_its_record_was_not_deleted(c
     assert (await RentalNetworkCheck().run(_ctx(clean, services=services))).passed is True
 
     result = await RentalNetworkCheck().run(_ctx(_ssh(1, "", ""), services=services))
+
+    assert result.passed is True
+    assert result.event.reason_code == "RENTAL_NETWORK_NOT_READ"
+    assert "held_from_last_read" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_network", [REFUSED[0], ACCEPTED[0]])
+async def test_a_dry_run_cycle_leaves_no_refusal_record(dry_network):
+    """Stand 1201u (lio#2529 at 4f93190): a dry-run REFUSED read recorded the refusal and held the live node."""
+    services = build_services()
+    services.redis.set = AsyncMock()
+    services.redis.delete = AsyncMock()
+    with patch.object(rental_network.settings, "DRY_RUN", True):
+        dry = await RentalNetworkCheck().run(_ctx(_inspect(dry_network), services=services))
+    assert dry.passed is (dry_network is ACCEPTED[0])  # the dry run still reports what it read
+    assert rental_network._LAST_READ_UNUSABLE == {}
+    services.redis.set.assert_not_called()
+    services.redis.delete.assert_not_called()
+
+    with patch.object(rental_network.settings, "DRY_RUN", False):
+        result = await RentalNetworkCheck().run(_ctx(_ssh(1, "", ""), services=services))
 
     assert result.passed is True
     assert result.event.reason_code == "RENTAL_NETWORK_NOT_READ"
