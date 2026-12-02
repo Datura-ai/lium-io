@@ -152,6 +152,16 @@ class CapabilityCheck:
         )
 
     async def run(self, ctx: Context) -> CheckResult:
+        stopped: list[_FullCheckStop] = []
+        try:
+            return await self._run(ctx, stopped)
+        except asyncio.CancelledError:
+            # DAH-7279: the fillers are gone, so a cancel before the result must not lose the mark
+            if stopped and stopped[0].fillers:
+                await asyncio.shield(_set_full_check_pending(ctx, True))
+            raise
+
+    async def _run(self, ctx: Context, stopped: list[_FullCheckStop]) -> CheckResult:
         specs = ctx.state.specs
         if not specs:
             event = render_message(
@@ -165,15 +175,20 @@ class CapabilityCheck:
         stop = _FullCheckStop()
         if filler_container:
             seen, mismatches = await stored_gpu_model_verdict(ctx)
-            pending = False
+            pending = await _full_check_pending(ctx)
             if not seen:
                 stop = await _stop_filler_when_full_check_due(ctx)
             elif not mismatches:
-                pending = await _full_check_pending(ctx)
                 if pending or _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)):
                     stop = await _stop_filler_for_full_check(ctx)
+                    stopped.append(stop)
             if not stop.fillers:
-                if pending and allcards_enforced():
+                # DAH-7279: a stop that removed no filler counts as a missed precondition, as below
+                if not mismatches and allcards_enforced() and (
+                    pending or (stop.cards_free is False and await _count_precondition_miss(ctx))
+                ):
+                    if not pending:
+                        await _set_full_check_pending(ctx, True)
                     # DAH-7279
                     what = {"filler_container": filler_container, "full_check_pending": True}
                     event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
@@ -190,7 +205,9 @@ class CapabilityCheck:
                 # DAH-7279
                 if stop.due_card is None and (pending or await _count_precondition_miss(ctx)):
                     await _set_full_check_pending(ctx, True)
-                    waived = await self._lium_workload_result(ctx, what, stop.fillers)
+                    # every listed filler, not only the removed ones: a filler still running never waives
+                    listed_fillers = tuple(ctx.state.rented_data.get_filler_containers(ctx.executor.uuid))
+                    waived = await self._lium_workload_result(ctx, what, listed_fillers)
                     if waived is not None:
                         return waived
                     event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
@@ -741,8 +758,13 @@ async def _stop_filler_for_full_check(ctx: Context) -> _FullCheckStop:
     if not read_ok:
         return _FullCheckStop()
     fillers = ctx.state.rented_data.get_filler_containers(ctx.executor.uuid)
-    removed = tuple(await remove_lium_fillers(ctx, fillers))
-    cards_free = bool(removed) and set(removed) == set(fillers) and await _cards_free(ctx)
+    try:
+        removed = tuple(await remove_lium_fillers(ctx, fillers))
+        cards_free = bool(removed) and set(removed) == set(fillers) and await _cards_free(ctx)
+    except asyncio.CancelledError:
+        # DAH-7279: the removal may have landed; keep the mark so the next cycle runs the full check
+        await asyncio.shield(_set_full_check_pending(ctx, True))
+        raise
     return _FullCheckStop(removed, cards_free=cards_free)
 
 

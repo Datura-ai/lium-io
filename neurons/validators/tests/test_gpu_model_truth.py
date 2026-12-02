@@ -1,5 +1,6 @@
 """DAH-6241: a node whose card is not the model it reports earns nothing."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -710,6 +711,80 @@ async def test_dah7279_case_8(context_factory, monkeypatch, sample_never_due):
     assert result.passed is True
     assert service.budgets == []
     ctx.ssh.run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dah7279_review_2590_item_1(context_factory, monkeypatch):
+    """A filler that was listed but not removed never waives the busy-cards verdict."""
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
+    assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False  # pending set
+
+    async def remove_first(ctx, fillers):
+        return fillers[:1]
+
+    async def second_filler_live(ctx, ignore=()):
+        if "filler_two" in ignore:
+            return None
+        return capability._LiumWorkload(kind="filler", container_names=("filler_two",), snapshot=None)
+
+    monkeypatch.setattr(capability, "remove_lium_fillers", remove_first)
+    monkeypatch.setattr(capability, "lium_workload_live_now", second_filler_live)
+    ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
+    ctx = _lium_filler(ctx)
+    ctx.state.rented_data.all_filler_containers_by_executor = {"executor-123": ["filler_active", "filler_two"]}
+    result = await CapabilityCheck().run(ctx)
+    assert service.budgets == []
+    assert result.passed is False
+
+
+@pytest.mark.asyncio
+async def test_dah7279_review_2590_item_2(context_factory, monkeypatch):
+    """A stored pending mark is read on a node with no stored verdict too."""
+    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
+    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
+    redis = FakeRedis()
+    ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
+    ctx = _lium_filler(ctx)
+    await capability._set_full_check_pending(ctx, True)
+    result = await CapabilityCheck().run(ctx)
+    assert result.passed is False
+    assert result.event.what_we_saw["full_check_pending"] is True
+    assert service.budgets == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["removal", "after_removal"])
+async def test_dah7279_review_2590_item_3(context_factory, monkeypatch, where):
+    """A cancel between the filler removal and the result keeps the full-check mark."""
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(capability, "_cards_free" if where == "removal" else "has_standing_failure", cancelled)
+    ctx, _ = _filler_ctx(context_factory, redis, REAL_H100[1])
+    ctx = _lium_filler(ctx)
+    with pytest.raises(asyncio.CancelledError):
+        await CapabilityCheck().run(ctx)
+    assert await capability._full_check_pending(ctx) is True
+
+
+@pytest.mark.asyncio
+async def test_dah7279_review_2590_item_4(context_factory, monkeypatch):
+    """A stop that removes no filler counts toward the precondition limit, then fails the node."""
+    redis = await _judged_filler_node(context_factory, monkeypatch)
+
+    async def none_removed(ctx, fillers):
+        return []
+
+    monkeypatch.setattr(capability, "remove_lium_fillers", none_removed)
+    passed = []
+    for _ in range(capability.GPU_MODEL_PRECONDITION_MISS_LIMIT):
+        ctx, _ = _filler_ctx(context_factory, redis, REAL_H100[1])
+        passed.append((await CapabilityCheck().run(_lium_filler(ctx))).passed)
+    assert passed == [True] * (capability.GPU_MODEL_PRECONDITION_MISS_LIMIT - 1) + [False]
+    assert await capability._full_check_pending(ctx) is True
 
 
 @pytest.mark.asyncio
