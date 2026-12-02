@@ -1,7 +1,7 @@
 name: "CD: s3fs volume plugin"
 
 # Builds neurons/validators/s3fs_volume_plugin and pushes it as the Docker plugin
-# daturaai/compute-subnet-validator:s3fs-volume-plugin, the plugin the validator installs for every Volume
+# daturaai/compute-subnet-validator:s3fs-volume-plugin-<build>, the plugin the validator installs for every Volume
 # (S3FS_PLUGIN_IMAGE). A tag of the validator repository, because the lium-io-publish OIDC ruleset already covers
 # it. Published from main when its inputs change. The published mochoa/s3fs-volume-plugin carries s3fs 1.86, whose
 # retries go out unsigned, so a rental's reads fail after a network blip (s3fs_volume_plugin/Dockerfile).
@@ -13,16 +13,31 @@ on:
     paths:
       - neurons/validators/s3fs_volume_plugin/**
       - .github/workflows/s3fs_volume_plugin.yml
+  # a pull request builds the image only: the s3fs stage compiles the patched s3fs and runs its part-size test
+  pull_request:
+    paths:
+      - neurons/validators/s3fs_volume_plugin/**
+      - .github/workflows/s3fs_volume_plugin.yml
 
 permissions:
   contents: read
 
 concurrency:
-  group: s3fs-volume-plugin
+  group: s3fs-volume-plugin-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build the plugin's root filesystem (compiles and tests the patched s3fs)
+        run: docker build -t s3fs-volume-plugin-rootfs neurons/validators/s3fs_volume_plugin
+
   publish:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment: dockerhub-push
     timeout-minutes: 30
@@ -30,7 +45,9 @@ jobs:
       contents: read
       id-token: write
     env:
-      PLUGIN: daturaai/compute-subnet-validator:s3fs-volume-plugin
+      # a new build gets a new tag: hosts replace an installed instance only when its reference differs
+      # (docker_service.py _s3fs_plugin_is_current), and S3FS_PLUGIN_IMAGE there names this same tag
+      PLUGIN: daturaai/compute-subnet-validator:s3fs-volume-plugin-1.95-growing-parts
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
