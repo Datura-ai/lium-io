@@ -152,6 +152,30 @@ def _executor_attempted(state: dict | None, image_ref: str, digest: str | None) 
     return digest is None or record.get("expected_digest") == digest
 
 
+def _pull_completed(state: dict | None, image_ref: str, digest: str | None) -> bool:
+    """Whether the executor's record shows a finished, successful pull of this image (and digest)."""
+    if not isinstance(state, dict) or not isinstance(state.get("images"), dict):
+        return False
+    record = state["images"].get(image_ref)
+    return (
+        isinstance(record, dict)
+        and record.get("last_outcome") in ("pull_ok", "up_to_date")
+        and (digest is None or record.get("expected_digest") == digest)
+    )
+
+
+def _verdict(cached: bool, digest_match: bool | None, backend_digest: str | None) -> Msg:
+    """The one event template for what the inspect showed; the digest refines the cached axis."""
+    if not cached:
+        return Msg.NOT_CACHED
+    if digest_match is True:
+        return Msg.DIGEST_MATCH
+    if digest_match is False:
+        return Msg.DIGEST_MISMATCH
+    # Cached with a backend digest but an unreadable local RepoDigest, or no digest to compare to.
+    return Msg.DIGEST_SKIPPED if backend_digest else Msg.CACHED
+
+
 def _first_sweep_completed(state: dict | None) -> bool | None:
     """Whether the executor's prefetch loop has finished a sweep; None when its document can't say.
 
@@ -507,20 +531,9 @@ class CachedTemplateVerificationCheck:
                 snapshot_digest, backend_digest = backend_digest, live_digest
                 digest_match = local_digest == backend_digest
 
-        # One CheckResult event: surface the most specific signal. The digest message refines
-        # the cached axis; recommended_image_cached is still published independently below.
-        if not cached:
-            template = Msg.NOT_CACHED
-        elif digest_match is True:
-            template = Msg.DIGEST_MATCH
-        elif digest_match is False:
-            template = Msg.DIGEST_MISMATCH
-        elif backend_digest:
-            # Cached, a backend digest exists, but the local RepoDigest was unreadable/unmatched.
-            template = Msg.DIGEST_SKIPPED
-        else:
-            # Cached, but the backend published no digest to compare against.
-            template = Msg.CACHED
+        # One CheckResult event: surface the most specific signal; recommended_image_cached is still
+        # published independently below.
+        template = _verdict(cached, digest_match, backend_digest)
 
         # DAH-2265: the two "bad" signals — image not pre-pulled (NOT_CACHED) or stale content
         # under an unchanged tag (DIGEST_MISMATCH) — fail verification early, so the executor
@@ -552,12 +565,28 @@ class CachedTemplateVerificationCheck:
         if should_fail:
             prefetch_state = await self._read_prefetch_state(ctx)
             what["prefetch_state"] = prefetch_state
+            if _pull_completed(prefetch_state, image_ref, backend_digest):
+                # The pull can finish between the inspect above and this read: judge what the node holds now.
+                try:
+                    fresh = await ctx.ssh.run(inspect_cmd, check=False)
+                except Exception:
+                    fresh = None  # the first inspect stands
+                if fresh is not None and fresh.exit_status == 0:
+                    what["inspect_before_pull"] = {"cached": cached, "local_digest": local_digest}
+                    cached = True
+                    local_digest = _repo_digest(getattr(fresh, "stdout", None), docker_image)
+                    digest_match = (
+                        local_digest == backend_digest if backend_digest and local_digest else None
+                    )
+                    template = _verdict(cached, digest_match, backend_digest)
+                    should_fail = template in (Msg.NOT_CACHED, Msg.DIGEST_MISMATCH)
+                    what.update(cached=cached, local_digest=local_digest, digest_match=digest_match)
             if template == Msg.NOT_CACHED and await self._apply_fresh_node_grace(
                 ctx, prefetch_state, what
             ):
                 template = Msg.PENDING
                 should_fail = False
-            elif await self._apply_update_grace(
+            elif should_fail and await self._apply_update_grace(
                 ctx, image_ref, backend_digest, prefetch_state, what
             ):
                 template = Msg.UPDATE_PENDING

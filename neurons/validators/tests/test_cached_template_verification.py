@@ -922,6 +922,57 @@ async def test_a_stale_node_is_still_judged_when_the_registry_confirms_or_cannot
     assert "snapshot_digest" not in result.event.what_we_saw
 
 
+_MISSING = (_result(exit_status=1), _result(exit_status=1))  # both inspects of a not-cached image
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_reads", [_MISSING, (_result(stdout=_LOCAL_MISMATCH),)], ids=["missing", "mismatch"])
+async def test_a_pull_that_completes_between_the_inspect_and_the_prefetch_read_is_judged_on_the_fresh_image(
+    context_factory, first_reads
+):
+    # The inspect sees the old (or no) image, the executor then finishes its pull of the digest this
+    # validator expects, and its record says so: the verdict comes from the image the node holds now.
+    redis = _fake_redis_service()
+    await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
+    doc = _prefetch_doc(**_ESTABLISHED)  # up_to_date at sha256:aaa
+    ctx = context_factory(
+        services=build_services(backend=_backend(images=[_IMAGE]), redis=redis),
+        config=_config_with_digests({_IMAGE_REF: _IMAGE_DIGEST}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=_ssh_seq(*first_reads, _result(stdout=doc), _result(stdout=_LOCAL_MATCH)),
+    )
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.DIGEST_MATCH.reason
+    saw = result.event.what_we_saw
+    assert (saw["cached"], saw["digest_match"], saw["local_digest"]) == (True, True, _IMAGE_DIGEST)
+    assert saw["inspect_before_pull"]["cached"] is (len(first_reads) == 1)
+    assert result.updates["state"].recommended_image_digest_match is True
+
+
+@pytest.mark.asyncio
+async def test_a_completed_pull_does_not_pass_a_node_still_holding_the_old_image(context_factory):
+    redis = _fake_redis_service()
+    await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
+    ctx = context_factory(
+        services=build_services(backend=_backend(images=[_IMAGE]), redis=redis),
+        config=_config_with_digests({_IMAGE_REF: _IMAGE_DIGEST}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=_ssh_seq(
+            _result(stdout=_LOCAL_MISMATCH),
+            _result(stdout=_prefetch_doc(**_ESTABLISHED)),
+            _result(stdout=_LOCAL_MISMATCH),
+        ),
+    )
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.DIGEST_MISMATCH.reason
+
+
 @pytest.mark.asyncio
 async def test_update_window_is_kept_from_the_first_judgement(context_factory, monkeypatch):
     redis = _fake_redis_service()
