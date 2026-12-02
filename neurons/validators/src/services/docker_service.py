@@ -1489,62 +1489,26 @@ _WRITABLE_LAYERS_COMMAND = (
 
 
 def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str) -> int:
-    """What the node's other containers may still write into their writable layers: each one's size cap
-    less what it wrote. Their preallocated volumes already took their disk; their sparse inner-Docker volumes
-    are `_neighbours_inner_docker_volumes`. Raises ValueError on a line it cannot read."""
+    """What the node's other containers may still write: each one's layer cap less what it wrote, plus, for a Sysbox
+    pod, its whole sparse inner-Docker volume (sized as its layer cap, the other half of its storage allowance; counted
+    in full, so a partly written one is over-kept). Their preallocated volumes already took their disk. Raises
+    ValueError on a line it cannot read and on a rental container with no layer cap (its writes are unbounded)."""
     total = 0
     for line in inspect_stdout.splitlines():
         if not line.strip():
             continue
-        name, cap, written = line.split(" ")[:3]
-        if name.lstrip("/") == container_name or not cap:
-            continue  # the pod's own cap is in its reserve; no cap: Docker cannot bound that layer either
+        name, cap, written, *inner_docker = line.split(" ")
+        name = name.lstrip("/")
+        if name == container_name:
+            continue  # the pod's own cap is in its reserve
+        if not cap:
+            if name.startswith((POD_CONTAINER_PREFIX, FILLER_CONTAINER_PREFIX)):
+                raise ValueError(f"no storage size on {name}")
+            continue  # not a rental (the executor, a helper): no grant to keep free
         cap_bytes = _parse_volume_size_to_bytes(cap)
         if cap_bytes is None:
             raise ValueError(f"unreadable storage size {cap!r} on {name}")
-        total += max(cap_bytes - int(written or 0), 0)
-    return total
-
-
-def _neighbours_inner_docker_volumes(inspect_stdout: str, container_name: str) -> list[str]:
-    """The sparse inner-Docker volumes of the node's other containers (`_WRITABLE_LAYERS_COMMAND`'s 4th field). A
-    Sysbox pod gets one on a split node as on a full one; it takes host disk only as the pod writes into it."""
-    volumes = []
-    for line in inspect_stdout.splitlines():
-        fields = line.split(" ")
-        if len(fields) >= 4 and fields[3] and fields[0].lstrip("/") != container_name:
-            volumes.append(fields[3])
-    return volumes
-
-
-def _unwritten_volumes_bytes(df_stdout: str, count: int) -> int:
-    """Size less used of the `count` volumes a helper `df -Pk /d/0 /d/1 ...` printed. Raises ValueError unless
-    every volume has its row."""
-    rows = [line.split() for line in df_stdout.splitlines()[1:] if line.strip()]
-    if [row[-1] for row in rows] != [f"/d/{index}" for index in range(count)]:
-        raise ValueError(f"df printed {len(rows)} rows for {count} volumes")
-    return sum(max(int(row[1]) - int(row[2]), 0) * 1024 for row in rows)
-
-
-async def _neighbours_unwritten_grants_bytes(ssh_client: asyncssh.SSHClientConnection, container_name: str) -> int:
-    """Every allowance the node's other containers were granted and have not written yet: their writable layers
-    and their sparse inner-Docker volumes. The volumes are measured in one helper container (the SSH session lands
-    inside the executor container, where a volume's host path does not exist). Raises when it cannot read them."""
-    layers = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=120)
-    stdout = str(layers.stdout or "")
-    total = _neighbours_unwritten_bytes(stdout, container_name)
-    volumes = _neighbours_inner_docker_volumes(stdout, container_name)
-    if volumes:
-        # its own name per run: a cache sweep on the same node may run meanwhile under CACHE_SWEEP_CONTAINER_NAME
-        helper = f"{CACHE_SWEEP_CONTAINER_NAME}_grants_{secrets.token_hex(4)}"
-        mounts = " ".join(f"-v {shlex.quote(name)}:/d/{index}:ro" for index, name in enumerate(volumes))
-        paths = " ".join(f"/d/{index}" for index in range(len(volumes)))
-        result = await ssh_client.run(
-            f"timeout 60 /usr/bin/docker run --rm --name {helper} {mounts} {ALPINE_HELPER_IMAGE} df -Pk {paths}; "
-            f"/usr/bin/docker rm -f {helper} >/dev/null 2>&1",
-            timeout=120,
-        )
-        total += _unwritten_volumes_bytes(str(result.stdout or ""), len(volumes))
+        total += max(cap_bytes - int(written or 0), 0) + (cap_bytes if any(inner_docker) else 0)
     return total
 
 
@@ -1557,9 +1521,8 @@ async def _flatten_sizing_budget(
     if copy is None:
         return None
     try:
-        return copy + await _neighbours_unwritten_grants_bytes(ssh_client, container_name)
-    except asyncio.CancelledError:
-        raise
+        layers = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=120)
+        return copy + _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name)
     except Exception:  # the copy alone: the flatten's own disk check still guards
         return copy
 
@@ -4780,7 +4743,8 @@ class DockerService:
             if beside_other_create is not None and beside_other_create():
                 # its grant is not on the node yet, so the copy cannot keep it free
                 raise ImageFlattenNoDisk(FLATTEN_NO_DISK_RENTER_SENTENCE)
-            reserved_bytes += await _neighbours_unwritten_grants_bytes(ssh_client, container_name)
+            layers = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=120)
+            reserved_bytes += _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name)
             flat_image = await flatten_image_on_host(
                 ssh_client, image, lease=lease, reserved_bytes=reserved_bytes, sized_mark=sized_mark.strip()
             )

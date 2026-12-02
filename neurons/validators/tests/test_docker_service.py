@@ -12469,6 +12469,11 @@ def _flatten_on_disk(avail_bytes, image_bytes):
         # a split pod's volume is preallocated: only the layers are kept free
         (13, 26, 0.5, 60, "/pod_a 13g 0\n/pod_x 13g 0\n", False, "flattened"),
         (None, 26, 0.5, 1000, "/pod_x  0\n", False, "sysbox_error"),  # no layer quota: the layer is unbounded
+        # a Sysbox neighbour's sparse inner-Docker volume (the 4th field) is kept free in full, as its layer cap
+        (13, 26, 0.5, 72, "/pod_a 13g 0 innervol\n/pod_x 13g 0 \n", False, "no_disk"),
+        (13, 26, 0.5, 73, "/pod_a 13g 0 innervol\n/pod_x 13g 0 \n", False, "flattened"),
+        # a neighbour rental with no layer cap can write without bound: no flatten beside it
+        (13, 26, 0.5, 1000, "/pod_a  0\n/pod_x 13g 0\n", False, "sysbox_error"),
         (13, 26, 0.5, 1000, "/pod_x 13g 0\n", True, "no_disk"),  # a sibling create still sizing
         (13, 26, None, 100, "/pod_x 13g 0\n", False, "sysbox_error"),  # legacy contract: split unknown
         # full node: own layer + sparse volume; 24 + 10 + 26 + 53 = 113
@@ -12484,6 +12489,9 @@ def _flatten_on_disk(avail_bytes, image_bytes):
         "review_split",
         "split_fits",
         "split_no_quota",
+        "neighbour_inner_docker_short",
+        "neighbour_inner_docker_fits",
+        "neighbour_no_quota",
         "split_in_flight",
         "legacy",
         "full_node_fits",
@@ -12616,66 +12624,6 @@ async def test_fresh_sizing_leaves_the_flatten_room_for_what_the_create_writes_b
     assert client.events[-1] == "run lium-flattened:abc"
 
 
-_INNER_DOCKER_VOLUME = "a" * 64
-
-
-def _node_with_inner_docker_ssh(layers, df_rows):
-    """A node whose `docker inspect --size` prints `layers` (lines of name, cap, written, /var/lib/docker volume;
-    a command that does not ask for the mount gets the first three) and whose helper `df -Pk` prints `df_rows`."""
-
-    async def run(command, **_kwargs):
-        if "inspect --size" in command:
-            if ".Mounts" not in command:
-                layers_out = "".join(" ".join(line.split(" ")[:3]) + "\n" for line in layers.splitlines())
-                return Mock(stdout=layers_out, exit_status=0)
-            return Mock(stdout=layers, exit_status=0)
-        if "df -Pk" in command:
-            header = "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
-            return Mock(stdout=header + df_rows, exit_status=0)
-        return Mock(stdout="", exit_status=0)
-
-    return Mock(run=AsyncMock(side_effect=run))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "df_rows, outcome",
-    [
-        # the split_fits node (24 + 10 + 13 + 13 = 60 of 60 free), but pod_a also holds a sparse 13 GiB inner-Docker
-        # volume that has written 1 GiB: its 12 GiB still to come must stay free, so the copy is refused
-        (f"/dev/loop3 {13 * 1024**2} {1024**2} 0 8% /d/0\n", "no_disk"),
-        (f"/dev/loop3 {13 * 1024**2} {13 * 1024**2} 0 100% /d/0\n", "flattened"),  # the volume is full
-        ("", "sysbox_error"),  # unreadable: the flatten cannot keep the volume free, so it does not run
-    ],
-    ids=["unwritten", "full", "unreadable"],
-)
-async def test_the_flatten_keeps_a_neighbours_inner_docker_volume_free(docker_service, df_rows, outcome):
-    client = _SysboxFailingRentalClient({"sglang"})
-    flatten = _flatten_on_disk(60 * _GIB, 24 * _GIB)
-    create = _create_with_flatten(
-        docker_service,
-        client,
-        flatten,
-        reserved_bytes=docker_service_module._flatten_reserved_bytes(13, 26, 0.5),
-        ssh=_node_with_inner_docker_ssh(f"/pod_a 13g 0 {_INNER_DOCKER_VOLUME}\n/pod_x 13g 0 \n", df_rows),
-    )
-    if outcome == "flattened":
-        assert await create == "cid"
-        return
-    with pytest.raises(ImageFlattenNoDisk if outcome == "no_disk" else Exception):
-        await create
-    assert client.events == ["run sglang"]
-
-
-@pytest.mark.asyncio
-async def test_flatten_sizing_budget_adds_a_neighbours_unwritten_inner_docker_volume():
-    ssh = _node_with_inner_docker_ssh(
-        f"/pod_old 5g 0 {_INNER_DOCKER_VOLUME}\n", f"/dev/loop3 {13 * 1024**2} {1024**2} 0 8% /d/0\n"
-    )
-    with patch.object(docker_service_module, "flatten_copy_bytes", AsyncMock(return_value=_COPY)):
-        assert await docker_service_module._flatten_sizing_budget(ssh, "sglang", "pod_x") == _COPY + 17 * _GIB
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "copy, layers, expected",
@@ -12684,9 +12632,10 @@ async def test_flatten_sizing_budget_adds_a_neighbours_unwritten_inner_docker_vo
         (_COPY, "", _COPY),
         # the flatten's check keeps a neighbour's unwritten layer free: the sizing budgets it too
         (_COPY, "/pod_old 5g 1073741824\n/filler 2g 0\n", _COPY + 6 * _GIB),
+        (_COPY, "/pod_old 5g 1073741824 innervol\n", _COPY + 9 * _GIB),  # + its inner-Docker volume in full
         (_COPY, "garbled", _COPY),  # unreadable: the copy alone, the flatten's own check still guards
     ],
-    ids=["no_copy", "no_neighbours", "neighbours", "unreadable"],
+    ids=["no_copy", "no_neighbours", "neighbours", "inner_docker", "unreadable"],
 )
 async def test_flatten_sizing_budget_adds_the_neighbours_unwritten_layers(copy, layers, expected):
     ssh = _node_ssh(layers)
