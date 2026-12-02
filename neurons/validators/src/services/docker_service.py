@@ -4061,12 +4061,21 @@ def _resolve_model_cache_targets(
     hf_home: str = "",
     hf_hub_cache: str = "",
     hf_xet_cache: str = "",
+    hf_token_path: str = "",
+    protect_credentials: bool = True,
 ) -> list[tuple[str, str]]:
-    """(path the tool writes to, cache subdirectory) pairs that sit inside plaintext_path."""
+    """(path the tool writes to, cache subdirectory) pairs that sit inside plaintext_path.
+
+    HF_HOME and the Hugging Face token path are never linked: the token must stay encrypted.
+    """
     if not home.startswith("/"):
         return []
     ollama_models = ollama_models or posixpath.join(home, ".ollama/models")
     hf_home = hf_home or posixpath.join(home, ".cache/huggingface")
+    protected: tuple[str, ...] = ()
+    if protect_credentials and hf_home.startswith("/"):
+        token_path = hf_token_path if hf_token_path.startswith("/") else posixpath.join(hf_home, "token")
+        protected = (posixpath.normpath(hf_home), posixpath.normpath(token_path))
     candidates = (
         ("ollama-blobs", posixpath.join(ollama_models, "blobs")),
         ("hf-hub", hf_hub_cache or posixpath.join(hf_home, "hub")),
@@ -4078,6 +4087,8 @@ def _resolve_model_cache_targets(
         if not _is_under_plaintext(path, plaintext_path):
             continue
         normalized = posixpath.normpath(path)
+        if any(normalized == path_ or _is_under_plaintext(path_, normalized) for path_ in protected):
+            continue
         if normalized in seen:
             continue
         seen.add(normalized)
@@ -8246,7 +8257,7 @@ class DockerService:
         env_probe = (
             '[ -r /etc/environment ] && . /etc/environment 2>/dev/null; '
             'printf "%s\\n" "${HOME-}" "${OLLAMA_MODELS-}" "${HF_HOME-}" '
-            '"${HF_HUB_CACHE-}" "${HF_XET_CACHE-}"'
+            '"${HF_HUB_CACHE-}" "${HF_XET_CACHE-}" "${HF_TOKEN_PATH-}"'
         )
         env_result = await ssh_client.run(
             f"/usr/bin/docker exec -u {user_q} {container_q} sh -c {shlex.quote(env_probe)}",
@@ -8256,7 +8267,7 @@ class DockerService:
         if env_result.exit_status != 0:
             return None
         lines = (env_result.stdout or "").splitlines()
-        while len(lines) < 5:
+        while len(lines) < 6:
             lines.append("")
         return (
             lines[0].strip(),
@@ -8264,6 +8275,7 @@ class DockerService:
             lines[2].strip(),
             lines[3].strip(),
             lines[4].strip(),
+            lines[5].strip(),
         )
 
     async def _setup_model_cache_passthrough(
@@ -8302,7 +8314,7 @@ class DockerService:
                     )
                 )
                 return
-            home, ollama_models, hf_home, hf_hub_cache, hf_xet_cache = paths
+            home, ollama_models, hf_home, hf_hub_cache, hf_xet_cache, hf_token_path = paths
             if not home:
                 if image_user in ("", "0", "root", "0:0", "root:root"):
                     home = "/root"
@@ -8321,6 +8333,7 @@ class DockerService:
                 hf_home=hf_home,
                 hf_hub_cache=hf_hub_cache,
                 hf_xet_cache=hf_xet_cache,
+                hf_token_path=hf_token_path,
             )
             if not targets:
                 logger.info(
@@ -8460,12 +8473,13 @@ class DockerService:
             )
             if paths is None:
                 return
-            home, ollama_models, hf_home, hf_hub_cache, hf_xet_cache = paths
+            home, ollama_models, hf_home, hf_hub_cache, hf_xet_cache, _ = paths
             if not home:
                 if image_user in ("", "0", "root", "0:0", "root:root"):
                     home = "/root"
                 else:
                     return
+            # an unsafe link is exactly the one to delete, so cleanup ignores the credential guard
             targets = _resolve_model_cache_targets(
                 plaintext_path,
                 home=home,
@@ -8473,6 +8487,7 @@ class DockerService:
                 hf_home=hf_home,
                 hf_hub_cache=hf_hub_cache,
                 hf_xet_cache=hf_xet_cache,
+                protect_credentials=False,
             )
             if not targets:
                 return

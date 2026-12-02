@@ -11516,6 +11516,56 @@ def test_model_cache_targets_reject_relative_and_escaping_paths():
     ) == []
 
 
+def test_model_cache_targets_never_link_the_hf_home_or_its_token():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        hf_home="/root/.cache/huggingface",
+        hf_hub_cache="/root/.cache/huggingface",
+    ) == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+        ("/root/.cache/huggingface/xet", "hf-xet"),
+    ]
+
+
+def test_model_cache_targets_skip_a_parent_holding_the_hf_home_and_token():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        hf_home="/root/data/hf",
+        hf_hub_cache="/root/data",
+        hf_token_path="/root/data/hf/token",
+    ) == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+        ("/root/data/hf/xet", "hf-xet"),
+    ]
+
+
+def test_model_cache_targets_skip_a_cache_holding_a_custom_token_path():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        hf_hub_cache="/root/.cache/huggingface/hub",
+        hf_token_path="/root/.cache/huggingface/hub/token",
+    ) == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+        ("/root/.cache/huggingface/xet", "hf-xet"),
+    ]
+
+
+def test_model_cache_targets_cleanup_can_ignore_the_credential_guard():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        hf_hub_cache="/root/.cache/huggingface",
+        protect_credentials=False,
+    ) == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+        ("/root/.cache/huggingface", "hf-hub"),
+        ("/root/.cache/huggingface/xet", "hf-xet"),
+    ]
+
+
 def test_model_cache_passthrough_links_new_and_empty_paths_and_skips_non_empty(tmp_path):
     plaintext = tmp_path / "root"
     cipher = tmp_path / "cipher"
@@ -11595,7 +11645,7 @@ async def test_setup_model_cache_passthrough_uses_the_image_users_paths(docker_s
     ssh_client = AsyncMock()
     ssh_client.run = AsyncMock(
         side_effect=[
-            _make_ssh_command_result(stdout="/root\n\n\n\n\n"),
+            _make_ssh_command_result(stdout="/root\n\n\n\n\n\n"),
             _make_ssh_command_result(
                 stdout=(
                     "created /root/.ollama/models/blobs\n"
@@ -11618,6 +11668,7 @@ async def test_setup_model_cache_passthrough_uses_the_image_users_paths(docker_s
     commands = [call.args[0] for call in ssh_client.run.await_args_list]
     assert len(commands) == 2
     assert "printf" in commands[0]
+    assert "HF_TOKEN_PATH" in commands[0]
     assert "link_cache" in commands[1]
     assert "/root/.ollama/models/blobs" in commands[1]
     assert "/root/.cache/huggingface/hub" in commands[1]
@@ -11626,6 +11677,40 @@ async def test_setup_model_cache_passthrough_uses_the_image_users_paths(docker_s
         call.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
         for call in ssh_client.run.await_args_list
     )
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_never_links_the_hf_home(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        side_effect=[
+            _make_ssh_command_result(
+                stdout=(
+                    "/root\n"
+                    "/root/.ollama/models\n"
+                    "/root/.cache/huggingface\n"
+                    "/root/.cache/huggingface\n"
+                    "/root/.cache/huggingface/xet\n"
+                    "/root/.cache/huggingface/token\n"
+                )
+            ),
+            _make_ssh_command_result(stdout="created /root/.ollama/models/blobs\n"),
+        ]
+    )
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        image_user="root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    script = ssh_client.run.await_args_list[1].args[0]
+    assert "link_cache /root/.ollama/models/blobs /lium-cipher/" in script
+    assert "link_cache /root/.cache/huggingface/xet /lium-cipher/" in script
+    assert "link_cache /root/.cache/huggingface /lium-cipher/" not in script
 
 
 @pytest.mark.asyncio
