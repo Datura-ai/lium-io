@@ -1097,8 +1097,9 @@ def _pack_size_bytes(environment: Mapping[str, str]) -> int:
 def upload_failure_diagnostic(
     endpoint: str, elapsed_seconds: float, bytes_done: int, pack_size_bytes: int, connect_timeout: float = 5.0
 ) -> str:
-    """Diagnostic only (zero-pack node 8775059d): which address families reach the repository endpoint from
-    here, plus the failed attempt's pack size, bytes sent and elapsed time. Never the host, address or creds."""
+    """Diagnostic only, for uploads that time out on every data pack: which address families reach the repository
+    endpoint from here, plus the failed attempt's pack size, bytes processed and elapsed time. Never the host,
+    address or creds."""
     parts = urlsplit(endpoint if "//" in endpoint else f"//{endpoint}")
     reach: dict[str, str] = {}
     try:
