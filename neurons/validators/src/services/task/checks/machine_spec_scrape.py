@@ -7,7 +7,7 @@ import re
 import shlex
 from collections.abc import Iterator
 from dataclasses import dataclass, fields, replace
-from typing import Any, Literal
+from typing import Any
 
 from services import executor_payload
 from services.file_encrypt_service import ORIGINAL_KEYS
@@ -34,17 +34,6 @@ from .rented_gpu_drop import RentedGpuDropCheck, missing_gpus_under_reset
 
 logger = logging.getLogger(__name__)
 
-# How long a failed stdin attempt may have taken and still be worth retrying with the binary.
-# Above a full scrape (~15 s on a real box, plus up to ~90 s for the vloopback mount test and its
-# cleanup, so a payload that will not decrypt is only knowable around then), below the point where
-# the retry stops fitting: 120 s here + 300 s upload + 300 s scrape = 720 s against the 780 s
-# per-executor timeout. The upload gets one attempt for exactly that reason.
-
-# Specs mode reads liumd first, then falls back to the Python scrape when liumd cannot produce a
-# usable document. The read is capped so the fallback still fits inside the machine-scrape timeout.
-LIUMD_SPECS_READ_TIMEOUT_SECONDS = 180
-LIUMD_SPECS_FALLBACK_RESERVE_SECONDS = 90
-LIUMD_SPECS_MIN_READ_SECONDS = 5.0
 # reasons a container's own read cannot settle: the card list, or a card source it could not see
 _KERNEL_VIEW_REASONS = frozenset(
     {"nvidia_module_missing", "proc_driver_missing", "proc_source_missing", "nvml_source_missing"}
@@ -299,39 +288,6 @@ async def _report_rented_gpu_loss(
         return []
 
 
-@dataclass(frozen=True)
-class StdinAttempt:
-    """Why the stdin delivery failed, carried into the event of the binary retry.
-
-    The retry discards the stdin attempt's own event, and a run that exited 0 with an unreadable
-    payload says nothing in ``exit_code`` or ``stderr`` — so the reason travels with it.
-    """
-
-    reason: str
-    command_id: str | None = None
-    exit_code: int | None = None
-    duration_ms: int | None = None
-    stderr_tail: str | None = None
-    exception: str | None = None
-    stdout_head: str | None = None
-
-    @classmethod
-    def from_failed_result(cls, result: CheckResult) -> StdinAttempt:
-        what_we_saw = result.event.what_we_saw
-        carried = {field.name for field in fields(cls)} - {"reason"}
-        return cls(
-            reason=result.event.reason_code,
-            **{name: what_we_saw.get(name) for name in carried},
-        )
-
-    def as_event_field(self) -> dict[str, Any]:
-        return {
-            field.name: getattr(self, field.name)
-            for field in fields(self)
-            if getattr(self, field.name) is not None
-        }
-
-
 def _interconnect_summary(specs: dict[str, Any]) -> dict[str, Any] | None:
     # what the scrape said about GPU-to-GPU wiring, minus the matrix (it is in specs for the backend)
     interconnect = specs.get("interconnect")
@@ -429,18 +385,12 @@ class MachineSpecScrapeCheck:
         task = start_liumd_facts(ctx)
         if task is None:
             return self._fail_liumd(ctx, None, "no early liumd read")
-        budget = max(
-            LIUMD_SPECS_MIN_READ_SECONDS,
-            min(
-                float(timeout) - LIUMD_SPECS_FALLBACK_RESERVE_SECONDS,
-                LIUMD_SPECS_READ_TIMEOUT_SECONDS,
-            ),
-        )
+        budget = float(timeout)
         try:
             answer = await asyncio.wait_for(task, timeout=budget)
         except TimeoutError:
             return self._fail_liumd(ctx, None, "liumd read timed out", reason="timeout")
-        except Exception as exc:  # a shadow bug must not fail the scrape
+        except Exception as exc:  # an internal read bug must fail the scrape, not escape the check
             return self._fail_liumd(
                 ctx, None, f"{type(exc).__name__}: {exc}"[:300], reason="error"
             )
@@ -483,7 +433,7 @@ class MachineSpecScrapeCheck:
                     ctx, specs, gpu_details=_normalize_gpu_details(raw_gpu_details)
                 )
             return self._fail_gpu_identity(ctx, identity, answer, extra_events=lost_events)
-        return self._result_from_specs(ctx, specs, delivery="liumd", kernel_views=kernel_views)
+        return self._result_from_specs(ctx, specs, kernel_views=kernel_views)
 
     async def _fail_without_gpus(
         self, ctx: Context, answer: Any, specs: dict[str, Any]
@@ -539,7 +489,6 @@ class MachineSpecScrapeCheck:
         ctx: Context,
         specs: dict[str, Any],
         *,
-        delivery: Literal["stdin", "upload", "liumd"],
         what: dict[str, Any] | None = None,
         kernel_views: KernelGpuViews | None = None,
     ) -> CheckResult:
@@ -576,7 +525,7 @@ class MachineSpecScrapeCheck:
             ctx=ctx,
             check_id=self.check_id,
             what={
-                **(what or {"delivery": delivery}),
+                **(what or {"delivery": "liumd"}),
                 "gpu_count": gpu_count,
                 "gpu_model": gpu_model,
                 "network": specs.get("network"),

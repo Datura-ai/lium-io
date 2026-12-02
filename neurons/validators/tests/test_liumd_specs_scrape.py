@@ -138,7 +138,7 @@ def _answer(specs):
     )
 
 
-def _ctx(runner, *, ssh=None):
+def _ctx(runner, *, ssh=None, **config):
     return make_context(
         ssh=ssh,
         services=build_services(ssh=DummySSHService(decrypted_data=RAW_SPECS)),
@@ -146,6 +146,7 @@ def _ctx(runner, *, ssh=None):
             machine_scrape_source="scrape source",
             machine_scrape_filename="scrape.sh",
             obfuscation_keys={},
+            **config,
         ),
         state=build_state(remote_dir="/remote"),
         runner=runner,
@@ -311,18 +312,16 @@ async def test_a_liumd_refusal_keeps_its_error_and_detail(monkeypatch):
 @pytest.mark.asyncio
 async def test_a_slow_liumd_read_fails_with_timeout(monkeypatch):
     _liumd_on(monkeypatch)
-    monkeypatch.setattr(machine_spec_scrape, "LIUMD_SPECS_MIN_READ_SECONDS", 0.01)
-    monkeypatch.setattr(machine_spec_scrape, "LIUMD_SPECS_READ_TIMEOUT_SECONDS", 0.01)
 
     async def slow():
-        await asyncio.sleep(1)
+        await asyncio.sleep(5)
         return _answer(LIUMD_SPECS)
 
     task = asyncio.ensure_future(slow())
     monkeypatch.setattr(liumd_facts, "start_liumd_facts", lambda ctx: task)
     runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
 
-    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+    result = await MachineSpecScrapeCheck().run(_ctx(runner, machine_scrape_timeout=1))
 
     assert result.passed is False
     assert result.event.what_we_saw["liumd_reason"] == "timeout"

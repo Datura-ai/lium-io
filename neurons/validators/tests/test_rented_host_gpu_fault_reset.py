@@ -11,7 +11,6 @@ through the real ResultHandler into a RedisService on fakeredis, so the assertio
 
 import asyncio
 import json
-from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -25,7 +24,6 @@ from neurons.validators.src.services.task.checks.rented_machine import TenantEnf
 from neurons.validators.src.services.task.messages import MachineSpecMessages as Msg
 from neurons.validators.src.services.task.pipeline import Pipeline
 from neurons.validators.src.services.task.result_handler import ResultHandler
-from neurons.validators.src.services.task.runner import SSHCommandResult
 from services.local_verify_client import LocalVerifyAnswer
 from services.redis_service import RESET_VERIFIED_JOB_CHANNEL, VERIFIED_JOB_COUNT_KEY, RedisService
 from services.ssh_service import SSHService
@@ -44,45 +42,23 @@ EXECUTOR = "executor-123"
 RENTAL_OWNER = "miner-hotkey"
 ENCRYPT_KEY = "test-encrypt-key"
 POD_ID = "pod-1"
-# repr() of the shipped scrape's NVMLError (machine_scrape.py): the class name and the nvml.h return code
+# liumd's gpu_scrape_error is repr() of the NVML exception (liumd machine_specs): the class name and the nvml.h return code
 
 
-def _driver_report(gpu_scrape_error: str) -> str:
-    return json.dumps(
-        {
-            "error": "no_gpu_details",
-            "data": {"data_gpu": {"gpu_count": 0, "gpu_details": []}, "gpu_scrape_error": gpu_scrape_error},
-        }
-    )
+def _driver_specs(gpu_scrape_error: str) -> dict:
+    return {"gpu": {"count": 0, "details": []}, "gpu_scrape_error": gpu_scrape_error}
 
 
-NO_GPU_REPORT = json.dumps({"error": "no_gpu_details", "data": {"data_gpu": {"gpu_count": 0, "gpu_details": []}}})
+NO_GPU_SPECS = {"gpu": {"count": 0, "details": []}}
 HEALTHY_SPECS = {
     "gpu": {"count": 1, "details": [{"name": "NVIDIA RTX 4090", "uuid": "GPU-abc123"}]},
     "gpu_processes": [],
 }
 
 
-def _scrape_result(*, stdout: str, exit_code: int) -> SSHCommandResult:
-    return SSHCommandResult(
-        command="scrape.sh",
-        command_id="cmd-1",
-        exit_code=exit_code,
-        stdout=stdout,
-        stderr="",
-        duration_ms=100,
-        started_at=datetime.now(UTC),
-        finished_at=datetime.now(UTC),
-        success=exit_code == 0,
-    )
-
-
 class _Runner:
-    def __init__(self, result: SSHCommandResult):
-        self.result = result
-
     async def run(self, command, timeout=300, retryable=False, stdin_text=None):
-        return self.result
+        raise AssertionError(f"the liumd path must not run the scrape: {command}")
 
 
 class _Sink:
@@ -98,28 +74,7 @@ def _redis_service() -> RedisService:
     return service
 
 
-
-
-def _liumd_specs(scrape: SSHCommandResult) -> dict:
-    """The specs a liumd answer would carry for this test's legacy scrape result."""
-    if scrape.success and scrape.stdout:
-        try:
-            return json.loads(SSHService().decrypt_payload(ENCRYPT_KEY, scrape.stdout))
-        except Exception:  # noqa: BLE001 - a fixture that does not decrypt is empty specs
-            return {}
-    try:
-        report = json.loads(scrape.stdout)
-    except Exception:  # noqa: BLE001 - a fixture without a report is empty specs
-        return {}
-    data = report.get("data") or {}
-    gpu = data.get("data_gpu") or {}
-    specs = {"gpu": {"count": gpu.get("gpu_count") or 0, "details": gpu.get("gpu_details") or []}}
-    if data.get("gpu_scrape_error"):
-        specs["gpu_scrape_error"] = data["gpu_scrape_error"]
-    return specs
-
-
-def _start_liumd_with(scrape: SSHCommandResult):
+def _start_liumd_with(specs: dict):
     answer = LocalVerifyAnswer(
         nonce="nonce",
         executor_uuid=EXECUTOR,
@@ -128,7 +83,7 @@ def _start_liumd_with(scrape: SSHCommandResult):
         deadline_hit=False,
         steps={},
         round_trip_ms=2,
-        specs=_liumd_specs(scrape),
+        specs=specs,
     )
 
     async def done():
@@ -141,7 +96,7 @@ async def _cycle(
     context_factory,
     service,
     *,
-    scrape: SSHCommandResult,
+    specs: dict,
     rented: bool = True,
     enabled=True,
     miner_hotkey: str = RENTAL_OWNER,
@@ -163,7 +118,7 @@ async def _cycle(
             remote_dir="/remote",
             rented_data=build_rented_data(EXECUTOR, {"containers": containers, "owner_flag": False}),
         ),
-        runner=_Runner(scrape),
+        runner=_Runner(),
         ssh=DummySSHClient(pod_running=True),
         encrypt_key=ENCRYPT_KEY,
         verified=verified,
@@ -173,7 +128,7 @@ async def _cycle(
     )
     with (
         patch.object(machine_spec_scrape.settings, "RENTED_HOST_GPU_FAULT_RESET_ENABLED", enabled),
-        patch("neurons.validators.src.services.task.liumd_facts.start_liumd_facts", _start_liumd_with(scrape)),
+        patch("neurons.validators.src.services.task.liumd_facts.start_liumd_facts", _start_liumd_with(specs)),
     ):
         ok, events, ctx = await Pipeline(
             [MachineSpecScrapeCheck(), GpuFingerprintCheck(), TenantEnforcementCheck()], _Sink()
@@ -181,8 +136,6 @@ async def _cycle(
     await ResultHandler(redis_service=service, dry_run=False)._persist_verification_data(
         miner_hotkey="hk", executor_id=EXECUTOR, verified_job_info=verified, context=ctx, success=ok
     )
-    if not ok:
-        print("DEBUG EVENT", events[-1].reason_code, events[-1].what_we_saw)
     return ok, events[-1], ctx
 
 
@@ -196,29 +149,28 @@ async def _record(service: RedisService) -> dict:
     return json.loads(await service.redis.hget(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}"))
 
 
-HEALTHY = _scrape_result(stdout=SSHService()._encrypt(ENCRYPT_KEY, json.dumps(HEALTHY_SPECS)), exit_code=0)
 DRIVER = Msg.SCRAPE_FAILED_DRIVER.reason
 
 
 @pytest.mark.parametrize(
-    ("stdout", "reason_code", "gpu_scrape_error"),
+    ("specs", "reason_code", "gpu_scrape_error"),
     [
-        pytest.param(NO_GPU_REPORT, Msg.SCRAPE_FAILED_NO_GPU.reason, None, id="zero-gpus"),
-        pytest.param(_driver_report("NVMLError(9)"), DRIVER, "NVMLError(9)", id="driver-not-loaded"),
-        pytest.param(_driver_report("NVMLError(15)"), DRIVER, "NVMLError(15)", id="gpu-lost"),
-        pytest.param(_driver_report("NVMLError(16)"), DRIVER, "NVMLError(16)", id="reset-required"),
-        pytest.param(_driver_report("NVMLError(28)"), DRIVER, "NVMLError(28)", id="gpu-not-found"),
+        pytest.param(NO_GPU_SPECS, Msg.SCRAPE_FAILED_NO_GPU.reason, None, id="zero-gpus"),
+        pytest.param(_driver_specs("NVMLError(9)"), DRIVER, "NVMLError(9)", id="driver-not-loaded"),
+        pytest.param(_driver_specs("NVMLError(15)"), DRIVER, "NVMLError(15)", id="gpu-lost"),
+        pytest.param(_driver_specs("NVMLError(16)"), DRIVER, "NVMLError(16)", id="reset-required"),
+        pytest.param(_driver_specs("NVMLError(28)"), DRIVER, "NVMLError(28)", id="gpu-not-found"),
     ],
 )
 @pytest.mark.asyncio
 async def test_a_dead_gpu_runtime_on_a_rented_node_marks_the_executor_inactive(
-    context_factory, stdout, reason_code, gpu_scrape_error
+    context_factory, specs, reason_code, gpu_scrape_error
 ):
     service = _redis_service()
-    ok, _, _ = await _cycle(context_factory, service, scrape=HEALTHY)
+    ok, _, _ = await _cycle(context_factory, service, specs=HEALTHY_SPECS)
     assert ok is True and _resets(service) == []
 
-    ok, event, ctx = await _cycle(context_factory, service, scrape=_scrape_result(stdout=stdout, exit_code=1))
+    ok, event, ctx = await _cycle(context_factory, service, specs=specs)
 
     assert ok is False
     assert event.reason_code == reason_code
