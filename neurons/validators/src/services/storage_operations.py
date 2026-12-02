@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 import aiohttp
 import asyncssh
+from services.node_host import trusted_session
 
 from services import executor_payload
 
@@ -23,6 +24,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 REMOTE_OPERATION_DIRECTORY = PurePosixPath("/root/app/storage-operations")
+# cancel markers live on the executor's reserve_data volume: the container's own filesystem does not survive an
+# executor restart, and a marker lost there lets a dispatch that arrives later run the cancelled operation
+CANCEL_MARKER_DIRECTORY = PurePosixPath("/var/lium-reserve/storage-cancels")
 # the executor image's own runner: its presence marks an image that supports storage operations. It is never run; the
 # validator runs its own copy (executor_payload.STORAGE)
 REMOTE_RUNNER_PATH = "/root/app/src/storage_runner.py"
@@ -243,6 +247,11 @@ class StorageOperationLaunchError(RuntimeError):
     pass
 
 
+class StorageOperationCancelled(RuntimeError):
+    """The operation's cancel marker is on the node: it ended, or never started, because it was cancelled. Not a
+    launch error, so a waiting caller never reports FAILED over the CANCELLED the cancel already reported."""
+
+
 @dataclass(frozen=True)
 class StorageOperationFiles:
     spec: PurePosixPath
@@ -250,11 +259,19 @@ class StorageOperationFiles:
     pid: PurePosixPath
     status: PurePosixPath
     cancel: PurePosixPath
-    # the volume the operation works on, for the delete's wipe (DAH-7077): the runner strips the
-    # spec once it has read it, so the spec cannot say which volume a running operation holds
+    # the volume the operation works on, for the delete's wipe (DAH-7077): the spec reaches the
+    # runner on stdin and its file is an empty launch marker, so only this file names the volume
     volume: PurePosixPath
     # the operation's helper container: it, not the files above, outlives an executor restart
     helper: str = ""
+    # where a validator release before CANCEL_MARKER_DIRECTORY writes its marker: during a rolling release its
+    # in-flight cancel must still stop this release's launch
+    legacy_cancel: PurePosixPath | None = None
+
+    def cancel_marker_test(self) -> str:
+        """Shell test that succeeds when either release's cancel marker is on the node."""
+        markers = (self.cancel, self.legacy_cancel) if self.legacy_cancel else (self.cancel,)
+        return " || ".join(f"test -e {shlex.quote(str(marker))}" for marker in markers)
 
     @classmethod
     def for_operation(cls, operation_id: UUID) -> StorageOperationFiles:
@@ -264,9 +281,10 @@ class StorageOperationFiles:
             log=REMOTE_OPERATION_DIRECTORY / f"{stem}.log",
             pid=REMOTE_OPERATION_DIRECTORY / f"{stem}.pid",
             status=REMOTE_OPERATION_DIRECTORY / f"{stem}.status",
-            cancel=REMOTE_OPERATION_DIRECTORY / f"{stem}.cancel",
+            cancel=CANCEL_MARKER_DIRECTORY / f"{stem}.cancel",
             volume=REMOTE_OPERATION_DIRECTORY / f"{stem}.volume",
             helper=helper_container_name(operation_id),
+            legacy_cancel=REMOTE_OPERATION_DIRECTORY / f"{stem}.cancel",
         )
 
 
@@ -357,6 +375,9 @@ async def start_storage_operation(
             f"install -d -m 0700 {shlex.quote(str(REMOTE_OPERATION_DIRECTORY))}",
             check=True,
         )
+        if await _cancel_marker_present(ssh_client, files):
+            # cancelled before this dispatch reached the node: a cancelled operation never runs
+            return files
         existing_state = await _operation_state(ssh_client, files)
         if existing_state == "STARTING" and await _remote_file_exists(ssh_client, files.spec):
             # A repeated backend dispatch can arrive while the first wrapper is between
@@ -408,21 +429,15 @@ async def start_storage_operation(
             )
         stage_dir = _staged_directory(staged.stdout)
 
-        async with ssh_client.start_sftp_client() as sftp:
-            if volume:
-                # written before the runner exists, removed by the wrapper only after it exits
-                async with sftp.open(str(files.volume), "w") as remote_volume:
-                    await remote_volume.write(f"{volume}\n")
-            async with sftp.open(str(files.spec), "w") as remote_spec:
-                await remote_spec.write(
-                    json.dumps({**spec, "detach": True}, separators=(",", ":"), sort_keys=True)
-                )
-            await sftp.chmod(str(files.spec), 0o600)
-
+        # The spec (repository keys, restic password, reporter token) never touches the executor's disk: it reaches
+        # the launching shell on stdin and the runner through a pipe from that shell's memory. printf is a builtin
+        # and S is never exported, so it is in no argv or environ either. files.spec stays as an empty marker of the
+        # launch, which the restart checks above read.
+        spec_line = json.dumps({**spec, "detach": True}, separators=(",", ":"), sort_keys=True)
         # -E -s: the runner imports only the staged files and the standard library
         runner = (
-            f'{shlex.quote(python_path)} -E -s "$D"/{executor_payload.STORAGE[0]} '
-            f"--spec {shlex.quote(str(files.spec))} --cancel-file {shlex.quote(str(files.cancel))}"
+            f'printf \'%s\\n\' "$S" | {shlex.quote(python_path)} -E -s "$D"/{executor_payload.STORAGE[0]} '
+            f"--spec - --cancel-file {shlex.quote(str(files.cancel))}"
         )
         terminal_cleanup = (
             ""
@@ -435,7 +450,11 @@ async def start_storage_operation(
         # Bootstrap callers consume the terminal files; detached online jobs
         # remove them themselves after the runner has finished reporting.
         wrapper = (
-            f"rm -f {shlex.quote(str(files.status))} {shlex.quote(str(files.cancel))}; "
+            # a cancel that landed after the checks above leaves its marker: the runner never starts, and nothing it
+            # would have removed on exit stays (the volume file would hold the pod's volume against the delete's wipe)
+            f"rm -f {shlex.quote(str(files.status))}; "
+            f"! {{ {files.cancel_marker_test()}; }} || {{ rm -rf -- \"$D\"; "
+            f"rm -f {shlex.quote(str(files.spec))} {shlex.quote(str(files.volume))}; exit 0; }}; "
             f"{runner} & child=$!; "
             f"printf '%s\\n' \"$child\" > {shlex.quote(str(files.pid))}; "
             "trap 'kill -TERM \"$child\" 2>/dev/null || true' TERM INT; "
@@ -443,13 +462,23 @@ async def start_storage_operation(
             f"printf '%s\\n' \"$result\" > {shlex.quote(str(files.status))}; "
             'rm -rf -- "$D"; '
             f"rm -f {shlex.quote(str(files.spec))} {shlex.quote(str(files.pid))} "
-            f"{shlex.quote(str(files.cancel))} {shlex.quote(str(files.volume))}{terminal_cleanup}"
+            f"{shlex.quote(str(files.volume))}{terminal_cleanup}"
         )
-        launch_command = (
-            f"D={shlex.quote(stage_dir)} nohup /bin/sh -c {shlex.quote(wrapper)} "
-            f"> {shlex.quote(str(files.log))} 2>&1 < /dev/null &"
+        # the launching shell reads the spec line, marks the launch (and the pod's volume, which the wrapper removes
+        # only after the runner exits), then leaves the wrapper running without it; a failed marker write aborts the
+        # launch so the restart checks never see a runner with no marker
+        volume_marker = f"printf '%s\\n' {shlex.quote(str(volume))} > {shlex.quote(str(files.volume))} || exit 1; " if volume else ""
+        launcher = (
+            "IFS= read -r S || exit 1; "
+            f"( umask 077; : > {shlex.quote(str(files.spec))} ) || exit 1; "
+            f"{volume_marker}"
+            f"( trap '' HUP; {wrapper} ) > {shlex.quote(str(files.log))} 2>&1 < /dev/null &"
         )
-        await ssh_client.run(launch_command, check=True)
+        await ssh_client.run(
+            f"D={shlex.quote(stage_dir)} /bin/sh -c {shlex.quote(launcher)}",
+            check=True,
+            input=spec_line + "\n",
+        )
         return files
     except Exception as error:
         if stage_dir is not None:
@@ -475,19 +504,25 @@ async def run_job_with_secrets(
     files: tuple[str, ...],
     auth_token: str,
     volume_info,
-    argv: Callable[[str], list[str]],
+    args: list[str],
     log: str | None = None,
     **run_kwargs,
 ) -> None:
-    """Stage a legacy tar job, then hand it its credentials file (upload_secrets_file) and start it: the credentials reach
-    the node only once the job that reads and deletes them is in place. A failed start removes both."""
+    """Stage a legacy tar job, then start it with its credentials on stdin (run_job): they never touch the node's disk.
+    A failed start removes the staged directory."""
     staged = await ssh_client.run(executor_payload.stage_job(purpose, files), check=True)
     stage_dir = executor_payload.staged_directory(purpose, staged.stdout)
+    secrets = json.dumps(
+        {
+            "auth_token": auth_token,
+            "aws_access_key_id": volume_info.iam_user_access_key,
+            "aws_secret_access_key": volume_info.iam_user_secret_key,
+        }
+    )
     try:
-        # inside the job's own private directory: whatever fails (the upload's close, the start, the job), removing that
-        # directory removes the credentials, and the job's shell removes it when it ends
-        secrets_file = await upload_secrets_file(ssh_client, auth_token, volume_info, stage_dir)
-        await ssh_client.run(executor_payload.run_job(stage_dir, files, argv(secrets_file), log=log), check=True, **run_kwargs)
+        await ssh_client.run(
+            executor_payload.run_job(stage_dir, files, args, log=log), check=True, input=secrets + "\n", **run_kwargs
+        )
     except BaseException:
         # a cancellation too: the directory goes now, while the session is still open
         await ssh_client.run(f"rm -rf -- {shlex.quote(stage_dir)}", check=False)
@@ -515,6 +550,7 @@ async def wait_for_storage_operation(
                     "storage operation returned an invalid status"
                 ) from error
             if exit_code != 0:
+                await _raise_if_cancelled(ssh_client, files)
                 detail = await _tail_operation_log(ssh_client, files.log, files.helper)
                 await _remove_operation_artifacts(ssh_client, files)
                 raise StorageOperationLaunchError(
@@ -525,6 +561,7 @@ async def wait_for_storage_operation(
         if state == "RUNNING":
             runner_seen = True
         elif state in {"EXITED", "INVALID"} or runner_seen:
+            await _raise_if_cancelled(ssh_client, files)
             detail = await _tail_operation_log(ssh_client, files.log, files.helper)
             await _remove_operation_artifacts(ssh_client, files)
             raise StorageOperationLaunchError(
@@ -533,12 +570,25 @@ async def wait_for_storage_operation(
         else:
             starting_polls += 1
             if starting_polls >= launch_grace_polls:
+                # a launch that found the cancel marker returned without starting anything
+                await _raise_if_cancelled(ssh_client, files)
                 detail = await _tail_operation_log(ssh_client, files.log, files.helper)
                 await _remove_operation_artifacts(ssh_client, files)
                 raise StorageOperationLaunchError(
                     f"storage operation runner did not start: {detail}"
                 )
         await asyncio.sleep(poll_interval_seconds)
+
+
+async def _raise_if_cancelled(ssh_client: asyncssh.SSHClientConnection, files: StorageOperationFiles) -> None:
+    if await _cancel_marker_present(ssh_client, files):
+        await _remove_operation_artifacts(ssh_client, files)
+        raise StorageOperationCancelled("storage operation was cancelled")
+
+
+async def _cancel_marker_present(ssh_client: asyncssh.SSHClientConnection, files: StorageOperationFiles) -> bool:
+    result = await ssh_client.run(files.cancel_marker_test(), check=False)
+    return result.exit_status == 0
 
 
 async def _operation_state(
@@ -612,13 +662,15 @@ async def cancel_storage_operation(
     # the node's files are the provider's to write: the report goes where this validator's own record says
     spec = await _held_reporter_spec(redis, operation_id)
     helper = shlex.quote(files.helper)
-    legacy_runner = shlex.quote(
-        f"[-]-spec {files.spec}"
-    )  # "[-]" keeps pgrep from matching this shell
+    legacy_runner = shlex.quote(_runner_pattern(files))
     # Targets are named, never a stored PID (the executor shares the host's PID namespace, so a stale PID
     # could be an unrelated process). SIGTERM to the helper: its storage_runner.py stops restic and reports CANCELLED.
     command = (
-        f"touch {shlex.quote(str(files.cancel))}; "
+        # the marker stays for good (an empty file per cancelled operation; ids are never reused): nothing bounds how
+        # late a dispatch still in flight reaches the node, so no age makes removing it safe
+        # a cancel ahead of the launch may find no directory yet; without its marker the cancel has failed
+        f"m=0; {{ install -d -m 0700 {shlex.quote(str(CANCEL_MARKER_DIRECTORY))} "
+        f"&& touch {shlex.quote(str(files.cancel))}; }} || m=1; "
         f"/usr/bin/docker kill --signal TERM {helper} >/dev/null 2>&1 || true; "
         f'attempt=0; while test "$(/usr/bin/docker inspect -f {{{{.State.Running}}}} {helper} 2>/dev/null)" = true '
         '&& test "$attempt" -lt 120; do sleep 0.25; attempt=$((attempt + 1)); done; '
@@ -632,7 +684,7 @@ async def cancel_storage_operation(
         f"/usr/bin/docker rm -f -- {helper} >/dev/null 2>&1 || true; "
         f'attempt=0; while pgrep -f -- {legacy_runner} >/dev/null && test "$attempt" -lt 40; do '
         "sleep 0.25; attempt=$((attempt + 1)); done; "
-        f"! pgrep -f -- {legacy_runner} >/dev/null"
+        f'! pgrep -f -- {legacy_runner} >/dev/null && test "$m" = 0'
     )
     result = await ssh_client.run(command, check=False)
     if result.exit_status != 0:
@@ -663,12 +715,18 @@ async def _remote_file_exists(
     return result.exit_status == 0
 
 
+def _runner_pattern(files: StorageOperationFiles) -> str:
+    """pgrep -f pattern for this operation's runner: its --cancel-file argument, in whatever directory the release
+    that launched it kept cancel markers (the file name names the operation), so a runner a previous validator
+    release started is still found during a rolling release. "[-]" keeps pgrep from matching its own shell."""
+    return f"[-]-cancel-file [^ ]*/{files.cancel.name.replace('.', '[.]')}( |$)"
+
+
 async def _runner_alive(
     ssh_client: asyncssh.SSHClientConnection,
     files: StorageOperationFiles,
 ) -> bool:
-    # "[-]-spec" keeps pgrep from matching this command's own shell
-    runner_pattern = f"[-]-spec {files.spec}"
+    runner_pattern = _runner_pattern(files)
     # an executor before the wrapper helper (a running wrapper helper already reads as RUNNING)
     result = await ssh_client.run(
         f"pgrep -f -- {shlex.quote(runner_pattern)} >/dev/null",
@@ -733,7 +791,8 @@ def _remove_operation_artifacts_command(files: StorageOperationFiles) -> str:
         "rm -f "
         + " ".join(
             shlex.quote(str(path))
-            for path in (files.status, files.log, files.pid, files.spec, files.cancel, files.volume)
+            # never the cancel marker: it is what keeps a later dispatch of a cancelled operation from running it
+            for path in (files.status, files.log, files.pid, files.spec, files.volume)
         )
         + (
             f"; /usr/bin/docker rm -f -- {shlex.quote(files.helper)} >/dev/null 2>&1 || true"
@@ -829,7 +888,7 @@ async def _report_operation_status(
     for attempt in range(attempts):
         try:
             timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with trusted_session(timeout=timeout) as session:
                 async with session.put(
                     url,
                     json=payload,
@@ -845,25 +904,3 @@ async def _report_operation_status(
     return False
 
 
-async def upload_secrets_file(
-    ssh_client: asyncssh.SSHClientConnection, auth_token: str, volume_info, directory: str
-) -> str:
-    """Hand the legacy tar backup/restore scripts their credentials as a fresh 0600 file in `directory`, the job's own
-    0700 staging directory (stage_job), so the file goes with it.
-
-    Keeps the values out of the remote command line. The file is created exclusively with mode 0600; the script deletes
-    it on read.
-    """
-    path = f"{directory}/secrets.json"
-    async with ssh_client.start_sftp_client() as sftp:
-        async with sftp.open(path, "x", asyncssh.SFTPAttrs(permissions=0o600)) as remote_file:
-            await remote_file.write(
-                json.dumps(
-                    {
-                        "auth_token": auth_token,
-                        "aws_access_key_id": volume_info.iam_user_access_key,
-                        "aws_secret_access_key": volume_info.iam_user_secret_key,
-                    }
-                )
-            )
-    return path

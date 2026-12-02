@@ -879,6 +879,54 @@ def test_setup_cut_short_by_the_validators_deadline_says_so_on_stderr(tmp_path: 
 
 
 
+def test_an_unexpected_error_names_the_step_it_stopped_in_and_nothing_it_read(tmp_path: Path) -> None:
+    # Arrange: the saved config cannot be read as a file (29 Nov a prod host said only "PermissionError"); a
+    # directory fails for root too
+    arguments = _setup_arguments(tmp_path, {"installed": True, "enabled": True})
+    config = tmp_path / "plugins" / ("a" * 64) / "config.json"
+    config.unlink()
+    config.mkdir()
+
+    # Act
+    result = _run_on_a_virtual_clock(arguments)
+
+    # Assert
+    assert result.returncode == 1
+    assert result.stderr.strip() == (
+        "plugin verification failed during the read of the plugin's saved config: IsADirectoryError"
+    )
+
+
+def test_an_error_removing_the_probe_marker_names_that_removal(tmp_path: Path) -> None:
+    # Arrange: the marker path cannot be removed as a file (review 29.11: the removal set no step, so its error
+    # was named after the read before it)
+    arguments = _setup_arguments(tmp_path, {"installed": True, "enabled": True})
+    (tmp_path / "probe-ok").mkdir()
+
+    # Act
+    result = _run_on_a_virtual_clock(arguments)
+
+    # Assert
+    assert result.returncode == 1
+    assert result.stderr.strip().startswith("plugin verification failed during the removal of the probe marker: ")
+
+
+def test_setup_keeps_an_installed_v3_plugin_of_an_earlier_docker_data_root(tmp_path: Path) -> None:
+    # Arrange: installed before Docker's data root moved; its volumes may sit on the earlier root's filesystem
+    # even when it is unmounted and an empty folder is at its path, so nothing on the host proves them gone
+    # (review of lio#2541, 29.11: replacing it lost a volume)
+    (tmp_path / "vloopback-v3-wrong").mkdir()
+    arguments = _setup_arguments(tmp_path, {"installed": True, "enabled": True, "root_mismatch": True})
+
+    # Act
+    result = _run_on_a_virtual_clock(arguments)
+
+    # Assert: refused and left as it is; new volumes fall back to v2
+    assert result.returncode == 1
+    assert "do not match this Docker data root" in result.stderr
+    assert [call[1] for call in _plugin_calls(tmp_path)] == ["inspect"]
+
+
 def test_setup_cut_short_while_reading_the_plugins_saved_config_names_that_read(tmp_path: Path) -> None:
     # Arrange: plugin inspect answers, then the read of the plugin's saved config blocks (a named pipe) until the
     # validator's `timeout` sends SIGTERM; the reason must not name the inspect that already returned

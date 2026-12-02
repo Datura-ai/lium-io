@@ -47,6 +47,7 @@ from storage.restic import (
     ResticStorageRunner,
     RestoreStats,
     StorageOperationCancelled,
+    remove_stale_model_cache_links,
     restic_restore_helper_memory,
 )
 from storage.safe_path import SAFE_ENTER_SCRIPT, SYMLINK_EXIT
@@ -135,6 +136,21 @@ def test_restore_rejects_snapshot_id_options() -> None:
 
     with pytest.raises(OperationSpecError, match="hexadecimal restic snapshot ID"):
         StorageOperationSpec.from_mapping(payload)
+
+
+def test_remove_stale_model_cache_links_removes_only_cipherdir_links(tmp_path: Path) -> None:
+    blobs = tmp_path / ".ollama/models/blobs"
+    blobs.parent.mkdir(parents=True)
+    blobs.symlink_to("/lium-cipher/gocryptfs.longname.abc/ollama-blobs")
+    foreign = tmp_path / "foreign"
+    foreign.symlink_to("/tmp/not-the-cipherdir")
+    real = tmp_path / "real"
+    real.mkdir()
+
+    assert remove_stale_model_cache_links(tmp_path) == 1
+    assert not blobs.is_symlink()
+    assert foreign.is_symlink()
+    assert real.is_dir()
 
 
 def test_restore_missing_repository_never_initializes_it(
@@ -2114,10 +2130,8 @@ def test_executor_only_launches_the_helper_detached_with_the_runner_as_its_entry
 ) -> None:
     # DAH-5893: the executor resolves the workspace and starts the helper; restic, retries and reporting run in the
     # helper, so an executor restart leaves the operation running.
-    spec = tmp_path / "op.json"
-    spec.write_text(json.dumps({**_operation_payload(), "detach": True}))
-    spec.chmod(0o600)
-    monkeypatch.setattr("sys.argv", ["storage_runner.py", "--spec", str(spec)])
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({**_operation_payload(), "detach": True})))
+    monkeypatch.setattr("sys.argv", ["storage_runner.py", "--spec", "-"])
     workspace = (
         DockerUserNamespaceWorkspace(IMAGE, "rental-pod", CONTAINER_ID, 4242, PurePosixPath("/root"), True)
         if encrypted
@@ -2467,27 +2481,47 @@ def test_legacy_restore_downloads_from_the_root_directory(tmp_path: Path, encryp
     assert record.read_text().strip() == "/"
 
 
-def test_load_operation_leaves_only_the_reporter_in_the_spec_file(tmp_path: Path) -> None:
+def test_load_operation_reads_the_spec_from_stdin_and_refuses_a_spec_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # the spec carries the repository credentials: it never sits in a file on the node, even briefly
+    payload = {"action": "restore", "repository": {"password": "p"}}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    assert storage_runner._load_operation("-") == payload
+
     spec = tmp_path / "spec.json"
-    reporter = {"api_url": "https://api.example", "auth_token": "t", "resource": "restore"}
-    spec.write_text(json.dumps({"action": "restore", "repository": {"password": "p"}, "reporter": reporter}))
-    spec.chmod(0o600)
+    spec.write_text(json.dumps(payload))
+    with pytest.raises(OperationSpecError, match="stdin"):
+        storage_runner._load_operation(str(spec))
 
-    payload = storage_runner._load_operation(str(spec))
 
-    assert payload["repository"] == {"password": "p"}
-    assert json.loads(spec.read_text()) == {"reporter": reporter}
-    assert spec.stat().st_mode & 0o777 == 0o600
+def test_a_cancel_that_finished_before_the_runner_started_starts_no_helper(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The cancel found no runner to signal: its marker alone must keep the helper from starting."""
+    marker = tmp_path / "op.cancel"
+    marker.touch()
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({**_operation_payload(), "detach": True})))
+    monkeypatch.setattr("sys.argv", ["storage_runner.py", "--spec", "-", "--cancel-file", str(marker)])
+    workspace = DockerVolumeWorkspace(IMAGE, "customer-volume", PurePosixPath("/workspace/checkpoints"), True)
+    monkeypatch.setattr(storage_runner.WorkspaceResolver, "resolve", lambda self, operation: workspace)
+    monkeypatch.setattr("storage.restic.subprocess.run", lambda *a, **k: pytest.fail("a helper was started"))
+    output = io.StringIO()
+    monkeypatch.setattr(storage_runner, "JsonEventWriter", lambda *a, **k: JsonEventWriter(*a, **{**k, "output": output}))
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        assert storage_runner.main() == 130
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert '"status":"CANCELLED"' in output.getvalue()
 
 
 def test_without_detach_the_executor_returns_only_when_the_helper_ends(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
     """An older validator (no spec "detach") reads the runner's exit as the end, so the runner follows the helper."""
-    spec = tmp_path / "op.json"
-    spec.write_text(json.dumps(_operation_payload()))
-    spec.chmod(0o600)
-    monkeypatch.setattr("sys.argv", ["storage_runner.py", "--spec", str(spec)])
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_operation_payload())))
+    monkeypatch.setattr("sys.argv", ["storage_runner.py", "--spec", "-"])
     workspace = DockerVolumeWorkspace(IMAGE, "customer-volume", PurePosixPath("/workspace/checkpoints"), True)
     monkeypatch.setattr(storage_runner.WorkspaceResolver, "resolve", lambda self, operation: workspace)
     calls: list[str] = []

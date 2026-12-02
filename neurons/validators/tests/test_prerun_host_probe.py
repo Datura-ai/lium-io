@@ -851,7 +851,12 @@ async def test_only_a_customer_create_removes_fillers_at_ssh_connect(
     # the fail-closed pid_max read every rental makes, the host RAM read and the host memory guard come first; only
     # then does the removal run (at SSH connect for a customer create, at the cleanup step for a bootstrap restore)
     assert "pod_ssh_host_key" in _cmds(ssh_client)[-1]
-    assert _cmds(ssh_client)[:-1] == [
+    model_cache_markers = ("Config.User", 'printf "%s\\n" "${HOME-}"', "_plain=")
+    assert [
+        cmd
+        for cmd in _cmds(ssh_client)[:-1]
+        if not any(marker in cmd for marker in model_cache_markers)
+    ] == [
         "cat /proc/sys/kernel/pid_max",
         "cat /proc/meminfo",
         host_memory_guard_script(),

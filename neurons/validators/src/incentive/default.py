@@ -11,22 +11,12 @@ from services.task.messages import ExecutorImageMessages
 from services.task_service import JobResult
 
 from core.config import get_total_burn_emission, settings
+from core.nvidia_driver import driver_below_minimum
 from core.utils import _m, get_extra_info, get_logger
 from incentive.base import BaseIncentive
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
 
 logger = get_logger(__name__)
-
-
-def _parse_driver_version(value: str) -> tuple[int, ...] | None:
-    """Parse a dotted NVIDIA driver version (e.g. "580.95.05") into an int tuple for
-    ordering. Returns None when the value is missing or non-numeric."""
-    if not value:
-        return None
-    try:
-        return tuple(int(part) for part in str(value).strip().split("."))
-    except (TypeError, ValueError):
-        return None
 
 
 def get_min_driver_multiplier(
@@ -48,11 +38,7 @@ def get_min_driver_multiplier(
     """
     if is_rented:
         return 1.0
-    reported = _parse_driver_version(driver_version)
-    required = _parse_driver_version(settings.MIN_NVIDIA_DRIVER_VERSION)
-    if reported is None or required is None or reported >= required:
-        return 1.0
-    return 0.0
+    return 0.0 if driver_below_minimum(driver_version) else 1.0
 
 
 class DefaultIncentive(BaseIncentive):
