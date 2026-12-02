@@ -41,7 +41,6 @@ from services.docker_service import (
     _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
     _MODEL_CACHE_ROOT,
     _build_gocryptfs_setup_and_mount_script,
-    _build_hf_home_repair_script,
     _build_model_cache_passthrough_script,
     _docker_root_dir_shell,
     _is_docker_container_removal_in_progress_error,
@@ -49,7 +48,6 @@ from services.docker_service import (
     _is_docker_volume_in_use_error,
     _parse_volume_size_to_bytes,
     _pod_volume_path,
-    _relocate_hf_home,
     _resolve_model_cache_targets,
     _should_encrypt_local_volume,
 )
@@ -9724,8 +9722,6 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
     async def one_session_host(cmd, *args, **kwargs):
         nonlocal session_in_use
         command = "setup" if kwargs.get("input") is not None else "inspect"
-        if "link_cache" in cmd or "${HOME-}" in cmd:
-            command = "cache"
         if command == "setup" and setup_opens_second and not commands:
             await asyncio.sleep(0)
         if command == "inspect" and isinstance(inspect_error, Exception):
@@ -9756,7 +9752,7 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
         )
 
     assert setup_states == ["started", "completed"] * ("setup" in commands_run)
-    assert [command for command in commands if command != "cache"] == commands_run
+    assert commands == commands_run
 
 
 @pytest.mark.asyncio
@@ -11594,109 +11590,6 @@ def test_model_cache_passthrough_refuses_a_symlinked_parent(tmp_path):
     assert "symlink-parent" in completed.stdout
 
 
-def test_relocate_hf_home_for_lium1_on_a_root_volume():
-    assert _relocate_hf_home("/workspace/hf", "/root", "/root") == (
-        "/workspace/hf",
-        "/root/.cache/huggingface",
-    )
-
-
-def test_relocate_hf_home_skips_paths_already_inside_or_not_lium1():
-    assert _relocate_hf_home("/workspace/hf", "/root", "/workspace") is None
-    assert _relocate_hf_home("/tmp/hf", "/root", "/root") is None
-    assert _relocate_hf_home("/workspace/hf", "/tmp/home", "/root") is None
-
-
-def test_relocate_hf_home_links_workspace_hf_to_the_encrypted_home(tmp_path):
-    plaintext = tmp_path / "root"
-    plaintext.mkdir()
-    original = tmp_path / "workspace/hf"
-    original.mkdir(parents=True)
-    encrypted = plaintext / ".cache/huggingface"
-    script = _build_model_cache_passthrough_script(
-        str(plaintext),
-        [],
-        image_user=f"{os.getuid()}:{os.getgid()}",
-        cache_root=str(tmp_path / "cipher/cache"),
-        relocate_hf_home=(str(original), str(encrypted)),
-    )
-
-    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
-    assert completed.returncode == 0, completed.stderr
-    assert original.is_symlink() and os.readlink(original) == str(encrypted)
-    assert encrypted.is_dir()
-    assert "relocated" in completed.stdout
-
-    second = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
-    assert second.returncode == 0, second.stderr
-    assert original.is_symlink() and os.readlink(original) == str(encrypted)
-    assert "kept" in second.stdout
-
-
-def test_relocate_hf_home_leaves_a_non_empty_hf_home_alone(tmp_path):
-    plaintext = tmp_path / "root"
-    plaintext.mkdir()
-    original = tmp_path / "workspace/hf"
-    original.mkdir(parents=True)
-    (original / "token").write_text("renter token")
-    encrypted = plaintext / ".cache/huggingface"
-    script = _build_model_cache_passthrough_script(
-        str(plaintext),
-        [],
-        image_user=f"{os.getuid()}:{os.getgid()}",
-        cache_root=str(tmp_path / "cipher/cache"),
-        relocate_hf_home=(str(original), str(encrypted)),
-    )
-
-    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
-    assert completed.returncode == 0, completed.stderr
-    assert not original.is_symlink()
-    assert (original / "token").read_text() == "renter token"
-    assert "non-empty" in completed.stdout
-
-
-def test_hf_home_repair_links_when_the_encrypted_target_exists(tmp_path):
-    original = tmp_path / "workspace/hf"
-    encrypted = tmp_path / "root/.cache/huggingface"
-    encrypted.mkdir(parents=True)
-    (encrypted / "hub").symlink_to(tmp_path / "cipher/cache/hf-hub")
-    script = _build_hf_home_repair_script(str(original), str(encrypted))
-
-    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
-    assert completed.returncode == 0, completed.stderr
-    assert original.is_symlink() and os.readlink(original) == str(encrypted)
-    assert "relocated" in completed.stdout
-
-    second = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
-    assert second.returncode == 0, second.stderr
-    assert original.is_symlink()
-
-
-def test_hf_home_repair_does_nothing_without_the_encrypted_target(tmp_path):
-    original = tmp_path / "workspace/hf"
-    encrypted = tmp_path / "root/.cache/huggingface"
-    script = _build_hf_home_repair_script(str(original), str(encrypted))
-
-    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
-    assert completed.returncode == 0, completed.stderr
-    assert not original.exists() and not original.is_symlink()
-
-
-def test_hf_home_repair_leaves_a_non_empty_workspace_hf_alone(tmp_path):
-    original = tmp_path / "workspace/hf"
-    original.mkdir(parents=True)
-    (original / "token").write_text("renter token")
-    encrypted = tmp_path / "root/.cache/huggingface"
-    encrypted.mkdir(parents=True)
-    (encrypted / "hub").symlink_to(tmp_path / "cipher/cache/hf-hub")
-    script = _build_hf_home_repair_script(str(original), str(encrypted))
-
-    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
-    assert completed.returncode == 0, completed.stderr
-    assert not original.is_symlink()
-    assert (original / "token").read_text() == "renter token"
-
-
 @pytest.mark.asyncio
 async def test_setup_model_cache_passthrough_uses_the_image_users_paths(docker_service):
     ssh_client = AsyncMock()
@@ -11763,39 +11656,6 @@ async def test_setup_model_cache_passthrough_probes_and_keeps_nonroot_links(dock
         call.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
         for call in ssh_client.run.await_args_list
     )
-
-
-@pytest.mark.asyncio
-async def test_setup_model_cache_passthrough_relocates_the_lium1_hf_home(docker_service):
-    ssh_client = AsyncMock()
-    ssh_client.run = AsyncMock(
-        side_effect=[
-            _make_ssh_command_result(stdout="/root\n\n/workspace/hf\n\n\n"),
-            _make_ssh_command_result(
-                stdout=(
-                    "relocated /workspace/hf\n"
-                    "created /root/.ollama/models/blobs\n"
-                    "created /root/.cache/huggingface/hub\n"
-                    "created /root/.cache/huggingface/xet\n"
-                )
-            ),
-        ]
-    )
-
-    await docker_service._setup_model_cache_passthrough(
-        ssh_client=ssh_client,
-        container_q="pod_test",
-        plaintext_path="/root",
-        image_user="root",
-        log_tag="test",
-        log_extra={},
-    )
-
-    commands = [call.args[0] for call in ssh_client.run.await_args_list]
-    assert len(commands) == 2
-    assert "link_hf_home /workspace/hf /root/.cache/huggingface" in commands[1]
-    assert "/root/.cache/huggingface/hub" in commands[1]
-    assert "/root/.cache/huggingface/xet" in commands[1]
 
 
 @pytest.mark.asyncio

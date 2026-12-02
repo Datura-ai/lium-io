@@ -4085,60 +4085,12 @@ def _resolve_model_cache_targets(
     return targets
 
 
-def _relocate_hf_home(hf_home: str, home: str, plaintext_path: str) -> tuple[str, str] | None:
-    """(HF_HOME the image uses, encrypted home to replace it with) for the lium1 preset.
-
-    The lium1 image sets HF_HOME=/workspace/hf. On a /root pod /workspace is the container
-    layer, so the cache is outside the encrypted volume. Move the whole HF home under the
-    encrypted workspace and let the hub/xet links inside it go to the plain cache.
-    """
-    if not hf_home.startswith("/workspace/"):
-        return None
-    if _is_under_plaintext(hf_home, plaintext_path):
-        return None
-    home_normalized = posixpath.normpath(home)
-    if home_normalized != posixpath.normpath(plaintext_path) and not _is_under_plaintext(home, plaintext_path):
-        return None
-    relocated = posixpath.normpath(posixpath.join(home, ".cache/huggingface"))
-    if not _is_under_plaintext(relocated, plaintext_path):
-        return None
-    return posixpath.normpath(hf_home), relocated
-
-
-def _build_hf_home_repair_script(original_hf_home: str, encrypted_hf_home: str) -> str:
-    """Recreate the container-layer HF_HOME symlink after a container recreate.
-
-    Only acts when the encrypted target and its hub link already exist, so a pod created
-    before the feature is never given a new cache.
-    """
-    target = shlex.quote(original_hf_home)
-    dest = shlex.quote(encrypted_hf_home)
-    return f"""set +e
-_target={target}
-_dest={dest}
-[ -d "$_dest" ] || exit 0
-[ -L "$_dest/hub" ] || exit 0
-if [ -L "$_target" ]; then
-  _cur=$(readlink "$_target" 2>/dev/null)
-  case "$_cur" in "$_dest"|"$_dest"/*) exit 0;; *) exit 0;; esac
-fi
-if [ -d "$_target" ]; then
-  rmdir "$_target" 2>/dev/null || exit 0
-elif [ -e "$_target" ]; then
-  exit 0
-fi
-mkdir -p "$(dirname "$_target")" 2>/dev/null || exit 0
-ln -s "$_dest" "$_target" 2>/dev/null && echo "relocated $_target"
-"""
-
-
 def _build_model_cache_passthrough_script(
     plaintext_path: str,
     targets: Sequence[tuple[str, str]],
     *,
     image_user: str,
     cache_root: str = _MODEL_CACHE_ROOT,
-    relocate_hf_home: tuple[str, str] | None = None,
 ) -> str:
     """Root shell script that creates the plain cache and links the tool paths into it."""
     cache = shlex.quote(cache_root)
@@ -4168,32 +4120,6 @@ def _build_model_cache_passthrough_script(
         "  done",
         "  return 0",
         "}",
-    ]
-    if relocate_hf_home:
-        original_hf_home, encrypted_hf_home = relocate_hf_home
-        lines += [
-            "link_hf_home() {",
-            "  _target=$1",
-            "  _dest=$2",
-            '  if [ -L "$_target" ]; then',
-            '    _cur=$(readlink "$_target" 2>/dev/null)',
-            '    case "$_cur" in "$_dest"|"$_dest"/*) echo "kept $_target"; return 0;; '
-            '*) echo "skipped $_target existing-link"; return 0;; esac',
-            "  fi",
-            '  if [ -d "$_target" ]; then',
-            '    rmdir "$_target" 2>/dev/null || { echo "skipped $_target non-empty"; return 0; }',
-            '  elif [ -e "$_target" ]; then',
-            '    echo "skipped $_target exists"; return 0',
-            "  fi",
-            '  mkdir -p "$_dest" 2>/dev/null || { echo "skipped $_target no-parent"; return 0; }',
-            '  if [ "$_user" != "0" ] && [ "$_user" != "root" ] && [ "$_user" != "0:0" ] && [ "$_user" != "root:root" ]; then',
-            '    chown "$_user" "$_dest" 2>/dev/null || true',
-            "  fi",
-            '  ln -s "$_dest" "$_target" 2>/dev/null && echo "relocated $_target" || echo "skipped $_target link-failed"',
-            "}",
-            f"link_hf_home {shlex.quote(original_hf_home)} {shlex.quote(encrypted_hf_home)}",
-        ]
-    lines += [
         "link_cache() {",
         "  _target=$1",
         "  _dest=$2",
@@ -8222,14 +8148,6 @@ class DockerService:
                 log_tag=log_tag,
                 log_extra={**log_extra, "container_name": container_name, "pod_id": pod_id},
             )
-        else:
-            await self._repair_hf_home_link(
-                ssh_client=ssh_client,
-                container_q=container_q,
-                plaintext_path=plaintext_path,
-                image_user=(user_inspect_result.stdout or "").strip(),
-                log_extra={**log_extra, "container_name": container_name, "pod_id": pod_id},
-            )
 
         await self.stream_log("Encrypted local volume mounted", "success", log_tag)
 
@@ -8348,62 +8266,6 @@ class DockerService:
             lines[4].strip(),
         )
 
-    async def _repair_hf_home_link(
-        self,
-        *,
-        ssh_client: asyncssh.SSHClientConnection,
-        container_q: str,
-        plaintext_path: str,
-        image_user: str | None = None,
-        log_extra: dict,
-    ) -> None:
-        """Recreate the container-layer HF_HOME symlink after a reboot or edit."""
-        if not settings.ENABLE_MODEL_CACHE_PASSTHROUGH:
-            return
-        try:
-            if image_user is None:
-                image_user = await self._container_image_user(
-                    ssh_client=ssh_client,
-                    container_q=container_q,
-                )
-            paths = await self._read_model_cache_paths(
-                ssh_client=ssh_client,
-                container_q=container_q,
-                image_user=image_user,
-            )
-            if paths is None:
-                return
-            home, _, hf_home, _, _ = paths
-            if not home:
-                if image_user in ("", "0", "root", "0:0", "root:root"):
-                    home = "/root"
-                else:
-                    return
-            relocation = _relocate_hf_home(hf_home, home, plaintext_path)
-            if relocation is None:
-                return
-            script = _build_hf_home_repair_script(*relocation)
-            result = await ssh_client.run(
-                f"/usr/bin/docker exec -u 0 {container_q} sh -c {shlex.quote(script)}",
-                check=False,
-                timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
-            )
-            if "relocated" in (result.stdout or ""):
-                logger.info(
-                    _m(
-                        "Restored the plain HF cache link after a container recreate",
-                        extra=get_extra_info({**log_extra, "hf_home": relocation[0]}),
-                    )
-                )
-        except Exception as exc:  # noqa: BLE001 — a repair must never fail the start
-            logger.warning(
-                _m(
-                    "Could not restore the plain HF cache link",
-                    extra=get_extra_info({**log_extra, "error": str(exc)}),
-                ),
-                exc_info=True,
-            )
-
     async def _setup_model_cache_passthrough(
         self,
         *,
@@ -8452,13 +8314,6 @@ class DockerService:
                         )
                     )
                     return
-            relocate_hf_home = _relocate_hf_home(hf_home, home, plaintext_path)
-            if relocate_hf_home:
-                hf_home = relocate_hf_home[1]
-                if hf_hub_cache and not _is_under_plaintext(hf_hub_cache, plaintext_path):
-                    hf_hub_cache = ""
-                if hf_xet_cache and not _is_under_plaintext(hf_xet_cache, plaintext_path):
-                    hf_xet_cache = ""
             targets = _resolve_model_cache_targets(
                 plaintext_path,
                 home=home,
@@ -8484,7 +8339,6 @@ class DockerService:
                 plaintext_path,
                 targets,
                 image_user=image_user,
-                relocate_hf_home=relocate_hf_home,
             )
             apply_result = await ssh_client.run(
                 f"/usr/bin/docker exec -u 0 {container_q} sh -c {shlex.quote(script)}",
