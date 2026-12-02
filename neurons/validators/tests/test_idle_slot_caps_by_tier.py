@@ -18,6 +18,7 @@ from tests.test_rental_price_incentive_flow import _make_pcc_job, _total_gpu_cou
 A100 = "NVIDIA A100-SXM4-80GB"
 L40S = "NVIDIA L40S"
 V100 = "NVIDIA Tesla V100 Tensor Core GPU"
+RTX_5090 = "NVIDIA GeForce RTX 5090"
 NO_IDLE_PAY_BASE_MODELS = {"V100"}  # DAH-5611
 
 
@@ -233,3 +234,21 @@ async def test_idle_cmp_170hx_nodes_share_one_slot_per_bucket():
     for i in range(3):
         result = jobs[f"miner_1x_{i}"][0]
         assert result.effective_rate == pytest.approx(result.hourly_rate / 3)
+
+
+def test_rtx_pro_5000_single_card_idle_cap_is_five():
+    """DAH-7567: the single-card bucket pays for 5 cards; the 8-card bucket keeps the default."""
+    assert MAX_UNRENTED_GPUS_BY_TYPE["RTX PRO 5000"] == {1: 5, 8: 64}
+    assert IncentiveConfig().max_unrented_gpus["RTX PRO 5000"] == {1: 5, 8: 64}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gpu_count", [1, 8])
+async def test_idle_rtx_5090_node_is_rated_at_forty_cents(gpu_count: int):
+    """DAH-7567: an idle RTX 5090 node of each size is rated at $0.40 per GPU-hour."""
+    assert IncentiveConfig().rental_prices_per_hour[RTX_5090] == 0.40
+    jobs = {"miner": [_make_pcc_job("rtx-5090", RTX_5090, gpu_count)]}
+
+    await _run_with_production_config(jobs)
+
+    assert jobs["miner"][0].hourly_rate == pytest.approx(0.40)

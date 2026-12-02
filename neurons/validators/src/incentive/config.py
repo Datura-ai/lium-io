@@ -40,6 +40,10 @@ RENTAL_PRICES_PER_HOUR: dict[str, float] = {
 RENTAL_PRICES_PER_HOUR["NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"] = RENTAL_PRICES_PER_HOUR[
     "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
 ]
+# RTX 5090 idle rate = 0.40 for every node size (DAH-7567, Rustam, 2 Dec 2026). At 0.65 an idle 8-card
+# node got $0.47 per GPU-hour after cap dilution, close to the $0.50 median rent price, with 84%
+# utilisation over 7 days. A validator-only pin: lium-core keeps 0.65 for its other readers.
+RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 5090"] = 0.40
 # `NVIDIA B300 SXM6 PC`: provider-observed on real hardware, 21 Sep 2026 (nvidia-smi: name NVIDIA B300
 # SXM6 PC, memory.total 275040 MiB, all 8 GPUs of the host); not in NVIDIA's public chip list, which has
 # only the AC spelling. Listed as the AC card's alias and never a row of its own: every table derives it
@@ -176,6 +180,9 @@ RENTAL_PRICES_PER_HOUR.update({
 # 1 Dec 2026): the five 8-card nodes of one provider had 4% utilisation over 7 days and 3%
 # over 30 days, on full idle pay.
 #
+# RTX PRO 5000 1× bucket = 5 (DAH-7567, Rustam, 2 Dec 2026): 6 single cards were listed and
+# 4.4 sat idle on average (utilisation 42% over 7 days). The cap stops the pay from growing with new idle cards.
+#
 # The A100 and L40S 8-card buckets use lower, demand-based caps than the default
 # 8-card bucket; the values are in the table below.
 MAX_UNRENTED_GPUS_BY_TYPE: dict[str, dict[int, int]] = {
@@ -221,7 +228,7 @@ MAX_UNRENTED_GPUS_BY_TYPE: dict[str, dict[int, int]] = {
     "RTX PRO 2000": {1: 10, 8: 64},
     "RTX PRO 4000": {1: 10, 8: 64},
     "RTX PRO 4500": {1: 10, 8: 64},
-    "RTX PRO 5000": {1: 10, 8: 64},
+    "RTX PRO 5000": {1: 5, 8: 64},
     "RTX PRO 6000D": {1: 10, 8: 64},
     "RTX 4500 Ada Generation": {1: 10, 8: 64},
     "RTX 5000 Ada Generation": {1: 10, 8: 64},
