@@ -48,6 +48,16 @@ def test_no_keypair_starts_no_read():
     assert liumd_facts.start_liumd_facts(_ctx(keypair=False)) is None
 
 
+def test_a_start_failure_returns_none_instead_of_raising(monkeypatch):
+    def no_loop(coro):
+        coro.close()
+        raise RuntimeError("no running event loop")
+
+    monkeypatch.setattr(liumd_facts.asyncio, "create_task", no_loop)
+
+    assert liumd_facts.start_liumd_facts(_ctx(), lambda _ctx, _budget: _Client(_answer(), [])) is None
+
+
 @pytest.mark.asyncio
 async def test_the_read_asks_for_facts_only_and_returns_the_answer():
     intents: list[dict] = []

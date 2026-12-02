@@ -192,6 +192,66 @@ async def test_the_liumd_document_replaces_the_python_scrape(monkeypatch):
     assert runner.calls == []
 
 
+@pytest.mark.asyncio
+async def test_the_raw_a10_name_survives_for_the_native_challenge(monkeypatch):
+    _liumd_on(monkeypatch)
+    _start_reading(monkeypatch, _answer(LIUMD_SPECS))
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    state = result.updates["state"]
+    assert state.specs["gpu"]["details"][0]["name"] == "NVIDIA A10"
+    assert state.gpu_details[0]["name"] == "NVIDIA A10 Tensor Core GPU"
+    assert state.gpu_model == "NVIDIA A10 Tensor Core GPU"
+    assert state.gpu_model_count == "NVIDIA A10 Tensor Core GPU:2"
+
+
+@pytest.mark.asyncio
+async def test_a_provider_reported_port_grace_marker_is_dropped(monkeypatch):
+    # DAH-3698: the marker is PortConnectivityCheck's; a provider-sent one would bypass the split-remainder port gate
+    _liumd_on(monkeypatch)
+    specs = {**copy.deepcopy(LIUMD_SPECS), "port_verify_first_miss": True}
+    _start_reading(monkeypatch, _answer(specs))
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    assert "port_verify_first_miss" not in result.updates["state"].specs
+
+
+@pytest.mark.asyncio
+async def test_a_provider_reported_split_disk_is_dropped(monkeypatch):
+    # the split disk sizing is the disk check's; a provider-sent one must not reach the listing
+    _liumd_on(monkeypatch)
+    specs = {**copy.deepcopy(LIUMD_SPECS), "split_disk": {"listable_split_count": 8}}
+    _start_reading(monkeypatch, _answer(specs))
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    assert "split_disk" not in result.updates["state"].specs
+
+
+@pytest.mark.asyncio
+async def test_a_provider_reported_host_power_limit_is_dropped(monkeypatch):
+    # DAH-5302: power_host_limit is GpuPowerLimitCheck's, written only under our Pearl cap
+    _liumd_on(monkeypatch)
+    specs = copy.deepcopy(LIUMD_SPECS)
+    for detail in specs["gpu"]["details"]:
+        detail["power_host_limit"] = 999
+    _start_reading(monkeypatch, _answer(specs))
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    details = result.updates["state"].specs["gpu"]["details"]
+    assert details and all("power_host_limit" not in detail for detail in details)
+
+
 @pytest.mark.parametrize(
     ("outcome", "reason"),
     [
