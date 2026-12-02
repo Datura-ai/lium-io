@@ -2093,6 +2093,29 @@ async def test_a_revoked_pass_with_no_image_listed_for_the_gpu_does_not_hide_the
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deferred, seconds_in, reason",
+    [(True, 0, "port check deferred for disk pressure"), (False, 650, "too little cycle time left")],
+)
+async def test_a_revoked_pass_with_no_image_listed_is_not_hidden_by_an_earlier_skip(
+    monkeypatch, deferred, seconds_in, reason
+):
+    """Review of lio#2515: the release of a revoked node with no image listed sat after the port-deferral and
+    too-little-time skips, which carried the revocation and hid the node on those cycles anyway."""
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
+    redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
+    ctx, docker, _ = make_probe_context(redis=redis, port_check_deferred=deferred)
+    ctx.services.backend.get_default_docker_image.return_value = []
+    ctx = ctx.model_copy(update={"started_at_monotonic": time.monotonic() - seconds_in})
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
+    assert result.event.what_we_saw["reason"] == reason
+    assert result.extra_events == [] and docker.create_calls == []
+    assert redis.store[f"{module._REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}"] == module._PASS_REVOKED_VALUE
+
+
+@pytest.mark.asyncio
 async def test_one_empty_image_answer_does_not_release_a_revoked_node(monkeypatch):
     """Review of lio#2515: the backend also answers [] on its own failure, so a first [] (or one after an image was
     listed) keeps the revoked node held until the empty answer has stood for the confirm window."""

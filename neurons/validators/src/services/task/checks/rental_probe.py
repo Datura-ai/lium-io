@@ -514,6 +514,11 @@ class RentalProbeCheck:
         # no probe has passed on yet stands the same way: it is first listed by a pass, not by a skip;
         # so does one whose pass record cannot be read (an unknown record is not a pass).
         standing = await _standing_failure(ctx) or await _unproven_standing(ctx)
+        # a revoked pass with no image listed to re-prove it is not held (_held_unproven): clear it before any skip
+        # below can carry it, so a port deferral or a short cycle does not hide the node either (review of lio#2515)
+        unheld_revocation = standing is _PASS_REVOKED and not await _held_unproven(ctx)
+        if unheld_revocation:
+            standing = None
 
         skip_reason, skip_what = await _skip_reason(ctx, standing)
         if skip_reason == "rented":
@@ -542,7 +547,7 @@ class RentalProbeCheck:
         lookup = await _default_renter_image(ctx)
         image_ref = lookup.image_ref
         if image_ref is None:
-            if standing is _PASS_REVOKED and lookup.none_listed:
+            if unheld_revocation and lookup.none_listed:
                 # no probe exists for this GPU and driver, so none can ever re-prove a revoked pass: holding the node
                 # would hide it for good with nothing the provider can do (review of lio#2515). It is judged on the
                 # rest of the cycle as before the revocation; the revocation stands, so the probe runs once an image
