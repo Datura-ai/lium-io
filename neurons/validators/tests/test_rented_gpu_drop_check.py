@@ -15,6 +15,7 @@ from neurons.validators.src.services.task.checks.rented_gpu_drop import (
     FAULT_BELOW_RENTED,
     FAULT_DETAILS_SHORT,
     FAULT_ECC_UNCORRECTED,
+    FAULT_GPU_RESET_REQUIRED,
     FAULT_NVML_ERROR,
     judge_rented_gpus,
 )
@@ -253,7 +254,8 @@ async def test_a_card_nvml_keeps_asking_to_reset_is_lost_once_the_memory_check_w
     assert failed.passed is not reported
     if reported:
         call = services.backend.report_rented_gpu_drop.await_args
-        assert (call.kwargs["faults"], call.kwargs["missing_uuids"]) == ([FAULT_ECC_UNCORRECTED], [UUIDS[3]])
+        # its own fault name: the notice says the card needs a reset, never uncorrected ECC
+        assert (call.kwargs["faults"], call.kwargs["missing_uuids"]) == ([FAULT_GPU_RESET_REQUIRED], [UUIDS[3]])
     else:
         services.backend.report_rented_gpu_drop.assert_not_awaited()
     gpu_memory_health._reset_required_streak.clear()
@@ -293,8 +295,60 @@ async def test_a_reset_required_card_stays_reported_when_another_card_is_flagged
         result = await RentedGpuDropCheck().run(ctx)
         await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
 
-    assert services.backend.report_rented_gpu_drop.await_args.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert call.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    assert call.kwargs["faults"] == [FAULT_ECC_UNCORRECTED, FAULT_GPU_RESET_REQUIRED]
     assert gpu_memory_health._reset_required_streak[(ctx.miner_hotkey, ctx.executor.uuid)] == {UUIDS[3]: 4}
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_reset_incident_on_a_card_whose_ecc_nvml_cannot_read_recovers_after_the_reset(context_factory):
+    # review on lio#2548 at 936f1d9: the reset incident held on ecc_unread (via mark.ecc) until the rental ended
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    no_ecc = {"available": True, "gpus": [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": None}]}
+
+    async def cycle(report):
+        ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(update={"runner": FakeRunner(report)})
+        result = await RentedGpuDropCheck().run(ctx)
+        await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+        return result
+
+    for _ in range(3):
+        await cycle(_report("ok", flags=[], warnings=RESET_WARNINGS, nvml=no_ecc))
+    assert _states(services) == ["fault"]
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["faults"] == [FAULT_GPU_RESET_REQUIRED]
+
+    reset = {"available": True, "gpus": [{**no_ecc["gpus"][0], "recovery_action": 0}]}
+    healed = await cycle(_report("ok", flags=[], nvml=reset))
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_memory_read_keeps_a_reset_incident_open(context_factory):
+    # an unread memory read is no proof the card asked to reset healed
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    for _ in range(3):
+        ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(
+            update={"runner": FakeRunner(_report("ok", flags=[], warnings=RESET_WARNINGS, nvml=NVML_CLEAN))}
+        )
+        result = await RentedGpuDropCheck().run(ctx)
+        await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+    assert _states(services) == ["fault"]
+
+    failed, _ = await _run_with_memory_read(
+        context_factory, services, _report("error", flags=[], nvml={"available": False})
+    )
+    assert failed.event.reason_code == Msg.OK.reason
+    assert _states(services) == ["fault"]
     gpu_memory_health._reset_required_streak.clear()
 
 
