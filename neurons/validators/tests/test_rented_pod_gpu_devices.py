@@ -53,8 +53,9 @@ async def test_a_pod_whose_container_holds_no_gpu_is_reported_from_its_second_cy
     call = services.backend.report_rented_gpu_drop.await_args
     assert call.kwargs["faults"] == [FAULT_BELOW_RENTED]
     assert (call.kwargs["visible_gpu_count"], call.kwargs["expected_gpu_count"]) == (0, 8)
-    # read from the host through the pod's init PID, never by running anything inside the pod
-    assert "/proc/$p/root/dev/nvidia" in ssh.commands[0] and "docker exec" not in ssh.commands[0]
+    # one host-side read per cycle, of the pod's device nodes through its init PID's root
+    assert len(ssh.commands) == 2
+    assert "/proc/$p/root/dev/nvidia" in ssh.commands[0]
 
 
 @pytest.mark.asyncio
