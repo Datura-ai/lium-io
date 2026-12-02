@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 
 from core.config import settings
+from services.default_docker_image_digest_service import fetch_docker_hub_digest
 
 from ..messages import CachedTemplateMessages as Msg
 from ..messages import render_message
@@ -497,6 +498,14 @@ class CachedTemplateVerificationCheck:
         digest_match: bool | None = None
         if cached and backend_digest and local_digest:
             digest_match = local_digest == backend_digest
+        snapshot_digest = None
+        if digest_match is False:
+            # The snapshot is read once at cycle start; a node that pulled a newer push since then holds
+            # the current content. Judge against what the tag serves now (no answer keeps the snapshot).
+            live_digest = await fetch_docker_hub_digest(image_ref)
+            if live_digest and live_digest != backend_digest:
+                snapshot_digest, backend_digest = backend_digest, live_digest
+                digest_match = local_digest == backend_digest
 
         # One CheckResult event: surface the most specific signal. The digest message refines
         # the cached axis; recommended_image_cached is still published independently below.
@@ -532,6 +541,8 @@ class CachedTemplateVerificationCheck:
         }
         if first_inspect_miss:
             what["first_inspect_miss"] = first_inspect_miss
+        if snapshot_digest:
+            what["snapshot_digest"] = snapshot_digest
         # DAH-2470: when we are about to zero this node, also carry what the executor's
         # own prefetch loop was doing at the time, so a reader can tell a provider-side
         # cause (registry rate-limits, disk, network) from ours (loop gave up, never

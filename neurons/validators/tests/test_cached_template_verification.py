@@ -82,6 +82,18 @@ def _config_with_digests(digest_map: dict[str, str]):
     return build_context_config(default_docker_image_digests=digest_map)
 
 
+@pytest.fixture(autouse=True)
+def live_digest(monkeypatch):
+    """What the registry serves for the tag right now; None = no answer (the snapshot stands)."""
+    served = {"digest": None}
+
+    async def fetch(image_ref):
+        return served["digest"]
+
+    monkeypatch.setitem(CachedTemplateVerificationCheck.run.__globals__, "fetch_docker_hub_digest", fetch)
+    return served
+
+
 def test_check_is_fatal():
     # The gate is live: a passed=False result on/after the cutoff halts the pipeline (score 0).
     assert CachedTemplateVerificationCheck.fatal is True
@@ -863,6 +875,51 @@ async def test_a_held_pull_lock_is_not_the_executors_attempt(context_factory, mo
     result = await CachedTemplateVerificationCheck().run(ctx)
 
     assert result.event.reason_code == Msg.UPDATE_PENDING.reason
+
+
+def _cycle_ctx(context_factory, redis, snapshot_digest):
+    """A node holding bbb, judged in a cycle whose start-of-cycle snapshot says `snapshot_digest`."""
+    return context_factory(
+        services=build_services(backend=_backend(images=[_IMAGE]), redis=redis),
+        config=_config_with_digests({_IMAGE_REF: snapshot_digest}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=_ssh_seq(_result(stdout=_LOCAL_MISMATCH), _result(stdout=_prefetch_doc(**_ESTABLISHED))),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_pulled_a_push_newer_than_the_cycle_snapshot_passes_both_cycles(
+    context_factory, live_digest
+):
+    # The tag moved to bbb after this cycle's snapshot (aaa) was read, and the node already pulled bbb.
+    # The next cycle's snapshot says bbb. Both cycles judge the same installed image the same way.
+    redis = _fake_redis_service()
+    await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
+    live_digest["digest"] = "sha256:bbb"
+
+    first = await CachedTemplateVerificationCheck().run(_cycle_ctx(context_factory, redis, _IMAGE_DIGEST))
+    second = await CachedTemplateVerificationCheck().run(_cycle_ctx(context_factory, redis, "sha256:bbb"))
+
+    assert first.passed is second.passed is True
+    assert first.event.reason_code == second.event.reason_code == Msg.DIGEST_MATCH.reason
+    assert first.event.what_we_saw["snapshot_digest"] == _IMAGE_DIGEST
+    assert first.event.what_we_saw["backend_digest"] == "sha256:bbb"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("served", [_IMAGE_DIGEST, None], ids=["registry-agrees", "no-answer"])
+async def test_a_stale_node_is_still_judged_when_the_registry_confirms_or_cannot_answer(
+    context_factory, live_digest, served
+):
+    redis = _fake_redis_service()
+    await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
+    live_digest["digest"] = served
+
+    result = await CachedTemplateVerificationCheck().run(_cycle_ctx(context_factory, redis, _IMAGE_DIGEST))
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.DIGEST_MISMATCH.reason
+    assert "snapshot_digest" not in result.event.what_we_saw
 
 
 @pytest.mark.asyncio
