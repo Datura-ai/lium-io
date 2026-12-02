@@ -487,6 +487,7 @@ class RentedGpuDropCheck:
                     judge=judge,
                     reset_now=reset_uuids,
                     reset_cleared=memory.reset_cleared,
+                    anchor=frozenset(split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or "")),
                 )
                 if outcome is not None:
                     # a pod whose mark still names an uncleared reset card was judged with it
@@ -553,6 +554,7 @@ class RentedGpuDropCheck:
         judge: Callable[[list[str]], GpuDrop | None] | None = None,
         reset_now: list[str] | None = None,
         reset_cleared: frozenset[str] = frozenset(),
+        anchor: frozenset[str] = frozenset(),
     ) -> dict[str, Any] | None:
         # the Redis lock spans processes; the local one still serialises this process while Redis is down
         async with (
@@ -573,8 +575,14 @@ class RentedGpuDropCheck:
                     return None
             mark = _current_mark(key, stored, redis_ok)
             # DAH-7421: the incident's reset cards stay reported until a read of their recovery action clears them; a
-            # restart forgets GpuMemoryHealthCheck's streak, the mark in Redis does not
-            pending = sorted(set(mark.reset_uuids) - reset_cleared) if mark else []
+            # restart forgets GpuMemoryHealthCheck's streak, the mark in Redis does not. A GPU set re-anchored without
+            # a card drops it whatever this read saw.
+            pending = sorted(
+                u for u in (mark.reset_uuids if mark else ()) if u not in reset_cleared and (not anchor or u in anchor)
+            )
+            reduced = mark is not None and pending != mark.reset_uuids
+            if reduced:
+                mark = replace(mark, reset_uuids=pending)
             reset_cards = sorted(set(reset_now or ()) | set(pending))
             if judge is not None and not set(pending) <= set(reset_now or ()):
                 drop = judge(reset_cards)
@@ -590,7 +598,7 @@ class RentedGpuDropCheck:
                     # mark alive past the TTL
                     await self._save(ctx, pod.pod_id, mark, redis_ok)
                     return None
-                return await self._recover(ctx, pod, mark, rented_total, nvml_count, redis_ok, now_iso)
+                return await self._recover(ctx, pod, mark, rented_total, nvml_count, redis_ok, now_iso, reduced)
 
             if mark is None:
                 mark = DropMark(now_iso)
@@ -650,6 +658,7 @@ class RentedGpuDropCheck:
         nvml_count: int,
         redis_ok: bool,
         now_iso: str,
+        changed: bool = False,
     ) -> dict[str, Any] | None:
         if not mark.needs_recovery:
             await self._forget(ctx, pod.pod_id, mark)
@@ -665,7 +674,7 @@ class RentedGpuDropCheck:
         done = answer is not None and answer.delivery in _NO_RETRY_DELIVERIES
         if done:
             await self._forget(ctx, pod.pod_id, mark)
-        elif owed != mark:
+        elif changed or owed != mark:
             await self._save(ctx, pod.pod_id, owed, redis_ok)
         return {
             "pod_id": pod.pod_id,
