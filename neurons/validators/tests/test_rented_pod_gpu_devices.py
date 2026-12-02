@@ -83,11 +83,34 @@ async def test_a_pod_holding_every_rented_gpu_reports_nothing(context_factory):
     services.backend.report_rented_gpu_drop.assert_not_awaited()
 
 
-def test_a_pod_short_of_part_of_its_share_counts_only_its_missing_cards():
+def test_a_pod_short_of_part_of_its_share_names_and_counts_only_its_missing_cards():
     pod = rented_gpu_drop.RentedPod(pod_id="p", container_name="c", gpu_count=2, status="RUNNING")
+    given = '[{"Driver":"","Count":0,"DeviceIDs":["GPU-a","GPU-b"],"Capabilities":[["gpu"]]}]'
+    devices = rented_gpu_drop._pod_devices(["1", " GPU-a", given])
 
-    drop = rented_gpu_drop.pod_devices_short(pod, 1, rented_total=2, nvml_count=8)
+    drop = rented_gpu_drop.pod_devices_short(pod, devices, rented_total=2, nvml_count=8)
 
-    assert (drop.expected, drop.visible, drop.pod_devices) == (8, 7, 1)
+    # on a split node the backend ties a named card to this renter's share
+    assert (drop.expected, drop.visible, drop.pod_devices, drop.missing_uuids) == (8, 7, 1, ["GPU-b"])
     assert rented_gpu_drop.pod_devices_short(pod, None, rented_total=2, nvml_count=8) is None
-    assert rented_gpu_drop.pod_devices_short(pod, 2, rented_total=2, nvml_count=8) is None
+    full = rented_gpu_drop._pod_devices(["2", "GPU-a GPU-b", given])
+    assert rented_gpu_drop.pod_devices_short(pod, full, rented_total=2, nvml_count=8) is None
+
+
+def test_a_card_is_named_only_when_every_device_node_was_named():
+    given = '[{"DeviceIDs":["GPU-a","GPU-b"]}]'
+
+    # one device node the driver table did not name: which given card is absent is unknown
+    assert rented_gpu_drop._pod_devices(["1", "", given]).missing_uuids == []
+    # `--gpus all` names no card
+    assert rented_gpu_drop._pod_devices(["0", "", '[{"Count":-1,"DeviceIDs":null}]']).missing_uuids == []
+    assert rented_gpu_drop._pod_devices(["0", "", "null"]).missing_uuids == []
+    assert rented_gpu_drop._pod_devices(["x"]) is None
+
+
+def test_the_host_read_is_valid_shell():
+    import subprocess
+
+    cmd = rented_gpu_drop._POD_DEVICES_READ.format(names="a b")
+    assert subprocess.run(["bash", "-n", "-c", cmd]).returncode == 0
+    assert subprocess.run(["sh", "-n", "-c", cmd]).returncode == 0

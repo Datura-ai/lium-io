@@ -30,8 +30,8 @@ DAH-5869: a card NVML still lists but that logged a new hardware Xid (the same m
 The scrape is the host's view. A host can list every card while the container runtime gave a pod none, so each
 RUNNING pod's GPU device nodes (/dev/nvidiaN in its container) are also counted from the host through the pod's init
 PID's root. A pod holding fewer than its `gpu_count`, two cycles in a row, is its own `below_rented_count` drop, its
-missing cards taken off the node's visible count. A pod whose devices could not be read gets no verdict, and its open
-incident is not recovered by that cycle.
+missing cards taken off the node's visible count and named (the cards docker gave it that none of its device nodes
+is). A pod whose devices could not be read gets no verdict, and its open incident is not recovered by that cycle.
 
 The counts are executor-wide, and a fault is posted for every RUNNING pod on the executor; each post
 carries that pod's own `gpu_count` next to the executor totals so the backend can tell which renters of
@@ -114,12 +114,18 @@ FAULT_GPU_HW = "gpu_hw_fault"
 # The host can list every card while the container runtime gave the pod none (dogfood 2 Dec 2026: nvidia-smi in the
 # pod listed 0 GPUs and its /dev held no nvidiaN through 8 rented cycles that passed on the host's scrape). Each running
 # pod's GPU device nodes are counted from the host through its init PID's root, never by running anything in the pod;
-# a pod whose root cannot be read prints nothing and gets no verdict.
+# a pod whose root cannot be read prints nothing and gets no verdict. Each line is `name|count|present uuids|requests`:
+# the UUIDs of the cards its device nodes are (the driver's minor -> UUID table) and the GPUs docker was asked to give it,
+# so a pod short on a split node names its own missing cards and the backend credits that renter's share.
 _POD_DEVICES_READ = (
+    "m=$(cat /proc/driver/nvidia/gpus/*/information 2>/dev/null | "
+    "awk '/^GPU UUID/{{u=$NF}} /^Device Minor/{{print $NF\"=\"u}}'); "
     "for n in {names}; do "
-    'p=$(/usr/bin/docker inspect --format "{{{{.State.Pid}}}}" "$n" 2>/dev/null); '
-    '[ "${{p:-0}}" -gt 0 ] 2>/dev/null && [ -d "/proc/$p/root/dev" ] || continue; c=0; '
-    'for f in /proc/$p/root/dev/nvidia[0-9]*; do [ -c "$f" ] && c=$((c+1)); done; echo "$n|$c"; done'
+    'set -- $(/usr/bin/docker inspect --format "{{{{.State.Pid}}}} {{{{json .HostConfig.DeviceRequests}}}}" "$n" '
+    '2>/dev/null); p=$1; r=$2; '
+    '[ "${{p:-0}}" -gt 0 ] 2>/dev/null && [ -d "/proc/$p/root/dev" ] || continue; c=0; u=""; '
+    'for f in /proc/$p/root/dev/nvidia[0-9]*; do [ -c "$f" ] || continue; c=$((c+1)); '
+    'u="$u $(echo "$m" | sed -n "s/^${{f##*nvidia}}=//p")"; done; echo "$n|$c|$u|$r"; done'
 )
 POD_DEVICES_READ_TIMEOUT_SECONDS = 30
 
@@ -372,9 +378,40 @@ def _rented_gpu_count(pods: list[RentedPod]) -> int | None:
     return sum(counts) if counts and all(counts) else None
 
 
-async def read_pod_gpu_devices(ctx: Context, pods: list[RentedPod]) -> dict[str, int] | None:
-    """container name -> GPU device nodes in that running pod's /dev, for the pods whose root was read; None when
-    the read itself failed. A pod missing from the answer has no reading."""
+@dataclass(frozen=True)
+class PodDevices:
+    """One running pod's GPU device nodes read from the host, and the cards it was given that are not among them."""
+
+    count: int
+    # empty when docker gave the pod no named cards (`--gpus all`) or a node's card could not be named
+    missing_uuids: list[str]
+
+
+def _pod_devices(fields: list[str]) -> PodDevices | None:
+    """A `count|present uuids|requests` reading; None when the count is unreadable."""
+    if not fields or not fields[0].isdigit():
+        return None
+    count = int(fields[0])
+    present = set(fields[1].split()) if len(fields) > 1 else set()
+    try:
+        requests = json.loads(fields[2]) if len(fields) > 2 and fields[2] else None
+    except ValueError:
+        requests = None
+    given = [
+        uuid
+        for request in (requests if isinstance(requests, list) else [])
+        if isinstance(request, dict)
+        for uuid in (request.get("DeviceIDs") or [])
+        if isinstance(uuid, str) and uuid.startswith("GPU-")
+    ]
+    # only a reading that named every device node it counted can say which given card is not there
+    missing = [uuid for uuid in given if uuid not in present] if len(present) == count else []
+    return PodDevices(count, [uuid[:MAX_UUID_CHARS] for uuid in missing[:MAX_MISSING_UUIDS]])
+
+
+async def read_pod_gpu_devices(ctx: Context, pods: list[RentedPod]) -> dict[str, PodDevices] | None:
+    """container name -> that running pod's GPU device nodes, for the pods whose root was read; None when the read
+    itself failed. A pod missing from the answer has no reading."""
     names = [pod.container_name for pod in pods if pod.container_name and pod.status in (None, POD_STATUS_RUNNING)]
     if not names or ctx.ssh is None:
         return {} if not names else None
@@ -388,33 +425,35 @@ async def read_pod_gpu_devices(ctx: Context, pods: list[RentedPod]) -> dict[str,
     stdout = getattr(res, "stdout", None)
     if not isinstance(stdout, str):
         return None
-    counts: dict[str, int] = {}
+    readings: dict[str, PodDevices] = {}
     for line in stdout.splitlines():
-        name, _, count = line.strip().rpartition("|")
-        if name in names and count.isdigit():
-            counts[name] = int(count)
-    return counts
+        name, *fields = line.strip().split("|")
+        reading = _pod_devices(fields) if name in names else None
+        if reading is not None:
+            readings[name] = reading
+    return readings
 
 
 def pod_devices_short(
-    pod: RentedPod, devices: int | None, *, rented_total: int | None, nvml_count: int
+    pod: RentedPod, devices: PodDevices | None, *, rented_total: int | None, nvml_count: int
 ) -> GpuDrop | None:
     """A drop for a pod whose container holds fewer GPU device nodes than the GPUs it rents, else None.
 
-    The counts stay node-wide as the backend reads them: the node serves the pod's missing cards to nobody."""
-    if devices is None or not pod.gpu_count or devices >= pod.gpu_count:
+    The counts stay node-wide as the backend reads them: the node serves the pod's missing cards to nobody. The pod's
+    own missing cards are named, so on a split node the backend ties the shortfall to this renter's share."""
+    if devices is None or not pod.gpu_count or devices.count >= pod.gpu_count:
         return None
     expected = min(max(rented_total or pod.gpu_count, nvml_count), MAX_REPORTED_GPU_COUNT)
     return GpuDrop(
         expected=expected,
-        visible=max(expected - (pod.gpu_count - devices), 0),
+        visible=max(expected - (pod.gpu_count - devices.count), 0),
         nvml_count=nvml_count,
-        missing_uuids=[],
+        missing_uuids=devices.missing_uuids,
         nvml_error_code=None,
         faults=[FAULT_BELOW_RENTED],
         # a container being restarted right then can read short once
         confirm_first=True,
-        pod_devices=devices,
+        pod_devices=devices.count,
     )
 
 
@@ -546,7 +585,7 @@ class RentedGpuDropCheck:
                 if isinstance(scrape_error, str)
                 else None,
                 "faults": drop.faults,
-                "pod_gpu_devices": devices,
+                "pod_gpu_devices": None if devices is None else {name: asdict(d) for name, d in devices.items()},
                 "pods": outcomes,
             }
             logger.warning(
