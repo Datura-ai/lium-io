@@ -230,6 +230,16 @@ RESET_WARNINGS = [f"gpu 3 ({UUIDS[3]}): NVML recovery action GPU_RESET required"
 NVML_CLEAN = {"available": True, "gpus": [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}]}
 
 
+@pytest.fixture(autouse=True)
+def _no_reset_runs_between_tests():
+    # the runs live in process memory: one test's run must not count toward the next test's
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    gpu_memory_health._card_recovery_runs.clear()
+    yield
+    gpu_memory_health._card_recovery_runs.clear()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("counted_before, reported", [(0, False), (1, False), (2, True)])
 async def test_a_card_nvml_keeps_asking_to_reset_is_lost_once_the_memory_check_would_fail_it(
@@ -246,6 +256,7 @@ async def test_a_card_nvml_keeps_asking_to_reset_is_lost_once_the_memory_check_w
     gpu_memory_health._reset_required_streak.clear()
     if counted_before:
         gpu_memory_health._reset_required_streak[(ctx.miner_hotkey, ctx.executor.uuid)] = {UUIDS[3]: counted_before}
+        gpu_memory_health._card_recovery_runs[(ctx.miner_hotkey, ctx.executor.uuid)] = {UUIDS[3]: counted_before}
 
     result = await RentedGpuDropCheck().run(ctx)
     failed = await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
@@ -277,11 +288,33 @@ async def test_only_a_reset_or_reboot_recovery_action_is_reported_on_a_rented_ca
     )
     gpu_memory_health._reset_required_streak.clear()
     gpu_memory_health._reset_required_streak[(ctx.miner_hotkey, ctx.executor.uuid)] = {UUIDS[3]: 2}
+    gpu_memory_health._card_recovery_runs[(ctx.miner_hotkey, ctx.executor.uuid)] = {UUIDS[3]: 2}
 
     result = await RentedGpuDropCheck().run(ctx)
 
     assert (result.event.reason_code == Msg.DROP.reason) is reported
     assert services.backend.report_rented_gpu_drop.await_count == int(reported)
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_card_mixing_a_reset_with_another_recovery_action_is_reported_only_after_three_reset_reads_in_a_row(
+    context_factory,
+):
+    # lio#2548 review: the reported run counts only the reads that ask for a reset or reboot; a read naming the card
+    # with another action starts it over
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    drain = [f"gpu 3 ({UUIDS[3]}): NVML recovery action DRAIN_P2P required"]
+    reads = [RESET_WARNINGS, drain, RESET_WARNINGS, RESET_WARNINGS, RESET_WARNINGS]
+    reported = []
+    for warnings in reads:
+        result = await _memory_cycle(context_factory, services, _report("ok", flags=[], warnings=warnings, nvml=NVML_CLEAN))
+        reported.append(result.event.reason_code == Msg.DROP.reason)
+
+    assert reported == [False, False, False, False, True]
     gpu_memory_health._reset_required_streak.clear()
 
 

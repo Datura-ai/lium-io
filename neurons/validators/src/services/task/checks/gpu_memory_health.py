@@ -38,8 +38,9 @@ RESET_REQUIRED_STREAK_LIMIT = 3
 # names the action behind it); the codes the guide does not document are not counted.
 CARD_RECOVERY_ACTIONS = ("GPU_RESET", "NODE_REBOOT", "DRAIN_AND_RESET")
 _reset_required_streak: dict[tuple[str, str], dict[str, int]] = {}
-# the cards in _reset_required_streak whose last read naming them asked card recovery (asks_card_recovery)
-_card_recovery_runs: dict[tuple[str, str], set[str]] = {}
+# per card, how many reads in a row naming it asked card recovery (asks_card_recovery): the run reset_required_uuids
+# reports, so a read naming the card with any other action starts it over
+_card_recovery_runs: dict[tuple[str, str], dict[str, int]] = {}
 
 # DAH-5869: per executor, the kernel time of the last Xid line already judged, the host's boot id and one held Xid fault per
 # card: it closes only on proof it healed
@@ -301,15 +302,8 @@ def reset_required_uuids(ctx: Context, report: dict[str, Any]) -> list[str]:
     """DAH-7421: the cards GpuMemoryHealthCheck judges like flagged ones once it counts this cycle's read, because
     NVML has asked for their reset RESET_REQUIRED_STREAK_LIMIT reads in a row. For RentedGpuDropCheck, which reads
     the cycle's report before GpuMemoryHealthCheck counts it."""
-    cards = _reset_required_by_card(report)
-    streaks = _counted_streaks(ctx, cards)
-    return sorted(
-        card
-        for card, n in streaks.items()
-        if n >= RESET_REQUIRED_STREAK_LIMIT
-        and card != "None"
-        and any(map(asks_card_recovery, cards[card]))
-    )
+    runs = _counted_recovery_runs(ctx, _reset_required_by_card(report))
+    return sorted(card for card, n in runs.items() if n >= RESET_REQUIRED_STREAK_LIMIT and card != "None")
 
 
 def reset_cleared_uuids(report: dict[str, Any]) -> set[str]:
@@ -340,16 +334,22 @@ def _counted_streaks(ctx: Context, cards: dict[str, list[Any]]) -> dict[str, int
     return {card: before.get(card, 0) + 1 for card in cards}
 
 
+def _counted_recovery_runs(ctx: Context, cards: dict[str, list[Any]]) -> dict[str, int]:
+    """Each card's card-recovery run once this read is counted: only a read asking card recovery counts."""
+    before = _card_recovery_runs.get((ctx.miner_hotkey, ctx.executor.uuid), {})
+    return {card: before.get(card, 0) + 1 for card, warnings in cards.items() if any(map(asks_card_recovery, warnings))}
+
+
 def reset_unread_streaks(ctx: Context, report: dict[str, Any], card_recovery_only: bool = False) -> dict[str, int]:
     """The stored reset runs of listed cards whose recovery action this read could not read: no proof either way, so
     the run stands and an incident it opened stays open. A card no longer listed (a re-anchored GPU set) ends its run.
-    card_recovery_only: only the runs whose last named read asked card recovery, the ones reset_required_uuids reports."""
+    card_recovery_only: only the cards with a card-recovery run, the runs reset_required_uuids reports."""
     gpus = (report.get("nvml") or {}).get("gpus") or []
     unread = {g.get("uuid") for g in gpus if isinstance(g, dict) and g.get("recovery_action") is None}
     named = _reset_required_by_card(report)
     key = (ctx.miner_hotkey, ctx.executor.uuid)
     before = _reset_required_streak.get(key, {})
-    asked = _card_recovery_runs.get(key, set()) if card_recovery_only else before
+    asked = _card_recovery_runs.get(key, {}) if card_recovery_only else before
     return {card: n for card, n in before.items() if card in unread and card not in named and card in asked}
 
 
@@ -394,11 +394,15 @@ class GpuMemoryHealthCheck:
             # a read ends the run of every card it does not name and did read; an unread card or cycle leaves it as it is
             if kept := {**reset_unread_streaks(ctx, report), **streaks}:
                 _reset_required_streak[key] = kept
-                # a named card takes this read's action; an unread one keeps its run's
-                asked = _card_recovery_runs.get(key, set())
-                _card_recovery_runs[key] = {
-                    card for card in kept if (any(map(asks_card_recovery, cards[card])) if card in cards else card in asked)
-                }
+                # a named card counts this read's action; an unread one keeps its run
+                asked = _card_recovery_runs.get(key, {})
+                if runs := {
+                    **{card: n for card, n in asked.items() if card in kept and card not in cards},
+                    **_counted_recovery_runs(ctx, cards),
+                }:
+                    _card_recovery_runs[key] = runs
+                else:
+                    _card_recovery_runs.pop(key, None)
             else:
                 _reset_required_streak.pop(key, None)
                 _card_recovery_runs.pop(key, None)
