@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -11,8 +12,9 @@ from typing import TYPE_CHECKING, Literal
 
 from core.config import settings
 from core.utils import _m, get_extra_info
-from services.const import DEFAULT_JOB_OWNER_LIUM, SECONDS_PER_BLOCK
+from services.const import DEFAULT_JOB_OWNER_LIUM, GPU_WEDGE_SWEEP_MEMORY_MAX_MIB, SECONDS_PER_BLOCK
 from services.gpu_spec_table import normalize_gpu_model
+from services.gpu_wedge import COMPUTE_APPS_QUERY_COMMAND, GPU_QUERY_COMMAND, NVIDIA_SMI_QUERY_TIMEOUT_SECONDS
 from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UUID_MISMATCH_ERROR_PREFIX
 
 from ..availability import ReachSource, ReachTarget
@@ -52,6 +54,10 @@ GPU_MODEL_VERDICT_KEY = "gpu_model_verdict:{miner_hotkey}:{executor_uuid}"
 GPU_MODEL_VERDICT_TTL_SECONDS = 7 * 24 * 60 * 60
 GPU_MODEL_NO_VERDICT_TTL_SECONDS = 24 * 60 * 60
 GPU_MODEL_FULL_CHECK_DUE_KEY = "gpu_model_full_check_due:{miner_hotkey}:{executor_uuid}"
+# DAH-7279
+GPU_MODEL_FULL_CHECK_PENDING_KEY = "gpu_model_full_check_pending:{miner_hotkey}:{executor_uuid}"
+GPU_MODEL_PRECONDITION_MISSES_KEY = "gpu_model_precondition_misses:{miner_hotkey}:{executor_uuid}"
+GPU_MODEL_PRECONDITION_MISS_LIMIT = 3
 
 
 class CapabilityCheck:
@@ -126,7 +132,36 @@ class CapabilityCheck:
         )
         return CheckResult(passed=True, event=event)
 
+    async def _lium_workload_result(
+        self, ctx: Context, probe: dict, stopped: tuple[str, ...] = ()
+    ) -> CheckResult | None:
+        """See DAH-7279."""
+        lium_workload = await lium_workload_live_now(ctx, ignore=stopped)
+        if lium_workload is None:
+            return None
+        event = render_message(
+            Msg.RENTED_SKIPPED,
+            ctx=ctx,
+            check_id=self.check_id,
+            what={"workload": lium_workload.kind, "containers": list(lium_workload.container_names), "probe": probe},
+        )
+        # The fresh snapshot replaces the stale one, so RentalVerificationCheck and
+        # GpuFaultProbeCheck later in the cycle see the same workload this waiver saw.
+        return CheckResult(
+            passed=True, event=event, updates={"state": replace(ctx.state, rented_data=lium_workload.snapshot)}
+        )
+
     async def run(self, ctx: Context) -> CheckResult:
+        stopped: list[_FullCheckStop] = []
+        try:
+            return await self._run(ctx, stopped)
+        except asyncio.CancelledError:
+            # DAH-7279
+            if stopped and stopped[0].fillers:
+                await asyncio.shield(_set_full_check_pending(ctx, True))
+            raise
+
+    async def _run(self, ctx: Context, stopped: list[_FullCheckStop]) -> CheckResult:
         specs = ctx.state.specs
         if not specs:
             event = render_message(
@@ -140,10 +175,48 @@ class CapabilityCheck:
         stop = _FullCheckStop()
         if filler_container:
             seen, mismatches = await stored_gpu_model_verdict(ctx)
+            pending = await _full_check_pending(ctx)
             if not seen:
-                stop = await _stop_filler_when_full_check_due(ctx)
+                if pending and await _full_check_due_card(ctx) is None:
+                    stop = await _stop_filler_for_full_check(ctx)
+                    stopped.append(stop)
+                else:
+                    stop = await _stop_filler_when_full_check_due(ctx)
+            elif not mismatches:
+                if pending or _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)):
+                    stop = await _stop_filler_for_full_check(ctx)
+                    stopped.append(stop)
             if not stop.fillers:
+                # DAH-7279
+                if not mismatches and allcards_enforced() and (
+                    pending or (stop.cards_free is False and await _count_precondition_miss(ctx))
+                ):
+                    if not pending:
+                        await _set_full_check_pending(ctx, True)
+                    # DAH-7279
+                    what = {"filler_container": filler_container, "full_check_pending": True}
+                    event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
+                    return CheckResult(passed=False, event=event)
                 return await self._filler_sample(ctx, specs, filler_container, seen, mismatches)
+            if stop.cards_free is None:
+                # DAH-7279
+                await _set_full_check_pending(ctx, True)
+                what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_unread": True}
+                event = render_message(Msg.VERIFY_FAILED, ctx=ctx, check_id=self.check_id, what=what)
+                return CheckResult(passed=False, event=event)
+            if not stop.cards_free:
+                what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_busy": True}
+                # DAH-7279
+                if stop.due_card is None and (pending or await _count_precondition_miss(ctx)):
+                    await _set_full_check_pending(ctx, True)
+                    listed_fillers = tuple(ctx.state.rented_data.get_filler_containers(ctx.executor.uuid))
+                    waived = await self._lium_workload_result(ctx, what, listed_fillers)
+                    if waived is not None:
+                        return waived
+                    event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
+                    return CheckResult(passed=False, event=event)
+                event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=what)
+                return CheckResult(passed=True, event=event)
 
         validation_service = ctx.services.validation
 
@@ -212,6 +285,9 @@ class CapabilityCheck:
                     self.check_id,
                     {**mismatches[0].as_dict(), "sealed": result.sealed, "transport": transport, **logged},
                 )
+            if not allcards_deferred:
+                # DAH-7279
+                await _set_full_check_pending(ctx, False)
             if getattr(result, "all_cards_card_refused", False):
                 # unenforced, the all-cards run does not fail the node; the probe that relists it checks each card
                 await revoke_rental_probe_pass_for_card_refusal(ctx, "a claimed card could not run the all-cards work-proof")
@@ -258,30 +334,18 @@ class CapabilityCheck:
                 return gpu_model_mismatch_result(
                     ctx, self.check_id, {**failed.as_dict(), "transport": transport, **failure_details}
                 )
-            # DAH-6332: only a wrong answer proves a mismatch; the day entry stored at the stop retries the node
-            event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=failure_details)
-            return CheckResult(passed=True, event=event)
+            if stop.due_card is not None:
+                # DAH-6332
+                event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=failure_details)
+                return CheckResult(passed=True, event=event)
+            # DAH-7279
+            if result is not None and (not result.validator_error or result.ssh_run_failed):
+                await _set_full_check_pending(ctx, True)
 
         if _probe_gave_no_answer(result):
-            lium_workload = await lium_workload_live_now(ctx)
-            if lium_workload is not None:
-                event = render_message(
-                    Msg.RENTED_SKIPPED,
-                    ctx=ctx,
-                    check_id=self.check_id,
-                    what={
-                        "workload": lium_workload.kind,
-                        "containers": list(lium_workload.container_names),
-                        "probe": failure_details,
-                    },
-                )
-                # The fresh snapshot replaces the stale one, so RentalVerificationCheck and
-                # GpuFaultProbeCheck later in the cycle see the same workload this waiver saw.
-                return CheckResult(
-                    passed=True,
-                    event=event,
-                    updates={"state": replace(ctx.state, rented_data=lium_workload.snapshot)},
-                )
+            waived = await self._lium_workload_result(ctx, failure_details, stop.fillers)
+            if waived is not None:
+                return waived
 
         template = _failure_template(result)
         event = render_message(
@@ -334,7 +398,7 @@ class _LiumWorkload:
     snapshot: RentedExecutorsResponse
 
 
-async def lium_workload_live_now(ctx: Context) -> _LiumWorkload | None:
+async def lium_workload_live_now(ctx: Context, ignore: tuple[str, ...] = ()) -> _LiumWorkload | None:
     """Ask the backend whether a workload it started holds this node's cards right now.
 
     `rented_data` is read once, at cycle start. A filler the backend starts right after a rental
@@ -359,7 +423,7 @@ async def lium_workload_live_now(ctx: Context) -> _LiumWorkload | None:
     if fresh is None:
         return None
     executor_uuid = ctx.executor.uuid
-    filler_containers = fresh.get_filler_containers(executor_uuid)
+    filler_containers = [name for name in fresh.get_filler_containers(executor_uuid) if name not in ignore]
     if filler_containers and not uuid_listed_under_another_miner(ctx, fresh):
         return _LiumWorkload(
             kind="filler", container_names=tuple(sorted(filler_containers)), snapshot=fresh
@@ -602,6 +666,47 @@ async def _mark_full_check_due(ctx: Context, card_index: int) -> None:
         logger.warning(_m("GPU full check mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
 
 
+def _full_check_pending_key(ctx: Context) -> str:
+    return GPU_MODEL_FULL_CHECK_PENDING_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
+
+
+async def _full_check_pending(ctx: Context) -> bool:
+    try:
+        return await ctx.services.redis.get(_full_check_pending_key(ctx)) is not None
+    except Exception:
+        return False
+
+
+async def _set_full_check_pending(ctx: Context, pending: bool) -> None:
+    if settings.DRY_RUN:
+        return
+    try:
+        if pending:
+            await ctx.services.redis.set(_full_check_pending_key(ctx), "1", ex=GPU_MODEL_VERDICT_TTL_SECONDS)
+        else:
+            await ctx.services.redis.delete(_full_check_pending_key(ctx))
+            await ctx.services.redis.delete(_precondition_misses_key(ctx))
+    except Exception as exc:
+        logger.warning(_m("GPU pending mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+
+
+def _precondition_misses_key(ctx: Context) -> str:
+    return GPU_MODEL_PRECONDITION_MISSES_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
+
+
+async def _count_precondition_miss(ctx: Context) -> bool:
+    """See DAH-7279."""
+    if settings.DRY_RUN:
+        return False
+    try:
+        turns = int(await ctx.services.redis.get(_precondition_misses_key(ctx)) or 0) + 1
+        await ctx.services.redis.set(_precondition_misses_key(ctx), str(turns), ex=GPU_MODEL_VERDICT_TTL_SECONDS)
+    except Exception as exc:
+        logger.warning(_m("GPU precondition count failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+        return False
+    return turns >= GPU_MODEL_PRECONDITION_MISS_LIMIT
+
+
 async def _full_check_due_card(ctx: Context) -> int | None:
     """The card whose filler sample gave no answer or a wrong one, when the full check is due; else None."""
     try:
@@ -644,6 +749,56 @@ class _FullCheckStop:
 
     fillers: tuple[str, ...] = ()
     due_card: int | None = None
+    cards_free: bool | None = True
+
+
+async def _stop_filler_for_full_check(ctx: Context) -> _FullCheckStop:
+    """See DAH-7279."""
+    if settings.DRY_RUN or not allcards_enforced() or not _lium_owns_the_filler(ctx):
+        return _FullCheckStop()
+    # DAH-7279
+    _, _, _, read_ok = await _read_gpu_model_verdict(ctx)
+    if not read_ok:
+        return _FullCheckStop()
+    fillers = ctx.state.rented_data.get_filler_containers(ctx.executor.uuid)
+    try:
+        removed = tuple(await remove_lium_fillers(ctx, fillers))
+        cards_free = bool(removed) and set(removed) == set(fillers) and await _cards_free(ctx)
+    except asyncio.CancelledError:
+        # DAH-7279
+        await asyncio.shield(_set_full_check_pending(ctx, True))
+        raise
+    return _FullCheckStop(removed, cards_free=cards_free)
+
+
+# DAH-7279
+_CARDS_FREE_WAIT_SECONDS = 10
+_CARDS_FREE_POLL_SECONDS = 2
+
+
+async def _cards_free(ctx: Context) -> bool | None:
+    """See DAH-7279."""
+    deadline = time.monotonic() + _CARDS_FREE_WAIT_SECONDS
+    no_process = False
+    while True:
+        try:
+            gpus = await ctx.ssh.run(GPU_QUERY_COMMAND, timeout=NVIDIA_SMI_QUERY_TIMEOUT_SECONDS)
+            rows = [line.split(",") for line in (gpus.stdout or "").splitlines() if line.strip()]
+            no_process = False
+            if gpus.exit_status == 0 and rows:
+                if all(_card_memory_free(row) for row in rows):
+                    return True
+                apps = await ctx.ssh.run(COMPUTE_APPS_QUERY_COMMAND, timeout=NVIDIA_SMI_QUERY_TIMEOUT_SECONDS)
+                no_process = apps.exit_status == 0 and not (apps.stdout or "").strip()
+        except Exception:
+            return None
+        if time.monotonic() >= deadline:
+            return no_process  # DAH-7279
+        await asyncio.sleep(_CARDS_FREE_POLL_SECONDS)
+
+
+def _card_memory_free(row: list[str]) -> bool:
+    return len(row) == 3 and row[2].strip().isdigit() and int(row[2]) <= GPU_WEDGE_SWEEP_MEMORY_MAX_MIB
 
 
 async def _stop_filler_when_full_check_due(ctx: Context) -> _FullCheckStop:
