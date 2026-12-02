@@ -28,6 +28,11 @@ from payload_models.payloads import (
 import services.docker_service as docker_service_module
 from helpers import no_host_start_lock, shared_pod_start_stop_lock
 from services.docker_service import LEGACY_S3FS_PLUGIN_ALIAS, DockerService, _is_vloopback_driver, _s3fs_plugin_alias
+from services.s3fs_plugin_copy import (
+    S3FS_PLUGIN_COPY_DESCRIPTION,
+    S3FS_PLUGIN_TEMPLATE_ALIAS,
+    s3fs_instance_from_copy_command,
+)
 from services.rental_docker_sdk import (
     ContainerExecResult,
     ContainerStateSnapshot,
@@ -683,7 +688,9 @@ async def test_create_s3fs_volume_uses_a_plugin_instance_of_its_own(
     )
 
     alias = "s3fs-celium-volume-safe"
-    assert any(f"--alias {alias} " in command for command in ssh_client.commands)
+    # DAH-6697: made from the node's warmed copy, so no registry install
+    assert ssh_client.commands[1] == s3fs_instance_from_copy_command(alias)
+    assert not any("plugin install" in command for command in ssh_client.commands)
     assert any(f"plugin set {alias} AWSACCESSKEYID=" in command for command in ssh_client.commands)
     assert any(f"plugin enable {alias}" in command for command in ssh_client.commands)
     assert f"volume create -d {alias} " in stream_logs.await_args.kwargs["command"]
@@ -701,6 +708,13 @@ async def test_create_s3fs_volume_uses_a_plugin_instance_of_its_own(
     assert not any(command.startswith(forbidden) for command in ssh_client.commands)
 
 
+def _unwarmed(command):
+    # the node has no warmed plugin copy yet (DAH-6697): the instance comes from the registry install
+    if command.startswith("python3 -c ") and S3FS_PLUGIN_TEMPLATE_ALIAS in command:
+        return SimpleNamespace(stdout="", stderr="the node has no warmed s3fs plugin yet", exit_status=1)
+    return None
+
+
 class InstallFailsSSHClient(RecordingSSHClient):
     def __init__(self, install_failures: int, install_stderr: str):
         super().__init__()
@@ -709,6 +723,8 @@ class InstallFailsSSHClient(RecordingSSHClient):
 
     async def run(self, command, *args, **kwargs):
         self.commands.append(command)
+        if _unwarmed(command):
+            return _unwarmed(command)
         if "plugin install" in command and self.install_failures:
             self.install_failures -= 1
             return SimpleNamespace(stdout="", stderr=self.install_stderr, exit_status=1)
@@ -769,7 +785,9 @@ class InstalledPluginSSHClient(RecordingSSHClient):
 
     async def run(self, command, *args, **kwargs):
         self.commands.append(command)
-        if "plugin inspect --format '{{.PluginReference}}'" in command:
+        if _unwarmed(command):
+            return _unwarmed(command)
+        if "plugin inspect --format '{{.PluginReference}}|{{.Config.Description}}'" in command:
             return SimpleNamespace(stdout=self.reference + "\n", stderr="", exit_status=0)
         if command.startswith("/usr/bin/docker ps -aq --filter volume="):
             return SimpleNamespace(stdout=self.holders, stderr="", exit_status=0)
@@ -797,6 +815,32 @@ class InstalledPluginSSHClient(RecordingSSHClient):
 )
 def test_only_our_plugin_build_counts_as_current(reference, current):
     assert docker_service_module._s3fs_plugin_is_current(reference) is current
+
+
+@pytest.mark.parametrize(
+    ("description", "current"),
+    [(S3FS_PLUGIN_COPY_DESCRIPTION, True), ("", False), ("lium s3fs plugin copy of sha256:0", False)],
+)
+def test_an_instance_made_from_the_warmed_copy_counts_as_current(description, current):
+    # DAH-6697: `docker plugin create` records the Volume's alias as the reference; the copy's description tells it
+    assert docker_service_module._s3fs_plugin_is_current("s3fs-celium-volume-safe:latest", description) is current
+
+
+@pytest.mark.asyncio
+async def test_an_instance_made_from_the_warmed_copy_is_kept(docker_service, monkeypatch):
+    ssh_client = InstalledPluginSSHClient(f"s3fs-celium-volume-safe:latest|{S3FS_PLUGIN_COPY_DESCRIPTION}")
+    monkeypatch.setattr(docker_service, "execute_and_stream_logs", AsyncMock(return_value=(True, "")))
+
+    is_success, _ = await docker_service.create_s3fs_volume(
+        ssh_client=ssh_client,
+        log_extra={},
+        volume_info=_s3fs_volume_info(),
+        log_tag="tag",
+        sysbox_subuid_base=None,
+    )
+
+    assert is_success is True
+    assert "/usr/bin/docker plugin rm s3fs-celium-volume-safe" not in ssh_client.commands
 
 
 @pytest.mark.asyncio

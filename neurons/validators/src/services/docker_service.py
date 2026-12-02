@@ -182,6 +182,7 @@ from services.loopback_plugin_setup import (
     pinned_loopback_plugin_digests,
 )
 from services.nvidia_devices import MissingRentedGpuError, build_gpu_docker_config_for_executor
+from services.s3fs_plugin_copy import S3FS_PLUGIN_COPY_DESCRIPTION, s3fs_instance_from_copy_command
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT, cluster_pod_networking
 from services.redis_service import (
     GPU_CLOCKS_PENDING_KIND,
@@ -415,9 +416,10 @@ def _published_ports(
     )
 
 
-def _s3fs_plugin_is_current(reference: str) -> bool:
-    # `docker plugin create` records the name without the registry, a pull with it
-    return reference.removeprefix("docker.io/") == S3FS_PLUGIN_IMAGE
+def _s3fs_plugin_is_current(reference: str, description: str = "") -> bool:
+    # an instance made from the warmed copy carries the copy's description (DAH-6697); one installed from the registry, the
+    # image (`docker plugin create` records the name without the registry, a pull with it)
+    return description == S3FS_PLUGIN_COPY_DESCRIPTION or reference.removeprefix("docker.io/") == S3FS_PLUGIN_IMAGE
 
 
 def _s3fs_plugin_alias(volume_name: str) -> str:
@@ -8741,18 +8743,22 @@ class DockerService:
         volume_info: ExternalVolumeInfo,
         mount_options: str,
     ) -> list[asyncssh.SSHCompletedProcess]:
-        """Install and configure the plugin instance that serves this one volume."""
-        install_command: str = (
-            f"/usr/bin/docker plugin install {S3FS_PLUGIN_IMAGE} "
-            f"--alias {plugin_alias} --grant-all-permissions --disable"
-        )
-        # the install pulls the plugin from Docker Hub every time; one TLS timeout there failed the whole rental
-        install_result = await ssh_client.run(install_command)
-        for _ in range(S3FS_PLUGIN_INSTALL_RETRIES):
-            if install_result.exit_status == 0 or "already exists" in (install_result.stderr or ""):
-                break
-            await asyncio.sleep(S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS)
+        """Make and configure the plugin instance that serves this one volume."""
+        # DAH-6697: from the node's warmed copy (s3fs_plugin_copy), with no registry call
+        results = [await ssh_client.run(s3fs_instance_from_copy_command(plugin_alias))]
+        if results[0].exit_status != 0:
+            # a node not warmed yet: the install pulls the plugin from Docker Hub, where one TLS timeout failed a rental
+            install_command: str = (
+                f"/usr/bin/docker plugin install {S3FS_PLUGIN_IMAGE} "
+                f"--alias {plugin_alias} --grant-all-permissions --disable"
+            )
             install_result = await ssh_client.run(install_command)
+            for _ in range(S3FS_PLUGIN_INSTALL_RETRIES):
+                if install_result.exit_status == 0 or "already exists" in (install_result.stderr or ""):
+                    break
+                await asyncio.sleep(S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS)
+                install_result = await ssh_client.run(install_command)
+            results.append(install_result)
         commands: list[str] = [
             f"/usr/bin/docker plugin disable {plugin_alias} -f",
             # backend-sent keys and options: each assignment is one quoted word
@@ -8762,7 +8768,7 @@ class DockerService:
             f"/usr/bin/docker plugin set {plugin_alias} {shlex.quote(f'DEFAULT_S3FSOPTS={mount_options}')}",
             f"/usr/bin/docker plugin enable {plugin_alias}",
         ]
-        return [install_result] + [await ssh_client.run(command) for command in commands]
+        return results + [await ssh_client.run(command) for command in commands]
 
     async def _remove_s3fs_plugin_of_another_build(
         self,
@@ -8774,10 +8780,10 @@ class DockerService:
         would only reconfigure ("already exists") and leave serving the rental. None when nothing of another build is
         left; else why it stays, and the rental fails rather than run on it."""
         installed = await ssh_client.run(
-            f"/usr/bin/docker plugin inspect --format '{{{{.PluginReference}}}}' {plugin_alias}"
+            f"/usr/bin/docker plugin inspect --format '{{{{.PluginReference}}}}|{{{{.Config.Description}}}}' {plugin_alias}"
         )
-        reference = (installed.stdout or "").strip() if installed.exit_status == 0 else ""
-        if not reference or _s3fs_plugin_is_current(reference):
+        reference, _, description = ((installed.stdout or "").strip() if installed.exit_status == 0 else "").partition("|")
+        if not reference or _s3fs_plugin_is_current(reference, description):
             return None
         # a container that references the volume, running or stopped (an edit/reboot parks the pod's one), keeps the
         # instance in use: disabling it would leave that pod without its Volume, so the old build serves it until no

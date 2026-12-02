@@ -16,6 +16,7 @@ from routes.apis import apis_router
 from services.cache_template_service import run_cache_template_prefetch
 from services.heartbeat_service import run_node_heartbeat
 from services.pod_ssh_recovery_service import start_pod_ssh_recovery_watcher
+from services.s3fs_plugin_warm import run_s3fs_plugin_warm
 from services.ssh_service import run_ssh_sources_refresh, run_uploaded_key_purge
 from services.validator_trust_service import run_validator_trust_refresh, validator_trust
 
@@ -52,6 +53,8 @@ async def lifespan(app: FastAPI):
     # DAH-6590: the validator named in the subnet owner's signed message, loaded before the first request
     validator_trust.load()
     validator_trust_task = asyncio.create_task(run_validator_trust_refresh())
+    # DAH-6697: the s3fs plugin copy Volume rentals are made from, so a rental never pulls it
+    s3fs_plugin_task = asyncio.create_task(run_s3fs_plugin_warm())
     # DAH-6379: a restarted pod gets its sshd back
     start_pod_ssh_recovery_watcher()
     try:
@@ -63,6 +66,7 @@ async def lifespan(app: FastAPI):
             ("node heartbeat", heartbeat_task),
             ("ssh sources refresh", ssh_sources_task),
             ("validator trust refresh", validator_trust_task),
+            ("s3fs plugin copy", s3fs_plugin_task),
         ):
             task.cancel()
             try:
