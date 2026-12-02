@@ -128,4 +128,5 @@ def test_overrides_change_only_the_server_edition_and_b300_entries():
     assert RENTAL_PRICES_PER_HOUR[MAX_Q] == RENTAL_PRICES_PER_HOUR[WORKSTATION]
     assert BASE_GPU_MAP[MAX_Q] == BASE_GPU_MAP[WORKSTATION] == "RTX PRO 6000"
     differing = {gpu for gpu in upstream if RENTAL_PRICES_PER_HOUR[gpu] != upstream[gpu]}
-    assert differing <= {SERVER, "NVIDIA B300 SXM6 AC", "NVIDIA B300 SXM6 PC"}
+    # RTX 5090: a validator-only idle rate (DAH-7567)
+    assert differing <= {SERVER, "NVIDIA B300 SXM6 AC", "NVIDIA B300 SXM6 PC", "NVIDIA GeForce RTX 5090"}
