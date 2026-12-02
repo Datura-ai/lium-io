@@ -33,6 +33,10 @@ _FLAG_UUID = re.compile(r"^gpu \S+ \(([^()]+)\): ")
 # Counted per card (DAH-7421): one card's run never fails another card that asked only once.
 # shortcut: counted per validator process, so a restart starts the count over; persist if it bites
 RESET_REQUIRED_STREAK_LIMIT = 3
+# DAH-7421: the recovery actions NVIDIA's recovery guide documents as a reset or reboot the card's host must do, so a
+# rented card held on one is reported as gpu_reset_required. DRAIN_P2P is the GPU processes' own drain (the next read
+# names the action behind it); the codes the guide does not document are not counted.
+CARD_RECOVERY_ACTIONS = ("GPU_RESET", "NODE_REBOOT", "DRAIN_AND_RESET")
 _reset_required_streak: dict[tuple[str, str], dict[str, int]] = {}
 
 # DAH-5869: per executor, the kernel time of the last Xid line already judged, the host's boot id and one held Xid fault per
@@ -290,8 +294,29 @@ def reset_required_uuids(ctx: Context, report: dict[str, Any]) -> list[str]:
     """DAH-7421: the cards GpuMemoryHealthCheck judges like flagged ones once it counts this cycle's read, because
     NVML has asked for their reset RESET_REQUIRED_STREAK_LIMIT reads in a row. For RentedGpuDropCheck, which reads
     the cycle's report before GpuMemoryHealthCheck counts it."""
-    streaks = _counted_streaks(ctx, _reset_required_by_card(report))
-    return sorted(card for card, n in streaks.items() if n >= RESET_REQUIRED_STREAK_LIMIT and card != "None")
+    cards = _reset_required_by_card(report)
+    streaks = _counted_streaks(ctx, cards)
+    return sorted(
+        card
+        for card, n in streaks.items()
+        if n >= RESET_REQUIRED_STREAK_LIMIT
+        and card != "None"
+        and any(f" NVML recovery action {action} required" in str(w) for w in cards[card] for action in CARD_RECOVERY_ACTIONS)
+    )
+
+
+def reset_cleared_uuids(report: dict[str, Any]) -> set[str]:
+    """DAH-7421: the cards this read lists with their recovery action read as none pending: the only proof a card
+    NVML asked to reset healed (an unread action, an unlisted card or a failed read proves nothing)."""
+    if report.get("status") not in ("ok", "flagged"):
+        return set()
+    gpus = (report.get("nvml") or {}).get("gpus") or []
+    named = _reset_required_by_card(report)
+    return {
+        g["uuid"]
+        for g in gpus
+        if isinstance(g, dict) and isinstance(g.get("uuid"), str) and g.get("recovery_action") == 0 and g["uuid"] not in named
+    }
 
 
 def _reset_required_by_card(report: dict[str, Any]) -> dict[str, list[Any]]:

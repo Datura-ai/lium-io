@@ -19,11 +19,12 @@ fails the cycle. For a rented executor it compares what the scrape listed with:
 
 and reads the NVML error code out of `gpu_scrape_error`. A GPU-loss code (NVML_GPU_LOSS_CODES) is a fault
 on its own; any other NVML code only rides along with a count fault, and a scrape error with no NVML code
-adds no `nvml_error` label. A card NVML still lists but reports its memory broken (uncorrected ECC, a
-failed row remap, or, DAH-7421, a recovery action NVML still asks for on the read where GpuMemoryHealthCheck's
-reset streak fails the card: its NVML read, done here first on a rented node) is
-`ecc_uncorrected`, even when every card is listed; its UUID goes into `missing_uuids` on a part-rented
-node too: the backend knows which cards each pod holds, and a fault naming no card is refused there.
+adds no `nvml_error` label. A card NVML still lists but reports its memory broken (uncorrected ECC or a
+failed row remap: its NVML read, done here first on a rented node) is `ecc_uncorrected`, even when every
+card is listed; its UUID goes into `missing_uuids` on a part-rented node too: the backend knows which cards
+each pod holds, and a fault naming no card is refused there. A card NVML still asks to reset on the read where
+GpuMemoryHealthCheck's reset streak fails it is `gpu_reset_required`, named the same way; the incident mark
+keeps its UUID, so it stays named until a read of its recovery action finds none pending.
 DAH-5869: a card NVML still lists but that logged a new hardware Xid (the same memory read) is
 `gpu_hw_fault`, its UUID named the same way, and stays so until a read proves it healed
 (gpu_memory_health._held_fault_proof). The pod is never touched.
@@ -61,7 +62,8 @@ import logging
 import re
 import time
 import weakref
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -88,6 +90,7 @@ from .gpu_memory_health import (
     card_fault_uuids,
     flagged_uuids,
     read_memory_health,
+    reset_cleared_uuids,
     reset_required_uuids,
     reset_required_warnings,
     reset_unread_streaks,
@@ -267,8 +270,8 @@ class DropMark:
     ecc: bool = False
     # DAH-5869: the incident named a card with a hardware fault, which only an NVML read can call healed
     hw: bool = False
-    # DAH-7421: the incident named a card NVML asked to reset, which only a read of its recovery action can call healed
-    reset: bool = False
+    # DAH-7421: the cards NVML asked to reset; each stays reported until a read of its recovery action clears it
+    reset_uuids: list[str] = field(default_factory=list)
     # when the clean cycle that owes the recovery was seen: a retried recovery reports this, not its retry time
     observed_at: str | None = None
     # latest fault observation: first_seen_at stays the incident's identity, so it cannot fence a renewed loss
@@ -373,8 +376,10 @@ class BrokenCardsRead:
     updates: dict[str, Any]
     # DAH-5869: the cards with a hardware Xid not yet proven healed
     hw_uuids: list[str] | None = None
-    # DAH-7421: the cards NVML still asks to reset after GpuMemoryHealthCheck's streak (None: no proof either way)
-    reset_uuids: list[str] | None = None
+    # DAH-7421: the cards NVML still asks to reset after GpuMemoryHealthCheck's streak, and the cards whose recovery
+    # action this read cleared
+    reset_uuids: list[str] = field(default_factory=list)
+    reset_cleared: frozenset[str] = frozenset()
 
 
 async def _read_broken_uuids(ctx: Context) -> BrokenCardsRead:
@@ -403,7 +408,7 @@ async def _read_broken_uuids(ctx: Context) -> BrokenCardsRead:
     # with uncorrected ECC healed
     if not uuids and (status == "flagged" or ecc_unread or reset_unread):
         uuids = None
-    return BrokenCardsRead(uuids, updates, hw_uuids, None if not reset_uuids and reset_unread else reset_uuids)
+    return BrokenCardsRead(uuids, updates, hw_uuids, reset_uuids, frozenset(reset_cleared_uuids(read.report)))
 
 
 class RentedGpuDropCheck:
@@ -445,23 +450,28 @@ class RentedGpuDropCheck:
         memory = await _read_broken_uuids(ctx)
         broken_uuids, hw_uuids, updates = memory.uuids, memory.hw_uuids, memory.updates
         reset_uuids = memory.reset_uuids
-        drop = judge_rented_gpus(
-            rented_gpu_count=rented_total,
-            anchor_uuids=split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or ""),
-            nvml_count=nvml_count,
-            listed_uuids=_listed_uuids(gpu_details),
-            listed_count=len(gpu_details),
-            scrape_error=scrape_error,
-            broken_uuids=broken_uuids or [],
-            hw_fault_uuids=hw_uuids or [],
-            reset_uuids=reset_uuids or [],
-        )
+
+        def judge(reset: list[str]) -> GpuDrop | None:
+            return judge_rented_gpus(
+                rented_gpu_count=rented_total,
+                anchor_uuids=split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or ""),
+                nvml_count=nvml_count,
+                listed_uuids=_listed_uuids(gpu_details),
+                listed_count=len(gpu_details),
+                scrape_error=scrape_error,
+                broken_uuids=broken_uuids or [],
+                hw_fault_uuids=hw_uuids or [],
+                reset_uuids=reset,
+            )
+
+        drop = judge(reset_uuids)
 
         now = datetime.now(UTC)
         now_iso = now.isoformat()
         cycle_started_iso = (now - timedelta(seconds=time.monotonic() - ctx.started_at_monotonic)).isoformat()
         # A dry run shares Redis with the live validator, so it leaves the live incidents alone.
         outcomes: list[dict[str, Any]] = []
+        shown = drop
         if not settings.DRY_RUN:
             for pod in pods:
                 outcome = await self._track_pod(
@@ -474,10 +484,16 @@ class RentedGpuDropCheck:
                     cycle_started_iso,
                     broken_uuids is None,
                     hw_uuids is None,
-                    reset_unread=reset_uuids is None,
+                    judge=judge,
+                    reset_now=reset_uuids,
+                    reset_cleared=memory.reset_cleared,
                 )
                 if outcome is not None:
+                    # a pod whose mark still names an uncleared reset card was judged with it
+                    pod_drop = outcome.pop("drop", None)
+                    shown = shown or pod_drop
                     outcomes.append(outcome)
+        drop = shown
 
         if drop is not None:
             what = {
@@ -534,7 +550,9 @@ class RentedGpuDropCheck:
         memory_unread: bool = False,
         hw_unread: bool = False,
         redis_required: bool = False,
-        reset_unread: bool = False,
+        judge: Callable[[list[str]], GpuDrop | None] | None = None,
+        reset_now: list[str] | None = None,
+        reset_cleared: frozenset[str] = frozenset(),
     ) -> dict[str, Any] | None:
         # the Redis lock spans processes; the local one still serialises this process while Redis is down
         async with (
@@ -554,6 +572,12 @@ class RentedGpuDropCheck:
                 if redis_required:
                     return None
             mark = _current_mark(key, stored, redis_ok)
+            # DAH-7421: the incident's reset cards stay reported until a read of their recovery action clears them; a
+            # restart forgets GpuMemoryHealthCheck's streak, the mark in Redis does not
+            pending = sorted(set(mark.reset_uuids) - reset_cleared) if mark else []
+            reset_cards = sorted(set(reset_now or ()) | set(pending))
+            if judge is not None and not set(pending) <= set(reset_now or ()):
+                drop = judge(reset_cards)
 
             if drop is None:
                 if mark is None:
@@ -561,7 +585,7 @@ class RentedGpuDropCheck:
                 if mark.last_seen > cycle_started_iso:
                     # a renter's reset reported this fault after this cycle began: its clean listing may predate the fault
                     return None
-                if (memory_unread and mark.ecc) or (hw_unread and mark.hw) or (reset_unread and mark.reset):
+                if (memory_unread and mark.ecc) or (hw_unread and mark.hw):
                     # no memory reading is no proof the broken card healed: keep the incident open, and its
                     # mark alive past the TTL
                     await self._save(ctx, pod.pod_id, mark, redis_ok)
@@ -580,7 +604,7 @@ class RentedGpuDropCheck:
                 mark,
                 ecc=mark.ecc or FAULT_ECC_UNCORRECTED in drop.faults,
                 hw=mark.hw or FAULT_GPU_HW in drop.faults,
-                reset=mark.reset or FAULT_GPU_RESET_REQUIRED in drop.faults,
+                reset_uuids=reset_cards,
                 fault_seen_at=now_iso,
             )
             answer: RentedGpuDropResponse | None = None
@@ -614,6 +638,7 @@ class RentedGpuDropCheck:
                 "reported": mark.reported,
                 "gpu_count": pod.gpu_count,
                 "held": held,
+                "drop": drop,
             }
 
     async def _recover(
