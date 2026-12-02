@@ -12474,6 +12474,9 @@ def _flatten_on_disk(avail_bytes, image_bytes):
         (13, 26, 0.5, 73, "/pod_a 13g 0 innervol\n/pod_x 13g 0 \n", False, "flattened"),
         # a neighbour rental with no layer cap can write without bound: no flatten beside it
         (13, 26, 0.5, 1000, "/pod_a  0\n/pod_x 13g 0\n", False, "sysbox_error"),
+        # an edit or reboot parks the pod's old container; its allowance is the pod's own, already in the reserve
+        (None, None, 1.0, 1000, "/pod_x__prev  0\n/pod_x  0\n", False, "flattened"),  # node with no quota
+        (13, 26, 0.5, 48, "/pod_x__prev 13g 0 innervol\n/pod_x 13g 0\n", False, "flattened"),  # not counted twice
         (13, 26, 0.5, 1000, "/pod_x 13g 0\n", True, "no_disk"),  # a sibling create still sizing
         (13, 26, None, 100, "/pod_x 13g 0\n", False, "sysbox_error"),  # legacy contract: split unknown
         # full node: own layer + sparse volume; 24 + 10 + 26 + 53 = 113
@@ -12492,6 +12495,8 @@ def _flatten_on_disk(avail_bytes, image_bytes):
         "neighbour_inner_docker_short",
         "neighbour_inner_docker_fits",
         "neighbour_no_quota",
+        "parked_no_quota_reboot",
+        "parked_split_not_twice",
         "split_in_flight",
         "legacy",
         "full_node_fits",

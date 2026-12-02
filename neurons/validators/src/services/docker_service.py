@@ -1491,16 +1491,18 @@ _WRITABLE_LAYERS_COMMAND = (
 def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str) -> int:
     """What the node's other containers may still write: each one's layer cap less what it wrote, plus, for a Sysbox
     pod, its whole sparse inner-Docker volume (sized as its layer cap, the other half of its storage allowance; counted
-    in full, so a partly written one is over-kept). Their preallocated volumes already took their disk. Raises
+    in full, so a partly written one is over-kept). Their preallocated volumes already took their disk. The pod's own
+    container and its parked ones (PARKED_SUFFIXES) are skipped: the pod's reserve holds that allowance. Raises
     ValueError on a line it cannot read and on a rental container with no layer cap (its writes are unbounded)."""
+    own = {container_name, *(container_name + suffix for suffix in PARKED_SUFFIXES)}
     total = 0
     for line in inspect_stdout.splitlines():
         if not line.strip():
             continue
         name, cap, written, *inner_docker = line.split(" ")
         name = name.lstrip("/")
-        if name == container_name:
-            continue  # the pod's own cap is in its reserve
+        if name in own:
+            continue  # the pod's own allowance (its container, or the one an edit or reboot parked) is in its reserve
         if not cap:
             if name.startswith((POD_CONTAINER_PREFIX, FILLER_CONTAINER_PREFIX)):
                 raise ValueError(f"no storage size on {name}")
