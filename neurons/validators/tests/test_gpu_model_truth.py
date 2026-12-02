@@ -451,32 +451,30 @@ async def test_dah7279_case_3(context_factory, monkeypatch, failure):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure, pending",
+    "failure",
     [
-        (ValidationResult(success=False, validator_error=True, error_message="Cipher text generation failed"), False),
-        (
-            ValidationResult(
-                success=False, validator_error=True, ssh_run_failed=True, error_message="Failed to execute SSH command: x"
-            ),
-            True,
-        ),
+        ValidationResult(success=False, validator_error=True, error_message="Cipher text generation failed"),
+        ValidationResult(success=False, validator_error=True, error_message="Failed to execute SSH command: x"),
+        None,
     ],
-    ids=["a", "b"],
+    ids=["a", "b", "c"],
 )
-async def test_dah7279_case_4(context_factory, monkeypatch, failure, pending):
+async def test_dah7279_case_4(context_factory, monkeypatch, failure):
     """Details on DAH-7279."""
     redis = await _judged_filler_node(context_factory, monkeypatch)
-    ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=failure)
+    ctx, service = _filler_ctx(context_factory, redis, None, success=False, failure=failure)
+    service.raises = failure is None
     result = await CapabilityCheck().run(_lium_filler(ctx))
     assert result.passed is False
     assert result.event.reason_code != Msg.GPU_MODEL_MISMATCH.reason
     assert _stored_kinds(redis) == []
-    assert await capability._full_check_pending(ctx) is pending
+    assert await capability._full_check_pending(ctx) is True
 
     monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
     ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
     assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is True
-    assert service.budgets == ([None] if pending else [])
+    assert service.budgets == [None]
+    assert await capability._full_check_pending(ctx) is False
 
 
 async def _judged_filler_node(context_factory, monkeypatch):

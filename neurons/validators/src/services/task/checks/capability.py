@@ -339,8 +339,7 @@ class CapabilityCheck:
                 event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=failure_details)
                 return CheckResult(passed=True, event=event)
             # DAH-7279
-            if result is not None and (not result.validator_error or result.ssh_run_failed):
-                await _set_full_check_pending(ctx, True)
+            await _set_full_check_pending(ctx, True)
 
         if _probe_gave_no_answer(result):
             waived = await self._lium_workload_result(ctx, failure_details, stop.fillers)
