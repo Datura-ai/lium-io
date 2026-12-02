@@ -41,6 +41,7 @@ from services.docker_service import (
     _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
     _MODEL_CACHE_ROOT,
     _build_gocryptfs_setup_and_mount_script,
+    _build_hf_home_repair_script,
     _build_model_cache_passthrough_script,
     _docker_root_dir_shell,
     _is_docker_container_removal_in_progress_error,
@@ -9723,6 +9724,8 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
     async def one_session_host(cmd, *args, **kwargs):
         nonlocal session_in_use
         command = "setup" if kwargs.get("input") is not None else "inspect"
+        if "link_cache" in cmd or "${HOME-}" in cmd:
+            command = "cache"
         if command == "setup" and setup_opens_second and not commands:
             await asyncio.sleep(0)
         if command == "inspect" and isinstance(inspect_error, Exception):
@@ -9753,7 +9756,7 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
         )
 
     assert setup_states == ["started", "completed"] * ("setup" in commands_run)
-    assert commands == commands_run
+    assert [command for command in commands if command != "cache"] == commands_run
 
 
 @pytest.mark.asyncio
@@ -11650,6 +11653,48 @@ def test_relocate_hf_home_leaves_a_non_empty_hf_home_alone(tmp_path):
     assert not original.is_symlink()
     assert (original / "token").read_text() == "renter token"
     assert "non-empty" in completed.stdout
+
+
+def test_hf_home_repair_links_when_the_encrypted_target_exists(tmp_path):
+    original = tmp_path / "workspace/hf"
+    encrypted = tmp_path / "root/.cache/huggingface"
+    encrypted.mkdir(parents=True)
+    (encrypted / "hub").symlink_to(tmp_path / "cipher/cache/hf-hub")
+    script = _build_hf_home_repair_script(str(original), str(encrypted))
+
+    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert original.is_symlink() and os.readlink(original) == str(encrypted)
+    assert "relocated" in completed.stdout
+
+    second = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert second.returncode == 0, second.stderr
+    assert original.is_symlink()
+
+
+def test_hf_home_repair_does_nothing_without_the_encrypted_target(tmp_path):
+    original = tmp_path / "workspace/hf"
+    encrypted = tmp_path / "root/.cache/huggingface"
+    script = _build_hf_home_repair_script(str(original), str(encrypted))
+
+    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert not original.exists() and not original.is_symlink()
+
+
+def test_hf_home_repair_leaves_a_non_empty_workspace_hf_alone(tmp_path):
+    original = tmp_path / "workspace/hf"
+    original.mkdir(parents=True)
+    (original / "token").write_text("renter token")
+    encrypted = tmp_path / "root/.cache/huggingface"
+    encrypted.mkdir(parents=True)
+    (encrypted / "hub").symlink_to(tmp_path / "cipher/cache/hf-hub")
+    script = _build_hf_home_repair_script(str(original), str(encrypted))
+
+    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert not original.is_symlink()
+    assert (original / "token").read_text() == "renter token"
 
 
 @pytest.mark.asyncio
