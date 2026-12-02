@@ -1003,6 +1003,15 @@ class Settings(BaseSettings):
     )
     
     VOLUME_MASTER_SECRET: str | None = Field(env="VOLUME_MASTER_SECRET", default=None)
+    ENABLE_MODEL_CACHE_PASSTHROUGH: bool = Field(
+        env="ENABLE_MODEL_CACHE_PASSTHROUGH",
+        default=True,
+        description=(
+            "Store Ollama and Hugging Face model caches in a plain directory inside an encrypted "
+            "volume's cipherdir, so downloads avoid gocryptfs's per-file write serialisation. "
+            "Kill switch: set false and redeploy the validator; existing links keep working."
+        ),
+    )
 
     DEPLOY_ENV: Literal["PROD", "LOCAL", "STAGE"] = Field(env="DEPLOY_ENV", default="PROD")
 
