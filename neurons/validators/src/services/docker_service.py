@@ -4085,12 +4085,33 @@ def _resolve_model_cache_targets(
     return targets
 
 
+def _relocate_hf_home(hf_home: str, home: str, plaintext_path: str) -> tuple[str, str] | None:
+    """(HF_HOME the image uses, encrypted home to replace it with) for the lium1 preset.
+
+    The lium1 image sets HF_HOME=/workspace/hf. On a /root pod /workspace is the container
+    layer, so the cache is outside the encrypted volume. Move the whole HF home under the
+    encrypted workspace and let the hub/xet links inside it go to the plain cache.
+    """
+    if not hf_home.startswith("/workspace/"):
+        return None
+    if _is_under_plaintext(hf_home, plaintext_path):
+        return None
+    home_normalized = posixpath.normpath(home)
+    if home_normalized != posixpath.normpath(plaintext_path) and not _is_under_plaintext(home, plaintext_path):
+        return None
+    relocated = posixpath.normpath(posixpath.join(home, ".cache/huggingface"))
+    if not _is_under_plaintext(relocated, plaintext_path):
+        return None
+    return posixpath.normpath(hf_home), relocated
+
+
 def _build_model_cache_passthrough_script(
     plaintext_path: str,
     targets: Sequence[tuple[str, str]],
     *,
     image_user: str,
     cache_root: str = _MODEL_CACHE_ROOT,
+    relocate_hf_home: tuple[str, str] | None = None,
 ) -> str:
     """Root shell script that creates the plain cache and links the tool paths into it."""
     cache = shlex.quote(cache_root)
@@ -4120,6 +4141,32 @@ def _build_model_cache_passthrough_script(
         "  done",
         "  return 0",
         "}",
+    ]
+    if relocate_hf_home:
+        original_hf_home, encrypted_hf_home = relocate_hf_home
+        lines += [
+            "link_hf_home() {",
+            "  _target=$1",
+            "  _dest=$2",
+            '  if [ -L "$_target" ]; then',
+            '    _cur=$(readlink "$_target" 2>/dev/null)',
+            '    case "$_cur" in "$_dest"|"$_dest"/*) echo "kept $_target"; return 0;; '
+            '*) echo "skipped $_target existing-link"; return 0;; esac',
+            "  fi",
+            '  if [ -d "$_target" ]; then',
+            '    rmdir "$_target" 2>/dev/null || { echo "skipped $_target non-empty"; return 0; }',
+            '  elif [ -e "$_target" ]; then',
+            '    echo "skipped $_target exists"; return 0',
+            "  fi",
+            '  mkdir -p "$_dest" 2>/dev/null || { echo "skipped $_target no-parent"; return 0; }',
+            '  if [ "$_user" != "0" ] && [ "$_user" != "root" ] && [ "$_user" != "0:0" ] && [ "$_user" != "root:root" ]; then',
+            '    chown "$_user" "$_dest" 2>/dev/null || true',
+            "  fi",
+            '  ln -s "$_dest" "$_target" 2>/dev/null && echo "relocated $_target" || echo "skipped $_target link-failed"',
+            "}",
+            f"link_hf_home {shlex.quote(original_hf_home)} {shlex.quote(encrypted_hf_home)}",
+        ]
+    lines += [
         "link_cache() {",
         "  _target=$1",
         "  _dest=$2",
@@ -8314,6 +8361,13 @@ class DockerService:
                         )
                     )
                     return
+            relocate_hf_home = _relocate_hf_home(hf_home, home, plaintext_path)
+            if relocate_hf_home:
+                hf_home = relocate_hf_home[1]
+                if hf_hub_cache and not _is_under_plaintext(hf_hub_cache, plaintext_path):
+                    hf_hub_cache = ""
+                if hf_xet_cache and not _is_under_plaintext(hf_xet_cache, plaintext_path):
+                    hf_xet_cache = ""
             targets = _resolve_model_cache_targets(
                 plaintext_path,
                 home=home,
@@ -8339,6 +8393,7 @@ class DockerService:
                 plaintext_path,
                 targets,
                 image_user=image_user,
+                relocate_hf_home=relocate_hf_home,
             )
             apply_result = await ssh_client.run(
                 f"/usr/bin/docker exec -u 0 {container_q} sh -c {shlex.quote(script)}",
