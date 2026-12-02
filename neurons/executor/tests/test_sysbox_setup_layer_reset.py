@@ -1169,7 +1169,9 @@ def test_the_volume_step_ships_under_a_version_above_every_earlier_program():
     # a host already on 4, or on another branch's 5, counts as outdated only if this program's number is higher:
     # a merge that resolves the version line back down fails here
     assert _layer_reset_version() >= 7  # 6 shipped without the anonymous-volume folder; hosts on it must reinstall
-    assert "clear_empty_volume_dirs(data_root())" in _function("layer_reset_program")
+    program = _function("layer_reset_program")
+    assert "clear_empty_volume_dirs(data_root())" in program
+    assert "replay_bundle_journals()" in program  # DAH-7354's step (main's 5) must survive the merge too
 
 
 ANON = "f0712ba8" * 8  # Docker's 64-hex name for a storage-limited pod's anonymous inner Docker volume

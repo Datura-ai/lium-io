@@ -165,6 +165,17 @@ RENTAL_PRICES_PER_HOUR.update({
 # remainder never claims a bundle tier), the 1× bucket for a 1-card split minimum, so
 # those cards share the 4 with the idle single-card nodes.
 #
+# RTX 6000 Ada 1× bucket = 5 (DAH-7495, Rustam, 1 Dec 2026): 11 single cards were listed,
+# renters held 3 to 4 of them (utilisation 31% over 7 days, 38% over 30 days) and 6 to 7 sat
+# idle on full pay.
+#
+# 8× bucket = 32, four chassis, for RTX 6000 Ada and A100 (DAH-7495, Rustam, 1 Dec 2026).
+# Utilisation of the 8-card nodes over 7 and 30 days: RTX 6000 Ada 38% and 58%, A100 54% and 67%.
+#
+# CMP 170HX = one slot per bucket, one single card and one 8-card chassis (DAH-7495, Rustam,
+# 1 Dec 2026): the five 8-card nodes of one provider had 4% utilisation over 7 days and 3%
+# over 30 days, on full idle pay.
+#
 # The A100 and L40S 8-card buckets use lower, demand-based caps than the default
 # 8-card bucket; the values are in the table below.
 MAX_UNRENTED_GPUS_BY_TYPE: dict[str, dict[int, int]] = {
@@ -173,17 +184,17 @@ MAX_UNRENTED_GPUS_BY_TYPE: dict[str, dict[int, int]] = {
     "H200": {1: 5, 8: 32},
     "H100": {1: 10, 8: 64},
     "RTX 4090": {1: 10, 8: 64},
-    "A100": {1: 10, 8: 40},
+    "A100": {1: 10, 8: 32},
     "RTX A6000": {1: 10, 8: 64},
     "RTX 3090": {1: 10, 8: 64},
     "H800": {1: 10, 8: 64},
     "A800": {1: 10, 8: 64},
     "A100 40GB": {1: 10, 8: 64},  # own family: no demand data yet, the default caps
-    "CMP 170HX": {1: 10, 8: 64},
+    "CMP 170HX": {1: 1, 8: 8},
     "RTX 5090": {1: 10, 8: 64},
     "RTX 5090 D": {1: 10, 8: 64},
     "RTX 4000 Ada Generation": {1: 10, 8: 64},
-    "RTX 6000 Ada Generation": {1: 10, 8: 64},
+    "RTX 6000 Ada Generation": {1: 5, 8: 32},
     "RTX PRO 6000": {1: 10, 8: 64},
     "L4": {1: 10, 8: 64},
     "L40S": {1: 10, 8: 16},

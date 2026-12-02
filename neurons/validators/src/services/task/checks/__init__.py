@@ -62,6 +62,7 @@ from .start_gpu_monitor import StartGPUMonitorCheck
 from .docker_cpu import DockerCpuCheck
 from .needrestart_guard import NeedrestartGuardCheck
 from .sysbox_layer_reset import SysboxLayerResetCheck
+from .sysbox_runtime_wrapper import SysboxRuntimeWrapperCheck
 from .host_pid_max import HostPidMaxCheck
 from .pid_host_required import PidHostRequiredCheck
 from .sysbox_required import SysboxRequiredCheck
@@ -135,6 +136,7 @@ __all__ = [
     "DockerCpuCheck",
     "NeedrestartGuardCheck",
     "SysboxLayerResetCheck",
+    "SysboxRuntimeWrapperCheck",
     "HostPidMaxCheck",
     "PidHostRequiredCheck",
     "SysboxRequiredCheck",
