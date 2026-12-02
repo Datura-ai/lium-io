@@ -1168,11 +1168,49 @@ def test_a_host_with_no_volume_plugin_resets_as_before(tmp_path):
 def test_the_volume_step_ships_under_a_version_above_every_earlier_program():
     # a host already on 4, or on another branch's 5, counts as outdated only if this program's number is higher:
     # a merge that resolves the version line back down fails here
-    assert _layer_reset_version() >= 6
+    assert _layer_reset_version() >= 7  # 6 shipped without the anonymous-volume folder; hosts on it must reinstall
     assert "clear_empty_volume_dirs(data_root())" in _function("layer_reset_program")
 
 
-@pytest.mark.parametrize("installed", [4, 5])
+ANON = "f0712ba8" * 8  # Docker's 64-hex name for a storage-limited pod's anonymous inner Docker volume
+
+
+def test_an_empty_anonymous_volume_folder_is_removed_and_a_kept_one_stays(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    (top / ANON).mkdir()  # empty leftover of the anonymous volume: Docker's restart fails on it at boot
+    kept = top / ("a" * 64)
+    kept.mkdir()
+    (kept / "overlay2").mkdir()  # inner Docker data: never removed
+    (top / ("A" * 64)).mkdir()  # not a name Docker gives
+    (top / ("b" * 63)).mkdir()  # not a name Docker gives
+    out = _run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert f"removed empty volume folder {ANON}" in out.stdout.splitlines()
+    names = {p.name for p in top.iterdir()}
+    assert ANON not in names and VOLUME not in names
+    assert {"a" * 64, "A" * 64, "b" * 63} <= names
+    assert (kept / "overlay2").is_dir()
+
+
+def test_a_mounted_volume_folder_is_never_removed(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    (top / ANON).mkdir()
+    reset = {}
+    exec((tmp_path / "usr/local/sbin/lium-sysbox-layer-reset").read_text().rsplit("\nmain()", 1)[0], reset)
+    reset["DRY"] = False
+    ismount = os.path.ismount
+    try:
+        os.path.ismount = lambda p: p.endswith(ANON) or ismount(p)  # an empty folder with a live mount on it
+        reset["clear_empty_volume_dirs"](str(tmp_path / "var/lib/docker"))
+    finally:
+        os.path.ismount = ismount
+    assert (top / ANON).is_dir()
+    assert not (top / VOLUME).exists()
+
+
+@pytest.mark.parametrize("installed", [4, 5, 6])
 def test_an_install_over_an_older_version_writes_the_current_program_and_version(tmp_path, installed):
     unit = tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service"
     unit.parent.mkdir(parents=True)
