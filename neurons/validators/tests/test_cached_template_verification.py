@@ -557,7 +557,15 @@ async def test_a_failed_inspect_is_looked_at_again_before_the_node_is_zeroed(
 _PULL_ERROR = "Get https://registry-1.docker.io/v2/: net/http: TLS handshake timeout"
 
 
-def _prefetch_doc(*, first_sweep_ok_at=None, pull_error=_PULL_ERROR, last_outcome="loop_error"):
+def _prefetch_doc(
+    *,
+    first_sweep_ok_at=None,
+    pull_error=_PULL_ERROR,
+    last_outcome="loop_error",
+    expected_digest=_IMAGE_DIGEST,
+    image_ref=_IMAGE_REF,
+):
+    # By default the executor was told the image the validator judges and finished an attempt at it.
     return json.dumps(
         {
             "schema_version": 1,
@@ -566,9 +574,10 @@ def _prefetch_doc(*, first_sweep_ok_at=None, pull_error=_PULL_ERROR, last_outcom
             "outcome_counts": {last_outcome: 1},
             "first_sweep_ok_at": first_sweep_ok_at,
             "images": {
-                _IMAGE_REF: {
+                image_ref: {
                     "last_outcome": "pull_failed" if pull_error else "up_to_date",
                     "last_pull_error": pull_error,
+                    "expected_digest": expected_digest,
                 }
             },
         }
@@ -747,6 +756,127 @@ def _mismatch_ctx(context_factory, monkeypatch, prefetch_read):
     )
 
 
+async def _seen_long_ago(redis, target):
+    first_seen = time.time() - settings.CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS - 60
+    await redis.redis.set(f"cached_template_first_target:{target}", repr(first_seen))
+
+
+# --- a new recommended image reaches nodes on their own pre-pull -------------------------
+#
+# 2 Dec: the default image was pushed again under the same tag; every idle node still holding the
+# old content was zeroed from the next check, before its executor had been told of the new digest.
+# A new or re-pushed recommended image is judged only once the executor was told it and finished one
+# pull attempt, or once this validator has judged against it for the grace; a new tag and the same
+# tag re-pushed give the same verdict.
+
+_NEW_REF = "daturaai/torch:2.4.1"
+_NEW_IMAGE = DefaultDockerImage(
+    docker_image="daturaai/torch", docker_image_tag="2.4.1", docker_image_size=12_000_000_000
+)
+# An established node: first sweep long done, its record is of the image it was last told.
+_ESTABLISHED = {"first_sweep_ok_at": "2026-09-20T10:00:00Z", "last_outcome": "sweep_ok", "pull_error": None}
+
+
+def _republish_ctx(context_factory, redis, prefetch_doc):
+    """Same tag, new content: the node holds the old digest (bbb), the registry now serves aaa."""
+    return context_factory(
+        services=build_services(backend=_backend(images=[_IMAGE]), redis=redis),
+        config=_config_with_digests({_IMAGE_REF: _IMAGE_DIGEST}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=_ssh_seq(_result(stdout=_LOCAL_MISMATCH), _result(stdout=prefetch_doc)),
+    )
+
+
+def _new_tag_ctx(context_factory, redis, prefetch_doc):
+    """New tag: the node holds the previous recommended image only, so the new one is not cached."""
+    return context_factory(
+        services=build_services(backend=_backend(images=[_NEW_IMAGE]), redis=redis),
+        config=_config_with_digests({_NEW_REF: _IMAGE_DIGEST}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=_ssh_seq(_result(exit_status=1), _result(exit_status=1), _result(stdout=prefetch_doc)),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_ctx", [_republish_ctx, _new_tag_ctx], ids=["same-tag", "new-tag"])
+async def test_a_new_recommended_image_does_not_zero_an_idle_node_before_its_pre_pull(
+    context_factory, monkeypatch, make_ctx
+):
+    # The executor's last refresh was told the previous image (digest bbb under the old ref).
+    doc = _prefetch_doc(**_ESTABLISHED, expected_digest="sha256:bbb")
+    ctx = make_ctx(context_factory, _fake_redis_service(), doc)
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.UPDATE_PENDING.reason
+    assert result.event.severity == "info"
+    grace = result.event.what_we_saw["update_grace"]
+    assert grace["pending"] is True
+    assert grace["executor_attempted"] is False
+    assert grace["target"].endswith(f"@{_IMAGE_DIGEST}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_ctx", [_republish_ctx, _new_tag_ctx], ids=["same-tag", "new-tag"])
+async def test_a_node_whose_executor_was_told_the_new_image_and_failed_its_pull_is_zeroed(
+    context_factory, monkeypatch, make_ctx
+):
+    ref = _IMAGE_REF if make_ctx is _republish_ctx else _NEW_REF
+    doc = _prefetch_doc(first_sweep_ok_at="2026-09-20T10:00:00Z", image_ref=ref)
+    ctx = make_ctx(context_factory, _fake_redis_service(), doc)
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.what_we_saw["update_grace"]["executor_attempted"] is True
+    assert _PULL_ERROR in result.event.remediation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_ctx", [_republish_ctx, _new_tag_ctx], ids=["same-tag", "new-tag"])
+@pytest.mark.parametrize("doc", [_prefetch_doc(**_ESTABLISHED, expected_digest="sha256:bbb"), ""])
+async def test_the_executor_cannot_hold_the_window_open_past_the_grace(
+    context_factory, monkeypatch, make_ctx, doc
+):
+    # Not told, or no document at all: the window is the validator's own, from its first judgement.
+    redis = _fake_redis_service()
+    ctx = make_ctx(context_factory, redis, doc)
+    ref = _IMAGE_REF if make_ctx is _republish_ctx else _NEW_REF
+    await _seen_long_ago(redis, f"{ref}@{_IMAGE_DIGEST}")
+    # Not a newly found node either, so the fresh-node grace is closed too.
+    old = time.time() - settings.CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS - 60
+    await redis.redis.set(f"cached_template_first_uncached:{ctx.executor.uuid}", repr(old))
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.what_we_saw["update_grace"]["pending"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_held_pull_lock_is_not_the_executors_attempt(context_factory, monkeypatch):
+    doc = json.loads(_prefetch_doc(**_ESTABLISHED))
+    doc["images"][_IMAGE_REF]["last_outcome"] = "lock_held"
+    ctx = _republish_ctx(context_factory, _fake_redis_service(), json.dumps(doc))
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.UPDATE_PENDING.reason
+
+
+@pytest.mark.asyncio
+async def test_update_window_is_kept_from_the_first_judgement(context_factory, monkeypatch):
+    redis = _fake_redis_service()
+
+    first = await redis.first_target_seen_at("daturaai/torch:2.4.0@sha256:aaa", 1_000.0, 3600)
+    again = await redis.first_target_seen_at("daturaai/torch:2.4.0@sha256:aaa", 2_000.0, 3600)
+    other = await redis.first_target_seen_at("daturaai/torch:2.4.0@sha256:ccc", 3_000.0, 3600)
+
+    assert first == again == 1_000.0
+    assert other == 3_000.0
+
+
 @pytest.mark.asyncio
 async def test_digest_mismatch_with_no_named_cause_keeps_its_own_remediation_from_prefetch_state(
     context_factory, monkeypatch
@@ -768,6 +898,7 @@ async def test_digest_mismatch_without_a_prefetch_document_calls_the_image_stale
     context_factory, monkeypatch
 ):
     ctx = _mismatch_ctx(context_factory, monkeypatch, _result(exit_status=1))
+    await _seen_long_ago(ctx.services.redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
 
     result = await CachedTemplateVerificationCheck().run(ctx)
 

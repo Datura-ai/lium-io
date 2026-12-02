@@ -195,6 +195,9 @@ DISK_PRESSURE_DEFERRALS_PREFIX = "disk_pressure_deferrals"
 # One key per executor: when this validator first found it without its recommended default image
 # (epoch seconds). Opens CachedTemplateVerificationCheck's fresh-node grace.
 CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX = "cached_template_first_uncached"
+# One key per recommended image (ref, plus digest when known): when this validator first judged a
+# node against it. Opens CachedTemplateVerificationCheck's pre-pull window for a new or re-pushed image.
+CACHED_TEMPLATE_FIRST_TARGET_PREFIX = "cached_template_first_target"
 # One key per (miner hotkey, executor): what the rented GPU health read flagged and when (DAH-4482).
 POST_RENTAL_GPU_RECHECK_PREFIX = "post_rental_gpu_recheck"
 # One scheduled window is 75 blocks, about 15 minutes. A request older than a couple of sync
@@ -916,7 +919,14 @@ class RedisService:
 
         SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.
         """
-        key = f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}"
+        return await self._first_seen(f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}", now, ttl_seconds)
+
+    async def first_target_seen_at(self, target: str, now: float, ttl_seconds: int) -> float:
+        """When this validator first judged a node against recommended image `target` (epoch s)."""
+        return await self._first_seen(f"{CACHED_TEMPLATE_FIRST_TARGET_PREFIX}:{target}", now, ttl_seconds)
+
+    async def _first_seen(self, key: str, now: float, ttl_seconds: int) -> float:
+        # SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.
         async with self.lock:
             await self.redis.set(key, repr(now), ex=ttl_seconds, nx=True)
             value = await self.redis.get(key)

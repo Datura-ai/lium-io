@@ -115,6 +115,42 @@ class FreshNodeGrace:
     redis_error: str | None = None
 
 
+@dataclass(frozen=True)
+class UpdateGrace:
+    """Whether a node is still inside its executor's pre-pull opportunity for the recommended image.
+
+    Attached to the event with `asdict`, like `FreshNodeGrace`.
+    """
+
+    pending: bool
+    target: str
+    first_seen_at: str | None = None
+    seconds_since_first_seen: int | None = None
+    grace_seconds: int | None = None
+    executor_attempted: bool | None = None
+    redis_error: str | None = None
+
+
+def _executor_attempted(state: dict | None, image_ref: str, digest: str | None) -> bool | None:
+    """Whether the executor's own record shows it was told this image (and digest) and finished a pull
+    attempt at it; None when its document can't say.
+
+    A held pull lock is no attempt: the executor retries on its next refresh.
+    """
+    if not isinstance(state, dict) or "unavailable" in state:
+        return None
+    images = state.get("images")
+    if not isinstance(images, dict):
+        return None
+    record = images.get(image_ref)
+    if not isinstance(record, dict):
+        return False
+    outcome = record.get("last_outcome")
+    if not outcome or outcome == "lock_held":
+        return False
+    return digest is None or record.get("expected_digest") == digest
+
+
 def _first_sweep_completed(state: dict | None) -> bool | None:
     """Whether the executor's prefetch loop has finished a sweep; None when its document can't say.
 
@@ -338,6 +374,45 @@ class CachedTemplateVerificationCheck:
         what["fresh_node_grace"] = asdict(grace)
         return grace.pending
 
+    async def _apply_update_grace(
+        self, ctx: Context, image_ref: str, digest: str | None, prefetch_state: dict, what: dict
+    ) -> bool:
+        """True while the executor has not had its pre-pull opportunity for this recommended image.
+
+        A new recommended image (a new tag, or new content pushed under the same tag) reaches every
+        executor on its own pre-pull refresh, so no node is judged against it from the first check
+        after it is published. The window opens at this validator's first judgement against the image
+        (kept in Redis, so the executor cannot move it) and lasts CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS;
+        the executor's record can only close it early, once it shows the executor was told this image
+        and finished a pull attempt at it. A Redis error means no window, the verdict before it existed.
+        """
+        grace_seconds = settings.CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS
+        if grace_seconds <= 0:
+            return False
+        target = f"{image_ref}@{digest}" if digest else image_ref
+        now = time.time()
+        try:
+            first_seen = await ctx.services.redis.first_target_seen_at(
+                target, now, _FIRST_UNCACHED_TTL_SECONDS
+            )
+        except Exception as exc:
+            grace = UpdateGrace(
+                pending=False, target=target, redis_error=str(exc)[:_PREFETCH_ERROR_CHARS]
+            )
+        else:
+            attempted = _executor_attempted(prefetch_state, image_ref, digest)
+            elapsed = max(0.0, now - first_seen)
+            grace = UpdateGrace(
+                pending=elapsed < grace_seconds and attempted is not True,
+                target=target,
+                first_seen_at=datetime.fromtimestamp(first_seen, UTC).isoformat(),
+                seconds_since_first_seen=round(elapsed),
+                grace_seconds=grace_seconds,
+                executor_attempted=attempted,
+            )
+        what["update_grace"] = asdict(grace)
+        return grace.pending
+
     async def run(self, ctx: Context) -> CheckResult:
         gpu_model = ctx.state.gpu_model
         driver_version = str((ctx.state.specs or {}).get("gpu", {}).get("driver") or "")
@@ -470,6 +545,11 @@ class CachedTemplateVerificationCheck:
                 ctx, prefetch_state, what
             ):
                 template = Msg.PENDING
+                should_fail = False
+            elif await self._apply_update_grace(
+                ctx, image_ref, backend_digest, prefetch_state, what
+            ):
+                template = Msg.UPDATE_PENDING
                 should_fail = False
             if should_fail:
                 pull_ref = f"{docker_image}@{backend_digest}" if backend_digest else image_ref
