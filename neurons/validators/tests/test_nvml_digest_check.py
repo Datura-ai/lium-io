@@ -231,9 +231,10 @@ AARCH64_610_57_04 = "450a46b8cfd9356560373225f8c317b7:d066e6ccd4c4e4a7716f89bdd1
 
 @pytest.mark.asyncio
 async def test_an_aarch64_driver_served_under_its_arch_key_passes(context_factory):
-    served = {KNOWN: GOOD, "aarch64:610.57.04": AARCH64_610_57_04}
+    # 999.99 is in no packaged table, so only the served aarch64 key can pass it
+    served = {KNOWN: GOOD, "aarch64:999.99": AARCH64_610_57_04}
     ctx = _ctx(
-        context_factory, "610.57.04", _read(AARCH64_610_57_04), scrape=AARCH64_610_57_04, digest_map=served,
+        context_factory, "999.99", _read(AARCH64_610_57_04), scrape=AARCH64_610_57_04, digest_map=served,
         arch="aarch64",
     )
 
