@@ -343,9 +343,9 @@ class ContainerDownloadSpeedCheck:
     RETRY_SECONDS after the first) are the finding: a fail (CONTAINER_DOWNLOAD_SLOW, score 0) that stands
     until a reading passes, or CONTAINER_DOWNLOAD_SLOW_OBSERVED (logged only) when a failing reading in the
     streak was not taken on the rentals network. Idle nodes only (no pod, no filler: both would share the link), once per
-    CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS at a per-node phase, and at once when the rented throughput check's last
-    reading of the node failed its network side by these minimums since this check's last reading (that reading is
-    reading 1 of the streak).
+    CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS at a per-node phase, and at once when no streak is open and the rented
+    throughput check's last reading of the node failed its network side by these minimums since this check's last
+    reading (that reading only makes the check due; the streak counts this check's own readings).
     """
 
     check_id = "executor.validate.container_download_speed"
@@ -377,15 +377,11 @@ class ContainerDownloadSpeedCheck:
             # first sight: due at the node's phase within the next interval
             state = _State(at=now - phase_offset_seconds(ctx.executor.uuid))
             await self._save(ctx, key, state)
-        if await rented_reading_failed_since(ctx, state.at):
-            # a failing reading while rented is reading 1 of this streak, so the renter's slow link is confirmed
-            # (or cleared) now rather than an interval later; this reading's own .at moves past it, so it counts once
-            state = replace(
-                state,
-                failures_in_a_row=state.failures_in_a_row + 1,
-                failing_readings_on_rentals_network=state.failing_readings_on_rentals_network + 1,
-            )
-        elif now < state.next_due_at():
+        # a failing rented reading only makes the check due now and never counts toward the streak; an open streak keeps
+        # its own retry spacing
+        if now < state.next_due_at() and not (
+            state.failures_in_a_row == 0 and await rented_reading_failed_since(ctx, state.at)
+        ):
             return self._verdict(ctx, state, probed=False)
 
         readings = await self._measure(ctx)

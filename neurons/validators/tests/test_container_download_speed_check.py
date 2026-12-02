@@ -241,22 +241,58 @@ async def idle_and_not_due(clock, *answers: str):
     return ctx, runner, redis, check
 
 
-async def test_slow_rented_reading_makes_the_idle_check_due_and_counts_as_reading_one():
+async def test_slow_rented_reading_makes_the_idle_check_due_now_and_its_own_retry_confirms():
     # slow while rented, the renter left before the confirming reading, and the idle check was hours off
     with flags() as clock:
-        ctx, runner, redis, check = await idle_and_not_due(clock, SLOW)
+        ctx, runner, redis, check = await idle_and_not_due(clock, SLOW, SLOW)
         redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now - 60)
         res = await check.run(ctx)
         assert len(runner.commands) == 2  # probed now, not at the interval
-        assert not res.passed and res.event.reason_code == Msg.SLOW.reason
+        assert res.passed and res.event.reason_code == Msg.SLOW_ONCE.reason  # the rented reading is not counted
         state = json.loads(redis.store[f"container_download_speed:{ctx.miner_hotkey}:{EXECUTOR.uuid}"])
-        assert state["failures_in_a_row"] == 2 and state["failing_readings_on_rentals_network"] == 2
-        # the rented reading is not counted again
+        assert state["failures_in_a_row"] == 1
         clock.now += 60
-        assert (await check.run(ctx)).passed is False and len(runner.commands) == 2
+        assert (await check.run(ctx)).passed and len(runner.commands) == 2  # the retry keeps its spacing
+        clock.now += 31 * 60
+        assert (await check.run(ctx)).passed is False and len(runner.commands) == 3
 
 
-async def test_fast_idle_reading_after_a_slow_rented_one_clears_it_once():
+async def test_open_streak_and_a_slow_rented_reading_never_fail_without_a_confirming_reading():
+    # reviewer case 1: one idle failure, a slow rented reading, then a probe with no verdict
+    with flags() as clock:
+        ctx, runner, redis = make_ctx(SLOW, "")
+        check = ContainerDownloadSpeedCheck()
+        assert (await check.run(ctx)).event.reason_code == Msg.SLOW_ONCE.reason
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now + 30)
+        clock.now += 60
+        assert (await check.run(ctx)).passed and len(runner.commands) == 1
+        clock.now += 31 * 60
+        res = await check.run(ctx)
+        assert len(runner.commands) == 2 and res.passed and res.event.reason_code == Msg.SLOW_ONCE.reason
+
+
+async def test_rented_reading_from_another_rule_mode_scores_like_no_rented_reading():
+    # reviewer case 2: the rented reading failed while the fleet rule was enforced; the rule is now off
+    with flags(enforced=False) as clock:
+        ctx, runner, redis, check = await idle_and_not_due(clock, SLOW)
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now - 60)
+        res = await check.run(ctx)
+        assert res.passed and res.event.reason_code == Msg.SLOW_ONCE.reason
+
+
+async def test_days_old_rented_reading_does_not_count_toward_the_streak():
+    # reviewer case 3: skipped idle cycles leave the idle state old, so a carried rented reading can be days old
+    with flags() as clock:
+        ctx, runner, redis = make_ctx(FAST, SLOW)
+        check = ContainerDownloadSpeedCheck()
+        assert (await check.run(ctx)).passed
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now + 60)
+        clock.now += 4 * 86400
+        res = await check.run(ctx)
+        assert len(runner.commands) == 2 and res.passed and res.event.reason_code == Msg.SLOW_ONCE.reason
+
+
+async def test_fast_idle_reading_after_a_slow_rented_one_passes_once():
     with flags() as clock:
         ctx, runner, redis, check = await idle_and_not_due(clock, FAST)
         redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now - 60)
