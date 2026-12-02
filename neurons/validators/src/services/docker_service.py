@@ -7479,7 +7479,9 @@ class DockerService:
     async def _cache_missing_gb(
         self, ssh_client: asyncssh.SSHClientConnection, volume_name: str, default_extra: dict
     ) -> float:
-        """GB an existing Engy cache still lacks of the checkpoint size in its name; 0 when complete or unknown.
+        """GB an existing cache still lacks of the size in its name; 0 when complete, math.inf to never mount it.
+
+        A job cache that cannot be measured, or is over its size and cannot be removed, returns math.inf.
 
         A Dolphin volume's own size is not known (DPHN_CACHE_SIZE_GB is the whole set), so it is not ready only
         when empty, as the reclaim's wipe leaves it (DAH-5664): then the set's whole download is charged.
