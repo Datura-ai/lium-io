@@ -410,6 +410,16 @@ class Settings(BaseSettings):
         env="SYSBOX_LAYER_RESET_INSTALL", default="off"
     )
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default="")
+    # DAH-7354: lium-sysbox-runc (nvidia_docker_sysbox_setup.sh --install-runtime-wrapper) as Docker's sysbox-runc
+    # runtime on Sysbox hosts, rented ones too (it reloads Docker, restarts nothing). off (default) = install nothing;
+    # allowlist = SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS only; all = every host; remove = --remove-runtime-wrapper.
+    # Ships off: it swaps Docker's runtime on every reached host, so it waits for this PR and its docs to be released
+    # and a staging forced-failed-start repro to pass. The infra owner turns it on then, by setting this key in
+    # the validator's production deployment config: allowlist with the staging hotkeys first, then all. Live only then.
+    SYSBOX_RUNTIME_WRAPPER_INSTALL: Literal["off", "allowlist", "all", "remove"] = Field(
+        env="SYSBOX_RUNTIME_WRAPPER_INSTALL", default="off"
+    )
+    SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS: str = Field(env="SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS", default="")
     # The shadow can run only the fact steps while the Python path still owns VerifyX and matmul.
     # Flip this on when liumd's GPU checks are the thing being compared again.
     LIUMD_SHADOW_GPU_STEPS_ENABLED: bool = Field(
