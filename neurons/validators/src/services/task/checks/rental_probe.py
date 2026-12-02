@@ -23,6 +23,7 @@ from payload_models.payloads import (
 )
 
 from core.config import settings
+from core.nvidia_driver import driver_below_minimum, parse_driver_version
 from core.utils import _m, get_extra_info
 from services.container_cleanup import retained_volume_pod_ids
 from services.nvidia_devices import PROC_GPU_INFO_CMD, _parse_uuid_minor_csv
@@ -32,7 +33,7 @@ from services.redis_service import (
 )
 
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
-from ...node_host import open_public_connection, public_host_sock
+from ...node_host import node_ssh_connect, open_public_connection
 from ..availability import failed_check_event
 from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, OutboundInternetMessages
 from ..messages import RentalProbeMessages as Msg
@@ -270,6 +271,11 @@ _REDIS_FAILED_PREFIX = RENTAL_PROBE_FAILED_PREFIX
 # the OK stamp expires: a deregistered executor's stamp ages out, and an expired stamp only makes the
 # probe run again on the next idle cycle
 _REDIS_STAMP_TTL_SECONDS = 30 * 24 * 3600
+# when a claimed card the all-cards work-proof refused last dropped the pass; lives one probe interval
+_REDIS_CARD_REFUSAL_REVOKED_PREFIX = "rental_probe_card_refusal_revoked"
+# that a probe has ever passed on the node (DAH-7044): kept apart from the interval stamp, which expires
+# while a node stays rented and is cleared to re-run the probe; no lifetime, like the standing failure
+_REDIS_PROVEN_PREFIX = "rental_probe_proven"
 # A node whose probe has not passed for this many probe intervals and is skipped for a state of its own
 # Docker is logged as RENTAL_PROBE_LONG_UNPROBED.
 _LONG_UNPROBED_INTERVALS = 4
@@ -358,7 +364,7 @@ class RentalProbeCheck:
     is first listed by a probe that passed, never by a skip. A record that cannot be read scores nothing
     and leaves the listing as stored (RENTAL_PROBE_PROOF_UNREADABLE), as does a probe the validator cannot
     run for a reason on its own side (RENTAL_PROBE_NOT_RUN_ON_VALIDATOR: no default renter image for the
-    GPU and driver, no input, no create lock).
+    GPU and driver, no input, no create lock, the node's image list unreadable, too little cycle time left).
 
     An idle node running a Lium filler is probed too, beside the filler rather than in its place:
     create_container is told `beside_fillers`, so it
@@ -415,6 +421,7 @@ class RentalProbeCheck:
                 steps=[],
                 what={"create_deadline_seconds": int(create_deadline)},
                 standing=standing,
+                validator_side=True,
             )
         try:
             outcome = await _probe(
@@ -446,6 +453,8 @@ class RentalProbeCheck:
             try:
                 # run() drops this pass when VerifyX or the all-cards proof skipped the cycle; a stamp then would hold
                 # the next full probe back a whole interval, so only a pass the cycle keeps is stamped
+                # the proof is the pass itself: written either way, so a deferral does not repeat on the next cycle
+                await _stamp_proven(ctx)
                 if not _cycle_skipped_a_work_proof(ctx):
                     await _stamp_last_ok(ctx)
                 await _clear_failure(ctx)
@@ -495,7 +504,8 @@ class RentalProbeCheck:
         """May the probe run on this node now? The gate, or the verdict-less result that stops the cycle.
 
         In order: the standing failure, the cycle's skip reasons (rented, the port check deferred for
-        disk pressure, interval), the validator's inputs, the default renter image and its presence on the node, the
+        disk pressure, interval), the validator's inputs, the node's driver against the network minimum (the node's
+        side, before the image lookup), the default renter image and its presence on the node, the
         per-executor create lock, and the node's idleness re-read under that lock. A gate is returned
         with the lock held; every refusal after the lock was taken releases it first.
         """
@@ -503,13 +513,22 @@ class RentalProbeCheck:
         # Redis could not be read (then this cycle behaves as if there were none, and logs why). A node
         # no probe has passed on yet stands the same way: it is first listed by a pass, not by a skip;
         # so does one whose pass record cannot be read (an unknown record is not a pass).
-        standing = await _standing_failure(ctx) or await _never_passed(ctx)
+        standing = await _standing_failure(ctx) or await _unproven_standing(ctx)
+        # a revoked pass with no image listed to re-prove it is not held (_held_unproven): clear it before any skip
+        # below can carry it, so a port deferral or a short cycle does not hide the node either (review of lio#2515)
+        unheld_revocation = standing is _PASS_REVOKED and not await _held_unproven(ctx)
+        if unheld_revocation:
+            standing = None
 
         skip_reason, skip_what = await _skip_reason(ctx, standing)
         if skip_reason == "rented":
             return self._skipped(ctx, skip_reason, skip_what)
         if skip_reason:
-            return self._skipped(ctx, skip_reason, skip_what, standing=standing)
+            # the cycle's time is the validator's to budget (earlier checks leave room for an unproven node's probe,
+            # has_standing_failure): a shortage says nothing about the node, so its stored listing stays
+            return self._skipped(
+                ctx, skip_reason, skip_what, standing=standing, validator_side=skip_reason == _TOO_LITTLE_TIME
+            )
 
         missing = _missing_inputs(ctx)
         if missing:
@@ -517,8 +536,23 @@ class RentalProbeCheck:
                 ctx, f"validator has no {missing} for this executor", steps=[], standing=standing, validator_side=True
             )
 
-        image_ref = await _default_renter_image(ctx)
+        driver = _node_driver(ctx)
+        if minimum := driver_below_minimum(driver):
+            # the node's own driver, the provider's to upgrade: no default renter image runs below the minimum, and
+            # the image lookup's empty answer would read as the validator's side ("nothing to do on the node")
+            return self._skipped(
+                ctx, f"NVIDIA driver {driver} is below the network minimum {minimum}", standing=standing
+            )
+
+        lookup = await _default_renter_image(ctx)
+        image_ref = lookup.image_ref
         if image_ref is None:
+            if unheld_revocation and lookup.none_listed:
+                # no probe exists for this GPU and driver, so none can ever re-prove a revoked pass: holding the node
+                # would hide it for good with nothing the provider can do (review of lio#2515). It is judged on the
+                # rest of the cycle as before the revocation; the revocation stands, so the probe runs once an image
+                # is listed for it. A lookup that failed or had no GPU or driver to ask with still holds it.
+                return self._skipped(ctx, "no default renter image for this GPU and driver")
             return self._inconclusive(
                 ctx, "no default renter image for this GPU and driver", steps=[], standing=standing, validator_side=True
             )
@@ -526,12 +560,15 @@ class RentalProbeCheck:
         if image_present is None:
             if standing is None:
                 await _log_if_long_unprobed(ctx, "could not read the node's image list")
+            # the validator's own read got no answer (fleet-wide during our SSH outage): an unproven node keeps
+            # its stored listing rather than a node-proven hold the outage silencer leaves in place
             return self._inconclusive(
                 ctx,
                 "could not read the node's image list",
                 steps=[],
                 what={"image": image_ref},
                 standing=standing,
+                validator_side=True,
             )
         if not image_present:
             # a pull would put minutes of Docker Hub traffic inside the validation cycle; the
@@ -642,7 +679,8 @@ class RentalProbeCheck:
         that step (review). `no_verdict` is what this cycle would otherwise have reported."""
         if standing is _NEVER_PASSED and validator_side:
             # the probe could not start for a reason on the validator's side (no default renter image for the
-            # GPU and driver, no input, no create lock): that says nothing about the node, so it is not hidden as
+            # GPU and driver, no input, no create lock, the node's image list unreadable, too little cycle time):
+            # that says nothing about the node, so it is not hidden as
             # unproven; like an unreadable record, no score and the stored listing stays (review of lio#2442)
             event = render_message(
                 Msg.NOT_RUN_ON_VALIDATOR,
@@ -651,20 +689,21 @@ class RentalProbeCheck:
                 what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": no_verdict},
             )
             return CheckResult(passed=False, event=event, updates={"score": 0.0, "job_score": 0.0})
-        if standing is _NEVER_PASSED or standing is _PROOF_UNREADABLE:
+        unproven = standing is _NEVER_PASSED or standing is _PASS_REVOKED
+        if unproven or standing is _PROOF_UNREADABLE:
             # nothing failed, so nothing is recorded or cleared. Never passed: the reason hides the node
             # (REASONS_THAT_HIDE_AT_ONCE) until its first pass. Unreadable: no score, and the backend keeps
             # the node's stored listing state (REASONS_THAT_KEEP_STORED), so an unproven node is not listed
             # by it and a proven one is not hidden by a Redis read failure.
             event = render_message(
-                Msg.NOT_YET_PROVEN if standing is _NEVER_PASSED else Msg.PROOF_UNREADABLE,
+                Msg.NOT_YET_PROVEN if unproven else Msg.PROOF_UNREADABLE,
                 ctx=ctx,
                 check_id=self.check_id,
                 what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": no_verdict},
             )
             # the hold travels with this result, not with where the run happens to end: an unproven node stays
             # hidden whatever the run reports after it (network figures included)
-            hold = failed_check_event(False, [event]) if standing is _NEVER_PASSED else None
+            hold = failed_check_event(False, [event]) if unproven else None
             return CheckResult(
                 passed=False,
                 event=event,
@@ -688,9 +727,10 @@ class RentalProbeCheck:
         what: dict[str, Any] | None = None,
         *,
         standing: _Failure | None = None,
+        validator_side: bool = False,
     ) -> CheckResult:
         if standing is not None:
-            return self._carried(ctx, standing, no_verdict=f"skipped: {reason}")
+            return self._carried(ctx, standing, no_verdict=f"skipped: {reason}", validator_side=validator_side)
         event = render_message(
             Msg.SKIPPED,
             ctx=ctx,
@@ -743,7 +783,7 @@ async def _skip_reason(ctx: Context, standing: _Failure | None = None) -> tuple[
         return "port check deferred for disk pressure", {}
     seconds_left = task_seconds_left(ctx)
     if seconds_left < (_MIN_TASK_SECONDS_LEFT_STANDING if standing else _MIN_TASK_SECONDS_LEFT):
-        return "too little cycle time left", {"task_seconds_left": int(seconds_left)}
+        return _TOO_LITTLE_TIME, {"task_seconds_left": int(seconds_left)}
 
     try:
         last_ok = await _last_ok_at(ctx)
@@ -768,6 +808,7 @@ def _read_failed(ctx: Context, what: str) -> None:
     )
 
 
+_TOO_LITTLE_TIME = "too little cycle time left"
 _RENTED_SINCE_CYCLE_START = "rented since the cycle started"
 _RENT_IN_PROGRESS = "a rent is being created on the node"
 # the busy reasons that mean a renter has the node: a standing failure is not applied on these
@@ -831,19 +872,47 @@ def _expected_gpu_count(ctx: Context) -> int:
     return ctx.state.gpu_count or len(_gpu_uuids(ctx))
 
 
-async def _default_renter_image(ctx: Context) -> str | None:
+@dataclass(frozen=True)
+class RenterImageLookup:
+    """The default renter image for the node's GPU and driver, and whether the backend answered that it lists none
+    (False when there was nothing to ask with or the lookup failed)."""
+
+    image_ref: str | None
+    none_listed: bool = False
+
+
+def _node_driver(ctx: Context) -> str:
+    return str((ctx.state.specs or {}).get("gpu", {}).get("driver") or "")
+
+
+async def _default_renter_image(ctx: Context) -> RenterImageLookup:
     gpu_model = ctx.state.gpu_model
-    driver_version = str((ctx.state.specs or {}).get("gpu", {}).get("driver") or "")
+    driver_version = _node_driver(ctx)
     if not gpu_model or not driver_version:
-        return None
+        return RenterImageLookup(None)
     try:
         images = await ctx.services.backend.get_default_docker_image(gpu_model, driver_version)
     except Exception:
         _read_failed(ctx, "the default renter image from the backend")
-        return None
+        return RenterImageLookup(None)
+    if images is None:
+        return RenterImageLookup(None)  # the client answers None on any error or non-200: not an answer of none
+    key = (gpu_model, driver_version)
     if not images:
-        return None
-    return images[0].image_ref
+        # the backend also answers [] on its own failure and for a driver it cannot read (review of lio#2515): it is
+        # "none listed" only for a driver we can read, answered [] since at least _EMPTY_ANSWER_CONFIRM_SECONDS
+        first_empty = _FIRST_EMPTY_ANSWER.setdefault(key, time.time())
+        confirmed = time.time() - first_empty >= _EMPTY_ANSWER_CONFIRM_SECONDS
+        return RenterImageLookup(None, none_listed=confirmed and parse_driver_version(driver_version) is not None)
+    _FIRST_EMPTY_ANSWER.pop(key, None)
+    return RenterImageLookup(images[0].image_ref)
+
+
+# (GPU model, driver) -> when the backend first answered [] for it with no image since. In-process: after a restart a
+# revoked node with no listed image is held for one more confirm window.
+_FIRST_EMPTY_ANSWER: dict[tuple[str, str], float] = {}
+# one failed read never releases a hold; still far shorter than the RENTAL_PROBE_INTERVAL_HOURS between probes
+_EMPTY_ANSWER_CONFIRM_SECONDS = 600
 
 
 async def _image_present_on_host(ctx: Context, image_ref: str) -> bool | None:
@@ -903,6 +972,16 @@ async def _last_ok_at(ctx: Context) -> float | None:
         return None
 
 
+async def _stamp_proven(ctx: Context) -> None:
+    _PROVEN_SEEN[ctx.executor.uuid] = True
+    try:
+        await ctx.services.redis.set(f"{_REDIS_PROVEN_PREFIX}:{ctx.executor.uuid}", "1")
+    except Exception:
+        logger.warning(
+            _m("Rental probe's proof could not be written", extra=get_extra_info(ctx.default_extra)), exc_info=True
+        )
+
+
 async def _stamp_last_ok(ctx: Context) -> None:
     try:
         await ctx.services.redis.set(
@@ -945,15 +1024,55 @@ class _Failure:
 _NEVER_PASSED = _Failure("never_passed")
 # The stamp could not be read: whether a pass is on record is unknown, so the node is not scored on it.
 _PROOF_UNREADABLE = _Failure("proof_unreadable")
+# The last pass proves another machine (revoke_rental_probe_pass): written over the stamp, so it reads as no pass for
+# the interval, and unlike _NEVER_PASSED it hides the node even when the validator cannot start a probe (review of
+# lio#2515). The next passed probe's stamp ends it.
+_PASS_REVOKED_VALUE = "revoked"
+_PASS_REVOKED = _Failure("pass_revoked")
 
 
-async def _never_passed(ctx: Context) -> _Failure | None:
+# What this process last read of each node's proof (executor uuid -> passed). When Redis cannot be read, a node
+# read as unproven stays held and one read as proven keeps its listing; only a node not read since start is unknown.
+# shortcut: in-process only, so the first cycle after a validator restart during a Redis outage is still unknown.
+_PROVEN_SEEN: dict[str, bool] = {}
+
+
+async def _proven(ctx: Context) -> bool:
+    """Has a probe ever passed on the node? Raises when Redis cannot be read."""
+    if await ctx.services.redis.get(f"{_REDIS_PROVEN_PREFIX}:{ctx.executor.uuid}") is not None:
+        return True
+    # a revocation on record outranks a pass any process remembers: another validator on this Redis (a dry run, or the
+    # old one during a deploy) would otherwise write the proof back from its _PROVEN_SEEN (review of lio#2515)
+    if await _pass_revoked(ctx):
+        return False
+    # a pass this process saw whose proof write failed, or one stamped before the proof key existed: the proof is
+    # never cleared, so either is proven, and the write is retried best-effort (a failed write proves nothing missing)
+    if _PROVEN_SEEN.get(ctx.executor.uuid) or await _last_ok_at(ctx) is not None:
+        await _stamp_proven(ctx)
+        return True
+    return False
+
+
+async def _unproven_standing(ctx: Context) -> _Failure | None:
     try:
-        last_ok = await _last_ok_at(ctx)
+        proven = await _proven(ctx)
+        revoked = not proven and await _pass_revoked(ctx)
     except Exception:
-        _read_failed(ctx, "its interval stamp in Redis")
-        return _PROOF_UNREADABLE
-    return _NEVER_PASSED if last_ok is None else None
+        _read_failed(ctx, "its rental probe proof in Redis")
+        seen = _PROVEN_SEEN.get(ctx.executor.uuid)
+        if seen is None:
+            return _PROOF_UNREADABLE
+        return None if seen else _NEVER_PASSED
+    _PROVEN_SEEN[ctx.executor.uuid] = proven
+    if proven:
+        return None
+    return _PASS_REVOKED if revoked else _NEVER_PASSED
+
+
+async def _pass_revoked(ctx: Context) -> bool:
+    """Was the last pass revoked (revoke_rental_probe_pass)? Raises when Redis cannot be read."""
+    raw = await ctx.services.redis.get(f"{_REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}")
+    return (raw.decode() if isinstance(raw, bytes) else raw) == _PASS_REVOKED_VALUE
 
 
 async def _standing_failure(ctx: Context) -> _Failure | None:
@@ -961,13 +1080,14 @@ async def _standing_failure(ctx: Context) -> _Failure | None:
 
     None when there is none or Redis could not be read (logged; this cycle then decides as if none
     stood, which is what today's code does)."""
+    unrecorded = _UNRECORDED_FAILURE.get(ctx.executor.uuid)
     try:
         raw = await ctx.services.redis.get(f"{_REDIS_FAILED_PREFIX}:{ctx.executor.uuid}")
     except Exception:
         _read_failed(ctx, "its standing failure in Redis")
-        return None
+        return unrecorded
     if raw is None:
-        return None
+        return unrecorded
     try:
         # keys written on 27 Oct got a day's lifetime; drop it so only a passing probe clears them
         await ctx.services.redis.persist(f"{_REDIS_FAILED_PREFIX}:{ctx.executor.uuid}")
@@ -979,11 +1099,118 @@ async def _standing_failure(ctx: Context) -> _Failure | None:
 
 
 async def has_standing_failure(ctx: Context) -> bool:
-    """Does a standing probe failure fail this cycle? Not on a node a renter has (_may_probe skips it there)."""
+    """Does a standing probe failure, or no pass on record, fail this cycle? Not on a node a renter has (_may_probe
+    skips it there). VerifyX and the all-cards proof defer on it, leaving the cycle's time to the probe."""
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return False
-    return await _standing_failure(ctx) is not None
+    return await _standing_failure(ctx) is not None or await _held_unproven(ctx)
+
+
+async def _held_unproven(ctx: Context) -> bool:
+    """No pass on record that the probe could re-prove: never passed, or revoked with an image to probe it with (a
+    revoked node whose GPU and driver have no listed image is judged without the probe, see RentalProbeCheck)."""
+    standing = await _unproven_standing(ctx)
+    if standing is _PASS_REVOKED:
+        # below the minimum driver no image is listed, but the provider can upgrade it: still held
+        if driver_below_minimum(_node_driver(ctx)):
+            return True
+        return not (await _default_renter_image(ctx)).none_listed
+    return standing is _NEVER_PASSED
+
+
+async def with_the_unproven_hold(
+    ctx: Context, checks: list, events: list, errors: list[dict] | None
+) -> list[dict] | None:
+    """A run's availability errors, with the listing hold of a node no probe has passed on when the run ended before
+    the probe (an earlier check failed): its list would otherwise be [], which lifts the hold with no pass. Unchanged
+    for any other node, a rented one, an unreadable record, a pipeline without the probe, or None (the stored
+    listing, and the hold the last run left, are kept)."""
+    if errors is None or not any(isinstance(check, RentalProbeCheck) for check in checks):
+        return errors
+    if any(event.check_id == RentalProbeCheck.check_id for event in events):
+        return errors
+    rented = rental_of_this_node(ctx)
+    if rented and rented.pods:
+        return errors
+    if not await _held_unproven(ctx):
+        return errors
+    event = render_message(
+        Msg.NOT_YET_PROVEN,
+        ctx=ctx,
+        check_id=RentalProbeCheck.check_id,
+        what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": "the run ended before the probe"},
+    )
+    return [*errors, failed_check_event(False, [event]).model_dump(mode="json")]
+
+
+# Failures this process could not write to Redis (executor uuid -> failure): they stand like a recorded one until a
+# probe passes, so a cycle without a verdict cannot relist the node on its earlier pass alone.
+# shortcut: in-process only, so a validator restart before Redis takes a write forgets it.
+_UNRECORDED_FAILURE: dict[str, _Failure] = {}
+
+
+async def revoke_rental_probe_pass(ctx: Context, why: str) -> bool:
+    """The machine may no longer be the one the last probe proved: revoke that pass.
+
+    The node then stands as revoked (`_PASS_REVOKED`): it scores nothing and is hidden until a probe passes on the
+    machine it is now, which confirms every listed card as a CUDA device of its model, even on a cycle the
+    validator cannot start the probe on. The probe runs on the next idle cycle, this one too when the probe check
+    is still ahead. A rented node is left alone as before. A node with no pass on record has nothing to revoke: it
+    stays never-passed, so it is still listed only by a probe. True when the pass was dropped.
+    """
+    # A dry run shares Redis with the live validator, so it leaves the live pass alone.
+    if settings.DRY_RUN:
+        return False
+    try:
+        if not await _proven(ctx):
+            return False
+        # no TTL, like the proof: only a passed probe's stamp ends it; an expiry would
+        # hide a node no probe can reach for good
+        await ctx.services.redis.set(
+            f"{_REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}", _PASS_REVOKED_VALUE
+        )
+        # the proof outlives the stamp, so it goes too, or _proven would still read the node as passed
+        await ctx.services.redis.delete(f"{_REDIS_PROVEN_PREFIX}:{ctx.executor.uuid}")
+        _PROVEN_SEEN[ctx.executor.uuid] = False
+    except Exception:
+        logger.warning(
+            _m(f"Rental probe pass could not be dropped ({why}); the node keeps its last pass",
+               extra=get_extra_info(ctx.default_extra)),
+            exc_info=True,
+        )
+        return False
+    logger.info(_m(f"Rental probe pass dropped: {why}", extra=get_extra_info(ctx.default_extra)))
+    return True
+
+
+async def revoke_rental_probe_pass_for_card_refusal(ctx: Context, why: str) -> None:
+    """A claimed card the all-cards work-proof could not run on revokes the pass at most once per probe interval.
+
+    The same machine refuses the same card every cycle (unenforced, the run does not fail the node), and the probe
+    that answers the first refusal proves every listed card in a renter's container. Revoking again on each repeat
+    would start a probe every cycle instead of every RENTAL_PROBE_INTERVAL_HOURS (review of lio#2515), so a refusal
+    within the interval of the last revocation leaves the pass alone; the interval itself then probes again.
+    """
+    if settings.DRY_RUN:
+        return
+    key = f"{_REDIS_CARD_REFUSAL_REVOKED_PREFIX}:{ctx.executor.uuid}"
+    try:
+        if await ctx.services.redis.get(key) is not None:
+            return
+    except Exception:
+        _read_failed(ctx, "when its pass was last dropped for a refused card")
+        return
+    if not await revoke_rental_probe_pass(ctx, why):
+        return
+    try:
+        await ctx.services.redis.set(key, str(time.time()), ex=int(settings.RENTAL_PROBE_INTERVAL_HOURS * 3600))
+    except Exception:
+        logger.warning(
+            _m("Rental probe could not record when its pass was dropped for a refused card",
+               extra=get_extra_info(ctx.default_extra)),
+            exc_info=True,
+        )
 
 
 async def _stamp_failure(ctx: Context, failure: _Failure) -> None:
@@ -994,16 +1221,20 @@ async def _stamp_failure(ctx: Context, failure: _Failure) -> None:
             f"{failure.step}:{failure.create_step or ''}",
         )
     except Exception:
+        _UNRECORDED_FAILURE[ctx.executor.uuid] = failure
         logger.warning(
             _m(
-                "Rental probe failed but the failure could not be recorded; a cycle without a verdict may relist the node",
+                "Rental probe failed but the failure could not be recorded; this process holds the node until a pass",
                 extra=get_extra_info(ctx.default_extra),
             ),
             exc_info=True,
         )
+        return
+    _UNRECORDED_FAILURE.pop(ctx.executor.uuid, None)
 
 
 async def _clear_failure(ctx: Context) -> None:
+    _UNRECORDED_FAILURE.pop(ctx.executor.uuid, None)
     try:
         await ctx.services.redis.delete(f"{_REDIS_FAILED_PREFIX}:{ctx.executor.uuid}")
     except Exception:
@@ -1698,10 +1929,9 @@ async def _login_and_list_gpus(
     while True:
         login.login_attempts += 1
         try:
-            conn = await asyncssh.connect(
+            conn = await node_ssh_connect(
                 host=host,
                 port=port,
-                **await public_host_sock(host, port, _SSH_LOGIN_TIMEOUT_SECONDS),
                 username="root",
                 client_keys=[pkey],
                 known_hosts=None,

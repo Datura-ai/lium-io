@@ -31,7 +31,7 @@ from services.docker_service import (
     executor_key,
     inflight_creates,
 )
-from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS
+from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, STOPPED_UNITS_READ_COMMAND
 from services.host_memory_guard import host_memory_guard_script
 from services.hung_gpu_reset import HUNG_GPU_QUERY_COMMAND, HungGpuResult
 from services.redis_service import GPU_RESET_PENDING_KIND
@@ -102,6 +102,8 @@ def _ssh_recording(*, container_present: bool = True, stop_exit: int = 0, rename
             return _ssh_result(stdout="drop\n")
         if "/proc/$p/mountinfo" in cmd:  # the park's mount read: the plaintext path is not mounted
             return _ssh_result(stdout="unmounted\n")
+        if " -rgc " in cmd:  # DAH-4663: the clock reset answers for the pod's GPU
+            return _ssh_result(stdout="GPU-test 0\nGPU-test -rac 0\nGPU-test -rmc 0\n")
         if cmd == HUNG_GPU_QUERY_COMMAND:  # DAH-5301: the pod's GPU is healthy
             return _ssh_result(stdout="GPU-test, 0, 0\n--compute-apps--\n")
         if "docker stop" in cmd:
@@ -183,6 +185,7 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
     # the real clock-lock safety net (conftest stubs it): its -rgc is one of the host commands
     monkeypatch.setattr("services.docker_service.reset_leftover_clock_locks", gpu_clocks.reset_leftover_clock_locks)
     monkeypatch.setattr(svc.redis_service, "get", AsyncMock(return_value=None), raising=False)  # no lock records
+    monkeypatch.setattr(gpu_clocks.secrets, "token_hex", lambda _n: "t")  # the reset's results file name
 
     name, parked = _pod_name(payload), _kept(payload)
 
@@ -191,13 +194,16 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
     assert isinstance(result, ContainerCreated)
     host_key = next(cmd for cmd in ssh.commands if "pod_ssh_host_key" in cmd)
     mount_read = next(cmd for cmd in ssh.commands if "/proc/$p/mountinfo" in cmd and "docker diff" not in cmd)
-    # DAH-5301: the one hung-GPU query while the old container is parked (a healthy GPU adds nothing). It
-    # races the early power-floor read, so only its place against the sequential steps is pinned.
-    assert ssh.commands.count(HUNG_GPU_QUERY_COMMAND) == 1
+    # DAH-5301: the one hung-GPU query while the old container is parked (a healthy GPU adds nothing), first
+    # reading which host services an earlier GPU reset left stopped (DAH-6741). Both race the early power-floor
+    # read (a create_task), so only their place against the sequential steps is pinned.
+    assert ssh.commands.count(HUNG_GPU_QUERY_COMMAND) == ssh.commands.count(STOPPED_UNITS_READ_COMMAND) == 1
     hung_query = ssh.commands.index(HUNG_GPU_QUERY_COMMAND)
-    assert ssh.commands.index('/usr/bin/docker volume ls --format "{{.Name}}"') < hung_query
+    stopped_read = ssh.commands.index(STOPPED_UNITS_READ_COMMAND)
+    assert ssh.commands.index('/usr/bin/docker volume ls --format "{{.Name}}"') < stopped_read < hung_query
     assert hung_query < len(ssh.commands) - 1 - ssh.commands[::-1].index(_POWER_READ)  # before the last power read
-    assert [cmd for cmd in ssh.commands if cmd != HUNG_GPU_QUERY_COMMAND] == [
+    hung_check = (HUNG_GPU_QUERY_COMMAND, STOPPED_UNITS_READ_COMMAND)
+    assert [cmd for cmd in ssh.commands if cmd not in hung_check] == [
         # with the host reads, before anything else on the session and before any container starts
         host_memory_guard_script(),
         # the pre-run host probe (DAH-3257); no image-label section, the volume is not encrypted; before the park, so
@@ -230,10 +236,14 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
         # the kept workspace is read before the run spec binds its name (a missing one would be created empty)
         f"/usr/bin/docker volume inspect {payload.local_volume} --format '{{{{.Driver}}}}'",
         # DAH-4663: the clock-lock safety net resets the pod's GPUs, inside the failed-create cleanup, before docker run
-        # then, in the same call, each reset under its own SIGKILL timeout: application and memory clocks back to default
-        "nvidia-smi -i GPU-test -rgc >/dev/null 2>&1; echo GPU-test $?; sh -c "
-        "'( timeout -s KILL 15 nvidia-smi -i GPU-test -rac >/dev/null 2>&1; echo GPU-test -rac $?; "
-        "timeout -s KILL 15 nvidia-smi -i GPU-test -rmc >/dev/null 2>&1; echo GPU-test -rmc $? ) & wait'",
+        # with application and memory clocks, every GPU in parallel, each reset under its own SIGKILL timeout
+        "sh -c '( timeout -s KILL 15 nvidia-smi -i GPU-test -rgc >/dev/null 2>&1; "
+        "echo GPU-test $? | tee -a /tmp/lium-gpu-clock-reset-t 2>/dev/null; "
+        "timeout -s KILL 15 nvidia-smi -i GPU-test -rac >/dev/null 2>&1; "
+        "echo GPU-test -rac $? | tee -a /tmp/lium-gpu-clock-reset-t 2>/dev/null; "
+        "timeout -s KILL 15 nvidia-smi -i GPU-test -rmc >/dev/null 2>&1; "
+        "echo GPU-test -rmc $? | tee -a /tmp/lium-gpu-clock-reset-t 2>/dev/null ) & "
+        "wait; rm -f /tmp/lium-gpu-clock-reset-t'",
         host_key,
         # the validator's own collector starter (services.executor_payload), not the executor's reported paths
         DockerService._build_inspector_collector_command(_executor_info(payload), "start"),

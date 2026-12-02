@@ -16,16 +16,21 @@ State.StartedAt). A path that never answered proves nothing about the API: a hos
 monitor from the executor's address while the validator reaches the node restarted a live executor every hour, killing
 its rentals (node 8e3437c7, 27-29 Nov). Any restart (this watcher's, acknowledged by Docker or not, the restart policy's
 or the provider's) moves StartedAt past the last answer, so a restart that did not bring the API back is never repeated.
+
+Only a probe that got a connection and no answer counts. A connection that was never established is the path's, not
+the API's: it resets the count, so an intermittent path that answered once never adds up to a restart (node 8aa3ceb8,
+29 Nov). An executor that stopped listening has exited its container, which is the restart policy's.
 """
 
 import socket
 import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
+
+from services.dial import trusted_socket
 
 EXECUTOR_SERVICE_LABEL = "com.docker.compose.service=executor"
 PROJECT_LABEL = "com.docker.compose.project"
@@ -40,19 +45,26 @@ ALIVE = "alive"
 DOWN = "down"
 AUTOHEAL_SERVICE_LABEL = "com.docker.compose.service=autoheal"
 
-_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# the connection was never established (refused, reset or timed out): that is the path between the two containers,
+# not the API, so it never counts toward a restart
+UNREACHABLE = "unreachable"
 
 
 def probe_http(url: str, timeout: float = PROBE_TIMEOUT_S) -> str:
-    """ALIVE when the API answers at all (an error status is still an answer), DOWN when it does not."""
+    """ALIVE when the API answers at all (an error status is still an answer). DOWN when it took the connection and
+    never answered. UNREACHABLE when the connection was never established. A plain socket, so no environment proxy
+    can answer for the executor."""
+    parts = urllib.parse.urlsplit(url)
     try:
-        # never through an environment proxy: its answer is not the executor's
-        with _NO_PROXY.open(url, timeout=timeout):
-            return ALIVE
-    except urllib.error.HTTPError:
-        return ALIVE
-    except (urllib.error.URLError, OSError):
-        return DOWN
+        sock = trusted_socket((parts.hostname, parts.port), timeout)
+    except OSError:
+        return UNREACHABLE
+    with sock:
+        try:
+            sock.sendall(f"GET {parts.path or '/'} HTTP/1.0\r\nHost: {parts.netloc}\r\n\r\n".encode())
+            return ALIVE if sock.recv(1) else DOWN
+        except OSError:
+            return DOWN
 
 
 @dataclass(frozen=True)
@@ -160,7 +172,8 @@ class ExecutorApiWatcher:
             if self.target is None:
                 return None  # unknown: nothing to probe yet
         self._remove_legacy_autoheal()
-        if self.probe(self._url(self.target)) == ALIVE:
+        result = self.probe(self._url(self.target))
+        if result == ALIVE:
             self._healthy()
             return None
         # the address can be stale (a restart or recreate moves it): confirm it before counting a failure
@@ -172,6 +185,10 @@ class ExecutorApiWatcher:
             self.failures = 0
             return None
         self.target = current
+        if result == UNREACHABLE:
+            # an intermittent path: failures hours apart, between answers, must never add up to a restart
+            self.failures = 0
+            return None
         if not current.running or self.wall_clock() - current.started_at < START_PERIOD_S:
             # a stopped container is the restart policy's (and the stale-task recovery's); a young one is starting
             self.failures = 0
@@ -195,7 +212,7 @@ class ExecutorApiWatcher:
         try:
             container = self.client.containers.get(target.container_id)
             # the worker can run long after the decision (a slow Docker): an answer seen since, or one now, voids it
-            if self.answers != decided_at or self.probe(self._url(target)) == ALIVE:
+            if self.answers != decided_at or self.probe(self._url(target)) != DOWN:
                 self.report("executor_api_restart_skipped", f"{target.name}: the API answered again")
                 return
             container.restart(timeout=RESTART_STOP_TIMEOUT_S)

@@ -2,6 +2,7 @@
 could not start an exec (the healthcheck + autoheal path restarted live nodes under host disk stalls)."""
 
 import http.server
+import socket
 import threading
 import urllib.request
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ from datetime import datetime, timezone
 import pytest
 
 from services import api_watcher
-from services.api_watcher import ALIVE, DOWN, ExecutorApiWatcher, probe_http
+from services.api_watcher import ALIVE, DOWN, UNREACHABLE, ExecutorApiWatcher, probe_http
 
 STARTED = "2026-11-25T00:00:00.123456789Z"
 STARTED_EPOCH = datetime(2026, 11, 25, 0, 0, 0, 123456, tzinfo=timezone.utc).timestamp()
@@ -271,7 +272,48 @@ def test_probe_http_counts_any_answer_as_alive():
     finally:
         server.shutdown()
         server.server_close()
-    assert probe_http(f"http://127.0.0.1:{port}/version", timeout=1) == DOWN
+    assert probe_http(f"http://127.0.0.1:{port}/version", timeout=1) == UNREACHABLE
+
+
+def test_probe_http_a_connection_that_gets_no_answer_is_down():
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)  # the kernel completes the handshake; nothing ever answers
+    try:
+        assert probe_http(f"http://127.0.0.1:{listener.getsockname()[1]}/version", timeout=1) == DOWN
+    finally:
+        listener.close()
+
+
+def test_an_intermittent_path_never_adds_up_to_a_restart():
+    """The path answered, then refused and timed out on connect, and the executor was restarted every few minutes
+    while the validator reached it."""
+    h = Harness()
+    h.answered()
+    for _ in range(50):
+        h.answers = [UNREACHABLE, UNREACHABLE, DOWN, UNREACHABLE, DOWN, DOWN, UNREACHABLE, ALIVE]
+        h.ticks(8)
+
+    assert h.executor.restarts == 0
+    assert h.reports == []
+
+
+def test_an_unreachable_probe_resets_the_count():
+    # review of lium-io#2545: four DOWNs, then UNREACHABLE, then one more DOWN must not add up to five
+    h = Harness()
+    h.answered()
+    h.answers = [DOWN, DOWN, DOWN, DOWN, UNREACHABLE, DOWN]
+    assert h.ticks(6) == [None] * 6
+    assert h.executor.restarts == 0
+
+
+def test_a_hung_api_still_restarts_after_an_unreachable_probe():
+    h = Harness()
+    h.answered()
+    h.answers = [UNREACHABLE, DOWN]
+
+    assert h.ticks(6) == [None, None, None, None, None, "restart"]
+    assert h.executor.restarts == 1
 
 
 def test_the_stacks_own_old_autoheal_is_removed_and_retried_until_gone_but_a_neighbours_stays():
@@ -311,7 +353,7 @@ def test_an_environment_proxy_never_answers_for_the_executor(monkeypatch):
     monkeypatch.setenv("no_proxy", "")
     monkeypatch.setattr(urllib.request, "_opener", None)  # urlopen caches the opener (and its proxies) at first use
     try:
-        assert probe_http(f"http://127.0.0.1:{port}/version", timeout=1) == DOWN
+        assert probe_http(f"http://127.0.0.1:{port}/version", timeout=1) == UNREACHABLE
     finally:
         proxy.shutdown()
         proxy.server_close()

@@ -366,6 +366,15 @@ class Settings(BaseSettings):
     # `[liumd_shadow] comparison` line per node (per-step verdicts, agreement, durations). Nothing
     # it finds is scored or stored: the result is built before it starts. Off: nothing new runs.
     VALIDATOR_LIUMD_SHADOW: bool = Field(env="VALIDATOR_LIUMD_SHADOW", default=False)
+    # DAH-2834: hardware identity from the machine scrape's `gpu_identity` block (NVML, driver
+    # procfs, PCI sysfs). Requires VALIDATOR_LIUMD_SPECS. `shadow` logs one `[liumd_evidence]`
+    # line per node and never scores; `enforce` fails the scrape check on a mismatch, or when
+    # liumd cannot produce the scrape at all (fail-closed; the Python fallback would bypass the
+    # gate), which ends the run at score 0. Timing, clocks, TFLOPS and bandwidth stay
+    # measurements on the run and are never judged here.
+    VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(
+        env="VALIDATOR_LIUMD_EVIDENCE_MODE", default="shadow"
+    )
     # Use the full machine-scrape document returned by the same early `liumd run` instead of
     # running the Python machine scrape. Off: Python remains authoritative and the early run is
     # only compared in the shadow. On: a liumd document that cannot be read (unavailable, empty,
@@ -401,6 +410,16 @@ class Settings(BaseSettings):
         env="SYSBOX_LAYER_RESET_INSTALL", default="off"
     )
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default="")
+    # DAH-7354: lium-sysbox-runc (nvidia_docker_sysbox_setup.sh --install-runtime-wrapper) as Docker's sysbox-runc
+    # runtime on Sysbox hosts, rented ones too (it reloads Docker, restarts nothing). off (default) = install nothing;
+    # allowlist = SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS only; all = every host; remove = --remove-runtime-wrapper.
+    # Ships off: it swaps Docker's runtime on every reached host, so it waits for this PR and its docs to be released
+    # and a staging forced-failed-start repro to pass. The infra owner turns it on then, by setting this key in
+    # the validator's production deployment config: allowlist with the staging hotkeys first, then all. Live only then.
+    SYSBOX_RUNTIME_WRAPPER_INSTALL: Literal["off", "allowlist", "all", "remove"] = Field(
+        env="SYSBOX_RUNTIME_WRAPPER_INSTALL", default="off"
+    )
+    SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS: str = Field(env="SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS", default="")
     # The shadow can run only the fact steps while the Python path still owns VerifyX and matmul.
     # Flip this on when liumd's GPU checks are the thing being compared again.
     LIUMD_SHADOW_GPU_STEPS_ENABLED: bool = Field(
@@ -566,8 +585,8 @@ class Settings(BaseSettings):
     CONTAINER_DOWNLOAD_SPEED_MIN_MBPS: float = Field(env="CONTAINER_DOWNLOAD_SPEED_MIN_MBPS", default=10.0, gt=0)
     # the same container's upload of 16 MiB to Cloudflare's speed-test sink (what a pod sends: checkpoints, results)
     CONTAINER_UPLOAD_SPEED_MIN_MBPS: float = Field(env="CONTAINER_UPLOAD_SPEED_MIN_MBPS", default=10.0, gt=0)
-    # DAH-6887 rollout switch, off by default
-    CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=False)
+    # DAH-6887 rollout switch: on (30 Nov 2026); set false in the validator env to turn it off
+    CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=True)
     CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS: float = Field(
         env="CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS", default=6.0, gt=0
     )
@@ -637,9 +656,12 @@ class Settings(BaseSettings):
     # nodes' idle shares moved to the verified burner); with none to serve, submit this tempo's vector with its
     # idle moved to the burner, never an older vector.
     SETTLEMENT_MODE: Literal["off", "shadow", "enforce"] = Field(env="SETTLEMENT_MODE", default="off")
+    # Docker Hub `namespace/name:tag`: the registry digest is read for exactly that tag, so a ref
+    # without one (or with a registry host or digest) has no digest to read and must stop startup
     EXECUTOR_IMAGE_REF: str = Field(
         env="EXECUTOR_IMAGE_REF",
         default="daturaai/compute-subnet-executor:latest",
+        pattern=r"^(?:[a-z0-9]+(?:[_-][a-z0-9]+)*/)?[a-z0-9]+(?:[._-][a-z0-9]+)*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
     )
     # DAH-3405: for this many validation cycles, counting the one in which the registry digest of
     # EXECUTOR_IMAGE_REF was seen to change, an executor that fails the way a watchtower restart
@@ -981,6 +1003,15 @@ class Settings(BaseSettings):
     )
     
     VOLUME_MASTER_SECRET: str | None = Field(env="VOLUME_MASTER_SECRET", default=None)
+    ENABLE_MODEL_CACHE_PASSTHROUGH: bool = Field(
+        env="ENABLE_MODEL_CACHE_PASSTHROUGH",
+        default=True,
+        description=(
+            "Store Ollama and Hugging Face model caches in a plain directory inside an encrypted "
+            "volume's cipherdir, so downloads avoid gocryptfs's per-file write serialisation. "
+            "Kill switch: set false and redeploy the validator; existing links keep working."
+        ),
+    )
 
     DEPLOY_ENV: Literal["PROD", "LOCAL", "STAGE"] = Field(env="DEPLOY_ENV", default="PROD")
 

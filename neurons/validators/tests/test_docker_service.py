@@ -38,13 +38,17 @@ from services.docker_service import (
     VolumeHostProbe,
     VolumeMinSizeError,
     _LIUM_CIPHER_MOUNT,
+    _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
+    _MODEL_CACHE_ROOT,
     _build_gocryptfs_setup_and_mount_script,
+    _build_model_cache_passthrough_script,
     _docker_root_dir_shell,
     _is_docker_container_removal_in_progress_error,
     _is_docker_read_timeout_error,
     _is_docker_volume_in_use_error,
     _parse_volume_size_to_bytes,
     _pod_volume_path,
+    _resolve_model_cache_targets,
     _should_encrypt_local_volume,
 )
 from services.rental_docker_sdk import (
@@ -3181,7 +3185,7 @@ async def test_start_container_sdk_failure_returns_failed_request_without_shell_
     ssh = Mock(run=_run)
     connect_mock = Mock(return_value=contextlib.nullcontext(ssh))
     monkeypatch.setattr("services.docker_service.asyncssh.connect", connect_mock)
-    monkeypatch.setattr("services.docker_service.public_host_sock", AsyncMock(return_value={}))
+    monkeypatch.setattr("services.node_host.public_host_sock", AsyncMock(return_value={}))
 
     payload = ContainerStartRequest(
         miner_hotkey="miner-hotkey",
@@ -3874,7 +3878,7 @@ def _let_starts_succeed(docker_service, monkeypatch):
     monkeypatch.setattr(
         "services.docker_service.asyncssh.connect", Mock(return_value=DummySSHConnectionManager(AsyncMock()))
     )
-    monkeypatch.setattr("services.docker_service.public_host_sock", AsyncMock(return_value={}))
+    monkeypatch.setattr("services.node_host.public_host_sock", AsyncMock(return_value={}))
     docker_service._restore_mount_and_sshd_after_start = AsyncMock()
 
 
@@ -8899,6 +8903,8 @@ async def test_create_container_initialises_only_a_volume_it_created(
 
     assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
     assert setup_spy.await_args.kwargs["allow_init"] is allow_init
+    # an existing volume keeps its caches as they are: only creation may add the plain cache
+    assert setup_spy.await_args.kwargs["setup_model_cache"] is allow_init
 
 
 @pytest.mark.asyncio
@@ -9747,6 +9753,36 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
 
     assert setup_states == ["started", "completed"] * ("setup" in commands_run)
     assert commands == commands_run
+
+
+@pytest.mark.asyncio
+async def test_setup_encrypted_local_volume_sets_the_model_cache_only_when_asked(
+    docker_service, monkeypatch
+):
+    monkeypatch.setattr(
+        docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!"
+    )
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result())
+    cache_setup = AsyncMock()
+    monkeypatch.setattr(docker_service, "_setup_model_cache_passthrough", cache_setup)
+
+    async def mount(**kwargs):
+        await docker_service.setup_encrypted_local_volume(
+            ssh_client=ssh_client,
+            container_name="pod_test",
+            plaintext_path="/root",
+            volume_name="volume_test",
+            pod_id="pod-id",
+            log_tag="test",
+            log_extra={},
+            **kwargs,
+        )
+
+    await mount(allow_init=False)
+    cache_setup.assert_not_awaited()
+    await mount(allow_init=True, setup_model_cache=True)
+    cache_setup.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -11168,7 +11204,7 @@ async def test_recover_pod_keeps_the_exit_code_when_the_encrypted_remount_hits_a
         Mock(return_value=DummySSHConnectionManager(ssh_client)),
     )
     monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock())
-    monkeypatch.setattr("services.docker_service.public_host_sock", AsyncMock(return_value={}))
+    monkeypatch.setattr("services.node_host.public_host_sock", AsyncMock(return_value={}))
     docker_service.rental_docker_client_factory.client.mount_source_for_destination = AsyncMock(
         return_value="volume_pod-1"
     )
@@ -11411,6 +11447,422 @@ def test_gocryptfs_mount_keeps_the_page_cache_on_open():
     assert "-kernel_cache" in script
 
 
+def test_gocryptfs_setup_script_creates_the_plain_model_cache_dir():
+    script = _build_gocryptfs_setup_and_mount_script(
+        "/workspace", pad_hex="00", wrapped_hex="00", pad_var="_a", wrapped_var="_b", passfile_path="/tmp/pf"
+    )
+
+    assert f"mkdir -p {_MODEL_CACHE_ROOT}" in script
+
+
+def test_gocryptfs_setup_script_skips_the_plain_model_cache_dir_when_it_is_off():
+    script = _build_gocryptfs_setup_and_mount_script(
+        "/workspace",
+        pad_hex="00",
+        wrapped_hex="00",
+        pad_var="_a",
+        wrapped_var="_b",
+        passfile_path="/tmp/pf",
+        create_model_cache=False,
+    )
+
+    assert _MODEL_CACHE_ROOT not in script
+
+
+def test_model_cache_targets_for_a_root_volume():
+    assert _resolve_model_cache_targets("/root", home="/root") == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+        ("/root/.cache/huggingface/hub", "hf-hub"),
+        ("/root/.cache/huggingface/xet", "hf-xet"),
+    ]
+
+
+def test_model_cache_targets_follow_the_lium1_hf_home_on_a_workspace_volume():
+    assert _resolve_model_cache_targets(
+        "/workspace", home="/root", hf_home="/workspace/hf"
+    ) == [
+        ("/workspace/hf/hub", "hf-hub"),
+        ("/workspace/hf/xet", "hf-xet"),
+    ]
+
+
+def test_model_cache_targets_skip_a_cache_outside_the_encrypted_workspace():
+    assert _resolve_model_cache_targets("/root", home="/root", hf_home="/workspace/hf") == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+    ]
+
+
+def test_model_cache_targets_honour_custom_tool_paths_and_deduplicate():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        ollama_models="/root/models",
+        hf_home="/root/hf",
+        hf_hub_cache="/root/hf/cache",
+        hf_xet_cache="/root/hf/cache",
+    ) == [
+        ("/root/models/blobs", "ollama-blobs"),
+        ("/root/hf/cache", "hf-hub"),
+    ]
+
+
+def test_model_cache_targets_reject_relative_and_escaping_paths():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        ollama_models="models",
+        hf_home="/tmp/hf",
+        hf_hub_cache="/root/../etc/hub",
+    ) == []
+
+
+def test_model_cache_targets_never_link_the_hf_home_or_its_token():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        hf_home="/root/.cache/huggingface",
+        hf_hub_cache="/root/.cache/huggingface",
+    ) == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+        ("/root/.cache/huggingface/xet", "hf-xet"),
+    ]
+
+
+def test_model_cache_targets_skip_a_parent_holding_the_hf_home_and_token():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        hf_home="/root/data/hf",
+        hf_hub_cache="/root/data",
+        hf_token_path="/root/data/hf/token",
+    ) == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+        ("/root/data/hf/xet", "hf-xet"),
+    ]
+
+
+def test_model_cache_targets_skip_a_cache_holding_a_custom_token_path():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        hf_hub_cache="/root/.cache/huggingface/hub",
+        hf_token_path="/root/.cache/huggingface/hub/token",
+    ) == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+        ("/root/.cache/huggingface/xet", "hf-xet"),
+    ]
+
+
+def test_model_cache_targets_cleanup_can_ignore_the_credential_guard():
+    assert _resolve_model_cache_targets(
+        "/root",
+        home="/root",
+        hf_hub_cache="/root/.cache/huggingface",
+        protect_credentials=False,
+    ) == [
+        ("/root/.ollama/models/blobs", "ollama-blobs"),
+        ("/root/.cache/huggingface", "hf-hub"),
+        ("/root/.cache/huggingface/xet", "hf-xet"),
+    ]
+
+
+def test_model_cache_passthrough_links_new_and_empty_paths_and_skips_non_empty(tmp_path):
+    plaintext = tmp_path / "root"
+    cipher = tmp_path / "cipher"
+    cache_root = cipher / "cache"
+    (plaintext / ".cache/huggingface/xet").mkdir(parents=True)
+    (plaintext / ".cache/huggingface/xet/keep").write_text("upload staging")
+    targets = [
+        (str(plaintext / ".ollama/models/blobs"), "ollama-blobs"),
+        (str(plaintext / ".cache/huggingface/hub"), "hf-hub"),
+        (str(plaintext / ".cache/huggingface/xet"), "hf-xet"),
+    ]
+    script = _build_model_cache_passthrough_script(
+        str(plaintext), targets, image_user=f"{os.getuid()}:{os.getgid()}", cache_root=str(cache_root)
+    )
+
+    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+
+    blobs = plaintext / ".ollama/models/blobs"
+    hub = plaintext / ".cache/huggingface/hub"
+    xet = plaintext / ".cache/huggingface/xet"
+    assert blobs.is_symlink() and os.readlink(blobs) == str(cache_root / "ollama-blobs")
+    assert hub.is_symlink() and os.readlink(hub) == str(cache_root / "hf-hub")
+    assert not xet.is_symlink() and (xet / "keep").read_text() == "upload staging"
+    assert (cache_root / "ollama-blobs").is_dir()
+    assert (cache_root / "hf-hub").is_dir()
+
+    second = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert second.returncode == 0, second.stderr
+    assert blobs.is_symlink() and os.readlink(blobs) == str(cache_root / "ollama-blobs")
+    assert hub.is_symlink() and os.readlink(hub) == str(cache_root / "hf-hub")
+    assert "kept" in second.stdout
+
+
+def test_model_cache_passthrough_leaves_a_foreign_symlink_alone(tmp_path):
+    plaintext = tmp_path / "root"
+    target = plaintext / ".ollama/models/blobs"
+    target.parent.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    target.symlink_to(elsewhere)
+    script = _build_model_cache_passthrough_script(
+        str(plaintext),
+        [(str(target), "ollama-blobs")],
+        image_user=f"{os.getuid()}:{os.getgid()}",
+        cache_root=str(tmp_path / "cipher/cache"),
+    )
+
+    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert target.is_symlink() and os.readlink(target) == str(elsewhere)
+    assert "existing-link" in completed.stdout
+
+
+def test_model_cache_passthrough_refuses_a_symlinked_parent(tmp_path):
+    plaintext = tmp_path / "root"
+    plaintext.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (plaintext / ".ollama").symlink_to(outside)
+    target = plaintext / ".ollama/models/blobs"
+    script = _build_model_cache_passthrough_script(
+        str(plaintext),
+        [(str(target), "ollama-blobs")],
+        image_user=f"{os.getuid()}:{os.getgid()}",
+        cache_root=str(tmp_path / "cipher/cache"),
+    )
+
+    completed = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert not (outside / "models").exists()
+    assert "symlink-parent" in completed.stdout
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_uses_the_image_users_paths(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        side_effect=[
+            _make_ssh_command_result(stdout="/root\n\n\n\n\n\n"),
+            _make_ssh_command_result(
+                stdout=(
+                    "created /root/.ollama/models/blobs\n"
+                    "created /root/.cache/huggingface/hub\n"
+                    "created /root/.cache/huggingface/xet\n"
+                )
+            ),
+        ]
+    )
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        image_user="root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    commands = [call.args[0] for call in ssh_client.run.await_args_list]
+    assert len(commands) == 2
+    assert "printf" in commands[0]
+    assert "HF_TOKEN_PATH" in commands[0]
+    assert "link_cache" in commands[1]
+    assert "/root/.ollama/models/blobs" in commands[1]
+    assert "/root/.cache/huggingface/hub" in commands[1]
+    assert "/root/.cache/huggingface/xet" in commands[1]
+    assert all(
+        call.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
+        for call in ssh_client.run.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_never_links_the_hf_home(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        side_effect=[
+            _make_ssh_command_result(
+                stdout=(
+                    "/root\n"
+                    "/root/.ollama/models\n"
+                    "/root/.cache/huggingface\n"
+                    "/root/.cache/huggingface\n"
+                    "/root/.cache/huggingface/xet\n"
+                    "/root/.cache/huggingface/token\n"
+                )
+            ),
+            _make_ssh_command_result(stdout="created /root/.ollama/models/blobs\n"),
+        ]
+    )
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        image_user="root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    script = ssh_client.run.await_args_list[1].args[0]
+    assert "link_cache /root/.ollama/models/blobs /lium-cipher/" in script
+    assert "link_cache /root/.cache/huggingface/xet /lium-cipher/" in script
+    assert "link_cache /root/.cache/huggingface /lium-cipher/" not in script
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_probes_and_keeps_nonroot_links(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        side_effect=[
+            _make_ssh_command_result(stdout="/root\n\n\n\n\n"),
+            _make_ssh_command_result(stdout="created /root/.ollama/models/blobs\n"),
+            _make_ssh_command_result(exit_status=0),
+        ]
+    )
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        image_user="1000:1000",
+        log_tag="test",
+        log_extra={},
+    )
+
+    commands = [call.args[0] for call in ssh_client.run.await_args_list]
+    assert len(commands) == 3
+    assert "/usr/bin/docker exec -u 1000:1000" in commands[2]
+    assert "touch" in commands[2]
+    assert all(
+        call.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
+        for call in ssh_client.run.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_rolls_back_a_failed_nonroot_probe(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        side_effect=[
+            _make_ssh_command_result(stdout="/root\n\n\n\n\n"),
+            _make_ssh_command_result(stdout="created /root/.ollama/models/blobs\n"),
+            _make_ssh_command_result(exit_status=1),
+            _make_ssh_command_result(exit_status=0),
+        ]
+    )
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        image_user="1000:1000",
+        log_tag="test",
+        log_extra={},
+    )
+
+    commands = [call.args[0] for call in ssh_client.run.await_args_list]
+    assert len(commands) == 4
+    assert "rm -f /root/.ollama/models/blobs" in commands[3]
+    assert all(
+        call.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
+        for call in ssh_client.run.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_reads_the_image_user_when_not_given(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        side_effect=[
+            _make_ssh_command_result(stdout="1000:1000\n"),
+            _make_ssh_command_result(stdout="/root\n\n\n\n\n"),
+            _make_ssh_command_result(stdout="created /root/.ollama/models/blobs\n"),
+            _make_ssh_command_result(exit_status=0),
+        ]
+    )
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    commands = [call.args[0] for call in ssh_client.run.await_args_list]
+    assert "Config.User" in commands[0]
+    assert "printf" in commands[1]
+    assert "/usr/bin/docker exec -u 1000:1000" in commands[3]
+    assert all(
+        call.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
+        for call in ssh_client.run.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_is_a_noop_when_the_feature_is_off(
+    docker_service, monkeypatch
+):
+    monkeypatch.setattr(
+        docker_service_module.settings, "ENABLE_MODEL_CACHE_PASSTHROUGH", False
+    )
+    ssh_client = AsyncMock()
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    ssh_client.run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_remove_model_cache_links_is_a_noop_when_the_feature_is_off(docker_service, monkeypatch):
+    monkeypatch.setattr(
+        docker_service_module.settings, "ENABLE_MODEL_CACHE_PASSTHROUGH", False
+    )
+    ssh_client = AsyncMock()
+
+    await docker_service._remove_model_cache_links(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    ssh_client.run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_remove_model_cache_links_reads_the_image_user_and_swallows_a_transport_failure(
+    docker_service, monkeypatch
+):
+    monkeypatch.setattr(
+        docker_service_module.settings, "ENABLE_MODEL_CACHE_PASSTHROUGH", True
+    )
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(side_effect=asyncssh.ConnectionLost("lost"))
+
+    await docker_service._remove_model_cache_links(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    assert "Config.User" in ssh_client.run.await_args.args[0]
+    assert ssh_client.run.await_args.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
+
+
 @pytest.mark.asyncio
 async def test_recover_pod_declines_when_the_container_inspect_fails(docker_service, monkeypatch):
     # an inspect that does not answer cannot rule out an encrypted volume, so recovery stands down
@@ -11599,6 +12051,8 @@ def _start_fake_shim(container_id: str) -> subprocess.Popen:
     return subprocess.Popen(
         ["containerd-shim-runc-v2", "-c", "import time; time.sleep(60)", "-id", container_id, "-a"],
         executable=sys.executable,
+        # a relocatable (uv-managed) python finds its stdlib from argv0, which is the shim name here
+        env={**os.environ, "PYTHONHOME": sys.base_prefix},
     )
 
 
@@ -11610,7 +12064,12 @@ def _run_shim_kill_on_this_host(tmp_path, fake_docker_body: str) -> str:
         "/usr/bin/docker", str(fake_docker)
     )
     return subprocess.run(
-        ["sh", "-c", command.replace("sleep 3", "true")], capture_output=True, text=True, timeout=60
+        ["sh", "-c", command.replace("sleep 3", "true")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        # the replacement shim a test starts in fake_docker_body needs its stdlib too
+        env={**os.environ, "PYTHONHOME": sys.base_prefix},
     ).stdout
 
 
@@ -13358,3 +13817,47 @@ def test_a_start_holding_the_host_start_lock_fails_the_fence_whatever_the_redis_
 
     code, calls, _, running = _run_fence(tmp_path / "after", expected_mount=2)
     assert code == 0 and "kill cid" in calls and running == "false"
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+async def test_a_pod_bridge_with_docker_pools_used_up_is_retried_with_the_hosts_own_routes(docker_service, monkeypatch):
+    events: list = []
+
+    async def guard(ssh, attempts=None, required_network_id=None):
+        return {}, None
+
+    async def host_routes(ssh):
+        events.append("host_routes")
+        return ["10.200.0.0/24"]
+
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", guard)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.read_host_ipv4_networks", host_routes)
+
+    class Client:
+        async def ensure_network(self, name, host_networks=None):
+            events.append(("ensure_network", host_networks))
+            if host_networks is None:
+                raise RentalDockerOperationError("all predefined address pools have been fully subnetted")
+            return "guarded-id"
+
+        async def run_container(self, spec):
+            events.append(("run_container", spec.network_id))
+            return "cid"
+
+    spec = ContainerRunSpec(name="pod_a", image="img", network=rental_network_for("pod_a"))
+    await docker_service._run_rental_docker_create_attempts(
+        docker_client=Client(),
+        ssh_client=Mock(),
+        run_spec=spec,
+        container_name="pod_a",
+        default_extra={},
+        flatten_lease=None,
+    )
+
+    assert events == [
+        ("ensure_network", None),
+        "host_routes",
+        ("ensure_network", ["10.200.0.0/24"]),
+        ("run_container", "guarded-id"),
+    ]
