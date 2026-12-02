@@ -212,6 +212,30 @@ def test_a_missing_kernel_device_is_a_mismatch():
     assert "dev_node_missing" in _reasons(_report(_card(dev_node_present=False)))
 
 
+def test_a_source_model_that_cannot_name_the_card_is_not_a_mismatch():
+    for value in ("Unknown", "unknown", "N/A", "n/a", "not supported", " "):
+        card = _card()
+        card["sources"]["proc"]["model"] = value
+        assert "proc_model_mismatch" not in _reasons(_report(card)), value
+
+
+def test_model_names_compare_without_the_nvidia_prefix_or_spacing():
+    card = _card(model="NVIDIA H100 80GB HBM3")
+    card["sources"]["proc"]["model"] = "H100 80GB HBM3"
+    assert "proc_model_mismatch" not in _reasons(_report(card))
+
+    card = _card(model="H100 80GB HBM3")
+    card["sources"]["nvml"]["model"] = "NVIDIA  H100 80GB   HBM3"
+    assert "nvml_model_mismatch" not in _reasons(_report(card))
+
+
+def test_a_card_model_that_cannot_name_itself_does_not_contradict_the_claim():
+    judged = evaluate_gpu_identity(
+        _report(_card(model="Unknown")), 1, claimed_model="NVIDIA CMP 170HX"
+    )
+    assert "claimed_model_mismatch" not in judged["reasons"]
+
+
 def test_a_model_that_contradicts_the_claim_is_a_mismatch():
     judged = evaluate_gpu_identity(_report(_card()), 1, claimed_model="NVIDIA H100")
     assert "claimed_model_mismatch" in judged["reasons"]
