@@ -38,6 +38,7 @@ from services.docker_service import (
     VolumeHostProbe,
     VolumeMinSizeError,
     _LIUM_CIPHER_MOUNT,
+    _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
     _MODEL_CACHE_ROOT,
     _build_gocryptfs_setup_and_mount_script,
     _build_model_cache_passthrough_script,
@@ -8902,6 +8903,8 @@ async def test_create_container_initialises_only_a_volume_it_created(
 
     assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
     assert setup_spy.await_args.kwargs["allow_init"] is allow_init
+    # an existing volume keeps its caches as they are: only creation may add the plain cache
+    assert setup_spy.await_args.kwargs["setup_model_cache"] is allow_init
 
 
 @pytest.mark.asyncio
@@ -9719,8 +9722,6 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
     async def one_session_host(cmd, *args, **kwargs):
         nonlocal session_in_use
         command = "setup" if kwargs.get("input") is not None else "inspect"
-        if "link_cache" in cmd or 'printf "%s\\n" "${HOME-}"' in cmd:
-            command = "cache"
         if command == "setup" and setup_opens_second and not commands:
             await asyncio.sleep(0)
         if command == "inspect" and isinstance(inspect_error, Exception):
@@ -9751,7 +9752,37 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
         )
 
     assert setup_states == ["started", "completed"] * ("setup" in commands_run)
-    assert [command for command in commands if command != "cache"] == commands_run
+    assert commands == commands_run
+
+
+@pytest.mark.asyncio
+async def test_setup_encrypted_local_volume_sets_the_model_cache_only_when_asked(
+    docker_service, monkeypatch
+):
+    monkeypatch.setattr(
+        docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!"
+    )
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result())
+    cache_setup = AsyncMock()
+    monkeypatch.setattr(docker_service, "_setup_model_cache_passthrough", cache_setup)
+
+    async def mount(**kwargs):
+        await docker_service.setup_encrypted_local_volume(
+            ssh_client=ssh_client,
+            container_name="pod_test",
+            plaintext_path="/root",
+            volume_name="volume_test",
+            pod_id="pod-id",
+            log_tag="test",
+            log_extra={},
+            **kwargs,
+        )
+
+    await mount(allow_init=False)
+    cache_setup.assert_not_awaited()
+    await mount(allow_init=True, setup_model_cache=True)
+    cache_setup.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -11424,6 +11455,20 @@ def test_gocryptfs_setup_script_creates_the_plain_model_cache_dir():
     assert f"mkdir -p {_MODEL_CACHE_ROOT}" in script
 
 
+def test_gocryptfs_setup_script_skips_the_plain_model_cache_dir_when_it_is_off():
+    script = _build_gocryptfs_setup_and_mount_script(
+        "/workspace",
+        pad_hex="00",
+        wrapped_hex="00",
+        pad_var="_a",
+        wrapped_var="_b",
+        passfile_path="/tmp/pf",
+        create_model_cache=False,
+    )
+
+    assert _MODEL_CACHE_ROOT not in script
+
+
 def test_model_cache_targets_for_a_root_volume():
     assert _resolve_model_cache_targets("/root", home="/root") == [
         ("/root/.ollama/models/blobs", "ollama-blobs"),
@@ -11577,6 +11622,10 @@ async def test_setup_model_cache_passthrough_uses_the_image_users_paths(docker_s
     assert "/root/.ollama/models/blobs" in commands[1]
     assert "/root/.cache/huggingface/hub" in commands[1]
     assert "/root/.cache/huggingface/xet" in commands[1]
+    assert all(
+        call.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
+        for call in ssh_client.run.await_args_list
+    )
 
 
 @pytest.mark.asyncio
@@ -11603,6 +11652,10 @@ async def test_setup_model_cache_passthrough_probes_and_keeps_nonroot_links(dock
     assert len(commands) == 3
     assert "/usr/bin/docker exec -u 1000:1000" in commands[2]
     assert "touch" in commands[2]
+    assert all(
+        call.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
+        for call in ssh_client.run.await_args_list
+    )
 
 
 @pytest.mark.asyncio
@@ -11629,6 +11682,100 @@ async def test_setup_model_cache_passthrough_rolls_back_a_failed_nonroot_probe(d
     commands = [call.args[0] for call in ssh_client.run.await_args_list]
     assert len(commands) == 4
     assert "rm -f /root/.ollama/models/blobs" in commands[3]
+    assert all(
+        call.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
+        for call in ssh_client.run.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_reads_the_image_user_when_not_given(docker_service):
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        side_effect=[
+            _make_ssh_command_result(stdout="1000:1000\n"),
+            _make_ssh_command_result(stdout="/root\n\n\n\n\n"),
+            _make_ssh_command_result(stdout="created /root/.ollama/models/blobs\n"),
+            _make_ssh_command_result(exit_status=0),
+        ]
+    )
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    commands = [call.args[0] for call in ssh_client.run.await_args_list]
+    assert "Config.User" in commands[0]
+    assert "printf" in commands[1]
+    assert "/usr/bin/docker exec -u 1000:1000" in commands[3]
+    assert all(
+        call.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
+        for call in ssh_client.run.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_setup_model_cache_passthrough_is_a_noop_when_the_feature_is_off(
+    docker_service, monkeypatch
+):
+    monkeypatch.setattr(
+        docker_service_module.settings, "ENABLE_MODEL_CACHE_PASSTHROUGH", False
+    )
+    ssh_client = AsyncMock()
+
+    await docker_service._setup_model_cache_passthrough(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    ssh_client.run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_remove_model_cache_links_is_a_noop_when_the_feature_is_off(docker_service, monkeypatch):
+    monkeypatch.setattr(
+        docker_service_module.settings, "ENABLE_MODEL_CACHE_PASSTHROUGH", False
+    )
+    ssh_client = AsyncMock()
+
+    await docker_service._remove_model_cache_links(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    ssh_client.run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_remove_model_cache_links_reads_the_image_user_and_swallows_a_transport_failure(
+    docker_service, monkeypatch
+):
+    monkeypatch.setattr(
+        docker_service_module.settings, "ENABLE_MODEL_CACHE_PASSTHROUGH", True
+    )
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(side_effect=asyncssh.ConnectionLost("lost"))
+
+    await docker_service._remove_model_cache_links(
+        ssh_client=ssh_client,
+        container_q="pod_test",
+        plaintext_path="/root",
+        log_tag="test",
+        log_extra={},
+    )
+
+    assert "Config.User" in ssh_client.run.await_args.args[0]
+    assert ssh_client.run.await_args.kwargs["timeout"] == _MODEL_CACHE_COMMAND_TIMEOUT_SECONDS
 
 
 @pytest.mark.asyncio

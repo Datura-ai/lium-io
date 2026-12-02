@@ -625,6 +625,8 @@ _MODEL_CACHE_DIR_NAME = (
     "gocryptfs.longname.758139df67d8fdd832288937f3845209c042538d94ae796615edad405a4c32d9.name"
 )
 _MODEL_CACHE_ROOT = f"{_LIUM_CIPHER_MOUNT}/{_MODEL_CACHE_DIR_NAME}"
+# a wedged dockerd must not hold the create: every model-cache probe and exec is bounded
+_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS = 30
 _ENCRYPTED_VOLUME_IMAGE_LABEL = "lium.volume_encryption.enable"
 DOCKER_FILLER_VOLUME_LS_NAME_DRIVER_CMD = DOCKER_VOLUME_LS_NAME_DRIVER_CMD.replace(
     "volume ls",
@@ -3998,6 +4000,7 @@ def _build_gocryptfs_setup_and_mount_script(
     wrapped_var: str,
     passfile_path: str,
     allow_init: bool = True,
+    create_model_cache: bool = True,
 ) -> str:
     # allow_init=False belongs to every start of a container that already exists — stale-mount
     # recovery and the backend's own start_container alike: such a volume was initialised at create
@@ -4039,8 +4042,7 @@ fi
 if ! {mount_check}; then
   gocryptfs {_LIUM_CIPHER_MOUNT} {plaintext} -passfile "$_pf" -kernel_cache -o allow_other -nonempty
 fi
-mkdir -p {cache_root} 2>/dev/null || true
-"""
+""" + (f"mkdir -p {cache_root} 2>/dev/null || true\n" if create_model_cache else "")
 
 
 def _is_under_plaintext(path: str, plaintext_path: str) -> bool:
@@ -7991,8 +7993,10 @@ class DockerService:
         log_extra: dict,
         allow_init: bool = True,
         authorized_keys: Sequence[str] = (),
+        setup_model_cache: bool = False,
     ) -> None:
         # authorized_keys: the renter's public keys, appended to /root/.ssh once the mount is up
+        # setup_model_cache: creation only; a remount of an existing volume leaves its caches as they are
         passphrase = VolumeKeyDeriver.from_settings(settings).material(pod_id).passphrase
 
         container_q = shlex.quote(container_name)
@@ -8064,6 +8068,7 @@ class DockerService:
             wrapped_var=wrapped_var,
             passfile_path=passfile_path,
             allow_init=allow_init,
+            create_model_cache=setup_model_cache and settings.ENABLE_MODEL_CACHE_PASSTHROUGH,
         )
         key_data = "".join(f"{public_key}\n" for public_key in authorized_keys)
         # The script goes over the SSH channel's stdin, never in the command string: sshd hands
@@ -8134,14 +8139,15 @@ class DockerService:
         if unwritable_workspace_error:
             await fail_step("chown_workspace", unwritable_workspace_error)
 
-        await self._setup_model_cache_passthrough(
-            ssh_client=ssh_client,
-            container_q=container_q,
-            plaintext_path=plaintext_path,
-            image_user=(user_inspect_result.stdout or "").strip(),
-            log_tag=log_tag,
-            log_extra={**log_extra, "container_name": container_name, "pod_id": pod_id},
-        )
+        if setup_model_cache:
+            await self._setup_model_cache_passthrough(
+                ssh_client=ssh_client,
+                container_q=container_q,
+                plaintext_path=plaintext_path,
+                image_user=(user_inspect_result.stdout or "").strip(),
+                log_tag=log_tag,
+                log_extra={**log_extra, "container_name": container_name, "pod_id": pod_id},
+            )
 
         await self.stream_log("Encrypted local volume mounted", "success", log_tag)
 
@@ -8245,6 +8251,7 @@ class DockerService:
         env_result = await ssh_client.run(
             f"/usr/bin/docker exec -u {user_q} {container_q} sh -c {shlex.quote(env_probe)}",
             check=False,
+            timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
         )
         if env_result.exit_status != 0:
             return None
@@ -8265,9 +8272,9 @@ class DockerService:
         ssh_client: asyncssh.SSHClientConnection,
         container_q: str,
         plaintext_path: str,
-        image_user: str,
         log_tag: str,
         log_extra: dict,
+        image_user: str | None = None,
     ) -> None:
         """Point the image's Ollama and Hugging Face caches at the plain cipherdir directory.
 
@@ -8277,6 +8284,11 @@ class DockerService:
         if not settings.ENABLE_MODEL_CACHE_PASSTHROUGH:
             return
         try:
+            if image_user is None:
+                image_user = await self._container_image_user(
+                    ssh_client=ssh_client,
+                    container_q=container_q,
+                )
             paths = await self._read_model_cache_paths(
                 ssh_client=ssh_client,
                 container_q=container_q,
@@ -8331,6 +8343,7 @@ class DockerService:
             apply_result = await ssh_client.run(
                 f"/usr/bin/docker exec -u 0 {container_q} sh -c {shlex.quote(script)}",
                 check=False,
+                timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
             )
             if apply_result.exit_status != 0:
                 logger.warning(
@@ -8358,12 +8371,14 @@ class DockerService:
                 probe_result = await ssh_client.run(
                     f"/usr/bin/docker exec -u {user_q} {container_q} sh -c {shlex.quote(probe_script)}",
                     check=False,
+                    timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
                 )
                 if probe_result.exit_status != 0:
                     cleanup = "rm -f " + " ".join(shlex.quote(target) for target in created)
                     await ssh_client.run(
                         f"/usr/bin/docker exec -u 0 {container_q} sh -c {shlex.quote(cleanup)}",
                         check=False,
+                        timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
                     )
                     logger.warning(
                         _m(
@@ -8413,6 +8428,7 @@ class DockerService:
         result = await ssh_client.run(
             f"/usr/bin/docker inspect -f '{{{{.Config.User}}}}' {container_q}",
             check=False,
+            timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
         )
         if result.exit_status != 0:
             return ""
@@ -8424,12 +8440,19 @@ class DockerService:
         ssh_client: asyncssh.SSHClientConnection,
         container_q: str,
         plaintext_path: str,
-        image_user: str,
         log_tag: str,
         log_extra: dict,
+        image_user: str | None = None,
     ) -> None:
         """Remove links this feature created when their plain-cache target is no longer there."""
+        if not settings.ENABLE_MODEL_CACHE_PASSTHROUGH:
+            return
         try:
+            if image_user is None:
+                image_user = await self._container_image_user(
+                    ssh_client=ssh_client,
+                    container_q=container_q,
+                )
             paths = await self._read_model_cache_paths(
                 ssh_client=ssh_client,
                 container_q=container_q,
@@ -8473,6 +8496,7 @@ class DockerService:
             result = await ssh_client.run(
                 f"/usr/bin/docker exec -u 0 {container_q} sh -c {shlex.quote(script)}",
                 check=False,
+                timeout=_MODEL_CACHE_COMMAND_TIMEOUT_SECONDS,
             )
             if result.exit_status != 0:
                 logger.warning(
@@ -13044,6 +13068,7 @@ class DockerService:
                                 # would hand the renter a clean disk as a successful reboot
                                 allow_init=created_local_volume,
                                 authorized_keys=payload.user_public_keys if keys_in_volume_setup else (),
+                                setup_model_cache=created_local_volume,
                             )
                             # docker run's start is the validator's own: its entrypoint's files up to here are startup
                             await _record_validator_start(ssh_client, container_name)
@@ -13090,10 +13115,6 @@ class DockerService:
                             # keys the injection puts under /root.
                             current_step = "bootstrap_restore"
                             container_q = shlex.quote(container_name)
-                            image_user = await self._container_image_user(
-                                ssh_client=ssh_client,
-                                container_q=container_q,
-                            )
                             # A backup may hold real cache dirs from before this feature. Remove our
                             # links first so the restore writes them encrypted, then re-link only
                             # paths the restore left absent or empty.
@@ -13101,7 +13122,6 @@ class DockerService:
                                 ssh_client=ssh_client,
                                 container_q=container_q,
                                 plaintext_path=local_volume_path,
-                                image_user=image_user,
                                 log_tag=log_tag,
                                 log_extra=default_extra,
                             )
@@ -13115,28 +13135,22 @@ class DockerService:
                                 encrypted=True,
                                 container_name=container_name,
                             )
-                            await self._setup_model_cache_passthrough(
-                                ssh_client=ssh_client,
-                                container_q=container_q,
-                                plaintext_path=local_volume_path,
-                                image_user=image_user,
-                                log_tag=log_tag,
-                                log_extra=default_extra,
-                            )
+                            if created_local_volume:
+                                await self._setup_model_cache_passthrough(
+                                    ssh_client=ssh_client,
+                                    container_q=container_q,
+                                    plaintext_path=local_volume_path,
+                                    log_tag=log_tag,
+                                    log_extra=default_extra,
+                                )
 
-                    if (
-                        not use_encrypted_volume
-                        and local_volume
-                        and (not created_local_volume or payload.bootstrap_restore)
-                    ):
+                    if not use_encrypted_volume and local_volume and payload.bootstrap_restore:
+                        # A plain restore runs before the container exists, so the executor cannot
+                        # strip a backed-up link: remove it here, in the pod it now names.
                         await self._remove_model_cache_links(
                             ssh_client=ssh_client,
                             container_q=shlex.quote(container_name),
                             plaintext_path=local_volume_path,
-                            image_user=await self._container_image_user(
-                                ssh_client=ssh_client,
-                                container_q=shlex.quote(container_name),
-                            ),
                             log_tag=log_tag,
                             log_extra=default_extra,
                         )
