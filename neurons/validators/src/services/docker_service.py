@@ -7380,7 +7380,8 @@ class DockerService:
         )
         # DAH-5192: a partial checkpoint (an interrupted download) is not "present": what it still lacks is charged.
         missing_gb: dict[str, float] = {
-            name: await self._cache_missing_gb(ssh_client, name, default_extra) for name in existing
+            name: await self._cache_missing_gb(ssh_client, name, default_extra)
+            for name in existing.intersection(requested_names)
         }
         present: list[CacheVolume] = [
             volume for volume in payload.cache_volumes if volume.name in existing and not missing_gb.get(volume.name)
@@ -7491,8 +7492,11 @@ class DockerService:
         if math.isinf(expected_gb):
             return 0
         is_dphn_cache: bool = volume_name.startswith(DPHN_CACHE_VOLUME_PREFIX)
-        # an unmeasured Dolphin volume can be one the reclaim wiped, so its download is charged
-        unmeasured_missing_gb: float = expected_gb if is_dphn_cache else 0
+        # an unmeasured Dolphin volume can be one the reclaim wiped, so its download is charged;
+        # an unmeasured job cache can be over its size, so it is never mounted
+        unmeasured_missing_gb: float = (
+            expected_gb if is_dphn_cache else math.inf if volume_name.startswith(JOB_CACHE_VOLUME_PREFIX) else 0
+        )
         try:
             result = await ssh_client.run(
                 f"{REMOVE_CACHE_SWEEP_CONTAINER}; timeout 60 /usr/bin/docker run --rm --name {CACHE_SWEEP_CONTAINER_NAME} "

@@ -1078,6 +1078,25 @@ async def test_a_job_cache_over_its_size_that_docker_keeps_is_never_mounted(dock
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("du_stdout", ["", "du: /cache: I/O error\n", "garbage"])
+async def test_an_unmeasurable_job_cache_is_never_mounted(docker_service, du_stdout):
+    # it can be over its size (a du that times out on it), so it is never mounted free
+    ssh_client = DuHostSshClient([_JOB], free_gb=100_000, du_stdout=du_stdout)
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
+@pytest.mark.asyncio
+async def test_a_launch_measures_only_its_own_job_cache(docker_service):
+    other = "job_cache_100gb_ba9876543210"
+    ssh_client = DuHostSshClient([_JOB, other], free_gb=100_000, du_stdout=_kb(600))
+
+    await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {})
+
+    assert [command for command in ssh_client.commands if other in command and "volume ls" not in command] == []
+
+
+@pytest.mark.asyncio
 async def test_a_providers_own_job_cache_lookalike_is_never_swept_or_reclaimed(docker_service):
     # only job_cache_<N>gb_<12 hex> is ours; a provider's job_cache_backup stays
     old = "job_cache_100gb_0123456789ab"
