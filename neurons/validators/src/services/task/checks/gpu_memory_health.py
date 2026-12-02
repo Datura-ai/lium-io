@@ -290,6 +290,11 @@ def reset_required_warnings(report: dict[str, Any]) -> list[Any]:
     return [w for w in warnings if " NVML recovery action " in str(w)] if isinstance(warnings, list) else []
 
 
+def asks_card_recovery(warning: Any) -> bool:
+    """A warning naming one of CARD_RECOVERY_ACTIONS: the only recovery actions reported on a rented card."""
+    return any(f" NVML recovery action {action} required" in str(warning) for action in CARD_RECOVERY_ACTIONS)
+
+
 def reset_required_uuids(ctx: Context, report: dict[str, Any]) -> list[str]:
     """DAH-7421: the cards GpuMemoryHealthCheck judges like flagged ones once it counts this cycle's read, because
     NVML has asked for their reset RESET_REQUIRED_STREAK_LIMIT reads in a row. For RentedGpuDropCheck, which reads
@@ -301,7 +306,7 @@ def reset_required_uuids(ctx: Context, report: dict[str, Any]) -> list[str]:
         for card, n in streaks.items()
         if n >= RESET_REQUIRED_STREAK_LIMIT
         and card != "None"
-        and any(f" NVML recovery action {action} required" in str(w) for w in cards[card] for action in CARD_RECOVERY_ACTIONS)
+        and any(map(asks_card_recovery, cards[card]))
     )
 
 

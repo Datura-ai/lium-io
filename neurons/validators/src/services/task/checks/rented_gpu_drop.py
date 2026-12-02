@@ -87,6 +87,7 @@ from ..messages import render_message
 from ..pipeline import CheckResult, Context, ContextState
 from .gpu_fingerprint import split_uuids
 from .gpu_memory_health import (
+    asks_card_recovery,
     card_fault_uuids,
     flagged_uuids,
     read_memory_health,
@@ -402,8 +403,11 @@ async def _read_broken_uuids(ctx: Context) -> BrokenCardsRead:
         isinstance(gpu, dict) and gpu.get("ecc_uncorrected") is None for gpu in gpus
     )
     # one NVML still asks to reset before the streak names it, or a card with a reset run whose recovery action NVML
-    # could not read, is no proof a card asked to reset healed (lio#2548 review: never an unread ECC counter)
-    reset_unread = bool(reset_required_warnings(read.report) or reset_unread_streaks(ctx, read.report))
+    # could not read, is no proof a card asked to reset healed (lio#2548 review: never an unread ECC counter); only the
+    # actions reset_required_uuids reports count, so a card never reported holds no other card's incident open
+    reset_unread = any(map(asks_card_recovery, reset_required_warnings(read.report))) or bool(
+        reset_unread_streaks(ctx, read.report)
+    )
     # a flag naming no card, a card whose ECC NVML could not read, or one still asking to reset, is no proof a card
     # with uncorrected ECC healed
     if not uuids and (status == "flagged" or ecc_unread or reset_unread):

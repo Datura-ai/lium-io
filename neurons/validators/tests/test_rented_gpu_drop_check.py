@@ -501,6 +501,31 @@ async def test_an_unread_recovery_action_after_a_restart_does_not_recover_a_rese
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["DRAIN_P2P", 5])
+async def test_an_ecc_incident_recovers_beside_another_card_whose_recovery_action_is_no_reset(context_factory, action):
+    # lio#2548 review: Y's recovery action that is never reported (no reset or reboot) does not hold X's incident open
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    await _memory_cycle(context_factory, services, _report("flagged", flags=ECC_FLAGS))
+    assert _states(services) == ["fault"]
+    gpus = [
+        {"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0},
+        {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 0},
+    ]
+    other = [f"gpu 5 ({UUIDS[5]}): NVML recovery action {action} required"]
+
+    healed = await _memory_cycle(
+        context_factory, services, _report("ok", flags=[], warnings=other, nvml={"available": True, "gpus": gpus})
+    )
+
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
 async def test_a_memory_read_listing_no_card_does_not_recover_a_reset_incident(context_factory):
     # DAH-7421 review case 3: a successful read with an empty card list read no recovery action
     from neurons.validators.src.services.task.checks import gpu_memory_health
