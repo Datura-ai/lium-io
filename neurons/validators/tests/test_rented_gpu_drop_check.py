@@ -450,6 +450,7 @@ def _restart_validator():
     from neurons.validators.src.services.task.checks import gpu_memory_health
 
     gpu_memory_health._reset_required_streak.clear()
+    gpu_memory_health._card_recovery_runs.clear()
     rented_gpu_drop._LOCAL_MARKS.clear()
 
 
@@ -523,6 +524,32 @@ async def test_an_ecc_incident_recovers_beside_another_card_whose_recovery_actio
     assert healed.event.reason_code == Msg.RECOVERED.reason
     assert _states(services) == ["fault", "recovered"]
     gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["DRAIN_P2P", 5])
+async def test_an_ecc_incident_recovers_beside_an_unread_run_another_card_built_on_no_reset(context_factory, action):
+    # lio#2548 review: Y's stored run came from a recovery action that is never reported, so Y's unread action on a
+    # later read does not hold X's incident open either
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    _restart_validator()
+    other = [f"gpu 5 ({UUIDS[5]}): NVML recovery action {action} required"]
+    sick = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 1}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 0}]
+    await _memory_cycle(
+        context_factory, services, _report("flagged", flags=ECC_FLAGS, warnings=other, nvml={"available": True, "gpus": sick})
+    )
+    assert _states(services) == ["fault"]
+    probe = _ctx(context_factory, services, listed=UUIDS)
+    assert gpu_memory_health._reset_required_streak[(probe.miner_hotkey, probe.executor.uuid)] == {UUIDS[5]: 1}
+    clean = [{**gpu, "ecc_uncorrected": 0} for gpu in sick]
+
+    healed = await _memory_cycle(context_factory, services, _report("ok", flags=[], nvml={"available": True, "gpus": clean}))
+
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+    _restart_validator()
 
 
 @pytest.mark.asyncio

@@ -38,6 +38,8 @@ RESET_REQUIRED_STREAK_LIMIT = 3
 # names the action behind it); the codes the guide does not document are not counted.
 CARD_RECOVERY_ACTIONS = ("GPU_RESET", "NODE_REBOOT", "DRAIN_AND_RESET")
 _reset_required_streak: dict[tuple[str, str], dict[str, int]] = {}
+# the cards in _reset_required_streak whose last read naming them asked card recovery (asks_card_recovery)
+_card_recovery_runs: dict[tuple[str, str], set[str]] = {}
 
 # DAH-5869: per executor, the kernel time of the last Xid line already judged, the host's boot id and one held Xid fault per
 # card: it closes only on proof it healed
@@ -338,14 +340,17 @@ def _counted_streaks(ctx: Context, cards: dict[str, list[Any]]) -> dict[str, int
     return {card: before.get(card, 0) + 1 for card in cards}
 
 
-def reset_unread_streaks(ctx: Context, report: dict[str, Any]) -> dict[str, int]:
+def reset_unread_streaks(ctx: Context, report: dict[str, Any], card_recovery_only: bool = False) -> dict[str, int]:
     """The stored reset runs of listed cards whose recovery action this read could not read: no proof either way, so
-    the run stands and an incident it opened stays open. A card no longer listed (a re-anchored GPU set) ends its run."""
+    the run stands and an incident it opened stays open. A card no longer listed (a re-anchored GPU set) ends its run.
+    card_recovery_only: only the runs whose last named read asked card recovery, the ones reset_required_uuids reports."""
     gpus = (report.get("nvml") or {}).get("gpus") or []
     unread = {g.get("uuid") for g in gpus if isinstance(g, dict) and g.get("recovery_action") is None}
     named = _reset_required_by_card(report)
-    before = _reset_required_streak.get((ctx.miner_hotkey, ctx.executor.uuid), {})
-    return {card: n for card, n in before.items() if card in unread and card not in named}
+    key = (ctx.miner_hotkey, ctx.executor.uuid)
+    before = _reset_required_streak.get(key, {})
+    asked = _card_recovery_runs.get(key, set()) if card_recovery_only else before
+    return {card: n for card, n in before.items() if card in unread and card not in named and card in asked}
 
 
 class GpuMemoryHealthCheck:
@@ -389,8 +394,14 @@ class GpuMemoryHealthCheck:
             # a read ends the run of every card it does not name and did read; an unread card or cycle leaves it as it is
             if kept := {**reset_unread_streaks(ctx, report), **streaks}:
                 _reset_required_streak[key] = kept
+                # a named card takes this read's action; an unread one keeps its run's
+                asked = _card_recovery_runs.get(key, set())
+                _card_recovery_runs[key] = {
+                    card for card in kept if (any(map(asks_card_recovery, cards[card])) if card in cards else card in asked)
+                }
             else:
                 _reset_required_streak.pop(key, None)
+                _card_recovery_runs.pop(key, None)
         failing = [card for card, n in streaks.items() if n >= RESET_REQUIRED_STREAK_LIMIT]
         streak = max((streaks[card] for card in failing), default=0)
         if status == "flagged" or failing:

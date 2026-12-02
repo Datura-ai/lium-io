@@ -406,7 +406,7 @@ async def _read_broken_uuids(ctx: Context) -> BrokenCardsRead:
     # could not read, is no proof a card asked to reset healed (lio#2548 review: never an unread ECC counter); only the
     # actions reset_required_uuids reports count, so a card never reported holds no other card's incident open
     reset_unread = any(map(asks_card_recovery, reset_required_warnings(read.report))) or bool(
-        reset_unread_streaks(ctx, read.report)
+        reset_unread_streaks(ctx, read.report, card_recovery_only=True)
     )
     # a flag naming no card, a card whose ECC NVML could not read, or one still asking to reset, is no proof a card
     # with uncorrected ECC healed
