@@ -8252,7 +8252,7 @@ class DockerService:
         ssh_client: asyncssh.SSHClientConnection,
         container_q: str,
         image_user: str,
-    ) -> tuple[str, str, str, str, str] | None:
+    ) -> tuple[str, str, str, str, str, str] | None:
         user_q = shlex.quote(image_user or "0")
         env_probe = (
             '[ -r /etc/environment ] && . /etc/environment 2>/dev/null; '
