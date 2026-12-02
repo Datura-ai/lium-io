@@ -12464,8 +12464,12 @@ def _flatten_on_disk(avail_bytes, image_bytes):
     "storage_gb, volume_gb, disk_share, avail_gb, writable_layers, beside_other_create, outcome",
     [
         # review: 100 GiB free, two disk_share=0.5 rentals of 26 GiB preallocated volume + 13 GiB layer each;
-        # 48 GiB left and a 24 GiB copy would pass 24 + 10 + 13 = 47: a split rental never flattens
-        (13, 26, 0.5, 48, "/pod_a 13g 0\n/pod_x 13g 0\n", False, "sysbox_error"),
+        # 48 GiB left: the copy keeps both unwritten layers free, 24 + 10 + 13 + 13 = 60, so it is refused
+        (13, 26, 0.5, 48, "/pod_a 13g 0\n/pod_x 13g 0\n", False, "no_disk"),
+        # a split pod's volume is preallocated: only the layers are kept free
+        (13, 26, 0.5, 60, "/pod_a 13g 0\n/pod_x 13g 0\n", False, "flattened"),
+        (None, 26, 0.5, 1000, "/pod_x  0\n", False, "sysbox_error"),  # no layer quota: the layer is unbounded
+        (13, 26, 0.5, 1000, "/pod_x 13g 0\n", True, "no_disk"),  # a sibling create still sizing
         (13, 26, None, 100, "/pod_x 13g 0\n", False, "sysbox_error"),  # legacy contract: split unknown
         # full node: own layer + sparse volume; 24 + 10 + 26 + 53 = 113
         (26, 53, 1.0, 113, "/pod_x 26g 0\n", False, "flattened"),
@@ -12476,7 +12480,18 @@ def _flatten_on_disk(avail_bytes, image_bytes):
         # another customer create still sizing on the node: its grant is not on disk yet
         (26, 53, 1.0, 1000, "/pod_x 26g 0\n", True, "no_disk"),
     ],
-    ids=["review_split", "legacy", "full_node_fits", "full_node_short", "leftover_short", "leftover_fits", "in_flight"],
+    ids=[
+        "review_split",
+        "split_fits",
+        "split_no_quota",
+        "split_in_flight",
+        "legacy",
+        "full_node_fits",
+        "full_node_short",
+        "leftover_short",
+        "leftover_fits",
+        "in_flight",
+    ],
 )
 async def test_the_flatten_keeps_every_granted_allowance_free(
     docker_service, storage_gb, volume_gb, disk_share, avail_gb, writable_layers, beside_other_create, outcome
@@ -12641,10 +12656,11 @@ def test_others_running_counts_only_the_other_customer_creates_on_the_executor()
         assert not registry.others_running(own)
 
 
-def test_flatten_only_on_a_full_node_keeping_free_its_layer_and_sparse_volume():
+def test_flatten_keeps_free_a_full_nodes_layer_and_sparse_volume_and_a_split_pods_layer():
     gib = 1024**3
     assert docker_service_module._flatten_reserved_bytes(26, 53, 1.0) == 79 * gib
-    assert docker_service_module._flatten_reserved_bytes(26, 53, 0.5) is None  # split: no flatten
+    assert docker_service_module._flatten_reserved_bytes(26, 53, 0.5) == 26 * gib  # preallocated volume: layer only
+    assert docker_service_module._flatten_reserved_bytes(None, 53, 0.5) is None  # no layer quota
     assert docker_service_module._flatten_reserved_bytes(26, 53, None) is None
     assert docker_service_module._flatten_reserved_bytes(None, None, 1.0) == 0
 

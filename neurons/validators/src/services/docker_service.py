@@ -1464,12 +1464,19 @@ SYSBOX_MANY_LAYERS_RENTER_SENTENCE = (
 def _flatten_reserved_bytes(
     storage_limit_gb: int | None, volume_limit_gb: int | None, disk_share: float | None
 ) -> int | None:
-    """Disk a full-node pod's limits granted but have not taken yet (its writable layer and sparse volume),
-    or None (no flatten) for a split or legacy rental: a sibling rental sized now or later can be granted
-    the disk the copy takes, and the node cannot see a grant before its container exists."""
-    if disk_share is None or disk_share < 1.0:
+    """Disk the pod's limits granted but have not taken yet, or None (no flatten).
+
+    A full-node pod: its writable layer and sparse volume. A split pod: its writable layer only, as its volume is
+    preallocated. A sibling sized meanwhile marks the node sized (wait_for_node_flatten), so the flatten refuses; one
+    sized later sizes on the disk left beside the copy; a sibling's container counts by its unwritten layer.
+    None for a legacy rental (backend-sized, it marks nothing) and for a split pod with no layer quota (unbounded)."""
+    if disk_share is None:
         return None
-    return ((storage_limit_gb or 0) + (volume_limit_gb or 0)) * 1024**3
+    if disk_share >= 1.0:
+        return ((storage_limit_gb or 0) + (volume_limit_gb or 0)) * 1024**3
+    if storage_limit_gb is None:
+        return None
+    return storage_limit_gb * 1024**3
 
 
 # name, --storage-opt size (empty without one) and bytes written, for every container on the node
@@ -4453,7 +4460,7 @@ class DockerService:
     ) -> str | None:
         """`docker run` through the SDK with the same-command retry on known Docker races.
 
-        Sysbox many-layer failure: only when `flatten_reserved_bytes` is given (full-node customer rentals), the
+        Sysbox many-layer failure: only when `flatten_reserved_bytes` is given (customer rentals sized on the host), the
         image is copied into one layer on the node, keeping free the disk the pod's limits already
         granted (`flatten_reserved_bytes`), and the run is retried once after `before_flatten_retry`
         (the delete-cancellation check, which raises when the pod was deleted meanwhile). The copy also
@@ -12086,7 +12093,9 @@ class DockerService:
                         measures_host
                         and payload.is_sysbox
                         and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL
-                        and _flatten_reserved_bytes(None, None, payload.disk_share) is not None
+                        # a full node's grant can take the whole disk; a split pod's share leaves the rest
+                        and payload.disk_share is not None
+                        and payload.disk_share >= 1.0
                     ):
                         flatten_copy = await _flatten_sizing_budget(ssh_client, payload.docker_image, container_name)
 
