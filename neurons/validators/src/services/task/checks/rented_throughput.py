@@ -89,7 +89,8 @@ SINK_WARMUP_SECONDS = 2
 # Packet loss: PING_COUNT pings to each of two targets (the sink one of them when configured), finished before the
 # downloads start; both at or above LOSS_FLOOR fail the network side, one alone or an unreadable one says nothing. DNS:
 # none of the endpoints' names resolving inside the container fails it as "dns". Either fails the side only under
-# RENTED_THROUGHPUT_HEALTH_ENFORCED and when the validator itself reaches the endpoints (else logged only).
+# RENTED_THROUGHPUT_HEALTH_ENFORCED (else logged only); DNS only when the validator itself reaches the endpoints, loss
+# only when the fleet comparison of the same ping targets does not see that loss on other providers' nodes too.
 PING_COUNT = 50
 LOSS_FLOOR = 0.05
 PING_MARKER = "lium_ping"
@@ -104,12 +105,22 @@ def _sink() -> tuple[str, str] | None:
     return (host, port) if sep and host and port.isdigit() else None
 
 
+def _ping_targets() -> tuple[str, ...]:
+    sink = _sink()
+    return (_PING_TARGETS[0], sink[0]) if sink else _PING_TARGETS
+
+
+def loss_fleet_key() -> str:
+    """The fleet window of loss readings to the current ping targets."""
+    return "ping_loss:" + ",".join(_ping_targets())
+
+
 def fetch_script() -> str:
     """The fetch container's script: DNS, the pings (both targets at once, done before anything else loads the
     link), the downloads, the Cloudflare upload (only while the fleet rule is enforced), the sink upload (only with a
     sink), then the ping summaries."""
     sink = _sink()
-    targets = (_PING_TARGETS[0], sink[0]) if sink else _PING_TARGETS
+    targets = _ping_targets()
     dns = (
         f"if command -v getent >/dev/null; then ok=0; for h in {' '.join(_DNS_NAMES)}; do "
         f'getent hosts $h >/dev/null 2>&1 && ok=$((ok+1)); done; echo "{DNS_MARKER} ok=$ok of={len(_DNS_NAMES)}"; fi; '
@@ -786,14 +797,23 @@ class RentedThroughputCheck:
         )
         judged = await ContainerDownloadSpeedCheck()._judge(ctx, judgeable, fleet=judged_here)
         health_would_fail = health_failed
-        # loss and DNS fail the side only under their own switch, and only when the validator reaches the endpoints
-        # itself (a path that fails everywhere is not the node's)
-        if not (
-            health_failed
-            and settings.RENTED_THROUGHPUT_HEALTH_ENFORCED
-            and await container_download_speed.validator_reaches(ENDPOINTS[0][1])
-        ):
-            health_failed = []
+        now = time.time()
+        losses = health["ping_loss"]
+        if len(losses) >= 2 and None not in losses:
+            # every readable loss reading feeds the fleet window of its ping targets
+            lost = any(f.startswith("loss ") for f in health_failed)
+            await container_download_speed.record_fleet_outcome(ctx, loss_fleet_key(), lost, now)
+        # each fails the side only under its own switch, and only when its control says the path is not at fault
+        # everywhere: DNS by the validator's own fetch of the endpoint, loss by the other nodes pinging the same targets
+        kept = []
+        for failure in health_failed if settings.RENTED_THROUGHPUT_HEALTH_ENFORCED else []:
+            if failure.startswith("loss "):
+                ours = not await container_download_speed._fleet_reads_slow(ctx, loss_fleet_key(), now)
+            else:
+                ours = await container_download_speed.validator_reaches(ENDPOINTS[0][1])
+            if ours:
+                kept.append(failure)
+        health_failed = kept
         if judged.is_failing or health_failed:
             net = "fail"
         elif partial:

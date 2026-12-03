@@ -595,9 +595,8 @@ class Settings(BaseSettings):
     # ContainerDownloadSpeedCheck measures idle nodes only; a renter on a node listed at ~3 Gbps got
     # 0.7-2 MB/s and a crawling disk. RentedThroughputCheck reads the same two files from a throwaway container on a
     # rented node and writes 256 MiB with fsync, once per INTERVAL_HOURS (30 min retry after a failing reading).
-    # A side failing 2 of its last 3 judged readings within 6 h (every download under CONTAINER_DOWNLOAD_SPEED_MIN_MBPS,
-    # packet loss or DNS down under RENTED_THROUGHPUT_HEALTH_ENFORCED, or a write under DISK_MIN_MB_PER_S) zeroes the score (RENTED_THROUGHPUT_SLOW) until it
-    # passes twice in a row. A side whose last 2 s before the probe already
+    # A side that keeps failing (slow downloads, packet loss or DNS under RENTED_THROUGHPUT_HEALTH_ENFORCED, or a slow
+    # write) zeroes the score (RENTED_THROUGHPUT_SLOW) until it passes again. A side whose last 2 s before the probe already
     # moved BUSY_MBPS (host NICs) or DISK_BUSY_MB_PER_S (docker root disk) is no verdict: the renter is using it, and it is not slow.
     # So is a failing side the rented pods' own counters show they used while the probe measured it (rented_throughput.DURING_*).
     RENTED_THROUGHPUT_CHECK_ENABLED: bool = Field(env="RENTED_THROUGHPUT_CHECK_ENABLED", default=True)
@@ -605,11 +604,9 @@ class Settings(BaseSettings):
     RENTED_THROUGHPUT_DISK_MIN_MB_PER_S: float = Field(env="RENTED_THROUGHPUT_DISK_MIN_MB_PER_S", default=50.0, gt=0)
     RENTED_THROUGHPUT_BUSY_MBPS: float = Field(env="RENTED_THROUGHPUT_BUSY_MBPS", default=200.0, gt=0)
     RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S: float = Field(env="RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S", default=200.0, gt=0)
-    # host:port of an owned far-away discard endpoint: the rented read pushes one TCP flow to it for a fixed 10 s and
-    # judges the last 8 s as the upload. Empty: no upload verdict on rented nodes (the Cloudflare upload is only logged).
+    # host:port of the upload endpoint the rented read measures; empty: no upload verdict on rented nodes
     CONTAINER_UPLOAD_SINK: str = Field(env="CONTAINER_UPLOAD_SINK", default="")
-    # rented read: packet loss and DNS fail the network side only when on (and the validator reaches the endpoints
-    # itself); off, they are measured and logged as health_would_fail
+    # rented read: packet loss and DNS count against the node only when on; off, they are only logged
     RENTED_THROUGHPUT_HEALTH_ENFORCED: bool = Field(env="RENTED_THROUGHPUT_HEALTH_ENFORCED", default=False)
     # DAH-5244: before its port-check container (and the rented-throughput probe) the validator times `sync -f` on
     # the host's Docker root - the wait every `docker run` pays while a tenant's dirty pages sit on that filesystem

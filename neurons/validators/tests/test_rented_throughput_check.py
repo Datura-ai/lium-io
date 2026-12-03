@@ -1617,18 +1617,52 @@ def health(ok: int | None = 3, received: tuple[int | None, ...] = (50, 50)) -> s
 )
 async def test_dns_and_packet_loss_fail_the_network_side(extra, verdict, failed):
     with flags():
-        ctx, _ = make_ctx(GOOD + extra)
+        ctx, _ = make_ctx(GOOD + extra, redis=clean_pings())
         reading, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
     assert net == verdict and reading.get("net_failed") == failed
 
 
+def clean_pings(lossy: int = 0, total: int = 40) -> FleetRedis:
+    """Other providers' nodes pinging the same targets: `lossy` of `total` saw the loss too."""
+    return FleetRedis(**{module.loss_fleet_key(): (lossy, total)})
+
+
 @pytest.mark.parametrize("enforced, reachable", [(False, True), (True, False)], ids=["switch-off", "control-fails"])
-async def test_loss_and_dns_only_log_without_their_switch_or_the_validator_control(enforced, reachable):
+async def test_dns_only_logs_without_its_switch_or_the_validator_control(enforced, reachable):
     with flags(health=enforced, reachable=reachable):
-        ctx, _ = make_ctx(GOOD + health(ok=0, received=(40, 40)))
+        ctx, _ = make_ctx(GOOD + health(ok=0), redis=clean_pings())
         reading, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
     assert net == "pass" and "net_failed" not in reading
-    assert reading["health_would_fail"] == ["dns 0 of 3 names resolved", "loss 20%, 20%"]
+    assert reading["health_would_fail"] == ["dns 0 of 3 names resolved"]
+
+
+@pytest.mark.parametrize(
+    "enforced, fleet, verdict",
+    [
+        (True, (0, 40), "fail"),  # the other nodes reach the same targets cleanly: the loss is this node's path
+        (True, (20, 40), "pass"),  # the fleet sees it too: the targets' path, not the node's
+        (True, (0, 5), "pass"),  # too few other readings to compare: no verdict
+        (False, (0, 40), "pass"),  # switch off: logged only
+    ],
+    ids=["node-only", "fleet-wide", "no-comparison", "switch-off"],
+)
+async def test_loss_fails_only_when_other_nodes_reach_the_same_targets(enforced, fleet, verdict):
+    with flags(health=enforced, reachable=False):  # the validator's HTTP reach says nothing about the pings
+        redis = clean_pings(*fleet)
+        ctx, _ = make_ctx(GOOD + health(received=(40, 40)), redis=redis)
+        reading, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
+        key = module.loss_fleet_key()
+    assert net == verdict and reading["health_would_fail"] == ["loss 20%, 20%"]
+    assert json.loads(redis.fleet[key][-1][1])[0] == ctx.miner_hotkey  # this reading feeds the window as well
+
+
+async def test_an_unreadable_ping_is_not_recorded_in_the_loss_window():
+    with flags():
+        redis = clean_pings()
+        ctx, _ = make_ctx(GOOD + health(received=(40, None)), redis=redis)
+        await RentedThroughputCheck()._measure_and_judge(ctx)
+        mine = [m for _, m in redis.fleet[module.loss_fleet_key()] if json.loads(m)[0] == ctx.miner_hotkey]
+    assert mine == []
 
 
 def test_the_pings_finish_before_the_downloads_start():
@@ -1640,7 +1674,7 @@ def test_the_pings_finish_before_the_downloads_start():
 async def test_a_confirmed_loss_names_it_in_the_detail():
     lossy = GOOD + health(received=(40, 40))
     with flags() as clock:
-        ctx, _ = make_ctx(lossy, lossy)
+        ctx, _ = make_ctx(lossy, lossy, redis=clean_pings())
         check = RentedThroughputCheck()
         await check.run(ctx)
         clock.now += 31 * 60

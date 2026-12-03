@@ -267,12 +267,17 @@ async def _record_fleet(ctx: Context, readings: list[EndpointReading], now: floa
     for r in readings:
         if r.mbps is None and not _is_bad(r):
             continue
-        # JSON, so no field the miner reports can split an entry
-        member = json.dumps([ctx.miner_hotkey, str(ctx.executor.uuid), round(now, 3), int(_is_bad(r))])
-        try:
-            await ctx.services.redis.record_endpoint_speed(r.endpoint, member, now, FLEET_WINDOW_SECONDS)
-        except Exception:  # noqa: BLE001 — the window only loses this reading
-            logger.warning(_m("Endpoint fleet window: reading not recorded", extra=get_extra_info(ctx.default_extra)))
+        await record_fleet_outcome(ctx, r.endpoint, _is_bad(r), now)
+
+
+async def record_fleet_outcome(ctx: Context, key: str, bad: bool, now: float) -> None:
+    """One judged outcome of this node into the fleet window `key`, tagged with its hotkey."""
+    # JSON, so no field the miner reports can split an entry
+    member = json.dumps([ctx.miner_hotkey, str(ctx.executor.uuid), round(now, 3), int(bad)])
+    try:
+        await ctx.services.redis.record_endpoint_speed(key, member, now, FLEET_WINDOW_SECONDS)
+    except Exception:  # noqa: BLE001 — the window only loses this reading
+        logger.warning(_m("Endpoint fleet window: reading not recorded", extra=get_extra_info(ctx.default_extra)))
 
 
 async def _fleet_reads_slow(ctx: Context, endpoint: str, now: float) -> bool:
