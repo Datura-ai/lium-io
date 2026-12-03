@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import io
 import json
 import os
@@ -18,12 +19,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import IO
 
+from storage.bucket_proxy import BucketProxy, bucket_hosts, proxy_environment
 from storage.models import (
     OperationResultQuality,
     StorageAction,
     StorageEngine,
     StorageOperationSpec,
 )
+from storage.rental_exec import CLONE_NEWNET, _libc_call
 from storage.reporting import StorageEventReporter
 from storage.safe_path import NOT_A_DIRECTORY_EXIT, SYMLINK_EXIT, safe_enter_command
 from storage.workspace import (
@@ -277,6 +280,20 @@ class JsonEventWriter:
             self._reporter.send(payload)
 
 
+def _join_network_of(pid: int) -> None:
+    """Move the calling thread into `pid`'s network namespace (setns is per thread)."""
+    setns = _libc_call(ctypes.CDLL(None, use_errno=True), "setns", [ctypes.c_int, ctypes.c_int])
+    descriptor = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        setns(descriptor, CLONE_NEWNET)
+    finally:
+        os.close(descriptor)
+
+
+def _proxy_variables(environment: Mapping[str, str]) -> dict[str, str]:
+    return {name: environment[name] for name in proxy_environment("") if name in environment}
+
+
 def _runner_archive(runner: Path) -> str:
     """The runner script and the storage package beside it, as the base64 tar the helper unpacks."""
     buffer = io.BytesIO()
@@ -311,6 +328,25 @@ class ResticStorageRunner:
         self._restore_errors: list[tuple[str, str]] = []  # (item, message without the item)
 
     def run(self) -> ResticResult:
+        proxy = self._start_bucket_proxy()
+        try:
+            return self._run()
+        finally:
+            proxy.close()
+
+    def _start_bucket_proxy(self) -> BucketProxy:
+        """DAH-7621: restic and awscli reach the bucket through a proxy that resolves it without the host's DNS."""
+        repository = self._operation.repository
+        proxy = BucketProxy(bucket_hosts(repository.endpoint, repository.bucket), CA_BUNDLE)
+        proxy.listen()  # repository commands run in the helper's own network
+        if isinstance(self._workspace, NamespaceWorkspace):
+            pid = self._workspace.pid
+            # backup and restore run in the rental's network: listen on its loopback too, on the same port
+            proxy.listen(lambda: _join_network_of(pid))
+        self._environment.update(proxy_environment(proxy.url))
+        return proxy
+
+    def _run(self) -> ResticResult:
         if self._operation.engine is StorageEngine.RESTIC:
             if self._operation.action is StorageAction.BACKUP:
                 self._ensure_repository_for_backup()
@@ -590,7 +626,7 @@ class ResticStorageRunner:
         self._operation = replace(
             self._operation, repository=replace(self._operation.repository, **credentials)
         )
-        self._environment = self._build_environment()
+        self._environment = {**self._build_environment(), **_proxy_variables(self._environment)}
         self._events.diagnostic("storage credentials expired; renewed them, restarting the backup")
 
     def _restore(self) -> ResticResult:
