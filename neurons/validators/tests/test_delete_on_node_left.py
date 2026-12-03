@@ -7,7 +7,7 @@ from __future__ import annotations
 import shlex
 import subprocess
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from payload_models.payloads import (
@@ -217,6 +217,26 @@ async def test_a_create_of_the_pod_registered_during_the_removal_is_never_answer
 
 
 @pytest.mark.asyncio
+async def test_a_create_that_started_and_ended_during_the_removal_is_never_answered_as_deleted(
+    docker_service, monkeypatch
+):
+    # gone again when the removal returns, but it may have made its container after the removal ran
+    payload = _payload()
+
+    async def creates_meanwhile(command: str):
+        with inflight_creates.track(payload.pod_id, (payload.miner_hotkey, payload.executor_id)):
+            pass
+        return _make_ssh_command_result(exit_status=0)
+
+    _wire_delete(docker_service, monkeypatch, creates_meanwhile)
+
+    assert isinstance(await _delete(docker_service, payload), FailedContainerRequest)
+    assert isinstance(await _delete(docker_service, payload), FailedContainerRequest)  # each removal is watched
+    _wire_delete(docker_service, monkeypatch, _host_exits(0))
+    assert isinstance(await _delete(docker_service, payload), ContainerDeleted)
+
+
+@pytest.mark.asyncio
 async def test_the_removal_never_touches_the_rented_machine_record_the_replacement_shares(docker_service, monkeypatch):
     # the record is keyed by endpoint, and the container name is the pod's on both registrations
     from fakeredis import FakeServer
@@ -254,8 +274,38 @@ async def test_a_plain_delete_leaves_the_build_artifacts_while_another_registrat
     monkeypatch.setattr(docker_service, "_cleanup_custom_build_artifacts", cleaned := AsyncMock())
     payload = _delete_payload()
 
-    with inflight_creates.track(payload.pod_id, ("miner-b", "replacement-executor")):
-        await _delete(docker_service, payload)
-    cleaned.assert_not_awaited()
     await _delete(docker_service, payload)
-    cleaned.assert_awaited_once()
+    assert cleaned.await_args.kwargs["unless_create_runs"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registers_after", [0, 1])
+async def test_a_create_of_the_pod_registered_before_a_build_artifact_removal_keeps_it(docker_service, registers_after):
+    # checked right before each removal: a create registering while the delete awaits keeps what it builds
+    tracked = inflight_creates.track("pod-1", ("miner-b", "replacement-executor"))
+    ran: list[str] = []
+
+    async def run(command: str, check: bool = False):
+        ran.append(command)
+
+    ssh_client = MagicMock(run=run)
+    if registers_after == 0:
+        tracked.__enter__()
+    else:
+        async def registers_after_first(command: str, check: bool = False):
+            ran.append(command)
+            tracked.__enter__()
+
+        ssh_client.run = registers_after_first
+    try:
+        await docker_service._cleanup_custom_build_artifacts(
+            ssh_client=ssh_client, pod_id="pod-1", default_extra={}, unless_create_runs=True
+        )
+    finally:
+        tracked.__exit__(None, None, None)
+
+    assert len(ran) == registers_after
+    await docker_service._cleanup_custom_build_artifacts(
+        ssh_client=MagicMock(run=run), pod_id="pod-1", default_extra={}, unless_create_runs=True
+    )
+    assert len(ran) == registers_after + 2  # no create: both go

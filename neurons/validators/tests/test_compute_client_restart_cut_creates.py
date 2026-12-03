@@ -868,6 +868,25 @@ async def test_a_container_created_lost_to_a_backend_reconnect_is_resent_once(mo
 
 
 @pytest.mark.asyncio
+async def test_a_reconnect_while_a_create_holds_its_result_does_not_double_it() -> None:
+    """A reconnect replay during the create's registry exit finds the held ContainerCreated and leaves it to the flush."""
+    redis_service = _redis_service()
+    client = await _create_and_send_container_created(redis_service)  # saves an unacked report for pod-1
+    request = ContainerCreateRequest.model_construct(
+        pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        command_id="",
+    )
+
+    async with client._create_result_after_registry():
+        await client._drive_miner_job(request)  # held, not queued yet
+        assert client.message_queue == []
+        await client.resend_unacked_container_created()
+        assert client.message_queue == []
+
+    assert [type(m) for m in client.message_queue] == [ContainerCreated]
+
+
+@pytest.mark.asyncio
 async def test_the_rent_finished_receipt_stops_the_resend() -> None:
     redis_service = _redis_service()
     client = await _create_and_send_container_created(redis_service)

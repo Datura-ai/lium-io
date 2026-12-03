@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import itertools
 import json
 import logging
 import os
@@ -159,6 +160,8 @@ command_responses: ContextVar[list[str] | None] = ContextVar("command_responses"
 # a create's terminal result, held until the create left the in-flight registry: the backend's delete answering it
 # must not find that create still running (see ComputeClient._create_result_after_registry)
 _held_create_results: ContextVar[list | None] = ContextVar("held_create_results", default=None)
+# every list of held results, by holder: the reconnect replay's dedup counts these as queued
+_held_create_result_lists: dict[int, list] = {}
 
 
 # lium-io#1952: retries of a create's dispatch record that failed in the receive loop, before the create gives up
@@ -1238,18 +1241,23 @@ class ComputeClient:
             return
         held: list = []
         token = _held_create_results.set(held)
+        _held_create_result_lists[id(held)] = held
         try:
             yield
         finally:
             _held_create_results.reset(token)
-            if held:
-                recorded = command_responses.set(None)  # kept for replay when held
-                try:
-                    async with self.lock:
-                        for message in held:
-                            self.message_queue.append(message)  # append wakes the send loop
-                finally:
-                    command_responses.reset(recorded)
+            try:
+                if held:
+                    recorded = command_responses.set(None)  # kept for replay when held
+                    try:
+                        async with self.lock:
+                            for message in held:
+                                self.message_queue.append(message)  # append wakes the send loop
+                    finally:
+                        command_responses.reset(recorded)
+            finally:
+                # no await since the lock was released: the dedup always finds the result in the queue or here
+                _held_create_result_lists.pop(id(held), None)
 
     async def _run_create_job(self, job_request: ContainerCreateRequest, executor):
         with inflight_creates.track(job_request.pod_id, executor):
@@ -1386,9 +1394,10 @@ class ComputeClient:
             else:
                 async with self.lock:
                     # the same dispatch only: an older create's queued report would not stand in for this one
+                    # a result its create still holds is queued when that create leaves the registry
                     if any(
                         isinstance(m, ContainerCreated) and m.pod_id == pod_id and m.command_id == created.command_id
-                        for m in self.message_queue
+                        for m in itertools.chain(self.message_queue, *_held_create_result_lists.values())
                     ):
                         continue  # never left: the queue sends it
                     self.message_queue.append(created)
