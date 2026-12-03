@@ -2811,6 +2811,18 @@
     },
     "ExternalVolumeInfo": {
       "properties": {
+        "endpoint": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endpoint"
+        },
         "iam_user_access_key": {
           "title": "Iam User Access Key",
           "type": "string"
@@ -2826,6 +2838,18 @@
         "plugin": {
           "title": "Plugin",
           "type": "string"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Region"
         },
         "session_token": {
           "anyOf": [

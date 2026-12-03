@@ -179,6 +179,8 @@ def _storage_repository_spec(
         "secret_access_key": volume_info.iam_user_secret_key,
         "session_token": volume_info.session_token,
         "password": password,
+        # the executor's RepositorySpec defaults both to AWS when absent
+        **{key: value for key in ("endpoint", "region") if (value := getattr(volume_info, key, None))},
     }
 
 

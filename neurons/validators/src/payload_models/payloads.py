@@ -283,6 +283,9 @@ class ExternalVolumeInfo(BaseModel):
     iam_user_access_key: str = Field(repr=False)
     iam_user_secret_key: str = Field(repr=False)
     session_token: str | None = Field(default=None, repr=False)
+    # an S3-compatible store other than AWS (DAH-7653); absent means AWS S3, as before
+    endpoint: str | None = None
+    region: str | None = None
 
 
 class BootstrapRestoreSpec(BaseModel):
