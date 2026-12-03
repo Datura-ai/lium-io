@@ -951,7 +951,7 @@ class RentalPriceIncentive(DefaultIncentive):
         if result.eligible_for_rental_share:
             result.hourly_rate = self._listed_hourly_rate(result)
             if result.is_flex:
-                # the secure floor below still lifts a FLEX node to the filler average
+                # the secure floor below can still lift a FLEX node
                 result.hourly_rate *= FLEX_PAY_SHARE
 
             # Sysbox penalty is applied later via effective_rate, not baked into hourly_rate
@@ -1987,66 +1987,6 @@ async def score_added_result(
         snapshot=snapshot,
     )
     return await estimator.score_added_result(hotkey, added)
-
-
-async def log_flex_pay_shadow(
-    job_results: dict[str, list[JobResult]],
-    config: IncentiveConfig,
-    redis_service: RedisService,
-    snapshot: RentalPriceSnapshot | None,
-) -> None:
-    # nodes on the FLEX list while FLEX pay is off and FLEX_NODE_PAY_SHADOW_ENABLED is on
-    for hotkey, results in job_results.items():
-        for paid in results:
-            if not paid.is_flex_shadow:
-                continue
-            fields: dict[str, Any] = {
-                "executor_id": str(paid.executor_info.uuid),
-                "hotkey": hotkey,
-                "gpu_model": paid.gpu_model,
-                "gpu_count": paid.gpu_count,
-                "is_rented": paid.is_rented,
-            }
-            flex_incentive: float | None = None
-            if snapshot is not None:
-                # scored alone on top of the cycle: two such nodes of one bucket do not see each other,
-                # and the filler average stays the one read for a Spot node
-                as_flex: JobResult = paid.model_copy(
-                    update={
-                        "is_spot": False,
-                        "is_on_spot_pay_list": False,
-                        "is_flex": True,
-                        "spot_pay_candidate": False,
-                    }
-                )
-                try:
-                    flex_incentive = (
-                        await score_added_result(config, redis_service, snapshot, hotkey, as_flex)
-                    ).incentive
-                except Exception as exc:
-                    logger.warning(_m("FLEX pay shadow: FLEX pay not scored", extra={**fields, "error": str(exc)}))
-            logger.info(
-                _m(
-                    "FLEX pay shadow: paid as a Spot node (FLEX_NODE_PAY_ENABLED off)",
-                    extra={
-                        **fields,
-                        "paid_incentive": paid.incentive,
-                        "flex_incentive": flex_incentive,
-                        "paid_usd_per_gpu_hour": _incentive_as_usd_per_gpu_hour(paid.incentive, paid.gpu_count, snapshot),
-                        "flex_usd_per_gpu_hour": _incentive_as_usd_per_gpu_hour(flex_incentive, paid.gpu_count, snapshot),
-                        "flex_pay_share": FLEX_PAY_SHARE,
-                    },
-                )
-            )
-
-
-def _incentive_as_usd_per_gpu_hour(
-    incentive: float | None, gpu_count: int, snapshot: RentalPriceSnapshot | None
-) -> float | None:
-    if incentive is None or snapshot is None or not gpu_count:
-        return None
-    usd_per_hour: float = incentive * snapshot.epoch_subnet_emission * FIXED_RATIO * 3600 / (TEMPO * SECONDS_PER_BLOCK)
-    return usd_per_hour / gpu_count
 
 
 async def precompute_all_estimates(

@@ -79,8 +79,6 @@ class JobResult(BaseModel):
     # in the backend's flex_executor_ids and on the spot pay list, with FLEX_NODE_PAY_ENABLED on: paid
     # FLEX_PAY_SHARE of a secure node's pay. Such a node is neither is_spot nor is_on_spot_pay_list.
     is_flex: bool = False
-    # the same node with FLEX pay off and FLEX_NODE_PAY_SHADOW_ENABLED on: paid as Spot, its FLEX pay logged
-    is_flex_shadow: bool = False
     # FLEX_PAY_SHARE, set by the incentive on an is_flex result for the formula inputs and the logs
     flex_pay_share: float | None = None
     is_new_rentals_paused: bool = False

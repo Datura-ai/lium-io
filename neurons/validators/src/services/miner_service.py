@@ -969,7 +969,6 @@ class MinerService:
                     is_spot=pay_flags["is_spot"],
                     is_on_spot_pay_list=pay_flags["is_on_spot_pay_list"],
                     is_flex=pay_flags["is_flex"],
-                    is_flex_shadow=pay_flags["is_flex_shadow"],
                     provider_discord_connected=provider_discord_connected,
                     is_in_maintenance=is_in_maintenance,
                 )

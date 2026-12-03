@@ -764,7 +764,7 @@ class MinerLogLine(BaseModel):
         tier_fields: dict[str, Any] = {}
         if rental_tier_factor != 1.0:
             # Only a rented FLEX or spot node carries the factor, so every other line reads as before.
-            factor_name: str = "flex_rental_factor" if result.is_flex else "spot_rental_factor"
+            factor_name: str = "flex_pay_share" if result.is_flex else "spot_rental_factor"
             formula += f" * {factor_name}"
             tier_fields = {factor_name: rental_tier_factor}
         return MinerLogLine(

@@ -87,7 +87,6 @@ def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid)
         "is_spot": is_spot and not is_flex,
         "is_on_spot_pay_list": is_on_spot_pay_list and not is_flex,
         "is_flex": is_flex,
-        "is_flex_shadow": is_on_flex_list and not is_flex and settings.FLEX_NODE_PAY_SHADOW_ENABLED,
         "is_new_rentals_paused": bool(rented_data and executor_uuid in rented_data.new_rentals_paused_executor_ids),
         "is_in_maintenance": bool(rented_data and executor_uuid in rented_data.maintenance_executor_ids),
         "is_provider_email_held": bool(

@@ -778,7 +778,6 @@ _FRESH_PAY_FIELDS = (
     "is_spot",
     "is_on_spot_pay_list",
     "is_flex",
-    "is_flex_shadow",
     "is_provider_email_held",
     "provider_discord_connected",
     "is_new_rentals_paused",
@@ -902,7 +901,7 @@ async def carry_renter_gpu_reset_results(
                     "is_provider_banned": _banned_now(
                         rented_data, miner_hotkey, miner_coldkeys.get(miner_hotkey), previous, held
                     ),
-                    "filler_revenue_per_gpu_hour": _filler_revenue_now(rented_data, previous, previous.is_spot),
+                    "filler_revenue_per_gpu_hour": _filler_revenue_now(rented_data, previous, held.is_spot),
                     "filler_revenue_usd_per_hour": (
                         rented_data.get_filler_revenue_usd_per_hour(
                             BASE_GPU_MAP.get(previous.gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
