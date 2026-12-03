@@ -8286,11 +8286,20 @@ class DockerService:
             stdin=script_content,
             idempotent=True,
         )
-        static_dir = (
-            await self._copy_static_sshd(docker_client, container_name=container_name, log_extra=log_extra)
-            if settings.STATIC_SSHD_ENABLED
-            else None
-        )
+        try:
+            static_dir = (
+                await self._copy_static_sshd(docker_client, container_name=container_name, log_extra=log_extra)
+                if settings.STATIC_SSHD_ENABLED
+                else None
+            )
+        except ContainerGoneBeforeExec:
+            if raise_if_container_gone:
+                raise
+            await self.stream_log("Failed to install the pinned SSH server in container", "error", log_tag)
+            return False
+        except static_sshd.CopyFailed:
+            await self.stream_log("Failed to install the pinned SSH server in container", "error", log_tag)
+            return False
         run_spec = ContainerExecSpec(
             container_name=container_name,
             argv=("sh", container_path, *(("--static-dir", static_dir) if static_dir else ())),
@@ -8395,8 +8404,9 @@ class DockerService:
     ) -> str | None:
         """DAH-7425: copy the pinned static sshd into an image that has none, so no package mirror is needed at rent.
         Returns the in-container dir for the bootstrap's --static-dir; None leaves the image's own sshd (or, with no
-        committed build for its arch, the package install). A failed copy still returns the dir: the bootstrap then
-        fails on the missing build rather than falling back to the mirrors."""
+        committed build for its arch, the package install). A failed copy step raises static_sshd.CopyFailed: the
+        files left may be an older build or a mix of two, so the bootstrap must not start them, nor fall back to the
+        mirrors."""
         try:
             probe_result = await exec_logged_rental_docker_sdk_operation(
                 docker_client=docker_client,
@@ -8433,15 +8443,17 @@ class DockerService:
                 )
                 failed = result.exit_status != 0
                 error = result.stderr
+            except ContainerGoneBeforeExec:
+                raise
             except Exception as exc:
                 failed, error = True, str(exc)
             if failed:
+                file = argv[5] if len(argv) > 5 else "SHA256SUMS"
                 logger.warning(_m(
                     "Copying the pinned static sshd failed",
-                    extra=get_extra_info({**log_extra, "file": argv[5] if len(argv) > 5 else "SHA256SUMS",
-                                          "error": error}),
+                    extra=get_extra_info({**log_extra, "file": file, "error": error}),
                 ))
-                break
+                raise static_sshd.CopyFailed(file)
         return static_sshd.IN_CONTAINER_DIR
 
     def _pod_ssh_host_key_script_path(self) -> Path:

@@ -51,6 +51,10 @@ ENVIRONMENT_SCRIPT = (
 )
 
 
+class CopyFailed(Exception):
+    """A step of the copy into the pod failed: the pod's files may be missing, from an older build or mixed."""
+
+
 @dataclass(frozen=True)
 class StaticSshdBuild:
     arch: str

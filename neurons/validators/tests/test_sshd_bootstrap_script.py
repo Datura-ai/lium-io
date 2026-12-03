@@ -17,6 +17,7 @@ of the race-safe flow runs for real without root or a container:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import signal
 import stat
@@ -748,9 +749,13 @@ exit 0
 def _static(harness, *, files=("sshd", "sshd-session", "sshd-auth", "ssh-keygen", "sftp-server")) -> tuple[Path, dict]:
     static_dir = harness.root / "opt-lium-ssh"
     static_dir.mkdir()
+    sums = []
     for name in files:
         body = STATIC_SSHD if name == "sshd" else STATIC_KEYGEN if name == "ssh-keygen" else "#!/bin/sh\n"
         harness._write_executable(static_dir / name, body)
+        sums.append(f"{hashlib.sha256(body.encode()).hexdigest()}  {name}\n")
+    # the stamp the validator writes last
+    (static_dir / "SHA256SUMS").write_text("".join(sums))
     passwd = harness.root / "passwd"
     passwd.write_text("root:x:0:0:root:/root:/bin/sh\nmessagebus:x:74:74::/:/bin/false\n")
     env = {
@@ -795,6 +800,23 @@ def test_a_missing_pinned_build_fails_without_falling_back_to_the_mirrors(harnes
 
     assert result.returncode != 0
     assert "The pinned sshd is missing" in result.stdout
+    assert harness.apt_calls() == []
+
+
+@pytest.mark.parametrize("stale", ["sshd-session", "SHA256SUMS"])
+def test_a_mixed_or_unstamped_pinned_build_never_starts_and_never_falls_back_to_the_mirrors(harness, stale):
+    static_dir, env = _static(harness)
+    if stale == "SHA256SUMS":
+        (static_dir / "SHA256SUMS").unlink()
+    else:
+        # a failed copy left one file of another build next to the stamp
+        harness._write_executable(static_dir / stale, "#!/bin/sh\n# older build\n")
+
+    result = harness.run("--static-dir", str(static_dir), **env)
+
+    assert result.returncode != 0
+    assert "does not match its SHA256SUMS" in result.stdout
+    assert not (harness.state / "static_sshd_started").exists()
     assert harness.apt_calls() == []
 
 

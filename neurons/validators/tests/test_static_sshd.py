@@ -121,13 +121,14 @@ def test_environment_reaches_the_static_sshd_without_pam(tmp_path, static):
 # --- create: an image without sshd gets the build
 
 
-async def _install(probe_stdout, build):
+async def _install(probe_stdout, build, copy_status=0):
     calls = []
 
     async def exec_op(*, docker_client, operation, exec_spec, log_extra):
         calls.append((operation, exec_spec))
         stdout = probe_stdout if operation == "exec_probe_static_sshd" else ""
-        return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
+        status = copy_status if operation == "exec_copy_static_sshd" else 0
+        return SimpleNamespace(exit_status=status, stdout=stdout, stderr="")
 
     service = DockerService(ssh_service=Mock(), redis_service=Mock(), attestation_service=Mock())
     service.stream_log = AsyncMock()
@@ -168,6 +169,17 @@ async def test_an_image_with_sshd_or_an_unbuilt_arch_keeps_the_old_path(tmp_path
     assert ok is True
     assert [op for op, _ in calls][1:] == ["exec_create_ssh_bootstrap_script", "exec_run_ssh_bootstrap_script"]
     assert "--static-dir" not in calls[-1][1].argv
+
+
+@pytest.mark.asyncio
+async def test_a_failed_copy_into_a_pod_on_an_older_build_fails_the_install_and_starts_nothing(tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+
+    # a restarted pod still holds an older build: its files would pass an executable check
+    ok, calls = await _install("arch=x86_64\nimage_sshd=0\nolder-stamp\n", build, copy_status=1)
+
+    assert ok is False
+    assert [op for op, _ in calls] == ["exec_probe_static_sshd", "exec_copy_static_sshd"]
 
 
 @pytest.mark.asyncio

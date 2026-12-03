@@ -274,12 +274,16 @@ install_sshd() {
     return 1
 }
 
-# every file of static_sshd.FILES: sshd execs sshd-session and sshd-auth per login, the config names sftp-server
+# every file of static_sshd.FILES: sshd execs sshd-session and sshd-auth per login, the config names sftp-server.
+# Each must match the stamp the validator writes last, so an older build or a mix of two left by a failed copy
+# never starts (DAH-7425).
 static_sshd_ready() {
     [ -n "$STATIC_DIR" ] || return 1
     for f in sshd sshd-session sshd-auth sftp-server ssh-keygen; do
         [ -x "$STATIC_DIR/$f" ] || return 1
     done
+    [ -f "$STATIC_DIR/SHA256SUMS" ] || return 1
+    (cd "$STATIC_DIR" && sha256sum -c SHA256SUMS) >/dev/null 2>&1
 }
 
 # The image has no sshd and the validator gave the pinned build: no package manager runs, whatever the image's
@@ -297,7 +301,7 @@ ensure_sshd_installed() {
         if static_sshd_ready; then
             return 0
         fi
-        log "The pinned sshd is missing from $STATIC_DIR"
+        log "The pinned sshd is missing from $STATIC_DIR or does not match its SHA256SUMS"
         return 1
     fi
 
