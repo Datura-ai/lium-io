@@ -157,6 +157,15 @@ def no_docker_hub_digest_on_rent_path():
 
 
 @pytest.fixture(autouse=True)
+def no_docker_hub_digest_on_digest_mismatch():
+    """The cached-image check re-reads the tag's digest on a mismatch; no answer keeps the snapshot and tests offline."""
+    with patch(
+        "services.task.checks.cached_template_verification.fetch_docker_hub_digest", AsyncMock(return_value=None)
+    ) as lookup:
+        yield lookup
+
+
+@pytest.fixture(autouse=True)
 def no_registry_lookup_for_executor_build():
     """The image check asks the registry whether an outdated digest is ours; no answer keeps tests offline."""
     with patch(
@@ -472,5 +481,5 @@ def _a_rental_probe_pass_on_record(request):
                 module = importlib.import_module(name)
             except ImportError:
                 continue
-            patch.setattr(module, "_never_passed", proven)
+            patch.setattr(module, "_unproven_standing", proven)
         yield

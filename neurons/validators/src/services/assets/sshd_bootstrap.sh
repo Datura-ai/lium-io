@@ -19,9 +19,8 @@
 #   4. verify: sshd running AND listening on port 22 — the exit code of this
 #      script reflects the invariant, not individual command exit codes.
 #
-# Callers treat a non-zero exit as bootstrap failure (fatal for a renter's
-# create unless the image has no package manager), so exit 1 only when sshd
-# is genuinely not serving.
+# Callers treat a non-zero exit as bootstrap failure (fatal for templates
+# with ships_sshd=True), so exit 1 only when sshd is genuinely not serving.
 set -eu
 
 # LIUM_* environment overrides exist for tests (which cannot write /run or
@@ -238,23 +237,23 @@ install_sshd() {
             rm -rf "$main_dir"
             log "Install from the main package lists failed; retrying with all of the image's apt sources"
         fi
-        apt_get update || return 1
-        apt_get install -y --no-install-recommends $APT_PACKAGES || return 1
+        apt_get update
+        apt_get install -y --no-install-recommends $APT_PACKAGES
         return 0
     fi
 
     if command -v apk >/dev/null 2>&1; then
-        apk add --no-cache openssh || return 1
+        apk add --no-cache openssh
         return 0
     fi
 
     if command -v dnf >/dev/null 2>&1; then
-        dnf install -y openssh-server || return 1
+        dnf install -y openssh-server
         return 0
     fi
 
     if command -v yum >/dev/null 2>&1; then
-        yum install -y openssh-server || return 1
+        yum install -y openssh-server
         return 0
     fi
 
@@ -267,11 +266,7 @@ ensure_sshd_installed() {
         return 0
     fi
 
-    # named, so the validator can tell a package install that failed (the image's mirrors) from the node's fault
-    if ! install_sshd; then
-        log "sshd package install failed"
-        return 1
-    fi
+    install_sshd
 
     if get_sshd_binary >/dev/null 2>&1; then
         return 0

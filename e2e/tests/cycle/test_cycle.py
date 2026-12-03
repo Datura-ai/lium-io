@@ -6,9 +6,8 @@ build a JobResult. Nothing is mocked below the chain: the same pyarmor/PyInstall
 hop, the same checks. `publish_machine_specs` then puts the verdict on the redis channel the connector forwards to
 the platform — the message a node's "verification" state on lium.io is made from.
 
-Without a GPU (CI) the executor has no libnvidia-ml, so the scrape returns an empty GPU list, fails on the executor (it keys
-its output on the first GPU's fields) and the pipeline halts with SCRAPE_FAILED_ON_HOST, score 0 — the verdict a
-provider whose driver library is gone gets today. (A host whose NVML loads but lists 0 GPUs gets SCRAPE_FAILED_NO_GPU.) With
+Without a GPU (CI) the executor has no libnvidia-ml, so liumd's machine scrape returns no GPUs and the
+pipeline halts with a scrape failure, score 0 — the verdict a provider whose GPU read fails gets today. With
 E2E_GPU=1 the executor sees the host's GPUs and the cycle must report them.
 """
 
@@ -73,13 +72,11 @@ def test_cycle_reaches_the_executor_and_returns_a_verdict(services):
         assert job.spec and job.spec.get("gpu", {}).get("count", 0) >= 1, job.log_text
         assert job.gpu_model, job.log_text
     else:
-        # no GPU on this host: the key was installed, the scrape was uploaded and RAN on the executor (the stderr tail
-        # in the event is the scrape's own traceback), and the pipeline halted with the verdict a host without
-        # libnvidia-ml gets today — SCRAPE_FAILED_ON_HOST (machine_scrape returns an empty GPU list and derives its
-        # output key from gpu_details[0], an IndexError; see README "known verdicts").
+        # no GPU on this host: the key was installed, liumd ran the machine scrape on the executor, and the
+        # pipeline halted with a scrape verdict and score 0.
         assert job.score == 0 and job.gpu_count == 0
-        assert "SCRAPE_FAILED_ON_HOST" in job.log_text, job.log_text
-        assert "IndexError" in job.log_text, job.log_text
+        assert '"delivery": "liumd"' in job.log_text, job.log_text
+        assert "SCRAPE_FAILED_" in job.log_text, job.log_text
         assert "GPU unverified" in job.log_text, job.log_text
 
 
@@ -103,7 +100,7 @@ def test_cycle_verdict_is_published_for_the_platform(services):
         assert key in body, f"{key} missing from the published verdict"
     assert body["batch_total"] == 1
     if not lib.GPU:
-        assert body["score"] == 0 and "SCRAPE_FAILED_ON_HOST" in body["log_text"]
+        assert body["score"] == 0 and "SCRAPE_FAILED_" in body["log_text"]
 
 
 def test_offline_executor_is_dropped_not_scored_and_does_not_stall_the_cycle():

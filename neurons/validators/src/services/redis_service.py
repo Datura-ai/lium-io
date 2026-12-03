@@ -195,6 +195,9 @@ DISK_PRESSURE_DEFERRALS_PREFIX = "disk_pressure_deferrals"
 # One key per executor: when this validator first found it without its recommended default image
 # (epoch seconds). Opens CachedTemplateVerificationCheck's fresh-node grace.
 CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX = "cached_template_first_uncached"
+# One key per recommended image ref: the target judged against (ref, plus digest when known) and when it
+# became current. Opens CachedTemplateVerificationCheck's pre-pull window for a new or re-pushed image.
+CACHED_TEMPLATE_TARGET_SINCE_PREFIX = "cached_template_target_since"
 # One key per (miner hotkey, executor): what the rented GPU health read flagged and when (DAH-4482).
 POST_RENTAL_GPU_RECHECK_PREFIX = "post_rental_gpu_recheck"
 # One scheduled window is 75 blocks, about 15 minutes. A request older than a couple of sync
@@ -916,7 +919,27 @@ class RedisService:
 
         SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.
         """
-        key = f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}"
+        return await self._first_seen(f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}", now, ttl_seconds)
+
+    async def target_current_since(self, image_ref: str, target: str, now: float, ttl_seconds: int) -> float:
+        """When `target` last became the recommended image this validator judges `image_ref` against (epoch s).
+
+        A tag moved away and back is current again from its return, not from its first sighting. Each read renews
+        the key, so a target stays current for as long as it is judged against.
+        """
+        key = f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{image_ref}"
+        async with self.lock:
+            raw = await self.redis.get(key)
+            since_text, _, held = (raw.decode() if isinstance(raw, bytes) else raw or "").partition(" ")
+            try:
+                since = float(since_text) if held == target else now
+            except ValueError:
+                since = now
+            await self.redis.set(key, f"{since!r} {target}", ex=ttl_seconds)
+        return since
+
+    async def _first_seen(self, key: str, now: float, ttl_seconds: int) -> float:
+        # SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.
         async with self.lock:
             await self.redis.set(key, repr(now), ex=ttl_seconds, nx=True)
             value = await self.redis.get(key)
