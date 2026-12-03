@@ -302,7 +302,15 @@ async def _fleet_reads_slow(ctx: Context, endpoint: str, now: float) -> bool:
 
 def _with_figure(ctx: Context, state: "_State", result: CheckResult) -> CheckResult:
     """The last measured fixed-time read into the specs the cycle reports; none, and the backend keeps what it has."""
-    hf = next((r for r in state.readings if r.endpoint == "hf" and r.error is None and r.mbps is not None), None)
+    # only a read on the rentals network stands for a pod; a bridge fallback measured another path
+    hf = next(
+        (
+            r
+            for r in state.readings
+            if r.endpoint == "hf" and r.error is None and r.mbps is not None and r.network == RENTAL_NETWORK_NAME
+        ),
+        None,
+    )
     if hf is None:
         return result
     specs = {**ctx.state.specs, SPECS_KEY: round(hf.mbps, 1), SPECS_MEASURED_AT_KEY: state.at}

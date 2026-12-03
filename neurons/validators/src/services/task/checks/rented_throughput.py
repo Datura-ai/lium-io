@@ -29,6 +29,7 @@ from ..messages import RentedThroughputMessages as Msg
 from ..messages import render_message, rented_throughput_remediation
 from ..pipeline import CheckResult, Context
 from ..runner import SSHCommandResult
+from . import container_download_speed
 from .container_download_speed import (
     _DOWNLOAD_PROBES,
     _TAIL_CHARS,
@@ -51,9 +52,11 @@ logger = logging.getLogger(__name__)
 
 DISK_PROBE_BYTES = 256 * 1024 * 1024
 DISK_TIMEOUT_SECONDS = 60
+# the pings' own deadline: they run before the downloads, so their loss is not the probe's own load
+PING_SECONDS = 12
 # the 2 s busy window, the disk-pressure reading (2 s snapshots, syncfs poll cap), the disk probe (direct, then
-# buffered), both fetches and a second container start
-COMMAND_TIMEOUT_SECONDS = 270 + SNAPSHOT_SECONDS + SYNCFS_POLL_SECONDS
+# buffered), the pings, both fetches and a second container start
+COMMAND_TIMEOUT_SECONDS = 270 + SNAPSHOT_SECONDS + SYNCFS_POLL_SECONDS + PING_SECONDS
 # the upload's own fetch time; it runs only while the fleet rule is enforced, so record-only it costs no cycle time
 UPLOAD_SECONDS = 30
 PROBE_SKIPPED_MARKER = "lium_dp_skipped"
@@ -83,9 +86,10 @@ def min_task_seconds_left() -> int:
 # loss on a long path. No sink configured: no upload verdict (the Cloudflare upload is only logged).
 SINK_SECONDS = 10
 SINK_WARMUP_SECONDS = 2
-# Packet loss: PING_COUNT pings to each of two targets (the sink one of them when configured) alongside the downloads;
-# both at or above LOSS_FLOOR fail the network side, one alone or an unreadable one says nothing. DNS: none of the
-# endpoints' names resolving inside the container fails it as "dns" (node-side, outside the fleet rule).
+# Packet loss: PING_COUNT pings to each of two targets (the sink one of them when configured), finished before the
+# downloads start; both at or above LOSS_FLOOR fail the network side, one alone or an unreadable one says nothing. DNS:
+# none of the endpoints' names resolving inside the container fails it as "dns". Either fails the side only under
+# RENTED_THROUGHPUT_HEALTH_ENFORCED and when the validator itself reaches the endpoints (else logged only).
 PING_COUNT = 50
 LOSS_FLOOR = 0.05
 PING_MARKER = "lium_ping"
@@ -101,16 +105,21 @@ def _sink() -> tuple[str, str] | None:
 
 
 def fetch_script() -> str:
-    """The fetch container's script: DNS, the pings in the background, the downloads, the Cloudflare upload (only
-    while the fleet rule is enforced), the sink upload (only with a sink), then the ping summaries."""
+    """The fetch container's script: DNS, the pings (both targets at once, done before anything else loads the
+    link), the downloads, the Cloudflare upload (only while the fleet rule is enforced), the sink upload (only with a
+    sink), then the ping summaries."""
     sink = _sink()
     targets = (_PING_TARGETS[0], sink[0]) if sink else _PING_TARGETS
     dns = (
         f"if command -v getent >/dev/null; then ok=0; for h in {' '.join(_DNS_NAMES)}; do "
         f'getent hosts $h >/dev/null 2>&1 && ok=$((ok+1)); done; echo "{DNS_MARKER} ok=$ok of={len(_DNS_NAMES)}"; fi; '
     )
-    pings = "".join(
-        f"ping -c {PING_COUNT} -i 0.2 -W 2 {shlex.quote(h)} >/tmp/p{i} 2>&1 & " for i, h in enumerate(targets, 1)
+    pings = (
+        "".join(
+            f"ping -c {PING_COUNT} -i 0.2 -W 2 -w {PING_SECONDS} {shlex.quote(h)} >/tmp/p{i} 2>&1 & "
+            for i, h in enumerate(targets, 1)
+        )
+        + "wait; "
     )
     script = dns + pings + _DOWNLOAD_PROBES + (_UPLOAD_PROBES if _with_upload() else "")
     if sink:
@@ -583,8 +592,9 @@ class RentedThroughputCheck:
     cannot be read makes it inconclusive; an unsure measurement stays inconclusive. Incomplete pod counters (a pod stopped, restarted or unreadable) make a
     failing side inconclusive too. Inconclusive = no strike and no pass however many in a row (owner decision: IO that
     cannot be attributed never fails a node), re-probed after RETRY_SECONDS.
-    The network side also fails on packet loss to both ping targets (LOSS_FLOOR) or on DNS resolving none of the
-    endpoints' names; with CONTAINER_UPLOAD_SINK set, a single 10 s flow to that sink is the upload judged.
+    Under RENTED_THROUGHPUT_HEALTH_ENFORCED, and when the validator reaches the endpoints itself, the network side also
+    fails on packet loss to both ping targets (LOSS_FLOOR) or on DNS resolving none of the endpoints' names (otherwise
+    logged as health_would_fail); with CONTAINER_UPLOAD_SINK set, a single 10 s flow to that sink is the upload judged.
     READINGS_BEFORE_VERDICT failing readings among a side's last WINDOW_READS judged ones within WINDOW_SECONDS (a retry
     RETRY_SECONDS after each failing one) zero the score
     (RENTED_THROUGHPUT_SLOW) until that side passes two readings in a row; so do LATE_SKIPS_BEFORE_VERDICT due readings in a row
@@ -770,10 +780,20 @@ class RentedThroughputCheck:
         # or a fail here, and _excuse turns a slow reading under renter load into no verdict
         loaded = net_load(own) or net_load(maybe)
         partial = any(r.error == "no_output" for r in endpoints)  # the probe died before reporting every endpoint
+        # the fleet window keeps every endpoint's reading, cf_up too, though only `judgeable` is judged here
         judged_here = (
-            [] if net_unsure or net_incomplete or partial else [r for r in judgeable if not (loaded and _is_slow(r))]
+            [] if net_unsure or net_incomplete or partial else [r for r in endpoints if not (loaded and _is_slow(r))]
         )
         judged = await ContainerDownloadSpeedCheck()._judge(ctx, judgeable, fleet=judged_here)
+        health_would_fail = health_failed
+        # loss and DNS fail the side only under their own switch, and only when the validator reaches the endpoints
+        # itself (a path that fails everywhere is not the node's)
+        if not (
+            health_failed
+            and settings.RENTED_THROUGHPUT_HEALTH_ENFORCED
+            and await container_download_speed.validator_reaches(ENDPOINTS[0][1])
+        ):
+            health_failed = []
         if judged.is_failing or health_failed:
             net = "fail"
         elif partial:
@@ -815,6 +835,7 @@ class RentedThroughputCheck:
             "network_verdict": net,
             "disk_verdict": disk_side,
             **health,
+            "health_would_fail": health_would_fail,
             "min_mbps": settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS,
             "min_upload_mbps": settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS,
             "disk_min_mb_per_s": settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S,

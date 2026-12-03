@@ -222,6 +222,10 @@ async def test_the_fixed_time_read_goes_out_in_the_specs_every_cycle():
         # no Hugging Face reading: nothing is sent, the backend keeps the figure it has
         ctx, _, _ = make_ctx(DNS_DOWN.replace(line("hf", CAP_BYTES, 1.0, 0), ""))
         assert "state" not in (await ContainerDownloadSpeedCheck().run(ctx)).updates
+    with flags():
+        # a bridge fallback measured another path than a pod's: no figure goes out
+        ctx, _, _ = make_ctx(FAST.replace(RENTALS, ""))
+        assert "state" not in (await ContainerDownloadSpeedCheck().run(ctx)).updates
 
 
 async def test_slow_twice_fails_the_node():

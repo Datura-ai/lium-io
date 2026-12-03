@@ -145,9 +145,11 @@ def flags(
     reachable: bool = True,
     enforced: bool = True,
     sink: str = "",
+    health: bool = True,
 ):
     fake = SimpleNamespace(
         CONTAINER_UPLOAD_SINK=sink,
+        RENTED_THROUGHPUT_HEALTH_ENFORCED=health,
         RENTED_THROUGHPUT_CHECK_ENABLED=True,
         RENTED_THROUGHPUT_INTERVAL_HOURS=3.0,
         RENTED_THROUGHPUT_DISK_MIN_MB_PER_S=50.0,
@@ -1531,6 +1533,15 @@ async def test_only_a_reading_this_check_judges_goes_into_the_fleet_window(answe
         assert bool(mine) is recorded
 
 
+async def test_the_logged_cloudflare_upload_still_goes_into_its_fleet_window():
+    # judged here or not, a measured cf_up reading keeps feeding the shared window the idle check reads
+    with flags():
+        fleet = FleetRedis()
+        ctx, _ = make_ctx(SLOW_NET, redis=fleet)
+        await RentedThroughputCheck()._measure_and_judge(ctx)
+    assert any(json.loads(m)[0] == ctx.miner_hotkey for _, m in fleet.fleet.get("cf_up", []))
+
+
 # One clean reading between failing ones no longer clears a node: a side is SLOW on 2 of its last 3 judged readings
 # within 6 h (no verdict and inconclusive are not judged) and clears only on 2 passes in a row.
 @pytest.mark.parametrize(
@@ -1611,6 +1622,21 @@ async def test_dns_and_packet_loss_fail_the_network_side(extra, verdict, failed)
     assert net == verdict and reading.get("net_failed") == failed
 
 
+@pytest.mark.parametrize("enforced, reachable", [(False, True), (True, False)], ids=["switch-off", "control-fails"])
+async def test_loss_and_dns_only_log_without_their_switch_or_the_validator_control(enforced, reachable):
+    with flags(health=enforced, reachable=reachable):
+        ctx, _ = make_ctx(GOOD + health(ok=0, received=(40, 40)))
+        reading, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
+    assert net == "pass" and "net_failed" not in reading
+    assert reading["health_would_fail"] == ["dns 0 of 3 names resolved", "loss 20%, 20%"]
+
+
+def test_the_pings_finish_before_the_downloads_start():
+    command = throughput_command(False, ["c"])
+    ping_wait = command.index("wait; ", command.index("ping -c 50"))
+    assert ping_wait < min(command.index(url) for _, url in module.ENDPOINTS)
+
+
 async def test_a_confirmed_loss_names_it_in_the_detail():
     lossy = GOOD + health(received=(40, 40))
     with flags() as clock:
@@ -1643,7 +1669,7 @@ async def test_without_a_sink_the_upload_is_only_logged(upload):
         command = throughput_command(False, ["c"])
     assert net == "pass" and "cf_up" in [e["endpoint"] for e in reading["endpoints"]]
     assert " nc " not in command and "sink_up" not in command
-    assert "ping -c 50 -i 0.2 -W 2 one.one.one.one" in command and "dns.google" in command
+    assert "ping -c 50 -i 0.2 -W 2 -w 12 one.one.one.one" in command and "dns.google" in command
 
 
 @pytest.mark.parametrize(
@@ -1663,7 +1689,7 @@ async def test_with_a_sink_its_single_flow_is_the_upload_judged(sink_line, verdi
         command = throughput_command(False, ["c"])
         assert module.command_timeout_seconds() == module.COMMAND_TIMEOUT_SECONDS + module.UPLOAD_SECONDS + 11
     assert net == verdict
-    assert "nc sink.example 9000" in command and "ping -c 50 -i 0.2 -W 2 sink.example" in command
+    assert "nc sink.example 9000" in command and "ping -c 50 -i 0.2 -W 2 -w 12 sink.example" in command
     assert "dns.google" not in command
     assert subprocess.run(["sh", "-n", "-c", command], capture_output=True).returncode == 0
     if verdict == "fail":
