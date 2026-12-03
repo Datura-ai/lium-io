@@ -27,6 +27,8 @@ from pathlib import Path
 
 ETC_DIR = Path("/etc/liumd")
 NONCE_DIR = Path("/var/lib/liumd/nonces")
+
+
 def validator_hotkeys_text(hotkeys: dict[str, str]) -> str:
     return "".join(f"{ss58}\n" for ss58 in hotkeys.values())
 
