@@ -41,7 +41,15 @@ ENDPOINTS: tuple[tuple[str, str], ...] = (
 # What a pod sends: CAP_BYTES posted to Cloudflare's speed-test sink, the target the host-side VerifyX test uses, so
 # the in-pod upload reads against the same reference as the host's. Its outcomes are judged by the fleet comparison.
 UPLOAD_ENDPOINTS: tuple[tuple[str, str], ...] = (("cf_up", "https://speed.cloudflare.com/__up"),)
-_UPLOAD_NAMES = frozenset(name for name, _ in UPLOAD_ENDPOINTS)
+# the rented read's single TCP flow to the configured far sink (rented_throughput), judged as an upload
+SINK_NAME = "sink_up"
+_UPLOAD_NAMES = frozenset(name for name, _ in UPLOAD_ENDPOINTS) | {SINK_NAME}
+# Hugging Face is read for a fixed time: FIXED_STREAMS parallel streams of the pinned file, and the figure is what the
+# container received between FIXED_WARMUP_SECONDS and FIXED_WARMUP_SECONDS + FIXED_SECONDS after they start, so DNS,
+# TLS and slow start fall outside it. PyPI stays one short capped fetch (a renter's pip path).
+FIXED_STREAMS = 4
+FIXED_WARMUP_SECONDS = 2
+FIXED_SECONDS = 10
 CAP_BYTES = 16 * 1024 * 1024
 FETCH_TIMEOUT_SECONDS = 30
 # container start plus both fetches and the upload, each with its timeout's grace
@@ -70,12 +78,26 @@ NODE_SIDE_ERRORS = frozenset({"dns_failed", "unreachable", "timeout", "connectio
 # date has no sub-second format everywhere. Exit 0 always: the marker lines are the answer.
 _DOWNLOAD_PROBES = (
     "up() { cut -d' ' -f1 /proc/uptime; }; "
+    # bytes this container's own interfaces received (rx) and sent (tx): the probe is the only traffic in its netns
+    "rx() { sed 's/:/ /' /proc/net/dev | awk 'NR>2 && $1!=\"lo\"{r+=$2} END{printf \"%.0f\", r}'; }; "
+    "tx() { sed 's/:/ /' /proc/net/dev | awk 'NR>2 && $1!=\"lo\"{t+=$10} END{printf \"%.0f\", t}'; }; "
     "probe() { s=$(up); "
     f"n=$( {{ timeout {FETCH_TIMEOUT_SECONDS} wget -q -O - \"$2\" "
     f"2>/tmp/e; echo $? >/tmp/rc; }} | head -c {CAP_BYTES} | wc -c); e=$(up); "
     f'echo "{MARKER} ep=$1 bytes=$n start=$s end=$e rc=$(cat /tmp/rc 2>/dev/null)"; '
     f"echo \"{MARKER}_err ep=$1 $(head -c {_TAIL_CHARS} /tmp/e | tr '\\n' ' ')\"; }}; "
-    + "; ".join(f"probe {name} {shlex.quote(url)}" for name, url in ENDPOINTS)
+    # shortcut: rx counts IP and TCP headers too (a few % high) and a stream that finishes the file before
+    # the window ends (above ~1.4 Gbps in total) stops counting; fine for a 10 Mbps floor, revisit for a listing figure
+    "fixed() { rm -f /tmp/r[0-9]* /tmp/e[0-9]*; w=; i=0; "
+    f"while [ $i -lt {FIXED_STREAMS} ]; do i=$((i+1)); "
+    f"( timeout {FIXED_WARMUP_SECONDS + FIXED_SECONDS + 1} wget -q -O /dev/null \"$2\" 2>/tmp/e$i; "
+    'echo $? >/tmp/r$i ) & w="$w $!"; done; '
+    f"sleep {FIXED_WARMUP_SECONDS}; a=$(rx); s=$(up); sleep {FIXED_SECONDS}; b=$(rx); e=$(up); n=$((b-a)); "
+    # nothing received in the window: the first stream's exit says why (still running = timed out)
+    "rc=0; [ $n -gt 0 ] || rc=$(cat /tmp/r1 2>/dev/null || echo 124); wait $w; "
+    f'echo "{MARKER} ep=$1 bytes=$n start=$s end=$e rc=$rc"; '
+    f"echo \"{MARKER}_err ep=$1 $(head -c {_TAIL_CHARS} /tmp/e1 2>/dev/null | tr '\\n' ' ')\"; }}; "
+    + "; ".join(f"{'fixed' if name == 'hf' else 'probe'} {name} {shlex.quote(url)}" for name, url in ENDPOINTS)
 )
 _UPLOAD_PROBES = (
     # wget cannot say how much of a body went out, so an upload reads CAP_BYTES on success and nothing otherwise
@@ -142,8 +164,9 @@ def _error_kind(stderr: str) -> str:
     return "other"
 
 
-def parse_download_speed(stdout: str) -> list[EndpointReading]:
-    """One reading per endpoint; an endpoint with no marker line is `no_output`."""
+def parse_download_speed(stdout: str, extra: tuple[str, ...] = ()) -> list[EndpointReading]:
+    """One reading per endpoint (and per `extra` name the caller's script also probes); an endpoint with no marker
+    line is `no_output`."""
     fields: dict[str, dict[str, str]] = {}
     errors: dict[str, str] = {}
     network = None
@@ -157,7 +180,7 @@ def parse_download_speed(stdout: str) -> list[EndpointReading]:
             tokens = dict(t.partition("=")[::2] for t in line[len(MARKER) :].split())
             fields[tokens.get("ep", "")] = tokens
     readings = []
-    for name, _ in ENDPOINTS + UPLOAD_ENDPOINTS:
+    for name in [n for n, _ in ENDPOINTS + UPLOAD_ENDPOINTS] + list(extra):
         reading = fields.get(name)
         detail = errors.get(name, "")[:_TAIL_CHARS] or None
         if reading is None:
@@ -176,7 +199,7 @@ def parse_download_speed(stdout: str) -> list[EndpointReading]:
             # reading whatever wget's exit (head stops a large file at the cap and wget dies of SIGPIPE)
             mbps = got * 8 / max(seconds, 0.01) / 1e6
             readings.append(EndpointReading(name, got, seconds, mbps))
-        elif timed_out and name in _UPLOAD_NAMES:
+        elif timed_out and name in dict(UPLOAD_ENDPOINTS):
             # CAP_BYTES not sent in the time: the upload ran at most this fast, a slow reading, not an error
             upper = CAP_BYTES * 8 / max(seconds, 0.01) / 1e6
             readings.append(EndpointReading(name, 0, seconds, upper, detail="upper bound: the upload did not finish"))

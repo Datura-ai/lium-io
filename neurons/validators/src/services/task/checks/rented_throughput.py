@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import shlex
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -29,11 +30,15 @@ from ..messages import render_message, rented_throughput_remediation
 from ..pipeline import CheckResult, Context
 from ..runner import SSHCommandResult
 from .container_download_speed import (
-    _DOWNLOAD_SCRIPT,
-    _FETCH_SCRIPT,
+    _DOWNLOAD_PROBES,
+    _TAIL_CHARS,
     _TIMEOUT_EXITS,
     _UPLOAD_NAMES,
-    UPLOAD_HTTP_ERROR_READINGS_HELD,
+    _UPLOAD_PROBES,
+    ENDPOINTS,
+    MARKER,
+    SINK_NAME,
+    UPLOAD_ENDPOINTS,
     ContainerDownloadSpeedCheck,
     _is_slow,
     download_speed_command,
@@ -61,12 +66,90 @@ def _with_upload() -> bool:
     return bool(settings.CONTAINER_SPEED_FLEET_RULE_ENFORCED)
 
 
+def _extra_seconds() -> int:
+    return (UPLOAD_SECONDS if _with_upload() else 0) + (SINK_SECONDS + 1 if _sink() else 0)
+
+
 def command_timeout_seconds() -> int:
-    return COMMAND_TIMEOUT_SECONDS + (UPLOAD_SECONDS if _with_upload() else 0)
+    return COMMAND_TIMEOUT_SECONDS + _extra_seconds()
 
 
 def min_task_seconds_left() -> int:
-    return MIN_TASK_SECONDS_LEFT + (UPLOAD_SECONDS if _with_upload() else 0)
+    return MIN_TASK_SECONDS_LEFT + _extra_seconds()
+
+
+# The upload a renter's checkpoints and results make: one TCP flow for SINK_SECONDS to the owned far sink
+# (CONTAINER_UPLOAD_SINK), judged on what the container sent after SINK_WARMUP_SECONDS. A nearby anycast edge cannot show
+# loss on a long path. No sink configured: no upload verdict (the Cloudflare upload is only logged).
+SINK_SECONDS = 10
+SINK_WARMUP_SECONDS = 2
+# Packet loss: PING_COUNT pings to each of two targets (the sink one of them when configured) alongside the downloads;
+# both at or above LOSS_FLOOR fail the network side, one alone or an unreadable one says nothing. DNS: none of the
+# endpoints' names resolving inside the container fails it as "dns" (node-side, outside the fleet rule).
+PING_COUNT = 50
+LOSS_FLOOR = 0.05
+PING_MARKER = "lium_ping"
+DNS_MARKER = "lium_dns"
+_PING_TARGETS = ("one.one.one.one", "dns.google")
+_DNS_NAMES = tuple(url.split("/")[2] for _, url in ENDPOINTS + UPLOAD_ENDPOINTS)
+_HEALTH_NAMES = frozenset({"dns", "loss"})
+
+
+def _sink() -> tuple[str, str] | None:
+    host, sep, port = (settings.CONTAINER_UPLOAD_SINK or "").strip().rpartition(":")
+    return (host, port) if sep and host and port.isdigit() else None
+
+
+def fetch_script() -> str:
+    """The fetch container's script: DNS, the pings in the background, the downloads, the Cloudflare upload (only
+    while the fleet rule is enforced), the sink upload (only with a sink), then the ping summaries."""
+    sink = _sink()
+    targets = (_PING_TARGETS[0], sink[0]) if sink else _PING_TARGETS
+    dns = (
+        f"if command -v getent >/dev/null; then ok=0; for h in {' '.join(_DNS_NAMES)}; do "
+        f'getent hosts $h >/dev/null 2>&1 && ok=$((ok+1)); done; echo "{DNS_MARKER} ok=$ok of={len(_DNS_NAMES)}"; fi; '
+    )
+    pings = "".join(
+        f"ping -c {PING_COUNT} -i 0.2 -W 2 {shlex.quote(h)} >/tmp/p{i} 2>&1 & " for i, h in enumerate(targets, 1)
+    )
+    script = dns + pings + _DOWNLOAD_PROBES + (_UPLOAD_PROBES if _with_upload() else "")
+    if sink:
+        host, port = (shlex.quote(x) for x in sink)
+        script += (
+            f"; sink() {{ ( timeout {SINK_SECONDS + 1} nc {host} {port} </dev/zero >/dev/null 2>/tmp/ue; "
+            "echo $? >/tmp/ur ) & q=$!; "
+            f"sleep {SINK_WARMUP_SECONDS}; a=$(tx); s=$(up); sleep {SINK_SECONDS - SINK_WARMUP_SECONDS}; b=$(tx); "
+            f'e=$(up); wait $q; echo "{MARKER} ep={SINK_NAME} bytes=$((b-a)) start=$s end=$e rc=$(cat /tmp/ur)"; '
+            f"echo \"{MARKER}_err ep={SINK_NAME} $(head -c {_TAIL_CHARS} /tmp/ue | tr '\\n' ' ')\"; }}; sink"
+        )
+    return (
+        script
+        + f"; wait; for i in {' '.join(str(i) for i in range(1, len(targets) + 1))}; do "
+        f"echo \"{PING_MARKER} n=$i $(grep 'packets transmitted' /tmp/p$i 2>/dev/null)\"; done; exit 0"
+    )
+
+
+def parse_network_health(stdout: str) -> tuple[list[str], dict[str, Any]]:
+    """(the health failures as net_failed entries, what was read): DNS when none of the names resolved, loss when
+    every ping target lost at least LOSS_FLOOR."""
+    losses: list[float | None] = []
+    dns: tuple[int, int] | None = None
+    for line in (stdout or "").splitlines():
+        if line.startswith(f"{PING_MARKER} "):
+            m = re.search(r"(\d+) packets transmitted, (\d+) (?:packets )?received", line)
+            losses.append(1 - int(m[2]) / int(m[1]) if m and int(m[1]) else None)
+        elif line.startswith(f"{DNS_MARKER} "):
+            tokens = dict(t.partition("=")[::2] for t in line.split()[1:])
+            try:
+                dns = (int(tokens["ok"]), int(tokens["of"]))
+            except (KeyError, ValueError):
+                dns = None
+    failed = []
+    if dns is not None and dns[1] > 0 and dns[0] == 0:
+        failed.append(f"dns 0 of {dns[1]} names resolved")
+    if len(losses) >= 2 and all(x is not None and x >= LOSS_FLOOR for x in losses):
+        failed.append("loss " + ", ".join(f"{x:.0%}" for x in losses))
+    return failed, {"ping_loss": losses, "dns_resolved": list(dns) if dns else None}
 # due readings skipped for lack of cycle time, in a row, that count as a failed reading (the provider controls how long
 # the earlier checks take, so endless late cycles must not keep the score)
 LATE_SKIPS_BEFORE_VERDICT = 3
@@ -74,9 +157,11 @@ LATE_SKIPS_BEFORE_VERDICT = 3
 SAVE_RESERVE_SECONDS = 5
 RETRY_SECONDS = 30 * 60
 READINGS_BEFORE_VERDICT = 2
-# a failed reading older than this (its retry never ran, e.g. the node was unrented in between) does not count
-# "in a row" with the next one: RETRY_SECONDS plus LATE_SKIPS_BEFORE_VERDICT late cycles fit well inside it
-STREAK_GAP_SECONDS = 3 * RETRY_SECONDS
+# A side is SLOW when READINGS_BEFORE_VERDICT of its last WINDOW_READS judged readings (pass or fail; no verdict and
+# inconclusive are not judged) within WINDOW_SECONDS failed, and stays SLOW until its last two judged readings both
+# pass: one clean reading between failing ones no longer clears a node that keeps failing.
+WINDOW_READS = 3
+WINDOW_SECONDS = 6 * 3600
 BUSY_WINDOW_SECONDS = 2
 DISK_MARKER = "lium_disk"
 SNAP_MARKER = "lium_tp"
@@ -179,7 +264,7 @@ def throughput_command(
     probe = (
         download_speed_command(sysbox, _DISK_SCRIPT)
         + "; snap; "
-        + download_speed_command(sysbox, _FETCH_SCRIPT if _with_upload() else _DOWNLOAD_SCRIPT)
+        + download_speed_command(sysbox, fetch_script())
         + "; snap"
     )
     if not read_pressure:
@@ -380,10 +465,17 @@ def _excuse(side: str, renter_io: bool, maybe_renter_io: bool, unsure: bool) -> 
     return "inconclusive" if maybe_renter_io or unsure else "fail"
 
 
-def _step(failures: int, side: str) -> int:
-    """One streak per side: a side that measures and passes ends its own streak whatever the other side says; no
-    verdict and inconclusive keep it."""
-    return failures + 1 if side == "fail" else (0 if side == "pass" else failures)
+def _window_step(window: list, failures: int, side: str, now: float) -> tuple[list, int]:
+    """One side's judged readings ([at, failed], the last WINDOW_READS) after this one, and its count:
+    READINGS_BEFORE_VERDICT while SLOW, 1 when its latest judged reading failed inside the window (retried after
+    RETRY_SECONDS), else 0. Each side judges its own readings whatever the other side says."""
+    if side in ("fail", "pass"):
+        window = [*window, [now, side == "fail"]][-WINDOW_READS:]
+    recent_fails = sum(1 for at, failed in window if failed and now - at <= WINDOW_SECONDS)
+    cleared = len(window) >= 2 and not window[-1][1] and not window[-2][1]
+    if recent_fails >= READINGS_BEFORE_VERDICT or (failures >= READINGS_BEFORE_VERDICT and not cleared):
+        return window, READINGS_BEFORE_VERDICT
+    return window, int(bool(window) and window[-1][1] and now - window[-1][0] <= WINDOW_SECONDS)
 
 
 def slow_detail(state: _State) -> str:
@@ -393,17 +485,23 @@ def slow_detail(state: _State) -> str:
     parts = []
     if state.net_failures >= READINGS_BEFORE_VERDICT:
         # only what this reading's network verdict confirmed; a later unjudged reading names no endpoint
-        slow = reading.get("net_failed") or []
+        failed = reading.get("net_failed") or []
+        # loss and DNS carry their own figures; the speeds are shown against their minimums
+        health = [entry for entry in failed if entry.split(" ", 1)[0] in _HEALTH_NAMES]
+        slow = [entry for entry in failed if entry not in health]
         # each failed endpoint against its own minimum: an upload is judged by the upload one (lio#2411)
         mins = {"download": reading.get("min_mbps"), "upload": reading.get("min_upload_mbps", reading.get("min_mbps"))}
         kinds = sorted({"upload" if entry.split(" ", 1)[0] in _UPLOAD_NAMES else "download" for entry in slow})
         if not slow or not all(mins[kind] for kind in kinds):
-            parts.append("network")
+            text = "network"
         elif len({mins[kind] for kind in kinds}) == 1:
-            parts.append(f"network: {', '.join(slow)} measured, {mins[kinds[0]]:g} Mbps required")
+            text = f"network: {', '.join(slow)} measured, {mins[kinds[0]]:g} Mbps required"
         else:
             need = ", ".join(f"{mins[kind]:g} Mbps {kind}" for kind in kinds)
-            parts.append(f"network: {', '.join(slow)} measured, {need} required")
+            text = f"network: {', '.join(slow)} measured, {need} required"
+        if health:
+            text += (": " if text == "network" else ", ") + ", ".join(health)
+        parts.append(text)
     if state.disk_failures >= READINGS_BEFORE_VERDICT:
         mb, need = (reading.get("disk") or {}).get("mb_per_s"), reading.get("disk_min_mb_per_s")
         # a standing verdict can carry a later passing, excused or unjudged write; only a write this reading judged
@@ -425,6 +523,9 @@ class _State:
     # DISK_PRESSURE_MAX_DEFERRALS the probe runs regardless, so the sides are measured again
     probe_skips_in_a_row: int = 0
     late_skips: int = 0
+    # each side's last judged readings, [at, failed] (_window_step)
+    net_window: list = field(default_factory=list)
+    disk_window: list = field(default_factory=list)
 
     def next_due_at(self) -> float:
         if self.failures_in_a_row > 0 or self.reading.get("inconclusive"):
@@ -435,15 +536,27 @@ class _State:
     def from_raw(cls, raw: Any) -> _State | None:
         try:
             data = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
+            at = float(data["at"])
+            net_failures = int(data.get("net_failures", 0))
+            disk_failures = int(data.get(_DISK_STREAK_FIELD, data.get("disk_failures", 0)))
+
+            def window(name: str, failures: int) -> list:
+                # a state saved before the window: its streak becomes that many failed readings at its last reading
+                if name not in data:
+                    return [[at, True]] * min(failures, READINGS_BEFORE_VERDICT)
+                return [[float(t), bool(f)] for t, f in data[name]][-WINDOW_READS:]
+
             return cls(
-                at=float(data["at"]),
+                at=at,
                 failures_in_a_row=int(data.get("failures_in_a_row", 0)),
-                net_failures=int(data.get("net_failures", 0)),
-                disk_failures=int(data.get(_DISK_STREAK_FIELD, data.get("disk_failures", 0))),
+                net_failures=net_failures,
+                disk_failures=disk_failures,
                 reading=dict(data.get("reading") or {}),
                 measured=bool(data.get("measured")),
                 probe_skips_in_a_row=int(data.get("probe_skips_in_a_row", 0)),
                 late_skips=int(data.get("late_skips", 0)),
+                net_window=window("net_window", net_failures),
+                disk_window=window("disk_window", disk_failures),
             )
         except (TypeError, ValueError, KeyError, AttributeError):
             return None
@@ -470,9 +583,11 @@ class RentedThroughputCheck:
     cannot be read makes it inconclusive; an unsure measurement stays inconclusive. Incomplete pod counters (a pod stopped, restarted or unreadable) make a
     failing side inconclusive too. Inconclusive = no strike and no pass however many in a row (owner decision: IO that
     cannot be attributed never fails a node), re-probed after RETRY_SECONDS.
-    READINGS_BEFORE_VERDICT failing readings of one side in a row (RETRY_SECONDS apart; a side's lone failure older than
-    STREAK_GAP_SECONDS starts no streak) zero the score
-    (RENTED_THROUGHPUT_SLOW) until that side passes a reading; so do LATE_SKIPS_BEFORE_VERDICT due readings in a row
+    The network side also fails on packet loss to both ping targets (LOSS_FLOOR) or on DNS resolving none of the
+    endpoints' names; with CONTAINER_UPLOAD_SINK set, a single 10 s flow to that sink is the upload judged.
+    READINGS_BEFORE_VERDICT failing readings among a side's last WINDOW_READS judged ones within WINDOW_SECONDS (a retry
+    RETRY_SECONDS after each failing one) zero the score
+    (RENTED_THROUGHPUT_SLOW) until that side passes two readings in a row; so do LATE_SKIPS_BEFORE_VERDICT due readings in a row
     skipped for too little cycle time (RENTED_THROUGHPUT_NOT_RUN), until a reading completes. Non-fatal: the rental keeps running.
 
     DAH-5244: the command also times `sync -f` on the Docker root (host_disk). Under
@@ -532,18 +647,9 @@ class RentedThroughputCheck:
 
         skip_under_pressure = await self._reserve_probe_skip(ctx, key, state)
         reading, net, disk = await self._measure_and_judge(ctx, skip_under_pressure=skip_under_pressure)
-        if reading.pop("upload_refused", False) and net == "none":
-            # DAH-6887: the upload endpoint's HTTP errors hold the network side for a bounded number of readings
-            held = int(state.reading.get("upload_http_errors_in_a_row", 0)) + 1
-            reading["upload_http_errors_in_a_row"] = held
-            if held > UPLOAD_HTTP_ERROR_READINGS_HELD:
-                net = reading["network_verdict"] = "pass"
         reading["inconclusive"] = "inconclusive" in (net, disk)
-        net_failures, disk_failures = state.net_failures, state.disk_failures
-        if now - state.at > STREAK_GAP_SECONDS:
-            # per side, only a strike short of a verdict expires: a standing SLOW stays until a reading passes
-            net_failures, disk_failures = (n if n >= READINGS_BEFORE_VERDICT else 0 for n in (net_failures, disk_failures))
-        net_failures, disk_failures = _step(net_failures, net), _step(disk_failures, disk)
+        net_window, net_failures = _window_step(state.net_window, state.net_failures, net, now)
+        disk_window, disk_failures = _window_step(state.disk_window, state.disk_failures, disk, now)
         failures = max(net_failures, disk_failures)
         state = _State(
             at=now,
@@ -553,6 +659,8 @@ class RentedThroughputCheck:
             reading=reading,
             measured=not {"none", "inconclusive"} & {net, disk},
             probe_skips_in_a_row=state.probe_skips_in_a_row + 1 if "probe_skipped" in reading else 0,
+            net_window=net_window,
+            disk_window=disk_window,
         )
         logger.info(
             _m(
@@ -623,10 +731,14 @@ class RentedThroughputCheck:
             logger.warning(
                 _m("Rented throughput: unsolicited skip marker in the output", extra=get_extra_info(ctx.default_extra))
             )
-        endpoints = parse_download_speed(stdout)
+        endpoints = parse_download_speed(stdout, (SINK_NAME,) if _sink() else ())
         if not _with_upload():
             # the command sent no upload, so its missing line is not a probe that died early
-            endpoints = [r for r in endpoints if r.endpoint not in _UPLOAD_NAMES]
+            endpoints = [r for r in endpoints if r.endpoint not in dict(UPLOAD_ENDPOINTS)]
+        # the Cloudflare upload is a burst to a nearby edge that cannot show loss on a long path: logged, never judged
+        # here; the sink upload is the rented upload verdict
+        judgeable = [r for r in endpoints if r.endpoint not in dict(UPLOAD_ENDPOINTS)]
+        health_failed, health = parse_network_health(stdout)
         disk = parse_disk(stdout)
         net_mbps, disk_busy = parse_busy(stdout)
         during_net, (during_disk, during_iops) = parse_during(stdout)
@@ -659,11 +771,10 @@ class RentedThroughputCheck:
         loaded = net_load(own) or net_load(maybe)
         partial = any(r.error == "no_output" for r in endpoints)  # the probe died before reporting every endpoint
         judged_here = (
-            [] if net_unsure or net_incomplete or partial else [r for r in endpoints if not (loaded and _is_slow(r))]
+            [] if net_unsure or net_incomplete or partial else [r for r in judgeable if not (loaded and _is_slow(r))]
         )
-        judged = await ContainerDownloadSpeedCheck()._judge(ctx, endpoints, fleet=judged_here)
-        upload_refused = False
-        if judged.is_failing:
+        judged = await ContainerDownloadSpeedCheck()._judge(ctx, judgeable, fleet=judged_here)
+        if judged.is_failing or health_failed:
             net = "fail"
         elif partial:
             # the fetch container did not start or died before reporting: nothing measured, no strike
@@ -671,9 +782,6 @@ class RentedThroughputCheck:
         elif judged.has_no_verdict:
             # the validator cannot reach that endpoint either, or it answered with an HTTP error: not the node's doing
             net = "none"
-            upload_refused = not net_unsure and all(
-                r.endpoint in _UPLOAD_NAMES and r.error == "http_error" for r in endpoints if r.mbps is None
-            )
         else:
             net = "none" if net_unsure else "pass"
 
@@ -706,7 +814,7 @@ class RentedThroughputCheck:
             "pod_provenance": [net_provenance, disk_provenance],
             "network_verdict": net,
             "disk_verdict": disk_side,
-            "upload_refused": upload_refused,
+            **health,
             "min_mbps": settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS,
             "min_upload_mbps": settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS,
             "disk_min_mb_per_s": settings.RENTED_THROUGHPUT_DISK_MIN_MB_PER_S,
@@ -716,7 +824,7 @@ class RentedThroughputCheck:
             reading["net_failed"] = [
                 f"{r.endpoint} {r.mbps:.1f} Mbps" if r.mbps is not None else f"{r.endpoint} {r.error}"
                 for r in judged.failed
-            ]
+            ] + health_failed
         if pressure is not None:
             # shadow: what the disk side would be with the gate enforced, next to what it is
             reading["disk_pressure"] = pressure.as_spec()
@@ -819,6 +927,8 @@ class RentedThroughputCheck:
             "measured": state.measured,
             "probe_skips_in_a_row": state.probe_skips_in_a_row,
             "late_skips": state.late_skips,
+            "net_window": state.net_window,
+            "disk_window": state.disk_window,
         }
         try:
             await asyncio.wait_for(

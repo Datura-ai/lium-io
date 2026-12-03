@@ -621,6 +621,7 @@ def test_the_upload_body_has_no_nul_bytes(tmp_path):
     stub = tmp_path / "bin"
     stub.mkdir()
     (stub / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    (stub / "sleep").write_text("#!/bin/sh\nexit 0\n")
     (stub / "wget").write_text(
         '#!/bin/sh\nfor a; do case "$a" in --post-file=*) cp "${a#--post-file=}" "$OUT";; esac; done\nexit 0\n'
     )
@@ -652,3 +653,42 @@ async def test_the_fleet_control_counts_each_other_node_once_by_its_latest_readi
         ctx, _, _ = make_ctx(PYPI_ONLY_SLOW, redis=fleet)
         res = await ContainerDownloadSpeedCheck().run(ctx)
         assert res.event.reason_code == Msg.SLOW_ONCE.reason
+
+
+def _run_download_probes(tmp_path, received: int, wget: str) -> list:
+    """The download probes under sh with stubs: no real sleep or fetch, and the container's received-bytes counter
+    (/proc/net/dev through sed) reads 1000 at the first sample and 1000 + received at the next."""
+    import os
+    import subprocess
+
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    (stub / "sleep").write_text("#!/bin/sh\nexit 0\n")
+    (stub / "wget").write_text(wget)
+    (stub / "sed").write_text(
+        '#!/bin/sh\nn=$(cat "$CNT" 2>/dev/null || echo 0); echo $((n+1)) >"$CNT"\n'
+        'b=1000; [ "$n" = 0 ] || b=$((1000 + RECEIVED))\n'
+        "printf 'Inter-|\\n face |\\n    lo: 5 0 0 0 0 0 0 0 5 0\\n  eth0: %s 0 0 0 0 0 0 0 7 0\\n' \"$b\"\n"
+    )
+    for f in stub.iterdir():
+        f.chmod(0o755)
+    env = {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}", "CNT": str(tmp_path / "cnt"), "RECEIVED": str(received)}
+    out = subprocess.run(["sh", "-c", module._DOWNLOAD_PROBES], env=env, capture_output=True, text=True, timeout=60)
+    return module.parse_download_speed(RENTALS + out.stdout)
+
+
+# Hugging Face is read for a fixed time by 4 streams: the bytes received between the 2 s and 12 s samples, not the
+# whole transfer, so DNS, TLS and slow start stay out of the figure
+def test_the_fixed_time_read_counts_only_the_bytes_between_the_samples(tmp_path):
+    readings = {r.endpoint: r for r in _run_download_probes(tmp_path, 125_000_000, "#!/bin/sh\nexit 0\n")}
+    hf = readings["hf"]
+    assert hf.error is None and hf.bytes == 125_000_000
+    assert module._DOWNLOAD_PROBES.count("wget -q -O /dev/null") == 1 and "while [ $i -lt 4 ]" in module._DOWNLOAD_PROBES
+    assert "sleep 2; a=$(rx); s=$(up); sleep 10; b=$(rx)" in module._DOWNLOAD_PROBES
+
+
+def test_a_fixed_time_read_that_received_nothing_reports_why(tmp_path):
+    wget = "#!/bin/sh\necho \"wget: bad address 'huggingface.co'\" >&2\nexit 1\n"
+    hf = {r.endpoint: r for r in _run_download_probes(tmp_path, 0, wget)}["hf"]
+    assert hf.bytes == 0 and hf.error == "dns_failed"
