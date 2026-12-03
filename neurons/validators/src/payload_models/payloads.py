@@ -288,6 +288,19 @@ class ExternalVolumeInfo(BaseModel):
     region: str | None = None
 
 
+def storage_repository_spec(volume_info: ExternalVolumeInfo, password: str | None) -> dict[str, object]:
+    """The executor's restic repository for this volume; every restic path builds it here, so none drops a field."""
+    return {
+        "bucket": volume_info.name,
+        "access_key_id": volume_info.iam_user_access_key,
+        "secret_access_key": volume_info.iam_user_secret_key,
+        "session_token": volume_info.session_token,
+        "password": password,
+        # the executor's RepositorySpec defaults both to AWS when absent
+        **{key: value for key in ("endpoint", "region") if (value := getattr(volume_info, key, None))},
+    }
+
+
 class BootstrapRestoreSpec(BaseModel):
     restore_log_id: str
     backup_engine: str

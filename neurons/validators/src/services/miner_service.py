@@ -32,6 +32,7 @@ from datura.requests.validator_requests import (
 )
 from fastapi import Depends
 from payload_models.payloads import (
+    storage_repository_spec,
     BackupContainerRequest,
     CancelStorageOperationRequest,
     RestoreContainerRequest,
@@ -169,19 +170,7 @@ def _is_miner_unreachable_error(error: Exception) -> bool:
     return isinstance(error, (asyncio.TimeoutError, aiohttp.ClientConnectionError, NodeHostError))
 
 
-def _storage_repository_spec(
-    volume_info,
-    password: str | None,
-) -> dict[str, object]:
-    return {
-        "bucket": volume_info.name,
-        "access_key_id": volume_info.iam_user_access_key,
-        "secret_access_key": volume_info.iam_user_secret_key,
-        "session_token": volume_info.session_token,
-        "password": password,
-        # the executor's RepositorySpec defaults both to AWS when absent
-        **{key: value for key in ("endpoint", "region") if (value := getattr(volume_info, key, None))},
-    }
+_storage_repository_spec = storage_repository_spec
 
 
 def _missing_executor_failure(

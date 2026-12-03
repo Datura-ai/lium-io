@@ -43,6 +43,7 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from fastapi import Depends
 from payload_models.payloads import (
     PARALLEL_PROFILER_STEP_NAMES,
+    storage_repository_spec,
     AddSshPublicKeyRequest,
     BootstrapRestoreSpec,
     CacheVolume,
@@ -13883,13 +13884,7 @@ class DockerService:
             # of refusing a non-empty target as an online restore would.
             workspace["bootstrap"] = True
 
-        repository: dict[str, object] = {
-            "bucket": restore.backup_volume_info.name,
-            "access_key_id": restore.backup_volume_info.iam_user_access_key,
-            "secret_access_key": restore.backup_volume_info.iam_user_secret_key,
-            "session_token": restore.backup_volume_info.session_token,
-            "password": restore.repository_password,
-        }
+        repository = storage_repository_spec(restore.backup_volume_info, restore.repository_password)
         spec: dict[str, object] = {
             "operation_id": restore.restore_log_id,
             "pod_id": payload.pod_id,
