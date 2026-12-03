@@ -471,7 +471,6 @@ async def wave_create_task(run, redis, *, open_batch="batch-1", service=None, ha
     with (
         patch("services.task.service.InteractiveShellService", _Shell),
         patch("services.task.service.PipelineFactory.takes_fast_path", return_value=False),
-        patch("services.task.service.run_liumd_shadow", AsyncMock()),
         patch("services.task.service.settings.DRY_RUN", False),
         patch("services.task.service.ResultHandler", handler) if handler else nullcontext(),
     ):
