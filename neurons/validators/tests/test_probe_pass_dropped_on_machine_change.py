@@ -109,7 +109,16 @@ class _Validation:
             stdout="UUID: test-uuid-123",
             stderr="",
             error_message="",
-            all_cards_card_refused=self.card_refused,
+            all_cards=AllCardsProbe(
+                passed=not self.card_refused,
+                failure_reason="card 1: no_answer" if self.card_refused else "",
+                elapsed_seconds=1.0,
+                over_wall_clock=False,
+                per_card=[
+                    {"card_index": 0, "ok": True, "reason": ""},
+                    {"card_index": 1, "ok": not self.card_refused, "reason": "no_answer" if self.card_refused else ""},
+                ],
+            ),
         )
 
 
