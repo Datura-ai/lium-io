@@ -128,23 +128,13 @@ def test_the_rental_egress_apply_is_reached_through_the_miner_middleware(validat
         assert (answer.status_code, answer.json()["detail"]) == (401, "Signed request already used")
     assert applied == [1]
 
+    # a new signed call is applied; its replays are refused and run nothing
     fresh = _bound(validator, RENTAL_EGRESS_APPLY_PURPOSE, OWN, now, RentalEgressApplyPayload).bound_signature
-    admit = rental_egress_service.admit_requested_apply
-    monkeypatch.setattr(rental_egress_service, "admit_requested_apply", lambda: False)
-    busy = client.post(RENTAL_EGRESS_APPLY_PATH, json={**wire, "bound_signature": fresh})
-    assert busy.status_code == 503  # busy: nothing more queued
-    assert applied == [1]
-
-    # stand check: a call turned away busy keeps its signature unspent, so the same call is taken once capacity frees
-    monkeypatch.setattr(rental_egress_service, "admit_requested_apply", admit)
     resent = client.post(RENTAL_EGRESS_APPLY_PATH, json={**wire, "bound_signature": fresh})
     assert (resent.status_code, applied) == (200, [1, 1])
-    # and a refused replay frees the slot it was admitted to: both slots still take a new call
-    for _ in range(3):
-        client.post(RENTAL_EGRESS_APPLY_PATH, json={**wire, "bound_signature": fresh})
-    assert rental_egress_service.admit_requested_apply() and rental_egress_service.admit_requested_apply()
-    rental_egress_service.release_requested_apply()
-    rental_egress_service.release_requested_apply()
+    for _ in range(2):
+        assert client.post(RENTAL_EGRESS_APPLY_PATH, json={**wire, "bound_signature": fresh}).status_code == 401
+    assert applied == [1, 1]
 
 
 def test_a_spent_signature_stays_spent_through_the_last_second_it_is_fresh(validator, monkeypatch):

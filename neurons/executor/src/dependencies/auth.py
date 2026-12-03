@@ -155,8 +155,7 @@ async def verify_rental_egress_apply_signature(payload: RentalEgressApplyPayload
 
 
 def spend_rental_egress_apply_signature(payload: RentalEgressApplyPayload) -> None:
-    """Each signed call is accepted once, as /verify's nonce. The route spends it only once admitted, so a call
-    turned away busy can be sent again."""
+    """Each signed call is accepted once, as /verify's nonce."""
     spent = bytes.fromhex(payload.bound_signature.removeprefix("0x")).hex()
     # held through the last whole second require_fresh_timestamp still accepts (claim drops it at expires_at)
     expires_at = payload.timestamp + settings.CONTAINER_SIGNATURE_MAX_AGE_SECONDS + 1

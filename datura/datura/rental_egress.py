@@ -148,11 +148,16 @@ def legacy_bridge_inventory(result) -> list[str]:
     """Host interfaces of the legacy pods' bridge networks from ``docker network inspect`` ("<id> <driver> <bridge-name
     option>" per line). Other drivers have no bridge to match; a network Docker says is gone is absent; any other
     failure is unknown."""
+    return list(dict.fromkeys(bridges_by_network(result).values()))
+
+
+def bridges_by_network(result) -> dict[str, str]:
+    """``legacy_bridge_inventory``'s bridges by network ID."""
     if result.exit_status != 0:
         lines = [line for line in (result.stderr or "").splitlines() if line.strip()]
         if not lines or not all(_ABSENT_NETWORK.search(line) for line in lines):
             raise InventoryUnknown(error_of(result) or "legacy network inspect failed")
-    bridges: list[str] = []
+    bridges: dict[str, str] = {}
     for line in (result.stdout or "").splitlines():
         parts = line.split()
         if not parts:
@@ -160,18 +165,9 @@ def legacy_bridge_inventory(result) -> list[str]:
         if len(parts) < 2 or not _NETWORK_ID.fullmatch(parts[0]):
             raise InventoryUnknown(f"unreadable network inspect: {line.strip()[:100]}")
         if parts[1] == "bridge":
-            bridge = rental_bridge(" ".join(parts[:1] + parts[2:]))
-            if bridge not in bridges:
-                bridges.append(bridge)
+            bridges[parts[0]] = rental_bridge(" ".join(parts[:1] + parts[2:]))
     return bridges
 _NETWORK_ID = re.compile(r"[0-9a-f]{12,64}")
-
-
-def bridge_network_ids(result) -> set[str]:
-    """IDs of the bridge networks in the ``docker network inspect`` output ``legacy_bridge_inventory`` read."""
-    return {
-        parts[0] for parts in (line.split() for line in (result.stdout or "").splitlines()) if parts[1:2] == ["bridge"]
-    }
 
 
 def rental_bridge(inspect_stdout: str) -> str | None:
@@ -254,7 +250,9 @@ _NEED_DOCKER_USER = (
     f'echo "{NO_DOCKER_USER}" >&2; exit 3; }}'
 )
 # Targets a DOCKER-USER rule ahead of our jump may have without letting link-local traffic past it.
-_NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG")
+_NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG", "MARK", "CONNMARK")
+# targets that set the mark a rule ahead may match
+_SETS_MARK = ("MARK", "CONNMARK", "TPROXY")
 # The chain in force: the first of our two that DOCKER-USER jumps to unconditionally, whatever is ahead of it. The swap
 # keeps that jump until the other chain is ready; the read decides, per bridge, whether a rule ahead lets traffic past.
 _ACTIVE_CHAIN = (
@@ -287,6 +285,11 @@ _AHEAD_CHAINS = (
 _CHAIN_MARK = "# chain in force"
 # between the FORWARD listing and the DOCKER-USER one
 _FORWARD_MARK = "# docker-user listing"
+# ahead of the FORWARD listing: the host's routes, then its raw and mangle rules, each "# unread" when not read
+_ROUTES_MARK = "# routes"
+_MARKS_MARK = "# marks"
+_HOST_MARK = "# forward listing"
+_UNREAD = "# unread"
 PROTOCOLS = ("tcp", "udp")
 
 
@@ -553,6 +556,11 @@ def link_local_read_script() -> str:
             # and the FORWARD rules ahead of the jump are judged as those ahead of ours in DOCKER-USER
             'FWD=$($IPT -S FORWARD) || { echo "FORWARD not readable" >&2; exit 4; }',
             "printf '%s\\n' \"$FWD\" | grep -qx -- '-A FORWARD -j DOCKER-USER' || exit 0",
+            # what a rule ahead is judged by: where the host routes link-local (an -o match), and the rules that can
+            # set a mark (a --mark match); either one unread counts as matching anything
+            f"echo '{_ROUTES_MARK}'; $HOST_NS ip -4 route show table all 2>/dev/null || echo '{_UNREAD}'",
+            f"echo '{_MARKS_MARK}'; {{ $IPT -t raw -S && $IPT -t mangle -S; }} 2>/dev/null || echo '{_UNREAD}'",
+            f"echo '{_HOST_MARK}'",
             "printf '%s\\n' \"$FWD\"",
             _AHEAD_CHAINS,
             f"echo '{_FORWARD_MARK}'",
@@ -589,23 +597,41 @@ def _target(tokens: list[str]) -> str | None:
     return None
 
 
-def _lets_through_from(
-    tokens: list[str], bridge: str, chains: dict[str, list[list[str]]] | None = None, seen: frozenset[str] = frozenset()
-) -> bool:
-    """Whether a DOCKER-USER rule ahead of our jump can let past it traffic our drops for ``bridge`` would drop: any
-    rule that jumps elsewhere, unless one of its conditions keeps it off that traffic: another in-interface (``-i``,
-    ``+`` a prefix as iptables reads it), DNS only (``--dport 53``, which the drops leave through anyway) or a
-    destination outside link-local, or only RELATED/ESTABLISHED connection states. A ``-j`` to a chain of ``chains``
-    (rules by chain) comes back to the next rule on that chain's RETURN or end, so it lets through only what a rule of
-    that chain does; a ``-g`` never comes back, so it counts as letting through."""
-    target = _target(tokens)
-    if target in (None, *_NOT_LETTING_THROUGH):
+def _iface_is(value: str, name: str) -> bool:
+    """Whether an ``-i``/``-o`` value names interface ``name`` (``+`` a prefix, as iptables reads it)."""
+    return name.startswith(value[:-1]) if value.endswith("+") else name == value
+
+
+def _mark_needed(value: str) -> bool:
+    """Whether a ``--mark value[/mask]`` match needs a mark set: an unmarked packet never matches it."""
+    mark, _, mask = value.partition("/")
+    try:
+        return (int(mark, 0) & int(mask or "0xffffffff", 0)) != 0
+    except ValueError:
         return False
+
+
+# drops are tcp and udp only; iptables -S prints a protocol by name
+_DROPPED_PROTOCOLS = ("tcp", "udp", "6", "17", "all", "0")
+
+
+def _matches(tokens: list[str], bridge: str, out_devs: frozenset[str] | None = None, marked: bool = True) -> bool:
+    """Whether a rule's conditions can match traffic our drops for ``bridge`` drop (tcp or udp in from ``bridge`` to
+    link-local, other than DNS). Each of these keeps it off that traffic: another in-interface; an out-interface no
+    route to link-local leaves by (``out_devs``; None: any); a protocol other than tcp or udp; DNS only; a destination
+    outside link-local; only RELATED/ESTABLISHED states; or a mark when no rule that can match this traffic sets one
+    (``marked``): a packet from a rental's namespace arrives unmarked, as the veth crossing clears it."""
     for i, token in enumerate(tokens[:-1]):
         if i > 0 and tokens[i - 1] == "!":
             continue
         value = tokens[i + 1]
-        if token == "-i" and not (bridge.startswith(value[:-1]) if value.endswith("+") else bridge == value):
+        if token == "-i" and not _iface_is(value, bridge):
+            return False
+        if token == "-o" and out_devs is not None and not any(_iface_is(value, dev) for dev in out_devs):
+            return False
+        if token == "-p" and value not in _DROPPED_PROTOCOLS:
+            return False
+        if token == "--mark" and not marked and _mark_needed(value):
             return False
         if token == "--dport" and value == "53":
             return False
@@ -619,12 +645,63 @@ def _lets_through_from(
                     return False
             except (TypeError, ValueError):  # an IPv6 or unparsable address: taken as able to match
                 pass
+    return True
+
+
+def _lets_through_from(
+    tokens: list[str],
+    bridge: str,
+    chains: dict[str, list[list[str]]] | None = None,
+    seen: frozenset[str] = frozenset(),
+    out_devs: frozenset[str] | None = None,
+    marked: bool = True,
+) -> bool:
+    """Whether a DOCKER-USER rule ahead of our jump can let past it traffic our drops for ``bridge`` would drop: any
+    rule that jumps elsewhere, unless its conditions keep it off that traffic (``_matches``). A ``-j`` to a chain of
+    ``chains`` (rules by chain) comes back to the next rule on that chain's RETURN or end, so it lets through only what
+    a rule of that chain does; a ``-g`` never comes back, so it counts as letting through."""
+    target = _target(tokens)
+    if target in (None, *_NOT_LETTING_THROUGH) or not _matches(tokens, bridge, out_devs, marked):
+        return False
     if chains and target in chains and target not in _VERDICTS and "-j" in tokens and target not in seen:
         return any(
-            _target(rule) != "RETURN" and _lets_through_from(rule, bridge, chains, seen | {target})
+            _target(rule) != "RETURN" and _lets_through_from(rule, bridge, chains, seen | {target}, out_devs, marked)
             for rule in chains[target]
         )
     return True
+
+
+_ROUTE_TYPES = ("unicast", "local", "broadcast", "multicast", "throw", "unreachable", "prohibit", "blackhole", "nat", "anycast")
+
+
+def _route_devs(routes: str) -> frozenset[str]:
+    """Interfaces a route to any of link-local leaves by (``ip -4 route show table all``), default routes included."""
+    devs, covers = set(), False
+    for line in routes.splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        if not line[0].isspace() and tokens[0] != "nexthop":  # a multipath route's next hops are lines of their own
+            dst = tokens[1] if tokens[0] in _ROUTE_TYPES and len(tokens) > 1 else tokens[0]
+            try:
+                covers = dst == "default" or ipaddress.ip_network(dst, strict=False).overlaps(
+                    ipaddress.ip_network(LINK_LOCAL_CIDR)
+                )
+            except ValueError:
+                covers = True  # unparsable: taken as covering
+        if covers and "dev" in tokens[:-1]:
+            devs.add(tokens[tokens.index("dev") + 1])
+    return frozenset(devs)
+
+
+def _host_view(host: str) -> tuple[frozenset[str] | None, list[list[str]] | None]:
+    """(interfaces a route to link-local leaves by, the raw and mangle rules) from the read's host section; None for
+    either one not read."""
+    routes, _, marks = host.partition(_MARKS_MARK)
+    routes = routes.partition(_ROUTES_MARK)[2]
+    out_devs = None if not host or _UNREAD in routes else _route_devs(routes)
+    rules = None if not host or _UNREAD in marks else [line.split()[2:] for line in marks.splitlines() if line.startswith("-A ")]
+    return out_devs, rules
 
 
 def _ahead_of(listing: str, chain: str, targets, ahead: list[list[str]]) -> bool:
@@ -646,9 +723,14 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
     let traffic through is counted either: an ACCEPT or RETURN ahead of a drop lets the traffic past it. With the read's
     DOCKER-USER listing ahead of the chain's, a bridge whose traffic a rule ahead of our jump can let through is
     missing too; with the FORWARD listing ahead of both, so is one a FORWARD rule ahead of the DOCKER-USER jump can let
-    through, and every bridge when FORWARD has no such jump."""
+    through, and every bridge when FORWARD has no such jump. With the host's routes and raw/mangle rules ahead of all
+    three, a rule ahead is judged by where link-local is routed and by which marks this traffic can carry."""
     ahead: list[list[str]] = []
-    forward, mark, rest = (read_stdout or "").partition(_FORWARD_MARK)
+    host, mark, rest = (read_stdout or "").partition(_HOST_MARK)
+    if not mark:
+        host, rest = "", host
+    out_devs, mark_rules = _host_view(host)
+    forward, mark, rest = rest.partition(_FORWARD_MARK)
     if not mark:
         forward, rest = "", forward
     elif not _ahead_of(forward, "FORWARD", ("DOCKER-USER",), ahead):
@@ -673,20 +755,32 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
             chunks = _chunks(tokens[2:])
             if chunks is not None:
                 present.add(chunks)
+    # every rule that may set a mark before the filter rules ahead: the raw and mangle ones, and the filter ones listed
+    setters = None if mark_rules is None else mark_rules + ahead + [rule for rules in chains.values() for rule in rules]
+
+    def marked(bridge: str) -> bool:
+        return setters is None or any(
+            _target(rule) in _SETS_MARK and _matches(rule, bridge, out_devs) for rule in setters
+        )
+
     return [
         bridge
         for bridge in bridges
         if any(_chunks(drop_rule(bridge, proto).split()) not in present for proto in PROTOCOLS)
-        or any(_lets_through_from(rule, bridge, chains) for rule in ahead)
+        or any(_lets_through_from(rule, bridge, chains, out_devs=out_devs, marked=marked(bridge)) for rule in ahead)
     ]
 
 
-async def inventory(run: Runner, required_network_id: str | None = None) -> tuple[str | None, list[str], bool]:
-    """(rental bridge, the other rental bridges, whether ``required_network_id`` resolved to none of them) as Docker
-    shows them host-wide; InventoryUnknown when it cannot say. The others are every pod's own bridge (labelled
-    ``POD_NETWORK_LABEL=pod``, its pod started or not), those of running pods on any other network, and the required
-    one whatever its labels. Every command ``exec``s Docker, so a timeout's kill reaches the CLI itself and no stalled
-    child holds the output."""
+async def inventory(
+    run: Runner, required_network_id: str | None = None
+) -> tuple[str | None, list[str], bool, list[str]]:
+    """(rental bridge, the other rental bridges, whether ``required_network_id`` resolved to none of them, the bridges
+    a read judges) as Docker shows them host-wide; InventoryUnknown when it cannot say. The others are every pod's own
+    bridge (labelled ``POD_NETWORK_LABEL=pod``, its pod started or not), those of running pods on any other network,
+    and the required one whatever its labels. The judged ones are the rental bridge, those of running rentals and the
+    required one: a pod bridge no rental runs on carries no traffic, and its pod's start reads it back first, so a
+    concurrent create's new bridge whose apply has not run yet is never another create's miss. Every command
+    ``exec``s Docker, so a timeout's kill reaches the CLI itself and no stalled child holds the output."""
     bridge = network_inventory(
         await run(
             f"exec /usr/bin/docker network inspect {RENTAL_NETWORK_NAME} "
@@ -708,6 +802,7 @@ async def inventory(run: Runner, required_network_id: str | None = None) -> tupl
         ):
             if network_id not in network_ids:
                 network_ids.append(network_id)
+    judged_ids = network_ids + ([required_network_id] if required_network_id else [])
     # every pod's own bridge, its pod stopped or not started yet, so a start never runs on an unguarded bridge
     labelled = await run(f"exec /usr/bin/docker network ls -q --no-trunc --filter label={POD_NETWORK_LABEL}=pod")
     if labelled.exit_status != 0:
@@ -716,6 +811,7 @@ async def inventory(run: Runner, required_network_id: str | None = None) -> tupl
     if required_network_id and required_network_id not in network_ids:
         network_ids.append(required_network_id)
     legacy: list[str] = []
+    judged = [bridge] if bridge else []
     required_missing = bool(required_network_id)
     if network_ids:
         nets = await run(
@@ -723,9 +819,11 @@ async def inventory(run: Runner, required_network_id: str | None = None) -> tupl
             f"-f '{{{{.Id}}}} {{{{.Driver}}}} {{{{index .Options \"{BRIDGE_NAME_OPTION}\"}}}}' "
             f"{' '.join(network_ids)}"
         )
-        legacy = legacy_bridge_inventory(nets)
-        required_missing = bool(required_network_id) and required_network_id not in bridge_network_ids(nets)
-    return bridge, legacy, required_missing
+        by_id = bridges_by_network(nets)
+        legacy = list(dict.fromkeys(by_id.values()))
+        required_missing = bool(required_network_id) and required_network_id not in by_id
+        judged = list(dict.fromkeys(judged + [by_id[nid] for nid in judged_ids if nid in by_id]))
+    return bridge, legacy, required_missing, judged
 
 
 async def host_generation(run: Runner) -> str:
@@ -751,7 +849,7 @@ async def apply_rules(
     tries = 0
     while True:
         generation = await host_generation(run)
-        bridge, legacy, required_missing = await inventory(run, required_network_id)
+        bridge, legacy, required_missing, _ = await inventory(run, required_network_id)
         guarded = None if bridge is None and not legacy else {"bridge": bridge, "legacy_bridges": legacy}
         # rules from a rental that has since ended must not outlive it (Docker reuses its address)
         script = link_local_cleanup_script() if guarded is None else link_local_drop_script(bridge, legacy)
@@ -788,15 +886,18 @@ async def verify_rules(
 ) -> tuple[dict | None, str | None]:
     """Read the rules back without changing anything: ({bridge, legacy_bridges, missing}, None) once read, (None, None)
     when there is nothing to guard, (None, error) when the rules could not be read (no DOCKER-USER chain included).
-    ``bridges`` names the bridges to read and skips the inventory. ``required_network_id`` (a pod's own bridge, read
-    back before its start) is inventoried whatever its labels, and is an error when it resolves to no bridge."""
+    ``bridges`` names the bridges to read and skips the inventory; else the inventory's judged ones are read (the
+    rental bridge, running rentals' and the required one). ``required_network_id`` (a pod's own bridge, read back
+    before its start) is inventoried whatever its labels, and is an error when it resolves to no bridge."""
     if bridges is None:
-        bridge, legacy, required_missing = await inventory(run, required_network_id)
+        bridge, legacy, required_missing, bridges = await inventory(run, required_network_id)
         if required_missing:
             return None, f"the pod's bridge {required_network_id[:12]} is not a rental bridge on the host"
         if bridge is None and not legacy:
             return None, None
-        bridges = list(dict.fromkeys(([bridge] if bridge else []) + legacy))
+        if not bridges:
+            # only bridges no rental runs on: nothing carries traffic, and each start reads its own back
+            return {"bridge": bridge, "legacy_bridges": legacy, "missing": [], "boot": []}, None
     else:
         bridge, legacy = bridges[0], bridges[1:]
     # under the host lock, as every apply: a read between a swap's jump change and its flush would see an emptied chain

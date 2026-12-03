@@ -1447,9 +1447,13 @@ class RentalEgressGuardMessages:
         # an availability error: no new rental is placed on the node, a running rental is kept
         category=AVAILABILITY_CATEGORY,
         impact="Not rentable until the executor's rental network rules are back (a running rental is kept)",
-        remediation="The executor applies these rules at start and whenever a rental starts. Restart the executor "
-        "container (docker compose up -d in ~/compute-subnet/neurons/executor) and check its log for "
-        "'rental egress'; the node is listed again on the next check that reads them.",
+        remediation="The executor puts these rules back itself: when it starts, whenever a rental network or rental "
+        "container starts, and every 10 minutes (30 seconds after a failed try). Restarting the executor container "
+        "(docker restart with its name from docker ps) applies them at once. Its log says RENTAL_EGRESS_APPLIED when "
+        "they went in and RENTAL_EGRESS_NOT_APPLIED with the reason when they did not; the node is listed again on "
+        "the next check that finds them. Write to support with that log line if the log shows "
+        "RENTAL_EGRESS_NOT_APPLIED, or if this error stays for more than 30 minutes while it shows "
+        "RENTAL_EGRESS_APPLIED (then a host firewall rule ahead of Docker's own likely lets rental traffic past them).",
     )
 
 

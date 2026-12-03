@@ -1188,6 +1188,105 @@ def test_a_jump_ahead_of_ours_into_a_host_chain_counts_by_what_that_chain_does(j
     assert rental_egress.missing_rules(read, [bridge]) == missing
 
 
+_BR = "br-0123456789ab"
+# the host's routes: the uplink is the default route, libvirt's and Tailscale's networks are their own
+_ROUTES = (
+    "default via 192.0.2.1 dev eth0 proto dhcp src 192.0.2.10 metric 100\n"
+    "198.51.100.0/24 dev virbr0 proto kernel scope link src 198.51.100.1\n"
+    "203.0.113.0/24 dev tailscale0 table 52\n"
+    "local 192.0.2.10 dev eth0 table local proto kernel scope host src 192.0.2.10\n"
+)
+# FORWARD rules ahead of the DOCKER-USER jump, and the chains they jump to, as each tool installs them
+_LAYOUTS = {
+    "tailscale": (
+        ["-j ts-forward"],
+        {
+            "ts-forward": [
+                "-i tailscale0 -j MARK --set-xmark 0x40000/0xff0000",
+                "-m mark --mark 0x40000/0xff0000 -j ACCEPT",
+                "-s 203.0.113.0/24 -o tailscale0 -j DROP",
+                "-o tailscale0 -j ACCEPT",
+            ]
+        },
+    ),
+    "ufw": (
+        ["-j ufw-before-logging-forward", "-j ufw-before-forward"],
+        {
+            "ufw-before-logging-forward": [],
+            "ufw-before-forward": [
+                "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+                "-p icmp -m icmp --icmp-type 3 -j ACCEPT",
+                "-p icmp -m icmp --icmp-type 11 -j ACCEPT",
+                "-p icmp -m icmp --icmp-type 12 -j ACCEPT",
+                "-p icmp -m icmp --icmp-type 8 -j ACCEPT",
+                "-j ufw-user-forward",
+            ],
+            "ufw-user-forward": [],
+        },
+    ),
+    "libvirt": (
+        [
+            "-d 198.51.100.0/24 -o virbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            "-s 198.51.100.0/24 -i virbr0 -j ACCEPT",
+            "-i virbr0 -o virbr0 -j ACCEPT",
+            "-o virbr0 -j ACCEPT",
+        ],
+        {},
+    ),
+    # controls: a rule ahead that genuinely passes rental traffic to link-local
+    "ufw-route-allow": (["-j ufw-before-forward"], {"ufw-before-forward": ["-j ufw-user-forward"], "ufw-user-forward": ["-j ACCEPT"]}),
+    "uplink-accept": (["-o eth0 -j ACCEPT"], {}),
+}
+
+
+def _layout_read(layout: str, routes: str, marks: str) -> str:
+    """The read as the host prints it: routes, raw and mangle rules, FORWARD and its chains, DOCKER-USER, ours."""
+    forward, chains = _LAYOUTS[layout]
+    return (
+        f"{rental_egress._ROUTES_MARK}\n{routes}{rental_egress._MARKS_MARK}\n{marks}{rental_egress._HOST_MARK}\n"
+        "-P FORWARD ACCEPT\n"
+        + "".join(f"-A FORWARD {rule}\n" for rule in forward)
+        + "-A FORWARD -j DOCKER-USER\n"
+        + "".join(f"-N {name}\n" + "".join(f"-A {name} {rule}\n" for rule in rules) for name, rules in chains.items())
+        + f"{rental_egress._FORWARD_MARK}\n-N DOCKER-USER\n-A DOCKER-USER -j {CHAINS[0]}\n{rental_egress._CHAIN_MARK}\n"
+        + _listed(CHAINS[0], _BR)
+    )
+
+
+@pytest.mark.parametrize(
+    ("layout", "routes", "marks", "missing"),
+    [
+        ("tailscale", _ROUTES, "", []),
+        ("ufw", _ROUTES, "", []),
+        ("libvirt", _ROUTES, "", []),
+        # controls: each rule ahead counts once it can pass this traffic
+        ("tailscale", _ROUTES + "default dev tailscale0 table 52\n", "", [_BR]),  # an exit node routes link-local there
+        ("tailscale", _ROUTES, "-A PREROUTING -j MARK --set-xmark 0x40000/0xff0000\n", [_BR]),  # every packet marked
+        ("libvirt", f"{rental_egress._UNREAD}\n", "", [_BR]),  # routes unread: an out-interface can be any
+        ("tailscale", _ROUTES, f"{rental_egress._UNREAD}\n", [_BR]),  # marks unread: a mark can be any
+        ("ufw-route-allow", _ROUTES, "", [_BR]),
+        ("uplink-accept", _ROUTES, "", [_BR]),
+    ],
+    ids=[
+        "tailscale",
+        "ufw",
+        "libvirt",
+        "tailscale-exit-node",
+        "mangle-marks-all",
+        "routes-unread",
+        "marks-unread",
+        "ufw-route-allow",
+        "uplink-accept",
+    ],
+)
+def test_common_host_firewalls_ahead_of_the_docker_user_jump_count_only_what_reaches_link_local(
+    layout, routes, marks, missing
+):
+    # PR review on lio#2544: Tailscale, ufw and libvirt put rules ahead of the jump that never pass rental traffic to
+    # link-local (another out-interface, icmp only, a mark only their own traffic carries); a rule that can still does
+    assert rental_egress.missing_rules(_layout_read(layout, routes, marks), [_BR]) == missing
+
+
 def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
     """The two scripts share one source: whatever the apply leaves in force, the read reports as present; a
     DOCKER-USER rule ahead of our jump that lets traffic through takes it out of force until the next apply."""
@@ -1448,21 +1547,31 @@ def _executor(events, capable):
     return Client
 
 
+_RUNNING_POD = "pod_12345678-1234-1234-1234-123456789abc"
+# a concurrent create's own bridge, made before its apply ran: labelled, no rental on it yet, no rules
+FRESH_NET_ID = "00112233445566778899aabbccddeeff" * 2
+
+
 def _reads(events, answer):
-    """The read's own SSH connection on a host with the template and one pod's own bridge: True rules present on both,
-    False the pod's bridge missing, None unreadable, "stalled" a rules read that never answers, "unopened" a dial
-    that never answers."""
+    """The read's own SSH connection on a host with the template and one running pod's own bridge: True rules present
+    on both, False the pod's bridge missing, None unreadable, "stalled" a rules read that never answers, "unopened" a
+    dial that never answers, "fresh" both present and another create's new bridge with none yet."""
+    fresh = answer == "fresh"
 
     class Connection:
         async def run(self, command):
             if "network ls" in command:  # one pod's own bridge
-                return SimpleNamespace(exit_status=0, stdout=f"{LEGACY_NET_ID}\n", stderr="")
+                ids = [LEGACY_NET_ID] + ([FRESH_NET_ID] if fresh else [])
+                return SimpleNamespace(exit_status=0, stdout="".join(f"{i}\n" for i in ids), stderr="")
             if "network inspect" in command and ".Driver" in command:
-                return SimpleNamespace(exit_status=0, stdout=f"{LEGACY_NET_ID} bridge <no value>\n", stderr="")
+                ids = [LEGACY_NET_ID] + ([FRESH_NET_ID] if fresh else [])
+                return SimpleNamespace(exit_status=0, stdout="".join(f"{i} bridge <no value>\n" for i in ids), stderr="")
             if "network inspect" in command:
                 return SimpleNamespace(exit_status=0, stdout=f"{NET_ID} <no value>", stderr="")
+            if ".State.Running" in command:  # the pod runs on its own bridge
+                return SimpleNamespace(exit_status=0, stdout=f"{LEGACY_NET_ID} ", stderr="")
             if "docker ps" in command:
-                return SimpleNamespace(exit_status=0, stdout="", stderr="")
+                return SimpleNamespace(exit_status=0, stdout=f"{_RUNNING_POD}\n", stderr="")
             if "boot restore not installed" in command and answer is not None and answer != "stalled":
                 # the boot copy is in place, except on "no-boot": live rules present, the boot copy not loaded
                 line = "boot restore not installed: docker.service drop-in not loaded\n" if answer == "no-boot" else ""
@@ -1500,6 +1609,8 @@ def _reads(events, answer):
         (True, "unopened", False, ["apply"]),  # a dial that never answers: bounded, proceeds
         (False, False, False, []),  # an older executor: the guard writes them, as before, with no wait
         (True, "no-boot", True, ["apply", "read"]),  # PR review: live rules, boot copy not in place: refused here too
+        # PR review on lio#2544: another create's new bridge, whose apply has not run yet, is that create's to read
+        (True, "fresh", False, ["apply", "read"]),
     ],
     ids=[
         "written-then-present",
@@ -1509,6 +1620,7 @@ def _reads(events, answer):
         "unopened-channel",
         "older-executor",
         "boot-copy-missing",
+        "concurrent-create-bridge",
     ],
 )
 async def test_a_rental_container_never_starts_before_a_capable_executor_has_written_its_rules(
@@ -1534,6 +1646,17 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
         assert events[0] == ("apply", "miner-hk")
     if "read" in [e[0] for e in events]:
         assert events[1] == ("read", True)  # read under the host lock
+
+
+@pytest.mark.asyncio
+async def test_a_pre_start_read_back_judges_its_own_bridge_never_another_creates_new_one():
+    # PR review on lio#2544: create B made its bridge and its apply has not run yet. Create A's read-back before its
+    # start passes on A's own bridge; B's own read-back still refuses B until its bridge has its rules
+    async with _reads([], "fresh")() as conn:
+        found, error = await rental_egress.verify_rules(conn.run, required_network_id=LEGACY_NET_ID)
+        assert error is None and found["missing"] == []
+        found, error = await rental_egress.verify_rules(conn.run, required_network_id=FRESH_NET_ID)
+        assert error is None and found["missing"] == [f"br-{FRESH_NET_ID[:12]}"]
 
 
 @pytest.mark.asyncio

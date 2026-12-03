@@ -51,25 +51,31 @@ def apply_once() -> bool:
         return _apply_once()
 
 
-# Requested applies: one runs and one waits; any more answer busy, so callers never pile up waiting threads.
-_REQUESTED_APPLY_SLOTS = threading.BoundedSemaphore(2)
+# Requested applies: at most one runs and one waits. Every request arriving meanwhile shares the waiting one, which
+# starts (and reads the host) after all of them, so each answer covers the network its caller made before asking, and
+# no request is turned away or holds a thread of its own.
+_running_apply: asyncio.Task | None = None
+_queued_apply: asyncio.Task | None = None
 
 
-def admit_requested_apply() -> bool:
-    return _REQUESTED_APPLY_SLOTS.acquire(blocking=False)
+async def requested_apply() -> bool:
+    """An apply_once that starts after this call, shared with the other requests waiting for it."""
+    global _queued_apply
+    if _queued_apply is None:
+        _queued_apply = asyncio.create_task(_next_requested_apply(_running_apply))
+    return await asyncio.shield(_queued_apply)
 
 
-def release_requested_apply() -> None:
-    """Frees the slot of an admitted call that is refused before its apply runs."""
-    _REQUESTED_APPLY_SLOTS.release()
-
-
-def requested_apply() -> bool:
-    """apply_once for a call admit_requested_apply let in; the slot frees when the apply ends, in this thread."""
+async def _next_requested_apply(previous: asyncio.Task | None) -> bool:
+    global _queued_apply, _running_apply
+    if previous is not None:
+        await asyncio.wait([previous])
+    # from here a new request waits for the next run: this one's inventory may predate it
+    _queued_apply, _running_apply = None, asyncio.current_task()
     try:
-        return apply_once()
+        return await asyncio.to_thread(apply_once)
     finally:
-        _REQUESTED_APPLY_SLOTS.release()
+        _running_apply = None
 
 
 def _apply_once() -> bool:

@@ -425,16 +425,10 @@ async def hardware_utilization(
 @apis_router.post(RENTAL_EGRESS_APPLY_PATH)
 async def rental_egress_apply(payload: RentalEgressApplyPayload = Depends(verify_rental_egress_apply_signature)):
     """DAH-6855: write the rental egress rules now and answer when done, so a validator's create has them in place
-    on the network it just made before its container exists. The same reconcile as the executor's own worker.
-    Busy answers 503: the validator reads the rules back either way."""
-    if not rental_egress_service.admit_requested_apply():
-        raise HTTPException(status_code=503, detail="busy")
-    try:
-        spend_rental_egress_apply_signature(payload)
-    except HTTPException:
-        rental_egress_service.release_requested_apply()
-        raise
-    return {"applied": await asyncio.to_thread(rental_egress_service.requested_apply)}
+    on the network it just made before its container exists. The same reconcile as the executor's own worker; a call
+    that arrives while one runs waits for the next, which starts after it."""
+    spend_rental_egress_apply_signature(payload)
+    return {"applied": await rental_egress_service.requested_apply()}
 
 
 @apis_router.post("/containers/{container_name}")

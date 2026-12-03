@@ -227,29 +227,34 @@ def test_a_creates_apply_runs_after_the_workers_never_beside_it(monkeypatch):
     assert order == [("start", "worker"), ("end", "worker"), ("start", "create"), ("end", "create")]
 
 
-def test_requested_applies_hold_one_running_and_one_waiting_and_turn_the_rest_away(monkeypatch):
-    # PR review: requests beyond those two answer busy at once instead of each taking a thread to wait in
-    running, release = threading.Event(), threading.Event()
+def test_requests_during_an_apply_share_one_that_starts_after_all_of_them(monkeypatch):
+    # PR review on lio#2544: a third concurrent create was turned away busy and read back before any apply had seen
+    # its network. Requests arriving while one runs now wait for the next, which reads the host after all of them;
+    # no request is turned away, and they share one apply and one thread
+    arrived, started, release = [], [], threading.Event()
 
     def reconcile():
-        running.set()
+        started.append(len(arrived))
         release.wait(2)
         return True
 
+    async def request(n):
+        arrived.append(n)
+        return await service.requested_apply()
+
+    async def creates():
+        first = asyncio.create_task(request(1))
+        while not started:
+            await asyncio.sleep(0.01)
+        rest = [asyncio.create_task(request(n)) for n in (2, 3, 4)]
+        await asyncio.sleep(0.05)
+        assert started == [1]  # the three wait behind the running apply
+        release.set()
+        return await asyncio.gather(first, *rest)
+
     monkeypatch.setattr(service, "_apply_once", reconcile)
-    assert service.admit_requested_apply() and service.admit_requested_apply()
-    assert not service.admit_requested_apply()
-    applies = [threading.Thread(target=service.requested_apply) for _ in range(2)]
-    for apply in applies:
-        apply.start()
-    running.wait(2)
-    assert not service.admit_requested_apply()
-    release.set()
-    for apply in applies:
-        apply.join(2)
-    assert service.admit_requested_apply() and service.admit_requested_apply()  # both slots free again
-    for _ in range(2):
-        service._REQUESTED_APPLY_SLOTS.release()
+    assert asyncio.run(creates()) == [True] * 4
+    assert started == [1, 4]  # one more apply, started after all three had asked
 
 
 def test_a_stalled_inventory_command_times_out_at_its_deadline(monkeypatch):
