@@ -781,6 +781,9 @@ async def _skip_reason(ctx: Context, standing: _Failure | None = None) -> tuple[
         # whose sync stalls; the probe's create would wait in that same sync and fail the filler node at
         # container_start. Bounded by the port check's own deferral streak, which ends in a real check.
         return "port check deferred for disk pressure", {}
+    if ctx.state.recommended_image_update_pending:
+        # the node still holds the previous recommended image inside its pre-pull window: a probe of it is no verdict
+        return _UPDATE_PENDING, {}
     seconds_left = task_seconds_left(ctx)
     if seconds_left < (_MIN_TASK_SECONDS_LEFT_STANDING if standing else _MIN_TASK_SECONDS_LEFT):
         return _TOO_LITTLE_TIME, {"task_seconds_left": int(seconds_left)}
@@ -809,6 +812,7 @@ def _read_failed(ctx: Context, what: str) -> None:
 
 
 _TOO_LITTLE_TIME = "too little cycle time left"
+_UPDATE_PENDING = "recommended image update pending on the node"
 _RENTED_SINCE_CYCLE_START = "rented since the cycle started"
 _RENT_IN_PROGRESS = "a rent is being created on the node"
 # the busy reasons that mean a renter has the node: a standing failure is not applied on these
