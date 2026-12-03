@@ -72,6 +72,16 @@ async def _run(ctx: Any, command: str, timeout: int) -> Any:
     return await ctx.runner.run(command, timeout=timeout, retryable=False)
 
 
+def _failure_detail(result: Any, fallback: str) -> str:
+    """Why a run failed: the SSH error when the run itself failed (dropped channel, open refused,
+    timeout), with the shell's last stderr if it wrote any; otherwise the shell's own output."""
+    error_type = getattr(result, "error_type", None)
+    if error_type is None:
+        return (result.stderr or result.stdout or fallback)[-300:]
+    detail = f"ssh {error_type}: {getattr(result, 'error_message', None) or ''}"[:140]
+    return f"{detail}; stderr: {result.stderr[-150:]}" if result.stderr else detail
+
+
 async def _read_version(ctx: Any) -> LiumdVersion:
     result = await _run(ctx, f'{liumd_paths_sh()}"$b" version', 15)
     if not result.success:
@@ -173,8 +183,8 @@ async def _download(ctx: Any, url: str, max_time: int) -> tuple[str | None, str 
         if parts and len(parts[0]) == 64 and all(c in "0123456789abcdef" for c in parts[0]):
             digest = parts[0]
     if rc is None and getattr(result, "error_type", None) is not None:
-        # the SSH run itself failed (dropped channel, open refused, timeout): curl never reported
-        return None, f"ssh {result.error_type}: {getattr(result, 'error_message', None) or ''}"[-300:]
+        # the SSH run itself failed: curl never reported its exit
+        return None, _failure_detail(result, "")
     if rc != 0:
         return None, (result.stderr or stdout or f"curl exit {rc}")[-300:]
     if digest is None:
@@ -265,7 +275,7 @@ async def _ensure(ctx: Any, budget: float, started: float) -> LiumdRefresh:
             return LiumdRefresh(
                 False,
                 version.build_sha,
-                (install.stderr or install.stdout or "install failed")[-300:],
+                _failure_detail(install, "install failed"),
                 skipped=bool(version.build_sha),
             )
         installed_build = await _read_version(ctx)
@@ -361,7 +371,7 @@ async def _refresh_from_answer(
             return LiumdRefresh(
                 False,
                 build_sha,
-                (install.stderr or install.stdout or "install failed")[-300:],
+                _failure_detail(install, "install failed"),
                 skipped=bool(build_sha),
             )
         installed_sha = None
