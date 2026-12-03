@@ -91,10 +91,15 @@ def test_bucket_hosts_allow_the_host_restic_dials_for_the_validator_payload():
     repository = RepositorySpec.from_mapping(
         {"bucket": "celium-backup-volume-sys-prod", "access_key_id": "k", "secret_access_key": "s"}
     )
-    allowed = bucket_hosts(repository.endpoint, repository.bucket, repository.region)
-    assert BUCKET in allowed
-    assert "celium-backup-volume-sys-prod.s3.amazonaws.com" in allowed
-    assert "s3.us-east-1.amazonaws.com" in allowed
+    endpoints = [
+        "s3.amazonaws.com",
+        "s3.us-east-1.amazonaws.com",
+        "s3.dualstack.us-east-1.amazonaws.com",
+    ]
+    assert bucket_hosts(repository.endpoint, repository.bucket, repository.region) == {
+        *endpoints,
+        *(f"celium-backup-volume-sys-prod.{name}" for name in endpoints),
+    }
     assert bucket_hosts("https://minio.internal:9000/", "b", "us-east-1") == {
         "minio.internal",
         "b.minio.internal",
