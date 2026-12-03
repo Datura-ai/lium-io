@@ -199,11 +199,9 @@ async def test_a_dead_gpu_runtime_on_a_rented_node_marks_the_executor_inactive(
     assert (record["count"], record["uuids"]) == (0, "GPU-abc123")
 
 
-
-
-@pytest.mark.parametrize("stdout", [NO_GPU_REPORT, _driver_report("NVMLError(15)")], ids=["zero-gpus", "gpu-lost"])
+@pytest.mark.parametrize("specs", [NO_GPU_SPECS, _driver_specs("NVMLError(15)")], ids=["zero-gpus", "gpu-lost"])
 @pytest.mark.asyncio
-async def test_a_host_confirmed_gpu_fault_reset_is_sent_at_once_inside_a_rollout_window(context_factory, stdout):
+async def test_a_host_confirmed_gpu_fault_reset_is_sent_at_once_inside_a_rollout_window(context_factory, specs):
     """r254 (DAH-6951): the scrape's reset for a rented node whose host confirms a dead GPU runtime carries a
     rollout failure reason (SCRAPE_FAILED_NO_GPU / _DRIVER), but it is a finding, not a read cut short: the wave
     sends it at once, inside a rollout window too, so billing stops as at base. The window still withholds the
@@ -211,7 +209,7 @@ async def test_a_host_confirmed_gpu_fault_reset_is_sent_at_once_inside_a_rollout
     from test_node_account_check import cycle_end, wave_create_task
 
     service = _redis_service()
-    run = await _cycle(context_factory, service, scrape=_scrape_result(stdout=stdout, exit_code=1), persist=False)
+    run = await _cycle(context_factory, service, specs=specs, persist=False)
     assert run[0] is False and run[1][-1].what_we_saw["host_gpu_fault_reset"] is True
 
     tasks, result = await wave_create_task(run, service)
