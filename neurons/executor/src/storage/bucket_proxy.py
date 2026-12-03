@@ -79,6 +79,7 @@ class BucketProxy:
         self._resolve = resolve or (
             lambda host: doh_addresses(host, ca_file) or system_addresses(host)
         )
+        self._addresses: dict[str, list[str]] = {}
         self._listeners: list[socket.socket] = []
         self._closed = threading.Event()
         self.port = 0
@@ -163,7 +164,11 @@ class BucketProxy:
                 upstream.close()
 
     def _connect(self, host: str) -> socket.socket | None:
-        for address in self._resolve(host):
+        # resolved once per proxy: where the DoH resolvers are dropped, each lookup waits out their timeout
+        addresses = self._addresses.get(host) or self._resolve(host)
+        if addresses:
+            self._addresses[host] = addresses
+        for address in addresses:
             try:
                 return socket.create_connection(
                     (address, self._upstream_port), timeout=CONNECT_TIMEOUT_SECONDS
@@ -188,10 +193,14 @@ def _splice(client: socket.socket, upstream: socket.socket, early: bytes) -> Non
             peers[source].sendall(data)
 
 
-def bucket_hosts(endpoint: str, bucket: str) -> set[str]:
-    """Hosts restic may dial for this repository: the endpoint and its virtual-hosted bucket form."""
+def bucket_hosts(endpoint: str, bucket: str, region: str) -> set[str]:
+    """Hosts restic may dial for this repository, path and virtual-hosted forms. For the default
+    `s3.amazonaws.com` endpoint the AWS SDK dials the regional and dualstack names instead."""
     host = endpoint.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0].lower()
-    return {host, f"{bucket}.{host}"}
+    endpoints = {host}
+    if host == "s3.amazonaws.com":
+        endpoints |= {f"s3.{region}.amazonaws.com", f"s3.dualstack.{region}.amazonaws.com"}
+    return endpoints | {f"{bucket}.{name}" for name in endpoints}
 
 
 def proxy_environment(url: str) -> dict[str, str]:

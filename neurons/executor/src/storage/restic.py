@@ -337,7 +337,7 @@ class ResticStorageRunner:
     def _start_bucket_proxy(self) -> BucketProxy:
         """DAH-7621: restic and awscli reach the bucket through a proxy that resolves it without the host's DNS."""
         repository = self._operation.repository
-        proxy = BucketProxy(bucket_hosts(repository.endpoint, repository.bucket), CA_BUNDLE)
+        proxy = BucketProxy(bucket_hosts(repository.endpoint, repository.bucket, repository.region), CA_BUNDLE)
         proxy.listen()  # repository commands run in the helper's own network
         if isinstance(self._workspace, NamespaceWorkspace):
             pid = self._workspace.pid
