@@ -334,7 +334,8 @@ class GpuMemoryHealthCheck:
             if settings.GPU_MEMORY_HEALTH_ENFORCEMENT_ENABLED:
                 what["reach_source"] = str(ReachSource.VALIDATOR)
                 what["reach_target"] = str(ReachTarget.GPU)
-                event = render_message(Msg.FAILED, ctx=ctx, check_id=self.check_id, what=what)
+                failure_message = Msg.FAILED if status == "flagged" else Msg.RESET_REQUIRED_FAILED
+                event = render_message(failure_message, ctx=ctx, check_id=self.check_id, what=what)
                 return CheckResult(
                     passed=False,
                     event=event,
