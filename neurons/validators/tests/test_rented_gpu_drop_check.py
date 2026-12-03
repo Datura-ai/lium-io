@@ -1,6 +1,6 @@
 """RENTED_GPU_DROP: a rented node that lost a GPU is reported the cycle it is seen, once per incident."""
 
-import json
+import asyncio
 from unittest.mock import patch
 
 import pytest
@@ -26,6 +26,7 @@ from protocol.vc_protocol.compute_requests import (
     RentedPod,
 )
 
+from services.local_verify_client import LocalVerifyAnswer
 from tests.helpers import (
     FakeRedis,
     build_context_config,
@@ -136,13 +137,32 @@ BR, DS, AM, NV = FAULT_BELOW_RENTED, FAULT_DETAILS_SHORT, FAULT_ANCHORED_MISSING
 # --- the check ----------------------------------------------------------------------------------------------------
 
 
+
+
+def _start_liumd_with_specs(specs: dict):
+    answer = LocalVerifyAnswer(
+        nonce="nonce",
+        executor_uuid="executor-123",
+        executor_version="liumd/0.1.0",
+        elapsed_ms=1,
+        deadline_hit=False,
+        steps={},
+        round_trip_ms=2,
+        specs=specs,
+    )
+
+    async def done():
+        return answer
+
+    task = asyncio.ensure_future(done())
+    return lambda _ctx: task
+
 async def _scrape_listing_no_gpu(
     context_factory, services, *, count, scrape_error, anchor=UUIDS, **rented_kwargs
 ):
     data: dict = {"data_gpu": {"gpu_count": count, "gpu_details": []}}
     if scrape_error:
         data["gpu_scrape_error"] = scrape_error
-    report = json.dumps({"error": "no_gpu_details", "data": data})
     executor = default_executor()
     ctx = context_factory(
         services=services,
@@ -153,13 +173,20 @@ async def _scrape_listing_no_gpu(
             remote_dir="/remote/path", rented_data=_rented(executor.uuid, **rented_kwargs)
         ),
         runner=DummySSHCommandRunner(
-            result=make_command_result(success=False, exit_code=1, stdout=report)
+            result=make_command_result(success=False, exit_code=1, stdout="")
         ),
         executor=executor,
         verified={"uuids": ",".join(anchor)},
         encrypt_key="test-encrypt-key",
     )
-    return await MachineSpecScrapeCheck().run(ctx)
+    specs = {"gpu": {"count": count, "details": []}, "gpu_processes": []}
+    if scrape_error:
+        specs["gpu_scrape_error"] = scrape_error
+    with patch(
+        "neurons.validators.src.services.task.liumd_facts.start_liumd_facts",
+        _start_liumd_with_specs(specs),
+    ):
+        return await MachineSpecScrapeCheck().run(ctx)
 
 
 @pytest.mark.asyncio
