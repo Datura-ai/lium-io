@@ -1,4 +1,4 @@
-"""DAH-4689: the liumd machine-scrape document, with a Python fallback in specs mode."""
+"""DAH-4689: the liumd machine-scrape document is the only machine scrape."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from helpers import build_context_config, build_services, build_state, make_cont
 from services.liumd_exec_client import LiumdRefusal
 from services.local_verify_client import LocalVerifyAnswer, LocalVerifyUnavailable
 from services.nvidia_devices import KernelGpuView
-from services.task import liumd_shadow
+from services.task import liumd_facts
 from services.task.checks import gpu_identity, machine_spec_scrape
 from services.task.checks.machine_spec_scrape import MachineSpecScrapeCheck, normalize_liumd_specs
 from services.task.messages import MachineSpecMessages as Msg
@@ -138,7 +138,7 @@ def _answer(specs):
     )
 
 
-def _ctx(runner, *, ssh=None):
+def _ctx(runner, *, ssh=None, **config):
     return make_context(
         ssh=ssh,
         services=build_services(ssh=DummySSHService(decrypted_data=RAW_SPECS)),
@@ -146,6 +146,7 @@ def _ctx(runner, *, ssh=None):
             machine_scrape_source="scrape source",
             machine_scrape_filename="scrape.sh",
             obfuscation_keys={},
+            **config,
         ),
         state=build_state(remote_dir="/remote"),
         runner=runner,
@@ -164,12 +165,11 @@ def _start_reading(monkeypatch, result):
         calls.append(ctx)
         return task
 
-    monkeypatch.setattr(liumd_shadow, "start_facts_after_scrape", start)
+    monkeypatch.setattr(liumd_facts, "start_liumd_facts", start)
     return calls
 
 
 def _liumd_on(monkeypatch):
-    monkeypatch.setattr(machine_spec_scrape.settings, "VALIDATOR_LIUMD_SPECS", True)
     monkeypatch.setattr(machine_spec_scrape.settings, "DRY_RUN", False)
 
 
@@ -189,11 +189,68 @@ async def test_the_liumd_document_replaces_the_python_scrape(monkeypatch):
     assert state.gpu_count == 2
     assert [detail["uuid"] for detail in state.gpu_details] == ["GPU-1", "GPU-2"]
     assert "vloopback_check" not in state.specs
-    assert state.scrape_specs is None
-    assert state.liumd_shadow_facts_attempted is True
-    assert state.liumd_shadow_facts_task is not None
     assert len(start) == 1
     assert runner.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_raw_a10_name_survives_for_the_native_challenge(monkeypatch):
+    _liumd_on(monkeypatch)
+    _start_reading(monkeypatch, _answer(LIUMD_SPECS))
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    state = result.updates["state"]
+    assert state.specs["gpu"]["details"][0]["name"] == "NVIDIA A10"
+    assert state.gpu_details[0]["name"] == "NVIDIA A10 Tensor Core GPU"
+    assert state.gpu_model == "NVIDIA A10 Tensor Core GPU"
+    assert state.gpu_model_count == "NVIDIA A10 Tensor Core GPU:2"
+
+
+@pytest.mark.asyncio
+async def test_a_provider_reported_port_grace_marker_is_dropped(monkeypatch):
+    # DAH-3698: the marker is PortConnectivityCheck's; a provider-sent one would bypass the split-remainder port gate
+    _liumd_on(monkeypatch)
+    specs = {**copy.deepcopy(LIUMD_SPECS), "port_verify_first_miss": True}
+    _start_reading(monkeypatch, _answer(specs))
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    assert "port_verify_first_miss" not in result.updates["state"].specs
+
+
+@pytest.mark.asyncio
+async def test_a_provider_reported_split_disk_is_dropped(monkeypatch):
+    # the split disk sizing is the disk check's; a provider-sent one must not reach the listing
+    _liumd_on(monkeypatch)
+    specs = {**copy.deepcopy(LIUMD_SPECS), "split_disk": {"listable_split_count": 8}}
+    _start_reading(monkeypatch, _answer(specs))
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    assert "split_disk" not in result.updates["state"].specs
+
+
+@pytest.mark.asyncio
+async def test_a_provider_reported_host_power_limit_is_dropped(monkeypatch):
+    # DAH-5302: power_host_limit is GpuPowerLimitCheck's, written only under our Pearl cap
+    _liumd_on(monkeypatch)
+    specs = copy.deepcopy(LIUMD_SPECS)
+    for detail in specs["gpu"]["details"]:
+        detail["power_host_limit"] = 999
+    _start_reading(monkeypatch, _answer(specs))
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    details = result.updates["state"].specs["gpu"]["details"]
+    assert details and all("power_host_limit" not in detail for detail in details)
 
 
 @pytest.mark.parametrize(
@@ -207,29 +264,22 @@ async def test_the_liumd_document_replaces_the_python_scrape(monkeypatch):
     ids=["no-early-read", "not-supported", "empty-specs", "no-gpu-key"],
 )
 @pytest.mark.asyncio
-async def test_an_unusable_liumd_document_falls_back_to_the_python_scrape(
-    monkeypatch, outcome, reason
-):
+async def test_an_unusable_liumd_document_fails_the_scrape(monkeypatch, outcome, reason):
     _liumd_on(monkeypatch)
     start = _start_reading(monkeypatch, outcome)
     runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
 
-    assert result.passed is True
-    assert result.event.reason_code == Msg.SCRAPE_OK.reason
-    assert result.event.what_we_saw["delivery"] == "stdin"
-    assert result.event.what_we_saw["liumd_fallback_reason"] == reason
-    state = result.updates["state"]
-    assert state.specs["gpu"]["count"] == 1
-    assert state.scrape_specs is not None
-    assert state.liumd_shadow_facts_task is None
-    assert len(runner.calls) == 1
+    assert result.passed is False
+    assert result.event.what_we_saw["delivery"] == "liumd"
+    assert result.event.what_we_saw["liumd_reason"] == reason
+    assert runner.calls == []
     assert len(start) == 1
 
 
 @pytest.mark.asyncio
-async def test_a_failed_python_fallback_reports_the_liumd_reason(monkeypatch):
+async def test_a_failed_liumd_read_fails_the_scrape(monkeypatch):
     _liumd_on(monkeypatch)
     _start_reading(monkeypatch, LocalVerifyUnavailable("binary_refresh_failed", "curl exit None"))
     runner = DummySSHCommandRunner(result=make_command_result(success=False))
@@ -237,13 +287,13 @@ async def test_a_failed_python_fallback_reports_the_liumd_reason(monkeypatch):
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
 
     assert result.passed is False
-    assert result.event.what_we_saw["delivery"] == "stdin"
-    assert result.event.what_we_saw["liumd_fallback_reason"] == "binary_refresh_failed"
-    assert len(runner.calls) == 1
+    assert result.event.what_we_saw["delivery"] == "liumd"
+    assert result.event.what_we_saw["liumd_reason"] == "binary_refresh_failed"
+    assert runner.calls == []
 
 
 @pytest.mark.asyncio
-async def test_a_liumd_refusal_keeps_its_error_and_detail_as_the_fallback_reason(monkeypatch):
+async def test_a_liumd_refusal_keeps_its_error_and_detail(monkeypatch):
     _liumd_on(monkeypatch)
     refusal = LiumdRefusal(
         exit_status=3, error="docker_unavailable", detail="cannot reach the docker daemon",
@@ -254,48 +304,46 @@ async def test_a_liumd_refusal_keeps_its_error_and_detail_as_the_fallback_reason
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
 
-    assert result.passed is True
-    assert result.event.what_we_saw["liumd_fallback_reason"] == "docker_unavailable"
-    assert result.event.what_we_saw["liumd_fallback_detail"] == "cannot reach the docker daemon"
+    assert result.passed is False
+    assert result.event.what_we_saw["liumd_reason"] == "docker_unavailable"
+    assert result.event.what_we_saw["detail"] == "cannot reach the docker daemon"
 
 
 @pytest.mark.asyncio
-async def test_a_slow_liumd_read_times_out_and_falls_back(monkeypatch):
+async def test_a_slow_liumd_read_fails_with_timeout(monkeypatch):
     _liumd_on(monkeypatch)
-    monkeypatch.setattr(machine_spec_scrape, "LIUMD_SPECS_MIN_READ_SECONDS", 0.01)
-    monkeypatch.setattr(machine_spec_scrape, "LIUMD_SPECS_READ_TIMEOUT_SECONDS", 0.01)
 
     async def slow():
-        await asyncio.sleep(1)
+        await asyncio.sleep(5)
         return _answer(LIUMD_SPECS)
 
     task = asyncio.ensure_future(slow())
-    monkeypatch.setattr(liumd_shadow, "start_facts_after_scrape", lambda ctx: task)
+    monkeypatch.setattr(liumd_facts, "start_liumd_facts", lambda ctx: task)
     runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
 
-    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+    result = await MachineSpecScrapeCheck().run(_ctx(runner, machine_scrape_timeout=1))
 
-    assert result.passed is True
-    assert result.event.what_we_saw["liumd_fallback_reason"] == "timeout"
-    assert len(runner.calls) == 1
+    assert result.passed is False
+    assert result.event.what_we_saw["liumd_reason"] == "timeout"
+    assert runner.calls == []
 
 
 @pytest.mark.asyncio
-async def test_an_unexpected_liumd_read_error_falls_back(monkeypatch):
+async def test_an_unexpected_liumd_read_error_fails_the_scrape(monkeypatch):
     _liumd_on(monkeypatch)
 
     async def boom():
-        raise RuntimeError("shadow bug")
+        raise RuntimeError("read bug")
 
     task = asyncio.ensure_future(boom())
-    monkeypatch.setattr(liumd_shadow, "start_facts_after_scrape", lambda ctx: task)
+    monkeypatch.setattr(liumd_facts, "start_liumd_facts", lambda ctx: task)
     runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
 
-    assert result.passed is True
-    assert result.event.what_we_saw["liumd_fallback_reason"] == "error"
-    assert len(runner.calls) == 1
+    assert result.passed is False
+    assert result.event.what_we_saw["liumd_reason"] == "error"
+    assert runner.calls == []
 
 
 @pytest.mark.asyncio
@@ -304,7 +352,14 @@ async def test_a_liumd_document_without_gpus_keeps_the_scrape_failure_handling(m
     _start_reading(monkeypatch, _answer({"gpu": {"count": 0, "details": []}}))
     runner = DummySSHCommandRunner(result=make_command_result(success=False))
     reset = AsyncMock(return_value=False)
-    loss = AsyncMock(return_value=[])
+    hold = ValidationEvent(
+        event="GPU lost",
+        reason_code="GPU_LOST_TEST",
+        severity="error",
+        impact="held",
+        when=datetime.now(UTC),
+    )
+    loss = AsyncMock(return_value=[hold])
     monkeypatch.setattr(machine_spec_scrape, "missing_gpus_under_reset", reset)
     monkeypatch.setattr(machine_spec_scrape, "_report_rented_gpu_loss", loss)
 
@@ -316,6 +371,7 @@ async def test_a_liumd_document_without_gpus_keeps_the_scrape_failure_handling(m
     reset.assert_awaited_once()
     loss.assert_awaited_once()
     assert loss.await_args.args[1]["gpu"] == {"count": 0, "details": []}
+    assert result.extra_events == [hold]
     assert runner.calls == []
 
 
@@ -493,10 +549,11 @@ async def test_enforce_fails_when_the_binary_sends_no_identity_block(monkeypatch
     assert result.event.what_we_saw["reasons"] == ["identity_missing"]
 
 
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
 @pytest.mark.asyncio
-async def test_enforce_refuses_the_python_fallback(monkeypatch):
+async def test_a_missing_liumd_scrape_fails_in_every_mode(monkeypatch, mode):
     _liumd_on(monkeypatch)
-    monkeypatch.setattr(machine_spec_scrape.settings, "VALIDATOR_LIUMD_EVIDENCE_MODE", "enforce")
+    monkeypatch.setattr(machine_spec_scrape.settings, "VALIDATOR_LIUMD_EVIDENCE_MODE", mode)
     _start_reading(monkeypatch, LocalVerifyUnavailable("not_supported", "exit 127: no liumd"))
     runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
 
@@ -504,7 +561,7 @@ async def test_enforce_refuses_the_python_fallback(monkeypatch):
 
     assert result.passed is False
     assert result.event.what_we_saw["delivery"] == "liumd"
-    assert result.event.what_we_saw["liumd_fallback_refused"] == "not_supported"
+    assert result.event.what_we_saw["liumd_reason"] == "not_supported"
     assert runner.calls == []
 
 

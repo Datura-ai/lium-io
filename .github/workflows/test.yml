@@ -87,6 +87,9 @@ jobs:
       # same pin as lium-platform's CI
       - run: pip install ruff==0.15.5
       - run: ruff check --select F,ASYNC210,ASYNC251,TID251 --ignore F541 --extend-exclude migrations neurons datura watchtower
+      # this repository is public: comments and docs state settings and reasons, never demand figures (counts, utilisation)
+      - name: public text carries no business figures
+        run: python3 scripts/check_public_figures.py
 
   validators:
     name: Validators Tests

@@ -315,6 +315,7 @@ def make_probe_context(
     rented_now=None,
     first_pass: bool = False,
     port_check_deferred: bool = False,
+    update_pending: bool = False,
 ):
     docker = docker or FakeDocker()
     redis = redis or FakeRedis()
@@ -346,6 +347,7 @@ def make_probe_context(
         verified_port_pairs=list(port_pairs),
         rented_data=rented if rented is not None else rented_data(),
         port_check_deferred=port_check_deferred,
+        recommended_image_update_pending=update_pending,
     )
     ctx = make_context(
         services=services,
@@ -617,6 +619,10 @@ async def test_a_failed_probe_clears_an_earlier_pass_stamp_and_records_the_faile
         (
             lambda redis: make_probe_context(redis=redis, port_check_deferred=True),
             "skipped: port check deferred for disk pressure",
+        ),
+        (
+            lambda redis: make_probe_context(redis=redis, update_pending=True),
+            "skipped: recommended image update pending on the node",
         ),
         (
             lambda redis: make_probe_context(redis=redis, rented_now=[None]),
@@ -2113,6 +2119,18 @@ async def test_a_revoked_pass_with_no_image_listed_is_not_hidden_by_an_earlier_s
     assert result.event.what_we_saw["reason"] == reason
     assert result.extra_events == [] and docker.create_calls == []
     assert redis.store[f"{module._REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}"] == module._PASS_REVOKED_VALUE
+
+
+@pytest.mark.asyncio
+async def test_a_node_inside_its_recommended_image_update_window_is_not_probed():
+    """Review of lio#2591: UPDATE_PENDING passes a node still holding the previous image, which the probe would
+    start and judge; the probe skips that cycle and starts no container."""
+    ctx, docker, _ = make_probe_context(update_pending=True)
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
+    assert result.event.what_we_saw["reason"] == "recommended image update pending on the node"
+    assert docker.create_calls == []
 
 
 @pytest.mark.asyncio
