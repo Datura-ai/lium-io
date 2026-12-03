@@ -1,7 +1,8 @@
 import asyncio
+import dataclasses
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -39,6 +40,7 @@ class DummyBackendClient:
         self.filler_run_active = filler_run_active
         self.filler_run_active_calls: list[str] = []
         self.filler_run_container_missing_flags: list[bool] = []
+        self.gpu_set_moved_at_sent: list[float | None] = []
         # the backend's rented list read now (get_rented_executors_now); None: it did not answer
         self.rented_now: RentedExecutorsResponse | None = None
 
@@ -46,10 +48,11 @@ class DummyBackendClient:
         return self.rented_now
 
     async def get_filler_run_active(
-        self, filler_run_id: str, *, container_missing: bool = False
+        self, filler_run_id: str, *, container_missing: bool = False, gpu_set_moved_at: float | None = None
     ) -> FillerRunActiveResponse | None:
         self.filler_run_active_calls.append(filler_run_id)
         self.filler_run_container_missing_flags.append(container_missing)
+        self.gpu_set_moved_at_sent.append(gpu_set_moved_at)
         return self.filler_run_active
 
     async def check_executor_health(
@@ -842,6 +845,50 @@ async def test_a_filler_the_validator_removed_itself_is_not_a_kill_and_is_still_
     assert result.passed is True
     assert result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
     assert backend_client.filler_run_container_missing_flags == [True]
+
+
+def _moved_node_context(backend_client: DummyBackendClient, **verified) -> Context:
+    ssh_client = FillerSSHClient(running=False, removed_from_host=True)
+    ctx = _filler_context(backend_client=backend_client, ssh_client=ssh_client)
+    state = dataclasses.replace(ctx.state, gpu_uuids="gpu-003,gpu-004")
+    return ctx.model_copy(update={"verified": {"uuids": "gpu-001,gpu-002", **verified}, "state": state})
+
+
+@pytest.mark.asyncio
+async def test_a_filler_run_of_the_machine_a_node_moved_from_is_not_a_kill_and_closes_at_once():
+    """Regression (DAH-7595): a node back on a full set of other GPUs (moved to a new machine) failed FILLER_KILLED for
+    the run the backend still listed from the old machine, every cycle until the backend closed that run 30+ minutes
+    later. The run started before the move: no kill, and the report carries the move time so the backend closes it."""
+    from neurons.validators.src.services.task.checks.gpu_fingerprint import GpuFingerprintCheck
+
+    backend_client = _killed_filler_backend()  # RUNNING, started 30 minutes ago
+    ctx = _moved_node_context(backend_client)
+
+    moved = await GpuFingerprintCheck().run(ctx)
+    ctx = ctx.model_copy(update=moved.updates)
+    result = await _run_filler_check(ctx)
+    assert (result.passed, result.event.reason_code) == (True, Msg.FILLER_STATE_UNKNOWN.reason)
+    # the next cycle: the new set is the anchor, the move time is on the record
+    record = {"uuids": "gpu-003,gpu-004", "reanchored_at": ctx.gpu_reanchored_at}
+    next_cycle = ctx.model_copy(update={"gpu_reanchor": False, "gpu_reanchored_at": None, "verified": record})
+    next_result = await _run_filler_check(next_cycle)
+
+    assert moved.updates["gpu_reanchor"] is True
+    assert (next_result.passed, next_result.event.reason_code) == (True, Msg.FILLER_STATE_UNKNOWN.reason)
+    assert backend_client.filler_run_container_missing_flags == [True, True]
+    assert backend_client.gpu_set_moved_at_sent == [ctx.gpu_reanchored_at, ctx.gpu_reanchored_at]
+
+
+@pytest.mark.asyncio
+async def test_a_filler_run_started_after_the_node_moved_that_is_removed_is_a_kill():
+    """DAH-7595: only runs of the previous machine are spared; a run started on the new machine is judged as ever."""
+    backend_client = _killed_filler_backend()  # started 30 minutes ago
+    moved_at = (datetime.utcnow() - timedelta(hours=2)).replace(tzinfo=timezone.utc).timestamp()
+    ctx = _moved_node_context(backend_client, reanchored_at=moved_at)
+
+    result = await _run_filler_check(ctx)
+
+    assert (result.passed, result.event.reason_code) == (False, Msg.FILLER_KILLED.reason)
 
 
 @pytest.mark.asyncio

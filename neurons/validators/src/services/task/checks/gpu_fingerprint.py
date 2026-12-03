@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from services.gpu_spec_table import H100_PCIE, H100_SXM
 from services.redis_service import GPU_ANCHOR_KEY
@@ -132,7 +133,9 @@ class GpuFingerprintCheck:
                 check_id=self.check_id,
                 what={"gpu_uuids": current_uuids, "previous": prev_uuids, "reanchored": True, **seen},
             )
-            return CheckResult(passed=True, event=event, updates={"gpu_reanchor": True})
+            return CheckResult(
+                passed=True, event=event, updates={"gpu_reanchor": True, "gpu_reanchored_at": time.time()}
+            )
 
         if anchor and current and anchor != current:
             missing = sorted(set(anchor) - set(current))

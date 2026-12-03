@@ -133,6 +133,26 @@ async def test_a_re_anchor_is_kept_when_a_later_check_fails_the_cycle(context_fa
 
 
 @pytest.mark.asyncio
+async def test_the_move_time_of_a_re_anchor_is_kept_by_every_later_write(context_factory):
+    """DAH-7595: RentalVerificationCheck reads when the node moved to other cards on later cycles, so the
+    record keeps it through passing and failing writes alike."""
+    service = _redis_service()
+    service.publish = AsyncMock()
+    handler = ResultHandler(redis_service=service, dry_run=False)
+    _, _, record = await _cycle(service, handler, context_factory, uuids="gpu-001")
+    assert "reanchored_at" not in record
+
+    _, ctx, record = await _cycle(service, handler, context_factory, uuids="gpu-002")
+    moved_at = record["reanchored_at"]
+    assert moved_at == ctx.gpu_reanchored_at
+
+    _, _, record = await _cycle(service, handler, context_factory, uuids="gpu-002", later_check_fails=True)
+    assert record["reanchored_at"] == moved_at
+    _, _, record = await _cycle(service, handler, context_factory, uuids="gpu-002")
+    assert record["reanchored_at"] == moved_at
+
+
+@pytest.mark.asyncio
 async def test_the_same_cards_under_another_model_name_are_reset_once_then_verified_as_they_are_now(context_factory):
     """Regression (DAH-6295): the reset kept the old model:count, so renamed cards failed every cycle."""
     service = _redis_service()

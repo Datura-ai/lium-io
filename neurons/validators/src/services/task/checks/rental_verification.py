@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import asyncssh
 from clients.backend_client import HealthCheckTimedOut
@@ -19,7 +19,7 @@ from protocol.vc_protocol.compute_requests import (
     GPU_RUNTIME_NVML_MISMATCH_REASON,
     FillerRunActiveResponse,
 )
-from services.redis_service import FILLER_REMOVED_BY_VALIDATOR_PREFIX
+from services.redis_service import FILLER_REMOVED_BY_VALIDATOR_PREFIX, REANCHORED_AT_KEY
 from services.upload_nonce import upload_nonce_for_miner
 
 from ...const import (
@@ -34,6 +34,11 @@ from ..pipeline import CheckResult, Context
 from .cpu_truth import advertised_cpu_count
 from .rental_owner import rental_of_this_node
 from .task_time import task_seconds_left
+
+
+def _epoch(moment: datetime) -> float:
+    # the backend sends naive UTC; a bare .timestamp() would read it as local time
+    return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
 
 
 @dataclass(frozen=True)
@@ -591,13 +596,24 @@ class RentalVerificationCheck:
         # which is what the backend needs to close zombie RUNNING runs (DAH-2471). It is NOT the
         # removal verdict: whether the host removed it or it exited on its own is decided below,
         # from the death diagnostics (DAH-2730).
+        moved_at: float | None = ctx.gpu_reanchored_at or (ctx.verified or {}).get(REANCHORED_AT_KEY)
         filler_run: FillerRunActiveResponse | None = await ctx.services.backend.get_filler_run_active(
-            filler_run_id, container_missing=True
+            filler_run_id, container_missing=True, gpu_set_moved_at=moved_at
         )
 
         if filler_run is None:
             return self._filler_state_unknown_result(
                 ctx, filler_container, reason="filler-run re-check API unavailable"
+            )
+
+        if moved_at and filler_run.started_at and _epoch(filler_run.started_at) < moved_at:
+            # DAH-7595: the run started on the machine the node had before its full GPU set changed, so it cannot
+            # have a container here; the report above closes it. A run started since is judged below as ever.
+            return self._filler_state_unknown_result(
+                ctx,
+                filler_container,
+                reason="filler run started before the node moved to other GPUs",
+                details={"gpu_set_moved_at": moved_at},
             )
 
         if await _removed_by_validator(ctx, filler_container):
