@@ -340,6 +340,11 @@ def asks_card_recovery(warning: Any) -> bool:
     return any(f" NVML recovery action {action} required" in str(warning) for action in CARD_RECOVERY_ACTIONS)
 
 
+def card_recovery_asking_uuids(report: dict[str, Any]) -> set[str]:
+    """The cards this read names asking card recovery ("None" for a warning that names no card)."""
+    return {card for card, warnings in _reset_required_by_card(report).items() if any(map(asks_card_recovery, warnings))}
+
+
 def reset_required_uuids(ctx: Context, report: dict[str, Any]) -> list[str]:
     """DAH-7421: the cards GpuMemoryHealthCheck judges like flagged ones once it counts this cycle's read, because
     NVML has asked for their reset RESET_REQUIRED_STREAK_LIMIT reads in a row. For RentedGpuDropCheck, which reads

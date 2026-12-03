@@ -87,13 +87,12 @@ from ..messages import render_message
 from ..pipeline import CheckResult, Context, ContextState
 from .gpu_fingerprint import split_uuids
 from .gpu_memory_health import (
-    asks_card_recovery,
     card_fault_uuids,
+    card_recovery_asking_uuids,
     flagged_uuids,
     read_memory_health,
     reset_cleared_uuids,
     reset_required_uuids,
-    reset_required_warnings,
     reset_unread_streaks,
 )
 
@@ -412,20 +411,25 @@ async def _read_broken_uuids(ctx: Context) -> BrokenCardsRead:
     ecc_unread = not gpus or any(
         isinstance(gpu, dict) and gpu.get("ecc_uncorrected") is None for gpu in gpus
     )
-    # a flag naming no card could be any card's, so then no card's ECC counts as read
-    ecc_read = frozenset(
-        gpu["uuid"]
-        for gpu in gpus
-        if isinstance(gpu, dict) and isinstance(gpu.get("uuid"), str) and gpu.get("ecc_uncorrected") is not None
-    ) if uuids or status != "flagged" else frozenset()
     # one NVML still asks to reset before the streak names it, or a card with a reset run whose recovery action NVML
     # could not read, is no proof a card asked to reset healed (lio#2548 review: never an unread ECC counter); only the
     # actions reset_required_uuids reports count, so a card never reported holds no other card's incident open
-    reset_unread = any(map(asks_card_recovery, reset_required_warnings(read.report))) or bool(
+    unhealed = card_recovery_asking_uuids(read.report) | set(
         reset_unread_streaks(ctx, read.report, card_recovery_only=True)
     )
+    reset_unread = bool(unhealed)
+    # per card: its own ECC counter read, and the card not still asking to reset; a flag or a reset warning naming no
+    # card could be any card's, so then no card counts as read
+    ecc_read = frozenset(
+        gpu["uuid"]
+        for gpu in gpus
+        if isinstance(gpu, dict)
+        and isinstance(gpu.get("uuid"), str)
+        and gpu.get("ecc_uncorrected") is not None
+        and gpu["uuid"] not in unhealed
+    ) if (uuids or status != "flagged") and "None" not in unhealed else frozenset()
     # a flag naming no card, a card whose ECC NVML could not read, or one still asking to reset, is no proof a card
-    # with uncorrected ECC healed
+    # with uncorrected ECC healed; an incident that kept its ECC cards (DropMark.ecc_uuids) is held per card instead
     if not uuids and (status == "flagged" or ecc_unread or reset_unread):
         uuids = None
     return BrokenCardsRead(
@@ -610,8 +614,11 @@ class RentedGpuDropCheck:
             reset_cards = sorted(set(reset_now or ()) | set(pending))
             # a card the incident named stays named while its own reading is missing (its ECC counter, or the whole card
             # state, which is read for every card at once), so the backend does not lower the lost GPU count for it
-            held_ecc = [u for u in mark.ecc_uuids if u not in ecc_read] if mark is not None else []
-            held_hw = mark.hw_uuids if mark is not None and hw_unread else []
+            # a card the GPU set was re-anchored without is no longer the pod's, as for `pending`
+            held_ecc = [
+                u for u in (mark.ecc_uuids if mark else ()) if u not in ecc_read and (not anchor or u in anchor)
+            ]
+            held_hw = [u for u in (mark.hw_uuids if mark and hw_unread else ()) if not anchor or u in anchor]
             if judge is not None and (
                 not set(pending) <= set(reset_now or ()) or (drop is not None and (held_ecc or held_hw))
             ):
@@ -623,7 +630,10 @@ class RentedGpuDropCheck:
                 if mark.last_seen > cycle_started_iso:
                     # a renter's reset reported this fault after this cycle began: its clean listing may predate the fault
                     return None
-                if (memory_unread and mark.ecc) or (hw_unread and mark.hw):
+                # held per card: only a card this incident named for ECC, unread this cycle, keeps it open; a mark saved
+                # before it kept those cards (no ecc_uuids) still goes by the whole read
+                ecc_open = bool(held_ecc) if mark.ecc_uuids else memory_unread and mark.ecc
+                if ecc_open or (hw_unread and mark.hw):
                     # no memory reading is no proof the broken card healed: keep the incident open, and its
                     # mark alive past the TTL
                     await self._save(ctx, pod.pod_id, mark, redis_ok)

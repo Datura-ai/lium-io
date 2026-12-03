@@ -635,6 +635,52 @@ async def test_an_ecc_card_read_clean_drops_out_while_another_card_still_asks_to
     assert call.kwargs["faults"] == [FAULT_GPU_RESET_REQUIRED]
 
 
+@pytest.mark.asyncio
+async def test_an_ecc_card_the_gpu_set_was_re_anchored_without_drops_out_beside_a_reset_card(context_factory):
+    # lio#2548 review: Y left the GPU set, so its ECC hold ends there as X's pending reset does
+    services = _services()
+    ecc_y = [f"gpu 5 ({UUIDS[5]}): 1 uncorrected ECC error(s) since the driver loaded"]
+    both = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 1}]
+    for _ in range(3):
+        await _memory_cycle(
+            context_factory,
+            services,
+            _report("flagged", flags=ecc_y, warnings=RESET_WARNINGS, nvml={"available": True, "gpus": both}),
+        )
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    cards = [*UUIDS[:5], "GPU-b0b5-0000-0000-0000-000000000005", *UUIDS[6:]]
+    report = _report("ok", flags=[], warnings=RESET_WARNINGS, nvml={"available": True, "gpus": [both[0]]})
+    ctx = _ctx(context_factory, services, listed=cards, anchor=cards).model_copy(update={"runner": FakeRunner(report)})
+
+    result = await RentedGpuDropCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.DROP.reason
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert call.kwargs["missing_uuids"] == [UUIDS[3]]
+    assert call.kwargs["faults"] == [FAULT_GPU_RESET_REQUIRED]
+
+
+@pytest.mark.asyncio
+async def test_an_ecc_incident_recovers_when_its_card_reads_clean_while_another_card_starts_asking_to_reset(
+    context_factory,
+):
+    # lio#2548 review: X asking to reset, below the streak and in no incident, leaves the read inconclusive for the
+    # whole node, but Y's own ECC was read clean, so Y's incident recovers
+    services = _services()
+    both = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 1}]
+    ecc_y = [f"gpu 5 ({UUIDS[5]}): 1 uncorrected ECC error(s) since the driver loaded"]
+    await _memory_cycle(context_factory, services, _report("flagged", flags=ecc_y, nvml={"available": True, "gpus": both}))
+    assert _states(services) == ["fault"]
+    clean = [both[0], {**both[1], "ecc_uncorrected": 0}]
+
+    healed = await _memory_cycle(
+        context_factory, services, _report("ok", flags=[], warnings=RESET_WARNINGS, nvml={"available": True, "gpus": clean})
+    )
+
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+
+
 _TWO_CARDS = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 0}]
 _RESTART_STEPS = (
     [_report("ok", flags=[], warnings=RESET_WARNINGS, nvml={"available": True, "gpus": _TWO_CARDS})] * 3
