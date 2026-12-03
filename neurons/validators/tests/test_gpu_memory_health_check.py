@@ -284,6 +284,10 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
     assert entry.what_we_saw["flags"] == RESET_REQUIRED
     assert entry.what_we_saw["reset_required_streak"] == limit
+    # the failure names the reading that failed: a reboot the driver asks for, not ECC (a card without ECC
+    # was told to check ECC and row remapping)
+    assert "ECC" not in result.event.remediation and "ROW_REMAPPER" not in result.event.remediation
+    assert "reboot" in result.event.remediation and "recovery action" in result.event.remediation
 
     # a clean read ends the run: the next reset-required read is a warning again
     assert (await check.run(ctx(_report("ok", flags=[])))).event.reason_code == Msg.OK.reason

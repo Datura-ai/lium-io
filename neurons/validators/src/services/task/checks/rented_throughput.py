@@ -82,6 +82,8 @@ DISK_MARKER = "lium_disk"
 SNAP_MARKER = "lium_tp"
 _REDIS_PREFIX = "rented_throughput"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
+# renamed from "disk_failures" (still read once), so a revert starts the disk streak at zero
+_DISK_STREAK_FIELD = "disk_strikes"
 # The rented pods' own traffic while the probe measured a side (their network namespace's interfaces around the fetch
 # container, their container cgroup's io.stat around the disk container) at or above these is renter load on what the
 # probe measured. Only the pods' own counters count, so traffic the host makes anywhere else cannot excuse a slow node.
@@ -102,7 +104,8 @@ _UNSAVED: dict[str, _State] = {}
 # init's (/proc/1/net/dev), read only when /proc/1 is the host's; else no rx/tx and a slow network side is inconclusive.
 # The devices under the docker root (the probe's writable layer) are host_disk.DOCKER_ROOT_DEVICES. Then bytes
 # received and sent on the physical NICs and sectors
-# moved (and requests completed) per whole disk (/proc/diskstats is not namespaced), twice BUSY_WINDOW_SECONDS apart
+# moved (and requests completed) per docker-root device in $dv, a loop or dm device included (/proc/diskstats is
+# not namespaced; a list of whole-disk names left a loop-image docker root unmeasured), twice BUSY_WINDOW_SECONDS apart
 # before the probe, then again after the disk container and after the fetch container (throughput_command).
 _COUNTER_SNAPSHOTS = (
     # Only physical NICs (a sysfs `device` link) are counted: disjoint, so a bond, bridge, VLAN or OVS port can neither
@@ -144,7 +147,7 @@ _COUNTER_SNAPSHOTS = (
     'np=split(ph, q, " "); for (i=1; i<=np; i++) phy[q[i]]=1} '
     "NR>2 && (np ? ($1 in phy) : keep($1) && !(($1 in mst) && keep(mst[$1]))){r+=$2; t+=$10; k++} "
     'END{if (k) printf "rx=%.0f tx=%.0f", r, t}\') '
-    "io=$(awk '$3~/^(sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a-z]+|md[0-9]+)$/{printf \"%s:%.0f:%.0f,\", $3, $6+$10, $4+$8}' "
+    "io=$(awk -v ds=\" $(echo $dv) \" 'index(ds, \" \"$3\" \"){printf \"%s:%.0f:%.0f,\", $3, $6+$10, $4+$8}' "
     '/proc/diskstats) pod=$(pods)"; }; '
     f"snap; sleep {BUSY_WINDOW_SECONDS}; snap; "
 )
@@ -436,7 +439,7 @@ class _State:
                 at=float(data["at"]),
                 failures_in_a_row=int(data.get("failures_in_a_row", 0)),
                 net_failures=int(data.get("net_failures", 0)),
-                disk_failures=int(data.get("disk_failures", 0)),
+                disk_failures=int(data.get(_DISK_STREAK_FIELD, data.get("disk_failures", 0))),
                 reading=dict(data.get("reading") or {}),
                 measured=bool(data.get("measured")),
                 probe_skips_in_a_row=int(data.get("probe_skips_in_a_row", 0)),
@@ -811,7 +814,7 @@ class RentedThroughputCheck:
             "at": state.at,
             "failures_in_a_row": state.failures_in_a_row,
             "net_failures": state.net_failures,
-            "disk_failures": state.disk_failures,
+            _DISK_STREAK_FIELD: state.disk_failures,
             "reading": state.reading,
             "measured": state.measured,
             "probe_skips_in_a_row": state.probe_skips_in_a_row,
