@@ -24,7 +24,8 @@ SYSBOX_VERSION="0.7.1"
 # on Sysbox hosts whose unit is missing or older. Bump it whenever shift_sysbox_layers_back_at_boot's output changes.
 # 1 is reserved for units written before this marker. Two open branches must never ship one number: the one merged
 # second carries both programs at a number above both (the validator also compares the program itself at equal numbers).
-LAYER_RESET_VERSION=5
+# 7 carries DAH-7354's bundle-journal replay (5) and DAH-7542's empty volume folder clear.
+LAYER_RESET_VERSION=7
 # DAH-7354: lium-sysbox-runc's version, written into it; the validator installs it (--install-runtime-wrapper) where it is
 # missing or older, as SYSBOX_RUNTIME_WRAPPER_INSTALL rolls it out. Bump it whenever install_sysbox_runtime_wrapper's
 # output changes.
@@ -568,6 +569,51 @@ def walk(top):
             it.close()
 
 
+# a pod's named volume, or the anonymous 64-hex volume Docker names for a storage-limited pod's inner Docker data dir
+VOLUME_DIR = re.compile(r"volume_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{64}")
+
+
+def clear_empty_volume_dirs(d):
+    # DAH-7542: an unclean stop leaves a pod volume's empty mount folder in the volume plugin's propagated-mount dir,
+    # and the older plugin builds refuse to create it again, so Docker's restart of the pod at boot fails. Before
+    # Docker nothing is mounted there, so an empty folder is only that leftover; rmdir never removes one with content.
+    # A read error here is logged and skipped, never fatal: the layer reset after it must still run.
+    try:
+        tops = sorted(f"{e.path}/propagated-mount" for e in os.scandir(f"{d}/plugins") if e.is_dir(follow_symlinks=False))
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        print(f"could not list volume plugins: {e}", file=sys.stderr, flush=True)
+        return
+    for top in tops:
+        try:
+            names = sorted(e.name for e in os.scandir(top) if VOLUME_DIR.fullmatch(e.name))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as e:
+            print(f"could not list volume folders of a plugin: {e}", file=sys.stderr, flush=True)
+            continue
+        for name in names:
+            path = f"{top}/{name}"
+            if os.path.islink(path) or not os.path.isdir(path) or os.path.ismount(path):
+                continue
+            if DRY:
+                try:
+                    empty = not os.listdir(path)
+                except OSError:
+                    empty = False
+                if empty:
+                    print(f"would remove empty volume folder {name}", flush=True)
+                continue
+            try:
+                os.rmdir(path)
+            except OSError as e:
+                if e.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT, errno.EBUSY):
+                    print(f"could not remove volume folder {name}: {e}", file=sys.stderr, flush=True)
+                continue
+            print(f"removed empty volume folder {name}", flush=True)
+
+
 def shift_layer(upper, base):
     # the --bundle mode's whole walk of one layer (a create's walk is never resumed); returns the entries changed
     n, batch = 0, []
@@ -615,6 +661,7 @@ def main():
     if not DRY:
         replay_journal()
         replay_bundle_journals()
+    clear_empty_volume_dirs(data_root())
     uids, gids = subid("/etc/subuid"), subid("/etc/subgid")
     if not uids or not gids:
         print("no sysbox range in /etc/subuid or /etc/subgid; nothing to reset", flush=True)
