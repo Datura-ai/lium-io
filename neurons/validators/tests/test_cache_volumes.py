@@ -1077,6 +1077,37 @@ async def test_a_job_cache_over_its_size_that_docker_keeps_is_never_mounted(dock
     assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
 
 
+class HangingRemovalDuHostSshClient(DuHostSshClient):
+    async def run(self, command: str, *args, **kwargs):
+        if "volume rm" in command:
+            await asyncio.sleep(3600)  # a wedged dockerd
+        return await super().run(command, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_over_its_size_whose_removal_hangs_is_never_mounted(docker_service, monkeypatch):
+    monkeypatch.setattr("services.docker_service.CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS", 0.01)
+    ssh_client = HangingRemovalDuHostSshClient([_JOB], free_gb=100_000, du_stdout=_kb(600))
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
+class FailingListingDuHostSshClient(DuHostSshClient):
+    async def run(self, command: str, *args, **kwargs):
+        if "volume ls" in command:
+            self.commands.append(command)
+            return SimpleNamespace(exit_status=1, stdout="", stderr="Cannot connect to the Docker daemon")
+        return await super().run(command, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_is_not_mounted_when_the_volume_listing_fails(docker_service):
+    # an unlisted job cache can still exist and be over its size, so it is not mounted this run
+    ssh_client = FailingListingDuHostSshClient([_JOB], free_gb=100_000, du_stdout=_kb(600))
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("du_stdout", ["", "du: /cache: I/O error\n", "garbage"])
 async def test_an_unmeasurable_job_cache_is_never_mounted(docker_service, du_stdout):
