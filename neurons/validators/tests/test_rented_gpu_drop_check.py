@@ -611,6 +611,31 @@ async def test_an_ecc_card_stays_named_beside_a_reset_card_while_its_ecc_is_unre
 
 
 @pytest.mark.asyncio
+async def test_an_ecc_card_read_clean_drops_out_while_another_card_still_asks_to_reset(context_factory):
+    # lio#2548 review: X still asking to reset leaves the memory read inconclusive, but Y's own ECC was read clean
+    services = _services()
+    ecc_y = [f"gpu 5 ({UUIDS[5]}): 1 uncorrected ECC error(s) since the driver loaded"]
+    both = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 1}]
+    for _ in range(3):
+        await _memory_cycle(
+            context_factory,
+            services,
+            _report("flagged", flags=ecc_y, warnings=RESET_WARNINGS, nvml={"available": True, "gpus": both}),
+        )
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    clean = [both[0], {**both[1], "ecc_uncorrected": 0}]
+
+    result = await _memory_cycle(
+        context_factory, services, _report("ok", flags=[], warnings=RESET_WARNINGS, nvml={"available": True, "gpus": clean})
+    )
+
+    assert result.event.reason_code == Msg.DROP.reason
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert call.kwargs["missing_uuids"] == [UUIDS[3]]
+    assert call.kwargs["faults"] == [FAULT_GPU_RESET_REQUIRED]
+
+
+@pytest.mark.asyncio
 async def test_a_memory_read_listing_no_card_does_not_recover_a_reset_incident(context_factory):
     # DAH-7421 review case 3: a successful read with an empty card list read no recovery action
     from neurons.validators.src.services.task.checks import gpu_memory_health

@@ -389,6 +389,8 @@ class BrokenCardsRead:
     # action this read cleared
     reset_uuids: list[str] = field(default_factory=list)
     reset_cleared: frozenset[str] = frozenset()
+    # the cards whose own ECC counter this read gave: only these can drop out of an incident that named them for ECC
+    ecc_read: frozenset[str] = frozenset()
 
 
 async def _read_broken_uuids(ctx: Context) -> BrokenCardsRead:
@@ -410,6 +412,12 @@ async def _read_broken_uuids(ctx: Context) -> BrokenCardsRead:
     ecc_unread = not gpus or any(
         isinstance(gpu, dict) and gpu.get("ecc_uncorrected") is None for gpu in gpus
     )
+    # a flag naming no card could be any card's, so then no card's ECC counts as read
+    ecc_read = frozenset(
+        gpu["uuid"]
+        for gpu in gpus
+        if isinstance(gpu, dict) and isinstance(gpu.get("uuid"), str) and gpu.get("ecc_uncorrected") is not None
+    ) if uuids or status != "flagged" else frozenset()
     # one NVML still asks to reset before the streak names it, or a card with a reset run whose recovery action NVML
     # could not read, is no proof a card asked to reset healed (lio#2548 review: never an unread ECC counter); only the
     # actions reset_required_uuids reports count, so a card never reported holds no other card's incident open
@@ -420,7 +428,9 @@ async def _read_broken_uuids(ctx: Context) -> BrokenCardsRead:
     # with uncorrected ECC healed
     if not uuids and (status == "flagged" or ecc_unread or reset_unread):
         uuids = None
-    return BrokenCardsRead(uuids, updates, hw_uuids, reset_uuids, frozenset(reset_cleared_uuids(read.report)))
+    return BrokenCardsRead(
+        uuids, updates, hw_uuids, reset_uuids, frozenset(reset_cleared_uuids(read.report)), ecc_read
+    )
 
 
 class RentedGpuDropCheck:
@@ -499,6 +509,7 @@ class RentedGpuDropCheck:
                     judge=judge,
                     reset_now=reset_uuids,
                     reset_cleared=memory.reset_cleared,
+                    ecc_read=memory.ecc_read,
                     anchor=frozenset(split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or "")),
                 )
                 if outcome is not None:
@@ -567,6 +578,7 @@ class RentedGpuDropCheck:
         reset_now: list[str] | None = None,
         reset_cleared: frozenset[str] = frozenset(),
         anchor: frozenset[str] = frozenset(),
+        ecc_read: frozenset[str] = frozenset(),
     ) -> dict[str, Any] | None:
         # the Redis lock spans processes; the local one still serialises this process while Redis is down
         async with (
@@ -596,9 +608,9 @@ class RentedGpuDropCheck:
             if reduced:
                 mark = replace(mark, reset_uuids=pending)
             reset_cards = sorted(set(reset_now or ()) | set(pending))
-            # an unread memory or NVML read is no proof a card the incident named healed: a fault reported this cycle
-            # keeps it named, so the backend does not lower the lost GPU count for it
-            held_ecc = mark.ecc_uuids if mark is not None and memory_unread else []
+            # a card the incident named stays named while its own reading is missing (its ECC counter, or the whole card
+            # state, which is read for every card at once), so the backend does not lower the lost GPU count for it
+            held_ecc = [u for u in mark.ecc_uuids if u not in ecc_read] if mark is not None else []
             held_hw = mark.hw_uuids if mark is not None and hw_unread else []
             if judge is not None and (
                 not set(pending) <= set(reset_now or ()) or (drop is not None and (held_ecc or held_hw))
