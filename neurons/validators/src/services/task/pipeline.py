@@ -185,9 +185,6 @@ class ContextState:
     upload_remote_dir: Optional[str] = None
     remote_dir: Optional[str] = None
     specs: dict[str, Any] = field(default_factory=dict)
-    # The normalized scrape document before later checks write into it; None when this cycle used
-    # the liumd document instead of the Python scrape.
-    scrape_specs: dict[str, Any] | None = None
     gpu_model: Optional[str] = None
     gpu_count: Optional[int] = None
     gpu_details: list[dict] = field(default_factory=list)
@@ -218,7 +215,7 @@ class ContextState:
     kernel_gpu_minors: dict[str, int] | None = None
     kernel_gpu_pcis: dict[str, str] | None = None
     # the machine scrape's gpu_identity block (liumd), kept for HardwareIdentityCheck; None when
-    # the scrape had none (Python fallback or an older liumd)
+    # the document carried none (an older liumd)
     gpu_identity: dict | None = None
     verified_port_count: int = 0
     # verified_port_count is out of the ports probed this cycle (at most BATCH_PORT_VERIFICATION_SIZE,
@@ -282,17 +279,14 @@ class ContextState:
     # serves STALE content under an unchanged tag); None = not compared this cycle
     # (not cached / no backend digest / unreadable RepoDigest — strict fail-open).
     recommended_image_digest_match: bool | None = None
+    # the cached-template check passed this cycle only because the node's executor has not yet had its pre-pull of a
+    # new recommended image (UPDATE_PENDING): RentalProbeCheck skips, as its probe needs the current image
+    recommended_image_update_pending: bool = False
     executor_image_report: ExecutorImageReport | None = None
     # liumd phase 1 (DAH-2834): what `POST /verify` answered this cycle, already judged. None =
     # not attempted or fell back entirely; the capability and VerifyX checks consume a judged
     # step when present and run over SSH otherwise.
     local_verify: LocalVerifyOutcome | None = None
-    # The liumd shadow's docker and ports read, started right after machine_scrape so both see the
-    # same containers; awaited by the shadow at the end of the run. None = no shadow for this node.
-    liumd_shadow_facts_task: Any = None
-    # True once machine_scrape has tried to start that read, so a later shadow never falls back
-    # to a different Docker moment.
-    liumd_shadow_facts_attempted: bool = False
     # DAH-5462: VerifyX's cold first sample, re-measured by VerifyXColdRetryCheck just before scoring
     verifyx_cold_retry: Any = None
 

@@ -1982,7 +1982,6 @@ async def _create_task_on_a_session_lost_in_the_port_check(context_factory, monk
     monkeypatch.setattr(task_service_module, "InteractiveShellService", lambda **_: _Shell())
     monkeypatch.setattr(task_service_module, "ResultHandler", lambda *a, **k: handler)
     monkeypatch.setattr(task_service_module.settings, "DRY_RUN", False)
-    monkeypatch.setattr(task_service_module.settings, "VALIDATOR_LIUMD_SHADOW", False)
 
     result = await service.create_task(
         miner_info=MagicMock(job_batch_id="batch-123", miner_hotkey="5Miner"),

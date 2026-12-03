@@ -13,11 +13,12 @@ is dropped when no anchored card is left (a partial swap keeps it and still owes
 GpuFingerprintCheck re-anchors it the same cycle. Under a rental, a pod whose container was made
 for the old cards (the host's docker record of it names GPUs the host no longer lists) has no GPU: the cycle fails
 here with a GPU_LOST entry (POD_GPUS_GONE), so the node is hidden, scores 0 and is not re-anchored, until the pod is
-recreated on the new cards or the rental ends. A container that cannot be read (the backend may be recreating it right
+recreated on the new cards or the rental ends. That cycle also resets the verified job (as a missing card does), so the
+backend marks the node inactive and a rental that ends on it is judged for a penalty. A container that cannot be read (the backend may be recreating it right
 then) gives no verdict on its GPUs: the cycle stops on GPU_LOST_POD_UNREAD, not GPU_LOST, and is checked again. A fault (fewer cards, a card missing, an NVML error) puts the node on a hold; weak
 evidence (`confirm_first`) starts it only when the cycle before also showed a fault. Every held cycle carries a
-GPU_LOST availability entry: the backend hides the node and refuses new rentals, and leaves `active`, billing and a
-rental already on the node alone.
+GPU_LOST availability entry: the backend hides the node and refuses new rentals, and (except for POD_GPUS_GONE)
+leaves `active`, billing and a rental already on the node alone.
 
 No timer ends the hold. The first unrented cycle whose scrape reads clean ends it and owes the every-card load test
 (PostRentalGpuRecheckCheck: the all-cards matmul and the kernel-fault probe), which runs later in that same cycle: a
@@ -225,6 +226,8 @@ class GpuLossHoldCheck:
             # the node may take its new cards, but a pod made for the old ones has no GPU: it stays unavailable
             stranded, pod_states = await self._pods_without_their_gpus(ctx, pods, listed)
             if stranded is not None:
+                # only for the reset decision below: renter pod ids stay out of the event
+                affected = stranded.pop("affected_pod_ids", [])
                 if mark is not None and replaced_all:
                     await self._forget(ctx, key)
                 await self._recheck_soon(ctx)
@@ -243,6 +246,25 @@ class GpuLossHoldCheck:
                     {"faults": ["pod_gpus_gone"], **stranded},
                     fatal=True,
                     template=Msg.POD_GPUS_GONE,
+                )
+                if set(affected) != {pod.pod_id for pod in pods}:
+                    # a mixed node: a healthy rental shares it, so no node-wide reset (it would stop the healthy
+                    # pod's billing); the GPU_LOST hold above still stands for the affected pod
+                    return _with_pod_states(lost, ctx, pod_states)
+                # every rental on the node lost the GPUs it was made for: a reset, as GPU_MISSING, so the backend
+                # marks the node inactive and the rental ending on it is judged for a penalty (a pod recreated on
+                # the new cards is excused there)
+                lost = lost.model_copy(
+                    update={
+                        "updates": {
+                            "clear_verified_job_info": True,
+                            "clear_verified_job_evidence": {
+                                "pod_id": affected[0],
+                                "rented_pod_ids": affected,
+                                "missing_uuids": stranded["missing_uuids"],
+                            },
+                        }
+                    }
                 )
                 return _with_pod_states(lost, ctx, pod_states)
         if mark is None:
@@ -306,12 +328,13 @@ class GpuLossHoldCheck:
             except (ValueError, AttributeError):
                 continue
         unread = [name for name in names if name not in read]
-        gone = sorted(
-            {uuid for requests in read.values() for uuid in container_gpu_uuids(requests, [])} - set(listed)
-        )
+        # each pod judged on its own container's GPU requests: one pod's lost card is not its neighbour's
+        missing = {name: set(container_gpu_uuids(requests, [])) - set(listed) for name, requests in read.items()}
+        gone = sorted(set().union(*missing.values()))
         if not gone and not unread:
             return None, []
-        stranded = {"missing_uuids": gone, "pods_unread": unread}
+        affected = [pod.pod_id for pod in pods if missing.get(pod.container_name)]
+        stranded = {"missing_uuids": gone, "pods_unread": unread, "affected_pod_ids": affected}
         stderr = str(getattr(res, "stderr", "") or "")
         if unread:
             stranded["inspect_exit_status"] = getattr(res, "exit_status", None)

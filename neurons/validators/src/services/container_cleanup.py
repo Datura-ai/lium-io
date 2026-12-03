@@ -20,6 +20,8 @@ from services.const import (
     CACHE_SWEEP_CONTAINER_NAME,
     PARKED_SUFFIXES,
     unparked_name,
+    DPHN_CACHE_VOLUME_PREFIX,
+    ENGY_CACHE_VOLUME_PREFIX,
     FILLER_CACHE_VOLUME_PREFIXES,
     FILLER_CONTAINER_GRACE_MINUTES,
     FILLER_CONTAINER_PREFIX,
@@ -29,6 +31,7 @@ from services.const import (
     LIUM_POD_ID_LABEL,
     POD_CONTAINER_PREFIX,
     RENTAL_CONTAINER_PREFIXES,
+    is_cache_volume,
 )
 
 logger = logging.getLogger(__name__)
@@ -863,7 +866,7 @@ class ContainerCleanup:
         return sorted(
             name
             for name in (line.strip() for line in (result.stdout or "").splitlines())
-            if name.startswith(name_prefixes)
+            if is_cache_volume(name, name_prefixes)
         )
 
     async def sweep_abandoned_download_temporaries(
@@ -887,7 +890,10 @@ class ContainerCleanup:
         """
         extra = {"executor_uuid": executor_uuid}
         try:
-            cache_volumes: list[str] = await self._get_cache_volumes(ssh_client, FILLER_CACHE_VOLUME_PREFIXES)
+            # Lium's own downloads only: a provider job's cache holds the provider's files (DAH-6406)
+            cache_volumes: list[str] = await self._get_cache_volumes(
+                ssh_client, (DPHN_CACHE_VOLUME_PREFIX, ENGY_CACHE_VOLUME_PREFIX)
+            )
             if not cache_volumes:
                 return 0
             if self.dry_run:
