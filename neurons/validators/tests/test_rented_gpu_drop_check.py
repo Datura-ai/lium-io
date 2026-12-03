@@ -635,6 +635,42 @@ async def test_an_ecc_card_read_clean_drops_out_while_another_card_still_asks_to
     assert call.kwargs["faults"] == [FAULT_GPU_RESET_REQUIRED]
 
 
+_TWO_CARDS = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 0}]
+_RESTART_STEPS = (
+    [_report("ok", flags=[], warnings=RESET_WARNINGS, nvml={"available": True, "gpus": _TWO_CARDS})] * 3
+    + [_report("ok", flags=[], nvml={"available": True, "gpus": _TWO_CARDS})] * 2
+    + [_report("error", flags=[], nvml={"available": False})]
+    + [_report("ok", flags=[], nvml={"available": True, "gpus": [{**g, "recovery_action": 0} for g in _TWO_CARDS]})] * 2
+)
+
+
+async def _restart_path(context_factory, restart_at):
+    """Each step's verdict: the event, the cards the last report named and the incident's last posted state."""
+    services = _services()
+    _restart_validator()
+    seen = []
+    for step, report in enumerate(_RESTART_STEPS):
+        if step == restart_at:
+            _restart_validator()
+        result = await _memory_cycle(context_factory, services, report)
+        call = services.backend.report_rented_gpu_drop.await_args
+        seen.append((result.event.reason_code, call.kwargs["missing_uuids"] if call else None, _states(services)[-1:]))
+    _restart_validator()
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart_at", range(1, len(_RESTART_STEPS)))
+async def test_a_restart_at_any_step_gives_the_verdicts_of_a_validator_that_kept_running(context_factory, restart_at):
+    # the restart scenario of the evidence report: X asks to reset beside a healthy Y, then unread, failed and clean
+    # reads; Redis is kept, process memory is not, and both paths must name the same cards and leave the incident in
+    # the same state at every step
+    kept = await _restart_path(context_factory, None)
+    restarted = await _restart_path(context_factory, restart_at)
+
+    assert restarted == kept
+
+
 @pytest.mark.asyncio
 async def test_a_memory_read_listing_no_card_does_not_recover_a_reset_incident(context_factory):
     # DAH-7421 review case 3: a successful read with an empty card list read no recovery action

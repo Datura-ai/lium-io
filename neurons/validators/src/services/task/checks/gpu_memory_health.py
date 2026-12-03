@@ -30,9 +30,10 @@ _FLAG_UUID = re.compile(r"^gpu \S+ \(([^()]+)\): ")
 # A recovery action from correctable errors alone is a warning once, but a card whose NVML still
 # asks for a reset this many cycles in a row is not being reset, and a renter on it sees faults
 # (NVLink crashes on a B300 under GPU_RESET, 27 Oct): from here it is judged like a flagged card.
-# Counted per card (DAH-7421): one card's run never fails another card that asked only once.
-# shortcut: counted per validator process, so a restart starts the count over; persist if it bites
+# Counted per card (DAH-7421): one card's run never fails another card that asked only once. Kept in Redis too
+# (RESET_RUNS_KEY_PREFIX), so a validator restart reports the same cards as a validator that kept running.
 RESET_REQUIRED_STREAK_LIMIT = 3
+RESET_RUNS_KEY_PREFIX = "gpu_reset_runs"
 # DAH-7421: the recovery actions NVIDIA's recovery guide documents as a reset or reboot the card's host must do, so a
 # rented card held on one is reported as gpu_reset_required. DRAIN_P2P is the GPU processes' own drain (the next read
 # names the action behind it); the codes the guide does not document are not counted.
@@ -69,6 +70,46 @@ def _boot_id(value: Any) -> str | None:
 
 def _card_health_key(ctx: Context) -> str:
     return f"{CARD_HEALTH_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+
+
+def _reset_runs_key(ctx: Context) -> str:
+    return f"{RESET_RUNS_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+
+
+async def _load_reset_runs(ctx: Context) -> None:
+    """A process holding no reset runs for this executor (a restarted one) takes the stored runs, so the restart
+    changes neither which cards are reported nor when. A process already counting keeps its own."""
+    key = (ctx.miner_hotkey, ctx.executor.uuid)
+    if key in _reset_required_streak:
+        return
+    try:
+        stored = json.loads(await ctx.services.redis.get(_reset_runs_key(ctx)) or "{}")
+    except (*_REDIS_ERRORS, TypeError, ValueError):
+        return
+
+    def counts(name: str) -> dict[str, int]:
+        value = stored.get(name) if isinstance(stored, dict) else None
+        if not isinstance(value, dict):
+            return {}
+        return {u: n for u, n in value.items() if isinstance(u, str) and type(n) is int and n > 0}
+
+    if streak := counts("streak"):
+        _reset_required_streak[key] = streak
+        if runs := {u: n for u, n in counts("runs").items() if u in streak}:
+            _card_recovery_runs[key] = runs
+
+
+async def _save_reset_runs(ctx: Context) -> None:
+    # a dry run shares Redis with the live validator
+    if settings.DRY_RUN:
+        return
+    key = (ctx.miner_hotkey, ctx.executor.uuid)
+    state = {"streak": _reset_required_streak.get(key, {}), "runs": _card_recovery_runs.get(key, {})}
+    try:
+        await ctx.services.redis.set(_reset_runs_key(ctx), json.dumps(state), ex=CARD_HEALTH_TTL_SECONDS)
+    except _REDIS_ERRORS:
+        # shortcut: a run Redis did not store is lost only if the validator also restarts before the next write
+        pass
 
 
 async def _load_card_health(ctx: Context) -> CardHealthState | None:
@@ -256,6 +297,7 @@ async def read_memory_health(ctx: Context) -> MemoryHealthRead:
     on a rented node (and keeps it in `ctx.state.memory_health`), and GpuMemoryHealthCheck reuses it."""
     if ctx.state.memory_health is not None:
         return ctx.state.memory_health
+    await _load_reset_runs(ctx)
     before = await _load_card_health(ctx)
     command = f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -I - --nvml-only"
     if before is not None and before.xid_after is not None:
@@ -391,6 +433,7 @@ class GpuMemoryHealthCheck:
         streaks = _counted_streaks(ctx, cards)
         key = (ctx.miner_hotkey, ctx.executor.uuid)
         if status in ("ok", "flagged"):
+            had_runs = key in _reset_required_streak
             # a read ends the run of every card it does not name and did read; an unread card or cycle leaves it as it is
             if kept := {**reset_unread_streaks(ctx, report), **streaks}:
                 _reset_required_streak[key] = kept
@@ -406,7 +449,10 @@ class GpuMemoryHealthCheck:
             else:
                 _reset_required_streak.pop(key, None)
                 _card_recovery_runs.pop(key, None)
-        failing = [card for card, n in streaks.items() if n >= RESET_REQUIRED_STREAK_LIMIT]
+            # an executor with no run, before or after, writes nothing
+            if had_runs or kept:
+                await _save_reset_runs(ctx)
+        failing =[card for card, n in streaks.items() if n >= RESET_REQUIRED_STREAK_LIMIT]
         streak = max((streaks[card] for card in failing), default=0)
         if status == "flagged" or failing:
             flags = _cap(report.get("flags")) if status == "flagged" else [w for card in failing for w in cards[card]]
