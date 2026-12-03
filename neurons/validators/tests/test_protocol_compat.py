@@ -19,9 +19,10 @@ if str(REPO_ROOT / "lium_protocol") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "lium_protocol"))
 
 import lium_protocol  # noqa: E402
+from lium_protocol import http as protocol_http  # noqa: E402
 from lium_protocol.recorded import json_keys, recorded  # noqa: E402
 from payload_models import payloads  # noqa: E402
-from protocol.vc_protocol import validator_requests  # noqa: E402
+from protocol.vc_protocol import compute_requests, validator_requests  # noqa: E402
 
 # declared in both enums, sent by neither peer, and the validator has no model for it
 VALIDATOR_TYPES_WITHOUT_A_VALIDATOR_MODEL = {"MachineSpecRequest"}
@@ -167,4 +168,17 @@ def test_the_idle_only_checks_that_passed_read_the_same_on_both_sides(value) -> 
     ours = lium_protocol.VALIDATOR_MESSAGES.parse_obj(message)
     theirs = _validator_parse_validator_message(message)
     assert ours.idle_checks_passed == theirs.idle_checks_passed == value
+    _same_wire_view(message, ours, theirs)
+
+
+@pytest.mark.parametrize("flex_executor_ids", [None, ["6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c"]], ids=["older-backend", "one-node"])
+def test_the_flex_list_of_the_rented_executors_reply_reads_the_same_on_both_sides(flex_executor_ids) -> None:
+    [reply] = [e["message"] for e in recorded("http") if e["expect"] == "RentedExecutorsResponse"]
+    message = {key: value for key, value in reply.items() if key != "flex_executor_ids"}
+    if flex_executor_ids:
+        message["flex_executor_ids"] = flex_executor_ids
+    ours = protocol_http.RentedExecutorsResponse.model_validate(message)
+    theirs = compute_requests.RentedExecutorsResponse.model_validate(message)
+    assert ours.flex_executor_ids == theirs.flex_executor_ids == (flex_executor_ids or [])
+    assert "flex_executor_ids" in reply
     _same_wire_view(message, ours, theirs)

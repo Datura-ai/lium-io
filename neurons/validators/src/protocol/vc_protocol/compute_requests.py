@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, RootModel, ValidationError, field_validator
+from pydantic import BaseModel, RootModel, ValidationError, ValidationInfo, field_validator
 
 from services.const import FILLER_CONTAINER_PREFIX, POD_CONTAINER_PREFIX
 
@@ -202,6 +202,9 @@ class RentedExecutorsResponse(BaseModel):
     # demoted for penalties; never a banned hotkey, pin or no-incentive rental. Defaults
     # to empty so a backend that does not send it pays no spot node.
     provider_spot_executor_ids: list[str] = []
+    # The subset of provider_spot_executor_ids on the FLEX tier. Defaults to empty so a backend
+    # that does not send it names no FLEX node.
+    flex_executor_ids: list[str] = []
     new_rentals_paused_executor_ids: list[str] = []  # executor_ids paused from unrented incentives
     # DAH-2703: executor_ids whose Lium filler container is destroyed during create (see
     # FillerRunDao.CREATE_KILL_*). Such a run never reaches RUNNING, so the ISSUE-050 liveness
@@ -317,15 +320,15 @@ class RentedExecutorsResponse(BaseModel):
                 )
         return entries
 
-    @field_validator("provider_spot_executor_ids", mode="before")
+    @field_validator("provider_spot_executor_ids", "flex_executor_ids", mode="before")
     @classmethod
-    def read_malformed_provider_spot_as_empty(cls, value: Any) -> list[str]:
-        # Fail closed without failing the reply: a malformed list pays no spot node.
+    def read_malformed_pay_tier_list_as_empty(cls, value: Any, info: ValidationInfo) -> list[str]:
+        # Fail closed without failing the reply: a malformed list names no node for its pay tier.
         if value is None:
             return []
         if not isinstance(value, list):
             logger.warning(
-                "provider_spot_executor_ids is not a list (%s); read as empty", type(value).__name__
+                "%s is not a list (%s); read as empty", info.field_name, type(value).__name__
             )
             return []
         return [item for item in value if isinstance(item, str)]

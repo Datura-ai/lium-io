@@ -104,6 +104,7 @@ from services.task.availability import (
     RunningOutageTally,
 )
 from services.task.messages import TenantEnforcementMessages
+from services.task.result_handler import rental_pay_flags
 from incentive.config import BASE_GPU_MAP
 from services.task_service import TaskService, JobResult
 from services.storage_operations import (
@@ -930,8 +931,7 @@ class MinerService:
             # Read the incentive-layer gates off rented_data exactly as ResultHandler does, rather
             # than hardcoding them: forcing score=1.0 buys a place in the mining pool, it does not
             # exempt the node from spot-tier or Discord exclusions.
-            is_spot = executor_uuid in (rented_data.spot_executor_ids or [])
-            is_on_spot_pay_list = is_spot and executor_uuid in (rented_data.provider_spot_executor_ids or [])
+            pay_flags = rental_pay_flags(rented_data, executor_uuid)
             is_in_maintenance = executor_uuid in (rented_data.maintenance_executor_ids or [])
             discord_connected_ids = rented_data.provider_discord_connected_executor_ids
             provider_discord_connected = (
@@ -966,8 +966,10 @@ class MinerService:
                     is_rented=True,
                     # Not measurable without the node; a false reading would silently cut the score.
                     sysbox_runtime=True,
-                    is_spot=is_spot,
-                    is_on_spot_pay_list=is_on_spot_pay_list,
+                    is_spot=pay_flags["is_spot"],
+                    is_on_spot_pay_list=pay_flags["is_on_spot_pay_list"],
+                    is_flex=pay_flags["is_flex"],
+                    is_flex_shadow=pay_flags["is_flex_shadow"],
                     provider_discord_connected=provider_discord_connected,
                     is_in_maintenance=is_in_maintenance,
                 )

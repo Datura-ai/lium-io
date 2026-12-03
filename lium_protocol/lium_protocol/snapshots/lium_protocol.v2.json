@@ -5446,6 +5446,14 @@
           "title": "Fillers By Executor",
           "type": "object"
         },
+        "flex_executor_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Flex Executor Ids",
+          "type": "array"
+        },
         "gpu_splitting_config": {
           "additionalProperties": {
             "type": "integer"

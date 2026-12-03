@@ -13,7 +13,7 @@ from core.settlement import cycle_node_shares, share_moved, tempo_index
 from incentive.burn_service import verified_burner_hotkey
 from incentive.eligibility import earns_spot_rental_incentive, is_missing_discord_after_cutoff
 from incentive.factory import IncentiveFactory
-from incentive.rental_price import precompute_all_estimates
+from incentive.rental_price import log_flex_pay_shadow, precompute_all_estimates
 from payload_models.payloads import MinerJobRequestPayload
 from services.attestation_service import AttestationService
 from services.default_docker_image_digest_service import (
@@ -782,6 +782,7 @@ class Validator:
 
                     snapshot = incentive.get_snapshot()
                     await log_would_credit(would_credit, self.incentive, self.redis_service, snapshot)
+                    await log_flex_pay_shadow(all_job_results, self.incentive, self.redis_service, snapshot)
                     if snapshot is not None:
                         estimates_started_at = time.perf_counter()
                         try:

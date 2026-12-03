@@ -412,7 +412,7 @@ async def test_a_carried_score_takes_the_pay_flags_of_this_cycle_and_a_fresh_ban
     await remember_rented_scored_results({"5Miner": [previous]}, service, job_block=PREV_BLOCK)
     held = _failed("node-1", Msg.SCRAPE_GPU_RESET_IN_PROGRESS.reason)
     held.is_spot = held.is_on_spot_pay_list = held.provider_discord_connected = False
-    held.is_provider_email_held = held.is_new_rentals_paused = True
+    held.is_provider_email_held = held.is_new_rentals_paused = held.is_flex = True
     held.default_job_owner, held.has_lium_filler = "lium", True
     job_results = {"5Miner": [held]}
     rented_data = _rented_executors(
@@ -429,6 +429,7 @@ async def test_a_carried_score_takes_the_pay_flags_of_this_cycle_and_a_fresh_ban
     assert carried.carried_for_renter_gpu_reset is True
     assert (carried.is_spot, carried.is_on_spot_pay_list, carried.provider_discord_connected) == (False, False, False)
     assert carried.is_provider_email_held is True
+    assert carried.is_flex is True
     assert carried.is_provider_banned is True
     assert (carried.is_new_rentals_paused, carried.default_job_owner, carried.has_lium_filler) == (True, "lium", True)
     # this cycle's filler average for the carried configuration (8x H100), not the held scrape's

@@ -109,6 +109,8 @@ class RentedExecutorsResponse(pydantic.BaseModel):
     # the subset of spot_executor_ids that may take spot-node pay: set to Spot by the provider, or
     # demoted for penalties; never a banned hotkey, pin or no-incentive rental
     provider_spot_executor_ids: list[str] = []
+    # the subset of provider_spot_executor_ids on the FLEX tier
+    flex_executor_ids: list[str] = []
     new_rentals_paused_executor_ids: list[str] = []
     # DAH-2703: executor_ids whose filler container was destroyed during create
     filler_create_kill_executor_ids: list[str] = []

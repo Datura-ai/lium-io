@@ -79,9 +79,15 @@ def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid)
     uuid = str(executor_uuid)
     is_spot = bool(rented_data and executor_uuid in rented_data.spot_executor_ids)
     connected = rented_data.provider_discord_connected_executor_ids if rented_data else None
+    is_on_spot_pay_list = bool(is_spot and executor_uuid in rented_data.provider_spot_executor_ids)
+    # a FLEX id that is not on the spot pay list is not FLEX
+    is_on_flex_list = bool(is_on_spot_pay_list and executor_uuid in rented_data.flex_executor_ids)
+    is_flex = is_on_flex_list and settings.FLEX_NODE_PAY_ENABLED
     return {
-        "is_spot": is_spot,
-        "is_on_spot_pay_list": bool(is_spot and executor_uuid in rented_data.provider_spot_executor_ids),
+        "is_spot": is_spot and not is_flex,
+        "is_on_spot_pay_list": is_on_spot_pay_list and not is_flex,
+        "is_flex": is_flex,
+        "is_flex_shadow": is_on_flex_list and not is_flex and settings.FLEX_NODE_PAY_SHADOW_ENABLED,
         "is_new_rentals_paused": bool(rented_data and executor_uuid in rented_data.new_rentals_paused_executor_ids),
         "is_in_maintenance": bool(rented_data and executor_uuid in rented_data.maintenance_executor_ids),
         "is_provider_email_held": bool(
@@ -217,7 +223,8 @@ class ResultHandler:
             {
                 **(context.state.specs or {}),
                 "tdx_attestation_passed": context.tdx_attestation_passed,
-                "is_spot": is_spot,
+                # the raw Spot list: FLEX pay does not change the tier the backend stores and shows
+                "is_spot": bool(rented_data and executor_info.uuid in rented_data.spot_executor_ids),
             }
         )
         specs = self._specs_with_verifyx_ema_hold(context, specs, validation_event)

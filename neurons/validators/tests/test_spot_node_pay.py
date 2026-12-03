@@ -17,16 +17,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 from core.config import settings
+from core.settlement import cycle_node_shares
 from core.validator import settle_cycle_results
 from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.config import DEFAULT_PRICE, IncentiveConfig
 from incentive import rental_price
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
-from incentive.rental_price import ExecutorEstimateParams, RentalPriceIncentive
+from incentive.rental_price import ExecutorEstimateParams, RentalPriceIncentive, log_flex_pay_shadow
 from incentive.utils import log_for_monitoring
 from services.const import FIXED_RATIO, SECONDS_PER_BLOCK, TEMPO
 from protocol.vc_protocol.compute_requests import FillerRevenueByGpuConfig, RentedExecutorsResponse
-from services.task.result_handler import ResultHandler
+from services.task.result_handler import ResultHandler, rental_pay_flags
 from services.task_service import JobResult
 
 from tests.helpers import build_state, default_executor
@@ -1603,3 +1604,230 @@ def test_the_spot_line_names_the_pay_factor_the_pool_multiplier_uses() -> None:
     )
 
     assert "paid more than 0.9 x what its fillers earn per hour" in line.message
+
+
+# ── FLEX node pay (DAH-7649) ─────────────────────────────────────────────────
+# A node on the backend's flex_executor_ids, a subset of provider_spot_executor_ids, is paid FLEX_SHARE of what a
+# secure node of its GPU model and bucket earns, idle and rented, once FLEX_NODE_PAY_ENABLED is on.
+
+FLEX_SHARE = 0.6
+_ON_ALL_TIER_LISTS: dict = {"provider_spot_executor_ids": [_EXECUTOR_ID], "flex_executor_ids": [_EXECUTOR_ID]}
+# three GPU models: listed idle rates per GPU-hour and bucket caps, made up in the shape of the real table
+FLEX_LISTED_RATE = {"NVIDIA B300 SXM6 AC": 6.40, "NVIDIA H200": 2.85, "NVIDIA GeForce RTX 5090": 0.40}
+FLEX_BUCKET_CAPS = {"B300": {1: 4, 8: 32}, "H200": {1: 5, 8: 32}, "RTX 5090": {1: 10, 8: 64}}
+
+
+def _three_model_config() -> IncentiveConfig:
+    return IncentiveConfig(
+        rental_incentive_gpu_types=list(FLEX_BUCKET_CAPS),
+        max_unrented_gpus=FLEX_BUCKET_CAPS,
+        rental_prices_per_hour=FLEX_LISTED_RATE,
+        gpu_count_custom_prices={"*": {"*": DEFAULT_PRICE}},
+    )
+
+
+def _flex(uuid: str = "flex-1", **overrides) -> JobResult:
+    # a node on all three tier lists, with the pay flags the current settings resolve for it
+    pay_flags: dict = rental_pay_flags(_spot_reply(**_ON_ALL_TIER_LISTS), _EXECUTOR_ID)
+    return _node(uuid, **{**pay_flags, "filler_revenue_usd_per_hour": AMPLE_FILLER_EARNINGS, **overrides})
+
+
+@pytest.fixture
+def flex_pay_on(monkeypatch):
+    monkeypatch.setattr(settings, "FLEX_NODE_PAY_ENABLED", True)
+
+
+async def _run_with_gpu_totals(results: list[JobResult], config: IncentiveConfig) -> None:
+    # rented nodes are scored against the cycle's GPU totals and their model's share of the mining pool
+    redis_service = AsyncMock()
+    redis_service.get_portion_per_gpu_type.return_value = 1.0
+    cycle = {"hk": results}
+    incentive = RentalPriceIncentive(config, redis_service, cycle, settle_cycle_results(cycle, {}))
+    incentive.price_provider = AsyncMock()
+    incentive.price_provider.get_tao_price.return_value = TAO_PRICE
+    incentive.price_provider.get_alpha_rate.return_value = ALPHA_RATE
+    await incentive.calculate_mining_scores()
+
+
+def test_the_flex_share_is_between_the_rented_spot_factor_and_secure_pay_and_both_settings_default_to_off():
+    assert rental_price.SPOT_RENTAL_INCENTIVE_FACTOR <= rental_price.FLEX_PAY_SHARE == FLEX_SHARE <= 1
+    for setting in ("FLEX_NODE_PAY_ENABLED", "FLEX_NODE_PAY_SHADOW_ENABLED"):
+        assert type(settings).model_fields[setting].default is False
+
+
+@pytest.mark.parametrize(
+    "lists, pay_enabled, shadow_enabled, expected_flags",
+    [
+        (_ON_ALL_TIER_LISTS, False, False, (True, True, False, False)),
+        (_ON_ALL_TIER_LISTS, False, True, (True, True, False, True)),
+        (_ON_ALL_TIER_LISTS, True, False, (False, False, True, False)),
+        (_ON_ALL_TIER_LISTS, True, True, (False, False, True, False)),
+        ({"flex_executor_ids": [_EXECUTOR_ID]}, True, True, (True, False, False, False)),
+        ({**_ON_ALL_TIER_LISTS, "spot_executor_ids": []}, True, True, (False, False, False, False)),
+        ({"provider_spot_executor_ids": [_EXECUTOR_ID]}, True, True, (True, True, False, False)),
+        ({**_ON_ALL_TIER_LISTS, "flex_executor_ids": "not-a-list"}, True, True, (True, True, False, False)),
+        ({**_ON_ALL_TIER_LISTS, "flex_executor_ids": [7, None, _EXECUTOR_ID]}, True, False, (False, False, True, False)),
+    ],
+    ids=[
+        "pay-off", "shadow", "pay-on", "pay-on-and-shadow", "not-on-the-spot-pay-list", "not-on-the-spot-list",
+        "older-backend-without-the-list", "malformed-list", "malformed-items",
+    ],
+)  # fmt: skip
+def test_the_tier_lists_and_the_two_flex_settings_resolve_the_pay_flags(
+    monkeypatch, lists, pay_enabled, shadow_enabled, expected_flags
+):
+    monkeypatch.setattr(settings, "FLEX_NODE_PAY_ENABLED", pay_enabled)
+    monkeypatch.setattr(settings, "FLEX_NODE_PAY_SHADOW_ENABLED", shadow_enabled)
+
+    pay_flags = rental_pay_flags(_spot_reply(**lists), _EXECUTOR_ID)
+
+    resolved = tuple(pay_flags[flag] for flag in ("is_spot", "is_on_spot_pay_list", "is_flex", "is_flex_shadow"))
+    assert resolved == expected_flags
+
+
+@pytest.mark.asyncio
+async def test_a_paid_flex_node_stays_spot_in_the_published_spec_and_reads_the_average_as_a_secure_node(
+    context_factory, flex_pay_on
+):
+    thin_sample = {"filler_revenue_by_gpu_config": [{**_GOOD_ENTRY, "gpu_hours": 23.9}]}
+
+    result = await _handled(context_factory, _spot_reply(**_ON_ALL_TIER_LISTS, **thin_sample))
+
+    assert (result.is_flex, result.is_spot, result.spec["is_spot"]) == (True, False, True)
+    assert result.filler_revenue_per_gpu_hour is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_rented", [False, True], ids=["idle", "rented"])
+async def test_with_flex_pay_off_a_node_on_the_flex_list_is_paid_as_the_spot_node_it_is(is_rented):
+    listed = _flex(is_rented=is_rented, filler_revenue_per_gpu_hour=2.0)
+    spot = _spot(is_rented=is_rented, filler_revenue_per_gpu_hour=2.0)
+
+    await _run([listed, _node("secure-1")])
+    await _run([spot, _node("secure-1")])
+
+    assert (listed.is_flex, listed.is_flex_shadow, listed.flex_pay_share) == (False, False, None)
+    assert listed.incentive == spot.incentive
+    assert listed.incentive_formula_inputs == spot.incentive_formula_inputs
+    assert (listed.incentive > 0) is not is_rented
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cap, filler_average, flex_rate, secure_rate",
+    [(16, 2.0, 6.0, 10.0), (8, None, 3.0, 5.0), (8, 4.0, 4.0, 5.0), (8, 8.0, 8.0, 8.0)],
+    ids=["under-the-cap", "diluted-without-an-average", "the-floor-lifts-flex", "the-floor-binds-for-both"],
+)
+async def test_an_idle_flex_node_is_paid_its_share_of_the_secure_rate_and_never_below_the_secure_floor(
+    flex_pay_on, cap, filler_average, flex_rate, secure_rate
+):
+    flex = _flex(filler_revenue_per_gpu_hour=filler_average)
+    secure = _node("secure-1", filler_revenue_per_gpu_hour=filler_average)
+
+    incentive = await _run([flex, secure], _config(cap))
+
+    assert (flex.is_spot, flex.spot_pay_candidate, flex.hourly_rate) == (False, False, FLEX_SHARE * HOURLY_RATE)
+    assert flex.unrented_cap_multiplier == secure.unrented_cap_multiplier == cap / 16
+    assert (_paid_rate(flex), _paid_rate(secure)) == pytest.approx((flex_rate, secure_rate))
+    assert flex.incentive == pytest.approx(secure.incentive * flex_rate / secure_rate)
+    _assert_pool_pays_exactly(incentive)
+    assert flex.incentive_formula_inputs["flex_pay_share"] == _logged(flex, RENTAL_LINE)[0]["flex_pay_share"] == FLEX_SHARE
+    assert "flex_pay_share" not in secure.incentive_formula_inputs
+    assert _incentive_from_logged_formulas(flex) == pytest.approx(flex.incentive)
+
+
+@pytest.mark.asyncio
+async def test_the_settlement_row_of_a_paid_flex_node_is_not_spot(flex_pay_on):
+    flex = _flex()
+    await _run([flex])
+
+    [row] = cycle_node_shares({"hk": [flex]})
+
+    assert row["spot"] is False
+    assert row["idle"] == flex.incentive > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gpu_model", list(FLEX_LISTED_RATE))
+@pytest.mark.parametrize("spot_rental_factor", [0, SPOT_RENTAL_FACTOR], ids=["spot-rental-off", "spot-rental-on"])
+async def test_a_rented_flex_node_earns_its_share_of_a_rented_secure_node_and_no_less_than_a_spot_node(
+    flex_pay_on, monkeypatch, gpu_model, spot_rental_factor
+):
+    monkeypatch.setattr(settings, "ENABLE_SPOT_RENTAL_INCENTIVE", bool(spot_rental_factor))
+    rented: dict = {"gpu_model": gpu_model, "is_rented": True}
+    spot, flex, secure = _spot(**rented), _flex(**rented), _node("secure-1", **rented)
+
+    await _run_with_gpu_totals([spot, flex, secure], _three_model_config())
+
+    assert spot.incentive <= flex.incentive <= secure.incentive > 0
+    assert flex.incentive == pytest.approx(FLEX_SHARE * secure.incentive)
+    assert spot.incentive == pytest.approx(spot_rental_factor * secure.incentive)
+    assert _logged(flex, "Mining score is calculated")[0]["flex_rental_factor"] == FLEX_SHARE
+    assert flex.incentive_formula_inputs["flex_pay_share"] == FLEX_SHARE
+    assert "flex_pay_share" not in secure.incentive_formula_inputs
+
+
+@pytest.mark.asyncio
+async def test_a_partly_rented_split_flex_node_earns_its_share_in_both_pools_and_no_floor(flex_pay_on):
+    # 4 of 8 GPUs rented in 1-GPU splits; the filler average is above the FLEX rate of the free GPUs
+    split: dict = {"is_rented": True, "rented_gpu_count": 4, "supports_gpu_splitting": True, "gpu_splitting_min_count": 1}
+    flex, secure = _flex(**split, filler_revenue_per_gpu_hour=8.0), _node("secure-1", **split)
+
+    await _run_with_gpu_totals([flex, secure], _split_config())
+
+    assert flex.incentive_rented == pytest.approx(FLEX_SHARE * secure.incentive_rented) and secure.incentive_rented > 0
+    assert flex.incentive_idle == pytest.approx(FLEX_SHARE * secure.incentive_idle) and secure.incentive_idle > 0
+    assert [flex.incentive_formula_inputs[part]["flex_pay_share"] for part in ("mining", "unrented")] == [FLEX_SHARE] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gpu_model, base_model", list(zip(FLEX_LISTED_RATE, FLEX_BUCKET_CAPS)))
+@pytest.mark.parametrize("bucket", [1, 8], ids=["1x", "8x"])
+@pytest.mark.parametrize("neighbours_to_cap", [0, 2], ids=["under-cap", "over-cap"])
+@pytest.mark.parametrize("average_to_listed_rate", [None, 0.2, 0.45, 0.8, 1.5])
+async def test_idle_spot_pay_is_at_most_flex_pay_is_at_most_secure_pay(
+    flex_pay_on, gpu_model, base_model, bucket, neighbours_to_cap, average_to_listed_rate
+):
+    filler_average = average_to_listed_rate and average_to_listed_rate * FLEX_LISTED_RATE[gpu_model]
+    node: dict = {"gpu_model": gpu_model, "gpu_count": bucket, "filler_revenue_per_gpu_hour": filler_average}
+    neighbour_count: int = neighbours_to_cap * FLEX_BUCKET_CAPS[base_model][bucket] // bucket
+    paid: list[float] = []
+
+    # the same pool three times, with the node on each tier
+    for on_tier in (_spot("node-1", **node), _flex("node-1", **node), _node("node-1", **node)):
+        neighbours = [_node(f"secure-{i}", gpu_model=gpu_model, gpu_count=bucket) for i in range(neighbour_count)]
+        await _run([on_tier, *neighbours], _three_model_config())
+        paid.append(on_tier.incentive)
+
+    spot_pay, flex_pay, secure_pay = paid
+    assert secure_pay > 0
+    assert spot_pay <= flex_pay * (1 + 1e-9) and flex_pay <= secure_pay * (1 + 1e-9)
+    assert flex_pay >= FLEX_SHARE * secure_pay * (1 - 1e-9)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scorer_fails", [False, True], ids=["scored", "scoring-error"])
+async def test_shadow_keeps_spot_pay_and_logs_what_flex_pay_would_give(monkeypatch, caplog, scorer_fails):
+    monkeypatch.setattr(settings, "FLEX_NODE_PAY_ENABLED", True)
+    paid_as_flex = _flex(filler_revenue_per_gpu_hour=2.0)
+    await _run([paid_as_flex, _node("secure-1")])
+    monkeypatch.setattr(settings, "FLEX_NODE_PAY_ENABLED", False)
+    monkeypatch.setattr(settings, "FLEX_NODE_PAY_SHADOW_ENABLED", True)
+    shadowed, spot = _flex(filler_revenue_per_gpu_hour=2.0), _spot(filler_revenue_per_gpu_hour=2.0)
+    await _run([spot, _node("secure-1")])
+    incentive = await _run([shadowed, _node("secure-1")])
+    if scorer_fails:
+        monkeypatch.setattr(rental_price, "score_added_result", AsyncMock(side_effect=RuntimeError("scorer failed")))
+
+    with caplog.at_level(logging.INFO):
+        await log_flex_pay_shadow(incentive.job_results, _config(), incentive.redis_service, incentive.get_snapshot())
+
+    *warnings, line = (r.msg.extra for r in caplog.records if r.getMessage().startswith("FLEX pay shadow"))
+    assert [warning["error"] for warning in warnings] == ["scorer failed"] * scorer_fails
+    assert shadowed.incentive == spot.incentive == line["paid_incentive"]
+    assert line["paid_usd_per_gpu_hour"] == pytest.approx(SPOT_FACTOR * 2.0)
+    if scorer_fails:
+        assert (line["flex_incentive"], line["flex_usd_per_gpu_hour"]) == (None, None)
+    else:
+        assert line["flex_incentive"] == pytest.approx(paid_as_flex.incentive)
+        assert line["flex_usd_per_gpu_hour"] == pytest.approx(FLEX_SHARE * HOURLY_RATE * 0.5)

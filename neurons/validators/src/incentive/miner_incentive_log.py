@@ -756,16 +756,17 @@ class MinerLogLine(BaseModel):
     # ── Calculation reports: the per-cycle lines every scored node gets ───────
 
     @staticmethod
-    def mining_score_calculated(result: JobResult, spot_rental_factor: float = 1.0) -> MinerLogLine:
+    def mining_score_calculated(result: JobResult, rental_tier_factor: float = 1.0) -> MinerLogLine:
         formula: str = (
             "score * gpu_portion * gpu_count / total_gpu_count * sysbox_multiplier * uptime_multiplier "
             "* driver_multiplier"
         )
-        spot_fields: dict[str, Any] = {}
-        if spot_rental_factor != 1.0:
-            # Only a rented spot node carries the factor, so every other line reads as before.
-            formula += " * spot_rental_factor"
-            spot_fields = {"spot_rental_factor": spot_rental_factor}
+        tier_fields: dict[str, Any] = {}
+        if rental_tier_factor != 1.0:
+            # Only a rented FLEX or spot node carries the factor, so every other line reads as before.
+            factor_name: str = "flex_rental_factor" if result.is_flex else "spot_rental_factor"
+            formula += f" * {factor_name}"
+            tier_fields = {factor_name: rental_tier_factor}
         return MinerLogLine(
             message=f"Mining score is calculated successfully. Formula: {formula}",
             fields={
@@ -780,7 +781,7 @@ class MinerLogLine(BaseModel):
                 "gpu_portion": result.gpu_portion,
                 "total_gpu_count": result.total_gpu_count,
                 "rental_created": result.rental_created_at,
-                **spot_fields,
+                **tier_fields,
             },
         )
 
@@ -833,6 +834,8 @@ class MinerLogLine(BaseModel):
                 "burn_share": result.burn_share,
                 "incentive": result.incentive,
                 "total_rental_cost": result.total_rental_cost,
+                # hourly_rate above is the listed rate times this share
+                **({} if result.flex_pay_share is None else {"flex_pay_share": result.flex_pay_share}),
             },
         )
 

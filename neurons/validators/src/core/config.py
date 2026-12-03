@@ -663,6 +663,13 @@ class Settings(BaseSettings):
     # restriction earns 0 as before; the free remainder of a partially rented spot node takes spot idle pay instead.
     # False: every rented spot node earns 0, as before.
     ENABLE_SPOT_RENTAL_INCENTIVE: bool = Field(env="ENABLE_SPOT_RENTAL_INCENTIVE", default=False)
+    # FLEX node pay (DAH-7649), for a node the backend lists in flex_executor_ids, a subset of
+    # provider_spot_executor_ids. FLEX_NODE_PAY_ENABLED True: the node is paid FLEX_PAY_SHARE of what a secure
+    # node of its GPU model and bucket earns, idle and rented. False: it is paid as the Spot node the Spot lists
+    # make it. FLEX_NODE_PAY_SHADOW_ENABLED, read only while pay is off: True logs per listed node what FLEX pay
+    # would give it; pay stays Spot.
+    FLEX_NODE_PAY_SHADOW_ENABLED: bool = Field(env="FLEX_NODE_PAY_SHADOW_ENABLED", default=False)
+    FLEX_NODE_PAY_ENABLED: bool = Field(env="FLEX_NODE_PAY_ENABLED", default=False)
     # A Spot node's configuration filler average is used only when it was taken over at least this
     # many filler GPU-hours; a thinner sample reads as no average. 2 = the backend's floor for the
     # per-card rate the average is built from; 24 left a lone 1-GPU Spot node unpaid for its first
