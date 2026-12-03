@@ -58,6 +58,8 @@ ignore = [
 "neurons/miners/src/services/node_address.py" = ["TID251"]
 "neurons/executor/src/services/dial.py" = ["TID251"]
 "watchtower/src/dial.py" = ["TID251"]
+# the storage helper's dial module: it ships alone into the helper (no services/), and dials only our bucket
+"neurons/executor/src/storage/bucket_proxy.py" = ["TID251"]
 # copied onto a node and run there, not on a Lium host
 "neurons/validators/src/miner_jobs/**" = ["TID251"]
 # tests build sessions and fake dials directly
