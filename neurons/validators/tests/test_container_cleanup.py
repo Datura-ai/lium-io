@@ -845,7 +845,7 @@ async def test_an_aged_retained_volume_pod_loses_its_container_but_keeps_its_vol
     )
 
     _, removed_names, _ = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-        ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID, lium_workload_ended=_rental_closed
+        ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID
     )
 
     assert removed_names == [STRAY_POD]

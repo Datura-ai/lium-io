@@ -433,14 +433,15 @@ class ContainerCleanup:
         ``lium_workload_ended(container_name)`` confirms the backend's record ended (no callback:
         never). Anything else is a provider's container and is never touched, whatever it is called.
         A pod_ container, labelled or not, goes only on that confirmation: a rented list that leaves
-        out a live pod must not cost the renter its container.
+        out a live pod must not cost the renter its container. A labelled one whose volume the list
+        retains is the list naming its stop: it goes as before, keeping the volume.
 
         ``on_before_remove(container_name)`` is awaited right before each removal (DAH-3338: the
         check queues the reap for the backend first, so a crash between the removal and the report
         does not lose it). It must not raise; an error inside it is the caller's to swallow.
 
-        ``reserve_removal(container_name)`` is asked before removing a labelled filler_ container
-        past the grace; False defers it to a later cycle (the caller's per-cycle lookup budget is spent).
+        ``reserve_removal(container_name)`` is asked before removing a labelled pod_/filler_
+        container; False defers it to a later cycle (the caller's per-cycle lookup budget is spent).
 
         ``on_removed(container_name)`` is called right after each successful removal, so a caller that
         times out mid-sweep still knows what is gone.
@@ -493,8 +494,10 @@ class ContainerCleanup:
 
                 removal_age = self._removal_age_minutes_for_unlisted_container(stripped_name, rented_data)
                 if age_minutes and age_minutes > removal_age:
-                    # a rented list can leave out a live pod: its absence never proves the rental ended
-                    pod_container = unparked_name(stripped_name).startswith(POD_CONTAINER_PREFIX)
+                    keep_volume = stripped_name.partition("_")[2] in kept_volumes
+                    # a rented list can leave out a live pod: its absence never proves the rental ended;
+                    # a retained-volume entry is the list naming the pod's stop, so it needs no lookup
+                    pod_container = stripped_name.startswith(POD_CONTAINER_PREFIX) and not keep_volume
                     if legacy or pod_container:
                         if not await self._backend_confirms_workload_ended(lium_workload_ended, stripped_name):
                             if pod_container:
@@ -513,7 +516,7 @@ class ContainerCleanup:
                             continue
                     elif (
                         reserve_removal is not None
-                        and stripped_name.startswith(FILLER_CONTAINER_PREFIX)
+                        and stripped_name.startswith((POD_CONTAINER_PREFIX, FILLER_CONTAINER_PREFIX))
                         and not reserve_removal(stripped_name)
                     ):
                         continue
@@ -533,7 +536,6 @@ class ContainerCleanup:
 
                     if on_before_remove is not None:
                         await on_before_remove(stripped_name)
-                    keep_volume = stripped_name.partition("_")[2] in kept_volumes
                     if await self._remove_container(
                         ssh_client, stripped_name, on_removed, keep_volume=keep_volume
                     ):
