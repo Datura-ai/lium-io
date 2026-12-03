@@ -97,6 +97,8 @@ from services.const import (
     DPHN_CACHE_LISTING_FLOOR_GB,
     DPHN_CACHE_SIZE_GB,
     ENGY_CACHE_VOLUME_PREFIX,
+    JOB_CACHE_VOLUME_PREFIX,
+    is_cache_volume,
     FILLER_CACHE_MAX_FREE_DISK_SHARE,
     FILLER_RUN_VOLUME_GB_BESIDE_ENGY_CACHE,
     ENGY_CACHE_COMPLETE_SHARE,
@@ -555,15 +557,15 @@ def _parse_listening_ports(output: str) -> set[int]:
 
 
 _DPHN_CACHE_EMPTY_KB = 1024
-_ENGY_CACHE_SIZE_IN_NAME = re.compile(rf"^{ENGY_CACHE_VOLUME_PREFIX}hf_(\d+)gb_")
+_CACHE_SIZE_IN_NAME = re.compile(rf"^(?:{ENGY_CACHE_VOLUME_PREFIX}hf_|{JOB_CACHE_VOLUME_PREFIX})(\d+)gb_")
 
 
 def _cache_download_gb(volume_name: str) -> float:
-    # DAH-5014: an Engy checkpoint's size is in its name (engy_cache_hf_<N>gb_...); one without it is
-    # never afforded, rather than assumed to be DPHN's 40 GB.
-    if not volume_name.startswith(ENGY_CACHE_VOLUME_PREFIX):
+    # DAH-5014: an Engy checkpoint's size is in its name (engy_cache_hf_<N>gb_...), and so is a provider job
+    # cache's (DAH-6406); one without it is never afforded, rather than assumed to be DPHN's 40 GB.
+    if volume_name.startswith(DPHN_CACHE_VOLUME_PREFIX):
         return DPHN_CACHE_SIZE_GB
-    match: re.Match[str] | None = _ENGY_CACHE_SIZE_IN_NAME.match(volume_name)
+    match: re.Match[str] | None = _CACHE_SIZE_IN_NAME.match(volume_name)
     return int(match.group(1)) if match else math.inf
 
 
@@ -7305,7 +7307,7 @@ class DockerService:
             return False
         try:
             # DAH-5014: the Engy checkpoint cache gives way to the renter too.
-            cache_volumes: list[str] = await self._find_cache_volumes_to_sweep(
+            cache_volumes: list[str] | None = await self._find_cache_volumes_to_sweep(
                 ssh_client, set(), default_extra, FILLER_CACHE_VOLUME_PREFIXES, host_probe=host_probe
             )
             if not cache_volumes:
@@ -7526,18 +7528,27 @@ class DockerService:
         if payload.workload_kind != WorkloadKind.FILLER or not payload.cache_volumes:
             return []
         requested_names: list[str] = [cache_volume.name for cache_volume in payload.cache_volumes]
-        existing: set[str] = set(
-            await self._find_cache_volumes_to_sweep(
-                ssh_client,
-                set(),
-                default_extra,
-                self._cache_volume_families(requested_names),
-                host_probe=host_probe,
-            )
+        listed: list[str] | None = await self._find_cache_volumes_to_sweep(
+            ssh_client,
+            set(),
+            default_extra,
+            self._cache_volume_families(requested_names),
+            host_probe=host_probe,
         )
+        if listed is None and any(name.startswith(JOB_CACHE_VOLUME_PREFIX) for name in requested_names):
+            # unlisted, an existing job cache skips its size check and can be over its size
+            logger.warning(
+                _m(
+                    "Could not list cache volumes; the job cache is not mounted this run",
+                    extra=get_extra_info({**default_extra, "volumes": requested_names}),
+                ),
+            )
+            return []
+        existing: set[str] = set(listed or [])
         # DAH-5192: a partial checkpoint (an interrupted download) is not "present": what it still lacks is charged.
         missing_gb: dict[str, float] = {
-            name: await self._cache_missing_gb(ssh_client, name, default_extra) for name in existing
+            name: await self._cache_missing_gb(ssh_client, name, default_extra)
+            for name in existing.intersection(requested_names)
         }
         present: list[CacheVolume] = [
             volume for volume in payload.cache_volumes if volume.name in existing and not missing_gb.get(volume.name)
@@ -7578,8 +7589,11 @@ class DockerService:
         # volume anyway and is fetched again on every launch (prod 26 Oct: kimi-k3 on an 8xB300).
         # Granted for that reason only while the node still fits the model beside it (ENGY_CACHE_MIN_FREE_BESIDE_GB).
         # No volume limit (no --storage-opt): the run writes the weights to the same disk anyway.
+        # Only the Engy checkpoint gets that exception (DAH-6406): any other cache keeps the free-disk share.
+        is_engy: bool = any(volume.name.startswith(ENGY_CACHE_VOLUME_PREFIX) for volume in payload.cache_volumes)
         over_share: bool = download_gb > free_gb * FILLER_CACHE_MAX_FREE_DISK_SHARE and (
-            (payload.volume_limit_gb is not None and download_gb > payload.volume_limit_gb)
+            not is_engy
+            or (payload.volume_limit_gb is not None and download_gb > payload.volume_limit_gb)
             or free_gb - download_gb < ENGY_CACHE_MIN_FREE_BESIDE_GB
         )
         if over_share or free_after_gb <= floor_gb:
@@ -7632,7 +7646,9 @@ class DockerService:
     async def _cache_missing_gb(
         self, ssh_client: asyncssh.SSHClientConnection, volume_name: str, default_extra: dict
     ) -> float:
-        """GB an existing Engy cache still lacks of the checkpoint size in its name; 0 when complete or unknown.
+        """GB an existing cache still lacks of the size in its name; 0 when complete, math.inf to never mount it.
+
+        A job cache that cannot be measured, or is over its size and cannot be removed, returns math.inf.
 
         A Dolphin volume's own size is not known (DPHN_CACHE_SIZE_GB is the whole set), so it is not ready only
         when empty, as the reclaim's wipe leaves it (DAH-5664): then the set's whole download is charged.
@@ -7645,8 +7661,11 @@ class DockerService:
         if math.isinf(expected_gb):
             return 0
         is_dphn_cache: bool = volume_name.startswith(DPHN_CACHE_VOLUME_PREFIX)
-        # an unmeasured Dolphin volume can be one the reclaim wiped, so its download is charged
-        unmeasured_missing_gb: float = expected_gb if is_dphn_cache else 0
+        # an unmeasured Dolphin volume can be one the reclaim wiped, so its download is charged;
+        # an unmeasured job cache can be over its size, so it is never mounted
+        unmeasured_missing_gb: float = (
+            expected_gb if is_dphn_cache else math.inf if volume_name.startswith(JOB_CACHE_VOLUME_PREFIX) else 0
+        )
         try:
             result = await ssh_client.run(
                 f"{REMOVE_CACHE_SWEEP_CONTAINER}; timeout 60 /usr/bin/docker run --rm --name {CACHE_SWEEP_CONTAINER_NAME} "
@@ -7664,15 +7683,53 @@ class DockerService:
         if is_dphn_cache:
             # du of an empty directory is a few KB
             return expected_gb if int(used_kb) < _DPHN_CACHE_EMPTY_KB else 0
+        if held_gb > expected_gb and volume_name.startswith(JOB_CACHE_VOLUME_PREFIX):
+            return await self._remove_oversized_job_cache(ssh_client, volume_name, held_gb, expected_gb, default_extra)
         if held_gb >= expected_gb * ENGY_CACHE_COMPLETE_SHARE:
             return 0
         logger.info(
             _m(
-                "Engy cache is a partial download; the run resumes it",
+                "Cache is below its size; what it still lacks is charged",
                 extra=get_extra_info({**default_extra, "volume": volume_name, "held_gb": round(held_gb, 1)}),
             )
         )
         return expected_gb - held_gb
+
+    async def _remove_oversized_job_cache(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        volume_name: str,
+        held_gb: float,
+        expected_gb: float,
+        default_extra: dict,
+    ) -> float:
+        """Remove a job cache that outgrew its size and return what the launch is charged: its whole size, or inf
+        (never mounted) when docker would not remove it.
+
+        A provider job writes its own cache, so it can outgrow the size it was afforded: mounted again it keeps
+        growing until the disk is full. It starts again empty and is charged its whole size.
+        """
+        try:
+            removed = await asyncio.wait_for(
+                ssh_client.run(DockerCommand.volume_remove_strict(volume_name)), CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            removed = None
+        logger.info(
+            _m(
+                "Job cache is over its size; removed to start again empty",
+                extra=get_extra_info({
+                    **default_extra,
+                    "volume": volume_name,
+                    "held_gb": round(held_gb, 1),
+                    "removed": bool(removed and removed.exit_status == 0),
+                }),
+            )
+        )
+        # one docker would not remove (a container still mounts it) is never granted, so never mounted
+        return expected_gb if removed is not None and removed.exit_status == 0 else math.inf
 
     @staticmethod
     def _cache_volume_families(volume_names: list[str]) -> tuple[str, ...]:
@@ -7684,7 +7741,7 @@ class DockerService:
         return tuple(
             prefix
             for prefix in FILLER_CACHE_VOLUME_PREFIXES
-            if any(name.startswith(prefix) for name in volume_names)
+            if any(is_cache_volume(name, (prefix,)) for name in volume_names)
         )
 
     async def _find_cache_volumes_to_sweep(
@@ -7694,9 +7751,9 @@ class DockerService:
         default_extra: dict,
         name_prefixes: tuple[str, ...] = (DPHN_CACHE_VOLUME_PREFIX,),
         host_probe: PrerunHostProbe | None = None,
-    ) -> list[str]:
+    ) -> list[str] | None:
         # Cache volumes present on the host that this create no longer names, i.e. left by an older
-        # model or runtime. Empty on any listing failure — sweeping is never worth failing a launch.
+        # model or runtime. None on any listing failure — sweeping is never worth failing a launch.
         if not name_prefixes:
             return []
         if host_probe is not None and host_probe.volume_names is not None:
@@ -7715,15 +7772,15 @@ class DockerService:
                     ),
                     exc_info=True,
                 )
-                return []
+                return None
             if listed.exit_status != 0:
-                return []
+                return None
             names = tuple(line.strip() for line in (listed.stdout or "").splitlines())
         # names are the node's `docker volume ls` output and go into `-v` and the wipe: only plain names
         return sorted(
             name
             for name in names
-            if name.startswith(name_prefixes) and name not in keep_names and _is_safe_docker_volume_name(name)
+            if is_cache_volume(name, name_prefixes) and name not in keep_names and _is_safe_docker_volume_name(name)
         )
 
     async def sweep_stale_cache_volumes(
@@ -7771,7 +7828,7 @@ class DockerService:
             # A node moved to Engy no longer runs Dolphin, so its old Dolphin cache is leftover disk.
             # Only this way round: the Dolphin cache is tens of GB, an Engy checkpoint terabytes.
             cache_prefixes_to_sweep += (DPHN_CACHE_VOLUME_PREFIX,)
-        stale_volumes: list[str] = await self._find_cache_volumes_to_sweep(
+        stale_volumes: list[str] | None = await self._find_cache_volumes_to_sweep(
             ssh_client,
             keep_names,
             default_extra,
