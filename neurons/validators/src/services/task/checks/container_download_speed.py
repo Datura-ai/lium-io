@@ -65,6 +65,9 @@ READINGS_BEFORE_VERDICT = 2
 # for at most this many readings in a row, then the downloads decide (DAH-6887)
 UPLOAD_HTTP_ERROR_READINGS_HELD = 3
 MARKER = "lium_dl"
+# the idle fixed-time Hugging Face read, sent every cycle with the node's specs; the backend lists it while fresh
+SPECS_KEY = "container_download_mbps"
+SPECS_MEASURED_AT_KEY = "container_download_measured_at"
 _REDIS_PREFIX = "container_download_speed"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
 _CONTROL_TIMEOUT_SECONDS = 10
@@ -86,17 +89,23 @@ _DOWNLOAD_PROBES = (
     f"2>/tmp/e; echo $? >/tmp/rc; }} | head -c {CAP_BYTES} | wc -c); e=$(up); "
     f'echo "{MARKER} ep=$1 bytes=$n start=$s end=$e rc=$(cat /tmp/rc 2>/dev/null)"; '
     f"echo \"{MARKER}_err ep=$1 $(head -c {_TAIL_CHARS} /tmp/e | tr '\\n' ' ')\"; }}; "
-    # shortcut: rx counts IP and TCP headers too (a few % high) and a stream that finishes the file before
-    # the window ends (above ~1.4 Gbps in total) stops counting; fine for a 10 Mbps floor, revisit for a listing figure
-    "fixed() { rm -f /tmp/r[0-9]* /tmp/e[0-9]*; w=; i=0; "
+    # A stream that reaches the end of the file fetches it again until the window closes, so a fast link never
+    # runs dry. rx counts IP and TCP headers too: the window's rx is scaled by the payload share (the bodies the
+    # streams received, counted by wc, over everything the container received while they ran).
+    "fixed() { d=$(mktemp -d); z=$(rx); w=; i=0; "
     f"while [ $i -lt {FIXED_STREAMS} ]; do i=$((i+1)); "
-    f"( timeout {FIXED_WARMUP_SECONDS + FIXED_SECONDS + 1} wget -q -O /dev/null \"$2\" 2>/tmp/e$i; "
-    'echo $? >/tmp/r$i ) & w="$w $!"; done; '
-    f"sleep {FIXED_WARMUP_SECONDS}; a=$(rx); s=$(up); sleep {FIXED_SECONDS}; b=$(rx); e=$(up); n=$((b-a)); "
-    # nothing received in the window: the first stream's exit says why (still running = timed out)
-    "rc=0; [ $n -gt 0 ] || rc=$(cat /tmp/r1 2>/dev/null || echo 124); wait $w; "
+    '( while [ ! -f "$d/stop" ]; do '
+    f"timeout {FIXED_WARMUP_SECONDS + FIXED_SECONDS + 1} wget -q -O - \"$2\" 2>\"$d/e$i\"; "
+    'r=$?; echo $r >"$d/r$i"; [ $r = 0 ] || break; done | wc -c >"$d/c$i" ) & w="$w $!"; done; '
+    f"sleep {FIXED_WARMUP_SECONDS}; a=$(rx); s=$(up); sleep {FIXED_SECONDS}; b=$(rx); e=$(up); "
+    'touch "$d/stop"; killall wget 2>/dev/null; wait $w; '
+    "p=$(cat \"$d\"/c* | awk '{s+=$1} END{printf \"%.0f\", s}'); "
+    "n=$(awk -v w=$((b-a)) -v p=$p -v t=$(($(rx)-z)) "
+    "'BEGIN{r=t>0?p/t:0; if(r>1)r=1; printf \"%.0f\", w*r}'); "
+    # nothing received in the window: the first stream's exit says why (killed at the window's end = timed out)
+    'rc=0; [ $n -gt 0 ] || rc=$(cat "$d/r1" 2>/dev/null || echo 124); '
     f'echo "{MARKER} ep=$1 bytes=$n start=$s end=$e rc=$rc"; '
-    f"echo \"{MARKER}_err ep=$1 $(head -c {_TAIL_CHARS} /tmp/e1 2>/dev/null | tr '\\n' ' ')\"; }}; "
+    f"echo \"{MARKER}_err ep=$1 $(head -c {_TAIL_CHARS} \"$d/e1\" 2>/dev/null | tr '\\n' ' ')\"; rm -rf \"$d\"; }}; "
     + "; ".join(f"{'fixed' if name == 'hf' else 'probe'} {name} {shlex.quote(url)}" for name, url in ENDPOINTS)
 )
 _UPLOAD_PROBES = (
@@ -291,6 +300,15 @@ async def _fleet_reads_slow(ctx: Context, endpoint: str, now: float) -> bool:
     return sum(others) / len(others) >= FLEET_SLOW_SHARE
 
 
+def _with_figure(ctx: Context, state: "_State", result: CheckResult) -> CheckResult:
+    """The last measured fixed-time read into the specs the cycle reports; none, and the backend keeps what it has."""
+    hf = next((r for r in state.readings if r.endpoint == "hf" and r.error is None and r.mbps is not None), None)
+    if hf is None:
+        return result
+    specs = {**ctx.state.specs, SPECS_KEY: round(hf.mbps, 1), SPECS_MEASURED_AT_KEY: state.at}
+    return result.model_copy(update={"updates": {**result.updates, "state": replace(ctx.state, specs=specs)}})
+
+
 @dataclass
 class _State:
     at: float
@@ -375,7 +393,7 @@ class ContainerDownloadSpeedCheck:
             state = _State(at=now - phase_offset_seconds(ctx.executor.uuid))
             await self._save(ctx, key, state)
         if now < state.next_due_at():
-            return self._verdict(ctx, state, probed=False)
+            return _with_figure(ctx, state, self._verdict(ctx, state, probed=False))
 
         readings = await self._measure(ctx)
         judgement = await self._judge(ctx, readings)
@@ -420,7 +438,7 @@ class ContainerDownloadSpeedCheck:
             )
         )
         await self._save(ctx, key, state)
-        return self._verdict(ctx, state, probed=True)
+        return _with_figure(ctx, state, self._verdict(ctx, state, probed=True))
 
     async def _measure(self, ctx: Context) -> list[EndpointReading]:
         result = await ctx.runner.run(
