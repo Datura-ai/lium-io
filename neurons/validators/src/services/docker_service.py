@@ -615,6 +615,8 @@ CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS = 600
 # the helper's `du` has `timeout 60`; this bounds the whole size read, `docker rm -f` included
 CACHE_SIZE_READ_TIMEOUT_SECONDS = 90
 _KIB_PER_GIB = 1024 * 1024
+# the smallest reserve the backend can measure: its 2 GiB margin plus 1 GiB driver headroom for one GPU
+_MIN_MEASURED_HOST_RAM_RESERVE_KIB = 3 * _KIB_PER_GIB
 _LOCAL_VOLUME_TIMEOUT_THRESHOLD_GB = 100
 _LOCAL_VOLUME_TIMEOUT_BASE_SEC = 30
 _LOCAL_VOLUME_TIMEOUT_GB_PER_SEC = 10
@@ -5443,7 +5445,8 @@ class DockerService:
 
         The reserve is the backend's measured one for this host (`host_ram_reserve_kib`: the host's idle use
         plus driver headroom and a margin), so listing and limit use one figure; without it (an older backend,
-        a host with no idle history yet, or a value that is not below host RAM) it is max(8 GiB, 10%).
+        a host with no idle history yet, or a value below the smallest reserve the backend can measure or not
+        below host RAM) it is max(8 GiB, 10%).
 
         The backend's limit is clamped to the rental's GPU share of host RAM less the reserve: it is sized
         from the specs the pod row was saved with, so a host whose RAM reads lower now would get a limit at
@@ -5461,7 +5464,7 @@ class DockerService:
         """
         if not host_ram_kib:
             return memory_gb
-        if reserve_kib is None or not 0 < reserve_kib < host_ram_kib:
+        if reserve_kib is None or not _MIN_MEASURED_HOST_RAM_RESERVE_KIB <= reserve_kib < host_ram_kib:
             reserve_kib = max(
                 settings.RENTAL_HOST_RAM_RESERVE_GB * _KIB_PER_GIB,
                 host_ram_kib * settings.RENTAL_HOST_RAM_RESERVE_PERCENT / 100,

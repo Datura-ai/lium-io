@@ -309,8 +309,14 @@ def test_the_backends_measured_host_reserve_replaces_the_flat_one():
 
 def test_a_missing_or_impossible_host_reserve_keeps_the_flat_one():
     gib = 1024 * 1024
-    for reserve_kib in (None, 0, -1, 64 * gib, 65 * gib):
+    for reserve_kib in (None, 0, -1, 1, 3 * gib - 1, 64 * gib, 65 * gib):
         assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, reserve_kib) == 56
+
+
+def test_a_measured_host_reserve_at_the_floor_is_used():
+    gib = 1024 * 1024
+    assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, 3 * gib) == 61
+    assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, 3 * gib + 1) == 60
 
 
 def test_the_create_request_keeps_the_backends_host_reserve():
