@@ -1060,6 +1060,24 @@ async def test_a_failing_backend_leaves_the_gpus_lost_answer_unchanged(failure, 
     await _reset_with_gpus_lost(_redis_service(), backend)
 
 
+@pytest.mark.parametrize("kind", ["ecc", "hw"])
+@pytest.mark.asyncio
+async def test_the_reset_report_keeps_the_cards_an_open_incident_named(monkeypatch, kind):
+    # lio#2548 review: the reset report reads no card, so it must not clear the cards the incident named
+    monkeypatch.setattr(rented_gpu_drop, "_LOCAL_MARKS", {})
+    service = _redis_service()
+    mark = rented_gpu_drop.DropMark(
+        first_seen_at=datetime.now(UTC).isoformat(), reported=True, recorded=True, **{kind: True, f"{kind}_uuids": ["GPU-0"]}
+    )
+    key = f"rented_gpu_drop:{POD_ID}"
+    await service.set(key, mark.dump(), ex=rented_gpu_drop.settings.RENTED_GPU_DROP_STATE_TTL_SECONDS)
+    _, report = _report_gpus_lost(service)
+
+    await report
+
+    assert getattr(rented_gpu_drop.DropMark.load(await service.get(key)), f"{kind}_uuids") == ["GPU-0"]
+
+
 def _report_gpus_lost(redis):
     backend = build_services().backend
     backend.get_rented_executors_now.return_value = SPLIT_NODE

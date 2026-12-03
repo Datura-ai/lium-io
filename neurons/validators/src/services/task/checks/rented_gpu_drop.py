@@ -277,9 +277,10 @@ class DropMark:
     hw: bool = False
     # DAH-7421: the cards NVML asked to reset; each stays reported until a read of its recovery action clears it
     reset_uuids: list[str] = field(default_factory=list)
-    # the cards the incident named for uncorrected ECC and for a hardware fault: an unread read keeps them named
-    ecc_uuids: list[str] = field(default_factory=list)
-    hw_uuids: list[str] = field(default_factory=list)
+    # the cards the incident named for uncorrected ECC and for a hardware fault: an unread read keeps them named;
+    # None only on a mark saved before they were kept (a fault always stores a list, even an empty one)
+    ecc_uuids: list[str] | None = None
+    hw_uuids: list[str] | None = None
     # when the clean cycle that owes the recovery was seen: a retried recovery reports this, not its retry time
     observed_at: str | None = None
     # latest fault observation: first_seen_at stays the incident's identity, so it cannot fence a renewed loss
@@ -616,9 +617,9 @@ class RentedGpuDropCheck:
             # state, which is read for every card at once), so the backend does not lower the lost GPU count for it
             # a card the GPU set was re-anchored without is no longer the pod's, as for `pending`
             held_ecc = [
-                u for u in (mark.ecc_uuids if mark else ()) if u not in ecc_read and (not anchor or u in anchor)
+                u for u in ((mark and mark.ecc_uuids) or ()) if u not in ecc_read and (not anchor or u in anchor)
             ]
-            held_hw = [u for u in (mark.hw_uuids if mark and hw_unread else ()) if not anchor or u in anchor]
+            held_hw = [u for u in ((mark and hw_unread and mark.hw_uuids) or ()) if not anchor or u in anchor]
             if judge is not None and (
                 not set(pending) <= set(reset_now or ()) or (drop is not None and (held_ecc or held_hw))
             ):
@@ -631,8 +632,8 @@ class RentedGpuDropCheck:
                     # a renter's reset reported this fault after this cycle began: its clean listing may predate the fault
                     return None
                 # held per card: only a card this incident named for ECC, unread this cycle, keeps it open; a mark saved
-                # before it kept those cards (no ecc_uuids) still goes by the whole read
-                ecc_open = bool(held_ecc) if mark.ecc_uuids else memory_unread and mark.ecc
+                # before it kept those cards (ecc_uuids None) still goes by the whole read
+                ecc_open = bool(held_ecc) if mark.ecc_uuids is not None else memory_unread and mark.ecc
                 if ecc_open or (hw_unread and mark.hw):
                     # no memory reading is no proof the broken card healed: keep the incident open, and its
                     # mark alive past the TTL
@@ -653,8 +654,9 @@ class RentedGpuDropCheck:
                 ecc=mark.ecc or FAULT_ECC_UNCORRECTED in drop.faults,
                 hw=mark.hw or FAULT_GPU_HW in drop.faults,
                 reset_uuids=reset_cards,
-                ecc_uuids=drop.ecc_uuids,
-                hw_uuids=drop.hw_uuids,
+                # a cycle with no read (the renter-reset report) keeps the incident's unread ECC and hardware cards
+                ecc_uuids=sorted({*drop.ecc_uuids, *held_ecc}),
+                hw_uuids=sorted({*drop.hw_uuids, *held_hw}),
                 fault_seen_at=now_iso,
             )
             answer: RentedGpuDropResponse | None = None
@@ -863,8 +865,10 @@ async def report_gpus_lost_on_reset(
             state=ContextState(),
         )
         now_iso = datetime.now(UTC).isoformat()
+        # nothing was read here: ecc_read stays empty and hw_unread is set, so the incident's cards stay named
         await RentedGpuDropCheck()._track_pod(
-            ctx, pod, drop, _rented_gpu_count(list(executor.pods)), 0, now_iso, now_iso, redis_required=True
+            ctx, pod, drop, _rented_gpu_count(list(executor.pods)), 0, now_iso, now_iso, hw_unread=True,
+            redis_required=True,
         )
     except Exception:
         logger.warning(report_failed_log_message, exc_info=True)

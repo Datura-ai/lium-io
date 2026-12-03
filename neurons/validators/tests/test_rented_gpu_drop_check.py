@@ -633,6 +633,16 @@ async def test_an_ecc_card_read_clean_drops_out_while_another_card_still_asks_to
     call = services.backend.report_rented_gpu_drop.await_args
     assert call.kwargs["missing_uuids"] == [UUIDS[3]]
     assert call.kwargs["faults"] == [FAULT_GPU_RESET_REQUIRED]
+    # lio#2548 review: the mark now names no ECC card, so Y starting to ask to reset does not hold X's recovery
+    cleared = [{**clean[0], "recovery_action": 0}, clean[1]]
+    y_reset = [f"gpu 5 ({UUIDS[5]}): NVML recovery action GPU_RESET required"]
+
+    healed = await _memory_cycle(
+        context_factory, services, _report("ok", flags=[], warnings=y_reset, nvml={"available": True, "gpus": cleared})
+    )
+
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services)[-1] == "recovered"
 
 
 @pytest.mark.asyncio
