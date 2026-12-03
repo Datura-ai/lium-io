@@ -22,6 +22,7 @@ import os
 import signal
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -199,6 +200,7 @@ class BootstrapHarness:
             "LIUM_NVIDIA_LIB_DIRS": str(self.nvidia_lib_dir),
             "LIUM_VULKAN_ICD_DIR": str(self.vulkan_icd_dir),
             "LIUM_APT_ETC": str(self.apt_etc),
+            "LIUM_EXTRAS_LOG": str(self.root / "extras.log"),
             **extra_env,
         }
         return subprocess.run(
@@ -831,6 +833,63 @@ def test_an_image_with_its_own_sshd_keeps_it_when_given_the_pinned_build(harness
     assert not (harness.state / "static_sshd_started").exists()
     assert not (static_dir / "sshd_config").exists()
     assert "sshd:" not in (harness.root / "passwd").read_text()
+
+
+def test_the_optional_tools_install_is_spawned_after_the_pinned_sshd_serves(harness):
+    static_dir, env = _static(harness)
+
+    result = harness.run("--static-dir", str(static_dir), **env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    # spawned in the background (the nohup shim only records it, and may record after the script exits)
+    deadline = time.monotonic() + 10
+    while not any(c.endswith("--install-extras") for c in _lines(harness.state / "nohup_calls")):
+        assert time.monotonic() < deadline, result.stdout
+        time.sleep(0.05)
+    # after the verified start
+    assert result.stdout.index("Installing optional tools in the background") > result.stdout.index("Started sshd watchdog")
+    assert harness.apt_calls() == []
+
+
+def test_no_optional_tools_install_when_the_image_brings_its_own_sshd(harness):
+    harness.install_sshd_bin(SSHD_STARTS)
+    static_dir, env = _static(harness)
+
+    result = harness.run("--grace", "0", "--static-dir", str(static_dir), **env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not any("--install-extras" in c for c in _lines(harness.state / "nohup_calls"))
+
+
+def test_a_hanging_optional_tools_install_never_delays_the_bootstrap(harness):
+    static_dir, env = _static(harness)
+    # nohup runs the extras install for real; apt-get hangs as on a dead mirror
+    harness._write_executable(
+        harness.shims / "nohup",
+        'case "$*" in *--install-extras*) exec "$@" ;; esac\n' + NOHUP_SHIM.split("\n", 1)[1],
+    )
+    harness._write_executable(harness.shims / "apt-get", "#!/bin/sh\nexec /bin/sleep 30\n")
+    start = time.monotonic()
+
+    result = harness.run("--static-dir", str(static_dir), **env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert time.monotonic() - start < 15
+
+
+@pytest.mark.parametrize("apt_exit, outcome", [(0, "Optional tools installed"), (100, "Optional tools not installed")])
+def test_the_optional_tools_install_never_fails(harness, apt_exit, outcome):
+    harness._write_executable(
+        harness.shims / "apt-get",
+        f'#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$SHIM_STATE/apt_calls"\ncase "$1" in install) exit {apt_exit} ;; esac\n',
+    )
+
+    result = harness.run("--install-extras")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert outcome in result.stdout
+    assert any(c.startswith("install -y --no-install-recommends python3 wget ca-certificates openssh-client")
+               for c in harness.apt_calls())
 
 
 def test_watchdog_restarts_the_pinned_build(harness):

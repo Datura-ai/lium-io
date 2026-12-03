@@ -152,6 +152,9 @@ get_sshd_binary() {
 
 APT_ETC="${LIUM_APT_ETC:-/etc/apt}"
 APT_PACKAGES="openssh-server ncurses-term xauth python3 wget ca-certificates"
+# DAH-7425: the tools the package-installed sshd used to bring along, which the pinned build does not
+EXTRA_APT_PACKAGES="python3 wget ca-certificates openssh-client"
+EXTRAS_LOG="${LIUM_EXTRAS_LOG:-/tmp/lium-extras.log}"
 
 # The image's apt sources narrowed to the distro's `main` component, which holds every package
 # installed here; flat third-party repos (the CUDA one) drop out. A full `apt-get update` reads
@@ -237,21 +240,26 @@ apt_lists_usable() {
     log "Some package lists failed to download; installing from the rest"
 }
 
+# apt-get install of the given packages from the main package lists, else from all of the image's sources
+apt_install() {
+    export DEBIAN_FRONTEND=noninteractive
+    if main_dir="$(apt_main_only_dir)"; then
+        apt_main="-o Dir::Etc::SourceList=$main_dir/sources.list -o Dir::Etc::SourceParts=$main_dir/parts"
+        # shellcheck disable=SC2086 # $apt_main is a word list
+        if { apt_get update $apt_main || apt_lists_usable; } && apt_get install -y --no-install-recommends "$@" $apt_main; then
+            rm -rf "$main_dir"
+            return 0
+        fi
+        rm -rf "$main_dir"
+        log "Install from the main package lists failed; retrying with all of the image's apt sources"
+    fi
+    apt_get update && apt_get install -y --no-install-recommends "$@"
+}
+
 install_sshd() {
     if command -v apt-get >/dev/null 2>&1; then
-        export DEBIAN_FRONTEND=noninteractive
         # shellcheck disable=SC2086 # APT_PACKAGES is a word list
-        if main_dir="$(apt_main_only_dir)"; then
-            apt_main="-o Dir::Etc::SourceList=$main_dir/sources.list -o Dir::Etc::SourceParts=$main_dir/parts"
-            if { apt_get update $apt_main || apt_lists_usable; } && apt_get install -y --no-install-recommends $APT_PACKAGES $apt_main; then
-                rm -rf "$main_dir"
-                return 0
-            fi
-            rm -rf "$main_dir"
-            log "Install from the main package lists failed; retrying with all of the image's apt sources"
-        fi
-        apt_get update
-        apt_get install -y --no-install-recommends $APT_PACKAGES
+        apt_install $APT_PACKAGES
         return 0
     fi
 
@@ -572,6 +580,30 @@ spawn_watchdog() {
     log "Started sshd watchdog with pid $watchdog_pid"
 }
 
+# Detached, so the exec (and the rent) never waits on the image's mirrors
+spawn_extras_install() {
+    if command -v nohup >/dev/null 2>&1; then
+        nohup sh "$SCRIPT_PATH" --install-extras < /dev/null >> "$EXTRAS_LOG" 2>&1 &
+    else
+        sh "$SCRIPT_PATH" --install-extras < /dev/null >> "$EXTRAS_LOG" 2>&1 &
+    fi
+    log "Installing optional tools in the background (log: $EXTRAS_LOG)"
+}
+
+# Best effort: a dead mirror or an image without apt only leaves the tools missing
+if [ "${1:-}" = "--install-extras" ]; then
+    set +e
+    if ! command -v apt-get >/dev/null 2>&1; then
+        log "No apt-get in this image; optional tools not installed"
+    # shellcheck disable=SC2086 # EXTRA_APT_PACKAGES is a word list
+    elif apt_install $EXTRA_APT_PACKAGES; then
+        log "Optional tools installed"
+    else
+        log "Optional tools not installed; SSH is unaffected"
+    fi
+    exit 0
+fi
+
 if [ "${1:-}" = "--watchdog-loop" ]; then
     if [ "${2:-}" = "--static-dir" ]; then
         STATIC_DIR="${3:-}"
@@ -677,3 +709,9 @@ spawn_watchdog
 
 # 4. The exit code reflects the invariant, not who did what.
 verify_sshd
+
+# 5. The pinned sshd is up: python3, wget, CA certs and the ssh client come from the image's mirrors in the
+#    background (DAH-7425); they never delay or fail the bootstrap.
+if uses_static_sshd; then
+    spawn_extras_install
+fi
