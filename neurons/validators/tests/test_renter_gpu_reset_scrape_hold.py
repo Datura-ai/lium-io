@@ -440,12 +440,12 @@ async def test_a_carried_score_takes_the_pay_flags_of_this_cycle_and_a_fresh_ban
 _TIER_FLAGS = {"spot": {"is_spot": True, "is_on_spot_pay_list": True}, "flex": {"is_flex": True}, "secure": {}}
 
 
+# into or out of FLEX: the held run's tier; between Spot and Secure: the tier the result was scored on, as before
+_CARRIED = [("spot", "flex", "flex"), ("flex", "spot", "spot"), ("spot", "secure", "spot"), ("secure", "spot", "secure")]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "scored_on, held_on, average_read_as",
-    # into or out of FLEX: the held run's tier; between Spot and Secure: the tier the result was scored on, as before
-    [("spot", "flex", "flex"), ("flex", "spot", "spot"), ("spot", "secure", "spot"), ("secure", "spot", "secure")],
-)
+@pytest.mark.parametrize("scored_on, held_on, average_read_as", _CARRIED)
 async def test_a_carried_result_reads_the_filler_average_of_the_held_runs_tier_only_into_or_out_of_flex(
     scored_on, held_on, average_read_as
 ):
@@ -457,12 +457,8 @@ async def test_a_carried_result_reads_the_filler_average_of_the_held_runs_tier_o
     job_results = {"5Miner": [held]}
     # enough filler GPU-hours for a Spot node's average, not for the one a paid FLEX node reads
     gpu_hours = (settings.FILLER_REVENUE_MIN_GPU_HOURS + settings.SECURE_FILLER_REVENUE_MIN_GPU_HOURS) / 2
-    rented_data = _rented_executors(
-        "node-1",
-        filler_revenue_by_gpu_config=[
-            FillerRevenueByGpuConfig(base_model="H100", gpu_count=8, usd_per_gpu_hour=2.5, gpu_hours=gpu_hours)
-        ],
-    )
+    average = FillerRevenueByGpuConfig(base_model="H100", gpu_count=8, usd_per_gpu_hour=2.5, gpu_hours=gpu_hours)
+    rented_data = _rented_executors("node-1", filler_revenue_by_gpu_config=[average])
 
     await carry_renter_gpu_reset_results(job_results, service, {"node-1"}, rented_data, {}, rented_data, job_block=JOB_BLOCK)
 

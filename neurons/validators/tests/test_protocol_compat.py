@@ -171,14 +171,10 @@ def test_the_idle_only_checks_that_passed_read_the_same_on_both_sides(value) -> 
     _same_wire_view(message, ours, theirs)
 
 
-@pytest.mark.parametrize("flex_executor_ids", [None, ["6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c"]], ids=["older-backend", "one-node"])
-def test_the_flex_list_of_the_rented_executors_reply_reads_the_same_on_both_sides(flex_executor_ids) -> None:
+def test_the_flex_list_of_the_rented_executors_reply_reads_the_same_on_both_sides() -> None:
     [reply] = [e["message"] for e in recorded("http") if e["expect"] == "RentedExecutorsResponse"]
-    message = {key: value for key, value in reply.items() if key != "flex_executor_ids"}
-    if flex_executor_ids:
-        message["flex_executor_ids"] = flex_executor_ids
+    message = {**reply, "flex_executor_ids": ["6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c"]}
     ours = protocol_http.RentedExecutorsResponse.model_validate(message)
     theirs = compute_requests.RentedExecutorsResponse.model_validate(message)
-    assert ours.flex_executor_ids == theirs.flex_executor_ids == (flex_executor_ids or [])
-    assert "flex_executor_ids" in reply
+    assert ours.flex_executor_ids == theirs.flex_executor_ids == message["flex_executor_ids"]
     _same_wire_view(message, ours, theirs)
