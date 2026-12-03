@@ -432,13 +432,15 @@ class ContainerCleanup:
         before the label: the backend's health_check_ probe, and a pod_/filler_<uuid> for which
         ``lium_workload_ended(container_name)`` confirms the backend's record ended (no callback:
         never). Anything else is a provider's container and is never touched, whatever it is called.
+        A pod_ container, labelled or not, goes only on that confirmation: a rented list that leaves
+        out a live pod must not cost the renter its container.
 
         ``on_before_remove(container_name)`` is awaited right before each removal (DAH-3338: the
         check queues the reap for the backend first, so a crash between the removal and the report
         does not lose it). It must not raise; an error inside it is the caller's to swallow.
 
-        ``reserve_removal(container_name)`` is asked before removing a labelled pod_/filler_
-        container; False defers it to a later cycle (the caller's per-cycle lookup budget is spent).
+        ``reserve_removal(container_name)`` is asked before removing a labelled filler_ container
+        past the grace; False defers it to a later cycle (the caller's per-cycle lookup budget is spent).
 
         ``on_removed(container_name)`` is called right after each successful removal, so a caller that
         times out mid-sweep still knows what is gone.
@@ -491,18 +493,27 @@ class ContainerCleanup:
 
                 removal_age = self._removal_age_minutes_for_unlisted_container(stripped_name, rented_data)
                 if age_minutes and age_minutes > removal_age:
-                    if legacy and not await self._backend_confirms_workload_ended(lium_workload_ended, stripped_name):
-                        continue
-                    if not legacy and age_minutes <= self.stale_threshold_minutes:
+                    # a rented list can leave out a live pod: its absence never proves the rental ended
+                    pod_container = unparked_name(stripped_name).startswith(POD_CONTAINER_PREFIX)
+                    if legacy or pod_container:
+                        if not await self._backend_confirms_workload_ended(lium_workload_ended, stripped_name):
+                            if pod_container:
+                                logger.info(
+                                    _m(
+                                        "Keeping unlisted pod container: the backend has not confirmed its rental ended",
+                                        extra={**extra, "container_name": stripped_name},
+                                    )
+                                )
+                            continue
+                    elif age_minutes <= self.stale_threshold_minutes:
                         # a filler younger than the fixed grace may be a run whose create callback comes late:
                         # only the backend's record that it ended lets it go, and that one lookup also confirms
                         # the removal, so it reserves no second one; past the grace the fixed rule applies
                         if not await self._backend_confirms_workload_ended(lium_workload_ended, stripped_name):
                             continue
                     elif (
-                        not legacy
-                        and reserve_removal is not None
-                        and stripped_name.startswith((POD_CONTAINER_PREFIX, FILLER_CONTAINER_PREFIX))
+                        reserve_removal is not None
+                        and stripped_name.startswith(FILLER_CONTAINER_PREFIX)
                         and not reserve_removal(stripped_name)
                     ):
                         continue
