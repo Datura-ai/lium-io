@@ -861,6 +861,18 @@
           "title": "Gpu Uuids",
           "type": "array"
         },
+        "host_ram_reserve_kib": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host Ram Reserve Kib"
+        },
         "is_sysbox": {
           "anyOf": [
             {

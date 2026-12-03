@@ -295,6 +295,42 @@ def test_the_host_reserve_is_max_8_gib_or_10_percent_of_host_ram():
     assert DockerService._rental_memory_gb(0, 16 * 1024 * 1024) == 16 - 8
 
 
+def test_the_backends_measured_host_reserve_replaces_the_flat_one():
+    """DAH-7604: a 32 GiB 1-GPU host idling at 3.5 GiB gets a 3.5 + 1 + 2 = 6.5 GiB reserve and a 25 GiB pod,
+    where the flat 8 GiB left 24; a 1 TB host gets 1024 - 27 GiB, where 10% left 921. The backend lists the
+    same figure, so a pod at the listed RAM is not cut below it."""
+    gib = 1024 * 1024
+    assert DockerService._rental_memory_gb(0, 32 * gib, 1.0, int(6.5 * gib)) == 25
+    assert DockerService._rental_memory_gb(25, 32 * gib, 1.0, int(6.5 * gib)) == 25
+    assert DockerService._rental_memory_gb(0, 1024 * gib, 1.0, 27 * gib) == 1024 - 27
+    # a host whose idle use exceeds the flat reserve keeps more back than 8 GiB
+    assert DockerService._rental_memory_gb(64, 64 * gib, 1.0, 38 * gib) == 26
+
+
+def test_a_missing_or_impossible_host_reserve_keeps_the_flat_one():
+    gib = 1024 * 1024
+    for reserve_kib in (None, 0, -1, 64 * gib, 65 * gib):
+        assert DockerService._rental_memory_gb(0, 64 * gib, 1.0, reserve_kib) == 56
+
+
+def test_the_create_request_keeps_the_backends_host_reserve():
+    from payload_models.payloads import ContainerCreateRequest
+
+    request = ContainerCreateRequest.model_validate(
+        {
+            "miner_hotkey": "hk",
+            "miner_address": "addr",
+            "miner_port": 1,
+            "executor_id": "e",
+            "pod_id": "p",
+            "docker_image": "img",
+            "gpu_uuids": [],
+            "host_ram_reserve_kib": 7654321,
+        }
+    )
+    assert request.host_ram_reserve_kib == 7654321
+
+
 def test_a_rental_with_a_memory_limit_keeps_the_backend_value():
     assert DockerService._rental_memory_gb(8, 64 * 1024 * 1024) == 8
     # unreadable host RAM keeps the backend's limit, as before

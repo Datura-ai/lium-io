@@ -5159,7 +5159,7 @@ class DockerService:
             )
             else 0
         )
-        memory_gb = self._rental_memory_gb(payload.memory_gb, host_ram_kib, gpu_share)
+        memory_gb = self._rental_memory_gb(payload.memory_gb, host_ram_kib, gpu_share, payload.host_ram_reserve_kib)
         # Swap off and the renter-first OOM score need a memory limit to hang on (Docker refuses
         # --memory-swap without --memory).
         swap_off = bool(memory_gb)
@@ -5436,8 +5436,14 @@ class DockerService:
         return value if value > 0 else None
 
     @staticmethod
-    def _rental_memory_gb(memory_gb: int | None, host_ram_kib: int | None, gpu_share: float = 1.0) -> int | None:
+    def _rental_memory_gb(
+        memory_gb: int | None, host_ram_kib: int | None, gpu_share: float = 1.0, reserve_kib: int | None = None
+    ) -> int | None:
         """The rental's memory limit: the backend's, or host RAM less the host reserve when it sent none.
+
+        The reserve is the backend's measured one for this host (`host_ram_reserve_kib`: the host's idle use
+        plus driver headroom and a margin), so listing and limit use one figure; without it (an older backend,
+        a host with no idle history yet, or a value that is not below host RAM) it is max(8 GiB, 10%).
 
         The backend's limit is clamped to the rental's GPU share of host RAM less the reserve: it is sized
         from the specs the pod row was saved with, so a host whose RAM reads lower now would get a limit at
@@ -5455,10 +5461,11 @@ class DockerService:
         """
         if not host_ram_kib:
             return memory_gb
-        reserve_kib = max(
-            settings.RENTAL_HOST_RAM_RESERVE_GB * _KIB_PER_GIB,
-            host_ram_kib * settings.RENTAL_HOST_RAM_RESERVE_PERCENT / 100,
-        )
+        if reserve_kib is None or not 0 < reserve_kib < host_ram_kib:
+            reserve_kib = max(
+                settings.RENTAL_HOST_RAM_RESERVE_GB * _KIB_PER_GIB,
+                host_ram_kib * settings.RENTAL_HOST_RAM_RESERVE_PERCENT / 100,
+            )
         share = min(max(gpu_share, 0.0), 1.0)
         ceiling_gb = max(int(((host_ram_kib - reserve_kib) * share) // _KIB_PER_GIB), 1)
         return min(memory_gb, ceiling_gb) if memory_gb else ceiling_gb
