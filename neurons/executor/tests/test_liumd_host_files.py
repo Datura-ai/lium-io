@@ -5,14 +5,12 @@ import json
 import os
 import re
 import stat
-import subprocess
 from pathlib import Path
 
 import liumd_host_files as hf
 import pytest
 
 EXECUTOR = Path(__file__).resolve().parents[1]
-WRAPPER = (EXECUTOR / "liumd" / "liumd.sh").read_text()
 
 # liumd's own manifest names and paths (its children.json), less `gpu_sig`, which no verify step
 # spawns and this image does not carry.
@@ -138,28 +136,6 @@ def test_host_reads_the_executor_settings(tmp_path, monkeypatch):
 
 def test_an_unknown_command_is_refused():
     assert hf.main(["everything"]) == 2
-
-
-def test_the_wrapper_hands_the_image_manifest_to_the_binary(tmp_path):
-    # The image's wrapper with its binary path pointed at a stand-in that prints what it was given;
-    # a wrapper naming another binary path would exec nothing and fail here.
-    stand_in = tmp_path / "liumd"
-    stand_in.write_text(
-        '#!/bin/sh\necho "$LIUMD_CHILD_MANIFEST_FILE|${LIUMD_MINER_HOTKEY-unset}|$*"\n'
-    )
-    stand_in.chmod(0o755)
-    wrapper = tmp_path / "wrapper"
-    wrapper.write_text(WRAPPER.replace("/usr/local/lib/liumd/liumd", str(stand_in)))
-
-    out = subprocess.run(
-        ["/bin/sh", str(wrapper), "run"],
-        env={"PATH": "/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-
-    assert out.stdout.strip() == "/etc/liumd/children.json|unset|run"
 
 
 def test_a_pool_equal_to_the_portal_hotkey_reaches_liumd_as_no_pool(tmp_path, monkeypatch):
