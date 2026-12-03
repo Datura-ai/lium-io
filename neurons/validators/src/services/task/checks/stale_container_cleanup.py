@@ -170,6 +170,14 @@ class StaleContainerCleanupCheck:
                 confirmed.add(name)
             return ended
 
+        async def lium_pod_inactive(name: str) -> bool:
+            # not added to `confirmed`: a rental not yet closed claims no GPU exemption, its processes still count
+            if not budget_left():
+                lookups["skipped"] += 1
+                return False
+            lookups["made"] += 1
+            return await _lium_pod_inactive_here(ctx, name)
+
         def reserve_removal(name: str) -> bool:
             # a removal with no GPU process needs no exemption lookup; one with a process is removed
             # only when its lookup fits the budget, so it is never gone yet still counted
@@ -196,6 +204,7 @@ class StaleContainerCleanupCheck:
                 executor_uuid=ctx.executor.uuid,
                 on_before_remove=queue.add,
                 lium_workload_ended=lium_workload_ended,
+                lium_pod_inactive=lium_pod_inactive,
                 reserve_removal=reserve_removal,
                 on_removed=removed.append,
             )
@@ -349,6 +358,18 @@ async def _lium_workload_ended_here(ctx: Context, container_name: str) -> bool:
         ended = record is not None and not record.active and record.rental_closed_at is not None
     # a record with no owner never matches: it cannot prove the workload ran on this node
     return ended and record.executor_id is not None and record.executor_id == str(ctx.executor.uuid)
+
+
+async def _lium_pod_inactive_here(ctx: Context, container_name: str) -> bool:
+    """The backend no longer counts this node's pod_<uuid> rental live: a balance stop in flight (DELETING) or a
+    closed rental. A stopped pod whose rental is still open reads active, so it keeps its container."""
+    record = await ctx.services.backend.get_pod_rental_active(unparked_name(container_name).partition("_")[2])
+    return (
+        record is not None
+        and not record.active
+        and record.executor_id is not None
+        and record.executor_id == str(ctx.executor.uuid)
+    )
 
 
 async def _is_orphan_volume(ctx: Context, volume_id: str, age: timedelta) -> bool:

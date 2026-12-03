@@ -845,7 +845,7 @@ async def test_an_aged_retained_volume_pod_loses_its_container_but_keeps_its_vol
     )
 
     _, removed_names, _ = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-        ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID
+        ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID, lium_pod_inactive=_rental_closed
     )
 
     assert removed_names == [STRAY_POD]
@@ -1489,6 +1489,45 @@ async def test_an_unlisted_labelled_pod_container_is_kept_without_a_backend_to_a
     assert result == (0, [], [])
     assert not any("docker rm -f" in c for c in rm_calls)
     assert "Keeping unlisted pod container" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer, removed",
+    [
+        pytest.param({"active": False, "status": "DELETING"}, True, id="balance-stop-in-flight"),
+        pytest.param({"active": True, "status": "STOPPED"}, False, id="stopped-with-open-rental"),
+        pytest.param(None, False, id="no-answer"),
+    ],
+)
+async def test_a_retained_volume_pod_container_goes_only_when_the_backend_says_its_rental_is_not_live(
+    answer, removed
+):
+    """The retained-volume list also names stopped pods whose rental is still open: only an inactive
+    record on this node lets the container go, and the volume always stays."""
+    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+    from services.task.checks.stale_container_cleanup import StaleContainerCleanupCheck
+    from tests.helpers import build_services
+
+    ssh, rm_calls = _make_ssh_mock([STRAY_POD], {STRAY_POD: 7647})
+    backend = AsyncMock()
+    ctx = _cleanup_check_ctx([], [], backend=backend)
+    rented = ctx.state.rented_data.model_copy(update={"retained_volume_pod_ids": [STRAY_POD.removeprefix("pod_")]})
+    ctx = ctx.model_copy(
+        update={
+            "ssh": ssh,
+            "services": build_services(container_cleanup=ContainerCleanup(), redis=ctx.services.redis, backend=backend),
+            "state": ctx.state.model_copy(update={"rented_data": rented}),
+        }
+    )
+    backend.get_pod_rental_active.return_value = (
+        PodRentalActiveResponse(**answer, executor_id=str(ctx.executor.uuid)) if answer else None
+    )
+
+    result = await StaleContainerCleanupCheck().run(ctx)
+
+    assert result.event.what_we_saw["removed_containers"] == ([STRAY_POD] if removed else [])
+    assert not any("volume rm" in c for c in rm_calls)
 
 
 @pytest.mark.asyncio
