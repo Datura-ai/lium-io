@@ -220,7 +220,6 @@ async def _create_task(service: TaskService) -> JobResult:
         patch("services.task.service.InteractiveShellService", return_value=_Shell()),
         patch("services.task.service.PipelineFactory.takes_fast_path", return_value=False),
         patch("services.task.service.ResultHandler") as handler,
-        patch("services.task.service.run_liumd_shadow", AsyncMock()),
     ):
         handler.return_value.handle_result = AsyncMock(return_value=handled)
         return await service.create_task(

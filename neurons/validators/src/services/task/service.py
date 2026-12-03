@@ -35,7 +35,6 @@ from .availability import (
     build_ssh_unreachable_event,
     run_availability_errors,
 )
-from .liumd_shadow import run_liumd_shadow, shadow_deadline
 from .messages import (
     CYCLE_END_READ_REASONS,
     REASON_CODE_DOCS_URL,
@@ -346,15 +345,6 @@ class TaskService:
                 if result.failure_reason_code == ZEROED_BEFORE_THE_BUDGET_STOP:
                     # the rollout reads the reason; the provider reads the event, which names the zeroing check
                     result.validation_event = budget_stop_event(events, last_context)
-                # The liumd shadow is logged only; the result above is final before it starts.
-                # Never on a first pass: the express lane publishes only after this returns.
-                if settings.VALIDATOR_LIUMD_SHADOW and not settings.DRY_RUN and not first_pass:
-                    await run_liumd_shadow(
-                        last_context,
-                        ok=ok,
-                        events=events,
-                        deadline_monotonic=shadow_deadline(task_started_at),
-                    )
                 return result
 
         except Exception as e:

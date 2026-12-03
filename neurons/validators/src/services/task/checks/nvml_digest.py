@@ -23,6 +23,7 @@ LIBNVIDIA_ML_DIGEST_CMD = (
     "set -- $a; echo \"DIGEST ${m%% *}:${s%% *} $2\""
 )
 READ_TIMEOUT_SECONDS = 30
+AARCH64_KEY_PREFIX = "aarch64:"
 _DIGEST_LINE_RE = re.compile(r"DIGEST ([0-9a-f]{32}:[0-9a-f]{64}) ([1-9][0-9]*)")
 
 class NvmlDigestCheck:
@@ -36,19 +37,25 @@ class NvmlDigestCheck:
     check_id = "gpu.validate.nvml_digest"
     fatal = True
 
+    def __init__(self, dry_run: bool = False):
+        self.dry_run = dry_run
+
     async def run(self, ctx: Context) -> CheckResult:
         specs = ctx.state.specs
-        # The shared-config map and its backend resolver cover x86_64 installers only (DAH-5053).
         is_aarch64 = specs.get("machine_arch") == "aarch64"
-        if is_aarch64:
-            digest_map = LIB_NVIDIA_ML_DIGESTS_AARCH64
-        else:
-            digest_map = ctx.config.nvml_digest_map or LIB_NVIDIA_ML_DIGESTS
         gpu_info = specs.get("gpu", {})
         driver_version = gpu_info.get("driver") or ""
         lib_digest = specs.get("md5_checksums", {}).get("libnvidia_ml", "") or ""
 
-        expected_digest = digest_map.get(driver_version)
+        # DAH-7574: shared config serves arm64 drivers in the same map under "aarch64:<version>";
+        # the packaged table still answers while the backend is unreachable.
+        served_key = f"{AARCH64_KEY_PREFIX}{driver_version}" if is_aarch64 else driver_version
+        if is_aarch64:
+            expected_digest = (ctx.config.nvml_digest_map or {}).get(served_key) or LIB_NVIDIA_ML_DIGESTS_AARCH64.get(
+                driver_version
+            )
+        else:
+            expected_digest = (ctx.config.nvml_digest_map or LIB_NVIDIA_ML_DIGESTS).get(driver_version)
 
         if not driver_version:
             # The driver string comes from the node's own scrape: reporting none fails the check.
@@ -59,9 +66,10 @@ class NvmlDigestCheck:
             # have never seen against NVIDIA's official installer. Skip versions already
             # confirmed as spoofs so we don't re-report a known-invalid driver.
             invalid_drivers = ctx.config.nvml_invalid_drivers or []
-            is_confirmed_spoof = driver_version in invalid_drivers
-            if not is_confirmed_spoof and not is_aarch64:
-                await ctx.services.backend.report_unknown_driver(driver_version)
+            is_confirmed_spoof = served_key in invalid_drivers
+            # a dry run sends nothing to the backend, which would queue a real verification
+            if not is_confirmed_spoof and not self.dry_run:
+                await ctx.services.backend.report_unknown_driver(driver_version, "aarch64" if is_aarch64 else "x86_64")
             event = render_message(
                 Msg.DRIVER_UNKNOWN,
                 ctx=ctx,
