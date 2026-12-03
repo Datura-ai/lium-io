@@ -3,12 +3,16 @@
 The executor image installs the vendored `liumd-amd64` or `liumd-arm64` binary at
 `/usr/local/bin/liumd`.
 
-Both files are the unsigned build artifacts built from the liumd merged source `ece5adf0f9ae`:
+Both files are the unsigned build artifacts built from the liumd merged source `53ec538632a2`:
 
 | binary | sha256 |
 | --- | --- |
-| `liumd-amd64` | `eb78474b217d9d32497f86252a144220a08cc7dcdf5fea2779da5d37e1cd0e7c` |
-| `liumd-arm64` | `1f4bdad5443d3986f37a9863c2cbdaf0fa76220e1c23aa07df43e4227a2ab305` |
+| `liumd-amd64` | `f33e66607056de5c95ce6f879ab7964c18f3287a07880af387394940983f31ea` |
+| `liumd-arm64` | `57c66af5de6412e0b89c63994060e902e9bbebb64d5c0821b501553978177004` |
+
+This build names a failed read of the executor container's environment as its own error,
+instead of reporting the miner hotkey setting as missing. It also reports the data-root disk
+usage fields.
 
 This build is the single prover-only artifact (lium-platform#3453): the executor carries one
 `liumd` binary that embeds the verifyx, matmul and gpusig provers, with no separate prover
