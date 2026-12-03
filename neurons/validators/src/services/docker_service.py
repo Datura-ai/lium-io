@@ -1480,36 +1480,53 @@ SYSBOX_MANY_LAYERS_RENTER_SENTENCE = (
 def _flatten_reserved_bytes(
     storage_limit_gb: int | None, volume_limit_gb: int | None, disk_share: float | None
 ) -> int | None:
-    """Disk a full-node pod's limits granted but have not taken yet (its writable layer and sparse volume),
-    or None (no flatten) for a split or legacy rental: a sibling rental sized now or later can be granted
-    the disk the copy takes, and the node cannot see a grant before its container exists."""
-    if disk_share is None or disk_share < 1.0:
+    """Disk the pod's limits granted but have not taken yet, or None (no flatten).
+
+    A full-node pod: its storage allowance and sparse volume. A split pod: its storage allowance only, as its volume
+    is preallocated. The storage allowance is the writable layer and, on a Sysbox pod, its inner-Docker volume. A sibling sized meanwhile marks the node sized (wait_for_node_flatten), so the flatten refuses; one
+    sized later sizes on the disk left beside the copy; a sibling's container counts by its unwritten layer.
+    None for a legacy rental (backend-sized, it marks nothing) and for a split pod with no layer quota (unbounded)."""
+    if disk_share is None:
         return None
-    return ((storage_limit_gb or 0) + (volume_limit_gb or 0)) * 1024**3
+    if disk_share >= 1.0:
+        return ((storage_limit_gb or 0) + (volume_limit_gb or 0)) * 1024**3
+    if storage_limit_gb is None:
+        return None
+    return storage_limit_gb * 1024**3
 
 
-# name, --storage-opt size (empty without one) and bytes written, for every container on the node
+# name, --storage-opt size (empty without one), bytes written and the volume at /var/lib/docker (a Sysbox pod's
+# sparse inner-Docker volume; empty without one), for every container on the node
 _WRITABLE_LAYERS_COMMAND = (
     "/usr/bin/docker ps -aq | xargs -r /usr/bin/docker inspect --size "
-    "--format '{{.Name}} {{index .HostConfig.StorageOpt \"size\"}} {{.SizeRw}}'"
+    "--format '{{.Name}} {{index .HostConfig.StorageOpt \"size\"}} {{.SizeRw}} "
+    "{{range .Mounts}}{{if eq .Destination \"" + _DEFAULT_DOCKER_ROOT_DIR + "\"}}{{.Name}}{{end}}{{end}}'"
 )
 
 
 def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str) -> int:
-    """What the node's other containers may still write into their writable layers: each one's size cap
-    less what it wrote. Their preallocated volumes already took their disk; a sparse volume is
-    full-node only, so it has no neighbour. Raises ValueError on a line it cannot read."""
+    """What the node's other containers may still write: each one's layer cap less what it wrote, plus, for a Sysbox
+    pod, its whole sparse inner-Docker volume (sized as its layer cap, the other half of its storage allowance; counted
+    in full, so a partly written one is over-kept). Their preallocated volumes already took their disk. The pod's own
+    container and its parked ones (PARKED_SUFFIXES) are skipped: the pod's reserve holds that allowance. Raises
+    ValueError on a line it cannot read and on a rental container with no layer cap (its writes are unbounded)."""
+    own = {container_name, *(container_name + suffix for suffix in PARKED_SUFFIXES)}
     total = 0
     for line in inspect_stdout.splitlines():
         if not line.strip():
             continue
-        name, cap, written = line.split(" ")
-        if name.lstrip("/") == container_name or not cap:
-            continue  # the pod's own cap is in its reserve; no cap: Docker cannot bound that layer either
+        name, cap, written, *inner_docker = line.split(" ")
+        name = name.lstrip("/")
+        if name in own:
+            continue  # the pod's own allowance (its container, or the one an edit or reboot parked) is in its reserve
+        if not cap:
+            if name.startswith((POD_CONTAINER_PREFIX, FILLER_CONTAINER_PREFIX)):
+                raise ValueError(f"no storage size on {name}")
+            continue  # not a rental (the executor, a helper): no grant to keep free
         cap_bytes = _parse_volume_size_to_bytes(cap)
         if cap_bytes is None:
             raise ValueError(f"unreadable storage size {cap!r} on {name}")
-        total += max(cap_bytes - int(written or 0), 0)
+        total += max(cap_bytes - int(written or 0), 0) + (cap_bytes if any(inner_docker) else 0)
     return total
 
 
@@ -4597,7 +4614,7 @@ class DockerService:
     ) -> str | None:
         """`docker run` through the SDK with the same-command retry on known Docker races.
 
-        Sysbox many-layer failure: only when `flatten_reserved_bytes` is given (full-node customer rentals), the
+        Sysbox many-layer failure: only when `flatten_reserved_bytes` is given (customer rentals sized on the host), the
         image is copied into one layer on the node, keeping free the disk the pod's limits already
         granted (`flatten_reserved_bytes`), and the run is retried once after `before_flatten_retry`
         (the delete-cancellation check, which raises when the pod was deleted meanwhile). The copy also
@@ -12557,7 +12574,9 @@ class DockerService:
                         measures_host
                         and payload.is_sysbox
                         and payload.workload_kind == WorkloadKind.CUSTOMER_RENTAL
-                        and _flatten_reserved_bytes(None, None, payload.disk_share) is not None
+                        # a full node's grant can take the whole disk; a split pod's share leaves the rest
+                        and payload.disk_share is not None
+                        and payload.disk_share >= 1.0
                     ):
                         flatten_copy = await _flatten_sizing_budget(ssh_client, payload.docker_image, container_name)
 
