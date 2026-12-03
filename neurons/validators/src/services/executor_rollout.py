@@ -901,7 +901,11 @@ async def carry_renter_gpu_reset_results(
                     "is_provider_banned": _banned_now(
                         rented_data, miner_hotkey, miner_coldkeys.get(miner_hotkey), previous, held
                     ),
-                    "filler_revenue_per_gpu_hour": _filler_revenue_now(rented_data, previous, held.is_spot),
+                    # into or out of FLEX the average is read as the held run's tier reads it; any other result
+                    # keeps the read of the tier it was scored on
+                    "filler_revenue_per_gpu_hour": _filler_revenue_now(
+                        rented_data, previous, held.is_spot if held.is_flex or previous.is_flex else previous.is_spot
+                    ),
                     "filler_revenue_usd_per_hour": (
                         rented_data.get_filler_revenue_usd_per_hour(
                             BASE_GPU_MAP.get(previous.gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS

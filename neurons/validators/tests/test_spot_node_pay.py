@@ -1679,6 +1679,14 @@ def test_the_tier_lists_and_the_flex_setting_resolve_the_pay_flags(monkeypatch, 
     assert resolved == expected_flags
 
 
+def test_under_another_incentive_algorithm_a_node_on_the_flex_list_stays_a_spot_node(monkeypatch, flex_pay_on):
+    monkeypatch.setattr(settings.incentive, "algorithm", "default")
+
+    pay_flags = rental_pay_flags(_spot_reply(**_ON_ALL_TIER_LISTS), _EXECUTOR_ID)
+
+    assert (pay_flags["is_spot"], pay_flags["is_on_spot_pay_list"], pay_flags["is_flex"]) == (True, True, False)
+
+
 @pytest.mark.asyncio
 async def test_a_paid_flex_node_stays_spot_in_the_published_spec_and_reads_the_average_as_a_secure_node(
     context_factory, flex_pay_on
