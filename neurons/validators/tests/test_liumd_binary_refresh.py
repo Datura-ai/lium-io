@@ -32,7 +32,9 @@ class Runner:
         install_ok=True,
         install_sha=None,
         version_error=False,
+        download_error=None,
     ):
+        self.download_error = download_error
         self.arch = arch
         self.local = local
         self.local_present = local_present
@@ -69,6 +71,11 @@ class Runner:
                 success=True, stdout=self.arch + "\n", stderr="", exit_status=0
             )
         if "curl -fsSL" in command:
+            if self.download_error:
+                return SimpleNamespace(
+                    success=False, stdout="", stderr="", exit_status=None,
+                    error_type=self.download_error, error_message="channel closed",
+                )
             if self.download_rc:
                 return SimpleNamespace(
                     success=True,
@@ -179,6 +186,19 @@ async def test_a_wrong_download_hash_does_not_install(monkeypatch):
 
     assert result.ok is False
     assert "does not match" in result.detail
+    assert runner.installed is False
+
+
+@pytest.mark.asyncio
+async def test_a_failed_ssh_run_reports_the_ssh_error_not_a_curl_exit(monkeypatch):
+    runner = Runner(download_error="no_exit_status")
+    fetch, _ = _manifest_fetcher()
+    monkeypatch.setattr(liumd_binary_refresh, "_fetch_manifest", fetch)
+
+    result = await ensure_liumd_binary(_ctx(runner), budget_seconds=60)
+
+    assert result.ok is False
+    assert result.detail == "ssh no_exit_status: channel closed"
     assert runner.installed is False
 
 

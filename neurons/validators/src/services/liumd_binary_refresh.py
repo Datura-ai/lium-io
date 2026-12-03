@@ -172,6 +172,9 @@ async def _download(ctx: Any, url: str, max_time: int) -> tuple[str | None, str 
         parts = line.split()
         if parts and len(parts[0]) == 64 and all(c in "0123456789abcdef" for c in parts[0]):
             digest = parts[0]
+    if rc is None and getattr(result, "error_type", None) is not None:
+        # the SSH run itself failed (dropped channel, open refused, timeout): curl never reported
+        return None, f"ssh {result.error_type}: {getattr(result, 'error_message', None) or ''}"[-300:]
     if rc != 0:
         return None, (result.stderr or stdout or f"curl exit {rc}")[-300:]
     if digest is None:
