@@ -338,7 +338,8 @@ async def _confirm_ended_workloads_of_reserved_removals(
 
 async def _lium_workload_ended_here(ctx: Context, container_name: str) -> bool:
     """DAH-5117: the backend's record shows a pre-label pod_/filler_<uuid> was this node's Lium
-    workload and has ended: a rental with a close time, or a filler run in a terminal state.
+    workload and has ended: a rental with a close time or a delete the backend can no longer cancel
+    (DAH-7635), or a filler run in a terminal state.
     Only the canonical lowercase dashed name counts, labelled or not: the backend resolves an
     uppercase or dashless spelling to the same record, so each spelling would claim its own GPU
     exemption for one historical run (review 4392604823)."""
@@ -355,7 +356,11 @@ async def _lium_workload_ended_here(ctx: Context, container_name: str) -> bool:
         )
     else:
         record = await ctx.services.backend.get_pod_rental_active(record_id)
-        ended = record is not None and not record.active and record.rental_closed_at is not None
+        ended = (
+            record is not None
+            and not record.active
+            and (record.rental_closed_at is not None or record.cleanup_allowed)
+        )
     # a record with no owner never matches: it cannot prove the workload ran on this node
     return ended and record.executor_id is not None and record.executor_id == str(ctx.executor.uuid)
 

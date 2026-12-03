@@ -391,6 +391,9 @@ class PodRentalActiveResponse(BaseModel):
     # it revives a pod. Absent — an older backend, or a pod it does not know — means recovery of an
     # encrypted volume must stand down rather than guess a path.
     local_volume_path: str | None = None
+    # DAH-7635: the backend lets the container go before the rental closes: its delete can no longer be cancelled,
+    # and the reap is what closes that delete as done. Absent (an older backend) means wait for the close.
+    cleanup_allowed: bool = False
 
 
 class PodHostRebootRecoveredResponse(BaseModel):

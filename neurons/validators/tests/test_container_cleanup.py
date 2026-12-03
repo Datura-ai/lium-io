@@ -837,23 +837,6 @@ async def test_a_non_empty_snapshot_removes_every_unlisted_container_and_no_list
 
 
 @pytest.mark.asyncio
-async def test_an_aged_retained_volume_pod_loses_its_container_but_keeps_its_volume():
-    # DAH-3333: a balance stop whose delete the host never answers keeps the renter's disk, not the running container
-    ssh, rm_calls = _host_with_live_and_stray()
-    rented_data = _real_rented_data(EXECUTOR_UUID, [LIVE_POD], fillers=[LIVE_FILLER]).model_copy(
-        update={"retained_volume_pod_ids": [STRAY_POD.removeprefix("pod_")]}
-    )
-
-    _, removed_names, _ = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
-        ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID, lium_pod_inactive=_rental_closed
-    )
-
-    assert removed_names == [STRAY_POD]
-    assert any(STRAY_POD in c and "docker rm -f" in c for c in rm_calls)
-    assert not any("volume rm" in c for c in rm_calls)
-
-
-@pytest.mark.asyncio
 async def test_cleanup_logs_the_rented_count_not_the_fleet_set(caplog):
     fleet_pods = [f"pod_00000000-0000-4000-8000-{i:012d}" for i in range(500)]
     stale = [f"pod_00000000-0000-4000-9000-{i:012d}" for i in range(5)]
@@ -1437,20 +1420,25 @@ ENDED = {"active": False, "rental_closed_at": CLOSED}
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "answer, removed",
+    "retained, answer, removed",
     [
-        pytest.param({"active": True, "executor_id": "THIS"}, False, id="rental-active"),
-        pytest.param({"active": False, "executor_id": "THIS"}, False, id="no-close-time"),
-        pytest.param(None, False, id="no-answer"),
-        pytest.param(RuntimeError("backend down"), False, id="backend-error"),
-        pytest.param({**ENDED, "executor_id": "THIS"}, True, id="rental-closed-here"),
+        pytest.param(False, {"active": True}, False, id="rental-active"),
+        pytest.param(False, {"active": False, "status": "DELETING"}, False, id="delete-still-cancellable"),
+        pytest.param(
+            False, {"active": False, "status": "DELETING", "cleanup_allowed": True}, True, id="stalled-delete"
+        ),
+        pytest.param(False, None, False, id="no-answer"),
+        pytest.param(False, RuntimeError("backend down"), False, id="backend-error"),
+        pytest.param(False, ENDED, True, id="rental-closed-here"),
+        pytest.param(True, {"active": False, "status": "DELETING"}, True, id="balance-stop-in-flight"),
+        pytest.param(True, {"active": True, "status": "STOPPED"}, False, id="stopped-with-open-rental"),
+        pytest.param(True, None, False, id="retained-no-answer"),
     ],
 )
-async def test_an_unlisted_labelled_pod_container_is_removed_only_when_the_backend_confirms_its_rental_closed(
-    answer, removed
-):
-    """A rented list that leaves out a live pod must not cost the renter the container:
-    past the grace, a labelled pod_ goes only on the backend's record of its rental closed on this node."""
+async def test_an_unlisted_pod_container_goes_only_on_the_backends_word(retained, answer, removed):
+    """A rented list that leaves out a live pod must not cost the renter the container: a labelled pod_ goes once
+    its rental closed here or its delete can no longer be cancelled. One whose volume the list retains (stopped
+    pods with an open rental too) goes on an inactive record, and the volume stays (DAH-3333)."""
     from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
     from services.task.checks.stale_container_cleanup import StaleContainerCleanupCheck
     from tests.helpers import build_services
@@ -1458,24 +1446,27 @@ async def test_an_unlisted_labelled_pod_container_is_removed_only_when_the_backe
     ssh, rm_calls = _make_ssh_mock([STRAY_POD], {STRAY_POD: 7647})
     backend = AsyncMock()
     ctx = _cleanup_check_ctx([], [], backend=backend)
+    kept = [STRAY_POD.removeprefix("pod_")] if retained else []
+    rented = ctx.state.rented_data.model_copy(update={"retained_volume_pod_ids": kept})
     ctx = ctx.model_copy(
         update={
             "ssh": ssh,
             "services": build_services(container_cleanup=ContainerCleanup(), redis=ctx.services.redis, backend=backend),
+            "state": ctx.state.model_copy(update={"rented_data": rented}),
         }
     )
     if isinstance(answer, Exception):
         backend.get_pod_rental_active.side_effect = answer
-    elif answer is not None:
-        fields = {**answer, "executor_id": str(ctx.executor.uuid)}
-        backend.get_pod_rental_active.return_value = PodRentalActiveResponse(**fields)
     else:
-        backend.get_pod_rental_active.return_value = None
+        backend.get_pod_rental_active.return_value = (
+            PodRentalActiveResponse(**answer, executor_id=str(ctx.executor.uuid)) if answer else None
+        )
 
     result = await StaleContainerCleanupCheck().run(ctx)
 
     assert result.event.what_we_saw["removed_containers"] == ([STRAY_POD] if removed else [])
     assert any("docker rm -f" in c and STRAY_POD in c for c in rm_calls) is removed
+    assert not (retained and any("volume rm" in c for c in rm_calls))
     backend.get_pod_rental_active.assert_awaited_once_with(STRAY_POD.removeprefix("pod_"))
 
 
@@ -1489,45 +1480,6 @@ async def test_an_unlisted_labelled_pod_container_is_kept_without_a_backend_to_a
     assert result == (0, [], [])
     assert not any("docker rm -f" in c for c in rm_calls)
     assert "Keeping unlisted pod container" in caplog.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "answer, removed",
-    [
-        pytest.param({"active": False, "status": "DELETING"}, True, id="balance-stop-in-flight"),
-        pytest.param({"active": True, "status": "STOPPED"}, False, id="stopped-with-open-rental"),
-        pytest.param(None, False, id="no-answer"),
-    ],
-)
-async def test_a_retained_volume_pod_container_goes_only_when_the_backend_says_its_rental_is_not_live(
-    answer, removed
-):
-    """The retained-volume list also names stopped pods whose rental is still open: only an inactive
-    record on this node lets the container go, and the volume always stays."""
-    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
-    from services.task.checks.stale_container_cleanup import StaleContainerCleanupCheck
-    from tests.helpers import build_services
-
-    ssh, rm_calls = _make_ssh_mock([STRAY_POD], {STRAY_POD: 7647})
-    backend = AsyncMock()
-    ctx = _cleanup_check_ctx([], [], backend=backend)
-    rented = ctx.state.rented_data.model_copy(update={"retained_volume_pod_ids": [STRAY_POD.removeprefix("pod_")]})
-    ctx = ctx.model_copy(
-        update={
-            "ssh": ssh,
-            "services": build_services(container_cleanup=ContainerCleanup(), redis=ctx.services.redis, backend=backend),
-            "state": ctx.state.model_copy(update={"rented_data": rented}),
-        }
-    )
-    backend.get_pod_rental_active.return_value = (
-        PodRentalActiveResponse(**answer, executor_id=str(ctx.executor.uuid)) if answer else None
-    )
-
-    result = await StaleContainerCleanupCheck().run(ctx)
-
-    assert result.event.what_we_saw["removed_containers"] == ([STRAY_POD] if removed else [])
-    assert not any("volume rm" in c for c in rm_calls)
 
 
 @pytest.mark.asyncio
