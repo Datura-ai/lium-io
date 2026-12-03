@@ -352,7 +352,14 @@ async def test_a_liumd_document_without_gpus_keeps_the_scrape_failure_handling(m
     _start_reading(monkeypatch, _answer({"gpu": {"count": 0, "details": []}}))
     runner = DummySSHCommandRunner(result=make_command_result(success=False))
     reset = AsyncMock(return_value=False)
-    loss = AsyncMock(return_value=[])
+    hold = ValidationEvent(
+        event="GPU lost",
+        reason_code="GPU_LOST_TEST",
+        severity="error",
+        impact="held",
+        when=datetime.now(UTC),
+    )
+    loss = AsyncMock(return_value=[hold])
     monkeypatch.setattr(machine_spec_scrape, "missing_gpus_under_reset", reset)
     monkeypatch.setattr(machine_spec_scrape, "_report_rented_gpu_loss", loss)
 
@@ -364,6 +371,7 @@ async def test_a_liumd_document_without_gpus_keeps_the_scrape_failure_handling(m
     reset.assert_awaited_once()
     loss.assert_awaited_once()
     assert loss.await_args.args[1]["gpu"] == {"count": 0, "details": []}
+    assert result.extra_events == [hold]
     assert runner.calls == []
 
 
