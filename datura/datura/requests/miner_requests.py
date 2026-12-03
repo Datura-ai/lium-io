@@ -6,6 +6,10 @@ import pydantic
 from datura.requests.base import BaseRequest
 
 
+# DAH-6740: the executor's answers on whether a key was issued for its miner; anything else is kept as "unrecognised"
+SSH_KEY_MINER_BINDINGS = frozenset({"bound", "owner_set", "legacy", "bad_signature", "mismatch"})
+
+
 class RequestType(enum.Enum):
     GenericError = "GenericError"
     AcceptJobRequest = "AcceptJobRequest"
@@ -103,8 +107,9 @@ class ExecutorSSHInfo(pydantic.BaseModel):
     @pydantic.field_validator("ssh_key_miner_binding", mode="before")
     @classmethod
     def _binding_never_rejects(cls, value: object) -> str | None:
-        # only logged, so a value of any JSON type must never fail the upload answer it rides on
-        return value if value is None or isinstance(value, str) else str(value)
+        # only logged, so no value may fail the answer it rides on: an odd one (another type, or a string that cannot be
+        # encoded, such as a lone surrogate) would 500 the whole reply and lose its healthy executors too
+        return value if value is None or (isinstance(value, str) and value in SSH_KEY_MINER_BINDINGS) else "unrecognised"
 
     @pydantic.field_validator("ssh_username")
     @classmethod

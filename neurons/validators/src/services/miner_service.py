@@ -220,20 +220,13 @@ def _missing_executor_failure(
     return _ssh_key_not_accepted_text(msg.executors, default_extra), FailedContainerErrorCodes.InvalidExecutorId
 
 
-SSH_KEY_MINER_BINDINGS = frozenset({"bound", "owner_set", "legacy", "bad_signature", "mismatch"})
-
-
 def _log_miner_bindings(msg: AcceptSSHKeyRequest, default_extra: dict) -> None:
     """DAH-6740: log each executor's answer on whether our key was issued for its miner, to count before it is
-    enforced. unknown: an older executor or miner sent none; unrecognised: a value outside the known set."""
-    bindings = {
-        str(executor.uuid): (
-            "unknown" if executor.ssh_key_miner_binding is None
-            else executor.ssh_key_miner_binding if executor.ssh_key_miner_binding in SSH_KEY_MINER_BINDINGS
-            else "unrecognised"
-        )
-        for executor in msg.executors
-    }
+    enforced. unknown: an older executor or miner sent none; unrecognised (set by the model): any other value."""
+    bindings: dict[str, str] = {}
+    for executor in msg.executors:
+        # the first entry per uuid, as _first_entry_per_uuid keeps it for verification
+        bindings.setdefault(str(executor.uuid), executor.ssh_key_miner_binding or "unknown")
     if bindings:
         logger.info(_m("ssh_key_miner_binding", extra=get_extra_info({**default_extra, "bindings": bindings})))
 

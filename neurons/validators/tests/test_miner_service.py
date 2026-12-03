@@ -606,11 +606,12 @@ def test_each_executors_binding_answer_is_logged_and_an_older_or_odd_one_never_f
     logger = MagicMock()
     monkeypatch.setattr(miner_service_module, "logger", logger)
     executors = [_make_executor_info(f"e{i}") for i in range(6)]
-    for executor, answer in zip(executors, ["bound", "legacy", None, "x" * 500]):
+    for executor, answer in zip(executors, ["bound", "legacy", None]):
         executor.ssh_key_miner_binding = answer
-    # a miner relays the executor's answer as parsed JSON: a value of another type is unrecognised, never a drop
-    raw = [{**executors[4].model_dump(), "ssh_key_miner_binding": 0}, {**executors[5].model_dump(), "ssh_key_miner_binding": ["bound"]}]
-    msg = AcceptSSHKeyRequest.model_validate({"executors": executors[:4] + raw})
+    # a miner relays the executor's answer as parsed JSON: an unknown string or another type is unrecognised, never a drop
+    raw = [{**executors[3].model_dump(), "ssh_key_miner_binding": "x" * 500},
+           {**executors[4].model_dump(), "ssh_key_miner_binding": 0}, {**executors[5].model_dump(), "ssh_key_miner_binding": ["bound"]}]
+    msg = AcceptSSHKeyRequest.model_validate({"executors": executors[:3] + raw})
 
     miner_service_module._log_miner_bindings(msg, {"miner_hotkey": "5TestMiner"})
 
@@ -620,6 +621,14 @@ def test_each_executors_binding_answer_is_logged_and_an_older_or_odd_one_never_f
         "e0": "bound", "e1": "legacy", "e2": "unknown", "e3": "unrecognised", "e4": "unrecognised", "e5": "unrecognised"
     }
     assert call.args[0].extra["miner_hotkey"] == "5TestMiner"
+    # a string that cannot be encoded (a lone surrogate) is unrecognised too, so the whole answer still serialises
+    odd = AcceptSSHKeyRequest.model_validate({"executors": [{**executors[0].model_dump(), "ssh_key_miner_binding": "\ud800"}]})
+    assert odd.executors[0].ssh_key_miner_binding == "unrecognised" and odd.model_dump_json()
+    # a uuid answered twice logs its first entry, the one kept for verification
+    logger.reset_mock()
+    twice = [{**raw[0], "ssh_key_miner_binding": "mismatch"}, {**raw[0], "ssh_key_miner_binding": "bound"}]
+    miner_service_module._log_miner_bindings(AcceptSSHKeyRequest.model_validate({"executors": twice}), {})
+    assert logger.info.call_args.args[0].extra["bindings"] == {"e3": "mismatch"}
     # a miner with no executors in the answer logs nothing
     miner_service_module._log_miner_bindings(AcceptSSHKeyRequest(executors=[]), {})
     assert logger.info.call_count == 1
