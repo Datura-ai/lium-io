@@ -5,7 +5,7 @@ import logging
 import os
 import signal
 import time
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from typing import Awaitable, Callable, NoReturn
 from uuid import UUID, uuid4
@@ -156,6 +156,9 @@ def mark_connector_unready() -> None:
 
 
 command_responses: ContextVar[list[str] | None] = ContextVar("command_responses", default=None)
+# a create's terminal result, held until the create left the in-flight registry: the backend's delete answering it
+# must not find that create still running (see ComputeClient._create_result_after_registry)
+_held_create_results: ContextVar[list | None] = ContextVar("held_create_results", default=None)
 
 
 # lium-io#1952: retries of a create's dispatch record that failed in the receive loop, before the create gives up
@@ -1222,6 +1225,33 @@ class ComputeClient:
         if not isinstance(job_request, ContainerCreateRequest):
             return await self._drive_miner_job(job_request)
         executor = executor_key(job_request)
+        async with self._create_result_after_registry():
+            return await self._run_create_job(job_request, executor)
+
+    @asynccontextmanager
+    async def _create_result_after_registry(self):
+        """Queues the create's result once its in-flight record is gone (the outermost tracking frame flushes). The
+        backend answers a late create from a node the pod left with a delete there, which a create of the pod still
+        registered on that node refuses; its record retirement alone took long enough for that."""
+        if _held_create_results.get() is not None:
+            yield
+            return
+        held: list = []
+        token = _held_create_results.set(held)
+        try:
+            yield
+        finally:
+            _held_create_results.reset(token)
+            if held:
+                recorded = command_responses.set(None)  # kept for replay when held
+                try:
+                    async with self.lock:
+                        for message in held:
+                            self.message_queue.append(message)  # append wakes the send loop
+                finally:
+                    command_responses.reset(recorded)
+
+    async def _run_create_job(self, job_request: ContainerCreateRequest, executor):
         with inflight_creates.track(job_request.pod_id, executor):
             redis_service = self.miner_service.redis_service
             pod_id = job_request.pod_id
@@ -1279,22 +1309,24 @@ class ComputeClient:
         backend's resend of it runs. Tracked as in flight from the start, so a delete during the waits cancels it
         instead of answering "deleted" before the create runs and recreates the container."""
         pod_id = job_request.pod_id
-        with inflight_creates.track(pod_id, executor_key(job_request)):
-            for delay in CREATE_DISPATCH_RECORD_RETRY_DELAYS:
-                with suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(inflight_creates.wait_cancelled(pod_id), delay)
-                if inflight_creates.is_cancelled(pod_id):
-                    driver.close()
-                    logger.info(
-                        _m(
-                            "Create not run: the pod was deleted while its dispatch was being recorded",
-                            extra=get_extra_info({**self.logging_extra, "pod_id": pod_id}),
+        # this frame's tracking outlives the driver's: the result is queued once it ends too
+        async with self._create_result_after_registry():
+            with inflight_creates.track(pod_id, executor_key(job_request)):
+                for delay in CREATE_DISPATCH_RECORD_RETRY_DELAYS:
+                    with suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(inflight_creates.wait_cancelled(pod_id), delay)
+                    if inflight_creates.is_cancelled(pod_id):
+                        driver.close()
+                        logger.info(
+                            _m(
+                                "Create not run: the pod was deleted while its dispatch was being recorded",
+                                extra=get_extra_info({**self.logging_extra, "pod_id": pod_id}),
+                            )
                         )
-                    )
-                    return None
-                if await self._accept_create_dispatch(job_request, accepted_ns):
-                    self.unrecorded_create_acceptances.pop((pod_id, job_request.command_id), None)
-                    return await driver
+                        return None
+                    if await self._accept_create_dispatch(job_request, accepted_ns):
+                        self.unrecorded_create_acceptances.pop((pod_id, job_request.command_id), None)
+                        return await driver
         driver.close()
         raise RuntimeError(f"create of pod {pod_id} not run: its dispatch could not be recorded")
 
@@ -1705,8 +1737,14 @@ class ComputeClient:
 
             if isinstance(response, ContainerCreated):
                 await self._keep_until_rent_finished(response)
-            async with self.lock:
-                self.message_queue.append(response)
+            if (held := _held_create_results.get()) is not None:
+                held.append(response)
+                # kept for the command's duplicate replay now: the command may end before the result is queued
+                if (responses := command_responses.get()) is not None:
+                    responses.append(response.model_dump_json())
+            else:
+                async with self.lock:
+                    self.message_queue.append(response)
         elif isinstance(job_request, ContainerDeleteRequest):
             job_request.miner_address = miner_axon_info.ip
             job_request.miner_port = miner_axon_info.port

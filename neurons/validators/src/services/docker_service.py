@@ -2081,9 +2081,8 @@ _NOT_THE_NODE_LEFT_EXIT = 97
 def _node_left_delete_command(payload: ContainerDeleteOnNodeLeftRequest) -> str:
     """Exits 97 when the pod's container there is not labelled with this pod and `create_command_id` (a later
     placement of the pod on this node has another create id); 0 once the left placement's container is gone, removed
-    by the inspected ID. Kept or parked edit containers are never touched. The container's anonymous volumes are freed
-    with it: no later container can attach them again. The pod's named volume is not removed by `-v` and stays until
-    the pod ends, as before this delete."""
+    by the inspected ID. Kept or parked edit containers are never touched, and no volume is removed: no `-v`, so an
+    image-declared anonymous volume stays like the pod's named one, as before this delete."""
     if not payload.create_command_id:
         raise ValueError("the delete names no placement")
     if payload.container_name != DockerService.get_container_name(payload):
@@ -2097,8 +2096,7 @@ def _node_left_delete_command(payload: ContainerDeleteOnNodeLeftRequest) -> str:
         f'[ "${{found#* }}" = {shlex.quote(f"{payload.pod_id} {payload.create_command_id}")} ] '
         f"|| exit {_NOT_THE_NODE_LEFT_EXIT}",
         'id="${found%% *}"',
-        # -v frees its anonymous volumes: nothing can attach them once the container is gone
-        '/usr/bin/docker rm -fv "$id" >/dev/null 2>&1',
+        '/usr/bin/docker rm -f "$id" >/dev/null 2>&1',
         # done only when a listing that succeeded no longer shows it
         'left=$(/usr/bin/docker ps -aq --no-trunc) || exit 1',
         'case "$left" in *"$id"*) exit 1;; esac',
@@ -16290,8 +16288,9 @@ class DockerService:
         private_key: str,
     ):
         """The registration may point at another host by now, so the label check and the removal run as one shell on
-        one connection. Refused while a create of the pod runs (any registration): it could make its container after
-        the removal."""
+        one connection. Refused while a create of the pod runs on this registration: it could make its container
+        after the removal. The pod's create on the node it moved to is another registration's and never blocks it,
+        as for any delete."""
         log = _BoundLog(_delete_container_log_extra(payload, executor_info))
         if not payload.container_name:
             payload.container_name = self.get_container_name(payload)
@@ -16300,7 +16299,7 @@ class DockerService:
         except ValueError as exc:
             log.error("Invalid delete for the node a moved pod left", error=str(exc))
             return self._failed_delete(payload, msg=f"Invalid delete: {exc}")
-        if inflight_creates.is_running(payload.pod_id):
+        if inflight_creates.is_running(payload.pod_id, executor_key(payload)):
             log.warning("A create of the moved pod is running; nothing deleted on the node it left")
             return self._failed_delete(payload, msg="A create of the pod is running; nothing deleted")
         pkey = asyncssh.import_private_key(self.ssh_service.decrypt_payload(keypair.ss58_address, private_key))
@@ -16323,7 +16322,7 @@ class DockerService:
         if result.exit_status != 0:
             log.warning("Delete for the node a moved pod left did not finish", exit_status=result.exit_status)
             return self._failed_delete(payload, msg=f"Removal on the node left exited {result.exit_status}")
-        if inflight_creates.is_running(payload.pod_id):
+        if inflight_creates.is_running(payload.pod_id, executor_key(payload)):
             # registered during the removal: it may make its container after it
             log.warning("A create of the moved pod started during the removal on the node it left")
             return self._failed_delete(payload, msg="A create of the pod started during the removal; not confirmed deleted")

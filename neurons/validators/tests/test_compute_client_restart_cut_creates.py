@@ -726,6 +726,33 @@ async def test_only_a_node_left_deletes_answer_echoes_its_command_id(deleted: bo
 
 
 @pytest.mark.asyncio
+async def test_a_creates_result_is_queued_only_once_it_left_the_in_flight_registry() -> None:
+    """The backend answers a late create from the node a pod left with a delete there, which a create of the pod still
+    registered on that node refuses: its record retirement alone left it registered past its result."""
+    from services.docker_service import inflight_creates
+
+    client = _client(_redis_service())
+    client.lock = asyncio.Lock()
+    client.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="1.2.3.4", port=8000))
+    ids = {"pod_id": "pod-1", "miner_hotkey": "miner-hk", "executor_id": "exec-1"}
+    client.miner_service.handle_container = AsyncMock(return_value=FailedContainerRequest(**ids, msg="late"))
+    at_retirement: list[tuple[int, bool]] = []
+    retire = client._retire_backend_create_record
+
+    async def retiring(pod_id: str, create_id: str) -> None:
+        at_retirement.append((len(client.message_queue), inflight_creates.is_running("pod-1", ("miner-hk", "exec-1"))))
+        await retire(pod_id, create_id)
+
+    client._retire_backend_create_record = retiring
+
+    await client._run_miner_job(_create_request())
+
+    assert at_retirement == [(0, True)]
+    assert [m.msg for m in client.message_queue] == ["late"]
+    assert not inflight_creates.is_running("pod-1", ("miner-hk", "exec-1"))
+
+
+@pytest.mark.asyncio
 async def test_a_create_whose_container_runs_is_not_resumed_after_a_restart() -> None:
     # it ended, but its record removal failed; a re-run would replace the running container by name
     redis_service = _redis_service()

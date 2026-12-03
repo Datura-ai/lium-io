@@ -98,10 +98,14 @@ def test_no_container_under_the_name_is_done(tmp_path):
     assert _run(tmp_path, _payload(), {}) == (0, set())
 
 
-def test_the_removal_frees_the_containers_anonymous_volumes():
-    removal = [line for line in _node_left_delete_command(_payload()).splitlines() if " rm " in line]
+def test_the_left_placements_removal_keeps_its_anonymous_volumes(tmp_path):
+    # an image-declared VOLUME with no mount over it: `-v` would remove it with the container
+    payload = _payload()
 
-    assert removal and all(" rm -fv " in line for line in removal)
+    status, _ = _run(tmp_path, payload, {payload.container_name: f"cid {payload.pod_id} {LEFT_PLACEMENT}"})
+
+    removals = [call for call in (tmp_path / "calls").read_text().splitlines() if call.startswith("rm ")]
+    assert status == 0 and removals == ["rm -f cid"]
 
 
 def test_a_container_still_there_after_the_removal_fails_the_delete(tmp_path):
@@ -165,24 +169,39 @@ async def test_the_node_left_is_dialled_through_the_checked_public_address(docke
 
 
 @pytest.mark.asyncio
-async def test_a_create_of_the_pod_running_on_any_registration_refuses_the_delete_and_is_not_cancelled(
+async def test_a_create_of_the_pod_running_on_the_node_left_refuses_the_delete_and_is_not_cancelled(
     docker_service, monkeypatch
 ):
     order = _wire_delete(docker_service, monkeypatch, _host_exits(0))
+    payload = _payload()
+    source = (payload.miner_hotkey, payload.executor_id)
+
+    with inflight_creates.track(payload.pod_id, source):
+        result = await _delete(docker_service, payload)
+
+    assert isinstance(result, FailedContainerRequest) and order == []
+    assert not inflight_creates.is_cancelled(payload.pod_id, source)
+
+
+@pytest.mark.asyncio
+async def test_the_replacements_create_on_another_registration_does_not_block_the_delete(docker_service, monkeypatch):
+    # a late create from the node left is answered with this delete while the replacement creates;
+    # the label, create id and inspected id checks keep the replacement's container
+    _wire_delete(docker_service, monkeypatch, _host_exits(0))
     payload = _payload()
     replacement = ("miner-b", "replacement-executor")
 
     with inflight_creates.track(payload.pod_id, replacement):
         result = await _delete(docker_service, payload)
 
-    assert isinstance(result, FailedContainerRequest) and order == []
+    assert isinstance(result, ContainerDeleted)
     assert not inflight_creates.is_cancelled(payload.pod_id, replacement)
 
 
 @pytest.mark.asyncio
 async def test_a_create_of_the_pod_registered_during_the_removal_is_never_answered_as_deleted(docker_service, monkeypatch):
     payload = _payload()
-    tracked = inflight_creates.track(payload.pod_id, ("miner-b", "replacement-executor"))
+    tracked = inflight_creates.track(payload.pod_id, (payload.miner_hotkey, payload.executor_id))
 
     async def registers_meanwhile(command: str):
         tracked.__enter__()
