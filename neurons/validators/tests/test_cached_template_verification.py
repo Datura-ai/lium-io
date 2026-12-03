@@ -771,7 +771,8 @@ def _mismatch_ctx(context_factory, monkeypatch, prefetch_read):
 
 async def _seen_long_ago(redis, target):
     first_seen = time.time() - settings.CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS - 60
-    await redis.redis.set(f"cached_template_first_target:{target}", repr(first_seen))
+    image_ref = target.split("@", 1)[0]
+    await redis.redis.set(f"cached_template_target_since:{image_ref}", f"{first_seen!r} {target}")
 
 
 # --- a new recommended image reaches nodes on their own pre-pull -------------------------
@@ -1060,12 +1061,43 @@ async def test_a_completed_pull_does_not_pass_a_node_still_holding_the_old_image
 async def test_update_window_is_kept_from_the_first_judgement(context_factory, monkeypatch):
     redis = _fake_redis_service()
 
-    first = await redis.first_target_seen_at("daturaai/torch:2.4.0@sha256:aaa", 1_000.0, 3600)
-    again = await redis.first_target_seen_at("daturaai/torch:2.4.0@sha256:aaa", 2_000.0, 3600)
-    other = await redis.first_target_seen_at("daturaai/torch:2.4.0@sha256:ccc", 3_000.0, 3600)
+    ref = "daturaai/torch:2.4.0"
+
+    first = await redis.target_current_since(ref, f"{ref}@sha256:aaa", 1_000.0, 3600)
+    again = await redis.target_current_since(ref, f"{ref}@sha256:aaa", 2_000.0, 3600)
+    other = await redis.target_current_since(ref, f"{ref}@sha256:ccc", 3_000.0, 3600)
 
     assert first == again == 1_000.0
     assert other == 3_000.0
+
+
+@pytest.mark.asyncio
+async def test_a_target_restored_after_another_push_opens_a_new_window(context_factory):
+    # Review: aaa, then ccc, then aaa again under the same tag. Nodes that pulled ccc in between get the
+    # pre-pull window for the restored aaa, counted from its return rather than its first sighting.
+    redis = _fake_redis_service()
+    ref = "daturaai/torch:2.4.0"
+
+    await redis.target_current_since(ref, f"{ref}@sha256:aaa", 1_000.0, 3600)
+    await redis.target_current_since(ref, f"{ref}@sha256:ccc", 2_000.0, 3600)
+    restored = await redis.target_current_since(ref, f"{ref}@sha256:aaa", 3_000.0, 3600)
+
+    assert restored == 3_000.0
+
+
+@pytest.mark.asyncio
+async def test_an_update_pending_verdict_tells_the_rental_probe_to_skip(context_factory):
+    # Review: UPDATE_PENDING passes a node that still holds the previous image; the rental probe needs the current one.
+    doc = _prefetch_doc(**_ESTABLISHED, expected_digest="sha256:bbb")
+    pending = await CachedTemplateVerificationCheck().run(_republish_ctx(context_factory, _fake_redis_service(), doc))
+    redis = _fake_redis_service()
+    await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
+    judged = await CachedTemplateVerificationCheck().run(_cycle_ctx(context_factory, redis, _IMAGE_DIGEST))
+
+    assert pending.event.reason_code == Msg.UPDATE_PENDING.reason
+    assert pending.updates["state"].recommended_image_update_pending is True
+    assert judged.event.reason_code == Msg.DIGEST_MISMATCH.reason
+    assert judged.updates["state"].recommended_image_update_pending is False
 
 
 @pytest.mark.asyncio

@@ -417,8 +417,8 @@ class CachedTemplateVerificationCheck:
 
         A new recommended image (a new tag, or new content pushed under the same tag) reaches every
         executor on its own pre-pull refresh, so no node is judged against it from the first check
-        after it is published. The window opens at this validator's first judgement against the image
-        (kept in Redis, so the executor cannot move it) and lasts CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS;
+        after it is published. The window opens when this validator first judges against the image since it
+        last became current (kept in Redis, so the executor cannot move it; a tag moved back opens a new one) and lasts CACHED_TEMPLATE_FRESH_NODE_GRACE_SECONDS;
         the executor's record can only close it early, once it shows the executor was told this image
         and finished a pull attempt at it. A Redis error means no window, the verdict before it existed.
         """
@@ -428,8 +428,8 @@ class CachedTemplateVerificationCheck:
         target = f"{image_ref}@{digest}" if digest else image_ref
         now = time.time()
         try:
-            first_seen = await ctx.services.redis.first_target_seen_at(
-                target, now, _FIRST_UNCACHED_TTL_SECONDS
+            first_seen = await ctx.services.redis.target_current_since(
+                image_ref, target, now, _FIRST_UNCACHED_TTL_SECONDS
             )
         except Exception as exc:
             grace = UpdateGrace(
@@ -652,6 +652,7 @@ class CachedTemplateVerificationCheck:
                     ctx.state,
                     recommended_image_cached=cached,
                     recommended_image_digest_match=digest_match,
+                    recommended_image_update_pending=template == Msg.UPDATE_PENDING,
                 )
             },
         )

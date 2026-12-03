@@ -282,6 +282,9 @@ class ContextState:
     # serves STALE content under an unchanged tag); None = not compared this cycle
     # (not cached / no backend digest / unreadable RepoDigest — strict fail-open).
     recommended_image_digest_match: bool | None = None
+    # the cached-template check passed this cycle only because the node's executor has not yet had its pre-pull of a
+    # new recommended image (UPDATE_PENDING): RentalProbeCheck skips, as its probe needs the current image
+    recommended_image_update_pending: bool = False
     executor_image_report: ExecutorImageReport | None = None
     # liumd phase 1 (DAH-2834): what `POST /verify` answered this cycle, already judged. None =
     # not attempted or fell back entirely; the capability and VerifyX checks consume a judged
