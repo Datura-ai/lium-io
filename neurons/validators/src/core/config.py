@@ -374,6 +374,12 @@ class Settings(BaseSettings):
     LIUMD_BINARY_PATH: str = Field(env="LIUMD_BINARY_PATH", default="/usr/local/bin/liumd")
     # The liumd facts read's whole-call budget (seconds); the intent's `deadline_s` is this - 30.
     LIUMD_SHADOW_TIMEOUT_SECONDS: int = Field(env="LIUMD_SHADOW_TIMEOUT_SECONDS", default=330)
+    # Which GPU steps one signed `liumd run` runs instead of the SSH checks. off = neither.
+    VALIDATOR_LIUMD_VERIFY: Literal["off", "matmul", "verifyx", "both"] = Field(
+        env="VALIDATOR_LIUMD_VERIFY", default="off"
+    )
+    # The combined matmul (primary + all cards) and VerifyX run's whole-call budget.
+    LIUMD_VERIFY_TIMEOUT_SECONDS: int = Field(env="LIUMD_VERIFY_TIMEOUT_SECONDS", default=720)
     # DAH-6804: the boot-time layer reset (nvidia_docker_sysbox_setup.sh --install-layer-reset) on Sysbox hosts whose
     # unit is missing or older than the setup script's, on hosts with no rental. off (default) = install nothing;
     # allowlist = install on SYSBOX_LAYER_RESET_INSTALL_HOTKEYS (comma-separated miner hotkeys) only; all = every host;

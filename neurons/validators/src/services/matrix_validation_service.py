@@ -514,6 +514,11 @@ class ValidationService:
         reason = outcome.get("reason") or ""
         return reason in ("timeout", "timeout_after_retry") or reason.startswith("ssh_error")
 
+    def prepare_card_challenge(
+        self, gpu_model: str, sized_vram_mb: int, card_uuid: str, default_extra: dict
+    ) -> "MatmulChallenge | None":
+        return self._card_challenge(gpu_model, sized_vram_mb, card_uuid, default_extra)
+
     def _card_challenge(
         self, gpu_model: str, sized_vram_mb: int, card_uuid: str, default_extra: dict
     ) -> "MatmulChallenge | None":

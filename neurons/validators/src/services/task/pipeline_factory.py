@@ -63,6 +63,7 @@ from .checks import (
     HardwareIdentityCheck,
     IdleDiskWriteCheck,
     InspectorRentedCheck,
+    LiumdVerifyCheck,
     LocalVerifyCheck,
     LoginUserCheck,
     MachineSpecScrapeCheck,
@@ -122,6 +123,13 @@ from .runner import SSHCommandRunner
 from .score_calculator import calculate_scores
 
 logger = logging.getLogger(__name__)
+
+
+def _local_verify_check():
+    if settings.VALIDATOR_LIUMD_VERIFY == "off":
+        return LocalVerifyCheck()
+    return LiumdVerifyCheck()
+
 
 JOB_LENGTH = 300
 
@@ -475,7 +483,7 @@ class PipelineFactory:
                 # liumd phase 1 (DAH-2834): one signed `POST /verify` runs the VerifyX and matmul
                 # challenges on the executor side by side; the two checks below consume a judged,
                 # passing answer and run over SSH otherwise. Off by default, never fatal.
-                LocalVerifyCheck(),
+                _local_verify_check(),
                 VerifyXCheck(),
                 # DAH-4961: the listing's disk floor, judged on the figure VerifyX just published (idle nodes only)
                 DiskSpaceCheck(),
@@ -640,7 +648,7 @@ class PipelineFactory:
                 # A renter's create since the cycle started halts the run before each GPU workload.
                 RentedMidCycleCheck(),
                 # alone, so no traffic of ours shares the network it measures; ahead of the matmul that consumes it
-                LocalVerifyCheck(),
+                _local_verify_check(),
                 RentedMidCycleCheck(),
                 CapabilityCheck(),
                 # a customer pod CapabilityCheck found started during the run is handled right here, before the next

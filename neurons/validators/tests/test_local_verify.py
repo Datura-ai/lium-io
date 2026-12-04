@@ -720,7 +720,14 @@ async def test_advertised_executor_runs_the_matmul_in_one_call_and_verifyx_over_
         # addressed to this executor's miner (the context's), which is what the executor checks
         assert sent["executor_uuid"] == ctx.executor.uuid and sent["miner_hotkey"] == ctx.miner_hotkey
         assert sent["parallel_gpu"] is True and sent["steps"]["matmul"]["cipher_text"] == "deadbeef"
-        assert set(sent["steps"]["matmul"]) == {"dim_n", "dim_k", "seed", "cipher_text"}
+        assert set(sent["steps"]["matmul"]) == {
+            "dim_n",
+            "dim_k",
+            "seed",
+            "cipher_text",
+            "primary",
+        }
+        assert sent["steps"]["matmul"]["primary"] is True
         assert sent["steps"]["verifyx"] is None
         assert sent["steps"]["docker"] and sent["steps"]["ports"] and sent["steps"]["inspector"]
 
