@@ -587,7 +587,8 @@ class Settings(BaseSettings):
     # `docker run` on the host wait for hundreds of GB. The cap is per disk, not per host: direct-I/O
     # tenant volumes on their own loop devices are untouched. Off by default; allowlist a few hotkeys,
     # then all, and watch DISK_PRESSURE_READING's bdi_cap fields before widening. GB is the cap for the
-    # Docker-root device; a provider-set ratio is left alone and a cap is never raised.
+    # Docker-root device; a provider-set ratio is left alone and a cap is never raised. Turning this off
+    # stops new caps; an applied cap stays until the host reboots or its max_ratio/strict_limit are reset.
     DISK_PRESSURE_BDI_CAP: Literal["off", "allowlist", "all"] = Field(
         env="DISK_PRESSURE_BDI_CAP", default="off"
     )
