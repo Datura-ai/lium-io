@@ -650,32 +650,32 @@ class RentalDockerSdkClient:
             ) from exc
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
 
-    async def local_image_is_current(
-        self, *, image: str, auth_config: dict[str, str] | None = None
-    ) -> bool:
-        """True when the local image has the digest that the registry has now for this tag.
+    async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
+        """The digest the registry gives this rent for the image; raises when the registry does not answer it.
 
-        The registry answer, asked with this rent's credentials, is also what allows the local copy to be used: an
-        image another renter pulled with their credentials is reused only for a renter the registry lets read it.
-        A digest reference is asked too, for that reason, though it cannot move.
+        Asked with the rent's credentials, then anonymously (a public image whose attached credential expired), inside
+        one deadline. Never with credentials this client holds from elsewhere: docker-py reads `auth_config=None` as
+        "use the client's own config", so the anonymous ask sends an explicit `{}`.
         """
+
+        async def ask() -> str:
+            if auth_config:
+                with suppress(Exception):
+                    return await self._distribution_digest(image, auth_config)
+            return await self._distribution_digest(image, {})
+
         try:
-            local_image = await _in_docker_thread(self._api_client.inspect_image, image)
-            distribution = await asyncio.wait_for(
-                _in_docker_thread(
-                    self._api_client.inspect_distribution, image, auth_config=auth_config
-                ),
-                timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS,
-            )
+            return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK registry digest check failed", exc)
             ) from exc
-        remote_digest = distribution["Descriptor"]["digest"]
-        return any(
-            repo_digest.endswith(f"@{remote_digest}")
-            for repo_digest in local_image.get("RepoDigests") or ()
+
+    async def _distribution_digest(self, image: str, auth_config: dict[str, str]) -> str:
+        distribution = await _in_docker_thread(
+            self._api_client.inspect_distribution, image, auth_config=auth_config
         )
+        return distribution["Descriptor"]["digest"]
 
     async def run_container(self, spec: ContainerRunSpec) -> str | None:
         """Creates and starts the container; returns its ID (None if Docker gave none).

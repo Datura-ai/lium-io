@@ -105,6 +105,7 @@ class RecordingRentalDockerClient:
         self.removed_untagged_images = []
         self.run_container_error = None
         self.registry_check_error = None
+        self.inspect_error = None
 
     async def login(self, *, username: str, password: str, image: str) -> None:
         self.login_calls.append({"username": username, "password": password, "image": image})
@@ -114,12 +115,14 @@ class RecordingRentalDockerClient:
         return image in self.existing_images
 
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
-        return () if await self.image_exists(image=image) else None
+        if self.inspect_error is not None:
+            raise self.inspect_error
+        return (f"{image}@sha256:current",) if await self.image_exists(image=image) else None
 
-    async def local_image_is_current(self, *, image: str, auth_config: dict[str, str] | None = None) -> bool:
+    async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
         if self.registry_check_error is not None:
             raise self.registry_check_error
-        return True
+        return "sha256:current"
 
     async def pull(self, *, image: str) -> None:
         self.pulled_images.append(image)
@@ -501,6 +504,42 @@ async def test_an_image_on_the_host_is_not_used_for_a_rent_the_registry_did_not_
         assert image not in result.msg
         assert docker_client.pulled_images == []
         assert docker_client.run_specs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_host, inspect_fails", [(True, True), (False, False)])
+async def test_a_digest_reference_needs_the_registry_answer_whatever_the_local_inspect_says(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+    on_host,
+    inspect_fails,
+):
+    # the daemon can finish a digest pull from cached content without asking the registry, so neither a failed
+    # inspect nor an image the inspect did not find lets a digest reference reach the pull without that answer
+    image = "ghcr.io/team/private-app@sha256:" + "b" * 64
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+    docker_client = docker_service.rental_docker_client_factory.client
+    if on_host:
+        docker_client.existing_images.add(image)
+    if inspect_fails:
+        docker_client.inspect_error = RuntimeError("connection lost")
+    docker_client.registry_check_error = RuntimeError("401 Unauthorized")
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+    assert docker_client.pulled_images == []
+    assert docker_client.run_specs == []
 
 
 @pytest.mark.asyncio

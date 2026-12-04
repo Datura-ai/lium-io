@@ -11993,7 +11993,10 @@ class DockerService:
                     # registry tag moved. The local image is used only on a registry answer for this
                     # rent (anonymous from the connector, or with the rent's own credentials below): a
                     # copy another renter pulled must not reach a renter the registry would refuse.
-                    if not image_present:
+                    # A digest reference needs that answer even when the host seems not to have it (or
+                    # the inspect failed): the daemon can complete its pull from cached content without
+                    # asking the registry. A tag pull always asks the registry for the tag.
+                    if not image_present and "@" not in payload.docker_image:
                         if docker_hub_digest_lookup is not None:
                             docker_hub_digest_lookup.cancel()
                     elif (
@@ -12002,7 +12005,7 @@ class DockerService:
                     ):
                         image_present = any(
                             repo_digest.endswith(f"@{docker_hub_digest}")
-                            for repo_digest in local_repo_digests
+                            for repo_digest in local_repo_digests or ()
                         )
                         logger.info(
                             _m(
@@ -12021,7 +12024,7 @@ class DockerService:
                             else None
                         )
                         try:
-                            image_present = await docker_client.local_image_is_current(
+                            registry_digest = await docker_client.registry_digest(
                                 image=payload.docker_image, auth_config=auth_config
                             )
                         except Exception as exc:
@@ -12034,6 +12037,9 @@ class DockerService:
                                 )
                             )
                             raise RequestedCapabilityUnavailable(IMAGE_ACCESS_UNCONFIRMED_SENTENCE) from exc
+                        image_present = any(
+                            repo_digest.endswith(f"@{registry_digest}") for repo_digest in local_repo_digests or ()
+                        )
                         if not image_present:
                             logger.info(
                                 _m(
