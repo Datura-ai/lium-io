@@ -40,6 +40,7 @@ from .post_rental_gpu_recheck import PostRentalGpuRecheckCheck
 from .provider_side_load import ProviderSideLoadCheck
 from .registry_pull import RegistryPullCheck
 from .container_download_speed import ContainerDownloadSpeedCheck
+from .container_outbound import ContainerOutboundCheck
 from .idle_disk_write import IdleDiskWriteCheck
 from .rental_probe import RentalProbeCheck
 from .port_count import PortCountCheck
@@ -121,6 +122,7 @@ __all__ = [
     "ProviderSideLoadCheck",
     "RegistryPullCheck",
     "ContainerDownloadSpeedCheck",
+    "ContainerOutboundCheck",
     "IdleDiskWriteCheck",
     "RentalProbeCheck",
     "RentalVerificationCheck",
