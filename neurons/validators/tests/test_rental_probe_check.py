@@ -1925,11 +1925,13 @@ async def test_a_cycle_the_probe_create_cannot_use_rents_nothing(state, reason):
 
 
 @pytest.mark.asyncio
-async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_score():
+# deferred: review of lio#2622 at 15fbbf8, the port deferral was read first and carried the unproven hold
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_score(deferred):
     """Stand 2529-07 (lio#2529 at ee5c29e): the network skip took the unproven hold, zeroing the score that
     RentalNetworkCheck keeps (it already hides the node) and adding a second hold."""
     redis = FakeRedis(last_ok=None)
-    ctx, docker, _ = make_probe_context(redis=redis, rental_network_usable=False)
+    ctx, docker, _ = make_probe_context(redis=redis, rental_network_usable=False, port_check_deferred=deferred)
     with probe_settings():
         result = await RentalProbeCheck().run(ctx)
 
