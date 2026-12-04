@@ -11,7 +11,9 @@ clears it. The marker has no expiry (DAH-6355): only a pass ends it.
 A card that falls off the bus (GpuModelValidCheck's GPU_DETAILS_MISMATCH) also sets the marker.
 
 A cycle with a filler removes the node's Lium fillers and probes at once: the probes would compete with a filler
-for VRAM, and waiting for a cycle without one only delays the passing signal that clears the marker.
+for VRAM, and waiting for a cycle without one only delays the passing signal that clears the marker. Under a
+`gpu_loss_hold` marker it removes the provider's own default job too: that node lists only on a pass, so a filler
+left running would keep it off the market forever.
 
 GpuLossHoldCheck sets the marker too (source `gpu_loss_hold`) on the first clean read after a GPU dropout. For that
 marker only a pass lets the node list: a failure or a cycle with no verdict (a filler that could not be removed) fails the node with a
@@ -154,7 +156,7 @@ class PostRentalGpuRecheckCheck:
 
         if get_filler_only_container(ctx):
             # both probes would compete with the filler for VRAM
-            what["removed_fillers"] = await self._remove_fillers(ctx)
+            what["removed_fillers"] = await self._remove_fillers(ctx, marker)
             if not what["removed_fillers"]:
                 # the filler still holds VRAM: a probe OOM here would fail a healthy card
                 await self._refresh_marker(ctx, key, what)
@@ -209,11 +211,15 @@ class PostRentalGpuRecheckCheck:
         )
 
     @staticmethod
-    async def _remove_fillers(ctx: Context) -> list[str]:
+    async def _remove_fillers(ctx: Context, marker: RecheckMarker) -> list[str]:
         rented_data = ctx.state.rented_data
+        if settings.DRY_RUN:
+            return []
+        # A post-rental recheck lets the node proceed on no verdict, so it leaves a provider's own default job running.
+        # A GPU-loss hold lists only on a pass: a filler kept there blocks the test forever, whoever owns it.
         if (
-            settings.DRY_RUN
-            or rented_data.get_default_job_owner(ctx.executor.uuid) != DEFAULT_JOB_OWNER_LIUM
+            marker.source != SOURCE_GPU_LOSS_HOLD
+            and rented_data.get_default_job_owner(ctx.executor.uuid) != DEFAULT_JOB_OWNER_LIUM
         ):
             return []
         return await remove_lium_fillers(ctx, rented_data.get_filler_containers(ctx.executor.uuid))

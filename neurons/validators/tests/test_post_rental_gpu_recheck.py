@@ -338,6 +338,45 @@ async def test_a_filler_that_cannot_be_removed_is_inconclusive_not_a_failure(con
     assert ctx.services.redis.ttl.get(KEY) is None
 
 
+@pytest.mark.asyncio
+async def test_a_gpu_loss_hold_removes_the_providers_own_default_job_and_runs_the_test(context_factory):
+    # 4 Dec, node 8e3437c7: the provider's own default job ("miner" owner) was left running under a GPU-loss hold,
+    # every cycle had no verdict, and the node stayed unlisted with no way out
+    filler = "filler_run-1"
+    runner, validation = FakeRunner(probe_stdout("ok")), FakeValidation(_all_cards("", ""))
+    ssh = AsyncMock()
+    ssh.run.side_effect = [
+        SimpleNamespace(exit_status=0, stdout="abc123\n", stderr=""),
+        SimpleNamespace(exit_status=0, stdout=f"{filler}\n", stderr=""),
+    ]
+    services = build_services(validation=validation)
+    services.redis.store[KEY] = json.dumps({**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD})
+    uuid = default_executor().uuid
+    ctx = context_factory(
+        services=services,
+        config=build_context_config(),
+        state=build_state(
+            specs={"gpu": {"count": 2}},
+            rented_data=RentedExecutorsResponse(
+                all_filler_containers_by_executor={uuid: [filler]},
+                default_job_owner_by_executor={uuid: "miner"},
+                executors={},
+            ),
+        ),
+        runner=runner,
+        ssh=ssh,
+    )
+
+    result = await PostRentalGpuRecheckCheck().run(ctx)
+
+    assert ctx.ssh.run.await_args.args[0] == f"/usr/bin/docker rm -fv {filler}"
+    assert result.event.what_we_saw["removed_fillers"] == [filler]
+    assert f"filler_removed_by_validator:{filler}" in ctx.services.redis.store
+    assert validation.calls == 1
+    assert result.passed and result.event.reason_code == Msg.PASSED.reason
+    assert KEY not in ctx.services.redis.store
+
+
 # --- placement ----------------------------------------------------------------------------------------------
 
 
