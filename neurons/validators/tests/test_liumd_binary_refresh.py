@@ -213,14 +213,16 @@ async def test_a_failed_ssh_run_reports_the_ssh_error_not_a_curl_exit(monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stdout, stderr, detail",
+    "stdout, stderr, code, detail",
     [
-        ("", "", "host ran no command: exit 0, no output"),
-        ("", "Welcome\n", "host ran no command: exit 0, output: Welcome"),
+        ("", "", 0, "host ran no command: exit 0, no output"),
+        ("", "Welcome\n", 0, "host ran no command: exit 0, output: Welcome"),
+        # the shell ran but ended before `echo RC:` (an error exit or a signal): not "ran no command"
+        ("", "sh: 1: syntax error\n", 2, "shell ended before curl reported: exit 2, output: sh: 1: syntax error"),
     ],
 )
 async def test_a_host_that_runs_no_command_is_named_not_a_curl_exit(
-    monkeypatch, stdout, stderr, detail
+    monkeypatch, stdout, stderr, code, detail
 ):
     # seen 4 Dec on one host: every SSH command returned exit 0 with no output, no RC line
     runner = Runner()
@@ -229,7 +231,7 @@ async def test_a_host_that_runs_no_command_is_named_not_a_curl_exit(
     async def silent(command, timeout, retryable):
         if "curl -fsSL" in command:
             return SimpleNamespace(
-                success=True, stdout=stdout, stderr=stderr, exit_code=0, error_type=None
+                success=code == 0, stdout=stdout, stderr=stderr, exit_code=code, error_type=None
             )
         return await real_run(command, timeout=timeout, retryable=retryable)
 

@@ -189,7 +189,9 @@ async def _download(ctx: Any, url: str, max_time: int) -> tuple[str | None, str 
         # the run finished but the shell never reached `echo RC:`: the host did not run the command
         output = (result.stderr or stdout).strip()
         said = f"output: {output[-200:]}" if output else "no output"
-        return None, f"host ran no command: exit {getattr(result, 'exit_code', None)}, {said}"
+        code = getattr(result, "exit_code", None)
+        what = "host ran no command" if code == 0 else "shell ended before curl reported"
+        return None, f"{what}: exit {code}, {said}"
     if rc != 0:
         return None, (result.stderr or stdout or f"curl exit {rc}")[-300:]
     if digest is None:
