@@ -86,8 +86,8 @@ def min_task_seconds_left() -> int:
 # loss on a long path. No sink configured: no upload verdict (the Cloudflare upload is only logged).
 SINK_SECONDS = 10
 SINK_WARMUP_SECONDS = 2
-# Packet loss: PING_COUNT pings to each of two targets (the sink one of them when configured), finished before the
-# downloads start; both at or above LOSS_FLOOR fail the network side, one alone or an unreadable one says nothing. DNS:
+# Packet loss: PING_COUNT pings to each of two public targets, finished before the downloads start (never the sink: it is
+# a TCP listener that need not answer pings, and a silent sink would read as full loss); both at or above LOSS_FLOOR fail the network side, one alone or an unreadable one says nothing. DNS:
 # none of the endpoints' names resolving inside the container fails it as "dns". Either fails the side only under
 # RENTED_THROUGHPUT_HEALTH_ENFORCED (else logged only); DNS only when the validator itself reaches the endpoints, loss
 # only when the fleet comparison of the same ping targets does not see that loss on other providers' nodes too.
@@ -105,14 +105,9 @@ def _sink() -> tuple[str, str] | None:
     return (host, port) if sep and host and port.isdigit() else None
 
 
-def _ping_targets() -> tuple[str, ...]:
-    sink = _sink()
-    return (_PING_TARGETS[0], sink[0]) if sink else _PING_TARGETS
-
-
 def loss_fleet_key() -> str:
-    """The fleet window of loss readings to the current ping targets."""
-    return "ping_loss:" + ",".join(_ping_targets())
+    """The fleet window of loss readings to the ping targets."""
+    return "ping_loss:" + ",".join(_PING_TARGETS)
 
 
 def fetch_script() -> str:
@@ -120,7 +115,7 @@ def fetch_script() -> str:
     link), the downloads, the Cloudflare upload (only while the fleet rule is enforced), the sink upload (only with a
     sink), then the ping summaries."""
     sink = _sink()
-    targets = _ping_targets()
+    targets = _PING_TARGETS
     dns = (
         f"if command -v getent >/dev/null; then ok=0; for h in {' '.join(_DNS_NAMES)}; do "
         f'getent hosts $h >/dev/null 2>&1 && ok=$((ok+1)); done; echo "{DNS_MARKER} ok=$ok of={len(_DNS_NAMES)}"; fi; '

@@ -1721,10 +1721,13 @@ async def test_with_a_sink_its_single_flow_is_the_upload_judged(sink_line, verdi
         ctx = make_ctx(GOOD + sink_line, redis=FleetRedis(pypi=(0, 40), hf=(0, 40), sink_up=(0, 40)))[0]
         reading, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
         command = throughput_command(False, ["c"])
+        key = module.loss_fleet_key()
         assert module.command_timeout_seconds() == module.COMMAND_TIMEOUT_SECONDS + module.UPLOAD_SECONDS + 11
     assert net == verdict
-    assert "nc sink.example 9000" in command and "ping -c 50 -i 0.2 -W 2 -w 12 sink.example" in command
-    assert "dns.google" not in command
+    # the sink is a TCP listener that need not answer pings: loss stays on both public targets, same fleet window
+    assert "nc sink.example 9000" in command and "ping -c 50 -i 0.2 -W 2 -w 12 sink.example" not in command
+    assert "-w 12 one.one.one.one" in command and "-w 12 dns.google" in command
+    assert key == "ping_loss:one.one.one.one,dns.google"
     assert subprocess.run(["sh", "-n", "-c", command], capture_output=True).returncode == 0
     if verdict == "fail":
         assert reading["net_failed"][0].startswith("sink_up")
