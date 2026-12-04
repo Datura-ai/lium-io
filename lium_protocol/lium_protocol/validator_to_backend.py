@@ -350,8 +350,8 @@ class ExecutorSpecRequest(ValidatorMessage):
     # The backend ends the node's default jobs created before its latest address change, on a report whose check
     # started after it. None otherwise and from an older publisher.
     gpu_set_moved: dict[str, list[str]] | None = None
-    # When an express recheck outside the cycle started; its `job_batch_id` is still the cycle's. None for a cycle's
-    # own report and from a publisher that predates the field.
+    # When this node's check started: the miner's answer that gave the address it connected to, or an express recheck's
+    # own start (its `job_batch_id` is still the cycle's). None from a publisher that predates either.
     check_started_at: datetime | None = None
 
 

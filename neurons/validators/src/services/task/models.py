@@ -48,8 +48,8 @@ class JobResult(BaseModel):
     # One timestamp shared by every executor finalized in this validator cycle.
     # It is assigned after final weights are calculated and is the accounting/day key.
     scored_at: datetime | None = None
-    # Set by the express lane: when its run outside the cycle started (the backend reads it, not job_batch_id,
-    # against a maintenance window's end).
+    # When the miner's answer this check connected from arrived, or the express lane's own start (the backend reads it,
+    # not job_batch_id, against a maintenance window's end and the node's latest address edit).
     check_started_at: datetime | None = None
     gpu_model: str | None = None
     gpu_count: int = 0
