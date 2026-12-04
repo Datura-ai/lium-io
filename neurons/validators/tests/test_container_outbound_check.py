@@ -1,0 +1,325 @@
+"""Every cycle, the rental probe's egress probe runs in a container on the node's docker networks; a node whose
+containers reach none of the targets fails under NO_OUTBOUND_INTERNET once the next reading confirms it."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
+
+from core.docker_utils import ALPINE_HELPER_IMAGE
+from services.task.checks import container_outbound as module
+from services.task.checks.container_outbound import (
+    ContainerOutboundCheck,
+    outbound_command,
+    read_networks,
+)
+from services.task.checks.outbound_internet import (
+    EGRESS_PROBE_SCRIPT,
+    EGRESS_PROBE_TARGETS,
+    egress_probe_script,
+    parse_egress_probe,
+)
+from services.task.messages import ContainerOutboundMessages as Msg
+from services.task.messages import OutboundInternetMessages
+from services.task.runner import SSHCommandResult
+from tests.helpers import build_services, build_state, default_executor, make_context
+
+EXECUTOR = default_executor()
+pytestmark = pytest.mark.asyncio
+NO_OUTBOUND_INTERNET = OutboundInternetMessages.NO_OUTBOUND_INTERNET.reason
+
+
+def network(i: int, name: str, **codes: str) -> str:
+    """What the shared egress probe prints for one network, after the check's network marker."""
+    lines = [f"lium_net i={i} name={name}"]
+    for ep in ("pypi", "hf", "cf"):
+        code = codes.get(ep, "200")
+        if code == "dns":
+            lines.append(f"lium_egress ep={ep} dns=fail")
+        else:
+            lines += [f"lium_egress ep={ep} dns=ok", f"lium_egress ep={ep} tool=wget http={code}"]
+    return "\n".join(lines) + "\n"
+
+
+UP = network(0, "lium-rentals")
+# what F-2121's pod saw: DNS and TCP 443 both timed out
+DOWN = network(0, "lium-rentals", pypi="dns", hf="000", cf="000")
+# one CDN down is the CDN's, not the node's
+ONE_TARGET_DOWN = network(0, "lium-rentals", pypi="000")
+
+
+def result(stdout: str = "", *, error_type: str | None = None) -> SSHCommandResult:
+    now = datetime.now(UTC)
+    return SSHCommandResult(
+        command="",
+        command_id="c",
+        exit_code=0,
+        stdout=stdout,
+        stderr="",
+        duration_ms=10,
+        started_at=now,
+        finished_at=now,
+        success=error_type is None,
+        error_type=error_type,
+        error_message="timed out" if error_type else None,
+    )
+
+
+class FakeRunner:
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.commands: list[str] = []
+
+    async def run(self, cmd, *, timeout=60, check=False, retryable=True, stdin_text=None):
+        self.commands.append(cmd)
+        answer = self.answers.pop(0) if self.answers else UP
+        return answer if isinstance(answer, SSHCommandResult) else result(answer)
+
+
+class FleetRedis:
+    """Redis with the fleet window, preloaded with `bad` failing nodes out of `total` other providers' nodes."""
+
+    def __init__(self, bad: int = 0, total: int = 30):
+        self.store: dict[str, str] = {}
+        # the other nodes keep reading every cycle: always inside the window, however far a test moves the clock
+        self.fleet = [
+            (float("inf"), json.dumps([f"5Other{i}", f"node-{i}", Clock.now, int(i < bad)])) for i in range(total)
+        ]
+
+    async def get(self, key):
+        return self.store.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.store[key] = value
+
+    async def record_endpoint_speed(self, endpoint, member, now, window_seconds):
+        assert endpoint == module.FLEET_KEY
+        self.fleet.append((now, member))
+
+    async def endpoint_speeds_since(self, endpoint, since):
+        return [m for t, m in self.fleet if t >= since]
+
+
+class Clock:
+    now = 1_790_000_000.0
+
+    def time(self) -> float:
+        return self.now
+
+
+@contextmanager
+def flags(*, reachable=True):
+    clock = Clock()
+
+    async def reaches(url):
+        return reachable
+
+    with (
+        patch.object(module, "settings", SimpleNamespace(NO_OUTBOUND_INTERNET_CHECK_ENABLED=True)),
+        patch.object(module, "time", clock),
+        patch.object(module, "validator_reaches", reaches),
+        patch.object(module, "task_seconds_left", lambda ctx: 10_000),
+    ):
+        yield clock
+
+
+def rented(*pods: RentedPod) -> RentedExecutorsResponse:
+    return RentedExecutorsResponse(
+        executors={
+            EXECUTOR.uuid: RentedExecutor(
+                miner_hotkey="miner-hotkey",
+                executor_ip_address=EXECUTOR.address,
+                executor_ip_port=str(EXECUTOR.port),
+                pods=list(pods),
+            )
+        }
+    )
+
+
+def make_ctx(runner, redis, rented_data=None):
+    return make_context(
+        state=build_state(rented_data=rented_data, sysbox_runtime=True),
+        runner=runner,
+        services=build_services(redis=redis),
+    )
+
+
+async def cycles(clock, ctx, n: int):
+    results = []
+    for _ in range(n):
+        results.append(await ContainerOutboundCheck().run(ctx))
+        clock.now += 900
+    return results
+
+
+def test_command_uses_the_helper_image_bounds_and_removes_each_probe():
+    cmd = outbound_command(True, ["lium-rentals-pod_a", "lium-rentals-pod_b"])
+    # the helper image the nodes already have: no extra pull, no pull time in the cycle budget
+    assert f"--entrypoint /bin/sh {ALPINE_HELPER_IMAGE} -c " in cmd and "docker pull" not in cmd
+    assert module.command_timeout_seconds(2) == 2 * (module.PROBE_TIMEOUT_SECONDS + 10) + 15
+    for i in (0, 1):
+        assert f"timeout -k 5 {module.PROBE_TIMEOUT_SECONDS} /usr/bin/docker run --rm --name lium-outbound-$$-{i} " in cmd
+        # removed by name after the run, whatever its exit (`;`, never `&&`)
+        assert f"; /usr/bin/docker rm -f lium-outbound-$$-{i} >/dev/null 2>&1" in cmd
+    assert "--network \"$net\" --runtime=sysbox-runc " in cmd and "--runtime" not in outbound_command(False, ["x"])
+    # a pod's own bridge, else the rentals bridge, else the default bridge; never `docker exec` into the customer's
+    assert "net=bridge; for n in lium-rentals-pod_a lium-rentals; do " in cmd and "docker exec" not in cmd
+    assert all(url in cmd for _, _, url in module.OUTBOUND_TARGETS)
+
+
+def test_parse_needs_every_target_to_fail_on_a_network():
+    assert read_networks(UP, 1)[0] == "ok"
+    assert read_networks(DOWN, 1)[0] == "no_egress"
+    assert read_networks(ONE_TARGET_DOWN, 1)[0] == "ok"
+    # any HTTP status is outbound working
+    assert read_networks(network(0, "n", pypi="403", hf="000", cf="000"), 1)[0] == "ok"
+    # a network with no output, or a probe that died before every target, is no reading
+    assert read_networks("", 1)[0] == "unmeasured"
+    assert read_networks("\n".join(DOWN.splitlines()[:3]), 1)[0] == "unmeasured"
+    # one of two pod networks down fails the node
+    two = UP + network(1, "lium-rentals-pod_b", pypi="dns", hf="dns", cf="dns")
+    verdict, networks = read_networks(two, 2)
+    assert verdict == "no_egress" and networks["lium-rentals-pod_b"]["reason"] == "dns_failed"
+
+
+def test_the_shared_script_runs_in_a_real_shell_and_names_each_target(tmp_path):
+    # stand-ins: huggingface.co does not resolve, curl answers only pypi
+    (tmp_path / "getent").write_text('#!/bin/sh\n[ "$2" != huggingface.co ]\n')
+    (tmp_path / "curl").write_text(
+        '#!/bin/sh\nfor a; do u=$a; done\ncase $u in *pypi*) printf 200;; *) printf 000; exit 28;; esac\n'
+    )
+    for f in ("getent", "curl"):
+        (tmp_path / f).chmod(0o755)
+    out = subprocess.run(
+        ["/bin/sh", "-c", module._PROBE_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+    ).stdout
+    assert "lium_egress ep=hf dns=fail" in out and "lium_egress ep=pypi tool=curl http=200" in out
+    assert "lium_egress ep=cf tool=curl http=000" in out
+    assert parse_egress_probe(out, 3).verdict == "ok"
+    assert read_networks("lium_net i=0 name=n\n" + out.replace("http=200", "http=000"), 1)[0] == "no_egress"
+
+
+@pytest.mark.parametrize(
+    ("existing", "probed"),
+    [
+        ("", "bridge"),  # idle node before its first rental: no lium-rentals yet, the default bridge is read
+        ("lium-rentals", "lium-rentals"),
+        ("lium-rentals lium-rentals-pod_a", "lium-rentals-pod_a"),
+    ],
+)
+def test_the_probe_runs_on_a_network_docker_has(tmp_path, existing, probed):
+    # stand-in docker: `network inspect` knows only `existing`; `run` prints the network it was given
+    docker = tmp_path / "docker"
+    docker.write_text(
+        '#!/bin/sh\ncase "$1 $2" in\n"network inspect") for n in ' + (existing or "_none_") + '; do '
+        '[ "$n" = "$3" ] && exit 0; done; exit 1;;\nrun*) while [ "$1" != --network ]; do shift; done; '
+        'echo "ran on $2";;\nesac\n'
+    )
+    docker.chmod(0o755)
+    cmd = outbound_command(False, ["lium-rentals-pod_a"]).replace("/usr/bin/docker", str(docker))
+    out = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=30).stdout
+    assert f"lium_net i=0 name={probed}\n" in out and f"ran on {probed}\n" in out
+
+
+def test_the_rental_probe_keeps_its_one_target_reading():
+    # the shared script still probes only pypi for the rental probe, and its one-target readings are unchanged
+    assert [name for name, _, _ in EGRESS_PROBE_TARGETS] == ["pypi"]
+    assert EGRESS_PROBE_SCRIPT == egress_probe_script(EGRESS_PROBE_TARGETS)
+    assert parse_egress_probe("lium_egress ep=pypi dns=fail").reason == "dns_failed"
+    assert parse_egress_probe("lium_egress ep=pypi dns=ok\nlium_egress ep=pypi tool=curl http=000").verdict == "no_egress"
+    assert parse_egress_probe("lium_egress ep=pypi tool=curl http=200").verdict == "ok"
+    assert parse_egress_probe("lium_egress ep=pypi tool=none http=000").verdict == "unmeasured"
+
+
+async def test_idle_outage_fails_the_cycle_only_when_the_next_reading_confirms_it():
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(DOWN, DOWN), FleetRedis())
+        first, second = await cycles(clock, ctx, 2)
+    assert first.passed and first.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
+    assert not second.passed and second.event.reason_code == NO_OUTBOUND_INTERNET
+    assert second.fatal is True  # idle: the cycle fails, so no score and no new rental
+
+
+async def test_recovery_passes_and_clears_the_streak():
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(DOWN, DOWN, UP, DOWN), FleetRedis())
+        results = await cycles(clock, ctx, 4)
+    assert [r.passed for r in results] == [True, False, True, True]
+    assert results[2].event.reason_code == Msg.OK.reason
+    # the streak restarted: one failure after the recovery is not a verdict
+    assert results[3].event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
+
+
+async def test_rented_outage_zeroes_the_score_like_rented_throughput_and_never_stops_the_rental():
+    pod = RentedPod(pod_id="p1", container_name="pod_p1", status="RUNNING")
+    with flags() as clock:
+        runner = FakeRunner(DOWN, DOWN)
+        ctx = make_ctx(runner, FleetRedis(), rented_data=rented(pod))
+        _, second = await cycles(clock, ctx, 2)
+    assert "for n in lium-rentals-pod_p1 lium-rentals;" in runner.commands[0]  # the pod's own network, in our container
+    assert not second.passed and second.fatal is None and not ContainerOutboundCheck.fatal
+    assert second.event.reason_code == NO_OUTBOUND_INTERNET
+    assert second.updates["rented_throughput_passed"] is False
+    assert "no outbound" in second.updates["rented_throughput_slow_detail"]
+
+
+async def test_a_fleet_wide_failure_penalises_nobody_and_alerts(caplog):
+    with flags() as clock, caplog.at_level("ERROR"):
+        ctx = make_ctx(FakeRunner(DOWN, DOWN, DOWN), FleetRedis(bad=20, total=30))
+        results = await cycles(clock, ctx, 3)
+    assert all(r.passed and r.event.reason_code == Msg.UNMEASURED.reason for r in results)
+    assert any("CONTAINER_OUTBOUND_FLEET_WIDE" in r.getMessage() for r in caplog.records)
+
+
+async def test_targets_the_validator_cannot_reach_either_are_no_verdict():
+    with flags(reachable=False) as clock:
+        ctx = make_ctx(FakeRunner(DOWN, DOWN), FleetRedis())
+        results = await cycles(clock, ctx, 2)
+    assert all(r.passed and r.event.reason_code == Msg.UNMEASURED.reason for r in results)
+
+
+@pytest.mark.parametrize(
+    "unstarted",
+    [
+        "lium_net i=0 name=lium-rentals\n",  # docker busy: the container never printed
+        result(error_type="timeout"),  # the whole command timed out
+    ],
+)
+async def test_a_probe_that_cannot_start_is_no_reading_never_a_fail(unstarted):
+    with flags() as clock:
+        # a failure, then a probe that cannot start, then a failure: still only one reading in a row each time
+        ctx = make_ctx(FakeRunner(DOWN, unstarted, unstarted), FleetRedis())
+        results = await cycles(clock, ctx, 3)
+    assert [r.event.reason_code for r in results] == [
+        Msg.NO_OUTBOUND_ONCE.reason,
+        Msg.UNMEASURED.reason,
+        Msg.UNMEASURED.reason,
+    ]
+    assert all(r.passed for r in results)
+
+
+async def test_a_lone_old_failure_starts_no_streak():
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(DOWN, DOWN), FleetRedis())
+        first = await ContainerOutboundCheck().run(ctx)
+        clock.now += module.STREAK_GAP_SECONDS + 1
+        second = await ContainerOutboundCheck().run(ctx)
+    assert first.passed and second.passed and second.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
+
+
+async def test_off_switch_runs_nothing():
+    runner = FakeRunner()
+    with patch.object(module, "settings", SimpleNamespace(NO_OUTBOUND_INTERNET_CHECK_ENABLED=False)):
+        res = await ContainerOutboundCheck().run(make_ctx(runner, FleetRedis()))
+    assert res.passed and res.event.reason_code == Msg.SKIPPED.reason and not runner.commands
