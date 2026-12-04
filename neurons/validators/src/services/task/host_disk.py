@@ -98,7 +98,7 @@ _BDI_CAP_BODY = (
     '[ -n "$pending" ] && [ "$pending" -gt 0 ] && want=$((pending - pending/10)); '
     "fi; "
     '[ "$want" -ge "$target" ] || want=$target; '
-    '[ -n "$cur" ] && [ "$cur" -lt "$want" ] && want=$cur; '
+    '[ -n "$cur" ] && [ "$cur" -gt 0 ] && [ "$cur" -lt "$want" ] && want=$cur; '
     'if [ -n "$cur" ] && [ "$cur" -eq "$want" ]; then '
     'cap=$cur; [ "$ours" = 1 ] || { echo "$cur" > "$st" 2>/dev/null && ours=1; }; '
     'if [ "$strict" != 1 ]; then '

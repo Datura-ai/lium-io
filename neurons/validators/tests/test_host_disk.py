@@ -334,3 +334,10 @@ def test_a_kernel_default_below_the_target_is_enforced_and_marked_ours(tmp_path)
     assert tokens["cap"] == str(5 * GIB) and tokens["changed"] == "1" and tokens["ours"] == "1"
     assert (tmp_path / "run" / "lium-bdi-cap.8:2").read_text().strip() == str(5 * GIB)
     assert (bdi / "strict_limit").read_text().strip() == "1"
+
+
+def test_a_zero_limit_is_replaced_with_the_target_instead_of_blocking_writes(tmp_path):
+    tokens, bdi = _run_cap(tmp_path, rc="0", max_bytes=0)
+
+    assert tokens["cap"] == str(CAP_TARGET) and tokens["changed"] == "1"
+    assert int((bdi / "max_bytes").read_text()) == CAP_TARGET
