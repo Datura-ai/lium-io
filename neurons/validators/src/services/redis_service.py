@@ -103,16 +103,24 @@ RECENT_FILLER_PREFIX = "recent_filler:"
 # a filler stopped for a customer rent leaves the snapshot at once but stays on the host until its delete lands:
 # one cycle (~17 min) plus RENTAL_TEARDOWN_GRACE_MINUTES, with margin, from its create or the last cycle that listed it
 RECENT_FILLER_TTL_SECONDS = 45 * 60
-# filler container name -> set when the validator removed that filler itself (GPU recheck, failed sshd). The backend
-# closes the run only after ~30 min of missing reports; until then the container's absence is not a host kill.
+# "<executor uuid>:<filler container name>" -> set just before the validator removes that filler itself (GPU recheck,
+# failed sshd), running or already stopped, and dropped if the removal fails. The backend closes the run only after
+# ~30 min of missing reports; until then that container's absence is not a host kill (see filler_removed_by_validator_key).
 FILLER_REMOVED_BY_VALIDATOR_PREFIX = "filler_removed_by_validator:"
 FILLER_REMOVED_BY_VALIDATOR_TTL_SECONDS = 2 * 3600
+# the mark's value when the host had already stopped that filler before our removal: the stop is the host's and books
+FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL = "stopped_by_host"
 # set by a filler create whose sshd never came up in the container, cleared by one where it did or by
 # SshdBootstrapCheck's re-probe in a fresh container of the same image
 SSHD_BOOTSTRAP_FAILED_PREFIX = "sshd_bootstrap_failed"
 # prod, 24 h: failed filler creates on a broken node came 5 min to 2.7 h apart, so 6 h outlives the
 # longest gap about twice over; a stale stamp ends by itself
 SSHD_BOOTSTRAP_FAILED_TTL_SECONDS = 6 * 3600
+
+
+def filler_removed_by_validator_key(executor_uuid: str, filler_container: str) -> str:
+    # the node plus the filler's own container (filler_<run id>, new for every run): a later filler is never covered
+    return f"{FILLER_REMOVED_BY_VALIDATOR_PREFIX}{executor_uuid}:{filler_container}"
 
 
 def create_started_at_key(miner_hotkey: str, executor_id: str) -> str:

@@ -9,14 +9,15 @@ import time
 from pathlib import Path
 
 from core.config import settings
-from core.docker_utils import DockerCommand
+from core.docker_utils import ContainerDeathDiagnostics, DockerCommand
 from core.utils import _m, get_extra_info
 from services.redis_service import (
-    FILLER_REMOVED_BY_VALIDATOR_PREFIX,
     FILLER_REMOVED_BY_VALIDATOR_TTL_SECONDS,
+    FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL,
     IN_CONTAINER_SSH_BOOTSTRAP_PATH,
     SSHD_BOOTSTRAP_FAILED_TTL_SECONDS,
     SSHD_VERIFY_FAILED_MARKER,
+    filler_removed_by_validator_key,
     sshd_bootstrap_failed_key,
     sshd_bootstrap_failed_stamp,
 )
@@ -26,6 +27,7 @@ from ..messages import SshdBootstrapMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
 from .rental_owner import rental_of_this_node
+from .rental_verification import stopped_on_the_host
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
@@ -230,31 +232,55 @@ class SshdBootstrapCheck:
         return None
 
 
-async def remove_lium_fillers(ctx: Context, fillers: list[str]) -> list[str]:
-    """`docker rm -fv` each filler, mark it ours, then report it missing so the backend closes its run.
+async def _stopped_by_host(ctx: Context, name: str) -> bool:
+    """The filler sits exited after a host `docker stop`/`kill`, judged as the filler check judges it. Unreadable: no."""
+    with contextlib.suppress(Exception):
+        result = await ctx.ssh.run(f"/usr/bin/docker inspect --format '{{{{json .State}}}}' {shlex.quote(name)}", timeout=30)
+        state = json.loads(result.stdout or "{}")
+        return state.get("Status") == "exited" and stopped_on_the_host(
+            ContainerDeathDiagnostics(
+                exit_code=state.get("ExitCode"), oom_killed=state.get("OOMKilled"), error=state.get("Error")
+            )
+        )
+    return False
 
-    Never raises."""
+
+async def remove_lium_fillers(ctx: Context, fillers: list[str]) -> list[str]:
+    """`docker rm -fv` each filler as ours, then report it missing so the backend closes its run.
+
+    The removed-by-validator mark is written before the removal, for a running or an already stopped filler alike:
+    our removal must never read as the host's (DAH-7661). A filler the host had already stopped is marked as such, so
+    the filler check still books that stop after our removal. A filler whose mark cannot be written is left in place,
+    and a removal that did not take it away (failed, or the container was already gone) drops the mark this pass
+    wrote; a mark an earlier pass wrote stays. Never raises."""
     removed: list[str] = []
     for name in fillers:
+        key = filler_removed_by_validator_key(ctx.executor.uuid, name)
         try:
-            # only a filler running right now is ours to mark: a host stop or kill before this cycle
-            # leaves it exited or gone, and `rm -f` still exits 0 (and names an exited one)
-            was_running = False
-            with contextlib.suppress(Exception):
-                ps = await ctx.ssh.run(DockerCommand.ps_running(name), timeout=60)
-                was_running = ps.exit_status == 0 and bool((ps.stdout or "").strip())
+            # an earlier pass already removed it while the backend still lists it: its mark must outlive this pass
+            marked_before = await ctx.services.redis.get(key) is not None
+            if not marked_before:
+                mark = FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL if await _stopped_by_host(ctx, name) else "1"
+                await ctx.services.redis.set(key, mark, ex=FILLER_REMOVED_BY_VALIDATOR_TTL_SECONDS)
+        except Exception:
+            logger.warning(
+                _m(
+                    "Filler left in place: its removed-by-validator mark could not be written",
+                    extra=get_extra_info({**ctx.default_extra, "container_name": name}),
+                ),
+                exc_info=True,
+            )
+            continue
+        try:
             result = await ctx.ssh.run(DockerCommand.remove_with_volumes(name), timeout=60)
+            # `rm -f` exits 0 for a container already gone and names only one it removed: a gone one was not ours
+            ours = result.exit_status == 0 and name in (result.stdout or "").split()
+            if not ours and not marked_before:
+                with contextlib.suppress(Exception):
+                    await ctx.services.redis.delete(key)
             if result.exit_status != 0:
                 continue
             removed.append(name)
-            if was_running and name in (result.stdout or "").split():
-                # an unmarked removal is judged as before; the missing report below still goes
-                with contextlib.suppress(Exception):
-                    await ctx.services.redis.set(
-                        f"{FILLER_REMOVED_BY_VALIDATOR_PREFIX}{name}",
-                        "1",
-                        ex=FILLER_REMOVED_BY_VALIDATOR_TTL_SECONDS,
-                    )
             await ctx.services.backend.get_filler_run_active(
                 name.removeprefix(FILLER_CONTAINER_PREFIX), container_missing=True
             )
