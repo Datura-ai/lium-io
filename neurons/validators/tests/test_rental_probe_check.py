@@ -1102,6 +1102,19 @@ async def test_a_create_that_cannot_open_its_ssh_session_is_inconclusive():
 
 
 @pytest.mark.asyncio
+async def test_a_registry_that_does_not_answer_the_probe_image_is_inconclusive():
+    # Review on lium-io#2627: a Docker Hub 429 on the probe's image ask zeroed a healthy node
+    ctx, docker, redis = make_probe_context(
+        docker=FakeDocker(create_result=create_failed("registry_access_unconfirmed"))
+    )
+    with probe_settings(), renter_path():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True
+    assert result.event.reason_code == Msg.INCONCLUSIVE.reason
+    assert not redis.stamped() and redis.standing_failure() is None
+
+
+@pytest.mark.asyncio
 async def test_a_node_without_an_ssh_host_key_fails_the_probe():
     ctx, docker, redis = make_probe_context(
         docker=FakeDocker(create_result=create_failed("docker_sdk_ssh_host_key"))

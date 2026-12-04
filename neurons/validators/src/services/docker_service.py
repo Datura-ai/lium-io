@@ -1833,14 +1833,41 @@ class DockerLoginFailed(RentalDockerOperationError):
         super().__init__(text)
 
 
+IMAGE_ACCESS_UNCONFIRMED_SENTENCE = (
+    "The image registry did not confirm access to this image; check the template's registry credentials and retry"
+)
+# failure_step of a create the image registry did not answer for: the registry's outcome, not the node's
+REGISTRY_ACCESS_UNCONFIRMED_STEP = "registry_access_unconfirmed"
+
+
+def registry_failure_class(exc: BaseException) -> str:
+    """The registry's answer to a digest ask, as one word with no URL or credential text: what `detail` carries."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, (TimeoutError, asyncio.TimeoutError)):
+            return "timeout"
+        status = getattr(seen, "status_code", None)
+        if isinstance(status, int):
+            if status == 429:
+                return "rate_limited"
+            if status in (401, 403):
+                return "refused"
+            if status == 404:
+                return "not_found"
+            return f"http_{status}"
+        seen = seen.__cause__ or seen.__context__
+    return "unreachable"
+
+
 class RequestedCapabilityUnavailable(RuntimeError):
     """A fresh create refused itself because this node cannot give what the rental asked for (a Volume that
-    did not mount, sysbox that cannot own the Volume). ``renter_sentence`` is the wire `msg`, like
-    ContainerKilledDuringBootstrap's: it names the cause and carries no host detail."""
+    did not mount, sysbox that cannot own the Volume, an image the registry did not confirm this rent can read).
+    ``renter_sentence`` is the wire `msg`, like ContainerKilledDuringBootstrap's: it names the cause and carries
+    no host detail. ``diagnosis`` (one sanitized word) rides only in the exception text, which becomes `detail`."""
 
-    def __init__(self, renter_sentence: str):
+    def __init__(self, renter_sentence: str, diagnosis: str | None = None):
         self.renter_sentence = renter_sentence
-        super().__init__(renter_sentence)
+        super().__init__(f"{renter_sentence} (registry: {diagnosis})" if diagnosis else renter_sentence)
 
 
 class ContainerKilledDuringBootstrap(Exception):
@@ -11984,8 +12011,13 @@ class DockerService:
                         )
                     image_present = local_repo_digests is not None
                     # DAH-3873: a mutable tag (`:prod`) on the host can be an old build. Pull when the
-                    # registry tag moved. When the registry does not answer, use the local image.
-                    if not image_present:
+                    # registry tag moved. The local image is used only on a registry answer for this
+                    # rent (anonymous from the connector, or with the rent's own credentials below): a
+                    # copy another renter pulled must not reach a renter the registry would refuse.
+                    # A digest reference needs that answer even when the host seems not to have it (or
+                    # the inspect failed): the daemon can complete its pull from cached content without
+                    # asking the registry. A tag pull always asks the registry for the tag.
+                    if not image_present and "@" not in payload.docker_image:
                         if docker_hub_digest_lookup is not None:
                             docker_hub_digest_lookup.cancel()
                     elif (
@@ -11994,7 +12026,7 @@ class DockerService:
                     ):
                         image_present = any(
                             repo_digest.endswith(f"@{docker_hub_digest}")
-                            for repo_digest in local_repo_digests
+                            for repo_digest in local_repo_digests or ()
                         )
                         logger.info(
                             _m(
@@ -12013,16 +12045,25 @@ class DockerService:
                             else None
                         )
                         try:
-                            image_present = await docker_client.local_image_is_current(
+                            registry_digest = await docker_client.registry_digest(
                                 image=payload.docker_image, auth_config=auth_config
                             )
                         except Exception as exc:
+                            # a pull cannot stand in for this answer: with the image on the host the daemon can
+                            # complete it from its own store without asking the registry, so the create stops here
                             logger.warning(
                                 _m(
-                                    "Registry digest check failed; using the local image",
+                                    "Registry did not confirm this rent can read the image on the host; refusing",
                                     extra=get_extra_info({**default_extra, "error": str(exc)}),
                                 )
                             )
+                            current_step = REGISTRY_ACCESS_UNCONFIRMED_STEP
+                            raise RequestedCapabilityUnavailable(
+                                IMAGE_ACCESS_UNCONFIRMED_SENTENCE, diagnosis=registry_failure_class(exc)
+                            ) from exc
+                        image_present = any(
+                            repo_digest.endswith(f"@{registry_digest}") for repo_digest in local_repo_digests or ()
+                        )
                         if not image_present:
                             logger.info(
                                 _m(
