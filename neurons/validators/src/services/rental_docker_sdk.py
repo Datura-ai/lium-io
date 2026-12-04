@@ -658,11 +658,15 @@ class RentalDockerSdkClient:
         "use the client's own config", so the anonymous ask sends an explicit `{}`.
         """
 
+        async def digest(auth: dict[str, str]) -> str:
+            distribution = await _in_docker_thread(self._api_client.inspect_distribution, image, auth_config=auth)
+            return distribution["Descriptor"]["digest"]
+
         async def ask() -> str:
             if auth_config:
                 with suppress(Exception):
-                    return await self._distribution_digest(image, auth_config)
-            return await self._distribution_digest(image, {})
+                    return await digest(auth_config)
+            return await digest({})
 
         try:
             return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
@@ -670,12 +674,6 @@ class RentalDockerSdkClient:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK registry digest check failed", exc)
             ) from exc
-
-    async def _distribution_digest(self, image: str, auth_config: dict[str, str]) -> str:
-        distribution = await _in_docker_thread(
-            self._api_client.inspect_distribution, image, auth_config=auth_config
-        )
-        return distribution["Descriptor"]["digest"]
 
     async def run_container(self, spec: ContainerRunSpec) -> str | None:
         """Creates and starts the container; returns its ID (None if Docker gave none).

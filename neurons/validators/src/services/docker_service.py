@@ -1836,17 +1836,38 @@ class DockerLoginFailed(RentalDockerOperationError):
 IMAGE_ACCESS_UNCONFIRMED_SENTENCE = (
     "The image registry did not confirm access to this image; check the template's registry credentials and retry"
 )
+# failure_step of a create the image registry did not answer for: the registry's outcome, not the node's
+REGISTRY_ACCESS_UNCONFIRMED_STEP = "registry_access_unconfirmed"
+
+
+def registry_failure_class(exc: BaseException) -> str:
+    """The registry's answer to a digest ask, as one word with no URL or credential text: what `detail` carries."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, (TimeoutError, asyncio.TimeoutError)):
+            return "timeout"
+        status = getattr(seen, "status_code", None)
+        if isinstance(status, int):
+            if status == 429:
+                return "rate_limited"
+            if status in (401, 403):
+                return "refused"
+            if status == 404:
+                return "not_found"
+            return f"http_{status}"
+        seen = seen.__cause__ or seen.__context__
+    return "unreachable"
 
 
 class RequestedCapabilityUnavailable(RuntimeError):
     """A fresh create refused itself because this node cannot give what the rental asked for (a Volume that
     did not mount, sysbox that cannot own the Volume, an image the registry did not confirm this rent can read).
     ``renter_sentence`` is the wire `msg`, like ContainerKilledDuringBootstrap's: it names the cause and carries
-    no host detail."""
+    no host detail. ``diagnosis`` (one sanitized word) rides only in the exception text, which becomes `detail`."""
 
-    def __init__(self, renter_sentence: str):
+    def __init__(self, renter_sentence: str, diagnosis: str | None = None):
         self.renter_sentence = renter_sentence
-        super().__init__(renter_sentence)
+        super().__init__(f"{renter_sentence} (registry: {diagnosis})" if diagnosis else renter_sentence)
 
 
 class ContainerKilledDuringBootstrap(Exception):
@@ -12036,7 +12057,10 @@ class DockerService:
                                     extra=get_extra_info({**default_extra, "error": str(exc)}),
                                 )
                             )
-                            raise RequestedCapabilityUnavailable(IMAGE_ACCESS_UNCONFIRMED_SENTENCE) from exc
+                            current_step = REGISTRY_ACCESS_UNCONFIRMED_STEP
+                            raise RequestedCapabilityUnavailable(
+                                IMAGE_ACCESS_UNCONFIRMED_SENTENCE, diagnosis=registry_failure_class(exc)
+                            ) from exc
                         image_present = any(
                             repo_digest.endswith(f"@{registry_digest}") for repo_digest in local_repo_digests or ()
                         )

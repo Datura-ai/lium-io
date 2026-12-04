@@ -506,6 +506,44 @@ async def test_an_image_on_the_host_is_not_used_for_a_rent_the_registry_did_not_
         assert docker_client.run_specs == []
 
 
+class _RegistryAnswer(Exception):
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        super().__init__(f"{status_code} from https://registry-1.docker.io/v2/ token=secret-text")
+
+
+@pytest.mark.asyncio
+async def test_a_registry_rate_limit_is_the_registry_step_with_a_sanitized_detail(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+):
+    # review on lium-io#2627: a Docker Hub 429 must not read as the node's failure. It gets its own failure_step,
+    # the renter keeps the fixed sentence, and detail names the registry's answer with no URL or credential text
+    image = "ghcr.io/team/private-app:prod"
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+    docker_client = docker_service.rental_docker_client_factory.client
+    docker_client.existing_images.add(image)
+    docker_client.registry_check_error = _RegistryAnswer(429)
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "registry_access_unconfirmed"
+    assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+    assert "registry: rate_limited" in result.detail
+    assert "secret-text" not in result.detail and "registry-1.docker.io" not in result.detail
+    assert docker_client.run_specs == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("on_host, inspect_fails", [(True, True), (False, False)])
 async def test_a_digest_reference_needs_the_registry_answer_whatever_the_local_inspect_says(
