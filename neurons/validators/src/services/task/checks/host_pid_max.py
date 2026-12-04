@@ -109,7 +109,7 @@ class HostPidMaxCheck:
                     passed=True, event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what=what)
                 )
             what["held_from_last_read"] = True
-            return self._unusable(ctx, what)
+            return self._unusable(ctx, what).model_copy(update={"held_from_last_read": True})
         what.pop("read_error", None)
         host_pid_max, why = parse_host_pid_max(result.exit_status, result.stdout)
         what["host_pid_max"] = host_pid_max

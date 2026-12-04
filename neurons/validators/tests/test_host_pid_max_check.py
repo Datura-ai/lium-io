@@ -11,6 +11,8 @@ from services.host_pid_max import pid_max_refused
 from services.task.availability import AvailabilityErrorCode
 from services.task.checks import host_pid_max
 from services.task.checks.host_pid_max import HostPidMaxCheck
+from services.task.messages import HostPidMaxMessages, render_message
+from services.task.pipeline import CheckResult, Pipeline, _a_finding, _RanCheck
 from services.task.pipeline_factory import PipelineFactory
 from services.task.runner import SSHCommandRunner
 from ssh_channel_double import create_process_answering_through
@@ -360,3 +362,75 @@ def test_the_stale_container_cleanup_runs_before_it(build):
     at = names.index("HostPidMaxCheck")
     assert at > names.index("StaleContainerCleanupCheck")
     assert at > names.index("ProviderSideLoadCheck")
+
+
+class _NullSink:
+    async def emit(self, event) -> None:
+        pass
+
+
+def _session(ssh, closed: bool):
+    ssh.is_closed = Mock(return_value=closed)
+    return ssh
+
+
+class _Later:
+    """A check after it in the run, to show whether the run went on."""
+
+    check_id = "host.observe.later"
+    fatal = False
+
+    def __init__(self):
+        self.ran = False
+
+    async def run(self, ctx):
+        self.ran = True
+        return CheckResult(passed=True, event=render_message(HostPidMaxMessages.OK, ctx=ctx, check_id=self.check_id))
+
+
+@pytest.mark.asyncio
+async def test_a_held_refusal_on_a_dropped_session_is_read_again_on_a_new_one():
+    """A held result is not an answer from the host: a session that dropped under it is reconnected and the read
+    run again, where a refusal the host just answered stands as the run's verdict."""
+    services = _hold_services()
+    await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))
+    reconnect = AsyncMock(return_value=_session(_ssh(0, "4194304\n"), closed=False))
+
+    ok, events, _ = await Pipeline([HostPidMaxCheck()], _NullSink(), reconnect=reconnect).run(
+        _ctx(_session(_unread(), closed=True), services=services)
+    )
+
+    assert reconnect.await_count == 1
+    assert ok and events[-1].reason_code == "HOST_PID_MAX_OK"
+
+
+@pytest.mark.asyncio
+async def test_a_held_refusal_on_a_dropped_session_does_not_stop_a_rented_nodes_run():
+    """A rental on the node runs on through a held refusal; a dropped session under it must not make it fatal."""
+    services = _hold_services()
+    await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))
+    reconnect = AsyncMock(return_value=_session(_unread(), closed=False))
+    later = _Later()
+
+    _, events, _ = await Pipeline([HostPidMaxCheck(), later], _NullSink(), reconnect=reconnect).run(
+        _ctx(_session(_unread(), closed=True), rented=True, services=services)
+    )
+
+    assert later.ran
+    assert AvailabilityErrorCode.HOST_PID_MAX_UNUSABLE in [e.reason_code for e in events]
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_a_newer_read_answered_stays_the_verdict_on_a_dropped_session():
+    """Only a result held from no answer is marked: a cycle superseded by a newer answered refusal is that answer."""
+    services = _hold_services()
+    older_ssh, older_release = _gated_ssh(0, "4194304\n")
+    older_ctx = _ctx(older_ssh, services=services)
+    older = asyncio.create_task(HostPidMaxCheck().run(older_ctx))
+    await asyncio.sleep(0)
+    await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))
+    older_release.set()
+    late = await older
+
+    assert late.event.what_we_saw["superseded_by_newer_read"] is True
+    assert _a_finding(_RanCheck(HostPidMaxCheck(), late, older_ctx.state, 0.0, 0.0))
