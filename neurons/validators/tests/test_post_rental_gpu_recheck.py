@@ -259,6 +259,10 @@ async def test_a_card_that_times_out_while_another_finishes_fails_the_recheck(co
     assert KEY in ctx.services.redis.store
 
 
+# the removal reads the filler's state before its mark (a host stop still books, c1989), then runs `docker rm -fv`
+_INSPECT_RUNNING = SimpleNamespace(exit_status=0, stdout='{"Status": "running", "ExitCode": 0}', stderr="")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "rm_stdout, marked",
@@ -272,7 +276,7 @@ async def test_a_filler_is_removed_and_the_cards_probed_on_the_first_cycle(conte
     filler = "filler_run-1"
     runner, validation = FakeRunner(probe_stdout("ok")), FakeValidation(_all_cards("", ""))
     ssh = AsyncMock()
-    ssh.run.side_effect = [SimpleNamespace(exit_status=0, stdout=rm_stdout, stderr="")]
+    ssh.run.side_effect = [_INSPECT_RUNNING, SimpleNamespace(exit_status=0, stdout=rm_stdout, stderr="")]
     services = build_services(validation=validation)
     services.redis.store[KEY] = json.dumps(MARKER)
     uuid = default_executor().uuid
@@ -338,7 +342,7 @@ async def test_a_gpu_loss_hold_removes_the_providers_own_default_job_and_runs_th
     filler = "filler_run-1"
     runner, validation = FakeRunner(probe_stdout("ok")), FakeValidation(_all_cards("", ""))
     ssh = AsyncMock()
-    ssh.run.side_effect = [SimpleNamespace(exit_status=0, stdout=f"{filler}\n", stderr="")]
+    ssh.run.side_effect = [_INSPECT_RUNNING, SimpleNamespace(exit_status=0, stdout=f"{filler}\n", stderr="")]
     services = build_services(validation=validation)
     services.redis.store[KEY] = json.dumps({**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD})
     uuid = default_executor().uuid

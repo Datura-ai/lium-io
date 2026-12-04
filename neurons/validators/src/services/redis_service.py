@@ -108,6 +108,8 @@ RECENT_FILLER_TTL_SECONDS = 45 * 60
 # ~30 min of missing reports; until then that container's absence is not a host kill (see filler_removed_by_validator_key).
 FILLER_REMOVED_BY_VALIDATOR_PREFIX = "filler_removed_by_validator:"
 FILLER_REMOVED_BY_VALIDATOR_TTL_SECONDS = 2 * 3600
+# the mark's value when the host had already stopped that filler before our removal: the stop is the host's and books
+FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL = "stopped_by_host"
 # set by a filler create whose sshd never came up in the container, cleared by one where it did or by
 # SshdBootstrapCheck's re-probe in a fresh container of the same image
 SSHD_BOOTSTRAP_FAILED_PREFIX = "sshd_bootstrap_failed"

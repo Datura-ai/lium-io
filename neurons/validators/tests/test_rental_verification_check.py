@@ -957,6 +957,62 @@ async def test_a_removal_that_took_nothing_away_leaves_no_mark():
     assert result.passed is False and result.event.reason_code == Msg.FILLER_KILLED.reason
 
 
+async def _removal_pass(ctx: Context, backend_client: DummyBackendClient, filler: str, *, state: str, rm_out: str) -> None:
+    """One `remove_lium_fillers` pass: `docker inspect` answers `state`, `docker rm -fv` names `rm_out`."""
+    removal_ssh = Mock()
+
+    async def run(command, **_):
+        stdout = state if "docker inspect" in command else rm_out
+        return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
+
+    removal_ssh.run = run
+    removal_ctx = SimpleNamespace(
+        ssh=removal_ssh,
+        executor=ctx.executor,
+        services=SimpleNamespace(redis=ctx.services.redis, backend=backend_client),
+        default_extra={},
+    )
+    await remove_lium_fillers(removal_ctx, [filler])
+
+
+_RUNNING_STATE = '{"Status": "running", "ExitCode": 0, "OOMKilled": false, "Error": ""}'
+_HOST_STOPPED_STATE = '{"Status": "exited", "ExitCode": 143, "OOMKilled": false, "Error": ""}'
+
+
+@pytest.mark.asyncio
+async def test_a_host_stop_then_our_removal_in_the_same_cycle_still_books():
+    """c1989: the host stops the filler, then our removal takes the stopped container away before the filler check
+    looks. The check sees only a missing container, yet the stop was the host's and books FILLER_STOPPED_BY_HOST."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+
+    await _removal_pass(ctx, backend_client, filler, state=_HOST_STOPPED_STATE, rm_out=f"{filler}\n")
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is False and result.event.reason_code == Msg.FILLER_STOPPED_BY_HOST.reason
+    assert result.event.what_we_saw["stopped_before_validator_removal"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_second_removal_pass_keeps_the_mark_of_the_first():
+    """arhangel66 on lio#2613: the backend still lists the filler we removed, so a later pass runs `rm -fv` again and it
+    names nothing. That pass must not drop the first pass's mark, or the filler check books our removal as a kill."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+
+    await _removal_pass(ctx, backend_client, filler, state=_RUNNING_STATE, rm_out=f"{filler}\n")
+    await _removal_pass(ctx, backend_client, filler, state="", rm_out="")
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is True and result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
+
+
 @pytest.mark.asyncio
 async def test_rental_verification_filler_missing_within_grace_passes():
     """A run younger than the grace window is not penalized for a missing container."""

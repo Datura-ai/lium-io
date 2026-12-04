@@ -19,7 +19,7 @@ from protocol.vc_protocol.compute_requests import (
     GPU_RUNTIME_NVML_MISMATCH_REASON,
     FillerRunActiveResponse,
 )
-from services.redis_service import filler_removed_by_validator_key
+from services.redis_service import FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL, filler_removed_by_validator_key
 from services.upload_nonce import upload_nonce_for_miner
 
 from ...const import (
@@ -90,7 +90,7 @@ _DOCKER_STATES_PROVING_NO_DEATH = frozenset({"running", "created", "restarting",
 _EXIT_CODES_FROM_AN_EXTERNAL_SIGNAL = frozenset({137, 143})
 
 
-def _was_deliberately_stopped_on_the_host(diagnostics: ContainerDeathDiagnostics) -> bool:
+def stopped_on_the_host(diagnostics: ContainerDeathDiagnostics) -> bool:
     """Whether someone on the host terminated the filler rather than the job dying by itself.
 
     Fillers run with `restart: unless-stopped`, so anything that merely killed the process would be
@@ -117,13 +117,15 @@ _FILLER_VERDICT_SEVERITY: dict[str, int] = {
 }
 
 
-async def _removed_by_validator(ctx: Context, filler_container: str) -> bool:
-    """We removed this filler ourselves (GPU recheck, failed sshd) and the backend has not closed its run yet."""
+async def _removal_mark(ctx: Context, filler_container: str) -> str | None:
+    """The mark of our own removal of this filler (GPU recheck, failed sshd) while the backend has not closed its run:
+    "1", or FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL when the host had stopped it first; None when we did not remove it."""
     key = filler_removed_by_validator_key(ctx.executor.uuid, filler_container)
     try:
-        return await ctx.services.redis.get(key) is not None
+        mark = await ctx.services.redis.get(key)
     except Exception:  # noqa: BLE001 — no mark readable: probe the container as before
-        return False
+        return None
+    return mark.decode() if isinstance(mark, bytes) else mark
 
 
 class RentalVerificationCheck:
@@ -675,7 +677,7 @@ class RentalVerificationCheck:
                     ),
                     details=diagnostics.to_log_fields(),
                 )
-            if _was_deliberately_stopped_on_the_host(diagnostics):
+            if stopped_on_the_host(diagnostics):
                 event = render_message(
                     Msg.FILLER_STOPPED_BY_HOST,
                     ctx=ctx,
@@ -691,7 +693,17 @@ class RentalVerificationCheck:
             )
             return CheckResult(passed=True, event=event, updates={})
 
-        if await _removed_by_validator(ctx, filler_container):
+        mark = await _removal_mark(ctx, filler_container)
+        if mark == FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL:
+            # the host stopped it before our removal took it away: the stop is the host's, as if seen above
+            event = render_message(
+                Msg.FILLER_STOPPED_BY_HOST,
+                ctx=ctx,
+                check_id=self.check_id,
+                what={**what_we_saw, "stopped_before_validator_removal": True, "enforced": True},
+            )
+            return CheckResult(passed=False, event=event, updates={})
+        if mark is not None:
             # only this removal, of this node's container, is ours: a stop judged above or another filler still books.
             # The missing report sent before this still feeds the backend's close of the run
             return self._filler_state_unknown_result(
