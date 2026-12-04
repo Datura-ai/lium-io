@@ -212,6 +212,39 @@ async def test_a_failed_ssh_run_reports_the_ssh_error_not_a_curl_exit(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stdout, stderr, detail",
+    [
+        ("", "", "host ran no command: exit 0, no output"),
+        ("", "Welcome\n", "host ran no command: exit 0, output: Welcome"),
+    ],
+)
+async def test_a_host_that_runs_no_command_is_named_not_a_curl_exit(
+    monkeypatch, stdout, stderr, detail
+):
+    # seen 4 Dec on one host: every SSH command returned exit 0 with no output, no RC line
+    runner = Runner()
+    real_run = runner.run
+
+    async def silent(command, timeout, retryable):
+        if "curl -fsSL" in command:
+            return SimpleNamespace(
+                success=True, stdout=stdout, stderr=stderr, exit_code=0, error_type=None
+            )
+        return await real_run(command, timeout=timeout, retryable=retryable)
+
+    runner.run = silent
+    fetch, _ = _manifest_fetcher()
+    monkeypatch.setattr(liumd_binary_refresh, "_fetch_manifest", fetch)
+
+    result = await ensure_liumd_binary(_ctx(runner), budget_seconds=60)
+
+    assert result.ok is False
+    assert result.detail == detail
+    assert runner.installed is False
+
+
+@pytest.mark.asyncio
 async def test_a_dropped_channel_keeps_the_stderr_curl_wrote(monkeypatch):
     runner = Runner(download_error="no_exit_status", download_stderr="curl: (28) timed out")
     fetch, _ = _manifest_fetcher()
