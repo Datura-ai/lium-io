@@ -27,7 +27,13 @@ from payload_models.payloads import (
 )
 import services.docker_service as docker_service_module
 from helpers import no_host_start_lock, shared_pod_start_stop_lock
-from services.docker_service import LEGACY_S3FS_PLUGIN_ALIAS, DockerService, _is_vloopback_driver, _s3fs_plugin_alias
+from services.docker_service import (
+    IMAGE_ACCESS_UNCONFIRMED_SENTENCE,
+    LEGACY_S3FS_PLUGIN_ALIAS,
+    DockerService,
+    _is_vloopback_driver,
+    _s3fs_plugin_alias,
+)
 from services.rental_docker_sdk import (
     ContainerExecResult,
     ContainerStateSnapshot,
@@ -473,23 +479,28 @@ async def test_an_image_on_the_host_is_not_used_for_a_rent_the_registry_did_not_
     monkeypatch,
 ):
     # a private image another renter pulled stays on the host; this rent's registry check fails (no or wrong
-    # credentials), so the create pulls with this rent's own credentials instead of using that copy
-    ssh_client = RecordingSSHClient()
-    _patch_create_harness(monkeypatch, docker_service, ssh_client)
-    image = "ghcr.io/team/private-app:prod"
-    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
-    docker_client = docker_service.rental_docker_client_factory.client
-    docker_client.existing_images.add(image)
-    docker_client.registry_check_error = RuntimeError("401 Unauthorized")
+    # credentials). A pull would not prove access (the daemon can finish it from its own store), so the create
+    # is refused before any pull or container, for a tag and for a digest reference alike
+    for image in ("ghcr.io/team/private-app:prod", "ghcr.io/team/private-app@sha256:" + "a" * 64):
+        ssh_client = RecordingSSHClient()
+        _patch_create_harness(monkeypatch, docker_service, ssh_client)
+        payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+        docker_client = docker_service.rental_docker_client_factory.client
+        docker_client.existing_images.add(image)
+        docker_client.registry_check_error = RuntimeError("401 Unauthorized")
 
-    await docker_service.create_container(
-        payload=payload,
-        executor_info=executor_info,
-        keypair=keypair,
-        private_key="encrypted-private-key",
-    )
+        result = await docker_service.create_container(
+            payload=payload,
+            executor_info=executor_info,
+            keypair=keypair,
+            private_key="encrypted-private-key",
+        )
 
-    assert docker_client.pulled_images == [image]
+        assert isinstance(result, FailedContainerRequest)
+        assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+        assert image not in result.msg
+        assert docker_client.pulled_images == []
+        assert docker_client.run_specs == []
 
 
 @pytest.mark.asyncio

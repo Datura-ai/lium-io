@@ -1833,10 +1833,16 @@ class DockerLoginFailed(RentalDockerOperationError):
         super().__init__(text)
 
 
+IMAGE_ACCESS_UNCONFIRMED_SENTENCE = (
+    "The image registry did not confirm access to this image; check the template's registry credentials and retry"
+)
+
+
 class RequestedCapabilityUnavailable(RuntimeError):
     """A fresh create refused itself because this node cannot give what the rental asked for (a Volume that
-    did not mount, sysbox that cannot own the Volume). ``renter_sentence`` is the wire `msg`, like
-    ContainerKilledDuringBootstrap's: it names the cause and carries no host detail."""
+    did not mount, sysbox that cannot own the Volume, an image the registry did not confirm this rent can read).
+    ``renter_sentence`` is the wire `msg`, like ContainerKilledDuringBootstrap's: it names the cause and carries
+    no host detail."""
 
     def __init__(self, renter_sentence: str):
         self.renter_sentence = renter_sentence
@@ -12019,13 +12025,15 @@ class DockerService:
                                 image=payload.docker_image, auth_config=auth_config
                             )
                         except Exception as exc:
-                            image_present = False
+                            # a pull cannot stand in for this answer: with the image on the host the daemon can
+                            # complete it from its own store without asking the registry, so the create stops here
                             logger.warning(
                                 _m(
-                                    "Registry digest check failed; pulling with this rent's credentials",
+                                    "Registry did not confirm this rent can read the image on the host; refusing",
                                     extra=get_extra_info({**default_extra, "error": str(exc)}),
                                 )
                             )
+                            raise RequestedCapabilityUnavailable(IMAGE_ACCESS_UNCONFIRMED_SENTENCE) from exc
                         if not image_present:
                             logger.info(
                                 _m(
