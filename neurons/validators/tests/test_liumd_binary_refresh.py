@@ -32,7 +32,13 @@ class Runner:
         install_ok=True,
         install_sha=None,
         version_error=False,
+        download_error=None,
+        download_stderr="",
+        install_error=None,
     ):
+        self.download_error = download_error
+        self.download_stderr = download_stderr
+        self.install_error = install_error
         self.arch = arch
         self.local = local
         self.local_present = local_present
@@ -69,6 +75,11 @@ class Runner:
                 success=True, stdout=self.arch + "\n", stderr="", exit_status=0
             )
         if "curl -fsSL" in command:
+            if self.download_error:
+                return SimpleNamespace(
+                    success=False, stdout="", stderr=self.download_stderr, exit_status=None,
+                    error_type=self.download_error, error_message="channel closed",
+                )
             if self.download_rc:
                 return SimpleNamespace(
                     success=True,
@@ -83,6 +94,11 @@ class Runner:
                 exit_status=0,
             )
         if "install -m 0755" in command:
+            if self.install_error:
+                return SimpleNamespace(
+                    success=False, stdout="", stderr="", exit_status=None,
+                    error_type=self.install_error, error_message="channel closed",
+                )
             if not self.install_ok:
                 return SimpleNamespace(
                     success=False,
@@ -180,6 +196,44 @@ async def test_a_wrong_download_hash_does_not_install(monkeypatch):
     assert result.ok is False
     assert "does not match" in result.detail
     assert runner.installed is False
+
+
+@pytest.mark.asyncio
+async def test_a_failed_ssh_run_reports_the_ssh_error_not_a_curl_exit(monkeypatch):
+    runner = Runner(download_error="no_exit_status")
+    fetch, _ = _manifest_fetcher()
+    monkeypatch.setattr(liumd_binary_refresh, "_fetch_manifest", fetch)
+
+    result = await ensure_liumd_binary(_ctx(runner), budget_seconds=60)
+
+    assert result.ok is False
+    assert result.detail == "ssh no_exit_status: channel closed"
+    assert runner.installed is False
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_channel_keeps_the_stderr_curl_wrote(monkeypatch):
+    runner = Runner(download_error="no_exit_status", download_stderr="curl: (28) timed out")
+    fetch, _ = _manifest_fetcher()
+    monkeypatch.setattr(liumd_binary_refresh, "_fetch_manifest", fetch)
+
+    result = await ensure_liumd_binary(_ctx(runner), budget_seconds=60)
+
+    assert result.detail == "ssh no_exit_status: channel closed; stderr: curl: (28) timed out"
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_channel_during_install_reports_the_ssh_error(monkeypatch):
+    fetch, _ = _manifest_fetcher()
+    monkeypatch.setattr(liumd_binary_refresh, "_fetch_manifest", fetch)
+
+    stale = await ensure_liumd_binary(_ctx(Runner(install_error="no_exit_status")), budget_seconds=60)
+    answer = await liumd_binary_refresh.refresh_liumd_from_answer(
+        _ctx(Runner(install_error="no_exit_status")), "old-build", "x86_64-unknown-linux-gnu", budget_seconds=60
+    )
+
+    assert stale.ok is False and answer.ok is False
+    assert stale.detail == answer.detail == "ssh no_exit_status: channel closed"
 
 
 @pytest.mark.asyncio
