@@ -663,8 +663,8 @@ class Settings(BaseSettings):
     # restriction earns 0 as before; the free remainder of a partially rented spot node takes spot idle pay instead.
     # False: every rented spot node earns 0, as before.
     ENABLE_SPOT_RENTAL_INCENTIVE: bool = Field(env="ENABLE_SPOT_RENTAL_INCENTIVE", default=False)
-    # FLEX node pay (DAH-7649), for a node the backend lists in flex_executor_ids, a subset of
-    # provider_spot_executor_ids. FLEX_NODE_PAY_ENABLED True: the node is paid the midpoint of what it would earn
+    # FLEX node pay (DAH-7649), for a node whose executor_configs entry from the backend has tier "flex".
+    # FLEX_NODE_PAY_ENABLED True: the node is paid the midpoint of what it would earn
     # as a secure node and as a Spot node, idle and rented. False: it is paid as the Spot node the Spot lists
     # make it.
     FLEX_NODE_PAY_ENABLED: bool = Field(env="FLEX_NODE_PAY_ENABLED", default=False)

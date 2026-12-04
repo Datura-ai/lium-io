@@ -171,10 +171,10 @@ def test_the_idle_only_checks_that_passed_read_the_same_on_both_sides(value) -> 
     _same_wire_view(message, ours, theirs)
 
 
-def test_the_flex_list_of_the_rented_executors_reply_reads_the_same_on_both_sides() -> None:
+def test_the_executor_configs_of_the_rented_executors_reply_read_the_same_on_both_sides() -> None:
     [reply] = [e["message"] for e in recorded("http") if e["expect"] == "RentedExecutorsResponse"]
-    message = {**reply, "flex_executor_ids": ["6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c"]}
+    message = {**reply, "executor_configs": {"6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c": {"tier": "flex"}}}
     ours = protocol_http.RentedExecutorsResponse.model_validate(message)
     theirs = compute_requests.RentedExecutorsResponse.model_validate(message)
-    assert ours.flex_executor_ids == theirs.flex_executor_ids == message["flex_executor_ids"]
+    assert ours.model_dump()["executor_configs"] == theirs.model_dump()["executor_configs"] == message["executor_configs"]
     _same_wire_view(message, ours, theirs)

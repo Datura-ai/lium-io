@@ -1621,10 +1621,11 @@ def test_the_spot_line_names_the_pay_factor_the_pool_multiplier_uses() -> None:
 
 
 # ── FLEX node pay (DAH-7649) ─────────────────────────────────────────────────
-# A node on flex_executor_ids is paid the midpoint of its secure pay and its spot rate once FLEX_NODE_PAY_ENABLED is on.
+# A node with tier "flex" in executor_configs is paid the midpoint of its secure pay and its spot rate once FLEX_NODE_PAY_ENABLED is on.
 
 FLEX_RENTAL_FACTOR = 0.75
-_ON_ALL_TIER_LISTS: dict = {"provider_spot_executor_ids": [_EXECUTOR_ID], "flex_executor_ids": [_EXECUTOR_ID]}
+_FLEX_CONFIG: dict = {"executor_configs": {_EXECUTOR_ID: {"tier": "flex"}}}
+_ON_ALL_TIER_LISTS: dict = {"provider_spot_executor_ids": [_EXECUTOR_ID], **_FLEX_CONFIG}
 def _flex(uuid: str = "flex-1", **overrides) -> JobResult:
     # a node on all three tier lists, with the pay flags the current settings resolve for it
     pay_flags: dict = rental_pay_flags(_spot_reply(**_ON_ALL_TIER_LISTS), _EXECUTOR_ID)
@@ -1653,14 +1654,12 @@ async def _run_with_gpu_totals(results: list[JobResult], config: IncentiveConfig
     [
         (_ON_ALL_TIER_LISTS, False, "rental_price", (True, True, False)),
         (_ON_ALL_TIER_LISTS, True, "rental_price", (False, False, True)),
-        ({"flex_executor_ids": [_EXECUTOR_ID]}, True, "rental_price", (True, False, False)),
-        ({**_ON_ALL_TIER_LISTS, "spot_executor_ids": []}, True, "rental_price", (False, False, False)),
+        ({**_FLEX_CONFIG, "spot_executor_ids": []}, True, "rental_price", (False, False, True)),
         ({"provider_spot_executor_ids": [_EXECUTOR_ID]}, True, "rental_price", (True, True, False)),
-        ({**_ON_ALL_TIER_LISTS, "flex_executor_ids": "not-a-list"}, True, "rental_price", (True, True, False)),
-        ({**_ON_ALL_TIER_LISTS, "flex_executor_ids": [7, None, _EXECUTOR_ID]}, True, "rental_price", (False, False, True)),
+        ({**_ON_ALL_TIER_LISTS, "executor_configs": {_EXECUTOR_ID: {"tier": "spot"}}}, True, "rental_price", (True, True, False)),
         (_ON_ALL_TIER_LISTS, True, "default", (True, True, False)),
     ],
-    ids=["pay-off", "pay-on", "no-spot-pay-list", "no-spot-list", "older-backend", "bad-list", "bad-items", "other-algorithm"],
+    ids=["pay-off", "pay-on", "off-the-spot-lists", "older-backend", "spot-tier", "other-algorithm"],
 )  # fmt: skip
 def test_the_tier_lists_the_flex_setting_and_the_algorithm_resolve_the_pay_flags(
     monkeypatch, lists, pay_enabled, algorithm, expected_flags
@@ -1672,6 +1671,23 @@ def test_the_tier_lists_the_flex_setting_and_the_algorithm_resolve_the_pay_flags
 
     resolved = tuple(pay_flags[flag] for flag in ("is_spot", "is_on_spot_pay_list", "is_flex"))
     assert resolved == expected_flags
+
+
+@pytest.mark.parametrize(
+    "fields, expected_tiers",
+    [
+        ({}, {}),
+        ({"executor_configs": {"flex-1": {"tier": "flex"}, "gold-1": {"tier": "gold"}, "bare-1": {}}}, {"flex-1": "flex"}),
+        ({"executor_configs": ["flex-1"]}, {}),
+        ({"executor_configs": None}, {}),
+    ],
+    ids=["missing", "unknown-tier", "not-a-map", "null"],
+)  # fmt: skip
+def test_executor_configs_drop_only_what_the_validator_cannot_read(fields, expected_tiers):
+    data = RentedExecutorsResponse.model_validate({**_reply([_GOOD_ENTRY]), **fields})
+
+    assert {executor_id: config.tier for executor_id, config in data.executor_configs.items()} == expected_tiers
+    assert data.spot_executor_ids == ["spot-1"]
 
 
 @pytest.mark.asyncio
@@ -1688,7 +1704,7 @@ async def test_a_paid_flex_node_stays_spot_in_the_published_spec_and_reads_the_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_rented", [False, True], ids=["idle", "rented"])
-async def test_with_flex_pay_off_a_node_on_the_flex_list_is_paid_as_the_spot_node_it_is(is_rented):
+async def test_with_flex_pay_off_a_flex_tier_node_is_paid_as_the_spot_node_it_is(is_rented):
     listed = _flex(is_rented=is_rented, filler_revenue_per_gpu_hour=2.0)
     spot = _spot(is_rented=is_rented, filler_revenue_per_gpu_hour=2.0)
 

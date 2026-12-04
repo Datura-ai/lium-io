@@ -14,7 +14,7 @@ from core.validator import settle_cycle_results, specs_to_publish
 from incentive import rental_price
 from incentive.default import DefaultIncentive
 from incentive.rental_price import score_added_result
-from protocol.vc_protocol.compute_requests import FillerInfo, FillerRevenueByGpuConfig
+from protocol.vc_protocol.compute_requests import ExecutorConfig, FillerInfo, FillerRevenueByGpuConfig
 from services import executor_rollout
 from services.executor_rollout import (
     MAX_RENTAL_CHANGE_WITHHELD_CYCLES,
@@ -212,7 +212,8 @@ async def test_the_credited_row_of_a_flex_node_reads_the_filler_average_at_both_
     passed.gpu_model = "NVIDIA H100 80GB HBM3"
     await _previous_cycle(service, passed)
     start, end = _filler_started()
-    start.spot_executor_ids = end.spot_executor_ids = end.provider_spot_executor_ids = end.flex_executor_ids = [NODE]
+    start.spot_executor_ids = end.spot_executor_ids = end.provider_spot_executor_ids = [NODE]
+    end.executor_configs = {NODE: ExecutorConfig(tier="flex")}
     # enough filler GPU-hours for the Spot sample only
     end.filler_revenue_by_gpu_config = [
         FillerRevenueByGpuConfig(

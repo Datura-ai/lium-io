@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, RootModel, ValidationError, ValidationInfo, field_validator
+from pydantic import BaseModel, RootModel, ValidationError, field_validator
 
 from services.const import FILLER_CONTAINER_PREFIX, POD_CONTAINER_PREFIX
 
@@ -173,6 +173,14 @@ class FillerInfo(BaseModel):
     error_type: str | None = None
 
 
+class ExecutorConfig(BaseModel):
+    """How the backend says one node is to be paid."""
+
+    # the tier the validator must pay the node by right now, with pins, restrictions and a running
+    # rental's starting tier already applied by the backend
+    tier: Literal["secure", "flex", "spot"]
+
+
 class RentedExecutorsResponse(BaseModel):
     """Response with executors dict and banned GUIDs."""
     # epoch s when the backend client sent this read (set by the client, never by the backend): a create stamped
@@ -202,9 +210,9 @@ class RentedExecutorsResponse(BaseModel):
     # demoted for penalties; never a banned hotkey, pin or no-incentive rental. Defaults
     # to empty so a backend that does not send it pays no spot node.
     provider_spot_executor_ids: list[str] = []
-    # The subset of provider_spot_executor_ids on the FLEX tier. Defaults to empty so a backend
-    # that does not send it names no FLEX node.
-    flex_executor_ids: list[str] = []
+    # executor_id → its pay record. Only a FLEX tier is read from it so far; Spot and secure still come from
+    # the lists above. Defaults to empty so a backend that does not send it names no FLEX node.
+    executor_configs: dict[str, ExecutorConfig] = {}
     new_rentals_paused_executor_ids: list[str] = []  # executor_ids paused from unrented incentives
     # DAH-2703: executor_ids whose Lium filler container is destroyed during create (see
     # FillerRunDao.CREATE_KILL_*). Such a run never reaches RUNNING, so the ISSUE-050 liveness
@@ -320,15 +328,36 @@ class RentedExecutorsResponse(BaseModel):
                 )
         return entries
 
-    @field_validator("provider_spot_executor_ids", "flex_executor_ids", mode="before")
+    @field_validator("executor_configs", mode="before")
     @classmethod
-    def read_malformed_pay_tier_list_as_empty(cls, value: Any, info: ValidationInfo) -> list[str]:
-        # Fail closed without failing the reply: a malformed list names no node for its pay tier.
+    def drop_unreadable_executor_configs(cls, value: Any) -> dict[str, ExecutorConfig]:
+        # A tier a later backend adds must not fail the reply: drop that entry, and read a malformed map as empty.
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            logger.warning("executor_configs is not a map (%s); read as empty", type(value).__name__)
+            return {}
+        configs: dict[str, ExecutorConfig] = {}
+        for executor_id, config in value.items():
+            try:
+                configs[str(executor_id)] = ExecutorConfig.model_validate(config)
+            except ValidationError as e:
+                logger.warning(
+                    "dropped an unreadable executor_configs entry for %s: %s",
+                    executor_id,
+                    e.errors(include_url=False, include_input=False),
+                )
+        return configs
+
+    @field_validator("provider_spot_executor_ids", mode="before")
+    @classmethod
+    def read_malformed_provider_spot_as_empty(cls, value: Any) -> list[str]:
+        # Fail closed without failing the reply: a malformed list pays no spot node.
         if value is None:
             return []
         if not isinstance(value, list):
             logger.warning(
-                "%s is not a list (%s); read as empty", info.field_name, type(value).__name__
+                "provider_spot_executor_ids is not a list (%s); read as empty", type(value).__name__
             )
             return []
         return [item for item in value if isinstance(item, str)]

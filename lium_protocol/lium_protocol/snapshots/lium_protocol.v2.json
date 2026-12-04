@@ -2152,6 +2152,25 @@
       "title": "EstimateResponse",
       "type": "object"
     },
+    "ExecutorConfig": {
+      "description": "How the backend says one node is to be paid.",
+      "properties": {
+        "tier": {
+          "enum": [
+            "secure",
+            "flex",
+            "spot"
+          ],
+          "title": "Tier",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tier"
+      ],
+      "title": "ExecutorConfig",
+      "type": "object"
+    },
     "ExecutorHealthCheckResponse": {
       "properties": {
         "details": {
@@ -5385,6 +5404,14 @@
           "title": "Default Job Owner By Executor",
           "type": "object"
         },
+        "executor_configs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ExecutorConfig"
+          },
+          "default": {},
+          "title": "Executor Configs",
+          "type": "object"
+        },
         "executor_owner_hotkeys": {
           "additionalProperties": {
             "type": "string"
@@ -5445,14 +5472,6 @@
           "default": {},
           "title": "Fillers By Executor",
           "type": "object"
-        },
-        "flex_executor_ids": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "title": "Flex Executor Ids",
-          "type": "array"
         },
         "gpu_splitting_config": {
           "additionalProperties": {
