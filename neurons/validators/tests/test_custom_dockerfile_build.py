@@ -38,6 +38,7 @@ from payload_models.payloads import (
     FailedContainerRequest,
     PayloadPortMapping,
 )
+from services import docker_service
 from services.docker_service import DockerService, custom_build_export_timeout
 from services.rental_docker_sdk import (
     ContainerExecResult,
@@ -73,6 +74,8 @@ async def svc(deps):
     )
     # the pre-run kernel.pid_max read is mandatory and the SSH doubles here do not model /proc
     service._read_host_pid_max = AsyncMock(return_value=4_194_304)
+    # the build container's sized /var/lib/docker volume picks a loopback plugin; the doubles here do not model one
+    service._pick_loopback_driver_for_new_volume = AsyncMock(return_value="vloopback:v2")
     return service
 
 
@@ -519,7 +522,7 @@ async def test_A6_build_timeout_carries_the_step_that_was_running(svc, monkeypat
     base_run = ssh_client.run
 
     async def _run(cmd, **kw):
-        if "tail -n" in cmd and "/tmp/lium-build.log" in cmd:
+        if "tail -n" in cmd and docker_service.CUSTOM_BUILD_LOG_FILE in cmd:
             ssh_client.calls.append(cmd)
             return _ssh_result(stdout="#5 [2/3] RUN pip install flash-attn\n#5 12.3 Building wheel\n")
         return await base_run(cmd, **kw)

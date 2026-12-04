@@ -27,7 +27,14 @@ from payload_models.payloads import (
 )
 import services.docker_service as docker_service_module
 from helpers import no_host_start_lock, shared_pod_start_stop_lock
-from services.docker_service import LEGACY_S3FS_PLUGIN_ALIAS, DockerService, _is_vloopback_driver, _s3fs_plugin_alias
+from services.docker_service import (
+    IMAGE_VOLUME_UNSUPPORTED_SENTENCE,
+    LEGACY_S3FS_PLUGIN_ALIAS,
+    CustomBuildOutcome,
+    DockerService,
+    _is_vloopback_driver,
+    _s3fs_plugin_alias,
+)
 from services.rental_docker_sdk import (
     ContainerExecResult,
     ContainerStateSnapshot,
@@ -99,9 +106,15 @@ class RecordingRentalDockerClient:
         self.removed_untagged_images = []
         self.run_container_error = None
         self.image_volumes: tuple[str, ...] = ()
+        self.image_volume_reads: list[str] = []
+        self.volume_subpath = True
 
     async def image_volume_targets(self, *, image: str) -> tuple[str, ...]:
+        self.image_volume_reads.append(image)
         return self.image_volumes
+
+    def supports_volume_subpath(self) -> bool:
+        return self.volume_subpath
 
     async def login(self, *, username: str, password: str, image: str) -> None:
         self.login_calls.append({"username": username, "password": password, "image": image})
@@ -491,28 +504,76 @@ async def test_create_container_mounts_a_new_volume_at_a_bare_template_path(
 
 
 @pytest.mark.asyncio
-async def test_create_container_caps_a_volume_the_image_declares_inside_the_pod_allowance(
+@pytest.mark.parametrize("custom_dockerfile", [False, True])
+async def test_create_container_puts_a_volume_the_image_declares_inside_the_pods_own_volume(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+    custom_dockerfile,
+):
+    # ticket-1463: an image `VOLUME ["/lium-fill"]` was an anonymous host volume with no size beside a capped pod;
+    # a custom Dockerfile's VOLUME is read from the image it built
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_local_volume", AsyncMock(return_value="vloopback:v2"))
+    client = docker_service.rental_docker_client_factory.client
+    client.image_volumes = ("/lium-fill", "/workspace")
+    payload = _base_create_payload()
+    if custom_dockerfile:
+        payload = payload.model_copy(update={"dockerfile_content": 'FROM ubuntu:24.04\nVOLUME ["/lium-fill"]\n'})
+        monkeypatch.setattr(
+            docker_service, "_custom_build_image", AsyncMock(return_value=CustomBuildOutcome(True, None, None))
+        )
+
+    await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    run_spec = client.run_specs[0]
+    volume = f"volume_{payload.pod_id}"
+    assert [(v.source, v.target, v.subpath) for v in run_spec.volumes] == [
+        (volume, "/workspace", None),
+        (volume, "/lium-fill", ".lium-image-volumes/lium-fill"),
+    ]
+    assert run_spec.driver_volumes == ()  # no second sized volume: the workspace volume's own cap holds it
+    assert run_spec.storage_limit_gb == 22  # the writable layer keeps the whole allowance
+    assert run_spec.refuse_unplanned_volumes is True
+    assert client.image_volume_reads == [run_spec.image]
+    if custom_dockerfile:
+        assert run_spec.image == DockerService._custom_build_image_tag(payload.pod_id)
+    mkdirs = [c for c in ssh_client.commands if "--entrypoint mkdir" in c]
+    assert len(mkdirs) == 1 and f"-v {volume}:/v " in mkdirs[0]
+    assert mkdirs[0].endswith(" -p /v/.lium-image-volumes/lium-fill")
+
+
+@pytest.mark.asyncio
+async def test_create_container_refuses_an_image_volume_on_a_docker_without_subpaths(
     docker_service,
     executor_info,
     keypair,
     monkeypatch,
 ):
-    # ticket-1463: an image `VOLUME ["/lium-fill"]` was an anonymous host volume with no size beside a capped pod
     ssh_client = RecordingSSHClient()
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
     monkeypatch.setattr(docker_service, "create_local_volume", AsyncMock(return_value="vloopback:v2"))
-    docker_service.rental_docker_client_factory.client.image_volumes = ("/lium-fill", "/workspace")
+    client = docker_service.rental_docker_client_factory.client
+    client.image_volumes = ("/lium-fill",)
+    client.volume_subpath = False
 
-    await docker_service.create_container(
+    result = await docker_service.create_container(
         payload=_base_create_payload(),
         executor_info=executor_info,
         keypair=keypair,
         private_key="encrypted-private-key",
     )
 
-    run_spec = docker_service.rental_docker_client_factory.client.run_specs[0]
-    assert [(v.target, v.driver_opts["size"]) for v in run_spec.driver_volumes] == [("/lium-fill", "11g")]
-    assert run_spec.storage_limit_gb == 11  # the writable layer and /lium-fill split the 22 GiB allowance
+    assert client.run_specs == []
+    assert result.msg == IMAGE_VOLUME_UNSUPPORTED_SENTENCE
+    assert "/lium-fill" not in result.detail  # the backend classifies host faults on the detail
 
 
 @pytest.mark.asyncio

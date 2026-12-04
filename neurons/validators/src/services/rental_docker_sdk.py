@@ -4,6 +4,7 @@ import asyncio
 import http.client
 import ipaddress
 import logging
+import posixpath
 import socket as socket_module
 import tempfile
 import threading
@@ -141,6 +142,14 @@ class ContainerCreateRefused(Exception):
 
 class RentalDockerOperationError(RuntimeError):
     """Raised when Docker SDK reports a rental Docker operation failure."""
+
+
+class UnplannedContainerVolume(RentalDockerOperationError):
+    """The created container holds a volume its run spec did not size (the image changed since its VOLUME paths
+    were read): it is left unstarted. Fixed text, since the paths are the image's."""
+
+    def __init__(self) -> None:
+        super().__init__("the image's VOLUME paths changed during the create; the pod was not started")
 
 
 class InflightCreateNameStillHeld(RentalDockerOperationError):
@@ -378,6 +387,8 @@ class VolumeMount:
     source: str
     target: str
     read_only: bool = False
+    # a directory inside the volume, mounted instead of its root (Docker 26+, API 1.45)
+    subpath: str | None = None
 
 
 @dataclass(slots=True)
@@ -462,6 +473,9 @@ class ContainerRunSpec:
     # runs in the Docker thread right before the start call, on every path (created or adopted); may raise
     # ContainerCreateRefused, and the container is then left unstarted
     before_start_call: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    # a capped pod: once created, a volume mount at a target not in `volumes`/`driver_volumes` (one Docker made for
+    # an image VOLUME, with no size) raises UnplannedContainerVolume and the container is left unstarted
+    refuse_unplanned_volumes: bool = False
 
     def __post_init__(self) -> None:
         # DAH-6302: Docker reads nano_cpus 0 as no limit, so a share that rounded down to 0 gets one core
@@ -659,6 +673,13 @@ class RentalDockerSdkClient:
                 _wrap_error_message("Docker SDK inspect image failed", exc)
             ) from exc
         return tuple((image_attrs.get("Config") or {}).get("Volumes") or ())
+
+    def supports_volume_subpath(self) -> bool:
+        """The daemon mounts a volume subpath (API 1.45, Docker 26): the client speaks the daemon's own version."""
+        try:
+            return tuple(int(part) for part in str(self._api_client.api_version).split(".")[:2]) >= (1, 45)
+        except (AttributeError, ValueError):
+            return False
 
     async def local_image_is_current(
         self, *, image: str, auth_config: dict[str, str] | None = None
@@ -1301,6 +1322,10 @@ class RentalDockerSdkClient:
         # Started by ID, never a same-name successor (a restored container that took the name since the create); a
         # failure carries the ID (created_container_id), so its cleanup removes this container, never the successor.
         try:
+            if spec.refuse_unplanned_volumes and unplanned_volume_targets(
+                spec, self._api_client.inspect_container(container_id or spec.name)
+            ):
+                raise UnplannedContainerVolume()
             if spec.before_start is not None:
                 spec.before_start(
                     [
@@ -2182,7 +2207,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
     kwargs = {
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
-        "mounts": _driver_mounts(spec.driver_volumes),
+        "mounts": _mounts(spec.volumes, spec.driver_volumes),
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
@@ -2286,24 +2311,44 @@ def _port_key(port: PortBinding) -> str:
 
 
 def _container_volumes(volumes: tuple[VolumeMount, ...]) -> list[str]:
-    return [volume.target for volume in volumes]
+    return [volume.target for volume in volumes if not volume.subpath]
 
 
 def _binds(volumes: tuple[VolumeMount, ...]) -> list[str]:
     return [
         f"{volume.source}:{volume.target}:{'ro' if volume.read_only else 'rw'}"
         for volume in volumes
+        if not volume.subpath
     ]
 
 
-def _driver_mounts(volumes: tuple[DriverVolumeMount, ...]) -> list | None:
-    if not volumes:
+def _mounts(volumes: tuple[VolumeMount, ...], driver_volumes: tuple[DriverVolumeMount, ...]) -> list | None:
+    """HostConfig.Mounts: the subpath volumes (a bind string cannot carry one) and the driver volumes."""
+    subpath_volumes = [volume for volume in volumes if volume.subpath]
+    if not subpath_volumes and not driver_volumes:
         return None
     from docker.types import DriverConfig, Mount
 
-    return [
+    mounts = []
+    for volume in subpath_volumes:
+        mount = Mount(target=volume.target, source=volume.source, read_only=volume.read_only)
+        mount["VolumeOptions"] = {"Subpath": volume.subpath}  # docker-py's Mount has no subpath argument
+        mounts.append(mount)
+    mounts.extend(
         Mount(target=volume.target, source=None, driver_config=DriverConfig(volume.driver, volume.driver_opts))
-        for volume in volumes
+        for volume in driver_volumes
+    )
+    return mounts
+
+
+def unplanned_volume_targets(spec: ContainerRunSpec, container_info: dict) -> list[str]:
+    """The created container's volume mounts at a target the spec did not mount: Docker's own anonymous volumes for
+    image VOLUME paths, which carry no size."""
+    planned = {posixpath.normpath(volume.target) for volume in (*spec.volumes, *spec.driver_volumes)}
+    return [
+        str(mount.get("Destination"))
+        for mount in (container_info.get("Mounts") or ())
+        if mount.get("Type") == "volume" and posixpath.normpath(str(mount.get("Destination") or "/")) not in planned
     ]
 
 

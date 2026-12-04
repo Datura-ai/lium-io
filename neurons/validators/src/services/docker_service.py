@@ -1177,12 +1177,24 @@ CUSTOM_BUILD_SSH_LOST_REASON = "the connection to the node was lost during the b
 # cannot be written or read (the overlay is full or read-only) the build is treated as failed and
 # this line ends its tail, so the renter and the tests see WHY rather than `[: Illegal number:`.
 CUSTOM_BUILD_RC_UNREADABLE_REASON = (
-    "build exit code could not be read back (the build container could not write to /tmp); "
+    "build exit code could not be read back (the build container could not write its log); "
     "the build is treated as failed"
 )
-# Paths inside the DinD container. Tests patch these; production keeps them under /tmp, outside /build.
-CUSTOM_BUILD_LOG_FILE = "/tmp/lium-build.log"
-CUSTOM_BUILD_RC_FILE = "/tmp/lium-build.rc"
+# Paths inside the DinD container. Tests patch these; production keeps them on the build's capped inner-Docker
+# volume (the log is as long as the renter's build makes it), outside /build.
+CUSTOM_BUILD_LOG_FILE = "/var/lib/docker/lium-build.log"
+CUSTOM_BUILD_RC_FILE = "/var/lib/docker/lium-build.rc"
+
+
+def custom_build_storage_mount(driver: str, size_gb: float) -> str:
+    """The build container's `--mount` (with its trailing space): a sparse loopback volume of `size_gb` at its
+    /var/lib/docker, the only place its build writes to (the DinD image declares that VOLUME, so without this
+    it is an anonymous host volume with no size)."""
+    spec = (
+        f"type=volume,dst={_DEFAULT_DOCKER_ROOT_DIR},volume-driver={driver},"
+        f"volume-opt=size={docker_size(size_gb)},volume-opt=sparse=true"
+    )
+    return f"--mount {shlex.quote(spec)} "
 
 
 class CustomBuildOutcome(NamedTuple):
@@ -1840,6 +1852,20 @@ class RequestedCapabilityUnavailable(RuntimeError):
     def __init__(self, renter_sentence: str):
         self.renter_sentence = renter_sentence
         super().__init__(renter_sentence)
+
+
+_IMAGE_VOLUME_DIRS_TIMEOUT_SEC = 120  # includes the helper image's pull on a node that lacks it
+IMAGE_VOLUME_UNSUPPORTED_SENTENCE = (
+    "This node's Docker cannot keep the image's VOLUME paths inside the pod's disk; rent another node"
+)
+# The directory of the pod's workspace volume that holds the image's own VOLUME paths, one per path.
+IMAGE_VOLUMES_DIR = ".lium-image-volumes"
+
+
+def image_volume_subpath(target: str) -> str:
+    """Where an image VOLUME path lives inside the workspace volume: the path under IMAGE_VOLUMES_DIR, so the
+    same path finds the same data after a restart or an edit."""
+    return IMAGE_VOLUMES_DIR + posixpath.normpath("/" + target.lstrip("/"))
 
 
 class ContainerKilledDuringBootstrap(Exception):
@@ -5159,13 +5185,19 @@ class DockerService:
         docker_data_volume_driver: str | None = None,
         restart_policy: str | None = "unless-stopped",
         image_volume_targets: tuple[str, ...] = (),
+        volume_subpath: bool = False,
     ) -> ContainerRunSpec:
         # A sysbox pod's inner dockerd writes /var/lib/docker; without a mount there it lands in an
-        # uncapped host volume (the image's VOLUME, or sysbox's own) that can fill the host disk. A
-        # template whose workspace is /var/lib/docker already caps inner Docker (and a second mount
-        # there is a duplicate mount point Docker refuses at create).
-        dind_mount = bool(
-            payload.is_sysbox
+        # uncapped host volume (the image's VOLUME, or sysbox's own) that can fill the host disk. It
+        # takes half the pod's storage allowance, the writable layer the rest, so the two together
+        # stay inside it; halves are fractional GiB so a 1 GiB allowance still caps both (0.5g each,
+        # an integer split floored DinD to 0 and dropped the mount). The sparse file is held under
+        # the ext4 16 TiB file limit. A template whose
+        # workspace is /var/lib/docker already caps inner Docker (and a second mount there is a
+        # duplicate mount point Docker refuses at create).
+        docker_data_volume_gb = (
+            min(effective_storage_limit_gb / 2, _FRESH_SIZING_MAX_VOLUME_GB)
+            if payload.is_sysbox
             and effective_storage_limit_gb
             and docker_data_volume_driver
             # an encrypted workspace sits at the cipher mount, so /var/lib/docker is still free
@@ -5173,6 +5205,7 @@ class DockerService:
                 encrypted_local_volume
                 or posixpath.normpath(local_volume_path) != _DEFAULT_DOCKER_ROOT_DIR
             )
+            else 0
         )
         memory_gb = self._rental_memory_gb(payload.memory_gb, host_ram_kib, gpu_share)
         # Swap off and the renter-first OOM score need a memory limit to hang on (Docker refuses
@@ -5211,30 +5244,19 @@ class DockerService:
         if quote_socket:
             volumes.append(quote_socket_pod_mount())
 
-        # Every other image-declared VOLUME path would become an anonymous host volume with no size, outside
-        # --storage-opt: a renter could write past the pod's allowance and fill the host disk. Each such path,
-        # and sysbox's /var/lib/docker, gets a capped sparse loopback volume. Together they take half the
-        # allowance in equal whole-MiB shares (each under the ext4 16 TiB file limit), the writable layer the
-        # rest, so no number of declared paths multiplies the allowance.
-        side_targets = [_DEFAULT_DOCKER_ROOT_DIR] if dind_mount else []
-        taken = {posixpath.normpath(volume.target) for volume in volumes} | set(side_targets)
-        image_side_targets = sorted({posixpath.normpath(target) for target in image_volume_targets} - taken)
-        side_targets += image_side_targets if effective_storage_limit_gb else []
-        side_volume_gb = (
-            min(
-                math.floor(effective_storage_limit_gb * 1024 / 2 / len(side_targets)) / 1024,
-                _FRESH_SIZING_MAX_VOLUME_GB,
-            )
-            if side_targets and docker_data_volume_driver
-            else 0
+        # Any other image-declared VOLUME path would be an anonymous host volume with no size, outside every cap.
+        # Each one is a directory inside the pod's own workspace volume instead, so it shares that volume's cap.
+        taken = {posixpath.normpath(volume.target) for volume in volumes}
+        if docker_data_volume_gb:
+            taken.add(_DEFAULT_DOCKER_ROOT_DIR)
+        image_targets = sorted({posixpath.normpath(target) for target in image_volume_targets} - taken)
+        if image_targets and not volume_subpath:
+            # fixed text: the paths are the image's, and the backend classifies host faults on this detail
+            raise RequestedCapabilityUnavailable(IMAGE_VOLUME_UNSUPPORTED_SENTENCE)
+        volumes.extend(
+            VolumeMount(source=local_volume, target=target, subpath=image_volume_subpath(target))
+            for target in image_targets
         )
-        if image_side_targets and effective_storage_limit_gb and not side_volume_gb:
-            # no loopback driver (or no whole MiB left per path): never fall back to an uncapped volume
-            raise RuntimeError(
-                "The image declares VOLUME paths this node cannot size-cap ("
-                + ", ".join(image_side_targets)
-                + "); remove those VOLUME lines from the image or keep data under the pod's volume path"
-            )
 
         device_mounts = [DeviceMount(path_on_host="/dev/net/tun", path_in_container="/dev/net/tun")]
         if encrypted_local_volume:
@@ -5252,14 +5274,19 @@ class DockerService:
             environment=environment,
             ports=_published_ports(port_maps, cluster_udp_ports),
             volumes=tuple(volumes),
-            driver_volumes=tuple(
-                DriverVolumeMount(
-                    target=target,
-                    driver=docker_data_volume_driver,
-                    driver_opts={"size": docker_size(side_volume_gb), "sparse": "true"},
+            driver_volumes=(
+                (
+                    DriverVolumeMount(
+                        target=_DEFAULT_DOCKER_ROOT_DIR,
+                        driver=docker_data_volume_driver,
+                        driver_opts={"size": docker_size(docker_data_volume_gb), "sparse": "true"},
+                    ),
                 )
-                for target in (side_targets if side_volume_gb else ())
+                if docker_data_volume_gb
+                else ()
             ),
+            # after the create: a volume Docker added that this spec did not size (the tag moved since the read)
+            refuse_unplanned_volumes=bool(effective_storage_limit_gb),
             restart_policy=restart_policy,
             runtime="sysbox-runc" if payload.is_sysbox else None,
             cap_add=self._capabilities_for(devices),
@@ -5275,8 +5302,8 @@ class DockerService:
             memory_swap_gb=memory_gb if swap_off else None,
             oom_score_adj=settings.RENTAL_CONTAINER_OOM_SCORE_ADJ if swap_off else None,
             storage_limit_gb=(
-                effective_storage_limit_gb - side_volume_gb * len(side_targets)
-                if side_volume_gb
+                effective_storage_limit_gb - docker_data_volume_gb
+                if docker_data_volume_gb
                 else effective_storage_limit_gb
             ),
             pids_limit=self._rental_pids_limit(cpu_count, host_pid_max),
@@ -5559,6 +5586,34 @@ class DockerService:
                     }),
                 )
             )
+
+    async def _make_image_volume_dirs(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        local_volume: str,
+        subpaths: tuple[str, ...],
+        default_extra: dict,
+    ) -> None:
+        """Create the workspace volume's directories that the image's VOLUME paths are mounted from. No shell runs
+        in the helper (mkdir is its entrypoint) and each path is quoted for the host's, since the paths are the
+        image's; Docker itself refuses a subpath that resolves outside the volume."""
+        volume = _quote_safe_docker_volume_name(local_volume, field_name="local_volume")
+        dirs = " ".join(shlex.quote(f"/v/{subpath}") for subpath in subpaths)
+        result = await ssh_client.run(
+            f"timeout -k 5 {_IMAGE_VOLUME_DIRS_TIMEOUT_SEC} /usr/bin/docker run --rm --network none "
+            f"-v {volume}:/v --entrypoint mkdir {ALPINE_HELPER_IMAGE} -p {dirs}",
+            check=False,
+            timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15,
+        )
+        if result.exit_status != 0:
+            logger.error(
+                _m(
+                    "Image VOLUME directories could not be created",
+                    extra=get_extra_info({**default_extra, "stderr": (result.stderr or "").strip()[:2000]}),
+                )
+            )
+            # fixed text: the stderr names the image's paths, and the backend classifies host faults on the detail
+            raise RuntimeError("the image's VOLUME directories could not be created in the pod's volume")
 
     async def _driver_of_reused_volume(
         self,
@@ -10552,12 +10607,22 @@ class DockerService:
             # only stops waiting, the remote command would run on. The
             # `docker rm -fv` in the finally removes a container that came up
             # in between.
+            build_storage = ""
+            if payload.storage_limit_gb is not None:
+                # The build writes its layers, its cache and its log under /var/lib/docker: one sparse loopback
+                # volume there, sized to the disk the renter ordered (the backend sends no storage limit only where
+                # the node cannot cap a pod at all), removed with the build container (`rm -fv`).
+                build_storage = custom_build_storage_mount(
+                    await self._pick_loopback_driver_for_new_volume(ssh_client, setup_timeout_s, default_extra, None),
+                    payload.storage_limit_gb + (payload.volume_limit_gb or 0),
+                )
             run_dind = (
                 f"timeout -k 5 {setup_timeout_s} "
                 f"/usr/bin/docker run -d --runtime=sysbox-runc "
                 f"--name {shlex.quote(dind_name)} "
                 f"--cpus={shlex.quote(self._dind_build_cpus(payload.cpu_count))} "
                 f"--memory={shlex.quote(str(settings.CUSTOM_DOCKERFILE_DIND_MEMORY))} "
+                f"{build_storage}"
                 f"{shlex.quote(dind_image)}"
             )
             try:
@@ -12913,7 +12978,7 @@ class DockerService:
                     except WorkspaceVolumeMissingError:
                         current_step = WORKSPACE_VOLUME_MISSING_STEP
                         raise
-                    if (payload.is_sysbox or image_volume_targets) and effective_storage_limit_gb:
+                    if payload.is_sysbox and effective_storage_limit_gb:
                         # inner Docker goes on the same loopback plugin, read from the volume itself
                         if reused_driver and _is_vloopback_driver(reused_driver):
                             local_volume_driver = reused_driver
@@ -12947,10 +13012,16 @@ class DockerService:
                     image_command_fallback=image_command_fallback,
                     docker_data_volume_driver=local_volume_driver,
                     image_volume_targets=image_volume_targets,
+                    volume_subpath=bool(image_volume_targets) and docker_client.supports_volume_subpath(),
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
                 )
+                image_volume_dirs = tuple(volume.subpath for volume in run_spec.volumes if volume.subpath)
+                if image_volume_dirs:
+                    # Docker mounts a volume subpath only once it exists; it then copies the image's files into it
+                    current_step = "image_volumes"
+                    await self._make_image_volume_dirs(ssh_client, local_volume, image_volume_dirs, default_extra)
 
                 logger.info(
                     _m(
