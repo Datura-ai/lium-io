@@ -1473,6 +1473,46 @@ async def test_an_unlisted_pod_container_goes_only_on_the_backends_word(retained
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "answer, exempt",
+    [
+        pytest.param(ENDED, True, id="rental-closed-here"),
+        pytest.param({"active": False, "status": "DELETING", "cleanup_allowed": True}, True, id="stalled-delete"),
+        pytest.param({"active": False, "status": "DELETING"}, False, id="balance-stop-in-flight"),
+    ],
+)
+async def test_a_balance_stopped_pod_removed_after_its_rental_closed_drops_its_gpu_process(answer, exempt):
+    """lium-io#2605 stand check 2605-07: a retained-volume pod_ removed once its rental closed here has its GPU
+    process dropped and its exemption written, as before; one whose rental is still open keeps counting."""
+    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+    from services.task.checks.stale_container_cleanup import StaleContainerCleanupCheck
+    from tests.helpers import build_services
+
+    ssh, rm_calls = _make_ssh_mock([STRAY_POD], {STRAY_POD: 7647})
+    backend = AsyncMock()
+    redis = _DictRedis()
+    process = {"pid": 4242, "container_name": STRAY_POD}
+    ctx = _cleanup_check_ctx([], [process], backend=backend, redis=redis)
+    rented = ctx.state.rented_data.model_copy(update={"retained_volume_pod_ids": [STRAY_POD.removeprefix("pod_")]})
+    ctx = ctx.model_copy(
+        update={
+            "ssh": ssh,
+            "services": build_services(container_cleanup=ContainerCleanup(), redis=redis, backend=backend),
+            "state": dataclasses.replace(ctx.state, rented_data=rented),
+        }
+    )
+    backend.get_pod_rental_active.return_value = PodRentalActiveResponse(**answer, executor_id=str(ctx.executor.uuid))
+
+    result = await StaleContainerCleanupCheck().run(ctx)
+
+    assert result.event.what_we_saw["removed_containers"] == [STRAY_POD]
+    assert not any("volume rm" in c for c in rm_calls)
+    gpu_processes = result.updates["state"].gpu_processes if "state" in result.updates else [process]
+    assert gpu_processes == ([] if exempt else [process])
+    assert (STRAY_POD in redis.hashes.get("reaped_gpu_exempt:executor-123", {})) is exempt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "labelled, removed",
     [pytest.param(True, True, id="labelled-copy-goes"), pytest.param(False, False, id="unlabelled-kept")],
 )

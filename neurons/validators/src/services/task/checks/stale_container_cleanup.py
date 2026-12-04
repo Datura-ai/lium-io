@@ -172,12 +172,21 @@ class StaleContainerCleanupCheck:
             return ended
 
         async def lium_pod_inactive(name: str) -> bool:
-            # not added to `confirmed`: a rental not yet closed claims no GPU exemption, its processes still count
+            # a rental that ended here claims the GPU exemption as lium_workload_ended does; a balance stop whose
+            # rental is not yet closed claims none, its processes still count
             if not budget_left():
                 lookups["skipped"] += 1
                 return False
             lookups["made"] += 1
-            return await _lium_pod_inactive_here(ctx, name, pod_records)
+            inactive = await _lium_pod_inactive_here(ctx, name, pod_records)
+            record = pod_records.get(name)
+            if (
+                inactive
+                and LEGACY_LIUM_CONTAINER_NAME.fullmatch(name) is not None
+                and (record.rental_closed_at is not None or record.cleanup_allowed)
+            ):
+                confirmed.add(name)
+            return inactive
 
         def lium_pod_elsewhere(name: str) -> bool:
             # the record the confirmation above just read: no second lookup
