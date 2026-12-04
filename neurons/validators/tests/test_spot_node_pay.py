@@ -1621,7 +1621,8 @@ def test_the_spot_line_names_the_pay_factor_the_pool_multiplier_uses() -> None:
 
 
 # ── FLEX node pay (DAH-7649) ─────────────────────────────────────────────────
-# A node with tier "flex" in executor_configs is paid the midpoint of its secure pay and its spot rate.
+# A node with tier "flex" in executor_configs is paid idle the midpoint of its secure pay and its spot rate,
+# rented a fixed share of a rented secure node's pay, whatever the spot rental setting.
 
 FLEX_RENTAL_FACTOR = 0.75
 _FLEX_CONFIG: dict = {"executor_configs": {_EXECUTOR_ID: {"tier": "flex"}}}
@@ -1764,7 +1765,7 @@ async def test_an_idle_flex_node_is_outside_the_spot_filler_earnings_pool_and_sh
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("spot_rental_enabled", [False, True], ids=["spot-rental-off", "spot-rental-on"])
-async def test_a_rented_flex_node_earns_the_midpoint_of_a_rented_secure_node_and_the_spot_rental_factor(
+async def test_a_rented_flex_node_earns_a_fixed_share_of_a_rented_secure_node_whatever_the_spot_rental_setting(
     monkeypatch, spot_rental_enabled
 ):
     monkeypatch.setattr(settings, "ENABLE_SPOT_RENTAL_INCENTIVE", spot_rental_enabled)
@@ -1773,13 +1774,13 @@ async def test_a_rented_flex_node_earns_the_midpoint_of_a_rented_secure_node_and
     await _run_with_gpu_totals([spot, flex, secure], _config())
 
     assert flex.incentive == pytest.approx(FLEX_RENTAL_FACTOR * secure.incentive) and secure.incentive > 0
-    assert rental_price.FLEX_RENTAL_INCENTIVE_FACTOR == (1.0 + SPOT_RENTAL_FACTOR) / 2 == FLEX_RENTAL_FACTOR
+    assert rental_price.FLEX_RENTAL_INCENTIVE_FACTOR == FLEX_RENTAL_FACTOR
     assert spot.incentive == pytest.approx(SPOT_RENTAL_FACTOR * spot_rental_enabled * secure.incentive)
     assert _logged(flex, "Mining score is calculated")[0]["flex_rental_factor"] == FLEX_RENTAL_FACTOR
 
 
 @pytest.mark.asyncio
-async def test_a_partly_rented_split_flex_node_earns_the_midpoint_in_both_pools_and_no_floor():
+async def test_a_partly_rented_split_flex_node_earns_the_rented_share_and_the_idle_midpoint_and_no_floor():
     # 4 of 8 GPUs rented in 1-GPU splits; the average at the secure sample is above the rate of the free GPUs
     split: dict = {"is_rented": True, "rented_gpu_count": 4, "supports_gpu_splitting": True, "gpu_splitting_min_count": 1}
     flex = _flex(**split, filler_revenue_per_gpu_hour=80.0, filler_revenue_per_gpu_hour_at_spot_sample=2.0)

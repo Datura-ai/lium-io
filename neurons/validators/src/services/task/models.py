@@ -76,8 +76,9 @@ class JobResult(BaseModel):
     # in the backend's provider_spot_executor_ids, the spot pay list: set to Spot by its provider, or
     # force-spot by a penalty demotion; not a banned hotkey, pin or no-incentive rental. Gates spot-node pay.
     is_on_spot_pay_list: bool = False
-    # tier "flex" in the backend's executor_configs, under the rental_price algorithm: paid the
-    # midpoint of a secure node's pay and a spot node's. Such a node is neither is_spot nor is_on_spot_pay_list.
+    # tier "flex" in the backend's executor_configs, under the rental_price algorithm: paid idle the midpoint of
+    # a secure node's pay and a spot node's, rented FLEX_RENTAL_INCENTIVE_FACTOR of a rented secure node's.
+    # Such a node is neither is_spot nor is_on_spot_pay_list.
     is_flex: bool = False
     # an idle is_flex node: the weight of each half of its pay, and the halves in USD/hour per GPU after its
     # multipliers. flex_secure_half_rate = effective_rate + floor_top_up_rate, both at that weight; the spot
