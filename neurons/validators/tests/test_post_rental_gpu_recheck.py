@@ -340,8 +340,8 @@ async def test_a_filler_that_cannot_be_removed_is_inconclusive_not_a_failure(con
 
 @pytest.mark.asyncio
 async def test_a_gpu_loss_hold_removes_the_providers_own_default_job_and_runs_the_test(context_factory):
-    # 4 Dec, node 8e3437c7: the provider's own default job ("miner" owner) was left running under a GPU-loss hold,
-    # every cycle had no verdict, and the node stayed unlisted with no way out
+    # DAH-7661: a provider's own default job ("miner" owner) left running under a GPU-loss hold gave every cycle no
+    # verdict, and the node stayed unlisted with no way out
     filler = "filler_run-1"
     runner, validation = FakeRunner(probe_stdout("ok")), FakeValidation(_all_cards("", ""))
     ssh = AsyncMock()
