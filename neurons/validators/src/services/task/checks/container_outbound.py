@@ -3,7 +3,7 @@
 The rental probe's egress step (outbound_internet.py) reads it only when a probe rental runs, and the throughput
 checks only once per interval, so an outage between two of their readings went unseen. This check runs the same
 egress probe every cycle in a throwaway container of ours (never inside a customer's container) on each running pod's
-own network (``lium-rentals`` on an idle node), and fails the node under the same NO_OUTBOUND_INTERNET reason and flag.
+own network (``lium-rentals`` on an idle node, or the default bridge before its first rental), and fails the node under the same NO_OUTBOUND_INTERNET reason and flag.
 
 A network fails when it reaches none of OUTBOUND_TARGETS. That is a failed reading only when the validator itself
 reaches a target and the fleet comparison does not show many nodes failing at once (then no verdict for anyone, and an
@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 from core.config import settings
+from core.docker_utils import ALPINE_HELPER_IMAGE
 from core.utils import _m, get_extra_info
 from services.rental_docker_sdk import RENTAL_NETWORK_NAME, rental_network_for
 
@@ -41,12 +42,8 @@ OUTBOUND_TARGETS: tuple[tuple[str, str, str], ...] = (
     ("hf", "huggingface.co", "https://huggingface.co/robots.txt"),
     ("cf", "www.cloudflare.com", "https://www.cloudflare.com/cdn-cgi/trace"),
 )
-# alpine 3.19's multi-arch index, pinned: a moved tag never changes what runs beside a pod
-PROBE_IMAGE = "docker.io/library/alpine:3.19@sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1"
 # one probe container, start to removal: the three fetches with their grace and a slow container start
 PROBE_TIMEOUT_SECONDS = 45
-# only when the image is not on the node yet: the first cycle pulls it, every later one finds it
-PULL_TIMEOUT_SECONDS = 120
 READINGS_BEFORE_VERDICT = 2
 # a lone failed reading older than this (the node was not read in between) starts no streak
 STREAK_GAP_SECONDS = 3600
@@ -59,28 +56,26 @@ _PROBE_SCRIPT = egress_probe_script(OUTBOUND_TARGETS)
 
 
 def outbound_command(sysbox: bool, networks: list[str]) -> str:
-    """Pull the pinned image only if absent; then one container per network, each under a hard timeout and removed
-    by name whatever happened to it. A network Docker does not have falls back to lium-rentals."""
+    """One container per network, each under a hard timeout and removed by name whatever happened to it. The first
+    network Docker has of the pod's own, lium-rentals and the default bridge: an idle node has no lium-rentals until
+    its first rental creates it, so the default bridge is read then (as the download check does)."""
     runtime = "--runtime=sysbox-runc " if sysbox else ""
     probes = []
     for i, network in enumerate(networks):
         name = f"lium-outbound-$$-{i}"
         probes.append(
-            f"net={shlex.quote(network)}; /usr/bin/docker network inspect \"$net\" >/dev/null 2>&1 || "
-            f"net={RENTAL_NETWORK_NAME}; echo \"{EGRESS_NETWORK_MARKER} i={i} name=$net\"; "
+            f"net=bridge; for n in {shlex.quote(network)} {RENTAL_NETWORK_NAME}; do "
+            f"/usr/bin/docker network inspect \"$n\" >/dev/null 2>&1 && {{ net=$n; break; }}; done; "
+            f"echo \"{EGRESS_NETWORK_MARKER} i={i} name=$net\"; "
             f"timeout -k 5 {PROBE_TIMEOUT_SECONDS} /usr/bin/docker run --rm --name {name} --network \"$net\" "
-            f"{runtime}--entrypoint /bin/sh {PROBE_IMAGE} -c {shlex.quote(_PROBE_SCRIPT)}; "
+            f"{runtime}--entrypoint /bin/sh {ALPINE_HELPER_IMAGE} -c {shlex.quote(_PROBE_SCRIPT)}; "
             f"/usr/bin/docker rm -f {name} >/dev/null 2>&1"
         )
-    return (
-        f"/usr/bin/docker image inspect {PROBE_IMAGE} >/dev/null 2>&1 || "
-        f"timeout {PULL_TIMEOUT_SECONDS} /usr/bin/docker pull -q {PROBE_IMAGE} >/dev/null 2>&1 || "
-        f"{{ echo '{EGRESS_NETWORK_MARKER}_err no_image'; exit 0; }}; " + "; ".join(probes) + "; exit 0"
-    )
+    return "; ".join(probes) + "; exit 0"
 
 
 def command_timeout_seconds(networks: int) -> int:
-    return PULL_TIMEOUT_SECONDS + networks * (PROBE_TIMEOUT_SECONDS + 10) + 15
+    return networks * (PROBE_TIMEOUT_SECONDS + 10) + 15
 
 
 def read_networks(stdout: str, count: int) -> tuple[str, dict[str, Any]]:

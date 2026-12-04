@@ -13,14 +13,19 @@ from unittest.mock import patch
 import pytest
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 
+from core.docker_utils import ALPINE_HELPER_IMAGE
 from services.task.checks import container_outbound as module
 from services.task.checks.container_outbound import (
-    PROBE_IMAGE,
     ContainerOutboundCheck,
     outbound_command,
     read_networks,
 )
-from services.task.checks.outbound_internet import EGRESS_PROBE_SCRIPT, parse_egress_probe
+from services.task.checks.outbound_internet import (
+    EGRESS_PROBE_SCRIPT,
+    EGRESS_PROBE_TARGETS,
+    egress_probe_script,
+    parse_egress_probe,
+)
 from services.task.messages import ContainerOutboundMessages as Msg
 from services.task.messages import OutboundInternetMessages
 from services.task.runner import SSHCommandResult
@@ -154,17 +159,18 @@ async def cycles(clock, ctx, n: int):
     return results
 
 
-def test_command_pins_the_image_pulls_only_when_absent_bounds_and_removes_each_probe():
+def test_command_uses_the_helper_image_bounds_and_removes_each_probe():
     cmd = outbound_command(True, ["lium-rentals-pod_a", "lium-rentals-pod_b"])
-    assert "@sha256:" in PROBE_IMAGE and f"/usr/bin/docker image inspect {PROBE_IMAGE} >/dev/null 2>&1 || " in cmd
-    assert cmd.count("docker pull") == 1 and "lium_net_err no_image" in cmd
+    # the helper image the nodes already have: no extra pull, no pull time in the cycle budget
+    assert f"--entrypoint /bin/sh {ALPINE_HELPER_IMAGE} -c " in cmd and "docker pull" not in cmd
+    assert module.command_timeout_seconds(2) == 2 * (module.PROBE_TIMEOUT_SECONDS + 10) + 15
     for i in (0, 1):
         assert f"timeout -k 5 {module.PROBE_TIMEOUT_SECONDS} /usr/bin/docker run --rm --name lium-outbound-$$-{i} " in cmd
         # removed by name after the run, whatever its exit (`;`, never `&&`)
         assert f"; /usr/bin/docker rm -f lium-outbound-$$-{i} >/dev/null 2>&1" in cmd
     assert "--network \"$net\" --runtime=sysbox-runc " in cmd and "--runtime" not in outbound_command(False, ["x"])
-    # a pod's own bridge, else the rentals bridge; never `docker exec` into the customer's container
-    assert "net=lium-rentals-pod_a;" in cmd and "|| net=lium-rentals;" in cmd and "docker exec" not in cmd
+    # a pod's own bridge, else the rentals bridge, else the default bridge; never `docker exec` into the customer's
+    assert "net=bridge; for n in lium-rentals-pod_a lium-rentals; do " in cmd and "docker exec" not in cmd
     assert all(url in cmd for _, _, url in module.OUTBOUND_TARGETS)
 
 
@@ -204,9 +210,32 @@ def test_the_shared_script_runs_in_a_real_shell_and_names_each_target(tmp_path):
     assert read_networks("lium_net i=0 name=n\n" + out.replace("http=200", "http=000"), 1)[0] == "no_egress"
 
 
+@pytest.mark.parametrize(
+    ("existing", "probed"),
+    [
+        ("", "bridge"),  # idle node before its first rental: no lium-rentals yet, the default bridge is read
+        ("lium-rentals", "lium-rentals"),
+        ("lium-rentals lium-rentals-pod_a", "lium-rentals-pod_a"),
+    ],
+)
+def test_the_probe_runs_on_a_network_docker_has(tmp_path, existing, probed):
+    # stand-in docker: `network inspect` knows only `existing`; `run` prints the network it was given
+    docker = tmp_path / "docker"
+    docker.write_text(
+        '#!/bin/sh\ncase "$1 $2" in\n"network inspect") for n in ' + (existing or "_none_") + '; do '
+        '[ "$n" = "$3" ] && exit 0; done; exit 1;;\nrun*) while [ "$1" != --network ]; do shift; done; '
+        'echo "ran on $2";;\nesac\n'
+    )
+    docker.chmod(0o755)
+    cmd = outbound_command(False, ["lium-rentals-pod_a"]).replace("/usr/bin/docker", str(docker))
+    out = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=30).stdout
+    assert f"lium_net i=0 name={probed}\n" in out and f"ran on {probed}\n" in out
+
+
 def test_the_rental_probe_keeps_its_one_target_reading():
     # the shared script still probes only pypi for the rental probe, and its one-target readings are unchanged
-    assert "pypi.org" in EGRESS_PROBE_SCRIPT and "huggingface" not in EGRESS_PROBE_SCRIPT
+    assert [name for name, _, _ in EGRESS_PROBE_TARGETS] == ["pypi"]
+    assert EGRESS_PROBE_SCRIPT == egress_probe_script(EGRESS_PROBE_TARGETS)
     assert parse_egress_probe("lium_egress ep=pypi dns=fail").reason == "dns_failed"
     assert parse_egress_probe("lium_egress ep=pypi dns=ok\nlium_egress ep=pypi tool=curl http=000").verdict == "no_egress"
     assert parse_egress_probe("lium_egress ep=pypi tool=curl http=200").verdict == "ok"
@@ -238,7 +267,7 @@ async def test_rented_outage_zeroes_the_score_like_rented_throughput_and_never_s
         runner = FakeRunner(DOWN, DOWN)
         ctx = make_ctx(runner, FleetRedis(), rented_data=rented(pod))
         _, second = await cycles(clock, ctx, 2)
-    assert "net=lium-rentals-pod_p1;" in runner.commands[0]  # the pod's own network, in a container of ours
+    assert "for n in lium-rentals-pod_p1 lium-rentals;" in runner.commands[0]  # the pod's own network, in our container
     assert not second.passed and second.fatal is None and not ContainerOutboundCheck.fatal
     assert second.event.reason_code == NO_OUTBOUND_INTERNET
     assert second.updates["rented_throughput_passed"] is False
@@ -263,7 +292,6 @@ async def test_targets_the_validator_cannot_reach_either_are_no_verdict():
 @pytest.mark.parametrize(
     "unstarted",
     [
-        "lium_net_err no_image\n",  # pull failed: no image
         "lium_net i=0 name=lium-rentals\n",  # docker busy: the container never printed
         result(error_type="timeout"),  # the whole command timed out
     ],
