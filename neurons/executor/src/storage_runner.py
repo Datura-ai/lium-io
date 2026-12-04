@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import signal
-import stat
 import time
 import sys
 from collections.abc import Mapping
@@ -86,6 +84,10 @@ def main() -> int:
         # the executor only resolves the workspace and starts the helper; an executor restart leaves the run alone
         workspace = WorkspaceResolver().resolve(operation)
         runner = ResticStorageRunner(operation, workspace, event_writer=event_writer)
+        # A cancel writes its marker, then signals this runner by name. One that ran after the launcher's marker check
+        # but before this process existed signalled nothing: its marker is all that stops the helper from starting.
+        if event_writer.cancellation_requested:
+            raise StorageOperationCancelled("storage operation cancellation requested")
         runner.launch_wrapper_helper(sys.executable, str(Path(__file__).resolve()), json.dumps(payload))
         # detaching is opt-in (spec "detach", ignored by older executors): an older validator reads this exit as the end
         return 0 if payload.get("detach") is True else runner.follow_wrapper_helper()
@@ -126,7 +128,7 @@ def _parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--spec",
         default="-",
-        help="operation JSON file with mode 0600, or '-' to read JSON from stdin",
+        help="'-': read the operation JSON from stdin (the only source)",
     )
     parser.add_argument(
         "--cancel-file",
@@ -143,24 +145,10 @@ def _parse_arguments() -> argparse.Namespace:
 
 
 def _load_operation(spec_path: str) -> Mapping[str, object]:
-    if spec_path == "-":
-        return _parse_object(sys.stdin.read())
-
-    path = Path(spec_path)
-    mode = stat.S_IMODE(path.stat().st_mode)
-    if mode & 0o077:
-        raise OperationSpecError(f"operation spec must not be group/world accessible: {oct(mode)}")
-    text = path.read_text()
-    path.unlink(missing_ok=True)
-    payload = _parse_object(text)
-    # the repository credentials must not outlive the read on the provider's disk; the validator's cancel
-    # still reports through the operation's own reporter, so only that is written back (DAH-6463)
-    reporter = payload.get("reporter")
-    if isinstance(reporter, Mapping):
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w") as kept:
-            json.dump({"reporter": reporter}, kept)
-    return payload
+    # the spec carries the repository credentials, so it only ever arrives on stdin, never as a file on the node
+    if spec_path != "-":
+        raise OperationSpecError("operation spec must be read from stdin (--spec -)")
+    return _parse_object(sys.stdin.read())
 
 
 def _parse_object(value: str) -> Mapping[str, object]:

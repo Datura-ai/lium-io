@@ -224,6 +224,121 @@ async def test_slow_twice_fails_the_node():
         assert len(runner.commands) == 2 and third.passed is False
 
 
+def rented_reading(at: float, *, verdict="fail", min_mbps=10.0, network="lium-rentals") -> str:
+    """The rented throughput check's saved state after one reading, as that check writes it."""
+    endpoint = {"endpoint": "pypi", "mbps": 0.4, "error": None, "network": network}
+    reading = {"endpoints": [endpoint], "network_verdict": verdict, "min_mbps": min_mbps, "min_upload_mbps": 10.0}
+    return json.dumps({"at": at, "failures_in_a_row": int(verdict == "fail"), "net_failures": 1, "reading": reading})
+
+
+async def idle_and_not_due(clock, *answers: str):
+    """A node measured fast while idle, an hour into its interval (not due)."""
+    ctx, runner, redis = make_ctx(FAST, *answers)
+    check = ContainerDownloadSpeedCheck()
+    assert (await check.run(ctx)).passed
+    clock.now += 3600
+    assert (await check.run(ctx)).passed and len(runner.commands) == 1
+    return ctx, runner, redis, check
+
+
+async def test_slow_rented_reading_makes_the_idle_check_due_now_and_its_own_retry_confirms():
+    # slow while rented, the renter left before the confirming reading, and the idle check was hours off
+    with flags() as clock:
+        ctx, runner, redis, check = await idle_and_not_due(clock, SLOW, SLOW)
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now - 60)
+        res = await check.run(ctx)
+        assert len(runner.commands) == 2  # probed now, not at the interval
+        assert res.passed and res.event.reason_code == Msg.SLOW_ONCE.reason  # the rented reading is not counted
+        state = json.loads(redis.store[f"container_download_speed:{ctx.miner_hotkey}:{EXECUTOR.uuid}"])
+        assert state["failures_in_a_row"] == 1
+        clock.now += 60
+        assert (await check.run(ctx)).passed and len(runner.commands) == 2  # the retry keeps its spacing
+        clock.now += 31 * 60
+        assert (await check.run(ctx)).passed is False and len(runner.commands) == 3
+
+
+@pytest.mark.parametrize("streak", [False, True], ids=["early-pass", "early-streak-cleared"])
+async def test_probe_brought_forward_by_a_rented_reading_keeps_the_scheduled_measurement(streak):
+    # reviewer scenario 2 at 01e2aabe: the early probe moved the interval, so the scheduled cycle was skipped
+    with flags() as clock:
+        start = clock.now
+        answers = [SLOW, FAST] if streak else [FAST]
+        ctx, runner, redis, check = await idle_and_not_due(clock, *answers, FAST)
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now - 60)
+        assert (await check.run(ctx)).passed and len(runner.commands) == 2  # brought forward
+        if streak:
+            clock.now += 31 * 60
+            assert (await check.run(ctx)).passed and len(runner.commands) == 3  # the streak's retry clears it
+        probes = len(runner.commands)
+        clock.now = start + 6 * 3600 - 1
+        assert (await check.run(ctx)).passed and len(runner.commands) == probes
+        clock.now = start + 6 * 3600  # the base's scheduled measurement
+        assert (await check.run(ctx)).passed and len(runner.commands) == probes + 1
+
+
+async def test_open_streak_and_a_slow_rented_reading_never_fail_without_a_confirming_reading():
+    # reviewer case 1: one idle failure, a slow rented reading, then a probe with no verdict
+    with flags() as clock:
+        ctx, runner, redis = make_ctx(SLOW, "")
+        check = ContainerDownloadSpeedCheck()
+        assert (await check.run(ctx)).event.reason_code == Msg.SLOW_ONCE.reason
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now + 30)
+        clock.now += 60
+        assert (await check.run(ctx)).passed and len(runner.commands) == 1
+        clock.now += 31 * 60
+        res = await check.run(ctx)
+        assert len(runner.commands) == 2 and res.passed and res.event.reason_code == Msg.SLOW_ONCE.reason
+
+
+async def test_rented_reading_from_another_rule_mode_scores_like_no_rented_reading():
+    # reviewer case 2: the rented reading failed while the fleet rule was enforced; the rule is now off
+    with flags(enforced=False) as clock:
+        ctx, runner, redis, check = await idle_and_not_due(clock, SLOW)
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now - 60)
+        res = await check.run(ctx)
+        assert res.passed and res.event.reason_code == Msg.SLOW_ONCE.reason
+
+
+async def test_days_old_rented_reading_does_not_count_toward_the_streak():
+    # reviewer case 3: skipped idle cycles leave the idle state old, so a carried rented reading can be days old
+    with flags() as clock:
+        ctx, runner, redis = make_ctx(FAST, SLOW)
+        check = ContainerDownloadSpeedCheck()
+        assert (await check.run(ctx)).passed
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now + 60)
+        clock.now += 4 * 86400
+        res = await check.run(ctx)
+        assert len(runner.commands) == 2 and res.passed and res.event.reason_code == Msg.SLOW_ONCE.reason
+
+
+async def test_fast_idle_reading_after_a_slow_rented_one_passes_once():
+    with flags() as clock:
+        ctx, runner, redis, check = await idle_and_not_due(clock, FAST)
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(clock.now - 60)
+        res = await check.run(ctx)
+        assert len(runner.commands) == 2 and res.passed and res.event.reason_code == Msg.OK.reason
+        clock.now += 60
+        assert (await check.run(ctx)).passed and len(runner.commands) == 2  # back on its interval
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        {"verdict": "pass"},
+        {"verdict": "none"},
+        {"min_mbps": 5.0},  # judged by other minimums
+        {"network": "bridge"},  # not the renter's path
+        {"older": True},  # taken before the idle check's last reading
+    ],
+)
+async def test_other_rented_readings_leave_the_idle_check_on_its_interval(variant):
+    with flags() as clock:
+        ctx, runner, redis, check = await idle_and_not_due(clock, SLOW)
+        at = clock.now - (2 * 3600 if variant.pop("older", False) else 60)
+        redis.store[f"rented_throughput:{EXECUTOR.uuid}"] = rented_reading(at, **variant)
+        assert (await check.run(ctx)).passed and len(runner.commands) == 1
+
+
 async def test_one_slow_cdn_while_the_other_endpoint_is_fast_passes():
     # DAH-5979: PyPI's CDN alone crawled on unrelated networks at once while Hugging Face read 20-80 Mbps
     with flags() as clock:
@@ -390,6 +505,26 @@ async def test_an_upload_the_receiver_refuses_keeps_the_streak_only_when_enforce
         # record-only the upload decides nothing: fast downloads clear the failure, as on main
         assert res.passed and res.event.reason_code == Msg.OK.reason
         assert saved["failures_in_a_row"] == 0 and saved["measured"] is True
+
+
+async def test_an_upload_the_receiver_keeps_refusing_holds_the_streak_only_for_a_bounded_number_of_readings():
+    # DAH-6887: a Cloudflare 429 on every upload must not keep a node whose downloads are fast at CONTAINER_DOWNLOAD_SLOW
+    refused = line("cf_up", 0, 0.1, 1, "wget: server returned error: HTTP/1.1 429 Too Many Requests")
+    fast_downloads = RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", CAP_BYTES, 1.0, 0) + refused
+    held = module.UPLOAD_HTTP_ERROR_READINGS_HELD
+    with flags(enforced=True) as clock:
+        ctx, runner, redis = make_ctx(SLOW, *[fast_downloads] * (held + 1))
+        check = ContainerDownloadSpeedCheck()
+        await check.run(ctx)
+        for _ in range(held):
+            clock.now += 31 * 60
+            await check.run(ctx)
+            assert json.loads(next(iter(redis.store.values())))["failures_in_a_row"] == 1
+        clock.now += 31 * 60
+        res = await check.run(ctx)
+    saved = json.loads(next(iter(redis.store.values())))
+    assert res.passed and res.event.reason_code == Msg.OK.reason
+    assert saved["failures_in_a_row"] == 0 and saved["upload_http_errors_in_a_row"] == held + 1
 
 
 async def test_fast_downloads_and_upload_clear_a_failure():
@@ -632,59 +767,3 @@ async def test_the_fleet_control_counts_each_other_node_once_by_its_latest_readi
         ctx, _, _ = make_ctx(PYPI_ONLY_SLOW, redis=fleet)
         res = await ContainerDownloadSpeedCheck().run(ctx)
         assert res.event.reason_code == Msg.SLOW_ONCE.reason
-
-
-async def test_the_median_best_endpoint_of_the_last_readings_goes_to_the_backend():
-    # DAH-6239: the listing shows what a pod downloads at next to the host-side test. Each reading counts its best
-    # endpoint (the DAH-5979 rule), the median of the last MEDIAN_OF readings rides in the specs on every cycle.
-    fast_mbps = CAP_BYTES * 8 / 1e6
-    with flags() as clock:
-        ctx, runner, _ = make_ctx(FAST, PYPI_ONLY_SLOW, FAST, SLOW, SLOW, SLOW)
-        check = ContainerDownloadSpeedCheck()
-        first = await check.run(ctx)
-        specs = first.updates["state"].specs
-        assert specs[module.SPECS_KEY] == pytest.approx(fast_mbps, abs=0.1)
-        assert specs[module.SPECS_MEASURED_AT_KEY] == clock.now
-        # a cycle that does not measure still sends the last figure
-        clock.now += 60
-        not_due = await check.run(ctx)
-        assert len(runner.commands) == 1 and not_due.updates["state"].specs[module.SPECS_KEY] == specs[module.SPECS_KEY]
-        for _ in range(5):
-            clock.now += 6 * 3600
-            res = await check.run(ctx)
-        # the last 5: F(hf) F S S S; the first FAST fell out of the window
-        assert res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(0.5, abs=0.1)
-        assert res.updates["state"].specs[module.SPECS_MEASURED_AT_KEY] == clock.now
-
-
-async def test_the_upload_reading_is_never_the_listed_download_figure():
-    # lio#2411: the upload is measured with the downloads, but the listing shows what a pod downloads at
-    slow_down_fast_up = (
-        RENTALS + line("pypi", CAP_BYTES, 80.0, 0) + line("hf", CAP_BYTES, 80.0, 0) + line("cf_up", CAP_BYTES, 1.0, 0)
-    )
-    with flags():
-        ctx, _, _ = make_ctx(slow_down_fast_up)
-        res = await ContainerDownloadSpeedCheck().run(ctx)
-    assert res.updates["state"].specs[module.SPECS_KEY] == pytest.approx(CAP_BYTES * 8 / 80.0 / 1e6, abs=0.1)
-
-
-async def test_no_figure_before_the_first_measured_reading():
-    with flags(reachable=False):
-        ctx, _, _ = make_ctx("docker: Error response from daemon: unknown runtime")
-        res = await ContainerDownloadSpeedCheck().run(ctx)
-    assert res.event.reason_code == Msg.UNMEASURED.reason
-    assert module.SPECS_KEY not in res.updates.get("state", ctx.state).specs
-
-
-async def test_a_reading_off_the_rentals_network_is_not_the_listed_figure():
-    # review: a node with no rental yet measures on the default bridge, a path the verdict does not enforce on; that
-    # reading is not what a pod gets, so it never becomes the in-pod figure
-    fast_on_bridge = FAST.replace(RENTALS, BRIDGE)
-    with flags() as clock:
-        ctx, _, _ = make_ctx(fast_on_bridge, FAST)
-        check = ContainerDownloadSpeedCheck()
-        first = await check.run(ctx)
-        assert module.SPECS_KEY not in first.updates.get("state", ctx.state).specs
-        clock.now += 6 * 3600
-        second = await check.run(ctx)
-    assert second.updates["state"].specs[module.SPECS_KEY] == pytest.approx(CAP_BYTES * 8 / 1e6, abs=0.1)

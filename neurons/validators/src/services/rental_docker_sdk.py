@@ -620,7 +620,8 @@ class RentalDockerSdkClient:
         return True
 
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
-        """The local image's RepoDigests (`repo@sha256:…`); None when the image is not on the host."""
+        """The local image's RepoDigests (`repo@sha256:…`); None when the image is not on the host, or is only
+        a record with no image config (a half-finished pull), so the create pulls it instead of using it."""
         try:
             local_image = await _in_docker_thread(self._api_client.inspect_image, image)
         except Exception as exc:
@@ -629,6 +630,8 @@ class RentalDockerSdkClient:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK inspect image failed", exc)
             ) from exc
+        if local_image.get("Config") is None:
+            return None
         return tuple(local_image.get("RepoDigests") or ())
 
     async def image_default_command(self, *, image: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -2103,7 +2106,7 @@ def _build_rental_ssh_http_adapter_class(
 
             logging.getLogger("paramiko").setLevel(logging.WARNING)
             parsed_base_url = urllib.parse.urlparse(base_url)
-            self.ssh_client = paramiko.SSHClient()
+            self.ssh_client = paramiko.SSHClient()  # dials the socket dial_validated opened  # noqa: TID251
             self.ssh_params = {
                 "hostname": parsed_base_url.hostname,
                 "port": parsed_base_url.port,
@@ -2213,6 +2216,7 @@ def parse_host_ipv4_networks(ip_route_output: str) -> list[str]:
     networks = []
     for line in ip_route_output.splitlines():
         tokens = line.split()
+        unicast = not tokens or tokens[0] not in _ROUTE_TYPES or tokens[0] == "unicast"
         # a resolver reached through the gateway has no route of its own; a bridge over it would take the host's DNS
         if tokens and tokens[0] in _ROUTE_TYPES or tokens[:1] == ["nameserver"]:
             tokens = tokens[1:]
@@ -2220,14 +2224,24 @@ def parse_host_ipv4_networks(ip_route_output: str) -> list[str]:
         gateways = [tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token == "via"]
         for address in ([] if not tokens or tokens[0] == "default" else tokens[:1]) + gateways:
             with suppress(ValueError):
-                networks.append(str(ipaddress.ip_network(address, strict=False)))
+                network = ipaddress.ip_network(address, strict=False)
+                # a full-tunnel VPN's 0.0.0.0/1 + 128.0.0.0/1 is a default route: more specific bridges win over it.
+                # A blackhole or unreachable /1 is a deliberate drop and stays avoided
+                if network.prefixlen > 1 or not unicast:
+                    networks.append(str(network))
     return networks
 
 
-def _require_icc_off(name: str, network: dict) -> None:
+def rental_network_isolated(network: dict) -> bool:
+    """A Docker network inspect the rental create runs pods on; RentalNetworkCheck lists a node by the same rule."""
     options = network.get("Options") or {}
-    if network.get("Driver") == "bridge" and options.get(RENTAL_NETWORK_ICC_OPTION) == "false":
+    return network.get("Driver") == "bridge" and options.get(RENTAL_NETWORK_ICC_OPTION) == "false"
+
+
+def _require_icc_off(name: str, network: dict) -> None:
+    if rental_network_isolated(network):
         return
+    options = network.get("Options") or {}
     raise RentalDockerOperationError(
         f"Docker network {name} exists on the executor but is not a bridge with "
         f"{RENTAL_NETWORK_ICC_OPTION}=false (driver={network.get('Driver')!r}, options={options!r}); "

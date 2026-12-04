@@ -167,14 +167,19 @@ async def verify_ping_signature(payload: PingPayload):
     await verify_bound_signature(payload, "ping_request")
 
 
-async def verify_container_signature(payload: ContainerUtilizationPayload):
+async def verify_container_signature(container_name: str, payload: ContainerUtilizationPayload):
+    """The signed message names the container from the path, so a request signed for one container
+    cannot be sent for another (DAH-7442). The unbound form is never accepted: it names no container."""
     require_fresh_timestamp(payload.timestamp)
-    signing_data  = {
+    if payload.container_signature is None:
+        raise HTTPException(status_code=401, detail="A container-bound signature is required")
+    signing_data = {
+        "container_name": container_name,
         "gpu_uuids": payload.gpu_uuids,
         "timestamp": payload.timestamp,
     }
     message = json.dumps(signing_data, sort_keys=True)
-    await verify_signature(payload, message)
+    await verify_signature(SignaturePayload(signature=payload.container_signature), message)
 
 
 async def verify_container_logs_signature(container_name: str, timestamp: int, signature: str):

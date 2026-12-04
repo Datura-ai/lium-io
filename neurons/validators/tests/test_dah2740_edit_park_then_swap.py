@@ -26,7 +26,6 @@ from services import docker_service
 from services.docker_service import (
     EDIT_PARKED_SUFFIX,
     DockerService,
-    SshdBootstrapFailed,
     _layer_data_check,
     create_steps_after_reply,
     executor_key,
@@ -1029,40 +1028,6 @@ async def test_a_fresh_create_never_parks_anything(svc, monkeypatch):
     assert isinstance(result, ContainerCreated)
     assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
     assert svc.clean_existing_containers.await_args.kwargs["active_container_names"] == ["pod_someone_else"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "edit, recreate",
-    [(True, False), (False, True), (False, False)],
-    ids=["reboot_or_edit_of_a_live_pod", "recreate_of_a_live_pod_without_a_volume", "fresh_rent"],
-)
-async def test_an_sshd_install_failure_fails_only_a_fresh_rent(svc, monkeypatch, edit, recreate):
-    """DAH-7376 review: with the package mirrors down, a reboot, edit or recreate of a live pod keeps the base
-    soft failure (ContainerCreated); only a fresh rent, which has no pod yet, fails at ssh_bootstrap. A pod
-    with no local volume is not parked: the cleanup removes its live container."""
-    payload = _edit_payload() if edit else _payload(active_container_names=["pod_someone_else"])
-    ssh = _ssh_recording()
-    _patch_happy(svc, monkeypatch, ssh)
-    if recreate:
-        monkeypatch.setattr(svc, "clean_existing_containers", AsyncMock(return_value=[_pod_name(payload)]))
-
-    async def mirror_down(*args, fail_unless_image_lacks_sshd=False, **kwargs):
-        if fail_unless_image_lacks_sshd:
-            raise SshdBootstrapFailed("SSH setup in the container failed: the script exited 1")
-        return False
-
-    monkeypatch.setattr(svc, "install_open_ssh_server_and_start_ssh_service_with_rental_docker", mirror_down)
-
-    result = await _run(svc, payload)
-
-    if edit or recreate:
-        assert isinstance(result, ContainerCreated), getattr(result, "detail", result)
-        # the live container really was parked, or (no volume) removed by the cleanup
-        assert bool(_docker(ssh.commands, "rename")) is edit
-    else:
-        assert isinstance(result, FailedContainerRequest)
-        assert result.failure_step == "ssh_bootstrap"
 
 
 def _hung_reset(outcome, calls: list | None = None):

@@ -187,6 +187,7 @@ class _Shell:
 
 def _service(pipeline_run=None, build_context_error=None) -> TaskService:
     service = TaskService.__new__(TaskService)
+    service.held_resets = {}
     service.redis_service = MagicMock()
     service.ssh_service = MagicMock()
     service.ssh_service.decrypt_payload = MagicMock(return_value="key")
@@ -220,7 +221,6 @@ async def _create_task(service: TaskService) -> JobResult:
         patch("services.task.service.InteractiveShellService", return_value=_Shell()),
         patch("services.task.service.PipelineFactory.takes_fast_path", return_value=False),
         patch("services.task.service.ResultHandler") as handler,
-        patch("services.task.service.run_liumd_shadow", AsyncMock()),
     ):
         handler.return_value.handle_result = AsyncMock(return_value=handled)
         return await service.create_task(
@@ -327,7 +327,7 @@ async def test_a_lost_session_before_the_rental_probe_keeps_the_stored_restricti
     async def never_passed(ctx):
         return rental_probe._NEVER_PASSED
 
-    monkeypatch.setattr(rental_probe, "_never_passed", never_passed)
+    monkeypatch.setattr(rental_probe, "_unproven_standing", never_passed)
     monkeypatch.setattr(rental_probe, "rental_of_this_node", lambda ctx: None)
     lost = _event("executor.validate.port", TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason)
     node = MagicMock(success=False, pipeline_id="p", default_extra={})

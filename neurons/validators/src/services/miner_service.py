@@ -79,15 +79,17 @@ from services.docker_service import (
     half_started_stop_retry,
     inflight_creates,
 )
-from services.executor_image_policy import ExpectedImageSnapshot
+from services.default_docker_image_digest_service import fetch_executor_image_digest
+from services.executor_image_policy import ExpectedImageSnapshot, normalize_sha256_digest
 from services.node_host import (
     NodeHostError,
     NonPublicAddressError,
     for_payload_miner,
     is_ip_literal,
-    public_host_connector,
-    public_host_sock,
+    node_session,
+    node_ssh_connect,
     resolve_node_host,
+    trusted_session,
 )
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService
 from services.efa_link_probe import measure_and_attach as measure_and_attach_efa
@@ -218,6 +220,17 @@ def _missing_executor_failure(
             FailedContainerErrorCodes.InvalidExecutorId,
         )
     return _ssh_key_not_accepted_text(msg.executors, default_extra), FailedContainerErrorCodes.InvalidExecutorId
+
+
+def _log_miner_bindings(msg: AcceptSSHKeyRequest, default_extra: dict) -> None:
+    """DAH-6740: log each executor's answer on whether our key was issued for its miner, to count before it is
+    enforced. unknown: an older executor or miner sent none; unrecognised (set by the model): any other value."""
+    bindings: dict[str, str] = {}
+    for executor in msg.executors:
+        # the first entry per uuid, as _first_entry_per_uuid keeps it for verification
+        bindings.setdefault(str(executor.uuid), executor.ssh_key_miner_binding or "unknown")
+    if bindings:
+        logger.info(_m("ssh_key_miner_binding", extra=get_extra_info({**default_extra, "bindings": bindings})))
 
 
 def _parse_miner_response(response_data: dict) -> AcceptSSHKeyRequest | FailedRequest | PodLogsResponse:
@@ -710,6 +723,7 @@ class MinerService:
         executor_id: str | None = None,
         first_pass: bool = False,
         job_timeout: float | None = None,
+        hold_rollout_resets: bool = False,
     ):
         """See _route_job_to_miner. A wave request that ends before the miner's list arrived
         (unreachable, refused, timed out) settles its miners_awaiting_wave_list entry too."""
@@ -723,6 +737,7 @@ class MinerService:
                 executor_id=executor_id,
                 first_pass=first_pass,
                 job_timeout=job_timeout,
+                hold_rollout_resets=hold_rollout_resets,
             )
             if executor_id is None:
                 await self.publish_gpu_set_changes(job)
@@ -741,6 +756,7 @@ class MinerService:
         executor_id: str | None = None,
         first_pass: bool = False,
         job_timeout: float | None = None,
+        hold_rollout_resets: bool = False,
     ):
         """Request job to miner over the miner's REST API.
 
@@ -751,6 +767,7 @@ class MinerService:
         TaskService.create_task, where it shrinks the probes. The cycle never sets it.
         job_timeout: the caller's own timeout around this call when shorter than JOB_TIME_OUT (an express recheck's
         deadline); the pod-left-on-old-GPUs rerun must finish inside it.
+        hold_rollout_resets (DAH-6951): set by the cycle's wave only; handed to TaskService.create_task.
         """
         logger.info(
             _m(
@@ -769,6 +786,7 @@ class MinerService:
             executor_id=executor_id,
             first_pass=first_pass,
             job_timeout=job_timeout,
+            hold_rollout_resets=hold_rollout_resets,
         )
 
     def _filter_task_results(
@@ -1379,6 +1397,9 @@ class MinerService:
             early = tally.add(job.get("results") or [])
             if not early or not job.get("miner_coldkey"):
                 return
+            if await self._rollout_window_may_open(tally):
+                # DAH-6951: held for the cycle end, which publishes these only if the rollout withhold lets them stand
+                return
             # recorded before the publish: a node hidden by a partial publish must be re-listable too
             tally.published_early.update(str(result.executor_info.uuid) for result in early)
             await self.publish_machine_specs(
@@ -1401,6 +1422,25 @@ class MinerService:
                 _m("Early publish of unreachable nodes failed", extra=get_extra_info({"error": str(exc)})),
                 exc_info=True,
             )
+
+    @staticmethod
+    async def _rollout_window_may_open(tally: RunningOutageTally) -> bool:
+        """DAH-6951: True when this cycle's end may open an executor rollout window, which withholds an unreachable
+        verdict: the registry digest moved since cycle start (a push mid-cycle). Nothing goes early then, as in a
+        cycle that starts inside a window. A seen push holds for the rest of the cycle. A registry that cannot be read
+        opens no window at the cycle end either (observe_executor_rollout keeps the window it had), so it holds
+        nothing. No rollout_digest (no window can open this cycle, RolloutWindow.a_new_window_may_open): no read."""
+        if tally.rollout_digest is None or tally.rollout_began:
+            return tally.rollout_began
+        # one read per cycle, shared by every miner answering
+        if tally.digest_read is None:
+            tally.digest_read = asyncio.ensure_future(fetch_executor_image_digest())
+        try:
+            digest = normalize_sha256_digest(await tally.digest_read)
+        except Exception:
+            digest = None
+        tally.rollout_began = digest is not None and digest != tally.rollout_digest
+        return tally.rollout_began
 
     async def publish_machine_specs(
         self,
@@ -1798,10 +1838,9 @@ class MinerService:
             return await self._handle_backup_container_req(executor_info, payload, pkey, docker_service)
 
     async def _handle_backup_container_req(self, executor_info: ExecutorSSHInfo, payload: BackupContainerRequest, pkey: SSHKey, docker_service: DockerService):
-        async with asyncssh.connect(
+        async with node_ssh_connect(
             host=executor_info.address,
             port=executor_info.ssh_port,
-            **await public_host_sock(executor_info.address, executor_info.ssh_port),
             username=executor_info.ssh_username,
             client_keys=[pkey],
             known_hosts=await _storage_known_hosts(docker_service, executor_info, payload),
@@ -1845,11 +1884,10 @@ class MinerService:
             logger.info(_m("Starting the backup job on the executor", extra=get_extra_info({"backup_log_id": payload.backup_log_id})))
             await run_job_with_secrets(
                 ssh_client, "backup", executor_payload.BACKUP_JOB, payload.auth_token, payload.backup_volume_info,
-                lambda secrets_file: [
+                [
                     "--api-url", settings.COMPUTE_REST_API_URL_EXTERNAL,
                     "--source-volume", payload.source_volume,
                     "--backup-path", payload.backup_path,
-                    "--secrets-file", secrets_file,
                     "--backup-log-id", payload.backup_log_id,
                     "--backup-volume-name", payload.backup_volume_info.name,
                     "--source-volume-path", payload.source_volume_path,
@@ -1865,10 +1903,9 @@ class MinerService:
             return await self._handle_restore_container_req(executor_info, payload, pkey, docker_service)
 
     async def _handle_restore_container_req(self, executor_info: ExecutorSSHInfo, payload: RestoreContainerRequest, pkey: SSHKey, docker_service: DockerService):
-        async with asyncssh.connect(
+        async with node_ssh_connect(
             host=executor_info.address,
             port=executor_info.ssh_port,
-            **await public_host_sock(executor_info.address, executor_info.ssh_port),
             username=executor_info.ssh_username,
             client_keys=[pkey],
             known_hosts=await _storage_known_hosts(docker_service, executor_info, payload),
@@ -1899,12 +1936,11 @@ class MinerService:
             logger.info(_m("Starting the restore job on the executor", extra=get_extra_info({"restore_log_id": payload.restore_log_id})))
             await run_job_with_secrets(
                 ssh_client, "restore", executor_payload.RESTORE_JOB, payload.auth_token, payload.backup_volume_info,
-                lambda secrets_file: [
+                [
                     "--api-url", settings.COMPUTE_REST_API_URL_EXTERNAL,
                     "--target-volume", payload.target_volume,
                     "--restore-path", payload.restore_path,
                     "--backup-source-path", payload.backup_source_path,
-                    "--secrets-file", secrets_file,
                     "--restore-log-id", payload.restore_log_id,
                     "--backup-volume-name", payload.backup_volume_info.name,
                     "--target-volume-path", payload.target_volume_path,
@@ -1920,10 +1956,9 @@ class MinerService:
         pkey: SSHKey,
         docker_service: DockerService,
     ) -> None:
-        async with asyncssh.connect(
+        async with node_ssh_connect(
             host=executor_info.address,
             port=executor_info.ssh_port,
-            **await public_host_sock(executor_info.address, executor_info.ssh_port),
             username=executor_info.ssh_username,
             client_keys=[pkey],
             known_hosts=await _storage_known_hosts(docker_service, executor_info, payload),
@@ -2085,8 +2120,7 @@ class MinerService:
             configured = (target.host, target.port) in settings.configured_miner_origins()
             if not configured and target.host and is_ip_literal(target.host):
                 await resolve_node_host(target.host, target.port)
-            connector = aiohttp.TCPConnector() if configured else public_host_connector()
-            async with aiohttp.ClientSession(connector=connector) as session:
+            async with trusted_session() if configured else node_session() as session:
                 async with session.request(
                     method=method,
                     url=url,
@@ -2256,6 +2290,7 @@ class MinerService:
         executor_id: str | None = None,
         first_pass: bool = False,
         job_timeout: float | None = None,
+        hold_rollout_resets: bool = False,
     ):
         """REST API version of request_job_to_miner."""
         # DAH-2667: what the RoCE probe subtracts from the cycle's own wait, so a job that already
@@ -2335,6 +2370,7 @@ class MinerService:
                         ),
                     ),
                 )
+                _log_miner_bindings(msg, default_extra)
                 if (
                     len(msg.executors) == 0
                     and not self._has_manual_rental_executors(payload, rented_data)
@@ -2374,6 +2410,7 @@ class MinerService:
                             executor_image_snapshot=executor_image_snapshot,
                             attestation_nonce=attestation_nonce,
                             first_pass=first_pass,
+                            hold_rollout_resets=hold_rollout_resets,
                             # DAH-5933 review: an express recheck's wait ends before JOB_TIME_OUT; the checks budget against it
                             deadline_monotonic=None if job_timeout is None else job_started_at + job_timeout,
                         ),

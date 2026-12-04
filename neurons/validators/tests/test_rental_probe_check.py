@@ -316,6 +316,8 @@ def make_probe_context(
     rented_now=None,
     first_pass: bool = False,
     port_check_deferred: bool = False,
+    rental_network_usable: bool = True,
+    update_pending: bool = False,
 ):
     docker = docker or FakeDocker()
     redis = redis or FakeRedis()
@@ -347,6 +349,8 @@ def make_probe_context(
         verified_port_pairs=list(port_pairs),
         rented_data=rented if rented is not None else rented_data(),
         port_check_deferred=port_check_deferred,
+        rental_network_usable=rental_network_usable,
+        recommended_image_update_pending=update_pending,
     )
     ctx = make_context(
         services=services,
@@ -618,6 +622,10 @@ async def test_a_failed_probe_clears_an_earlier_pass_stamp_and_records_the_faile
         (
             lambda redis: make_probe_context(redis=redis, port_check_deferred=True),
             "skipped: port check deferred for disk pressure",
+        ),
+        (
+            lambda redis: make_probe_context(redis=redis, update_pending=True),
+            "skipped: recommended image update pending on the node",
         ),
         (
             lambda redis: make_probe_context(redis=redis, rented_now=[None]),
@@ -1953,17 +1961,39 @@ async def test_a_filler_node_is_probed_beside_its_filler():
 
 
 @pytest.mark.asyncio
-async def test_a_cycle_whose_port_check_was_deferred_for_disk_pressure_rents_nothing():
-    """Regression (DAH-5244 review): the port check kept its memory instead of a container on a Docker root
-    whose sync stalls, and the probe then started one on the same root: its create waited in that sync and
-    failed the filler node at container_start."""
+@pytest.mark.parametrize(
+    ("state", "reason"),
+    [
+        # DAH-5244 review: the port check kept its memory instead of a container on a Docker root whose sync
+        # stalls; a probe create on the same root waited in that sync and failed the filler node at container_start
+        ({"port_check_deferred": True}, "port check deferred for disk pressure"),
+        # RentalNetworkCheck hid the node and the cycle runs on to scoring: the probe's create would be refused
+        ({"rental_network_usable": False}, "lium-rentals network not usable for a rental"),
+    ],
+)
+async def test_a_cycle_the_probe_create_cannot_use_rents_nothing(state, reason):
     fillers = rented_data(fillers=1)
-    ctx, docker, redis = make_probe_context(rented=fillers, rented_now=fillers, port_check_deferred=True)
+    ctx, docker, redis = make_probe_context(rented=fillers, rented_now=fillers, **state)
     with probe_settings(), renter_path():
         result = await RentalProbeCheck().run(ctx)
 
     assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
-    assert result.event.what_we_saw["reason"] == "port check deferred for disk pressure"
+    assert result.event.what_we_saw["reason"] == reason
+    assert docker.create_calls == [] and not redis.stamped()
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_score():
+    """Stand 2529-07 (lio#2529 at ee5c29e): the network skip took the unproven hold, zeroing the score that
+    RentalNetworkCheck keeps (it already hides the node) and adding a second hold."""
+    redis = FakeRedis(last_ok=None)
+    ctx, docker, _ = make_probe_context(redis=redis, rental_network_usable=False)
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+
+    assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
+    assert result.event.what_we_saw["reason"] == "lium-rentals network not usable for a rental"
+    assert not result.updates and result.extra_events == []
     assert docker.create_calls == [] and not redis.stamped()
 
 
@@ -2115,6 +2145,196 @@ async def test_a_node_the_validator_cannot_probe_keeps_its_stored_listing():
     assert result.updates == {"score": 0.0, "job_score": 0.0} and result.extra_events == []
     assert run_availability_errors(False, [result.event]) is None
     assert redis.standing_failure() is None and not redis.stamped() and docker.create_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_revoked_pass_hides_the_node_even_when_the_validator_cannot_probe():
+    """Review of lio#2515: the node's machine changed, so its last pass was revoked, and the validator has no
+    default renter image to probe the new machine. Unlike a node no probe ever passed on, this one was listed on
+    a pass that proves another machine: it is hidden until a probe of the machine it is now passes."""
+    redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
+    ctx, docker, _ = make_probe_context(redis=redis, images=())
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == Msg.NOT_YET_PROVEN.reason
+    assert result.updates == {"score": 0.0, "job_score": 0.0}
+    errors = run_availability_errors(False, [*result.extra_events, result.event])
+    assert [e["reason_code"] for e in errors] == ["VERIFICATION_FAILED"]
+    assert redis.standing_failure() is None and docker.create_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_revoked_pass_with_no_image_listed_for_the_gpu_does_not_hide_the_node_for_good(monkeypatch):
+    """Review of lio#2515: the backend answers that it lists no default renter image for this GPU and driver, so
+    no probe can ever run to end the revocation. Holding the node would hide it for good, with nothing the
+    provider can do: the probe check does not hold it, and the revocation stays for when an image is listed."""
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
+    redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx.services.backend.get_default_docker_image.return_value = []
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
+    assert result.event.what_we_saw["reason"] == "no default renter image for this GPU and driver"
+    assert result.extra_events == [] and docker.create_calls == []
+    assert redis.store[f"{module._REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}"] == module._PASS_REVOKED_VALUE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deferred, seconds_in, reason",
+    [(True, 0, "port check deferred for disk pressure"), (False, 650, "too little cycle time left")],
+)
+async def test_a_revoked_pass_with_no_image_listed_is_not_hidden_by_an_earlier_skip(
+    monkeypatch, deferred, seconds_in, reason
+):
+    """Review of lio#2515: the release of a revoked node with no image listed sat after the port-deferral and
+    too-little-time skips, which carried the revocation and hid the node on those cycles anyway."""
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
+    redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
+    ctx, docker, _ = make_probe_context(redis=redis, port_check_deferred=deferred)
+    ctx.services.backend.get_default_docker_image.return_value = []
+    ctx = ctx.model_copy(update={"started_at_monotonic": time.monotonic() - seconds_in})
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
+    assert result.event.what_we_saw["reason"] == reason
+    assert result.extra_events == [] and docker.create_calls == []
+    assert redis.store[f"{module._REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}"] == module._PASS_REVOKED_VALUE
+
+
+@pytest.mark.asyncio
+async def test_a_node_inside_its_recommended_image_update_window_is_not_probed():
+    """Review of lio#2591: UPDATE_PENDING passes a node still holding the previous image, which the probe would
+    start and judge; the probe skips that cycle and starts no container."""
+    ctx, docker, _ = make_probe_context(update_pending=True)
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
+    assert result.event.what_we_saw["reason"] == "recommended image update pending on the node"
+    assert docker.create_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_revoked_pass_on_a_driver_below_the_minimum_stays_held_with_no_image_listed(monkeypatch):
+    """No image runs below the minimum driver, but the provider can upgrade it: that empty list does not release."""
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
+    redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx.state.specs["gpu"]["driver"] = "550.163.01"
+    ctx.services.backend.get_default_docker_image.return_value = []
+    with probe_settings():
+        assert await module._held_unproven(ctx) is True
+        result = await RentalProbeCheck().run(ctx)
+    assert result.event.reason_code == Msg.NOT_YET_PROVEN.reason
+    assert "below the network minimum" in result.event.what_we_saw["no_verdict_this_cycle"]
+    assert docker.create_calls == []
+
+
+@pytest.mark.asyncio
+async def test_one_empty_image_answer_does_not_release_a_revoked_node(monkeypatch):
+    """Review of lio#2515: the backend also answers [] on its own failure, so a first [] (or one after an image was
+    listed) keeps the revoked node held until the empty answer has stood for the confirm window."""
+    monkeypatch.setattr(module, "_FIRST_EMPTY_ANSWER", {})
+    redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
+    ctx, _, _ = make_probe_context(redis=redis)
+    ctx.services.backend.get_default_docker_image.return_value = []
+    assert (await module._default_renter_image(ctx)).none_listed is False
+    assert await module.has_standing_failure(ctx) is True
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
+    assert (await module._default_renter_image(ctx)).none_listed is True
+
+
+@pytest.mark.asyncio
+async def test_an_empty_image_answer_for_a_driver_we_cannot_read_never_means_none_listed(monkeypatch):
+    """Review of lio#2515: the backend answers [] for a driver it cannot parse, and the node reports the driver."""
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=module._PASS_REVOKED_VALUE))
+    ctx.state.specs["gpu"]["driver"] = "not-a-driver"
+    ctx.services.backend.get_default_docker_image.return_value = []
+    assert (await module._default_renter_image(ctx)).none_listed is False
+
+
+@pytest.mark.asyncio
+async def test_a_revoke_after_a_pass_clears_the_proof():
+    """Review of lio#2515: the proof outlives the interval stamp, so a revocation that left it would change nothing."""
+    redis = FakeRedis(last_ok=time.time() - 7 * 3600)
+    ctx, _, _ = make_probe_context(redis=redis)
+    redis.store[f"rental_probe_proven:{EXECUTOR.uuid}"] = "1"
+    assert await module.revoke_rental_probe_pass(ctx, "machine changed") is True
+    assert f"rental_probe_proven:{EXECUTOR.uuid}" not in redis.store
+    assert await module._unproven_standing(ctx) is module._PASS_REVOKED
+    # review of lio#2515: no TTL on the mark, like the proof, so it cannot lapse
+    assert redis.expiries[f"{module._REDIS_LAST_OK_PREFIX}:{EXECUTOR.uuid}"] is None
+
+
+@pytest.mark.asyncio
+async def test_another_validator_that_remembers_the_pass_cannot_undo_a_revoke(monkeypatch):
+    """Review of lio#2515: a second validator on the same Redis (a dry run, or the old one during a deploy) still has
+    the pass in its _PROVEN_SEEN. Reading the node must not write the proof back over the revocation."""
+    redis = FakeRedis(last_ok=time.time() - 7 * 3600)
+    ctx, _, _ = make_probe_context(redis=redis)
+    redis.store[f"rental_probe_proven:{EXECUTOR.uuid}"] = "1"
+    assert await module.revoke_rental_probe_pass(ctx, "machine changed") is True
+    monkeypatch.setitem(module._PROVEN_SEEN, ctx.executor.uuid, True)  # what the other process last read
+    assert await module._unproven_standing(ctx) is module._PASS_REVOKED
+    assert f"rental_probe_proven:{EXECUTOR.uuid}" not in redis.store
+
+
+@pytest.mark.asyncio
+async def test_a_node_with_no_pass_has_nothing_to_revoke():
+    """Review of lio#2515: a revocation on a never-probed node would let the no-image branch list it unprobed."""
+    redis = FakeRedis(last_ok=None)
+    ctx, _, _ = make_probe_context(redis=redis)
+    module._PROVEN_SEEN.pop(ctx.executor.uuid, None)
+    assert await module.revoke_rental_probe_pass(ctx, "card refused") is False
+    assert f"{module._REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}" not in redis.store
+    assert await module._unproven_standing(ctx) is module._NEVER_PASSED
+
+
+@pytest.mark.asyncio
+async def test_a_node_below_the_minimum_driver_is_unproven_on_its_own_side_not_the_validators():
+    """Node 377b098c (29 Nov): driver 550 runs no default renter image, and the probe reported that as the
+    validator's side ("nothing to do on the node"). The minimum-driver rule decides first, as the node's side."""
+    redis = FakeRedis(last_ok=None)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx.state.specs["gpu"]["driver"] = "550.163.01"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.event.reason_code == Msg.NOT_YET_PROVEN.reason
+    assert result.event.what_we_saw["no_verdict_this_cycle"] == (
+        "skipped: NVIDIA driver 550.163.01 is below the network minimum 580.65.06"
+    )
+    ctx.services.backend.get_default_docker_image.assert_not_awaited()
+    assert redis.standing_failure() is None and not redis.stamped() and docker.create_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_node_below_the_minimum_driver_with_a_pass_on_record_is_skipped_unpenalised():
+    ctx, docker, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 7 * 3600))
+    ctx.state.specs["gpu"]["driver"] = "575.57.08"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True and result.event.reason_code == Msg.SKIPPED.reason
+    assert docker.create_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_node_below_the_minimum_driver_keeps_its_pass_after_the_interval_stamp_expires():
+    """The gate stops new passes on the node, so its standing must come from the lasting proof, not the stamp."""
+    redis = FakeRedis(last_ok=None)
+    ctx, _, _ = make_probe_context(redis=redis)
+    with probe_settings(), renter_path():
+        assert (await RentalProbeCheck().run(ctx)).event.reason_code == Msg.PROBE_OK.reason
+    redis.age_past_every_lifetime()
+    module._PROVEN_SEEN.clear()
+    assert f"rental_probe_ok:{EXECUTOR.uuid}" not in redis.store
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx.state.specs["gpu"]["driver"] = "575.57.08"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True and result.event.reason_code == Msg.SKIPPED.reason
+    assert docker.create_calls == []
 
 
 @pytest.mark.asyncio
@@ -2578,6 +2798,23 @@ async def test_the_unproven_hold_is_added_only_to_a_run_that_skipped_the_probe_o
     checks = [] if case == "no_probe_in_pipeline" else [RentalProbeCheck()]
     errors = None if case == "kept_stored" else []
     assert await module.with_the_unproven_hold(ctx, checks, events, errors) == errors
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_listed", [True, False])
+async def test_a_revoked_pass_gets_the_probe_time_and_keeps_its_hold_unless_no_image_is_listed(
+    image_listed, monkeypatch
+):
+    """Review of lio#2515: a revoked node deferred nothing and an early stop relisted it. It now counts as unproven
+    in both, except where no image is listed for its GPU and driver, which no probe can ever re-prove."""
+    monkeypatch.setattr(module, "_EMPTY_ANSWER_CONFIRM_SECONDS", 0)
+    redis = FakeRedis(last_ok=module._PASS_REVOKED_VALUE)
+    ctx, _, _ = make_probe_context(redis=redis)
+    if not image_listed:
+        ctx.services.backend.get_default_docker_image.return_value = []
+    assert await module.has_standing_failure(ctx) is image_listed
+    errors = await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), [])
+    assert [e["reason_code"] for e in errors] == (["VERIFICATION_FAILED"] if image_listed else [])
 
 
 

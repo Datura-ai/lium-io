@@ -26,16 +26,21 @@ SNAPSHOT_SECONDS = 2
 _SYNC_UNAVAILABLE_RC = 127
 
 # The devices under the docker root (the probe's writable layer) from init's mountinfo through sysfs: the
-# device itself (a partition, dm, md, nbd or loop), its dm/md slaves and a partition's disk, four levels deep.
-# `docker info` is bounded: on the hosts this reading is for, dockerd itself may be stuck in `sync_inodes_sb`.
+# device itself (a partition, dm, md, nbd or loop), its dm/md slaves, a partition's disk and the device holding a
+# loop's backing file (sysfs lists no slaves for a loop, so IO the host writes past the image would go unseen),
+# four levels deep. `docker info` is bounded: on the hosts this reading is for, dockerd itself may be stuck in
+# `sync_inodes_sb`.
 DOCKER_ROOT_DEVICES = (
     "r=$(timeout 5 /usr/bin/docker info -f '{{.DockerRootDir}}' 2>/dev/null); r=${r:-/var/lib/docker}; "
-    'm=$(awk -v r="$r" \'r==$5 || $5=="/" || index(r, $5 "/")==1 '
-    "{ if (length($5) >= n) { n=length($5); m=$3 } } END{print m}' /proc/1/mountinfo 2>/dev/null); "
-    'ds=; dv=; [ -n "$m" ] && ds=$(readlink -f /sys/dev/block/$m 2>/dev/null) && ds=${ds##*/}; '
+    # the device (major:minor) of the mount holding path $1
+    'mdev() { awk -v r="$1" \'r==$5 || $5=="/" || index(r, $5 "/")==1 '
+    "{ if (length($5) >= n) { n=length($5); m=$3 } } END{print m}' /proc/1/mountinfo 2>/dev/null; }; "
+    'm=$(mdev "$r"); ds=; dv=; [ -n "$m" ] && ds=$(readlink -f /sys/dev/block/$m 2>/dev/null) && ds=${ds##*/}; '
     "for i in 1 2 3 4; do n=; for d in $ds; do [ -e /sys/class/block/$d ] || continue; "
     f'echo "{DEVICE_MARKER} name=$d"; dv="$dv $d"; '
     '[ -e /sys/class/block/$d/partition ] && p=$(readlink -f /sys/class/block/$d) && p=${p%/*} && n="$n ${p##*/}"; '
+    'b=$(cat /sys/class/block/$d/loop/backing_file 2>/dev/null) && b=$(mdev "$b") && [ -n "$b" ] '
+    '&& b=$(readlink -f /sys/dev/block/$b 2>/dev/null) && n="$n ${b##*/}"; '
     'n="$n $(ls /sys/class/block/$d/slaves 2>/dev/null)"; done; ds=$n; done; '
 )
 

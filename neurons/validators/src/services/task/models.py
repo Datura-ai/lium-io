@@ -77,6 +77,7 @@ class JobResult(BaseModel):
     # force-spot by a penalty demotion; not a banned hotkey, pin or no-incentive rental. Gates spot-node pay.
     is_on_spot_pay_list: bool = False
     is_new_rentals_paused: bool = False
+    is_filler_low_output: bool = False  # the backend reports a problem on a filler entry: no unrented incentive
     is_in_maintenance: bool = False  # inside a running provider maintenance window: no incentive, rented or not
     is_provider_banned: bool = False
     # the miner hotkey is in settings.SCORING_EXCLUDED_HOTKEYS (or, while unrented, in
@@ -144,6 +145,9 @@ class JobResult(BaseModel):
     # DAH-4658: the node's last scored result, standing in for a scrape the renter's GPU reset hid the cards
     # from; scored like the cycle it came from, never published
     carried_for_renter_gpu_reset: bool = Field(default=False, exclude=True)
+    # DAH-7118: the node's last pass, credited for a cycle the rental-change rule withholds
+    # (carry_rental_change_passes); never published, never kept as a pass, does not keep the miner active alone
+    carried_for_rental_change: bool = Field(default=False, exclude=True)
     # DAH-5718: the validator's own SSH session died in the port check; no verdict this cycle (withheld at cycle end),
     # only the findings of the checks that finished are published
     session_lost_in_port_check: bool = Field(default=False, exclude=True)

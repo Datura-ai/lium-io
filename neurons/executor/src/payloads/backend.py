@@ -34,3 +34,5 @@ class ContainerUtilizationPayload(SignaturePayload):
     """Payload for container hardware utilization endpoint with signature verification"""
     gpu_uuids: list[str]
     timestamp: int
+    # signed over container_name, gpu_uuids and timestamp; `signature` is only for executors before DAH-7442
+    container_signature: str | None = None

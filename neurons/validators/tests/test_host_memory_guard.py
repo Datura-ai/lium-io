@@ -700,6 +700,42 @@ def test_system_slice_covers_the_full_claims_of_its_other_children_and_leaves_th
     assert _read(root / "system.slice/other.scope/memory.min") == other
 
 
+# two claims whose sum passes 64 bits (each 2^62), and two that each fit 18 digits but add up past 10^18
+HUGE_CLAIMS = pytest.mark.parametrize("claim", [1 << 62, 6 * 10**17])
+
+
+@HUGE_CLAIMS
+def test_huge_sibling_claims_make_system_slice_infinity_not_a_wrapped_total(tmp_path, claim):
+    run = _run_memory_min(tmp_path, "/system.slice/docker-abc.scope")
+    root, state = tmp_path / "cg", tmp_path / "sd"
+    for name in ("a.scope", "b.scope"):
+        (root / "system.slice" / name).mkdir(parents=True)
+        (root / "system.slice" / name / "memory.min").write_text(f"{claim}\n")
+    (state / "system.slice").write_text("0\n")
+
+    out = parse_guard_output(run())
+
+    assert out["failed"] == []
+    assert _read(state / "system.slice") == "infinity"
+    assert [
+        _read(root / "system.slice" / name / "memory.min") for name in ("a.scope", "b.scope")
+    ] == [claim] * 2
+
+
+@HUGE_CLAIMS
+def test_huge_child_claims_make_a_written_parent_max_not_a_wrapped_total(tmp_path, claim):
+    run = _run_memory_min(tmp_path, "/tenant/executor", systemd=False)
+    root = tmp_path / "cg"
+    for name in ("a", "b"):
+        (root / "tenant" / name).mkdir(parents=True)
+        (root / "tenant" / name / "memory.min").write_text(f"{claim}\n")
+
+    out = parse_guard_output(run())
+
+    assert _read(root / "tenant/memory.min") == "max"
+    assert not any("overcommitted" in line for line in out["failed"])
+
+
 def test_a_unit_raised_by_systemd_covers_its_children_in_full(tmp_path):
     """set-property writes the unit's cgroup at once; a child under the unit's cgroup keeps its claim, and the
     written cgroup holding the executor covers it."""

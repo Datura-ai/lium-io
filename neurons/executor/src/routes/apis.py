@@ -307,11 +307,11 @@ def _owner_set_signed(payload: UploadSShKeyPayload, own_hotkey: str) -> bool:
         return False
 
 
-def _check_miner_binding(payload: UploadSShKeyPayload) -> None:
+def _check_miner_binding(payload: UploadSShKeyPayload) -> str:
     """Check the validator issued this key for this executor's own miner hotkey or the pool's.
 
-    Logs `ssh_key_miner_binding` with miner_binding = legacy (no miner-bound signature),
-    bad_signature or mismatch, and refuses the upload only with REQUIRE_MINER_BOUND_SSH_KEY.
+    Returns the result: bound, owner_set, or legacy (no miner-bound signature), bad_signature or mismatch. Logs
+    `ssh_key_miner_binding` for the last three, and refuses the upload only with REQUIRE_MINER_BOUND_SSH_KEY.
     """
     own_hotkey = settings.MINER_HOTKEY_SS58_ADDRESS
     if not payload.miner_hotkey or not payload.validator_miner_signature:
@@ -327,9 +327,9 @@ def _check_miner_binding(payload: UploadSShKeyPayload) -> None:
         elif payload.miner_hotkey not in _accepted_miner_hotkeys():
             miner_binding = "mismatch"
         else:
-            return
+            return "bound"
     if _owner_set_signed(payload, own_hotkey):
-        return
+        return "owner_set"
     enforced = settings.REQUIRE_MINER_BOUND_SSH_KEY
     logger.warning(
         _m(
@@ -344,6 +344,7 @@ def _check_miner_binding(payload: UploadSShKeyPayload) -> None:
     )
     if enforced:
         raise HTTPException(status_code=403, detail="SSH key was not issued for this miner")
+    return miner_binding
 
 
 @apis_router.post("/upload_ssh_key")
@@ -357,11 +358,12 @@ async def upload_ssh_key(
     # request); removals never carry a nonce.
     _validate_validator_signature(payload, require_nonce=settings.REQUIRE_ATTESTATION_NONCE)
     logger.info("upload_ssh_key validator signature validated")
-    _check_miner_binding(payload)
+    miner_binding = _check_miner_binding(payload)
     logger.info("upload_ssh_key service call started")
     response = await miner_service.upload_ssh_key(payload)
     logger.info("upload_ssh_key service call completed")
-    return response
+    # DAH-6740: the validator counts these before the check is enforced
+    return {**response, "ssh_key_miner_binding": miner_binding}
 
 
 @apis_router.post("/remove_ssh_key")
