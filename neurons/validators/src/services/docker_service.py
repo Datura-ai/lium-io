@@ -7995,9 +7995,10 @@ class DockerService:
         )
         started = time.monotonic()
         try:
-            # Bounded like the nvidia-smi query it carries (a hung driver must not stall the rent);
-            # asyncio.TimeoutError lands in the except below → None → the per-command path.
-            result = await _run_closing_channel_on_timeout(ssh_client, command, _PRERUN_HOST_PROBE_TIMEOUT_SECONDS)
+            # Bounded like the nvidia-smi query it carries (a hung driver must not stall the rent).
+            # The host ends a slow listing itself, so sshd frees the only session (MaxSessions=1)
+            # and the probe falls back to the per-command path instead of failing the create.
+            result = await _run_with_host_timeout(ssh_client, command, _PRERUN_HOST_PROBE_TIMEOUT_SECONDS)
             probe = parse_prerun_host_probe(result.stdout or "", with_power=with_power, with_label=with_label)
         except (asyncio.CancelledError, SshSessionMayStillBeTakenError):
             # a channel that may still hold the host's only session stops the create
