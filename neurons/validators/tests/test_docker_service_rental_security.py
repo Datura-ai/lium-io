@@ -98,6 +98,10 @@ class RecordingRentalDockerClient:
         self.removed_volumes = []
         self.removed_untagged_images = []
         self.run_container_error = None
+        self.image_volumes: tuple[str, ...] = ()
+
+    async def image_volume_targets(self, *, image: str) -> tuple[str, ...]:
+        return self.image_volumes
 
     async def login(self, *, username: str, password: str, image: str) -> None:
         self.login_calls.append({"username": username, "password": password, "image": image})
@@ -484,6 +488,31 @@ async def test_create_container_mounts_a_new_volume_at_a_bare_template_path(
     run_spec = docker_service.rental_docker_client_factory.client.run_specs[0]
     assert [(v.source, v.target) for v in run_spec.volumes] == [(f"volume_{payload.pod_id}", "/workspace")]
     assert result.local_volume_path == "/workspace"
+
+
+@pytest.mark.asyncio
+async def test_create_container_caps_a_volume_the_image_declares_inside_the_pod_allowance(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+):
+    # ticket-1463: an image `VOLUME ["/lium-fill"]` was an anonymous host volume with no size beside a capped pod
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    monkeypatch.setattr(docker_service, "create_local_volume", AsyncMock(return_value="vloopback:v2"))
+    docker_service.rental_docker_client_factory.client.image_volumes = ("/lium-fill", "/workspace")
+
+    await docker_service.create_container(
+        payload=_base_create_payload(),
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    run_spec = docker_service.rental_docker_client_factory.client.run_specs[0]
+    assert [(v.target, v.driver_opts["size"]) for v in run_spec.driver_volumes] == [("/lium-fill", "11g")]
+    assert run_spec.storage_limit_gb == 11  # the writable layer and /lium-fill split the 22 GiB allowance
 
 
 @pytest.mark.asyncio

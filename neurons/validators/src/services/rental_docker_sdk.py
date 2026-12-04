@@ -650,6 +650,16 @@ class RentalDockerSdkClient:
             ) from exc
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
 
+    async def image_volume_targets(self, *, image: str) -> tuple[str, ...]:
+        """The local image's declared VOLUME paths (Config.Volumes), each an anonymous volume at create."""
+        try:
+            image_attrs = await _in_docker_thread(self._api_client.inspect_image, image)
+        except Exception as exc:
+            raise RentalDockerOperationError(
+                _wrap_error_message("Docker SDK inspect image failed", exc)
+            ) from exc
+        return tuple((image_attrs.get("Config") or {}).get("Volumes") or ())
+
     async def local_image_is_current(
         self, *, image: str, auth_config: dict[str, str] | None = None
     ) -> bool:

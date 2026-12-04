@@ -5158,18 +5158,14 @@ class DockerService:
         image_command_fallback: tuple[str, ...] = (),
         docker_data_volume_driver: str | None = None,
         restart_policy: str | None = "unless-stopped",
+        image_volume_targets: tuple[str, ...] = (),
     ) -> ContainerRunSpec:
         # A sysbox pod's inner dockerd writes /var/lib/docker; without a mount there it lands in an
-        # uncapped host volume (the image's VOLUME, or sysbox's own) that can fill the host disk. It
-        # takes half the pod's storage allowance, the writable layer the rest, so the two together
-        # stay inside it; halves are fractional GiB so a 1 GiB allowance still caps both (0.5g each,
-        # an integer split floored DinD to 0 and dropped the mount). The sparse file is held under
-        # the ext4 16 TiB file limit. A template whose
-        # workspace is /var/lib/docker already caps inner Docker (and a second mount there is a
-        # duplicate mount point Docker refuses at create).
-        docker_data_volume_gb = (
-            min(effective_storage_limit_gb / 2, _FRESH_SIZING_MAX_VOLUME_GB)
-            if payload.is_sysbox
+        # uncapped host volume (the image's VOLUME, or sysbox's own) that can fill the host disk. A
+        # template whose workspace is /var/lib/docker already caps inner Docker (and a second mount
+        # there is a duplicate mount point Docker refuses at create).
+        dind_mount = bool(
+            payload.is_sysbox
             and effective_storage_limit_gb
             and docker_data_volume_driver
             # an encrypted workspace sits at the cipher mount, so /var/lib/docker is still free
@@ -5177,7 +5173,6 @@ class DockerService:
                 encrypted_local_volume
                 or posixpath.normpath(local_volume_path) != _DEFAULT_DOCKER_ROOT_DIR
             )
-            else 0
         )
         memory_gb = self._rental_memory_gb(payload.memory_gb, host_ram_kib, gpu_share)
         # Swap off and the renter-first OOM score need a memory limit to hang on (Docker refuses
@@ -5216,6 +5211,31 @@ class DockerService:
         if quote_socket:
             volumes.append(quote_socket_pod_mount())
 
+        # Every other image-declared VOLUME path would become an anonymous host volume with no size, outside
+        # --storage-opt: a renter could write past the pod's allowance and fill the host disk. Each such path,
+        # and sysbox's /var/lib/docker, gets a capped sparse loopback volume. Together they take half the
+        # allowance in equal whole-MiB shares (each under the ext4 16 TiB file limit), the writable layer the
+        # rest, so no number of declared paths multiplies the allowance.
+        side_targets = [_DEFAULT_DOCKER_ROOT_DIR] if dind_mount else []
+        taken = {posixpath.normpath(volume.target) for volume in volumes} | set(side_targets)
+        image_side_targets = sorted({posixpath.normpath(target) for target in image_volume_targets} - taken)
+        side_targets += image_side_targets if effective_storage_limit_gb else []
+        side_volume_gb = (
+            min(
+                math.floor(effective_storage_limit_gb * 1024 / 2 / len(side_targets)) / 1024,
+                _FRESH_SIZING_MAX_VOLUME_GB,
+            )
+            if side_targets and docker_data_volume_driver
+            else 0
+        )
+        if image_side_targets and effective_storage_limit_gb and not side_volume_gb:
+            # no loopback driver (or no whole MiB left per path): never fall back to an uncapped volume
+            raise RuntimeError(
+                "The image declares VOLUME paths this node cannot size-cap ("
+                + ", ".join(image_side_targets)
+                + "); remove those VOLUME lines from the image or keep data under the pod's volume path"
+            )
+
         device_mounts = [DeviceMount(path_on_host="/dev/net/tun", path_in_container="/dev/net/tun")]
         if encrypted_local_volume:
             device_mounts.append(DeviceMount(path_on_host="/dev/fuse", path_in_container="/dev/fuse"))
@@ -5232,16 +5252,13 @@ class DockerService:
             environment=environment,
             ports=_published_ports(port_maps, cluster_udp_ports),
             volumes=tuple(volumes),
-            driver_volumes=(
-                (
-                    DriverVolumeMount(
-                        target=_DEFAULT_DOCKER_ROOT_DIR,
-                        driver=docker_data_volume_driver,
-                        driver_opts={"size": docker_size(docker_data_volume_gb), "sparse": "true"},
-                    ),
+            driver_volumes=tuple(
+                DriverVolumeMount(
+                    target=target,
+                    driver=docker_data_volume_driver,
+                    driver_opts={"size": docker_size(side_volume_gb), "sparse": "true"},
                 )
-                if docker_data_volume_gb
-                else ()
+                for target in (side_targets if side_volume_gb else ())
             ),
             restart_policy=restart_policy,
             runtime="sysbox-runc" if payload.is_sysbox else None,
@@ -5258,8 +5275,8 @@ class DockerService:
             memory_swap_gb=memory_gb if swap_off else None,
             oom_score_adj=settings.RENTAL_CONTAINER_OOM_SCORE_ADJ if swap_off else None,
             storage_limit_gb=(
-                effective_storage_limit_gb - docker_data_volume_gb
-                if docker_data_volume_gb
+                effective_storage_limit_gb - side_volume_gb * len(side_targets)
+                if side_volume_gb
                 else effective_storage_limit_gb
             ),
             pids_limit=self._rental_pids_limit(cpu_count, host_pid_max),
@@ -12883,6 +12900,11 @@ class DockerService:
                                 extra=get_extra_info(default_extra),
                             )
                         )
+                image_volume_targets: tuple[str, ...] = ()
+                if effective_storage_limit_gb:
+                    # read fail-closed: an unread VOLUME would be created uncapped beside the capped pod
+                    current_step = "image_volumes"
+                    image_volume_targets = await docker_client.image_volume_targets(image=payload.docker_image)
                 if local_volume and not created_local_volume:
                     # restart/edit reuses the workspace volume: checked for every pod before the run spec binds its name
                     current_step = "docker_data_volume_driver"
@@ -12891,7 +12913,7 @@ class DockerService:
                     except WorkspaceVolumeMissingError:
                         current_step = WORKSPACE_VOLUME_MISSING_STEP
                         raise
-                    if payload.is_sysbox and effective_storage_limit_gb:
+                    if (payload.is_sysbox or image_volume_targets) and effective_storage_limit_gb:
                         # inner Docker goes on the same loopback plugin, read from the volume itself
                         if reused_driver and _is_vloopback_driver(reused_driver):
                             local_volume_driver = reused_driver
@@ -12924,6 +12946,7 @@ class DockerService:
                     quote_socket=quote_socket,
                     image_command_fallback=image_command_fallback,
                     docker_data_volume_driver=local_volume_driver,
+                    image_volume_targets=image_volume_targets,
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
