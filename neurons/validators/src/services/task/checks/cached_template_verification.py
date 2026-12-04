@@ -83,22 +83,24 @@ _PULL_ERROR_NEXT_STEPS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 
-def _repo_digest(stdout: str | None, repo: str) -> str | None:
-    """Bare sha256 of the RepoDigests entry matching ``repo`` ("repo@sha256:…"), or None.
+def _repo_digests(stdout: str | None, repo: str) -> tuple[str, ...]:
+    """Bare sha256 of every RepoDigests entry matching ``repo`` ("repo@sha256:…").
 
-    Strict fail-open: empty/invalid JSON, or no entry whose repo equals ``repo``, returns
-    None. Matching by repo (not ``[0]``) avoids a false match when the image carries several
-    RepoDigests from different repos.
+    Strict fail-open: empty/invalid JSON, or no entry whose repo equals ``repo``, returns ().
+    Matching by repo avoids a false match against RepoDigests from other repos. One image can
+    carry several entries for the same repo (two tags whose manifests differ but share this
+    platform's image), listed sorted, so the expected digest is not always the first.
     """
     try:
         entries = json.loads((stdout or "").strip() or "null") or []
     except Exception:
-        return None
-    for entry in entries:
-        name, _, sha = str(entry).partition("@")
-        if name == repo and sha:
-            return sha
-    return None
+        return ()
+    return tuple(sha for name, _, sha in (str(entry).partition("@") for entry in entries) if name == repo and sha)
+
+
+def _local_digest(digests: tuple[str, ...], expected: str | None) -> str | None:
+    """The local digest to judge against ``expected``: it when any entry equals it, else the first."""
+    return expected if expected and expected in digests else (digests[0] if digests else None)
 
 
 @dataclass(frozen=True)
@@ -527,8 +529,9 @@ class CachedTemplateVerificationCheck:
             except Exception:
                 pass  # the first miss stands
             cached = inspect.exit_status == 0
-        # Local RepoDigest for THIS repo (strict fail-open: any parse/lookup miss → None).
-        local_digest = _repo_digest(getattr(inspect, "stdout", None), docker_image) if cached else None
+        # Local RepoDigests for THIS repo (strict fail-open: any parse/lookup miss → none).
+        local_digests = _repo_digests(getattr(inspect, "stdout", None), docker_image) if cached else ()
+        local_digest = _local_digest(local_digests, backend_digest)
 
         digest_match: bool | None = None
         if cached and backend_digest and local_digest:
@@ -548,6 +551,7 @@ class CachedTemplateVerificationCheck:
                     unconfirmed_digest, digest_match = backend_digest, None
             elif live_digest != backend_digest:
                 snapshot_digest, backend_digest = backend_digest, live_digest
+                local_digest = _local_digest(local_digests, backend_digest)
                 digest_match = local_digest == backend_digest
 
         # One CheckResult event: surface the most specific signal; recommended_image_cached is still
@@ -593,10 +597,16 @@ class CachedTemplateVerificationCheck:
                 live_digest = await fetch_docker_hub_digest(image_ref)
                 if live_digest and live_digest != backend_digest:
                     snapshot_digest, backend_digest = snapshot_digest or backend_digest, live_digest
+                    local_digest = _local_digest(local_digests, backend_digest)
                     digest_match = local_digest == backend_digest if local_digest else None
                     template = _verdict(cached, digest_match, backend_digest)
                     should_fail = template in (Msg.NOT_CACHED, Msg.DIGEST_MISMATCH)
-                    what.update(backend_digest=backend_digest, digest_match=digest_match, snapshot_digest=snapshot_digest)
+                    what.update(
+                        backend_digest=backend_digest,
+                        digest_match=digest_match,
+                        snapshot_digest=snapshot_digest,
+                        local_digest=local_digest,
+                    )
             if should_fail and _pull_completed(prefetch_state, image_ref, backend_digest):
                 # The pull can finish between the inspect above and this read: judge what the node holds now.
                 try:
@@ -606,7 +616,8 @@ class CachedTemplateVerificationCheck:
                 if fresh is not None and fresh.exit_status == 0:
                     what["inspect_before_pull"] = {"cached": cached, "local_digest": local_digest}
                     cached = True
-                    local_digest = _repo_digest(getattr(fresh, "stdout", None), docker_image)
+                    local_digests = _repo_digests(getattr(fresh, "stdout", None), docker_image)
+                    local_digest = _local_digest(local_digests, backend_digest)
                     digest_match = (
                         local_digest == backend_digest if backend_digest and local_digest else None
                     )
