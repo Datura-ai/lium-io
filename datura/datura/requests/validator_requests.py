@@ -125,13 +125,16 @@ class LocalVerifyWireModel(pydantic.BaseModel):
 
 
 class DeviceChallenge(LocalVerifyWireModel):
-    """One card's own challenge for the all-cards work-proof: a run pinned to `index`
-    (`CUDA_VISIBLE_DEVICES`) with a cipher text sealed for that card alone (seeds may repeat, as
+    """One card's own challenge for the all-cards work-proof: a run pinned to `uuid` (or `index`
+    when the host names none) with a cipher text sealed for that card alone (seeds may repeat, as
     on the SSH path). The validator derives the cipher text per device (domain-separated from the
     intent's nonce), so the output of one real run unseals for one card only — a host with fewer
     cards than it claims cannot answer for all of them with a single computation."""
 
     index: int = pydantic.Field(ge=0)
+    uuid: str | None = None
+    dim_n: int = pydantic.Field(default=0, ge=0)
+    dim_k: int = pydantic.Field(default=0, ge=0)
     seed: int
     cipher_text: str = pydantic.Field(min_length=1, max_length=4096)
 
@@ -146,6 +149,8 @@ class MatmulStep(LocalVerifyWireModel):
     # The all-cards work-proof: one pinned run per card, each with its own challenge; None = one
     # unpinned run with the challenge above.
     devices: list[DeviceChallenge] | None = pydantic.Field(default=None, max_length=LOCAL_VERIFY_MAX_DEVICES)
+    # With devices, also run the unpinned challenge above; false asks for the cards only.
+    primary: bool = True
 
     @pydantic.model_validator(mode="after")
     def _one_challenge_per_card(self) -> "MatmulStep":
