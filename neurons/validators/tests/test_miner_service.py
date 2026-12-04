@@ -632,3 +632,13 @@ def test_each_executors_binding_answer_is_logged_and_an_older_or_odd_one_never_f
     # a miner with no executors in the answer logs nothing
     miner_service_module._log_miner_bindings(AcceptSSHKeyRequest(executors=[]), {})
     assert logger.info.call_count == 1
+
+
+def test_storage_repository_spec_passes_a_non_aws_endpoint_only_when_sent():
+    from payload_models.payloads import ExternalVolumeInfo
+
+    aws = ExternalVolumeInfo(name="b", plugin="s3", iam_user_access_key="a", iam_user_secret_key="s")
+    assert "endpoint" not in miner_service_module._storage_repository_spec(aws, None)
+    other = aws.model_copy(update={"endpoint": "s3.example.com", "region": "decentralized"})
+    spec = miner_service_module._storage_repository_spec(other, None)
+    assert (spec["endpoint"], spec["region"]) == ("s3.example.com", "decentralized")
