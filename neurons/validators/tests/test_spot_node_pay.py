@@ -1621,7 +1621,7 @@ def test_the_spot_line_names_the_pay_factor_the_pool_multiplier_uses() -> None:
 
 
 # ── FLEX node pay (DAH-7649) ─────────────────────────────────────────────────
-# A node with tier "flex" in executor_configs is paid the midpoint of its secure pay and its spot rate once FLEX_NODE_PAY_ENABLED is on.
+# A node with tier "flex" in executor_configs is paid the midpoint of its secure pay and its spot rate.
 
 FLEX_RENTAL_FACTOR = 0.75
 _FLEX_CONFIG: dict = {"executor_configs": {_EXECUTOR_ID: {"tier": "flex"}}}
@@ -1630,11 +1630,6 @@ def _flex(uuid: str = "flex-1", **overrides) -> JobResult:
     # a node on all three tier lists, with the pay flags the current settings resolve for it
     pay_flags: dict = rental_pay_flags(_spot_reply(**_ON_ALL_TIER_LISTS), _EXECUTOR_ID)
     return _node(uuid, **{**pay_flags, "filler_revenue_usd_per_hour": AMPLE_FILLER_EARNINGS, **overrides})
-
-
-@pytest.fixture
-def flex_pay_on(monkeypatch):
-    monkeypatch.setattr(settings, "FLEX_NODE_PAY_ENABLED", True)
 
 
 async def _run_with_gpu_totals(results: list[JobResult], config: IncentiveConfig) -> None:
@@ -1650,21 +1645,17 @@ async def _run_with_gpu_totals(results: list[JobResult], config: IncentiveConfig
 
 
 @pytest.mark.parametrize(
-    "lists, pay_enabled, algorithm, expected_flags",
+    "lists, algorithm, expected_flags",
     [
-        (_ON_ALL_TIER_LISTS, False, "rental_price", (True, True, False)),
-        (_ON_ALL_TIER_LISTS, True, "rental_price", (False, False, True)),
-        ({**_FLEX_CONFIG, "spot_executor_ids": []}, True, "rental_price", (False, False, True)),
-        ({"provider_spot_executor_ids": [_EXECUTOR_ID]}, True, "rental_price", (True, True, False)),
-        ({**_ON_ALL_TIER_LISTS, "executor_configs": {_EXECUTOR_ID: {"tier": "spot"}}}, True, "rental_price", (True, True, False)),
-        (_ON_ALL_TIER_LISTS, True, "default", (True, True, False)),
+        (_ON_ALL_TIER_LISTS, "rental_price", (False, False, True)),
+        ({**_FLEX_CONFIG, "spot_executor_ids": []}, "rental_price", (False, False, True)),
+        ({"provider_spot_executor_ids": [_EXECUTOR_ID]}, "rental_price", (True, True, False)),
+        ({**_ON_ALL_TIER_LISTS, "executor_configs": {_EXECUTOR_ID: {"tier": "spot"}}}, "rental_price", (True, True, False)),
+        (_ON_ALL_TIER_LISTS, "default", (True, True, False)),
     ],
-    ids=["pay-off", "pay-on", "off-the-spot-lists", "older-backend", "spot-tier", "other-algorithm"],
+    ids=["flex-tier", "off-the-spot-lists", "older-backend", "spot-tier", "other-algorithm"],
 )  # fmt: skip
-def test_the_tier_lists_the_flex_setting_and_the_algorithm_resolve_the_pay_flags(
-    monkeypatch, lists, pay_enabled, algorithm, expected_flags
-):
-    monkeypatch.setattr(settings, "FLEX_NODE_PAY_ENABLED", pay_enabled)
+def test_the_tier_lists_and_the_algorithm_resolve_the_pay_flags(monkeypatch, lists, algorithm, expected_flags):
     monkeypatch.setattr(settings.incentive, "algorithm", algorithm)
 
     pay_flags = rental_pay_flags(_spot_reply(**lists), _EXECUTOR_ID)
@@ -1692,7 +1683,7 @@ def test_executor_configs_drop_only_what_the_validator_cannot_read(fields, expec
 
 @pytest.mark.asyncio
 async def test_a_paid_flex_node_stays_spot_in_the_published_spec_and_reads_the_average_as_a_secure_node(
-    context_factory, flex_pay_on
+    context_factory
 ):
     thin_sample = {"filler_revenue_by_gpu_config": [{**_GOOD_ENTRY, "gpu_hours": 23.9}]}
 
@@ -1700,21 +1691,6 @@ async def test_a_paid_flex_node_stays_spot_in_the_published_spec_and_reads_the_a
 
     assert (result.is_flex, result.is_spot, result.spec["is_spot"]) == (True, False, True)
     assert (result.filler_revenue_per_gpu_hour, result.filler_revenue_per_gpu_hour_at_spot_sample) == (None, 2.0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("is_rented", [False, True], ids=["idle", "rented"])
-async def test_with_flex_pay_off_a_flex_tier_node_is_paid_as_the_spot_node_it_is(is_rented):
-    listed = _flex(is_rented=is_rented, filler_revenue_per_gpu_hour=2.0)
-    spot = _spot(is_rented=is_rented, filler_revenue_per_gpu_hour=2.0)
-
-    await _run([listed, _node("secure-1")])
-    await _run([spot, _node("secure-1")])
-
-    assert listed.is_flex is False
-    assert listed.incentive == spot.incentive
-    assert listed.incentive_formula_inputs == spot.incentive_formula_inputs
-    assert (listed.incentive > 0) is not is_rented
 
 
 # cap 16 holds the FLEX node and its secure twin, cap 8 dilutes both to half; S = HOURLY_RATE
@@ -1737,7 +1713,7 @@ _FLEX_IDLE_CASES: dict[str, tuple] = {
     ids=_FLEX_IDLE_CASES.keys(),
 )
 async def test_an_idle_flex_node_is_paid_the_midpoint_of_its_secure_twin_and_its_spot_twin_before_the_spot_pools(
-    flex_pay_on, cap, secure_sample_average, spot_sample_average, has_filler, secure_rate, spot_rate
+    cap, secure_sample_average, spot_sample_average, has_filler, secure_rate, spot_rate
 ):
     flex = _flex(
         filler_revenue_per_gpu_hour=secure_sample_average,
@@ -1771,7 +1747,7 @@ async def test_an_idle_flex_node_is_paid_the_midpoint_of_its_secure_twin_and_its
 
 
 @pytest.mark.asyncio
-async def test_an_idle_flex_node_is_outside_the_spot_filler_earnings_pool_and_shrinks_with_the_clamped_share(flex_pay_on):
+async def test_an_idle_flex_node_is_outside_the_spot_filler_earnings_pool_and_shrinks_with_the_clamped_share():
     # the model's fillers earn too little for the spot twin's rate; the buckets take the whole burn emission
     flex = _flex(filler_revenue_per_gpu_hour_at_spot_sample=7.0, filler_revenue_usd_per_hour=8.0)
     spot = _spot(filler_revenue_per_gpu_hour=7.0, filler_revenue_usd_per_hour=8.0)
@@ -1789,7 +1765,7 @@ async def test_an_idle_flex_node_is_outside_the_spot_filler_earnings_pool_and_sh
 @pytest.mark.asyncio
 @pytest.mark.parametrize("spot_rental_enabled", [False, True], ids=["spot-rental-off", "spot-rental-on"])
 async def test_a_rented_flex_node_earns_the_midpoint_of_a_rented_secure_node_and_the_spot_rental_factor(
-    flex_pay_on, monkeypatch, spot_rental_enabled
+    monkeypatch, spot_rental_enabled
 ):
     monkeypatch.setattr(settings, "ENABLE_SPOT_RENTAL_INCENTIVE", spot_rental_enabled)
     spot, flex, secure = _spot(is_rented=True), _flex(is_rented=True), _node("secure-1", is_rented=True)
@@ -1803,7 +1779,7 @@ async def test_a_rented_flex_node_earns_the_midpoint_of_a_rented_secure_node_and
 
 
 @pytest.mark.asyncio
-async def test_a_partly_rented_split_flex_node_earns_the_midpoint_in_both_pools_and_no_floor(flex_pay_on):
+async def test_a_partly_rented_split_flex_node_earns_the_midpoint_in_both_pools_and_no_floor():
     # 4 of 8 GPUs rented in 1-GPU splits; the average at the secure sample is above the rate of the free GPUs
     split: dict = {"is_rented": True, "rented_gpu_count": 4, "supports_gpu_splitting": True, "gpu_splitting_min_count": 1}
     flex = _flex(**split, filler_revenue_per_gpu_hour=80.0, filler_revenue_per_gpu_hour_at_spot_sample=2.0)
@@ -1818,7 +1794,7 @@ async def test_a_partly_rented_split_flex_node_earns_the_midpoint_in_both_pools_
 
 
 @pytest.mark.asyncio
-async def test_a_split_flex_node_moved_out_of_an_over_cap_bucket_takes_its_secure_half_with_it(flex_pay_on):
+async def test_a_split_flex_node_moved_out_of_an_over_cap_bucket_takes_its_secure_half_with_it():
     mover = _flex(supports_gpu_splitting=True, gpu_splitting_min_count=1, filler_revenue_per_gpu_hour_at_spot_sample=2.0)
     # two stayers keep the bucket it leaves over its cap, so the two buckets weigh its rate differently
     stayers = [_node("secure-1"), _node("secure-2")]

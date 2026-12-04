@@ -83,10 +83,7 @@ def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid)
     executor_config = rented_data.executor_configs.get(uuid) if rented_data else None
     # the FLEX rule is the rental_price algorithm's; under another one the node stays the Spot node the lists make it
     is_flex = bool(
-        executor_config
-        and executor_config.tier == "flex"
-        and settings.FLEX_NODE_PAY_ENABLED
-        and settings.incentive.algorithm == "rental_price"
+        executor_config and executor_config.tier == "flex" and settings.incentive.algorithm == "rental_price"
     )
     return {
         "is_spot": is_spot and not is_flex,

@@ -205,8 +205,7 @@ async def test_a_lium_filler_started_on_a_spot_node_is_on_the_credited_row():
 
 
 @pytest.mark.asyncio
-async def test_the_credited_row_of_a_flex_node_reads_the_filler_average_at_both_sample_sizes(monkeypatch):
-    monkeypatch.setattr(settings, "FLEX_NODE_PAY_ENABLED", True)
+async def test_the_credited_row_of_a_flex_node_reads_the_filler_average_at_both_sample_sizes():
     service = _redis_service()
     passed = _idle_pass()
     passed.gpu_model = "NVIDIA H100 80GB HBM3"

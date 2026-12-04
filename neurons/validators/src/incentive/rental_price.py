@@ -79,7 +79,7 @@ SECURE_FILLER_REVENUE_FLOOR_FACTOR = 1.0
 SPOT_IDLE_SECURE_RATE_SHARE = 0.8
 # The share of the secure rental incentive that a rented spot node earns (ENABLE_SPOT_RENTAL_INCENTIVE).
 SPOT_RENTAL_INCENTIVE_FACTOR = 0.5
-# FLEX pay is the midpoint of what the same node is paid as secure and as spot (FLEX_NODE_PAY_ENABLED):
+# FLEX pay is the midpoint of what the same node is paid as secure and as spot:
 # the weight of each of the two in an idle FLEX rate, and the share of the secure rental incentive.
 FLEX_MIDPOINT_WEIGHT = 0.5
 FLEX_RENTAL_INCENTIVE_FACTOR = FLEX_MIDPOINT_WEIGHT * (1.0 + SPOT_RENTAL_INCENTIVE_FACTOR)
