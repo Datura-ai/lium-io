@@ -2279,21 +2279,8 @@ class RentedThroughputMessages:
 
 
 class ContainerOutboundMessages:
-    """A rented pod and the filler beside it lost all outbound traffic for 44 min while every check passed (F-2121)."""
+    """The per-cycle outbound check's passing outcomes; its failure is OutboundInternetMessages.NO_OUTBOUND_INTERNET."""
 
-    NO_OUTBOUND = MessageTemplate(
-        event="Containers on this node cannot reach the internet",
-        reason="CONTAINER_NO_OUTBOUND",
-        severity="error",
-        category="runtime",
-        impact="Score set to 0",
-        remediation=(
-            "two readings in a row, a container on this node's docker network could neither resolve nor reach "
-            "pypi.org, huggingface.co or www.cloudflare.com over HTTPS. Check the host's NAT (iptables -t nat "
-            "MASQUERADE for the docker subnets), net.ipv4.ip_forward, the FORWARD chain and the uplink. The score "
-            "returns at the first reading that reaches any of them"
-        ),
-    )
     NO_OUTBOUND_ONCE = MessageTemplate(
         event="A container on this node could not reach the internet once; the next reading decides",
         reason="CONTAINER_NO_OUTBOUND_ONCE",
