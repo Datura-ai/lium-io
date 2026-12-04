@@ -610,7 +610,8 @@ async def test_a_reset_waits_for_the_rollout_decision_only_when_its_own_cause_is
 
 async def test_a_reset_held_before_handle_result_raised_is_still_decided(monkeypatch):
     """r255: the reset is filed before any further await of handle_result, so an error there (a malformed
-    gpu_model_count) cannot lose it; with no result to withhold it is sent at the cycle end, even in a window."""
+    gpu_model_count) cannot lose it; it carries the run's error result, which no window withholds, so it is sent at
+    the cycle end, even in a window."""
     from dataclasses import replace
     from unittest.mock import AsyncMock, MagicMock
 
@@ -620,11 +621,35 @@ async def test_a_reset_held_before_handle_result_raised_is_still_decided(monkeyp
     service, result = await wave_create_task((ok, events, end), redis)
     assert result.log_status == "error"
     [held] = service.held_resets["batch-1"]
-    assert held.result is None
+    assert held.result is result
     redis.clear_verified_job_info.assert_not_awaited()
 
     await cycle_end(service, redis, result, "raised_after_holding")
     redis.clear_verified_job_info.assert_awaited_once()
+
+
+async def test_a_run_that_raised_after_holding_is_withheld_when_redis_refuses_its_reset(monkeypatch):
+    """DAH-6951: a run that raised after holding its reset is judged on its error result; when Redis then refuses the
+    reset at the cycle end, that result is withheld (VALIDATOR_REDIS_UNAVAILABLE), not scored without its reset."""
+    from dataclasses import replace
+    from unittest.mock import AsyncMock, MagicMock
+
+    import redis.exceptions
+
+    from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
+
+    ok, events, end = await _account_run(monkeypatch)
+    end = end.model_copy(update={"state": replace(end.state, gpu_model_count="H100:x")})
+    redis_service = MagicMock(clear_verified_job_info=AsyncMock(), get_verified_job_info=AsyncMock(return_value={}))
+    service, result = await wave_create_task((ok, events, end), redis_service)
+    assert result.log_status == "error"
+    redis_service.clear_verified_job_info.side_effect = redis.exceptions.ConnectionError("redis down")
+
+    withheld = await cycle_end(service, redis_service, result, "stands")
+
+    redis_service.clear_verified_job_info.assert_awaited_once()
+    assert [w.result for w in withheld] == [result]
+    assert result.failure_reason_code == VALIDATOR_REDIS_UNAVAILABLE
 
 
 @pytest.mark.parametrize("error", ["ConnectionError", "TimeoutError"])

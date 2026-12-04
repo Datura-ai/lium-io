@@ -1606,7 +1606,7 @@ class RedisService:
         evidence: dict | None = None,
         reanchor_uuids: str = '',
         respec: str = '',
-        current_info: dict | None = None,
+        held: bool = False,
         unrented_only: bool = False,
     ):
         # a changed model:count is reset once, then verified from scratch as it is now
@@ -1620,9 +1620,11 @@ class RedisService:
             "spec": spec,
             GPU_ANCHOR_KEY: uuids,
         }
-        if current_info is not None and current_info != prev_info:
-            data = _after_held_reset(data, prev_info, current_info)
-        await self.hset(VERIFIED_JOB_COUNT_KEY, _verified_job_field(miner_hotkey, executor_id), json.dumps(data))
+        field = _verified_job_field(miner_hotkey, executor_id)
+        if held:
+            await self._write_held_reset(field, data, prev_info)
+        else:
+            await self.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the
         # penalty row (lium-platform DAH-3385). Optional on the wire: an older backend ignores the keys.
@@ -1642,6 +1644,24 @@ class RedisService:
                 "unrented_only": unrented_only is True,
             },
         )
+
+    async def _write_held_reset(self, field: str, cleared: dict, prev_info: dict) -> None:
+        """DAH-6951: a held reset reconciled with the record as it is now, read and written in one watched
+        transaction: a pass that writes the record (an express pass's new GPU anchor) between the read and the write
+        aborts it, and it is redone on that write, so the pass's write is never lost."""
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(VERIFIED_JOB_COUNT_KEY)
+                    raw = await pipe.hget(VERIFIED_JOB_COUNT_KEY, field)
+                    current = json.loads(raw) if raw else {}
+                    data = _after_held_reset(cleared, prev_info, current) if current != prev_info else cleared
+                    pipe.multi()
+                    pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
+                    await pipe.execute()
+                    return
+                except redis.exceptions.WatchError:
+                    continue
 
     async def get_verified_job_info(self, miner_hotkey: str, executor_id: str, listed_owner_hotkey: str | None = None):
         field = _verified_job_field(miner_hotkey, executor_id)

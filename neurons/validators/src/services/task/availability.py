@@ -10,7 +10,6 @@ Docker Hub or Hugging Face tomorrow. Nothing downstream changes: the backend hid
 whose last cycle carried an availability error, and the provider portal shows the reason.
 """
 
-import asyncio
 from enum import StrEnum
 from typing import Any
 
@@ -416,8 +415,6 @@ class RunningOutageTally:
         # or the tracker would open no window on a push this cycle (one opened too recently, or grace off)
         self.rollout_digest = rollout_digest
         self.rollout_began = False
-        # the cycle's one registry read, shared by every miner answering (MinerService._rollout_window_may_open)
-        self.digest_read: asyncio.Future | None = None
         # the backend's rented list at cycle start: a failure is built before the result knows its rentals
         self.rented_executor_ids = rented_executor_ids
         self.checked_count = 0

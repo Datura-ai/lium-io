@@ -252,3 +252,59 @@ async def test_a_held_reset_sent_after_a_same_cycle_pass_keeps_the_pass_write(pa
     record = await _record(service)
     assert (record["count"], record["failed"], record["spec"]) == (1 if pass_after else 0, 0, "NVIDIA H100:8")
     assert record["uuids"] == ("GPU-new" if pass_after else "GPU-old")
+
+
+@pytest.mark.asyncio
+async def test_an_express_pass_writing_between_the_held_resets_read_and_write_is_kept():
+    """DAH-6951: an express pass of the node re-anchors its GPUs after the held reset read the record and before it
+    wrote it back. The pass's write stands on the reset (count 1, the new anchor), never overwritten by a reset
+    reconciled with the record as it was before the pass."""
+    from test_node_account_check import cycle_end
+
+    from services.task.service import HeldReset, TaskService
+
+    server = FakeServer()
+    service = _redis_service()
+    service.redis = FakeRedis(server=server)
+    express = _redis_service()
+    express.redis = FakeRedis(server=server)
+    snapshot = {"count": 3, "failed": 0, "spec": "NVIDIA H100:8", "uuids": "GPU-old"}
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps(snapshot))
+    tasks = TaskService.__new__(TaskService)
+    tasks.open_hold_batch = "batch-1"
+    tasks.held_resets = {
+        "batch-1": [HeldReset(EXECUTOR, dict(miner_hotkey="hk", executor_id=EXECUTOR, prev_info=snapshot, evidence={}))]
+    }
+    passes = []
+
+    def after_first_read(hget):
+        async def read(*args):
+            value = await hget(*args)
+            if not passes:
+                # the express pass read the same snapshot and re-anchored, on its own connection
+                passes.append(
+                    await express.set_verified_job_info(
+                        "hk", EXECUTOR, prev_info={**snapshot, "uuids": ""}, success=True, spec="NVIDIA H100:8",
+                        uuids="GPU-new",
+                    )
+                )
+            return value
+
+        return read
+
+    # the held reset's read of the record, whether a plain read or one inside a watched pipeline
+    service.redis.hget = after_first_read(service.redis.hget)
+    make_pipeline = service.redis.pipeline
+
+    def pipeline(*args, **kwargs):
+        pipe = make_pipeline(*args, **kwargs)
+        pipe.hget = after_first_read(pipe.hget)
+        return pipe
+
+    service.redis.pipeline = pipeline
+
+    await cycle_end(tasks, service, None, "stands")
+
+    assert len(passes) == 1 and len(_resets(service)) == 1
+    record = await _record(service)
+    assert (record["count"], record["failed"], record["uuids"]) == (1, 0, "GPU-new")
