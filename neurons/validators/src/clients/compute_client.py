@@ -223,6 +223,8 @@ class ComputeClient:
         self.in_flight_drivers: set[asyncio.Task] = set()
         # a reply popped from the queue whose send has not ended
         self.is_reply_being_sent = False
+        # set by a rollout's SIGTERM: storage operations arriving now are left to the new leader (DAH-7696)
+        self.draining = False
         # set by take_connector_lead; a SIGTERM before it has no lead to release
         self._lead_lock: aioredis.lock.Lock | None = None
         self._lead_task: asyncio.Task | None = None
@@ -992,6 +994,16 @@ class ComputeClient:
             )
             pass
         else:
+            if self.draining and isinstance(job_request, (BackupContainerRequest, RestoreContainerRequest)):
+                # DAH-7696: a storage dispatch (SSH, then the helper start) may outlast what is left of the drain and be
+                # cut halfway; left unstarted, the backend sends it again once the new leader authenticates
+                logger.info(
+                    _m(
+                        "SIGTERM drain: storage operation left for the new leader",
+                        extra=get_extra_info({**self.logging_extra, "request": type(job_request).__name__}),
+                    )
+                )
+                return
             if isinstance(job_request, ContainerCreateRequest) and self.resumed_creates_report is not None:
                 self.create_accepted_while_report_pending = True
             driver = self.miner_driver(job_request)
@@ -1465,6 +1477,7 @@ class ComputeClient:
         extra = get_extra_info(self.logging_extra)
         logger.info(_m("SIGTERM: finishing in-flight work, then releasing the connector lead", extra=extra))
         mark_connector_unready()
+        self.draining = True
         # the lead is kept through the drain: the new pod's restart sweep, which resumes every recorded create, starts
         # only once this pod no longer drives one
         await self._finish_in_flight_work(asyncio.get_running_loop().time() + SIGTERM_DRAIN_SECONDS)
