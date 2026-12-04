@@ -1,0 +1,331 @@
+"""DAH-7425: the pinned static sshd. The committed build is checked against its SHA256SUMS, an image without sshd
+gets it at create (no package mirror), and a CRITICAL pin is pushed into running pods already on an older one."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+from neurons.validators.src.services.task.checks import static_sshd_push as push_module
+from neurons.validators.src.services.task.checks.static_sshd_push import StaticSshdPushCheck
+from neurons.validators.src.services.task.messages import StaticSshdPushMessages as Msg
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
+from services.docker_service import DockerService
+
+from services import static_sshd
+from tests.helpers import build_state
+
+
+def _assets(tmp_path, *, tamper=False, critical=False):
+    arch_dir = tmp_path / "x86_64"
+    arch_dir.mkdir(parents=True)
+    sums = []
+    for name in static_sshd.FILES:
+        data = f"binary {name}".encode()
+        (arch_dir / name).write_bytes(data + (b"!" if tamper and name == "sshd" else b""))
+        sums.append(f"{hashlib.sha256(data).hexdigest()}  {name}")
+    (arch_dir / "SHA256SUMS").write_text("\n".join(sums) + "\n")
+    (tmp_path / "versions.env").write_text(f"OPENSSH_VERSION=10.6p2\nCRITICAL={1 if critical else 0}\n")
+    return tmp_path
+
+
+def test_the_committed_build_loads_only_when_every_file_matches_its_sum(tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+    assert build is not None and set(build.files) == set(static_sshd.FILES)
+    assert static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "t", tamper=True)) is None
+    assert static_sshd.load_build.__wrapped__("ppc64le", tmp_path) is None
+    assert static_sshd.load_build.__wrapped__("aarch64", tmp_path) is None  # not built
+
+
+def test_critical_is_read_from_versions_env(tmp_path):
+    assert static_sshd.pin_is_critical(_assets(tmp_path / "a", critical=True)) is True
+    assert static_sshd.pin_is_critical(_assets(tmp_path / "b")) is False
+    assert static_sshd.pin_is_critical(tmp_path / "missing") is False
+
+
+def test_shipped_pin_is_not_critical():
+    # flipping this is the CVE path in assets/static_sshd/README.md, never a side effect
+    assert static_sshd.pin_is_critical() is False
+
+
+def test_probe_and_push_decision(tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+    probe = static_sshd.parse_probe("arch=aarch64\nimage_sshd=0\n")
+    assert probe == static_sshd.PodProbe(arch="aarch64", image_sshd=False, stamp="")
+    assert static_sshd.parse_probe("").image_sshd is True  # an unread pod is never given the build
+    assert not static_sshd.needs_push(probe, build)  # no stamp: not on the pinned build
+    assert static_sshd.needs_push(static_sshd.parse_probe("arch=x86_64\nimage_sshd=0\nold  sshd\n"), build)
+    current = static_sshd.parse_probe(f"arch=x86_64\nimage_sshd=0\n{build.sums}")
+    assert not static_sshd.needs_push(current, build)
+
+
+def test_copy_script_installs_a_checked_file_and_refuses_a_bad_one(tmp_path):
+    data = b"\x7fELF static"
+    dest = tmp_path / "opt"
+
+    def copy(digest):
+        argv = ["sh", "-c", static_sshd.COPY_SCRIPT, "x", str(dest), "sshd", digest]
+        return subprocess.run(argv, input=data, capture_output=True, timeout=30)
+
+    assert copy("0" * 64).returncode != 0
+    assert not (dest / "sshd").exists() and not (dest / "sshd.new").exists()
+    assert copy(hashlib.sha256(data).hexdigest()).returncode == 0
+    assert (dest / "sshd").read_bytes() == data
+    assert os.access(dest / "sshd", os.X_OK)
+
+    stamp = subprocess.run(["sh", "-c", static_sshd.STAMP_SCRIPT, "x", str(dest)], input=b"sums\n", timeout=30)
+    assert stamp.returncode == 0 and (dest / "SHA256SUMS").read_text() == "sums\n"
+
+
+@pytest.mark.parametrize("payload", [b"\x7fELF static", b"B" * 11])
+def test_copy_script_refuses_any_file_on_an_image_without_sha256sum(tmp_path, payload):
+    good = b"\x7fELF static"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("cat", "mkdir", "rm", "chmod", "mv", "wc"):
+        os.symlink(shutil.which(tool), bin_dir / tool)
+    dest = tmp_path / "opt"
+    argv = [shutil.which("sh"), "-c", static_sshd.COPY_SCRIPT, "x", str(dest), "sshd", hashlib.sha256(good).hexdigest()]
+
+    result = subprocess.run(argv, input=payload, capture_output=True, timeout=30, env={"PATH": str(bin_dir)})
+
+    assert result.returncode != 0
+    assert not (dest / "sshd").exists() and not (dest / "sshd.new").exists()
+
+
+@pytest.mark.parametrize("static", [True, False])
+def test_environment_reaches_the_static_sshd_without_pam(tmp_path, static):
+    # the script's fixed in-pod paths, moved under tmp_path
+    stamp_dir, etc, root_ssh = tmp_path / "opt", tmp_path / "etc", tmp_path / "root" / ".ssh"
+    stamp_dir.mkdir()
+    etc.mkdir()
+    if static:
+        (stamp_dir / "SHA256SUMS").write_text("sums\n")
+    script = (static_sshd.ENVIRONMENT_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(stamp_dir))
+              .replace("/etc/environment", str(etc / "environment")).replace("/root/.ssh", str(root_ssh)))
+
+    result = subprocess.run(["sh", "-c", script], input=b"HF_TOKEN=x\n", capture_output=True, timeout=30)
+
+    assert result.returncode == 0, result.stderr
+    assert (etc / "environment").read_text() == "HF_TOKEN=x\n"
+    assert (root_ssh / "environment").exists() is static
+    if static:
+        assert (root_ssh / "environment").read_text() == "HF_TOKEN=x\n"
+
+
+# --- create: an image without sshd gets the build
+
+
+async def _install(probe_stdout, build, copy_status=0):
+    calls = []
+
+    async def exec_op(*, docker_client, operation, exec_spec, log_extra):
+        calls.append((operation, exec_spec))
+        stdout = probe_stdout if operation == "exec_probe_static_sshd" else ""
+        status = copy_status if operation == "exec_copy_static_sshd" else 0
+        return SimpleNamespace(exit_status=status, stdout=stdout, stderr="")
+
+    service = DockerService(ssh_service=Mock(), redis_service=Mock(), attestation_service=Mock())
+    service.stream_log = AsyncMock()
+    service._record_sshd_verdict = AsyncMock()
+    with (
+        patch("services.docker_service.exec_logged_rental_docker_sdk_operation", exec_op),
+        patch("services.docker_service.settings.STATIC_SSHD_ENABLED", True),
+        patch("services.docker_service.static_sshd.load_build", lambda arch: build if arch == "x86_64" else None),
+    ):
+        ok = await service.install_open_ssh_server_and_start_ssh_service_with_rental_docker(
+            Mock(), container_name="pod_1", log_tag="t", log_extra={}
+        )
+    return ok, calls
+
+
+@pytest.mark.asyncio
+async def test_an_image_without_sshd_gets_the_pinned_build_before_the_bootstrap(tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+
+    ok, calls = await _install("arch=x86_64\nimage_sshd=0\n", build)
+
+    assert ok is True
+    ops = [op for op, _ in calls]
+    assert ops == ["exec_probe_static_sshd", *["exec_copy_static_sshd"] * 6,
+                   "exec_create_ssh_bootstrap_script", "exec_run_ssh_bootstrap_script"]
+    assert calls[-1][1].argv[-2:] == ("--static-dir", static_sshd.IN_CONTAINER_DIR)
+    # the stamp is written last
+    assert calls[6][1].stdin == build.sums.encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe", ["arch=x86_64\nimage_sshd=1\n", "arch=ppc64le\nimage_sshd=0\n"])
+async def test_an_image_with_sshd_or_an_unbuilt_arch_keeps_the_old_path(tmp_path, probe):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+
+    ok, calls = await _install(probe, build)
+
+    assert ok is True
+    assert [op for op, _ in calls][1:] == ["exec_create_ssh_bootstrap_script", "exec_run_ssh_bootstrap_script"]
+    assert "--static-dir" not in calls[-1][1].argv
+
+
+@pytest.mark.asyncio
+async def test_a_failed_copy_into_a_pod_on_an_older_build_fails_the_install_and_starts_nothing(tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+
+    # a restarted pod still holds an older build: its files would pass an executable check
+    ok, calls = await _install("arch=x86_64\nimage_sshd=0\nolder-stamp\n", build, copy_status=1)
+
+    assert ok is False
+    assert [op for op, _ in calls] == ["exec_probe_static_sshd", "exec_copy_static_sshd"]
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_pod_on_the_current_build_is_not_copied_again(tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+
+    _, calls = await _install(f"arch=x86_64\nimage_sshd=0\n{build.sums}", build)
+
+    assert "exec_copy_static_sshd" not in [op for op, _ in calls]
+    assert calls[-1][1].argv[-2:] == ("--static-dir", static_sshd.IN_CONTAINER_DIR)
+
+
+# --- the security condition: a CRITICAL pin goes into running pods
+
+
+def _ctx(context_factory, ssh):
+    rented = RentedExecutorsResponse(
+        executors={
+            "executor-123": RentedExecutor(
+                miner_hotkey="miner-hotkey",
+                executor_ip_address="127.0.0.1",
+                executor_ip_port="22",
+                pods=[RentedPod(pod_id="1", container_name="pod_1", status="RUNNING")],
+            )
+        }
+    )
+    return context_factory(state=build_state(rented_data=rented), ssh=ssh)
+
+
+def _ssh(stamp, copy_status=0, reload=(0, "reloaded\n")):
+    commands = []
+
+    async def run(cmd, *args, **kwargs):
+        commands.append(cmd)
+        if static_sshd.PROBE_SCRIPT.split(";")[0] in cmd:
+            return SimpleNamespace(exit_status=0, stdout=f"arch=x86_64\nimage_sshd=0\n{stamp}", stderr="")
+        if "kill -HUP" in cmd:
+            return SimpleNamespace(exit_status=reload[0], stdout=reload[1], stderr="")
+        status = copy_status if "lium-static-sshd" in cmd else 0
+        return SimpleNamespace(exit_status=status, stdout="", stderr="")
+
+    return SimpleNamespace(run=run), commands
+
+
+async def _push(ctx, build, *, critical=True, enabled=True, dry_run=False):
+    with (
+        patch.object(push_module.settings, "STATIC_SSHD_ENABLED", enabled),
+        patch.object(push_module.settings, "DRY_RUN", dry_run),
+        patch.object(push_module.static_sshd, "pin_is_critical", lambda: critical),
+        patch.object(push_module.static_sshd, "load_build", lambda arch: build),
+    ):
+        return await StaticSshdPushCheck().run(ctx)
+
+
+@pytest.mark.asyncio
+async def test_a_critical_pin_is_pushed_into_a_pod_on_an_older_build_and_sshd_reloaded(context_factory, tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+    ssh, commands = _ssh("old  sshd\n")
+
+    result = await _push(_ctx(context_factory, ssh), build)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.PUSHED.reason
+    assert sum("lium-static-sshd" in c for c in commands) == 6
+    assert "kill -HUP" in commands[-2] and "SHA256SUMS.new" in commands[-1]  # the stamp only after the reload
+    assert all(c.startswith("/usr/bin/docker exec -i -u 0 pod_1 ") for c in commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", [(3, ""), (4, ""), (1, ""), (0, "")])
+async def test_a_reload_that_did_not_happen_is_a_failed_push_and_leaves_the_old_stamp(
+    context_factory, tmp_path, reload
+):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+    ssh, commands = _ssh("old  sshd\n", reload=reload)
+
+    result = await _push(_ctx(context_factory, ssh), build)
+
+    assert result.event.reason_code == Msg.PUSH_FAILED.reason
+    assert not any("SHA256SUMS.new" in c for c in commands)  # still reads as older, so the next check retries
+
+
+def _run_reload(tmp_path, *, pid, exe, kill_fails=False):
+    pidfile = tmp_path / "sshd.pid"
+    if pid is not None:
+        pidfile.write_text(str(pid))
+    script = static_sshd.RELOAD_SCRIPT.replace("/run/sshd.pid", str(pidfile)).replace(
+        f"{static_sshd.IN_CONTAINER_DIR}/sshd", exe
+    )
+    if kill_fails:
+        script = "kill() { return 1; }; " + script
+    return subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/exe"), reason="needs /proc")
+@pytest.mark.parametrize(
+    "case,status",
+    [("ok", 0), ("missing pid", 3), ("wrong executable", 4), ("failed signal", 1)],
+)
+def test_the_reload_script_says_reloaded_only_when_the_signal_reached_our_sshd(tmp_path, case, status):
+    proc = subprocess.Popen(["sleep", "30"])
+    try:
+        exe = os.readlink(f"/proc/{proc.pid}/exe")
+        res = _run_reload(
+            tmp_path,
+            pid=None if case == "missing pid" else proc.pid,
+            exe="/nonexistent/sshd" if case == "wrong executable" else exe,
+            kill_fails=case == "failed signal",
+        )
+    finally:
+        proc.kill()
+        proc.wait()
+
+    assert res.returncode == status, res
+    assert (res.stdout.strip() == "reloaded") is (case == "ok")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stamp,kwargs,reason",
+    [
+        ("old  sshd\n", {"critical": False}, Msg.SKIPPED.reason),
+        ("old  sshd\n", {"enabled": False}, Msg.SKIPPED.reason),
+        ("old  sshd\n", {"dry_run": True}, Msg.SKIPPED.reason),
+        ("", {}, Msg.UP_TO_DATE.reason),  # the image's own sshd: never touched
+    ],
+)
+async def test_nothing_is_pushed_unless_critical_enabled_and_on_the_pinned_build(
+    context_factory, tmp_path, stamp, kwargs, reason
+):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+    ssh, commands = _ssh(stamp)
+
+    result = await _push(_ctx(context_factory, ssh), build, **kwargs)
+
+    assert result.event.reason_code == reason
+    assert not any("lium-static-sshd" in c for c in commands)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_push_is_reported_never_scored(context_factory, tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+    ssh, commands = _ssh("old  sshd\n", copy_status=1)
+
+    result = await _push(_ctx(context_factory, ssh), build)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.PUSH_FAILED.reason
+    assert not any("kill -HUP" in c for c in commands)
