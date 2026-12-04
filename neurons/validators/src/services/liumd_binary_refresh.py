@@ -185,6 +185,13 @@ async def _download(ctx: Any, url: str, max_time: int) -> tuple[str | None, str 
     if rc is None and getattr(result, "error_type", None) is not None:
         # the SSH run itself failed: curl never reported its exit
         return None, _failure_detail(result, "")
+    if rc is None:
+        # the run finished but the shell never reached `echo RC:`: the host did not run the command
+        output = (result.stderr or stdout).strip()
+        said = f"output: {output[-200:]}" if output else "no output"
+        code = getattr(result, "exit_code", None)
+        what = "host ran no command" if code == 0 else "shell ended before curl reported"
+        return None, f"{what}: exit {code}, {said}"
     if rc != 0:
         return None, (result.stderr or stdout or f"curl exit {rc}")[-300:]
     if digest is None:
