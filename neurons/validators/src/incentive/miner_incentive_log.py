@@ -834,11 +834,11 @@ class MinerLogLine(BaseModel):
                 "burn_share": result.burn_share,
                 "incentive": result.incentive,
                 "total_rental_cost": result.total_rental_cost,
-                # hourly_rate above is half the listed rate
                 **(
                     {}
-                    if result.flex_secure_half_rate is None
+                    if result.flex_midpoint_weight is None
                     else {
+                        "flex_midpoint_weight": result.flex_midpoint_weight,
                         "flex_secure_half_rate": result.flex_secure_half_rate,
                         "flex_spot_half_rate": result.flex_spot_half_rate,
                     }
@@ -855,8 +855,8 @@ class MinerLogLine(BaseModel):
             message=(
                 "Unrented incentive: a FLEX executor is paid flex_secure_half_rate + flex_spot_half_rate per GPU. "
                 "The part above effective_rate in the line above is paid on top of it. Formula: unbucketed_share * "
-                "gpu_count * floor_top_up_rate / unbucketed_rental_cost (paid_fraction < 1: the pool had room for "
-                "only that part of spot pay and floor top-ups)."
+                "gpu_count * (floor_top_up_rate + flex_spot_half_rate) / unbucketed_rental_cost (paid_fraction < 1: "
+                "the pool had room for only that part of spot pay and floor top-ups)."
             ),
             fields={
                 "executor_id": str(result.executor_info.uuid),

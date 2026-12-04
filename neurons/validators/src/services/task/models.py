@@ -79,8 +79,10 @@ class JobResult(BaseModel):
     # in the backend's flex_executor_ids and on the spot pay list, with FLEX_NODE_PAY_ENABLED on: paid the
     # midpoint of a secure node's pay and a spot node's. Such a node is neither is_spot nor is_on_spot_pay_list.
     is_flex: bool = False
-    # an idle is_flex node's two halves in USD/hour per GPU after its multipliers: half the secure pay
-    # (bucket rate plus floor top-up) and half the spot rate. effective_rate + floor_top_up_rate is their sum.
+    # an idle is_flex node: the weight of each half of its pay, and the halves in USD/hour per GPU after its
+    # multipliers. flex_secure_half_rate = effective_rate + floor_top_up_rate, both at that weight; the spot
+    # half is paid from the unbucketed share next to floor_top_up_rate.
+    flex_midpoint_weight: float | None = None
     flex_secure_half_rate: float | None = None
     flex_spot_half_rate: float | None = None
     is_new_rentals_paused: bool = False
@@ -324,8 +326,10 @@ class JobResult(BaseModel):
                 inputs["floor_top_up_rate"] = self.floor_top_up_rate
                 if self.spot_pay_candidate:
                     inputs["spot_pay"] = True
-            if self.flex_secure_half_rate is not None:
-                # hourly_rate is half the listed rate
+            if self.flex_midpoint_weight is not None:
+                # effective_rate = flex_midpoint_weight * hourly_rate * unrented_cap_multiplier * the multipliers;
+                # the unbucketed term pays floor_top_up_rate + flex_spot_half_rate
+                inputs["flex_midpoint_weight"] = self.flex_midpoint_weight
                 inputs["flex_secure_half_rate"] = self.flex_secure_half_rate
                 inputs["flex_spot_half_rate"] = self.flex_spot_half_rate
             return inputs

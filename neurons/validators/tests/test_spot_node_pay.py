@@ -125,7 +125,7 @@ def _paid_rate(result: JobResult) -> float:
     # a floored node: its listed or diluted rate plus the top-up; a spot node: its spot rate
     if result.spot_pay_candidate:
         return result.effective_rate or 0.0
-    return (result.effective_rate or 0.0) + (result.floor_top_up_rate or 0.0)
+    return (result.effective_rate or 0.0) + (result.floor_top_up_rate or 0.0) + (result.flex_spot_half_rate or 0.0)
 
 
 def _paid_cost(incentive: RentalPriceIncentive) -> float:
@@ -172,16 +172,21 @@ def _incentive_from_logged_formulas(result: JobResult) -> float:
     for f in _logged(result, SPOT_LINE):
         total += f["unbucketed_share"] * f["gpu_count"] * f["effective_rate"] / f["unbucketed_rental_cost"]
     for f in _logged(result, FLOOR_APPLIED) + _logged(result, FLEX_ABOVE_BUCKET_RATE):
-        total += f["unbucketed_share"] * f["gpu_count"] * f["floor_top_up_rate"] / f["unbucketed_rental_cost"]
+        unbucketed_rate = f["floor_top_up_rate"] + f.get("flex_spot_half_rate", 0.0)
+        total += f["unbucketed_share"] * f["gpu_count"] * unbucketed_rate / f["unbucketed_rental_cost"]
     return total
 
 
-def _half_clamp_tao_price() -> float:
+def _half_clamp_tao_price(flex_nodes: int = 0) -> float:
     # for _over_cap_cycle(8.0) plus one spot node: the buckets alone stay under the burn cap, but
-    # the extras would take the rental side past the pool by half their own share
+    # the extras would take the rental side past the pool by half their own share.
+    # A FLEX node (_half_clamp_flex) takes a place in the bucket and half a secure node's pay from it.
     burn_emission = RentalPriceIncentive(_config(), AsyncMock(), {}, {}).total_burn_emission
-    bucket_cost = 2 * 8 * HOURLY_RATE * 0.5
-    extra_cost = 8 * SPOT_FACTOR * 2.0 + 2 * 8 * (FLOOR_FACTOR * 8.0 - HOURLY_RATE * 0.5)
+    diluted_rate = HOURLY_RATE / (2 + flex_nodes)
+    secure_pays = 2 + flex_nodes / 2
+    bucket_cost = secure_pays * 8 * diluted_rate
+    extra_cost = 8 * SPOT_FACTOR * 2.0 + secure_pays * 8 * (FLOOR_FACTOR * 8.0 - diluted_rate)
+    extra_cost += flex_nodes * 8 * SPOT_FACTOR * 2.0 / 2
     return _share_per_usd_hour(1.0) * (bucket_cost + extra_cost / 2) / burn_emission
 
 
@@ -1132,14 +1137,21 @@ async def test_spot_and_floored_nodes_publish_both_terms_of_the_formula():
         assert key not in plain.incentive_formula_inputs
 
 
+def _half_clamp_flex() -> JobResult:
+    averages: dict = {"filler_revenue_per_gpu_hour": 8.0, "filler_revenue_per_gpu_hour_at_spot_sample": 2.0}
+    return _node("flex-1", is_flex=True, has_lium_filler=True, **averages)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flex_nodes", [0, 1], ids=["no-flex", "a-flex-node"])
 @pytest.mark.parametrize(
     "tao_price", [TAO_PRICE, "half-clamp", AT_CAP_TAO_PRICE], ids=["below-clamp", "clamped", "at-cap"]
 )
-async def test_the_logged_formulas_reproduce_the_paid_incentive(tao_price):
+async def test_the_logged_formulas_reproduce_the_paid_incentive(tao_price, flex_nodes):
     if tao_price == "half-clamp":
-        tao_price = _half_clamp_tao_price()
-    incentive = await _run([*_over_cap_cycle(8.0), _spot(filler_revenue_per_gpu_hour=2.0)], tao_price=tao_price)
+        tao_price = _half_clamp_tao_price(flex_nodes)
+    cycle = [*_over_cap_cycle(8.0), _spot(filler_revenue_per_gpu_hour=2.0), *[_half_clamp_flex()] * flex_nodes]
+    incentive = await _run(cycle, tao_price=tao_price)
 
     for node in incentive.job_results["hk"]:
         assert _incentive_from_logged_formulas(node) == pytest.approx(node.incentive, rel=1e-12, abs=1e-15)
@@ -1151,8 +1163,9 @@ async def test_the_logged_formulas_reproduce_the_paid_incentive(tao_price):
             assert f["incentive"] == pytest.approx(node.incentive)
             assert f["top_up_incentive"] == pytest.approx(_top_up_pay(incentive, node))
             assert f["paid_fraction"] == pytest.approx(incentive.unbucketed_paid_fraction)
-        for f in _logged(node, SPOT_LINE):
+        for f in _logged(node, SPOT_LINE) + _logged(node, FLEX_ABOVE_BUCKET_RATE):
             assert f["paid_fraction"] == pytest.approx(incentive.unbucketed_paid_fraction)
+    assert sum(len(_logged(node, FLEX_ABOVE_BUCKET_RATE)) for node in cycle) == flex_nodes
     expected_fraction = {TAO_PRICE: 1.0, AT_CAP_TAO_PRICE: 0.0}.get(tao_price, 0.5)
     assert incentive.unbucketed_paid_fraction == pytest.approx(expected_fraction)
     _assert_pool_pays_exactly(incentive)
@@ -1725,8 +1738,13 @@ async def test_an_idle_flex_node_is_paid_the_midpoint_of_its_secure_twin_and_its
     assert (_paid_rate(secure), _paid_rate(spot)) == pytest.approx((secure_rate, spot_rate))
     assert _paid_rate(flex) == pytest.approx((secure_rate + spot_rate) / 2)
     assert min(secure_rate, spot_rate) <= _paid_rate(flex) <= max(secure_rate, spot_rate)
-    halves = (flex.incentive_formula_inputs["flex_secure_half_rate"], flex.incentive_formula_inputs["flex_spot_half_rate"])
+    inputs = flex.incentive_formula_inputs
+    halves = (inputs["flex_secure_half_rate"], inputs["flex_spot_half_rate"])
     assert halves == pytest.approx((secure_rate / 2, spot_rate / 2))
+    # the published keys keep their meaning: the listed rate, the bucket's pay, the floor's part alone
+    assert (inputs["hourly_rate"], inputs["flex_midpoint_weight"]) == (secure.hourly_rate, 0.5)
+    assert inputs["effective_rate"] == pytest.approx(0.5 * inputs["hourly_rate"] * inputs["unrented_cap_multiplier"])
+    assert inputs["effective_rate"] + (inputs.get("floor_top_up_rate") or 0.0) == pytest.approx(halves[0])
     assert halves == pytest.approx(tuple(_logged(flex, RENTAL_LINE)[0][half] for half in ("flex_secure_half_rate", "flex_spot_half_rate")))
     assert "flex_secure_half_rate" not in secure.incentive_formula_inputs
     # money: the bucket budgets the part it pays, the unbucketed cost the rest, and every share is paid out
@@ -1780,4 +1798,19 @@ async def test_a_partly_rented_split_flex_node_earns_the_midpoint_in_both_pools_
     assert flex.incentive_rented == pytest.approx(FLEX_RENTAL_FACTOR * secure.incentive_rented) and secure.incentive_rented > 0
     free, secure_free = (node.incentive_formula_inputs["unrented"] for node in (flex, secure))
     assert free["flex_secure_half_rate"] == pytest.approx(secure_free["effective_rate"] / 2) and secure_free["effective_rate"] > 0
-    assert (free["flex_spot_half_rate"], free["floor_top_up_rate"]) == pytest.approx((SPOT_FACTOR * 2.0 / 2,) * 2)
+    assert (free["flex_spot_half_rate"], free["floor_top_up_rate"]) == pytest.approx((SPOT_FACTOR * 2.0 / 2, 0.0))
+
+
+@pytest.mark.asyncio
+async def test_a_split_flex_node_moved_out_of_an_over_cap_bucket_takes_its_secure_half_with_it(flex_pay_on):
+    mover = _flex(supports_gpu_splitting=True, gpu_splitting_min_count=1, filler_revenue_per_gpu_hour_at_spot_sample=2.0)
+    # two stayers keep the bucket it leaves over its cap, so the two buckets weigh its rate differently
+    stayers = [_node("secure-1"), _node("secure-2")]
+
+    incentive = await _run([mover, *stayers], _split_config())
+
+    assert (mover.bucket_reassigned_from, mover.count_bucket, mover.unrented_cap_multiplier) == (8, 1, 1.0)
+    assert mover.effective_rate == pytest.approx(mover.hourly_rate / 2)
+    assert [_paid_rate(stayer) for stayer in stayers] == pytest.approx([HOURLY_RATE / 2] * 2)
+    assert _paid_rate(mover) == pytest.approx(mover.hourly_rate / 2 + SPOT_FACTOR * 2.0 / 2)
+    _assert_pool_pays_exactly(incentive)
