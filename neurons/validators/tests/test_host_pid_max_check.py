@@ -22,6 +22,8 @@ from tests.test_sysbox_required_check import _rented_data
 @pytest.fixture(autouse=True)
 def _fresh_process(monkeypatch):
     monkeypatch.setattr(host_pid_max, "_LAST_READ_UNUSABLE", {}, raising=False)
+    monkeypatch.setattr(host_pid_max, "_LAST_READ_STARTED", {}, raising=False)
+    monkeypatch.setattr(host_pid_max, "_RECORD_LOCKS", {}, raising=False)
 
 # what a host answered to `cat /proc/sys/kernel/pid_max`: (exit status, stdout)
 UNUSABLE_ANSWERS = [
@@ -169,6 +171,51 @@ async def test_a_clean_read_ends_the_hold_even_when_its_record_was_not_deleted()
 
     assert result.passed is True
     assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
+
+
+def _gated_ssh(exit_status: int, stdout: str):
+    """A host that answers only once `release` is set, so a later cycle's read can finish first."""
+    release = asyncio.Event()
+
+    async def answer(command):
+        await release.wait()
+        return _answer(exit_status, stdout)
+
+    ssh = AsyncMock()
+    ssh.run = AsyncMock(side_effect=answer)
+    ssh.create_process = create_process_answering_through(lambda command: ssh.run(command))
+    return ssh, release
+
+
+@pytest.mark.asyncio
+async def test_the_newest_read_wins_over_an_older_usable_answer():
+    services = _hold_services()
+    older_ssh, older_release = _gated_ssh(0, "4194304\n")
+    older = asyncio.create_task(HostPidMaxCheck().run(_ctx(older_ssh, services=services)))
+    await asyncio.sleep(0)  # the older read starts first
+    newer = await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))
+    older_release.set()
+    late = await older
+
+    assert newer.passed is False
+    assert late.passed is False  # the newer refusal decides, not the older answer
+    assert late.event.what_we_saw["superseded_by_newer_read"] is True
+    assert (await HostPidMaxCheck().run(_ctx(_unread(), services=services))).passed is False
+    host_pid_max._LAST_READ_UNUSABLE.clear()  # a validator restart: the record still holds it
+    assert (await HostPidMaxCheck().run(_ctx(_unread(), services=services))).passed is False
+
+
+@pytest.mark.asyncio
+async def test_the_newest_read_wins_over_an_older_unusable_answer():
+    services = _hold_services()
+    older_ssh, older_release = _gated_ssh(0, "4096\n")
+    older = asyncio.create_task(HostPidMaxCheck().run(_ctx(older_ssh, services=services)))
+    await asyncio.sleep(0)
+    assert (await HostPidMaxCheck().run(_ctx(_ssh(0, "4194304\n"), services=services))).passed is True
+    older_release.set()
+
+    assert (await older).passed is True
+    assert (await HostPidMaxCheck().run(_ctx(_unread(), services=services))).passed is True
 
 
 @pytest.mark.asyncio
