@@ -208,6 +208,26 @@ async def test_fast_passes_and_logs_the_reading(caplog):
     assert record is not None
 
 
+async def test_the_fixed_time_read_goes_out_in_the_specs_every_cycle():
+    with flags() as clock:
+        ctx, _, _ = make_ctx(FAST)
+        check = ContainerDownloadSpeedCheck()
+        measured_at = clock.now
+        specs = (await check.run(ctx)).updates["state"].specs
+        assert specs[module.SPECS_KEY] == pytest.approx(134.2) and specs[module.SPECS_MEASURED_AT_KEY] == measured_at
+        clock.now += 60  # not due: the last reading still goes out, with its own time
+        specs = (await check.run(ctx)).updates["state"].specs
+        assert specs[module.SPECS_KEY] == pytest.approx(134.2) and specs[module.SPECS_MEASURED_AT_KEY] == measured_at
+    with flags():
+        # no Hugging Face reading: nothing is sent, the backend keeps the figure it has
+        ctx, _, _ = make_ctx(DNS_DOWN.replace(line("hf", CAP_BYTES, 1.0, 0), ""))
+        assert "state" not in (await ContainerDownloadSpeedCheck().run(ctx)).updates
+    with flags():
+        # a bridge fallback measured another path than a pod's: no figure goes out
+        ctx, _, _ = make_ctx(FAST.replace(RENTALS, ""))
+        assert "state" not in (await ContainerDownloadSpeedCheck().run(ctx)).updates
+
+
 async def test_slow_twice_fails_the_node():
     with flags() as clock:
         ctx, runner, redis = make_ctx(SLOW, SLOW)
@@ -736,6 +756,8 @@ def test_the_upload_body_has_no_nul_bytes(tmp_path):
     stub = tmp_path / "bin"
     stub.mkdir()
     (stub / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    (stub / "sleep").write_text("#!/bin/sh\nexit 0\n")
+    (stub / "killall").write_text("#!/bin/sh\nexit 0\n")  # the host's own wget processes are not the probe's
     (stub / "wget").write_text(
         '#!/bin/sh\nfor a; do case "$a" in --post-file=*) cp "${a#--post-file=}" "$OUT";; esac; done\nexit 0\n'
     )
@@ -767,3 +789,62 @@ async def test_the_fleet_control_counts_each_other_node_once_by_its_latest_readi
         ctx, _, _ = make_ctx(PYPI_ONLY_SLOW, redis=fleet)
         res = await ContainerDownloadSpeedCheck().run(ctx)
         assert res.event.reason_code == Msg.SLOW_ONCE.reason
+
+
+def _run_download_probes(tmp_path, rx: tuple[int, ...], wget: str, sleep: str = "#!/bin/sh\nexit 0\n") -> list:
+    """The download probes under sh with stubs: no real fetch, and the container's received-bytes counter
+    (/proc/net/dev through sed) reads rx[k] at its k-th sample (the last value after that): the fixed read samples
+    it at its start, at the window's two edges and after its streams end."""
+    import os
+    import subprocess
+
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    (stub / "sleep").write_text(sleep)
+    (stub / "killall").write_text("#!/bin/sh\nexit 0\n")
+    (stub / "wget").write_text(wget)
+    (stub / "sed").write_text(
+        '#!/bin/sh\nn=$(cat "$CNT" 2>/dev/null || echo 0); echo $((n+1)) >"$CNT"\n'
+        'set -- $RX; while [ "$n" -gt 0 ] && [ $# -gt 1 ]; do shift; n=$((n-1)); done\n'
+        "printf 'Inter-|\\n face |\\n    lo: 5 0 0 0 0 0 0 0 5 0\\n  eth0: %s 0 0 0 0 0 0 0 7 0\\n' \"$1\"\n"
+    )
+    for f in stub.iterdir():
+        f.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{stub}:{os.environ['PATH']}",
+        "CNT": str(tmp_path / "cnt"),
+        "CALLS": str(tmp_path / "calls"),
+        "RX": " ".join(str(v) for v in rx),
+    }
+    out = subprocess.run(["sh", "-c", module._DOWNLOAD_PROBES], env=env, capture_output=True, text=True, timeout=60)
+    return module.parse_download_speed(RENTALS + out.stdout)
+
+
+# Hugging Face is read for a fixed time by 4 streams: the bytes received between the 2 s and 12 s samples, not the
+# whole transfer, so DNS, TLS and slow start stay out of the figure; headers are taken out by the payload share
+def test_the_fixed_time_read_counts_payload_bytes_between_the_samples(tmp_path):
+    # each stream's body is 940 bytes of the 1000 the container received per stream: a 6% header share
+    wget = "#!/bin/sh\nhead -c 940 /dev/zero\nexit 1\n"
+    hf = {r.endpoint: r for r in _run_download_probes(tmp_path, (0, 1000, 125_001_000, 4000), wget)}["hf"]
+    assert hf.error is None and hf.bytes == 117_500_000
+    assert "while [ $i -lt 4 ]" in module._DOWNLOAD_PROBES
+    assert "sleep 2; a=$(rx); s=$(up); sleep 10; b=$(rx)" in module._DOWNLOAD_PROBES
+
+
+def test_a_stream_that_finishes_the_file_fetches_it_again_until_the_window_closes(tmp_path):
+    # every fetch ends at once with the whole file; the window only closes after 12 fetches
+    wget = '#!/bin/sh\necho x >>"$CALLS"\nhead -c 100 /dev/zero\nexit 0\n'
+    sleep = '#!/bin/sh\n[ "$1" = 10 ] || exit 0\nwhile [ "$(cat "$CALLS" 2>/dev/null | wc -l)" -lt 12 ]; do :; done\n'
+    hf = {r.endpoint: r for r in _run_download_probes(tmp_path, (0, 0, 10**9, 10**9), wget, sleep)}["hf"]
+    calls = len((tmp_path / "calls").read_text().splitlines())
+    assert calls >= 12  # 4 streams, each restarted: none ran dry in the window
+    # the pypi probe's one fetch printed 100 bytes too, outside the hf streams' payload
+    assert hf.error is None and hf.bytes == (calls - 1) * 100
+
+
+def test_a_fixed_time_read_that_received_nothing_reports_why(tmp_path):
+    wget = "#!/bin/sh\necho \"wget: bad address 'huggingface.co'\" >&2\nexit 1\n"
+    hf = {r.endpoint: r for r in _run_download_probes(tmp_path, (0,), wget)}["hf"]
+    assert hf.bytes == 0 and hf.error == "dns_failed"

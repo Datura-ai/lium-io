@@ -138,8 +138,18 @@ def rented(hotkey: str = "miner-hotkey", status: str | None = None) -> RentedExe
 
 
 @contextmanager
-def flags(*, read_pressure: bool = True, enforce_pressure: bool = False, reachable: bool = True, enforced: bool = True):
+def flags(
+    *,
+    read_pressure: bool = True,
+    enforce_pressure: bool = False,
+    reachable: bool = True,
+    enforced: bool = True,
+    sink: str = "",
+    health: bool = True,
+):
     fake = SimpleNamespace(
+        CONTAINER_UPLOAD_SINK=sink,
+        RENTED_THROUGHPUT_HEALTH_ENFORCED=health,
         RENTED_THROUGHPUT_CHECK_ENABLED=True,
         RENTED_THROUGHPUT_INTERVAL_HOURS=3.0,
         RENTED_THROUGHPUT_DISK_MIN_MB_PER_S=50.0,
@@ -290,9 +300,9 @@ async def test_only_the_docker_root_disk_excuses_the_disk(resolved, seconds, rel
         (SLOW_DISK, NET_UNMEASURED),
     ],
 )
-async def test_two_slow_readings_zero_the_score_until_that_side_passes(answer, recovery):
+async def test_two_slow_readings_zero_the_score_until_that_side_passes_twice(answer, recovery):
     with flags() as clock:
-        ctx, runner = make_ctx(answer, answer, recovery)
+        ctx, runner = make_ctx(answer, answer, recovery, recovery)
         check = RentedThroughputCheck()
         first = await check.run(ctx)
         assert first.passed and first.event.reason_code == Msg.SLOW_ONCE.reason
@@ -304,16 +314,19 @@ async def test_two_slow_readings_zero_the_score_until_that_side_passes(answer, r
         clock.now += 60  # the finding stands between readings
         assert (await check.run(ctx)).passed is False and len(runner.commands) == 2
         clock.now += 31 * 60
+        # one clean reading does not clear it; the second in a row does
+        assert (await check.run(ctx)).passed is False
+        clock.now += 31 * 60
         assert (await check.run(ctx)).passed is True
 
 
-# a failure whose retry never ran (the node was unrented for hours) is not "in a row" with the next rental's first reading
+# a failure older than the 6 h window (the node was unrented in between) does not count with the next rental's reading
 async def test_a_failure_from_hours_ago_starts_no_streak():
     with flags() as clock:
         ctx, runner = make_ctx(SLOW_NET, SLOW_NET, SLOW_NET)
         check = RentedThroughputCheck()
         assert (await check.run(ctx)).event.reason_code == Msg.SLOW_ONCE.reason
-        clock.now += 5 * 3600
+        clock.now += 7 * 3600
         late = await check.run(ctx)
         assert late.passed and late.event.reason_code == Msg.SLOW_ONCE.reason and len(runner.commands) == 2
         clock.now += 31 * 60  # a retry on time still counts
@@ -334,9 +347,9 @@ async def test_a_standing_slow_verdict_does_not_expire_with_time():
         assert not late.passed and late.event.reason_code == Msg.SLOW.reason and len(runner.commands) == 2
 
 
-# a lone strike past STREAK_GAP_SECONDS keeps its 30-min retry: the overdue reading runs (the strike expires only then)
+# a lone strike keeps its 30-min retry: the overdue reading runs (a strike older than the window expires only then)
 # and late cycles still count toward NOT_RUN
-@pytest.mark.parametrize("gap_minutes, reason", [(89, Msg.SLOW.reason), (91, Msg.SLOW_ONCE.reason), (300, Msg.SLOW_ONCE.reason)])
+@pytest.mark.parametrize("gap_minutes, reason", [(89, Msg.SLOW.reason), (300, Msg.SLOW.reason), (361, Msg.SLOW_ONCE.reason)])
 async def test_an_overdue_retry_still_measures_and_expires_the_strike_only_then(gap_minutes, reason):
     with flags() as clock:
         ctx, runner = make_ctx(SLOW_NET, SLOW_NET)
@@ -354,14 +367,15 @@ async def test_an_overdue_retry_still_measures_and_expires_the_strike_only_then(
 SLOW_BOTH = snaps() + disk(secs=30.0) + SLOW
 
 
-# each side's lone strike expires on its own; a confirmed side's streak stays (net, disk counts after the reading)
+# each side's lone strike expires on its own past the window; a confirmed side stays SLOW through one pass
+# (net, disk counts after the reading)
 @pytest.mark.parametrize(
     "before, after, counts, reason",
     [
-        ([SLOW_NET, SLOW_BOTH], SLOW_DISK, (0, 1), Msg.SLOW_ONCE.reason),  # stale disk strike gone, net passed
-        ([SLOW_DISK, SLOW_BOTH], SLOW_NET, (1, 0), Msg.SLOW_ONCE.reason),  # stale net strike gone, disk passed
-        ([SLOW_NET, SLOW_BOTH], SLOW_BOTH, (3, 1), Msg.SLOW.reason),  # confirmed net kept, disk restarts
-        ([SLOW_DISK, SLOW_BOTH], SLOW_BOTH, (1, 3), Msg.SLOW.reason),  # confirmed disk kept, net restarts
+        ([SLOW_NET, SLOW_BOTH], SLOW_DISK, (2, 1), Msg.SLOW.reason),  # net passed once, still SLOW; stale disk gone
+        ([SLOW_DISK, SLOW_BOTH], SLOW_NET, (1, 2), Msg.SLOW.reason),  # disk passed once, still SLOW; stale net gone
+        ([SLOW_NET, SLOW_BOTH], SLOW_BOTH, (2, 1), Msg.SLOW.reason),  # confirmed net kept, disk restarts
+        ([SLOW_DISK, SLOW_BOTH], SLOW_BOTH, (1, 2), Msg.SLOW.reason),  # confirmed disk kept, net restarts
         ([SLOW_BOTH], SLOW_BOTH, (1, 1), Msg.SLOW_ONCE.reason),
     ],
     ids=["stale-disk", "stale-net", "confirmed-net", "confirmed-disk", "both-stale"],
@@ -373,7 +387,7 @@ async def test_stale_strikes_expire_per_side(before, after, counts, reason):
         for _ in before:
             await check.run(ctx)
             clock.now += 31 * 60
-        clock.now += 5 * 3600
+        clock.now += 7 * 3600
         assert (await check.run(ctx)).event.reason_code == reason
         assert (stored(ctx)["net_failures"], stored(ctx)["disk_strikes"]) == counts
         assert stored(ctx)["failures_in_a_row"] == max(counts)
@@ -384,7 +398,7 @@ async def test_stale_strikes_expire_per_side(before, after, counts, reason):
 async def test_the_disk_streak_reads_the_old_field_and_saves_only_the_new_one():
     with flags() as clock:
         ctx, _ = make_ctx(SLOW_DISK)
-        # one disk strike, its retry due (RETRY_SECONDS) and still in a row (STREAK_GAP_SECONDS)
+        # one disk strike saved before the window existed, its retry due (RETRY_SECONDS): it counts as one failed reading
         old = {"at": clock.now - 31 * 60, "failures_in_a_row": 1, "net_failures": 0, "disk_failures": 1, "reading": {}}
         ctx.services.redis.store[f"rented_throughput:{ctx.executor.uuid}"] = json.dumps(old)
         assert (await RentedThroughputCheck().run(ctx)).event.reason_code == Msg.SLOW.reason
@@ -559,36 +573,6 @@ async def test_validator_side_fetch_errors_stay_no_verdict():
         ctx = make_ctx(snaps() + disk() + http_error)[0]
         _, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
     assert net == "none"
-
-
-# an upload the receiver refuses (HTTP 429) measured nothing: no verdict, never a pass
-async def test_an_upload_the_receiver_refuses_is_no_verdict():
-    refused = RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", CAP_BYTES, 1.0, 0)
-    refused += line("cf_up", 0, 0.1, 1, "wget: server returned error: HTTP/1.1 429 Too Many Requests")
-    with flags():
-        ctx = make_ctx(snaps() + disk() + refused)[0]
-        _, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
-    assert net == "none"
-
-
-# DAH-6887: an upload refused reading after reading holds a network strike only for a bounded number of readings
-async def test_an_upload_the_receiver_keeps_refusing_ends_the_network_streak_after_the_cap():
-    refused = RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", CAP_BYTES, 1.0, 0)
-    refused += line("cf_up", 0, 0.1, 1, "wget: server returned error: HTTP/1.1 429 Too Many Requests")
-    held = module.UPLOAD_HTTP_ERROR_READINGS_HELD
-    with flags() as clock:
-        ctx, _ = make_ctx(snaps() + disk() + SLOW, *[snaps() + disk() + refused] * (held + 1))
-        check = RentedThroughputCheck()
-        await check.run(ctx)
-        assert stored(ctx)["net_failures"] == 1
-        for n in range(1, held + 1):
-            clock.now += 31 * 60
-            await check.run(ctx)
-            assert (stored(ctx)["net_failures"], stored(ctx)["reading"]["upload_http_errors_in_a_row"]) == (1, n)
-        clock.now += 31 * 60
-        await check.run(ctx)
-    assert stored(ctx)["net_failures"] == 0
-    assert stored(ctx)["reading"]["network_verdict"] == "pass"
 
 
 # record-only, the rented reading sends no upload and keeps the cycle budget it had without one (lio#2411)
@@ -915,11 +899,13 @@ async def test_only_a_reading_on_the_rentals_network_judges_the_network(network,
         ("pass" if fast else "fail") if on_rentals else ("none" if fast else "inconclusive")
     )
     with flags() as clock:
-        ctx, _ = make_ctx(SLOW_NET, SLOW_NET, answer)
+        ctx, _ = make_ctx(SLOW_NET, SLOW_NET, answer, answer)
         check = RentedThroughputCheck()
         await check.run(ctx)
         clock.now += 31 * 60
         assert (await check.run(ctx)).passed is False
+        clock.now += 31 * 60
+        await check.run(ctx)  # one pass never clears a SLOW side; two in a row do
         clock.now += 31 * 60
         third = await check.run(ctx)
     assert third.passed is (on_rentals and fast)
@@ -1082,17 +1068,16 @@ async def test_unrecorded_streaks_grow_for_every_node_until_redis_recovers():
             clock.now += 31 * 60
             for ctx in nodes:
                 await check.run(ctx)
-            assert [module._UNSAVED[c.executor.uuid].failures_in_a_row for c in nodes] == [
-                streak,
-                streak,
-            ]
+            # SLOW holds at READINGS_BEFORE_VERDICT however many more readings fail
+            assert [module._UNSAVED[c.executor.uuid].failures_in_a_row for c in nodes] == [min(streak, 2)] * 2
+            assert len(module._UNSAVED[nodes[0].executor.uuid].disk_window) == min(streak, 3)
         redis.down = False
         clock.now += 31 * 60
         for ctx in nodes:
             assert (await check.run(ctx)).passed is False
         assert module._UNSAVED == {}
         assert all(
-            '"failures_in_a_row": 5' in redis.store[f"rented_throughput:{c.executor.uuid}"]
+            '"failures_in_a_row": 2' in redis.store[f"rented_throughput:{c.executor.uuid}"]
             for c in nodes
         )
 
@@ -1105,7 +1090,7 @@ async def test_unrecorded_streaks_grow_for_every_node_until_redis_recovers():
     [
         ([GOOD], True, True),
         ([SLOW_DISK, SLOW_DISK], True, False),
-        ([SLOW_DISK, SLOW_DISK, GOOD], True, True),
+        ([SLOW_DISK, SLOW_DISK, GOOD, GOOD], True, True),
         ([SLOW_DISK, SLOW_DISK], False, True),
     ],
     ids=["pass", "fail", "recovery", "disabled"],
@@ -1546,3 +1531,203 @@ async def test_only_a_reading_this_check_judges_goes_into_the_fleet_window(answe
         await RentedThroughputCheck()._measure_and_judge(ctx)
         mine = [m for ms in fleet.fleet.values() for _, m in ms if json.loads(m)[0] == ctx.miner_hotkey]
         assert bool(mine) is recorded
+
+
+async def test_the_logged_cloudflare_upload_still_goes_into_its_fleet_window():
+    # judged here or not, a measured cf_up reading keeps feeding the shared window the idle check reads
+    with flags():
+        fleet = FleetRedis()
+        ctx, _ = make_ctx(SLOW_NET, redis=fleet)
+        await RentedThroughputCheck()._measure_and_judge(ctx)
+    assert any(json.loads(m)[0] == ctx.miner_hotkey for _, m in fleet.fleet.get("cf_up", []))
+
+
+# One clean reading between failing ones no longer clears a node: a side is SLOW on 2 of its last 3 judged readings
+# within 6 h (no verdict and inconclusive are not judged) and clears only on 2 passes in a row.
+@pytest.mark.parametrize(
+    "sides, slow",
+    [
+        ("f", False),
+        ("ff", True),
+        ("fpf", True),
+        ("fnf", True),
+        ("fif", True),
+        ("fp", False),
+        ("pfp", False),
+        ("ffp", True),
+        ("ffpp", False),
+        ("ffpfp", True),
+        ("ffpfpp", False),
+        ("ffnnn", True),
+    ],
+)
+def test_the_window_rule(sides, slow):
+    names = {"f": "fail", "p": "pass", "n": "none", "i": "inconclusive"}
+    window, failures, now = [], 0, 1_790_000_000.0
+    for side in sides:
+        window, failures = module._window_step(window, failures, names[side], now)
+        now += 30 * 60
+    assert (failures >= module.READINGS_BEFORE_VERDICT) is slow
+    assert len(window) <= module.WINDOW_READS
+
+
+def test_a_failure_older_than_the_window_does_not_count():
+    window, failures = module._window_step([], 0, "fail", 0.0)
+    assert module._window_step(window, failures, "fail", 6 * 3600 + 1)[1] == 1
+    assert module._window_step(window, failures, "fail", 6 * 3600 - 1)[1] == module.READINGS_BEFORE_VERDICT
+
+
+# fail, one clean reading on the 30-min retry, then the next 3-hourly reading fails: SLOW
+async def test_fail_pass_fail_is_slow():
+    with flags() as clock:
+        ctx, _ = make_ctx(SLOW_NET, GOOD, SLOW_NET)
+        check = RentedThroughputCheck()
+        assert (await check.run(ctx)).event.reason_code == Msg.SLOW_ONCE.reason
+        clock.now += 31 * 60
+        assert (await check.run(ctx)).event.reason_code == Msg.OK.reason
+        clock.now += 3 * 3600
+        slow = await check.run(ctx)
+    assert not slow.passed and slow.event.reason_code == Msg.SLOW.reason
+    assert [failed for _, failed in stored(ctx)["net_window"]] == [True, False, True]
+
+
+def health(ok: int | None = 3, received: tuple[int | None, ...] = (50, 50)) -> str:
+    dns = "" if ok is None else f"lium_dns ok={ok} of=3\n"
+    pings = "".join(
+        f"lium_ping n={i} " + ("" if r is None else f"50 packets transmitted, {r} packets received, x% packet loss")
+        + "\n"
+        for i, r in enumerate(received, 1)
+    )
+    return dns + pings
+
+
+@pytest.mark.parametrize(
+    "extra, verdict, failed",
+    [
+        (health(), "pass", None),
+        (health(ok=0), "fail", ["dns 0 of 3 names resolved"]),
+        (health(ok=1), "pass", None),  # one or two names failing is logged only
+        (health(ok=None), "pass", None),  # getent missing: no DNS line, no verdict on it
+        (health(received=(45, 47)), "fail", ["loss 10%, 6%"]),
+        (health(received=(45, 50)), "pass", None),  # one target alone is no verdict
+        (health(received=(45, None)), "pass", None),  # an unreadable target is no verdict
+        (health(received=(49, 49)), "pass", None),  # 2% is under the floor
+    ],
+    ids=["clean", "dns", "dns-partial", "dns-unread", "loss", "loss-one-target", "loss-unread", "loss-under-floor"],
+)
+async def test_dns_and_packet_loss_fail_the_network_side(extra, verdict, failed):
+    with flags():
+        ctx, _ = make_ctx(GOOD + extra, redis=clean_pings())
+        reading, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
+    assert net == verdict and reading.get("net_failed") == failed
+
+
+def clean_pings(lossy: int = 0, total: int = 40) -> FleetRedis:
+    """Other providers' nodes pinging the same targets: `lossy` of `total` saw the loss too."""
+    return FleetRedis(**{module.loss_fleet_key(): (lossy, total)})
+
+
+@pytest.mark.parametrize("enforced, reachable", [(False, True), (True, False)], ids=["switch-off", "control-fails"])
+async def test_dns_only_logs_without_its_switch_or_the_validator_control(enforced, reachable):
+    with flags(health=enforced, reachable=reachable):
+        ctx, _ = make_ctx(GOOD + health(ok=0), redis=clean_pings())
+        reading, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
+    assert net == "pass" and "net_failed" not in reading
+    assert reading["health_would_fail"] == ["dns 0 of 3 names resolved"]
+
+
+@pytest.mark.parametrize(
+    "enforced, fleet, verdict",
+    [
+        (True, (0, 40), "fail"),  # the other nodes reach the same targets cleanly: the loss is this node's path
+        (True, (20, 40), "pass"),  # the fleet sees it too: the targets' path, not the node's
+        (True, (0, 5), "pass"),  # too few other readings to compare: no verdict
+        (False, (0, 40), "pass"),  # switch off: logged only
+    ],
+    ids=["node-only", "fleet-wide", "no-comparison", "switch-off"],
+)
+async def test_loss_fails_only_when_other_nodes_reach_the_same_targets(enforced, fleet, verdict):
+    with flags(health=enforced, reachable=False):  # the validator's HTTP reach says nothing about the pings
+        redis = clean_pings(*fleet)
+        ctx, _ = make_ctx(GOOD + health(received=(40, 40)), redis=redis)
+        reading, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
+        key = module.loss_fleet_key()
+    assert net == verdict and reading["health_would_fail"] == ["loss 20%, 20%"]
+    assert json.loads(redis.fleet[key][-1][1])[0] == ctx.miner_hotkey  # this reading feeds the window as well
+
+
+async def test_an_unreadable_ping_is_not_recorded_in_the_loss_window():
+    with flags():
+        redis = clean_pings()
+        ctx, _ = make_ctx(GOOD + health(received=(40, None)), redis=redis)
+        await RentedThroughputCheck()._measure_and_judge(ctx)
+        mine = [m for _, m in redis.fleet[module.loss_fleet_key()] if json.loads(m)[0] == ctx.miner_hotkey]
+    assert mine == []
+
+
+def test_the_pings_finish_before_the_downloads_start():
+    command = throughput_command(False, ["c"])
+    ping_wait = command.index("wait; ", command.index("ping -c 50"))
+    assert ping_wait < min(command.index(url) for _, url in module.ENDPOINTS)
+
+
+async def test_a_confirmed_loss_names_it_in_the_detail():
+    lossy = GOOD + health(received=(40, 40))
+    with flags() as clock:
+        ctx, _ = make_ctx(lossy, lossy, redis=clean_pings())
+        check = RentedThroughputCheck()
+        await check.run(ctx)
+        clock.now += 31 * 60
+        slow = await check.run(ctx)
+    assert slow.updates["rented_throughput_slow_detail"] == "network: loss 20%, 20%"
+
+
+SINK = "sink.example:9000"
+
+
+# no sink configured: no upload verdict; the Cloudflare upload is only logged, however it reads
+@pytest.mark.parametrize(
+    "upload",
+    [
+        line("cf_up", 0, 0.1, 1, "wget: server returned error: HTTP/1.1 429 Too Many Requests"),
+        line("cf_up", 0, 30.0, 143),
+        line("cf_up", 0, 0.05, 1, "wget: bad address 'speed.cloudflare.com'"),
+    ],
+    ids=["refused", "slow", "dns"],
+)
+async def test_without_a_sink_the_upload_is_only_logged(upload):
+    downloads = RENTALS + line("pypi", CAP_BYTES, 1.0, 0) + line("hf", CAP_BYTES, 1.0, 0)
+    with flags():
+        ctx = make_ctx(snaps() + disk() + downloads + upload, redis=FleetRedis(cf_up=(0, 40)))[0]
+        reading, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
+        command = throughput_command(False, ["c"])
+    assert net == "pass" and "cf_up" in [e["endpoint"] for e in reading["endpoints"]]
+    assert " nc " not in command and "sink_up" not in command
+    assert "ping -c 50 -i 0.2 -W 2 -w 12 one.one.one.one" in command and "dns.google" in command
+
+
+@pytest.mark.parametrize(
+    "sink_line, verdict",
+    [
+        (line("sink_up", 100_000_000, 8.0, 143), "pass"),  # 100 Mbps over the last 8 s
+        (line("sink_up", 1_000_000, 8.0, 143), "fail"),  # 1 Mbps
+        (line("sink_up", 0, 8.0, 143), "fail"),  # the flow ran its 10 s and sent nothing after the first 2
+        ("", "inconclusive"),  # the probe died before the sink reported
+    ],
+    ids=["fast", "slow", "stalled", "missing"],
+)
+async def test_with_a_sink_its_single_flow_is_the_upload_judged(sink_line, verdict):
+    with flags(sink=SINK):
+        ctx = make_ctx(GOOD + sink_line, redis=FleetRedis(pypi=(0, 40), hf=(0, 40), sink_up=(0, 40)))[0]
+        reading, net, _ = await RentedThroughputCheck()._measure_and_judge(ctx)
+        command = throughput_command(False, ["c"])
+        key = module.loss_fleet_key()
+        assert module.command_timeout_seconds() == module.COMMAND_TIMEOUT_SECONDS + module.UPLOAD_SECONDS + 11
+    assert net == verdict
+    # the sink is a TCP listener that need not answer pings: loss stays on both public targets, same fleet window
+    assert "nc sink.example 9000" in command and "ping -c 50 -i 0.2 -W 2 -w 12 sink.example" not in command
+    assert "-w 12 one.one.one.one" in command and "-w 12 dns.google" in command
+    assert key == "ping_loss:one.one.one.one,dns.google"
+    assert subprocess.run(["sh", "-n", "-c", command], capture_output=True).returncode == 0
+    if verdict == "fail":
+        assert reading["net_failed"][0].startswith("sink_up")

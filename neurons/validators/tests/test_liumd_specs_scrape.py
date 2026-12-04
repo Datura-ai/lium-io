@@ -238,6 +238,21 @@ async def test_a_provider_reported_split_disk_is_dropped(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_provider_reported_container_download_is_dropped(monkeypatch):
+    # the in-pod download figure is the download check's; a provider-sent one must not reach the listing
+    _liumd_on(monkeypatch)
+    specs = {**copy.deepcopy(LIUMD_SPECS), "container_download_mbps": 9999.0, "container_download_measured_at": 1.0}
+    _start_reading(monkeypatch, _answer(specs))
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    specs = result.updates["state"].specs
+    assert result.passed is True
+    assert "container_download_mbps" not in specs and "container_download_measured_at" not in specs
+
+
+@pytest.mark.asyncio
 async def test_a_provider_reported_host_power_limit_is_dropped(monkeypatch):
     # DAH-5302: power_host_limit is GpuPowerLimitCheck's, written only under our Pearl cap
     _liumd_on(monkeypatch)

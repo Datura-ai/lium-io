@@ -496,6 +496,9 @@ class MachineSpecScrapeCheck:
     ) -> CheckResult:
         specs.pop("port_verify_first_miss", None)
         specs.pop("split_disk", None)
+        # the in-pod download figure is ContainerDownloadSpeedCheck's; a provider-sent one must not reach the listing
+        specs.pop("container_download_mbps", None)
+        specs.pop("container_download_measured_at", None)
         gpu_identity = specs.pop("gpu_identity", None)
         vloopback = specs.pop("vloopback_check", None)
         gpu_info = specs.get("gpu", {}) or {}

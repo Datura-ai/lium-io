@@ -41,7 +41,15 @@ ENDPOINTS: tuple[tuple[str, str], ...] = (
 # What a pod sends: CAP_BYTES posted to Cloudflare's speed-test sink, the target the host-side VerifyX test uses, so
 # the in-pod upload reads against the same reference as the host's. Its outcomes are judged by the fleet comparison.
 UPLOAD_ENDPOINTS: tuple[tuple[str, str], ...] = (("cf_up", "https://speed.cloudflare.com/__up"),)
-_UPLOAD_NAMES = frozenset(name for name, _ in UPLOAD_ENDPOINTS)
+# the rented read's single TCP flow to the configured far sink (rented_throughput), judged as an upload
+SINK_NAME = "sink_up"
+_UPLOAD_NAMES = frozenset(name for name, _ in UPLOAD_ENDPOINTS) | {SINK_NAME}
+# Hugging Face is read for a fixed time: FIXED_STREAMS parallel streams of the pinned file, and the figure is what the
+# container received between FIXED_WARMUP_SECONDS and FIXED_WARMUP_SECONDS + FIXED_SECONDS after they start, so DNS,
+# TLS and slow start fall outside it. PyPI stays one short capped fetch (a renter's pip path).
+FIXED_STREAMS = 4
+FIXED_WARMUP_SECONDS = 2
+FIXED_SECONDS = 10
 CAP_BYTES = 16 * 1024 * 1024
 FETCH_TIMEOUT_SECONDS = 30
 # container start plus both fetches and the upload, each with its timeout's grace
@@ -57,6 +65,9 @@ READINGS_BEFORE_VERDICT = 2
 # for at most this many readings in a row, then the downloads decide (DAH-6887)
 UPLOAD_HTTP_ERROR_READINGS_HELD = 3
 MARKER = "lium_dl"
+# the idle fixed-time Hugging Face read, sent every cycle with the node's specs; the backend lists it while fresh
+SPECS_KEY = "container_download_mbps"
+SPECS_MEASURED_AT_KEY = "container_download_measured_at"
 _REDIS_PREFIX = "container_download_speed"
 _REDIS_TTL_SECONDS = 7 * 24 * 3600
 _CONTROL_TIMEOUT_SECONDS = 10
@@ -70,12 +81,32 @@ NODE_SIDE_ERRORS = frozenset({"dns_failed", "unreachable", "timeout", "connectio
 # date has no sub-second format everywhere. Exit 0 always: the marker lines are the answer.
 _DOWNLOAD_PROBES = (
     "up() { cut -d' ' -f1 /proc/uptime; }; "
+    # bytes this container's own interfaces received (rx) and sent (tx): the probe is the only traffic in its netns
+    "rx() { sed 's/:/ /' /proc/net/dev | awk 'NR>2 && $1!=\"lo\"{r+=$2} END{printf \"%.0f\", r}'; }; "
+    "tx() { sed 's/:/ /' /proc/net/dev | awk 'NR>2 && $1!=\"lo\"{t+=$10} END{printf \"%.0f\", t}'; }; "
     "probe() { s=$(up); "
     f"n=$( {{ timeout {FETCH_TIMEOUT_SECONDS} wget -q -O - \"$2\" "
     f"2>/tmp/e; echo $? >/tmp/rc; }} | head -c {CAP_BYTES} | wc -c); e=$(up); "
     f'echo "{MARKER} ep=$1 bytes=$n start=$s end=$e rc=$(cat /tmp/rc 2>/dev/null)"; '
     f"echo \"{MARKER}_err ep=$1 $(head -c {_TAIL_CHARS} /tmp/e | tr '\\n' ' ')\"; }}; "
-    + "; ".join(f"probe {name} {shlex.quote(url)}" for name, url in ENDPOINTS)
+    # A stream that reaches the end of the file fetches it again until the window closes, so a fast link never
+    # runs dry. rx counts IP and TCP headers too: the window's rx is scaled by the payload share (the bodies the
+    # streams received, counted by wc, over everything the container received while they ran).
+    "fixed() { d=$(mktemp -d); z=$(rx); w=; i=0; "
+    f"while [ $i -lt {FIXED_STREAMS} ]; do i=$((i+1)); "
+    '( while [ ! -f "$d/stop" ]; do '
+    f"timeout {FIXED_WARMUP_SECONDS + FIXED_SECONDS + 1} wget -q -O - \"$2\" 2>\"$d/e$i\"; "
+    'r=$?; echo $r >"$d/r$i"; [ $r = 0 ] || break; done | wc -c >"$d/c$i" ) & w="$w $!"; done; '
+    f"sleep {FIXED_WARMUP_SECONDS}; a=$(rx); s=$(up); sleep {FIXED_SECONDS}; b=$(rx); e=$(up); "
+    'touch "$d/stop"; killall wget 2>/dev/null; wait $w; '
+    "p=$(cat \"$d\"/c* | awk '{s+=$1} END{printf \"%.0f\", s}'); "
+    "n=$(awk -v w=$((b-a)) -v p=$p -v t=$(($(rx)-z)) "
+    "'BEGIN{r=t>0?p/t:0; if(r>1)r=1; printf \"%.0f\", w*r}'); "
+    # nothing received in the window: the first stream's exit says why (killed at the window's end = timed out)
+    'rc=0; [ $n -gt 0 ] || rc=$(cat "$d/r1" 2>/dev/null || echo 124); '
+    f'echo "{MARKER} ep=$1 bytes=$n start=$s end=$e rc=$rc"; '
+    f"echo \"{MARKER}_err ep=$1 $(head -c {_TAIL_CHARS} \"$d/e1\" 2>/dev/null | tr '\\n' ' ')\"; rm -rf \"$d\"; }}; "
+    + "; ".join(f"{'fixed' if name == 'hf' else 'probe'} {name} {shlex.quote(url)}" for name, url in ENDPOINTS)
 )
 _UPLOAD_PROBES = (
     # wget cannot say how much of a body went out, so an upload reads CAP_BYTES on success and nothing otherwise
@@ -142,8 +173,9 @@ def _error_kind(stderr: str) -> str:
     return "other"
 
 
-def parse_download_speed(stdout: str) -> list[EndpointReading]:
-    """One reading per endpoint; an endpoint with no marker line is `no_output`."""
+def parse_download_speed(stdout: str, extra: tuple[str, ...] = ()) -> list[EndpointReading]:
+    """One reading per endpoint (and per `extra` name the caller's script also probes); an endpoint with no marker
+    line is `no_output`."""
     fields: dict[str, dict[str, str]] = {}
     errors: dict[str, str] = {}
     network = None
@@ -157,7 +189,7 @@ def parse_download_speed(stdout: str) -> list[EndpointReading]:
             tokens = dict(t.partition("=")[::2] for t in line[len(MARKER) :].split())
             fields[tokens.get("ep", "")] = tokens
     readings = []
-    for name, _ in ENDPOINTS + UPLOAD_ENDPOINTS:
+    for name in [n for n, _ in ENDPOINTS + UPLOAD_ENDPOINTS] + list(extra):
         reading = fields.get(name)
         detail = errors.get(name, "")[:_TAIL_CHARS] or None
         if reading is None:
@@ -176,7 +208,7 @@ def parse_download_speed(stdout: str) -> list[EndpointReading]:
             # reading whatever wget's exit (head stops a large file at the cap and wget dies of SIGPIPE)
             mbps = got * 8 / max(seconds, 0.01) / 1e6
             readings.append(EndpointReading(name, got, seconds, mbps))
-        elif timed_out and name in _UPLOAD_NAMES:
+        elif timed_out and name in dict(UPLOAD_ENDPOINTS):
             # CAP_BYTES not sent in the time: the upload ran at most this fast, a slow reading, not an error
             upper = CAP_BYTES * 8 / max(seconds, 0.01) / 1e6
             readings.append(EndpointReading(name, 0, seconds, upper, detail="upper bound: the upload did not finish"))
@@ -235,12 +267,17 @@ async def _record_fleet(ctx: Context, readings: list[EndpointReading], now: floa
     for r in readings:
         if r.mbps is None and not _is_bad(r):
             continue
-        # JSON, so no field the miner reports can split an entry
-        member = json.dumps([ctx.miner_hotkey, str(ctx.executor.uuid), round(now, 3), int(_is_bad(r))])
-        try:
-            await ctx.services.redis.record_endpoint_speed(r.endpoint, member, now, FLEET_WINDOW_SECONDS)
-        except Exception:  # noqa: BLE001 — the window only loses this reading
-            logger.warning(_m("Endpoint fleet window: reading not recorded", extra=get_extra_info(ctx.default_extra)))
+        await record_fleet_outcome(ctx, r.endpoint, _is_bad(r), now)
+
+
+async def record_fleet_outcome(ctx: Context, key: str, bad: bool, now: float) -> None:
+    """One judged outcome of this node into the fleet window `key`, tagged with its hotkey."""
+    # JSON, so no field the miner reports can split an entry
+    member = json.dumps([ctx.miner_hotkey, str(ctx.executor.uuid), round(now, 3), int(bad)])
+    try:
+        await ctx.services.redis.record_endpoint_speed(key, member, now, FLEET_WINDOW_SECONDS)
+    except Exception:  # noqa: BLE001 — the window only loses this reading
+        logger.warning(_m("Endpoint fleet window: reading not recorded", extra=get_extra_info(ctx.default_extra)))
 
 
 async def _fleet_reads_slow(ctx: Context, endpoint: str, now: float) -> bool:
@@ -266,6 +303,23 @@ async def _fleet_reads_slow(ctx: Context, endpoint: str, now: float) -> bool:
     if len(others) < FLEET_MIN_READINGS:
         return True
     return sum(others) / len(others) >= FLEET_SLOW_SHARE
+
+
+def _with_figure(ctx: Context, state: "_State", result: CheckResult) -> CheckResult:
+    """The last measured fixed-time read into the specs the cycle reports; none, and the backend keeps what it has."""
+    # only a read on the rentals network stands for a pod; a bridge fallback measured another path
+    hf = next(
+        (
+            r
+            for r in state.readings
+            if r.endpoint == "hf" and r.error is None and r.mbps is not None and r.network == RENTAL_NETWORK_NAME
+        ),
+        None,
+    )
+    if hf is None:
+        return result
+    specs = {**ctx.state.specs, SPECS_KEY: round(hf.mbps, 1), SPECS_MEASURED_AT_KEY: state.at}
+    return result.model_copy(update={"updates": {**result.updates, "state": replace(ctx.state, specs=specs)}})
 
 
 @dataclass
@@ -388,7 +442,7 @@ class ContainerDownloadSpeedCheck:
         # its own retry spacing
         due = now >= state.next_due_at()
         if not due and not (state.failures_in_a_row == 0 and await rented_reading_failed_since(ctx, state.at)):
-            return self._verdict(ctx, state, probed=False)
+            return _with_figure(ctx, state, self._verdict(ctx, state, probed=False))
         anchor = state.interval_anchor()
         keep_schedule = not due or (state.failures_in_a_row > 0 and anchor < state.at)
 
@@ -436,7 +490,7 @@ class ContainerDownloadSpeedCheck:
             )
         )
         await self._save(ctx, key, state)
-        return self._verdict(ctx, state, probed=True)
+        return _with_figure(ctx, state, self._verdict(ctx, state, probed=True))
 
     async def _measure(self, ctx: Context) -> list[EndpointReading]:
         result = await ctx.runner.run(
