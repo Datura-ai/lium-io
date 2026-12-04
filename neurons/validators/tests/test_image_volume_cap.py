@@ -2,10 +2,12 @@
 a directory of the pod's own workspace volume, and the build of a custom Dockerfile writes only inside a capped
 volume."""
 
+import posixpath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import services.docker_service as docker_service_module
 from payload_models.payloads import ContainerCreateRequest, CustomOptions
 from services.docker_service import (
     IMAGE_VOLUME_UNSUPPORTED_SENTENCE,
@@ -16,6 +18,7 @@ from services.image_flatten import image_flatten_changes
 from services.rental_docker_sdk import (
     ContainerRunSpec,
     GpuDockerConfig,
+    RentalDockerOperationError,
     RentalDockerSdkClient,
     UnplannedContainerVolume,
     VolumeMount,
@@ -59,7 +62,7 @@ def _subpath_mounts(kwargs):
 
 def test_an_uncovered_image_volume_is_a_directory_of_the_pods_own_volume(svc):  # noqa: F811
     kwargs = _build_host_config_kwargs(_spec(svc, ["/lium-fill"]))
-    assert _subpath_mounts(kwargs) == {"/lium-fill": ("volume_pod", ".lium-image-volumes/lium-fill")}
+    assert _subpath_mounts(kwargs) == {"/lium-fill": ("volume_pod", image_volume_subpath("/lium-fill"))}
     assert kwargs["binds"] == ["volume_pod:/root:rw"]
     assert kwargs["storage_opt"] == {"size": "40g"}  # the writable layer keeps the whole allowance
 
@@ -98,13 +101,19 @@ def test_only_a_capped_pod_checks_its_created_container(svc):  # noqa: F811
     assert _spec(svc, [], storage=None).refuse_unplanned_volumes is False
 
 
-@pytest.mark.parametrize(
-    ("target", "subpath"),
-    [("/lium-fill", ".lium-image-volumes/lium-fill"), ("/b/", ".lium-image-volumes/b"),
-     ("//x/../y", ".lium-image-volumes/y"), ("/var/lib/postgresql/data", ".lium-image-volumes/var/lib/postgresql/data")],
-)
-def test_image_volume_subpath_stays_under_its_directory(target, subpath):
-    assert image_volume_subpath(target) == subpath
+@pytest.mark.parametrize(("target", "same_as"), [("/b/", "/b"), ("//x/../y", "/y"), ("y", "/y")])
+def test_image_volume_subpath_is_one_flat_directory_per_normalized_path(target, same_as):
+    subpath = image_volume_subpath(target)
+    assert subpath == image_volume_subpath(same_as)
+    assert posixpath.dirname(subpath) == ".lium-image-volumes" and ".." not in subpath
+
+
+def test_a_nested_pair_gets_sibling_directories(svc):  # noqa: F811
+    # Docker seeds an image's files only into an empty mount source: the child must not sit inside the parent's
+    mounts = _subpath_mounts(_build_host_config_kwargs(_spec(svc, ["/data", "/data/cache"])))
+    parent, child = mounts["/data"][1], mounts["/data/cache"][1]
+    assert parent != child and posixpath.dirname(parent) == posixpath.dirname(child) == ".lium-image-volumes"
+    assert not child.startswith(parent + "/")
 
 
 def test_a_flattened_image_declares_the_same_volumes_the_spec_covers(svc):  # noqa: F811
@@ -131,13 +140,17 @@ def test_an_anonymous_volume_the_spec_did_not_plan_is_found(svc):  # noqa: F811
 class _Api:
     api_version = "1.47"
 
-    def __init__(self, mounts):
-        self.mounts, self.started = mounts, []
+    def __init__(self, mounts, image=None):
+        self.mounts, self.started, self.create_calls, self.image = mounts, [], [], image
+
+    def inspect_image(self, image):
+        return self.image
 
     def create_host_config(self, **kwargs):
         return kwargs
 
     def create_container(self, **kwargs):
+        self.create_calls.append(kwargs)
         return {"Id": "cid"}
 
     def inspect_container(self, name):
@@ -158,6 +171,46 @@ def test_a_created_container_with_an_unplanned_volume_is_never_started():
 
     api = _Api([{"Type": "volume", "Name": "volume_pod", "Destination": "/root"}])
     assert RentalDockerSdkClient(api)._run_container_sync(spec) == "cid" and api.started == ["cid"]
+
+
+@pytest.mark.asyncio
+async def test_the_create_runs_the_image_whose_volumes_were_read():
+    # one inspection gives the Id and the paths; a tag moved after it cannot change what the create runs
+    inspected_image_id = "sha256:" + "2" * 64
+    api = _Api([{"Type": "volume", "Name": "volume_pod", "Destination": "/root"}],
+               image={"Id": inspected_image_id, "Config": {"Volumes": {"/lium-fill": {}}}})
+    client = RentalDockerSdkClient(api)
+    image_id, targets = await client.image_volume_targets(image="repo:tag")
+    assert (image_id, targets) == (inspected_image_id, ("/lium-fill",))
+    spec = ContainerRunSpec(image=image_id, name="pod_a", volumes=(VolumeMount("volume_pod", "/root"),))
+    client._run_container_sync(spec)
+    assert api.create_calls[0]["image"] == inspected_image_id
+
+
+@pytest.mark.asyncio
+async def test_the_volume_dirs_helper_repairs_a_stale_mount_and_retries_once(svc):  # noqa: F811
+    events = []
+    stale = " ".join(docker_service_module._VLOOPBACK_MOUNT_ERROR_PHRASES)
+
+    class _Ssh:
+        async def run(self, command, **kwargs):
+            ok = "repair" in events
+            events.append("mkdir:ok" if ok else "mkdir:stale")
+            return SimpleNamespace(exit_status=0 if ok else 1, stdout="", stderr="" if ok else stale)
+
+    async def repair(ssh_client, volume, extra):
+        events.append("repair")
+        return True
+
+    svc.repair_stale_vloopback_mountpoint = repair
+    await svc._make_image_volume_dirs(_Ssh(), "volume_pod", (image_volume_subpath("/data"),), {})
+    assert events == ["mkdir:stale", "repair", "mkdir:ok"]
+
+
+@pytest.mark.asyncio
+async def test_an_image_inspection_without_an_id_is_refused():
+    with pytest.raises(RentalDockerOperationError):
+        await RentalDockerSdkClient(_Api([], image={"Config": {}})).image_volume_targets(image="repo:tag")
 
 
 @pytest.mark.parametrize(("version", "supported"), [("1.45", True), ("1.47", True), ("1.44", False), ("x", False)])

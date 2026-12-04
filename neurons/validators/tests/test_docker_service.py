@@ -224,8 +224,8 @@ class _FakeRentalDockerClient:
         if self.pull_error is not None:
             raise self.pull_error
 
-    async def image_volume_targets(self, *, image: str) -> tuple[str, ...]:
-        return ()
+    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
+        return image, ()
 
     async def run_container(self, spec) -> None:
         self.run_specs.append(spec)
@@ -9090,6 +9090,69 @@ async def test_a_restart_inspects_its_kept_volume_before_binding_it(
         assert run_spec.storage_limit_gb == 20
     else:
         assert not run_spec.driver_volumes
+
+
+@pytest.mark.parametrize("capped", [False, True])
+@pytest.mark.asyncio
+async def test_an_edit_keeps_image_volumes_only_in_a_sized_workspace(docker_service, monkeypatch, capped):
+    # the image's VOLUME paths share the workspace volume's cap: a workspace made before the node capped has none
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_driver_of_reused_volume", AsyncMock(return_value="local"))
+    monkeypatch.setattr(docker_service, "_reused_volume_is_capped", AsyncMock(return_value=capped))
+    make_dirs = AsyncMock()
+    monkeypatch.setattr(docker_service, "_make_image_volume_dirs", make_dirs)
+    client = docker_service.rental_docker_client_factory.client
+    image_id = "sha256:" + "3" * 64
+    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=(image_id, ("/lium-fill",))), raising=False)
+    monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
+    payload = ContainerCreateRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        docker_image="daturaai/pytorch:test",
+        user_public_keys=["ssh-ed25519 test-key"],
+        gpu_uuids=["GPU-test"],
+        cpu_count=1,
+        memory_gb=1,
+        volume_limit_gb=80,
+        storage_limit_gb=40,
+        local_volume="volume_existing",
+        available_ports=[PayloadPortMapping(internal_port=20020, external_port=20020)],
+        pod_mapping=[],
+        active_container_names=[],
+        active_volume_names=[],
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=ExecutorSSHInfo(
+            uuid=payload.executor_id,
+            address="127.0.0.1",
+            port=8080,
+            ssh_username="root",
+            ssh_port=2200,
+            python_path="/usr/bin/python",
+            root_dir="/root/app",
+            ssh_host_key=FAKE_SSH_HOST_KEY,
+        ),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert "volume_existing" not in [v.get("volume_name") for v in client.removed_volumes if isinstance(v, dict)]
+    if not capped:
+        assert isinstance(result, FailedContainerRequest), result
+        assert result.msg == docker_service_module.IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE
+        assert client.run_specs == []
+        make_dirs.assert_not_awaited()
+        return
+    run_spec = client.run_specs[-1]
+    assert run_spec.image == image_id
+    assert ("volume_existing", "/lium-fill", docker_service_module.image_volume_subpath("/lium-fill")) in [
+        (v.source, v.target, v.subpath) for v in run_spec.volumes
+    ]
+    make_dirs.assert_awaited_once()
 
 
 @pytest.mark.asyncio

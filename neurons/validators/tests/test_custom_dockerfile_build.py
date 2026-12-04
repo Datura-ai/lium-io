@@ -98,8 +98,8 @@ class _FakeRentalDockerClient:
         if self.pull_error is not None:
             raise self.pull_error
 
-    async def image_volume_targets(self, *, image: str) -> tuple[str, ...]:
-        return ()
+    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
+        return image, ()
 
     async def run_container(self, spec) -> None:
         self.run_specs.append(spec)
@@ -297,6 +297,8 @@ def _make_dind_ssh(
             return _ssh_result(exit_status=dind_start_exit, stdout="dind-cid")
         if "docker inspect -f" in cmd:
             return _ssh_result(stdout=dind_ip)
+        if "docker image inspect -f" in cmd:  # the built image's size, read before the export
+            return _ssh_result(stdout=str(1024**3))
         if "docker exec" in cmd and cmd.rstrip().endswith("cat /etc/resolv.conf"):
             return _ssh_result(exit_status=resolv_exit, stdout=resolv_conf)
         if "--network=host" in cmd and "-D DOCKER-USER" in cmd:  # the firewall remove helper
@@ -866,7 +868,7 @@ def test_A17e_a_stack_trace_longer_than_the_tail_still_reaches_the_renter_with_i
 
     # Act
     run = subprocess.run(
-        ["sh", "-c", custom_build_inner_command("lium-custom-test:latest", "/build")],
+        ["sh", "-c", custom_build_inner_command("lium-custom-test:latest", "/var/lib/docker/lium-build-context")],
         capture_output=True,
         text=True,
         env={"PATH": f"{bindir}:/usr/bin:/bin"},
@@ -995,3 +997,71 @@ async def test_A20b_a_large_image_gets_a_size_scaled_export_timeout(svc, monkeyp
     assert ok is True and step is None
     assert any("docker image inspect -f" in c for c in ssh_client.calls)
     assert timeouts["export"] == 2048  # 20 GiB at the default 10 MiB/s, not the 1200 s build timeout
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size_answer", ["", "not-a-size"])
+async def test_an_image_of_unknown_size_is_never_loaded_onto_the_host(svc, monkeypatch, size_answer):
+    ssh_client = _make_dind_ssh()
+    inner_run = ssh_client.run
+
+    async def _run(cmd, **kw):
+        if "docker image inspect -f" in cmd:
+            return _ssh_result(stdout=size_answer)
+        return await inner_run(cmd, **kw)
+
+    ssh_client.run = _run
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    ok, step, _reason = await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    assert (ok, step) == (False, "build_export")
+    assert not any("docker load" in command for command in esl.seen + ssh_client.calls)
+
+
+@pytest.mark.asyncio
+async def test_the_export_checks_host_room_before_loading_and_names_a_short_disk(svc, monkeypatch):
+    from services.docker_service import (
+        CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER,
+        CUSTOM_BUILD_EXPORT_NO_ROOM_REASON,
+        FLATTEN_DISK_MARGIN_BYTES,
+        FLATTEN_LOCK_PATH,
+    )
+
+    no_room = (False, f"{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} avail=1 need=2\n")
+    esl = _make_esl(export=no_room)
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    ok, step, reason = await svc._custom_build_image(
+        ssh_client=_make_dind_ssh(), payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    assert (ok, step, reason) == (False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
+    [export] = [c for c in esl.seen if "docker save" in c]
+    # the node disk lock and the room for the staged archive plus the loaded layers come before the load
+    need = 2 * 1024**3 + FLATTEN_DISK_MARGIN_BYTES
+    assert export.index(FLATTEN_LOCK_PATH) < export.index(f"-ge {need} ]") < export.index("docker load")
+
+
+@pytest.mark.asyncio
+async def test_the_build_context_is_written_inside_the_capped_build_volume(svc, monkeypatch):
+    ssh_client = _make_dind_ssh()
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    commands = esl.seen + ssh_client.calls
+    assert any("cat > /var/lib/docker/lium-build-context/Dockerfile" in c for c in commands)
+    assert not any(" /build" in c for c in commands)

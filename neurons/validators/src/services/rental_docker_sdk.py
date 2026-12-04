@@ -664,15 +664,19 @@ class RentalDockerSdkClient:
             ) from exc
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
 
-    async def image_volume_targets(self, *, image: str) -> tuple[str, ...]:
-        """The local image's declared VOLUME paths (Config.Volumes), each an anonymous volume at create."""
+    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
+        """The local image's immutable Id and its declared VOLUME paths (Config.Volumes), read in one inspection:
+        the create runs that Id, so a tag moved since cannot bring paths the run spec did not plan."""
         try:
             image_attrs = await _in_docker_thread(self._api_client.inspect_image, image)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK inspect image failed", exc)
             ) from exc
-        return tuple((image_attrs.get("Config") or {}).get("Volumes") or ())
+        image_id = image_attrs.get("Id")
+        if not isinstance(image_id, str) or not image_id:
+            raise RentalDockerOperationError("Docker SDK inspect image returned no Id")
+        return image_id, tuple((image_attrs.get("Config") or {}).get("Volumes") or ())
 
     def supports_volume_subpath(self) -> bool:
         """The daemon mounts a volume subpath (API 1.45, Docker 26): the client speaks the daemon's own version."""

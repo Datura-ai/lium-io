@@ -3,6 +3,7 @@ import contextlib
 import contextvars
 import dataclasses
 import enum
+import hashlib
 import ipaddress
 import json
 import logging
@@ -165,6 +166,8 @@ from services.host_pid_max import (
     pid_max_refused,
 )
 from services.image_flatten import (
+    FLATTEN_DISK_MARGIN_BYTES,
+    FLATTEN_LOCK_PATH,
     FLATTEN_NO_DISK_RENTER_SENTENCE,
     FLATTEN_SIZING_SLACK_BYTES,
     FlattenLockTimedOut,
@@ -1168,6 +1171,25 @@ STREAM_TIMEOUT_STDERR = "Process timed out"
 # `docker save | docker load` fails on the HOST daemon's side (its paths, its disk); that stderr is
 # for ops, the renter's tail gets this fixed line.
 CUSTOM_BUILD_EXPORT_FAILED_REASON = "built image could not be loaded onto the executor"
+# The export's room check refused: the host's Docker disk cannot hold the load beside what it holds.
+CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER = "CUSTOM_BUILD_EXPORT_NO_ROOM"
+CUSTOM_BUILD_EXPORT_NO_ROOM_REASON = "not enough free disk on the executor to load the built image"
+
+
+def custom_build_export_command(dind_name: str, image_tag: str, size_bytes: int, lock_wait_s: int) -> str:
+    """`docker save | docker load` of the built image onto the host, under the node disk lock image copies take.
+    It refuses, before anything is loaded, unless the host's Docker disk holds the load's staging copy and its
+    layers (twice the image) plus the flatten margin; an unreadable df refuses too."""
+    need = 2 * int(size_bytes) + FLATTEN_DISK_MARGIN_BYTES
+    root = "\"$(/usr/bin/docker info --format '{{.DockerRootDir}}')\""
+    return (
+        f"exec 9>>{FLATTEN_LOCK_PATH}; flock -w {int(lock_wait_s)} 9 || exit 96; "
+        f"avail=$({df_command(root)} | awk 'NR==2{{print $4}}'); "
+        'case "$avail" in ""|*[!0-9]*) echo "export refused: unexpected df output" >&2; exit 94;; esac; '
+        f'[ "$avail" -ge {need} ] || {{ echo "{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} avail=$avail need={need}" >&2; '
+        "exit 95; }; "
+        f"/usr/bin/docker exec {shlex.quote(dind_name)} docker save {shlex.quote(image_tag)} | /usr/bin/docker load"
+    )
 # stderr with no BUILD_FAILED_RC= marker: the build script never finished and the text is the host
 # daemon's `docker exec` error, so the renter gets this fixed line.
 CUSTOM_BUILD_INTERRUPTED_REASON = "build container stopped before the build finished"
@@ -1181,7 +1203,7 @@ CUSTOM_BUILD_RC_UNREADABLE_REASON = (
     "the build is treated as failed"
 )
 # Paths inside the DinD container. Tests patch these; production keeps them on the build's capped inner-Docker
-# volume (the log is as long as the renter's build makes it), outside /build.
+# volume (the log is as long as the renter's build makes it), beside the build context, never inside it.
 CUSTOM_BUILD_LOG_FILE = "/var/lib/docker/lium-build.log"
 CUSTOM_BUILD_RC_FILE = "/var/lib/docker/lium-build.rc"
 
@@ -1858,14 +1880,20 @@ _IMAGE_VOLUME_DIRS_TIMEOUT_SEC = 120  # includes the helper image's pull on a no
 IMAGE_VOLUME_UNSUPPORTED_SENTENCE = (
     "This node's Docker cannot keep the image's VOLUME paths inside the pod's disk; rent another node"
 )
+IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE = (
+    "This pod's disk was made before this node limited storage, so this image's VOLUME paths cannot be kept "
+    "inside it; deploy a new pod to use this image"
+)
 # The directory of the pod's workspace volume that holds the image's own VOLUME paths, one per path.
 IMAGE_VOLUMES_DIR = ".lium-image-volumes"
 
 
 def image_volume_subpath(target: str) -> str:
-    """Where an image VOLUME path lives inside the workspace volume: the path under IMAGE_VOLUMES_DIR, so the
-    same path finds the same data after a restart or an edit."""
-    return IMAGE_VOLUMES_DIR + posixpath.normpath("/" + target.lstrip("/"))
+    """Where an image VOLUME path lives inside the workspace volume: one flat directory per path, named by the
+    path's hash, so the same path finds the same data after a restart or an edit, and a nested pair (/data,
+    /data/cache) never puts the child inside the parent's directory (Docker seeds only an empty one)."""
+    normalized = posixpath.normpath("/" + target.lstrip("/"))
+    return f"{IMAGE_VOLUMES_DIR}/{hashlib.sha256(normalized.encode()).hexdigest()}"
 
 
 class ContainerKilledDuringBootstrap(Exception):
@@ -5599,12 +5627,19 @@ class DockerService:
         image's; Docker itself refuses a subpath that resolves outside the volume."""
         volume = _quote_safe_docker_volume_name(local_volume, field_name="local_volume")
         dirs = " ".join(shlex.quote(f"/v/{subpath}") for subpath in subpaths)
-        result = await ssh_client.run(
+        command = (
             f"timeout -k 5 {_IMAGE_VOLUME_DIRS_TIMEOUT_SEC} /usr/bin/docker run --rm --network none "
-            f"-v {volume}:/v --entrypoint mkdir {ALPINE_HELPER_IMAGE} -p {dirs}",
-            check=False,
-            timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15,
+            f"-v {volume}:/v --entrypoint mkdir {ALPINE_HELPER_IMAGE} -p {dirs}"
         )
+        result = await ssh_client.run(command, check=False, timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15)
+        # the helper is the first mount of a reused workspace: a stale loopback mountpoint fails here, not at the
+        # pod's own run, so it gets the same one repair and retry that run would
+        if (
+            result.exit_status != 0
+            and _is_stale_vloopback_mountpoint_error(str(result.stderr or ""))
+            and await self.repair_stale_vloopback_mountpoint(ssh_client, local_volume, default_extra)
+        ):
+            result = await ssh_client.run(command, check=False, timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15)
         if result.exit_status != 0:
             logger.error(
                 _m(
@@ -5614,6 +5649,22 @@ class DockerService:
             )
             # fixed text: the stderr names the image's paths, and the backend classifies host faults on the detail
             raise RuntimeError("the image's VOLUME directories could not be created in the pod's volume")
+
+    async def _reused_volume_is_capped(self, ssh_client: asyncssh.SSHClientConnection, local_volume: str) -> bool:
+        """Whether a reused workspace volume is proven sized: on a loopback plugin with a positive size option.
+        Any other answer (local driver, no size, an unreadable inspect) is no proof."""
+        if not _is_safe_docker_volume_name(local_volume):
+            return False
+        result = await ssh_client.run(
+            f"/usr/bin/docker volume inspect {shlex.quote(local_volume)} "
+            "--format '{{.Driver}} {{index .Options \"size\"}}'",
+            check=False,
+            timeout=_VLOOPBACK_REPAIR_COMMAND_TIMEOUT_SEC,
+        )
+        if getattr(result, "exit_status", 0) != 0:
+            return False
+        driver, _, size = (result.stdout or "").strip().partition(" ")
+        return _is_vloopback_driver(driver) and (_parse_volume_size_to_bytes(size) or 0) > 0
 
     async def _driver_of_reused_volume(
         self,
@@ -10247,8 +10298,9 @@ class DockerService:
             f"exit $rc"
         )
 
-    # Build context written inside the throwaway DinD container.
-    _DIND_BUILD_CONTEXT = "/build"
+    # Build context written inside the throwaway DinD container: on its capped /var/lib/docker volume beside the
+    # build log, never in the container's own writable layer, which is the host's uncapped disk.
+    _DIND_BUILD_CONTEXT = "/var/lib/docker/lium-build-context"
 
     async def _write_dockerfile_into_dind(
         self,
@@ -10835,7 +10887,7 @@ class DockerService:
             #    output, which is the only place the reason for the failure
             #    exists once the DinD container is torn down: the streamer
             #    returns stderr, not stdout. The log and rc files live outside
-            #    the build context (/build) so a `COPY .` in the renter's
+            #    the build context (a sibling dir) so a `COPY .` in the renter's
             #    Dockerfile never picks them up.
             inner_build = custom_build_inner_command(image_tag, ctx)
             build_cmd = (
@@ -10920,7 +10972,16 @@ class DockerService:
                 if size_res.exit_status == 0:
                     size_bytes = int((size_res.stdout or "").strip())
             except Exception:
-                size_bytes = None  # unknown size: the export keeps the build timeout
+                size_bytes = None
+            if size_bytes is None:
+                # the room the host load needs cannot be established: refuse before anything is loaded
+                logger.error(
+                    _m(
+                        "Custom build export refused: image size unreadable",
+                        extra=get_extra_info({**default_extra, "build_image_tag": image_tag}),
+                    )
+                )
+                return CustomBuildOutcome(False, "build_export", CUSTOM_BUILD_EXPORT_FAILED_REASON)
             export_timeout_s = custom_build_export_timeout(
                 size_bytes,
                 timeout_s,
@@ -10931,10 +10992,7 @@ class DockerService:
             await self.stream_log(
                 f"Loading built image {image_tag} onto host", "success", log_tag
             )
-            export_cmd = (
-                f"/usr/bin/docker exec {shlex.quote(dind_name)} "
-                f"docker save {shlex.quote(image_tag)} | /usr/bin/docker load"
-            )
+            export_cmd = custom_build_export_command(dind_name, image_tag, size_bytes, export_timeout_s)
             export_reporter = asyncio.ensure_future(
                 self._report_export_progress(image_tag, size_bytes, log_tag)
             )
@@ -10968,6 +11026,8 @@ class DockerService:
                         ),
                     )
                 )
+                if CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER in (err or ""):
+                    return CustomBuildOutcome(False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
                 return CustomBuildOutcome(False, "build_export", CUSTOM_BUILD_EXPORT_FAILED_REASON)
 
             return CustomBuildOutcome(True, None, None)
@@ -12966,10 +13026,13 @@ class DockerService:
                             )
                         )
                 image_volume_targets: tuple[str, ...] = ()
+                inspected_image_id: str | None = None
                 if effective_storage_limit_gb:
                     # read fail-closed: an unread VOLUME would be created uncapped beside the capped pod
                     current_step = "image_volumes"
-                    image_volume_targets = await docker_client.image_volume_targets(image=payload.docker_image)
+                    inspected_image_id, image_volume_targets = await docker_client.image_volume_targets(
+                        image=payload.docker_image
+                    )
                 if local_volume and not created_local_volume:
                     # restart/edit reuses the workspace volume: checked for every pod before the run spec binds its name
                     current_step = "docker_data_volume_driver"
@@ -13017,11 +13080,16 @@ class DockerService:
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
                 )
+                if inspected_image_id:
+                    # the create (and its retry adoption and flatten) runs the image whose volumes were planned
+                    run_spec = dataclasses.replace(run_spec, image=inspected_image_id)
                 image_volume_dirs = tuple(volume.subpath for volume in run_spec.volumes if volume.subpath)
-                if image_volume_dirs:
-                    # Docker mounts a volume subpath only once it exists; it then copies the image's files into it
+                if image_volume_dirs and not created_local_volume:
+                    # the image's paths share the workspace's cap only if it has one: a workspace made before the
+                    # node capped storage is unsized, so the edit is refused and the workspace kept as it is
                     current_step = "image_volumes"
-                    await self._make_image_volume_dirs(ssh_client, local_volume, image_volume_dirs, default_extra)
+                    if not await self._reused_volume_is_capped(ssh_client, local_volume):
+                        raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
 
                 logger.info(
                     _m(
@@ -13073,6 +13141,11 @@ class DockerService:
                     # without leaving its new volume or build artifacts behind
                     current_step = "gpu_clock_reset"
                     await self._reset_leftover_clock_locks_before_create(ssh_client, payload, default_extra)
+                    if image_volume_dirs:
+                        # Docker mounts a volume subpath only once it exists; it then copies the image's files into
+                        # it. Inside the failed-create cleanup, so a failure here removes the new volume and build.
+                        current_step = "image_volumes"
+                        await self._make_image_volume_dirs(ssh_client, local_volume, image_volume_dirs, default_extra)
                     current_step = "docker_run"
                     # DAH-2728: last look before the host ports get bound.
                     await self._abort_if_cancelled_by_delete(ssh_client, payload, default_extra, settle_early_probes)
