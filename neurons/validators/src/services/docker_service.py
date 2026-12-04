@@ -1176,18 +1176,39 @@ CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER = "CUSTOM_BUILD_EXPORT_NO_ROOM"
 CUSTOM_BUILD_EXPORT_NO_ROOM_REASON = "not enough free disk on the executor to load the built image"
 
 
-def custom_build_export_command(dind_name: str, image_tag: str, size_bytes: int, lock_wait_s: int) -> str:
+def custom_build_export_command(
+    dind_name: str, image_tag: str, size_bytes: int, lock_wait_s: int, granted_bytes: int
+) -> str:
     """`docker save | docker load` of the built image onto the host, under the node disk lock image copies take.
-    It refuses, before anything is loaded, unless the host's Docker disk holds the load's staging copy and its
-    layers (twice the image) plus the flatten margin; an unreadable df refuses too."""
-    need = 2 * int(size_bytes) + FLATTEN_DISK_MARGIN_BYTES
-    root = "\"$(/usr/bin/docker info --format '{{.DockerRootDir}}')\""
+    Before anything is loaded it refuses (exit 95) unless Docker's data-root filesystem holds the loaded layers, the
+    flatten margin and what the node's pods were granted but have not written (`granted_bytes`: their writes take no
+    lock), and the filesystem the host dockerd stages the import on (its DOCKER_TMPDIR, else <data-root>/tmp) holds
+    the staged copy; one filesystem holding both must hold both. Anything it cannot read refuses (exit 94)."""
+    size = int(size_bytes)
+    layers = size + FLATTEN_DISK_MARGIN_BYTES + int(granted_bytes)
+
+    def refuse(why: str) -> str:
+        return f'{{ echo "export refused: {why}" >&2; exit 94; }}'
+
+    # device of each path, then free bytes of each, as the host's Docker sees them
+    probe = 'echo $(stat -c %d /r/. /s/.) $(df -P -B1 /r /s | awk "NR>1{print \\$4}")'
+    no_room = f'{{ echo "{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} avail=$3 stage_avail=$4" >&2; exit 95; }}'
     return (
         f"exec 9>>{FLATTEN_LOCK_PATH}; flock -w {int(lock_wait_s)} 9 || exit 96; "
-        f"avail=$({df_command(root)} | awk 'NR==2{{print $4}}'); "
-        'case "$avail" in ""|*[!0-9]*) echo "export refused: unexpected df output" >&2; exit 94;; esac; '
-        f'[ "$avail" -ge {need} ] || {{ echo "{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} avail=$avail need={need}" >&2; '
-        "exit 95; }; "
+        "root=$(/usr/bin/docker info --format '{{.DockerRootDir}}') && [ -n \"$root\" ] || "
+        + refuse("data root unreadable") + "; "
+        # the executor shares the host's PID namespace: the host dockerd is the one in PID 1's mount namespace
+        'mnt1=$(readlink /proc/1/ns/mnt) && [ -n "$mnt1" ] || ' + refuse("mount namespace unreadable") + "; "
+        'd=; for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = dockerd ] && '
+        '[ "$(readlink "$p/ns/mnt" 2>/dev/null)" = "$mnt1" ] && { d=$p; break; }; done; '
+        '[ -n "$d" ] && [ -r "$d/environ" ] || ' + refuse("host dockerd not found") + "; "
+        "stage=$(tr '\\0' '\\n' < \"$d/environ\" | sed -n 's/^DOCKER_TMPDIR=//p'); "
+        '[ -n "$stage" ] || stage="$root/tmp"; '
+        'set -- $(/usr/bin/docker run --rm --mount "type=bind,src=$root,dst=/r,readonly" '
+        f'--mount "type=bind,src=$stage,dst=/s,readonly" {ALPINE_HELPER_IMAGE} sh -c {shlex.quote(probe)}); '
+        '[ $# = 4 ] && case "$1$2$3$4" in *[!0-9]*) false;; esac || ' + refuse("unexpected filesystem read") + "; "
+        f'if [ "$1" = "$2" ]; then [ "$3" -ge {size + layers} ] || {no_room}; '
+        f'else [ "$3" -ge {layers} ] && [ "$4" -ge {size} ] || {no_room}; fi; '
         f"/usr/bin/docker exec {shlex.quote(dind_name)} docker save {shlex.quote(image_tag)} | /usr/bin/docker load"
     )
 # stderr with no BUILD_FAILED_RC= marker: the build script never finished and the text is the host
@@ -10973,12 +10994,22 @@ class DockerService:
                     size_bytes = int((size_res.stdout or "").strip())
             except Exception:
                 size_bytes = None
-            if size_bytes is None:
+            # what the node's pods may still write: the load must leave it free
+            try:
+                layers_res = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=setup_timeout_s)
+                granted_bytes = _neighbours_unwritten_bytes(str(layers_res.stdout or ""), "")
+            except Exception:
+                granted_bytes = None
+            if size_bytes is None or granted_bytes is None:
                 # the room the host load needs cannot be established: refuse before anything is loaded
                 logger.error(
                     _m(
-                        "Custom build export refused: image size unreadable",
-                        extra=get_extra_info({**default_extra, "build_image_tag": image_tag}),
+                        "Custom build export refused: image size or pod grants unreadable",
+                        extra=get_extra_info({
+                            **default_extra,
+                            "build_image_tag": image_tag,
+                            "size_read": size_bytes is not None,
+                        }),
                     )
                 )
                 return CustomBuildOutcome(False, "build_export", CUSTOM_BUILD_EXPORT_FAILED_REASON)
@@ -10992,7 +11023,7 @@ class DockerService:
             await self.stream_log(
                 f"Loading built image {image_tag} onto host", "success", log_tag
             )
-            export_cmd = custom_build_export_command(dind_name, image_tag, size_bytes, export_timeout_s)
+            export_cmd = custom_build_export_command(dind_name, image_tag, size_bytes, export_timeout_s, granted_bytes)
             export_reporter = asyncio.ensure_future(
                 self._report_export_progress(image_tag, size_bytes, log_tag)
             )

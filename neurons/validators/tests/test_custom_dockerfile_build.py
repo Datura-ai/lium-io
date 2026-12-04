@@ -1000,14 +1000,19 @@ async def test_A20b_a_large_image_gets_a_size_scaled_export_timeout(svc, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size_answer", ["", "not-a-size"])
-async def test_an_image_of_unknown_size_is_never_loaded_onto_the_host(svc, monkeypatch, size_answer):
+@pytest.mark.parametrize(
+    "size_answer, grants_answer",
+    [("", ""), ("not-a-size", ""), (str(1024**3), "/a-pod bogus-size 0 \n")],  # last: pod grants unreadable
+)
+async def test_an_image_of_unknown_size_is_never_loaded_onto_the_host(svc, monkeypatch, size_answer, grants_answer):
     ssh_client = _make_dind_ssh()
     inner_run = ssh_client.run
 
     async def _run(cmd, **kw):
         if "docker image inspect -f" in cmd:
             return _ssh_result(stdout=size_answer)
+        if "inspect --size" in cmd:
+            return _ssh_result(stdout=grants_answer)
         return await inner_run(cmd, **kw)
 
     ssh_client.run = _run
@@ -1048,6 +1053,73 @@ async def test_the_export_checks_host_room_before_loading_and_names_a_short_disk
     # the node disk lock and the room for the staged archive plus the loaded layers come before the load
     need = 2 * 1024**3 + FLATTEN_DISK_MARGIN_BYTES
     assert export.index(FLATTEN_LOCK_PATH) < export.index(f"-ge {need} ]") < export.index("docker load")
+
+
+_GIB = 1024**3
+
+
+@pytest.mark.parametrize(
+    "devices, root_free, stage_free, granted, tmpdir, loaded",
+    [
+        # dockerd stages an 8 GiB import on a separate filesystem with 2 GiB free; the data root has 64 GiB
+        ((1, 2), 64 * _GIB, 2 * _GIB, 0, "/stage", False),
+        # one filesystem: 36 GiB free, 16 GiB of staging and layers, 21 GiB already granted to pods
+        ((1, 1), 36 * _GIB, 36 * _GIB, 21 * _GIB, None, False),
+        ((1, 2), 64 * _GIB, 8 * _GIB, 0, "/stage", True),
+        ((1, 1), 37 * _GIB, 37 * _GIB, 21 * _GIB, None, True),
+    ],
+)
+def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_hold_it(
+    tmp_path, monkeypatch, devices, root_free, stage_free, granted, tmpdir, loaded
+):
+    """The generated command, run by a shell against a fake docker and /proc: the host dockerd (the one in PID 1's
+    mount namespace, not a DinD one) decides where the import stages, and both filesystems are checked."""
+    import services.docker_service as ds
+
+    monkeypatch.setattr(ds, "FLATTEN_DISK_MARGIN_BYTES", 0)
+    proc = tmp_path / "proc"
+    for pid, comm, ns, env in (
+        ("1", "systemd", "mnt:[1]", ""),
+        ("77", "dockerd", "mnt:[1]", f"PATH=/bin\0DOCKER_TMPDIR={tmpdir}\0" if tmpdir else "PATH=/bin\0"),
+        ("88", "dockerd", "mnt:[2]", "DOCKER_TMPDIR=/dind-huge\0"),  # a DinD daemon, never the host's
+    ):
+        (proc / pid / "ns").mkdir(parents=True)
+        (proc / pid / "comm").write_text(comm + "\n")
+        (proc / pid / "environ").write_text(env)
+        (proc / pid / "ns" / "mnt").symlink_to(ns)
+    log = tmp_path / "log"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f'#!/bin/sh\necho "$@" >> {log}\n'
+        '[ "$1" = info ] && echo /var/lib/docker\n'
+        f'[ "$1" = run ] && echo {devices[0]} {devices[1]} {root_free} {stage_free}\n'
+        '[ "$1" = load ] && echo load-invoked\n'
+        "exit 0\n"
+    )
+    docker.chmod(0o755)
+    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, granted)
+    cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
+    result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
+
+    assert (result.returncode, "load-invoked" in result.stdout) == ((0, True) if loaded else (95, False))
+    assert f"src={tmpdir or '/var/lib/docker/tmp'},dst=/s" in log.read_text()
+
+
+def test_the_export_command_refuses_when_the_host_dockerd_cannot_be_found(tmp_path):
+    import services.docker_service as ds
+
+    proc = tmp_path / "proc"
+    (proc / "1" / "ns").mkdir(parents=True)
+    (proc / "1" / "ns" / "mnt").symlink_to("mnt:[1]")
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\n[ "$1" = info ] && echo /var/lib/docker\n[ "$1" = load ] && echo load-invoked\nexit 0\n')
+    docker.chmod(0o755)
+    cmd = ds.custom_build_export_command("dind_x", "img:1", _GIB, 5, 0)
+    cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
+    result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
+
+    assert result.returncode == 94
+    assert "load-invoked" not in result.stdout
 
 
 @pytest.mark.asyncio
