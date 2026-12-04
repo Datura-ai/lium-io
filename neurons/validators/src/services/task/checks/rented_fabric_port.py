@@ -22,7 +22,6 @@ import json
 import logging
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import Any
 
 import redis.exceptions
 from protocol.vc_protocol.compute_requests import FabricPort, RentedPod
@@ -77,6 +76,12 @@ class FabricMark:
         )
 
 
+@dataclass
+class PodNotice:
+    pod_id: str
+    answered: bool
+
+
 def port_key(port: dict) -> str:
     return f"{str(port.get('device') or '')[:64]}/{str(port.get('port') or '')[:8]}"
 
@@ -111,10 +116,11 @@ class RentedFabricPortCheck:
         key = f"{RENTED_FABRIC_PORT_KEY_PREFIX}:{ctx.executor.uuid}"
         if not pods:
             if not settings.DRY_RUN:
-                await self._redis(ctx, "delete", key)
+                await self._delete_mark(ctx, key)
             return CheckResult(passed=True, event=render_message(Msg.NOT_RENTED, ctx=ctx, check_id=self.check_id))
 
-        mark = FabricMark.load(await self._redis(ctx, "get", key))
+        stored = await self._read_mark(ctx, key)
+        mark = stored or FabricMark()
         pod_ids = [pod.pod_id for pod in pods]
         if not set(mark.pods) & set(pod_ids):
             mark = FabricMark()  # an earlier rental's ports, or none yet
@@ -133,20 +139,20 @@ class RentedFabricPortCheck:
         since = (mark.since or now) if down else None
         told = {pod_id: keys for pod_id, keys in mark.told.items() if pod_id in pod_ids}
 
-        outcomes: list[dict[str, Any]] = []
+        outcomes: list[PodNotice] = []
         if not settings.DRY_RUN:
             down_keys = [key_ for key_ in baseline if key_ not in active_now]
             outcomes = await self._tell_pods(ctx, pods, down, down_keys, baseline, since or mark.since or now, now, told)
-            # the fault's start stays until every pod was told the recovery
-            new_mark = FabricMark(pod_ids, baseline, since or (mark.since if told else None), told)
-            if new_mark != mark:
-                await self._redis(ctx, "set", key, json.dumps(asdict(new_mark)))
+            # the fault's start stays until every pod was told the recovery. Saved every cycle, so the TTL never runs
+            # out under a long fault; never after a failed read, which would erase the baseline and `told`.
+            if stored is not None:
+                await self._save_mark(ctx, key, FabricMark(pod_ids, baseline, since or (mark.since if told else None), told))
 
         what = {
             "executor_uuid": ctx.executor.uuid,
             "active_ports": baseline,
             "down_ports": [port.model_dump(exclude_none=True) for port in down],
-            "pods": outcomes,
+            "pods": [asdict(outcome) for outcome in outcomes],
         }
         if down:
             logger.warning(_m("RENTED_FABRIC_PORT_DOWN", extra=get_extra_info({**ctx.default_extra, **what})))
@@ -163,7 +169,7 @@ class RentedFabricPortCheck:
         since: str,
         now: str,
         told: dict[str, list[str]],
-    ) -> list[dict[str, Any]]:
+    ) -> list[PodNotice]:
         """Post each pod the fault it was not told yet, or the recovery it is owed; `told` is updated in place."""
         outcomes = []
         for pod in pods:
@@ -171,7 +177,7 @@ class RentedFabricPortCheck:
                 continue
             answer = await self._post(ctx, pod.pod_id, "down" if down else "recovered", down, baseline, since, now)
             answered = answer is not None and answer.delivery != _RETRY_DELIVERY
-            outcomes.append({"pod_id": pod.pod_id, "answered": answered})
+            outcomes.append(PodNotice(pod.pod_id, answered))
             if answered and down:
                 told[pod.pod_id] = down_keys
             elif answered:
@@ -197,14 +203,30 @@ class RentedFabricPortCheck:
             )
             return None
 
-    async def _redis(self, ctx: Context, op: str, key: str, value: str | None = None):
-        # never fatal: a Redis outage only delays the post to a later cycle
+    # Redis is never fatal: an outage only delays the post to a later cycle
+
+    async def _read_mark(self, ctx: Context, key: str) -> FabricMark | None:
+        """The stored mark (empty when there is none), or None when Redis could not be read."""
         try:
-            if op == "set":
-                return await ctx.services.redis.set(key, value, ex=MARK_TTL_SECONDS)
-            return await getattr(ctx.services.redis, op)(key)
+            return FabricMark.load(await ctx.services.redis.get(key))
         except _REDIS_ERRORS as e:
-            logger.info(
-                _m("RENTED_FABRIC_PORT_REDIS_UNAVAILABLE", extra={**ctx.default_extra, "op": op, "error": str(e)})
-            )
+            self._redis_unavailable(ctx, "get", e)
             return None
+
+    async def _save_mark(self, ctx: Context, key: str, mark: FabricMark) -> None:
+        try:
+            await ctx.services.redis.set(key, json.dumps(asdict(mark)), ex=MARK_TTL_SECONDS)
+        except _REDIS_ERRORS as e:
+            self._redis_unavailable(ctx, "set", e)
+
+    async def _delete_mark(self, ctx: Context, key: str) -> None:
+        try:
+            await ctx.services.redis.delete(key)
+        except _REDIS_ERRORS as e:
+            self._redis_unavailable(ctx, "delete", e)
+
+    @staticmethod
+    def _redis_unavailable(ctx: Context, op: str, error: BaseException) -> None:
+        logger.info(
+            _m("RENTED_FABRIC_PORT_REDIS_UNAVAILABLE", extra={**ctx.default_extra, "op": op, "error": str(error)})
+        )

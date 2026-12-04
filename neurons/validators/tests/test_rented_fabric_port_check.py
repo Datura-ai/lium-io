@@ -1,7 +1,12 @@
 """RENTED_FABRIC_PORT_DOWN: a rented node that loses a fabric port it had ACTIVE is reported once, and its recovery."""
 
 import pytest
+import redis.exceptions
 from neurons.validators.src.services.task.checks import RentedFabricPortCheck
+from neurons.validators.src.services.task.checks.rented_fabric_port import (
+    MARK_TTL_SECONDS,
+    RENTED_FABRIC_PORT_KEY_PREFIX,
+)
 from neurons.validators.src.services.task.messages import RentedFabricPortMessages as Msg
 from protocol.vc_protocol.compute_requests import (
     RentedExecutor,
@@ -163,3 +168,37 @@ async def test_a_new_rental_does_not_inherit_the_old_baseline(context_factory):
     # the first rental ended and another started between two cycles: its port was never seen ACTIVE by it
     result = await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[1:])
     assert result.event.reason_code == Msg.OK.reason and _posts(services) == []
+
+
+@pytest.mark.asyncio
+async def test_mark_is_refreshed_every_cycle_so_an_outage_longer_than_the_ttl_still_recovers(context_factory):
+    services = _services()
+    key = f"{RENTED_FABRIC_PORT_KEY_PREFIX}:{default_executor().uuid}"
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    down = [_port("mlx5_0", "1: DOWN")]
+    # each cycle is a day: without a write per cycle the 7-day TTL would run out under the fault
+    for _ in range(MARK_TTL_SECONDS // 86400 + 2):
+        services.redis.ttl.pop(key)
+        await _run(context_factory, services, down, pods=POD_IDS[:1])
+        assert services.redis.ttl[key] == MARK_TTL_SECONDS
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_0"]), (POD_IDS[0], "recovered", [])]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_writes_nothing(context_factory, monkeypatch):
+    services = _services()
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[:1])
+    stored = dict(services.redis.store)
+
+    async def unreadable(key):
+        raise redis.exceptions.ConnectionError("Error 111 connecting to redis:6379")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(services.redis, "get", unreadable)
+        await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[:1])
+    assert services.redis.store == stored  # the baseline and `told` survive
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    assert _posts(services)[0] == (POD_IDS[0], "down", ["mlx5_0"])
+    assert _posts(services)[-1] == (POD_IDS[0], "recovered", [])
