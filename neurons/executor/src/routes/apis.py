@@ -29,16 +29,20 @@ from core.config import settings
 from core.logger import _m
 
 from payloads.miner import UploadSShKeyPayload, GetPodLogsPaylod, MinerIdentityResponse
-from payloads.backend import ContainerUtilizationPayload, SignaturePayload
+from payloads.backend import ContainerUtilizationPayload, RentalEgressApplyPayload, SignaturePayload
+from datura.rental_egress import RENTAL_EGRESS_APPLY_PATH, RENTAL_EGRESS_CAPABILITY
 from payloads.verify import CAPABILITY as LOCAL_VERIFY_CAPABILITY, VerifyIntent
 from dependencies.auth import (
     match_validator_hotkey,
     verify_allowed_hotkey_signature,
     verify_ping_signature,
+    spend_rental_egress_apply_signature,
+    verify_rental_egress_apply_signature,
     verify_container_signature,
     verify_container_logs_signature,
     verify_signature,
 )
+from services import rental_egress_service
 from services.validator_trust_service import validator_trust
 from services.local_verify_service import (
     BusyError,
@@ -420,6 +424,15 @@ async def hardware_utilization(
     return await _run_metrics_call("hardware_utilization", get_system_metrics)
 
 
+@apis_router.post(RENTAL_EGRESS_APPLY_PATH)
+async def rental_egress_apply(payload: RentalEgressApplyPayload = Depends(verify_rental_egress_apply_signature)):
+    """DAH-6855: write the rental egress rules now and answer when done, so a validator's create has them in place
+    on the network it just made before its container exists. The same reconcile as the executor's own worker; a call
+    that arrives while one runs waits for the next, which starts after it."""
+    spend_rental_egress_apply_signature(payload)
+    return {"applied": await rental_egress_service.requested_apply()}
+
+
 @apis_router.post("/containers/{container_name}")
 async def container_hardware_utilization(
     container_name: str,
@@ -469,7 +482,8 @@ async def get_version():
     """
     return {
         "version": _get_version(),
-        "capabilities": [LOCAL_VERIFY_CAPABILITY],
+        # RENTAL_EGRESS_CAPABILITY: this executor applies the rental egress rules itself (services/rental_egress_service.py)
+        "capabilities": [LOCAL_VERIFY_CAPABILITY, RENTAL_EGRESS_CAPABILITY],
         "local_verify_port": settings.INTERNAL_PORT,
         # DAH-6590: the validator address and revision this node trusts, so a switch is measured per node
         "validator_trust": validator_trust.report(),

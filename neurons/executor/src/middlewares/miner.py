@@ -3,6 +3,7 @@ import re
 import time
 
 from bittensor_wallet import Keypair
+from datura.rental_egress import RENTAL_EGRESS_APPLY_PATH
 from fastapi.responses import JSONResponse
 from payloads.miner import MinerAuthPayload
 from pydantic import ValidationError
@@ -25,7 +26,9 @@ SELF_AUTHENTICATED_GET_PATTERNS = (
 )
 # POST routes that verify a validator signature themselves instead of the miner's
 # (/verify: the validator's hotkey over the whole intent, nonce'd and time-windowed).
-SELF_AUTHENTICATED_POST_PATHS = frozenset({"/hardware_utilization", "/ping", "/verify"})
+SELF_AUTHENTICATED_POST_PATHS = frozenset(
+    {"/hardware_utilization", "/ping", "/verify", RENTAL_EGRESS_APPLY_PATH}
+)
 SELF_AUTHENTICATED_POST_PATTERNS = (
     re.compile(r"^/containers(/[^/]+)?/?$"),  # verify_container_signature
 )

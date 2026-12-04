@@ -13,6 +13,7 @@ from typing import Any
 
 import asyncssh
 from core.docker_utils import DockerCommand
+from datura.rental_egress import RULES_MISSING_STEP_DETAIL
 from payload_models.payloads import (
     ContainerCreated,
     ContainerCreateRequest,
@@ -75,6 +76,12 @@ _CREATE_STEPS_BEFORE_THE_HOST = frozenset(
         # renters got pods on the nodes whose probe create failed here on 21 Oct
         "ssh_connect",
     }
+)
+# create_container refusals whose verdict on the node is another check's, by (failure_step, step_detail): rules
+# read back missing only stop new rentals until a later cycle reads them back, so the probe reaches no verdict.
+# Any other failure at the same step (the rental network itself refused) stays the node's.
+_CREATE_REFUSALS_JUDGED_ELSEWHERE = frozenset(
+    {("rental_egress", RULES_MISSING_STEP_DETAIL), ("docker_run", RULES_MISSING_STEP_DETAIL)}
 )
 
 # What the provider is told for each failed step, in plain words. The mapped port is filled in.
@@ -1479,8 +1486,12 @@ async def _step_container_start(
                 f"create_container did not finish in {int(create_deadline)} s",
             )
         )
-        outcome.failed_step = STEP_CONTAINER_START
         outcome.create_step = "deadline"
+        if _create_was_in_rental_egress(pod_id):
+            # nothing ran on the container's side yet; the rules step's own verdict is the rental egress guard's
+            outcome.inconclusive_reason = "create cut at rental_egress"
+        else:
+            outcome.failed_step = STEP_CONTAINER_START
         return None
     except asyncio.CancelledError:
         # the run's outer timeout: create_container may have left `pod_<id>` half-made; _settle removes it by name
@@ -1495,6 +1506,7 @@ async def _step_container_start(
         outcome.inconclusive_reason = "create_container raised"
         return None
     finally:
+        _create_was_in_rental_egress(pod_id)  # forgotten whichever way the create ended
         await asyncio.shield(create_lock.release(ctx))
 
     if not isinstance(result, ContainerCreated):
@@ -1507,11 +1519,19 @@ async def _step_container_start(
             outcome.inconclusive_reason = "create returned a result without a failure step"
         elif create_step in _CREATE_STEPS_BEFORE_THE_HOST:
             outcome.inconclusive_reason = f"create failed on the validator's side at {create_step}"
+        elif (create_step, result.step_detail) in _CREATE_REFUSALS_JUDGED_ELSEWHERE:
+            outcome.inconclusive_reason = f"create refused at {create_step}"
         else:
             outcome.failed_step = STEP_CONTAINER_START
         return None
     outcome.steps.append(_Step(STEP_CONTAINER_START, time.perf_counter() - started, True))
     return result
+
+
+def _create_was_in_rental_egress(pod_id: str) -> bool:
+    from services.docker_service import probe_create_was_in_rental_egress  # docker_service imports this package
+
+    return probe_create_was_in_rental_egress(pod_id)
 
 
 async def _step_sshd_listen(

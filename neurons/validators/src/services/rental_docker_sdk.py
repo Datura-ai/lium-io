@@ -20,6 +20,7 @@ import requests
 import urllib3
 
 from core.utils import _m, get_extra_info
+from datura.rental_egress import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME, is_rental_network  # noqa: F401 - re-exported
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.const import RENTAL_CPU_COUNT_LABEL
 from services.node_host import NodeHostError, dial_validated, reports_registered_host_key, resolve_node_host
@@ -101,24 +102,18 @@ _DOCKER_EXECUTOR = ThreadPoolExecutor(
 # a link: the host is the only other station on it. `lium-rentals` stays as the host's template (its
 # MTU, set by the provider, is copied into every rental's own bridge) and as the network the
 # validator's own probes measure on. Published ports still arrive through the host and NAT egress is
-# untouched.
-RENTAL_NETWORK_NAME = "lium-rentals"
+# untouched. The names and the pod label are the ones the executor's egress rules follow (datura.rental_egress).
 RENTAL_NETWORK_ICC_OPTION = "com.docker.network.bridge.enable_icc"
 RENTAL_NETWORK_MTU_OPTION = "com.docker.network.driver.mtu"
 RENTAL_NETWORK_OPTIONS = {RENTAL_NETWORK_ICC_OPTION: "false"}
 RENTAL_NETWORK_LABELS = {"io.lium.purpose": "rental-isolation"}
 # marks a rental's own bridge; only these are ever removed, and only once no container references them
-POD_NETWORK_LABEL = "io.lium.network"
 POD_NETWORK_LABELS = {**RENTAL_NETWORK_LABELS, POD_NETWORK_LABEL: "pod"}
 
 
 def rental_network_for(container_name: str) -> str:
     """The bridge of this rental container alone (DAH-6737); a renamed-aside edit original keeps sharing it."""
     return f"{RENTAL_NETWORK_NAME}-{container_name}"
-
-
-def is_rental_network(name: str) -> bool:
-    return name == RENTAL_NETWORK_NAME or name.startswith(f"{RENTAL_NETWORK_NAME}-")
 # a filler create sweeps only unmounted volumes with this label: a customer's volume never has it
 FILLER_VOLUME_LABELS = {"io.lium.workload": "filler"}
 logger = logging.getLogger(__name__)
