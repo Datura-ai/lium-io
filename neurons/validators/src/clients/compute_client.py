@@ -210,6 +210,7 @@ class AuthenticationError(Exception):
 
 class ComputeClient:
     HEARTBEAT_PERIOD = 60
+    draining: bool = False
 
     def __init__(
         self, keypair: bittensor.Keypair, compute_app_uri: str, miner_service: MinerService
