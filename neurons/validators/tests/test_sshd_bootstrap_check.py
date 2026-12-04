@@ -199,11 +199,10 @@ def _probe_ctx(context_factory, redis, stdout="", error=None, rented=False, insp
     if error:
         ssh.run.side_effect = error
     else:
-        # the probe answers first, then the failed filler's inspect, then the running check, then the filler removal
+        # the probe answers first, then the failed filler's inspect, then the filler removal
         ssh.run.side_effect = [
             SimpleNamespace(exit_status=1 if stdout else 0, stdout=stdout, stderr=""),
             SimpleNamespace(exit_status=0 if inspected else 1, stdout=inspected, stderr=""),
-            SimpleNamespace(exit_status=0, stdout="abc123\n", stderr=""),  # docker ps: still running
             SimpleNamespace(exit_status=0, stdout="", stderr=""),
         ]
     backend = build_services().backend
@@ -225,8 +224,7 @@ async def test_a_running_filler_without_sshd_past_the_grace_fails_stamps_and_is_
     probe = ssh.run.await_args_list[0].args[0]
     assert f"inspect -f '{{{{.State.Running}}}} {{{{.State.StartedAt}}}}' {FILLER}" in probe
     assert f"| base64 -d | /usr/bin/docker exec -u 0 -i {FILLER} sh -c" in probe
-    assert ssh.run.await_args_list[2].args[0].startswith("/usr/bin/docker ps -q -f ")
-    assert ssh.run.await_args_list[3].args[0] == f"/usr/bin/docker rm -fv {FILLER}"
+    assert ssh.run.await_args_list[2].args[0] == f"/usr/bin/docker rm -fv {FILLER}"
     backend.get_filler_run_active.assert_awaited_once_with("run-1", container_missing=True)
 
 
@@ -380,10 +378,9 @@ STAMP = sshd_bootstrap_failed_stamp(IMAGE, True)
 
 def _reprobe_ctx(context_factory, redis, exit_status):
     ssh = AsyncMock()
-    # the re-probe answers first; a failed node then has its filler removed (docker ps, docker rm)
+    # the re-probe answers first; a failed node then has its filler removed (docker rm)
     ssh.run.side_effect = [
         SimpleNamespace(exit_status=exit_status, stdout="" if exit_status == 0 else FAILED_RUN, stderr=""),
-        SimpleNamespace(exit_status=0, stdout="", stderr=""),
         SimpleNamespace(exit_status=0, stdout="", stderr=""),
     ]
     backend = build_services().backend
@@ -415,7 +412,7 @@ async def test_a_stamped_node_whose_fresh_container_still_fails_stays_held(conte
 
     assert result.passed is False
     assert redis.store[KEY] == STAMP
-    assert ssh.run.await_args_list[2].args[0] == f"/usr/bin/docker rm -fv {FILLER}"
+    assert ssh.run.await_args_list[1].args[0] == f"/usr/bin/docker rm -fv {FILLER}"
 
 
 @pytest.mark.asyncio

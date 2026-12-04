@@ -19,7 +19,7 @@ from protocol.vc_protocol.compute_requests import (
     GPU_RUNTIME_NVML_MISMATCH_REASON,
     FillerRunActiveResponse,
 )
-from services.redis_service import FILLER_REMOVED_BY_VALIDATOR_PREFIX
+from services.redis_service import filler_removed_by_validator_key
 from services.upload_nonce import upload_nonce_for_miner
 
 from ...const import (
@@ -119,7 +119,7 @@ _FILLER_VERDICT_SEVERITY: dict[str, int] = {
 
 async def _removed_by_validator(ctx: Context, filler_container: str) -> bool:
     """We removed this filler ourselves (GPU recheck, failed sshd) and the backend has not closed its run yet."""
-    key = f"{FILLER_REMOVED_BY_VALIDATOR_PREFIX}{filler_container}"
+    key = filler_removed_by_validator_key(ctx.executor.uuid, filler_container)
     try:
         return await ctx.services.redis.get(key) is not None
     except Exception:  # noqa: BLE001 — no mark readable: probe the container as before
@@ -600,12 +600,6 @@ class RentalVerificationCheck:
                 ctx, filler_container, reason="filler-run re-check API unavailable"
             )
 
-        if await _removed_by_validator(ctx, filler_container):
-            # the report above still feeds the backend's close of the run
-            return self._filler_state_unknown_result(
-                ctx, filler_container, reason="the validator removed this filler itself"
-            )
-
         if not filler_run.active:
             # Not RUNNING right now: either mid-transition (STARTING/STOPPING — the snapshot also
             # lists those) or already terminal. Nothing provably wrong on the host — pass and let
@@ -696,6 +690,13 @@ class RentalVerificationCheck:
                 what={**what_we_saw, "enforced": False},
             )
             return CheckResult(passed=True, event=event, updates={})
+
+        if await _removed_by_validator(ctx, filler_container):
+            # only this removal, of this node's container, is ours: a stop judged above or another filler still books.
+            # The missing report sent before this still feeds the backend's close of the run
+            return self._filler_state_unknown_result(
+                ctx, filler_container, reason="the validator removed this filler itself"
+            )
 
         event = render_message(
             Msg.FILLER_KILLED,

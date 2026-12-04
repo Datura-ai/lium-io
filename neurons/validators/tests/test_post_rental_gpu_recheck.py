@@ -261,25 +261,18 @@ async def test_a_card_that_times_out_while_another_finishes_fails_the_recheck(co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "ps_stdout, rm_stdout, marked",
+    "rm_stdout, marked",
     [
-        pytest.param("abc123\n", "filler_run-1\n", True, id="running-and-docker-removed-it"),
+        pytest.param("filler_run-1\n", True, id="docker-removed-it-running-or-stopped"),
         # `rm -f` exits 0 for a container already gone: the host removed it, not us
-        pytest.param("", "", False, id="already-gone"),
-        # a host-stopped filler is exited: `rm -f` removes and names it, but the stop was not ours
-        pytest.param("", "filler_run-1\n", False, id="stopped-before-removal"),
+        pytest.param("", False, id="already-gone"),
     ],
 )
-async def test_a_filler_is_removed_and_the_cards_probed_on_the_first_cycle(
-    context_factory, ps_stdout, rm_stdout, marked
-):
+async def test_a_filler_is_removed_and_the_cards_probed_on_the_first_cycle(context_factory, rm_stdout, marked):
     filler = "filler_run-1"
     runner, validation = FakeRunner(probe_stdout("ok")), FakeValidation(_all_cards("", ""))
     ssh = AsyncMock()
-    ssh.run.side_effect = [
-        SimpleNamespace(exit_status=0, stdout=ps_stdout, stderr=""),
-        SimpleNamespace(exit_status=0, stdout=rm_stdout, stderr=""),
-    ]
+    ssh.run.side_effect = [SimpleNamespace(exit_status=0, stdout=rm_stdout, stderr="")]
     services = build_services(validation=validation)
     services.redis.store[KEY] = json.dumps(MARKER)
     uuid = default_executor().uuid
@@ -302,7 +295,7 @@ async def test_a_filler_is_removed_and_the_cards_probed_on_the_first_cycle(
 
     assert ctx.ssh.run.await_args.args[0] == f"/usr/bin/docker rm -fv {filler}"
     assert result.event.what_we_saw["removed_fillers"] == [filler]
-    assert (f"filler_removed_by_validator:{filler}" in ctx.services.redis.store) is marked
+    assert (f"filler_removed_by_validator:{uuid}:{filler}" in ctx.services.redis.store) is marked
     assert validation.calls == 1
     assert result.passed and result.event.reason_code == Msg.PASSED.reason
     assert KEY not in ctx.services.redis.store
@@ -345,10 +338,7 @@ async def test_a_gpu_loss_hold_removes_the_providers_own_default_job_and_runs_th
     filler = "filler_run-1"
     runner, validation = FakeRunner(probe_stdout("ok")), FakeValidation(_all_cards("", ""))
     ssh = AsyncMock()
-    ssh.run.side_effect = [
-        SimpleNamespace(exit_status=0, stdout="abc123\n", stderr=""),
-        SimpleNamespace(exit_status=0, stdout=f"{filler}\n", stderr=""),
-    ]
+    ssh.run.side_effect = [SimpleNamespace(exit_status=0, stdout=f"{filler}\n", stderr="")]
     services = build_services(validation=validation)
     services.redis.store[KEY] = json.dumps({**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD})
     uuid = default_executor().uuid
@@ -371,7 +361,7 @@ async def test_a_gpu_loss_hold_removes_the_providers_own_default_job_and_runs_th
 
     assert ctx.ssh.run.await_args.args[0] == f"/usr/bin/docker rm -fv {filler}"
     assert result.event.what_we_saw["removed_fillers"] == [filler]
-    assert f"filler_removed_by_validator:{filler}" in ctx.services.redis.store
+    assert f"filler_removed_by_validator:{uuid}:{filler}" in ctx.services.redis.store
     assert validation.calls == 1
     assert result.passed and result.event.reason_code == Msg.PASSED.reason
     assert KEY not in ctx.services.redis.store

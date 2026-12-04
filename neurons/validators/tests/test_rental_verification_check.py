@@ -19,6 +19,7 @@ from neurons.validators.src.protocol.vc_protocol.compute_requests import (
 )
 from neurons.validators.src.services.container_cleanup import ContainerCleanup
 from neurons.validators.src.services.task.checks.rental_verification import RentalVerificationCheck
+from neurons.validators.src.services.task.checks.sshd_bootstrap import remove_lium_fillers
 from neurons.validators.src.services.task.messages import CYCLE_END_READ_REASONS
 from neurons.validators.src.services.task.messages import RentalVerificationMessages as Msg
 from neurons.validators.src.services.task.pipeline import CheckResult, Context
@@ -835,13 +836,125 @@ async def test_a_filler_the_validator_removed_itself_is_not_a_kill_and_is_still_
     ssh_client = FillerSSHClient(running=False, removed_from_host=True)
     ctx = _filler_context(backend_client=backend_client, ssh_client=ssh_client)
     removed_filler = "filler_11111111-2222-3333-4444-555555555555"
-    ctx.services.redis.store[f"filler_removed_by_validator:{removed_filler}"] = "1"
+    ctx.services.redis.store[f"filler_removed_by_validator:{ctx.executor.uuid}:{removed_filler}"] = "1"
 
     result = await _run_filler_check(ctx)
 
     assert result.passed is True
     assert result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
     assert backend_client.filler_run_container_missing_flags == [True]
+
+
+async def _removed_by_us(ctx: Context, backend_client: DummyBackendClient, filler: str) -> None:
+    """Our own removal of a filler that had already stopped: `rm -fv` removes the exited container and names it."""
+    removal_ssh = Mock()
+
+    async def removal_run(command, **_):
+        return SimpleNamespace(exit_status=0, stdout=f"{filler}\n", stderr="")
+
+    removal_ssh.run = removal_run
+    removal_ctx = SimpleNamespace(
+        ssh=removal_ssh,
+        executor=ctx.executor,
+        services=SimpleNamespace(redis=ctx.services.redis, backend=backend_client),
+        default_extra={},
+    )
+    assert await remove_lium_fillers(removal_ctx, [filler]) == [filler]
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_filler_the_validator_removed_itself_is_not_booked_as_a_kill():
+    """DAH-7661 review: our own `rm -fv` of a filler that had already stopped left no mark, so the filler check read
+    the missing container as the host removing it (FILLER_KILLED). Our removal is ours, running or stopped."""
+    removed_filler = "filler_11111111-2222-3333-4444-555555555555"
+    backend_client = _killed_filler_backend()
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+
+    await _removed_by_us(ctx, backend_client, removed_filler)
+    result = await _run_filler_check(ctx)
+
+    assert result.event.reason_code != Msg.FILLER_KILLED.reason
+    assert result.passed is True and result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
+
+
+@pytest.mark.asyncio
+async def test_our_removal_does_not_cover_a_later_kill_of_a_new_filler_on_the_node():
+    """(a) The mark names the one container we removed: the node's next filler, killed by the host, still books."""
+    backend_client = _killed_filler_backend()
+    new_filler = "filler_99999999-8888-7777-6666-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client,
+        ssh_client=FillerSSHClient(running=False, removed_from_host=True),
+        filler_container=new_filler,
+    )
+    await _removed_by_us(ctx, backend_client, "filler_11111111-2222-3333-4444-555555555555")
+
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is False and result.event.reason_code == Msg.FILLER_KILLED.reason
+
+
+@pytest.mark.asyncio
+async def test_a_host_stop_seen_before_our_removal_still_books():
+    """(b) The mark only spares a missing container: a host stop the check sees (the container still there, exited by
+    `docker stop`) books FILLER_STOPPED_BY_HOST even with a mark for that container."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client,
+        ssh_client=FillerSSHClient(running=False, removed_from_host=False, exit_code=143, error=""),
+    )
+    ctx.services.redis.store[f"filler_removed_by_validator:{ctx.executor.uuid}:{filler}"] = "1"
+
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is False and result.event.reason_code == Msg.FILLER_STOPPED_BY_HOST.reason
+
+
+@pytest.mark.asyncio
+async def test_a_mark_for_another_node_or_the_old_unscoped_key_books_as_today():
+    """(c) No mark for this node's container: the missing container books FILLER_KILLED as before."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+    ctx.services.redis.store[f"filler_removed_by_validator:other-node:{filler}"] = "1"
+    ctx.services.redis.store[f"filler_removed_by_validator:{filler}"] = "1"
+
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is False and result.event.reason_code == Msg.FILLER_KILLED.reason
+
+
+@pytest.mark.asyncio
+async def test_a_removal_that_took_nothing_away_leaves_no_mark():
+    """`rm -f` exits 0 for a container already gone: the host removed it, so no mark is left and it books."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+    removal_ssh = Mock()
+
+    async def already_gone(command, **_):
+        return SimpleNamespace(exit_status=0, stdout="", stderr="")
+
+    removal_ssh.run = already_gone
+    removal_ctx = SimpleNamespace(
+        ssh=removal_ssh,
+        executor=ctx.executor,
+        services=SimpleNamespace(redis=ctx.services.redis, backend=backend_client),
+        default_extra={},
+    )
+    await remove_lium_fillers(removal_ctx, [filler])
+
+    result = await _run_filler_check(ctx)
+
+    assert not any(key.startswith("filler_removed_by_validator:") for key in ctx.services.redis.store)
+    assert result.passed is False and result.event.reason_code == Msg.FILLER_KILLED.reason
 
 
 @pytest.mark.asyncio
