@@ -465,6 +465,7 @@ async def test_a_carried_result_reads_the_filler_average_of_the_held_runs_tier_o
     [carried] = job_results["5Miner"]
     assert (carried.is_flex, carried.is_spot) == (held.is_flex, held.is_spot)
     assert carried.filler_revenue_per_gpu_hour == (2.5 if average_read_as == "spot" else None)
+    assert carried.filler_revenue_per_gpu_hour_at_spot_sample == (2.5 if held_on == "flex" else None)
 
 
 @pytest.mark.asyncio

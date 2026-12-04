@@ -76,11 +76,13 @@ class JobResult(BaseModel):
     # in the backend's provider_spot_executor_ids, the spot pay list: set to Spot by its provider, or
     # force-spot by a penalty demotion; not a banned hotkey, pin or no-incentive rental. Gates spot-node pay.
     is_on_spot_pay_list: bool = False
-    # in the backend's flex_executor_ids and on the spot pay list, with FLEX_NODE_PAY_ENABLED on: paid
-    # FLEX_PAY_SHARE of a secure node's pay. Such a node is neither is_spot nor is_on_spot_pay_list.
+    # in the backend's flex_executor_ids and on the spot pay list, with FLEX_NODE_PAY_ENABLED on: paid the
+    # midpoint of a secure node's pay and a spot node's. Such a node is neither is_spot nor is_on_spot_pay_list.
     is_flex: bool = False
-    # FLEX_PAY_SHARE, set by the incentive on an is_flex result for the formula inputs and the logs
-    flex_pay_share: float | None = None
+    # an idle is_flex node's two halves in USD/hour per GPU after its multipliers: half the secure pay
+    # (bucket rate plus floor top-up) and half the spot rate. effective_rate + floor_top_up_rate is their sum.
+    flex_secure_half_rate: float | None = None
+    flex_spot_half_rate: float | None = None
     is_new_rentals_paused: bool = False
     is_filler_low_output: bool = False  # the backend reports a problem on a filler entry: no unrented incentive
     is_in_maintenance: bool = False  # inside a running provider maintenance window: no incentive, rented or not
@@ -95,6 +97,8 @@ class JobResult(BaseModel):
     has_lium_filler: bool = False  # the backend lists at least one active Lium filler container on the node
     # the node's GPU configuration's average filler USD per GPU-hour; None = no usable sample
     filler_revenue_per_gpu_hour: float | None = None
+    # the same average at the Spot sample size, read for an is_flex node only: the spot half of its pay
+    filler_revenue_per_gpu_hour_at_spot_sample: float | None = None
     # DAH-5128: what Lium's fillers earn per hour in total on the node's GPU model; the most all its
     # idle spot nodes are paid together. None = no usable sample
     filler_revenue_usd_per_hour: float | None = None
@@ -320,11 +324,12 @@ class JobResult(BaseModel):
                 inputs["floor_top_up_rate"] = self.floor_top_up_rate
                 if self.spot_pay_candidate:
                     inputs["spot_pay"] = True
-            if self.flex_pay_share is not None:
-                # hourly_rate is the listed rate times this share
-                inputs["flex_pay_share"] = self.flex_pay_share
+            if self.flex_secure_half_rate is not None:
+                # hourly_rate is half the listed rate
+                inputs["flex_secure_half_rate"] = self.flex_secure_half_rate
+                inputs["flex_spot_half_rate"] = self.flex_spot_half_rate
             return inputs
-        mining_inputs: dict[str, Any] = {
+        return {
             "score": self.score,
             "mining_share": self.mining_share,
             "mining_score": self.mining_score,
@@ -347,10 +352,6 @@ class JobResult(BaseModel):
             "seconds_per_block": self.seconds_per_block,
             "fixed_ratio": self.fixed_ratio,
         }
-        if self.flex_pay_share is not None:
-            # mining_score is a rented secure node's times this share
-            mining_inputs["flex_pay_share"] = self.flex_pay_share
-        return mining_inputs
 
     @property
     def full_log_text(self) -> str:

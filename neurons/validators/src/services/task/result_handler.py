@@ -209,6 +209,15 @@ class ResultHandler:
             if rented_data
             else None
         )
+        filler_revenue_per_gpu_hour_at_spot_sample = (
+            rented_data.get_filler_revenue_per_gpu_hour(
+                BASE_GPU_MAP.get(gpu_model or ""),
+                gpu_count,
+                settings.get_filler_revenue_min_gpu_hours(is_spot=True),
+            )
+            if pay_flags["is_flex"]
+            else None
+        )
         filler_revenue_usd_per_hour = (
             rented_data.get_filler_revenue_usd_per_hour(
                 BASE_GPU_MAP.get(gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
@@ -296,6 +305,7 @@ class ResultHandler:
             is_provider_banned=context.is_provider_banned,
             rental_created_at=self._get_rental_created_at(context),
             filler_revenue_per_gpu_hour=filler_revenue_per_gpu_hour,
+            filler_revenue_per_gpu_hour_at_spot_sample=filler_revenue_per_gpu_hour_at_spot_sample,
             filler_revenue_usd_per_hour=filler_revenue_usd_per_hour,
             tdx_attestation_passed=context.tdx_attestation_passed,
             gpu_attestation_passed=context.gpu_attestation_passed,
