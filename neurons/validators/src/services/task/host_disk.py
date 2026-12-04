@@ -81,7 +81,7 @@ _PRESSURE_PROBE = (
 # stopped behind a backlog they did not create. A provider's own lower ratio is left alone, and a cap is
 # never raised. Every write is fail-open and reported on the CAP_MARKER line.
 _BDI_CAP_PREFIX = (
-    'b="$h/sys/class/bdi/$m"; st="$h/run/lium-bdi-cap.$m"; [ -d "$h/run" ] || st="$h/tmp/lium-bdi-cap.$m"; '
+    'b="$h/sys/class/bdi/$m"; st="$h/run/lium-bdi-cap.$m"; [ -w "$h/run" ] || st="$h/tmp/lium-bdi-cap.$m"; '
     "target=__TARGET__; cap=; changed=0; ours=0; err=; "
 )
 _BDI_CAP_BODY = (
