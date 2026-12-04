@@ -79,6 +79,13 @@ async def test_a_full_set_change_passes_and_a_count_change_fails(
     changed = set(prev_uuids.split(",")) != set(current_uuids.split(","))
     reanchored = bool(prev_uuids and current_uuids) and expected_pass and changed
     assert result.updates.get("gpu_reanchor", False) is reanchored
+    # DAH-7595: the move is reported only on a re-anchor, with the anchored set it replaced and the set now anchored
+    expected_moved = (
+        {"previous": sorted(set(prev_uuids.split(","))), "current": sorted(set(current_uuids.split(",")))}
+        if reanchored
+        else None
+    )
+    assert result.updates.get("gpu_set_moved") == expected_moved
 
 
 @pytest.mark.asyncio

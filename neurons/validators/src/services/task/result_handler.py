@@ -301,6 +301,7 @@ class ResultHandler:
             rented_pod_faults=context.state.rented_pod_faults,
             rental_held_failures=list(context.state.rental_held_failures),
             idle_checks_passed=list(dict.fromkeys(context.idle_checks_passed)),
+            gpu_set_moved=context.gpu_set_moved,
         )
 
     @staticmethod
@@ -407,7 +408,6 @@ class ResultHandler:
                     success=True,
                     spec=gpu_model_count,
                     uuids=gpu_uuids,
-                    reanchored_at=context.gpu_reanchored_at,
                 )
         else:
             # On failure, either clear or mark as failed
@@ -430,7 +430,6 @@ class ResultHandler:
                     unrented_only=context.clear_verified_job_unrented_only,
                     reanchor_uuids=(context.state.gpu_uuids or '') if context.gpu_reanchor else '',
                     respec=(context.state.gpu_model_count or '') if context.gpu_respec else '',
-                    reanchored_at=context.gpu_reanchored_at,
                 )
             else:
                 # a full set of other cards stays anchored when a later check failed, or it re-anchors every cycle
@@ -440,7 +439,6 @@ class ResultHandler:
                     executor_id=executor_id,
                     prev_info={**verified_job_info, GPU_ANCHOR_KEY: reanchor_uuids} if reanchor_uuids else verified_job_info,
                     success=False,
-                    reanchored_at=context.gpu_reanchored_at,
                 )
 
     @staticmethod

@@ -551,7 +551,7 @@ class BackendClient:
         )
 
     async def get_filler_run_active(
-        self, filler_run_id: str, *, container_missing: bool = False, gpu_set_moved_at: float | None = None
+        self, filler_run_id: str, *, container_missing: bool = False
     ) -> FillerRunActiveResponse | None:
         """Fetch whether the backend still considers a Lium filler run active.
 
@@ -559,15 +559,10 @@ class BackendClient:
         container being ABSENT on the host: the backend accumulates those reports and closes a
         run the validator keeps seeing containerless (DAH-2471 zombie reconciliation). Older
         backends simply ignore the query param.
-
-        gpu_set_moved_at (DAH-7595): when the node last moved to a full set of other GPUs (epoch s). A run started
-        before it ran on the previous machine, so the backend closes it on this one report.
         """
         path = f"/internal/filler-runs/{filler_run_id}/active"
         if container_missing:
             path += "?container_missing=true"
-            if gpu_set_moved_at:
-                path += f"&gpu_set_moved_at={int(gpu_set_moved_at)}"
         return await self._signed_request("GET", path, FillerRunActiveResponse, timeout=10)
 
     async def get_storage_operation_active(

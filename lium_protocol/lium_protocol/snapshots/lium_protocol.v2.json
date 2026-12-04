@@ -2380,6 +2380,24 @@
           "default": null,
           "title": "Gpu Attestation Passed"
         },
+        "gpu_set_moved": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gpu Set Moved"
+        },
         "host_runtime_fault": {
           "anyOf": [
             {

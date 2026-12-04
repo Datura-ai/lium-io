@@ -161,7 +161,6 @@ IN_CONTAINER_SSH_BOOTSTRAP_PATH = "/tmp/lium-ssh-bootstrap.sh"
 VERIFIED_JOB_COUNT_KEY = "verified_job_counts"
 # The anchor: the GPU UUID set of the executor's first successful verification, kept by every later write.
 GPU_ANCHOR_KEY = "uuids"
-REANCHORED_AT_KEY = "reanchored_at"
 
 EXECUTORS_UPTIME_PREFIX = "executors_uptime"
 NORMALIZED_SCORE_CHANNEL = "normalized_score_channel"
@@ -430,13 +429,6 @@ def _verified_job_field(miner_hotkey: str, executor_id: str) -> str:
     """The verified record is per (miner hotkey, executor id): an executor id is unique only per hotkey, so a
     hotkey that lists another's executor id writes, resets and marks only its own record."""
     return f"{miner_hotkey}:{executor_id}"
-
-
-def _reanchored_at_field(reanchored_at: float | None, prev_info: dict) -> dict:
-    """DAH-7595: when the node last moved to a full set of other GPUs (epoch s), kept by every later write like the
-    anchor itself: RentalVerificationCheck tells a filler run of the previous machine from one started since."""
-    value = reanchored_at or prev_info.get(REANCHORED_AT_KEY)
-    return {REANCHORED_AT_KEY: value} if value else {}
 
 
 class VerifiedPortsMemory(NamedTuple):
@@ -1559,7 +1551,6 @@ class RedisService:
         success: bool = True,
         spec: str = '',
         uuids: str = '',
-        reanchored_at: float | None = None,
     ):
         count = prev_info.get('count', 0)
         failed = prev_info.get('failed', 0)
@@ -1583,7 +1574,6 @@ class RedisService:
             "failed": failed,
             "spec": prev_spec if prev_spec else spec,
             GPU_ANCHOR_KEY: prev_uuids if prev_uuids else uuids,
-            **_reanchored_at_field(reanchored_at, prev_info),
         }
         # DAH-3457: the anchor outlives every write to the record; only a new executor id starts clean.
         # DAH-6645: the retired "anchor_broken" mark of older records is dropped here, not carried.
@@ -1600,7 +1590,6 @@ class RedisService:
         reanchor_uuids: str = '',
         respec: str = '',
         unrented_only: bool = False,
-        reanchored_at: float | None = None,
     ):
         # a changed model:count is reset once, then verified from scratch as it is now
         spec = respec or prev_info.get('spec', '')
@@ -1612,7 +1601,6 @@ class RedisService:
             "failed": 0,
             "spec": spec,
             GPU_ANCHOR_KEY: uuids,
-            **_reanchored_at_field(reanchored_at, prev_info),
         }
         await self.hset(VERIFIED_JOB_COUNT_KEY, _verified_job_field(miner_hotkey, executor_id), json.dumps(data))
 

@@ -1523,6 +1523,7 @@ class MinerService:
                             event.model_dump(mode="json") for event in result.rental_held_failures
                         ],
                         "idle_checks_passed": result.idle_checks_passed,
+                        "gpu_set_moved": result.gpu_set_moved,
                         "check_started_at": (
                             result.check_started_at.isoformat() if result.check_started_at else None
                         ),

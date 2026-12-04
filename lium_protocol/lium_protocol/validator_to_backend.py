@@ -344,6 +344,10 @@ class ExecutorSpecRequest(ValidatorMessage):
     # cycle ran in full on the node and passed; a skipped run, or a pass reached without that check's own probe, is not
     # listed. [] when none did; None from a validator that does not send it.
     idle_checks_passed: list[str] | None = None
+    # The node moved to a full set of other GPUs this cycle and passed on them: {"previous": [...], "current": [...]},
+    # the GPU UUIDs the validator had anchored and the ones it anchored now (never the host's own list). The backend
+    # ends the node's default jobs that started before this report. None otherwise and from an older publisher.
+    gpu_set_moved: dict[str, list[str]] | None = None
     # When an express recheck outside the cycle started; its `job_batch_id` is still the cycle's. None for a cycle's
     # own report and from a publisher that predates the field.
     check_started_at: datetime | None = None

@@ -168,3 +168,14 @@ def test_the_idle_only_checks_that_passed_read_the_same_on_both_sides(value) -> 
     theirs = _validator_parse_validator_message(message)
     assert ours.idle_checks_passed == theirs.idle_checks_passed == value
     _same_wire_view(message, ours, theirs)
+
+
+@pytest.mark.parametrize("value", [None, {"previous": ["GPU-a", "GPU-b"], "current": ["GPU-c", "GPU-d"]}])
+def test_the_gpu_set_move_reads_the_same_on_both_sides(value) -> None:
+    # DAH-7595: ExecutorSpecRequest.gpu_set_moved
+    [spec, *_] = [e["message"] for e in recorded("validator_to_backend") if e["expect"] == "ExecutorSpecRequest"]
+    message = {**spec, "gpu_set_moved": value}
+    ours = lium_protocol.VALIDATOR_MESSAGES.parse_obj(message)
+    theirs = _validator_parse_validator_message(message)
+    assert ours.gpu_set_moved == theirs.gpu_set_moved == value
+    _same_wire_view(message, ours, theirs)
