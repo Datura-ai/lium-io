@@ -244,6 +244,10 @@ def test_a_live_customer_rental_is_never_capped_mid_rental():
     assert bdi_cap_bytes_for("all", "", "5A", 8, customer_rental=True) is None
 
 
+def test_a_zero_target_disables_the_cap():
+    assert bdi_cap_bytes_for("all", "", "5A", 0) is None
+
+
 def _run_cap(
     tmp_path,
     *,
