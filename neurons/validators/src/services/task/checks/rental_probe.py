@@ -1115,7 +1115,13 @@ async def has_standing_failure(ctx: Context) -> bool:
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return False
-    return await _standing_failure(ctx) is not None or await _held_unproven(ctx)
+    if await _standing_failure(ctx) is not None:
+        return True
+    if not ctx.state.rental_network_usable and await _unproven_standing(ctx) is _NEVER_PASSED:
+        # the probe skips this node with its score kept (_may_probe: RentalNetworkCheck already hides it), so
+        # VerifyX and the all-cards proof judge it this cycle instead of deferring to a probe that will not run
+        return False
+    return await _held_unproven(ctx)
 
 
 async def _held_unproven(ctx: Context) -> bool:

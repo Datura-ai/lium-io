@@ -1940,6 +1940,27 @@ async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usable", "failed_step", "defers"),
+    [
+        (False, None, False),  # the probe skips with the score kept, so VerifyX and the all-cards proof judge
+        (True, None, True),  # the probe runs for the unproven node: they leave it the cycle's time
+        (False, STEP_SSH_LOGIN, True),  # a failed probe step stands whatever the network: still deferred
+    ],
+)
+async def test_an_unproven_node_on_an_unusable_network_is_judged_by_verifyx(usable, failed_step, defers):
+    """Follow-up of lio#2529: VerifyX deferred to a probe that the network hold skips, and the probe check then turned
+    that skip into CYCLE_WITHOUT_VERIFYX, zeroing an unproven node whose stored VerifyX figure was usable."""
+    redis = FakeRedis(last_ok=None, failed_step=failed_step)
+    ctx, _, _ = make_probe_context(redis=redis, rental_network_usable=usable)
+    with probe_settings():
+        assert await module.has_standing_failure(ctx) is defers
+        if not defers:
+            result = await RentalProbeCheck().run(ctx)  # VerifyX ran, so no skip flag is set
+            assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
+
+
+@pytest.mark.asyncio
 async def test_a_probe_on_a_node_without_a_filler_creates_with_beside_fillers_off():
     ctx, docker, _ = make_probe_context()
     with probe_settings(), renter_path():
