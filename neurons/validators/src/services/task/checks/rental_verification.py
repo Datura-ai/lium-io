@@ -606,13 +606,6 @@ class RentalVerificationCheck:
                 ctx, filler_container, reason="the validator removed this filler itself"
             )
 
-        if ctx.gpu_set_moved:
-            # DAH-7595: the node moved to other GPUs this cycle, so a run listed before the move ran on the machine it
-            # left; the backend ends it on this cycle's report
-            return self._filler_state_unknown_result(
-                ctx, filler_container, reason="the node moved to other GPUs this cycle"
-            )
-
         if not filler_run.active:
             # Not RUNNING right now: either mid-transition (STARTING/STOPPING — the snapshot also
             # lists those) or already terminal. Nothing provably wrong on the host — pass and let

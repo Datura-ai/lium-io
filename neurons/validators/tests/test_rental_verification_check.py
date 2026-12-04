@@ -845,9 +845,9 @@ async def test_a_filler_the_validator_removed_itself_is_not_a_kill_and_is_still_
 
 
 @pytest.mark.asyncio
-async def test_a_filler_missing_in_the_cycle_the_node_moved_to_other_gpus_is_not_a_kill_and_is_still_reported():
-    """DAH-7595: a run listed when the node moved to a full set of other GPUs ran on the machine it left. The cycle that
-    sees the move must not judge it killed; the missing report still goes out and the backend ends it on the report."""
+async def test_a_filler_missing_in_a_cycle_the_gpu_set_moved_is_still_a_kill_and_is_reported():
+    """DAH-7595 review r4795861165: a GPU set that flips gets no free pass, so a node cannot repeat a move to hide a
+    killed filler. The missing report still goes out, and the backend ends the old run on it."""
     backend_client = _killed_filler_backend()
     ssh_client = FillerSSHClient(running=False, removed_from_host=True)
     ctx = _filler_context(backend_client=backend_client, ssh_client=ssh_client)
@@ -855,24 +855,8 @@ async def test_a_filler_missing_in_the_cycle_the_node_moved_to_other_gpus_is_not
 
     result = await _run_filler_check(ctx)
 
-    assert result.passed is True
-    assert result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
+    assert (result.passed, result.event.reason_code) == (False, Msg.FILLER_KILLED.reason)
     assert backend_client.filler_run_container_missing_flags == [True]
-
-
-@pytest.mark.asyncio
-async def test_a_filler_missing_in_a_later_cycle_after_the_move_is_still_a_kill():
-    """DAH-7595: the move rule holds for the cycle that saw the move only (no stored mark): the next cycle, on the
-    node's new GPUs, judges a removed filler as a kill."""
-    backend_client = _killed_filler_backend()
-    ssh_client = FillerSSHClient(running=False, removed_from_host=True)
-    ctx = _filler_context(backend_client=backend_client, ssh_client=ssh_client)
-    assert ctx.gpu_set_moved is None
-
-    result = await _run_filler_check(ctx)
-
-    assert result.passed is False
-    assert result.event.reason_code == Msg.FILLER_KILLED.reason
 
 
 @pytest.mark.asyncio

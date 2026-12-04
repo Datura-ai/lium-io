@@ -347,8 +347,8 @@ class ExecutorSpecRequest(ValidatorMessage):
     # The GPU check re-anchored the node to a set sharing no card with the previous one: {"previous": [...],
     # "current": [...]}, the GPU UUIDs the validator had anchored and the ones it anchored now (never the host's own
     # list). Set whatever the rest of the cycle decides, so a receiver checks the outcome before trusting `current`.
-    # The backend ends the node's default jobs created before its latest address change, on a report received after
-    # it. None otherwise and from an older publisher.
+    # The backend ends the node's default jobs created before its latest address change, on a report whose check
+    # started after it. None otherwise and from an older publisher.
     gpu_set_moved: dict[str, list[str]] | None = None
     # When an express recheck outside the cycle started; its `job_batch_id` is still the cycle's. None for a cycle's
     # own report and from a publisher that predates the field.
