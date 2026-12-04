@@ -84,7 +84,7 @@ def test_validator_headers_are_accepted_and_the_executor_installs_the_key():
     assert rc == 0 and out.strip() == ex["ssh_username"], (rc, out)
     # remove it the way the validator does at the end of the cycle
     r = lib.http("POST", f"{lib.MINER_URL}/api/validator/ssh-pubkey-remove", headers=lib.validator_rest_headers(vk),
-                 json={"message_type": "SSHPubKeyRemoveRequest", "public_key": pub, "validator_signature": lib.sign(vk, pub), "miner_hotkey": lib.MINER_HOTKEY}, timeout=60)
+                 json={"message_type": "SSHPubKeyRemoveRequest", "public_key": pub, "validator_signature": lib.sign(vk, lib.ssh_pubkey_removal_blob(pub)), "miner_hotkey": lib.MINER_HOTKEY}, timeout=60)
     assert r.status_code == 200, r.text
     with pytest.raises(asyncssh.PermissionDenied):
         lib.run(lib.ssh_run(ex["address"], ex["ssh_port"], ex["ssh_username"], priv, "true", timeout=15))
@@ -141,7 +141,8 @@ def test_executor_sshd_listens_on_the_port_it_advertises():
     with socket.create_connection((lib.EXECUTOR_IP, port), timeout=10) as s:
         banner = s.recv(64)
     assert banner.startswith(b"SSH-2.0-"), banner
-    lib.http("POST", f"{lib.EXECUTOR_URL}/remove_ssh_key", json=lib.upload_ssh_key_payload(lib.miner_keypair(), lib.validator_keypair(), pub))
+    r = lib.http("POST", f"{lib.EXECUTOR_URL}/remove_ssh_key", json=lib.remove_ssh_key_payload(lib.miner_keypair(), lib.validator_keypair(), pub))
+    assert r.status_code == 200, r.text
 
 
 def test_executor_accepts_the_double_signature():
@@ -152,8 +153,15 @@ def test_executor_accepts_the_double_signature():
     assert info["ssh_port"] == lib.EXECUTOR_SSH_PORT and info["ssh_username"]
     rc, _ = lib.run(lib.ssh_run(lib.EXECUTOR_IP, info["ssh_port"], info["ssh_username"], priv, "true"))
     assert rc == 0
+    # an upload signature never removes a key (nor a removal one re-adds it): refused, and the key still works
     r = lib.http("POST", f"{lib.EXECUTOR_URL}/remove_ssh_key", json=lib.upload_ssh_key_payload(lib.miner_keypair(), lib.validator_keypair(), pub))
+    assert r.status_code == 401, r.text
+    rc, _ = lib.run(lib.ssh_run(lib.EXECUTOR_IP, info["ssh_port"], info["ssh_username"], priv, "true"))
+    assert rc == 0
+    r = lib.http("POST", f"{lib.EXECUTOR_URL}/remove_ssh_key", json=lib.remove_ssh_key_payload(lib.miner_keypair(), lib.validator_keypair(), pub))
     assert r.status_code == 200, r.text
+    with pytest.raises(asyncssh.PermissionDenied):
+        lib.run(lib.ssh_run(lib.EXECUTOR_IP, info["ssh_port"], info["ssh_username"], priv, "true", timeout=15))
 
 
 def test_executor_refuses_a_spoofed_validator_signature():
@@ -189,7 +197,9 @@ def _upload_ssh_key_to_executor(body: dict):
 
 
 def _remove_ssh_key_from_executor(body: dict) -> None:
-    lib.http("POST", f"{lib.EXECUTOR_URL}/remove_ssh_key", json=body)
+    r = lib.http("POST", f"{lib.EXECUTOR_URL}/remove_ssh_key",
+                 json=lib.remove_ssh_key_payload(lib.miner_keypair(), lib.validator_keypair(), body["public_key"]))
+    assert r.status_code == 200, r.text
 
 
 def test_executor_accepts_a_key_bound_to_the_pool_hotkey():
