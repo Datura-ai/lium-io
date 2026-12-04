@@ -223,7 +223,7 @@ async def test_a_running_filler_without_sshd_past_the_grace_fails_stamps_and_is_
     assert redis.store[KEY] == "1"
     assert redis.ttl[KEY] == SSHD_BOOTSTRAP_FAILED_TTL_SECONDS
     probe = ssh.run.await_args_list[0].args[0]
-    assert f"inspect -f '{{{{.State.Running}}}} {{{{.State.StartedAt}}}}' {FILLER}" in probe
+    assert f"inspect -f '{{{{.State.Running}}}} {{{{.State.StartedAt}}}} {{{{.Config.Image}}}}' {FILLER}" in probe
     assert f"| base64 -d | /usr/bin/docker exec -u 0 -i {FILLER} sh -c" in probe
     assert ssh.run.await_args_list[2].args[0].startswith("/usr/bin/docker ps -q -f ")
     assert ssh.run.await_args_list[3].args[0] == f"/usr/bin/docker rm -fv {FILLER}"
@@ -338,6 +338,39 @@ def test_the_probe_reruns_the_bootstrap_only_past_the_grace(tmp_path):
         assert subprocess.run(["sh", "-c", probe], timeout=10, env=env).returncode == want
         assert fed.exists() is (want == 0)
     assert fed.read_bytes() == _BOOTSTRAP_SCRIPT.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("image", "want"),
+    [
+        ("ghcr.io/hanlinai/engy-golden-serve:v3", 3),
+        ("ghcr.io/hanlinai/engy-golden-serve@sha256:abc", 3),
+        ("ghcr.io/hanlinai/engy-golden-serve", 3),
+        ("daturaai/dolphin:latest", 0),
+        ("ghcr.io/hanlinai/engy-golden-serve-other:v1", 0),
+    ],
+)
+def test_an_engy_filler_gets_no_exec_and_other_fillers_keep_the_probe(tmp_path, image, want):
+    import os
+    import subprocess
+    from datetime import datetime, timedelta, timezone
+
+    from services.task.checks.sshd_bootstrap import running_filler_sshd_bootstrap_command
+
+    docker = tmp_path / "docker"
+    fed = tmp_path / "fed.sh"
+    date = tmp_path / "date"
+    date.write_text('#!/bin/sh\ncommand -v gdate >/dev/null && exec gdate "$@"; exec /bin/date "$@"\n')
+    date.chmod(0o755)
+    started = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+    docker.write_text(f'#!/bin/sh\nif [ "$1" = inspect ]; then echo "true {started} {image}"; else cat > {fed}; fi\n')
+    docker.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+    probe = running_filler_sshd_bootstrap_command("filler_x").replace("/usr/bin/docker", str(docker))
+
+    assert subprocess.run(["sh", "-c", probe], timeout=10, env=env).returncode == want
+    assert fed.exists() is (want == 0)
 
 
 @pytest.mark.asyncio
