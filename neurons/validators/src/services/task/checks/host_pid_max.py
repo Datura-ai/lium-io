@@ -7,12 +7,17 @@ by the backend and listed again by the next clean cycle (24 Nov 2026, Portal nod
 This reads the same file with the same parser and threshold (services/host_pid_max.py).
 
 Only an answer the host gave decides: a read that timed out or closed without an exit status says nothing about the
-host's setting and passes; the create's own read still refuses that rental. Like NodeAccountCheck's refusal, a
-failure is an availability error: the backend hides the node and refuses new rentals on its free GPUs, while a rental
-already on it runs on (not fatal there, score unchanged).
+host's setting. A refusal is recorded, and every cycle whose read gets no answer keeps the node hidden until a read
+finds a usable value (as RentalNetworkCheck does): an unread cycle that passed listed a refused node again until the
+next answered read hid it. With no refusal on record an unread cycle passes; the create's own read still refuses that
+rental. The last read this process made decides before the Redis record (a clean read whose record delete failed is
+not overruled by it). Like NodeAccountCheck's refusal, a failure is an availability error: the backend hides the node
+and refuses new rentals on its free GPUs, while a rental already on it runs on (not fatal there, score unchanged).
 """
 
 from __future__ import annotations
+
+import logging
 
 import asyncssh
 from services.host_pid_max import READ_HOST_PID_MAX_COMMAND, parse_host_pid_max, pid_max_refused
@@ -28,6 +33,14 @@ from .banned_provider import has_live_rental
 
 # the create's own bound on this read (docker_service _HOST_READ_TIMEOUT_SECONDS)
 READ_TIMEOUT_SECONDS = 15
+UNUSABLE_KEY_PREFIX = "host_pid_max_unusable"
+UNUSABLE_TTL_SECONDS = 30 * 24 * 3600
+
+logger = logging.getLogger(__name__)
+
+# What this process last read of each node (refusal key -> unusable); it decides an unread cycle before Redis does.
+# shortcut: in-process only, so after a validator restart the Redis record alone decides until the next read.
+_LAST_READ_UNUSABLE: dict[str, bool] = {}
 
 
 class HostPidMaxCheck:
@@ -72,19 +85,50 @@ class HostPidMaxCheck:
             if result.exit_status is not None:
                 break
             what["read_error"] = NO_EXIT_STATUS
+        # executor uuids are unique only within a miner
+        key = f"{UNUSABLE_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         if result is None or result.exit_status is None:
-            return CheckResult(passed=True, event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what=what))
+            held = _LAST_READ_UNUSABLE.get(key)
+            if held is None:
+                try:
+                    held = bool(await ctx.services.redis.get(key))
+                except Exception:
+                    # shortcut: with Redis down the last refusal is unknown, so this cycle proceeds; the create's own
+                    # read still refuses the rental
+                    logger.warning("host pid_max refusal record unavailable", exc_info=True, extra=ctx.default_extra)
+                    held = False
+            if not held:
+                return CheckResult(
+                    passed=True, event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what=what)
+                )
+            what["held_from_last_read"] = True
+            return self._unusable(ctx, what)
         what.pop("read_error", None)
         host_pid_max, why = parse_host_pid_max(result.exit_status, result.stdout)
         what["host_pid_max"] = host_pid_max
         if not pid_max_refused(host_pid_max):
+            await self._record(ctx, key, unusable=False)
             return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
-        what.update(
-            {
-                "why": why or f"below {settings.RENTAL_PIDS_LIMIT_HOST_MARGIN} reserved for the host",
-                "reach_source": str(ReachSource.VALIDATOR),
-                "reach_target": str(ReachTarget.NODE),
-            }
-        )
+        await self._record(ctx, key, unusable=True)
+        what["why"] = why or f"below {settings.RENTAL_PIDS_LIMIT_HOST_MARGIN} reserved for the host"
+        return self._unusable(ctx, what)
+
+    @staticmethod
+    async def _record(ctx: Context, key: str, unusable: bool) -> None:
+        # A dry run shares Redis and this process with the live validator, so it reads the record and writes none.
+        if settings.DRY_RUN:
+            return
+        _LAST_READ_UNUSABLE[key] = unusable
+        try:
+            if unusable:
+                await ctx.services.redis.set(key, "1", ex=UNUSABLE_TTL_SECONDS)
+            else:
+                await ctx.services.redis.delete(key)
+        except Exception:
+            message = "host pid_max refusal not recorded" if unusable else "host pid_max refusal record not cleared"
+            logger.warning(message, exc_info=True, extra=ctx.default_extra)
+
+    def _unusable(self, ctx: Context, what: dict) -> CheckResult:
+        what.update({"reach_source": str(ReachSource.VALIDATOR), "reach_target": str(ReachTarget.NODE)})
         event = render_message(Msg.UNUSABLE, ctx=ctx, check_id=self.check_id, what=what)
         return CheckResult(passed=False, event=event, fatal=not has_live_rental(ctx))

@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from services.docker_service import DockerService
 from services.host_pid_max import pid_max_refused
 from services.task.availability import AvailabilityErrorCode
+from services.task.checks import host_pid_max
 from services.task.checks.host_pid_max import HostPidMaxCheck
 from services.task.pipeline_factory import PipelineFactory
 from services.task.runner import SSHCommandRunner
 from ssh_channel_double import create_process_answering_through
 
-from tests.helpers import build_state, make_context
+from tests.helpers import build_services, build_state, make_context
 from tests.test_sysbox_required_check import _rented_data
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process(monkeypatch):
+    monkeypatch.setattr(host_pid_max, "_LAST_READ_UNUSABLE", {}, raising=False)
 
 # what a host answered to `cat /proc/sys/kernel/pid_max`: (exit status, stdout)
 UNUSABLE_ANSWERS = [
@@ -32,9 +38,18 @@ def _answer(exit_status: int, stdout: str):
     return Mock(exit_status=exit_status, stdout=stdout, stderr="")
 
 
-def _ctx(ssh, rented: bool = False):
+def _ctx(ssh, rented: bool = False, services=None, miner_hotkey=None):
     state = build_state(rented_data=_rented_data() if rented else None)
-    return make_context(ssh=ssh, runner=SSHCommandRunner(ssh), state=state)
+    extra = {"miner_hotkey": miner_hotkey} if miner_hotkey else {}
+    return make_context(ssh=ssh, runner=SSHCommandRunner(ssh), state=state, services=services, **extra)
+
+
+def _unread():
+    """A read that got no answer from the host."""
+    ssh = AsyncMock()
+    ssh.run = AsyncMock(side_effect=asyncio.TimeoutError)
+    ssh.create_process = create_process_answering_through(lambda command: ssh.run(command))
+    return ssh
 
 
 def _ssh(exit_status: int, stdout: str):
@@ -93,6 +108,103 @@ async def test_a_read_with_no_answer_says_nothing_about_the_host():
     ssh.create_process = create_process_answering_through(lambda command: ssh.run(command))
 
     result = await HostPidMaxCheck().run(_ctx(ssh))
+
+    assert result.passed is True
+    assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
+
+
+_hold_services = build_services  # its FakeRedis keeps one cycle's record for the next
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_pid_max_stays_hidden_until_a_read_clears_it():
+    """An unreadable cycle published no error and listed a node the last read had refused, until a later read
+    refused it again: the node flapped listed and hidden while its host kept the unusable setting."""
+    services = _hold_services()
+    steps = [
+        (_ssh(0, "4096\n"), False),
+        (_unread(), False),
+        (_ssh(0, "4194304\n"), True),
+        (_unread(), True),
+        (_ssh(0, ""), False),
+        (_unread(), False),
+    ]
+
+    seen = [(await HostPidMaxCheck().run(_ctx(ssh, services=services))).passed for ssh, _ in steps]
+
+    assert seen == [listed for _, listed in steps]
+
+
+@pytest.mark.asyncio
+async def test_a_held_cycle_is_the_same_refusal_as_the_read_that_set_it():
+    services = _hold_services()
+    await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))
+
+    held = await HostPidMaxCheck().run(_ctx(_unread(), services=services))
+    held_rented = await HostPidMaxCheck().run(_ctx(_unread(), rented=True, services=services))
+
+    assert held.event.reason_code == AvailabilityErrorCode.HOST_PID_MAX_UNUSABLE
+    assert held.event.what_we_saw["held_from_last_read"] is True
+    assert held.fatal is True
+    assert held_rented.passed is False and held_rented.fatal is False  # a rental already on it runs on
+
+
+@pytest.mark.asyncio
+async def test_the_hold_outlives_the_process_through_its_record():
+    services = _hold_services()
+    await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))
+    host_pid_max._LAST_READ_UNUSABLE.clear()  # a validator restart
+
+    assert (await HostPidMaxCheck().run(_ctx(_unread(), services=services))).passed is False
+
+
+@pytest.mark.asyncio
+async def test_a_clean_read_ends_the_hold_even_when_its_record_was_not_deleted():
+    services = _hold_services()
+    assert (await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))).passed is False
+    services.redis.delete = AsyncMock(side_effect=ConnectionError("redis down"))
+    assert (await HostPidMaxCheck().run(_ctx(_ssh(0, "4194304\n"), services=services))).passed is True
+
+    result = await HostPidMaxCheck().run(_ctx(_unread(), services=services))
+
+    assert result.passed is True
+    assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_cycle_leaves_no_refusal_record():
+    services = _hold_services()
+    with patch.object(host_pid_max.settings, "DRY_RUN", True):
+        dry = await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))
+    assert dry.passed is False  # the dry run still reports what it read
+    assert host_pid_max._LAST_READ_UNUSABLE == {}
+
+    with patch.object(host_pid_max.settings, "DRY_RUN", False):
+        result = await HostPidMaxCheck().run(_ctx(_unread(), services=services))
+
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_holds_only_the_node_of_its_own_miner():
+    """executor uuids are unique only within a miner"""
+    services = _hold_services()
+
+    async def run(ssh, miner_hotkey):
+        return (await HostPidMaxCheck().run(_ctx(ssh, services=services, miner_hotkey=miner_hotkey))).passed
+
+    assert await run(_ssh(0, "4096\n"), "miner-a") is False
+    assert await run(_unread(), "miner-b") is True
+    assert await run(_ssh(0, "4194304\n"), "miner-b") is True
+    assert await run(_unread(), "miner-a") is False
+
+
+@pytest.mark.asyncio
+async def test_with_the_record_unreadable_an_unread_cycle_proceeds():
+    services = build_services()
+    services.redis.get = AsyncMock(side_effect=ConnectionError("redis down"))
+
+    result = await HostPidMaxCheck().run(_ctx(_unread(), services=services))
 
     assert result.passed is True
     assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
