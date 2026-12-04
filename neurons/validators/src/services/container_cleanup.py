@@ -426,6 +426,7 @@ class ContainerCleanup:
         reserve_removal: Callable[[str], bool] | None = None,
         on_removed: Callable[[str], None] | None = None,
         lium_pod_inactive: Callable[[str], Awaitable[bool]] | None = None,
+        lium_pod_elsewhere: Callable[[str], bool] | None = None,
     ) -> tuple[int, list[str], list[str]]:
         """Remove Lium's containers whose pod is no longer live and that are older than threshold.
 
@@ -437,7 +438,9 @@ class ContainerCleanup:
         out a live pod must not cost the renter its container. A labelled one whose volume the list
         retains goes, keeping the volume, once ``lium_pod_inactive(container_name)`` confirms the
         backend no longer counts its rental live (no callback: never): that list also names stopped
-        pods whose rental is still open.
+        pods whose rental is still open. A labelled one whose record ``lium_pod_elsewhere(container_name)``
+        places on another node goes on the fixed rule (reserve_removal): a rent-retry move keeps the pod
+        id, so the copy left here would otherwise stay for good.
 
         ``on_before_remove(container_name)`` is awaited right before each removal (DAH-3338: the
         check queues the reap for the backend first, so a crash between the removal and the report
@@ -504,7 +507,14 @@ class ContainerCleanup:
                         # a balance stop in flight has no rental close yet, only an inactive record
                         retained = pod_container and keep_volume and not legacy
                         confirm = lium_pod_inactive if retained else lium_workload_ended
-                        if not await self._backend_confirms_workload_ended(confirm, stripped_name):
+                        # past the fixed grace already (a pod_ waits the full threshold): a copy a rent-retry
+                        # move left here, its record on another node, goes on the fixed rule (lium-io#2605 review)
+                        if not await self._backend_confirms_workload_ended(confirm, stripped_name) and not (
+                            pod_id
+                            and lium_pod_elsewhere is not None
+                            and lium_pod_elsewhere(stripped_name)
+                            and (reserve_removal is None or reserve_removal(stripped_name))
+                        ):
                             if pod_container:
                                 logger.info(
                                     _m(

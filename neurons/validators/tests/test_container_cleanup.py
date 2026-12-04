@@ -7,6 +7,7 @@ DAH-2375: prune_dangling_anonymous_volumes must reap orphaned anonymous
 volumes left behind by historical `docker rm` without `-v`.
 """
 import asyncio
+import dataclasses
 import json
 import logging
 import random
@@ -1452,7 +1453,7 @@ async def test_an_unlisted_pod_container_goes_only_on_the_backends_word(retained
         update={
             "ssh": ssh,
             "services": build_services(container_cleanup=ContainerCleanup(), redis=ctx.services.redis, backend=backend),
-            "state": ctx.state.model_copy(update={"rented_data": rented}),
+            "state": dataclasses.replace(ctx.state, rented_data=rented),
         }
     )
     if isinstance(answer, Exception):
@@ -1468,6 +1469,38 @@ async def test_an_unlisted_pod_container_goes_only_on_the_backends_word(retained
     assert any("docker rm -f" in c and STRAY_POD in c for c in rm_calls) is removed
     assert not (retained and any("volume rm" in c for c in rm_calls))
     backend.get_pod_rental_active.assert_awaited_once_with(STRAY_POD.removeprefix("pod_"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labelled, removed",
+    [pytest.param(True, True, id="labelled-copy-goes"), pytest.param(False, False, id="unlabelled-kept")],
+)
+async def test_a_pod_copy_a_rent_retry_move_left_on_this_node_goes_on_the_fixed_rule(labelled, removed):
+    """lium-io#2605 review: rent-retry closes the rental on A and puts the same pod id on B. The record names B, so
+    on A no lookup ever confirms an end; a labelled copy past the grace goes as before this change."""
+    from uuid import uuid4
+
+    from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+    from services.task.checks.stale_container_cleanup import StaleContainerCleanupCheck
+    from tests.helpers import build_services
+
+    unlabelled = () if labelled else (STRAY_POD,)
+    ssh, rm_calls = _make_ssh_mock([STRAY_POD], {STRAY_POD: 7647}, unlabelled=unlabelled)
+    backend = AsyncMock()
+    ctx = _cleanup_check_ctx([], [], backend=backend)
+    ctx = ctx.model_copy(
+        update={
+            "ssh": ssh,
+            "services": build_services(container_cleanup=ContainerCleanup(), redis=ctx.services.redis, backend=backend),
+        }
+    )
+    backend.get_pod_rental_active.return_value = PodRentalActiveResponse(active=True, executor_id=str(uuid4()))
+
+    result = await StaleContainerCleanupCheck().run(ctx)
+
+    assert result.event.what_we_saw["removed_containers"] == ([STRAY_POD] if removed else [])
+    assert any("docker rm -f" in c and STRAY_POD in c for c in rm_calls) is removed
 
 
 @pytest.mark.asyncio
