@@ -65,6 +65,7 @@ from .sysbox_layer_reset import SysboxLayerResetCheck
 from .sysbox_runtime_wrapper import SysboxRuntimeWrapperCheck
 from .host_pid_max import HostPidMaxCheck
 from .rental_network import RentalNetworkCheck
+from .host_ip_forward import HostIpForwardCheck
 from .pid_host_required import PidHostRequiredCheck
 from .sysbox_required import SysboxRequiredCheck
 from .tdx_host import TdxHostCheck
@@ -140,6 +141,7 @@ __all__ = [
     "SysboxRuntimeWrapperCheck",
     "HostPidMaxCheck",
     "RentalNetworkCheck",
+    "HostIpForwardCheck",
     "PidHostRequiredCheck",
     "SysboxRequiredCheck",
     "SpecChangeCheck",
