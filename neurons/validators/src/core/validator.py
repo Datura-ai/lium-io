@@ -777,7 +777,8 @@ class Validator:
 
                     snapshot = incentive.get_snapshot()
                     await log_would_credit(would_credit, self.incentive, self.redis_service, snapshot)
-                    if snapshot is not None:
+                    # a cycle with no TAO price has no emission to estimate from: the last published estimates stay
+                    if snapshot is not None and not incentive.price_missing:
                         estimates_started_at = time.perf_counter()
                         try:
                             await self.redis_service.set_incentive_snapshot(snapshot)
@@ -846,20 +847,30 @@ class Validator:
                         for result in results:
                             result.scored_at = scored_at
 
-                    # PHASE 3: Accumulate scores with burning applied
-                    for miner_hotkey, score in cycle_scores.items():
-                        self.miner_scores[miner_hotkey] = self.miner_scores.get(miner_hotkey, 0) + score
-                    self.live_cycle_ids.append(job_batch_id)
-
-                    if settings.SETTLEMENT_MODE != SETTLEMENT_OFF:
-                        await self.report_cycle_scores(
-                            cycle_scores,
-                            cycle_node_shares(incentive.job_results),
-                            self._settlement_burner(miners),
-                            job_batch_id,
-                            job_block,
-                            scored_at,
+                    if incentive.price_missing:
+                        # with no TAO price, live or saved, skip this weight update and keep the previous weights,
+                        # so a made-up price never moves pay
+                        logger.error(
+                            _m(
+                                "[sync] No TAO price: this cycle is not scored into the weights",
+                                extra=get_extra_info({**self.default_extra, "job_batch_id": job_batch_id}),
+                            ),
                         )
+                    else:
+                        # PHASE 3: Accumulate scores with burning applied
+                        for miner_hotkey, score in cycle_scores.items():
+                            self.miner_scores[miner_hotkey] = self.miner_scores.get(miner_hotkey, 0) + score
+                        self.live_cycle_ids.append(job_batch_id)
+
+                        if settings.SETTLEMENT_MODE != SETTLEMENT_OFF:
+                            await self.report_cycle_scores(
+                                cycle_scores,
+                                cycle_node_shares(incentive.job_results),
+                                self._settlement_burner(miners),
+                                job_batch_id,
+                                job_block,
+                                scored_at,
+                            )
 
                     # DAH-2748: a cycle where most nodes failed at the connect is our own
                     # outage, not theirs; reporting it would empty the market in one cycle.
