@@ -422,6 +422,13 @@ class RentedGpuDropResponse(BaseModel):
     delivery: str | None = None
 
 
+class RentedFabricPortResponse(BaseModel):
+    # False when nothing was written: the pod is no cluster member, not in an open rental, or nothing changed.
+    recorded: bool
+    # "notify_failed": a notice was refused; report again next cycle.
+    delivery: str | None = None
+
+
 class RentedPodTarget(BaseModel):
     """One row of `GET /internal/executors/rented?light=true` (DAH-5215 watch): only what the SSH probe dials."""
     pod_id: str

@@ -1,0 +1,132 @@
+"""RENTED_FABRIC_PORT_DOWN: a rented node that loses a fabric port it had ACTIVE is reported once, and its recovery."""
+
+import pytest
+from neurons.validators.src.services.task.checks import RentedFabricPortCheck
+from neurons.validators.src.services.task.messages import RentedFabricPortMessages as Msg
+from protocol.vc_protocol.compute_requests import (
+    RentedExecutor,
+    RentedExecutorsResponse,
+    RentedFabricPortResponse,
+    RentedPod,
+)
+
+from tests.helpers import FakeRedis, build_services, build_state, default_executor
+
+POD_IDS = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"]
+RECORDED = RentedFabricPortResponse(recorded=True, delivery="notified")
+
+
+def _port(device: str, state: str = "4: ACTIVE") -> dict:
+    return {"device": device, "port": "1", "link_layer": "InfiniBand", "state": state, "phys_state": "5: LinkUp"}
+
+
+def _ctx(context_factory, services, ports, *, rented=True, scrape_error=None, pods=POD_IDS):
+    executor = default_executor()
+    specs: dict = {"infiniband_ports": ports}
+    if scrape_error:
+        specs["infiniband_scrape_error"] = scrape_error
+    rented_data = RentedExecutorsResponse(
+        executors={
+            executor.uuid: RentedExecutor(
+                miner_hotkey="miner-hotkey",
+                executor_ip_address="127.0.0.1",
+                executor_ip_port="8001",
+                pods=[RentedPod(pod_id=pod_id, container_name=f"c{pod_id[-1]}", status="RUNNING") for pod_id in pods],
+            )
+        }
+    ) if rented else RentedExecutorsResponse(executors={})
+    return context_factory(services=services, state=build_state(specs=specs, rented_data=rented_data), executor=executor)
+
+
+def _services(answer=RECORDED):
+    services = build_services(redis=FakeRedis())
+    services.backend.report_rented_fabric_port.return_value = answer
+    return services
+
+
+def _posts(services) -> list[tuple[str, str, list[str]]]:
+    return [
+        (call.args[0], call.kwargs["state"], [p["device"] for p in call.kwargs["down_ports"]])
+        for call in services.backend.report_rented_fabric_port.await_args_list
+    ]
+
+
+async def _run(context_factory, services, ports, **kwargs):
+    return await RentedFabricPortCheck().run(_ctx(context_factory, services, ports, **kwargs))
+
+
+@pytest.mark.asyncio
+async def test_port_down_is_posted_once_per_pod_then_recovered(context_factory):
+    services = _services()
+    up = [_port("mlx5_0"), _port("mlx5_1")]
+    result = await _run(context_factory, services, up)
+    assert result.passed and result.event.reason_code == Msg.OK.reason and _posts(services) == []
+
+    down = [_port("mlx5_0"), _port("mlx5_1", "1: DOWN")]
+    result = await _run(context_factory, services, down)
+    assert result.passed and result.event.reason_code == Msg.DOWN.reason
+    assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_1"]), (POD_IDS[1], "down", ["mlx5_1"])]
+
+    await _run(context_factory, services, down)  # same fault: no repeat
+    assert len(_posts(services)) == 2
+
+    await _run(context_factory, services, up)
+    assert _posts(services)[2:] == [(POD_IDS[0], "recovered", []), (POD_IDS[1], "recovered", [])]
+    await _run(context_factory, services, up)
+    assert len(_posts(services)) == 4
+
+
+@pytest.mark.asyncio
+async def test_port_gone_from_scrape_is_down(context_factory):
+    services = _services()
+    await _run(context_factory, services, [_port("mlx5_0"), _port("mlx5_1")])
+    await _run(context_factory, services, [_port("mlx5_0")])
+    call = services.backend.report_rented_fabric_port.await_args_list[0]
+    assert call.kwargs["down_ports"] == [{"device": "mlx5_1", "port": "1", "state": "gone"}]
+    assert call.kwargs["active_port_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_second_port_going_is_posted_again(context_factory):
+    services = _services()
+    await _run(context_factory, services, [_port("mlx5_0"), _port("mlx5_1")], pods=POD_IDS[:1])
+    await _run(context_factory, services, [_port("mlx5_0"), _port("mlx5_1", "1: DOWN")], pods=POD_IDS[:1])
+    await _run(context_factory, services, [_port("mlx5_0", "1: DOWN"), _port("mlx5_1", "1: DOWN")], pods=POD_IDS[:1])
+    assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_1"]), (POD_IDS[0], "down", ["mlx5_0", "mlx5_1"])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [None, RentedFabricPortResponse(recorded=False, delivery="notify_failed")])
+async def test_no_answer_is_posted_again(context_factory, answer):
+    services = _services(answer)
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[:1])
+    await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[:1])
+    assert len(_posts(services)) == 2
+
+
+@pytest.mark.asyncio
+async def test_port_down_before_the_rental_is_no_fault(context_factory):
+    services = _services()
+    result = await _run(context_factory, services, [_port("mlx5_0"), _port("mlx5_1", "1: DOWN")])
+    assert result.event.reason_code == Msg.OK.reason and _posts(services) == []
+
+
+@pytest.mark.asyncio
+async def test_unread_scrape_gives_no_verdict_and_keeps_the_baseline(context_factory):
+    services = _services()
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    result = await _run(context_factory, services, [], scrape_error="ibstat failed", pods=POD_IDS[:1])
+    assert result.event.reason_code == Msg.UNREAD.reason and _posts(services) == []
+    await _run(context_factory, services, [], pods=POD_IDS[:1])
+    assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_0"])]
+
+
+@pytest.mark.asyncio
+async def test_rental_end_drops_the_baseline(context_factory):
+    services = _services()
+    await _run(context_factory, services, [_port("mlx5_0")])
+    result = await _run(context_factory, services, [], rented=False)
+    assert result.event.reason_code == Msg.NOT_RENTED.reason
+    await _run(context_factory, services, [])  # a new rental starts from its own ports
+    assert _posts(services) == []
