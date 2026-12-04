@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import subprocess
 from unittest.mock import AsyncMock, Mock
@@ -1030,6 +1031,40 @@ async def test_an_image_of_unknown_size_is_never_loaded_onto_the_host(svc, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("storage_limit_gb, loaded", [(None, True), (1, False)])
+async def test_a_build_beside_uncapped_pods_loads_only_on_a_node_that_cannot_cap(
+    svc, monkeypatch, storage_limit_gb, loaded
+):
+    """A node the backend sends no storage limit for cannot cap pod layers, so its pods and fillers carry no cap and
+    there is no grant to keep free; on a capping node an uncapped rental container is unreadable and refuses."""
+    ssh_client = _make_dind_ssh()
+    inner_run = ssh_client.run
+
+    async def _run(cmd, **kw):
+        if "lium-flatten-sized" in cmd:
+            return _ssh_result(stdout="2026-12-04 10:00:00.000000000 +0000\n")
+        if "inspect --size" in cmd:
+            return _ssh_result(stdout="/pod_a  0 \n/filler_b  0 \n")
+        return await inner_run(cmd, **kw)
+
+    ssh_client.run = _run
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    payload.storage_limit_gb = storage_limit_gb
+
+    ok, step, _reason = await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    exports = [c for c in esl.seen if "docker save" in c]
+    assert (ok, len(exports)) == ((True, 1) if loaded else (False, 0))
+    if loaded:  # the mark read before the grants is what the export compares under the lock
+        assert "= '2026-12-04 10:00:00.000000000 +0000' ]" in exports[0]
+
+
+@pytest.mark.asyncio
 async def test_the_export_checks_host_room_before_loading_and_names_a_short_disk(svc, monkeypatch):
     from services.docker_service import (
         CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER,
@@ -1059,18 +1094,20 @@ _GIB = 1024**3
 
 
 @pytest.mark.parametrize(
-    "devices, root_free, stage_free, granted, tmpdir, loaded",
+    "devices, root_free, stage_free, granted, tmpdir, sized_meanwhile, loaded",
     [
         # dockerd stages an 8 GiB import on a separate filesystem with 2 GiB free; the data root has 64 GiB
-        ((1, 2), 64 * _GIB, 2 * _GIB, 0, "/stage", False),
+        ((1, 2), 64 * _GIB, 2 * _GIB, 0, "/stage", False, False),
         # one filesystem: 36 GiB free, 16 GiB of staging and layers, 21 GiB already granted to pods
-        ((1, 1), 36 * _GIB, 36 * _GIB, 21 * _GIB, None, False),
-        ((1, 2), 64 * _GIB, 8 * _GIB, 0, "/stage", True),
-        ((1, 1), 37 * _GIB, 37 * _GIB, 21 * _GIB, None, True),
+        ((1, 1), 36 * _GIB, 36 * _GIB, 21 * _GIB, None, False, False),
+        ((1, 2), 64 * _GIB, 8 * _GIB, 0, "/stage", False, True),
+        ((1, 1), 37 * _GIB, 37 * _GIB, 21 * _GIB, None, False, True),
+        # room enough, but a create sized its disk after the grants were read: they are stale
+        ((1, 1), 37 * _GIB, 37 * _GIB, 21 * _GIB, None, True, False),
     ],
 )
 def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_hold_it(
-    tmp_path, monkeypatch, devices, root_free, stage_free, granted, tmpdir, loaded
+    tmp_path, monkeypatch, devices, root_free, stage_free, granted, tmpdir, sized_meanwhile, loaded
 ):
     """The generated command, run by a shell against a fake docker and /proc: the host dockerd (the one in PID 1's
     mount namespace, not a DinD one) decides where the import stages, and both filesystems are checked."""
@@ -1097,12 +1134,20 @@ def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_ho
         "exit 0\n"
     )
     docker.chmod(0o755)
-    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, granted)
+    sized = tmp_path / "sized"
+    sized.touch()
+    os.utime(sized, (1, 1))
+    mark = subprocess.run(["stat", "-c", "%y", str(sized)], capture_output=True, text=True).stdout.strip()
+    if sized_meanwhile:
+        os.utime(sized, (2, 2))
+    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, granted, mark)
     cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
+    cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(sized))
     result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
 
     assert (result.returncode, "load-invoked" in result.stdout) == ((0, True) if loaded else (95, False))
-    assert f"src={tmpdir or '/var/lib/docker/tmp'},dst=/s" in log.read_text()
+    if not sized_meanwhile:
+        assert f"src={tmpdir or '/var/lib/docker/tmp'},dst=/s" in log.read_text()
 
 
 def test_the_export_command_refuses_when_the_host_dockerd_cannot_be_found(tmp_path):
@@ -1114,8 +1159,9 @@ def test_the_export_command_refuses_when_the_host_dockerd_cannot_be_found(tmp_pa
     docker = tmp_path / "docker"
     docker.write_text('#!/bin/sh\n[ "$1" = info ] && echo /var/lib/docker\n[ "$1" = load ] && echo load-invoked\nexit 0\n')
     docker.chmod(0o755)
-    cmd = ds.custom_build_export_command("dind_x", "img:1", _GIB, 5, 0)
+    cmd = ds.custom_build_export_command("dind_x", "img:1", _GIB, 5, 0, "")
     cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
+    cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(tmp_path / "sized"))  # never sized: an empty mark
     result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
 
     assert result.returncode == 94

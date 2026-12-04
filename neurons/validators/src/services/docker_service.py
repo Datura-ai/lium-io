@@ -169,6 +169,7 @@ from services.image_flatten import (
     FLATTEN_DISK_MARGIN_BYTES,
     FLATTEN_LOCK_PATH,
     FLATTEN_NO_DISK_RENTER_SENTENCE,
+    FLATTEN_SIZED_PATH,
     FLATTEN_SIZING_SLACK_BYTES,
     FlattenLockTimedOut,
     FlattenMeasureFailed,
@@ -1177,9 +1178,11 @@ CUSTOM_BUILD_EXPORT_NO_ROOM_REASON = "not enough free disk on the executor to lo
 
 
 def custom_build_export_command(
-    dind_name: str, image_tag: str, size_bytes: int, lock_wait_s: int, granted_bytes: int
+    dind_name: str, image_tag: str, size_bytes: int, lock_wait_s: int, granted_bytes: int, sized_mark: str
 ) -> str:
     """`docker save | docker load` of the built image onto the host, under the node disk lock image copies take.
+    It refuses (exit 95) when a create sized its disk since `sized_mark` (flatten_sized_mark_command, read before
+    `granted_bytes`), since that grant is missing from `granted_bytes`.
     Before anything is loaded it refuses (exit 95) unless Docker's data-root filesystem holds the loaded layers, the
     flatten margin and what the node's pods were granted but have not written (`granted_bytes`: their writes take no
     lock), and the filesystem the host dockerd stages the import on (its DOCKER_TMPDIR, else <data-root>/tmp) holds
@@ -1195,6 +1198,8 @@ def custom_build_export_command(
     no_room = f'{{ echo "{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} avail=$3 stage_avail=$4" >&2; exit 95; }}'
     return (
         f"exec 9>>{FLATTEN_LOCK_PATH}; flock -w {int(lock_wait_s)} 9 || exit 96; "
+        f'[ "$(stat -c %y {FLATTEN_SIZED_PATH} 2>/dev/null)" = {shlex.quote(sized_mark)} ] || '
+        f'{{ echo "{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} node sized meanwhile" >&2; exit 95; }}; '
         "root=$(/usr/bin/docker info --format '{{.DockerRootDir}}') && [ -n \"$root\" ] || "
         + refuse("data root unreadable") + "; "
         # the executor shares the host's PID namespace: the host dockerd is the one in PID 1's mount namespace
@@ -10994,10 +10999,19 @@ class DockerService:
                     size_bytes = int((size_res.stdout or "").strip())
             except Exception:
                 size_bytes = None
-            # what the node's pods may still write: the load must leave it free
+            # what the node's pods may still write: the load must leave it free. The mark comes first, so a create
+            # that sizes after this read makes the export refuse under the lock instead of using stale grants.
             try:
-                layers_res = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=setup_timeout_s)
-                granted_bytes = _neighbours_unwritten_bytes(str(layers_res.stdout or ""), "")
+                sized_mark = str(
+                    (await ssh_client.run(flatten_sized_mark_command(), check=True, timeout=setup_timeout_s)).stdout
+                    or ""
+                ).strip()
+                if payload.storage_limit_gb is None:
+                    # a node that cannot cap pod layers grants none, so there is no grant to keep free
+                    granted_bytes = 0
+                else:
+                    layers_res = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=setup_timeout_s)
+                    granted_bytes = _neighbours_unwritten_bytes(str(layers_res.stdout or ""), "")
             except Exception:
                 granted_bytes = None
             if size_bytes is None or granted_bytes is None:
@@ -11023,7 +11037,9 @@ class DockerService:
             await self.stream_log(
                 f"Loading built image {image_tag} onto host", "success", log_tag
             )
-            export_cmd = custom_build_export_command(dind_name, image_tag, size_bytes, export_timeout_s, granted_bytes)
+            export_cmd = custom_build_export_command(
+                dind_name, image_tag, size_bytes, export_timeout_s, granted_bytes, sized_mark
+            )
             export_reporter = asyncio.ensure_future(
                 self._report_export_progress(image_tag, size_bytes, log_tag)
             )
