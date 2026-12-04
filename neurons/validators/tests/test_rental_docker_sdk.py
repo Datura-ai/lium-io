@@ -576,13 +576,19 @@ async def test_local_image_is_current_raises_when_the_registry_check_fails():
 
 
 @pytest.mark.asyncio
-async def test_local_image_is_current_skips_the_registry_for_a_digest_reference():
+async def test_a_digest_reference_is_still_asked_of_the_registry_with_the_rents_credentials():
+    # the answer is what allows a copy another renter pulled to be used, even for a reference that cannot move
     api_client = FakeApiClient()
+    api_client.repo_digests = ["ghcr.io/org/app@sha256:remote"]
     client = RentalDockerSdkClient(api_client)
+    auth_config = {"username": "renter", "password": "secret"}
 
-    assert await client.local_image_is_current(image="ghcr.io/org/app@sha256:pinned") is True
+    assert await client.local_image_is_current(image="ghcr.io/org/app@sha256:remote", auth_config=auth_config) is True
+    assert api_client.distribution_calls == [{"image": "ghcr.io/org/app@sha256:remote", "auth_config": auth_config}]
 
-    assert api_client.distribution_calls == []
+    api_client.inspect_distribution_error = APIError("unauthorized")
+    with pytest.raises(RentalDockerOperationError, match="unauthorized"):
+        await client.local_image_is_current(image="ghcr.io/org/app@sha256:remote")
 
 
 @pytest.mark.asyncio

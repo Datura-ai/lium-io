@@ -98,6 +98,7 @@ class RecordingRentalDockerClient:
         self.removed_volumes = []
         self.removed_untagged_images = []
         self.run_container_error = None
+        self.registry_check_error = None
 
     async def login(self, *, username: str, password: str, image: str) -> None:
         self.login_calls.append({"username": username, "password": password, "image": image})
@@ -110,6 +111,8 @@ class RecordingRentalDockerClient:
         return () if await self.image_exists(image=image) else None
 
     async def local_image_is_current(self, *, image: str, auth_config: dict[str, str] | None = None) -> bool:
+        if self.registry_check_error is not None:
+            raise self.registry_check_error
         return True
 
     async def pull(self, *, image: str) -> None:
@@ -460,6 +463,33 @@ async def test_create_container_keeps_hostile_fields_out_of_host_shell_commands(
     assert len(env_specs) == 1
     assert env_specs[0].argv == ("sh", "-c", "cat >> /etc/environment")
     assert "ENV_NEWLINE_MARKER" in env_specs[0].stdin
+
+
+@pytest.mark.asyncio
+async def test_an_image_on_the_host_is_not_used_for_a_rent_the_registry_did_not_answer(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+):
+    # a private image another renter pulled stays on the host; this rent's registry check fails (no or wrong
+    # credentials), so the create pulls with this rent's own credentials instead of using that copy
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    image = "ghcr.io/team/private-app:prod"
+    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+    docker_client = docker_service.rental_docker_client_factory.client
+    docker_client.existing_images.add(image)
+    docker_client.registry_check_error = RuntimeError("401 Unauthorized")
+
+    await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    assert docker_client.pulled_images == [image]
 
 
 @pytest.mark.asyncio

@@ -11984,7 +11984,9 @@ class DockerService:
                         )
                     image_present = local_repo_digests is not None
                     # DAH-3873: a mutable tag (`:prod`) on the host can be an old build. Pull when the
-                    # registry tag moved. When the registry does not answer, use the local image.
+                    # registry tag moved. The local image is used only on a registry answer for this
+                    # rent (anonymous from the connector, or with the rent's own credentials below): a
+                    # copy another renter pulled must not reach a renter the registry would refuse.
                     if not image_present:
                         if docker_hub_digest_lookup is not None:
                             docker_hub_digest_lookup.cancel()
@@ -12017,9 +12019,10 @@ class DockerService:
                                 image=payload.docker_image, auth_config=auth_config
                             )
                         except Exception as exc:
+                            image_present = False
                             logger.warning(
                                 _m(
-                                    "Registry digest check failed; using the local image",
+                                    "Registry digest check failed; pulling with this rent's credentials",
                                     extra=get_extra_info({**default_extra, "error": str(exc)}),
                                 )
                             )

@@ -653,9 +653,12 @@ class RentalDockerSdkClient:
     async def local_image_is_current(
         self, *, image: str, auth_config: dict[str, str] | None = None
     ) -> bool:
-        """True when the local image has the digest that the registry has now for this tag."""
-        if "@sha256:" in image:
-            return True  # a digest reference cannot move
+        """True when the local image has the digest that the registry has now for this tag.
+
+        The registry answer, asked with this rent's credentials, is also what allows the local copy to be used: an
+        image another renter pulled with their credentials is reused only for a renter the registry lets read it.
+        A digest reference is asked too, for that reason, though it cannot move.
+        """
         try:
             local_image = await _in_docker_thread(self._api_client.inspect_image, image)
             distribution = await asyncio.wait_for(
