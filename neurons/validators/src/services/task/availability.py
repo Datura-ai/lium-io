@@ -82,6 +82,8 @@ class AvailabilityErrorCode(StrEnum):
     HOST_PID_MAX_UNUSABLE = "HOST_PID_MAX_UNUSABLE"
     # the host's lium-rentals network is one the create refuses every rental on (RentalNetworkCheck).
     RENTAL_NETWORK_UNUSABLE = "RENTAL_NETWORK_UNUSABLE"
+    # the host answered net.ipv4.ip_forward=0: no pod on it reaches the network (HostIpForwardCheck).
+    HOST_IP_FORWARD_DISABLED = "HOST_IP_FORWARD_DISABLED"
 
 
 # Faults the node itself proved: never a sign of our own outage, and never silenced with one.
@@ -99,6 +101,7 @@ NODE_GPU_FAULT_CODES = frozenset(
         # the host's own answer to the read, never a read that got none
         AvailabilityErrorCode.HOST_PID_MAX_UNUSABLE,
         AvailabilityErrorCode.RENTAL_NETWORK_UNUSABLE,
+        AvailabilityErrorCode.HOST_IP_FORWARD_DISABLED,
         # only raised for REASONS_THAT_HIDE_AT_ONCE, all read off the node's own report or probe
         AvailabilityErrorCode.VERIFICATION_FAILED,
     }
