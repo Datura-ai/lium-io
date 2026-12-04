@@ -308,3 +308,39 @@ async def test_an_express_pass_writing_between_the_held_resets_read_and_write_is
     assert len(passes) == 1 and len(_resets(service)) == 1
     record = await _record(service)
     assert (record["count"], record["failed"], record["uuids"]) == (1, 0, "GPU-new")
+
+
+@pytest.mark.parametrize("reset_first", [True, False], ids=["reset-then-pass-write", "pass-write-then-reset"])
+@pytest.mark.asyncio
+async def test_an_express_pass_that_read_the_record_before_the_held_reset_never_restores_the_old_count(reset_first):
+    """An express pass reads the record (count 3); the held reset may commit before the pass writes. Either way the
+    record ends cleared with the pass on top (count 1, the pass's new anchor), never the pass's stale count 4."""
+    from test_node_account_check import cycle_end
+
+    from services.task.service import HeldReset, TaskService
+
+    service = _redis_service()
+    snapshot = {"count": 3, "failed": 0, "spec": "NVIDIA H100:8", "uuids": "GPU-old"}
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps(snapshot))
+    tasks = TaskService.__new__(TaskService)
+    tasks.open_hold_batch = "batch-1"
+    tasks.held_resets = {
+        "batch-1": [HeldReset(EXECUTOR, dict(miner_hotkey="hk", executor_id=EXECUTOR, prev_info=snapshot, evidence={}))]
+    }
+    express_read = await service.get_verified_job_info("hk", EXECUTOR)
+
+    async def express_write():
+        await service.set_verified_job_info(
+            "hk", EXECUTOR, prev_info={**express_read, "uuids": ""}, success=True, spec="NVIDIA H100:8", uuids="GPU-new"
+        )
+
+    if reset_first:
+        await cycle_end(tasks, service, None, "stands")
+        await express_write()
+    else:
+        await express_write()
+        await cycle_end(tasks, service, None, "stands")
+
+    assert len(_resets(service)) == 1
+    record = await _record(service)
+    assert (record["count"], record["failed"], record["uuids"]) == (1, 0, "GPU-new")

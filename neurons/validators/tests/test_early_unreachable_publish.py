@@ -263,6 +263,31 @@ async def test_a_push_after_an_earlier_read_still_holds_a_later_early_publish(mo
 
 
 @pytest.mark.asyncio
+async def test_an_older_registry_read_finishing_last_never_clears_a_seen_push(monkeypatch):
+    """Two early publishes read the registry at once; the older read (from before the push) finishes after the newer
+    one saw it. The seen push still holds the rest of the cycle."""
+    older_done = asyncio.Event()
+
+    async def read():
+        if reads.await_count == 1:
+            await older_done.wait()
+            return OLD
+        return NEW
+
+    reads = AsyncMock(side_effect=read)
+    monkeypatch.setattr("services.miner_service.fetch_executor_image_digest", reads)
+    tally = RunningOutageTally(BATCH, rollout_digest=OLD)
+
+    older = asyncio.ensure_future(MinerService._rollout_window_may_open(tally))
+    await asyncio.sleep(0)
+    assert await MinerService._rollout_window_may_open(tally) is True
+    older_done.set()
+    await older
+
+    assert tally.rollout_began is True and await MinerService._rollout_window_may_open(tally) is True
+
+
+@pytest.mark.asyncio
 async def test_a_run_whose_reset_is_held_waits_for_the_cycle_end_where_a_failed_reset_withholds_it():
     """DAH-6951: a run whose verified-job reset is still held is not published early; the cycle end decides the reset
     first, and a reset Redis refuses withholds the run (VALIDATOR_REDIS_UNAVAILABLE), so the node was never hidden

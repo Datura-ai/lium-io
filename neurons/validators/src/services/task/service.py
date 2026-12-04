@@ -467,9 +467,9 @@ class TaskService:
             )
             # DAH-6951: a run that raised after holding its reset (a Redis write in handle_result) is decided on this
             # result at the cycle end, so a reset Redis cannot take withholds it instead of scoring it unreset
+            # every held entry, also one handle_result already attached its (now discarded) result to
             for entry in held:
-                if entry.result is None:
-                    entry.result = error_result
+                entry.result = error_result
             return error_result
 
 

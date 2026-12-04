@@ -1433,7 +1433,8 @@ class MinerService:
             digest = normalize_sha256_digest(await fetch_executor_image_digest())
         except Exception:
             digest = None
-        tally.rollout_began = digest is not None and digest != tally.rollout_digest
+        # monotonic: an older read finishing after a newer one never clears a push the newer one saw
+        tally.rollout_began |= digest is not None and digest != tally.rollout_digest
         return tally.rollout_began
 
     async def publish_machine_specs(

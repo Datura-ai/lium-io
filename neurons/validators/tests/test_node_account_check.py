@@ -608,71 +608,57 @@ async def test_a_reset_waits_for_the_rollout_decision_only_when_its_own_cause_is
         assert reset["evidence"]["reason_code"] == cause
 
 
-async def test_a_reset_held_before_handle_result_raised_is_still_decided(monkeypatch):
-    """r255: the reset is filed before any further await of handle_result, so an error there (a malformed
-    gpu_model_count) cannot lose it; it carries the run's error result, which no window withholds, so it is sent at
-    the cycle end, even in a window."""
-    from dataclasses import replace
-    from unittest.mock import AsyncMock, MagicMock
-
-    ok, events, end = await _account_run(monkeypatch)
-    end = end.model_copy(update={"state": replace(end.state, gpu_model_count="H100:x")})
-    redis = MagicMock(clear_verified_job_info=AsyncMock(), get_verified_job_info=AsyncMock(return_value={}))
-    service, result = await wave_create_task((ok, events, end), redis)
-    assert result.log_status == "error"
-    [held] = service.held_resets["batch-1"]
-    assert held.result is result
-    redis.clear_verified_job_info.assert_not_awaited()
-
-    await cycle_end(service, redis, result, "raised_after_holding")
-    redis.clear_verified_job_info.assert_awaited_once()
-
-
-async def test_a_run_that_raised_after_holding_is_withheld_when_redis_refuses_its_reset(monkeypatch):
-    """DAH-6951: a run that raised after holding its reset is judged on its error result; when Redis then refuses the
-    reset at the cycle end, that result is withheld (VALIDATOR_REDIS_UNAVAILABLE), not scored without its reset."""
-    from dataclasses import replace
-    from unittest.mock import AsyncMock, MagicMock
-
-    import redis.exceptions
-
-    from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
-
-    ok, events, end = await _account_run(monkeypatch)
-    end = end.model_copy(update={"state": replace(end.state, gpu_model_count="H100:x")})
-    redis_service = MagicMock(clear_verified_job_info=AsyncMock(), get_verified_job_info=AsyncMock(return_value={}))
-    service, result = await wave_create_task((ok, events, end), redis_service)
-    assert result.log_status == "error"
-    redis_service.clear_verified_job_info.side_effect = redis.exceptions.ConnectionError("redis down")
-
-    withheld = await cycle_end(service, redis_service, result, "stands")
-
-    redis_service.clear_verified_job_info.assert_awaited_once()
-    assert [w.result for w in withheld] == [result]
-    assert result.failure_reason_code == VALIDATOR_REDIS_UNAVAILABLE
-
-
-@pytest.mark.parametrize("error", ["ConnectionError", "TimeoutError"])
-async def test_a_held_reset_redis_refuses_at_the_cycle_end_withholds_its_verdict(monkeypatch, error):
+@pytest.mark.parametrize(
+    ("raised", "error"),
+    [
+        (None, "ConnectionError"),
+        (None, "TimeoutError"),
+        ("in_handle_result", None),
+        ("in_handle_result", "ConnectionError"),
+        ("after_attaching", "ConnectionError"),
+    ],
+    ids=["redis-connection", "redis-timeout", "raised-sent", "raised-redis-refuses", "raised-after-attaching"],
+)
+async def test_a_held_reset_redis_refuses_at_the_cycle_end_withholds_its_verdict(monkeypatch, raised, error):
     """r262: at base a Redis error on the reset made the run VALIDATOR_REDIS_UNAVAILABLE, withheld; a held reset
     that cannot be sent at the cycle end must not be lost silently either: its verdict is withheld the same way, so
-    the node is neither scored nor published without its reset, and the next cycle checks it again."""
+    the node is neither scored nor published without its reset, and the next cycle checks it again.
+    r255 + DAH-6951: a run that raised after holding its reset (inside handle_result, or after its result was
+    attached to the held entry) is judged on its error result: sent at the cycle end even in a window, or withheld
+    when Redis refuses the reset."""
+    from dataclasses import replace
     from unittest.mock import AsyncMock, MagicMock
 
     import redis.exceptions
 
     from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
 
-    run = await _account_run(monkeypatch)
-    redis_service = MagicMock(clear_verified_job_info=AsyncMock(), get_verified_job_info=AsyncMock(return_value={}))
-    service, result = await wave_create_task(run, redis_service)
-    redis_service.clear_verified_job_info.side_effect = getattr(redis.exceptions, error)("redis down")
+    ok, events, end = await _account_run(monkeypatch)
+    if raised == "in_handle_result":
+        # a malformed gpu_model_count raises in handle_result after the reset was filed
+        end = end.model_copy(update={"state": replace(end.state, gpu_model_count="H100:x")})
+    elif raised == "after_attaching":
 
-    withheld = await cycle_end(service, redis_service, result, "stands")
+        def raise_after_attaching(*args):
+            raise RuntimeError("after the result was attached")
+
+        monkeypatch.setattr("services.task.service.run_availability_errors", raise_after_attaching)
+    redis_service = MagicMock(clear_verified_job_info=AsyncMock(), get_verified_job_info=AsyncMock(return_value={}))
+    service, result = await wave_create_task((ok, events, end), redis_service)
+    [held] = service.held_resets["batch-1"]
+    assert held.result is result and (result.log_status == "error" if raised else True)
+    redis_service.clear_verified_job_info.assert_not_awaited()
+    if error:
+        redis_service.clear_verified_job_info.side_effect = getattr(redis.exceptions, error)("redis down")
+
+    withheld = await cycle_end(service, redis_service, result, "stands" if error else "raised_after_holding")
 
     redis_service.clear_verified_job_info.assert_awaited_once()
-    assert [w.result for w in withheld] == [result]
-    assert result.failure_reason_code == VALIDATOR_REDIS_UNAVAILABLE and result.availability_errors is None
+    assert [w.result for w in withheld] == ([result] if error else [])
+    if error:
+        assert result.failure_reason_code == VALIDATOR_REDIS_UNAVAILABLE
+    if not raised:
+        assert result.availability_errors is None
 
 
 @pytest.mark.parametrize("same_miner", [True, False], ids=["same-miner", "another-miner"])
