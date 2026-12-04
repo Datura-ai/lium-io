@@ -582,6 +582,17 @@ class Settings(BaseSettings):
     # it judges no disk side). Shadow by default: a week of readings decides the flip.
     DISK_PRESSURE_CHECK_ENABLED: bool = Field(env="DISK_PRESSURE_CHECK_ENABLED", default=True)
     DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED: bool = Field(env="DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", default=False)
+    # DAH-7683: the same reading also bounds the Docker root's dirty-page queue per backing device
+    # (`/sys/class/bdi/.../max_bytes` + `strict_limit`), so a tenant's buffered writes cannot make every
+    # `docker run` on the host wait for hundreds of GB. The cap is per disk, not per host: direct-I/O
+    # tenant volumes on their own loop devices are untouched. Off by default; allowlist a few hotkeys,
+    # then all, and watch DISK_PRESSURE_READING's bdi_cap fields before widening. GB is the cap for the
+    # Docker-root device; a provider's own lower limit is never raised.
+    DISK_PRESSURE_BDI_CAP: Literal["off", "allowlist", "all"] = Field(
+        env="DISK_PRESSURE_BDI_CAP", default="off"
+    )
+    DISK_PRESSURE_BDI_CAP_HOTKEYS: str = Field(env="DISK_PRESSURE_BDI_CAP_HOTKEYS", default="")
+    DISK_PRESSURE_BDI_CAP_GB: int = Field(env="DISK_PRESSURE_BDI_CAP_GB", default=8, ge=0)
 
     # DAH-5320: IdleDiskWriteCheck, last in the pipeline, writes the same 256 MiB with fsync on idle and filler nodes
     # once a day per node (skipped while the docker root disk already moves DISK_BUSY_MB_PER_S) and logs
