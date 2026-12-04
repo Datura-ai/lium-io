@@ -155,6 +155,10 @@ APT_PACKAGES="openssh-server ncurses-term xauth python3 wget ca-certificates"
 # DAH-7425: the tools the package-installed sshd used to bring along, which the pinned build does not
 EXTRA_APT_PACKAGES="python3 wget ca-certificates openssh-client"
 EXTRAS_LOG="${LIUM_EXTRAS_LOG:-/tmp/lium-extras.log}"
+EXTRAS_DONE="$RUN_DIR/lium-extras.done"
+EXTRAS_PIDFILE="$RUN_DIR/lium-extras.pid"
+# the watchdog re-runs an unfinished install every 10th pass (5 min), until a mirror serves it
+EXTRAS_EVERY_PASSES=10
 
 # The image's apt sources narrowed to the distro's `main` component, which holds every package
 # installed here; flat third-party repos (the CUDA one) drop out. A full `apt-get update` reads
@@ -550,6 +554,11 @@ watchdog_loop() {
             fi
             release_lock
         fi
+        # the optional tools are part of the pod's invariant too: a mirror that was down at the bootstrap
+        # leaves them missing only until it serves again (DAH-7425)
+        if [ $((passes % EXTRAS_EVERY_PASSES)) -eq 0 ] && uses_static_sshd; then
+            spawn_extras_install
+        fi
 
         passes=$((passes + 1))
         # tests only: stop after N passes
@@ -580,24 +589,33 @@ spawn_watchdog() {
     log "Started sshd watchdog with pid $watchdog_pid"
 }
 
-# Detached, so the exec (and the rent) never waits on the image's mirrors
+# Detached, so the exec (and the rent) never waits on the image's mirrors. Once installed, or while one
+# install is still running, nothing is spawned.
 spawn_extras_install() {
+    [ -f "$EXTRAS_DONE" ] && return 0
+    extras_pid="$(cat "$EXTRAS_PIDFILE" 2>/dev/null || true)"
+    if [ -n "${extras_pid:-}" ] && kill -0 "$extras_pid" 2>/dev/null; then
+        return 0
+    fi
     if command -v nohup >/dev/null 2>&1; then
         nohup sh "$SCRIPT_PATH" --install-extras < /dev/null >> "$EXTRAS_LOG" 2>&1 &
     else
         sh "$SCRIPT_PATH" --install-extras < /dev/null >> "$EXTRAS_LOG" 2>&1 &
     fi
+    printf '%s\n' "$!" > "$EXTRAS_PIDFILE"
     log "Installing optional tools in the background (log: $EXTRAS_LOG)"
 }
 
-# Best effort: a dead mirror or an image without apt only leaves the tools missing
+# Never fails the rent: a dead mirror leaves the tools missing until the watchdog's next run of this
 if [ "${1:-}" = "--install-extras" ]; then
     set +e
     if ! command -v apt-get >/dev/null 2>&1; then
         log "No apt-get in this image; optional tools not installed"
+        : > "$EXTRAS_DONE"
     # shellcheck disable=SC2086 # EXTRA_APT_PACKAGES is a word list
     elif apt_install $EXTRA_APT_PACKAGES; then
         log "Optional tools installed"
+        : > "$EXTRAS_DONE"
     else
         log "Optional tools not installed; SSH is unaffected"
     fi

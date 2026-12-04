@@ -890,6 +890,23 @@ def test_the_optional_tools_install_never_fails(harness, apt_exit, outcome):
     assert outcome in result.stdout
     assert any(c.startswith("install -y --no-install-recommends python3 wget ca-certificates openssh-client")
                for c in harness.apt_calls())
+    # only a finished install stops the watchdog from running it again
+    assert (harness.run_dir / "lium-extras.done").exists() is (apt_exit == 0)
+
+
+@pytest.mark.parametrize("done", [False, True])
+def test_the_watchdog_reruns_an_unfinished_optional_tools_install(harness, done):
+    # a mirror that was down at the bootstrap must not leave python3 missing for the whole rental
+    static_dir, env = _static(harness)
+    harness.proc_tcp.write_text(PROC_TCP_WITH_LISTENER)
+    harness.mark_sshd_running()
+    if done:
+        (harness.run_dir / "lium-extras.done").touch()
+
+    result = harness.run("--watchdog-loop", "--static-dir", str(static_dir), LIUM_WATCHDOG_PASSES="1", **env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert ("Installing optional tools in the background" in result.stdout) is not done
 
 
 def test_watchdog_restarts_the_pinned_build(harness):
