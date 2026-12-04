@@ -42,6 +42,28 @@ async def test_a_host_with_forwarding_off_is_hidden_and_a_rental_on_it_runs_on(r
 
 
 @pytest.mark.asyncio
+async def test_it_reads_the_hosts_network_namespace_not_the_containers():
+    ssh = _ssh(0, "1\n")
+
+    await HostIpForwardCheck().run(_ctx(ssh))
+
+    commands = [str(call.args[0]) for call in ssh.run.await_args_list]
+    assert commands and all("nsenter -t 1 -n cat /proc/sys/net/ipv4/ip_forward" in c for c in commands)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_host_namespace_read_is_not_answered_from_the_container():
+    ssh = AsyncMock()
+    ssh.run = AsyncMock(side_effect=[Mock(exit_status=1, stdout="", stderr="nsenter: Operation not permitted")])
+
+    result = await HostIpForwardCheck().run(_ctx(ssh))
+
+    assert ssh.run.await_count == 1
+    assert result.event.reason_code == "HOST_IP_FORWARD_NOT_READ"
+    assert "ip_forward" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
 async def test_a_host_with_forwarding_on_passes():
     result = await HostIpForwardCheck().run(_ctx(_ssh(0, "1\n")))
 
