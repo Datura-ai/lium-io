@@ -899,3 +899,37 @@ async def test_pcc_2528_split_node_falls_back_when_8_bucket_over_cap(monkeypatch
     assert by_bucket["B200·8"].cap_multiplier == pytest.approx(0.5)
 
 
+@pytest.mark.asyncio
+async def test_a_cycle_with_no_tao_price_keeps_the_previous_weights(
+    validator_with_rental_price,
+    mock_subtensor_client,
+    mock_settings,
+    create_job_result,
+    create_neuron_info,
+    price_provider_holder,
+):
+    validator = validator_with_rental_price
+    validator.miner_scores = {"miner_a": 7.0}
+    validator.live_cycle_ids = ["earlier-cycle"]
+    price_provider = AsyncMock()
+    price_provider.get_tao_price.return_value = None
+    price_provider.get_alpha_rate.return_value = ALPHA_RATE
+    price_provider_holder["provider"] = price_provider
+    miners = [
+        create_neuron_info(uid=100, hotkey="burner1"),
+        create_neuron_info(uid=101, hotkey="burner2"),
+        create_neuron_info(uid=2, hotkey="miner_a"),
+        create_neuron_info(uid=3, hotkey="miner_b"),
+    ]
+    all_job_results = {
+        "miner_a": [_job(create_job_result, executor_id="exec-a", gpu_model="H100", gpu_count=8, is_rented=True)],
+        "miner_b": [_job(create_job_result, executor_id="exec-b", gpu_model="H100", gpu_count=8, is_rented=False)],
+    }
+    validator.backend_client.get_all_rented_executors = AsyncMock(return_value=_make_rented_data(["exec-a"]))
+
+    await _run_sync_with_jobs(validator, miners, all_job_results)
+
+    assert validator.miner_scores == {"miner_a": 7.0}
+    assert validator.live_cycle_ids == ["earlier-cycle"]
+
+
