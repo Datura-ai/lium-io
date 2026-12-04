@@ -76,7 +76,9 @@ _PRESSURE_PROBE = (
 # sized by RAM, so a 2 TB host may hold hundreds of GB of dirty pages; `sync -f` on the Docker root then
 # makes every container start wait for that queue. `max_bytes` + `strict_limit` on the Docker root's
 # backing device bounds only that filesystem's queue, not the host's other disks or the direct-I/O tenant
-# volumes. The probe has just timed `sync -f`, so a successful sync leaves the queue empty and the target
+# volumes. The kernel shares a BDI's max_ratio across its cgroup writeback wbs by write bandwidth, so
+# this is one queue for the device, not one per container. The probe has just timed `sync -f`, so a
+# successful sync leaves the queue empty and the target
 # can be applied at once; after a timeout the cap steps down from the current queue so writers are not
 # stopped behind a backlog they did not create. A provider's own lower ratio is left alone, and a cap is
 # never raised. Every write is fail-open and reported on the CAP_MARKER line.
