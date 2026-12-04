@@ -5,6 +5,7 @@ from neurons.validators.src.services.task.checks import RentedFabricPortCheck
 from neurons.validators.src.services.task.messages import RentedFabricPortMessages as Msg
 from protocol.vc_protocol.compute_requests import (
     RentedExecutor,
+    FabricPort,
     RentedExecutorsResponse,
     RentedFabricPortResponse,
     RentedPod,
@@ -46,7 +47,7 @@ def _services(answer=RECORDED):
 
 def _posts(services) -> list[tuple[str, str, list[str]]]:
     return [
-        (call.args[0], call.kwargs["state"], [p["device"] for p in call.kwargs["down_ports"]])
+        (call.args[0], call.kwargs["state"], [p.device for p in call.kwargs["down_ports"]])
         for call in services.backend.report_rented_fabric_port.await_args_list
     ]
 
@@ -82,7 +83,7 @@ async def test_port_gone_from_scrape_is_down(context_factory):
     await _run(context_factory, services, [_port("mlx5_0"), _port("mlx5_1")])
     await _run(context_factory, services, [_port("mlx5_0")])
     call = services.backend.report_rented_fabric_port.await_args_list[0]
-    assert call.kwargs["down_ports"] == [{"device": "mlx5_1", "port": "1", "state": "gone"}]
+    assert call.kwargs["down_ports"] == [FabricPort(device="mlx5_1", port="1", state="gone")]
     assert call.kwargs["active_port_count"] == 1
 
 
@@ -130,3 +131,35 @@ async def test_rental_end_drops_the_baseline(context_factory):
     assert result.event.reason_code == Msg.NOT_RENTED.reason
     await _run(context_factory, services, [])  # a new rental starts from its own ports
     assert _posts(services) == []
+
+
+@pytest.mark.asyncio
+async def test_last_device_gone_loses_every_port(context_factory):
+    services = _services()
+    no_devices = "/sys/class/infiniband lists no devices"
+    result = await _run(context_factory, services, [], scrape_error=no_devices, pods=POD_IDS[:1])
+    assert result.event.reason_code == Msg.UNREAD.reason  # no baseline yet: nothing to lose
+    await _run(context_factory, services, [_port("mlx5_0"), _port("mlx5_1")], pods=POD_IDS[:1])
+    result = await _run(context_factory, services, [], scrape_error=no_devices, pods=POD_IDS[:1])
+    assert result.event.reason_code == Msg.DOWN.reason
+    assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_0", "mlx5_1"])]
+
+
+@pytest.mark.asyncio
+async def test_dry_run_reads_the_mark_but_writes_and_posts_nothing(context_factory, monkeypatch):
+    services = _services()
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    stored = dict(services.redis.store)
+    monkeypatch.setattr("core.config.settings.DRY_RUN", True)
+    result = await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[:1])
+    assert result.event.reason_code == Msg.DOWN.reason
+    assert _posts(services) == [] and services.redis.store == stored
+
+
+@pytest.mark.asyncio
+async def test_a_new_rental_does_not_inherit_the_old_baseline(context_factory):
+    services = _services()
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    # the first rental ended and another started between two cycles: its port was never seen ACTIVE by it
+    result = await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[1:])
+    assert result.event.reason_code == Msg.OK.reason and _posts(services) == []
