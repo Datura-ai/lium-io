@@ -7,7 +7,7 @@ import shlex
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
 
@@ -38,7 +38,7 @@ from ..availability import failed_check_event
 from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, OutboundInternetMessages
 from ..messages import RentalProbeMessages as Msg
 from ..messages import render_message
-from ..pipeline import CheckResult, Context
+from ..pipeline import CheckResult, Context, updates_with_clear_verified_job_evidence
 from .outbound_internet import EGRESS_PROBE_SCRIPT, parse_egress_probe
 from .rental_owner import rental_of_this_node
 from .ssh_identification import SSH_ID_LINE_MAX, is_ssh2_identification, read_ssh_identification
@@ -386,6 +386,10 @@ class RentalProbeCheck:
 
     async def run(self, ctx: Context) -> CheckResult:
         result = await self._probe_and_judge(ctx)
+        if result.passed and _cycle_skipped_a_work_proof(ctx) and _time_for_the_deferred_proofs(ctx):
+            # DAH-7730: the proofs the standing failure deferred run now, in the time the probe left, so a node whose
+            # pass was dropped (a restart onto new GPUs) is listed this cycle instead of the next
+            return await _run_the_deferred_proofs(ctx, result)
         if result.passed and ctx.state.verifyx_skipped_for_standing_probe_failure:
             # VerifyX did not judge the node this cycle: it relists after the next cycle runs it
             return CheckResult(
@@ -970,6 +974,53 @@ def _cycle_skipped_a_work_proof(ctx: Context) -> bool:
     return bool(
         ctx.state.verifyx_skipped_for_standing_probe_failure or ctx.state.allcards_skipped_for_standing_probe_failure
     )
+
+
+def _time_for_the_deferred_proofs(ctx: Context) -> bool:
+    """Is VerifyX's own minimum left (it needs the most; the all-cards run takes 1-3 min)?"""
+    from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS  # verifyx imports this module
+
+    return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS >= MIN_COLD_RETRY_SECONDS
+
+
+async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckResult:
+    """VerifyX and the all-cards proof, whichever the standing failure deferred, run after the passed probe as the
+    pipeline would run them: each on the context the checks before it left. The first failure is the cycle's verdict;
+    when every one passes the probe's pass is kept and stamped like any other."""
+    from .capability import CapabilityCheck  # these import this module
+    from .verifyx import VerifyXCheck
+
+    owed = []
+    if ctx.state.verifyx_skipped_for_standing_probe_failure:
+        owed.append(VerifyXCheck())
+    if ctx.state.allcards_skipped_for_standing_probe_failure:
+        owed.append(CapabilityCheck())
+    state = replace(
+        ctx.state, verifyx_skipped_for_standing_probe_failure=False, allcards_skipped_for_standing_probe_failure=False
+    )
+    current = ctx.model_copy(
+        update={
+            **updates_with_clear_verified_job_evidence(probe, RentalProbeCheck.check_id, ctx.idle_checks_passed),
+            "state": state,
+        }
+    )
+    events = []
+    for check in owed:
+        result = await check.run(current)
+        if not result.passed:
+            return result.model_copy(update={"extra_events": [probe.event, *events, *result.extra_events]})
+        events += [result.event, *result.extra_events]
+        if result.updates:
+            current = current.model_copy(
+                update=updates_with_clear_verified_job_evidence(result, check.check_id, current.idle_checks_passed)
+            )
+    await _stamp_last_ok(ctx)
+    changed = {
+        name: getattr(current, name) for name in type(ctx).model_fields if getattr(current, name) != getattr(ctx, name)
+    }
+    # the pipeline emits extra events before the main one: the probe's first, so the run reads in the order it ran
+    events = [probe.event, *events]
+    return CheckResult(passed=True, event=events[-1], extra_events=events[:-1], updates=changed)
 
 
 async def _last_ok_at(ctx: Context) -> float | None:
