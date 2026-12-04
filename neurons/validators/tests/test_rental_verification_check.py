@@ -1014,6 +1014,37 @@ async def test_a_second_removal_pass_keeps_the_mark_of_the_first():
 
 
 @pytest.mark.asyncio
+async def test_a_removal_whose_ssh_reply_was_lost_is_not_booked_as_a_kill():
+    """arhangel66 QA scenario 2 on lio#2613: `rm -fv` removed the filler but its SSH reply was lost (`ssh.run` raised
+    after the removal). The mark written before the removal must stand, so the filler check books no kill."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+    removal_ssh = Mock()
+
+    async def reply_lost(command, **_):
+        if "docker inspect" in command:
+            return SimpleNamespace(exit_status=0, stdout=_RUNNING_STATE, stderr="")
+        raise ConnectionResetError("ssh reply lost after the container was removed")
+
+    removal_ssh.run = reply_lost
+    removal_ctx = SimpleNamespace(
+        ssh=removal_ssh,
+        executor=ctx.executor,
+        services=SimpleNamespace(redis=ctx.services.redis, backend=backend_client),
+        default_extra={},
+    )
+
+    assert await remove_lium_fillers(removal_ctx, [filler]) == []
+    result = await _run_filler_check(ctx)
+
+    assert result.event.reason_code != Msg.FILLER_KILLED.reason
+    assert result.passed is True and result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
+
+
+@pytest.mark.asyncio
 async def test_rental_verification_filler_missing_within_grace_passes():
     """A run younger than the grace window is not penalized for a missing container."""
     backend_client = DummyBackendClient(
