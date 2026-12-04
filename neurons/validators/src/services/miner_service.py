@@ -79,7 +79,8 @@ from services.docker_service import (
     half_started_stop_retry,
     inflight_creates,
 )
-from services.executor_image_policy import ExpectedImageSnapshot
+from services.default_docker_image_digest_service import fetch_executor_image_digest
+from services.executor_image_policy import ExpectedImageSnapshot, normalize_sha256_digest
 from services.node_host import (
     NodeHostError,
     NonPublicAddressError,
@@ -722,6 +723,7 @@ class MinerService:
         executor_id: str | None = None,
         first_pass: bool = False,
         job_timeout: float | None = None,
+        hold_rollout_resets: bool = False,
     ):
         """See _route_job_to_miner. A wave request that ends before the miner's list arrived
         (unreachable, refused, timed out) settles its miners_awaiting_wave_list entry too."""
@@ -735,6 +737,7 @@ class MinerService:
                 executor_id=executor_id,
                 first_pass=first_pass,
                 job_timeout=job_timeout,
+                hold_rollout_resets=hold_rollout_resets,
             )
             if executor_id is None:
                 await self.publish_gpu_set_changes(job)
@@ -753,6 +756,7 @@ class MinerService:
         executor_id: str | None = None,
         first_pass: bool = False,
         job_timeout: float | None = None,
+        hold_rollout_resets: bool = False,
     ):
         """Request job to miner over the miner's REST API.
 
@@ -763,6 +767,7 @@ class MinerService:
         TaskService.create_task, where it shrinks the probes. The cycle never sets it.
         job_timeout: the caller's own timeout around this call when shorter than JOB_TIME_OUT (an express recheck's
         deadline); the pod-left-on-old-GPUs rerun must finish inside it.
+        hold_rollout_resets (DAH-6951): set by the cycle's wave only; handed to TaskService.create_task.
         """
         logger.info(
             _m(
@@ -781,6 +786,7 @@ class MinerService:
             executor_id=executor_id,
             first_pass=first_pass,
             job_timeout=job_timeout,
+            hold_rollout_resets=hold_rollout_resets,
         )
 
     def _filter_task_results(
@@ -1391,6 +1397,9 @@ class MinerService:
             early = tally.add(job.get("results") or [])
             if not early or not job.get("miner_coldkey"):
                 return
+            if await self._rollout_window_may_open(tally):
+                # DAH-6951: held for the cycle end, which publishes these only if the rollout withhold lets them stand
+                return
             # recorded before the publish: a node hidden by a partial publish must be re-listable too
             tally.published_early.update(str(result.executor_info.uuid) for result in early)
             await self.publish_machine_specs(
@@ -1413,6 +1422,25 @@ class MinerService:
                 _m("Early publish of unreachable nodes failed", extra=get_extra_info({"error": str(exc)})),
                 exc_info=True,
             )
+
+    @staticmethod
+    async def _rollout_window_may_open(tally: RunningOutageTally) -> bool:
+        """DAH-6951: True when this cycle's end may open an executor rollout window, which withholds an unreachable
+        verdict: the registry digest moved since cycle start (a push mid-cycle). Nothing goes early then, as in a
+        cycle that starts inside a window. A seen push holds for the rest of the cycle. A registry that cannot be read
+        opens no window at the cycle end either (observe_executor_rollout keeps the window it had), so it holds
+        nothing. No rollout_digest (no window can open this cycle, RolloutWindow.a_new_window_may_open): no read."""
+        if tally.rollout_digest is None or tally.rollout_began:
+            return tally.rollout_began
+        # one read per cycle, shared by every miner answering
+        if tally.digest_read is None:
+            tally.digest_read = asyncio.ensure_future(fetch_executor_image_digest())
+        try:
+            digest = normalize_sha256_digest(await tally.digest_read)
+        except Exception:
+            digest = None
+        tally.rollout_began = digest is not None and digest != tally.rollout_digest
+        return tally.rollout_began
 
     async def publish_machine_specs(
         self,
@@ -2262,6 +2290,7 @@ class MinerService:
         executor_id: str | None = None,
         first_pass: bool = False,
         job_timeout: float | None = None,
+        hold_rollout_resets: bool = False,
     ):
         """REST API version of request_job_to_miner."""
         # DAH-2667: what the RoCE probe subtracts from the cycle's own wait, so a job that already
@@ -2381,6 +2410,7 @@ class MinerService:
                             executor_image_snapshot=executor_image_snapshot,
                             attestation_nonce=attestation_nonce,
                             first_pass=first_pass,
+                            hold_rollout_resets=hold_rollout_resets,
                             # DAH-5933 review: an express recheck's wait ends before JOB_TIME_OUT; the checks budget against it
                             deadline_monotonic=None if job_timeout is None else job_started_at + job_timeout,
                         ),

@@ -15,6 +15,7 @@ from incentive.eligibility import earns_spot_rental_incentive, is_missing_discor
 from incentive.factory import IncentiveFactory
 from incentive.rental_price import precompute_all_estimates
 from payload_models.payloads import MinerJobRequestPayload
+import redis.exceptions
 from services.attestation_service import AttestationService
 from services.default_docker_image_digest_service import (
     fetch_default_image_digests,
@@ -26,6 +27,7 @@ from services.executor_rollout import (
     ROLLOUT_GRACE,
     ExecutorRolloutTracker,
     RolloutWindow,
+    rollout_grace_reason,
     WithheldVerdict,
     carry_rental_change_passes,
     log_would_credit,
@@ -62,6 +64,7 @@ from services.rented_pod_watch import RentedPodWatch
 from services.task.availability import RunningOutageTally, silence_availability_errors_on_our_own_outage
 from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, keep_one_miner_per_executor
 from services.task.checks.verifyx import MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
+from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
 from services.task_service import JobResult, TaskService
 from services.verifyx_validation_service import NETWORK_GATE_TALLY, VerifyXValidationService
 
@@ -157,6 +160,8 @@ class Validator:
     def __init__(self):
 
         self.should_exit = False
+        # DAH-6951: the wave's early unreachable publishes, run off the miner jobs' path
+        self.early_publishes: set[asyncio.Task] = set()
         self.last_job_run_blocks = 0
         self.default_extra = {}
         # DAH-2958: the current cycle's job files / digests / image snapshot, reused by the
@@ -560,19 +565,7 @@ class Validator:
                                 extra=get_extra_info({**self.default_extra, "error": str(exc)}),
                             ),
                         )
-                # DAH-5635: a fresh running share per cycle. None inside an executor rollout window,
-                # where the cycle withholds an unreachable verdict that an early publish would leak.
-                self.miner_service.outage_tally = (
-                    None
-                    if rollout_window.covers(job_block)
-                    else RunningOutageTally(
-                        job_batch_id,
-                        frozenset(
-                            str(executor_id).lower()
-                            for executor_id in (rented_executors.executors if rented_executors else {})
-                        ),
-                    )
-                )
+                self.open_wave_tally_and_holds(job_batch_id, rollout_window, job_block, rented_executors)
                 # every listed rented pod's SSH (any status), probed once while the miners work
                 pod_ssh_probe = asyncio.create_task(self.probe_rented_pod_ssh(rented_executors, job_batch_id))
 
@@ -692,6 +685,8 @@ class Validator:
                                 ),
                             )
                             task.cancel()
+                    # DAH-6951: the cycle end publishes every node itself; an early publish still running would land after it
+                    await self.stop_early_publishes()
 
                     # DAH-4658: before the duplicate pass and the GPU count, so a carried result counts in both
                     # DAH-6564: one cycle-end read of the rented list, shared by the carry and the rental-change rule
@@ -987,6 +982,11 @@ class Validator:
                         ),
                         exc_info=True,
                     )
+                finally:
+                    # DAH-6951: a cycle that raised before its withhold decides its held resets here, with the window
+                    # it knew at start; nothing of this cycle is left for the next one. A no-op once the withhold ran.
+                    await self.send_held_verified_job_resets(job_batch_id, rollout_window, job_block)
+                    await self.stop_early_publishes()
             else:
                 remaining_blocks = (
                     current_block // settings.BLOCKS_FOR_JOB + 1
@@ -1511,10 +1511,50 @@ class Validator:
     async def request_wave_job(self, **kwargs) -> dict | None:
         """One miner's wave request; its new executors that passed are listed now, and its unrented nodes that
         failed with an availability error are hidden now (DAH-5635), not at the cycle's end."""
-        job = await self.miner_service.request_job_to_miner(**kwargs)
+        job = await self.miner_service.request_job_to_miner(**kwargs, hold_rollout_resets=True)
         await self.miner_service.publish_new_executors_at_pass(job)
-        await self.miner_service.publish_unreachable_early(job)
+        # DAH-6951: off the job's path: its registry read must not hold the job's results past the cycle's wait
+        publish = asyncio.create_task(self.miner_service.publish_unreachable_early(job))
+        self.early_publishes.add(publish)
+        publish.add_done_callback(self.early_publishes.discard)
         return job
+
+    def open_wave_tally_and_holds(
+        self, job_batch_id: str, rollout_window: RolloutWindow, job_block: int, rented_executors
+    ) -> None:
+        """The wave's running outage share and its reset holds, set at cycle start."""
+        # DAH-5635: a fresh running share per cycle. None inside an executor rollout window,
+        # where the cycle withholds an unreachable verdict that an early publish would leak.
+        # DAH-6951: a window this cycle's end opens (a push mid-cycle) is caught by the tally's rollout_digest,
+        # set only when the tracker would open one on a push now
+        covered = rollout_window.covers(job_block)
+        tally = self.miner_service.outage_tally = (
+            None
+            if covered
+            else RunningOutageTally(
+                job_batch_id,
+                frozenset(
+                    str(executor_id).lower()
+                    for executor_id in (rented_executors.executors if rented_executors else {})
+                ),
+                rollout_digest=(
+                    rollout_window.digest
+                    if rollout_window.grace_cycles > 0 and rollout_window.a_new_window_may_open()
+                    else None
+                ),
+            )
+        )
+        # DAH-6951: the wave holds its resets for the cycle end only when a rollout window could withhold this
+        # cycle's verdicts; otherwise each is sent at once, as at base. No later run drops a held reset: the cycle
+        # end sends it unless the window it decides with withholds that run's own failure
+        self.miner_service.task_service.open_hold_batch = (
+            job_batch_id if covered or tally.rollout_digest is not None else None
+        )
+
+    async def stop_early_publishes(self) -> None:
+        for publish in self.early_publishes:
+            publish.cancel()
+        await asyncio.gather(*self.early_publishes, return_exceptions=True)
 
     async def probe_rented_pod_ssh(self, rented_executors, job_batch_id: str) -> dict:
         """The cycle's pod SSH observations (services/pod_ssh_probe.py); {} when off or on any error."""
@@ -1701,6 +1741,8 @@ class Validator:
         )
         standing, withheld_results = withhold_rollout_verdicts(all_job_results, window, job_block)
         await self.record_withheld_verdicts(window, withheld_results, job_batch_id, job_block)
+        # decided with the window that withholds the verdicts, before anything of this cycle is published
+        await self.send_held_verified_job_resets(job_batch_id, window, job_block)
         standing, held_for_gpu_reset = withhold_renter_gpu_reset_verdicts(standing)
         standing, session_lost = withhold_session_lost_verdicts(standing)
         rental_changed = []
@@ -1710,6 +1752,43 @@ class Validator:
                 standing, rented_at_start, rented_at_end, self.redis_service, tally.published_early if tally else set()
             )
         return standing, withheld_results + held_for_gpu_reset + session_lost + rental_changed
+
+    async def send_held_verified_job_resets(self, job_batch_id: str, window: RolloutWindow, job_block: int) -> None:
+        """DAH-3405: decide every verified-job reset cycle `job_batch_id`'s wave runs held back: a reset is dropped
+        when the rollout window withholds its own result (rollout_grace_reason), and sent otherwise. Each result is
+        judged on itself, whether or not it reached the cycle end (a miner job cancelled at the wait timeout, a
+        session-lost verdict): what would withhold its verdict drops its reset, nothing else does. A run that raised
+        after holding its reset has no result to withhold: sent. A reset Redis cannot take (a connection or timeout
+        error) makes its run VALIDATOR_REDIS_UNAVAILABLE, as the same error did at base: the next withhold step takes
+        that verdict out of the cycle, so the node is neither scored nor published without its reset, and the next
+        cycle checks it again. Any other error ends the run as base's generic pipeline error did."""
+        for held in self.miner_service.task_service.take_held_resets(job_batch_id):
+            if held.result is not None and rollout_grace_reason(held.result, window, job_block) is not None:
+                continue
+            try:
+                # the record as it is now: a later pass of the node this cycle may have written it (DAH-6951)
+                current = await self.redis_service.get_verified_job_info(
+                    held.reset["miner_hotkey"], held.reset["executor_id"]
+                )
+                await self.redis_service.clear_verified_job_info(**held.reset, current_info=current)
+            except Exception as exc:
+                if held.result is not None:
+                    if isinstance(exc, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):
+                        held.result.failure_reason_code = VALIDATOR_REDIS_UNAVAILABLE
+                        held.result.availability_errors = None
+                    else:
+                        # any other error ends the run as base's generic pipeline error did: scored, not withheld
+                        held.result.failure_reason_code = None
+                        held.result.availability_errors = []
+                        held.result.log_status = "error"
+                logger.error(
+                    _m(
+                        "[rollout-grace] could not send a held verified-job reset",
+                        extra=get_extra_info(
+                            {**self.default_extra, "executor_uuid": held.executor_id, "error": str(exc)}
+                        ),
+                    ),
+                )
 
     async def publish_session_lost_findings(
         self,
