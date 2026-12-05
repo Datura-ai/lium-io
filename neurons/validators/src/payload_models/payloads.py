@@ -239,6 +239,7 @@ class ContainerRequestType(enum.Enum):
     InstallJupyterServer = "InstallJupyterServer"
     ResetPodGpuRequest = "ResetPodGpuRequest"
     LockPodGpuClocksRequest = "LockPodGpuClocksRequest"
+    ContainerDeleteOnNodeLeftRequest = "ContainerDeleteOnNodeLeftRequest"
 
 
 class ForcedValidationCycleRequest(BaseModel):
@@ -531,6 +532,15 @@ class ContainerDeleteRequest(ContainerBaseRequest):
     container_name: str
     local_volume: str | None = None
     external_volume: str | None = None
+
+
+class ContainerDeleteOnNodeLeftRequest(ContainerDeleteRequest):
+    """lium_protocol ContainerDeleteOnNodeLeftRequest: the delete for the node a moved pod left
+    (DockerService._delete_on_node_left). Only the pod's container labelled create_command_id is removed."""
+
+    message_type: ContainerRequestType = ContainerRequestType.ContainerDeleteOnNodeLeftRequest
+    # the create command id of the placement on the node left: only a container that create made is removed
+    create_command_id: str
 
 
 class GetPodLogsRequestFromServer(ContainerBaseRequest):
@@ -842,6 +852,8 @@ class FailedContainerErrorCodes(enum.Enum):
     # DAH-2703: the container we created was gone from the host before creation finished — a
     # host-side reaper, not a container that failed on its own.
     ContainerVanished = "ContainerVanished"
+    # a delete for the node a moved pod left found another placement's container or another boot; nothing deleted
+    NotTheNodeLeft = "NotTheNodeLeft"
     # DAH-6737: our own step (the undo's egress guard refused) left no container of the pod running, as Docker
     # reports it: not billed, and not the host's fault (no hold, no provider penalty). A pod bridge lost on the host
     # is ExecutorUnreachable, the host's
