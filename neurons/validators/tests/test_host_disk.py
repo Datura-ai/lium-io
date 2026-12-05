@@ -9,11 +9,16 @@ import subprocess
 import pytest
 from services.task import host_disk as module
 from services.task.host_disk import (
+    CAP_MARKER,
     DISK_PRESSURE_SYNCFS_SECONDS,
     DiskPressureReading,
+    bdi_cap_bytes_for,
     disk_pressure_command,
     parse_disk_pressure,
 )
+
+GIB = 1024**3
+CAP_TARGET = 8 * GIB
 
 
 def output(
@@ -193,3 +198,146 @@ def test_a_loop_docker_root_resolves_the_disk_holding_its_image(tmp_path, backin
     out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30).stdout
     names = [line.split("name=", 1)[1] for line in out.splitlines() if line.startswith(module.DEVICE_MARKER)]
     assert names == expected, out
+
+
+def test_the_dirty_cap_runs_only_when_a_cap_is_configured():
+    plain = disk_pressure_command()
+    capped = disk_pressure_command(bdi_cap_bytes=CAP_TARGET)
+
+    assert "max_bytes" not in plain and "strict_limit" not in plain
+    assert f"target={CAP_TARGET}" in capped
+    assert capped.index("lium_dp_sync") < capped.index(CAP_MARKER)
+
+
+def test_the_cap_line_is_read_into_the_reading():
+    reading = parse_disk_pressure(
+        output() + f"{CAP_MARKER} target={CAP_TARGET} cap={CAP_TARGET // 2} changed=1 ours=1 error=\n"
+    )
+
+    assert reading.bdi_cap_target_bytes == CAP_TARGET
+    assert reading.bdi_cap_bytes == CAP_TARGET // 2
+    assert reading.bdi_cap_changed is True and reading.bdi_cap_ours is True
+    assert reading.bdi_cap_error is None
+
+
+def test_a_reading_without_the_cap_line_has_no_cap_fields():
+    reading = parse_disk_pressure(output())
+
+    assert reading.bdi_cap_target_bytes is None and reading.bdi_cap_bytes is None
+    assert reading.bdi_cap_changed is None and reading.bdi_cap_ours is None and reading.bdi_cap_error is None
+
+
+@pytest.mark.parametrize(
+    "mode, hotkeys, hotkey, expected",
+    [
+        ("off", "", "5A", None),
+        ("allowlist", "5B, 5A", "5A", CAP_TARGET),
+        ("allowlist", "5B", "5A", None),
+        ("all", "", "5A", CAP_TARGET),
+    ],
+)
+def test_the_cap_rollout_mode_decides_the_node(mode, hotkeys, hotkey, expected):
+    assert bdi_cap_bytes_for(mode, hotkeys, hotkey, 8) == expected
+
+
+def test_a_live_customer_rental_is_never_capped_mid_rental():
+    assert bdi_cap_bytes_for("all", "", "5A", 8, customer_rental=True) is None
+
+
+def test_a_zero_target_disables_the_cap():
+    assert bdi_cap_bytes_for("all", "", "5A", 0) is None
+
+
+def _run_cap(
+    tmp_path,
+    *,
+    rc: str,
+    max_bytes: int | None,
+    ratio_fine: int = 1_000_000,
+    strict: int = 0,
+    dirty_kb: int = 0,
+    state: bool = False,
+):
+    bdi = tmp_path / "sys" / "class" / "bdi" / "8:2"
+    bdi.mkdir(parents=True)
+    if max_bytes is not None:
+        (bdi / "max_bytes").write_text(f"{max_bytes}\n")
+    (bdi / "max_ratio_fine").write_text(f"{ratio_fine}\n")
+    (bdi / "strict_limit").write_text(f"{strict}\n")
+    (tmp_path / "run").mkdir()
+    if state:
+        (tmp_path / "run" / "lium-bdi-cap.8:2").write_text(f"{max_bytes}\n")
+    (tmp_path / "proc").mkdir()
+    (tmp_path / "proc" / "meminfo").write_text(
+        f"Dirty:             {dirty_kb // 2} kB\nWriteback:         {dirty_kb // 2} kB\n"
+    )
+    script = (
+        f"h={tmp_path}; m=8:2; rc={rc}; "
+        + module._BDI_CAP_PREFIX.replace("__TARGET__", str(CAP_TARGET))
+        + module._BDI_CAP_BODY
+    )
+    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30)
+    tokens = module._tokens(out.stdout.strip().splitlines()[-1], CAP_MARKER)
+    return tokens, bdi
+
+
+def test_an_idle_node_gets_the_target_cap(tmp_path):
+    # the sync completed, so nothing is queued: set the target, not a step below a host-sized default
+    tokens, bdi = _run_cap(tmp_path, rc="0", max_bytes=400 * GIB)
+
+    assert tokens["cap"] == str(CAP_TARGET) and tokens["changed"] == "1" and tokens["ours"] == "1"
+    assert int((bdi / "max_bytes").read_text()) == CAP_TARGET
+    assert (bdi / "strict_limit").read_text().strip() == "1"
+
+
+def test_a_provider_cap_is_left_alone(tmp_path):
+    tokens, bdi = _run_cap(tmp_path, rc="0", max_bytes=10 * GIB, ratio_fine=500_000)
+
+    assert tokens["error"] == "provider_limit" and tokens["changed"] == "0"
+    assert int((bdi / "max_bytes").read_text()) == 10 * GIB
+    assert (bdi / "strict_limit").read_text().strip() == "0"
+
+
+def test_a_timed_out_sync_steps_the_cap_down_instead_of_blocking_on_the_backlog(tmp_path):
+    # 90 GiB + 10 GiB in Dirty/Writeback: the first cap is 90 GiB, so writers are never stopped behind
+    # the 100 GiB already queued; the next reading lowers it again
+    tokens, bdi = _run_cap(tmp_path, rc="", max_bytes=200 * GIB, dirty_kb=100 * 1024**2)
+
+    assert tokens["cap"] == str(90 * GIB) and tokens["changed"] == "1"
+    assert int((bdi / "max_bytes").read_text()) == 90 * GIB
+
+
+def test_a_lower_cap_is_never_raised(tmp_path):
+    tokens, bdi = _run_cap(tmp_path, rc="0", max_bytes=2 * GIB, state=True)
+
+    assert tokens["cap"] == str(2 * GIB) and tokens["changed"] == "1"
+    assert int((bdi / "max_bytes").read_text()) == 2 * GIB
+    assert (bdi / "strict_limit").read_text().strip() == "1"
+
+
+def test_an_unreachable_bdi_fails_open(tmp_path):
+    (tmp_path / "run").mkdir()
+    script = (
+        f"h={tmp_path}; m=8:2; rc=0; "
+        + module._BDI_CAP_PREFIX.replace("__TARGET__", str(CAP_TARGET))
+        + module._BDI_CAP_BODY
+    )
+    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30)
+
+    assert f"error=unavailable" in out.stdout
+
+
+def test_a_kernel_default_below_the_target_is_enforced_and_marked_ours(tmp_path):
+    # a small-RAM host's default max_bytes can be below the target; strict_limit still has to enforce it
+    tokens, bdi = _run_cap(tmp_path, rc="0", max_bytes=5 * GIB)
+
+    assert tokens["cap"] == str(5 * GIB) and tokens["changed"] == "1" and tokens["ours"] == "1"
+    assert (tmp_path / "run" / "lium-bdi-cap.8:2").read_text().strip() == str(5 * GIB)
+    assert (bdi / "strict_limit").read_text().strip() == "1"
+
+
+def test_a_zero_limit_is_replaced_with_the_target_instead_of_blocking_writes(tmp_path):
+    tokens, bdi = _run_cap(tmp_path, rc="0", max_bytes=0)
+
+    assert tokens["cap"] == str(CAP_TARGET) and tokens["changed"] == "1"
+    assert int((bdi / "max_bytes").read_text()) == CAP_TARGET

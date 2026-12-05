@@ -813,6 +813,24 @@ def _remember(redis_service, ctx, pairs=MEMORY_PAIRS):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state_builder, expected", [(_filler_state, True), (_rented_state, False)], ids=["filler", "customer_rental"]
+)
+async def test_the_dirty_cap_reaches_idle_nodes_but_not_a_customer_rental(
+    context_factory, monkeypatch, state_builder, expected
+):
+    monkeypatch.setattr(settings, "DISK_PRESSURE_BDI_CAP", "all")
+    monkeypatch.setattr(settings, "DISK_PRESSURE_BDI_CAP_GB", 8)
+    ctx, _ = _gate_ctx(
+        context_factory, redis_service=DummyRedis(), state=state_builder(), reading=QUICK
+    )
+
+    await PortConnectivityCheck().run(ctx)
+
+    assert ("max_bytes" in ctx.runner.commands[0]) is expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state_builder", [_rented_state, _filler_state], ids=["rented", "filler"])
 async def test_enforced_pressure_republishes_the_last_verified_ports_without_a_check(
     context_factory, monkeypatch, state_builder

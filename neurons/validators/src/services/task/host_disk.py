@@ -22,6 +22,7 @@ DISK_PRESSURE_MAX_DEFERRALS = 3
 AWAIT_MIN_COMPLETED_IOS = 20
 DEVICE_MARKER = "lium_tp_device"
 PRESSURE_MARKER = "lium_dp"
+CAP_MARKER = "lium_dp_cap"
 SNAPSHOT_SECONDS = 2
 _SYNC_UNAVAILABLE_RC = 127
 
@@ -71,8 +72,72 @@ _PRESSURE_PROBE = (
 )
 
 
-def disk_pressure_command() -> str:
-    return DOCKER_ROOT_DEVICES + _PRESSURE_PROBE
+# A per-disk dirty-page cap for the Docker root (DAH-7683). The provider's global dirty thresholds are
+# sized by RAM, so a 2 TB host may hold hundreds of GB of dirty pages; `sync -f` on the Docker root then
+# makes every container start wait for that queue. `max_bytes` + `strict_limit` on the Docker root's
+# backing device bounds only that filesystem's queue, not the host's other disks or the direct-I/O tenant
+# volumes. The kernel shares a BDI's max_ratio across its cgroup writeback wbs by write bandwidth, so
+# this is one queue for the device, not one per container. The probe has just timed `sync -f`, so a
+# successful sync leaves the queue empty and the target
+# can be applied at once; after a timeout the cap steps down from the current queue so writers are not
+# stopped behind a backlog they did not create. A provider's own lower ratio is left alone, and a cap is
+# never raised. Every write is fail-open and reported on the CAP_MARKER line.
+_BDI_CAP_PREFIX = (
+    'b="$h/sys/class/bdi/$m"; st="$h/run/lium-bdi-cap.$m"; [ -w "$h/run" ] || st="$h/tmp/lium-bdi-cap.$m"; '
+    "target=__TARGET__; cap=; changed=0; ours=0; err=; "
+)
+_BDI_CAP_BODY = (
+    'if [ -n "$m" ] && [ -d "$b" ] && [ -w "$b/max_bytes" ] && [ -w "$b/strict_limit" ]; then '
+    'fine=$(cat "$b/max_ratio_fine" 2>/dev/null); '
+    '[ -n "$fine" ] || fine=$(($(cat "$b/max_ratio" 2>/dev/null || echo 100) * 10000)); '
+    '[ -f "$st" ] && ours=1; cur=$(cat "$b/max_bytes" 2>/dev/null); strict=$(cat "$b/strict_limit" 2>/dev/null); '
+    'if [ "$ours" = 0 ] && [ -n "$fine" ] && [ "$fine" != 1000000 ]; then err=provider_limit; '
+    "else want=$target; "
+    'if [ "$rc" != 0 ]; then '
+    "pending=$(awk '/^(Dirty|Writeback):/{s+=$2} END{printf \"%.0f\", s*1024}' \"$h/proc/meminfo\" 2>/dev/null); "
+    '[ -n "$pending" ] && [ "$pending" -gt 0 ] && want=$((pending - pending/10)); '
+    "fi; "
+    '[ "$want" -ge "$target" ] || want=$target; '
+    '[ -n "$cur" ] && [ "$cur" -gt 0 ] && [ "$cur" -lt "$want" ] && want=$cur; '
+    'if [ -n "$cur" ] && [ "$cur" -eq "$want" ]; then '
+    'cap=$cur; [ "$ours" = 1 ] || { echo "$cur" > "$st" 2>/dev/null && ours=1; }; '
+    'if [ "$strict" != 1 ]; then '
+    'if echo 1 > "$b/strict_limit" 2>/dev/null; then changed=1; else err=strict_failed; fi; fi; '
+    'elif [ -n "$cur" ] && [ "$cur" -gt "$want" ]; then '
+    'if echo "$want" > "$b/max_bytes" 2>/dev/null; then '
+    'echo "$want" > "$st" 2>/dev/null || true; ours=1; '
+    'if echo 1 > "$b/strict_limit" 2>/dev/null; then changed=1; else err=strict_failed; fi; '
+    'cap=$(cat "$b/max_bytes" 2>/dev/null); else err=write_failed; cap=$cur; fi; '
+    "else "
+    'if echo "$want" > "$b/max_bytes" 2>/dev/null; then '
+    'echo "$want" > "$st" 2>/dev/null || true; ours=1; '
+    'if echo 1 > "$b/strict_limit" 2>/dev/null; then changed=1; else err=strict_failed; fi; '
+    'cap=$(cat "$b/max_bytes" 2>/dev/null); else err=write_failed; fi; '
+    "fi; fi; "
+    "else err=unavailable; fi; "
+    f'echo "{CAP_MARKER} target=$target cap=$cap changed=$changed ours=$ours error=$err"; '
+)
+
+
+def bdi_cap_bytes_for(
+    mode: str, hotkeys: str, hotkey: str, gb: int, *, customer_rental: bool = False
+) -> int | None:
+    """The Docker-root dirty cap for this node, or None when the rollout mode or a live customer rental
+    leaves it alone: lowering the cap below a renter's backlog would stop their writers until it drains."""
+    if mode == "off" or gb <= 0 or customer_rental:
+        return None
+    if mode == "allowlist":
+        allowed = {entry.strip() for entry in hotkeys.split(",") if entry.strip()}
+        if hotkey not in allowed:
+            return None
+    return gb * 1024**3
+
+
+def disk_pressure_command(bdi_cap_bytes: int | None = None) -> str:
+    command = DOCKER_ROOT_DEVICES + _PRESSURE_PROBE
+    if bdi_cap_bytes:
+        command += _BDI_CAP_PREFIX.replace("__TARGET__", str(bdi_cap_bytes)) + _BDI_CAP_BODY
+    return command
 
 
 def disk_pressure_probe() -> str:
@@ -97,6 +162,12 @@ class DiskPressureReading:
     reason: str | None = None
     # None = read; else why the sync part could not be: no_output, syncfs_unavailable, syncfs_failed, read_failed
     error: str | None = None
+    # the Docker-root dirty-page cap this probe found or set (DAH-7683); all None when the cap is off
+    bdi_cap_target_bytes: int | None = None
+    bdi_cap_bytes: int | None = None
+    bdi_cap_changed: bool | None = None
+    bdi_cap_ours: bool | None = None
+    bdi_cap_error: str | None = None
 
     def as_spec(self) -> dict[str, str | float | int | bool | None]:
         return asdict(self)
@@ -123,11 +194,27 @@ def _tokens(line: str, marker: str) -> dict[str, str]:
     return dict(token.partition("=")[::2] for token in line[len(marker) :].split())
 
 
+def _int_or_none(text: str) -> int | None:
+    return int(text) if text.isdigit() else None
+
+
+def _cap_fields(tokens: dict[str, str]) -> dict[str, int | bool | str | None]:
+    raw_error = tokens.get("error", "")
+    return {
+        "bdi_cap_target_bytes": _int_or_none(tokens.get("target", "")),
+        "bdi_cap_bytes": _int_or_none(tokens.get("cap", "")),
+        "bdi_cap_changed": tokens.get("changed") == "1",
+        "bdi_cap_ours": tokens.get("ours") == "1",
+        "bdi_cap_error": raw_error or None,
+    }
+
+
 def parse_disk_pressure(stdout: str) -> DiskPressureReading:
     """The reading from the probe's output; the disk fields are filled even when the sync part failed."""
     devices: list[str] = []
     snapshots: list[_DiskSnapshot] = []
     sync: dict[str, str] | None = None
+    cap: dict[str, str] | None = None
     for line in (stdout or "").splitlines():
         if line.startswith(f"{DEVICE_MARKER} name="):
             devices.append(line.partition("=")[2].strip())
@@ -135,9 +222,13 @@ def parse_disk_pressure(stdout: str) -> DiskPressureReading:
             snapshots.append(_DiskSnapshot.from_tokens(_tokens(line, PRESSURE_MARKER)))
         elif line.startswith(f"{PRESSURE_MARKER}_sync "):
             sync = _tokens(line, f"{PRESSURE_MARKER}_sync")
+        elif line.startswith(f"{CAP_MARKER} "):
+            cap = _tokens(line, CAP_MARKER)
     reading = DiskPressureReading()
     if len(snapshots) == 2:
         reading = _read_disk_telemetry(snapshots[0], snapshots[1], set(devices))
+    if cap is not None:
+        reading = replace(reading, **_cap_fields(cap))
     # no resolved device only blanks the disk fields: `sync -f` on the Docker root needs none of them
     if sync is None:
         return replace(reading, error="no_output")

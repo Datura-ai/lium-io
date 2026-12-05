@@ -18,6 +18,7 @@ from ..host_disk import (
     SNAPSHOT_SECONDS,
     SYNCFS_POLL_SECONDS,
     DiskPressureReading,
+    bdi_cap_bytes_for,
     disk_pressure_command,
     parse_disk_pressure,
 )
@@ -443,8 +444,17 @@ class PortConnectivityCheck:
         # trouble, a refused write included, runs the check as today
         if not settings.DISK_PRESSURE_CHECK_ENABLED:
             return _PressureGate()
-        reading = await self._read_disk_pressure(ctx)
         self_rent = rented_executor is not None and rented_executor.self_rent
+        # never lower a customer's dirty queue mid-rental: a cap below the backlog would stop their
+        # writers until it drains. Idle, filler and self-rented nodes take the cap, which then stays.
+        cap_bytes = bdi_cap_bytes_for(
+            settings.DISK_PRESSURE_BDI_CAP,
+            settings.DISK_PRESSURE_BDI_CAP_HOTKEYS,
+            ctx.miner_hotkey,
+            settings.DISK_PRESSURE_BDI_CAP_GB,
+            customer_rental=rented_executor is not None and not self_rent,
+        )
+        reading = await self._read_disk_pressure(ctx, cap_bytes)
         default_job_owner = rented_data.get_default_job_owner(ctx.executor.uuid) if rented_data else None
         # the backend says whose filler it is: the provider's own default job is the provider's writer; a
         # self-rent vetoes the node whatever else runs on it
@@ -545,10 +555,12 @@ class PortConnectivityCheck:
         return replace(gate, deferred=deferred, deferrals_in_a_row=deferrals)
 
     @staticmethod
-    async def _read_disk_pressure(ctx: Context) -> DiskPressureReading:
+    async def _read_disk_pressure(ctx: Context, bdi_cap_bytes: int | None = None) -> DiskPressureReading:
         try:
             command_result = await ctx.runner.run(
-                disk_pressure_command(), timeout=DISK_PRESSURE_READ_TIMEOUT_SECONDS, retryable=False
+                disk_pressure_command(bdi_cap_bytes=bdi_cap_bytes),
+                timeout=DISK_PRESSURE_READ_TIMEOUT_SECONDS,
+                retryable=False,
             )
             return parse_disk_pressure(command_result.stdout or "")
         except Exception as e:  # noqa: BLE001 - a reading that fails is "not read", never pressure
