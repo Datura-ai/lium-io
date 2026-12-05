@@ -207,6 +207,20 @@ async def test_the_volume_dirs_helper_repairs_a_stale_mount_and_retries_once(svc
     assert events == ["mkdir:stale", "repair", "mkdir:ok"]
 
 
+def test_a_fresh_cipher_dir_holding_image_volume_dirs_still_initialises(tmp_path, monkeypatch):
+    # gocryptfs -init refuses a nonempty dir; the image VOLUME dirs already sit in the cipher volume's root
+    import subprocess
+
+    cipher = tmp_path / "cipher"
+    (cipher / ".lium-image-volumes" / "abc").mkdir(parents=True)
+    monkeypatch.setattr(docker_service_module, "_LIUM_CIPHER_MOUNT", str(cipher))
+    fake = 'gocryptfs() { [ "$1" = -init ] && [ -z "$(ls -A "$2")" ] || exit 1; touch "$2/gocryptfs.conf" "$2/gocryptfs.diriv"; }\n'
+    branch = docker_service_module._shell_branch_when_gocryptfs_config_missing(True)
+    done = subprocess.run(["sh", "-ec", fake + '_pf=x\n' + branch], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert sorted(p.name for p in cipher.iterdir()) == [".lium-image-volumes", "gocryptfs.conf", "gocryptfs.diriv"]
+
+
 @pytest.mark.asyncio
 async def test_an_image_inspection_without_an_id_is_refused():
     with pytest.raises(RentalDockerOperationError):

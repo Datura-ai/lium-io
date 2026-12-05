@@ -4098,7 +4098,15 @@ def _shell_branch_when_gocryptfs_config_missing(allow_init: bool) -> str:
         # scrypt N=2^10, not the default 2^16 (0.44 s less per create). The passphrase is HKDF of
         # VOLUME_MASTER_SECRET, so N only slows guessing that secret (2^16 is 64x slower); a random
         # secret of 128 bits or more needs no stretching. A volume keeps the N it was made with.
-        return f'  gocryptfs -init {_LIUM_CIPHER_MOUNT} -scryptn 10 -passfile "$_pf"'
+        # -init refuses a nonempty dir and the image's VOLUME dirs already sit in the cipher root: init in an
+        # empty staging dir and move the config up.
+        return (
+            f'  _i={_LIUM_CIPHER_MOUNT}/.lium-init.$$\n'
+            '  mkdir "$_i"\n'
+            '  gocryptfs -init "$_i" -scryptn 10 -passfile "$_pf"\n'
+            f'  mv "$_i"/gocryptfs.* {_LIUM_CIPHER_MOUNT}/\n'
+            '  rmdir "$_i"'
+        )
     return (
         f'  echo "gocryptfs.conf missing under {_LIUM_CIPHER_MOUNT};'
         ' refusing to re-initialise an existing rental volume" >&2\n'
@@ -5693,6 +5701,44 @@ class DockerService:
             )
             # fixed text: the stderr names the image's paths, and the backend classifies host faults on the detail
             raise RuntimeError("the image's VOLUME directories could not be created in the pod's volume")
+
+    async def _seed_fresh_workspace(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        local_volume: str,
+        workspace_path: str,
+        image: str,
+        image_targets: tuple[str, ...],
+        container_name: str,
+        default_extra: dict,
+    ) -> None:
+        """Docker copies an image's files into an empty volume only, and the image VOLUME directories make the
+        workspace nonempty: a stopped create seeds the fresh workspace from the image first. The image's other
+        VOLUME paths get empty no-copy volumes there, which the removal drops."""
+        volume = _quote_safe_docker_volume_name(local_volume, field_name="local_volume")
+        workspace = posixpath.normpath(workspace_path)
+        seed = shlex.quote(f"{container_name}_seed")
+        nocopy = "".join(
+            " --mount " + shlex.quote('type=volume,"dst=' + target.replace('"', '""') + '",volume-nocopy')
+            for target in image_targets
+            if posixpath.normpath(target) != workspace
+        )
+        command = (
+            f"timeout -k 5 {_IMAGE_VOLUME_DIRS_TIMEOUT_SEC} /usr/bin/docker create --name {seed} --network none "
+            f"-v {volume}:{shlex.quote(workspace)}{nocopy} --entrypoint true {shlex.quote(image)}"
+        )
+        try:
+            result = await ssh_client.run(command, check=False, timeout=_IMAGE_VOLUME_DIRS_TIMEOUT_SEC + 15)
+        finally:
+            await ssh_client.run(f"/usr/bin/docker rm -fv {seed}", check=False, timeout=60)
+        if result.exit_status != 0:
+            logger.error(
+                _m(
+                    "Fresh workspace could not be seeded from the image",
+                    extra=get_extra_info({**default_extra, "stderr": (result.stderr or "").strip()[:2000]}),
+                )
+            )
+            raise RuntimeError("the pod's volume could not be prepared from the image")
 
     async def _reused_volume_is_capped(self, ssh_client: asyncssh.SSHClientConnection, local_volume: str) -> bool:
         """Whether a reused workspace volume is proven sized: on a loopback plugin with a positive size option.
@@ -13220,6 +13266,17 @@ class DockerService:
                         # Docker mounts a volume subpath only once it exists; it then copies the image's files into
                         # it. Inside the failed-create cleanup, so a failure here removes the new volume and build.
                         current_step = "image_volumes"
+                        if created_local_volume and not use_encrypted_volume:
+                            # the dirs make the workspace nonempty, which ends Docker's copy of the image's files
+                            await self._seed_fresh_workspace(
+                                ssh_client,
+                                local_volume,
+                                local_volume_path,
+                                run_spec.image,
+                                image_volume_targets,
+                                container_name,
+                                default_extra,
+                            )
                         await self._make_image_volume_dirs(ssh_client, local_volume, image_volume_dirs, default_extra)
                     current_step = "docker_run"
                     # DAH-2728: last look before the host ports get bound.

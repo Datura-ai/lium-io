@@ -9156,6 +9156,60 @@ async def test_an_edit_keeps_image_volumes_only_in_a_sized_workspace(docker_serv
 
 
 @pytest.mark.asyncio
+async def test_a_fresh_plain_workspace_is_seeded_from_the_image_before_its_volume_dirs_exist(docker_service, monkeypatch):
+    # Docker copies an image's /root files into an empty volume only: the seed must run before the mkdir
+    _patch_create_container_happy_path(docker_service, monkeypatch)
+    order = []
+    seed = AsyncMock(side_effect=lambda *a, **k: order.append(("seed", a, k)))
+    make_dirs = AsyncMock(side_effect=lambda *a, **k: order.append(("mkdir", a, k)))
+    monkeypatch.setattr(docker_service, "_seed_fresh_workspace", seed, raising=False)
+    monkeypatch.setattr(docker_service, "_make_image_volume_dirs", make_dirs)
+    client = docker_service.rental_docker_client_factory.client
+    image_id = "sha256:" + "4" * 64
+    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=(image_id, ("/data",))), raising=False)
+    monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
+    payload = ContainerCreateRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        docker_image="daturaai/pytorch:test",
+        user_public_keys=["ssh-ed25519 test-key"],
+        gpu_uuids=["GPU-test"],
+        cpu_count=1,
+        memory_gb=1,
+        volume_limit_gb=80,
+        storage_limit_gb=40,
+        available_ports=[PayloadPortMapping(internal_port=20020, external_port=20020)],
+        pod_mapping=[],
+        active_container_names=[],
+        active_volume_names=[],
+    )
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=ExecutorSSHInfo(
+            uuid=payload.executor_id,
+            address="127.0.0.1",
+            port=8080,
+            ssh_username="root",
+            ssh_port=2200,
+            python_path="/usr/bin/python",
+            root_dir="/root/app",
+            ssh_host_key=FAKE_SSH_HOST_KEY,
+        ),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert not isinstance(result, FailedContainerRequest), result
+    assert [step for step, _, _ in order] == ["seed", "mkdir"]
+    _, seed_args, _ = order[0]
+    assert client.run_specs[-1].image == image_id
+    assert image_id in seed_args and ("/data",) in seed_args
+
+
+@pytest.mark.asyncio
 async def test_create_container_encrypted_local_volume_docker_run_flags(
     docker_service,
     monkeypatch,
@@ -11524,7 +11578,7 @@ def test_gocryptfs_script_still_initialises_at_create_time():
         passfile_path="/tmp/pf",
     )
 
-    assert "gocryptfs -init /lium-cipher -scryptn 10 " in script
+    assert 'gocryptfs -init "$_i" -scryptn 10 ' in script and "mv \"$_i\"/gocryptfs.* /lium-cipher/" in script
 
 
 def test_gocryptfs_mount_keeps_the_page_cache_on_open():
