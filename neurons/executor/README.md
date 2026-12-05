@@ -216,7 +216,11 @@ sudo systemctl restart docker
 
 ### Volume plugin (vloopback)
 
-A rental with a disk limit gets its volume from the `vloopback` Docker volume plugin ([`ashald/docker-volume-loopback`](https://github.com/ashald/docker-volume-loopback)), mounted into the pod's Sysbox container. Once Sysbox runs a GPU container, `nvidia_docker_sysbox_setup.sh` does this itself, and re-running it on a working host changes nothing. On a node whose Docker cannot limit a container's disk (it needs overlay2 on xfs mounted with pquota, not the containerd image store; a `size=1g` container must see a root of about 1 GiB in `df -kP /`), rentals run without a disk limit and never use the plugin, so the installer and `--check` skip all three steps and tell you to set up the disk limit (`sudo lium gpu-splitting setup --device <spare disk>`, see [Docker Storage Setup](https://docs.lium.io/providers/nodes/docker-storage)): one renter could otherwise fill the disk and take the node down. `--check` counts it as a `FIX`:
+A rental with a disk limit gets its volume from the `vloopback` Docker volume plugin ([`ashald/docker-volume-loopback`](https://github.com/ashald/docker-volume-loopback)), mounted into the pod's Sysbox container. Once Sysbox runs a GPU container, `nvidia_docker_sysbox_setup.sh` does this itself, and re-running it on a working host changes nothing.
+
+If Docker cannot limit a container's disk (it needs overlay2 on xfs mounted with pquota, not the containerd image store), one renter can fill the disk and take the node down. The installer and `--check` then skip all three steps below, count it as a `FIX` and point to `sudo lium gpu-splitting setup --device <spare disk>` ([Docker Storage Setup](https://docs.lium.io/providers/nodes/docker-storage)).
+
+Otherwise the installer:
 
 1. installs the plugin when it is missing, with `DATA_DIR=<Docker data-root>/loopback` (the data-root is `docker info --format '{{.DockerRootDir}}'`). It installs by digest `ashald/docker-volume-loopback@sha256:caafc80c60c3630812433c6e5ebb4df5ca514333cbec4af6a3a5164c150fd170`, the plugin the validators' rental path installs today;
 2. on a plugin whose `DATA_DIR` is not an absolute path, stops if a rental is running, then sets `DATA_DIR=<Docker data-root>/loopback` and enables the plugin;
