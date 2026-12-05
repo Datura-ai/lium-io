@@ -1175,6 +1175,7 @@ CUSTOM_BUILD_EXPORT_FAILED_REASON = "built image could not be loaded onto the ex
 # The export's room check refused: the host's Docker disk cannot hold the load beside what it holds.
 CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER = "CUSTOM_BUILD_EXPORT_NO_ROOM"
 CUSTOM_BUILD_EXPORT_NO_ROOM_REASON = "not enough free disk on the executor to load the built image"
+CUSTOM_BUILD_EXPORT_NODE_BUSY_REASON = "Another rental is being prepared on this node. Retry shortly."
 
 
 def custom_build_export_command(
@@ -3102,6 +3103,9 @@ class _CustomerCreateRegistry:
         # a customer request that failed before create_container (the miner left the executor out) touched
         # no host: it ends as no create, so a filler that started before it is not refused
         self._customer_create_reached_create_container: dict[int, bool] = {}
+        # every tracked request (customer or filler) inside create_container, with its executor: only these may
+        # have sized the node, so only these hold a grant a host load could miss
+        self._inside_create_container: dict[int, tuple[str, str]] = {}
         self._lock = threading.Lock()
 
     @contextlib.contextmanager
@@ -3115,6 +3119,7 @@ class _CustomerCreateRegistry:
             finally:
                 with self._lock:
                     del self._ended_seen_by_filler_create[id(payload)]
+                    self._inside_create_container.pop(id(payload), None)
             return
         if payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
             yield
@@ -3129,6 +3134,7 @@ class _CustomerCreateRegistry:
                 self._running_by_executor[executor] -= 1
                 if self._customer_create_reached_create_container.pop(id(payload)):
                     self._ended_by_executor[executor] += 1
+                self._inside_create_container.pop(id(payload), None)
                 if self._running_by_executor[executor] <= 0:
                     del self._running_by_executor[executor]
 
@@ -3136,6 +3142,18 @@ class _CustomerCreateRegistry:
         with self._lock:
             if id(payload) in self._customer_create_reached_create_container:
                 self._customer_create_reached_create_container[id(payload)] = True
+            if id(payload) in self._customer_create_reached_create_container or id(
+                payload
+            ) in self._ended_seen_by_filler_create:
+                self._inside_create_container[id(payload)] = (payload.miner_hotkey, payload.executor_id)
+
+    def others_inside_create_container(self, payload: ContainerCreateRequest) -> bool:
+        """Another tracked request than `payload` (customer or filler) is inside create_container on its executor."""
+        executor = (payload.miner_hotkey, payload.executor_id)
+        with self._lock:
+            return any(
+                key != id(payload) and held == executor for key, held in self._inside_create_container.items()
+            )
 
     def is_running(self, miner_hotkey: str, executor_id: str) -> bool:
         with self._lock:
@@ -11006,15 +11024,16 @@ class DockerService:
                     (await ssh_client.run(flatten_sized_mark_command(), check=True, timeout=setup_timeout_s)).stdout
                     or ""
                 ).strip()
-                if customer_creates.others_running(payload):
-                    # it may have sized before the mark and hold no container yet: its grant is in neither read
+                if customer_creates.others_inside_create_container(payload):
+                    # it may have sized before the mark and hold no container yet: its grant is in neither read.
+                    # One still queued for the node's create lock has sized nothing and does not count.
                     logger.error(
                         _m(
                             "Custom build export refused: another create on the node",
                             extra=get_extra_info({**default_extra, "build_image_tag": image_tag}),
                         )
                     )
-                    return CustomBuildOutcome(False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
+                    return CustomBuildOutcome(False, "build_export", CUSTOM_BUILD_EXPORT_NODE_BUSY_REASON)
                 if payload.storage_limit_gb is None:
                     # a node that cannot cap pod layers grants none, so there is no grant to keep free
                     granted_bytes = 0

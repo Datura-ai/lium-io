@@ -22,6 +22,7 @@ Covers (from the plan + DAH-2211 isolated-build flow):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -1065,24 +1066,54 @@ async def test_a_build_beside_uncapped_pods_loads_only_on_a_node_that_cannot_cap
 
 
 @pytest.mark.asyncio
-async def test_a_build_beside_another_create_on_its_node_is_never_loaded(svc, monkeypatch):
-    """Another rental on the node may have sized its disk before the mark was read and not yet hold its container,
-    so its grant is in neither the mark nor the grant read: the export refuses before anything is loaded."""
-    from services.docker_service import CUSTOM_BUILD_EXPORT_NO_ROOM_REASON, customer_creates
+@pytest.mark.parametrize(
+    ("other_kind", "same_executor", "other_reached", "expected_to_load"),
+    [
+        (None, False, False, True),  # the build's create alone
+        ("CUSTOMER_RENTAL", False, True, True),  # a create inside another executor
+        ("CUSTOMER_RENTAL", True, False, True),  # queued for this executor's create lock, nothing sized yet
+        ("CUSTOMER_RENTAL", True, True, False),  # inside create_container on this executor
+        ("FILLER", True, False, True),
+        ("FILLER", True, True, False),
+    ],
+)
+async def test_a_build_loads_unless_another_create_is_inside_create_container_on_its_node(
+    svc, monkeypatch, other_kind, same_executor, other_reached, expected_to_load
+):
+    """A create inside create_container on the node may have sized its disk before the mark was read and not yet
+    hold its container, so its grant is in neither read: the export refuses before anything is loaded. A create
+    still queued for the node's create lock, or on another executor, has sized nothing here and does not."""
+    from payload_models.payloads import WorkloadKind
+    from services.docker_service import customer_creates
 
     esl = _make_esl()
     monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
     monkeypatch.setattr(svc, "stream_log", AsyncMock())
     payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
-    other = payload.model_copy(update={"pod_id": "another-pod"})
 
-    with customer_creates.track(other):
-        ok, step, reason = await svc._custom_build_image(
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(customer_creates.track(payload))
+        customer_creates.reached_create_container(payload)
+        if other_kind is not None:
+            other = payload.model_copy(update={
+                "pod_id": "another-pod",
+                "workload_kind": WorkloadKind(other_kind),
+                "executor_id": payload.executor_id if same_executor else "another-executor",
+            })
+            stack.enter_context(customer_creates.track(other))
+            if other_reached:
+                customer_creates.reached_create_container(other)
+        outcome = await svc._custom_build_image(
             ssh_client=_make_dind_ssh(), payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
         )
 
-    assert (ok, step, reason) == (False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
-    assert not any("docker save" in c for c in esl.seen)
+    assert outcome.ok is expected_to_load
+    assert any("docker save" in command for command in esl.seen) is expected_to_load
+    if not expected_to_load:
+        assert (outcome.failure_step, outcome.log_tail) == (
+            "build_export",
+            docker_service.CUSTOM_BUILD_EXPORT_NODE_BUSY_REASON,
+        )
 
 
 @pytest.mark.asyncio
