@@ -47,6 +47,11 @@ thermal: HW_SLOWDOWN (0x8) is also raised by a power brake from the power supply
 spike, so 0x8 alone is "a hardware slowdown" whose fix may be power delivery, not fans. The block decision is the
 same for every cause: a busy card under half its clock gives the renter a fraction of its speed either way.
 
+DAH-7770: a hardware power brake (0x80) keeps the reported clock at max, so the low-clock rule never sees it. A busy
+card with the brake bit is a finding on its own (a warning), and collapses as above once a busy reading in a later
+cycle sees the same GPU braked again with no busy unbraked reading between (``gpu_power_brake_seen``). A held card
+clears only on a busy reading without the brake too.
+
 A GPU whose clocks a renter locked (DAH-4663, a ``gpu_clock_lock:<uuid>`` record in Redis) is spared only the
 low-clock finding: the lock holds its clock down on purpose, but a thermal or hardware slowdown is still judged.
 The record is read only when a GPU was flagged.
@@ -150,8 +155,14 @@ LOAD_KILL_COMMAND = (
     f" for _ in $(seq {LOAD_KILL_SECONDS}); do pgrep -f -- {shlex.quote(LOAD_PROCESS_PATTERN)} >/dev/null || exit 0;"
     " sleep 1; done; exit 1"
 )
-# a thermal slowdown bit on a busy reading: the card is still braking for heat, so the reading proves nothing
+# a thermal slowdown or power brake bit on a busy reading: the card is still braking, so the reading proves nothing
 THERMAL_SLOWDOWN_REASONS = CLOCKS_EVENT_REASON_SW_THERMAL_SLOWDOWN | CLOCKS_EVENT_REASON_HW_THERMAL_SLOWDOWN
+HOLD_REASONS = THERMAL_SLOWDOWN_REASONS | CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN
+# DAH-7770: a power brake keeps the reported clock at max, so it collapses a card only once a second busy reading of
+# the same GPU confirms it (a short power switchover does not hold a healthy node). The first sighting is kept here
+# until a busy reading without the brake; a sighting older than a day is not the same brake.
+BRAKE_SEEN_KEY_PREFIX = "gpu_power_brake_seen"
+BRAKE_SEEN_SECONDS = 24 * 3600
 
 
 def _to_number(value: Any) -> float | None:
@@ -196,8 +207,10 @@ def judge_gpu(detail: dict[str, Any]) -> dict[str, Any] | None:
         and clock_ratio < MIN_CLOCK_RATIO
         and (not power_capped or cap_at_default)
     )
+    # judged on its own bit: under the brake NVML keeps reporting the max clock, with or without HW_SLOWDOWN
+    power_brake = reasons is not None and bool(reasons & CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN)
 
-    if not thermal_reasons and not low_clock:
+    if not thermal_reasons and not low_clock and not power_brake:
         return None
     causes = []
     if reasons is not None and reasons & (CLOCKS_EVENT_REASON_SW_THERMAL_SLOWDOWN | CLOCKS_EVENT_REASON_HW_THERMAL_SLOWDOWN):
@@ -217,9 +230,13 @@ def judge_gpu(detail: dict[str, Any]) -> dict[str, Any] | None:
         "max_graphics_clock_mhz": max_clock,
         "clock_ratio": round(clock_ratio, 3) if clock_ratio is not None else None,
         "clocks_event_reasons": hex(reasons) if reasons is not None else None,
-        "reasons": thermal_reasons + (["clock_below_half_of_max"] if low_clock else []),
+        "reasons": thermal_reasons
+        + (["hw_power_brake_slowdown"] if power_brake else [])
+        + (["clock_below_half_of_max"] if low_clock else []),
         "causes": causes,
-        # Hard evidence of a heat fault: half the clock gone AND the driver says why.
+        "power_brake": power_brake,
+        # Hard evidence of a heat fault: half the clock gone AND the driver says why. A brake at full clock
+        # collapses only once confirmed (GpuThermalThrottleCheck._confirm_brakes).
         "collapsed": bool(thermal_reasons)
         and clock_ratio is not None
         and clock_ratio < MIN_CLOCK_RATIO,
@@ -227,10 +244,10 @@ def judge_gpu(detail: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _clears_hold(detail: dict[str, Any]) -> bool:
-    """A busy, judgeable reading with no thermal slowdown bit: only that proves a held card's cooling (DAH-6469).
-    A ratio at or above MIN_CLOCK_RATIO with the bit set is a card still braking (H100, 7 Nov: 0.682 with the bit,
-    collapsed again an hour later at 0.439)."""
-    return _judgeable_busy(detail) and not int(_to_number(detail.get("clocks_event_reasons")) or 0) & THERMAL_SLOWDOWN_REASONS
+    """A busy, judgeable reading with no thermal slowdown or power brake bit: only that proves a held card (DAH-6469,
+    DAH-7770). A ratio at or above MIN_CLOCK_RATIO with the bit set is a card still braking (H100, 7 Nov: 0.682 with
+    the bit, collapsed again an hour later at 0.439; a power brake reports the full clock)."""
+    return _judgeable_busy(detail) and not int(_to_number(detail.get("clocks_event_reasons")) or 0) & HOLD_REASONS
 
 
 def _judgeable_busy(detail: dict[str, Any]) -> bool:
@@ -293,6 +310,10 @@ class GpuThermalThrottleCheck:
                 for finding in throttled
                 if finding["uuid"] not in locked or finding["reasons"] != ["clock_below_half_of_max"]
             ]
+        confirmed = await self._confirm_brakes(ctx, [finding for finding in throttled if finding["power_brake"]])
+        for finding in throttled:
+            if finding["uuid"] in confirmed:
+                finding["collapsed"] = True
         rented_executor = rental_of_this_node(ctx)
         rented = bool(rented_executor and rented_executor.pods)
         collapsed = [finding for finding in throttled if finding["collapsed"]]
@@ -308,6 +329,10 @@ class GpuThermalThrottleCheck:
         ):
             readings = await self._load_probe(ctx)
             probe_findings = [finding for finding in map(judge_gpu, readings) if finding is not None]
+            for finding in probe_findings:
+                # a held card still braking under the validator's load: the hold already confirms it
+                if finding["power_brake"] and finding["uuid"] in held:
+                    finding["collapsed"] = True
             collapsed = [finding for finding in probe_findings if finding["collapsed"]]
             throttled = throttled + probe_findings
             if readings:
@@ -339,7 +364,7 @@ class GpuThermalThrottleCheck:
                 updates={
                     "score": 0.0,
                     "job_score": 0.0,
-                    "score_warning": " WARNING: a busy GPU is held below half its clock",
+                    "score_warning": " WARNING: a busy GPU is held below half its clock or under a power brake",
                 },
             )
         if throttled:
@@ -402,6 +427,33 @@ class GpuThermalThrottleCheck:
             await asyncio.wait_for(load, LOAD_KILL_SECONDS)
         except asyncio.TimeoutError:
             pass  # wait_for cancelled the SSH call; the remote processes are already gone or logged above
+
+    async def _confirm_brakes(self, ctx: Context, braked: list[dict[str, Any]]) -> set[str]:
+        """The GPUs braked in this reading that a busy reading in an earlier cycle saw braked too, with no busy
+        reading without the brake between them (DAH-7770); keeps the first sightings in Redis."""
+        key = f"{BRAKE_SEEN_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        seen: set[str] = set()
+        try:
+            raw = await ctx.services.redis.get(key)
+            stored = json.loads(raw) if raw else []
+            seen = {uuid for uuid in stored if isinstance(uuid, str)} if isinstance(stored, list) else set()
+        except (*GPU_DROP_REDIS_ERRORS, TypeError, ValueError):
+            self._log_redis_unavailable(ctx, "read")
+        braked_uuids = {finding["uuid"] for finding in braked if isinstance(finding["uuid"], str)}
+        clean = {
+            detail.get("uuid") for detail in ctx.state.gpu_details or [] if isinstance(detail, dict) and _clears_hold(detail)
+        }
+        seen_now = (seen - clean) | braked_uuids
+        # A dry run shares Redis with the live validator, so it leaves the live sightings alone.
+        if not settings.DRY_RUN and seen_now != seen:
+            try:
+                if seen_now:
+                    await ctx.services.redis.set(key, json.dumps(sorted(seen_now)), ex=BRAKE_SEEN_SECONDS)
+                else:
+                    await ctx.services.redis.delete(key)
+            except GPU_DROP_REDIS_ERRORS:
+                self._log_redis_unavailable(ctx, "write")
+        return braked_uuids & seen
 
     async def _update_hold(
         self,
