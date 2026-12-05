@@ -500,9 +500,9 @@ async def never_strikes(answer: str, readings: int = 5) -> None:
         snaps(during_ios=200)
         + disk(secs=30.0)
         + FAST,  # 20 tiny requests/s charged to the pod cgroup
-        snaps(during_rx=7_000_000) + disk() + SLOW,  # ~5.6 Mbps charged to the pod netns
+        snaps(during_rx=40_000_000) + disk() + SLOW,  # ~32 Mbps charged to the pod netns
         snaps(during_ios=200, prov=":") + disk(secs=30.0) + FAST,  # provenance fields empty
-        snaps(during_rx=7_000_000, prov=":") + disk() + SLOW,
+        snaps(during_rx=40_000_000, prov=":") + disk() + SLOW,
     ],
     ids=["cgroup_io", "netns_io", "cgroup_provenance_unreadable", "netns_provenance_unreadable"],
 )
@@ -695,7 +695,7 @@ async def test_unsure_measurement_wins_over_a_foreign_process(answer, side):
     "answer, side",
     [
         (snaps(during_ios=200, prov="1:1") + disk(secs=30.0) + FAST, "disk"),
-        (snaps(during_rx=7_000_000, prov="1:1") + disk() + SLOW, "net"),
+        (snaps(during_rx=40_000_000, prov="1:1") + disk() + SLOW, "net"),
     ],
     ids=["disk", "network"],
 )
@@ -704,6 +704,35 @@ async def test_a_foreign_process_in_another_pod_does_not_void_renter_load(answer
     with flags():
         _, net, disk_side = await RentedThroughputCheck()._measure_and_judge(make_ctx(answer)[0])
     assert {"net": net, "disk": disk_side}[side] == "none"
+
+
+# Renter traffic excuses a slow probe only when the two together reach the floor: then the link carried the floor and
+# the shortfall is the shared link. A collapsed link with a trickle of renter traffic is judged, whatever the trickle's
+# provenance; a renter moving hundreds of Mbps beside a near-zero probe stays no verdict.
+@pytest.mark.parametrize(
+    "answer, verdict",
+    [
+        (snaps(during_rx=7_000_000, prov="1:1") + disk() + SLOW, "fail"),  # trickle plus probe stays under the floor
+        (snaps(during_rx=7_000_000) + disk() + SLOW, "fail"),  # same trickle, provenance unreadable
+        (snaps(during_rx=430_000_000, prov="1:1") + disk() + SLOW, "none"),  # a busy renter beside the probe
+        (GOOD, "pass"),
+        # every download slow: the best one plus the renter's traffic is what the link carried
+        (
+            snaps(during_rx=7_000_000, prov="1:1")
+            + disk()
+            + RENTALS
+            + line("pypi", 1_800_000, 30.0, 143)
+            + line("hf", 16 * 1024 * 1024, 14.9, 0)
+            + UP,
+            "none",
+        ),
+    ],
+    ids=["trickle_own", "trickle_unattributed", "busy_renter", "healthy", "mixed_downloads"],
+)
+async def test_renter_traffic_excuses_a_slow_probe_only_when_it_explains_the_shortfall(answer, verdict):
+    with flags():
+        _, net, _ = await RentedThroughputCheck()._measure_and_judge(make_ctx(answer)[0])
+    assert net == verdict
 
 
 # A transitional pod's readable counters never stand in for a running pod whose container could not be read.
