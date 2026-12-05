@@ -57,7 +57,7 @@ def lookup_fails(client):  # noqa: F811
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("job_request", "reply_type"), REQUESTS, ids=lambda v: type(v).__name__)
+@pytest.mark.parametrize(("job_request", "reply_type"), REQUESTS, ids=[type(r).__name__ for r, _ in REQUESTS])
 async def test_failed_lookup_answers_once_with_its_own_failure(lookup_fails, job_request, reply_type):
     await lookup_fails._drive_miner_job(job_request.model_copy())
 
