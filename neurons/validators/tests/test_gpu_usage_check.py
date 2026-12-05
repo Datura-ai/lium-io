@@ -22,8 +22,12 @@ from neurons.validators.src.services.task.messages import TenantEnforcementMessa
 from neurons.validators.src.services.task.pipeline import Pipeline
 from neurons.validators.src.services.task.score_calculator import calculate_scores
 
-from neurons.validators.src.services.redis_service import EDIT_PARKED_CONTAINER_PREFIX, STOPPED_BY_RECOVERY_PREFIX
-from tests.helpers import build_context_config, build_services, build_state, default_executor
+from neurons.validators.src.services.redis_service import (
+    EDIT_PARKED_CONTAINER_PREFIX,
+    STOPPED_BY_RECOVERY_PREFIX,
+    verifyx_stale_runs_key,
+)
+from tests.helpers import FakeRedis, build_context_config, build_services, build_state, default_executor
 
 
 @pytest.mark.parametrize(
@@ -1329,46 +1333,74 @@ def _run_dir_runner(stdout: str = "", success: bool = True) -> MagicMock:
     return runner
 
 
-@pytest.mark.asyncio
-async def test_validator_own_gpu_work_bound_to_its_run_dir_passes(context_factory):
-    # A VerifyX run shares the scrape's cgroup namespace, so it carries no container id and no
-    # name; bound to the validator's run dir, it must not read as a competitor's workload.
+RECORDED_RUN = ".verifyx-retry-0123456789abcdef"
+
+
+async def _executor_cgroup_ctx(context_factory, runner, recorded: bool = True, record_unreadable: bool = False):
     state = _idle_state(
         [{"gpu_utilization": 0, "memory_utilization": 0, "memory_used_mb": 3000}],
         [{"pid": 91011, "info": "0::/init.scope", "container_name": None}],
     )
-    runner = _run_dir_runner("91011\n")
-    ctx = context_factory(services=build_services(), config=build_context_config(), state=state, runner=runner)
+    redis = FakeRedis()
+    if record_unreadable:
+        redis.hgetall = AsyncMock(side_effect=ConnectionError("redis down"))
+    ctx = context_factory(
+        services=build_services(redis=redis), config=build_context_config(), state=state, runner=runner
+    )
+    if recorded:
+        redis.hashes[verifyx_stale_runs_key(ctx.miner_hotkey, ctx.executor.uuid)] = {RECORDED_RUN: "1"}
+    return ctx
+
+
+@pytest.mark.asyncio
+async def test_validator_own_gpu_work_bound_to_a_run_it_recorded_passes(context_factory):
+    # A VerifyX run shares the scrape's cgroup namespace, so it carries no container id and no
+    # name; bound to a run this validator launched and recorded, it must not read as a competitor's workload.
+    runner = _run_dir_runner("ours 91011\n")
+    ctx = await _executor_cgroup_ctx(context_factory, runner)
 
     result = await GpuUsageCheck().run(ctx)
 
     assert result.passed is True
     assert result.event.reason_code == Msg.USAGE_OK.reason
     command = runner.run.await_args.args[0]
-    assert "91011" in command and ".verifyx-*/" in command
+    assert "91011" in command and RECORDED_RUN in command
+    assert ".verifyx-*" not in command  # never a run dir found on the executor
 
 
 @pytest.mark.parametrize(
-    "runner",
+    "runner, recorded, record_unreadable",
     [
-        _run_dir_runner(""),  # a workload started with `docker exec` into the executor: no run dir holds it
-        _run_dir_runner("4242\n"),  # another pid's binding never covers this one
-        _run_dir_runner("91011\n", success=False),  # an unreadable binding binds nothing
+        (_run_dir_runner(""), True, False),  # a workload started with `docker exec` into the executor
+        (_run_dir_runner("ours 4242\n"), True, False),  # another pid's binding never covers this one
+        (_run_dir_runner("ours 91011\n", success=False), True, False),  # an unreadable binding binds nothing
+        (_run_dir_runner("ours 91011\n"), False, False),  # no launch on this validator's record: nothing binds
+        (_run_dir_runner("ours 91011\n"), True, True),  # an unreadable record binds nothing
     ],
+    ids=["unbound", "other-pid", "read-failed", "no-recorded-launch", "record-unreadable"],
 )
 @pytest.mark.asyncio
-async def test_an_executor_cgroup_process_without_a_validator_run_is_foreign(context_factory, runner):
-    state = _idle_state(
-        [{"gpu_utilization": 0, "memory_utilization": 0, "memory_used_mb": 3000}],
-        [{"pid": 91011, "info": "0::/init.scope", "container_name": None}],
-    )
-    ctx = context_factory(services=build_services(), config=build_context_config(), state=state, runner=runner)
+async def test_an_executor_cgroup_process_without_a_recorded_validator_run_is_foreign(
+    context_factory, runner, recorded, record_unreadable
+):
+    ctx = await _executor_cgroup_ctx(context_factory, runner, recorded=recorded, record_unreadable=record_unreadable)
 
     result = await GpuUsageCheck().run(ctx)
 
     assert result.passed is False
     assert result.event.reason_code == Msg.FOREIGN_PROCESS.reason
     assert [p.pid for p in result.event.what_we_saw["foreign_processes"]] == [91011]
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+@pytest.mark.asyncio
+async def test_an_executor_cgroup_process_gone_before_the_judgment_is_not_judged(context_factory, recorded):
+    # a cut-off run that outlived its cleanup and exited between the scrape and this read holds no card
+    ctx = await _executor_cgroup_ctx(context_factory, _run_dir_runner("gone 91011\n"), recorded=recorded)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert result.passed is True
 
 
 @pytest.mark.asyncio
