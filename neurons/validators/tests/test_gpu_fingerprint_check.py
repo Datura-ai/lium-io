@@ -55,7 +55,7 @@ async def _run(context_factory, **kwargs):
         ("gpu-001", "", True, Msg.UUID_OK.reason, False),
         ("gpu-001,gpu-002", "gpu-001,gpu-002", True, Msg.UUID_OK.reason, False),
         ("gpu-002,gpu-001", "gpu-001,gpu-002", True, Msg.UUID_OK.reason, False),  # sorted comparison
-        ("gpu-001,gpu-002", "gpu-001,gpu-003", True, Msg.UUID_OK.reason, False),  # same count: re-anchored
+        ("gpu-001,gpu-002", "gpu-001,gpu-003", True, Msg.UUID_OK.reason, False),  # same count: re-anchored, no move
         ("gpu-001,gpu-002", "gpu-003,gpu-004", True, Msg.UUID_OK.reason, False),  # whole set other cards
         ("gpu-001", "gpu-001,gpu-002", False, Msg.UUID_CHANGED.reason, True),  # a card added
         ("gpu-001,gpu-002", "gpu-003", False, Msg.UUID_CHANGED.reason, True),  # fewer cards, one foreign
@@ -79,6 +79,15 @@ async def test_a_full_set_change_passes_and_a_count_change_fails(
     changed = set(prev_uuids.split(",")) != set(current_uuids.split(","))
     reanchored = bool(prev_uuids and current_uuids) and expected_pass and changed
     assert result.updates.get("gpu_reanchor", False) is reanchored
+    # DAH-7595: the move is reported only on a re-anchor to a disjoint set (a partial change re-anchors without it),
+    # with the anchored set it replaced and the set now anchored
+    moved = reanchored and set(prev_uuids.split(",")).isdisjoint(current_uuids.split(","))
+    expected_moved = (
+        {"previous": sorted(set(prev_uuids.split(","))), "current": sorted(set(current_uuids.split(",")))}
+        if moved
+        else None
+    )
+    assert result.updates.get("gpu_set_moved") == expected_moved
 
 
 @pytest.mark.asyncio

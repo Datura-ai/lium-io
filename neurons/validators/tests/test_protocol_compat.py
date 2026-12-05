@@ -171,6 +171,17 @@ def test_the_idle_only_checks_that_passed_read_the_same_on_both_sides(value) -> 
     _same_wire_view(message, ours, theirs)
 
 
+@pytest.mark.parametrize("value", [None, {"previous": ["GPU-a", "GPU-b"], "current": ["GPU-c", "GPU-d"]}])
+def test_the_gpu_set_move_reads_the_same_on_both_sides(value) -> None:
+    # DAH-7595: ExecutorSpecRequest.gpu_set_moved
+    [spec, *_] = [e["message"] for e in recorded("validator_to_backend") if e["expect"] == "ExecutorSpecRequest"]
+    message = {**spec, "gpu_set_moved": value}
+    ours = lium_protocol.VALIDATOR_MESSAGES.parse_obj(message)
+    theirs = _validator_parse_validator_message(message)
+    assert ours.gpu_set_moved == theirs.gpu_set_moved == value
+    _same_wire_view(message, ours, theirs)
+
+
 def test_the_executor_configs_of_the_rented_executors_reply_read_the_same_on_both_sides() -> None:
     [reply] = [e["message"] for e in recorded("http") if e["expect"] == "RentedExecutorsResponse"]
     message = {**reply, "executor_configs": {"6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c": {"tier": "flex"}}}

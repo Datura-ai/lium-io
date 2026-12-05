@@ -48,8 +48,8 @@ class JobResult(BaseModel):
     # One timestamp shared by every executor finalized in this validator cycle.
     # It is assigned after final weights are calculated and is the accounting/day key.
     scored_at: datetime | None = None
-    # Set by the express lane: when its run outside the cycle started (the backend reads it, not job_batch_id,
-    # against a maintenance window's end).
+    # When the miner's answer this check connected from arrived, or the express lane's own start (the backend reads it,
+    # not job_batch_id, against a maintenance window's end and the node's latest address edit).
     check_started_at: datetime | None = None
     gpu_model: str | None = None
     gpu_count: int = 0
@@ -127,6 +127,8 @@ class JobResult(BaseModel):
     rental_held_failures: list[ValidationEvent] = Field(default_factory=list)
     # DAH-6784: Context.idle_checks_passed of the pipeline run; None from a path that ran no checks
     idle_checks_passed: list[str] | None = None
+    # DAH-7595: Context.gpu_set_moved of the pipeline run; None when the node did not move to other GPUs this cycle
+    gpu_set_moved: dict[str, list[str]] | None = None
     # True only when this cycle opened the shell with known_hosts pinned to executor_info.ssh_host_key,
     # so the node proved it holds that key. Results for nodes the cycle never reached stay False.
     ssh_host_key_verified: bool = False

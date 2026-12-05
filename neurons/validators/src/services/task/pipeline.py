@@ -352,6 +352,9 @@ class Context(BaseModel):
     # Set by GpuFingerprintCheck when the node lists a full set of other GPUs (full_set_changed): ResultHandler
     # makes this cycle's set the anchor.
     gpu_reanchor: bool = False
+    # DAH-7595: with gpu_reanchor, the anchored set it replaced and the new one ({"previous": [...], "current": [...]});
+    # sent to the backend on this cycle's report, so it ends the jobs bound to the machine the node moved from
+    gpu_set_moved: dict[str, list[str]] | None = None
     # Set by SpecChangeCheck: the reset records this cycle's model:count, so the next cycle audits the node as it is now
     gpu_respec: bool = False
     collateral_deposited: bool = False

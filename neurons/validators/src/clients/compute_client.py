@@ -560,6 +560,7 @@ class ComputeClient:
                             rented_pod_faults=data.get("rented_pod_faults"),
                             rental_held_failures=data.get("rental_held_failures"),
                             idle_checks_passed=data.get("idle_checks_passed"),
+                            gpu_set_moved=data.get("gpu_set_moved"),
                             check_started_at=data.get("check_started_at"),
                             ssh_host_key=data.get("ssh_host_key"),
                         )

@@ -845,6 +845,21 @@ async def test_a_filler_the_validator_removed_itself_is_not_a_kill_and_is_still_
 
 
 @pytest.mark.asyncio
+async def test_a_filler_missing_in_a_cycle_the_gpu_set_moved_is_still_a_kill_and_is_reported():
+    """DAH-7595 review r4795861165: a GPU set that flips gets no free pass, so a node cannot repeat a move to hide a
+    killed filler. The missing report still goes out, and the backend ends the old run on it."""
+    backend_client = _killed_filler_backend()
+    ssh_client = FillerSSHClient(running=False, removed_from_host=True)
+    ctx = _filler_context(backend_client=backend_client, ssh_client=ssh_client)
+    ctx = ctx.model_copy(update={"gpu_set_moved": {"previous": ["gpu-old"], "current": ["gpu-new"]}})
+
+    result = await _run_filler_check(ctx)
+
+    assert (result.passed, result.event.reason_code) == (False, Msg.FILLER_KILLED.reason)
+    assert backend_client.filler_run_container_missing_flags == [True]
+
+
+@pytest.mark.asyncio
 async def test_rental_verification_filler_missing_within_grace_passes():
     """A run younger than the grace window is not penalized for a missing container."""
     backend_client = DummyBackendClient(

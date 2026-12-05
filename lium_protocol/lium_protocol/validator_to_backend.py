@@ -344,8 +344,14 @@ class ExecutorSpecRequest(ValidatorMessage):
     # cycle ran in full on the node and passed; a skipped run, or a pass reached without that check's own probe, is not
     # listed. [] when none did; None from a validator that does not send it.
     idle_checks_passed: list[str] | None = None
-    # When an express recheck outside the cycle started; its `job_batch_id` is still the cycle's. None for a cycle's
-    # own report and from a publisher that predates the field.
+    # The GPU check re-anchored the node to a set sharing no card with the previous one: {"previous": [...],
+    # "current": [...]}, the GPU UUIDs the validator had anchored and the ones it anchored now (never the host's own
+    # list). Set whatever the rest of the cycle decides, so a receiver checks the outcome before trusting `current`.
+    # The backend ends the node's default jobs created before its latest address change, on a report whose check
+    # started after it. None otherwise and from an older publisher.
+    gpu_set_moved: dict[str, list[str]] | None = None
+    # When this node's check started: the miner's answer that gave the address it connected to, or an express recheck's
+    # own start (its `job_batch_id` is still the cycle's). None from a publisher that predates either.
     check_started_at: datetime | None = None
 
 
