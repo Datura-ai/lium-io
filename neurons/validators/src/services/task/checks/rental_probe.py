@@ -386,10 +386,14 @@ class RentalProbeCheck:
 
     async def run(self, ctx: Context) -> CheckResult:
         result = await self._probe_and_judge(ctx)
-        if result.passed and _cycle_skipped_a_work_proof(ctx) and _time_for_the_deferred_proofs(ctx):
+        # a skip or an inconclusive run also passes; only a probe that ran and passed carries the idle-check mark
+        probe_passed = result.passed and result.updates.get("idle_check_passed") is True
+        if probe_passed and _cycle_skipped_a_work_proof(ctx):
             # DAH-7730: the proofs the standing failure deferred run now, in the time the probe left, so a node whose
             # pass was dropped (a restart onto new GPUs) is listed this cycle instead of the next
-            return await _run_the_deferred_proofs(ctx, result)
+            deferred = await _run_the_deferred_proofs(ctx, result)
+            if deferred is not None:
+                return deferred
         if result.passed and ctx.state.verifyx_skipped_for_standing_probe_failure:
             # VerifyX did not judge the node this cycle: it relists after the next cycle runs it
             return CheckResult(
@@ -976,20 +980,36 @@ def _cycle_skipped_a_work_proof(ctx: Context) -> bool:
     )
 
 
-def _time_for_the_deferred_proofs(ctx: Context) -> bool:
-    """Is VerifyX's own minimum left (it needs the most; the all-cards run takes 1-3 min)?"""
+def _seconds_beyond_the_deferred_proofs(ctx: Context) -> float:
+    """Task time left beyond VerifyX's own minimum (it needs the most; the all-cards run takes 1-3 min)."""
     from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS  # verifyx imports this module
 
-    return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS >= MIN_COLD_RETRY_SECONDS
+    return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS - MIN_COLD_RETRY_SECONDS
 
 
-async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckResult:
+async def _probe_container_removed(ctx: Context) -> bool:
+    """Wait for this node's probe teardown (started in the background at the verdict) so the deferred proofs never
+    run beside the probe's container. The wait spends only the time beyond what the proofs need; False when the
+    teardown is not done by then or did not remove the container."""
+    task = _TEARDOWN_OF_EXECUTOR.pop(ctx.executor.uuid, None)
+    if task is None:
+        return False
+    if not task.done():
+        await asyncio.wait({task}, timeout=max(0.0, _seconds_beyond_the_deferred_proofs(ctx)))
+    return task.done() and not task.cancelled() and task.exception() is None and task.result() is True
+
+
+async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckResult | None:
     """VerifyX and the all-cards proof, whichever the standing failure deferred, run after the passed probe as the
     pipeline would run them: each on the context the checks before it left. The first failure is the cycle's verdict;
-    when every one passes the probe's pass is kept and stamped like any other."""
+    when every one passes the probe's pass is kept and stamped like any other. None (today's CYCLE_WITHOUT_* result)
+    when the probe's container is not removed in time, too little time is left for VerifyX, or a proof deferred again
+    (the proof write failed, so the standing failure still reads)."""
     from .capability import CapabilityCheck  # these import this module
     from .verifyx import VerifyXCheck
 
+    if not await _probe_container_removed(ctx) or _seconds_beyond_the_deferred_proofs(ctx) < 0:
+        return None
     owed = []
     if ctx.state.verifyx_skipped_for_standing_probe_failure:
         owed.append(VerifyXCheck())
@@ -1014,6 +1034,8 @@ async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckRes
             current = current.model_copy(
                 update=updates_with_clear_verified_job_evidence(result, check.check_id, current.idle_checks_passed)
             )
+        if _cycle_skipped_a_work_proof(current):
+            return None
     await _stamp_last_ok(ctx)
     changed = {
         name: getattr(current, name) for name in type(ctx).model_fields if getattr(current, name) != getattr(ctx, name)
@@ -1722,6 +1744,9 @@ async def _step_teardown(
 # Passed probes' teardowns still running: the loop keeps only a weak reference to a task.
 _TEARDOWNS_AFTER_VERDICT: set[asyncio.Task] = set()
 _TEARDOWN_TASK_PREFIX = "rental-probe-teardown:"
+# executor uuid -> the teardown of a probe that passed in a cycle with deferred proofs (True once the container is
+# removed); the deferred proofs wait on it (DAH-7730)
+_TEARDOWN_OF_EXECUTOR: dict[str, asyncio.Task[bool]] = {}
 
 
 def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
@@ -1734,6 +1759,9 @@ def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
     task = asyncio.create_task(_teardown_passed_probe(ctx, outcome), name=f"{_TEARDOWN_TASK_PREFIX}{ctx.miner_hotkey}")
     _TEARDOWNS_AFTER_VERDICT.add(task)
     task.add_done_callback(_TEARDOWNS_AFTER_VERDICT.discard)
+    if _cycle_skipped_a_work_proof(ctx):
+        # read (and dropped) at once by run(): a done task holds its context, so nothing else is kept
+        _TEARDOWN_OF_EXECUTOR[ctx.executor.uuid] = task
 
 
 async def wait_for_teardowns_after_verdict(miner_hotkey: str, max_seconds: float) -> None:
@@ -1748,7 +1776,8 @@ async def wait_for_teardowns_after_verdict(miner_hotkey: str, max_seconds: float
         await asyncio.wait(pending, timeout=min(_teardown_deadline_seconds(), max_seconds))
 
 
-async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> None:
+async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> bool:
+    """True once the probe's container is removed."""
     try:
         await outcome.teardown()
         step = next((s for s in outcome.steps if s.name == STEP_TEARDOWN), None)
@@ -1761,8 +1790,9 @@ async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> None:
                     extra=get_extra_info(extra),
                 )
             )
-        else:
-            logger.info(_m("Rental probe torn down after its verdict", extra=get_extra_info(extra)))
+            return False
+        logger.info(_m("Rental probe torn down after its verdict", extra=get_extra_info(extra)))
+        return True
     except Exception:
         logger.error(
             _m(
@@ -1771,6 +1801,7 @@ async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> None:
             ),
             exc_info=True,
         )
+        return False
 
 
 async def _settle(

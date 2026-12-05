@@ -789,16 +789,49 @@ def _with_too_little_time_for_verifyx(ctx, **skipped):
     )
 
 
-def _deferred_check(check_id: str, template, passed: bool = True, updates: dict | None = None, specs=None):
-    """A stand-in check; `specs` lands in the state it was given, as VerifyX's own update does."""
+def _with_seconds_left(ctx, seconds: float, **skipped):
+    """`seconds` of task time left (JOB_TIME_OUT 900 - 120 margin), with the given work proofs skipped."""
+    return ctx.model_copy(
+        update={"state": replace(ctx.state, **skipped), "started_at_monotonic": time.monotonic() - (780 - seconds)}
+    )
+
+
+def _deferred_check(
+    check_id: str, template, passed: bool = True, updates: dict | None = None, state: dict | None = None, order=None
+):
+    """A stand-in for a check's run(self, ctx) -> CheckResult, patched in with autospec so the real signature holds.
+    A failure is passed=False with no updates of its own, as VerifyX's NO_TASK_TIME; `state` lands in the state it
+    was given, as VerifyX's own update does."""
 
     async def run(self, ctx):
         run.contexts.append(ctx)
-        changes = {**(updates or {}), **({"state": replace(ctx.state, specs=specs)} if specs is not None else {})}
+        if order is not None:
+            order.append(check_id)
+        changes = {**(updates or {}), **({"state": replace(ctx.state, **state)} if state else {})}
         return CheckResult(passed=passed, event=render_message(template, ctx=ctx, check_id=check_id), updates=changes)
 
     run.contexts = []
     return run
+
+
+@contextmanager
+def deferred_proofs(verifyx, allcards):
+    with (
+        patch.object(VerifyXCheck, "run", autospec=True, side_effect=verifyx),
+        patch.object(CapabilityCheck, "run", autospec=True, side_effect=allcards),
+    ):
+        yield
+
+
+def _teardown_that_ends_on(gate: asyncio.Event, order: list, removed: bool = True):
+    """The probe's background teardown, finishing only when `gate` is set."""
+
+    async def teardown(ctx, outcome):
+        await gate.wait()
+        order.append("container removed")
+        return removed
+
+    return teardown
 
 
 @pytest.mark.asyncio
@@ -817,14 +850,9 @@ async def test_the_deferred_verifyx_and_all_cards_run_after_the_probe_and_the_cy
             )
         }
     )
-    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS, specs={"v": 1})
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS, state={"specs": {"v": 1}})
     allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK, updates={"job_score": 1.0})
-    with (
-        probe_settings(),
-        renter_path(),
-        patch.object(VerifyXCheck, "run", verifyx),
-        patch.object(CapabilityCheck, "run", allcards),
-    ):
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is True
     reasons = [event.reason_code for event in [*result.extra_events, result.event]]
@@ -845,22 +873,123 @@ async def test_a_deferred_verifyx_that_fails_after_the_probe_is_the_cycles_verdi
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
     ctx = ctx.model_copy(update={"state": replace(ctx.state, verifyx_skipped_for_standing_probe_failure=True)})
-    verifyx = _deferred_check(
-        "gpu.validate.verifyx", VerifyXMessages.NO_TASK_TIME, passed=False, updates={"score": 0.0}
-    )
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.NO_TASK_TIME, passed=False)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == VerifyXMessages.NO_TASK_TIME.reason
+    assert [event.reason_code for event in result.extra_events] == [Msg.PROBE_OK.reason]
+    assert not result.updates and allcards.contexts == []  # the all-cards run was not owed
+    # the failure is VerifyX's, not the probe's: the probe's failure is cleared, its interval stamp is not written
+    assert redis.standing_failure() is None and not redis.stamped()
+
+
+@pytest.mark.asyncio
+async def test_the_deferred_verifyx_starts_only_after_a_late_teardown_removes_the_probe_container():
+    """coord c2423: the probe's teardown runs in the background after the verdict; VerifyX on the same GPUs waits for
+    the container's removal (no sleep), and that wait is task time like any other."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(ctx, 600, verifyx_skipped_for_standing_probe_failure=True)
+    gate, order = asyncio.Event(), []
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS, order=order)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    asyncio.get_running_loop().call_later(0.2, gate.set)
+    with (
+        probe_settings(),
+        renter_path(),
+        deferred_proofs(verifyx, allcards),
+        patch.object(module, "_teardown_passed_probe", _teardown_that_ends_on(gate, order)),
+    ):
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True
+    assert order == ["container removed", "gpu.validate.verifyx"]
+    assert module._TEARDOWN_OF_EXECUTOR == {}
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_past_the_time_beyond_verifyx_keeps_todays_cycle_without_verifyx():
+    """The wait spends only the time beyond VerifyX's 300 s; a container still up then means no deferred proof."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(ctx, 300.5, verifyx_skipped_for_standing_probe_failure=True)
+    gate, order = asyncio.Event(), []
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS, order=order)
     allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
     with (
         probe_settings(),
         renter_path(),
-        patch.object(VerifyXCheck, "run", verifyx),
-        patch.object(CapabilityCheck, "run", allcards),
+        deferred_proofs(verifyx, allcards),
+        patch.object(module, "_teardown_passed_probe", _teardown_that_ends_on(gate, order)),
+    ):
+        started = time.monotonic()
+        result = await RentalProbeCheck().run(ctx)
+        waited = time.monotonic() - started
+        gate.set()
+        await teardowns_after_verdict()
+    assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
+    assert verifyx.contexts == [] and waited < 5
+    assert order == ["container removed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [False, None])
+async def test_a_teardown_that_did_not_remove_the_container_keeps_todays_cycle_without_verifyx(removed):
+    """False: the teardown step failed (the pass stamp is cleared); None: no teardown was started for the node."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(ctx, 600, verifyx_skipped_for_standing_probe_failure=True)
+    gate, order = asyncio.Event(), []
+    gate.set()
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    teardown = (
+        patch.object(module, "_teardown_passed_probe", _teardown_that_ends_on(gate, order, removed=False))
+        if removed is False
+        else patch.object(module, "_teardown_after_verdict", lambda ctx, outcome: None)
+    )
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards), teardown:
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
+    assert verifyx.contexts == []
+
+
+@pytest.mark.asyncio
+async def test_a_probe_that_did_not_run_defers_nothing():
+    """A skipped or inconclusive probe also returns passed=True, without the idle-check mark: no deferred proof runs."""
+    ctx, docker, _ = make_probe_context(redis=FakeRedis(failed_step=STEP_GPU_COUNT))
+    ctx = _with_seconds_left(ctx, 600, verifyx_skipped_for_standing_probe_failure=True)
+    skipped = CheckResult(
+        passed=True, event=render_message(Msg.PROBE_OK, ctx=ctx, check_id=RentalProbeCheck.check_id), updates={}
+    )
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with (
+        deferred_proofs(verifyx, allcards),
+        patch.object(RentalProbeCheck, "_probe_and_judge", AsyncMock(return_value=skipped)),
     ):
         result = await RentalProbeCheck().run(ctx)
-    assert result.passed is False and result.event.reason_code == VerifyXMessages.NO_TASK_TIME.reason
-    assert [event.reason_code for event in result.extra_events] == [Msg.PROBE_OK.reason]
-    assert result.updates == {"score": 0.0} and allcards.contexts == []  # the all-cards run was not owed
-    # the failure is VerifyX's, not the probe's: the probe's failure is cleared, its interval stamp is not written
-    assert redis.standing_failure() is None and not redis.stamped()
+    assert result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason and verifyx.contexts == []
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_proof_that_skips_again_keeps_todays_cycle_without_a_verdict():
+    """VerifyX skipped again (its proof write failed, so the standing failure still reads): nothing is stamped."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(
+        ctx, 600, verifyx_skipped_for_standing_probe_failure=True, allcards_skipped_for_standing_probe_failure=True
+    )
+    verifyx = _deferred_check(
+        "gpu.validate.verifyx",
+        VerifyXMessages.VERIFY_SUCCESS,
+        state={"allcards_skipped_for_standing_probe_failure": True},
+    )
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
+    assert allcards.contexts == [] and not redis.stamped()
 
 
 @pytest.mark.asyncio
