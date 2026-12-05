@@ -2152,6 +2152,25 @@
       "title": "EstimateResponse",
       "type": "object"
     },
+    "ExecutorConfig": {
+      "description": "How the backend says one node is to be paid.",
+      "properties": {
+        "tier": {
+          "enum": [
+            "secure",
+            "flex",
+            "spot"
+          ],
+          "title": "Tier",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tier"
+      ],
+      "title": "ExecutorConfig",
+      "type": "object"
+    },
     "ExecutorHealthCheckResponse": {
       "properties": {
         "details": {
@@ -5407,6 +5426,14 @@
           },
           "default": {},
           "title": "Default Job Owner By Executor",
+          "type": "object"
+        },
+        "executor_configs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ExecutorConfig"
+          },
+          "default": {},
+          "title": "Executor Configs",
           "type": "object"
         },
         "executor_owner_hotkeys": {
