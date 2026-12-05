@@ -14,7 +14,7 @@ from core.validator import settle_cycle_results, specs_to_publish
 from incentive import rental_price
 from incentive.default import DefaultIncentive
 from incentive.rental_price import score_added_result
-from protocol.vc_protocol.compute_requests import FillerInfo
+from protocol.vc_protocol.compute_requests import ExecutorConfig, FillerInfo, FillerRevenueByGpuConfig
 from services import executor_rollout
 from services.executor_rollout import (
     MAX_RENTAL_CHANGE_WITHHELD_CYCLES,
@@ -202,6 +202,31 @@ async def test_a_lium_filler_started_on_a_spot_node_is_on_the_credited_row():
 
     assert (credited.is_spot, credited.is_on_spot_pay_list, credited.has_lium_filler) == (True, True, True)
     assert credited.default_job_owner == "lium"
+
+
+@pytest.mark.asyncio
+async def test_the_credited_row_of_a_flex_node_reads_the_filler_average_at_both_sample_sizes():
+    service = _redis_service()
+    passed = _idle_pass()
+    passed.gpu_model = "NVIDIA H100 80GB HBM3"
+    await _previous_cycle(service, passed)
+    start, end = _filler_started()
+    start.spot_executor_ids = end.spot_executor_ids = end.provider_spot_executor_ids = [NODE]
+    end.executor_configs = {NODE: ExecutorConfig(tier="flex")}
+    # enough filler GPU-hours for the Spot sample only
+    end.filler_revenue_by_gpu_config = [
+        FillerRevenueByGpuConfig(
+            base_model="H100",
+            gpu_count=passed.gpu_count,
+            usd_per_gpu_hour=2.5,
+            gpu_hours=settings.FILLER_REVENUE_MIN_GPU_HOURS,
+        )
+    ]
+
+    [credited] = await _carry([_fail(GPU_USAGE)], start, end, service)
+
+    averages = (credited.filler_revenue_per_gpu_hour, credited.filler_revenue_per_gpu_hour_at_spot_sample)
+    assert (credited.is_flex, averages) == (True, (None, 2.5))
 
 
 @pytest.mark.asyncio

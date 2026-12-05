@@ -756,16 +756,17 @@ class MinerLogLine(BaseModel):
     # ── Calculation reports: the per-cycle lines every scored node gets ───────
 
     @staticmethod
-    def mining_score_calculated(result: JobResult, spot_rental_factor: float = 1.0) -> MinerLogLine:
+    def mining_score_calculated(result: JobResult, rental_tier_factor: float = 1.0) -> MinerLogLine:
         formula: str = (
             "score * gpu_portion * gpu_count / total_gpu_count * sysbox_multiplier * uptime_multiplier "
             "* driver_multiplier"
         )
-        spot_fields: dict[str, Any] = {}
-        if spot_rental_factor != 1.0:
-            # Only a rented spot node carries the factor, so every other line reads as before.
-            formula += " * spot_rental_factor"
-            spot_fields = {"spot_rental_factor": spot_rental_factor}
+        tier_fields: dict[str, Any] = {}
+        if rental_tier_factor != 1.0:
+            # Only a rented FLEX or spot node carries the factor, so every other line reads as before.
+            factor_name: str = "flex_rental_factor" if result.is_flex else "spot_rental_factor"
+            formula += f" * {factor_name}"
+            tier_fields = {factor_name: rental_tier_factor}
         return MinerLogLine(
             message=f"Mining score is calculated successfully. Formula: {formula}",
             fields={
@@ -780,7 +781,7 @@ class MinerLogLine(BaseModel):
                 "gpu_portion": result.gpu_portion,
                 "total_gpu_count": result.total_gpu_count,
                 "rental_created": result.rental_created_at,
-                **spot_fields,
+                **tier_fields,
             },
         )
 
@@ -833,6 +834,44 @@ class MinerLogLine(BaseModel):
                 "burn_share": result.burn_share,
                 "incentive": result.incentive,
                 "total_rental_cost": result.total_rental_cost,
+                **(
+                    {}
+                    if result.flex_midpoint_weight is None
+                    else {
+                        "flex_midpoint_weight": result.flex_midpoint_weight,
+                        "flex_secure_half_rate": result.flex_secure_half_rate,
+                        "flex_spot_half_rate": result.flex_spot_half_rate,
+                    }
+                ),
+            },
+        )
+
+    @staticmethod
+    def flex_pay_above_bucket_rate_calculated(
+        result: JobResult, incentive_above_bucket_rate: float, paid_fraction: float
+    ) -> MinerLogLine:
+        # report line, not a zero reason
+        return MinerLogLine(
+            message=(
+                "Unrented incentive: a FLEX executor is paid flex_secure_half_rate + flex_spot_half_rate per GPU. "
+                "The part above effective_rate in the line above is paid on top of it. Formula: unbucketed_share * "
+                "gpu_count * (floor_top_up_rate + flex_spot_half_rate) / unbucketed_rental_cost (paid_fraction < 1: "
+                "the pool had room for only that part of spot pay and floor top-ups)."
+            ),
+            fields={
+                "executor_id": str(result.executor_info.uuid),
+                "gpu_model": result.gpu_model,
+                "gpu_count": result.gpu_count,
+                "event": "flex_pay_above_bucket_rate_calculated",
+                "effective_rate": result.effective_rate,
+                "flex_secure_half_rate": result.flex_secure_half_rate,
+                "flex_spot_half_rate": result.flex_spot_half_rate,
+                "floor_top_up_rate": result.floor_top_up_rate,
+                "unbucketed_share": result.unbucketed_share,
+                "unbucketed_rental_cost": result.unbucketed_rental_cost,
+                "paid_fraction": paid_fraction,
+                "incentive_above_bucket_rate": incentive_above_bucket_rate,
+                "incentive": result.incentive,
             },
         )
 

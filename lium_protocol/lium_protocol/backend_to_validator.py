@@ -86,6 +86,9 @@ class ExternalVolumeInfo(pydantic.BaseModel):
     iam_user_access_key: str = pydantic.Field(repr=False)
     iam_user_secret_key: str = pydantic.Field(repr=False)
     session_token: str | None = pydantic.Field(default=None, repr=False)
+    # an S3-compatible store other than AWS (DAH-7653); absent means AWS S3, as before
+    endpoint: str | None = None
+    region: str | None = None
 
 
 class BootstrapRestoreSpec(pydantic.BaseModel):
