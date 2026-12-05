@@ -41,6 +41,11 @@ SwapTotal:        8000 kB
 SwapFree:         6000 kB
 Shmem:            4000 kB
 Mapped:           9000 kB
+AnonPages:       20000 kB
+KernelStack:       300 kB
+PageTables:        700 kB
+KReclaimable:     3000 kB
+SUnreclaim:       1500 kB
 HugePages_Total:     16
 HugePages_Free:      10
 Hugepagesize:     2048 kB
@@ -65,6 +70,7 @@ def _host(tmp_path: Path, *, pod_cgroup: bool = True) -> dict:
         (d / "memory.stat").write_text(
             f"anon {(current - file_) * 1024}\nfile {file_ * 1024}\nshmem {shmem * 1024}\nfile_mapped {mapped * 1024}\n"
             "hugetlb 0\n"  # hugetlb accounting on: the pool the fixture reserves is the host's
+            "slab_reclaimable 512000\n"  # 500 kB each
         )
         (d / "hugetlb.2MB.current").write_text("0\n")
     return {
@@ -72,6 +78,7 @@ def _host(tmp_path: Path, *, pod_cgroup: bool = True) -> dict:
         "meminfo_path": str(tmp_path / "meminfo"),
         "vmstat_path": str(tmp_path / "vmstat"),
         "stat_path": str(tmp_path / "stat"),
+        "arcstats_path": str(tmp_path / "no-zfs"),
     }
 
 
@@ -419,10 +426,12 @@ def test_a_kernel_oom_warning_is_not_a_kill() -> None:
         "4,11,9000000,-;Out of memory and no killable processes...",
         "6,12,9500000,-;app: Out of memory: Killed process in a log line",
     ]
-    assert NS["last_oom_from_kmsg"](records, 1700000000) == ("memcg", 1700000007.0)
+    assert NS["last_oom_from_kmsg"](records, 1700000000) == ("memcg", 1700000007.0, None, None)
     assert NS["last_oom_from_kmsg"](["3,1,2000000,-;Out of memory (oom_kill_allocating_task): Killed process 5 (x)"], 10) == (
         "global",
         12.0,
+        None,
+        None,
     )
 
 
@@ -432,7 +441,7 @@ def test_a_user_written_oom_lookalike_is_not_a_kill() -> None:
         "3,10,7000000,-;Memory cgroup out of memory: Killed process 200 (python)",
         "14,11,9000000,-;Out of memory: Killed process 1 (fake)",
     ]
-    assert NS["last_oom_from_kmsg"](records, 1700000000) == ("memcg", 1700000007.0)
+    assert NS["last_oom_from_kmsg"](records, 1700000000) == ("memcg", 1700000007.0, None, None)
 
 
 def test_the_obfuscated_scrape_reads_host_memory(tmp_path: Path) -> None:
@@ -460,7 +469,8 @@ def test_the_obfuscated_scrape_reads_host_memory(tmp_path: Path) -> None:
     kmsg = ["3,11,7000000,-;Memory cgroup out of memory: Killed process 99 (train)"]
 
     facts = function(
-        workloads, paths["host_root"], paths["meminfo_path"], paths["vmstat_path"], paths["stat_path"], lambda: kmsg
+        workloads, paths["host_root"], paths["meminfo_path"], paths["vmstat_path"], paths["stat_path"], lambda: kmsg,
+        paths["arcstats_path"],
     )
 
     assert facts["hm_errors"] == {}
@@ -476,7 +486,7 @@ def test_host_memory_keys_are_wired_through_both_obfuscation_tables() -> None:
     all_keys = dict_literal_keys(service, "all_keys")
     used = {k for k in original_keys if k.startswith(("hm_", "data_host_memory"))}
 
-    assert len(used) == 20
+    assert len(used) == 30
     for key in used:
         assert f'"{key}"' in scrape
         assert key in all_keys
@@ -508,3 +518,81 @@ def test_a_pods_swap_cache_counts_as_used_on_both_sides(
     facts = NS["get_host_memory"](list_workloads=workloads, read_kmsg=lambda: [], **paths)
     assert facts["hm_outside_workloads_no_cache_kb"] == expected_no_cache_kb
     assert "hm_outside_workloads_no_cache_kb" not in facts["hm_errors"]
+
+
+# DAH-7623
+
+
+def test_the_kernel_memory_split_is_reported(tmp_path: Path) -> None:
+    facts = NS["get_host_memory"](list_workloads=workloads, read_kmsg=lambda: [], **_host(tmp_path))
+
+    assert (facts["hm_kreclaimable_kb"], facts["hm_sunreclaim_kb"]) == (3000, 1500)
+    assert (facts["hm_anon_pages_kb"], facts["hm_page_tables_kb"], facts["hm_kernel_stack_kb"]) == (20000, 700, 300)
+    assert facts["hm_zfs_arc_kb"] is None  # no ZFS on the host
+    assert "hm_zfs_arc_kb" not in facts["hm_errors"]
+
+
+def test_a_large_reclaimable_slab_is_not_counted_as_unreclaimable(tmp_path: Path) -> None:
+    paths = _host(tmp_path)
+    facts = NS["get_host_memory"](list_workloads=workloads, read_kmsg=lambda: [], **paths)
+    # no-cache 14000 - (host KReclaimable 3000 - the workloads' own 2 x 500)
+    assert facts["hm_outside_workloads_unreclaimable_kb"] == 12000
+
+    Path(paths["meminfo_path"]).write_text(MEMINFO.replace("KReclaimable:     3000 kB", "KReclaimable:    11000 kB"))
+    facts = NS["get_host_memory"](list_workloads=workloads, read_kmsg=lambda: [], **paths)
+    # the old figure keeps the slab; the new one is lower by exactly the 8000 kB more of it
+    assert facts["hm_outside_workloads_no_cache_kb"] == 14000
+    assert facts["hm_outside_workloads_unreclaimable_kb"] == 4000
+
+
+def test_the_zfs_arc_is_not_counted_as_unreclaimable(tmp_path: Path) -> None:
+    paths = _host(tmp_path)
+    Path(paths["arcstats_path"]).write_text("13 1 0x01 96 26112 1 2\nname type data\nhits 4 100\nsize 4 2048000\nc 4 9\n")
+    facts = NS["get_host_memory"](list_workloads=workloads, read_kmsg=lambda: [], **paths)
+
+    assert facts["hm_zfs_arc_kb"] == 2000
+    assert facts["hm_outside_workloads_unreclaimable_kb"] == 12000 - 2000
+
+
+def test_a_cgroup_v1_workload_leaves_the_unreclaimable_figure_unknown(tmp_path: Path) -> None:
+    paths = _host(tmp_path)
+    stat = Path(paths["host_root"]) / f"sys/fs/cgroup/docker/{FILLER}" / "memory.stat"
+    stat.write_text("\n".join(l for l in stat.read_text().splitlines() if not l.startswith("slab_reclaimable")) + "\n")
+    facts = NS["get_host_memory"](list_workloads=workloads, read_kmsg=lambda: [], **paths)
+
+    assert facts["hm_outside_workloads_no_cache_kb"] == 14000
+    assert facts["hm_outside_workloads_unreclaimable_kb"] is None
+    assert "cgroup v1" in facts["hm_errors"]["hm_outside_workloads_unreclaimable_kb"]
+
+
+def test_the_newest_oom_kill_carries_its_constraint_and_victim_cgroup(tmp_path: Path) -> None:
+    kmsg = [
+        "6,9,4000000,-;oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,1,global_oom,"
+        "task_memcg=/user.slice,task=sshd,pid=7,uid=0",
+        "3,10,5000000,-;Out of memory: Killed process 7 (sshd)",
+        "6,11,6000000,-;oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,"
+        f"oom_memcg=/system.slice/docker-{POD}.scope,task_memcg=/system.slice/docker-{POD}.scope,task=train,pid=99,uid=0",
+        "3,12,7000000,-;Memory cgroup out of memory: Killed process 99 (train)",
+    ]
+    paths = _host(tmp_path)
+    facts = NS["get_host_memory"](list_workloads=workloads, read_kmsg=lambda: kmsg, **paths)
+
+    assert facts["hm_last_oom_kind"] == "memcg"
+    assert facts["hm_last_oom_constraint"] == "memcg"
+    assert facts["hm_last_oom_victim_cgroup"] == f"/system.slice/docker-{POD}.scope"
+    assert facts["hm_last_oom_victim_in_workload"] is True
+
+    facts = NS["get_host_memory"](list_workloads=workloads, read_kmsg=lambda: kmsg[:2], **paths)
+    assert (facts["hm_last_oom_kind"], facts["hm_last_oom_constraint"]) == ("global", "none")
+    assert facts["hm_last_oom_victim_cgroup"] == "/user.slice"
+    assert facts["hm_last_oom_victim_in_workload"] is False
+
+
+def test_a_kill_without_its_oom_kill_record_has_no_victim_detail() -> None:
+    records = [
+        "6,9,4000000,-;oom-kill:constraint=CONSTRAINT_MEMCG,task_memcg=/a,task=x,pid=1,uid=0",
+        "3,10,5000000,-;Out of memory: Killed process 1 (x)",
+        "3,11,6000000,-;Out of memory: Killed process 2 (y)",
+    ]
+    # the first kill's record is not carried to the next kill
+    assert NS["last_oom_from_kmsg"](records, 0) == ("global", 6.0, None, None)

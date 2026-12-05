@@ -778,13 +778,23 @@ def parse_memory_stat_kb(text):
 
 
 def last_oom_from_kmsg(records, boot_epoch):
-    # ("global" | "memcg", epoch seconds) of the newest OOM kill in /dev/kmsg records ("pri,seq,usec,flags;msg"), or None
+    # ("global" | "memcg", epoch seconds, constraint, victim cgroup) of the newest OOM kill in /dev/kmsg records
+    # ("pri,seq,usec,flags;msg"), or None. The kernel writes an "oom-kill:constraint=...,task_memcg=...,task=..." record
+    # right before each kill; a kill without one has None for both.
     last = None
+    detail = (None, None)
     for record in records:
         header, _, message = record.partition(";")
         fields = header.split(",")
         # facility 0 (kernel) only: a user process can write a look-alike text to /dev/kmsg
         if not fields[0].isdigit() or int(fields[0]) >> 3 != 0:
+            continue
+        if message.startswith("oom-kill:"):
+            # CONSTRAINT_NONE | _CPUSET | _MEMORY_POLICY | _MEMCG -> "none" | "cpuset" | "memory_policy" | "memcg"
+            constraint = message.partition("constraint=")[2].partition(",")[0].replace("CONSTRAINT_", "", 1).lower()
+            # nodemask and mems_allowed may hold commas, so the cgroup path is cut at the field after it
+            victim_cgroup = message.partition(",task_memcg=")[2].partition(",task=")[0]
+            detail = (constraint or None, victim_cgroup or None)
             continue
         # only the kernel's victim records count: its warnings ("Out of memory and no killable processes...") are no kill
         if message.startswith("Memory cgroup out of memory: Killed process "):
@@ -794,7 +804,8 @@ def last_oom_from_kmsg(records, boot_epoch):
         else:
             continue
         if len(fields) >= 3 and fields[2].isdigit():
-            last = (kind, round(boot_epoch + int(fields[2]) / 1e6, 3))
+            last = (kind, round(boot_epoch + int(fields[2]) / 1e6, 3)) + detail
+        detail = (None, None)
     return last
 
 
@@ -869,7 +880,8 @@ def list_workload_container_ids(deadline):
 
 
 def get_host_memory(list_workloads=list_workload_container_ids, host_root=HOST_MEMORY_ROOT, meminfo_path="/proc/meminfo",
-                    vmstat_path="/proc/vmstat", stat_path="/proc/stat", read_kmsg=read_kmsg_records):
+                    vmstat_path="/proc/vmstat", stat_path="/proc/stat", read_kmsg=read_kmsg_records,
+                    arcstats_path="/proc/spl/kstat/zfs/arcstats"):
     errors = {}
     facts = {"hm_errors": errors}
     # the workloads are listed right before and after the memory reads; a change between them (a container started,
@@ -893,12 +905,28 @@ def get_host_memory(list_workloads=list_workload_container_ids, host_root=HOST_M
     facts["hm_hugepages_free"] = mem.get("HugePages_Free")
     facts["hm_hugepage_size_kb"] = mem.get("Hugepagesize")
     facts["hm_mapped_kb"] = mem.get("Mapped")
+    # kernel memory split (KReclaimable needs kernel 4.20+; an older kernel leaves it None)
+    facts["hm_kreclaimable_kb"] = mem.get("KReclaimable")
+    facts["hm_sunreclaim_kb"] = mem.get("SUnreclaim")
+    facts["hm_anon_pages_kb"] = mem.get("AnonPages")
+    facts["hm_page_tables_kb"] = mem.get("PageTables")
+    facts["hm_kernel_stack_kb"] = mem.get("KernelStack")
+    # the ZFS ARC is in neither Cached nor KReclaimable, yet the kernel gives it back under pressure; no ZFS = None
+    facts["hm_zfs_arc_kb"] = None
+    try:
+        with open(arcstats_path) as arcstats:
+            facts["hm_zfs_arc_kb"] = next(int(p[2]) // 1024 for p in (l.split() for l in arcstats) if len(p) == 3 and p[0] == "size")
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        errors["hm_zfs_arc_kb"] = repr(exc)
     for name, key in (("SwapTotal", "hm_swap_total_kb"), ("HugePages_Total", "hm_hugepages_total"), ("Mapped", "hm_mapped_kb")):
         if name not in mem:
             errors[key] = f"{name} not in /proc/meminfo"
 
     # the workload containers' cgroups: memory.current counts their anon, page cache and shmem
-    current = file_ = shmem = file_mapped = 0
+    current = file_ = shmem = file_mapped = slab_reclaimable = 0
+    slab_unknown = False
     hugetlb_unaccounted = False
     unread = []
     for container_id, _started_at in workloads or []:
@@ -917,6 +945,9 @@ def get_host_memory(list_workloads=list_workload_container_ids, host_root=HOST_M
         file_ += stat.get("total_cache", stat.get("file", 0))
         shmem += stat.get("total_shmem", stat.get("shmem", 0))
         file_mapped += stat.get("total_mapped_file", stat.get("file_mapped", 0))
+        # v2 only: a v1 memory.stat has no slab lines, so its share of the host's KReclaimable is unknown
+        slab_unknown = slab_unknown or "slab_reclaimable" not in stat
+        slab_reclaimable += stat.get("slab_reclaimable", 0)
     if workloads is not None:
         try:
             if list_workloads(deadline) != workloads:
@@ -958,6 +989,25 @@ def get_host_memory(list_workloads=list_workload_container_ids, host_root=HOST_M
                 facts[key] = None
                 errors[key] = "a huge page pool is reserved and a workload's hugetlb charge is not accounted"
 
+    # what the kernel cannot give back outside the workloads: the no-cache figure without the reclaimable kernel memory
+    # (the workloads' own reclaimable slab is in their memory.current, so only the host's share comes out) and the ARC
+    unreclaimable_key = "hm_outside_workloads_unreclaimable_kb"
+    facts[unreclaimable_key] = None
+    if facts.get("hm_outside_workloads_no_cache_kb") is None:
+        errors[unreclaimable_key] = errors.get("hm_outside_workloads_no_cache_kb", "the no-cache figure is unknown")
+    elif "KReclaimable" not in mem:
+        errors[unreclaimable_key] = "KReclaimable not in /proc/meminfo"
+    elif slab_unknown:
+        errors[unreclaimable_key] = "a workload cgroup reports no slab_reclaimable (cgroup v1)"
+    elif "hm_zfs_arc_kb" in errors:
+        errors[unreclaimable_key] = errors["hm_zfs_arc_kb"]
+    else:
+        value = facts["hm_outside_workloads_no_cache_kb"] - (mem["KReclaimable"] - slab_reclaimable) - (facts["hm_zfs_arc_kb"] or 0)
+        if value < 0:
+            errors[unreclaimable_key] = "a workload grew between the host and container reads (negative residual)"
+        else:
+            facts[unreclaimable_key] = value
+
     try:
         with open(vmstat_path) as vmstat:
             counters = dict(line.split()[:2] for line in vmstat if len(line.split()) >= 2)
@@ -967,16 +1017,30 @@ def get_host_memory(list_workloads=list_workload_container_ids, host_root=HOST_M
         errors["hm_oom_kills_since_boot"] = repr(exc)
 
     facts["hm_last_oom_kind"] = facts["hm_last_oom_at"] = None
+    facts["hm_last_oom_constraint"] = facts["hm_last_oom_victim_cgroup"] = facts["hm_last_oom_victim_in_workload"] = None
     try:
         with open(stat_path) as stat:
             boot_epoch = next(int(line.split()[1]) for line in stat if line.startswith("btime "))
         last = last_oom_from_kmsg(read_kmsg(), boot_epoch)
         if last:
-            facts["hm_last_oom_kind"], facts["hm_last_oom_at"] = last
+            (facts["hm_last_oom_kind"], facts["hm_last_oom_at"], facts["hm_last_oom_constraint"],
+             facts["hm_last_oom_victim_cgroup"]) = last
         elif facts["hm_oom_kills_since_boot"]:
             errors["hm_last_oom_at"] = "OOM kills since boot, none left in the kernel log"
     except Exception as exc:
         errors["hm_last_oom_at"] = repr(exc)
+    victim = facts["hm_last_oom_victim_cgroup"]
+    if victim is not None:
+        if workloads is None:
+            errors["hm_last_oom_victim_in_workload"] = errors.get("hm_workload_containers", "the workloads are unknown")
+        elif any(container_id in victim for container_id, _started_at in workloads):
+            facts["hm_last_oom_victim_in_workload"] = True
+        elif "docker" in victim:
+            # shortcut: only running workloads are listed, so a removed pod and a non-workload container look alike;
+            # name them apart if the data shows many of these
+            errors["hm_last_oom_victim_in_workload"] = "the victim's container is not a running workload now"
+        else:
+            facts["hm_last_oom_victim_in_workload"] = False
     return facts
 
 
