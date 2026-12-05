@@ -407,3 +407,29 @@ async def test_a_lost_session_before_the_rental_probe_keeps_the_stored_restricti
     # the same run with an empty list (any other early end) does get the hold
     held = await rental_probe.with_the_unproven_hold(node, [RentalProbeCheck()], [lost], [])
     assert [e["reason_code"] for e in held] == ["VERIFICATION_FAILED"]
+
+
+@pytest.mark.parametrize(
+    ("check_id", "reason"),
+    [("gpu.validate.verifyx", "VERIFYX_FAILED"), ("executor.validate.disk_space", "DISK_FREE_TOO_LOW")],
+)
+@pytest.mark.asyncio
+async def test_a_node_no_probe_has_proven_stays_held_after_a_fatal_failure_before_the_probe(
+    monkeypatch, check_id, reason
+) -> None:
+    # never passed, or its pass revoked (a full swap to cards of the same model): keeping the stored list would lift
+    # nothing on a node whose stored list is empty, so the hold is still sent
+    from services.task.checks import rental_probe
+    from services.task.checks.rental_probe import RentalProbeCheck
+
+    async def held(ctx):
+        return True
+
+    monkeypatch.setattr(rental_probe, "_held_unproven", held)
+    monkeypatch.setattr(rental_probe, "rental_of_this_node", lambda ctx: None)
+    service = _service(pipeline_run=(False, [_event(check_id, reason)], _ctx()))
+    service.pipeline_factory.build_checks.return_value = [RentalProbeCheck()]
+
+    result = await _create_task(service)
+
+    assert [e["what_we_saw"]["failed_reason"] for e in result.availability_errors] == ["RENTAL_PROBE_NOT_YET_PROVEN"]

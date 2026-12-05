@@ -360,6 +360,13 @@ class TaskService:
                 )
                 if session_lost:
                     result.session_lost_in_port_check = last_event.check_id == PortConnectivityCheck.check_id
+                else:
+                    # a run that ended before the rental probe still holds a node no probe has passed on. Decided
+                    # before an early stop keeps the stored list below, which would drop it; a lost session keeps
+                    # the stored list as is
+                    result.availability_errors = await with_the_unproven_hold(
+                        last_context, checks, events, result.availability_errors
+                    )
                 # every pipeline ends its hold re-reads (model mismatch, GPU-loss load test, NVLink) with this check
                 stopped_before_the_rereads = not ok and not any(
                     event.check_id == NvlinkFaultCheck.check_id for event in events
@@ -396,11 +403,6 @@ class TaskService:
                             *(error.model_dump(mode="json") for error in availability_errors([waiting])),
                         ]
                     result.availability_errors = result.availability_errors or None
-                # DAH-7229: a run that ended before the rental probe still holds a node no probe has passed on. After
-                # DAH-5718, so a lost session's None (keep what is stored) stays None
-                result.availability_errors = await with_the_unproven_hold(
-                    last_context, checks, events, result.availability_errors
-                )
                 # DAH-3405: the last event is the one that ended the run — the failed fatal check,
                 # the finalize event of a run that completed without a score, or the rented halt
                 # (success=True, score 0 when the image is OUTDATED).
