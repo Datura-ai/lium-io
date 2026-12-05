@@ -1,0 +1,86 @@
+"""DAH-7639: a rented pod whose disk limit Docker recorded but the host does not enforce.
+
+The validator creates every capped rental with ``--storage-opt size=<n>``; Docker keeps that size on the container
+(``HostConfig.StorageOpt``), so it survives a validator restart and an edit or reboot that recreates the container.
+Docker recording the size is not proof it applies: the containerd snapshotter accepts the flag and ignores it, and
+the pod's root is then the whole host disk. So this reads the root filesystem size the pod itself sees, with ``df``
+on ``/proc/<init pid>/root`` from the executor container (no exec into the pod), and compares it with the recorded
+size. A pod with no recorded size is not judged here (a node that cannot cap gets STORAGE_LIMIT_MISSING).
+
+Non-fatal and read-only: a pod whose root is more than twice its recorded size fails the check; the score is not
+changed and nothing touches the rental. Never fails on an inability to measure.
+"""
+
+from __future__ import annotations
+
+import shlex
+
+import asyncssh
+
+from ..messages import RentedPodStorageMessages as Msg
+from ..messages import render_message
+from ..pipeline import CheckResult, Context
+from .rented_pod_resources import running_rented_container_names
+
+READ_TIMEOUT_SECONDS = 30
+# name|recorded size|root KiB the pod sees; docker inspect exits 1 on a missing name but prints the others
+_READ_SCRIPT = (
+    "/usr/bin/docker inspect --format '{{{{.Name}}}}|{{{{.State.Pid}}}}|{{{{index .HostConfig.StorageOpt \"size\"}}}}' "
+    "{names} 2>/dev/null | while IFS='|' read -r n p s; do "
+    'k=; [ "${{p:-0}}" -gt 0 ] && k=$(df -kP "/proc/$p/root/" 2>/dev/null | awk \'NR==2{{print $2}}\'); '
+    'echo "$n|$s|$k"; done'
+)
+# the same margin as the executor's own probe: a size=1g container must see 2 GiB or less
+MAX_ROOT_TO_LIMIT_RATIO = 2
+
+
+def judge_line(line: str) -> dict | None:
+    """One pod's reading, or None when it cannot be judged (no recorded size, or no root size read)."""
+    from services.docker_service import (
+        _parse_volume_size_to_bytes,  # docker_service imports this package
+    )
+
+    name, _, rest = line.strip().partition("|")
+    size, _, root_kib = rest.partition("|")
+    limit_bytes = _parse_volume_size_to_bytes(size)
+    if not name or not limit_bytes or not root_kib.strip().isdigit():
+        return None
+    root_bytes = int(root_kib) * 1024
+    return {
+        "container": name.lstrip("/"),
+        "storage_opt_size": size,
+        "root_bytes": root_bytes,
+        "limit_applied": root_bytes <= MAX_ROOT_TO_LIMIT_RATIO * limit_bytes,
+    }
+
+
+class RentedPodStorageCheck:
+    """Fail (non-fatally) when a running rented pod sees a root filesystem far larger than its recorded limit."""
+
+    check_id = "storage.validate.rented_pod_limit_applied"
+    replays_after_session_drop = True
+    fatal = False
+
+    async def run(self, ctx: Context) -> CheckResult:
+        names = running_rented_container_names(ctx)
+        if not names:
+            return CheckResult(passed=True, event=render_message(Msg.NOT_RENTED, ctx=ctx, check_id=self.check_id))
+        try:
+            res = await ctx.ssh.run(
+                _READ_SCRIPT.format(names=" ".join(shlex.quote(n) for n in names)), timeout=READ_TIMEOUT_SECONDS
+            )
+        except (asyncssh.Error, OSError) as exc:
+            return self._unknown(ctx, {"reason": "ssh transport error", "error": repr(exc)})
+        pods = [p for line in (getattr(res, "stdout", "") or "").splitlines() if (p := judge_line(line))]
+        if not pods:
+            return self._unknown(ctx, {"reason": "no rented pod with a recorded limit readable", "pods": names})
+        what = {"executor_uuid": ctx.executor.uuid, "pods": pods}
+        if any(not p["limit_applied"] for p in pods):
+            return CheckResult(
+                passed=False, event=render_message(Msg.NOT_APPLIED, ctx=ctx, check_id=self.check_id, what=what)
+            )
+        return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
+
+    def _unknown(self, ctx: Context, details: dict) -> CheckResult:
+        what = {"executor_uuid": ctx.executor.uuid, **details}
+        return CheckResult(passed=True, event=render_message(Msg.UNKNOWN, ctx=ctx, check_id=self.check_id, what=what))

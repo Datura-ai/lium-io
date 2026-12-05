@@ -1824,18 +1824,27 @@ vloopback_mount_test() {
     return "$rc"
 }
 
+# a size=1g container must see a root of at most this many KiB, the same proof as the executor's storage probe
+STORAGE_PROBE_MAX_ROOT_KIB=$((2 * 1024 * 1024))
+
 vloopback_storage_opt_unsupported() {
-    # the scrape's CHECK_STORAGE_LIMIT_ABILITY without the GPU: a node whose Docker refuses --storage-opt is rented
-    # without a disk limit, so no rental there ever gets a vloopback volume. Only Docker's own refusal counts: a
-    # timeout or any other error leaves the plugin repair and mount test to run.
-    local out
-    out=$(timeout "$VLOOPBACK_CLEANUP_TIMEOUT" docker run --rm --storage-opt size=1g "$VERIFY_IMAGE" true 2>&1) && return 1
+    # the executor's storage probe without the GPU: a node whose Docker refuses --storage-opt, or accepts it and does
+    # not apply it (the containerd snapshotter ignores it, so the container sees the whole host disk), is rented
+    # without a disk limit, so no rental there ever gets a vloopback volume. A timeout or any other error leaves the
+    # plugin repair and mount test to run.
+    local out kib
+    if out=$(timeout "$VLOOPBACK_CLEANUP_TIMEOUT" docker run --rm --storage-opt size=1g "$VERIFY_IMAGE" df -kP / 2>&1); then
+        kib=$(echo "$out" | awk 'NF { last = $2 } END { print last }')
+        case "$kib" in ''|*[!0-9]*) return 0 ;; esac   # no size read: not proven
+        [ "$kib" -gt "$STORAGE_PROBE_MAX_ROOT_KIB" ]
+        return
+    fi
     echo "$out" | grep -qi -e 'storage-opt' -e 'storage opt'
 }
 
-VLOOPBACK_NOT_USED="Docker here does not accept --storage-opt, so rentals run without a disk limit and never use the plugin."
+VLOOPBACK_NOT_USED="Docker here does not apply --storage-opt, so rentals run without a disk limit and never use the plugin."
 # a renter filling an uncapped disk fills the Docker data-root and takes the host down; validators score such a node 0
-STORAGE_LIMIT_MISSING="Docker here cannot limit a container's disk (needs overlay2 on xfs mounted with pquota); one renter can fill it and take the node down, and validators will reject such nodes (not released yet)."
+STORAGE_LIMIT_MISSING="Docker here cannot limit a container's disk (needs overlay2 on xfs mounted with pquota, not the containerd image store; a size=1g container must see a root of about 1 GiB in df -kP /); one renter can fill it and take the node down, and validators will reject such nodes (not released yet)."
 STORAGE_LIMIT_FIX="sudo lium gpu-splitting setup --device <spare disk>   # guide: https://docs.lium.io/providers/nodes/docker-storage"
 
 check_vloopback() {
