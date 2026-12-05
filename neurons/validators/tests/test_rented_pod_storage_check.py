@@ -44,16 +44,33 @@ def _ctx(context_factory, ssh, status="RUNNING"):
 @pytest.mark.asyncio
 async def test_a_pod_whose_root_is_the_host_disk_fails_non_fatally(context_factory):
     # 42g recorded, the pod sees the 247 GiB host disk: the size was taken and not applied
-    seen = []
-    result = await RentedPodStorageCheck().run(_ctx(context_factory, _ssh("/pod_1|42g|258932720\n", seen=seen)))
+    result = await RentedPodStorageCheck().run(
+        _ctx(context_factory, _ssh("/pod_1|42g|258932720\n"))
+    )
     assert result.passed is False and RentedPodStorageCheck.fatal is False
     assert result.event.reason_code == Msg.NOT_APPLIED.reason
     assert result.event.what_we_saw["pods"] == [
-        {"container": "pod_1", "storage_opt_size": "42g", "root_bytes": 258932720 * 1024, "limit_applied": False}
+        {
+            "container": "pod_1",
+            "storage_opt_size": "42g",
+            "root_bytes": 258932720 * 1024,
+            "limit_applied": False,
+        }
     ]
     assert not result.updates
-    # read from the executor container through the pod's init PID, never an exec into the pod
-    assert "df -kP \"/proc/$p/root/\"" in seen[0] and "docker exec" not in seen[0] and " pod_1 2>" in seen[0]
+
+
+@pytest.mark.asyncio
+async def test_the_root_size_is_read_from_the_executor_container(context_factory):
+    seen = []
+    await RentedPodStorageCheck().run(
+        _ctx(context_factory, _ssh("/pod_1|42g|44040192\n", seen=seen))
+    )
+    assert (
+        'df -kP "/proc/$p/root/"' in seen[0]
+        and "docker exec" not in seen[0]
+        and " pod_1 2>" in seen[0]
+    )
 
 
 @pytest.mark.asyncio
@@ -72,7 +89,9 @@ async def test_a_pod_that_sees_its_limit_passes(context_factory, line):
         _ssh(raise_exc=asyncssh.Error(1, "boom")),
         _ssh(raise_exc=OSError("down")),
         _ssh(""),
-        _ssh("/pod_1||258932720\n"),  # no recorded size: not judged here (STORAGE_LIMIT_MISSING covers the node)
+        _ssh(
+            "/pod_1||258932720\n"
+        ),  # no recorded size: not judged here (STORAGE_LIMIT_MISSING covers the node)
         _ssh("/pod_1|42g|\n"),  # no root size read
     ],
 )
@@ -85,12 +104,19 @@ async def test_inability_to_measure_passes(context_factory, ssh):
 @pytest.mark.asyncio
 async def test_no_running_rental_reads_nothing(context_factory):
     seen = []
-    result = await RentedPodStorageCheck().run(_ctx(context_factory, _ssh(seen=seen), status="REBOOT_PENDING"))
+    result = await RentedPodStorageCheck().run(
+        _ctx(context_factory, _ssh(seen=seen), status="REBOOT_PENDING")
+    )
     assert result.passed is True and result.event.reason_code == Msg.NOT_RENTED.reason
     assert seen == []
 
 
-@pytest.mark.parametrize("template", [StorageLimitMessages.MISSING, StorageLimitMessages.REQUIRED, Msg.NOT_APPLIED])
+@pytest.mark.parametrize(
+    "template", [StorageLimitMessages.MISSING, StorageLimitMessages.REQUIRED, Msg.NOT_APPLIED]
+)
 def test_the_storage_limit_remediation_checks_the_root_size_the_container_sees(template):
-    assert "--storage-opt size=1g daturaai/compute-subnet-executor:latest df -kP /" in template.remediation
+    assert (
+        "--storage-opt size=1g daturaai/compute-subnet-executor:latest df -kP /"
+        in template.remediation
+    )
     assert "nvidia-smi" not in template.remediation
