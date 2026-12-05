@@ -369,8 +369,28 @@ class TenantEnforcementCheck:
                 # so the cycle reports the node unreachable instead of being dropped without a result
                 async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
                     pod_read = await _check_pod_running_and_read_authorized_keys(
-                        ctx.ssh, pod_container_name, ctx.default_extra
+                        ctx.ssh, pod_container_name, ctx.default_extra, pod.container_id
                     )
+                    if pod_read.running and not _is_the_created_container(pod.container_id, pod_read.container_id):
+                        identity = await _current_pod_identity(ctx, pod_id, pod_read.container_id)
+                        if identity == "replaced":
+                            outcome = await self._replaced_outcome(
+                                ctx, pod_container_name, pod_id, pod.container_id, pod_read.container_id, extra
+                            )
+                            state_by_pod_id[pod_id] = outcome.container_state
+                            return with_pod_states(outcome.failure)
+                        live_id = pod_read.container_id
+                        if identity == "created":
+                            # made by a reboot or edit since the cycle's snapshot: read again as that container
+                            pod_read = await _check_pod_running_and_read_authorized_keys(
+                                ctx.ssh, pod_container_name, ctx.default_extra, live_id
+                            )
+                        if identity != "created" or (pod_read.running and pod_read.container_id != live_id):
+                            # no current answer, an operation under the pod, or its rental ended: judged next cycle
+                            state_by_pod_id[pod_id] = ContainerState.UNKNOWN
+                            extra.setdefault("pods_identity_deferred", []).append(pod_id)
+                            ssh_pub_keys = []
+                            continue
                 pod_running, ssh_pub_keys = pod_read.running, pod_read.authorized_keys
                 if pod_read.restarting:
                     restarting_pod_ids.add(pod_id)
@@ -384,11 +404,6 @@ class TenantEnforcementCheck:
                         transport_error=exc,
                         extra=extra,
                     )
-                )
-            if pod_running and not _is_the_created_container(pod.container_id, pod_read.container_id):
-                # another container runs under the pod's name: it is not judged, restored or recovered as the pod
-                return with_pod_states(
-                    self._pod_container_replaced_failure(ctx, pod_container_name, pod_id, pod_read.container_id, extra)
                 )
             if pod_running and self.recover_stale_pods:  # a dry run never touches a live pod
                 try:
@@ -587,6 +602,7 @@ class TenantEnforcementCheck:
                     diagnostics=diagnostics,
                     local_volume_path=rental_active.local_volume_path if rental_active else None,
                     extra=extra,
+                    recorded_id=pod.container_id,
                 )
                 state_by_pod_id[pod_id] = outcome.container_state
                 if outcome.failure:
@@ -701,6 +717,7 @@ class TenantEnforcementCheck:
         diagnostics: dict[str, object],
         local_volume_path: str | None,
         extra: dict[str, Any],
+        recorded_id: str | None = None,
     ) -> _DownedPodOutcome:
         # a rented pod found not running: heal it when it carries the DAH-2306 reboot signature,
         # and report POD_NOT_RUNNING only if it is still down afterwards.
@@ -709,14 +726,26 @@ class TenantEnforcementCheck:
         container_state = _container_state_from_diagnostics(diagnostics)
         if self.recover_stale_pods:
             try:
-                if await _recover_parked_pod_container(
-                    ctx, container_name, pod_id, pod_status, diagnostics, local_volume_path
-                ) or await _recover_pod_after_stale_vloopback_mount(
-                    ctx, container_name, pod_id, diagnostics, local_volume_path
+                # only the pod's own container is renamed, started or remounted as the pod
+                if (
+                    not recorded_id or await _only_the_created_container_under(ctx, container_name, recorded_id)
+                ) and (
+                    await _recover_parked_pod_container(
+                        ctx, container_name, pod_id, pod_status, diagnostics, local_volume_path
+                    )
+                    or await _recover_pod_after_stale_vloopback_mount(
+                        ctx, container_name, pod_id, diagnostics, local_volume_path
+                    )
                 ):
                     # Re-read the pod, so the recovered container's own SSH keys are what gets
                     # reported and a start that did not stick still lands on POD_NOT_RUNNING.
-                    pod_read = await _check_pod_running_and_read_authorized_keys(ctx.ssh, container_name, ctx.default_extra)
+                    pod_read = await _check_pod_running_and_read_authorized_keys(
+                        ctx.ssh, container_name, ctx.default_extra, recorded_id
+                    )
+                    if pod_read.running and not _is_the_created_container(recorded_id, pod_read.container_id):
+                        return await self._replaced_outcome(
+                            ctx, container_name, pod_id, recorded_id, pod_read.container_id, extra
+                        )
                     pod_running, ssh_pub_keys = pod_read.running, pod_read.authorized_keys or []
                     container_finished_at = diagnostics.get("container_finished_at")
                     if pod_running and isinstance(container_finished_at, str):
@@ -819,8 +848,27 @@ class TenantEnforcementCheck:
             },
         )
 
+    async def _replaced_outcome(
+        self, ctx: Context, container_name: str, pod_id: str, recorded_id: str, running_id: str, extra: dict[str, Any]
+    ) -> _DownedPodOutcome:
+        # the backend is told the state of the pod's own container (absent once it is gone), not the other one's
+        diagnostics = await _collect_pod_diagnostics(
+            ctx.ssh, recorded_id, timeout=max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)
+        )
+        return _DownedPodOutcome(
+            failure=self._pod_container_replaced_failure(ctx, container_name, pod_id, running_id, diagnostics, extra),
+            ssh_pub_keys=[],
+            container_state=_container_state_from_diagnostics(diagnostics),
+        )
+
     def _pod_container_replaced_failure(
-        self, ctx: Context, container_name: str, pod_id: str, running_id: str, extra: dict[str, Any]
+        self,
+        ctx: Context,
+        container_name: str,
+        pod_id: str,
+        running_id: str,
+        diagnostics: dict[str, object],
+        extra: dict[str, Any],
     ) -> CheckResult:
         event = render_message(
             Msg.POD_CONTAINER_REPLACED,
@@ -848,6 +896,7 @@ class TenantEnforcementCheck:
                     "pod_id": pod_id,
                     "container_name": container_name,
                     "running_container_id": running_id,
+                    "container": _penalty_evidence_from_diagnostics(diagnostics),
                 },
             },
         )
@@ -1522,10 +1571,35 @@ class PodRunningAndAuthorizedKeys(NamedTuple):
 
 def _is_the_created_container(recorded_id: str | None, running_id: str) -> bool:
     """False when the backend recorded the id of the container this validator created for the pod and the
-    container running under the pod's name is another one. No recorded id: the name is all there is."""
-    if not recorded_id:
-        return True
-    return len(running_id) >= 12 and recorded_id.startswith(running_id)
+    container under the pod's name is another one (full ids). No recorded id: the name is all there is."""
+    return not recorded_id or running_id == recorded_id
+
+
+async def _current_pod_identity(ctx: Context, pod_id: str, live_id: str) -> str:
+    """The backend's current word on a pod whose live container is not the one the cycle's snapshot recorded:
+    "created" when the current row records the live container (a reboot or edit since the snapshot), "replaced"
+    when a running pod's row still records another one, else "unknown" (no answer in time, an operation under
+    the pod, or its rental ended)."""
+    try:
+        async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+            fresh = await ctx.services.backend.get_rented_executors_now()
+    except Exception:  # noqa: BLE001 - unanswered: the verdict waits for the next cycle
+        return "unknown"
+    rental = rental_of_this_node(ctx, rented_data=fresh) if fresh else None
+    current = next((pod for pod in rental.pods if pod.pod_id == pod_id), None) if rental else None
+    if current is None or current.status not in (None, "RUNNING"):
+        return "unknown"
+    return "created" if _is_the_created_container(current.container_id, live_id) else "replaced"
+
+
+async def _only_the_created_container_under(ctx: Context, container_name: str, recorded_id: str) -> bool:
+    """True when every container a recovery could pick for the pod (its name and the parked forms) is the one the
+    backend recorded, so a recovery never renames, starts or remounts another container."""
+    patterns = [name.replace(".", r"\.") for name in (container_name, *(container_name + s for s in PARKED_SUFFIXES))]
+    filters = " ".join(f"-f {shlex.quote(f'name=^/?{pattern}$')}" for pattern in patterns)
+    listed = await ctx.ssh.run(f"/usr/bin/docker ps -a --no-trunc --format '{{{{.ID}}}}' {filters}")
+    ids = (listed.stdout or "").split()
+    return listed.exit_status == 0 and bool(ids) and all(container_id == recorded_id for container_id in ids)
 
 
 # The per-pod verdict for a rented container caught in a restart loop. Reported only: the check's verdict on the
@@ -1534,13 +1608,13 @@ RENTED_POD_RESTARTING = "RENTED_POD_RESTARTING"
 
 
 async def _check_pod_running_and_read_authorized_keys(
-    ssh_client, container_name: str, log_extra: dict | None = None
+    ssh_client, container_name: str, log_extra: dict | None = None, recorded_id: str | None = None
 ) -> PodRunningAndAuthorizedKeys:
     # asyncssh.Error / OSError mean the SSH session itself is dead -> caller must
     # treat this as "pod state unknown", not "pod down". Other exceptions are
     # genuine docker / business failures and keep the legacy fall-through.
     try:
-        ps_result = await ssh_client.run(DockerCommand.ps_running(container_name))
+        ps_result = await ssh_client.run(f"{DockerCommand.ps_running(container_name)} --no-trunc")
         running_ids = ps_result.stdout.split()
         pod_running = bool(running_ids)
     except (asyncssh.Error, OSError):
@@ -1548,11 +1622,17 @@ async def _check_pod_running_and_read_authorized_keys(
     except Exception:
         running_ids, pod_running = [], False
 
+    if pod_running and not _is_the_created_container(recorded_id, running_ids[0]):
+        # another container under the pod's name: nothing below reads or writes in it
+        return PodRunningAndAuthorizedKeys(running=True, authorized_keys=None, container_id=running_ids[0])
+    # by the id just read, so a rename between these commands cannot point them at another container
+    target = running_ids[0] if pod_running else container_name
+
     restarting = False
     try:
         # Literal path, not ~: injection writes this exact file (DAH-2534).
         keys_result = await ssh_client.run(
-            DockerCommand.exec_command(container_name, "cat /root/.ssh/authorized_keys")
+            DockerCommand.exec_command(target, "cat /root/.ssh/authorized_keys")
         )
         # `cat` finding no file exits 1 too: that is the missing-keys case, so only dockerd's own
         # refusal reads as unknown.
@@ -1569,7 +1649,7 @@ async def _check_pod_running_and_read_authorized_keys(
         # Docker's own state, not the refusal text: a running container whose read failed is not restarting
         try:
             state = await ssh_client.run(
-                f"/usr/bin/docker inspect -f '{{{{.State.Restarting}}}}' {shlex.quote(container_name)}"
+                f"/usr/bin/docker inspect -f '{{{{.State.Restarting}}}}' {shlex.quote(target)}"
             )
             restarting = state.exit_status == 0 and state.stdout.strip() == "true"
         except (asyncssh.Error, OSError):
@@ -1578,7 +1658,7 @@ async def _check_pod_running_and_read_authorized_keys(
             restarting = False
 
     if ssh_keys and any(body in line for line in ssh_keys for body in FOREIGN_POD_KEY_BODIES):
-        ssh_keys = await _strip_foreign_pod_keys(ssh_client, container_name, ssh_keys, log_extra)
+        ssh_keys = await _strip_foreign_pod_keys(ssh_client, target, ssh_keys, log_extra)
 
     return PodRunningAndAuthorizedKeys(
         running=pod_running,
