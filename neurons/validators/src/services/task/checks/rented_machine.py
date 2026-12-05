@@ -382,21 +382,17 @@ class TenantEnforcementCheck:
                                 ctx.ssh, pod_container_name, ctx.default_extra, recorded_id
                             )
                         if (
-                            current is not None
-                            and pod_read.container_id == first_id
-                            and not _is_the_created_container(recorded_id, first_id)
-                        ):
-                            # the same other container on both reads, while the current row records another one
-                            outcome = await self._replaced_outcome(
-                                ctx, pod_container_name, pod_id, recorded_id, first_id, extra
-                            )
-                            state_by_pod_id[pod_id] = outcome.container_state
-                            return with_pod_states(outcome.failure)
-                        if (
                             current is None
                             or not pod_read.running
                             or not _is_the_created_container(recorded_id, pod_read.container_id)
                         ):
+                            if current is not None and pod_read.container_id == first_id:
+                                # the same other container on both reads, while the current row records another one
+                                outcome = await self._replaced_outcome(
+                                    ctx, pod_container_name, pod_id, recorded_id, first_id, extra
+                                )
+                                state_by_pod_id[pod_id] = outcome.container_state
+                                return with_pod_states(outcome.failure)
                             # no current answer, an operation under the pod, its rental ended, or the container
                             # changed between the reads without the current row confirming it: judged next cycle
                             state_by_pod_id[pod_id] = ContainerState.UNKNOWN
