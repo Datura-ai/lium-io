@@ -130,12 +130,13 @@ async def test_a_hung_retained_list_read_is_bounded_and_keeps_the_pod(retry_ssh_
     assert loop.time() - started < 1
 
 
+@pytest.mark.parametrize("suffix", ["__prev", "__stopped"])
 @pytest.mark.asyncio
-async def test_a_parked_twin_of_a_retained_pod_is_kept(retry_ssh_mock):
+async def test_a_parked_twin_of_a_retained_pod_is_kept(retry_ssh_mock, suffix):
     backend_client = Mock(get_pod_rental_active=AsyncMock(return_value=CLOSED), get_rented_executors_now=_snapshot(f"pod_{LEFTOVER}"))
     svc = DockerService(ssh_service=Mock(), redis_service=Mock(), attestation_service=Mock(), backend_client=backend_client)
     ssh_client = AsyncMock()
-    ssh_client.run = AsyncMock(return_value=Mock(exit_status=0, stdout=f"pod_{LEFTOVER}__prev\n", stderr=""))
+    ssh_client.run = AsyncMock(return_value=Mock(exit_status=0, stdout=f"pod_{LEFTOVER}{suffix}\n", stderr=""))
 
     assert await svc.clean_existing_containers(ssh_client=ssh_client, default_extra={}, pod_name="pod_target") == []
 
