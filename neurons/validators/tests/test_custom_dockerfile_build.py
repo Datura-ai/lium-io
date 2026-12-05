@@ -1065,6 +1065,27 @@ async def test_a_build_beside_uncapped_pods_loads_only_on_a_node_that_cannot_cap
 
 
 @pytest.mark.asyncio
+async def test_a_build_beside_another_create_on_its_node_is_never_loaded(svc, monkeypatch):
+    """Another rental on the node may have sized its disk before the mark was read and not yet hold its container,
+    so its grant is in neither the mark nor the grant read: the export refuses before anything is loaded."""
+    from services.docker_service import CUSTOM_BUILD_EXPORT_NO_ROOM_REASON, customer_creates
+
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    other = payload.model_copy(update={"pod_id": "another-pod"})
+
+    with customer_creates.track(other):
+        ok, step, reason = await svc._custom_build_image(
+            ssh_client=_make_dind_ssh(), payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+        )
+
+    assert (ok, step, reason) == (False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
+    assert not any("docker save" in c for c in esl.seen)
+
+
+@pytest.mark.asyncio
 async def test_the_export_checks_host_room_before_loading_and_names_a_short_disk(svc, monkeypatch):
     from services.docker_service import (
         CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER,

@@ -11006,6 +11006,15 @@ class DockerService:
                     (await ssh_client.run(flatten_sized_mark_command(), check=True, timeout=setup_timeout_s)).stdout
                     or ""
                 ).strip()
+                if customer_creates.others_running(payload):
+                    # it may have sized before the mark and hold no container yet: its grant is in neither read
+                    logger.error(
+                        _m(
+                            "Custom build export refused: another create on the node",
+                            extra=get_extra_info({**default_extra, "build_image_tag": image_tag}),
+                        )
+                    )
+                    return CustomBuildOutcome(False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
                 if payload.storage_limit_gb is None:
                     # a node that cannot cap pod layers grants none, so there is no grant to keep free
                     granted_bytes = 0
