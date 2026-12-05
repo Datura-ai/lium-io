@@ -8853,7 +8853,7 @@ async def test_create_container_encrypted_keys_ride_in_the_volume_setup_exec(doc
     )
     _patch_create_container_happy_path(docker_service, monkeypatch)
     monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=True))
-    monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", AsyncMock())
+    monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
     setup_spy = AsyncMock()
     monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", setup_spy)
     keys_spy = AsyncMock()
@@ -8880,7 +8880,7 @@ async def test_create_container_records_its_start_once_the_volume_is_mounted(doc
     )
     _patch_create_container_happy_path(docker_service, monkeypatch)
     monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=True))
-    monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", AsyncMock())
+    monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
     order = []
     monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", AsyncMock(side_effect=lambda **_: order.append("mount")))
     monkeypatch.setattr(
@@ -8910,7 +8910,7 @@ async def test_create_container_initialises_only_a_volume_it_created(
     )
     _patch_create_container_happy_path(docker_service, monkeypatch)
     monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=True))
-    monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", AsyncMock())
+    monkeypatch.setattr(docker_service, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
     setup_spy = AsyncMock()
     monkeypatch.setattr(docker_service, "setup_encrypted_local_volume", setup_spy)
     payload = _create_payload(str(uuid4()), encrypted=True).model_copy(

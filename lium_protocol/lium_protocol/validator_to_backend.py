@@ -468,6 +468,8 @@ class ContainerCreated(PodContainerResponse):
     volume_encryption_status: VolumeEncryptionStatus | None = None
     # the ContainerCreateRequest's command_id, echoed so the backend can tell which dispatch this completes
     command_id: str = ""
+    # the id Docker gave the container this create made; None from an older validator
+    container_id: str | None = None
 
 
 @VALIDATOR_MESSAGES.register

@@ -58,6 +58,9 @@ class RentedPod(BaseModel):
     # pod with an ssh_port whatever its status, and counts only RUNNING (or None = backend predates
     # the field) pods towards the our-own-outage share.
     status: str | None = None
+    # the id of the container this validator reported creating for the pod. None = not reported yet or an
+    # older backend; the pod is then known by its name alone.
+    container_id: str | None = None
 
     @field_validator("container_name", mode="before")
     @classmethod
