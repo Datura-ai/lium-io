@@ -389,8 +389,9 @@ IMAGE_JUPYTER_DOCKER_PORT = 8888
 
 # our build of the s3fs volume plugin (s3fs_volume_plugin/, .github/workflows/s3fs_volume_plugin.yml): the published
 # mochoa/s3fs-volume-plugin carries s3fs 1.86, whose retried requests go out unsigned, so S3 refuses a renter's read
-# after a network blip and it fails with an I/O error
-S3FS_PLUGIN_IMAGE = "daturaai/compute-subnet-validator:s3fs-volume-plugin"
+# after a network blip and it fails with an I/O error. Each build has its own tag, so an instance of an older build is
+# replaced (_remove_s3fs_plugin_of_another_build); this one's s3fs splits an upload so one file can reach S3's 5 TiB
+S3FS_PLUGIN_IMAGE = "daturaai/compute-subnet-validator:s3fs-volume-plugin-1.95-growing-parts"
 S3FS_PLUGIN_INSTALL_RETRIES = 2
 S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
 
