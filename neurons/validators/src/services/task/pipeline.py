@@ -81,6 +81,7 @@ class PodRecoverer(Protocol):
         pod_id: str,
         container_error: str | None,
         default_extra: dict[str, Any],
+        recorded_id: str | None = None,
     ) -> bool: ...
 
     async def recover_parked_pod_container(
@@ -95,6 +96,7 @@ class PodRecoverer(Protocol):
         local_volume_path: str | None,
         default_extra: dict[str, Any],
         stopped_by_recovery: bool = False,
+        recorded_id: str | None = None,
     ) -> bool: ...
 
     async def encrypted_volume_mount_missing(
@@ -111,6 +113,7 @@ class PodRecoverer(Protocol):
         pod_id: str,
         local_volume_path: str | None,
         default_extra: dict[str, Any],
+        container_id: str | None = None,
     ) -> bool: ...
 
     async def unmounted_stop_outcome(self, pod_id: str) -> str | None: ...

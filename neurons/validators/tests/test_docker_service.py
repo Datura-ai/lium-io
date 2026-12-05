@@ -10219,6 +10219,54 @@ async def test_recover_pod_starts_when_the_provider_already_removed_the_stale_di
         assert "POD_STALE_MOUNT_RECOVERY_REPAIR_FAILED" in events
 
 
+@pytest.mark.asyncio
+async def test_recover_pod_of_a_recorded_container_goes_by_its_id(docker_service, monkeypatch):
+    # a container that takes the pod's name between the steps is never inspected, repaired or started
+    recorded_id = "a" * 64
+    commands: list[str] = []
+
+    async def run(command, *_args, **_kwargs):
+        commands.append(command)
+        return _make_ssh_command_result(stdout="/root\n" if ".Destination" in command else "volume_pod-1\n")
+
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(side_effect=run)
+    monkeypatch.setattr(docker_service, "repair_stale_vloopback_mountpoint", AsyncMock(return_value=True))
+    start = AsyncMock()
+    monkeypatch.setattr(docker_service, "start_existing_container", start)
+    monkeypatch.setattr(docker_service, "_prepare_known_hosts_policy", AsyncMock(return_value=None))
+    monkeypatch.setattr("services.docker_service.require_rental_docker_ssh_host_key", Mock())
+
+    await docker_service.recover_pod_after_stale_vloopback_mount(
+        ssh_client=ssh_client,
+        executor_info=_executor_without_host_key("executor-1"),
+        miner_hotkey="miner-1",
+        private_key="key",
+        container_name="pod_pod-1",
+        pod_id="pod-1",
+        container_error=_STALE_MOUNT_ERROR,
+        local_volume_path=None,
+        default_extra={},
+        recorded_id=recorded_id,
+    )
+
+    assert recorded_id in commands[0]
+    assert not any("pod_pod-1" in command for command in commands)
+    assert (start.await_args.kwargs["container_name"], start.await_args.kwargs["expected_id"]) == ("pod_pod-1", recorded_id)
+
+
+@pytest.mark.parametrize("expected_id, refused", [(None, False), ("a" * 64, False), ("b" * 64, True)])
+@pytest.mark.asyncio
+async def test_a_start_by_name_refuses_a_container_other_than_the_expected_one(expected_id, refused):
+    client = Mock(container_identity=AsyncMock(return_value=f"{'a' * 64}@2026-12-05T00:00:00Z"))
+    resolve = docker_service_module._container_id_to_start(client, "pod_pod-1", expected_id)
+    if refused:
+        with pytest.raises(docker_service_module.RentalDockerOperationError):
+            await resolve
+    else:
+        assert await resolve == "a" * 64
+
+
 def _parked_recovery(docker_service, monkeypatch, listed, *, mounts="/workspace\n", start=None, policy=None):
     """recover_parked_pod_container over a host whose `docker ps -a` answers ``listed`` and whose
     parked container mounts ``mounts``; returns (kwargs, ssh_client, start, stop, repair)."""
@@ -10263,23 +10311,27 @@ def _renames(ssh_client) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    "listed, expected_recovered",
+    "listed, recorded_id, expected_recovered",
     [
-        pytest.param("c0ffee pod_pod-1__prev\n", True, id="lone_parked_is_renamed_back_and_started"),
-        pytest.param("a1 pod_pod-1\nc0ffee pod_pod-1__prev\n", False, id="pod_exists_parked_left_alone"),
-        pytest.param("", False, id="nothing_parked"),
+        pytest.param("c0ffee pod_pod-1__prev\n", None, True, id="lone_parked_is_renamed_back_and_started"),
+        pytest.param("c0ffee pod_pod-1__prev\n", "c0ffee", True, id="the_recorded_container_parked"),
+        pytest.param("b0b pod_pod-1__prev\n", "c0ffee", False, id="another_container_parked"),
+        pytest.param("a1 pod_pod-1\nc0ffee pod_pod-1__prev\n", None, False, id="pod_exists_parked_left_alone"),
+        pytest.param("", None, False, id="nothing_parked"),
     ],
 )
 @pytest.mark.asyncio
-async def test_recover_parked_pod_container(docker_service, monkeypatch, listed, expected_recovered):
+async def test_recover_parked_pod_container(docker_service, monkeypatch, listed, recorded_id, expected_recovered):
     # 22 Oct: a failed reboot left the pod's only container as pod_<id>__prev and nothing renamed it back
     kwargs, ssh_client, start, _stop, repair = _parked_recovery(docker_service, monkeypatch, listed)
 
-    recovered = await docker_service.recover_parked_pod_container(**kwargs)
+    recovered = await docker_service.recover_parked_pod_container(**kwargs, recorded_id=recorded_id)
 
     assert recovered is expected_recovered
     commands = [call.args[0] for call in ssh_client.run.await_args_list]
     assert not any("docker rm " in c for c in commands)
+    # full ids, compared with the recorded one at the selection
+    assert "--no-trunc" in commands[0]
     if expected_recovered:
         # renamed by the parked container's own id
         assert _renames(ssh_client) == ["/usr/bin/docker rename c0ffee pod_pod-1"]
@@ -10287,11 +10339,15 @@ async def test_recover_parked_pod_container(docker_service, monkeypatch, listed,
             "pod_pod-1",
             "/workspace",
         )
-        # the unclean stop's leftover mountpoint dir is cleared before the start, not a cycle later
-        assert repair.await_args.args[1] == "pod_pod-1"
+        # the start refuses any other container that took the name since the rename
+        assert start.await_args.kwargs["expected_id"] == "c0ffee"
+        # the unclean stop's leftover mountpoint dir is cleared before the start, not a cycle later, by the id
+        assert repair.await_args.args[1] == "c0ffee"
     else:
+        # zero renames, starts or remounts
         assert _renames(ssh_client) == []
         start.assert_not_awaited()
+        repair.assert_not_awaited()
 
 
 @pytest.mark.parametrize("local_volume_path", [None, ""])
@@ -10617,9 +10673,10 @@ async def _docker_client(**_kwargs):
         pytest.param("key", "/workspace", True, asyncio.CancelledError(), "cancelled", id="deadline_cancels_it"),
     ],
 )
+@pytest.mark.parametrize("container_id", [None, "c0ffee"], ids=["by-name", "by-id"])
 @pytest.mark.asyncio
 async def test_restore_volume_mount_of_running_container_remounts_or_stops_the_pod(
-    docker_service, monkeypatch, private_key, local_volume_path, master_secret, remount_error, expected
+    docker_service, monkeypatch, private_key, local_volume_path, master_secret, remount_error, expected, container_id
 ):
     # ticket-0729: a pod known to run without its encrypted mount is either remounted or stopped,
     # never left up taking the renter's writes unencrypted
@@ -10637,6 +10694,7 @@ async def test_restore_volume_mount_of_running_container_remounts_or_stops_the_p
         executor_info=_executor_without_host_key("executor-1"),
         private_key=private_key,
         container_name="pod_pod-1",
+        container_id=container_id,
         pod_id="pod-1",
         local_volume_path=local_volume_path,
         default_extra={},
@@ -10648,6 +10706,10 @@ async def test_restore_volume_mount_of_running_container_remounts_or_stops_the_p
     else:
         assert await restore is (expected == "restored")
     assert stop.await_count == int(expected != "restored")
+    # remounted and stopped by the id the caller checked, never by a name another container can take
+    target = container_id or "pod_pod-1"
+    assert [c.kwargs["container_name"] for c in remount.await_args_list] in ([], [target])
+    assert [c.args[1] for c in stop.await_args_list] in ([], [target])
     # marked before the stop, so the next cycle starts it with its mount
     assert docker_service.redis_service.set.await_count == int(expected != "restored")
     # remounted: a mark from an earlier stop that did not take is cleared, so it never restarts a later provider stop

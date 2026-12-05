@@ -1444,9 +1444,10 @@ async def test_tenant_enforcement_parked_recovery_comes_out_of_the_cycle_budget(
         pytest.param(False, "/workspace", False, False, id="dry_run_leaves_the_live_pod_alone"),
     ],
 )
+@pytest.mark.parametrize("known_id", [False, True], ids=["by-name", "by-recorded-id"])
 @pytest.mark.asyncio
 async def test_tenant_enforcement_remounts_a_running_pods_missing_encrypted_volume(
-    context_factory, create_in_flight, local_volume_path, recover_enabled, expected_restored
+    context_factory, create_in_flight, local_volume_path, recover_enabled, expected_restored, known_id
 ):
     # ticket-0729: the provider started the pod by hand, so it ran without its gocryptfs workspace
     ssh = DummySSHClient(pod_running=True, ssh_keys=["ssh-rsa renter"])
@@ -1465,15 +1466,19 @@ async def test_tenant_enforcement_remounts_a_running_pods_missing_encrypted_volu
         backend=DummyBackendClient(active=True, local_volume_path=local_volume_path),
         redis=redis,
     )
+    # a pod known by its recorded id is probed and remounted by that id, never by a name another container can take
+    recorded_id = "container_id_123" if known_id else None
+    ctx.state.rented_data.executors["executor-123"].pods[0].container_id = recorded_id
 
     result = await TenantEnforcementCheck(recover_stale_pods=recover_enabled).run(ctx)
 
     assert result.passed is True, result.event
     if recover_enabled:  # the probe matches the rental's own mount, at its path
-        assert docker.encrypted_volume_mount_missing.await_args.args[1:] == ("pod_pod-1", local_volume_path)
+        assert docker.encrypted_volume_mount_missing.await_args.args[1:] == (recorded_id or "pod_pod-1", local_volume_path)
     if expected_restored:
         kwargs = docker.restore_volume_mount_of_running_container.await_args.kwargs
         assert (kwargs["container_name"], kwargs["local_volume_path"]) == ("pod_pod-1", local_volume_path)
+        assert kwargs["container_id"] == recorded_id
         lock.release.assert_awaited_once()
     else:
         docker.restore_volume_mount_of_running_container.assert_not_awaited()
@@ -2580,32 +2585,58 @@ class _CurrentRowBackend(DummyBackendClient):
         return build_rented_data("executor-123", {"containers": containers})
 
 
+THIRD_ID = "9" * 64  # a container made by a second edit while the current row was read (C)
+
+
+class _OccupantsSSH(DummySSHClient):
+    """`docker ps` prints the next id of `occupants` on each read, the last one from then on."""
+
+    def __init__(self, occupants: list[str], **kwargs):
+        super().__init__(**kwargs)
+        self.occupants = list(occupants)
+
+    async def run(self, command: str):
+        if "docker ps -q" in command:
+            self.commands_called.append(command)
+            occupant = self.occupants.pop(0) if len(self.occupants) > 1 else self.occupants[0]
+            return Mock(stdout=occupant, stderr="", exit_status=0)
+        return await super().run(command)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("recorded_id", "current", "reason", "deferred"),
+    ("recorded_id", "current", "second_id", "reason", "deferred"),
     [
-        (None, _UNANSWERED, Msg.ALREADY_RENTED.reason, False),
-        (RUNNING_ID, _UNANSWERED, Msg.ALREADY_RENTED.reason, False),
-        (OTHER_ID, {"status": "RUNNING", "container_id": OTHER_ID}, Msg.POD_CONTAINER_REPLACED.reason, False),
-        (OTHER_ID, {"status": "RUNNING", "container_id": RUNNING_ID}, Msg.ALREADY_RENTED.reason, False),
-        (OTHER_ID, {"status": "REBOOT_PENDING", "container_id": OTHER_ID}, Msg.ALREADY_RENTED.reason, True),
-        (OTHER_ID, _UNANSWERED, Msg.ALREADY_RENTED.reason, True),
-        (OTHER_ID, None, Msg.ALREADY_RENTED.reason, True),
+        (None, _UNANSWERED, RUNNING_ID, Msg.ALREADY_RENTED.reason, False),
+        (RUNNING_ID, _UNANSWERED, RUNNING_ID, Msg.ALREADY_RENTED.reason, False),
+        (OTHER_ID, {"status": "RUNNING", "container_id": OTHER_ID}, RUNNING_ID, Msg.POD_CONTAINER_REPLACED.reason, False),
+        (OTHER_ID, {"status": "RUNNING", "container_id": THIRD_ID}, RUNNING_ID, Msg.POD_CONTAINER_REPLACED.reason, False),
+        (OTHER_ID, {"status": "RUNNING", "container_id": RUNNING_ID}, RUNNING_ID, Msg.ALREADY_RENTED.reason, False),
+        (OTHER_ID, {"status": "RUNNING", "container_id": THIRD_ID}, THIRD_ID, Msg.ALREADY_RENTED.reason, False),
+        (OTHER_ID, {"status": "RUNNING", "container_id": OTHER_ID}, THIRD_ID, Msg.ALREADY_RENTED.reason, True),
+        (OTHER_ID, {"status": "RUNNING", "container_id": OTHER_ID}, "", Msg.ALREADY_RENTED.reason, True),
+        (OTHER_ID, {"status": "REBOOT_PENDING", "container_id": OTHER_ID}, RUNNING_ID, Msg.ALREADY_RENTED.reason, True),
+        (OTHER_ID, _UNANSWERED, RUNNING_ID, Msg.ALREADY_RENTED.reason, True),
+        (OTHER_ID, None, RUNNING_ID, Msg.ALREADY_RENTED.reason, True),
     ],
     ids=[
         "no-recorded-id",
         "the-created-container",
         "current-row-still-records-another-container",
+        "current-row-records-a-third-container-not-running",
         "stale-snapshot-current-row-records-the-live-one",
+        "second-edit-during-the-current-read-confirmed",
+        "occupant-changed-during-the-reads-unconfirmed",
+        "occupant-gone-by-the-second-read",
         "operation-under-the-pod",
         "current-read-unanswered",
         "rental-ended",
     ],
 )
 async def test_a_rented_pod_is_the_container_created_for_it_not_any_container_under_its_name(
-    context_factory, recorded_id, current, reason, deferred
+    context_factory, recorded_id, current, second_id, reason, deferred
 ):
-    ssh = DummySSHClient(pod_running=True, ssh_keys=["ssh-rsa renter"])
+    ssh = _OccupantsSSH([RUNNING_ID, second_id], pod_running=True, ssh_keys=["ssh-rsa renter"])
     ctx = _tenant_ctx(
         context_factory,
         ssh,
@@ -2622,9 +2653,11 @@ async def test_a_rented_pod_is_the_container_created_for_it_not_any_container_un
         assert result.updates["clear_verified_job_info"] is True
         evidence = result.updates["clear_verified_job_evidence"]
         assert evidence["running_container_id"] == RUNNING_ID
-        # the state reported is the recorded container's, read by its own id
+        # the state reported is that of the container the current row records, read by its own id
         assert evidence["container"]
-        assert any(OTHER_ID in command and "inspect" in command for command in ssh.commands_called)
+        inspected = [command for command in ssh.commands_called if "inspect" in command]
+        assert any(current["container_id"] in command for command in inspected)
+        assert current["container_id"] == OTHER_ID or not any(OTHER_ID in command for command in inspected)
     elif not deferred:
         assert result.updates["ssh_pub_keys"] == ["ssh-rsa renter"]
 
@@ -2644,70 +2677,55 @@ async def test_another_container_under_the_pods_name_is_never_written_to_or_rest
     assert not docker.mock_calls
 
 
-class _ListsParkedSSH(DummySSHClient):
-    """A pod that is down, with `listed` as the ids of every container under its name and parked names."""
-
-    def __init__(self, listed: str, **kwargs):
-        super().__init__(pod_running=False, **kwargs)
-        self.listed = listed
-
-    async def run(self, command: str):
-        if "docker ps -a --no-trunc" in command:
-            self.commands_called.append(command)
-            return Mock(stdout=self.listed, stderr="", exit_status=0)
-        return await super().run(command)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("listed", "recovered"),
-    [(RUNNING_ID, True), (OTHER_ID, False), (f"{RUNNING_ID}\n{OTHER_ID}", False), ("", False)],
-    ids=["only-the-created-container", "another-container", "another-parked-container-beside-it", "none"],
+    ("recorded_id", "recovers", "reason"),
+    [
+        (RUNNING_ID, True, None),
+        (OTHER_ID, True, Msg.POD_CONTAINER_REPLACED.reason),
+        (OTHER_ID, False, Msg.POD_NOT_RUNNING.reason),
+    ],
+    ids=["the-created-container-comes-up", "another-container-comes-up", "recovery-declines"],
 )
-async def test_a_downed_pod_is_recovered_only_from_the_container_created_for_it(context_factory, listed, recovered):
-    ssh = _ListsParkedSSH(listed, ssh_keys=["ssh-rsa recovered"])
+async def test_a_downed_pod_is_recovered_only_as_the_container_created_for_it(
+    context_factory, recorded_id, recovers, reason
+):
+    ssh = DummySSHClient(pod_running=False, ssh_keys=["ssh-rsa recovered"])
     docker = AsyncMock()
 
-    async def bring_pod_back_up(**kwargs):
-        ssh.pod_running = True
-        return True
+    async def recovery(**kwargs):
+        ssh.pod_running = recovers  # the dummy ps then prints RUNNING_ID
+        ssh.commands_called.clear()
+        return recovers
 
-    docker.recover_parked_pod_container.side_effect = bring_pod_back_up
-    docker.recover_pod_after_stale_vloopback_mount.side_effect = bring_pod_back_up
+    docker.recover_parked_pod_container.side_effect = recovery
+    docker.recover_pod_after_stale_vloopback_mount.side_effect = recovery
     ctx = build_recovery_context(context_factory, ssh, docker)
-    ctx.state.rented_data.executors["executor-123"].pods[0].container_id = RUNNING_ID
+    ctx.state.rented_data.executors["executor-123"].pods[0].container_id = recorded_id
 
     result = await TenantEnforcementCheck().run(ctx)
 
-    if recovered:
+    # the recovery is attempted only as the recorded container, which it compares by id before any change
+    assert docker.recover_pod_after_stale_vloopback_mount.await_args.kwargs["recorded_id"] == recorded_id
+    if reason is None:
         assert result.passed is True, result.event
         assert result.updates["default_extra"]["recovered_pods"] == ["pod_pod-1"]
     else:
-        # zero renames, starts or remounts: the pod is judged down
-        assert result.event.reason_code == Msg.POD_NOT_RUNNING.reason
-        docker.recover_parked_pod_container.assert_not_awaited()
-        docker.recover_pod_after_stale_vloopback_mount.assert_not_awaited()
+        assert result.event.reason_code == reason
+    if reason == Msg.POD_CONTAINER_REPLACED.reason:
+        assert result.updates["clear_verified_job_evidence"]["running_container_id"] == RUNNING_ID
+        assert not [command for command in ssh.commands_called if "authorized_keys" in command]
 
 
 @pytest.mark.asyncio
-async def test_a_recovery_that_brings_up_another_container_is_a_replaced_pod(context_factory):
-    ssh = _ListsParkedSSH(OTHER_ID, ssh_keys=["ssh-rsa recovered"])
-    docker = AsyncMock()
+@pytest.mark.parametrize("running", [True, False], ids=["another-container-runs", "none-runs"])
+async def test_a_sibling_known_by_id_never_has_keys_read_or_written_in_another_container(context_factory, running):
+    ssh = DummySSHClient(pod_running=running, ssh_keys=[f"ssh-ed25519 {FOREIGN_POD_KEY_BODIES[0]} x"])
+    pods = [{"name": "a", "pod_id": "pod-1"}, {"name": "b", "pod_id": "pod-2", "container_id": OTHER_ID}]
+    ctx = _tenant_ctx(context_factory, ssh, {"containers": pods}, backend=DummyBackendClient(active=False))
 
-    async def another_container_comes_up(**kwargs):
-        ssh.pod_running = True  # the dummy ps now prints RUNNING_ID, not the recorded OTHER_ID
-        ssh.commands_called.clear()
-        return True
+    await rented_machine_module._every_listed_pod_stale(ctx, ctx.state.rented_data.executors["executor-123"].pods, 0, set())
 
-    docker.recover_parked_pod_container.side_effect = another_container_comes_up
-    docker.recover_pod_after_stale_vloopback_mount.side_effect = another_container_comes_up
-    ctx = build_recovery_context(context_factory, ssh, docker)
-    ctx.state.rented_data.executors["executor-123"].pods[0].container_id = OTHER_ID
-
-    result = await TenantEnforcementCheck().run(ctx)
-
-    assert result.event.reason_code == Msg.POD_CONTAINER_REPLACED.reason
-    assert result.updates["clear_verified_job_evidence"]["running_container_id"] == RUNNING_ID
     assert not [command for command in ssh.commands_called if "authorized_keys" in command]
 
 
