@@ -25,6 +25,7 @@ from core.config import settings
 from core.utils import _m, get_extra_info
 from services.ssh_service import SSHService
 
+from .checks.nvlink_fault import NvlinkFaultCheck
 from .checks.port_connectivity import PortConnectivityCheck
 from .checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
 from .checks.rental_probe import with_the_unproven_hold
@@ -354,11 +355,27 @@ class TaskService:
                 # event list is read, so a new reachability check needs no change here.
                 # DAH-5395: a run ended by a failure in REASONS_THAT_HIDE_AT_ONCE hides the node too
                 result.availability_errors = run_availability_errors(ok, events)
-                if not ok and last_event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason:
-                    # DAH-5718: the checks after the one whose session died never ran, so [] would clear holds only
-                    # they re-read (a GPU-loss hold the scrape cleared waits for its recheck); None leaves the stored ones
-                    # alone. DAH-5792: any check, not only the port check (the pipeline ends a dead session the same way)
+                session_lost = (
+                    not ok and last_event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason
+                )
+                if session_lost:
                     result.session_lost_in_port_check = last_event.check_id == PortConnectivityCheck.check_id
+                else:
+                    # a run that ended before the rental probe still holds a node no probe has passed on. Decided
+                    # before an early stop keeps the stored list below, which would drop it; a lost session keeps
+                    # the stored list as is
+                    result.availability_errors = await with_the_unproven_hold(
+                        last_context, checks, events, result.availability_errors
+                    )
+                # every pipeline ends its hold re-reads (model mismatch, GPU-loss load test, NVLink) with this check
+                stopped_before_the_rereads = not ok and not any(
+                    event.check_id == NvlinkFaultCheck.check_id for event in events
+                )
+                if session_lost or stopped_before_the_rereads:
+                    # the checks after the one that ended the run never ran, so [] would clear holds only they
+                    # re-read (a GPU-loss hold the scrape cleared waits for its recheck); None leaves the stored ones
+                    # alone. A session lost at any check, or any fatal failure before the re-reads (VerifyX, the disk
+                    # floor): only a run that re-read a hold may clear it
                     reasons = {event.reason_code for event in events}
                     # a recheck that already passed cleared the marker: nothing is waiting for a load test
                     if (
@@ -375,18 +392,17 @@ class TaskService:
                                 "reach_source": str(ReachSource.VALIDATOR),
                                 "reach_target": str(ReachTarget.GPU),
                                 "executor_uuid": executor_info.uuid,
-                                "load_test": "not run: the SSH session closed first",
+                                "load_test": "not run: the SSH session closed first"
+                                if session_lost
+                                else f"not run: the run ended at {last_event.check_id}",
                             },
                         )
-                        result.availability_errors += [
-                            error.model_dump(mode="json") for error in availability_errors([waiting])
+                        # a run ended on a REASONS_THAT_KEEP_STORED reason arrives here with None
+                        result.availability_errors = [
+                            *(result.availability_errors or []),
+                            *(error.model_dump(mode="json") for error in availability_errors([waiting])),
                         ]
                     result.availability_errors = result.availability_errors or None
-                # DAH-7229: a run that ended before the rental probe still holds a node no probe has passed on. After
-                # DAH-5718, so a lost session's None (keep what is stored) stays None
-                result.availability_errors = await with_the_unproven_hold(
-                    last_context, checks, events, result.availability_errors
-                )
                 # DAH-3405: the last event is the one that ended the run — the failed fatal check,
                 # the finalize event of a run that completed without a score, or the rented halt
                 # (success=True, score 0 when the image is OUTDATED).
