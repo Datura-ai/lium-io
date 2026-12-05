@@ -799,6 +799,8 @@ class ContainerStopped(ContainerBaseResponse):
 
 class ContainerDeleted(ContainerBaseResponse):
     message_type: ContainerResponseType = ContainerResponseType.ContainerDeleted
+    # the ContainerDeleteRequest's command_id, so the backend can tell which delete send this confirms
+    command_id: str = ""
 
 
 class SshPubKeyAdded(ContainerBaseResponse):

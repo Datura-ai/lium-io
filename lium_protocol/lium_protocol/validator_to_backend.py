@@ -485,6 +485,9 @@ class ContainerStopped(PodContainerResponse):
 @VALIDATOR_MESSAGES.register
 class ContainerDeleted(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.ContainerDeleted
+    # the ContainerDeleteRequest's command_id, echoed so the backend can tell which delete send this confirms (a
+    # delayed answer to an earlier send must not confirm a later one); empty from an older validator
+    command_id: str = ""
 
 
 @VALIDATOR_MESSAGES.register
