@@ -625,6 +625,7 @@ _LOCAL_VOLUME_TIMEOUT_GB_PER_SEC = 10
 _LOCAL_VOLUME_TIMEOUT_MAX_SEC = 180
 _FILLER_EXTERNAL_PORT_OFFSET = 20
 _LIUM_CIPHER_MOUNT = "/lium-cipher"
+_ENOTCONN_TEXT = "Transport endpoint is not connected"
 # gocryptfs ignores names that start with gocryptfs.longname. and end with .name in readdir and
 # fsck. The plain model cache lives under that name so it never shows in the decrypted view.
 _MODEL_CACHE_DIR_NAME = (
@@ -4009,13 +4010,30 @@ def _shell_branch_when_gocryptfs_config_missing(allow_init: bool) -> str:
     )
 
 
-def _gocryptfs_mount_check(plaintext_path: str, mounts_file: str = "/proc/mounts") -> str:
+def _gocryptfs_mount_listed(plaintext_path: str, mounts_file: str = "/proc/mounts") -> str:
     # the rental's own mount only: /lium-cipher at the path, never another gocryptfs mount there (as
     # encrypted_volume_mount_missing reads it), or a repair would count a foreign mount as the volume
     return (
         f"awk -v target={shlex.quote(plaintext_path)} -v source={_LIUM_CIPHER_MOUNT} "
         "'$1 == source && $2 == target && $3 == \"fuse.gocryptfs\" {found=1} END {exit !found}' "
         f"{shlex.quote(mounts_file)}"
+    )
+
+
+def _gocryptfs_mount_check(plaintext_path: str, mounts_file: str = "/proc/mounts") -> str:
+    # listed AND answering: a gocryptfs daemon that died leaves its entry in /proc/mounts while every
+    # access to the path fails with ENOTCONN, so the entry alone would keep a dead mount forever
+    return f"{_gocryptfs_mount_listed(plaintext_path, mounts_file)} && [ -d {shlex.quote(plaintext_path)} ]"
+
+
+def _gocryptfs_dead_mount_release(plaintext_path: str) -> str:
+    # detach the rental's own mount when its daemon is gone, so the path can be mounted again;
+    # lazy, as the renter's processes may still hold files open on it
+    plaintext = shlex.quote(plaintext_path)
+    return (
+        f"if {_gocryptfs_mount_listed(plaintext_path)} && ! [ -d {plaintext} ]; then\n"
+        f"  fusermount -u -z {plaintext} 2>/dev/null || umount -l {plaintext}\n"
+        "fi"
     )
 
 
@@ -4063,6 +4081,7 @@ done
 printf '%b' "$_esc" > "$_pf"
 chmod 600 "$_pf"
 unset _esc _x _y {pad_var} {wrapped_var}
+{_gocryptfs_dead_mount_release(plaintext_path)}
 mkdir -p {_LIUM_CIPHER_MOUNT} {plaintext}
 if [ ! -f {_LIUM_CIPHER_MOUNT}/gocryptfs.conf ]; then
 {_shell_branch_when_gocryptfs_config_missing(allow_init)}
@@ -15449,13 +15468,21 @@ class DockerService:
         if _LIUM_CIPHER_MOUNT not in destinations.split():
             return False
         expected = os.path.normpath(plaintext_path) if plaintext_path else None
-        return not any(
+        listed = any(
             len(fields) > 2
             and fields[0] == _LIUM_CIPHER_MOUNT
             and fields[2] == "fuse.gocryptfs"
             and (expected is None or os.path.normpath(fields[1]) == expected)
             for fields in (line.split() for line in mounts.splitlines())
         )
+        if not listed or expected is None:
+            return not listed
+        # a dead gocryptfs daemon keeps its /proc/mounts entry; only the path's own ENOTCONN tells
+        stat = await ssh_client.run(
+            f"/usr/bin/docker exec {q_name} stat -c %i {shlex.quote(expected)}",
+            timeout=_VLOOPBACK_REPAIR_COMMAND_TIMEOUT_SEC,
+        )
+        return _ENOTCONN_TEXT in f"{getattr(stat, 'stdout', '') or ''}{getattr(stat, 'stderr', '') or ''}"
 
     async def restore_volume_mount_of_running_container(
         self,
