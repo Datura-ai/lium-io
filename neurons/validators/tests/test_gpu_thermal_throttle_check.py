@@ -632,7 +632,8 @@ async def test_a_power_brake_at_full_clock_warns_then_collapses_on_the_next_busy
     assert first.event.what_we_saw["gpus"][0]["causes"] == ["power_brake"]
     assert second.passed is False
     assert second.event.reason_code == Msg.COLLAPSED.reason
-    assert second.event.event == "GPU clock collapsed by a power brake"
+    # the clock never dropped, so the title does not say it collapsed (review 6205112533)
+    assert second.event.event == "GPU held back by a power brake"
     assert json.loads(redis.store[_hold_key(context_factory)])["gpus"] == ["GPU-aaaa"]
 
 

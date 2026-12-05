@@ -352,8 +352,10 @@ class GpuThermalThrottleCheck:
                 what.update(held_from_rental=True, held_gpu_uuids=held, held_since=since)
             if load_probe is not None:
                 what["load_probe"] = load_probe
+            # a power brake confirmed at full clock never collapsed the clock, so the title must not say so
+            low_clock = any(f["clock_ratio"] is not None and f["clock_ratio"] < MIN_CLOCK_RATIO for f in collapsed)
             event = render_message(
-                _naming_causes(Msg.COLLAPSED, collapsed, "GPU clock collapsed by"),
+                _naming_causes(Msg.COLLAPSED, collapsed, "GPU clock collapsed by" if low_clock else "GPU held back by"),
                 ctx=ctx,
                 check_id=self.check_id,
                 what=what,
