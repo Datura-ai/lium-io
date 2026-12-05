@@ -103,8 +103,9 @@ FILLER_WORKLOADS: dict[str, FillerWorkload] = {
     "daturaai/dolphin": FillerWorkload("DPHN", ("dolphinpod", "sonar", "vllm", MULTIPROCESSING_CHILD)),
     # the first Dolphin image, no longer started: no GPU process of a Lium workload runs in it
     "daturaai/dlph": FillerWorkload("DPHN", ()),
-    # small and has no cache volume, so a reclaim gains nothing from removing it
-    "daturaai/pearl-miner": FillerWorkload("PEARL", ("peakminer",), image_removed_when_idle=False),
+    # small and has no cache volume, so a reclaim gains nothing from removing it; its arm64 variant mines with
+    # KRig, as PeakMiner ships no arm64 build (DAH-7509)
+    "daturaai/pearl-miner": FillerWorkload("PEARL", ("peakminer", "krig-miner"), image_removed_when_idle=False),
 }
 
 # The images of the fillers whose caches the reclaims below give back (Engy's alone is ~32 GB). No
