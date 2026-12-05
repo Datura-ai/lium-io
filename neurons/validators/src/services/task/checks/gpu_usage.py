@@ -1082,7 +1082,7 @@ _VALIDATOR_RUN_PIDS = (
     "for p in {pids}; do g=$(sed 's/.*) //' /proc/$p/stat 2>/dev/null | cut -d' ' -f3); "
     "[ -n \"$g\" ] || {{ echo gone $p; continue; }}; "
     "for d in {dirs}; do [ \"$(cat \"$d\"/pid 2>/dev/null)\" = \"$g\" ] && [ /proc/$g/cwd -ef \"$d\" ] "
-    "&& echo ours $p && break; done; done"
+    "&& echo ours $p && break; done; done; true"  # a pid that binds to no dir must not fail the whole read
 )
 VALIDATOR_RUN_READ_TIMEOUT_SECONDS = 15
 

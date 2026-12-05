@@ -1403,6 +1403,44 @@ async def test_an_executor_cgroup_process_gone_before_the_judgment_is_not_judged
     assert result.passed is True
 
 
+class _ShellRunner:
+    """Runs the command under the local sh, as the executor would."""
+
+    async def run(self, command, **_):
+        import asyncio
+
+        proc = await asyncio.create_subprocess_shell(command, stdout=asyncio.subprocess.PIPE)
+        out, _ = await proc.communicate()
+        return MagicMock(success=proc.returncode == 0, stdout=out.decode(), exit_code=proc.returncode)
+
+
+@pytest.mark.skipif(not __import__("os").path.isdir("/proc/self"), reason="needs /proc")
+@pytest.mark.parametrize("bound_first", [True, False])
+@pytest.mark.parametrize("departed_first", [True, False])
+@pytest.mark.asyncio
+async def test_each_pid_is_read_on_its_own_whatever_the_order(context_factory, tmp_path, departed_first, bound_first):
+    import os
+    import subprocess
+
+    run_dir = tmp_path / RECORDED_RUN
+    run_dir.mkdir()
+    worker = subprocess.Popen(["sleep", "30"], cwd=run_dir, start_new_session=True)
+    try:
+        (run_dir / "pid").write_text(str(worker.pid))
+        departed, unbound = 2000000000, os.getpid()
+        pids = [departed, unbound] if departed_first else [unbound, departed]
+        pids = [worker.pid, *pids] if bound_first else [*pids, worker.pid]
+        ctx = await _executor_cgroup_ctx(context_factory, _ShellRunner())
+        ctx.services.redis.hashes[verifyx_stale_runs_key(ctx.miner_hotkey, ctx.executor.uuid)] = {str(run_dir): "1"}
+
+        spared = await gpu_usage._executor_pids_not_judged(ctx, [{"pid": pid} for pid in pids])
+    finally:
+        worker.kill()
+        worker.wait()
+
+    assert spared == {departed, worker.pid}
+
+
 @pytest.mark.asyncio
 async def test_host_process_escaping_the_cgroup_namespace_still_fails(context_factory):
     # Every real GPU process on the prod fleet escapes the scrape's namespace (`0::/../…`);
