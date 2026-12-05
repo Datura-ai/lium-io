@@ -14,7 +14,12 @@ import asyncssh
 from core.config import settings
 from core.utils import _m, get_extra_info
 from services import executor_payload
-from services.gpu_spec_table import matmul_memory_mb, matmul_probe_vram_mb, name_reported_by_driver
+from services.gpu_spec_table import (
+    matmul_memory_mb,
+    matmul_probe_vram_mb,
+    matmul_proof_seconds_per_gb,
+    name_reported_by_driver,
+)
 
 logger = logging.getLogger(__name__)
 _rng = secrets.SystemRandom()
@@ -26,7 +31,11 @@ MATRIX_VERIFY_TIMEOUT_SECONDS = 120
 
 # DAH-2671 item 3: aggregate wall-clock (seconds) per wave of MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS cards for the
 # all-claimed-cards work-proof; a 9-14 card host runs in two waves (the gate below). Rationale: DAH-6576.
+# DAH-7388: a calibrated model's wave gets MARGIN x its slowest honest pass for the work it is sized to
+# (gpu_spec_table.MATMUL_PROOF_SECONDS_PER_GB), never more than the fixed bound; an uncalibrated model keeps the fixed
+# bound. The margin is under 2 (reasoning on the ticket).
 MATMUL_ALLCARDS_WALL_CLOCK_SECONDS = 90
+MATMUL_ALLCARDS_WALL_CLOCK_MARGIN = 1.5
 
 # Cards probed at once. Each card takes an SSH channel on one connection and MAX_GPU_COUNT is 14,
 # while OpenSSH defaults to MaxSessions 10 — 8 keeps the concurrency signal (a count lie still
@@ -263,6 +272,15 @@ def _not_probed(reason: str) -> AllCardsProbe:
     )
 
 
+def allcards_wall_clock_seconds(gpu_model: str, sized_vram_mb: int) -> float:
+    """Wall-clock bound for one wave of the all-cards work-proof: the margin over this model's slowest honest pass for
+    the work it is sized to, capped at the fixed bound (DAH-7388). A model with no calibrated rate keeps the fixed bound."""
+    rate = matmul_proof_seconds_per_gb(gpu_model)
+    if rate is None:
+        return MATMUL_ALLCARDS_WALL_CLOCK_SECONDS
+    return min(MATMUL_ALLCARDS_WALL_CLOCK_SECONDS, round(MATMUL_ALLCARDS_WALL_CLOCK_MARGIN * rate * sized_vram_mb / 1024, 1))
+
+
 class ValidationService:
     def __init__(self):
         """
@@ -382,7 +400,13 @@ class ValidationService:
             return _not_probed("cipher text generation failed (native error)")
         per_card, elapsed = run
         waves = -(-gpu_count // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
-        wall_clock_threshold = MATMUL_ALLCARDS_WALL_CLOCK_SECONDS * waves
+        model_wall_clock_threshold = allcards_wall_clock_seconds(gpu_model, sized_vram_mb) * waves
+        # the per-model bound decides only under enforcement; until then the fixed bound does and the per-model one is logged
+        wall_clock_threshold = (
+            model_wall_clock_threshold
+            if settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED
+            else MATMUL_ALLCARDS_WALL_CLOCK_SECONDS * waves
+        )
         timed_out = any(outcome["reason"] == "timeout" for outcome in per_card)
         # a slow run where every card answered right is retried the same way (DAH-6576)
         slow = elapsed > wall_clock_threshold and all(outcome["ok"] for outcome in per_card)
@@ -428,6 +452,8 @@ class ValidationService:
             "elapsed_seconds": round(elapsed, 3),
             "wall_clock_threshold_seconds": wall_clock_threshold,
             "over_wall_clock": over_wall_clock,
+            "model_wall_clock_threshold_seconds": model_wall_clock_threshold,
+            "over_model_wall_clock": elapsed > model_wall_clock_threshold,
             "per_card": per_card,
             "passed": passed,
             "enforced": settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED,
