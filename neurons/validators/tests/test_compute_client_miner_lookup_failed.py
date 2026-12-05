@@ -2,6 +2,7 @@
 
 import functools
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -9,6 +10,7 @@ from payload_models.payloads import (
     AddDebugSshKeyRequest,
     AddSshPublicKeyRequest,
     BackupContainerRequest,
+    CancelStorageOperationRequest,
     ContainerCreateRequest,
     ContainerDeleteRequest,
     ContainerStartRequest,
@@ -26,6 +28,7 @@ from payload_models.payloads import (
     PodGpuResetResult,
     RemoveSshPublicKeysRequest,
     ResetPodGpuRequest,
+    RestoreContainerRequest,
 )
 from services.miner_service import MinerService
 
@@ -92,16 +95,53 @@ async def test_reset_failure_is_the_commands_cached_answer(lookup_fails):
 
 
 @pytest.mark.asyncio
-async def test_requests_that_never_call_the_miner_skip_its_lookup(lookup_fails):
+async def test_rent_finished_never_calls_the_miner_so_skips_its_lookup(lookup_fails):
     redis_service = lookup_fails.miner_service.redis_service
     redis_service.remove_pending_pod = AsyncMock()
-    lookup_fails.backup_handler = AsyncMock()
 
     await lookup_fails._drive_miner_job(ExecutorRentFinishedRequest(**POD, create_command_id="create"))
-    backup = BackupContainerRequest.model_construct(**POD)
-    await lookup_fails._drive_miner_job(backup)
 
     redis_service.remove_pending_pod.assert_awaited_once_with("miner", "executor", "pod", command_id="create")
-    lookup_fails.backup_handler.handle_backup_container_req.assert_awaited_once_with(backup)
     lookup_fails.get_miner_axon_info.assert_not_called()
+    assert list(lookup_fails.message_queue) == []
+
+
+STORAGE = [
+    (BackupContainerRequest, "handle_backup_container_req"),
+    (RestoreContainerRequest, "handle_restore_container_req"),
+    (CancelStorageOperationRequest, "handle_cancel_storage_operation_req"),
+]
+STORAGE_IDS = [cls.__name__ for cls, _ in STORAGE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("request_cls", "handler"), STORAGE, ids=STORAGE_IDS)
+async def test_storage_requests_reach_the_miner_at_its_looked_up_address(client, request_cls, handler):  # noqa: F811
+    """The backend sends storage requests without a miner address; the handler posts to the miner with it."""
+    client.get_miner_axon_info = AsyncMock(return_value=SimpleNamespace(ip="203.0.113.1", port=8000))
+    client.backup_handler = AsyncMock()
+    request = request_cls.model_construct(**POD)
+
+    await client._drive_miner_job(request)
+
+    client.get_miner_axon_info.assert_awaited_once_with("miner")
+    assert (request.miner_address, request.miner_port) == ("203.0.113.1", 8000)
+    getattr(client.backup_handler, handler).assert_awaited_once_with(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("request_cls", "handler"), STORAGE, ids=STORAGE_IDS)
+async def test_storage_lookup_failure_goes_to_the_storage_report(lookup_fails, request_cls, handler):
+    """As a miner-side storage failure does: reported through the storage report, not the reply queue."""
+    lookup_fails.backup_handler = AsyncMock()
+    lookup_fails.miner_service._report_storage_dispatch_failure = AsyncMock()
+    request = request_cls.model_construct(**POD)
+
+    await lookup_fails._drive_miner_job(request)
+
+    report = lookup_fails.miner_service._report_storage_dispatch_failure
+    report.assert_awaited_once()
+    assert report.await_args.args[0] is request
+    assert isinstance(report.await_args.args[1], FailedContainerRequest)
+    getattr(lookup_fails.backup_handler, handler).assert_not_called()
     assert list(lookup_fails.message_queue) == []

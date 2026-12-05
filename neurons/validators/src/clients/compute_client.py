@@ -185,12 +185,8 @@ HOST_FAULT_ERROR_CODES = frozenset(
 
 
 # requests the driver handles without calling the miner, so without its axon lookup
-_NO_MINER_CALL_REQUESTS = (
-    ExecutorRentFinishedRequest,
-    BackupContainerRequest,
-    RestoreContainerRequest,
-    CancelStorageOperationRequest,
-)
+_NO_MINER_CALL_REQUESTS = (ExecutorRentFinishedRequest,)
+_STORAGE_REQUESTS = (BackupContainerRequest, RestoreContainerRequest, CancelStorageOperationRequest)
 
 
 def _is_host_fault_failure(raw: str) -> bool:
@@ -1680,6 +1676,10 @@ class ComputeClient:
         else:
             # not a host fault: nothing reached the executor
             reply = self.miner_service._handle_container_error(job_request, msg, FailedContainerErrorCodes.ExceptionError)
+            if isinstance(job_request, _STORAGE_REQUESTS):
+                # a storage outcome goes to its own report, never the reply queue, as a miner-side failure does
+                await self.miner_service._report_storage_dispatch_failure(job_request, reply)
+                return
             if isinstance(
                 job_request,
                 (ContainerCreateRequest, ContainerDeleteRequest, AddSshPublicKeyRequest, RemoveSshPublicKeysRequest),
@@ -1744,8 +1744,6 @@ class ComputeClient:
                     extra=get_extra_info({**logging_extra, "job_request": str(job_request)}),
                 )
             )
-            job_request.miner_address = miner_axon_info.ip
-            job_request.miner_port = miner_axon_info.port
             response: (
                 ContainerCreated | FailedContainerRequest
             ) = await self.miner_service.handle_container(job_request)
@@ -1772,8 +1770,6 @@ class ComputeClient:
             async with self.lock:
                 self.message_queue.append(response)
         elif isinstance(job_request, ContainerDeleteRequest):
-            job_request.miner_address = miner_axon_info.ip
-            job_request.miner_port = miner_axon_info.port
             response: (
                 ContainerDeleted | FailedContainerRequest
             ) = await self.miner_service.handle_container(job_request)
@@ -1792,8 +1788,6 @@ class ComputeClient:
             async with self.lock:
                 self.message_queue.append(response)
         elif isinstance(job_request, ContainerStopRequest):
-            job_request.miner_address = miner_axon_info.ip
-            job_request.miner_port = miner_axon_info.port
             response: (
                 ContainerStopped | FailedContainerRequest
             ) = await self.miner_service.handle_container(job_request)
@@ -1808,8 +1802,6 @@ class ComputeClient:
             async with self.lock:
                 self.message_queue.append(response)
         elif isinstance(job_request, ContainerStartRequest):
-            job_request.miner_address = miner_axon_info.ip
-            job_request.miner_port = miner_axon_info.port
             response: (
                 ContainerStarted | FailedContainerRequest
             ) = await self.miner_service.handle_container(job_request)
@@ -1824,8 +1816,6 @@ class ComputeClient:
             async with self.lock:
                 self.message_queue.append(response)
         elif isinstance(job_request, AddSshPublicKeyRequest):
-            job_request.miner_address = miner_axon_info.ip
-            job_request.miner_port = miner_axon_info.port
             response: (
                 SshPubKeyAdded | FailedContainerRequest
             ) = await self.miner_service.handle_container(job_request)
@@ -1842,8 +1832,6 @@ class ComputeClient:
             async with self.lock:
                 self.message_queue.append(response)
         elif isinstance(job_request, RemoveSshPublicKeysRequest):
-            job_request.miner_address = miner_axon_info.ip
-            job_request.miner_port = miner_axon_info.port
             response: (
                 SshPubKeyRemoved | FailedContainerRequest
             ) = await self.miner_service.handle_container(job_request)
@@ -1872,8 +1860,6 @@ class ComputeClient:
                 job_request.miner_hotkey, job_request.executor_id, job_request.pod_id, command_id=job_request.create_command_id
             )
         elif isinstance(job_request, GetPodLogsRequestFromServer):
-            job_request.miner_address = miner_axon_info.ip
-            job_request.miner_port = miner_axon_info.port
             response: (
                 PodLogsResponseToServer | FailedGetPodLogs
             ) = await self.miner_service.get_pod_logs(job_request)
@@ -1881,8 +1867,6 @@ class ComputeClient:
             async with self.lock:
                 self.message_queue.append(response)
         elif isinstance(job_request, AddDebugSshKeyRequest):
-            job_request.miner_address = miner_axon_info.ip
-            job_request.miner_port = miner_axon_info.port
             response: (
                 DebugSshKeyAdded | FailedAddDebugSshKey
             ) = await self.miner_service.add_debug_ssh_key(job_request)
@@ -1890,8 +1874,6 @@ class ComputeClient:
             async with self.lock:
                 self.message_queue.append(response)
         elif isinstance(job_request, InstallJupyterServerRequest):
-            job_request.miner_address = miner_axon_info.ip
-            job_request.miner_port = miner_axon_info.port
             response: (
                 JupyterServerInstalled | JupyterInstallationFailed
             ) = await self.miner_service.handle_container(job_request)
@@ -1899,15 +1881,11 @@ class ComputeClient:
             async with self.lock:
                 self.message_queue.append(response)
         elif isinstance(job_request, ResetPodGpuRequest):
-            job_request.miner_address = miner_axon_info.ip
-            job_request.miner_port = miner_axon_info.port
             response: PodGpuResetResult = await self.miner_service.handle_container(job_request)
 
             async with self.lock:
                 self.message_queue.append(response)
         elif isinstance(job_request, LockPodGpuClocksRequest):
-            job_request.miner_address = miner_axon_info.ip
-            job_request.miner_port = miner_axon_info.port
             response: PodGpuClocksResult = await self.miner_service.handle_container(job_request)
 
             async with self.lock:
