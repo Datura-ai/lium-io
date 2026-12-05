@@ -300,3 +300,58 @@ def test_only_an_outdated_image_text_says_a_rented_node_keeps_its_incentive():
     assert "keeps its rental and incentive" in outdated_image_remediation("executor:latest", "OUTDATED")
     unofficial = outdated_image_remediation("executor:latest", "UNOFFICIAL")
     assert "incentive" not in unofficial and unofficial.endswith("stopped-updating.")
+
+
+# the scrape binds the executor to the container it runs in; another container's image never stands in for it
+UNBOUND_BESIDE_A_CURRENT_LOOKALIKE = {
+    "unbound executor": {
+        "docker": {
+            "container_id": "",
+            "containers": [
+                {"container_id": "agent-id", "digest": STALE_DIGEST, "name": "node-agent"},
+                {"container_id": "lookalike-id", "digest": EXECUTOR_DIGEST, "name": "x-executor-1"},
+            ],
+        }
+    },
+    "bound id not listed": {
+        "docker": {
+            "container_id": "agent-id",
+            "containers": [{"container_id": "lookalike-id", "digest": EXECUTOR_DIGEST, "name": "x-executor-1"}],
+        }
+    },
+    "no bound id": {
+        "docker": {"containers": [{"container_id": "lookalike-id", "digest": EXECUTOR_DIGEST, "name": "executor-1"}]}
+    },
+}
+
+
+@pytest.mark.parametrize("node_specs", UNBOUND_BESIDE_A_CURRENT_LOOKALIKE.values(), ids=UNBOUND_BESIDE_A_CURRENT_LOOKALIKE)
+@pytest.mark.asyncio
+async def test_a_current_image_in_another_container_never_reads_current(
+    node_specs, no_registry_lookup_for_executor_build
+):
+    no_registry_lookup_for_executor_build.side_effect = real_executor_build_published
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        state=build_state(specs=node_specs, rented_data=SimpleNamespace(executors={})),
+    )
+
+    result = await ExecutorImageCheck().run(context)
+
+    assert result.passed is False
+    assert result.updates["state"].executor_image_report.status is ImageVerdict.UNOFFICIAL
+
+
+@pytest.mark.asyncio
+async def test_the_bound_executor_on_the_current_image_still_reads_current():
+    bound = specs()
+    bound["docker"]["containers"].append({"container_id": "other-id", "digest": STALE_DIGEST, "name": "x-executor-2"})
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        state=build_state(specs=bound, rented_data=SimpleNamespace(executors={})),
+    )
+
+    result = await ExecutorImageCheck().run(context)
+
+    assert result.passed is True
+    assert result.updates["state"].executor_image_report.status is ImageVerdict.CURRENT
