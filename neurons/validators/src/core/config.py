@@ -901,7 +901,8 @@ class Settings(BaseSettings):
             "RAM kept back for the host's own use outside the rental's cgroup (sshd, dockerd, the "
             "executor, NVIDIA driver memory): the container's limit is at most (host MemTotal minus "
             "max(this, RENTAL_HOST_RAM_RESERVE_PERCENT)) times its GPU share, so a renter at its limit "
-            "cannot starve the host. The backend lists pod RAM with the same figures."
+            "cannot starve the host. The backend lists pod RAM with the same figures. A create request that "
+            "carries the backend's measured host_ram_reserve_kib uses that instead; this is the fallback."
         ),
     )
     RENTAL_HOST_RAM_RESERVE_PERCENT: float = Field(

@@ -455,6 +455,9 @@ class ContainerCreateRequest(ContainerBaseRequest):
     # protocol 1.18.0: False when the backend rents the pod part of its host, so it gets no host-wide devices
     # (RDMA, nvidia-caps) even when every GPU the host shows is requested. None from an older backend.
     whole_host: bool | None = None
+    # the backend's measured RAM reserve for this host in KiB (idle use + 1 GiB per GPU + 2 GiB); the pod
+    # limit leaves it free, as the listing does. None from an older backend: max(8 GiB, 10%) of host RAM.
+    host_ram_reserve_kib: int | None = None
 
 
 class ExecutorRentFinishedRequest(ContainerBaseRequest):
