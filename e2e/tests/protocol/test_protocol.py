@@ -153,8 +153,11 @@ def test_executor_accepts_the_double_signature():
     assert info["ssh_port"] == lib.EXECUTOR_SSH_PORT and info["ssh_username"]
     rc, _ = lib.run(lib.ssh_run(lib.EXECUTOR_IP, info["ssh_port"], info["ssh_username"], priv, "true"))
     assert rc == 0
-    # an upload signature never removes a key (nor a removal one re-adds it): refused, and the key still works
-    r = lib.http("POST", f"{lib.EXECUTOR_URL}/remove_ssh_key", json=lib.upload_ssh_key_payload(lib.miner_keypair(), lib.validator_keypair(), pub))
+    # an upload signature over key and nonce never removes a key (nor a removal one re-adds it): refused, and the key still
+    # works (the bare-key signature is still taken on removal until every signer sends the removal message)
+    from datura.requests.validator_requests import fresh_upload_nonce
+    r = lib.http("POST", f"{lib.EXECUTOR_URL}/remove_ssh_key",
+                 json=lib.upload_ssh_key_payload(lib.miner_keypair(), lib.validator_keypair(), pub, nonce=fresh_upload_nonce()))
     assert r.status_code == 401, r.text
     rc, _ = lib.run(lib.ssh_run(lib.EXECUTOR_IP, info["ssh_port"], info["ssh_username"], priv, "true"))
     assert rc == 0

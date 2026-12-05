@@ -3,6 +3,7 @@
 /remove_ssh_key used to take the validator's signature over the bare public key, the same message
 /upload_ssh_key takes from a miner that relays no nonce, so a captured removal replayed to /upload_ssh_key
 re-added the key it removed and restarted its expiry. Removals now sign ssh_pubkey_removal_blob.
+Until every signer sends that message, /remove_ssh_key also takes the bare-key signature (dropped in a follow-up).
 """
 
 from unittest.mock import AsyncMock, MagicMock
@@ -77,18 +78,37 @@ def test_removal_signature_is_refused_on_upload(client, service, miner_kp, valid
     service.upload_ssh_key.assert_not_awaited()
 
 
-@pytest.mark.parametrize("with_nonce", [False, True])
-def test_upload_signature_is_refused_on_remove(client, service, miner_kp, validator_kp, with_nonce):
-    nonce = fresh_upload_nonce() if with_nonce else None
+def test_remove_accepts_the_removal_message(client, service, miner_kp, validator_kp):
+    assert client.post("/remove_ssh_key", json=_body(miner_kp, validator_kp, ssh_pubkey_removal_blob(_SSH_KEY))).status_code == 200
+    service.remove_ssh_key.assert_awaited_once()
+
+
+def test_remove_accepts_the_bare_key_signature_for_now(client, service, miner_kp, validator_kp):
+    """mixed versions: a signer that still signs the bare key must still be able to remove it"""
+    assert client.post("/remove_ssh_key", json=_body(miner_kp, validator_kp, _SSH_KEY)).status_code == 200
+    service.remove_ssh_key.assert_awaited_once()
+
+
+def test_upload_signature_with_a_nonce_is_refused_on_remove(client, service, miner_kp, validator_kp):
+    nonce = fresh_upload_nonce()
     upload = _body(miner_kp, validator_kp, ssh_pubkey_signing_blob(_SSH_KEY, nonce), nonce)
     assert client.post("/upload_ssh_key", json=upload).status_code == 200
     assert client.post("/remove_ssh_key", json=upload).status_code == 401
     service.remove_ssh_key.assert_not_awaited()
 
 
-def test_removal_signature_covers_the_key(client, service, miner_kp, validator_kp):
+@pytest.mark.parametrize("form", ["removal", "bare"])
+def test_removal_signature_covers_the_key(client, service, miner_kp, validator_kp, form):
     other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICiJ9rsVylv9MVj+4GMNeNOv1VbRmVqbJhLWMNcihfal other@host"
-    assert client.post("/remove_ssh_key", json=_body(miner_kp, validator_kp, ssh_pubkey_removal_blob(other))).status_code == 401
+    signed = ssh_pubkey_removal_blob(other) if form == "removal" else other
+    assert client.post("/remove_ssh_key", json=_body(miner_kp, validator_kp, signed)).status_code == 401
+    service.remove_ssh_key.assert_not_awaited()
+
+
+def test_remove_refuses_a_signature_from_no_validator(client, service, miner_kp):
+    stranger = Keypair.create_from_uri("//NotAValidator")
+    for signed in (ssh_pubkey_removal_blob(_SSH_KEY), _SSH_KEY):
+        assert client.post("/remove_ssh_key", json=_body(miner_kp, stranger, signed)).status_code == 401
     service.remove_ssh_key.assert_not_awaited()
 
 

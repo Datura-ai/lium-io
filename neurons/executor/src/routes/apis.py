@@ -284,12 +284,15 @@ def _validate_validator_signature(payload: UploadSShKeyPayload, require_nonce: b
 def _validate_validator_removal_signature(payload: UploadSShKeyPayload) -> None:
     """Require the validator's signature over the removal message (datura.ssh_pubkey_removal_blob).
 
-    Only that message: an upload signature (bare key, or key and nonce) never removes a key, and a removal
-    signature never verifies on /upload_ssh_key, so a captured removal cannot re-add the key it removed.
+    A removal signature never verifies on /upload_ssh_key, so a captured removal cannot re-add the key it
+    removed. For now the bare-key signature is also accepted here, so removals keep working while signers on
+    older versions still send it; that form is dropped in a follow-up once every signer sends the removal message.
     """
     try:
         if match_validator_hotkey(ssh_pubkey_removal_blob(payload.public_key), payload.validator_signature) is None:
-            raise HTTPException(status_code=401, detail="Invalid validator signature")
+            if match_validator_hotkey(payload.public_key, payload.validator_signature) is None:
+                raise HTTPException(status_code=401, detail="Invalid validator signature")
+            logger.info("Removal accepted with the bare-key signature (older signer)")
     except HTTPException:
         raise
     except Exception as exc:
