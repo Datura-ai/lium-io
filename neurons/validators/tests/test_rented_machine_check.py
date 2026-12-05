@@ -95,6 +95,7 @@ def build_rented_data(
             rented_ports=[],
             created_at=c.get("created_at"),
             status=c.get("status"),
+            container_id=c.get("container_id"),
         )
         for c in containers
     ]
@@ -2512,7 +2513,9 @@ async def test_a_remembered_filler_name_running_another_image_is_not_our_load(co
     redis = build_services().redis
     filler = "filler_885e1616-28e0-4792-9890-47f71893d27f"
     await redis.set(f"filler_image_digests:{filler}", '["sha256:aaa"]')
-    await _rented_cycle_with_filler_process(context_factory, redis, [filler], filler)
+    # listed while it ran our image, so it is remembered
+    listed = {"docker": {"containers": [{"name": filler, "digest": "sha256:aaa", "container_id": FILLER_ID}]}}
+    await _rented_cycle_with_filler_process(context_factory, redis, [filler], filler, specs=listed)
     specs = {"docker": {"containers": [{"name": filler, "digest": digest, "container_id": FILLER_ID}]}}
     result = await _rented_cycle_with_filler_process(context_factory, redis, [], filler, specs=specs)
 
@@ -2528,7 +2531,8 @@ async def test_a_replacement_container_under_a_remembered_filler_name_and_image_
     filler = "filler_885e1616-28e0-4792-9890-47f71893d27f"
     await redis.set(f"filler_image_digests:{filler}", '["sha256:aaa"]')
     if remembered_at == "cycle":
-        await _rented_cycle_with_filler_process(context_factory, redis, [filler], filler)
+        listed = {"docker": {"containers": [{"name": filler, "digest": "sha256:aaa", "container_id": FILLER_ID}]}}
+        await _rented_cycle_with_filler_process(context_factory, redis, [filler], filler, specs=listed)
     else:
         await DockerService._remember_new_filler_best_effort(
             SimpleNamespace(redis_service=redis), "executor-123", filler, FILLER_ID
@@ -2540,6 +2544,65 @@ async def test_a_replacement_container_under_a_remembered_filler_name_and_image_
 
     assert result.event.reason_code == Msg.GPU_OUTSIDE_TENANT.reason
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("digest", "recorded"), [("sha256:aaa", True), ("sha256:bbb", False)])
+async def test_a_listed_filler_name_is_remembered_only_while_it_runs_the_filler_image(context_factory, digest, recorded):
+    redis = build_services().redis
+    filler = "filler_885e1616-28e0-4792-9890-47f71893d27f"
+    await redis.set(f"filler_image_digests:{filler}", '["sha256:aaa"]')
+    specs = {"docker": {"containers": [{"name": filler, "digest": digest, "container_id": FILLER_ID}]}}
+
+    await _rented_cycle_with_filler_process(context_factory, redis, [filler], filler, specs=specs)
+
+    assert (await redis.get(f"recent_filler:executor-123:{filler}") is not None) is recorded
+
+
+# the dummy client's `docker ps -q` prints this for every running container
+RUNNING_ID = "container_id_123"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("recorded_id", "reason"),
+    [
+        (None, Msg.ALREADY_RENTED.reason),
+        (RUNNING_ID + "4f2a9c1e7b3d5a6c8e0f1b2d3c4a5e6f7a8b9c0d1e2f3a4b", Msg.ALREADY_RENTED.reason),
+        ("4f2a9c1e7b3d5a6c8e0f1b2d3c4a5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d", Msg.POD_CONTAINER_REPLACED.reason),
+    ],
+    ids=["no-recorded-id", "the-created-container", "another-container-under-the-name"],
+)
+async def test_a_rented_pod_is_the_container_created_for_it_not_any_container_under_its_name(
+    context_factory, recorded_id, reason
+):
+    ssh = DummySSHClient(pod_running=True, ssh_keys=["ssh-rsa renter"])
+    ctx = _tenant_ctx(
+        context_factory, ssh, {"containers": [{"name": "tenant-123", "pod_id": "pod-1", "container_id": recorded_id}]}
+    )
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.event.reason_code == reason
+    if reason == Msg.POD_CONTAINER_REPLACED.reason:
+        assert result.passed is False
+        assert result.updates["clear_verified_job_info"] is True
+        assert result.updates["clear_verified_job_evidence"]["running_container_id"] == RUNNING_ID
+
+
+@pytest.mark.asyncio
+async def test_another_container_under_the_pods_name_is_never_restored_as_the_pod(context_factory):
+    ssh = DummySSHClient(pod_running=True, ssh_keys=["ssh-rsa renter"])
+    docker = AsyncMock()
+    ctx = build_recovery_context(context_factory, ssh, docker)
+    pod = ctx.state.rented_data.executors["executor-123"].pods[0]
+    pod.container_id = "4f2a9c1e7b3d5a6c8e0f1b2d3c4a5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d"
+
+    result = await TenantEnforcementCheck(recover_stale_pods=True).run(ctx)
+
+    assert result.event.reason_code == Msg.POD_CONTAINER_REPLACED.reason
+    # only the identity read ran: nothing was remounted, started or recovered in that container
+    assert all("docker ps" in command or "authorized_keys" in command for command in ssh.commands_called)
+    assert not docker.mock_calls
 
 
 @pytest.mark.asyncio

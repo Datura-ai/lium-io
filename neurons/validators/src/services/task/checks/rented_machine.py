@@ -116,8 +116,10 @@ def _scraped_container_ids(ctx: Context) -> dict[str, str]:
 
 async def _remember_fillers(ctx: Context, names: list[str]) -> None:
     container_ids = _scraped_container_ids(ctx)
+    # a container running another image under a listed filler's name is not our load: its id is never recorded
+    off_image = await _fillers_off_their_image(ctx, set(names)) if names else []
     try:
-        for name in names:
+        for name in (name for name in names if name not in off_image):
             # the record is the container itself: a replacement under the same name is not our load
             if container_ids.get(name):
                 key = f"{RECENT_FILLER_PREFIX}{ctx.executor.uuid}:{name}"
@@ -382,6 +384,11 @@ class TenantEnforcementCheck:
                         transport_error=exc,
                         extra=extra,
                     )
+                )
+            if pod_running and not _is_the_created_container(pod.container_id, pod_read.container_id):
+                # another container runs under the pod's name: it is not judged, restored or recovered as the pod
+                return with_pod_states(
+                    self._pod_container_replaced_failure(ctx, pod_container_name, pod_id, pod_read.container_id, extra)
                 )
             if pod_running and self.recover_stale_pods:  # a dry run never touches a live pod
                 try:
@@ -808,6 +815,39 @@ class TenantEnforcementCheck:
                     "pod_id": pod_id,
                     "container_name": container_name,
                     "container": _penalty_evidence_from_diagnostics(diagnostics),
+                },
+            },
+        )
+
+    def _pod_container_replaced_failure(
+        self, ctx: Context, container_name: str, pod_id: str, running_id: str, extra: dict[str, Any]
+    ) -> CheckResult:
+        event = render_message(
+            Msg.POD_CONTAINER_REPLACED,
+            ctx=ctx,
+            check_id=self.check_id,
+            what={
+                "pod_id": pod_id,
+                "container_name": container_name,
+                "executor_uuid": ctx.executor.uuid,
+                "running_container_id": running_id,
+            },
+            extra=extra,
+        )
+        return CheckResult(
+            passed=False,
+            event=event,
+            updates={
+                "default_extra": extra,
+                "clear_verified_job_info": True,
+                # the pod's own container is not running: its penalty is the one for a pod that is down
+                "clear_verified_job_reason": ResetVerifiedJobReason.POD_NOT_RUNNING.value,
+                "clear_verified_job_evidence": {
+                    "reason_code": event.reason_code,
+                    "check_id": self.check_id,
+                    "pod_id": pod_id,
+                    "container_name": container_name,
+                    "running_container_id": running_id,
                 },
             },
         )
@@ -1476,6 +1516,16 @@ class PodRunningAndAuthorizedKeys(NamedTuple):
     authorized_keys: list[str] | None
     # Docker's own state says restarting (dockerd refused the keys read): `docker ps` still lists it as running
     restarting: bool = False
+    # the running container's id as `docker ps -q` prints it (its 12-hex prefix); "" when none runs
+    container_id: str = ""
+
+
+def _is_the_created_container(recorded_id: str | None, running_id: str) -> bool:
+    """False when the backend recorded the id of the container this validator created for the pod and the
+    container running under the pod's name is another one. No recorded id: the name is all there is."""
+    if not recorded_id:
+        return True
+    return len(running_id) >= 12 and recorded_id.startswith(running_id)
 
 
 # The per-pod verdict for a rented container caught in a restart loop. Reported only: the check's verdict on the
@@ -1491,11 +1541,12 @@ async def _check_pod_running_and_read_authorized_keys(
     # genuine docker / business failures and keep the legacy fall-through.
     try:
         ps_result = await ssh_client.run(DockerCommand.ps_running(container_name))
-        pod_running = bool(ps_result.stdout.strip())
+        running_ids = ps_result.stdout.split()
+        pod_running = bool(running_ids)
     except (asyncssh.Error, OSError):
         raise
     except Exception:
-        pod_running = False
+        running_ids, pod_running = [], False
 
     restarting = False
     try:
@@ -1529,7 +1580,12 @@ async def _check_pod_running_and_read_authorized_keys(
     if ssh_keys and any(body in line for line in ssh_keys for body in FOREIGN_POD_KEY_BODIES):
         ssh_keys = await _strip_foreign_pod_keys(ssh_client, container_name, ssh_keys, log_extra)
 
-    return PodRunningAndAuthorizedKeys(running=pod_running, authorized_keys=ssh_keys, restarting=restarting)
+    return PodRunningAndAuthorizedKeys(
+        running=pod_running,
+        authorized_keys=ssh_keys,
+        restarting=restarting,
+        container_id=running_ids[0] if running_ids else "",
+    )
 
 
 # I-78: keys no renter, platform service or team member owns; removed from a rented pod on every read.
