@@ -279,6 +279,45 @@ async def test_a_wrong_answer_on_one_card_is_never_a_no_answer(svc, monkeypatch)
     assert result.all_cards_wrong_answer is True  # DAH-6332
 
 
+@pytest.mark.asyncio
+async def test_a_lost_connection_is_never_a_card_refusal_and_a_real_refusal_still_is(svc, monkeypatch):
+    # DAH-7583: asyncssh gives every pending run exit_status None with no signal when the connection drops
+    _flags(monkeypatch, enforce=False)
+
+    async def dropped(cmd, *args, **kwargs):
+        return SimpleNamespace(exit_status=None, exit_signal=None, stdout="", stderr="")
+
+    probe = await svc.probe_all_claimed_cards(SimpleNamespace(run=dropped), _executor(), {}, _spec(8))
+    assert all(c["reason"].startswith("ssh_error") for c in probe.per_card)
+    assert probe.card_refused is False
+    assert probe.no_card_answered is True
+    result = await svc.validate_gpu_model_and_process_job(
+        ssh_client=SimpleNamespace(run=dropped), executor_info=_executor(), default_extra={}, machine_spec=_spec(8)
+    )
+    assert result.all_cards_card_refused is False
+
+    async def one_card_refuses(cmd, *args, **kwargs):
+        if "CUDA_VISIBLE_DEVICES=" not in cmd:
+            return SimpleNamespace(exit_status=0, stdout="UUID: x", stderr="")
+        if _card_index(cmd) == 2:
+            return SimpleNamespace(exit_status=1, exit_signal=None, stdout="", stderr="invalid device ordinal")
+        if _card_index(cmd) == 4:
+            # killed by a signal on the host: the card's own outcome, not the transport
+            return SimpleNamespace(exit_status=None, exit_signal=("KILL", False, "", ""), stdout="", stderr="")
+        return SimpleNamespace(exit_status=0, stdout=ANSWER, stderr="")
+
+    refused = await svc.probe_all_claimed_cards(SimpleNamespace(run=one_card_refuses), _executor(), {}, _spec(8))
+    assert not refused.per_card[4]["reason"].startswith("ssh_error")
+    assert refused.card_refused is True
+    result = await svc.validate_gpu_model_and_process_job(
+        ssh_client=SimpleNamespace(run=one_card_refuses),
+        executor_info=_executor(),
+        default_extra={},
+        machine_spec=_spec(8),
+    )
+    assert result.all_cards_card_refused is True
+
+
 @pytest.mark.parametrize(
     ("spec", "reason"),
     [
