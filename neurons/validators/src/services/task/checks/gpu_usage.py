@@ -179,15 +179,20 @@ class GpuUsageCheck:
 
         # the fillers the caller already settled with the backend, so no container is asked about twice
         workload_containers: set[str] = lium_workload_containers(ctx) | filler_containers
+        outside_workloads = [
+            process for process in gpu_processes if process.get("container_name") not in workload_containers
+        ]
+        validator_runs = await _pids_in_a_validator_run(
+            ctx, [process for process in outside_workloads if _runs_in_the_executors_own_cgroup(process)]
+        )
         foreign_processes: list[ForeignGpuProcess] = [
             ForeignGpuProcess(
                 pid=process.get("pid"),
                 container_name=process.get("container_name"),
                 cgroup=process.get("info"),
             )
-            for process in gpu_processes
-            if process.get("container_name") not in workload_containers
-            and not _runs_in_the_executors_own_cgroup(process)
+            for process in outside_workloads
+            if process.get("pid") not in validator_runs
         ]
         foreign_processes = await _drop_containers_the_backend_still_owns(ctx, foreign_processes, backend_verdicts)
 
@@ -1066,6 +1071,41 @@ def _runs_in_the_executors_own_cgroup(process: dict) -> bool:
     """
     cgroup: str = process.get("info") or ""
     return bool(cgroup) and ".." not in cgroup
+
+
+# For each pid: its process group must be the pid a VerifyX run dir recorded, and that group's leader must work in
+# that dir (the binding kill_remote_verifyx uses). The executor runs with the host PID namespace, so the pids are the
+# scrape's own.
+_VALIDATOR_RUN_PIDS = (
+    "for p in {pids}; do g=$(sed 's/.*) //' /proc/$p/stat 2>/dev/null | cut -d' ' -f3); [ -n \"$g\" ] || continue; "
+    "for d in .verifyx-*/; do [ \"$(cat \"$d\"pid 2>/dev/null)\" = \"$g\" ] && [ /proc/$g/cwd -ef \"$d\" ] "
+    "&& echo $p && break; done; done"
+)
+VALIDATOR_RUN_READ_TIMEOUT_SECONDS = 15
+
+
+async def _pids_in_a_validator_run(ctx: Context, processes: list[dict]) -> set[int]:
+    """The pids among `processes` that belong to a validator VerifyX run on this executor.
+
+    A process in the executor's own cgroup is the validator's GPU work only when it is bound to a run dir the
+    validator made; its cgroup shape alone is open to any `docker exec` into the executor. A read that fails binds
+    nothing, so such a process is judged like any other holder of the card.
+    """
+    pids = [pid for process in processes if isinstance(pid := process.get("pid"), int) and pid > 0]
+    if not pids:
+        return set()
+    try:
+        result = await ctx.runner.run(
+            _VALIDATOR_RUN_PIDS.format(pids=" ".join(map(str, pids))),
+            timeout=VALIDATOR_RUN_READ_TIMEOUT_SECONDS,
+            retryable=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Validator run read failed, no process bound: %s", exc)
+        return set()
+    if not result.success:
+        return set()
+    return {int(line) for line in result.stdout.split() if line.isdigit()} & set(pids)
 
 
 def _held_vram_without_owner(

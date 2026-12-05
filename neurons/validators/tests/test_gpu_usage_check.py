@@ -1323,20 +1323,52 @@ async def test_foreign_event_payload_serializes_to_json(context_factory):
     assert dumped["foreign_processes"][0]["pid"] == 4242
 
 
+def _run_dir_runner(stdout: str = "", success: bool = True) -> MagicMock:
+    runner = MagicMock()
+    runner.run = AsyncMock(return_value=MagicMock(exit_code=0 if success else 1, stdout=stdout, success=success))
+    return runner
+
+
 @pytest.mark.asyncio
-async def test_validator_own_gpu_work_in_the_executors_cgroup_passes(context_factory):
-    # A VerifyX run that outlived its SSH command timeout shares the scrape's cgroup namespace,
-    # so it carries no container id and no name — it must not read as a competitor's workload.
+async def test_validator_own_gpu_work_bound_to_its_run_dir_passes(context_factory):
+    # A VerifyX run shares the scrape's cgroup namespace, so it carries no container id and no
+    # name; bound to the validator's run dir, it must not read as a competitor's workload.
     state = _idle_state(
         [{"gpu_utilization": 0, "memory_utilization": 0, "memory_used_mb": 3000}],
         [{"pid": 91011, "info": "0::/init.scope", "container_name": None}],
     )
-    ctx = context_factory(services=build_services(), config=build_context_config(), state=state)
+    runner = _run_dir_runner("91011\n")
+    ctx = context_factory(services=build_services(), config=build_context_config(), state=state, runner=runner)
 
     result = await GpuUsageCheck().run(ctx)
 
     assert result.passed is True
     assert result.event.reason_code == Msg.USAGE_OK.reason
+    command = runner.run.await_args.args[0]
+    assert "91011" in command and ".verifyx-*/" in command
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        _run_dir_runner(""),  # a workload started with `docker exec` into the executor: no run dir holds it
+        _run_dir_runner("4242\n"),  # another pid's binding never covers this one
+        _run_dir_runner("91011\n", success=False),  # an unreadable binding binds nothing
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_executor_cgroup_process_without_a_validator_run_is_foreign(context_factory, runner):
+    state = _idle_state(
+        [{"gpu_utilization": 0, "memory_utilization": 0, "memory_used_mb": 3000}],
+        [{"pid": 91011, "info": "0::/init.scope", "container_name": None}],
+    )
+    ctx = context_factory(services=build_services(), config=build_context_config(), state=state, runner=runner)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.FOREIGN_PROCESS.reason
+    assert [p.pid for p in result.event.what_we_saw["foreign_processes"]] == [91011]
 
 
 @pytest.mark.asyncio
