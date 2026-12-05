@@ -980,22 +980,31 @@ def _cycle_skipped_a_work_proof(ctx: Context) -> bool:
     )
 
 
-def _seconds_beyond_the_deferred_proofs(ctx: Context) -> float:
-    """Task time left beyond VerifyX's own minimum (it needs the most; the all-cards run takes 1-3 min)."""
-    from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS  # verifyx imports this module
+def _seconds_beyond(ctx: Context, check) -> float:
+    """Task time left beyond what a deferred proof needs to finish before the task is cancelled: VerifyX's own minimum,
+    or for the all-cards run one capped run per wave of cards (sized from the specs VerifyX left)."""
+    from services.matrix_validation_service import MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS, MATRIX_VERIFY_TIMEOUT_SECONDS
 
-    return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS - MIN_COLD_RETRY_SECONDS
+    from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS, VerifyXCheck  # these import this module
+
+    if isinstance(check, VerifyXCheck):
+        needed = MIN_COLD_RETRY_SECONDS
+    else:
+        # shortcut: one try per wave; a slow run's retry past this still loses the wave, as in the pipeline today
+        cards = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 1
+        needed = MATRIX_VERIFY_TIMEOUT_SECONDS * -(-cards // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
+    return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS - needed
 
 
-async def _probe_container_removed(ctx: Context) -> bool:
+async def _probe_container_removed(ctx: Context, first) -> bool:
     """Wait for this node's probe teardown (started in the background at the verdict) so the deferred proofs never
-    run beside the probe's container. The wait spends only the time beyond what the proofs need; False when the
+    run beside the probe's container. The wait spends only the time beyond what the first proof needs; False when the
     teardown is not done by then or did not remove the container."""
     task = _TEARDOWN_OF_EXECUTOR.pop(ctx.executor.uuid, None)
     if task is None:
         return False
     if not task.done():
-        await asyncio.wait({task}, timeout=max(0.0, _seconds_beyond_the_deferred_proofs(ctx)))
+        await asyncio.wait({task}, timeout=max(0.0, _seconds_beyond(ctx, first)))
     return task.done() and not task.cancelled() and task.exception() is None and task.result() is True
 
 
@@ -1003,18 +1012,18 @@ async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckRes
     """VerifyX and the all-cards proof, whichever the standing failure deferred, run after the passed probe as the
     pipeline would run them: each on the context the checks before it left. The first failure is the cycle's verdict;
     when every one passes the probe's pass is kept and stamped like any other. None (today's CYCLE_WITHOUT_* result)
-    when the probe's container is not removed in time, too little time is left for VerifyX, or a proof deferred again
-    (the proof write failed, so the standing failure still reads)."""
+    when the probe's container is not removed in time, too little time is left for the next proof to finish before
+    the task is cancelled, or a proof deferred again (the proof write failed, so the standing failure still reads)."""
     from .capability import CapabilityCheck  # these import this module
     from .verifyx import VerifyXCheck
 
-    if not await _probe_container_removed(ctx) or _seconds_beyond_the_deferred_proofs(ctx) < 0:
-        return None
     owed = []
     if ctx.state.verifyx_skipped_for_standing_probe_failure:
         owed.append(VerifyXCheck())
     if ctx.state.allcards_skipped_for_standing_probe_failure:
         owed.append(CapabilityCheck())
+    if not await _probe_container_removed(ctx, owed[0]):
+        return None
     state = replace(
         ctx.state, verifyx_skipped_for_standing_probe_failure=False, allcards_skipped_for_standing_probe_failure=False
     )
@@ -1026,6 +1035,9 @@ async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckRes
     )
     events = []
     for check in owed:
+        if _seconds_beyond(current, check) < 0:
+            # a proof cut off by the task's cancel leaves the wave with no result at all; today's result is better
+            return None
         result = await check.run(current)
         if not result.passed:
             return result.model_copy(update={"extra_events": [probe.event, *events, *result.extra_events]})

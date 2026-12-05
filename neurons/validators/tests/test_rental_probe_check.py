@@ -776,8 +776,15 @@ async def test_a_probe_that_clears_a_standing_failure_in_a_cycle_without_the_all
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
     ctx = _with_too_little_time_for_verifyx(ctx, allcards_skipped_for_standing_probe_failure=True)
-    with probe_settings(), renter_path():
+    # 280 s left fits one 120 s run plus the margin; a 300 s cap per run does not
+    with (
+        probe_settings(),
+        renter_path(),
+        patch("services.matrix_validation_service.MATRIX_VERIFY_TIMEOUT_SECONDS", 300),
+        patch.object(CapabilityCheck, "run", autospec=True) as allcards,
+    ):
         result = await RentalProbeCheck().run(ctx)
+    assert not allcards.called
     assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_ALLCARDS.reason
     assert redis.standing_failure() is None and not redis.stamped()   # the dropped pass is not stamped
 
@@ -970,6 +977,30 @@ async def test_a_probe_that_did_not_run_defers_nothing():
     ):
         result = await RentalProbeCheck().run(ctx)
     assert result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason and verifyx.contexts == []
+
+
+@pytest.mark.asyncio
+async def test_the_all_cards_run_does_not_start_when_verifyx_left_too_little_time_for_it():
+    """Review 4807968645: VerifyX may spend all the time it reserved; the all-cards run (one capped 120 s run per wave of
+    8 cards, plus the margin) would then be cut off by the task's cancel and the wave would end with no result at all."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(
+        ctx, 400, verifyx_skipped_for_standing_probe_failure=True, allcards_skipped_for_standing_probe_failure=True
+    )
+    # VerifyX takes 250 s: 150 s left, under the 180 s an 8-card run needs
+    verifyx = _deferred_check(
+        "gpu.validate.verifyx",
+        VerifyXMessages.VERIFY_SUCCESS,
+        updates={"started_at_monotonic": ctx.started_at_monotonic - 250},
+        state={"specs": {"gpu": {"count": 8}}},
+    )
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert len(verifyx.contexts) == 1 and allcards.contexts == []
+    assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
+    assert not redis.stamped()
 
 
 @pytest.mark.asyncio
