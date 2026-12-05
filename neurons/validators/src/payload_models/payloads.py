@@ -284,6 +284,22 @@ class ExternalVolumeInfo(BaseModel):
     iam_user_access_key: str = Field(repr=False)
     iam_user_secret_key: str = Field(repr=False)
     session_token: str | None = Field(default=None, repr=False)
+    # an S3-compatible store other than AWS (DAH-7653); absent means AWS S3, as before
+    endpoint: str | None = None
+    region: str | None = None
+
+
+def storage_repository_spec(volume_info: ExternalVolumeInfo, password: str | None) -> dict[str, object]:
+    """The executor's restic repository for this volume; every restic path builds it here, so none drops a field."""
+    return {
+        "bucket": volume_info.name,
+        "access_key_id": volume_info.iam_user_access_key,
+        "secret_access_key": volume_info.iam_user_secret_key,
+        "session_token": volume_info.session_token,
+        "password": password,
+        # the executor's RepositorySpec defaults both to AWS when absent
+        **{key: value for key in ("endpoint", "region") if (value := getattr(volume_info, key, None))},
+    }
 
 
 class BootstrapRestoreSpec(BaseModel):
@@ -793,7 +809,7 @@ class ContainerStopped(ContainerBaseResponse):
 
 class ContainerDeleted(ContainerBaseResponse):
     message_type: ContainerResponseType = ContainerResponseType.ContainerDeleted
-    # a ContainerDeleteOnNodeLeftRequest's command_id, echoed; empty for any other delete
+    # the ContainerDeleteRequest's command_id, so the backend can tell which delete send this confirms
     command_id: str = ""
 
 

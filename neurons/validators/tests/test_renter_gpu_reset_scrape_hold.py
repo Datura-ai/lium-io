@@ -57,19 +57,19 @@ from services.task.messages import (
 from test_rented_host_gpu_fault_reset import (
     ENCRYPT_KEY,
     EXECUTOR,
-    NO_GPU_REPORT,
+    NO_GPU_SPECS,
     POD_ID,
     RENTAL_OWNER,
     DummyBackendClient,
     DummyScoreCalculator,
     DummySSHClient,
     MockContainerCleanup,
-    _driver_report,
+    _driver_specs,
     _redis_service,
     _resets,
     _Runner,
-    _scrape_result,
     _Sink,
+    _start_liumd_with,
     build_rented_data,
 )
 
@@ -85,8 +85,8 @@ from neurons.validators.src.services.task.messages import TenantEnforcementMessa
 from neurons.validators.src.services.task.pipeline import Pipeline
 from neurons.validators.src.services.task.result_handler import ResultHandler
 
-ZERO_GPUS = _scrape_result(stdout=NO_GPU_REPORT, exit_code=1)
-RESET_REQUIRED = _scrape_result(stdout=_driver_report("NVMLError(16)"), exit_code=1)
+ZERO_GPUS = NO_GPU_SPECS
+RESET_REQUIRED = _driver_specs("NVMLError(16)")
 
 
 @pytest.fixture(autouse=True)
@@ -95,7 +95,7 @@ def _lock_release_without_lua(monkeypatch):
     monkeypatch.setattr(aioredis.lock.Lock, "do_release", lambda self, expected_token: self.redis.delete(self.name))
 
 
-async def _cycle(context_factory, service, *, scrape, pod_gpu_count: int | None = None):
+async def _cycle(context_factory, service, *, specs, pod_gpu_count: int | None = None):
     """One rented cycle through the real Pipeline and ResultHandler, with the node's Redis marks in `service`."""
     backend = DummyBackendClient(active=True)
     backend.report_rented_gpu_drop = AsyncMock()
@@ -115,7 +115,7 @@ async def _cycle(context_factory, service, *, scrape, pod_gpu_count: int | None 
             remote_dir="/remote",
             rented_data=rented_data,
         ),
-        runner=_Runner(scrape),
+        runner=_Runner(),
         ssh=DummySSHClient(pod_running=True),
         encrypt_key=ENCRYPT_KEY,
         verified=await service.get_verified_job_info(RENTAL_OWNER, EXECUTOR),
@@ -123,7 +123,10 @@ async def _cycle(context_factory, service, *, scrape, pod_gpu_count: int | None 
         is_rental_succeed=True,
         contract_version="v1.0.0",
     )
-    with patch.object(machine_spec_scrape.settings, "RENTED_HOST_GPU_FAULT_RESET_ENABLED", True):
+    with (
+        patch.object(machine_spec_scrape.settings, "RENTED_HOST_GPU_FAULT_RESET_ENABLED", True),
+        patch("neurons.validators.src.services.task.liumd_facts.start_liumd_facts", _start_liumd_with(specs)),
+    ):
         ok, events, ctx = await Pipeline(
             [MachineSpecScrapeCheck(), GpuLossHoldCheck(), GpuFingerprintCheck(), TenantEnforcementCheck()], _Sink()
         ).run(ctx)
@@ -139,9 +142,8 @@ JOB_BLOCK = 7500
 PREV_BLOCK = JOB_BLOCK - settings.BLOCKS_FOR_JOB
 
 
-def _gpus_listed(uuids: list[str]):
-    specs = {"gpu": {"count": len(uuids), "details": [{"name": "NVIDIA H200", "uuid": u} for u in uuids]}, "gpu_processes": []}
-    return _scrape_result(stdout=SSHService()._encrypt(ENCRYPT_KEY, json.dumps(specs)), exit_code=0)
+def _gpus_listed(uuids: list[str]) -> dict:
+    return {"gpu": {"count": len(uuids), "details": [{"name": "NVIDIA H200", "uuid": u} for u in uuids]}, "gpu_processes": []}
 
 
 async def _reset_in_progress(service, gpu_uuids=H200_UUIDS) -> None:
@@ -154,18 +156,18 @@ async def _reset_just_ended(service, gpu_uuids=H200_UUIDS) -> None:
 
 async def _scored_on_all_eight(context_factory, service) -> None:
     """The anchor the holds compare against: a scored cycle that saw all 8 cards."""
-    assert (await _cycle(context_factory, service, scrape=_gpus_listed(H200_UUIDS)))[0] is True
+    assert (await _cycle(context_factory, service, specs=_gpus_listed(H200_UUIDS)))[0] is True
 
 
-@pytest.mark.parametrize("scrape", [ZERO_GPUS, RESET_REQUIRED], ids=["zero-gpus", "reset-required"])
+@pytest.mark.parametrize("specs", [ZERO_GPUS, RESET_REQUIRED], ids=["zero-gpus", "reset-required"])
 @pytest.mark.parametrize("mark", [_reset_in_progress, _reset_just_ended], ids=["in-progress", "just-ended"])
 @pytest.mark.asyncio
-async def test_a_scrape_without_gpus_during_a_renter_reset_is_held(context_factory, mark, scrape):
+async def test_a_scrape_without_gpus_during_a_renter_reset_is_held(context_factory, mark, specs):
     service = _redis_service()
     await _scored_on_all_eight(context_factory, service)
     await mark(service)
 
-    ok, event, ctx, backend = await _cycle(context_factory, service, scrape=scrape)
+    ok, event, ctx, backend = await _cycle(context_factory, service, specs=specs)
 
     assert ok is False
     assert event.check_id == MachineSpecScrapeCheck.check_id
@@ -183,7 +185,7 @@ async def test_a_scrape_without_gpus_on_a_split_node_is_not_held_by_a_reset_of_f
     await _scored_on_all_eight(context_factory, service)
     await mark(service, H200_UUIDS[:4])
 
-    ok, event, ctx, _ = await _cycle(context_factory, service, scrape=ZERO_GPUS)
+    ok, event, ctx, _ = await _cycle(context_factory, service, specs=ZERO_GPUS)
 
     assert ok is False
     assert event.reason_code == Msg.SCRAPE_FAILED_NO_GPU.reason
@@ -194,7 +196,7 @@ async def test_a_scrape_without_gpus_on_a_split_node_is_not_held_by_a_reset_of_f
 async def test_a_scrape_without_gpus_and_no_renter_reset_still_fails_as_before(context_factory):
     service = _redis_service()
 
-    ok, event, ctx, _ = await _cycle(context_factory, service, scrape=ZERO_GPUS)
+    ok, event, ctx, _ = await _cycle(context_factory, service, specs=ZERO_GPUS)
 
     assert ok is False
     assert event.reason_code == Msg.SCRAPE_FAILED_NO_GPU.reason
@@ -211,7 +213,7 @@ async def test_a_split_node_whose_renter_resets_its_four_gpus_is_held_not_zeroed
     await _scored_on_all_eight(context_factory, service)
     await mark(service, H200_UUIDS[:4])
 
-    ok, event, ctx, _ = await _cycle(context_factory, service, scrape=_gpus_listed(H200_UUIDS[4:]))
+    ok, event, ctx, _ = await _cycle(context_factory, service, specs=_gpus_listed(H200_UUIDS[4:]))
 
     assert ok is False
     assert event.check_id == GpuLossHoldCheck.check_id
@@ -241,7 +243,7 @@ async def test_a_missing_card_outside_the_reset_gpus_still_fails_the_fingerprint
     await _scored_on_all_eight(context_factory, service)
     await mark(service, H200_UUIDS[:4])
 
-    ok, event, ctx, _ = await _cycle(context_factory, service, scrape=_gpus_listed(listed))
+    ok, event, ctx, _ = await _cycle(context_factory, service, specs=_gpus_listed(listed))
 
     assert ok is False
     assert event.reason_code == FingerprintMsg.GPU_MISSING.reason
@@ -274,13 +276,13 @@ async def test_a_carried_split_node_keeps_only_its_rented_gpus_in_the_mining_poo
     """8x H200 split 4+4, the renter's pod holds 4: the carried result must still say 4 rented, or the
     split pricing reads the whole node as rented for up to the carry TTL."""
     service = _redis_service()
-    ok, event, ctx, _ = await _cycle(context_factory, service, scrape=_gpus_listed(H200_UUIDS), pod_gpu_count=4)
+    ok, event, ctx, _ = await _cycle(context_factory, service, specs=_gpus_listed(H200_UUIDS), pod_gpu_count=4)
     previous = await _job_result(ctx, ok, event)
     previous.supports_gpu_splitting, previous.gpu_splitting_min_count = True, 4  # the provider's split opt-in
     await remember_rented_scored_results({RENTAL_OWNER: [previous]}, service, job_block=PREV_BLOCK)
     await _reset_in_progress(service, H200_UUIDS[:4])
 
-    ok, event, ctx, _ = await _cycle(context_factory, service, scrape=_gpus_listed(H200_UUIDS[4:]), pod_gpu_count=4)
+    ok, event, ctx, _ = await _cycle(context_factory, service, specs=_gpus_listed(H200_UUIDS[4:]), pod_gpu_count=4)
     held = await _job_result(ctx, ok, event)
     job_results = {RENTAL_OWNER: [held]}
 
@@ -299,9 +301,9 @@ async def test_a_carried_split_node_keeps_only_its_rented_gpus_in_the_mining_poo
 @pytest.mark.asyncio
 async def test_four_gpus_missing_without_a_renter_reset_still_fail_the_fingerprint(context_factory):
     service = _redis_service()
-    await _cycle(context_factory, service, scrape=_gpus_listed(H200_UUIDS))
+    await _cycle(context_factory, service, specs=_gpus_listed(H200_UUIDS))
 
-    ok, event, ctx, _ = await _cycle(context_factory, service, scrape=_gpus_listed(H200_UUIDS[4:]))
+    ok, event, ctx, _ = await _cycle(context_factory, service, specs=_gpus_listed(H200_UUIDS[4:]))
 
     assert ok is False
     assert event.reason_code == FingerprintMsg.GPU_MISSING.reason
@@ -410,7 +412,7 @@ async def test_a_carried_score_takes_the_pay_flags_of_this_cycle_and_a_fresh_ban
     await remember_rented_scored_results({"5Miner": [previous]}, service, job_block=PREV_BLOCK)
     held = _failed("node-1", Msg.SCRAPE_GPU_RESET_IN_PROGRESS.reason)
     held.is_spot = held.is_on_spot_pay_list = held.provider_discord_connected = False
-    held.is_provider_email_held = held.is_new_rentals_paused = True
+    held.is_provider_email_held = held.is_new_rentals_paused = held.is_flex = True
     held.default_job_owner, held.has_lium_filler = "lium", True
     job_results = {"5Miner": [held]}
     rented_data = _rented_executors(
@@ -427,11 +429,43 @@ async def test_a_carried_score_takes_the_pay_flags_of_this_cycle_and_a_fresh_ban
     assert carried.carried_for_renter_gpu_reset is True
     assert (carried.is_spot, carried.is_on_spot_pay_list, carried.provider_discord_connected) == (False, False, False)
     assert carried.is_provider_email_held is True
+    assert carried.is_flex is True
     assert carried.is_provider_banned is True
     assert (carried.is_new_rentals_paused, carried.default_job_owner, carried.has_lium_filler) == (True, "lium", True)
     # this cycle's filler average for the carried configuration (8x H100), not the held scrape's
     assert carried.filler_revenue_per_gpu_hour == 2.5
     assert carried.filler_revenue_usd_per_hour == 2.5 * 10_000 / 24
+
+
+_TIER_FLAGS = {"spot": {"is_spot": True, "is_on_spot_pay_list": True}, "flex": {"is_flex": True}, "secure": {}}
+
+
+# into or out of FLEX: the held run's tier; between Spot and Secure: the tier the result was scored on, as before
+_CARRIED = [("spot", "flex", "flex"), ("flex", "spot", "spot"), ("spot", "secure", "spot"), ("secure", "spot", "secure")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scored_on, held_on, average_read_as", _CARRIED)
+async def test_a_carried_result_reads_the_filler_average_of_the_held_runs_tier_only_into_or_out_of_flex(
+    scored_on, held_on, average_read_as
+):
+    service = _redis_service()
+    previous = _rented_scored("node-1").model_copy(update=_TIER_FLAGS[scored_on])
+    previous.gpu_model = "NVIDIA H100 80GB HBM3"
+    await remember_rented_scored_results({"5Miner": [previous]}, service, job_block=PREV_BLOCK)
+    held = _failed("node-1", Msg.SCRAPE_GPU_RESET_IN_PROGRESS.reason).model_copy(update=_TIER_FLAGS[held_on])
+    job_results = {"5Miner": [held]}
+    # enough filler GPU-hours for a Spot node's average, not for the one a paid FLEX node reads
+    gpu_hours = (settings.FILLER_REVENUE_MIN_GPU_HOURS + settings.SECURE_FILLER_REVENUE_MIN_GPU_HOURS) / 2
+    average = FillerRevenueByGpuConfig(base_model="H100", gpu_count=8, usd_per_gpu_hour=2.5, gpu_hours=gpu_hours)
+    rented_data = _rented_executors("node-1", filler_revenue_by_gpu_config=[average])
+
+    await carry_renter_gpu_reset_results(job_results, service, {"node-1"}, rented_data, {}, rented_data, job_block=JOB_BLOCK)
+
+    [carried] = job_results["5Miner"]
+    assert (carried.is_flex, carried.is_spot) == (held.is_flex, held.is_spot)
+    assert carried.filler_revenue_per_gpu_hour == (2.5 if average_read_as == "spot" else None)
+    assert carried.filler_revenue_per_gpu_hour_at_spot_sample == (2.5 if held_on == "flex" else None)
 
 
 @pytest.mark.asyncio
@@ -1094,6 +1128,24 @@ async def test_a_failing_backend_leaves_the_gpus_lost_answer_unchanged(failure, 
     backend.configure_mock(**failure)
 
     await _reset_with_gpus_lost(_redis_service(), backend)
+
+
+@pytest.mark.parametrize("kind", ["ecc", "hw"])
+@pytest.mark.asyncio
+async def test_the_reset_report_keeps_the_cards_an_open_incident_named(monkeypatch, kind):
+    # lio#2548 review: the reset report reads no card, so it must not clear the cards the incident named
+    monkeypatch.setattr(rented_gpu_drop, "_LOCAL_MARKS", {})
+    service = _redis_service()
+    mark = rented_gpu_drop.DropMark(
+        first_seen_at=datetime.now(UTC).isoformat(), reported=True, recorded=True, **{kind: True, f"{kind}_uuids": ["GPU-0"]}
+    )
+    key = f"rented_gpu_drop:{POD_ID}"
+    await service.set(key, mark.dump(), ex=rented_gpu_drop.settings.RENTED_GPU_DROP_STATE_TTL_SECONDS)
+    _, report = _report_gpus_lost(service)
+
+    await report
+
+    assert getattr(rented_gpu_drop.DropMark.load(await service.get(key)), f"{kind}_uuids") == ["GPU-0"]
 
 
 def _report_gpus_lost(redis):

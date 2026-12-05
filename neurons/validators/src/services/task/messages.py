@@ -1315,6 +1315,39 @@ class HostPidMaxMessages:
     )
 
 
+class RentalNetworkMessages:
+    # the create refuses every rental on a lium-rentals network that is not an isolated bridge
+    UNUSABLE = MessageTemplate(
+        event="The lium-rentals Docker network is not usable for a rental",
+        reason="RENTAL_NETWORK_UNUSABLE",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Verification failed; node hidden and not rentable until the lium-rentals network is recreated "
+        "(a running rental is kept)",
+        remediation=(
+            "Every rental on this node is refused: the lium-rentals network must be a bridge with inter-container "
+            "traffic off. While no pod container exists, running or stopped, run `docker network rm lium-rentals`; "
+            "the validator recreates it at the next rental, or create it yourself with `docker network create -d "
+            "bridge -o com.docker.network.bridge.enable_icc=false lium-rentals` (add "
+            "`-o com.docker.network.driver.mtu=<MTU>` if the uplink MTU is below 1500)."
+        ),
+    )
+    NOT_READ = MessageTemplate(
+        event="The lium-rentals Docker network not read this cycle",
+        reason="RENTAL_NETWORK_NOT_READ",
+        severity="info",
+        category="policy",
+        impact="Proceed; the read got no answer, which says nothing about the network",
+    )
+    OK = MessageTemplate(
+        event="The lium-rentals Docker network is usable for a rental",
+        reason="RENTAL_NETWORK_OK",
+        severity="info",
+        category="policy",
+        impact="Proceed",
+    )
+
+
 class DuplicateExecutorMessages:
     DUPLICATE = MessageTemplate(
         event="Duplicate executor registration",
@@ -2575,6 +2608,22 @@ class GpuMemoryHealthMessages:
         "after a reset, mean the card must be replaced. The node passes again on the first "
         "validation after NVML reads the card clean.",
     )
+    # the same failure when only a recovery action stays required: no ECC or row-remap reading is involved, and
+    # cards without ECC (consumer GPUs) report one too
+    RESET_REQUIRED_FAILED = MessageTemplate(
+        event="GPU recovery action still required by the driver",
+        reason="GPU_MEMORY_HEALTH_FAILED",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Node hidden and not rentable until the card is reset (a running rental is kept)",
+        remediation="The NVIDIA driver has asked for the recovery action in flags (a host reboot, "
+        "or a GPU reset) on the card(s) named there for several validations in a row, and the "
+        "card stays unreliable until it happens. When no process uses the card and the action "
+        "is GPU_RESET, reset only that card with `nvidia-smi -r -i <index>`. Reboot the host only "
+        "for NODE_REBOOT or when no rental runs on the node: a reboot stops every pod on it. If the "
+        "driver asks again after the recovery action, check `dmesg` for Xid lines on that card: it may "
+        "need replacing. The node passes again on the first validation that reads the card clean.",
+    )
     FLAGGED = MessageTemplate(
         event="GPU memory reported broken by NVML",
         reason="GPU_MEMORY_HEALTH_FLAGGED",
@@ -3291,6 +3340,22 @@ class CachedTemplateMessages:
             "the executor does not report its pre-pull state and the node gets the time bound "
             "only. If the image is still missing when the grace ends, this check fails and "
             "quotes the executor's pull error when it reported one."
+        ),
+    )
+    UPDATE_PENDING = MessageTemplate(
+        event="Recommended default image changed and the executor has not had its pre-pull yet",
+        reason="RECOMMENDED_IMAGE_UPDATE_PENDING",
+        severity="info",
+        category="runtime",
+        impact=(
+            "None this cycle — a node is not failed against a newly published recommended image "
+            "until its executor has been told about it and finished one pull attempt, or the "
+            "grace window ends"
+        ),
+        remediation=(
+            "No action needed yet: the executor's pre-pull fetches the new image on its next "
+            "refresh. If the image is still missing or stale when the grace ends, this check "
+            "fails and quotes the executor's pull error when it reported one."
         ),
     )
     SKIPPED = MessageTemplate(

@@ -2,10 +2,12 @@ import os
 import subprocess
 import logging
 import json
+import shutil
 import tempfile
+import threading
 import re
 
-from workspace_mount import VolumeAccess, detect_volume_access, load_secrets
+from workspace_mount import VolumeAccess, aws_command, aws_credentials, detect_volume_access, load_secrets
 
 # Setup logger
 logging.basicConfig(level=logging.INFO)
@@ -173,10 +175,6 @@ def docker_base_command(args, volumes=None, volume_args=None, entrypoint=None, i
         command.extend(["--entrypoint", entrypoint])
     command.extend(
         [
-            # values come from this process's env (load_secrets), never the command line
-            "-e", "AWS_ACCESS_KEY_ID",
-            "-e", "AWS_SECRET_ACCESS_KEY",
-            "-e", "AWS_DEFAULT_REGION=us-east-1",
             "daturaai/aws-cli",
         ]
     )
@@ -267,36 +265,30 @@ def aws_cp(args, volume_access: VolumeAccess, backup_path: str, expected_size: i
         backup_path_current,
     ]
     # AWS CLI reads stdin and uploads directly to S3; no local archive is created on miner disk.
-    aws_command = docker_base_command(args, entrypoint="aws", interactive=True) + [
-        "s3",
-        "cp",
-        "-",
-        f"s3://{args.backup_volume_name}/{args.backup_target_path}",
-        "--sse",
-        "AES256",
-    ]
+    aws_args = ["s3", "cp", "-", f"s3://{args.backup_volume_name}/{args.backup_target_path}", "--sse", "AES256"]
     if expected_size is not None:
-        aws_command.extend(["--expected-size", str(expected_size)])
+        aws_args.extend(["--expected-size", str(expected_size)])
 
     logger.info("Starting tar-to-S3 streaming backup")
     aws_proc = None
-    with tempfile.TemporaryFile() as tar_stderr_file:
+    with tempfile.TemporaryFile() as tar_stderr_file, tempfile.TemporaryFile() as aws_out, \
+            tempfile.TemporaryFile() as aws_err:
         # Keep tar stderr in a temp file so verbose warnings cannot fill a pipe and deadlock the stream.
         tar_proc = subprocess.Popen(tar_command, stdout=subprocess.PIPE, stderr=tar_stderr_file)
         try:
-            # AWS reads tar stdout directly; no archive is written to local disk.
-            aws_proc = subprocess.Popen(
-                aws_command,
-                stdin=tar_proc.stdout,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            tar_proc.stdout.close()
-            aws_stdout, aws_stderr = aws_proc.communicate()
+            # aws reads its keys, then the tar stream, on stdin; no archive is written to local disk.
+            aws_proc = subprocess.Popen(aws_command(*aws_args), stdin=subprocess.PIPE, stdout=aws_out, stderr=aws_err)
+            relay = threading.Thread(target=_feed_upload, args=(tar_proc.stdout, aws_proc.stdin), daemon=True)
+            relay.start()
+            aws_proc.wait()
+            relay.join()
             tar_status = tar_proc.wait()
             tar_stderr_file.seek(0)
             tar_stderr = tar_stderr_file.read().decode(errors="replace")
+            aws_out.seek(0)
+            aws_stdout = aws_out.read().decode(errors="replace")
+            aws_err.seek(0)
+            aws_stderr = aws_err.read().decode(errors="replace")
         except Exception:
             tar_proc.kill()
             if aws_proc:
@@ -309,19 +301,24 @@ def aws_cp(args, volume_access: VolumeAccess, backup_path: str, expected_size: i
     logger.info("Tar-to-S3 streaming backup completed")
 
 
+def _feed_upload(tar_stdout, aws_stdin):
+    try:
+        aws_stdin.write(aws_credentials())
+        shutil.copyfileobj(tar_stdout, aws_stdin, 1 << 20)
+    except BrokenPipeError:
+        pass  # aws exited early; its exit status reports why
+    finally:
+        tar_stdout.close()
+        try:
+            aws_stdin.close()
+        except BrokenPipeError:
+            pass
+
+
 def aws_head_object(args):
     # A successful upload alone is not enough; completion requires S3 to acknowledge the object exists.
-    command = docker_base_command(args, entrypoint="aws") + [
-        "s3api",
-        "head-object",
-        "--bucket",
-        args.backup_volume_name,
-        "--key",
-        args.backup_target_path,
-        "--output",
-        "json",
-    ]
-    result = run_command_args(command, command_label="docker run aws s3api head-object")
+    command = aws_command("s3api", "head-object", "--bucket", args.backup_volume_name, "--key", args.backup_target_path, "--output", "json")
+    result = run_command_args(command, input_data=aws_credentials().decode(), command_label="docker run aws s3api head-object")
     return json.loads(result.stdout)
 
 

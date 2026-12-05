@@ -276,6 +276,27 @@ async def test_a_binding_refusal_retries_with_the_executors_one_entry(executor_s
 
 
 @pytest.mark.asyncio
+async def test_the_executors_binding_answer_reaches_the_validator_and_an_older_one_reads_none(
+    executor_service, test_executor
+):
+    # DAH-6740: the validator counts these before the check is enforced
+    session = _make_mock_session()
+    bound = json.dumps({**json.loads(_SSH_ANSWER), "ssh_key_miner_binding": "legacy"}).encode()
+    with patch("services.executor_service.aiohttp.ClientSession", return_value=session):
+        _post_answers(session, _response(200, bound))
+        info = await executor_service.send_pubkey_to_executor(test_executor, _SSH_KEY, "0xaa")
+        assert info.ssh_key_miner_binding == "legacy"
+        _post_answers(session, _response(200, _SSH_ANSWER))
+        info = await executor_service.send_pubkey_to_executor(test_executor, _SSH_KEY, "0xaa")
+        assert info is not None and info.ssh_key_miner_binding is None
+        # an answer of another JSON type still accepts the upload
+        odd = json.dumps({**json.loads(_SSH_ANSWER), "ssh_key_miner_binding": 0}).encode()
+        _post_answers(session, _response(200, odd))
+        info = await executor_service.send_pubkey_to_executor(test_executor, _SSH_KEY, "0xaa")
+        assert info is not None and info.ssh_key_miner_binding == "unrecognised"
+
+
+@pytest.mark.asyncio
 async def test_a_refusal_on_the_last_attempt_still_sends_the_signed_retry(executor_service, test_executor):
     """Two dropped uploads, then a binding refusal on the third: the one-entry retry is its own step and is sent."""
     signatures = {"5OwnerA": "0xaa01", "5OwnerB": "0xbb02"}

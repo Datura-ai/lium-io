@@ -523,6 +523,9 @@ class RentalProbeCheck:
         skip_reason, skip_what = await _skip_reason(ctx, standing)
         if skip_reason == "rented":
             return self._skipped(ctx, skip_reason, skip_what)
+        if skip_reason == _NETWORK_UNUSABLE and (standing is _NEVER_PASSED or standing is _PROOF_UNREADABLE):
+            # RentalNetworkCheck already hides the node; no probe failed, so its score stays as it was
+            return self._skipped(ctx, skip_reason, skip_what)
         if skip_reason:
             # the cycle's time is the validator's to budget (earlier checks leave room for an unproven node's probe,
             # has_standing_failure): a shortage says nothing about the node, so its stored listing stays
@@ -781,6 +784,12 @@ async def _skip_reason(ctx: Context, standing: _Failure | None = None) -> tuple[
         # whose sync stalls; the probe's create would wait in that same sync and fail the filler node at
         # container_start. Bounded by the port check's own deferral streak, which ends in a real check.
         return "port check deferred for disk pressure", {}
+    if not ctx.state.rental_network_usable:
+        # RentalNetworkCheck already hid the node: the create would refuse this lium-rentals network
+        return _NETWORK_UNUSABLE, {}
+    if ctx.state.recommended_image_update_pending:
+        # the node still holds the previous recommended image inside its pre-pull window: a probe of it is no verdict
+        return _UPDATE_PENDING, {}
     seconds_left = task_seconds_left(ctx)
     if seconds_left < (_MIN_TASK_SECONDS_LEFT_STANDING if standing else _MIN_TASK_SECONDS_LEFT):
         return _TOO_LITTLE_TIME, {"task_seconds_left": int(seconds_left)}
@@ -809,6 +818,8 @@ def _read_failed(ctx: Context, what: str) -> None:
 
 
 _TOO_LITTLE_TIME = "too little cycle time left"
+_NETWORK_UNUSABLE = "lium-rentals network not usable for a rental"
+_UPDATE_PENDING = "recommended image update pending on the node"
 _RENTED_SINCE_CYCLE_START = "rented since the cycle started"
 _RENT_IN_PROGRESS = "a rent is being created on the node"
 # the busy reasons that mean a renter has the node: a standing failure is not applied on these
