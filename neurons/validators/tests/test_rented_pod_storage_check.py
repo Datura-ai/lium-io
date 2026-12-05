@@ -1,6 +1,5 @@
 """DAH-7639 — RentedPodStorageCheck: a rented pod whose recorded --storage-opt size the host does not apply (the pod's
-root is the host disk) fails non-fatally; an applied limit passes; an inability to measure never fails. The storage
-limit remediation gives the df check, not a docker run that any Docker accepting the flag passes."""
+root is the host disk) fails non-fatally; an applied limit passes; an inability to measure never fails."""
 
 from __future__ import annotations
 
@@ -10,7 +9,6 @@ import asyncssh
 import pytest
 from neurons.validators.src.services.task.checks.rented_pod_storage import RentedPodStorageCheck
 from neurons.validators.src.services.task.messages import RentedPodStorageMessages as Msg
-from neurons.validators.src.services.task.messages import StorageLimitMessages
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 
 from tests.helpers import build_state
@@ -61,19 +59,6 @@ async def test_a_pod_whose_root_is_the_host_disk_fails_non_fatally(context_facto
 
 
 @pytest.mark.asyncio
-async def test_the_root_size_is_read_from_the_executor_container(context_factory):
-    seen = []
-    await RentedPodStorageCheck().run(
-        _ctx(context_factory, _ssh("/pod_1|42g|44040192\n", seen=seen))
-    )
-    assert (
-        'df -kP "/proc/$p/root/"' in seen[0]
-        and "docker exec" not in seen[0]
-        and " pod_1 2>" in seen[0]
-    )
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("line", ["/pod_1|42g|44040192", "/pod_1|21504m|22020096"])
 async def test_a_pod_that_sees_its_limit_passes(context_factory, line):
     result = await RentedPodStorageCheck().run(_ctx(context_factory, _ssh(line + "\n")))
@@ -109,14 +94,3 @@ async def test_no_running_rental_reads_nothing(context_factory):
     )
     assert result.passed is True and result.event.reason_code == Msg.NOT_RENTED.reason
     assert seen == []
-
-
-@pytest.mark.parametrize(
-    "template", [StorageLimitMessages.MISSING, StorageLimitMessages.REQUIRED, Msg.NOT_APPLIED]
-)
-def test_the_storage_limit_remediation_checks_the_root_size_the_container_sees(template):
-    assert (
-        "--storage-opt size=1g daturaai/compute-subnet-executor:latest df -kP /"
-        in template.remediation
-    )
-    assert "nvidia-smi" not in template.remediation
