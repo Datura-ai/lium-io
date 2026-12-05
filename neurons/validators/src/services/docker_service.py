@@ -1236,14 +1236,20 @@ CUSTOM_BUILD_RC_FILE = "/var/lib/docker/lium-build.rc"
 
 
 def custom_build_storage_mount(driver: str, size_gb: float) -> str:
-    """The build container's `--mount` (with its trailing space): a sparse loopback volume of `size_gb` at its
+    """The build container's `--mount`s (with a trailing space): a sparse loopback volume of `size_gb` at its
     /var/lib/docker, the only place its build writes to (the DinD image declares that VOLUME, so without this
-    it is an anonymous host volume with no size)."""
-    spec = (
-        f"type=volume,dst={_DEFAULT_DOCKER_ROOT_DIR},volume-driver={driver},"
-        f"volume-opt=size={docker_size(size_gb)},volume-opt=sparse=true"
+    it is an anonymous host volume with no size), and a second one of the same size at its dockerd's temp dir
+    (<data-root>/tmp), where `docker save` stages its copy of the built image: the image fills at most the first
+    volume, so its staged copy always fits the second, and each write stays under one of the two caps."""
+    return "".join(
+        "--mount "
+        + shlex.quote(
+            f"type=volume,dst={target},volume-driver={driver},"
+            f"volume-opt=size={docker_size(size_gb)},volume-opt=sparse=true"
+        )
+        + " "
+        for target in (_DEFAULT_DOCKER_ROOT_DIR, f"{_DEFAULT_DOCKER_ROOT_DIR}/tmp")
     )
-    return f"--mount {shlex.quote(spec)} "
 
 
 class CustomBuildOutcome(NamedTuple):
@@ -1910,6 +1916,10 @@ IMAGE_VOLUME_UNSUPPORTED_SENTENCE = (
 IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE = (
     "This pod's disk was made before this node limited storage, so this image's VOLUME paths cannot be kept "
     "inside it; deploy a new pod to use this image"
+)
+IMAGE_VOLUME_ENCRYPTED_SENTENCE = (
+    "This image declares VOLUME paths outside the pod's encrypted volume, where its data could not be encrypted; "
+    "deploy it with volume encryption off"
 )
 # The directory of the pod's workspace volume that holds the image's own VOLUME paths, one per path.
 IMAGE_VOLUMES_DIR = ".lium-image-volumes"
@@ -5333,6 +5343,13 @@ class DockerService:
         if image_targets and not volume_subpath:
             # fixed text: the paths are the image's, and the backend classifies host faults on this detail
             raise RequestedCapabilityUnavailable(IMAGE_VOLUME_UNSUPPORTED_SENTENCE)
+        workspace = posixpath.normpath(local_volume_path)
+        if encrypted_local_volume and any(
+            target != workspace and not target.startswith(workspace.rstrip("/") + "/") for target in image_targets
+        ):
+            # the decrypted view exists only at the workspace path: a path outside it would hold the renter's data
+            # unencrypted (and outside the backup); one inside it is covered by the encrypted mount
+            raise RequestedCapabilityUnavailable(IMAGE_VOLUME_ENCRYPTED_SENTENCE)
         volumes.extend(
             VolumeMount(source=local_volume, target=target, subpath=image_volume_subpath(target))
             for target in image_targets
@@ -11085,7 +11102,11 @@ class DockerService:
                     granted_bytes = 0
                 else:
                     layers_res = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=setup_timeout_s)
-                    granted_bytes = _neighbours_unwritten_bytes(str(layers_res.stdout or ""), "")
+                    # the pod's own container (an edit or reboot replaces it after this load) is not a neighbour:
+                    # its allowance passes to its replacement, as in the flatten's check
+                    granted_bytes = _neighbours_unwritten_bytes(
+                        str(layers_res.stdout or ""), self.get_container_name(payload)
+                    )
             except Exception:
                 granted_bytes = None
             if size_bytes is None or granted_bytes is None:

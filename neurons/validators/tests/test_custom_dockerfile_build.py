@@ -1066,6 +1066,44 @@ async def test_a_build_beside_uncapped_pods_loads_only_on_a_node_that_cannot_cap
 
 
 @pytest.mark.asyncio
+async def test_a_rebuild_keeps_only_the_neighbours_grants_free_not_the_pods_own(svc, monkeypatch):
+    """A reboot or edit of a custom-build pod builds while the pod's own container (or the one it parked) is still on
+    the node, and replaces it after the load: that container's allowance passes to the replacement, so the export
+    keeps free only what the other containers may write, as the flatten's check does."""
+    from services.const import EDIT_PARKED_SUFFIX
+    from services.docker_service import FLATTEN_DISK_MARGIN_BYTES
+
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    payload.storage_limit_gb = 40
+    own = svc.get_container_name(payload)
+    ssh_client = _make_dind_ssh()
+    inner_run = ssh_client.run
+
+    async def _run(cmd, **kw):
+        if "lium-flatten-sized" in cmd:
+            return _ssh_result(stdout="2026-12-04 10:00:00.000000000 +0000\n")
+        if "inspect --size" in cmd:
+            return _ssh_result(stdout=(
+                f"/{own} 40G 0 volume_dind\n/{own}{EDIT_PARKED_SUFFIX} 40G 0 volume_dind_old\n/pod_neighbour 10G 0 \n"
+            ))
+        return await inner_run(cmd, **kw)
+
+    ssh_client.run = _run
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+
+    outcome = await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    assert outcome.ok
+    [export] = [c for c in esl.seen if "docker save" in c]
+    size = 1024**3  # the built image, as _make_dind_ssh reads it
+    assert f"-ge {size + size + FLATTEN_DISK_MARGIN_BYTES + 10 * 1024**3} ]" in export
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("other_kind", "same_executor", "other_reached", "expected_to_load"),
     [

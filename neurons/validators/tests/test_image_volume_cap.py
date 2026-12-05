@@ -10,6 +10,7 @@ import pytest
 import services.docker_service as docker_service_module
 from payload_models.payloads import ContainerCreateRequest, CustomOptions
 from services.docker_service import (
+    IMAGE_VOLUME_ENCRYPTED_SENTENCE,
     IMAGE_VOLUME_UNSUPPORTED_SENTENCE,
     RequestedCapabilityUnavailable,
     image_volume_subpath,
@@ -30,7 +31,7 @@ from tests.test_custom_dockerfile_build import _base_payload, _make_dind_ssh, _m
 from tests.test_deploy_optimizations import svc  # noqa: F401  (pytest fixture)
 
 
-def _spec(docker_service, image_volumes, storage=40, sysbox=False, subpath=True, path="/root"):
+def _spec(docker_service, image_volumes, storage=40, sysbox=False, subpath=True, path="/root", encrypted=False):
     payload = ContainerCreateRequest(
         miner_hotkey="hk", executor_id="ex", pod_id="pod", docker_image="img", gpu_uuids=["g0"], is_sysbox=sysbox
     )
@@ -41,7 +42,7 @@ def _spec(docker_service, image_volumes, storage=40, sysbox=False, subpath=True,
         port_maps=[(22, 30022, 40022)],
         local_volume="volume_pod",
         local_volume_path=path,
-        encrypted_local_volume=False,
+        encrypted_local_volume=encrypted,
         external_volume_name=None,
         gpu_devices=GpuDockerConfig(),
         effective_storage_limit_gb=storage,
@@ -94,6 +95,21 @@ def test_a_docker_without_subpaths_refuses_the_create_with_fixed_text(svc):  # n
     with pytest.raises(RequestedCapabilityUnavailable) as refused:
         _spec(svc, ["/lium-fill-gpu-xid-79"], subpath=False)
     assert str(refused.value) == IMAGE_VOLUME_UNSUPPORTED_SENTENCE  # no image path in the text
+
+
+@pytest.mark.parametrize("targets", [["/lium-fill"], ["/root/cache", "/rootfs"], ["/data", "/root/x"]])
+def test_an_encrypted_pod_refuses_an_image_volume_outside_its_encrypted_tree(svc, targets):  # noqa: F811
+    # only the workspace path is decrypted: a path elsewhere would hold the renter's data unencrypted, unbacked up
+    with pytest.raises(RequestedCapabilityUnavailable) as refused:
+        _spec(svc, targets, encrypted=True)
+    assert str(refused.value) == IMAGE_VOLUME_ENCRYPTED_SENTENCE  # no image path in the text
+
+
+def test_an_encrypted_pod_keeps_image_volumes_inside_its_encrypted_tree(svc):  # noqa: F811
+    # the decrypted mount at the workspace path covers these, so what the renter writes there is encrypted
+    kwargs = _build_host_config_kwargs(_spec(svc, ["/root", "/root/cache"], encrypted=True))
+    assert set(_subpath_mounts(kwargs)) == {"/root", "/root/cache"}
+    assert kwargs["binds"] == ["volume_pod:/lium-cipher:rw"]
 
 
 def test_only_a_capped_pod_checks_its_created_container(svc):  # noqa: F811
@@ -234,7 +250,11 @@ def test_volume_subpath_needs_api_1_45(version, supported):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("storage", "mount"), [
-    (1, "--mount type=volume,dst=/var/lib/docker,volume-driver=vloopback:v2,volume-opt=size=3g,volume-opt=sparse=true "),
+    (1, "--mount type=volume,dst=/var/lib/docker,volume-driver=vloopback:v2,volume-opt=size=3g,volume-opt=sparse=true "
+        # `docker save` stages its copy in the inner dockerd's temp dir: a second volume of the same size, so a built
+        # image that fills the first still exports
+        "--mount type=volume,dst=/var/lib/docker/tmp,volume-driver=vloopback:v2,volume-opt=size=3g,"
+        "volume-opt=sparse=true "),
     (None, None),
 ])
 async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_disk(svc, monkeypatch, storage, mount):  # noqa: F811
