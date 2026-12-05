@@ -3517,6 +3517,37 @@ class RentedPodNetworkMessages:
     )
 
 
+class RentedFabricPortMessages:
+    OK = MessageTemplate(
+        event="Rented node fabric ports up",
+        reason="RENTED_FABRIC_PORT_OK",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    DOWN = MessageTemplate(
+        event="Rented node lost a fabric port it had active",
+        reason="RENTED_FABRIC_PORT_DOWN",
+        severity="warning",
+        category="runtime",
+        impact="Proceed; the renter and Lium are told",
+    )
+    UNREAD = MessageTemplate(
+        event="Rented node fabric ports not read",
+        reason="RENTED_FABRIC_PORT_UNREAD",
+        severity="info",
+        category="runtime",
+        impact="Proceed; no verdict this cycle",
+    )
+    NOT_RENTED = MessageTemplate(
+        event="Fabric port check skipped: no running rental",
+        reason="RENTED_FABRIC_PORT_NOT_RENTED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+
+
 class RentedPodOwnershipMessages:
     OK = MessageTemplate(
         event="Rented pod files are owned inside its user namespace",

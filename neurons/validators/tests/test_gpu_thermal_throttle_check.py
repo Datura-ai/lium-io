@@ -485,10 +485,10 @@ async def test_a_dry_run_writes_no_hold(context_factory, monkeypatch):
     ],
 )
 def test_the_check_runs_right_after_the_rented_gpu_drop_check(build):
-    # before the rented short-circuit, so rented nodes are judged too (the GPU loss hold sits between them)
+    # before the rented short-circuit, so rented nodes are judged too (fabric port check, GPU loss hold between)
     ids = [check.check_id for check in build()]
 
-    assert ids.index(GpuThermalThrottleCheck.check_id) == ids.index(RentedGpuDropCheck.check_id) + 2
+    assert ids.index(GpuThermalThrottleCheck.check_id) == ids.index(RentedGpuDropCheck.check_id) + 3
 
 
 # --------------------------------------------------------------------------------------------------

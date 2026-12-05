@@ -48,6 +48,7 @@ from .rented_pod_network import RentedPodNetworkCheck
 from .rented_pod_ownership import RentedPodOwnershipCheck
 from .rented_pod_resources import RentedPodResourcesCheck
 from .rented_throughput import RentedThroughputCheck
+from .rented_fabric_port import RentedFabricPortCheck
 from .rented_gpu_drop import RentedGpuDropCheck
 from .provider_maintenance import ProviderMaintenanceCheck
 from .rented_machine import HalfStartedStopRetryCheck, RentedSinceStartCheck, TenantEnforcementCheck
@@ -124,6 +125,7 @@ __all__ = [
     "IdleDiskWriteCheck",
     "RentalProbeCheck",
     "RentalVerificationCheck",
+    "RentedFabricPortCheck",
     "RentedGpuDropCheck",
     "TdxHostCheck",
     "ProviderMaintenanceCheck",
