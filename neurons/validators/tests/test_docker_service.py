@@ -10939,6 +10939,33 @@ async def test_an_unmarked_park_survives_a_validator_restart_while_redis_is_down
 
 
 @pytest.mark.asyncio
+async def test_an_unmarked_park_by_container_id_keeps_its_record_after_the_stop(
+    docker_service, monkeypatch, unmarked_recovery_stop_db
+):
+    # the recovery caller passes the recorded id: a successful park then stops by that id, and the record that
+    # attributes the stop to the validator stays until the mark's retry lands
+    docker_service.redis_service.set = AsyncMock(side_effect=ConnectionError("Redis down"))
+    monkeypatch.setattr(docker_service_module, "_STOPPED_BY_RECOVERY_WRITE_RETRY_SEC", 60)
+    monkeypatch.setattr(docker_service_module, "_UNMARKED_RECOVERY_STOPS", set())
+    park = AsyncMock(return_value=True)
+    stop = AsyncMock(return_value="stopped")
+    monkeypatch.setattr(docker_service, "_park_by_id", park)
+    monkeypatch.setattr(docker_service, "_stop_outcome", stop)
+
+    assert await docker_service._mark_and_stop_unmounted_pod(
+        AsyncMock(), "pod_pod-1", "pod-1", container_id="c0ffee"
+    ) is True
+
+    assert park.await_args.args[1] == "c0ffee"
+    assert stop.await_args.args[1] == "c0ffee"
+    assert "pod-1" in docker_service_module._UNMARKED_RECOVERY_STOPS
+    assert unmarked_recovery_stop_db.pod_ids == {"pod-1"}
+    assert "pod-1" in docker_service_module._RECOVERY_MARK_CLEANUPS
+    await docker_service_module._cancel_recovery_mark_cleanup_and_wait("pod-1")
+    docker_service_module._UNMOUNTED_STOP_OUTCOMES.pop("pod-1", None)
+
+
+@pytest.mark.asyncio
 async def test_an_unmarked_stop_with_both_stores_down_still_parks_and_stops(
     docker_service, monkeypatch, unmarked_recovery_stop_db
 ):

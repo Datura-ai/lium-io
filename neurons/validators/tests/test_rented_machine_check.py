@@ -2618,6 +2618,7 @@ class _OccupantsSSH(DummySSHClient):
         (OTHER_ID, {"status": "REBOOT_PENDING", "container_id": OTHER_ID}, RUNNING_ID, Msg.ALREADY_RENTED.reason, True),
         (OTHER_ID, _UNANSWERED, RUNNING_ID, Msg.ALREADY_RENTED.reason, True),
         (OTHER_ID, None, RUNNING_ID, Msg.ALREADY_RENTED.reason, True),
+        (OTHER_ID, {"status": "RUNNING"}, RUNNING_ID, Msg.ALREADY_RENTED.reason, True),
     ],
     ids=[
         "no-recorded-id",
@@ -2631,6 +2632,7 @@ class _OccupantsSSH(DummySSHClient):
         "operation-under-the-pod",
         "current-read-unanswered",
         "rental-ended",
+        "current-row-without-an-id-unconfirmed",
     ],
 )
 async def test_a_rented_pod_is_the_container_created_for_it_not_any_container_under_its_name(
@@ -2660,6 +2662,9 @@ async def test_a_rented_pod_is_the_container_created_for_it_not_any_container_un
         assert current["container_id"] == OTHER_ID or not any(OTHER_ID in command for command in inspected)
     elif not deferred:
         assert result.updates["ssh_pub_keys"] == ["ssh-rsa renter"]
+    if deferred:
+        # an unconfirmed occupant is never read as the pod
+        assert not [command for command in ssh.commands_called if "authorized_keys" in command]
 
 
 @pytest.mark.asyncio
@@ -2736,6 +2741,7 @@ async def test_another_container_in_a_maintenance_window_keeps_the_windows_verdi
         (OTHER_ID, {"status": "RUNNING", "container_id": OTHER_ID}, True, Msg.POD_CONTAINER_REPLACED.reason),
         (OTHER_ID, {"status": "RUNNING", "container_id": RUNNING_ID}, True, None),
         (OTHER_ID, _UNANSWERED, True, "deferred"),
+        (OTHER_ID, {"status": "RUNNING"}, True, "deferred"),
         (OTHER_ID, _UNANSWERED, False, Msg.POD_NOT_RUNNING.reason),
     ],
     ids=[
@@ -2743,6 +2749,7 @@ async def test_another_container_in_a_maintenance_window_keeps_the_windows_verdi
         "another-container-comes-up",
         "an-edit-completed-after-the-recovery",
         "current-read-unanswered",
+        "current-row-without-an-id",
         "recovery-declines",
     ],
 )

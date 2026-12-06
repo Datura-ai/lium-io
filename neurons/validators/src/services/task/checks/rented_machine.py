@@ -1614,7 +1614,9 @@ async def _reread_pod_identity(
     records another container, or ("deferred", None, "") when unconfirmed (judged next cycle)."""
     # the backend read carries its own bound and runs outside any SSH bound, so a slow answer is "unanswered"
     current = await _current_pod_row(ctx, pod_id)
-    if current is None:
+    # callers come here only after a row recorded an id; a fresh row without one confirms nothing, and reading it
+    # as "no id ever recorded" would take the occupant for the pod
+    if current is None or not current.container_id:
         return "deferred", None, ""
     # the second Docker read gets the budget left after the backend read; a hang ends as an OSError (unreachable)
     async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):

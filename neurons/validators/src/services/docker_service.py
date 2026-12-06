@@ -15599,11 +15599,11 @@ class DockerService:
                 _UNMARKED_RECOVERY_STOPS_DROPPED_UNLOADED.discard(pod_id)
                 _UNMARKED_RECOVERY_STOPS.add(pod_id)
             is_parked = await self._park_by_id(ssh_client, container_name, parked)
-            if is_parked and not container_id:
+            if not is_parked:
+                await _drop_unmarked_recovery_stop(pod_id)
+            elif not container_id:
                 # only a legacy call without an id stops by the parked name, which another container can take meanwhile
                 container_name = parked
-            else:
-                await _drop_unmarked_recovery_stop(pod_id)
         outcome = (
             await self._stop_outcome(ssh_client, container_name)
             if fence_path is None
