@@ -28,8 +28,8 @@ from neurons.validators.src.services.docker_service import DockerService
 from neurons.validators.src.services.task.pipeline import Context
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 
-from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
-from protocol.vc_protocol.validator_requests import ResetVerifiedJobReason
+from protocol.vc_protocol.compute_requests import MaintenanceWindow, RentedExecutor, RentedExecutorsResponse, RentedPod
+from protocol.vc_protocol.validator_requests import ContainerState, ResetVerifiedJobReason
 
 
 class MockContainerCleanup:
@@ -2677,18 +2677,77 @@ async def test_another_container_under_the_pods_name_is_never_written_to_or_rest
     assert not docker.mock_calls
 
 
+class _SlowCurrentRowBackend(_CurrentRowBackend):
+    async def get_rented_executors_now(self):
+        await asyncio.sleep(2)
+        return await super().get_rented_executors_now()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_current_read_defers_the_pod_not_the_node(context_factory, monkeypatch):
+    # 31 s left in the task: every read gets a one-second bound, and the current read takes two
+    monkeypatch.setattr(rented_machine_module, "task_seconds_left", lambda ctx: 31.0)
+    ssh = _OccupantsSSH([RUNNING_ID], pod_running=True, ssh_keys=["ssh-rsa renter"])
+    ctx = _tenant_ctx(
+        context_factory,
+        ssh,
+        {"containers": [{"name": "tenant-123", "pod_id": "pod-1", "container_id": OTHER_ID}]},
+        backend=_SlowCurrentRowBackend({"status": "RUNNING", "container_id": RUNNING_ID}),
+    )
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.ALREADY_RENTED.reason
+    assert result.updates["default_extra"]["pods_identity_deferred"] == ["pod-1"]
+    pod_state = next(state for state in result.updates["state"].pod_states if state.pod_id == "pod-1")
+    assert pod_state.container_state == ContainerState.UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_another_container_in_a_maintenance_window_keeps_the_windows_verdict(context_factory):
+    ssh = _OccupantsSSH([RUNNING_ID], pod_running=True, ssh_keys=["ssh-rsa renter"])
+    ctx = _tenant_ctx(
+        context_factory,
+        ssh,
+        {"containers": [{"name": "tenant-123", "pod_id": "pod-1", "container_id": OTHER_ID}]},
+        backend=_CurrentRowBackend({"status": "RUNNING", "container_id": OTHER_ID}),
+    )
+    start = datetime.now(UTC) - timedelta(hours=1)
+    ctx.state.rented_data.maintenance_windows_by_executor = {
+        "executor-123": MaintenanceWindow(starting_at=start, expiring_at=start + timedelta(hours=6))
+    }
+    ctx.state.rented_data.maintenance_executor_ids = ["executor-123"]
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.event.reason_code == "PROVIDER_MAINTENANCE"
+    assert "clear_verified_job_info" not in result.updates
+    # the recorded container's own state is reported, read by its id
+    assert any(OTHER_ID in command for command in ssh.commands_called if "inspect" in command)
+    pod_state = next(state for state in result.updates["state"].pod_states if state.pod_id == "pod-1")
+    assert pod_state.container_state != ContainerState.RUNNING
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("recorded_id", "recovers", "reason"),
+    ("recorded_id", "current", "recovers", "reason"),
     [
-        (RUNNING_ID, True, None),
-        (OTHER_ID, True, Msg.POD_CONTAINER_REPLACED.reason),
-        (OTHER_ID, False, Msg.POD_NOT_RUNNING.reason),
+        (RUNNING_ID, _UNANSWERED, True, None),
+        (OTHER_ID, {"status": "RUNNING", "container_id": OTHER_ID}, True, Msg.POD_CONTAINER_REPLACED.reason),
+        (OTHER_ID, {"status": "RUNNING", "container_id": RUNNING_ID}, True, None),
+        (OTHER_ID, _UNANSWERED, True, "deferred"),
+        (OTHER_ID, _UNANSWERED, False, Msg.POD_NOT_RUNNING.reason),
     ],
-    ids=["the-created-container-comes-up", "another-container-comes-up", "recovery-declines"],
+    ids=[
+        "the-created-container-comes-up",
+        "another-container-comes-up",
+        "an-edit-completed-after-the-recovery",
+        "current-read-unanswered",
+        "recovery-declines",
+    ],
 )
 async def test_a_downed_pod_is_recovered_only_as_the_container_created_for_it(
-    context_factory, recorded_id, recovers, reason
+    context_factory, recorded_id, current, recovers, reason
 ):
     ssh = DummySSHClient(pod_running=False, ssh_keys=["ssh-rsa recovered"])
     docker = AsyncMock()
@@ -2700,16 +2759,25 @@ async def test_a_downed_pod_is_recovered_only_as_the_container_created_for_it(
 
     docker.recover_parked_pod_container.side_effect = recovery
     docker.recover_pod_after_stale_vloopback_mount.side_effect = recovery
-    ctx = build_recovery_context(context_factory, ssh, docker)
+    ctx = build_recovery_context(context_factory, ssh, docker, backend=_CurrentRowBackend(current))
     ctx.state.rented_data.executors["executor-123"].pods[0].container_id = recorded_id
 
     result = await TenantEnforcementCheck().run(ctx)
 
     # the recovery is attempted only as the recorded container, which it compares by id before any change
     assert docker.recover_pod_after_stale_vloopback_mount.await_args.kwargs["recorded_id"] == recorded_id
+    pod_state = next(state for state in result.updates["state"].pod_states if state.pod_id == "pod-1")
     if reason is None:
         assert result.passed is True, result.event
         assert result.updates["default_extra"]["recovered_pods"] == ["pod_pod-1"]
+        assert pod_state.container_state == ContainerState.RUNNING
+    elif reason == "deferred":
+        # no current answer: judged next cycle, neither a failure nor a recovered pod
+        assert result.passed is True, result.event
+        assert "clear_verified_job_info" not in result.updates
+        assert result.updates["default_extra"]["pods_identity_deferred"] == ["pod-1"]
+        assert "recovered_pods" not in result.updates["default_extra"]
+        assert pod_state.container_state == ContainerState.UNKNOWN
     else:
         assert result.event.reason_code == reason
     if reason == Msg.POD_CONTAINER_REPLACED.reason:

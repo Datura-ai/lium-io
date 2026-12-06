@@ -372,33 +372,28 @@ class TenantEnforcementCheck:
                     pod_read = await _check_pod_running_and_read_authorized_keys(
                         ctx.ssh, pod_container_name, ctx.default_extra, recorded_id
                     )
-                    if pod_read.running and not _is_the_created_container(recorded_id, pod_read.container_id):
-                        first_id = pod_read.container_id
-                        current = await _current_pod_row(ctx, pod_id)
-                        if current is not None:
-                            # read again against the current row: a reboot or edit may have finished meanwhile
-                            recorded_id = current.container_id
-                            pod_read = await _check_pod_running_and_read_authorized_keys(
-                                ctx.ssh, pod_container_name, ctx.default_extra, recorded_id
-                            )
-                        if (
-                            current is None
-                            or not pod_read.running
-                            or not _is_the_created_container(recorded_id, pod_read.container_id)
-                        ):
-                            if current is not None and pod_read.container_id == first_id:
-                                # the same other container on both reads, while the current row records another one
-                                outcome = await self._replaced_outcome(
-                                    ctx, pod_container_name, pod_id, recorded_id, first_id, extra
-                                )
-                                state_by_pod_id[pod_id] = outcome.container_state
-                                return with_pod_states(outcome.failure)
-                            # no current answer, an operation under the pod, its rental ended, or the container
-                            # changed between the reads without the current row confirming it: judged next cycle
-                            state_by_pod_id[pod_id] = ContainerState.UNKNOWN
-                            extra.setdefault("pods_identity_deferred", []).append(pod_id)
-                            ssh_pub_keys = []
-                            continue
+                if pod_read.running and not _is_the_created_container(recorded_id, pod_read.container_id):
+                    first_id = pod_read.container_id
+                    verdict, reread, current_id = await _reread_pod_identity(
+                        ctx, pod_container_name, pod_id, first_id
+                    )
+                    if verdict == "replaced":
+                        outcome = await self._replaced_outcome(
+                            ctx, pod_container_name, pod_id, current_id, first_id, extra
+                        )
+                        state_by_pod_id[pod_id] = outcome.container_state
+                        if maintenance_window is None:
+                            return with_pod_states(outcome.failure)
+                        # the provider's window: the recorded container's state is reported, the verdict is the
+                        # window's, which keeps verification
+                        ssh_pub_keys = []
+                        continue
+                    if verdict == "deferred":
+                        state_by_pod_id[pod_id] = ContainerState.UNKNOWN
+                        extra.setdefault("pods_identity_deferred", []).append(pod_id)
+                        ssh_pub_keys = []
+                        continue
+                    pod_read, recorded_id = reread, current_id
                 pod_running, ssh_pub_keys = pod_read.running, pod_read.authorized_keys
                 if pod_read.restarting:
                     restarting_pod_ids.add(pod_id)
@@ -748,9 +743,19 @@ class TenantEnforcementCheck:
                         ctx.ssh, container_name, ctx.default_extra, recorded_id
                     )
                     if pod_read.running and not _is_the_created_container(recorded_id, pod_read.container_id):
-                        return await self._replaced_outcome(
-                            ctx, container_name, pod_id, recorded_id, pod_read.container_id, extra
-                        )
+                        # the same re-check as the first read: an edit may have finished since the recovery
+                        first_id = pod_read.container_id
+                        verdict, reread, current_id = await _reread_pod_identity(ctx, container_name, pod_id, first_id)
+                        if verdict == "replaced":
+                            return await self._replaced_outcome(
+                                ctx, container_name, pod_id, current_id, first_id, extra
+                            )
+                        if verdict == "deferred":
+                            extra.setdefault("pods_identity_deferred", []).append(pod_id)
+                            return _DownedPodOutcome(
+                                failure=None, ssh_pub_keys=[], container_state=ContainerState.UNKNOWN
+                            )
+                        pod_read = reread
                     pod_running, ssh_pub_keys = pod_read.running, pod_read.authorized_keys or []
                     container_finished_at = diagnostics.get("container_finished_at")
                     if pod_running and isinstance(container_finished_at, str):
@@ -1567,6 +1572,29 @@ async def _current_pod_row(ctx: Context, pod_id: str) -> RentedPod | None:
     rental = rental_of_this_node(ctx, rented_data=fresh) if fresh else None
     current = next((pod for pod in rental.pods if pod.pod_id == pod_id), None) if rental else None
     return current if current is not None and current.status in (None, "RUNNING") else None
+
+
+async def _reread_pod_identity(
+    ctx: Context, container_name: str, pod_id: str, first_id: str
+) -> tuple[str, "PodRunningAndAuthorizedKeys | None", str]:
+    """After a read found first_id, not the recorded container, under the pod's name: read the backend's current row
+    and Docker again, so a reboot or edit finished meanwhile is not taken for a replacement. Returns
+    ("ok", read, current id), ("replaced", None, current id) when both reads found first_id while the current row
+    records another container, or ("deferred", None, "") when unconfirmed (judged next cycle)."""
+    # the backend read carries its own bound and runs outside any SSH bound, so a slow answer is "unanswered"
+    current = await _current_pod_row(ctx, pod_id)
+    if current is None:
+        return "deferred", None, ""
+    # the second Docker read gets the budget left after the backend read; a hang ends as an OSError (unreachable)
+    async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+        pod_read = await _check_pod_running_and_read_authorized_keys(
+            ctx.ssh, container_name, ctx.default_extra, current.container_id
+        )
+    if pod_read.running and _is_the_created_container(current.container_id, pod_read.container_id):
+        return "ok", pod_read, current.container_id
+    if pod_read.container_id == first_id:
+        return "replaced", None, current.container_id
+    return "deferred", None, ""
 
 
 # The per-pod verdict for a rented container caught in a restart loop. Reported only: the check's verdict on the
