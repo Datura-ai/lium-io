@@ -7,7 +7,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from neurons.validators.src.services.matrix_validation_service import UUID_MISMATCH_ERROR_PREFIX, ValidationResult
+from neurons.validators.src.services.matrix_validation_service import (
+    UUID_MISMATCH_ERROR_PREFIX,
+    AllCardsProbe,
+    ValidationResult,
+)
 from neurons.validators.src.services.gpu_wedge import COMPUTE_APPS_QUERY_COMMAND, GPU_QUERY_COMMAND
 from neurons.validators.src.services.task.availability import availability_errors
 from neurons.validators.src.services.task.checks import capability
@@ -340,7 +344,16 @@ async def test_an_all_cards_failure_after_the_stop_fails_only_on_a_wrong_answer(
     failed = ValidationResult(
         success=False,
         error_message="All-cards GPU work-proof failed: 1/2 card(s) failed device work-proof",
-        all_cards_wrong_answer=wrong_card,
+        all_cards=AllCardsProbe(
+            passed=False,
+            failure_reason="1/2 card(s) failed device work-proof",
+            elapsed_seconds=1.0,
+            over_wall_clock=False,
+            per_card=[
+                {"card_index": 0, "ok": True},
+                {"card_index": 1, "ok": False, "reason": "wrong_answer" if wrong_card else "timeout"},
+            ],
+        ),
     )
     redis = FakeRedis()
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=failed)
@@ -370,7 +383,6 @@ async def test_another_owners_filler_is_never_stopped_for_the_full_check(context
 @pytest.mark.parametrize("enforced", [True, False], ids=["enforced", "enforcement_off"])
 @pytest.mark.parametrize("full_check", [REAL_H100[1], None], ids=["a", "b"])
 async def test_dah7279_case_1(context_factory, monkeypatch, enforced, full_check):
-    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", enforced)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforced)
     redis = FakeRedis()
     await _run(context_factory, *REAL_H100[:1], "9.0", 132, redis=redis)  # a stored passing verdict
@@ -392,7 +404,6 @@ async def test_dah7279_case_1(context_factory, monkeypatch, enforced, full_check
 @pytest.mark.asyncio
 @pytest.mark.parametrize("card_back", [False, True], ids=["a", "b"])
 async def test_dah7279_case_2(context_factory, monkeypatch, card_back):
-    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     redis = FakeRedis()
     await _run(context_factory, *REAL_H100[:1], "9.0", 132, redis=redis)  # a stored passing verdict
@@ -478,7 +489,6 @@ async def test_dah7279_case_4(context_factory, monkeypatch, failure):
 
 
 async def _judged_filler_node(context_factory, monkeypatch):
-    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     redis = FakeRedis()
     await _run(context_factory, *REAL_H100[:1], "9.0", 132, redis=redis)  # a stored passing verdict
@@ -682,7 +692,6 @@ async def test_dah7279_review_item_8(context_factory, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_dah7279_case_7(context_factory, monkeypatch):
-    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: True)
 
@@ -697,7 +706,6 @@ async def test_dah7279_case_7(context_factory, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_dah7279_case_8(context_factory, monkeypatch, sample_never_due):
-    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     redis = FakeRedis()
     await _run(context_factory, *REAL_H100[:1], "9.0", 132, redis=redis)
@@ -739,7 +747,6 @@ async def test_dah7279_review_item_9(context_factory, monkeypatch):
 @pytest.mark.asyncio
 async def test_dah7279_review_item_10(context_factory, monkeypatch):
     """Details on DAH-7279."""
-    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
 
     async def none_removed(ctx, fillers):
@@ -759,7 +766,6 @@ async def test_dah7279_review_item_10(context_factory, monkeypatch):
 @pytest.mark.asyncio
 async def test_dah7279_review_item_13(context_factory, monkeypatch):
     """Details on DAH-7279."""
-    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     redis = FakeRedis()
     ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
@@ -1362,7 +1368,6 @@ def test_a_bare_nvidia_h100_with_the_sxm_sm_count_passes_as_the_pcie_card():
 async def test_a_carried_work_proof_failure_clears_on_a_right_answer_with_no_numbers(context_factory, monkeypatch):
     """Review (17 Nov): a filler-sample work-proof failure on card 1, the filler then removed. The normal path's pinned
     remeasure of card 1 gets a right answer without numbers: that clears the failure, as the filler sample does."""
-    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     redis = FakeRedis()
     failed = capability.work_proof_failed(_two_card_specs(), 1)
@@ -1489,8 +1494,8 @@ RIGHT_ANSWER = ValidationResult(success=True, metrics=REAL_H100[1])
 async def test_a_wrong_uuid_after_the_stop_fails_the_node_and_removes_the_filler_until_a_full_check_passes(
     context_factory, sample_never_due, monkeypatch, all_cards, card, retry
 ):
-    # review: a proven wrong answer is stored like any mismatch, under all-cards on and off
-    monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", all_cards)
+    # review: a proven wrong answer is stored like any mismatch, under all-cards enforcement on and off (DAH-6978: the
+    # all-cards check itself is always on)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", all_cards)
     redis = FakeRedis()
 
