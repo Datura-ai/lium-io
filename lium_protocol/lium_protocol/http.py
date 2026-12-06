@@ -12,7 +12,7 @@ either copy parses the other's output.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import pydantic
@@ -91,6 +91,14 @@ class FillerInfo(pydantic.BaseModel):
     error_type: str | None = None
 
 
+class ExecutorConfig(pydantic.BaseModel):
+    """How the backend says one node is to be paid."""
+
+    # the tier the validator must pay the node by right now, with pins, restrictions and a running
+    # rental's starting tier already applied
+    tier: Literal["secure", "flex", "spot"]
+
+
 class RentedExecutorsResponse(pydantic.BaseModel):
     """`GET /internal/executors/rented`: every rented executor, the fillers to protect, the bans."""
 
@@ -113,6 +121,8 @@ class RentedExecutorsResponse(pydantic.BaseModel):
     # the subset of spot_executor_ids that may take spot-node pay: set to Spot by the provider, or
     # demoted for penalties; never a banned hotkey, pin or no-incentive rental
     provider_spot_executor_ids: list[str] = []
+    # executor_id → its pay record; a FLEX node is still listed in the spot lists above for an older validator
+    executor_configs: dict[str, ExecutorConfig] = {}
     new_rentals_paused_executor_ids: list[str] = []
     # DAH-2703: executor_ids whose filler container was destroyed during create
     filler_create_kill_executor_ids: list[str] = []

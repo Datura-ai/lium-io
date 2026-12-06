@@ -1969,6 +1969,7 @@ async def _create_task_on_a_session_lost_in_the_port_check(context_factory, monk
             return False
 
     service = TaskService.__new__(TaskService)
+    service.held_resets = {}
     service.ssh_service = MagicMock(decrypt_payload=MagicMock(return_value="key"))
     service.attestation_service = MagicMock(prepare_host_policy=AsyncMock(return_value=HostPolicyResult()))
     service.redis_service = MagicMock()
@@ -1981,7 +1982,6 @@ async def _create_task_on_a_session_lost_in_the_port_check(context_factory, monk
     monkeypatch.setattr(task_service_module, "InteractiveShellService", lambda **_: _Shell())
     monkeypatch.setattr(task_service_module, "ResultHandler", lambda *a, **k: handler)
     monkeypatch.setattr(task_service_module.settings, "DRY_RUN", False)
-    monkeypatch.setattr(task_service_module.settings, "VALIDATOR_LIUMD_SHADOW", False)
 
     result = await service.create_task(
         miner_info=MagicMock(job_batch_id="batch-123", miner_hotkey="5Miner"),

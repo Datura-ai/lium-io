@@ -176,6 +176,14 @@ class FillerInfo(BaseModel):
     error_type: str | None = None
 
 
+class ExecutorConfig(BaseModel):
+    """How the backend says one node is to be paid."""
+
+    # the tier the validator must pay the node by right now, with pins, restrictions and a running
+    # rental's starting tier already applied by the backend
+    tier: Literal["secure", "flex", "spot"]
+
+
 class RentedExecutorsResponse(BaseModel):
     """Response with executors dict and banned GUIDs."""
     # epoch s when the backend client sent this read (set by the client, never by the backend): a create stamped
@@ -208,6 +216,9 @@ class RentedExecutorsResponse(BaseModel):
     # demoted for penalties; never a banned hotkey, pin or no-incentive rental. Defaults
     # to empty so a backend that does not send it pays no spot node.
     provider_spot_executor_ids: list[str] = []
+    # executor_id → its pay record. Only a FLEX tier is read from it so far; Spot and secure still come from
+    # the lists above. Defaults to empty so a backend that does not send it names no FLEX node.
+    executor_configs: dict[str, ExecutorConfig] = {}
     new_rentals_paused_executor_ids: list[str] = []  # executor_ids paused from unrented incentives
     # DAH-2703: executor_ids whose Lium filler container is destroyed during create (see
     # FillerRunDao.CREATE_KILL_*). Such a run never reaches RUNNING, so the ISSUE-050 liveness
@@ -323,6 +334,27 @@ class RentedExecutorsResponse(BaseModel):
                 )
         return entries
 
+    @field_validator("executor_configs", mode="before")
+    @classmethod
+    def drop_unreadable_executor_configs(cls, value: Any) -> dict[str, ExecutorConfig]:
+        # A tier a later backend adds must not fail the reply: drop that entry, and read a malformed map as empty.
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            logger.warning("executor_configs is not a map (%s); read as empty", type(value).__name__)
+            return {}
+        configs: dict[str, ExecutorConfig] = {}
+        for executor_id, config in value.items():
+            try:
+                configs[str(executor_id)] = ExecutorConfig.model_validate(config)
+            except ValidationError as e:
+                logger.warning(
+                    "dropped an unreadable executor_configs entry for %s: %s",
+                    executor_id,
+                    e.errors(include_url=False, include_input=False),
+                )
+        return configs
+
     @field_validator("provider_spot_executor_ids", mode="before")
     @classmethod
     def read_malformed_provider_spot_as_empty(cls, value: Any) -> list[str]:
@@ -400,6 +432,9 @@ class PodRentalActiveResponse(BaseModel):
     # it revives a pod. Absent — an older backend, or a pod it does not know — means recovery of an
     # encrypted volume must stand down rather than guess a path.
     local_volume_path: str | None = None
+    # DAH-7635: the backend lets the container go before the rental closes: its delete can no longer be cancelled,
+    # and the reap is what closes that delete as done. Absent (an older backend) means wait for the close.
+    cleanup_allowed: bool = False
 
 
 class PodHostRebootRecoveredResponse(BaseModel):

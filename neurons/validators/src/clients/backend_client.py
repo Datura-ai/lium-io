@@ -740,8 +740,8 @@ class BackendClient:
                     )
                 )
 
-    async def report_unknown_driver(self, driver_version: str) -> None:
-        """Ask the backend to verify an unknown NVIDIA driver (DAH-2451).
+    async def report_unknown_driver(self, driver_version: str, arch: str = "x86_64") -> None:
+        """Ask the backend to verify an unknown NVIDIA driver (DAH-2451) for the node's machine_arch (DAH-7574).
 
         Fire-and-forget: the backend enqueues + resolves the driver against NVIDIA's
         official installer, and the verdict reaches this validator later via shared
@@ -752,7 +752,7 @@ class BackendClient:
                 "POST",
                 "/v1/nvml-driver/report-unknown",
                 NvmlReportAckResponse,
-                json_data={"driver_version": driver_version},
+                json_data={"driver_version": driver_version, "arch": arch},
                 timeout=10,
             )
         except Exception as exc:

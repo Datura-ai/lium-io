@@ -195,6 +195,9 @@ DISK_PRESSURE_DEFERRALS_PREFIX = "disk_pressure_deferrals"
 # One key per executor: when this validator first found it without its recommended default image
 # (epoch seconds). Opens CachedTemplateVerificationCheck's fresh-node grace.
 CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX = "cached_template_first_uncached"
+# One key per recommended image ref: the target judged against (ref, plus digest when known) and when it
+# became current. Opens CachedTemplateVerificationCheck's pre-pull window for a new or re-pushed image.
+CACHED_TEMPLATE_TARGET_SINCE_PREFIX = "cached_template_target_since"
 # One key per (miner hotkey, executor): what the rented GPU health read flagged and when (DAH-4482).
 POST_RENTAL_GPU_RECHECK_PREFIX = "post_rental_gpu_recheck"
 # One scheduled window is 75 blocks, about 15 minutes. A request older than a couple of sync
@@ -464,6 +467,23 @@ def _parse_pending_pods(data) -> list[dict]:
         logger.warning(f"Unexpected data type in get_pending_pods: {type(data)}")
         return []
     return data
+
+
+def _after_held_reset(cleared: dict, prev_info: dict, current_info: dict) -> dict:
+    """DAH-6951: a reset held to its cycle's end, sent after later runs of the node wrote the record from the same
+    `prev_info`: the reset happened first, so their writes stand on the cleared record, as when it was sent at once.
+    A later run only adds to the counts and sets spec/anchor, so what it added is the difference to `prev_info`."""
+    if any(current_info.get(k, 0) < prev_info.get(k, 0) for k in ("count", "failed")):
+        # a later reset already landed (sent at once): the record is already as it is after both
+        return current_info
+    return {
+        "count": current_info.get("count", 0) - prev_info.get("count", 0),
+        "failed": current_info.get("failed", 0) - prev_info.get("failed", 0),
+        **{
+            k: current_info.get(k, "") if current_info.get(k, "") != prev_info.get(k, "") else cleared[k]
+            for k in ("spec", GPU_ANCHOR_KEY)
+        },
+    }
 
 
 class RedisService:
@@ -916,7 +936,27 @@ class RedisService:
 
         SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.
         """
-        key = f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}"
+        return await self._first_seen(f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}", now, ttl_seconds)
+
+    async def target_current_since(self, image_ref: str, target: str, now: float, ttl_seconds: int) -> float:
+        """When `target` last became the recommended image this validator judges `image_ref` against (epoch s).
+
+        A tag moved away and back is current again from its return, not from its first sighting. Each read renews
+        the key, so a target stays current for as long as it is judged against.
+        """
+        key = f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{image_ref}"
+        async with self.lock:
+            raw = await self.redis.get(key)
+            since_text, _, held = (raw.decode() if isinstance(raw, bytes) else raw or "").partition(" ")
+            try:
+                since = float(since_text) if held == target else now
+            except ValueError:
+                since = now
+            await self.redis.set(key, f"{since!r} {target}", ex=ttl_seconds)
+        return since
+
+    async def _first_seen(self, key: str, now: float, ttl_seconds: int) -> float:
+        # SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.
         async with self.lock:
             await self.redis.set(key, repr(now), ex=ttl_seconds, nx=True)
             value = await self.redis.get(key)
@@ -1566,6 +1606,7 @@ class RedisService:
         evidence: dict | None = None,
         reanchor_uuids: str = '',
         respec: str = '',
+        current_info: dict | None = None,
         unrented_only: bool = False,
     ):
         # a changed model:count is reset once, then verified from scratch as it is now
@@ -1579,6 +1620,8 @@ class RedisService:
             "spec": spec,
             GPU_ANCHOR_KEY: uuids,
         }
+        if current_info is not None and current_info != prev_info:
+            data = _after_held_reset(data, prev_info, current_info)
         await self.hset(VERIFIED_JOB_COUNT_KEY, _verified_job_field(miner_hotkey, executor_id), json.dumps(data))
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the

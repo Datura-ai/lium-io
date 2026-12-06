@@ -315,6 +315,8 @@ def make_probe_context(
     rented_now=None,
     first_pass: bool = False,
     port_check_deferred: bool = False,
+    rental_network_usable: bool = True,
+    update_pending: bool = False,
 ):
     docker = docker or FakeDocker()
     redis = redis or FakeRedis()
@@ -346,6 +348,8 @@ def make_probe_context(
         verified_port_pairs=list(port_pairs),
         rented_data=rented if rented is not None else rented_data(),
         port_check_deferred=port_check_deferred,
+        rental_network_usable=rental_network_usable,
+        recommended_image_update_pending=update_pending,
     )
     ctx = make_context(
         services=services,
@@ -617,6 +621,10 @@ async def test_a_failed_probe_clears_an_earlier_pass_stamp_and_records_the_faile
         (
             lambda redis: make_probe_context(redis=redis, port_check_deferred=True),
             "skipped: port check deferred for disk pressure",
+        ),
+        (
+            lambda redis: make_probe_context(redis=redis, update_pending=True),
+            "skipped: recommended image update pending on the node",
         ),
         (
             lambda redis: make_probe_context(redis=redis, rented_now=[None]),
@@ -1895,17 +1903,39 @@ async def test_a_filler_node_is_probed_beside_its_filler():
 
 
 @pytest.mark.asyncio
-async def test_a_cycle_whose_port_check_was_deferred_for_disk_pressure_rents_nothing():
-    """Regression (DAH-5244 review): the port check kept its memory instead of a container on a Docker root
-    whose sync stalls, and the probe then started one on the same root: its create waited in that sync and
-    failed the filler node at container_start."""
+@pytest.mark.parametrize(
+    ("state", "reason"),
+    [
+        # DAH-5244 review: the port check kept its memory instead of a container on a Docker root whose sync
+        # stalls; a probe create on the same root waited in that sync and failed the filler node at container_start
+        ({"port_check_deferred": True}, "port check deferred for disk pressure"),
+        # RentalNetworkCheck hid the node and the cycle runs on to scoring: the probe's create would be refused
+        ({"rental_network_usable": False}, "lium-rentals network not usable for a rental"),
+    ],
+)
+async def test_a_cycle_the_probe_create_cannot_use_rents_nothing(state, reason):
     fillers = rented_data(fillers=1)
-    ctx, docker, redis = make_probe_context(rented=fillers, rented_now=fillers, port_check_deferred=True)
+    ctx, docker, redis = make_probe_context(rented=fillers, rented_now=fillers, **state)
     with probe_settings(), renter_path():
         result = await RentalProbeCheck().run(ctx)
 
     assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
-    assert result.event.what_we_saw["reason"] == "port check deferred for disk pressure"
+    assert result.event.what_we_saw["reason"] == reason
+    assert docker.create_calls == [] and not redis.stamped()
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_score():
+    """Stand 2529-07 (lio#2529 at ee5c29e): the network skip took the unproven hold, zeroing the score that
+    RentalNetworkCheck keeps (it already hides the node) and adding a second hold."""
+    redis = FakeRedis(last_ok=None)
+    ctx, docker, _ = make_probe_context(redis=redis, rental_network_usable=False)
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+
+    assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
+    assert result.event.what_we_saw["reason"] == "lium-rentals network not usable for a rental"
+    assert not result.updates and result.extra_events == []
     assert docker.create_calls == [] and not redis.stamped()
 
 
@@ -2113,6 +2143,18 @@ async def test_a_revoked_pass_with_no_image_listed_is_not_hidden_by_an_earlier_s
     assert result.event.what_we_saw["reason"] == reason
     assert result.extra_events == [] and docker.create_calls == []
     assert redis.store[f"{module._REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}"] == module._PASS_REVOKED_VALUE
+
+
+@pytest.mark.asyncio
+async def test_a_node_inside_its_recommended_image_update_window_is_not_probed():
+    """Review of lio#2591: UPDATE_PENDING passes a node still holding the previous image, which the probe would
+    start and judge; the probe skips that cycle and starts no container."""
+    ctx, docker, _ = make_probe_context(update_pending=True)
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
+    assert result.event.what_we_saw["reason"] == "recommended image update pending on the node"
+    assert docker.create_calls == []
 
 
 @pytest.mark.asyncio

@@ -1104,3 +1104,140 @@ def test_a_batch_is_on_disk_before_its_point_says_it_is_done(tmp_path):
     reset["main"]()
     first = events.index("replace")
     assert events[:first].count("chown") == 1 and events[first - 1] == "sync"
+
+
+VOLUME = "volume_3c90289e-0000-4000-8000-000000000001"
+
+
+def _plugin_volume_dirs(root):
+    # DAH-7542: what an unclean stop leaves in a volume plugin's propagated-mount dir
+    top = root / "var/lib/docker/plugins" / ("p" * 64) / "propagated-mount"
+    (top / VOLUME).mkdir(parents=True)  # empty leftover
+    kept = top / "volume_3c90289e-0000-4000-8000-000000000002"
+    kept.mkdir()
+    (kept / "data").write_text("renter file\n")  # anything inside: never removed
+    (top / "volume_not-a-pod-volume").mkdir()  # not a pod volume name
+    (top / "volume_3c90289e-0000-4000-8000-000000000003").write_text("")  # not a folder
+    return top
+
+
+def test_an_empty_leftover_volume_folder_is_removed_before_docker_and_nothing_else(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    out = _run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert f"removed empty volume folder {VOLUME}" in out.stdout.splitlines()
+    assert sorted(p.name for p in top.iterdir()) == [
+        "volume_3c90289e-0000-4000-8000-000000000002",
+        "volume_3c90289e-0000-4000-8000-000000000003",
+        "volume_not-a-pod-volume",
+    ]
+    assert (top / "volume_3c90289e-0000-4000-8000-000000000002/data").read_text() == "renter file\n"
+
+
+def test_a_dry_run_names_the_empty_volume_folder_and_removes_nothing(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    out = _run(tmp_path, "--dry-run")
+    assert out.returncode == 0, out.stderr
+    assert f"would remove empty volume folder {VOLUME}" in out.stdout.splitlines()
+    assert (top / VOLUME).is_dir()
+
+
+def test_no_volume_folder_is_touched_while_docker_runs_or_after_it_started_this_boot(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    (tmp_path / "var/run").mkdir(parents=True)
+    (tmp_path / "var/run/docker.pid").write_text(str(os.getpid()))
+    assert _run(tmp_path).returncode != 0
+    assert (top / VOLUME).is_dir()
+    (tmp_path / "var/run/docker.pid").unlink()
+    (tmp_path / "run").mkdir(parents=True)
+    (tmp_path / "run/lium-docker-started").write_text("")
+    assert _run(tmp_path).returncode == 0
+    assert (top / VOLUME).is_dir()
+
+
+def test_a_host_with_no_volume_plugin_resets_as_before(tmp_path):
+    _install(tmp_path)
+    out = _run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert "volume folder" not in out.stdout + out.stderr
+
+
+def test_the_volume_step_ships_under_a_version_above_every_earlier_program():
+    # a host already on 4, or on another branch's 5, counts as outdated only if this program's number is higher:
+    # a merge that resolves the version line back down fails here
+    assert _layer_reset_version() >= 7  # 6 shipped without the anonymous-volume folder; hosts on it must reinstall
+    program = _function("layer_reset_program")
+    assert "clear_empty_volume_dirs(data_root())" in program
+    assert "replay_bundle_journals()" in program  # DAH-7354's step (main's 5) must survive the merge too
+
+
+ANON = "f0712ba8" * 8  # Docker's 64-hex name for a storage-limited pod's anonymous inner Docker volume
+
+
+def test_an_empty_anonymous_volume_folder_is_removed_and_a_kept_one_stays(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    (top / ANON).mkdir()  # empty leftover of the anonymous volume: Docker's restart fails on it at boot
+    kept = top / ("a" * 64)
+    kept.mkdir()
+    (kept / "overlay2").mkdir()  # inner Docker data: never removed
+    (top / ("A" * 64)).mkdir()  # not a name Docker gives
+    (top / ("b" * 63)).mkdir()  # not a name Docker gives
+    out = _run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert f"removed empty volume folder {ANON}" in out.stdout.splitlines()
+    names = {p.name for p in top.iterdir()}
+    assert ANON not in names and VOLUME not in names
+    assert {"a" * 64, "A" * 64, "b" * 63} <= names
+    assert (kept / "overlay2").is_dir()
+
+
+def test_a_mounted_volume_folder_is_never_removed(tmp_path):
+    _install(tmp_path)
+    top = _plugin_volume_dirs(tmp_path)
+    (top / ANON).mkdir()
+    reset = {}
+    exec((tmp_path / "usr/local/sbin/lium-sysbox-layer-reset").read_text().rsplit("\nmain()", 1)[0], reset)
+    reset["DRY"] = False
+    ismount = os.path.ismount
+    try:
+        os.path.ismount = lambda p: p.endswith(ANON) or ismount(p)  # an empty folder with a live mount on it
+        reset["clear_empty_volume_dirs"](str(tmp_path / "var/lib/docker"))
+    finally:
+        os.path.ismount = ismount
+    assert (top / ANON).is_dir()
+    assert not (top / VOLUME).exists()
+
+
+@pytest.mark.parametrize("installed", [4, 5, 6])
+def test_an_install_over_an_older_version_writes_the_current_program_and_version(tmp_path, installed):
+    unit = tmp_path / "etc/systemd/system/lium-sysbox-layer-reset.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text(f"# lium-layer-reset-version={installed}\n[Unit]\n")
+    program = tmp_path / "usr/local/sbin/lium-sysbox-layer-reset"
+    program.parent.mkdir(parents=True)
+    program.write_text("#!/usr/bin/python3 -I\n# an older program\n")
+    _install(tmp_path)
+    assert unit.read_text().splitlines()[0] == f"# lium-layer-reset-version={_layer_reset_version()}"
+    assert "def clear_empty_volume_dirs(d):" in program.read_text()
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root reads through the unreadable directory")
+@pytest.mark.parametrize("unreadable", ["plugins", "propagated-mount"])
+def test_a_plugin_folder_that_cannot_be_read_still_lets_the_layer_reset_run(tmp_path, unreadable):
+    _install(tmp_path)
+    cid = "f" * 64
+    _container(tmp_path, cid, "sysbox-runc", "m1")
+    top = _plugin_volume_dirs(tmp_path)
+    blocked = top.parent.parent if unreadable == "plugins" else top
+    blocked.chmod(0)
+    try:
+        out = _run(tmp_path, "--dry-run")
+    finally:
+        blocked.chmod(0o755)
+    assert out.returncode == 0, out.stderr
+    assert f"would shift 4 entries of {'f' * 12} back from {_base()}" in out.stdout.splitlines()
+    assert "could not list volume" in out.stderr

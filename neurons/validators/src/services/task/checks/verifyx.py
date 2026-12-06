@@ -797,8 +797,7 @@ def verifyx_verdict(
     ema_download = gated_download_ema(network, prev_ema)
     if download_gate(ema_download, prev_ema, first_pass=first_pass) == "too_slow":
         return False
-    # The verdict holds no count: a 429 is read as within MAX_KEPT_UPLOAD_PROBES, and the shadow
-    # skips the probes past it (liumd_shadow "upload_fallback_cap").
+    # The verdict holds no count: a 429 is read as within MAX_KEPT_UPLOAD_PROBES.
     upload_fallback = bool(network.get("cloudflare_upload_fallback"))
     upload = _fallback_upload_reading(network.get("upload_speed"), upload_fallback)
     prev_upload = prev_ema.ema_verifyx_upload_speed if prev_ema else None
