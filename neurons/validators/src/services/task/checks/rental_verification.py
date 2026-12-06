@@ -65,15 +65,21 @@ async def _deleting_pod_states(ctx: Context, deleting_pods: list[dict]) -> list[
     on the host later; an absent reading here is what lets the backend close that rental. The host's docker record
     only, as gpu_loss_hold reads it; a pod this read did not observe is left out, never reported unknown."""
     names = {str(pod.get("container_name")): str(pod.get("pod_id")) for pod in deleting_pods if pod.get("container_name")}
-    if not names:
+    # It runs after the backend's answer, which may come late in the task: the read gets only the task time left
+    # past the probe cleanup's and the result's reserve, so it can never make the task cancel drop the cycle result.
+    seconds = min(_DELETING_READ_TIMEOUT_SECONDS, task_seconds_left(ctx) - _CLEANUP_RESERVE_SECONDS)
+    if not names or seconds < 1:
         return []
     try:
-        res = await ctx.ssh.run(
-            "/usr/bin/docker inspect --format '{{json .Name}} {{json .State.Status}}' "
-            + " ".join(shlex.quote(name) for name in names),
-            timeout=30,
+        res = await asyncio.wait_for(
+            ctx.ssh.run(
+                "/usr/bin/docker inspect --format '{{json .Name}} {{json .State.Status}}' "
+                + " ".join(shlex.quote(name) for name in names),
+                timeout=seconds,
+            ),
+            timeout=seconds,
         )
-    except (asyncssh.Error, OSError):
+    except (asyncssh.Error, OSError, TimeoutError):
         return []
     status: dict[str, str] = {}
     for line in (getattr(res, "stdout", "") or "").splitlines():
@@ -109,6 +115,8 @@ _CLEANUP_RESERVE_SECONDS = 30
 # The cleanup's ssh call has no timeout of its own; 10 s of the reserve stay for writing the result.
 _CLEANUP_TIMEOUT_SECONDS = 20
 _RESULT_RESERVE_SECONDS = 10
+# DAH-7816: the most the read of the deleting pods' containers may take, when the task has the time
+_DELETING_READ_TIMEOUT_SECONDS = 30
 # Below this much task time the backend's probe is not sent: it took up to 96 s in prod (21 Nov 2026, 323 runs,
 # p99 66 s), and a wait cut short reads as an API error the backend never made (ad2382f9: 1 s left, 21 Nov).
 RENTAL_CHECK_MIN_SECONDS = 120
