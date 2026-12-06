@@ -917,6 +917,7 @@ class Validator:
                     # the express lane below.
                     await self.publish_result_missing(result_missing, miners, miner_coldkeys, job_batch_id)
                     await self.publish_session_lost_findings(withheld_results, miner_coldkeys, pod_ssh)
+                    await self.publish_withheld_pod_states(withheld_results)
 
                     # DAH-3405: a withheld executor was handled by this cycle too — the express
                     # lane must not treat it as never validated and run a first pass on it.
@@ -1789,6 +1790,13 @@ class Validator:
                         ),
                     ),
                 )
+
+    async def publish_withheld_pod_states(self, withheld_results: list[WithheldVerdict]) -> None:
+        """DAH-7816: a withheld verdict still delivers what its run observed of the node's pods (a container the
+        backend is deleting found gone), with no spec and so no verdict. The backend's write is idempotent, so the
+        session-lost publish's copy of the same states changes nothing."""
+        for withheld in withheld_results:
+            await self.miner_service.publish_pod_states(withheld.result, withheld.miner_hotkey)
 
     async def publish_session_lost_findings(
         self,
