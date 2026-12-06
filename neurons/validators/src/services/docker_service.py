@@ -15839,6 +15839,21 @@ class DockerService:
             error_code=FailedContainerErrorCodes.UnknownError,
         )
 
+    def _delete_never_reached_node(self, payload: ContainerDeleteRequest, detail: str) -> FailedContainerRequest:
+        """DAH-7816: the delete stopped before any command reached the node. The backend reads every other failed
+        delete as the node answering, so a dark node's connect timeout must not share UnknownError with a docker rm
+        that timed out on a live node. The headline is the backend's "Executor unreachable" signature."""
+        return FailedContainerRequest(
+            miner_hotkey=payload.miner_hotkey,
+            executor_id=payload.executor_id,
+            pod_id=payload.pod_id,
+            workload_kind=payload.workload_kind,
+            msg="Error: Executor unreachable",
+            detail=detail,
+            error_type=FailedContainerErrorTypes.ContainerDeletionFailed,
+            error_code=FailedContainerErrorCodes.ExecutorUnreachable,
+        )
+
     @dataclass(frozen=True)
     class _ForcedRemoval:
         """What the forced removal established.
@@ -16384,15 +16399,16 @@ class DockerService:
             )
         except AttestationError as exc:
             log.error("Attestation failed", error=str(exc))
-            return self._failed_delete(payload, msg="Attestation failed")
+            return self._delete_never_reached_node(payload, detail=f"Attestation failed: {exc}")
 
         try:
             require_rental_docker_ssh_host_key(executor_info)
         except RentalDockerConnectionError as exc:
             log_text = _missing_rental_docker_host_key_log_text(default_extra, exc)
             logger.error(log_text)
-            return self._failed_delete(payload, msg=str(log_text))
+            return self._delete_never_reached_node(payload, detail=str(log_text))
 
+        connected = False
         try:
             # the wipe and the SIGTERM wait each open their own connection (_run_on_own_ssh_connection),
             # the removal and its kill share ssh_client
@@ -16404,6 +16420,7 @@ class DockerService:
                     private_key=private_key,
                 ) as docker_client,
             ):
+                connected = True
                 cleared_cap_claims: dict[str, int] = {}
                 if payload.workload_kind == WorkloadKind.FILLER:
                     # DAH-2786: our job ends here, so a limit reset from now on is no revert.
@@ -16601,6 +16618,9 @@ class DockerService:
 
                 return self._container_deleted(payload)
         except Exception as e:
+            if not connected:
+                log.error("delete_container could not connect to the node", error=str(e))
+                return self._delete_never_reached_node(payload, detail=f"delete_container connect: {e}")
             log.error("Unknown Error delete_container", error=str(e), exc_info=True)
 
             # str(log_text) drops extra, hiding the cause from the backend

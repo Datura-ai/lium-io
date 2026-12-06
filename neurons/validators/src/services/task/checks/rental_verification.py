@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import shlex
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import asyncssh
 from clients.backend_client import HealthCheckTimedOut
+from protocol.vc_protocol.validator_requests import ContainerState, PodContainerState
 
 from core.config import settings
 from core.docker_utils import (
@@ -32,6 +35,7 @@ from ..messages import MessageTemplate, render_message
 from ..messages import RentalVerificationMessages as Msg
 from ..pipeline import CheckResult, Context
 from .cpu_truth import advertised_cpu_count
+from .gpu_loss_hold import _STOPPED_STATUSES, _with_pod_states
 from .rental_owner import rental_of_this_node
 from .task_time import task_seconds_left
 
@@ -54,6 +58,45 @@ _GPU_RUNTIME_QUARANTINE: dict[str, GpuRuntimeQuarantine] = {
         score_warning="GPU is not addressable and needs a host reset",
     ),
 }
+
+async def _deleting_pod_states(ctx: Context, deleting_pods: list[dict]) -> list[PodContainerState]:
+    """DAH-7816: the container state of the pods the backend is still deleting (its skipped_rented answer names them;
+    the rented list leaves them out, so no other check reads them). A delete whose docker rm outlived its reply finishes
+    on the host later; an absent reading here is what lets the backend close that rental. The host's docker record
+    only, as gpu_loss_hold reads it; a pod this read did not observe is left out, never reported unknown."""
+    names = {str(pod.get("container_name")): str(pod.get("pod_id")) for pod in deleting_pods if pod.get("container_name")}
+    if not names:
+        return []
+    try:
+        res = await ctx.ssh.run(
+            "/usr/bin/docker inspect --format '{{json .Name}} {{json .State.Status}}' "
+            + " ".join(shlex.quote(name) for name in names),
+            timeout=30,
+        )
+    except (asyncssh.Error, OSError):
+        return []
+    status: dict[str, str] = {}
+    for line in (getattr(res, "stdout", "") or "").splitlines():
+        name, _, state = line.partition(" ")
+        try:
+            status[json.loads(name).lstrip("/")] = json.loads(state)
+        except (ValueError, AttributeError):
+            continue
+    stderr = str(getattr(res, "stderr", "") or "")
+    observed_at = datetime.now(UTC)
+    states = []
+    for name, pod_id in names.items():
+        if status.get(name) == "running":
+            seen = ContainerState.RUNNING
+        elif status.get(name) in _STOPPED_STATUSES:
+            seen = ContainerState.EXITED
+        elif f"No such object: {name}" in stderr:
+            seen = ContainerState.ABSENT
+        else:
+            continue
+        states.append(PodContainerState(pod_id=pod_id, container_state=seen, observed_at=observed_at))
+    return states
+
 
 # The backend's success=True answers for a node it found rented (its routes/validator.py HEALTH_CHECK_SKIPPED_RENTED,
 # HEALTH_CHECK_RENTED_DURING_CHECK)
@@ -443,8 +486,12 @@ class RentalVerificationCheck:
         except Exception:  # noqa: BLE001  (the event's rented_list_read says the re-read failed)
             fresh = None
         rental = rental_of_this_node(ctx, rented_data=fresh) if fresh is not None else None
+        deleting = await _deleting_pod_states(ctx, (response.details or {}).get("deleting_pods") or [])
         if rental is not None and rental.pods:
-            return self._rented_since_the_snapshot(ctx, response)
+            return _with_pod_states(self._rented_since_the_snapshot(ctx, response), ctx, deleting)
+        return _with_pod_states(self._unlisted_pod_result(ctx, response, fresh), ctx, deleting)
+
+    def _unlisted_pod_result(self, ctx: Context, response, fresh) -> CheckResult:
         return CheckResult(
             passed=False,
             event=render_message(

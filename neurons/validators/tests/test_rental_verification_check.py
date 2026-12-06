@@ -1682,6 +1682,51 @@ async def test_a_pod_the_backend_is_still_removing_is_no_rental_and_the_check_fa
     assert result.event.reason_code not in CYCLE_END_READ_REASONS
 
 
+class _InspectSSH:
+    """The host's `docker inspect` of the held pods: one running, one removed (docker's "No such object")."""
+
+    def __init__(self):
+        self.commands: list[str] = []
+
+    async def run(self, command, **kwargs):
+        self.commands.append(command)
+        if command.startswith("/usr/bin/docker inspect"):
+            return SimpleNamespace(
+                stdout='"/pod_still" "running"\n', stderr="Error: No such object: pod_gone\n", exit_status=1
+            )
+        return SimpleNamespace(stdout="", stderr="", exit_status=0)
+
+
+@pytest.mark.asyncio
+async def test_the_containers_of_pods_the_backend_is_still_deleting_are_read_and_reported():
+    """DAH-7816: a delete whose docker rm outlived its reply finishes on the host later, and no check read the
+    container of a DELETING pod (the rented list leaves it out), so the backend never learned it was gone and penalised
+    a live node. The backend's skipped answer names those pods; their containers are read here and reported."""
+    deleting = [
+        {"pod_id": "pod-gone", "container_name": "pod_gone"},
+        {"pod_id": "pod-still", "container_name": "pod_still"},
+    ]
+    backend_client = DummyBackendClient(
+        response=ExecutorHealthCheckResponse(
+            success=True, error=None, reason_code="skipped_rented", details={"deleting_pods": deleting}
+        )
+    )
+    backend_client.rented_now = RentedExecutorsResponse(executors={})
+    services = build_services(backend=backend_client, container_cleanup=ContainerCleanup())
+    state = build_state(specs={"verified_ports": [8080]})
+
+    from tests.helpers import make_context
+
+    ctx = make_context(services=services, state=state, ssh=_InspectSSH())
+
+    with patch("neurons.validators.src.services.task.checks.rental_verification.settings"):
+        result = await RentalVerificationCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.PROBE_SKIPPED_FOR_AN_UNLISTED_POD.reason
+    states = {s.pod_id: s.container_state.value for s in result.updates["state"].pod_states}
+    assert states == {"pod-gone": "absent", "pod-still": "running"}
+
+
 # DAH-6784: only a container check the backend really ran on an idle node lists the check as passed in full
 
 
