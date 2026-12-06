@@ -169,6 +169,10 @@ class ContainerNameTakenOnRetry(RentalDockerOperationError):
     """A transport retry of `run_container` found the spec's name already held by a container on another image."""
 
 
+class ContainerNameHeldByOtherCreate(ContainerNameTakenOnRetry):
+    """The same name, image and bridge, but another create's label: never this create's own leftover to remove."""
+
+
 class RentalDockerTransportDropped(RentalDockerConnectionError):
     """The SSH channel under a Docker SDK call is gone.
 
@@ -1342,7 +1346,7 @@ class RentalDockerSdkClient:
             )
         labels = (config.get("Labels") if isinstance(config, dict) else None) or {}
         if existing_image == spec.image and labels.get(RENTAL_CREATE_TOKEN_LABEL) != spec.create_token:
-            raise ContainerNameTakenOnRetry(
+            raise ContainerNameHeldByOtherCreate(
                 "Docker SDK run container refused after a transport retry: a container named "
                 f"{spec.name} already exists, but this create did not make it"
             )

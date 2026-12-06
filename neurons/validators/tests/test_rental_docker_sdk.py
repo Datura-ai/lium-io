@@ -2067,7 +2067,8 @@ def test_a_retried_create_adopts_only_the_container_this_create_labelled(labels)
     occupant = {"Image": "img", "Labels": labels}
     api.container_states = [{"Id": "occupant", "Config": occupant, "HostConfig": {"NetworkMode": "guarded-id"}}]
 
-    with pytest.raises(ContainerNameTakenOnRetry, match="did not make it"):
+    # its own type: the create's caller keeps a container another create made, never removes it as its own leftover
+    with pytest.raises(rental_docker_sdk.ContainerNameHeldByOtherCreate, match="did not make it"):
         RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
     assert api.started == []
 

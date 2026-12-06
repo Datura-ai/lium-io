@@ -224,6 +224,7 @@ from services.rental_docker_sdk import (
     HOST_KILL_EXIT_CODES,
     ContainerCreateRefused,
     ContainerExecSpec,
+    ContainerNameHeldByOtherCreate,
     ContainerNameTakenOnRetry,
     ContainerGoneBeforeExec,
     ContainerRunSpec,
@@ -2325,6 +2326,8 @@ class _EditSwap:
         # The replacement's own Docker ID, once `docker run` returned it. The undo removes by this ID:
         # a concurrent retry may hold the pod name by then, and removing by name would delete it.
         self.replacement_id: str | None = None
+        # the run kept a same-name container this edit did not make (_SameNameContainerKept): the undo never removes by name
+        self.name_held_by_other = False
         # set when `docker kill` got no exit event and killing the processes directly did not stop it either
         self.unkillable = False
         # the pod's plaintext volume path, set with bring_up: the keep check reads the layer under it
@@ -2750,8 +2753,9 @@ class _EditSwap:
         cards, so it cannot start; the container gets its name back, stopped. A kept one (``keep_parked``)
         is brought up the same way, remounted only if it was mounted when parked, and takes the pod name only once it is seen running."""
         q_name, q_parked = shlex.quote(self.container_name), shlex.quote(self.parked_name)
-        q_replacement = shlex.quote(self.replacement_id) if self.replacement_id else q_name
-        await self._run(f"/usr/bin/docker rm -fv {q_replacement} 2>/dev/null || true")
+        if self.replacement_id or not self.name_held_by_other:
+            q_replacement = shlex.quote(self.replacement_id) if self.replacement_id else q_name
+            await self._run(f"/usr/bin/docker rm -fv {q_replacement} 2>/dev/null || true")
         error: str | None = None
         if self.keep_parked and start:
             # a kept one comes back mounted or not as it was parked, and keeps its kept name until it runs:
@@ -4677,6 +4681,9 @@ class DockerService:
                 return container_id if isinstance(container_id, str) else None
             except ContainerCreateRefused:
                 raise
+            except ContainerNameHeldByOtherCreate as exc:
+                # another create's labelled container under the pod's name: kept, resumed or not
+                raise _SameNameContainerKept(str(exc)) from exc
             except Exception as exc:
                 # A re-sent create for this pod meets its earlier attempt's container under the
                 # pod's own (unique) name: 409 "The container name "/pod_<id>" is already in use".
@@ -13119,6 +13126,7 @@ class DockerService:
 
                         raise Exception("Run docker run command but container is not running")
                 except Exception as docker_run_error:
+                    edit_swap.name_held_by_other = isinstance(docker_run_error, _SameNameContainerKept)
                     container_missing = await self.cleanup_failed_container_creation(
                         ssh_client=ssh_client,
                         default_extra=default_extra,
@@ -15591,7 +15599,8 @@ class DockerService:
                 _UNMARKED_RECOVERY_STOPS_DROPPED_UNLOADED.discard(pod_id)
                 _UNMARKED_RECOVERY_STOPS.add(pod_id)
             is_parked = await self._park_by_id(ssh_client, container_name, parked)
-            if is_parked:
+            if is_parked and not container_id:
+                # only a legacy call without an id stops by the parked name, which another container can take meanwhile
                 container_name = parked
             else:
                 await _drop_unmarked_recovery_stop(pod_id)

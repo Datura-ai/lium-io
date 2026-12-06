@@ -2785,6 +2785,64 @@ async def test_a_downed_pod_is_recovered_only_as_the_container_created_for_it(
         assert not [command for command in ssh.commands_called if "authorized_keys" in command]
 
 
+class _ExitedContainersSSH(DummySSHClient):
+    """Nothing runs; `docker inspect` finds only the ids and names in `present` (name or id -> id), each exited."""
+
+    def __init__(self, present: dict[str, str]):
+        super().__init__(pod_running=False)
+        self.present = present
+
+    async def run(self, command: str):
+        if "docker inspect" not in command:
+            return await super().run(command)
+        self.commands_called.append(command)
+        target = command.split()[-1]
+        if target not in self.present:
+            return Mock(stdout="", stderr=f"Error: No such object: {target}", exit_status=1)
+        if "{{.State.Running}}" in command:
+            return Mock(stdout="false\n", stderr="", exit_status=0)
+        if "{{.Id}}" in command:
+            return Mock(stdout=f"{self.present[target]}\n", stderr="", exit_status=0)
+        return Mock(stdout=json.dumps({"Status": "exited", "ExitCode": 0}) + "\n0 no", stderr="", exit_status=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("present", "marked", "reason"),
+    [
+        # gateway review at 37f8176: the recorded container was removed after the validator stopped it, and an exited
+        # one took the pod's name. The pod is gone, so it is down, never passed as stopped by the validator.
+        ({"pod_pod-1": RUNNING_ID}, True, Msg.POD_NOT_RUNNING.reason),
+        # the recorded container parked with nothing under the pod's name: still the renter's pod, recovered by its
+        # parked name, and while recovery fails a stop of ours keeps the pass
+        ({OTHER_ID: OTHER_ID, "pod_pod-1__prev": OTHER_ID}, True, Msg.ALREADY_RENTED.reason),
+        ({OTHER_ID: OTHER_ID, "pod_pod-1__prev": OTHER_ID}, False, Msg.POD_NOT_RUNNING.reason),
+    ],
+    ids=["recorded-removed-exited-other-under-the-name", "recorded-parked-marked", "recorded-parked-unmarked"],
+)
+async def test_a_downed_pod_is_judged_by_its_recorded_container_not_the_one_under_its_name(
+    context_factory, present, marked, reason
+):
+    ssh = _ExitedContainersSSH(present)
+    marks = {"stopped_by_recovery:pod-1": "stopped"} if marked else {}
+    lock = Mock(acquire=AsyncMock(return_value=True), release=AsyncMock())
+    docker = AsyncMock()
+    docker.recover_parked_pod_container.return_value = False  # a failed recovery: nothing renamed back
+    docker.recover_pod_after_stale_vloopback_mount.return_value = False
+    docker.unmarked_stop_parked.return_value = False
+    docker.recovery_stop_pending.return_value = False
+    ctx = build_recovery_context(context_factory, ssh, docker, redis=_recovery_redis(lock, marks))
+    ctx.state.rented_data.executors["executor-123"].pods[0].container_id = OTHER_ID
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.event.reason_code == reason, result.event
+    # the parked recovery is tried, and compares what it selects with the recorded id
+    assert docker.recover_parked_pod_container.await_args.kwargs["recorded_id"] == OTHER_ID
+    # the recorded container's state and its absence are read by its id, never by the name another one holds
+    assert any(command.endswith(f" {OTHER_ID}") for command in ssh.commands_called if "inspect" in command)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("running", [True, False], ids=["another-container-runs", "none-runs"])
 async def test_a_sibling_known_by_id_never_has_keys_read_or_written_in_another_container(context_factory, running):

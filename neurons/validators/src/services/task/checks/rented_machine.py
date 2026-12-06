@@ -434,7 +434,7 @@ class TenantEnforcementCheck:
                         # bounded: a stalled read must not let the task deadline cancel this failure unpublished
                         diagnostics = await _collect_pod_diagnostics(
                             ctx.ssh,
-                            pod_container_name,
+                            recorded_id or pod_container_name,
                             timeout=max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS),
                         )
                         state_by_pod_id[pod_id] = _container_state_from_diagnostics(diagnostics)
@@ -454,7 +454,7 @@ class TenantEnforcementCheck:
             if pod_running:
                 state_by_pod_id[pod_id] = ContainerState.RUNNING
                 if self.recover_stale_pods:
-                    await _clear_leftover_recovery_mark(ctx, pod_container_name, pod_id, pod.status)
+                    await _clear_leftover_recovery_mark(ctx, pod_container_name, pod_id, pod.status, recorded_id=recorded_id)
                     await _forget_unknown_rental_state(ctx, pod_id)
             elif pod.container_name_pending and _within_container_name_grace(pod):
                 # DAH-4315: the backend lists a pod before it records the container's name, so
@@ -470,7 +470,8 @@ class TenantEnforcementCheck:
                 ssh_pub_keys = []
                 continue
             else:
-                diagnostics = await _collect_pod_diagnostics(ctx.ssh, pod_container_name)
+                # the pod's own container, by its recorded id: another one under its name is not its state or its absence
+                diagnostics = await _collect_pod_diagnostics(ctx.ssh, recorded_id or pod_container_name)
                 state_by_pod_id[pod_id] = _container_state_from_diagnostics(diagnostics)
                 if maintenance_window is not None:
                     ssh_pub_keys = []
@@ -729,11 +730,35 @@ class TenantEnforcementCheck:
         pod_running = False
         ssh_pub_keys: list[str] = []
         container_state = _container_state_from_diagnostics(diagnostics)
+
+        def unreachable(exc: BaseException) -> _DownedPodOutcome:
+            return _DownedPodOutcome(
+                failure=_executor_transport_unreachable_result(
+                    ctx=ctx,
+                    check_id=self.check_id,
+                    container_name=container_name,
+                    pod_id=pod_id,
+                    transport_error=exc,
+                    extra=extra,
+                ),
+                ssh_pub_keys=[],
+                container_state=ContainerState.UNKNOWN,
+            )
+
+        # read by the recorded id, the diagnostics say whether the pod's container exists; whether its name is free is
+        # its own read, so a recorded container parked under another name is still recovered and attributed
+        name_free = diagnostics.get("container_missing") is True
+        if recorded_id:
+            try:
+                name_free = await _container_absent(ctx, container_name)
+            except (asyncssh.Error, OSError) as exc:
+                return unreachable(exc)
         if self.recover_stale_pods:
             try:
                 # each recovery compares the container it selects with the recorded id before any change
                 if await _recover_parked_pod_container(
-                    ctx, container_name, pod_id, pod_status, diagnostics, local_volume_path, recorded_id
+                    ctx, container_name, pod_id, pod_status, diagnostics, local_volume_path, recorded_id,
+                    name_free=name_free,
                 ) or await _recover_pod_after_stale_vloopback_mount(
                     ctx, container_name, pod_id, diagnostics, local_volume_path, recorded_id
                 ):
@@ -763,18 +788,7 @@ class TenantEnforcementCheck:
             except (asyncssh.Error, OSError) as exc:
                 # Recovery adds SSH round-trips to the executor inside the DAH-2055 window, so
                 # losing the transport here means pod state is unknown, not "pod down".
-                return _DownedPodOutcome(
-                    failure=_executor_transport_unreachable_result(
-                        ctx=ctx,
-                        check_id=self.check_id,
-                        container_name=container_name,
-                        pod_id=pod_id,
-                        transport_error=exc,
-                        extra=extra,
-                    ),
-                    ssh_pub_keys=[],
-                    container_state=ContainerState.UNKNOWN,
-                )
+                return unreachable(exc)
 
         if pod_running:
             extra.setdefault("recovered_pods", []).append(container_name)
@@ -800,7 +814,7 @@ class TenantEnforcementCheck:
         with contextlib.suppress(Exception):
             mark = await ctx.services.redis.get(f"{STOPPED_BY_RECOVERY_PREFIX}{pod_id}")
             stopped_by_validator = (mark.decode() if isinstance(mark, bytes) else mark) == STOPPED_BY_RECOVERY_STOPPED
-        if not stopped_by_validator and diagnostics.get("container_missing") is True:
+        if not stopped_by_validator and name_free:
             # a stop whose mark could not be written parked the pod under <name>__stopped; the name alone is
             # forgeable on the provider's daemon, so only this validator's own record of that park attributes it
             with contextlib.suppress(Exception):
@@ -812,7 +826,7 @@ class TenantEnforcementCheck:
             # longer exists, since only the POD_NOT_RUNNING reset stops billing. Report it down only once neither
             # <name> nor its parked <name>__prev exists under the create lock; anything unconfirmed keeps the pass.
             stopped_by_validator = not await _clear_leftover_recovery_mark(
-                ctx, container_name, pod_id, pod_status, container_gone=True
+                ctx, container_name, pod_id, pod_status, container_gone=True, recorded_id=recorded_id
             )
         if stopped_by_validator:
             extra.setdefault("pods_stopped_by_validator", []).append(pod_id)
@@ -1215,13 +1229,16 @@ async def _recover_parked_pod_container(
     diagnostics: dict[str, object],
     local_volume_path: str | None,
     recorded_id: str | None = None,
+    *,
+    name_free: bool | None = None,
 ) -> bool:
     # A reboot or edit whose undo never ran leaves the pod's only container under <name>__prev and
     # no <name>; nothing but the pod's next create renamed it back (22 Oct, REBOOT_FAILED pod).
+    # name_free: nothing under <name>; by default what name-read diagnostics say
     if not ctx.executor_ssh_private_key:
         return False
     stopped_by_recovery = False
-    if diagnostics.get("container_missing") is not True:
+    if not (diagnostics.get("container_missing") is True if name_free is None else name_free):
         # a stopped <name> is started only when a recovery of ours stopped it (an unremountable pod)
         # or renamed it back and lost the answer; a pod stopped by anyone else stays as it is
         with contextlib.suppress(Exception):
@@ -1269,13 +1286,26 @@ async def _recover_parked_pod_container(
             return False
 
 
+async def _container_absent(ctx: Context, name: str) -> bool:
+    """True only when Docker answers that no container has this name or id; an unclear answer is not absence."""
+    result = await ctx.ssh.run(f"/usr/bin/docker inspect -f '{{{{.Id}}}}' {shlex.quote(name)}")
+    return result.exit_status != 0 and "No such" in str(result.stderr)
+
+
 async def _clear_leftover_recovery_mark(
-    ctx: Context, container_name: str, pod_id: str, pod_status: str | None, *, container_gone: bool = False
+    ctx: Context,
+    container_name: str,
+    pod_id: str,
+    pod_status: str | None,
+    *,
+    container_gone: bool = False,
+    recorded_id: str | None = None,
 ) -> bool:
     # the mark means something only while the pod is stopped: one a lost delete left on a running pod would restart a
     # later provider stop, and one left on a removed container would pass a billed pod forever (container_gone).
     # Bounded and best-effort; the next cycle retries. Returns True only for container_gone once neither <name> nor
-    # a parked twin of it exists under the create lock, whether or not the mark's delete then lands.
+    # a parked twin of it exists under the create lock, whether or not the mark's delete then lands. With recorded_id
+    # the pod's own container is read by that id under whatever name it has, never another one holding <name>.
     key = f"{STOPPED_BY_RECOVERY_PREFIX}{pod_id}"
     absence_confirmed = False  # survives a mark delete that outlives the deadline
 
@@ -1299,7 +1329,7 @@ async def _clear_leftover_recovery_mark(
             if not clear_to_delete:
                 return False
             # re-read under the lock: a recovery may have marked and stopped the pod since this cycle saw it running
-            inspect_result = await inspect(container_name)
+            inspect_result = await inspect(recorded_id or container_name)
             if not container_gone:
                 if (inspect_result.stdout or "").strip() == "true":
                     # running again by this read under the lock, never an earlier one a concurrent recovery's stop
@@ -1311,7 +1341,8 @@ async def _clear_leftover_recovery_mark(
             # a failed recovery can leave the stopped original parked (<name>__prev, <name>__stopped): still the renter's pod
             if not absent(inspect_result):
                 return False
-            for suffix in PARKED_SUFFIXES:
+            # by id, a parked original was already found under its parked name
+            for suffix in () if recorded_id else PARKED_SUFFIXES:
                 if not absent(await inspect(f"{container_name}{suffix}")):
                     return False
             absence_confirmed = True

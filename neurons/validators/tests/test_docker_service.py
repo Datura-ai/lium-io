@@ -7012,6 +7012,46 @@ async def test_rental_create_keeps_a_same_name_pod_that_changed_after_its_status
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_rental_create_keeps_a_same_name_container_another_create_made(docker_service, monkeypatch, resumed):
+    # gateway review at 37f8176: the transport retry finds the pod's name held on the same image and bridge by a
+    # container another create labelled; even a resumed create keeps it, never removes it with its volumes
+    from services.rental_docker_sdk import ContainerNameHeldByOtherCreate
+
+    events: list[str] = []
+
+    class FakeRentalClient:
+        async def run_container(self, spec):
+            events.append("run")
+            raise ContainerNameHeldByOtherCreate("a container named pod_test already exists, but this create did not make it")
+
+        async def container_status(self, *, container_name):
+            return "created"
+
+        async def remove_container(self, *, container_name, force, remove_volumes):
+            events.append(f"rm {container_name} force={force}")
+
+    monkeypatch.setattr(docker_service, "stream_log", AsyncMock())
+    registry = docker_service_module.inflight_creates
+    resumed_token = docker_service_module.resumed_create.set(resumed)
+    try:
+        with registry.track("test", ("miner", "exec")), registry.track("test", ("miner", "exec")):
+            with pytest.raises(docker_service_module._SameNameContainerKept):
+                await docker_service._run_rental_docker_create_with_port_retry(
+                    docker_client=FakeRentalClient(),
+                    ssh_client=Mock(),
+                    run_spec=ContainerRunSpec(image="img", name="pod_test"),
+                    container_name="pod_test",
+                    default_extra={},
+                    pod_id="test",
+                )
+    finally:
+        docker_service_module.resumed_create.reset(resumed_token)
+    assert events == ["run"]
+    assert not registry.is_running("test")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("live_creates, removed", [(1, True), (2, False)])
 async def test_failed_create_without_container_id_removes_by_name_only_when_no_other_create_is_live(
     docker_service, monkeypatch, live_creates, removed,
@@ -10674,9 +10714,11 @@ async def _docker_client(**_kwargs):
     ],
 )
 @pytest.mark.parametrize("container_id", [None, "c0ffee"], ids=["by-name", "by-id"])
+@pytest.mark.parametrize("mark_fails", [False, True], ids=["marked", "mark-write-failed"])
 @pytest.mark.asyncio
 async def test_restore_volume_mount_of_running_container_remounts_or_stops_the_pod(
-    docker_service, monkeypatch, private_key, local_volume_path, master_secret, remount_error, expected, container_id
+    docker_service, monkeypatch, private_key, local_volume_path, master_secret, remount_error, expected, container_id,
+    mark_fails,
 ):
     # ticket-0729: a pod known to run without its encrypted mount is either remounted or stopped,
     # never left up taking the renter's writes unencrypted
@@ -10687,7 +10729,12 @@ async def test_restore_volume_mount_of_running_container_remounts_or_stops_the_p
     monkeypatch.setattr(docker_service, "rental_docker_client_factory", Mock(connect=_docker_client))
     stop = AsyncMock(return_value="stopped")
     monkeypatch.setattr(docker_service, "_stop_outcome", stop)
-    docker_service.redis_service.set = AsyncMock()
+    # an unwritten mark parks the pod under <name>__stopped first; a container that takes that name meanwhile is
+    # never the stop's target when the caller checked the pod by its id
+    monkeypatch.setattr(docker_service, "_park_by_id", AsyncMock(return_value=True))
+    monkeypatch.setattr(docker_service_module, "_record_unmarked_recovery_stop", AsyncMock(return_value=True))
+    monkeypatch.setattr(docker_service, "_retry_stopped_mark_in_background", Mock())
+    docker_service.redis_service.set = AsyncMock(side_effect=ConnectionError("redis down") if mark_fails else None)
     docker_service.redis_service.delete = AsyncMock()
     restore = docker_service.restore_volume_mount_of_running_container(
         ssh_client=AsyncMock(),
@@ -10709,7 +10756,9 @@ async def test_restore_volume_mount_of_running_container_remounts_or_stops_the_p
     # remounted and stopped by the id the caller checked, never by a name another container can take
     target = container_id or "pod_pod-1"
     assert [c.kwargs["container_name"] for c in remount.await_args_list] in ([], [target])
-    assert [c.args[1] for c in stop.await_args_list] in ([], [target])
+    # parked by its id, the stop keeps that id; only the legacy call without one stops by the parked name
+    stop_target = container_id or ("pod_pod-1__stopped" if mark_fails else "pod_pod-1")
+    assert [c.args[1] for c in stop.await_args_list] in ([], [stop_target])
     # marked before the stop, so the next cycle starts it with its mount
     assert docker_service.redis_service.set.await_count == int(expected != "restored")
     # remounted: a mark from an earlier stop that did not take is cleared, so it never restarts a later provider stop
