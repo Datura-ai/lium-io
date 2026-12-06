@@ -785,6 +785,9 @@ class ContainerCreated(ContainerBaseResponse):
     volume_encryption_status: VolumeEncryptionStatus | None = None
     # protocol 2.13.0: the ContainerCreateRequest's command_id, so the backend can tell which dispatch this completes
     command_id: str = ""
+    # the id Docker gave the container this create made; the backend lists it with the pod so a later
+    # cycle checks it is still that container
+    container_id: str | None = None
 
 
 class ContainerStarted(ContainerBaseResponse):

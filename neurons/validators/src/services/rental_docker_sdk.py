@@ -8,6 +8,7 @@ import socket as socket_module
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
@@ -32,6 +33,7 @@ _REGISTRY_DIGEST_TIMEOUT_SECONDS = 10
 _DOCKER_EXEC_READY_TIMEOUT_SECONDS = 15
 _DOCKER_EXEC_READY_POLL_INTERVAL_SECONDS = 0.5
 _DOCKER_EXEC_TRANSIENT_RETRY_DELAYS_SECONDS = (1, 2, 4, 8)
+RENTAL_CREATE_TOKEN_LABEL = "io.lium.create-token"
 # Docker's default pools give each bridge a /16 or /20, about 30 per host; past that every create fails
 # "fully subnetted". A pod bridge then gets a /28 of its own from this range, never one a host route uses.
 POD_NETWORK_FALLBACK_RANGE = ipaddress.ip_network("10.200.0.0/16")
@@ -165,6 +167,10 @@ class RentalPodNetworkMoveFailed(RentalDockerOperationError):
 
 class ContainerNameTakenOnRetry(RentalDockerOperationError):
     """A transport retry of `run_container` found the spec's name already held by a container on another image."""
+
+
+class ContainerNameHeldByOtherCreate(ContainerNameTakenOnRetry):
+    """The same name, image and bridge, but another create's label: never this create's own leftover to remove."""
 
 
 class RentalDockerTransportDropped(RentalDockerConnectionError):
@@ -462,6 +468,8 @@ class ContainerRunSpec:
     # runs in the Docker thread right before the start call, on every path (created or adopted); may raise
     # ContainerCreateRefused, and the container is then left unstarted
     before_start_call: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    # stamped on this spec's create as RENTAL_CREATE_TOKEN_LABEL: a transport retry adopts only the container it made
+    create_token: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # DAH-6302: Docker reads nano_cpus 0 as no limit, so a share that rounded down to 0 gets one core
@@ -1276,8 +1284,8 @@ class RentalDockerSdkClient:
                     labels={
                         **spec.labels,
                         **({RENTAL_CPU_COUNT_LABEL: str(spec.cpu_count)} if spec.cpu_count else {}),
-                    }
-                    or None,
+                        RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
+                    },
                 )
             except Exception:
                 if spec.network and spec.network != RENTAL_NETWORK_NAME:
@@ -1335,6 +1343,12 @@ class RentalDockerSdkClient:
             raise ContainerNameTakenOnRetry(
                 "Docker SDK run container refused after a transport retry: a container named "
                 f"{spec.name} already exists on network {mode!r}, not the guarded {spec.network_id!r}"
+            )
+        labels = (config.get("Labels") if isinstance(config, dict) else None) or {}
+        if existing_image == spec.image and labels.get(RENTAL_CREATE_TOKEN_LABEL) != spec.create_token:
+            raise ContainerNameHeldByOtherCreate(
+                "Docker SDK run container refused after a transport retry: a container named "
+                f"{spec.name} already exists, but this create did not make it"
             )
         if existing_image == spec.image:
             existing_id = info.get("Id")
