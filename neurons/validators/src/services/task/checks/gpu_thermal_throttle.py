@@ -314,7 +314,10 @@ class GpuThermalThrottleCheck:
                 for finding in throttled
                 if finding["uuid"] not in locked or finding["reasons"] != ["clock_below_half_of_max"]
             ]
-        confirmed = await self._confirm_brakes(ctx, [finding for finding in throttled if finding["brake_confirmable"]])
+        scrape_braked = [finding for finding in throttled if finding["brake_confirmable"]]
+        confirmed = await self._confirm_brakes(ctx, scrape_braked)
+        # sightings this cycle's scrape adds now: the load reading must not count them as an earlier cycle's
+        first_seen_now = {finding["uuid"] for finding in scrape_braked} - confirmed
         for finding in throttled:
             if finding["uuid"] in confirmed:
                 finding["collapsed"] = True
@@ -337,11 +340,18 @@ class GpuThermalThrottleCheck:
                 # a held card still braking under the validator's load: the hold already confirms it
                 if finding["brake_confirmable"] and finding["uuid"] in held:
                     finding["collapsed"] = True
+            if readings:
+                # the load reading keeps the brake sightings as the cycle's own would: a clean one forgets them, and
+                # a brake an earlier cycle saw too confirms the GPU
+                under_load = await self._confirm_brakes(
+                    ctx, [f for f in probe_findings if f["brake_confirmable"]], readings
+                )
+                for finding in probe_findings:
+                    if finding["uuid"] in under_load - first_seen_now:
+                        finding["collapsed"] = True
             collapsed = [finding for finding in probe_findings if finding["collapsed"]]
             throttled = throttled + probe_findings
             if readings:
-                # the load reading keeps the brake sightings as the cycle's own would: a clean one forgets them
-                await self._confirm_brakes(ctx, [f for f in probe_findings if f["brake_confirmable"]], readings)
                 held, since = await self._update_hold(ctx, collapsed, readings)
             load_probe = {"seconds": LOAD_PROBE_SECONDS, "readings": len(readings), "still_held": held}
         if (collapsed or held) and not rented:
