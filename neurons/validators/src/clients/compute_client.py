@@ -1122,10 +1122,8 @@ class ComputeClient:
         logger.info(_m("Executor recheck queued", extra=get_extra_info(extra)))
 
     async def get_miner_axon_info(self, hotkey: str) -> bittensor.AxonInfo:
-        # a cold cache reads the chain, which can hang: the expiry raises, and the caller answers the request with it
-        miner = await asyncio.wait_for(
-            self.subtensor_client.get_miner(hotkey), settings.MINER_LOOKUP_TIMEOUT_SECONDS
-        )
+        # a cold cache reads the chain, which can hang: its expiry raises, and the caller answers the request with it
+        miner = await self.subtensor_client.get_miner(hotkey, settings.MINER_LOOKUP_CHAIN_READ_TIMEOUT_SECONDS)
         return miner.axon_info
 
     async def miner_driver(self, job_request: BaseServerRequest):

@@ -170,9 +170,10 @@ class Settings(BaseSettings):
     BACKEND_COMMAND_CLAIM_TTL_SECONDS: int = Field(default=60, gt=0)
     BACKEND_COMMAND_HEARTBEAT_SECONDS: float = Field(default=20, gt=0)
     BACKEND_COMMAND_ANSWER_TTL_SECONDS: int = Field(default=900, gt=0)
-    # one backend request's miner address lookup; a cold cache reads the chain, which can hang, and the request
-    # must still get its failure answer well inside the backend's own wait (300 s for a GPU reset)
-    MINER_LOOKUP_TIMEOUT_SECONDS: float = Field(default=60, gt=0)
+    # the chain read in one backend request's miner address lookup on a cold cache, which can hang; the portal read
+    # before it and its cached-snapshot fallback keep their own bounds (the portal's is 60 s), so the request still
+    # gets its failure answer inside the backend's own wait (300 s for a GPU reset)
+    MINER_LOOKUP_CHAIN_READ_TIMEOUT_SECONDS: float = Field(default=60, gt=0)
     # DAH-5592: how long a host-fault create failure is sent again on each new backend socket (redis_service)
     HOST_FAULT_FAILURE_RESEND_SECONDS: int = Field(default=2 * 3600, gt=0)
     COMPUTE_APP_URI: str = Field(env="COMPUTE_APP_URI", default="wss://lium.io/api")
