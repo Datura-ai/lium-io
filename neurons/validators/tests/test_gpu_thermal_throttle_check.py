@@ -747,6 +747,29 @@ async def test_a_clean_reading_under_the_validators_load_forgets_the_brake_sight
 
 
 @pytest.mark.asyncio
+async def test_a_sighting_older_than_a_day_does_not_confirm_even_when_another_gpu_renews_the_key(
+    context_factory, monkeypatch
+):
+    # review 6227962266: A braked at 0 h, B at 20 h, A at 40 h is two separate brakes of A, not one confirmed
+    redis = FakeRedis()
+    braked_a = h100(clocks_event_reasons=LOGGED_BRAKE)
+    braked_b = h100(uuid="GPU-bbbb", clocks_event_reasons=LOGGED_BRAKE)
+    idle_a = dict(IDLE_ROW)
+    idle_b = h100(uuid="GPU-bbbb", gpu_utilization=0, graphics_speed=345, clocks_event_reasons=GPU_IDLE)
+    clock = {"now": 1_000_000.0}
+    monkeypatch.setattr(gpu_thermal_throttle, "_now", lambda: clock["now"])
+
+    await run(context_factory, braked_a, idle_b, redis=redis)
+    clock["now"] += 20 * 3600
+    await run(context_factory, idle_a, braked_b, redis=redis)
+    clock["now"] += 20 * 3600
+    result = await run(context_factory, braked_a, idle_b, redis=redis)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.THROTTLED.reason
+
+
+@pytest.mark.asyncio
 async def test_the_power_cap_bit_alone_at_full_clock_is_no_brake(context_factory):
     # a capped card (the PEARL filler's lowered limit) reports SW_POWER_CAP, never the brake
     redis = FakeRedis()

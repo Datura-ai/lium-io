@@ -166,6 +166,10 @@ BRAKE_SEEN_KEY_PREFIX = "gpu_power_brake_seen"
 BRAKE_SEEN_SECONDS = 24 * 3600
 
 
+def _now() -> float:
+    return datetime.now(UTC).timestamp()
+
+
 def _to_number(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -457,27 +461,35 @@ class GpuThermalThrottleCheck:
 
         readings: the rows of the scrape under the validator's load instead of the cycle's scrape."""
         key = f"{BRAKE_SEEN_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
-        seen: set[str] = set()
+        now = _now()
+        stored: Any = {}
         try:
             raw = await ctx.services.redis.get(key)
-            stored = json.loads(raw) if raw else []
-            seen = {uuid for uuid in stored if isinstance(uuid, str)} if isinstance(stored, list) else set()
+            stored = json.loads(raw) if raw else {}
         except (*GPU_DROP_REDIS_ERRORS, TypeError, ValueError):
             self._log_redis_unavailable(ctx, "read")
+        # uuid -> first sighting; each one ages out on its own, since rewriting the key renews its TTL for every GPU
+        # (a list from before per-GPU times has none, so it is dropped)
+        seen: dict[str, float] = {
+            uuid: at
+            for uuid, at in (stored.items() if isinstance(stored, dict) else ())
+            if isinstance(uuid, str) and isinstance(at, (int, float)) and now - at < BRAKE_SEEN_SECONDS
+        }
         braked_uuids = {finding["uuid"] for finding in braked if isinstance(finding["uuid"], str)}
         rows = ctx.state.gpu_details if readings is None else readings
         clean = {detail.get("uuid") for detail in rows or [] if isinstance(detail, dict) and _clears_hold(detail)}
-        seen_now = (seen - clean) | braked_uuids
+        seen_now = {uuid: at for uuid, at in seen.items() if uuid not in clean}
+        seen_now.update({uuid: now for uuid in braked_uuids if uuid not in seen_now})
         # A dry run shares Redis with the live validator, so it leaves the live sightings alone.
-        if not settings.DRY_RUN and seen_now != seen:
+        if not settings.DRY_RUN and seen_now != stored:
             try:
                 if seen_now:
-                    await ctx.services.redis.set(key, json.dumps(sorted(seen_now)), ex=BRAKE_SEEN_SECONDS)
+                    await ctx.services.redis.set(key, json.dumps(seen_now, sort_keys=True), ex=BRAKE_SEEN_SECONDS)
                 else:
                     await ctx.services.redis.delete(key)
             except GPU_DROP_REDIS_ERRORS:
                 self._log_redis_unavailable(ctx, "write")
-        return braked_uuids & seen
+        return braked_uuids & seen.keys()
 
     async def _update_hold(
         self,
