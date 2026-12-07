@@ -179,7 +179,8 @@ async def test_the_run_ended_by_a_new_pod_gets_no_verdict_this_cycle():
 
 
 @pytest.mark.parametrize("fast_path", [False, True])
-def test_rechecked_right_before_the_gpu_and_network_tests(fast_path):
+def test_rechecked_right_before_the_gpu_and_network_tests(fast_path, monkeypatch):
+    monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "enforce")
     names = [type(check).__name__ for check in PipelineFactory.build_checks(fast_path=fast_path)]
     before = [names[i + 1] for i, name in enumerate(names) if name == "RentedMidCycleCheck"]
     # serial: once before the rental check and once after it, since its probe can take up to 300 s

@@ -760,7 +760,8 @@ async def test_reaping_stale_runs_is_bounded_per_cycle(context_factory, monkeypa
 
 
 @pytest.mark.parametrize("fast_path", [False, True])
-def test_the_cold_retry_runs_after_every_other_check_right_before_scoring(fast_path):
+def test_the_cold_retry_runs_after_every_other_check_right_before_scoring(fast_path, monkeypatch):
+    monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "shadow")
     checks = PipelineFactory.build_checks(fast_path=fast_path)
     names = [type(c).__name__ for c in checks]
     assert names.index("VerifyXCheck") < names.index("VerifyXColdRetryCheck") == names.index("ScoreCheck") - 2

@@ -65,28 +65,3 @@ def chain_problem(
         return ctypes.string_at(pointer).decode("utf-8", errors="replace")[:100]
     finally:
         lib.str_del(pointer)
-
-
-def compare_metrics(
-    left: Any, right: Any, *, tolerance: float = 0.1
-) -> tuple[bool, dict[str, Any]]:
-    """Verdict-level comparison of two metric dicts: equal non-numeric fields, numbers within
-    `tolerance` (relative, with a small absolute floor). Returns (match, differing fields)."""
-    if not isinstance(left, dict) or not isinstance(right, dict):
-        return left == right, {}
-    diff: dict[str, Any] = {}
-    for key in sorted(set(left) | set(right)):
-        one, two = left.get(key), right.get(key)
-        if isinstance(one, bool) or isinstance(two, bool):
-            if one != two:
-                diff[key] = [one, two]
-        elif isinstance(one, (int, float)) and isinstance(two, (int, float)):
-            if abs(one - two) > max(abs(one), abs(two)) * tolerance + 0.01:
-                diff[key] = [one, two]
-        elif one != two:
-            diff[key] = [one, two]
-    return not diff, diff
-
-
-def json_dumps(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)

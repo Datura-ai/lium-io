@@ -288,8 +288,9 @@ def _flatten(checks):
     return out
 
 
-def test_the_rental_check_runs_before_verifyx_and_after_the_rented_halt():
+def test_the_rental_check_runs_before_verifyx_and_after_the_rented_halt(monkeypatch):
     # DAH-5933: a slow VerifyX (ad2382f9, 518 s) left the rental check 1 s when it ran after it
+    monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "enforce")
     names = [type(c) for c in PipelineFactory.build_checks()]
 
     at = names.index(RentalVerificationCheck)
@@ -299,7 +300,8 @@ def test_the_rental_check_runs_before_verifyx_and_after_the_rented_halt():
     assert at < names.index(LiumdVerifyCheck) < names.index(VerifyXCheck)
 
 
-def test_fast_path_checks_are_the_serial_checks_re_ordered():
+def test_fast_path_checks_are_the_serial_checks_re_ordered(monkeypatch):
+    monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "enforce")
     serial = PipelineFactory.build_checks()
     fast = PipelineFactory.build_fast_path_checks()
     flat = _flatten(fast)

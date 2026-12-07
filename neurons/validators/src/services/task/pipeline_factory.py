@@ -128,6 +128,16 @@ logger = logging.getLogger(__name__)
 
 
 
+def _liumd_checks(mode: str) -> list[Check]:
+    """The one liumd check, only when a step is in that mode."""
+    if not any(
+        getattr(settings, f"VALIDATOR_LIUMD_{step.upper()}") == mode
+        for step in ("matmul", "verifyx")
+    ):
+        return []
+    return [LiumdVerifyCheck(mode=mode)]
+
+
 JOB_LENGTH = 300
 
 # DAH-2211: singleton for per-executor cadence tracking across pipeline cycles.
@@ -486,7 +496,7 @@ class PipelineFactory:
                 RentedMidCycleCheck(),
                 # DAH-2834: one signed `liumd run` for the steps put in enforce; the two checks
                 # below consume only a judged, passing answer. In enforce there is no SSH fallback.
-                LiumdVerifyCheck(mode="enforce"),
+                *_liumd_checks("enforce"),
                 VerifyXCheck(),
                 # DAH-4961: the listing's disk floor, judged on the figure VerifyX just published (idle nodes only)
                 DiskSpaceCheck(),
@@ -520,7 +530,7 @@ class PipelineFactory:
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
                 # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
-                LiumdVerifyCheck(mode="shadow"),
+                *_liumd_checks("shadow"),
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE_READ,
                 _RENTAL_EGRESS_GUARD_IDLE,
@@ -656,7 +666,7 @@ class PipelineFactory:
                 # A renter's create since the cycle started halts the run before each GPU workload.
                 RentedMidCycleCheck(),
                 # one signed run, alone, so no traffic of ours shares the network it measures
-                LiumdVerifyCheck(mode="enforce"),
+                *_liumd_checks("enforce"),
                 RentedMidCycleCheck(),
                 CapabilityCheck(),
                 # a customer pod CapabilityCheck found started during the run is handled right here, before the next
@@ -679,7 +689,7 @@ class PipelineFactory:
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
                 # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
-                LiumdVerifyCheck(mode="shadow"),
+                *_liumd_checks("shadow"),
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE_READ,
                 _RENTAL_EGRESS_GUARD_IDLE,

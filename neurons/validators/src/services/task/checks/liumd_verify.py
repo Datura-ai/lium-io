@@ -19,7 +19,7 @@ from dataclasses import replace
 from typing import Any
 
 from datura.requests.validator_requests import DeviceChallenge, MatmulStep, VerifyXStep
-from services.liumd_chain import chain_problem, compare_metrics, json_dumps
+from services.liumd_chain import chain_problem
 from services.liumd_exec_client import LiumdExecClient, LiumdRefusal
 from services.local_verify_client import (
     DETAIL_MAX_CHARS,
@@ -70,11 +70,10 @@ class LiumdVerifyCheck:
     log-only: the SSH step has already decided, this run only records the comparison.
     """
 
-    def __init__(self, client_factory=None, *, mode: str = "shadow", steps=None):
+    def __init__(self, client_factory=None, *, mode: str = "shadow"):
         if mode not in ("shadow", "enforce"):
             raise ValueError(f"unknown liumd mode {mode!r}")
         self.mode = mode
-        self.steps = tuple(steps) if steps else None
         self.check_id = f"executor.liumd_{mode}"
         self.fatal = mode == "enforce"
         self._client_factory = client_factory or self._default_client
@@ -84,17 +83,17 @@ class LiumdVerifyCheck:
         return LiumdExecClient(ctx.config.validator_keypair, timeout_s=timeout_s)
 
     async def run(self, ctx: Context) -> CheckResult:
-        if self.mode == "shadow" and self.steps is None:
+        steps = None
+        if self.mode == "shadow":
             try:
                 step = await self._due(ctx)
             except Exception as exc:  # noqa: BLE001
                 return self._skipped(ctx, f"cadence_error: {type(exc).__name__}: {exc}")
             if step is None:
                 return self._skipped(ctx, "not a sampled cycle")
-            inner = LiumdVerifyCheck(self._client_factory, mode="shadow", steps=(step,))
-            return await inner.run(ctx)
+            steps = (step,)
         try:
-            return await self._run(ctx)
+            return await self._run(ctx, steps=steps)
         except Exception as exc:  # noqa: BLE001
             if self.mode == "enforce":
                 return self._fail(ctx, "internal_error", f"{type(exc).__name__}: {exc}")
@@ -132,36 +131,29 @@ class LiumdVerifyCheck:
             return steps[0]
         return steps[(counter // every - 1) % len(steps)]
 
-    def _selected(self) -> tuple[bool, bool]:
+    def _selected(self, steps=None) -> tuple[bool, bool]:
         matmul = settings.VALIDATOR_LIUMD_MATMUL == self.mode
         verifyx = settings.VALIDATOR_LIUMD_VERIFYX == self.mode
-        if self.steps is not None:
-            matmul = matmul and "matmul" in self.steps
-            verifyx = verifyx and "verifyx" in self.steps
+        if steps is not None:
+            matmul = matmul and "matmul" in steps
+            verifyx = verifyx and "verifyx" in steps
         return matmul, verifyx
 
     def _cap_seconds(self, want_matmul: bool, want_verifyx: bool) -> float:
-        caps = []
-        if want_matmul:
-            caps.append(
-                float(
-                    settings.LIUMD_ENFORCE_MATMUL_TIMEOUT_SECONDS
-                    if self.mode == "enforce"
-                    else settings.LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS
-                )
+        if self.mode == "enforce":
+            matmul, verifyx = (
+                settings.LIUMD_ENFORCE_MATMUL_TIMEOUT_SECONDS,
+                settings.LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS,
             )
-        if want_verifyx:
-            caps.append(
-                float(
-                    settings.LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS
-                    if self.mode == "enforce"
-                    else settings.LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS
-                )
+        else:
+            matmul, verifyx = (
+                settings.LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS,
+                settings.LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS,
             )
-        return sum(caps)
+        return (matmul if want_matmul else 0) + (verifyx if want_verifyx else 0)
 
-    async def _run(self, ctx: Context) -> CheckResult:
-        want_matmul, want_verifyx = self._selected()
+    async def _run(self, ctx: Context, steps=None) -> CheckResult:
+        want_matmul, want_verifyx = self._selected(steps)
         if not (want_matmul or want_verifyx):
             return self._skipped(ctx, "disabled")
         specs = ctx.state.specs
@@ -305,7 +297,6 @@ class LiumdVerifyCheck:
                 "shadow",
                 "+".join(wanted),
                 "match" if comparison["match"] else "mismatch",
-                detail=json_dumps(comparison.get("diff") or {}),
                 **comparison,
             )
             return CheckResult(
@@ -347,64 +338,43 @@ class LiumdVerifyCheck:
     ) -> dict[str, Any]:
         what: dict[str, Any] = {
             "steps": wanted,
+            "match": True,
             "executor_version": outcome.executor_version,
             "round_trip_ms": outcome.round_trip_ms,
             "executor_elapsed_ms": outcome.executor_elapsed_ms,
             "deadline_hit": answer.deadline_hit,
-            "match": True,
-            "diff": {},
         }
         if "matmul" in wanted:
-            ssh_metrics = getattr(ctx.state, "gpu_metrics", None) or {}
+            ssh = getattr(ctx.state, "gpu_metrics", None) or {}
             liumd = outcome.matmul
-            liumd_metrics = (liumd.metrics if liumd else None) or {}
-            metrics_match, metrics_diff = compare_metrics(ssh_metrics, liumd_metrics)
-            claimed = int((ctx.state.specs.get("gpu") or {}).get("count") or 0)
-            cards = len((liumd.card_metrics if liumd else None) or {})
+            metrics = (liumd.metrics if liumd else None) or {}
             what.update(
-                {
-                    "ssh_ok": bool(ssh_metrics),
-                    "liumd_ok": bool(liumd and liumd.success),
-                    "ssh_uuid": (ssh_metrics or {}).get("uuid"),
-                    "liumd_uuid": (liumd.returned_uuid if liumd else None),
-                    "claimed_cards": claimed,
-                    "liumd_cards": cards,
-                    "diff": metrics_diff,
-                }
+                ssh_ok=bool(ssh),
+                liumd_ok=bool(liumd and liumd.success),
+                ssh_tflops=ssh.get("fp32_tflops"),
+                liumd_tflops=metrics.get("fp32_tflops"),
             )
-            what["match"] = (
-                what["match"]
-                and what["ssh_ok"] == what["liumd_ok"]
-                and (claimed <= 1 or cards == claimed)
-                and metrics_match
-            )
+            what["match"] = what["ssh_ok"] == what["liumd_ok"]
+            one, two = what["ssh_tflops"], what["liumd_tflops"]
+            if all(isinstance(v, (int, float)) for v in (one, two)) and one and two:
+                what["match"] = what["match"] and abs(one - two) <= max(one, two) * 0.15
         if "verifyx" in wanted:
-            ssh_net = ctx.state.specs.get("network") or {}
-            liumd_net = ((outcome.verifyx.data if outcome.verifyx else None) or {}).get(
+            ssh = (ctx.state.specs or {}).get("network") or {}
+            liumd = ((outcome.verifyx.data if outcome.verifyx else None) or {}).get(
                 "network"
             ) or {}
-            pairs = {
-                "download_speed": ("ema_verifyx_download_speed", 0.25),
-                "upload_speed": ("ema_verifyx_upload_speed", 0.25),
-                "capacity_download_speed": ("ema_verifyx_download_speed", 0.25),
-            }
-            diff: dict[str, Any] = {}
-            for field, (ssh_field, tolerance) in pairs.items():
-                one = liumd_net.get(field)
-                two = ssh_net.get(ssh_field)
-                if isinstance(one, (int, float)) and isinstance(two, (int, float)) and two:
-                    if abs(one - two) > max(abs(one), abs(two)) * tolerance + 1.0:
-                        diff[field] = [one, two]
             what.update(
-                {
-                    "ssh_ok": bool(ssh_net),
-                    "liumd_ok": bool(
-                        outcome.verifyx and (outcome.verifyx.data or {}).get("success")
-                    ),
-                    "diff": {**(what.get("diff") or {}), **diff},
-                }
+                ssh_ok=bool(ssh),
+                liumd_ok=bool(
+                    outcome.verifyx and (outcome.verifyx.data or {}).get("success")
+                ),
+                ssh_download=ssh.get("ema_verifyx_download_speed"),
+                liumd_download=liumd.get("download_speed"),
             )
-            what["match"] = what["match"] and what["ssh_ok"] == what["liumd_ok"] and not diff
+            what["match"] = what["match"] and what["ssh_ok"] == what["liumd_ok"]
+            one, two = what["ssh_download"], what["liumd_download"]
+            if all(isinstance(v, (int, float)) for v in (one, two)) and one and two:
+                what["match"] = what["match"] and abs(one - two) <= max(one, two) * 0.25
         return what
 
     def _prepare_matmul(

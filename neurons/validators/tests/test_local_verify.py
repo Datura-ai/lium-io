@@ -321,7 +321,8 @@ def test_executor_controlled_strings_never_reach_a_label_uncapped():
     assert len(answer.executor_version) == EXECUTOR_VERSION_MAX_CHARS
 
 
-def test_pipeline_runs_local_verify_after_tenant_enforcement_and_before_both_consumers():
+def test_pipeline_runs_local_verify_after_tenant_enforcement_and_before_both_consumers(monkeypatch):
+    monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "enforce")
     names = [type(c).__name__ for c in PipelineFactory.build_checks()]
     assert names.index("TenantEnforcementCheck") < names.index("LiumdVerifyCheck")
     assert (

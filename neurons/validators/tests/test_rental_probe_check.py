@@ -2136,9 +2136,10 @@ def test_gpu_count_step_fails_a_listing_with_the_right_count_but_a_non_zero_exit
     assert outcome.steps[-1].ok is False and "listed 2 (exit 1)" in outcome.steps[-1].detail
 
 
-def test_the_probe_runs_last_before_scoring_and_never_in_dry_run():
+def test_the_probe_runs_last_before_scoring_and_never_in_dry_run(monkeypatch):
     """Regression: the probe is placed before the port or rented checks it depends on, or the dry-run
     pipeline (staging, DRY_RUN=true) starts creating containers on providers' nodes."""
+    monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "shadow")
     ids = [type(check).__name__ for check in pipeline_factory.PipelineFactory.build_checks()]
     # DAH-5933: the rental verification moved ahead of VerifyX; the probe stays after every GPU check
     assert ids.index("RentalProbeCheck") == ids.index("CachedTemplateVerificationCheck") + 1
