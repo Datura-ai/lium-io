@@ -28,6 +28,7 @@ from datura.requests.validator_requests import (
     SSHPubKeySubmitRequest,
     GetPodLogsRequest,
     AuthenticationPayload,
+    ssh_pubkey_removal_blob,
     ssh_pubkey_signing_blob,
 )
 from fastapi import Depends
@@ -694,6 +695,10 @@ class MinerService:
         """
         pubkey = self._normalize_public_key(public_key)
         return f"0x{keypair.sign(ssh_pubkey_signing_blob(pubkey, nonce, miner_hotkey)).hex()}"
+
+    def _sign_validator_removal(self, keypair: bittensor.Keypair, public_key: bytes | str) -> str:
+        """Sign the removal message (datura.ssh_pubkey_removal_blob), which no upload accepts."""
+        return f"0x{keypair.sign(ssh_pubkey_removal_blob(self._normalize_public_key(public_key))).hex()}"
 
     def _owner_hotkey_signatures(
         self, keypair: bittensor.Keypair, public_key: bytes | str, nonce: str | None, miner_hotkey: str
@@ -2192,7 +2197,7 @@ class MinerService:
         try:
             remove_request = SSHPubKeyRemoveRequest(
                 public_key=public_key,
-                validator_signature=self._sign_validator_pubkey(my_key, public_key),
+                validator_signature=self._sign_validator_removal(my_key, public_key),
                 executor_id=executor_id,
                 miner_hotkey=miner_hotkey,
             )
