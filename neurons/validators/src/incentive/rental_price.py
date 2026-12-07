@@ -71,8 +71,8 @@ NVIDIACTL_ROOT_UID = 0
 # The share of a GPU configuration's average filler revenue per GPU-hour that a node is paid:
 # spot-node pay and the secure floor.
 # Two constants on purpose: the owner sets each on its own, so changing one must not move the other.
-# Spot is paid 0.9x what Default Jobs earn (DAH-6328), per node and for a GPU model's spot nodes together.
-FILLER_REVENUE_PAY_FACTOR = 0.9
+# Spot is paid 0.8x what Default Jobs earn, per node and for a GPU model's spot nodes together.
+FILLER_REVENUE_PAY_FACTOR = 0.8
 SECURE_FILLER_REVENUE_FLOOR_FACTOR = 1.0
 # The share of an idle secure node's rate that an idle spot node of the same configuration earns at most
 # (Fish, 6 Nov 2026, DAH-5930): spot idle pay stays below secure idle pay, to keep secure supply worth offering.
