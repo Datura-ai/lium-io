@@ -225,9 +225,10 @@ class PortConnectivityCheck:
                 extra=extra,
             )
             return CheckResult(passed=False, event=event, fatal=True)
-        if result.batch_start_hung:
+        if result.batch_start_hung and not result.host_runtime_fault:
             # DAH-7833: Docker started no test container, so no port was measured: the same stuck Docker root the
-            # disk gate defers for, caught after its reading came in under the threshold
+            # disk gate defers for, caught after its reading came in under the threshold. Not when DinD's sshd also
+            # never answered: that is the host-down fault, and deferring it would delay the renter's billing stop
             gate = await self._defer_unmeasured(ctx, gate)
             if gate.deferred:
                 return await self._deferred(

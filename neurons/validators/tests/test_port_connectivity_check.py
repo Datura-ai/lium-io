@@ -2144,3 +2144,47 @@ async def test_a_skipped_dind_probe_after_a_timed_out_scrape_test_is_no_sysbox_m
     result = await PortConnectivityCheck().run(ctx)
 
     assert result.updates["state"].sysbox_runtime is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_runtime_fault, deferred", [(False, True), (True, False)], ids=["hung", "host-down"])
+async def test_a_hung_batch_start_from_the_real_service_republishes_unless_dind_sshd_never_answered(
+    context_factory, monkeypatch, host_runtime_fault, deferred
+):
+    # DAH-7833 review (arhangel66): through ExecutorConnectivityService itself, which used to drop batch_start_hung;
+    # a host whose DinD sshd never answered is the host-down fault, and deferring it would delay the billing stop
+    from neurons.validators.src.services.executor_connectivity.service import ExecutorConnectivityService
+
+    monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
+    orchestrator = MagicMock()
+    orchestrator.verify = AsyncMock(
+        return_value=PortVerificationResult(
+            selected_ports=(PortPair(8000, 8000),),
+            successful_ports=(PortPair(8000, 8000),),
+            failed_ports=(),
+            dind_port=PortPair(8000, 8000),
+            dind_ok=True,
+            sysbox_runtime=True,
+            status="ok",
+            batch_start_hung=True,
+            host_runtime_fault=host_runtime_fault,
+        )
+    )
+    redis_service = DummyRedis()
+    ctx, _ = _gate_ctx(
+        context_factory,
+        redis_service=redis_service,
+        state=_rented_state(),
+        reading=QUICK,
+        connectivity=ExecutorConnectivityService(orchestrator=orchestrator),
+    )
+    _remember(redis_service, ctx)
+
+    result = await PortConnectivityCheck().run(ctx)
+
+    assert orchestrator.verify.await_count == 1
+    if deferred:
+        assert result.event.reason_code == Msg.VERIFY_DEFERRED.reason
+        assert result.updates["state"].specs["verified_ports"] == [40020, 40021, 40022]
+    else:
+        assert result.event.reason_code != Msg.VERIFY_DEFERRED.reason
