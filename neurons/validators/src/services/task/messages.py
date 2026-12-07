@@ -1025,6 +1025,16 @@ class SysboxRequiredMessages:
             "host is not overloaded; the sysbox check runs again on the next cycle."
         ),
     )
+    # Same reason code as SYSBOX_MISSING: the backend, the provider portal and the docs already treat it as
+    # "up but not listed"; the event and the remediation say what is wrong.
+    SYSBOX_OUTDATED = MessageTemplate(
+        event="Sysbox older than the minimum on an unrented executor",
+        reason="SYSBOX_REQUIRED_MISSING",
+        severity="warning",
+        category="policy",
+        impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
+        remediation="Re-run the executor installer (nvidia_docker_sysbox_setup.sh) while the node has no rental.",
+    )
     SYSBOX_OK = MessageTemplate(
         event="Sysbox requirement satisfied",
         reason="SYSBOX_REQUIRED_OK",
@@ -1326,7 +1336,8 @@ class RentalNetworkMessages:
         "(a running rental is kept)",
         remediation=(
             "Every rental on this node is refused: the lium-rentals network must be a bridge with inter-container "
-            "traffic off. While no pod container exists, running or stopped, run `docker network rm lium-rentals`; "
+            "traffic off. While no Lium pod or filler container exists, running or stopped, run "
+            "`docker network rm lium-rentals`; "
             "the validator recreates it at the next rental, or create it yourself with `docker network create -d "
             "bridge -o com.docker.network.bridge.enable_icc=false lium-rentals` (add "
             "`-o com.docker.network.driver.mtu=<MTU>` if the uplink MTU is below 1500)."

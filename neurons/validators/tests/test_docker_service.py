@@ -25,6 +25,7 @@ from tenacity import Future, RetryError
 
 from core.docker_utils import DockerCommand
 import services.docker_service as docker_service_module
+from ssh_channel_double import create_process_answering_through
 from services.attestation_service import AttestationError
 from services.image_flatten import FLATTEN_NO_DISK_RENTER_SENTENCE, ImageFlattenNoDisk
 import services.image_flatten as image_flatten_module
@@ -9761,6 +9762,7 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
 
     ssh_client = AsyncMock()
     ssh_client.run = AsyncMock(side_effect=one_session_host)
+    ssh_client.create_process = create_process_answering_through(ssh_client.run)
 
     with patch.object(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!"), raised:
         await docker_service.setup_encrypted_local_volume(
@@ -9787,6 +9789,7 @@ async def test_setup_encrypted_local_volume_sets_the_model_cache_only_when_asked
     )
     ssh_client = AsyncMock()
     ssh_client.run = AsyncMock(return_value=_make_ssh_command_result())
+    ssh_client.create_process = create_process_answering_through(ssh_client.run)
     cache_setup = AsyncMock()
     monkeypatch.setattr(docker_service, "_setup_model_cache_passthrough", cache_setup)
 
@@ -9814,6 +9817,7 @@ async def test_setup_encrypted_local_volume_does_not_log_key(docker_service, cap
 
     ssh_client = AsyncMock()
     ssh_client.run = AsyncMock(return_value=_make_ssh_command_result())
+    ssh_client.create_process = create_process_answering_through(ssh_client.run)
     master_secret = "test-master-secret-32-chars-long!!"
     volume_name = "volume_test"
     pod_id = "pod-id"
@@ -9853,8 +9857,9 @@ async def test_setup_encrypted_local_volume_does_not_log_key(docker_service, cap
     assert len(stdin_calls) == 1
     upload_call = stdin_calls[0]
     upload_cmd = upload_call.args[0]
-    # 0600 from the first byte: the script holds the same material as the passfile it writes
-    assert upload_cmd.startswith("/usr/bin/docker exec -u 0 -i pod_test sh -c ")
+    # 0600 from the first byte: the script holds the same material as the passfile it writes; the host ends a stuck exec
+    timeout_s = docker_service_module._VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS
+    assert upload_cmd.startswith(f"timeout -k 5 {timeout_s} sh -c '/usr/bin/docker exec -u 0 -i pod_test sh -c ")
     assert "(umask 077 && dd bs=1 " in upload_cmd
     assert f"{docker_service_module._VOLUME_SETUP_TMPFS}/.x" in upload_cmd
     assert "<<" not in upload_cmd
@@ -9874,11 +9879,47 @@ async def test_setup_encrypted_local_volume_does_not_log_key(docker_service, cap
 
 
 @pytest.mark.asyncio
+async def test_a_stuck_volume_setup_exec_ends_and_frees_its_channel(docker_service, monkeypatch):
+    # a wedged dockerd or FUSE mount never answers the gocryptfs exec: the start, and the pod's start lock it holds
+    # (a GPU reset's restart included), must not wait on it forever
+    monkeypatch.setattr(docker_service_module, "_VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(docker_service_module, "_HOST_TIMEOUT_VALIDATOR_MARGIN_SECONDS", 0)
+    monkeypatch.setattr(docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!")
+
+    async def never_answers():
+        await asyncio.Event().wait()
+
+    stuck = Mock(wait=AsyncMock(side_effect=never_answers), close=Mock(), wait_closed=AsyncMock())
+    answered = Mock(wait=AsyncMock(return_value=_make_ssh_command_result()), close=Mock(), wait_closed=AsyncMock())
+    ssh_client = AsyncMock()
+    ssh_client.create_process = AsyncMock(side_effect=lambda command, **kwargs: stuck if "input" in kwargs else answered)
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(5):
+            await docker_service.setup_encrypted_local_volume(
+                ssh_client=ssh_client,
+                container_name="pod_test",
+                plaintext_path="/root",
+                volume_name="volume_test",
+                pod_id="pod-id",
+                log_tag="test",
+                log_extra={},
+            )
+
+    assert time.monotonic() - started < 1
+    stuck.close.assert_called_once()  # ended by the bound, not the test's own timeout
+    setup_command = next(c.args[0] for c in ssh_client.create_process.await_args_list if "input" in c.kwargs)
+    assert setup_command.startswith("timeout -k 5 0.05 sh -c ")  # the host ends the exec too
+
+
+@pytest.mark.asyncio
 async def test_setup_encrypted_local_volume_counts_the_utf8_bytes_of_a_unicode_path(docker_service):
     # a template volume path such as /workspace/данные; asyncssh sends a str input as UTF-8,
     # so `dd` must take the script's UTF-8 bytes, or it cuts into the keys behind it
     ssh_client = AsyncMock()
     ssh_client.run = AsyncMock(return_value=_make_ssh_command_result())
+    ssh_client.create_process = create_process_answering_through(ssh_client.run)
 
     with patch.object(
         docker_service_module.settings, "VOLUME_MASTER_SECRET", "test-master-secret-32-chars-long!!"
@@ -11218,6 +11259,7 @@ async def test_recover_pod_keeps_the_exit_code_when_the_encrypted_remount_hits_a
         return await plain_run(command, *args, **kwargs)
 
     ssh_client.run = AsyncMock(side_effect=run)
+    ssh_client.create_process = create_process_answering_through(ssh_client.run)  # the host-bounded volume setup
     monkeypatch.setattr(docker_service, "repair_stale_vloopback_mountpoint", AsyncMock(return_value=True))
     monkeypatch.setattr(docker_service, "_prepare_known_hosts_policy", AsyncMock(return_value=None))
     monkeypatch.setattr(docker_service, "stream_log", AsyncMock())
@@ -12649,6 +12691,7 @@ async def _create_with_volume_setup_exit(docker_service, monkeypatch, *, exit_st
         return _make_ssh_command_result()
 
     ssh_client.run = AsyncMock(side_effect=run)
+    ssh_client.create_process = create_process_answering_through(ssh_client.run)  # the host-bounded setup exec
     monkeypatch.setattr(docker_service, "_image_has_encrypted_volume_label", AsyncMock(return_value=True))
     inspect = AsyncMock(return_value=state)
     docker_service.rental_docker_client_factory.client.inspect_container_state = inspect

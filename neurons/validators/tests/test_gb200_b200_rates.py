@@ -1,6 +1,6 @@
-"""DAH-6008: GB200 is priced like B200 for now, until it has its own market data.
+"""DAH-6008: GB200 is its own base model, with its own idle tier, rate and caps.
 
-GB200 is its own base model with its own idle tier at the B200 caps, so an idle GB200 never fills the B200 tier.
+An idle GB200 never fills the B200 tier. Its single-card tier pays one card at $1.50 (test_idle_slot_caps_by_tier.py).
 A GB200 NVL72 compute tray is a 4-GPU host: no idle tier pays 4 cards, so it is paid only through GPU splitting.
 """
 
@@ -16,7 +16,7 @@ GB200 = "NVIDIA GB200"
 
 
 @pytest.mark.asyncio
-async def test_an_idle_4x_gb200_is_paid_at_the_b200_1x_rate_only_when_split_to_one_card():
+async def test_an_idle_4x_gb200_is_paid_in_its_own_1x_tier_only_when_split_to_one_card():
     jobs = {
         "unsplit": [_make_pcc_job("gb200-4x", GB200, 4)],
         "split": [_make_pcc_job("gb200-4x-split", GB200, 4, supports_gpu_splitting=True, gpu_splitting_min_count=1)],
@@ -28,8 +28,8 @@ async def test_an_idle_4x_gb200_is_paid_at_the_b200_1x_rate_only_when_split_to_o
     unsplit, split, b200 = jobs["unsplit"][0], jobs["split"][0], jobs["b200"][0]
     assert unsplit.effective_rate == 0.0
     assert split.count_bucket == 1
-    assert split.effective_rate == pytest.approx(b200.effective_rate)
-    assert split.effective_rate > 0
+    assert split.effective_rate == pytest.approx(1.5 * 1 / 4)  # four cards share the one paid slot
+    assert b200.unrented_cap_multiplier == pytest.approx(1.0)
     assert incentive.unrented_count_by_bucket[("GB200", 1)] == 4
     assert incentive.unrented_count_by_bucket[("B200", 1)] == 1
 

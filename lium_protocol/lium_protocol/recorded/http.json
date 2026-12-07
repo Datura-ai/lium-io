@@ -60,6 +60,7 @@
           }
         },
         "spot_executor_ids": [],
+        "executor_configs": {},
         "new_rentals_paused_executor_ids": [],
         "filler_create_kill_executor_ids": [],
         "provider_discord_connected_executor_ids": [
