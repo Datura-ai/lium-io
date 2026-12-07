@@ -371,6 +371,55 @@ async def test_a_gpu_loss_hold_removes_the_providers_own_default_job_and_runs_th
     assert KEY not in ctx.services.redis.store
 
 
+@pytest.mark.asyncio
+async def test_a_gpu_loss_hold_removes_the_providers_job_once_per_interval(context_factory):
+    # review 6224417246: a failing test must not cost the provider its own job every cycle
+    filler = "filler_run-1"
+    runner, validation = FakeRunner(probe_stdout("ok")), FakeValidation(_all_cards("device_error", ""))
+    services = build_services(validation=validation)
+    services.redis.store[KEY] = json.dumps({**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD})
+    uuid = default_executor().uuid
+    pace = f"{module.POST_RENTAL_GPU_RECHECK_PREFIX}:providers_job_removed:miner-hotkey:{uuid}"
+
+    def cycle():
+        ssh = AsyncMock()
+        ssh.run.side_effect = [_INSPECT_RUNNING, SimpleNamespace(exit_status=0, stdout=f"{filler}\n", stderr="")]
+        return context_factory(
+            services=services,
+            config=build_context_config(),
+            state=build_state(
+                specs={"gpu": {"count": 2}},
+                rented_data=RentedExecutorsResponse(
+                    all_filler_containers_by_executor={uuid: [filler]},
+                    default_job_owner_by_executor={uuid: "miner"},
+                    executors={},
+                ),
+            ),
+            runner=runner,
+            ssh=ssh,
+        )
+
+    first = cycle()
+    failed = await PostRentalGpuRecheckCheck().run(first)
+    assert failed.event.what_we_saw["removed_fillers"] == [filler]
+    assert not failed.passed and services.redis.ttl[pace] == module.GPU_MODEL_NO_VERDICT_TTL_SECONDS
+
+    # the backend placed the job again: within the interval it keeps running and the node stays unlisted
+    second = cycle()
+    with patch.object(module, "get_filler_only_container", return_value={"id": filler}):
+        waiting = await PostRentalGpuRecheckCheck().run(second)
+    assert second.ssh.run.await_count == 0 and validation.calls == 1
+    assert not waiting.passed and waiting.event.what_we_saw["load_test"] == Msg.INCONCLUSIVE.reason
+    assert KEY in services.redis.store
+
+    del services.redis.store[pace]  # the interval has passed
+    third = cycle()
+    with patch.object(module, "get_filler_only_container", return_value={"id": filler}):
+        retried = await PostRentalGpuRecheckCheck().run(third)
+    assert third.ssh.run.await_args.args[0] == f"/usr/bin/docker rm -fv {filler}"
+    assert retried.event.what_we_saw["removed_fillers"] == [filler] and validation.calls == 2
+
+
 # --- placement ----------------------------------------------------------------------------------------------
 
 
