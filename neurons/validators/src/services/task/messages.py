@@ -3530,7 +3530,7 @@ class RentedFabricPortMessages:
         reason="RENTED_FABRIC_PORT_DOWN",
         severity="warning",
         category="runtime",
-        impact="Proceed; the renter and Lium are told",
+        impact="Proceed; the backend decides whom to tell",
     )
     UNREAD = MessageTemplate(
         event="Rented node fabric ports not read",

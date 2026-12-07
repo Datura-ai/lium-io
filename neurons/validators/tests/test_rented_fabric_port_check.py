@@ -112,6 +112,28 @@ async def test_no_answer_is_posted_again(context_factory, answer):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,  # the backend recorded the fault but its answer never came back
+        RentedFabricPortResponse(recorded=True, delivery="notify_failed"),
+        RentedFabricPortResponse(recorded=False, delivery="notify_failed"),
+    ],
+)
+async def test_a_port_back_before_the_retry_is_still_posted_its_recovery(context_factory, answer):
+    """Review on 111a3a41 (Critical): a fault the backend may have recorded (and alerted Lium about) without an answer
+    reaching us must still get its recovery post when the port comes back before the retry, or the alert never clears."""
+    services = _services(answer)
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[:1])
+    services.backend.report_rented_fabric_port.return_value = RECORDED
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_0"]), (POD_IDS[0], "recovered", [])]
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    assert len(_posts(services)) == 2  # the answered recovery is not posted again
+
+
+@pytest.mark.asyncio
 async def test_port_down_before_the_rental_is_no_fault(context_factory):
     services = _services()
     result = await _run(context_factory, services, [_port("mlx5_0"), _port("mlx5_1", "1: DOWN")])
@@ -198,7 +220,7 @@ async def test_a_failed_read_writes_nothing(context_factory, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(services.redis, "get", unreadable)
         await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[:1])
-    assert services.redis.store == stored  # the baseline and `told` survive
+    assert services.redis.store == stored  # the baseline and the pods owed a recovery survive
     await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
     assert _posts(services)[0] == (POD_IDS[0], "down", ["mlx5_0"])
     assert _posts(services)[-1] == (POD_IDS[0], "recovered", [])
