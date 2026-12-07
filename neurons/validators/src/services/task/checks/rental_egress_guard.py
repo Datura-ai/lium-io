@@ -38,6 +38,8 @@ import logging
 import shlex
 import time
 
+import redis.exceptions
+
 # The scripts, chains, lock and inventory are datura.rental_egress's, shared with the executor; the names below are
 # re-exported for this module's callers and tests.
 from datura.rental_egress import (  # noqa: F401
@@ -100,6 +102,8 @@ BUDGET_MARGIN_SECONDS = 30
 # by a definite read (rules present, or nothing to guard); the expiry only bounds a node that is never checked again.
 _MISSING_REDIS_PREFIX = "rental_egress_missing"
 _MISSING_REDIS_TTL_SECONDS = 7 * 24 * 3600
+# each Redis call, inside the guard's own budget: the pool's own wait for a connection is far longer than a cycle
+_REDIS_TIMEOUT_SECONDS = 5
 
 
 def _missing_redis_key(key: tuple) -> str:
@@ -155,26 +159,37 @@ class RentalEgressGuardCheck:
             event=render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id, what={"reason": reason}),
         )
 
-    async def _restore_miss(self, ctx: Context, key: tuple) -> None:
-        """A miss this process does not hold but Redis does: one confirmed before a validator restart."""
-        try:
-            stored = await ctx.services.redis.get(_missing_redis_key(key))
-            if stored:
-                self._missing[key] = json.loads(stored)
-        except Exception as exc:  # noqa: BLE001 - unread Redis: this process's memory decides, as before
-            logger.warning(_m("Rental egress guard: held miss not read from Redis", extra={"error": repr(exc)[:300]}))
+    @staticmethod
+    def _redis_timeout(ctx: Context) -> asyncio.Timeout:
+        return asyncio.timeout(max(0, min(_REDIS_TIMEOUT_SECONDS, task_seconds_left(ctx) - BUDGET_MARGIN_SECONDS)))
 
-    async def _hold_miss(self, ctx: Context, key: tuple, read: dict) -> None:
-        self._missing[key] = read
+    async def _restore_miss(self, ctx: Context, key: tuple) -> None:
+        """A miss this process does not hold but Redis does: one confirmed before a validator restart. An unread Redis
+        ends the run as the validator's own Redis failure, which withholds the cycle's availability: the stored miss
+        may be there, so the cycle never sends a list without it."""
         try:
-            await ctx.services.redis.set(_missing_redis_key(key), json.dumps(read), ex=_MISSING_REDIS_TTL_SECONDS)
-        except Exception as exc:  # noqa: BLE001 - held in memory still; a restart before the next write loses it
+            async with self._redis_timeout(ctx):
+                stored = await ctx.services.redis.get(_missing_redis_key(key))
+        except TimeoutError as exc:
+            raise redis.exceptions.TimeoutError("held rental egress miss not read from Redis") from exc
+        except Exception as exc:  # noqa: BLE001 - whatever left it unread, the stored miss is not known
+            raise redis.exceptions.ConnectionError("held rental egress miss not read from Redis") from exc
+        if stored:
+            self._missing[key] = json.loads(stored)
+
+    async def _persist_miss(self, ctx: Context, key: tuple, read: dict) -> None:
+        """Written on every check that ends with the miss held, so its expiry runs from the node's last check."""
+        try:
+            async with self._redis_timeout(ctx):
+                await ctx.services.redis.set(_missing_redis_key(key), json.dumps(read), ex=_MISSING_REDIS_TTL_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - held in memory still; the next check writes it again
             logger.warning(_m("Rental egress guard: held miss not written to Redis", extra={"error": repr(exc)[:300]}))
 
     async def _clear_miss(self, ctx: Context, key: tuple) -> None:
         self._missing.pop(key, None)
         try:
-            await ctx.services.redis.delete(_missing_redis_key(key))
+            async with self._redis_timeout(ctx):
+                await ctx.services.redis.delete(_missing_redis_key(key))
         except Exception as exc:  # noqa: BLE001 - a stale entry is restored once and cleared by the next definite read
             logger.warning(_m("Rental egress guard: held miss not cleared in Redis", extra={"error": repr(exc)[:300]}))
 
@@ -197,6 +212,7 @@ class RentalEgressGuardCheck:
         # a confirmed miss stands until cleared, at completion too: a run that ended before the in-run read still
         # carries it (the pipeline adds a completion step's availability error to the run's)
         if held is not None:
+            await self._persist_miss(ctx, key, held)
             return self._missing_result(ctx, held)
         return result
 
@@ -234,6 +250,8 @@ class RentalEgressGuardCheck:
                             extra=get_extra_info({"executor_uuid": executor_uuid, "read": guarded}),
                         )
                     )
+                    # held from this read on: a repair that fails, errs or runs out of time leaves the miss standing
+                    self._missing[key] = guarded
                     reads_only = False
                     guarded, error = await apply_rules(run)
         except InventoryUnknown as exc:
@@ -269,6 +287,10 @@ class RentalEgressGuardCheck:
             )
             return self._skip(ctx, "cleanup failed")
 
+        if error is None and (not_installed := [b for b in guarded.get("boot_restore", []) if b != NO_BOOT_UNIT]):
+            # the live rules are written but the boot copy is not: a pre-start read-back refuses every create there,
+            # so this apply clears no held miss (the shared apply errs on it only for a pod's own start)
+            error = not_installed[0]
         if error is not None:
             logger.warning(
                 _m(
@@ -307,7 +329,7 @@ class RentalEgressGuardCheck:
         # a boot copy not in place refuses every create's read-back (read_back_rental_egress): the node is hidden too
         if read["missing"] or [b for b in read.get("boot", []) if b != NO_BOOT_UNIT]:
             # the in-run instance reads again every cycle until they are back (the cadence lets a held miss through)
-            await self._hold_miss(ctx, key, read)
+            self._missing[key] = read
             return self._missing_result(ctx, read)
         await self._clear_miss(ctx, key)
         return CheckResult(

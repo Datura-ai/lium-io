@@ -857,6 +857,32 @@ async def test_a_container_that_did_not_start_goes_with_no_code():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["RentalEgressGuardRefused", "_RentalEgressRulesMissing"])
+async def test_a_restart_the_egress_guard_refuses_after_a_reset_reports_the_hosts_code(refusal):
+    # the pod stays down on the host's egress refusal: the same code as the other start paths, never no code
+    from services import docker_service as docker_service_module
+    from services.gpu_reset import GpuResetRefused
+
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    refused = getattr(docker_service_module, refusal)("isolation not in place")
+
+    async def reset(runner, *, start_container, **kwargs):
+        try:
+            await start_container()
+        except GpuResetRefused as exc:
+            return GpuResetReport(ok=False, error_code=exc.code, stopped_during_reset=True)
+        return GpuResetReport(ok=False, error_code=None, stopped_during_reset=True)
+
+    service = _redis_service()
+    with patch("services.docker_service.reset_pod_gpus", reset), patch.object(
+        DockerService, "start_existing_container", AsyncMock(side_effect=refused), create=True
+    ):
+        result = await _run_reset(service, return_value=connection)
+
+    assert (result.error_code, result.pod_stopped) == (GpuResetErrorCode.ExecutorUnreachable, True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stopped", [True, False, None])
 async def test_the_answer_says_whether_the_reset_stopped_the_pod(stopped):
     # DAH-6741: a refusal before the stop has container_restarted false on a pod that still runs

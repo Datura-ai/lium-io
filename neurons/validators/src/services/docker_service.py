@@ -162,7 +162,7 @@ from services.gpu_clocks import (
     reset_leftover_clock_locks,
     reset_pod_clock_locks,
 )
-from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetReport, reset_pod_gpus
+from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetRefused, GpuResetReport, reset_pod_gpus
 from services.gpu_wedge import cure_wedged_gpus, query_wedged_gpu_uuids
 from services.hung_gpu_reset import HungGpuResult, reset_hung_pod_gpus
 from services.host_memory_guard import TIMEOUT_SECONDS as HOST_MEMORY_GUARD_TIMEOUT_SECONDS
@@ -1456,9 +1456,9 @@ def failed_create_error_code(
 
     Down after the host's egress guard refused the replacement (or its rules read back missing), or after the pod's guarded bridge was lost (removed
     on the host, or Docker refusing to move the stopped pod onto it, at the start or at the undo): ExecutorUnreachable,
-    the host's. Down after the undo's own guard was refused, the one refusal the validator can prove is its own:
-    PodDownNotHostFault, not billed and not the host's, whatever the replacement failed on, a vanished replacement
-    included (F-26)."""
+    the host's. Down after the undo's own guard was refused or read the rules back missing, the one refusal the
+    validator can prove is its own: PodDownNotHostFault, not billed and not the host's, whatever the replacement failed
+    on, a vanished replacement included (F-26)."""
     if pod_left_down and (isinstance(last_exc, (RentalEgressGuardRefused, *_BRIDGE_LOST)) or undo_bridge_lost):
         return FailedContainerErrorCodes.ExecutorUnreachable
     if pod_left_down and undo_guard_refused:
@@ -2825,7 +2825,7 @@ class _EditSwap:
                     raise RuntimeError(f"docker rename: {(renamed.stderr or '').strip()}")
             except Exception as exc:  # noqa: BLE001 — the undo is best effort; the error is what we log
                 error = f"{type(exc).__name__}: {exc}"
-                self.undo_guard_refused = isinstance(_last_attempt_exception(exc), RentalEgressGuardRefused)
+                self.undo_guard_refused = isinstance(_last_attempt_exception(exc), _GUARD_REFUSALS)
                 if isinstance(_last_attempt_exception(exc), _BRIDGE_LOST):
                     self.undo_bridge_lost = _last_attempt_exception(exc)
                 # left running under its kept name, nothing would ever stop it or free the pod's GPUs: stopped,
@@ -2852,7 +2852,7 @@ class _EditSwap:
                     await self.bring_up(self.container_name, True, budget.when())
             except Exception as exc:  # noqa: BLE001 — the undo is best effort; the error is what we log
                 error = f"{type(exc).__name__}: {exc}"
-                self.undo_guard_refused = isinstance(_last_attempt_exception(exc), RentalEgressGuardRefused)
+                self.undo_guard_refused = isinstance(_last_attempt_exception(exc), _GUARD_REFUSALS)
                 if isinstance(_last_attempt_exception(exc), _BRIDGE_LOST):
                     self.undo_bridge_lost = _last_attempt_exception(exc)
         else:
@@ -3174,6 +3174,10 @@ class _RentalEgressRulesMissing(ContainerCreateRefused):
     an existing one never started; ``pod_running`` as on :class:`RentalEgressGuardRefused`."""
 
     pod_running = False
+
+
+# a pre-start guard's own refusal: refused, or a capable executor's rules read back missing; the pod is never started
+_GUARD_REFUSALS = (RentalEgressGuardRefused, _RentalEgressRulesMissing)
 
 
 # DAH-6855: rental probe creates (pod ids) inside the rental_egress step; one left here when the probe's deadline cut
@@ -17343,16 +17347,22 @@ class DockerService:
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
             async def start_container() -> None:
-                await self.start_existing_container(
-                    executor_info=executor_info,
-                    private_key=private_key,
-                    known_hosts_policy=known_hosts_policy,
-                    container_name=payload.container_name,
-                    local_volume_path=payload.local_volume_path,
-                    pod_id=payload.pod_id,
-                    default_extra=default_extra,
-                    miner_hotkey=payload.miner_hotkey,
-                )
+                try:
+                    await self.start_existing_container(
+                        executor_info=executor_info,
+                        private_key=private_key,
+                        known_hosts_policy=known_hosts_policy,
+                        container_name=payload.container_name,
+                        local_volume_path=payload.local_volume_path,
+                        pod_id=payload.pod_id,
+                        default_extra=default_extra,
+                        miner_hotkey=payload.miner_hotkey,
+                    )
+                except _GUARD_REFUSALS as refused:
+                    if refused.pod_running:
+                        raise
+                    # the pod stays down on the host's egress refusal: the host's, as on every other start path
+                    raise GpuResetRefused(GpuResetErrorCode.ExecutorUnreachable, str(refused)) from refused
 
             return await reset_pod_gpus(
                 runner,
