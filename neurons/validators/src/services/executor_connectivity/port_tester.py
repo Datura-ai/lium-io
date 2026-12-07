@@ -9,7 +9,7 @@ from typing import BinaryIO
 
 from core.utils import _m, get_extra_info
 from services.executor_connectivity.models import PortPair
-from services.node_host import open_public_connection
+from services.node_host import current_node_owner, node_owner, open_public_connection
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +131,7 @@ def _content_length(head: bytes) -> int | None:
 def child_main(max_sockets: int, requests: BinaryIO, replies: BinaryIO) -> None:
     """The probe process: one JSON line per request on ``requests``, one JSON line per answered wave on ``replies``.
 
-    Request: {"id", "host", "ports": [[internal, external], ...], "token"} or {"cancel": id}.
+    Request: {"id", "host", "ports": [[internal, external], ...], "token", "owner"} or {"cancel": id}.
     Reply: {"id", "ok": [bool per port], "durations": [seconds]}. Ends when the validator closes ``requests``.
     """
     asyncio.run(_serve(ProbeEngine(max_sockets), requests, replies))
@@ -150,7 +150,9 @@ async def _serve(engine: ProbeEngine, requests: BinaryIO, replies: BinaryIO) -> 
     async def run(request: dict) -> None:
         try:
             ports = [PortPair(*p) for p in request["ports"]]
-            ok, durations = await engine.probe_many(request["host"], ports, request["token"])
+            # a hostname node's DNS counts against the miner the validator is probing for, as in its own process
+            with node_owner(request.get("owner")):
+                ok, durations = await engine.probe_many(request["host"], ports, request["token"])
             writer.write(json.dumps({"id": request["id"], "ok": ok, "durations": durations}).encode() + b"\n")
             await writer.drain()
         finally:
@@ -227,7 +229,13 @@ class PortTester:
         wave_id = self._next_id
         future = asyncio.get_running_loop().create_future()
         self._waves[wave_id] = (proc, future)
-        request = {"id": wave_id, "host": host, "ports": [[p.internal, p.external] for p in ports], "token": token}
+        request = {
+            "id": wave_id,
+            "host": host,
+            "ports": [[p.internal, p.external] for p in ports],
+            "token": token,
+            "owner": current_node_owner(),
+        }
         try:
             try:
                 proc.stdin.write(json.dumps(request).encode() + b"\n")

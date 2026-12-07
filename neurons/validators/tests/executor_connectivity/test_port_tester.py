@@ -262,6 +262,61 @@ async def test_a_wave_over_many_nodes_never_holds_more_sockets_than_the_bound():
     assert held["peak"] == 6
 
 
+@pytest.mark.asyncio
+async def test_a_wave_carries_the_miner_its_probes_are_for():
+    # review: without it, the probe process keyed a hostname node's DNS by name, so one miner's stalled names could
+    # fill the pool and fail other miners' probes
+    from services.node_host import node_owner
+
+    class Echo(PortTester):
+        def _child_argv(self):
+            # answers each port ok exactly when the request names miner hk1
+            return [
+                sys.executable,
+                "-c",
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    r = json.loads(line)\n"
+                "    if 'id' in r:\n"
+                "        print(json.dumps({'id': r['id'], 'ok': [r.get('owner') == 'hk1'], 'durations': [0.0]}), flush=True)\n",
+            ]
+
+    tester = Echo()
+    with node_owner("hk1"):
+        assert await tester.test_one("node.example.net", PortPair(1, 1), TOKEN)
+    assert not await tester.test_one("node.example.net", PortPair(1, 1), TOKEN)
+
+
+def test_the_probe_process_counts_a_waves_lookups_against_its_miner():
+    import json
+
+    from services.node_host import dns_quota_key
+
+    seen = []
+
+    class Engine:
+        async def probe_many(self, host, ports, token):
+            seen.append(dns_quota_key(host))
+            return [True], [0.0]
+
+    req_r, req_w = os.pipe()
+    rep_r, rep_w = os.pipe()
+    requests, replies = os.fdopen(req_r, "rb", buffering=0), os.fdopen(rep_w, "wb", buffering=0)
+    answers = os.fdopen(rep_r, "rb")
+    child = threading.Thread(target=asyncio.run, args=(port_tester._serve(Engine(), requests, replies),), daemon=True)
+    child.start()
+    try:
+        for wave_id, owner in [(1, "hk1"), (2, None)]:
+            request = {"id": wave_id, "host": "Node.example.net", "ports": [[1, 1]], "token": TOKEN, "owner": owner}
+            os.write(req_w, json.dumps(request).encode() + b"\n")
+            assert json.loads(answers.readline())["id"] == wave_id
+    finally:
+        os.close(req_w)
+        answers.close()
+        child.join(5)
+    assert seen == ["miner:hk1", "name:node.example.net"]
+
+
 def test_a_reply_the_validator_has_not_read_yet_never_stalls_the_probe_process():
     # a reply bigger than the pipe buffer (~64 KB) that the busy validator has not read yet: the probe process must
     # keep taking requests instead of freezing in a blocking write (review)

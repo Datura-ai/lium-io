@@ -135,6 +135,11 @@ def node_owner(miner_hotkey: str | None):
         _NODE_OWNER.reset(token)
 
 
+def current_node_owner() -> str | None:
+    """The miner set by node_owner() here, for work handed to another process to restore with node_owner()."""
+    return _NODE_OWNER.get()
+
+
 def for_payload_miner(handler):
     """Decorates an async ``handler(self, payload, ...)`` of per-miner work: the node lookups it makes,
     and those of every task it creates, are attributed to ``payload.miner_hotkey``."""
