@@ -426,6 +426,12 @@ async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(sv
         # the undo's move of the stopped original onto its bridge refused by the host's Docker: the host's
         (True, "ordinary", "move", "down", "ExecutorUnreachable"),
         (True, "ordinary", "move", "running", "UnknownError"),
+        # gateway review at 27ac820: the replacement's rules read back missing before its start leave the pod down as
+        # the guard's refusal does: Docker's state is read, never UnknownError for a pod the reboot left down
+        (False, "readback", False, "down", "ExecutorUnreachable"),
+        (True, "readback", False, "running", "UnknownError"),
+        # stand 2544-31: the undo's own guard refused too and the pod is down: neutral, as after any other failure
+        (True, "readback", "guard", "down", "PodDownNotHostFault"),
     ],
     ids=[
         "absent_guard",
@@ -446,6 +452,9 @@ async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(sv
         "bridge_gone_unreadable",
         "undo_move_refused_down",
         "undo_move_refused_running",
+        "readback_refused_absent",
+        "readback_refused_restored",
+        "readback_refused_undo_guard_refused_down",
     ],
 )
 @pytest.mark.asyncio
@@ -454,7 +463,7 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
 ):
     # DAH-6737 review: the code follows what Docker reports for the pod after the undo, never the undo's own steps
     from payload_models.payloads import FailedContainerErrorCodes
-    from services.docker_service import RentalEgressGuardRefused
+    from services.docker_service import RentalEgressGuardRefused, _RentalEgressRulesMissing
 
     payload = _edit_payload()
     ssh = _ssh_recording(container_present=present, after_undo=after_undo)
@@ -474,6 +483,7 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
         "guard": RentalEgressGuardRefused("not applied"),
         "bridge": RentalPodBridgeGone("Docker network lium-rentals-pod_x is gone since its egress drop was applied"),
         "drop": RentalDockerTransportDropped("ssh channel closed"),
+        "readback": _RentalEgressRulesMissing("rules missing"),
     }.get(error, RuntimeError("gocryptfs: EPERM"))
     monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=exc))
 
@@ -485,7 +495,8 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
 
     held = [c for c in svc.redis_service.set.await_args_list if str(c.args[0]).startswith(RENTAL_PROBE_FAILED_PREFIX)]
     # the node is held only for its own fault, never with the neutral code (no hold, no provider penalty)
-    if code == "PodDownNotHostFault":
+    # rules read back missing stop new rentals only: no hold on the node (stand 2544-25), whatever the code
+    if code == "PodDownNotHostFault" or error == "readback":
         assert held == []
     elif error in ("guard", "drop") or code == "ExecutorUnreachable":
         assert held
@@ -2472,3 +2483,27 @@ async def test_a_probe_that_may_still_hold_the_session_stops_the_edit_before_it_
     assert _docker(ssh.commands, "rename") == []
     assert _docker(ssh.commands, "stop") == []
     svc._bring_up_existing_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [True, False])
+async def test_a_create_refused_by_the_rental_egress_read_has_changed_nothing_on_the_node(svc, monkeypatch, edit):
+    # stand check 2544-10: no filler removed, no edited pod parked before the refusal
+    payload = _edit_payload() if edit else _payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    remove_fillers = AsyncMock()
+    monkeypatch.setattr(svc, "remove_fillers_at_ssh_connect", remove_fillers)
+    monkeypatch.setattr(
+        docker_service,
+        "require_rental_egress_rules",
+        AsyncMock(side_effect=docker_service._RentalEgressRulesMissing("isolation not in place")),
+    )
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+    remove_fillers.assert_not_awaited()
+    svc.clean_existing_containers.assert_not_awaited()
+    assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
+    svc._run_rental_docker_create_with_port_retry.assert_not_awaited()

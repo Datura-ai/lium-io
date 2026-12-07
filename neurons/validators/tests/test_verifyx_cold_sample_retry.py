@@ -765,8 +765,12 @@ def test_the_cold_retry_runs_after_every_other_check_right_before_scoring(fast_p
     names = [type(c).__name__ for c in checks]
     assert names.index("VerifyXCheck") < names.index("VerifyXColdRetryCheck") == names.index("ScoreCheck") - 1
     # review 5771536147: the retry check judges the disk of the sample it keeps, so nothing but scoring follows it
-    # (the idle egress guard, DAH-6442, runs after scoring and judges nothing)
-    assert names[names.index("VerifyXColdRetryCheck") + 1 :] == ["ScoreCheck", "RentalEgressGuardCheck", "FinalizeCheck"]
+    # (the idle egress guard, DAH-6442, runs after scoring and judges nothing; DAH-6855: its read or write is in
+    # the run, its fallback write is a completion check)
+    after = checks[names.index("VerifyXColdRetryCheck") + 1 :]
+    in_run = [type(c).__name__ for c in after if not getattr(c, "on_completion", False)]
+    assert in_run == ["ScoreCheck", "RentalEgressGuardCheck", "FinalizeCheck"]
+    assert [type(c).__name__ for c in after if getattr(c, "on_completion", False)] == ["RentalEgressGuardCheck"]
     assert not any(isinstance(c, ParallelStage) for c in checks[names.index("VerifyXColdRetryCheck") :])
 
 
