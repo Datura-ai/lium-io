@@ -20,6 +20,8 @@ def svc():
     redis_service = Mock(get=AsyncMock(return_value=None), mget=AsyncMock(side_effect=lambda keys: [None] * len(keys)), set=AsyncMock(), write_atomically=AsyncMock(), get_rented_machine=AsyncMock(return_value=None), rented_machines_synced=AsyncMock(return_value=True))
     service = DockerService(ssh_service=Mock(), redis_service=redis_service, attestation_service=Mock())
     service._read_host_pid_max = AsyncMock(return_value=4_194_304)
+    # a capped build reads the host's loopback driver over SSH first; the DinD fake only answers the build steps
+    service._pick_loopback_driver_for_new_volume = AsyncMock(return_value="vloopback:v2")
     return service
 
 

@@ -10105,8 +10105,14 @@ def _run_gocryptfs_setup_script_in_sandbox(script: str) -> tuple[int, str, str]:
     os.makedirs(stub_bin)
     gocryptfs_stub = os.path.join(stub_bin, "gocryptfs")
     with open(gocryptfs_stub, "w") as handle:
+        # like the real `gocryptfs -init DIR`, writes the config pair the setup script moves up from its staging dir
         handle.write(
             "#!/bin/sh\n"
+            "_prev=\n"
+            'for arg in "$@"; do\n'
+            '  [ "$_prev" = "-init" ] && : > "$arg/gocryptfs.conf" && : > "$arg/gocryptfs.diriv"\n'
+            '  _prev=$arg\n'
+            "done\n"
             'for arg in "$@"; do\n'
             '  [ "$arg" = "-passfile" ] && exit 0\n'
             "done\n"
