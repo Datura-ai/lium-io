@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from neurons.validators.src.services.task.checks import sysbox_upgrade
 from neurons.validators.src.services.task.checks.sysbox_upgrade import LAUNCH_COMMAND, SysboxUpgradeCheck
 from neurons.validators.src.services.task.messages import SysboxUpgradeMessages as Msg
 
@@ -23,7 +24,8 @@ def _ssh(stdout: str = "upgrade_launched\n"):
     return SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout=stdout, stderr="")))
 
 
-def _run(context_factory, monkeypatch, ssh, version="0.7.1", mode="all", hotkeys="", rented=False):
+def _run(context_factory, monkeypatch, ssh, version="0.7.1", mode="all", hotkeys="", rented=False, slot=True):
+    monkeypatch.setattr(sysbox_upgrade, "in_slot", lambda uuid: slot)
     monkeypatch.setattr(settings, "SYSBOX_UPGRADE", mode)
     monkeypatch.setattr(settings, "SYSBOX_UPGRADE_HOTKEYS", hotkeys)
     state = build_state(
@@ -34,13 +36,15 @@ def _run(context_factory, monkeypatch, ssh, version="0.7.1", mode="all", hotkeys
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode,hotkeys", [("all", ""), ("allowlist", f"5Other, {HOTKEY}")])
+@pytest.mark.parametrize(
+    "mode,hotkeys,slot", [("all", "", True), ("allowlist", f"5Other, {HOTKEY}", False), ("all", HOTKEY, False)]
+)
 async def test_an_idle_host_on_an_older_sysbox_gets_the_shipped_script_started_as_a_host_unit(
-    context_factory, monkeypatch, mode, hotkeys
+    context_factory, monkeypatch, mode, hotkeys, slot
 ):
     ssh = _ssh()
 
-    result = await _run(context_factory, monkeypatch, ssh, mode=mode, hotkeys=hotkeys)
+    result = await _run(context_factory, monkeypatch, ssh, mode=mode, hotkeys=hotkeys, slot=slot)
 
     assert (result.passed, result.event.reason_code, result.updates) == (True, Msg.LAUNCHED.reason, {})
     assert ssh.run.await_args.args[0] == LAUNCH_COMMAND
@@ -50,7 +54,12 @@ async def test_an_idle_host_on_an_older_sysbox_gets_the_shipped_script_started_a
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "kwargs",
-    [{"mode": "off"}, {"mode": "allowlist", "hotkeys": "5Other"}, {"rented": True}],
+    [
+        {"mode": "off", "hotkeys": HOTKEY},
+        {"mode": "allowlist", "hotkeys": "5Other"},
+        {"rented": True},
+        {"mode": "all", "slot": False},
+    ],
 )
 async def test_outside_the_rollout_or_under_a_rental_nothing_is_started(context_factory, monkeypatch, kwargs):
     ssh = _ssh()
@@ -84,3 +93,12 @@ async def test_a_host_that_tried_today_is_not_reported_as_started(context_factor
     result = await _run(context_factory, monkeypatch, _ssh("upgrade_skipped attempted_today\n"))
 
     assert (result.passed, result.event.reason_code) == (True, Msg.OUTDATED.reason)
+
+
+def test_every_host_has_exactly_one_slot_in_48_hours(monkeypatch):
+    hours = []
+    for hour in range(0, 48, 2):
+        monkeypatch.setattr(sysbox_upgrade.time, "time", lambda hour=hour: 1_800_000_000 + hour * 3600)
+        hours.append(sysbox_upgrade.in_slot("executor-123"))
+
+    assert hours.count(True) == 1
