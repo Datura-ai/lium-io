@@ -797,7 +797,7 @@ def _probe(tmp_path, monkeypatch, slow=""):
     bin_dir, state = tmp_path / "bin", tmp_path / "state"
     bin_dir.mkdir()
     state.mkdir()
-    for name in ("iptables-nft", "iptables-legacy"):
+    for name in ("iptables-nft", "iptables-legacy", "iptables-nft-restore", "iptables-legacy-restore"):
         (bin_dir / name).write_text(_LOCK_PROBE_STUB)
         (bin_dir / name).chmod(0o755)
     lock = str(tmp_path / "egress.lock")
@@ -1404,8 +1404,51 @@ def _stub_host(tmp_path, extra: str = ""):
     for name in ("iptables-nft", "iptables-legacy"):
         (bin_dir / name).write_text(stub)
         (bin_dir / name).chmod(0o755)
+        (bin_dir / f"{name}-restore").write_text(_RESTORE_STUB)
+        (bin_dir / f"{name}-restore").chmod(0o755)
     (state / "DOCKER-USER").write_text("RETURN\n")
     return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state)}, state
+
+
+# iptables-restore --noflush for the one batch the apply sends: the FORWARD jump moved to the top
+_RESTORE_STUB = r"""#!/bin/sh
+[ "$1" = --noflush ] || exit 2
+while read -r line; do case "$line" in
+  "*filter"|COMMIT) ;;
+  "-D FORWARD -j DOCKER-USER") awk '$0 == "DOCKER-USER" && !d { d = 1; next } 1' "$STATE/FORWARD" > "$STATE/t"
+      mv "$STATE/t" "$STATE/FORWARD" ;;
+  "-I FORWARD 1 -j DOCKER-USER") { echo DOCKER-USER; cat "$STATE/FORWARD"; } > "$STATE/t"; mv "$STATE/t" "$STATE/FORWARD" ;;
+  *) exit 2 ;;
+esac; done
+"""
+
+
+def test_the_apply_moves_the_forward_jump_above_a_rule_that_lets_a_bridge_through(tmp_path):
+    """A FORWARD accept for one bridge ahead of the DOCKER-USER jump (dockerd inserts some of a later network's rules at
+    the top) keeps that bridge's traffic from our drops: the read names that rule, and the apply puts the jump back on
+    top, so the next read finds the bridge guarded instead of missing on every cycle."""
+    env, state = _stub_host(tmp_path)
+    bridges = ["br-0123456789ab", "docker0"]
+
+    def read() -> dict[str, str]:
+        done = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return rental_egress.miss_reasons(done.stdout, bridges)
+
+    def apply():
+        subprocess.run(["sh", "-c", link_local_drop_script(*bridges[:1], bridges[1:])], env=env, check=True)
+
+    apply()
+    assert read() == {}
+    (state / "FORWARD").write_text("ACCEPT -i br-0123456789ab\n" + (state / "FORWARD").read_text())
+    assert read() == {"br-0123456789ab": "FORWARD rule ahead lets it through: -j ACCEPT -i br-0123456789ab"}
+    apply()
+    assert (state / "FORWARD").read_text().splitlines() == ["DOCKER-USER", "ACCEPT -i br-0123456789ab"]
+    assert read() == {}
+    apply()  # already on top: nothing moves
+    assert (state / "FORWARD").read_text().splitlines() == ["DOCKER-USER", "ACCEPT -i br-0123456789ab"]
+    (state / "DOCKER-USER").write_text("RETURN\n")  # our jump gone: the drops are not in force for any bridge
+    assert read() == dict.fromkeys(bridges, "no tcp/udp drop in the chain in force")
 
 
 def _local_runner(env):

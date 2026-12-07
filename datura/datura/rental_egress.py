@@ -241,7 +241,15 @@ _ENSURE_DOCKER_USER = (
     '$IPT -L DOCKER-USER -n >/dev/null || { echo "DOCKER-USER not created" >&2; exit 4; }; }; '
     # 1 is "no such rule"; any other failed check is an error, never a reason to insert a second jump
     '$IPT -C FORWARD -j DOCKER-USER 2>/dev/null; RC=$?; '
-    '[ $RC -eq 0 ] || { [ $RC -eq 1 ] && $IPT -I FORWARD -j DOCKER-USER; } || fail "FORWARD jump to DOCKER-USER not ensured"'
+    '[ $RC -eq 0 ] || { [ $RC -eq 1 ] && $IPT -I FORWARD -j DOCKER-USER; } || fail "FORWARD jump to DOCKER-USER not ensured"; '
+    # A FORWARD rule ahead of the jump (one dockerd inserted at the top for a network made after its start, or a host
+    # firewall's) can accept a bridge's traffic before our drops see it, and the read rightly calls that bridge
+    # unguarded. The jump goes back to the top, as dockerd itself puts it at start, in one restore: no packet ever
+    # passes with no jump in place.
+    'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; '
+    "[ \"$(printf '%s\\n' \"$FWD\" | awk '$1 == \"-A\" { print; exit }')\" = '-A FORWARD -j DOCKER-USER' ] || "
+    "printf '*filter\\n-D FORWARD -j DOCKER-USER\\n-I FORWARD 1 -j DOCKER-USER\\nCOMMIT\\n' | ${IPT}-restore --noflush "
+    '|| fail "FORWARD jump to DOCKER-USER not moved to the top"'
 )
 
 # A read changes nothing: no DOCKER-USER chain is reported (exit 3), never created.
@@ -718,7 +726,13 @@ def _ahead_of(listing: str, chain: str, targets, ahead: list[list[str]]) -> bool
 
 
 def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
-    """The bridges of ``bridges`` whose drop the chain in force lacks (``iptables -S`` output, either rule order).
+    """``miss_reasons``'s bridges, in ``bridges`` order."""
+    return list(miss_reasons(read_stdout, bridges))
+
+
+def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
+    """The bridges of ``bridges`` whose drop the chain in force lacks (``iptables -S`` output, either rule order), each
+    with why: the drops are not there, or which rule ahead of them lets its traffic through.
     A rule with any extra condition is not counted: it would drop less than the set's. Nothing after a rule that can
     let traffic through is counted either: an ACCEPT or RETURN ahead of a drop lets the traffic past it. With the read's
     DOCKER-USER listing ahead of the chain's, a bridge whose traffic a rule ahead of our jump can let through is
@@ -734,7 +748,9 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
     if not mark:
         forward, rest = "", forward
     elif not _ahead_of(forward, "FORWARD", ("DOCKER-USER",), ahead):
-        return list(bridges)  # no jump to DOCKER-USER: none of our drops sees a forwarded packet
+        # no jump to DOCKER-USER: none of our drops sees a forwarded packet
+        return dict.fromkeys(bridges, "no FORWARD jump to DOCKER-USER")
+    in_forward = len(ahead)  # the rules ahead before this index are FORWARD's, the rest DOCKER-USER's
     chains: dict[str, list[list[str]]] = {}  # every chain of the listing, an empty one too
     for line in forward.splitlines():
         tokens = line.split()
@@ -763,12 +779,17 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
             _target(rule) in _SETS_MARK and _matches(rule, bridge, out_devs) for rule in setters
         )
 
-    return [
-        bridge
-        for bridge in bridges
-        if any(_chunks(drop_rule(bridge, proto).split()) not in present for proto in PROTOCOLS)
-        or any(_lets_through_from(rule, bridge, chains, out_devs=out_devs, marked=marked(bridge)) for rule in ahead)
-    ]
+    def reason(bridge: str) -> str | None:
+        lacking = [proto for proto in PROTOCOLS if _chunks(drop_rule(bridge, proto).split()) not in present]
+        if lacking:
+            return f"no {'/'.join(lacking)} drop in the chain in force"
+        for i, rule in enumerate(ahead):
+            if _lets_through_from(rule, bridge, chains, out_devs=out_devs, marked=marked(bridge)):
+                chain = "FORWARD" if i < in_forward else "DOCKER-USER"
+                return f"{chain} rule ahead lets it through: {' '.join(rule)[:200]}"
+        return None
+
+    return {bridge: why for bridge in bridges if (why := reason(bridge)) is not None}
 
 
 async def inventory(
@@ -905,8 +926,10 @@ async def verify_rules(
     error = error_of(result)
     if error is not None:
         return None, error
-    found = {"bridge": bridge, "legacy_bridges": legacy, "missing": missing_rules(result.stdout, bridges)}
-    if found["missing"]:
+    why = miss_reasons(result.stdout, bridges)
+    found = {"bridge": bridge, "legacy_bridges": legacy, "missing": list(why)}
+    if why:
+        found["why"] = why
         # already a miss: no boot-copy read can make it a present or an unread one
         return found, None
     # a pod Docker restarts at boot (unless-stopped) never starts where the boot copy is not in place, as apply_rules;
