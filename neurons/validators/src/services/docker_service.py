@@ -15930,7 +15930,7 @@ class DockerService:
         log: _BoundLog,
         token: str,
         stage: str,
-    ) -> None:
+    ) -> bool:
         # DAH-5101: a pod whose volume holds gigabytes of unwritten data stalls its delete for as
         # long as a slow disk needs to absorb them: dockerd unmounts the volume when the container
         # stops and the unmount flushes it. The rental is over and the volume is removed below, so
@@ -15944,10 +15944,10 @@ class DockerService:
             locked = await take_storage_volume_lock(self.redis_service, payload.local_volume, token, exclusive=True)
         except Exception as exc:  # noqa: BLE001
             log.warning("Skipped the volume wipe: its storage lock could not be read", error=f"{type(exc).__name__}: {exc}", **fields)
-            return
+            return False
         if not locked:
             log.info("Skipped the volume wipe: a backup or restore is starting on it", **fields)
-            return
+            return False
         wiped = False
         try:
             wiped = await self._run_volume_wipe(connect_ssh, payload, log, fields)
@@ -15958,6 +15958,7 @@ class DockerService:
                     await release_storage_volume_lock(self.redis_service, payload.local_volume, token)
                 except Exception as exc:  # noqa: BLE001 -- never fatal; the lock's TTL ends it
                     log.warning("Releasing the volume's storage lock failed", error=f"{type(exc).__name__}: {exc}", **fields)
+        return wiped
 
     async def _run_volume_wipe(
         self,
@@ -16426,9 +16427,12 @@ class DockerService:
                 with _best_effort_delete_step(log, "read_pod_image_id"):
                     image_id = await docker_client.container_image_id(container=payload.container_name)
 
-                if self._wipes_volume_before_stop(payload):
-                    wipe_token = new_wipe_token()
-                    await self._wipe_volume(connect_ssh, payload, log, wipe_token, stage="before the stop")
+                # a failed or skipped first wipe keeps the SDK stop: its fresh SSH dial may fail while the open
+                # Docker connection is healthy, and the own-connection wait would then skip the grace
+                wipe_token = new_wipe_token()
+                if self._wipes_volume_before_stop(payload) and await self._wipe_volume(
+                    connect_ssh, payload, log, wipe_token, stage="before the stop"
+                ):
                     stopped = not await self._terminate_and_wait(connect_ssh, payload, log)
                     if not stopped:
                         await self._wipe_volume(connect_ssh, payload, log, wipe_token, stage="before the kill")
