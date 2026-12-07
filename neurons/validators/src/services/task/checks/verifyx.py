@@ -686,11 +686,6 @@ def _first_pass_challenge_config() -> dict[str, float]:
     return {
         "memory_max_test_gb": settings.FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB,
         "storage_throughput_test_gb": settings.FIRST_PASS_VERIFYX_STORAGE_TEST_GB,
-        # the waits are sized in libverifyx.so, which knows the package and speed-test sizes
-        "network_floor_mbps": min(
-            settings.verifyx.NETWORK_MIN_DOWNLOAD_SPEED_MBPS, settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS
-        ),
-        "network_min_timeout_seconds": settings.FIRST_PASS_VERIFYX_NETWORK_TIMEOUT_SECONDS,
     }
 
 
@@ -802,8 +797,7 @@ def verifyx_verdict(
     ema_download = gated_download_ema(network, prev_ema)
     if download_gate(ema_download, prev_ema, first_pass=first_pass) == "too_slow":
         return False
-    # The verdict holds no count: a 429 is read as within MAX_KEPT_UPLOAD_PROBES, and the shadow
-    # skips the probes past it (liumd_shadow "upload_fallback_cap").
+    # The verdict holds no count: a 429 is read as within MAX_KEPT_UPLOAD_PROBES.
     upload_fallback = bool(network.get("cloudflare_upload_fallback"))
     upload = _fallback_upload_reading(network.get("upload_speed"), upload_fallback)
     prev_upload = prev_ema.ema_verifyx_upload_speed if prev_ema else None
@@ -1221,7 +1215,7 @@ class VerifyXColdRetryCheck:
             )
 
         # Cut at the deadline less the margin (never past its own SSH timeout) and judge on the
-        # first sample. Raced against a rental-state watcher: a create (customer or filler) started
+        # first sample. Raced against a rental-state watcher: a renter's create started
         # after the rental data the pre-retry lookup used was read cuts it off at the next poll, within RENTAL_WATCH_INTERVAL_SECONDS
         # plus one Redis read, even if its pending-pod marker is already gone. A pod can share the node
         # for that long at most. An outer cancel still propagates.

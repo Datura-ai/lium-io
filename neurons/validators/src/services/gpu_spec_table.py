@@ -181,6 +181,9 @@ GPU_VRAM_SIZES_MB["NVIDIA B300 SXM6 PC"] = list(GPU_VRAM_SIZES_MB["NVIDIA B300 S
 # `NVIDIA GB300`: 288 GB HBM3e per GPU like the B300 (NVL72 trays), plus the DGX Station GB300 desktop, which
 # ships with 252 GB HBM3e; no GB300 reading observed yet. Multi-variant.
 GPU_VRAM_SIZES_MB["NVIDIA GB300"] = [258048, *GPU_VRAM_SIZES_MB["NVIDIA B300 SXM6 AC"]]
+# DAH-5863: `NVIDIA GB10` (DGX Spark) has no memory of its own; its GPU uses the host's 128 GB, which the
+# scrape reports as its capacity (machine_scrape read_gpu_memory_mb).
+GPU_VRAM_SIZES_MB["NVIDIA GB10"] = [131072]
 # `NVIDIA GB200` (DAH-6008): 192 GB HBM3e nominal per GPU like the B200 (~186 GB usable), so the B200 size; no reading yet.
 GPU_VRAM_SIZES_MB["NVIDIA GB200"] = list(GPU_VRAM_SIZES_MB["NVIDIA B200"])
 
@@ -236,6 +239,10 @@ NORMALIZATION_MAP: dict[str, str] = {
 # card. V100S is another card ("Tesla V100S-PCIE-32GB") and does not match.
 V100_BOARD_NAME_RE = re.compile(r"Tesla V100-[A-Z0-9]+-(16|32)GB(-LS)?")
 V100 = "NVIDIA Tesla V100 Tensor Core GPU"
+# Every other Tesla the driver names without the "NVIDIA " prefix, bare or with its board and size ("Tesla P40",
+# "Tesla P100-PCIE-16GB", "Tesla M40 24GB"): its rate key is "NVIDIA Tesla <model>". A name whose key is not in
+# GPU_MODEL_RATES passes through; the VRAM range still judges the card (ticket-1398, P100 refused 25 Nov).
+TESLA_BOARD_NAME_RE = re.compile(r"Tesla ([A-Z]\d+)(?:-[A-Z0-9]+)?(?:[- ]\d+GB)?")
 
 
 def normalize_gpu_model(name: str | None) -> str:
@@ -243,7 +250,8 @@ def normalize_gpu_model(name: str | None) -> str:
 
     Returns:
         - "" if `name` is empty/None.
-        - The mapped canonical name if `name.strip()` is in NORMALIZATION_MAP or names a V100 board.
+        - The mapped canonical name if `name.strip()` is in NORMALIZATION_MAP, names a V100 board, or names
+          another Tesla whose "NVIDIA Tesla <model>" is a GPU_MODEL_RATES key.
         - Otherwise `name.strip()` unchanged (caller decides what to do).
     """
     if not name:
@@ -251,7 +259,12 @@ def normalize_gpu_model(name: str | None) -> str:
     stripped = name.strip()
     if V100_BOARD_NAME_RE.fullmatch(stripped):
         return V100
-    return NORMALIZATION_MAP.get(stripped, stripped)
+    if stripped in NORMALIZATION_MAP:
+        return NORMALIZATION_MAP[stripped]
+    tesla = TESLA_BOARD_NAME_RE.fullmatch(stripped)
+    if tesla and f"NVIDIA Tesla {tesla.group(1)}" in GPU_MODEL_RATES:
+        return f"NVIDIA Tesla {tesla.group(1)}"
+    return stripped
 
 
 RTX_4090 = "NVIDIA GeForce RTX 4090"
@@ -353,6 +366,20 @@ def matmul_probe_vram_mb(model: str | None, reported_vram_mb: int | None = None)
             return round(reported_vram_mb * VRAM_FLOOR_RATIO)
         return None
     return round(min(sizes) * VRAM_FLOOR_RATIO)
+
+
+# DAH-5863: GPUs with no memory of their own that use the host RAM (UNIFIED_MEMORY_GPU_NAMES in the scrape)
+UNIFIED_MEMORY_GPU_MODELS = frozenset({"NVIDIA GB10"})
+# shortcut: a fixed share of the host RAM leaves room for the OS, docker and page cache; measure on a real GB10
+UNIFIED_MEMORY_MATMUL_SHARE = 0.75
+
+
+def matmul_memory_mb(model: str | None, capacity_mb: int | float | None) -> int | float | None:
+    """The memory (MB) a matmul is sized from: the card's capacity, or on a unified-memory card the matmul share
+    of it, since the host fills the rest of that memory."""
+    if capacity_mb and normalize_gpu_model(model) in UNIFIED_MEMORY_GPU_MODELS:
+        return int(capacity_mb * UNIFIED_MEMORY_MATMUL_SHARE)
+    return capacity_mb
 
 
 def get_expected_vram_windows(canonical_model: str) -> list[tuple[int, int]] | None:

@@ -132,6 +132,11 @@ class ZeroIncentiveReason(StrEnum):
     RENTED_SYSBOX_NOT_CONFIRMED = "rented_sysbox_not_confirmed"
     # Group B (appended): free splits of a partly rented split node without disk room for their share (DAH-4961)
     DISK_LIMITED_REMAINDER = "disk_limited_remainder"
+    # Group B (appended): the free splits' pay was capped by a port check deferred for disk pressure (DAH-5851), not
+    # by the node's ports; not a listing gate, the free GPUs stay listed on the last completed check's ports
+    PORT_CHECK_DEFERRED_REMAINDER = "port_check_deferred_remainder"
+    # Group A (appended): unrented, and the backend reports a problem on the node's filler entry (DAH-7419)
+    FILLER_LOW_OUTPUT = "filler_low_output"
 
 
 # The reason code a failed run carries when no check produced one (an exception in the pipeline).
@@ -295,6 +300,20 @@ class MinerLogLine(BaseModel):
         )
 
     @staticmethod
+    def no_payout_because_filler_low_output(result: JobResult) -> MinerLogLine:
+        return MinerLogLine._no_payout(
+            result,
+            reason=ZeroIncentiveReason.FILLER_LOW_OUTPUT,
+            message=(
+                "Pearl output far below normal: Pearl on this node mines far below what this GPU model normally "
+                "does, so the node gets no idle pay. Remove anything on the host that slows the GPUs while Pearl "
+                "runs (clock locks, power limits, paused processes) and check the connection to the mining pool. "
+                "Idle pay comes back on its own once Pearl is back to normal."
+            ),
+            internal_message="Executor excluded from both pools - the backend reports a problem on a filler entry",
+        )
+
+    @staticmethod
     def no_payout_because_provider_maintenance(result: JobResult) -> MinerLogLine:
         return MinerLogLine._no_payout(
             result,
@@ -325,7 +344,7 @@ class MinerLogLine(BaseModel):
         return MinerLogLine._no_payout(
             result,
             reason=ZeroIncentiveReason.OUTDATED_EXECUTOR_IMAGE,
-            message=outdated_image_remediation(str(expected_ref), enforced=True),
+            message=outdated_image_remediation(str(expected_ref), report.get("status")),
             extra_fields={
                 "executor_image_status": report.get("status"),
                 "observed_digest": report.get("observed_digest"),
@@ -391,18 +410,35 @@ class MinerLogLine(BaseModel):
         # takes the measurement whole: the two totals are interchangeable floats, and swapping
         # them would quietly tell the miner to add disk he already has
         required_disk_gb: float = round(measured.vram_gb * measured.rate, 1)
-        return MinerLogLine._no_payout(
-            result,
-            reason=ZeroIncentiveReason.INSUFFICIENT_DISK_FOR_VRAM,
-            message=(
+        if measured.disk_unknown:
+            # no reading: "0 GB of total disk" would be false
+            fix = (
+                "Install containerd's ctr CLI on the host (the containerd package ships it)"
+                if measured.needs_ctr
+                else "Fix the cause above so Docker's containerd answers with a root on the host"
+            )
+            message = (
+                f"No unrented incentive: this executor's disk could not be measured, because the validator could not "
+                f"find where Docker's containerd image store keeps containers ({measured.unknown_cause}). An idle "
+                f"executor must have at least {measured.rate}x its {measured.vram_gb} GB of GPU VRAM "
+                f"({required_disk_gb} GB) in total disk. {fix}, or rent it out to earn."
+            )
+        else:
+            message = (
                 f"No unrented incentive: this executor has {measured.disk_gb} GB of total disk but "
                 f"{measured.vram_gb} GB of GPU VRAM. An idle executor must have at least "
                 f"{measured.rate}x its GPU VRAM in disk to earn the unrented incentive. Give it at "
                 f"least {required_disk_gb} GB of total disk, or rent it out to earn."
-            ),
+            )
+        return MinerLogLine._no_payout(
+            result,
+            reason=ZeroIncentiveReason.INSUFFICIENT_DISK_FOR_VRAM,
+            message=message,
             extra_fields={
                 "total_vram_gb": measured.vram_gb,
-                "total_disk_gb": measured.disk_gb,
+                "total_disk_gb": None if measured.disk_unknown else measured.disk_gb,
+                # unknown is not measured-short: consumers must not tell this provider to add disk
+                "disk_unknown": measured.disk_unknown,
                 "min_disk_to_vram_rate": measured.rate,
                 "required_disk_gb": required_disk_gb,
             },
@@ -548,6 +584,28 @@ class MinerLogLine(BaseModel):
                     "required_port_count": port_limited.required_port_count,
                     "free_split_count": 0,
                     "paid_split_count": 0,
+                },
+            )
+        if port_limited.port_check_deferred:
+            # DAH-5851: the count is this deferred cycle's filler ports; the node's own free ports were not measured,
+            # so naming it as the node's free ports (or asking for more ports) would misstate the node
+            return MinerLogLine._no_payout(
+                result,
+                reason=ZeroIncentiveReason.PORT_CHECK_DEFERRED_REMAINDER,
+                message=(
+                    f"No unrented incentive this cycle for {unpaid} of the free GPUs on this partially rented "
+                    "node: its port check was deferred because writes were still being flushed to the Docker "
+                    "filesystem, and idle pay counts only ports measured in the same cycle "
+                    f"({port_limited.available_port_count} this time). The free GPUs stay listed on the ports "
+                    "from the last completed check and the rented GPUs keep earning. How many of the free GPUs "
+                    "earn after this depends on the free ports the next completed port check measures."
+                ),
+                extra_fields={
+                    "gpu_count": unpaid,
+                    "available_port_count": port_limited.available_port_count,
+                    "required_port_count": port_limited.required_port_count,
+                    "free_split_count": port_limited.free_split_count,
+                    "paid_split_count": port_limited.paid_split_count,
                 },
             )
         if port_limited.paid_split_count:
@@ -698,16 +756,17 @@ class MinerLogLine(BaseModel):
     # ── Calculation reports: the per-cycle lines every scored node gets ───────
 
     @staticmethod
-    def mining_score_calculated(result: JobResult, spot_rental_factor: float = 1.0) -> MinerLogLine:
+    def mining_score_calculated(result: JobResult, rental_tier_factor: float = 1.0) -> MinerLogLine:
         formula: str = (
             "score * gpu_portion * gpu_count / total_gpu_count * sysbox_multiplier * uptime_multiplier "
             "* driver_multiplier"
         )
-        spot_fields: dict[str, Any] = {}
-        if spot_rental_factor != 1.0:
-            # Only a rented spot node carries the factor, so every other line reads as before.
-            formula += " * spot_rental_factor"
-            spot_fields = {"spot_rental_factor": spot_rental_factor}
+        tier_fields: dict[str, Any] = {}
+        if rental_tier_factor != 1.0:
+            # Only a rented FLEX or spot node carries the factor, so every other line reads as before.
+            factor_name: str = "flex_rental_factor" if result.is_flex else "spot_rental_factor"
+            formula += f" * {factor_name}"
+            tier_fields = {factor_name: rental_tier_factor}
         return MinerLogLine(
             message=f"Mining score is calculated successfully. Formula: {formula}",
             fields={
@@ -722,7 +781,7 @@ class MinerLogLine(BaseModel):
                 "gpu_portion": result.gpu_portion,
                 "total_gpu_count": result.total_gpu_count,
                 "rental_created": result.rental_created_at,
-                **spot_fields,
+                **tier_fields,
             },
         )
 
@@ -775,6 +834,44 @@ class MinerLogLine(BaseModel):
                 "burn_share": result.burn_share,
                 "incentive": result.incentive,
                 "total_rental_cost": result.total_rental_cost,
+                **(
+                    {}
+                    if result.flex_midpoint_weight is None
+                    else {
+                        "flex_midpoint_weight": result.flex_midpoint_weight,
+                        "flex_secure_half_rate": result.flex_secure_half_rate,
+                        "flex_spot_half_rate": result.flex_spot_half_rate,
+                    }
+                ),
+            },
+        )
+
+    @staticmethod
+    def flex_pay_above_bucket_rate_calculated(
+        result: JobResult, incentive_above_bucket_rate: float, paid_fraction: float
+    ) -> MinerLogLine:
+        # report line, not a zero reason
+        return MinerLogLine(
+            message=(
+                "Unrented incentive: a FLEX executor is paid flex_secure_half_rate + flex_spot_half_rate per GPU. "
+                "The part above effective_rate in the line above is paid on top of it. Formula: unbucketed_share * "
+                "gpu_count * (floor_top_up_rate + flex_spot_half_rate) / unbucketed_rental_cost (paid_fraction < 1: "
+                "the pool had room for only that part of spot pay and floor top-ups)."
+            ),
+            fields={
+                "executor_id": str(result.executor_info.uuid),
+                "gpu_model": result.gpu_model,
+                "gpu_count": result.gpu_count,
+                "event": "flex_pay_above_bucket_rate_calculated",
+                "effective_rate": result.effective_rate,
+                "flex_secure_half_rate": result.flex_secure_half_rate,
+                "flex_spot_half_rate": result.flex_spot_half_rate,
+                "floor_top_up_rate": result.floor_top_up_rate,
+                "unbucketed_share": result.unbucketed_share,
+                "unbucketed_rental_cost": result.unbucketed_rental_cost,
+                "paid_fraction": paid_fraction,
+                "incentive_above_bucket_rate": incentive_above_bucket_rate,
+                "incentive": result.incentive,
             },
         )
 

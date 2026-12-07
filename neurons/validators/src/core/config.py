@@ -1,9 +1,12 @@
+import functools
 import logging
 import pathlib
+import re
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
 import bittensor
+import yarl
 from datura.chain import (
     DEFAULT_ENDPOINT_RETRY_AFTER_SECONDS,
     PUBLIC_NODE_SOURCE,
@@ -20,6 +23,34 @@ from incentive.config import IncentiveConfig
 from lium_core.shared_config import DEFAULT_SHARED_CONFIG, SharedConfigClient
 
 logger = logging.getLogger(__name__)
+
+# host:port as written, checked before yarl normalizes it: yarl drops a trailing '/' and reads '8_000' as a port
+_ORIGIN_ENTRY = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[^\s/?#@\[\]:]+):[0-9]+")
+
+
+@functools.lru_cache(maxsize=4)
+def _parse_miner_origins(value: str) -> frozenset[tuple[str, int]]:
+    """CONFIGURED_MINER_ORIGINS as (host, port) pairs. A malformed entry is skipped (and logged once per value), so one
+    typo never stops the validator dialling every other miner; cached, since every miner request reads it."""
+    origins = set()
+    for entry in (e.strip() for e in value.split(",")):
+        if not entry:
+            continue
+        host, _, port = entry.rpartition(":")
+        if ":" in host and not host.startswith("["):
+            entry = f"[{host}]:{port}"  # a bare IPv6 address
+        # parsed as the request URL is (miner_service compares yarl's host and port), so an entry matches however its
+        # host is written (case, IPv6 form) and only an ASCII port in range is one: str.isdigit() also accepts '²'
+        try:
+            url = yarl.URL(f"http://{entry}") if _ORIGIN_ENTRY.fullmatch(entry) else None
+            origin = url and (url.host, url.explicit_port)
+        except ValueError:
+            origin = None
+        if origin and origin[0] and origin[1]:
+            origins.add(origin)
+        else:
+            logger.warning("CONFIGURED_MINER_ORIGINS entry %r is not host:port; skipped", entry)
+    return frozenset(origins)
 
 
 class FeatureFlag(str, Enum):
@@ -142,6 +173,11 @@ class Settings(BaseSettings):
     # DAH-5592: how long a host-fault create failure is sent again on each new backend socket (redis_service)
     HOST_FAULT_FAILURE_RESEND_SECONDS: int = Field(default=2 * 3600, gt=0)
     COMPUTE_APP_URI: str = Field(env="COMPUTE_APP_URI", default="wss://lium.io/api")
+    CONFIGURED_MINER_ORIGINS: str = Field(
+        default="",
+        description="Comma-separated host:port of miners this validator's operator set up itself (a dev copy's "
+        "in-cluster central miner). Dialled as configured; every address a miner reports must be public.",
+    )
     COMPUTE_REST_API_URL: str | None = Field(
         env="COMPUTE_REST_API_URL", default="https://lium.io/api"
     )
@@ -305,13 +341,12 @@ class Settings(BaseSettings):
     # measurements are still taken and published; only the amount of RAM/disk written shrinks.
     FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB: int = Field(env="FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB", default=16)
     FIRST_PASS_VERIFYX_STORAGE_TEST_GB: int = Field(env="FIRST_PASS_VERIFYX_STORAGE_TEST_GB", default=1)
-    # The first pass's shortest VerifyX network wait (package try, each speed-test direction). The
-    # library sizes each wait from its transfer at the acceptance floor plus a margin, between this and
-    # VERIFYX NETWORK_TIMEOUT_SECONDS, and gives a failed package one sized try plus a 10 s retry: a slow
-    # mirror cost a new node 4 min at two 120 s tries, while a healthy node at the floor still has time
-    # for a 500 MiB package. Cycle challenges send no floor and keep the full wait. A library without
-    # sizing ignores the keys and waits the full time.
-    FIRST_PASS_VERIFYX_NETWORK_TIMEOUT_SECONDS: int = Field(env="FIRST_PASS_VERIFYX_NETWORK_TIMEOUT_SECONDS", default=45)
+    # The shortest VerifyX speed-test wait (each direction), sent in every challenge, first pass and cycle
+    # alike. The library sizes each speed-test direction from its transfer at the acceptance floor plus a
+    # margin, between this and VERIFYX NETWORK_TIMEOUT_SECONDS. Package download tries are not sized: they
+    # keep the full NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
+    # (DAH-7126). A library without sizing ignores the keys and waits the full time.
+    VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45)
     # liumd phase 1 (DAH-2834): for an executor whose `/version` advertises `local_verify/1`, run the
     # capability matmul and VerifyX with ONE signed `POST /verify` instead of the SSH commands, and
     # judge the answer with the same unseal/verify code. The POST travels through a direct-tcpip
@@ -326,16 +361,9 @@ class Settings(BaseSettings):
     # `GET /version` (connect, and twice this as its whole budget) and the tunnel's local bind and
     # connect; the direct-tcpip channel open on the executor runs inside the whole-call budget.
     LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS: int = Field(env="LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS", default=5)
-    # The liumd shadow: after the pipeline has produced the node's result, run the same
-    # GPU steps again through `liumd run` on an SSH exec channel of the same session and log one
-    # `[liumd_shadow] comparison` line per node (per-step verdicts, agreement, durations). Nothing
-    # it finds is scored or stored: the result is built before it starts. Off: nothing new runs.
-    VALIDATOR_LIUMD_SHADOW: bool = Field(env="VALIDATOR_LIUMD_SHADOW", default=False)
-    # Use the full machine-scrape document returned by the same early `liumd run` instead of
-    # running the Python machine scrape. Off: Python remains authoritative and the early run is
-    # only compared in the shadow. On: a liumd document that cannot be read (unavailable, empty,
-    # malformed or timed out) falls back to the Python scrape for that node.
-    VALIDATOR_LIUMD_SPECS: bool = Field(env="VALIDATOR_LIUMD_SPECS", default=False)
+    VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(
+        env="VALIDATOR_LIUMD_EVIDENCE_MODE", default="shadow"
+    )
     # Prod repair path: fetch the liumd manifest from lium-io main and replace a missing/stale
     # /usr/local/bin/liumd only after the manifest sha256 matches.
     LIUMD_BINARY_REFRESH_ENABLED: bool = Field(env="LIUMD_BINARY_REFRESH_ENABLED", default=False)
@@ -344,19 +372,8 @@ class Settings(BaseSettings):
         default="https://raw.githubusercontent.com/Datura-ai/lium-io/main/neurons/executor/liumd/manifest.json",
     )
     LIUMD_BINARY_PATH: str = Field(env="LIUMD_BINARY_PATH", default="/usr/local/bin/liumd")
-    # The shadow's whole-call budget (seconds), clipped to what the executor task has left; the
-    # intent's `deadline_s` is this − 30. Sized for a scored cycle, where VerifyX (p90 about 150 s)
-    # and the matmul (at most 120 s) run one after the other.
+    # The liumd facts read's whole-call budget (seconds); the intent's `deadline_s` is this - 30.
     LIUMD_SHADOW_TIMEOUT_SECONDS: int = Field(env="LIUMD_SHADOW_TIMEOUT_SECONDS", default=330)
-    # The executors the shadow runs on: comma-separated
-    # `miner_hotkey/executor_uuid/address/ssh_port` entries, or `all` for every executor. A
-    # listed entry is meant to be a reserved, non-rentable dev executor; `all` can include
-    # rentable nodes, so it refuses to start with GPU steps enabled until the rental-overlap
-    # guard lands. A pod or filler started after the cycle's snapshot is not seen, so on a
-    # rentable node the shadow could run its GPU/RAM/disk/network probe next to a workload.
-    # Executor UUIDs are miner-chosen, so an entry matches only that miner's executor at that SSH
-    # endpoint. Empty = none.
-    LIUMD_SHADOW_RESERVED_EXECUTORS: str = Field(env="LIUMD_SHADOW_RESERVED_EXECUTORS", default="")
     # DAH-6804: the boot-time layer reset (nvidia_docker_sysbox_setup.sh --install-layer-reset) on Sysbox hosts whose
     # unit is missing or older than the setup script's, on hosts with no rental. off (default) = install nothing;
     # allowlist = install on SYSBOX_LAYER_RESET_INSTALL_HOTKEYS (comma-separated miner hotkeys) only; all = every host;
@@ -366,11 +383,16 @@ class Settings(BaseSettings):
         env="SYSBOX_LAYER_RESET_INSTALL", default="off"
     )
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default="")
-    # The shadow can run only the fact steps while the Python path still owns VerifyX and matmul.
-    # Flip this on when liumd's GPU checks are the thing being compared again.
-    LIUMD_SHADOW_GPU_STEPS_ENABLED: bool = Field(
-        env="LIUMD_SHADOW_GPU_STEPS_ENABLED", default=False
+    # DAH-7354: lium-sysbox-runc (nvidia_docker_sysbox_setup.sh --install-runtime-wrapper) as Docker's sysbox-runc
+    # runtime on Sysbox hosts, rented ones too (it reloads Docker, restarts nothing). off (default) = install nothing;
+    # allowlist = SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS only; all = every host; remove = --remove-runtime-wrapper.
+    # Ships off: it swaps Docker's runtime on every reached host, so it waits for this PR and its docs to be released
+    # and a staging forced-failed-start repro to pass. The infra owner turns it on then, by setting this key in
+    # the validator's production deployment config: allowlist with the staging hotkeys first, then all. Live only then.
+    SYSBOX_RUNTIME_WRAPPER_INSTALL: Literal["off", "allowlist", "all", "remove"] = Field(
+        env="SYSBOX_RUNTIME_WRAPPER_INSTALL", default="off"
     )
+    SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS: str = Field(env="SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS", default="")
     # DAH-2671 spec-truth checks. Each pair follows the shadow-first pattern:
     # CHECK_ENABLED is the master switch — shadow mode computes the signal and emits the event/log
     # but returns passed=True and never changes score; ENFORCEMENT (only effective while
@@ -529,6 +551,10 @@ class Settings(BaseSettings):
     # read 32-88 Mbps on healthy nodes (DAH-2959), so 50 would flag them; the defect is two orders of magnitude lower.
     CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED: bool = Field(env="CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED", default=True)
     CONTAINER_DOWNLOAD_SPEED_MIN_MBPS: float = Field(env="CONTAINER_DOWNLOAD_SPEED_MIN_MBPS", default=10.0, gt=0)
+    # the same container's upload of 16 MiB to Cloudflare's speed-test sink (what a pod sends: checkpoints, results)
+    CONTAINER_UPLOAD_SPEED_MIN_MBPS: float = Field(env="CONTAINER_UPLOAD_SPEED_MIN_MBPS", default=10.0, gt=0)
+    # DAH-6887 rollout switch: on (30 Nov 2026); set false in the validator env to turn it off
+    CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=True)
     CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS: float = Field(
         env="CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS", default=6.0, gt=0
     )
@@ -598,16 +624,13 @@ class Settings(BaseSettings):
     # nodes' idle shares moved to the verified burner); with none to serve, submit this tempo's vector with its
     # idle moved to the burner, never an older vector.
     SETTLEMENT_MODE: Literal["off", "shadow", "enforce"] = Field(env="SETTLEMENT_MODE", default="off")
+    # Docker Hub `namespace/name:tag`: the registry digest is read for exactly that tag, so a ref
+    # without one (or with a registry host or digest) has no digest to read and must stop startup
     EXECUTOR_IMAGE_REF: str = Field(
         env="EXECUTOR_IMAGE_REF",
         default="daturaai/compute-subnet-executor:latest",
+        pattern=r"^(?:[a-z0-9]+(?:[_-][a-z0-9]+)*/)?[a-z0-9]+(?:[._-][a-z0-9]+)*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
     )
-    # DAH-2701 compares the executor container's image digest with EXECUTOR_IMAGE_REF's.
-    # False (default): an OUTDATED verdict is logged with both digests and the score, the
-    # incentive and the validation result are unchanged. True: an idle OUTDATED executor fails
-    # validation and every OUTDATED executor earns 0. Off until nodes auto-update again
-    # (DAH-3419): with Watchtower stalled, 99 executors earned 0 for it in one hour on 11 Sep.
-    EXECUTOR_IMAGE_CHECK_ENFORCE: bool = Field(env="EXECUTOR_IMAGE_CHECK_ENFORCE", default=False)
     # DAH-3405: for this many validation cycles, counting the one in which the registry digest of
     # EXECUTOR_IMAGE_REF was seen to change, an executor that fails the way a watchtower restart
     # makes it fail (SSH gone, scrape failed, ports missing, image not yet the new one) gets no
@@ -634,15 +657,7 @@ class Settings(BaseSettings):
     # and the per-executor job-result dump after scoring; asyncssh and sqlalchemy keep their own levels.
     LOG_LEVEL: str = Field(env="LOG_LEVEL", default="INFO", description="Root log level (DEBUG, INFO, WARNING, ...)")
 
-    # DAH-4299: whether an idle provider-chosen spot node is paid is decided as for a secure node
-    # (its GPU model is in the unrented program and every idle-pool gate passes), not by whether a
-    # Lium filler runs on it: a filler Lium did not start is Lium's doing (Fish). Provider-caused
-    # cases stay excluded by the shared rules. The amount is unchanged. False: paid only while a
-    # Lium filler runs on it, as before.
-    SPOT_IDLE_PAY_SECURE_DECISION_ENABLED: bool = Field(
-        env="SPOT_IDLE_PAY_SECURE_DECISION_ENABLED", default=False
-    )
-    # Spot rental incentive, independent of the flag above. True: a rented spot node the backend
+    # Spot rental incentive. True: a rented spot node the backend
     # lists in provider_spot_executor_ids earns rental incentive at 0.5 x what the same node would
     # earn rented as secure (0.5 = SPOT_RENTAL_INCENTIVE_FACTOR); a node that is spot as a
     # restriction earns 0 as before; the free remainder of a partially rented spot node takes spot idle pay instead.
@@ -653,6 +668,9 @@ class Settings(BaseSettings):
     # per-card rate the average is built from; 24 left a lone 1-GPU Spot node unpaid for its first
     # day of Default Job and after every restart.
     FILLER_REVENUE_MIN_GPU_HOURS: float = Field(env="FILLER_REVENUE_MIN_GPU_HOURS", default=2.0)
+    # DAH-7118: credit a node's last pass for a cycle the rental-change rule withholds (DAH-6564). False: the
+    # cycle is withheld as before and each credit it would have given is logged ("would credit")
+    RENTAL_CHANGE_CARRY_ENABLED: bool = Field(env="RENTAL_CHANGE_CARRY_ENABLED", default=False)
     # The same threshold for a secure node (the secure floor): kept at 24 GPU-hours, since its
     # top-up is bounded by the remaining burn allocation, not by what the fillers earned.
     SECURE_FILLER_REVENUE_MIN_GPU_HOURS: float = Field(
@@ -728,32 +746,6 @@ class Settings(BaseSettings):
 
     def get_allowed_advisory_ids(self) -> set[str]:
         return {s.strip() for s in self.TDX_ALLOWED_ADVISORY_IDS.split(",") if s.strip()}
-
-    def get_liumd_shadow_reserved_executors(self) -> set[tuple[str, str, str, int]] | None:
-        """`LIUMD_SHADOW_RESERVED_EXECUTORS` as (miner_hotkey, executor_uuid, address, ssh_port).
-
-        `all` means every executor. A malformed entry raises ValueError rather than being dropped.
-        """
-        if self.LIUMD_SHADOW_RESERVED_EXECUTORS.strip().lower() == "all":
-            if self.LIUMD_SHADOW_GPU_STEPS_ENABLED:
-                raise ValueError(
-                    "LIUMD_SHADOW_RESERVED_EXECUTORS=all cannot enable GPU steps until the "
-                    "rental-overlap guard exists; list the executors instead"
-                )
-            return None
-        reserved = set()
-        for entry in self.LIUMD_SHADOW_RESERVED_EXECUTORS.split(","):
-            if not entry.strip():
-                continue
-            fields = [f.strip() for f in entry.split("/")]
-            if len(fields) != 4 or not all(fields) or not fields[3].isdigit():
-                raise ValueError(
-                    "LIUMD_SHADOW_RESERVED_EXECUTORS entry is not "
-                    f"miner_hotkey/executor_uuid/address/ssh_port: {entry.strip()!r}"
-                )
-            hotkey, uuid, address, ssh_port = fields
-            reserved.add((hotkey, uuid, address, int(ssh_port)))
-        return reserved
 
     def get_allowed_gpu_hwmodels(self) -> set[str]:
         return {s.strip() for s in self.GPU_ATTESTATION_ALLOWED_HWMODELS.split(",") if s.strip()}
@@ -956,6 +948,15 @@ class Settings(BaseSettings):
     )
     
     VOLUME_MASTER_SECRET: str | None = Field(env="VOLUME_MASTER_SECRET", default=None)
+    ENABLE_MODEL_CACHE_PASSTHROUGH: bool = Field(
+        env="ENABLE_MODEL_CACHE_PASSTHROUGH",
+        default=True,
+        description=(
+            "Store Ollama and Hugging Face model caches in a plain directory inside an encrypted "
+            "volume's cipherdir, so downloads avoid gocryptfs's per-file write serialisation. "
+            "Kill switch: set false and redeploy the validator; existing links keep working."
+        ),
+    )
 
     DEPLOY_ENV: Literal["PROD", "LOCAL", "STAGE"] = Field(env="DEPLOY_ENV", default="PROD")
 
@@ -1030,6 +1031,14 @@ class Settings(BaseSettings):
             chain_endpoint=self.BITTENSOR_CHAIN_ENDPOINT,
             network=self.BITTENSOR_NETWORK,
         )
+
+    def configured_miner_origins(self) -> set[tuple[str, int]]:
+        """(host, port) of the miners the operator configured: CONFIGURED_MINER_ORIGINS and the debug local miner."""
+        origins = set(_parse_miner_origins(self.CONFIGURED_MINER_ORIGINS))
+        if self.debug.USE_LOCAL_MINER and self.debug.MINER_ADDRESS and self.debug.MINER_PORT:
+            # parsed like every configured origin, so it matches however MINER_ADDRESS is written
+            origins |= _parse_miner_origins(f"{self.debug.MINER_ADDRESS}:{self.debug.MINER_PORT}")
+        return origins
 
     def get_debug_miner(self) -> dict:
         if not self.debug.MINER_ADDRESS or not self.debug.MINER_PORT:

@@ -11,22 +11,12 @@ from services.task.messages import ExecutorImageMessages
 from services.task_service import JobResult
 
 from core.config import get_total_burn_emission, settings
+from core.nvidia_driver import driver_below_minimum
 from core.utils import _m, get_extra_info, get_logger
 from incentive.base import BaseIncentive
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
 
 logger = get_logger(__name__)
-
-
-def _parse_driver_version(value: str) -> tuple[int, ...] | None:
-    """Parse a dotted NVIDIA driver version (e.g. "580.95.05") into an int tuple for
-    ordering. Returns None when the value is missing or non-numeric."""
-    if not value:
-        return None
-    try:
-        return tuple(int(part) for part in str(value).strip().split("."))
-    except (TypeError, ValueError):
-        return None
 
 
 def get_min_driver_multiplier(
@@ -48,11 +38,7 @@ def get_min_driver_multiplier(
     """
     if is_rented:
         return 1.0
-    reported = _parse_driver_version(driver_version)
-    required = _parse_driver_version(settings.MIN_NVIDIA_DRIVER_VERSION)
-    if reported is None or required is None or reported >= required:
-        return 1.0
-    return 0.0
+    return 0.0 if driver_below_minimum(driver_version) else 1.0
 
 
 class DefaultIncentive(BaseIncentive):
@@ -96,13 +82,15 @@ class DefaultIncentive(BaseIncentive):
 
     @staticmethod
     def _record_outdated_image_reason(result: JobResult) -> bool:
-        """True when the executor image excludes this result from both pools: always for an UNOFFICIAL
-        image, and for an OUTDATED one only when EXECUTOR_IMAGE_CHECK_ENFORCE is on (DAH-2701). Off, an
-        OUTDATED report still travels on the result and its specs, but nothing is recorded or zeroed.
+        """True when the executor image excludes this result from both pools: always for an UNOFFICIAL image, and for
+        an OUTDATED one only on a node that was free when the image was read (DAH-6845). A rented OUTDATED node keeps
+        its share, the free GPUs of a partly rented split node included; its report still travels on the result.
         """
         report = result.executor_image_report or {}
         status = report.get("status")
-        if status != "UNOFFICIAL" and not (settings.EXECUTOR_IMAGE_CHECK_ENFORCE and status == "OUTDATED"):
+        # a report stored before rented_when_read existed (carried from Redis) falls back to the result's own rental state
+        was_free_when_image_read = not report.get("rented_when_read", result.is_rented) and not result.is_split_remainder
+        if status != "UNOFFICIAL" and not (status == "OUTDATED" and was_free_when_image_read):
             return False
         if not any(
             reason.reason == ZeroIncentiveReason.OUTDATED_EXECUTOR_IMAGE.value
@@ -245,14 +233,14 @@ class DefaultIncentive(BaseIncentive):
             )
 
         # Apply multiplier
-        spot_rental_factor: float = self._spot_rental_factor(job_result)
+        rental_tier_factor: float = self._rental_tier_factor(job_result)
         job_result.mining_score *= (
             job_result.sysbox_multiplier
             * job_result.uptime_multiplier
             * job_result.driver_multiplier
-            * spot_rental_factor
+            * rental_tier_factor
         )
-        line: MinerLogLine = MinerLogLine.mining_score_calculated(job_result, spot_rental_factor)
+        line: MinerLogLine = MinerLogLine.mining_score_calculated(job_result, rental_tier_factor)
         job_result.record_incentive_log(line)
         logger.info(line.as_internal_log())
         # a rented node zeroed for no Sysbox must say why (the idle path has its own reason)
@@ -260,8 +248,8 @@ class DefaultIncentive(BaseIncentive):
             job_result.record_incentive_log(MinerLogLine.no_payout_because_rented_sysbox_not_confirmed(job_result))
         return job_result
 
-    def _spot_rental_factor(self, job_result: JobResult) -> float:
-        """Share of the mining score a rented spot node keeps; 1.0 for every other node."""
+    def _rental_tier_factor(self, job_result: JobResult) -> float:
+        """Share of the mining score a rented FLEX or spot node keeps; 1.0 for every other node."""
         return 1.0
 
     async def calculate_final_weights(

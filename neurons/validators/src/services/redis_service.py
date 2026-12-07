@@ -35,6 +35,8 @@ PENDING_PODS_PREFIX = "pending_pods_prefix"
 # VerifyX cold retry sees a create whose pending-pod marker came and went between two of its reads
 CREATE_STARTED_AT_PREFIX = "create_started_at"
 CREATE_STARTED_AT_TTL_SECONDS = 900
+# set on the pending-pod entry of a renter's create (not a filler's, a probe's or a GPU operation's)
+PENDING_RENTER_CREATE = "renter"
 GPU_RESET_PENDING_KIND = "gpu_reset"
 # DAH-4663: a renter's own GPU clock lock in progress (a second lock, reset or create is declined meanwhile)
 GPU_CLOCKS_PENDING_KIND = "gpu_clocks"
@@ -193,6 +195,9 @@ DISK_PRESSURE_DEFERRALS_PREFIX = "disk_pressure_deferrals"
 # One key per executor: when this validator first found it without its recommended default image
 # (epoch seconds). Opens CachedTemplateVerificationCheck's fresh-node grace.
 CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX = "cached_template_first_uncached"
+# One key per recommended image ref: the target judged against (ref, plus digest when known) and when it
+# became current. Opens CachedTemplateVerificationCheck's pre-pull window for a new or re-pushed image.
+CACHED_TEMPLATE_TARGET_SINCE_PREFIX = "cached_template_target_since"
 # One key per (miner hotkey, executor): what the rented GPU health read flagged and when (DAH-4482).
 POST_RENTAL_GPU_RECHECK_PREFIX = "post_rental_gpu_recheck"
 # One scheduled window is 75 blocks, about 15 minutes. A request older than a couple of sync
@@ -216,6 +221,8 @@ RECHECK_POP_ATTEMPTS = 5
 # an in-memory stamp restarted with every rollout and logged discovery waits of up to 25 min (5 Nov).
 EXPRESS_LANE_FIRST_SEEN_PREFIX = "express_lane:first_seen"
 EXPRESS_LANE_FIRST_SEEN_TTL_SECONDS = 2 * 3600
+# every node's in-container reading of each endpoint, scored by time: the fleet control for that endpoint
+ENDPOINT_SPEED_FLEET_PREFIX = "endpoint_speed_fleet"
 
 # Distributed lock settings
 EXECUTOR_LOCK_TIMEOUT = 30  # TTL for lock auto-release (seconds)
@@ -237,12 +244,30 @@ EXECUTOR_CREATE_LOCK_TIMEOUT = 360  # TTL (seconds)
 EXECUTOR_CREATE_LOCK_BLOCKING_TIMEOUT = 360  # a renter's create waits at most this long
 
 
+# DAH-7077: one sorted set of holder tokens per volume, each scored by its own deadline: a token whose holder
+# died (a validator crash or restart) lapses and is dropped before the next decision; a wipe's token starts
+# with "wipe:" and holds the volume alone
+_ADD_VOLUME_HOLD = """
+local now = tonumber(ARGV[4])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+for _, holder in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+  if holder ~= ARGV[1] and (ARGV[2] == '1' or string.sub(holder, 1, 5) == 'wipe:') then return 0 end
+end
+redis.call('ZADD', KEYS[1], now + tonumber(ARGV[3]), ARGV[1])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return 1
+"""
+
+
 def _executor_create_lock_key(executor_id: str) -> str:
     return f"lock:executor-create:{executor_id}"
 
 
 # the connector's id of the create execution being run (InflightBackendCreate.create_id), set around the create
 renter_create_id: ContextVar[str] = ContextVar("renter_create_id", default="")
+# DAH-6992: the create being run is the backend's re-send of one a connector restart cut off (it never replied), so a
+# container under the pod's name is that cut-off attempt's, started or not, and nobody was handed it
+resumed_create: ContextVar[bool] = ContextVar("resumed_create", default=False)
 
 
 def _renter_create_lock_token(pod_id: str, create_id: str = "") -> str:
@@ -442,6 +467,23 @@ def _parse_pending_pods(data) -> list[dict]:
         logger.warning(f"Unexpected data type in get_pending_pods: {type(data)}")
         return []
     return data
+
+
+def _after_held_reset(cleared: dict, prev_info: dict, current_info: dict) -> dict:
+    """DAH-6951: a reset held to its cycle's end, sent after later runs of the node wrote the record from the same
+    `prev_info`: the reset happened first, so their writes stand on the cleared record, as when it was sent at once.
+    A later run only adds to the counts and sets spec/anchor, so what it added is the difference to `prev_info`."""
+    if any(current_info.get(k, 0) < prev_info.get(k, 0) for k in ("count", "failed")):
+        # a later reset already landed (sent at once): the record is already as it is after both
+        return current_info
+    return {
+        "count": current_info.get("count", 0) - prev_info.get("count", 0),
+        "failed": current_info.get("failed", 0) - prev_info.get("failed", 0),
+        **{
+            k: current_info.get(k, "") if current_info.get(k, "") != prev_info.get(k, "") else cleared[k]
+            for k in ("spec", GPU_ANCHOR_KEY)
+        },
+    }
 
 
 class RedisService:
@@ -725,6 +767,19 @@ class RedisService:
             if value is not None
         }
 
+    async def record_endpoint_speed(self, endpoint: str, member: str, now: float, window_seconds: float) -> None:
+        """One node's reading of an endpoint into that endpoint's fleet window; older readings drop out."""
+        key = f"{ENDPOINT_SPEED_FLEET_PREFIX}:{endpoint}"
+        async with self.redis.pipeline(transaction=False) as pipe:
+            pipe.zadd(key, {member: now})
+            pipe.zremrangebyscore(key, "-inf", now - window_seconds)
+            pipe.expire(key, int(window_seconds * 2))
+            await pipe.execute()
+
+    async def endpoint_speeds_since(self, endpoint: str, since: float) -> list[str]:
+        members = await self.redis.zrangebyscore(f"{ENDPOINT_SPEED_FLEET_PREFIX}:{endpoint}", since, "+inf")
+        return [m.decode() if isinstance(m, bytes) else m for m in members]
+
     async def is_forced_validation_cycle_requested(self) -> bool:
         return await self.get(FORCED_VALIDATION_CYCLE_KEY) is not None
 
@@ -881,7 +936,27 @@ class RedisService:
 
         SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.
         """
-        key = f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}"
+        return await self._first_seen(f"{CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX}:{executor_id}", now, ttl_seconds)
+
+    async def target_current_since(self, image_ref: str, target: str, now: float, ttl_seconds: int) -> float:
+        """When `target` last became the recommended image this validator judges `image_ref` against (epoch s).
+
+        A tag moved away and back is current again from its return, not from its first sighting. Each read renews
+        the key, so a target stays current for as long as it is judged against.
+        """
+        key = f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{image_ref}"
+        async with self.lock:
+            raw = await self.redis.get(key)
+            since_text, _, held = (raw.decode() if isinstance(raw, bytes) else raw or "").partition(" ")
+            try:
+                since = float(since_text) if held == target else now
+            except ValueError:
+                since = now
+            await self.redis.set(key, f"{since!r} {target}", ex=ttl_seconds)
+        return since
+
+    async def _first_seen(self, key: str, now: float, ttl_seconds: int) -> float:
+        # SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.
         async with self.lock:
             await self.redis.set(key, repr(now), ex=ttl_seconds, nx=True)
             value = await self.redis.get(key)
@@ -890,6 +965,17 @@ class RedisService:
     async def set(self, key: str, value: str, ex: int | None = None):
         """Set a key-value pair in Redis; `ex` is the key's lifetime in seconds (none = no expiry)."""
         await self.redis.set(key, value, ex=ex)
+
+    async def add_volume_hold(self, key: str, token: str, exclusive: bool, ex: int, now: float | None = None) -> bool:
+        """Adds `token` with a deadline `ex` seconds on (or renews its own) in one atomic step and returns True,
+        unless another live token that is a wipe holds the volume, or `exclusive` is asked and any other live
+        token does. Tokens past their deadline are dropped first."""
+        now = time.time() if now is None else now
+        return bool(await self.redis.eval(_ADD_VOLUME_HOLD, 1, key, token, "1" if exclusive else "0", ex, now))
+
+    async def remove_volume_hold(self, key: str, token: str) -> None:
+        """Drops only this token: the other holders keep the volume."""
+        await self.redis.zrem(key, token)
 
     async def get(self, key: str):
         """Get a value by key from Redis."""
@@ -1151,10 +1237,16 @@ class RedisService:
         gpu_uuids: list[str] | None = None,
         command_id: str = "",
         synthetic_probe: bool = False,
+        is_filler_create: bool = False,
     ):
         now = int(time.time())
+        # a renter's pod being created: the validation cycle on the node stops its GPU and network tests for it
+        # (RentedMidCycleCheck); the validator's own probe, a filler and a GPU reset or clock operation are not one
+        is_renter_create = kind is None and not synthetic_probe and not is_filler_create
 
         item: dict = {"time": now, "pod_id": pod_id}
+        if is_renter_create:
+            item[PENDING_RENTER_CREATE] = True
         if kind:
             # DAH-4658: "gpu_reset" marks a renter's own GPU reset, which the rented GPU checks skip
             item["kind"] = kind
@@ -1166,9 +1258,9 @@ class RedisService:
         def stamp() -> RedisWrites:
             # read at each try: a retry after a newer create's EXEC must not write an older time over its stamp
             writes = RedisWrites()
-            if kind is None and not synthetic_probe:
-                # only a rental create stamps: the validator's own rental probe and a GPU reset or clock operation
-                # keep their marker but leave no stamp, since neither is a rental being created
+            if is_renter_create:
+                # only a renter's create stamps: the validator's own rental probe, a filler and a GPU reset or clock
+                # operation keep their marker but leave no stamp, since none is a rental being created
                 writes.set(
                     create_started_at_key(miner_hotkey, executor_id), str(time.time()), ex=CREATE_STARTED_AT_TTL_SECONDS
                 )
@@ -1514,6 +1606,8 @@ class RedisService:
         evidence: dict | None = None,
         reanchor_uuids: str = '',
         respec: str = '',
+        current_info: dict | None = None,
+        unrented_only: bool = False,
     ):
         # a changed model:count is reset once, then verified from scratch as it is now
         spec = respec or prev_info.get('spec', '')
@@ -1526,6 +1620,8 @@ class RedisService:
             "spec": spec,
             GPU_ANCHOR_KEY: uuids,
         }
+        if current_info is not None and current_info != prev_info:
+            data = _after_held_reset(data, prev_info, current_info)
         await self.hset(VERIFIED_JOB_COUNT_KEY, _verified_job_field(miner_hotkey, executor_id), json.dumps(data))
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the
@@ -1542,6 +1638,8 @@ class RedisService:
                 "reason_code": reason_code,
                 "check_id": check_id,
                 "evidence": evidence or None,
+                # DAH-6784: idle-only reset; an older backend ignores the key
+                "unrented_only": unrented_only is True,
             },
         )
 

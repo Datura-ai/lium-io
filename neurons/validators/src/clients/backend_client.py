@@ -34,6 +34,7 @@ from tenacity import retry, retry_if_result, stop_after_attempt, wait_fixed
 
 from clients.validator_portal_api import portal_owner_hotkeys
 from core.utils import _m, get_extra_info
+from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +107,7 @@ class HealthCheckTimedOut(Exception):
 class BackendClient:
     """HTTP client with session pooling and validator signature headers."""
 
-    _session: ClassVar[aiohttp.ClientSession | None] = None
+    _session: ClassVar[aiohttp.ClientSession | None] = None  # type only  # noqa: TID251
     _session_lock: ClassVar[asyncio.Lock] = asyncio.Lock()
 
     # DAH-2360: writing to a stale pooled keep-alive connection fails with
@@ -130,18 +131,17 @@ class BackendClient:
         self.keypair = keypair
 
     @classmethod
-    async def get_session(cls) -> aiohttp.ClientSession:
+    async def get_session(cls) -> aiohttp.ClientSession:  # type only  # noqa: TID251
         if cls._session is None or cls._session.closed:
             async with cls._session_lock:
                 if cls._session is None or cls._session.closed:
-                    connector = aiohttp.TCPConnector(
-                        limit=100,
-                        limit_per_host=10,
-                        keepalive_timeout=cls.KEEPALIVE_TIMEOUT_SECONDS,
-                    )
-                    cls._session = aiohttp.ClientSession(
+                    cls._session = trusted_session(
+                        connector_kwargs=dict(
+                            limit=100,
+                            limit_per_host=10,
+                            keepalive_timeout=cls.KEEPALIVE_TIMEOUT_SECONDS,
+                        ),
                         timeout=aiohttp.ClientTimeout(total=None),
-                        connector=connector,
                     )
         return cls._session
 
@@ -371,7 +371,8 @@ class BackendClient:
         answer within the 30 s timeout returns None, and the caller decides what that means;
         nothing waits 60 s for two more attempts inside a running pipeline.
         """
-        return await self._signed_request(
+        read_at = time.time()
+        rented = await self._signed_request(
             "GET",
             "/internal/executors/rented"
             if cycle_snapshot_block is None
@@ -379,6 +380,9 @@ class BackendClient:
             RentedExecutorsResponse,
             timeout=30,
         )
+        if rented is not None:
+            rented.read_at = read_at
+        return rented
 
     async def get_default_docker_image(
         self, gpu_model: str, driver_version: str
@@ -443,6 +447,8 @@ class BackendClient:
         nvml_gpu_count: int,
         gpu_details: list[dict] | None = None,
         observed_at: str | None = None,
+        cpu_count: int | None = None,
+        ram_total: int | None = None,
     ) -> RentedGpuDropResponse | None:
         """Tell the backend a rented pod's node lost a GPU (``state="fault"``) or has all of them back
         (``state="recovered"``).
@@ -452,7 +458,9 @@ class BackendClient:
         next cycle. ``expected_gpu_count``, ``visible_gpu_count``, ``rented_gpu_count`` (every pod's
         ``gpu_count`` summed, None when one is unknown) and ``nvml_gpu_count`` are executor-wide;
         ``pod_gpu_count`` is this pod's own share, so a split node's renters can be told apart.
-        ``gpu_details``: the scrape's card list, sent when the anchored cards are gone.
+        ``gpu_details``: the scrape's card list, sent when the anchored cards are gone. ``cpu_count`` and
+        ``ram_total`` (KiB): the same scrape's counts, sent with it: the swap can be a move to another host, and the
+        backend recreates the pod with that host's share (DAH-7143).
         ``observed_at``: when the check saw the fault or the clean result (a retried recovery keeps it).
         """
         return await self._signed_request(
@@ -473,6 +481,8 @@ class BackendClient:
                 "rented_gpu_count": rented_gpu_count,
                 "nvml_gpu_count": nvml_gpu_count,
                 **({"gpu_details": gpu_details} if gpu_details else {}),
+                **({"cpu_count": cpu_count} if gpu_details and cpu_count else {}),
+                **({"ram_total": ram_total} if gpu_details and ram_total else {}),
                 **({"observed_at": observed_at} if observed_at else {}),
             },
             timeout=10,
@@ -571,6 +581,7 @@ class BackendClient:
         miner_port: int,
         miner_hotkey: str,
         container_port: int,
+        host_port: int | None = None,
         executor_id: str | None = None,
         rental_in_progress: bool = False,
         gpu_uuids: list[str] | None = None,
@@ -585,7 +596,9 @@ class BackendClient:
             miner_address: Miner IP address
             miner_port: Miner SSH port
             miner_hotkey: Miner hotkey (SS58 address)
-            container_port: Container port to check
+            container_port: The outside port the backend connects to over SSH
+            host_port: The host port the router forwards container_port to (the mapping's internal side,
+                DAH-6946); the backend publishes the test container there. None omits it (same number).
             executor_id: Executor ID (optional)
             rental_in_progress: True if this validator already sees an active customer rental for the
                 executor. Lets the backend skip the container-creating check immediately; the backend
@@ -633,6 +646,9 @@ class BackendClient:
 
         if loopback_plugin is not None:
             json_data["loopback_plugin"] = loopback_plugin
+
+        if host_port is not None:
+            json_data["host_port"] = host_port
 
         if executor_id:
             json_data["executor_id"] = executor_id
@@ -724,8 +740,8 @@ class BackendClient:
                     )
                 )
 
-    async def report_unknown_driver(self, driver_version: str) -> None:
-        """Ask the backend to verify an unknown NVIDIA driver (DAH-2451).
+    async def report_unknown_driver(self, driver_version: str, arch: str = "x86_64") -> None:
+        """Ask the backend to verify an unknown NVIDIA driver (DAH-2451) for the node's machine_arch (DAH-7574).
 
         Fire-and-forget: the backend enqueues + resolves the driver against NVIDIA's
         official installer, and the verdict reaches this validator later via shared
@@ -736,7 +752,7 @@ class BackendClient:
                 "POST",
                 "/v1/nvml-driver/report-unknown",
                 NvmlReportAckResponse,
-                json_data={"driver_version": driver_version},
+                json_data={"driver_version": driver_version, "arch": arch},
                 timeout=10,
             )
         except Exception as exc:

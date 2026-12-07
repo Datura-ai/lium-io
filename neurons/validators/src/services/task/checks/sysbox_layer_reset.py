@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from functools import cache
 from pathlib import Path
@@ -24,6 +25,13 @@ HOST_COMMAND = (
 )
 INSTALL_COMMAND = HOST_COMMAND.format(option="--install-layer-reset")
 REMOVE_COMMAND = HOST_COMMAND.format(option="--remove-layer-reset")
+RESET_PROGRAM = "/usr/local/sbin/lium-sysbox-layer-reset"
+PROGRAM_HASH_COMMAND = (
+    f"if command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sha256sum {RESET_PROGRAM} 2>/dev/null "
+    "|| echo read_failed; else echo read_failed; fi"
+)
+# the reset program as the install writes it (layer_reset_program > "$bin"): its heredoc, byte for byte
+PROGRAM_HEREDOC = re.compile(r"""^layer_reset_program\(\) \{\n(?:    #[^\n]*\n)*    cat <<'PY'\n(.*?\n)PY\n""", re.S | re.M)
 
 
 @cache
@@ -40,10 +48,31 @@ def setup_script() -> tuple[str, int] | None:
     return None
 
 
+@cache
+def shipped_program_sha256() -> str | None:
+    shipped = setup_script()
+    match = PROGRAM_HEREDOC.search(shipped[0]) if shipped else None
+    return hashlib.sha256(match.group(1).encode()).hexdigest() if match else None
+
+
+async def installed_program(ssh) -> str:
+    """"same", "differs" or "unreadable": whether the host's reset program is the one this validator ships. Two
+    branches can ship different programs under one LAYER_RESET_VERSION; a host must not count as current then."""
+    want = shipped_program_sha256()
+    try:
+        res = await ssh.run(PROGRAM_HASH_COMMAND, timeout=INSTALL_TIMEOUT_SECONDS, check=False)
+    except Exception:  # noqa: BLE001
+        return "unreadable"
+    got = (getattr(res, "stdout", "") or "").split(" ", 1)[0].strip()
+    if want is None or not re.fullmatch(r"[0-9a-f]{64}", got):
+        return "unreadable"
+    return "same" if got == want else "differs"
+
+
 def host_may_be_rented(ctx: Context) -> bool:
     """Any pod on this executor's rented list, stopped ones too (a stopped pod is a live rental), or no list this cycle.
-    The install and the removal run `systemctl daemon-reload` and change what runs before Docker at boot, so they wait
-    for a cycle that shows the host idle."""
+    Only the removal waits for a cycle that shows the host idle; the install runs on rented hosts too, as it never
+    starts, stops or restarts anything (tests/test_sysbox_setup_layer_reset.py)."""
     rented_data = ctx.state.rented_data
     listed = rented_data.executors.get(ctx.executor.uuid) if rented_data is not None else None
     return rented_data is None or bool(listed and listed.pods)
@@ -64,7 +93,8 @@ async def run_setup_option(ssh, script: str, command: str) -> str:
     if not lines:
         return "failed no_answer"
     verb, _, reason = lines[-1].partition(" ")
-    return f"{verb.removeprefix('layer_reset_')} {reason}".strip()
+    # the host writes this line (a failed install adds its step and stderr): printable ASCII only, bounded
+    return re.sub(r"[^\x20-\x7e]", "?", f"{verb.removeprefix('layer_reset_')} {reason}".strip())[:200]
 
 
 class SysboxLayerResetCheck:
@@ -75,10 +105,11 @@ class SysboxLayerResetCheck:
     (lium-io #2276), but only the setup script installs it and providers rarely re-run that. The scrape reports the
     installed version (``specs.sysbox_layer_reset_version``: 0 none, 1 before the version line, N); below the
     shipped setup script's LAYER_RESET_VERSION this runs that script's ``--install-layer-reset`` on the host, which
-    installs the unit and Docker's drop-in only: it never runs the reset and never restarts Docker. It installs only on
-    a host with no rental (host_may_be_rented); a host rented the whole time gets it at its first idle cycle.
+    installs the unit and Docker's drop-in only: it never runs the reset, never restarts Docker or Sysbox and never
+    stops, restarts or re-creates a container. It installs on rented hosts too: they are the ones a power loss hurts,
+    and the reset only acts at the next boot, before Docker starts the pods.
     SYSBOX_LAYER_RESET_INSTALL rolls it out: off, allowlist, then all; remove (DAH-7052) runs the script's
-    ``--remove-layer-reset`` instead on every host that has the unit (same idle rule). Skipped under dry run. Non-fatal, right after
+    ``--remove-layer-reset`` instead on every host that has the unit, at an idle cycle (host_may_be_rented). Skipped under dry run. Non-fatal, right after
     the scrape. The score is not changed.
     """
 
@@ -108,10 +139,16 @@ class SysboxLayerResetCheck:
             what["remove"] = await run_setup_option(ctx.ssh, shipped[0], REMOVE_COMMAND)
             template = Msg.REMOVED if what["remove"] == "removed" else Msg.REMOVE_FAILED
             return CheckResult(passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))
-        if installed >= shipped[1]:
+        if installed == shipped[1]:
+            # an unreadable program is left as it is: reinstalling every cycle on a read error would never settle
+            what["program"] = await installed_program(ctx.ssh)
+        if installed > shipped[1] or (installed == shipped[1] and what["program"] != "differs"):
             return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
-        if not (self.write and install_wanted(mode, ctx.miner_hotkey)) or host_may_be_rented(ctx):
+        if not (self.write and install_wanted(mode, ctx.miner_hotkey)):
             return CheckResult(passed=True, event=render_message(Msg.OUTDATED, ctx=ctx, check_id=self.check_id, what=what))
         what["install"] = await run_setup_option(ctx.ssh, shipped[0], INSTALL_COMMAND)
-        template = Msg.INSTALLED if what["install"] == f"installed {shipped[1]}" else Msg.INSTALL_FAILED
+        if what["install"] == f"installed {shipped[1]}":
+            template = Msg.INSTALLED
+        else:
+            template = Msg.INSTALL_SKIPPED if what["install"].startswith("skipped ") else Msg.INSTALL_FAILED
         return CheckResult(passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))

@@ -76,7 +76,18 @@ class JobResult(BaseModel):
     # in the backend's provider_spot_executor_ids, the spot pay list: set to Spot by its provider, or
     # force-spot by a penalty demotion; not a banned hotkey, pin or no-incentive rental. Gates spot-node pay.
     is_on_spot_pay_list: bool = False
+    # tier "flex" in the backend's executor_configs, under the rental_price algorithm: paid idle the midpoint of
+    # a secure node's pay and a spot node's, rented FLEX_RENTAL_INCENTIVE_FACTOR of a rented secure node's.
+    # Such a node is neither is_spot nor is_on_spot_pay_list.
+    is_flex: bool = False
+    # an idle is_flex node: the weight of each half of its pay, and the halves in USD/hour per GPU after its
+    # multipliers. flex_secure_half_rate = effective_rate + floor_top_up_rate, both at that weight; the spot
+    # half is paid from the unbucketed share next to floor_top_up_rate.
+    flex_midpoint_weight: float | None = None
+    flex_secure_half_rate: float | None = None
+    flex_spot_half_rate: float | None = None
     is_new_rentals_paused: bool = False
+    is_filler_low_output: bool = False  # the backend reports a problem on a filler entry: no unrented incentive
     is_in_maintenance: bool = False  # inside a running provider maintenance window: no incentive, rented or not
     is_provider_banned: bool = False
     # the miner hotkey is in settings.SCORING_EXCLUDED_HOTKEYS (or, while unrented, in
@@ -89,6 +100,8 @@ class JobResult(BaseModel):
     has_lium_filler: bool = False  # the backend lists at least one active Lium filler container on the node
     # the node's GPU configuration's average filler USD per GPU-hour; None = no usable sample
     filler_revenue_per_gpu_hour: float | None = None
+    # the same average at the Spot sample size, read for an is_flex node only: the spot half of its pay
+    filler_revenue_per_gpu_hour_at_spot_sample: float | None = None
     # DAH-5128: what Lium's fillers earn per hour in total on the node's GPU model; the most all its
     # idle spot nodes are paid together. None = no usable sample
     filler_revenue_usd_per_hour: float | None = None
@@ -110,6 +123,10 @@ class JobResult(BaseModel):
     host_runtime_fault: bool = False
     # ContextState.rented_pod_faults: {pod_id: [host-side fault codes]} for the rented pods this cycle judged
     rented_pod_faults: dict[str, list[str]] | None = None
+    # DAH-7358: ContextState.rental_held_failures, a rented node's check failures this cycle
+    rental_held_failures: list[ValidationEvent] = Field(default_factory=list)
+    # DAH-6784: Context.idle_checks_passed of the pipeline run; None from a path that ran no checks
+    idle_checks_passed: list[str] | None = None
     # True only when this cycle opened the shell with known_hosts pinned to executor_info.ssh_host_key,
     # so the node proved it holds that key. Results for nodes the cycle never reached stay False.
     ssh_host_key_verified: bool = False
@@ -140,6 +157,9 @@ class JobResult(BaseModel):
     # DAH-4658: the node's last scored result, standing in for a scrape the renter's GPU reset hid the cards
     # from; scored like the cycle it came from, never published
     carried_for_renter_gpu_reset: bool = Field(default=False, exclude=True)
+    # DAH-7118: the node's last pass, credited for a cycle the rental-change rule withholds
+    # (carry_rental_change_passes); never published, never kept as a pass, does not keep the miner active alone
+    carried_for_rental_change: bool = Field(default=False, exclude=True)
     # DAH-5718: the validator's own SSH session died in the port check; no verdict this cycle (withheld at cycle end),
     # only the findings of the checks that finished are published
     session_lost_in_port_check: bool = Field(default=False, exclude=True)
@@ -307,6 +327,12 @@ class JobResult(BaseModel):
                 inputs["floor_top_up_rate"] = self.floor_top_up_rate
                 if self.spot_pay_candidate:
                     inputs["spot_pay"] = True
+            if self.flex_midpoint_weight is not None:
+                # effective_rate = flex_midpoint_weight * hourly_rate * unrented_cap_multiplier * the multipliers;
+                # the unbucketed term pays floor_top_up_rate + flex_spot_half_rate
+                inputs["flex_midpoint_weight"] = self.flex_midpoint_weight
+                inputs["flex_secure_half_rate"] = self.flex_secure_half_rate
+                inputs["flex_spot_half_rate"] = self.flex_spot_half_rate
             return inputs
         return {
             "score": self.score,

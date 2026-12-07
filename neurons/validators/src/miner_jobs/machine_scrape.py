@@ -2295,12 +2295,17 @@ def get_egress_probe_network():
         if any(name.startswith("/pod_") for name in container.get("Names") or []):
             info = docker_api_get(f"/containers/{container['Id']}/json")
             mode = info["HostConfig"]["NetworkMode"]
+            networks = (info.get("NetworkSettings") or {}).get("Networks") or {}
+            # a pod is bound to its own bridge by ID (DAH-6737): never probe on a tenant's bridge, the template instead
+            if any(name.startswith(f"{EGRESS_RENTAL_NETWORK}-") for name in networks):
+                return EGRESS_RENTAL_NETWORK
             if mode in ("default", "bridge"):
                 # a legacy pod moved onto another network at start keeps mode "default"
-                return next(iter((info.get("NetworkSettings") or {}).get("Networks") or {}), "bridge")
-            if not mode or mode == "none" or mode.startswith("container:"):
+                mode = next(iter((info.get("NetworkSettings") or {}).get("Networks") or {}), "bridge")
+            elif not mode or mode == "none" or mode.startswith("container:"):
                 raise ValueError(f"pod network mode {mode!r}")
-            return mode
+            # a pod's own bridge is that tenant's alone (DAH-6737); the template has the same egress path
+            return EGRESS_RENTAL_NETWORK if mode.startswith(f"{EGRESS_RENTAL_NETWORK}-") else mode
     return EGRESS_RENTAL_NETWORK
 
 
@@ -3037,6 +3042,23 @@ def get_disk_health() -> DiskHealthObservation:
     return DiskHealthObservation(docker_root_dir, read_only_mounts, write_probe, write_probe_error)
 
 
+# Cards whose GPU has no memory of its own and uses the host RAM (DGX Spark): NVML answers Not Supported
+# for their memory, and for their power cap.
+UNIFIED_MEMORY_GPU_NAMES = ("NVIDIA GB10",)
+
+
+def read_gpu_memory_mb(handle, name):
+    """(total, used) MB of one card. On a unified-memory card the total is the host RAM's and its own
+    use cannot be told apart from the host's, so it is None."""
+    try:
+        memory_info = nvmlDeviceGetMemoryInfo(handle)
+    except NVMLError as exc:
+        if name not in UNIFIED_MEMORY_GPU_NAMES or exc.value != NVML_ERROR_NOT_SUPPORTED:
+            raise
+        return psutil.virtual_memory().total // (1024 ** 2), None
+    return memory_info.c_nvmlMemory_t_total / (1024 ** 2), memory_info.c_nvmlMemory_t_used / (1024 ** 2)
+
+
 def read_gpu_details(device_count, gpu_process_ids):
     """The detail rows of every card NVML can read, and the first per-card error (repr) or None."""
     gpu_details = []
@@ -3050,20 +3072,25 @@ def read_gpu_details(device_count, gpu_process_ids):
 
             # Get GPU utilization rates
             utilization = nvmlDeviceGetUtilizationRates(handle)
-            memory_info = nvmlDeviceGetMemoryInfo(handle)
+            name = nvmlDeviceGetName(handle)
+            memory_total_mb, memory_used_mb = read_gpu_memory_mb(handle, name)
 
             gpu_details.append(
                 {
-                    "gpu.name": nvmlDeviceGetName(handle),
+                    "gpu.name": name,
                     "gpu.uuid": nvmlDeviceGetUUID(handle),
-                    "gpu.capacity": memory_info.c_nvmlMemory_t_total / (1024 ** 2),  # in MB
+                    "gpu.capacity": memory_total_mb,  # in MB
                     # Not interchangeable with gpu.memory_utilization below: that one is NVML's
                     # memory-BUS duty cycle, which drops to 0 on a loaded-but-idle GPU.
                     # Reads a few hundred MB above `nvidia-smi memory.used` because NVML v1 counts the
                     # driver-reserved block (measured: 386 MB on an A4000, 728 MB on a B200).
-                    "gpu.memory_used_mb": memory_info.c_nvmlMemory_t_used / (1024 ** 2),  # in MB
+                    "gpu.memory_used_mb": memory_used_mb,  # in MB
                     "gpu.cuda": f"{major}.{minor}",
-                    "gpu.power_limit": nvmlDeviceGetPowerManagementLimit(handle) / 1000,
+                    "gpu.power_limit": (
+                        safeNvmlValue(lambda: nvmlDeviceGetPowerManagementLimit(handle) / 1000)
+                        if name in UNIFIED_MEMORY_GPU_NAMES
+                        else nvmlDeviceGetPowerManagementLimit(handle) / 1000
+                    ),
                     "gpu.power_default_limit": safeNvmlValue(
                         lambda: nvmlDeviceGetPowerManagementDefaultLimit(handle) / 1000
                     ),
@@ -3078,7 +3105,12 @@ def read_gpu_details(device_count, gpu_process_ids):
                         lambda: nvmlDeviceGetPowerManagementLimitConstraints(handle)[1] / 1000
                     ),
                     "gpu.graphics_speed": nvmlDeviceGetClockInfo(handle, NVML_CLOCK_GRAPHICS),
-                    "gpu.memory_speed": nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM),
+                    # DGX Spark (GB10) reports its memory clock as N/A: None instead of dropping the card's row
+                    "gpu.memory_speed": (
+                        safeNvmlValue(lambda: nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM))
+                        if name in UNIFIED_MEMORY_GPU_NAMES
+                        else nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM)
+                    ),
                     "gpu.pcie": nvmlDeviceGetCurrPcieLinkWidth(handle),
                     "gpu.speed_pcie": nvmlDeviceGetPcieSpeed(handle),
                     "gpu.utilization": utilization.c_nvmlUtilization_t_gpu,

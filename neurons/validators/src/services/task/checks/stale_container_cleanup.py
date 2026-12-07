@@ -16,7 +16,7 @@ from protocol.vc_protocol.compute_requests import (
     PodRentalActiveResponse,
 )
 from protocol.vc_protocol.validator_requests import ContainerState, PodContainerState
-from services.container_cleanup import rented_list_unknown_reason
+from services.container_cleanup import SnapshotSSH, rented_list_unknown_reason
 from services.redis_service import CLEANUP_SEEN_EXECUTORS_SET
 
 from ...const import (
@@ -155,6 +155,7 @@ class StaleContainerCleanupCheck:
         first_sight = await self._first_sight(ctx)
         rented_list_unknown = rented_list_unknown_reason(ctx.state.rented_data)
         lookups = {"made": 0, "skipped": 0}
+        pod_records: dict[str, PodRentalActiveResponse | None] = {}
         gpu_container_names = {process.get("container_name") for process in ctx.state.gpu_processes}
 
         def budget_left() -> bool:
@@ -165,10 +166,36 @@ class StaleContainerCleanupCheck:
                 lookups["skipped"] += 1  # unconfirmed: not removed, its GPU processes still count
                 return False
             lookups["made"] += 1
-            ended = await _lium_workload_ended_here(ctx, name)
+            ended = await _lium_workload_ended_here(ctx, name, pod_records)
             if ended:
                 confirmed.add(name)
             return ended
+
+        async def lium_pod_inactive(name: str) -> bool:
+            # a rental that ended here claims the GPU exemption as lium_workload_ended does; a balance stop whose
+            # rental is not yet closed claims none, its processes still count
+            if not budget_left():
+                lookups["skipped"] += 1
+                return False
+            lookups["made"] += 1
+            inactive = await _lium_pod_inactive_here(ctx, name, pod_records)
+            record = pod_records.get(name)
+            if (
+                inactive
+                and LEGACY_LIUM_CONTAINER_NAME.fullmatch(name) is not None
+                and (record.rental_closed_at is not None or record.cleanup_allowed)
+            ):
+                confirmed.add(name)
+            return inactive
+
+        def lium_pod_elsewhere(name: str) -> bool:
+            # the record the confirmation above just read: no second lookup
+            record = pod_records.get(name)
+            return (
+                record is not None
+                and record.executor_id is not None
+                and record.executor_id != str(ctx.executor.uuid)
+            )
 
         def reserve_removal(name: str) -> bool:
             # a removal with no GPU process needs no exemption lookup; one with a process is removed
@@ -181,6 +208,8 @@ class StaleContainerCleanupCheck:
             reserved.add(name)
             return True
 
+        # DAH-7109: the always-run reads below are answered from this one SSH call until a command changes the host
+        ssh_client = await SnapshotSSH.take(ctx.ssh)
         if first_sight:
             removed_count, removed_names, unremovable_names = 0, [], []
         else:
@@ -189,11 +218,13 @@ class StaleContainerCleanupCheck:
                 removed_names,
                 unremovable_names,
             ) = await ctx.services.container_cleanup.cleanup(
-                ssh_client=ctx.ssh,
+                ssh_client=ssh_client,
                 rented_data=ctx.state.rented_data,
                 executor_uuid=ctx.executor.uuid,
                 on_before_remove=queue.add,
                 lium_workload_ended=lium_workload_ended,
+                lium_pod_inactive=lium_pod_inactive,
+                lium_pod_elsewhere=lium_pod_elsewhere,
                 reserve_removal=reserve_removal,
                 on_removed=removed.append,
             )
@@ -213,14 +244,14 @@ class StaleContainerCleanupCheck:
             # stamped first: a sweep cut by the step's budget must not run again next cycle ahead of the reclaim
             self._last_sweep_at[ctx.executor.uuid] = now
             swept_download_temporaries = await ctx.services.container_cleanup.sweep_abandoned_download_temporaries(
-                ssh_client=ctx.ssh,
+                ssh_client=ssh_client,
                 executor_uuid=ctx.executor.uuid,
             )
             # A volume_<uuid> whose container is gone and whose pod or filler run is over is never read
             # again; same hourly throttle, since each candidate costs backend lookups. Before the
             # reclaim below, which measures free disk itself: the renter's leftovers go first.
             removed_orphan_volumes = await ctx.services.container_cleanup.remove_orphan_rental_volumes(
-                ssh_client=ctx.ssh,
+                ssh_client=ssh_client,
                 rented_data=ctx.state.rented_data,
                 executor_uuid=ctx.executor.uuid,
                 is_orphan=lambda volume_id, age: _is_orphan_volume(ctx, volume_id, age),
@@ -232,7 +263,7 @@ class StaleContainerCleanupCheck:
         # ~37 GB forever), so a node that has fallen under the rental listing floor is rescued from
         # here, where the decision is made on real free space and outside any launch.
         reclaimed_cache_volumes = await ctx.services.container_cleanup.reclaim_dphn_cache_when_disk_is_tight(
-            ssh_client=ctx.ssh,
+            ssh_client=ssh_client,
             executor_uuid=ctx.executor.uuid,
         )
 
@@ -325,9 +356,12 @@ async def _confirm_ended_workloads_of_reserved_removals(
             )
 
 
-async def _lium_workload_ended_here(ctx: Context, container_name: str) -> bool:
+async def _lium_workload_ended_here(
+    ctx: Context, container_name: str, pod_records: dict[str, PodRentalActiveResponse | None] | None = None
+) -> bool:
     """DAH-5117: the backend's record shows a pre-label pod_/filler_<uuid> was this node's Lium
-    workload and has ended: a rental with a close time, or a filler run in a terminal state.
+    workload and has ended: a rental with a close time or a delete the backend can no longer cancel
+    (DAH-7635), or a filler run in a terminal state.
     Only the canonical lowercase dashed name counts, labelled or not: the backend resolves an
     uppercase or dashless spelling to the same record, so each spelling would claim its own GPU
     exemption for one historical run (review 4392604823)."""
@@ -344,9 +378,31 @@ async def _lium_workload_ended_here(ctx: Context, container_name: str) -> bool:
         )
     else:
         record = await ctx.services.backend.get_pod_rental_active(record_id)
-        ended = record is not None and not record.active and record.rental_closed_at is not None
+        if pod_records is not None:
+            pod_records[container_name] = record
+        ended = (
+            record is not None
+            and not record.active
+            and (record.rental_closed_at is not None or record.cleanup_allowed)
+        )
     # a record with no owner never matches: it cannot prove the workload ran on this node
     return ended and record.executor_id is not None and record.executor_id == str(ctx.executor.uuid)
+
+
+async def _lium_pod_inactive_here(
+    ctx: Context, container_name: str, pod_records: dict[str, PodRentalActiveResponse | None] | None = None
+) -> bool:
+    """The backend no longer counts this node's pod_<uuid> rental live: a balance stop in flight (DELETING) or a
+    closed rental. A stopped pod whose rental is still open reads active, so it keeps its container."""
+    record = await ctx.services.backend.get_pod_rental_active(unparked_name(container_name).partition("_")[2])
+    if pod_records is not None:
+        pod_records[container_name] = record
+    return (
+        record is not None
+        and not record.active
+        and record.executor_id is not None
+        and record.executor_id == str(ctx.executor.uuid)
+    )
 
 
 async def _is_orphan_volume(ctx: Context, volume_id: str, age: timedelta) -> bool:

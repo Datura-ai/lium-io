@@ -23,6 +23,7 @@ from payload_models.payloads import (
 )
 
 from core.config import settings
+from core.nvidia_driver import driver_below_minimum, parse_driver_version
 from core.utils import _m, get_extra_info
 from services.container_cleanup import retained_volume_pod_ids
 from services.nvidia_devices import PROC_GPU_INFO_CMD, _parse_uuid_minor_csv
@@ -32,7 +33,8 @@ from services.redis_service import (
 )
 
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
-from ...node_host import open_public_connection, public_host_sock
+from ...node_host import node_ssh_connect, open_public_connection
+from ..availability import failed_check_event
 from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, OutboundInternetMessages
 from ..messages import RentalProbeMessages as Msg
 from ..messages import render_message
@@ -98,7 +100,8 @@ _REMEDIATION_BY_STEP: dict[str, str] = {
     STEP_GPU_COUNT: (
         "The renter container started and SSH worked, but it could not use the {expected} GPU(s) this "
         "node advertises: `nvidia-smi -L` inside it must list them all, each one's /dev/nvidiaN device "
-        "node must be present and CUDA must see them all. Check the NVIDIA container runtime and "
+        "node must be present and each must work under CUDA as the listed model (its UUID, name and memory, "
+        "a write and a kernel on it). Check the NVIDIA container runtime and "
         "`docker run --gpus all <image> sh -c 'nvidia-smi -L; ls /dev/nvidia*'` by hand."
     ),
     STEP_EGRESS: NO_OUTBOUND_INTERNET_REMEDIATION,
@@ -110,22 +113,28 @@ _SSHD_BANNER_TIMEOUT_SECONDS = 5
 _SSH_LOGIN_TIMEOUT_SECONDS = 30
 # waits between login attempts; the last value repeats until the deadline
 _SSH_LOGIN_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 8.0)
-# the whole GPU check in the container (two nvidia-smi calls, the device nodes, the CUDA device count), not one call
-_GPU_CHECK_TIMEOUT_SECONDS = 60
+# the whole GPU check in the container (two nvidia-smi calls, the device nodes, a context and a write on
+# every CUDA device, then PyTorch's import and a kernel on every device), not one call
+_GPU_CHECK_TIMEOUT_SECONDS = 120
 # NVML lists every card the driver knows, so `nvidia-smi -L` can name a card whose /dev/nvidiaN was never
 # handed to the container; the renter gets only the cards it can open. The same session also prints the
-# container's GPU device nodes, the kernel minors of its listed cards and the CUDA device count.
+# container's GPU device nodes, the kernel minors of its listed cards and what CUDA can do on each device.
 _DEVICE_NODES_MARK = "--gpu-device-nodes--"
 _GPU_MINORS_MARK = "--gpu-minors--"
 _MIG_MODE_MARK = "--gpu-mig-mode--"
-_CUDA_COUNT_MARK = "--cuda-device-count--"
+_CUDA_DEVICES_MARK = "--cuda-devices--"
 # each GPU device node with its device number (hex major:minor): a card is counted by the number it opens,
 # not by the node's name
 _DEVICE_NODES_CMD = 'for f in /dev/nvidia[0-9]*; do [ -c "$f" ] && stat -Lc "%n %t:%T" "$f"; done 2>/dev/null; true'
 _NVIDIA_MAJOR = 195
 _NO_LIBCUDA = "libcuda.so.1 not found"
-# prints the count, or `error <why>` when libcuda.so.1 cannot be loaded or the driver refuses
-_CUDA_COUNT_PY = (
+# A device count proves nothing about the devices: every CUDA device must report its UUID, name and memory,
+# take a context and a 64 MiB write that reads back, and, where the image has PyTorch (what renters run),
+# run a kernel there too. Prints `error <why>` when libcuda.so.1 cannot be loaded or the driver refuses,
+# else `<source>\tcount\t<n>` and one `<source>\t<i>\tok\t<uuid>\t<MiB>\t<name>`,
+# `<source>\t<i>\tbusy\t<uuid>\t<MiB>\t<name>` (identity read, but no memory free for the work) or
+# `<source>\t<i>\terror\t<what>` line per device, source `cuda` (driver API) or `torch`.
+_CUDA_DEVICES_PY = (
     "import ctypes\n"
     "try:\n"
     "    cuda = ctypes.CDLL('libcuda.so.1')\n"
@@ -134,14 +143,88 @@ _CUDA_COUNT_PY = (
     "    raise SystemExit(0)\n"
     "n = ctypes.c_int(0)\n"
     "rc = cuda.cuInit(0) or cuda.cuDeviceGetCount(ctypes.byref(n))\n"
-    "print(n.value if rc == 0 else f'error {rc}')\n"
+    "if rc:\n"
+    "    print(f'error {rc}')\n"
+    "    raise SystemExit(0)\n"
+    "print(f'cuda\\tcount\\t{n.value}', flush=True)\n"
+    "class Fail(Exception):\n"
+    "    rc = 0\n"
+    "def call(fn, *args):\n"
+    "    rc = getattr(cuda, fn)(*args)\n"
+    "    if rc:\n"
+    "        exc = Fail(f'{fn} {rc}')\n"
+    "        exc.rc = rc\n"
+    "        raise exc\n"
+    "def uuid_text(raw):\n"
+    "    h = bytes(raw).hex()\n"
+    "    return f'GPU-{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}'\n"
+    "SIZE = 1 << 26\n"
+    "for i in range(n.value):\n"
+    "    ctx = ctypes.c_void_p(0)\n"
+    "    ident = None\n"
+    "    try:\n"
+    "        dev = ctypes.c_int(0)\n"
+    "        call('cuDeviceGet', ctypes.byref(dev), i)\n"
+    "        name = ctypes.create_string_buffer(256)\n"
+    "        call('cuDeviceGetName', name, 256, dev)\n"
+    "        mem = ctypes.c_size_t(0)\n"
+    "        call('cuDeviceTotalMem_v2', ctypes.byref(mem), dev)\n"
+    "        uid = (ctypes.c_ubyte * 16)()\n"
+    "        call('cuDeviceGetUuid', uid, dev)\n"
+    "        ident = (uuid_text(uid), str(mem.value >> 20), name.value.decode(errors='replace').strip())\n"
+    "        call('cuCtxCreate_v2', ctypes.byref(ctx), 0, dev)\n"
+    "        ptr = ctypes.c_uint64(0)\n"
+    "        call('cuMemAlloc_v2', ctypes.byref(ptr), ctypes.c_size_t(SIZE))\n"
+    "        pattern = 0x5A5A5A00 + i\n"
+    "        call('cuMemsetD32_v2', ptr, ctypes.c_uint(pattern), ctypes.c_size_t(SIZE // 4))\n"
+    "        back = (ctypes.c_uint32 * 1024)()\n"
+    "        call('cuMemcpyDtoH_v2', back, ctypes.c_uint64(ptr.value + SIZE - 4096), ctypes.c_size_t(4096))\n"
+    "        call('cuCtxSynchronize')\n"
+    "        if any(v != pattern for v in back):\n"
+    "            raise Fail('device memory did not read back what was written')\n"
+    "        print('\\t'.join(('cuda', str(i), 'ok') + ident), flush=True)\n"
+    "    except Fail as exc:\n"
+    # CUDA_ERROR_OUT_OF_MEMORY on the context or the write: the device is who it says, its memory is taken
+    "        if exc.rc == 2 and ident:\n"
+    "            print('\\t'.join(('cuda', str(i), 'busy') + ident), flush=True)\n"
+    "        else:\n"
+    "            print(f'cuda\\t{i}\\terror\\t{exc}', flush=True)\n"
+    "    finally:\n"
+    "        if ctx.value:\n"
+    "            cuda.cuCtxDestroy_v2(ctx)\n"
+    "try:\n"
+    "    import torch\n"
+    "except Exception:\n"
+    "    raise SystemExit(0)\n"
+    # a CPU build, or one too old to report a device's UUID, is no reading
+    "if not getattr(torch.version, 'cuda', None) or not hasattr(torch._C._CudaDeviceProperties, 'uuid'):\n"
+    "    raise SystemExit(0)\n"
+    "k = torch.cuda.device_count()\n"
+    "print(f'torch\\tcount\\t{k}', flush=True)\n"
+    "for i in range(k):\n"
+    "    ident = None\n"
+    "    try:\n"
+    "        p = torch.cuda.get_device_properties(i)\n"
+    "        raw = getattr(p.uuid, 'bytes', None)\n"
+    "        u = uuid_text(raw) if raw else str(p.uuid)\n"
+    "        u = u if u.startswith('GPU-') else f'GPU-{u}'\n"
+    "        ident = (u, str(p.total_memory >> 20), p.name.strip())\n"
+    "        x = torch.arange(1 << 20, device=f'cuda:{i}', dtype=torch.int64)\n"
+    "        if int((x * 2).sum().item()) != (1 << 20) * ((1 << 20) - 1):\n"
+    "            raise RuntimeError('a kernel returned a wrong result')\n"
+    "        print('\\t'.join(('torch', str(i), 'ok') + ident), flush=True)\n"
+    "    except Exception as exc:\n"
+    "        if ident and 'out of memory' in str(exc).lower():\n"
+    "            print('\\t'.join(('torch', str(i), 'busy') + ident), flush=True)\n"
+    "            continue\n"
+    "        print(f'torch\\t{i}\\terror\\t{type(exc).__name__}: {str(exc)[:60]}'.replace('\\n', ' '), flush=True)\n"
 )
 GPU_LIST_COMMAND = (
     f"nvidia-smi -L; rc=$?; echo {_DEVICE_NODES_MARK}; {_DEVICE_NODES_CMD}; "
     f"echo {_GPU_MINORS_MARK}; {PROC_GPU_INFO_CMD}; "
     f"echo {_MIG_MODE_MARK}; nvidia-smi --query-gpu=mig.mode.current --format=csv,noheader 2>/dev/null; "
-    # counted with the image's CUDA_VISIBLE_DEVICES unset: an image default narrows nothing a renter can't undo
-    f"echo {_CUDA_COUNT_MARK}; env -u CUDA_VISIBLE_DEVICES python3 -c {shlex.quote(_CUDA_COUNT_PY)} 2>/dev/null; exit $rc"
+    # run with the image's CUDA_VISIBLE_DEVICES unset: an image default narrows nothing a renter can't undo
+    f"echo {_CUDA_DEVICES_MARK}; env -u CUDA_VISIBLE_DEVICES python3 -c {shlex.quote(_CUDA_DEVICES_PY)} 2>/dev/null; exit $rc"
 )
 # getent's resolver timeouts plus the script's 10 s fetch
 _EGRESS_TIMEOUT_SECONDS = 45
@@ -179,6 +262,7 @@ _WIPE_TEARDOWN_EXTRA_SECONDS = 120
 _SHELL_COMMAND_TIMEOUT_SECONDS = 60
 # every string copied out of the host into the event is bounded (PR_PROCESS §5)
 _TAIL_CHARS = 600
+_OUTPUT_SEP = " | output: "
 _REDIS_LAST_OK_PREFIX = RENTAL_PROBE_OK_PREFIX
 # the failed step of the last probe, standing until a probe passes (review: a skipped or inconclusive
 # next cycle must not relist the node without a clean probe). It has no lifetime: a broken node relisted
@@ -187,6 +271,11 @@ _REDIS_FAILED_PREFIX = RENTAL_PROBE_FAILED_PREFIX
 # the OK stamp expires: a deregistered executor's stamp ages out, and an expired stamp only makes the
 # probe run again on the next idle cycle
 _REDIS_STAMP_TTL_SECONDS = 30 * 24 * 3600
+# when a claimed card the all-cards work-proof refused last dropped the pass; lives one probe interval
+_REDIS_CARD_REFUSAL_REVOKED_PREFIX = "rental_probe_card_refusal_revoked"
+# that a probe has ever passed on the node (DAH-7044): kept apart from the interval stamp, which expires
+# while a node stays rented and is cleared to re-run the probe; no lifetime, like the standing failure
+_REDIS_PROVEN_PREFIX = "rental_probe_proven"
 # A node whose probe has not passed for this many probe intervals and is skipped for a state of its own
 # Docker is logged as RENTAL_PROBE_LONG_UNPROBED.
 _LONG_UNPROBED_INTERVALS = 4
@@ -270,7 +359,12 @@ class RentalProbeCheck:
     renter holds it, and re-reads the node's idleness from the backend and this validator's pending-pod
     marks under the lock, not from the cycle-start snapshot; the lock is released as soon as the
     create returns. Anything the probe cannot read (backend, Redis) makes it skip or reach no verdict;
-    it never penalises on missing data alone.
+    it never penalises on missing data alone. A node with no passed probe on record is the exception:
+    a cycle without a verdict hides it (RENTAL_PROBE_NOT_YET_PROVEN, score 0, nothing cleared), so a node
+    is first listed by a probe that passed, never by a skip. A record that cannot be read scores nothing
+    and leaves the listing as stored (RENTAL_PROBE_PROOF_UNREADABLE), as does a probe the validator cannot
+    run for a reason on its own side (RENTAL_PROBE_NOT_RUN_ON_VALIDATOR: no default renter image for the
+    GPU and driver, no input, no create lock, the node's image list unreadable, too little cycle time left).
 
     An idle node running a Lium filler is probed too, beside the filler rather than in its place:
     create_container is told `beside_fillers`, so it
@@ -327,6 +421,7 @@ class RentalProbeCheck:
                 steps=[],
                 what={"create_deadline_seconds": int(create_deadline)},
                 standing=standing,
+                validator_side=True,
             )
         try:
             outcome = await _probe(
@@ -356,13 +451,20 @@ class RentalProbeCheck:
 
         if outcome.failed_step is None:
             try:
-                await _stamp_last_ok(ctx)
+                # run() drops this pass when VerifyX or the all-cards proof skipped the cycle; a stamp then would hold
+                # the next full probe back a whole interval, so only a pass the cycle keeps is stamped
+                # the proof is the pass itself: written either way, so a deferral does not repeat on the next cycle
+                await _stamp_proven(ctx)
+                if not _cycle_skipped_a_work_proof(ctx):
+                    await _stamp_last_ok(ctx)
                 await _clear_failure(ctx)
             finally:
                 _teardown_after_verdict(ctx, outcome)
             return CheckResult(
                 passed=True,
                 event=render_message(Msg.PROBE_OK, ctx=ctx, check_id=self.check_id, what=what),
+                # DAH-6784: the probe ran this cycle and its rental succeeded: the full check
+                updates={"idle_check_passed": True},
             )
 
         # A renter may have taken the node while the probe ran: their create sweeps our container
@@ -402,41 +504,74 @@ class RentalProbeCheck:
         """May the probe run on this node now? The gate, or the verdict-less result that stops the cycle.
 
         In order: the standing failure, the cycle's skip reasons (rented, the port check deferred for
-        disk pressure, interval), the validator's inputs, the default renter image and its presence on the node, the
+        disk pressure, interval), the validator's inputs, the node's driver against the network minimum (the node's
+        side, before the image lookup), the default renter image and its presence on the node, the
         per-executor create lock, and the node's idleness re-read under that lock. A gate is returned
         with the lock held; every refusal after the lock was taken releases it first.
         """
         # the last probe's failed step, standing until a probe passes; None when there is none or
-        # Redis could not be read (then this cycle behaves as if there were none, and logs why)
-        standing = await _standing_failure(ctx)
+        # Redis could not be read (then this cycle behaves as if there were none, and logs why). A node
+        # no probe has passed on yet stands the same way: it is first listed by a pass, not by a skip;
+        # so does one whose pass record cannot be read (an unknown record is not a pass).
+        standing = await _standing_failure(ctx) or await _unproven_standing(ctx)
+        # a revoked pass with no image listed to re-prove it is not held (_held_unproven): clear it before any skip
+        # below can carry it, so a port deferral or a short cycle does not hide the node either (review of lio#2515)
+        unheld_revocation = standing is _PASS_REVOKED and not await _held_unproven(ctx)
+        if unheld_revocation:
+            standing = None
 
         skip_reason, skip_what = await _skip_reason(ctx, standing)
         if skip_reason == "rented":
             return self._skipped(ctx, skip_reason, skip_what)
+        if skip_reason == _NETWORK_UNUSABLE and (standing is _NEVER_PASSED or standing is _PROOF_UNREADABLE):
+            # RentalNetworkCheck already hides the node; no probe failed, so its score stays as it was
+            return self._skipped(ctx, skip_reason, skip_what)
         if skip_reason:
-            return self._skipped(ctx, skip_reason, skip_what, standing=standing)
+            # the cycle's time is the validator's to budget (earlier checks leave room for an unproven node's probe,
+            # has_standing_failure): a shortage says nothing about the node, so its stored listing stays
+            return self._skipped(
+                ctx, skip_reason, skip_what, standing=standing, validator_side=skip_reason == _TOO_LITTLE_TIME
+            )
 
         missing = _missing_inputs(ctx)
         if missing:
             return self._inconclusive(
-                ctx, f"validator has no {missing} for this executor", steps=[], standing=standing
+                ctx, f"validator has no {missing} for this executor", steps=[], standing=standing, validator_side=True
             )
 
-        image_ref = await _default_renter_image(ctx)
+        driver = _node_driver(ctx)
+        if minimum := driver_below_minimum(driver):
+            # the node's own driver, the provider's to upgrade: no default renter image runs below the minimum, and
+            # the image lookup's empty answer would read as the validator's side ("nothing to do on the node")
+            return self._skipped(
+                ctx, f"NVIDIA driver {driver} is below the network minimum {minimum}", standing=standing
+            )
+
+        lookup = await _default_renter_image(ctx)
+        image_ref = lookup.image_ref
         if image_ref is None:
+            if unheld_revocation and lookup.none_listed:
+                # no probe exists for this GPU and driver, so none can ever re-prove a revoked pass: holding the node
+                # would hide it for good with nothing the provider can do (review of lio#2515). It is judged on the
+                # rest of the cycle as before the revocation; the revocation stands, so the probe runs once an image
+                # is listed for it. A lookup that failed or had no GPU or driver to ask with still holds it.
+                return self._skipped(ctx, "no default renter image for this GPU and driver")
             return self._inconclusive(
-                ctx, "no default renter image for this GPU and driver", steps=[], standing=standing
+                ctx, "no default renter image for this GPU and driver", steps=[], standing=standing, validator_side=True
             )
         image_present = await _image_present_on_host(ctx, image_ref)
         if image_present is None:
             if standing is None:
                 await _log_if_long_unprobed(ctx, "could not read the node's image list")
+            # the validator's own read got no answer (fleet-wide during our SSH outage): an unproven node keeps
+            # its stored listing rather than a node-proven hold the outage silencer leaves in place
             return self._inconclusive(
                 ctx,
                 "could not read the node's image list",
                 steps=[],
                 what={"image": image_ref},
                 standing=standing,
+                validator_side=True,
             )
         if not image_present:
             # a pull would put minutes of Docker Hub traffic inside the validation cycle; the
@@ -456,7 +591,7 @@ class RentalProbeCheck:
         create_lock = await _take_create_lock(ctx)
         if create_lock is None:
             return self._inconclusive(
-                ctx, "could not take the node's create lock", steps=[], standing=standing
+                ctx, "could not take the node's create lock", steps=[], standing=standing, validator_side=True
             )
         if not create_lock.held:
             # a renter's create: rented, as far as the standing failure is concerned
@@ -534,12 +669,50 @@ class RentalProbeCheck:
                     "create_step": failure.create_step,
                     "ssh_port": ssh_port,
                 },
+                # a rented node is left alone (class docstring): a rental placed after the reads above keeps
+                # its node, the backend applies this reset only while no customer pod runs there
+                "clear_verified_job_unrented_only": True,
             },
         )
 
-    def _carried(self, ctx: Context, standing: _Failure, *, no_verdict: str) -> CheckResult:
+    def _carried(
+        self, ctx: Context, standing: _Failure, *, no_verdict: str, validator_side: bool = False
+    ) -> CheckResult:
         """This cycle reached no verdict of its own and the last probe failed: fail the node again with
         that step (review). `no_verdict` is what this cycle would otherwise have reported."""
+        if standing is _NEVER_PASSED and validator_side:
+            # the probe could not start for a reason on the validator's side (no default renter image for the
+            # GPU and driver, no input, no create lock, the node's image list unreadable, too little cycle time):
+            # that says nothing about the node, so it is not hidden as
+            # unproven; like an unreadable record, no score and the stored listing stays (review of lio#2442)
+            event = render_message(
+                Msg.NOT_RUN_ON_VALIDATOR,
+                ctx=ctx,
+                check_id=self.check_id,
+                what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": no_verdict},
+            )
+            return CheckResult(passed=False, event=event, updates={"score": 0.0, "job_score": 0.0})
+        unproven = standing is _NEVER_PASSED or standing is _PASS_REVOKED
+        if unproven or standing is _PROOF_UNREADABLE:
+            # nothing failed, so nothing is recorded or cleared. Never passed: the reason hides the node
+            # (REASONS_THAT_HIDE_AT_ONCE) until its first pass. Unreadable: no score, and the backend keeps
+            # the node's stored listing state (REASONS_THAT_KEEP_STORED), so an unproven node is not listed
+            # by it and a proven one is not hidden by a Redis read failure.
+            event = render_message(
+                Msg.NOT_YET_PROVEN if unproven else Msg.PROOF_UNREADABLE,
+                ctx=ctx,
+                check_id=self.check_id,
+                what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": no_verdict},
+            )
+            # the hold travels with this result, not with where the run happens to end: an unproven node stays
+            # hidden whatever the run reports after it (network figures included)
+            hold = failed_check_event(False, [event]) if unproven else None
+            return CheckResult(
+                passed=False,
+                event=event,
+                updates={"score": 0.0, "job_score": 0.0},
+                extra_events=[hold] if hold else [],
+            )
         what: dict[str, Any] = {
             "executor_uuid": ctx.executor.uuid,
             "failed_step": standing.step,
@@ -557,9 +730,10 @@ class RentalProbeCheck:
         what: dict[str, Any] | None = None,
         *,
         standing: _Failure | None = None,
+        validator_side: bool = False,
     ) -> CheckResult:
         if standing is not None:
-            return self._carried(ctx, standing, no_verdict=f"skipped: {reason}")
+            return self._carried(ctx, standing, no_verdict=f"skipped: {reason}", validator_side=validator_side)
         event = render_message(
             Msg.SKIPPED,
             ctx=ctx,
@@ -576,9 +750,12 @@ class RentalProbeCheck:
         steps: list[_Step],
         what: dict[str, Any] | None = None,
         standing: _Failure | None = None,
+        validator_side: bool = False,
     ) -> CheckResult:
         if standing is not None:
-            return self._carried(ctx, standing, no_verdict=f"inconclusive: {reason}")
+            return self._carried(
+                ctx, standing, no_verdict=f"inconclusive: {reason}", validator_side=validator_side
+            )
         event = render_message(
             Msg.INCONCLUSIVE,
             ctx=ctx,
@@ -607,9 +784,15 @@ async def _skip_reason(ctx: Context, standing: _Failure | None = None) -> tuple[
         # whose sync stalls; the probe's create would wait in that same sync and fail the filler node at
         # container_start. Bounded by the port check's own deferral streak, which ends in a real check.
         return "port check deferred for disk pressure", {}
+    if not ctx.state.rental_network_usable:
+        # RentalNetworkCheck already hid the node: the create would refuse this lium-rentals network
+        return _NETWORK_UNUSABLE, {}
+    if ctx.state.recommended_image_update_pending:
+        # the node still holds the previous recommended image inside its pre-pull window: a probe of it is no verdict
+        return _UPDATE_PENDING, {}
     seconds_left = task_seconds_left(ctx)
     if seconds_left < (_MIN_TASK_SECONDS_LEFT_STANDING if standing else _MIN_TASK_SECONDS_LEFT):
-        return "too little cycle time left", {"task_seconds_left": int(seconds_left)}
+        return _TOO_LITTLE_TIME, {"task_seconds_left": int(seconds_left)}
 
     try:
         last_ok = await _last_ok_at(ctx)
@@ -634,6 +817,9 @@ def _read_failed(ctx: Context, what: str) -> None:
     )
 
 
+_TOO_LITTLE_TIME = "too little cycle time left"
+_NETWORK_UNUSABLE = "lium-rentals network not usable for a rental"
+_UPDATE_PENDING = "recommended image update pending on the node"
 _RENTED_SINCE_CYCLE_START = "rented since the cycle started"
 _RENT_IN_PROGRESS = "a rent is being created on the node"
 # the busy reasons that mean a renter has the node: a standing failure is not applied on these
@@ -685,28 +871,59 @@ def _missing_inputs(ctx: Context) -> str | None:
     return None
 
 
+def _gpu_details(ctx: Context) -> list:
+    return ctx.state.gpu_details or (ctx.state.specs or {}).get("gpu", {}).get("details", [])
+
+
 def _gpu_uuids(ctx: Context) -> list[str]:
-    details = ctx.state.gpu_details or (ctx.state.specs or {}).get("gpu", {}).get("details", [])
-    return [d["uuid"] for d in details if isinstance(d, dict) and d.get("uuid")]
+    return [d["uuid"] for d in _gpu_details(ctx) if isinstance(d, dict) and d.get("uuid")]
 
 
 def _expected_gpu_count(ctx: Context) -> int:
     return ctx.state.gpu_count or len(_gpu_uuids(ctx))
 
 
-async def _default_renter_image(ctx: Context) -> str | None:
+@dataclass(frozen=True)
+class RenterImageLookup:
+    """The default renter image for the node's GPU and driver, and whether the backend answered that it lists none
+    (False when there was nothing to ask with or the lookup failed)."""
+
+    image_ref: str | None
+    none_listed: bool = False
+
+
+def _node_driver(ctx: Context) -> str:
+    return str((ctx.state.specs or {}).get("gpu", {}).get("driver") or "")
+
+
+async def _default_renter_image(ctx: Context) -> RenterImageLookup:
     gpu_model = ctx.state.gpu_model
-    driver_version = str((ctx.state.specs or {}).get("gpu", {}).get("driver") or "")
+    driver_version = _node_driver(ctx)
     if not gpu_model or not driver_version:
-        return None
+        return RenterImageLookup(None)
     try:
         images = await ctx.services.backend.get_default_docker_image(gpu_model, driver_version)
     except Exception:
         _read_failed(ctx, "the default renter image from the backend")
-        return None
+        return RenterImageLookup(None)
+    if images is None:
+        return RenterImageLookup(None)  # the client answers None on any error or non-200: not an answer of none
+    key = (gpu_model, driver_version)
     if not images:
-        return None
-    return images[0].image_ref
+        # the backend also answers [] on its own failure and for a driver it cannot read (review of lio#2515): it is
+        # "none listed" only for a driver we can read, answered [] since at least _EMPTY_ANSWER_CONFIRM_SECONDS
+        first_empty = _FIRST_EMPTY_ANSWER.setdefault(key, time.time())
+        confirmed = time.time() - first_empty >= _EMPTY_ANSWER_CONFIRM_SECONDS
+        return RenterImageLookup(None, none_listed=confirmed and parse_driver_version(driver_version) is not None)
+    _FIRST_EMPTY_ANSWER.pop(key, None)
+    return RenterImageLookup(images[0].image_ref)
+
+
+# (GPU model, driver) -> when the backend first answered [] for it with no image since. In-process: after a restart a
+# revoked node with no listed image is held for one more confirm window.
+_FIRST_EMPTY_ANSWER: dict[tuple[str, str], float] = {}
+# one failed read never releases a hold; still far shorter than the RENTAL_PROBE_INTERVAL_HOURS between probes
+_EMPTY_ANSWER_CONFIRM_SECONDS = 600
 
 
 async def _image_present_on_host(ctx: Context, image_ref: str) -> bool | None:
@@ -748,6 +965,13 @@ async def _log_if_long_unprobed(ctx: Context, reason: str) -> None:
     )
 
 
+def _cycle_skipped_a_work_proof(ctx: Context) -> bool:
+    """VerifyX or the all-cards proof skipped this cycle for a standing probe failure: run() never passes it"""
+    return bool(
+        ctx.state.verifyx_skipped_for_standing_probe_failure or ctx.state.allcards_skipped_for_standing_probe_failure
+    )
+
+
 async def _last_ok_at(ctx: Context) -> float | None:
     """Epoch of the last passed probe, None when there is none; raises when Redis cannot be read."""
     raw = await ctx.services.redis.get(f"{_REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}")
@@ -757,6 +981,16 @@ async def _last_ok_at(ctx: Context) -> float | None:
         return float(raw.decode() if isinstance(raw, bytes) else raw)
     except (TypeError, ValueError):
         return None
+
+
+async def _stamp_proven(ctx: Context) -> None:
+    _PROVEN_SEEN[ctx.executor.uuid] = True
+    try:
+        await ctx.services.redis.set(f"{_REDIS_PROVEN_PREFIX}:{ctx.executor.uuid}", "1")
+    except Exception:
+        logger.warning(
+            _m("Rental probe's proof could not be written", extra=get_extra_info(ctx.default_extra)), exc_info=True
+        )
 
 
 async def _stamp_last_ok(ctx: Context) -> None:
@@ -795,18 +1029,76 @@ class _Failure:
     create_step: str | None = None
 
 
+# The standing state of a node with no passed probe on record (DAH-7044): a node is first listed by a
+# probe that passed, not by cycles that reached no verdict. Never written to Redis; the first pass's
+# stamp ends it.
+_NEVER_PASSED = _Failure("never_passed")
+# The stamp could not be read: whether a pass is on record is unknown, so the node is not scored on it.
+_PROOF_UNREADABLE = _Failure("proof_unreadable")
+# The last pass proves another machine (revoke_rental_probe_pass): written over the stamp, so it reads as no pass for
+# the interval, and unlike _NEVER_PASSED it hides the node even when the validator cannot start a probe (review of
+# lio#2515). The next passed probe's stamp ends it.
+_PASS_REVOKED_VALUE = "revoked"
+_PASS_REVOKED = _Failure("pass_revoked")
+
+
+# What this process last read of each node's proof (executor uuid -> passed). When Redis cannot be read, a node
+# read as unproven stays held and one read as proven keeps its listing; only a node not read since start is unknown.
+# shortcut: in-process only, so the first cycle after a validator restart during a Redis outage is still unknown.
+_PROVEN_SEEN: dict[str, bool] = {}
+
+
+async def _proven(ctx: Context) -> bool:
+    """Has a probe ever passed on the node? Raises when Redis cannot be read."""
+    if await ctx.services.redis.get(f"{_REDIS_PROVEN_PREFIX}:{ctx.executor.uuid}") is not None:
+        return True
+    # a revocation on record outranks a pass any process remembers: another validator on this Redis (a dry run, or the
+    # old one during a deploy) would otherwise write the proof back from its _PROVEN_SEEN (review of lio#2515)
+    if await _pass_revoked(ctx):
+        return False
+    # a pass this process saw whose proof write failed, or one stamped before the proof key existed: the proof is
+    # never cleared, so either is proven, and the write is retried best-effort (a failed write proves nothing missing)
+    if _PROVEN_SEEN.get(ctx.executor.uuid) or await _last_ok_at(ctx) is not None:
+        await _stamp_proven(ctx)
+        return True
+    return False
+
+
+async def _unproven_standing(ctx: Context) -> _Failure | None:
+    try:
+        proven = await _proven(ctx)
+        revoked = not proven and await _pass_revoked(ctx)
+    except Exception:
+        _read_failed(ctx, "its rental probe proof in Redis")
+        seen = _PROVEN_SEEN.get(ctx.executor.uuid)
+        if seen is None:
+            return _PROOF_UNREADABLE
+        return None if seen else _NEVER_PASSED
+    _PROVEN_SEEN[ctx.executor.uuid] = proven
+    if proven:
+        return None
+    return _PASS_REVOKED if revoked else _NEVER_PASSED
+
+
+async def _pass_revoked(ctx: Context) -> bool:
+    """Was the last pass revoked (revoke_rental_probe_pass)? Raises when Redis cannot be read."""
+    raw = await ctx.services.redis.get(f"{_REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}")
+    return (raw.decode() if isinstance(raw, bytes) else raw) == _PASS_REVOKED_VALUE
+
+
 async def _standing_failure(ctx: Context) -> _Failure | None:
     """The last probe's failed step, kept until a probe passes.
 
     None when there is none or Redis could not be read (logged; this cycle then decides as if none
     stood, which is what today's code does)."""
+    unrecorded = _UNRECORDED_FAILURE.get(ctx.executor.uuid)
     try:
         raw = await ctx.services.redis.get(f"{_REDIS_FAILED_PREFIX}:{ctx.executor.uuid}")
     except Exception:
         _read_failed(ctx, "its standing failure in Redis")
-        return None
+        return unrecorded
     if raw is None:
-        return None
+        return unrecorded
     try:
         # keys written on 27 Oct got a day's lifetime; drop it so only a passing probe clears them
         await ctx.services.redis.persist(f"{_REDIS_FAILED_PREFIX}:{ctx.executor.uuid}")
@@ -818,11 +1110,118 @@ async def _standing_failure(ctx: Context) -> _Failure | None:
 
 
 async def has_standing_failure(ctx: Context) -> bool:
-    """Does a standing probe failure fail this cycle? Not on a node a renter has (_may_probe skips it there)."""
+    """Does a standing probe failure, or no pass on record, fail this cycle? Not on a node a renter has (_may_probe
+    skips it there). VerifyX and the all-cards proof defer on it, leaving the cycle's time to the probe."""
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return False
-    return await _standing_failure(ctx) is not None
+    return await _standing_failure(ctx) is not None or await _held_unproven(ctx)
+
+
+async def _held_unproven(ctx: Context) -> bool:
+    """No pass on record that the probe could re-prove: never passed, or revoked with an image to probe it with (a
+    revoked node whose GPU and driver have no listed image is judged without the probe, see RentalProbeCheck)."""
+    standing = await _unproven_standing(ctx)
+    if standing is _PASS_REVOKED:
+        # below the minimum driver no image is listed, but the provider can upgrade it: still held
+        if driver_below_minimum(_node_driver(ctx)):
+            return True
+        return not (await _default_renter_image(ctx)).none_listed
+    return standing is _NEVER_PASSED
+
+
+async def with_the_unproven_hold(
+    ctx: Context, checks: list, events: list, errors: list[dict] | None
+) -> list[dict] | None:
+    """A run's availability errors, with the listing hold of a node no probe has passed on when the run ended before
+    the probe (an earlier check failed): its list would otherwise be [], which lifts the hold with no pass. Unchanged
+    for any other node, a rented one, an unreadable record, a pipeline without the probe, or None (the stored
+    listing, and the hold the last run left, are kept)."""
+    if errors is None or not any(isinstance(check, RentalProbeCheck) for check in checks):
+        return errors
+    if any(event.check_id == RentalProbeCheck.check_id for event in events):
+        return errors
+    rented = rental_of_this_node(ctx)
+    if rented and rented.pods:
+        return errors
+    if not await _held_unproven(ctx):
+        return errors
+    event = render_message(
+        Msg.NOT_YET_PROVEN,
+        ctx=ctx,
+        check_id=RentalProbeCheck.check_id,
+        what={"executor_uuid": ctx.executor.uuid, "no_verdict_this_cycle": "the run ended before the probe"},
+    )
+    return [*errors, failed_check_event(False, [event]).model_dump(mode="json")]
+
+
+# Failures this process could not write to Redis (executor uuid -> failure): they stand like a recorded one until a
+# probe passes, so a cycle without a verdict cannot relist the node on its earlier pass alone.
+# shortcut: in-process only, so a validator restart before Redis takes a write forgets it.
+_UNRECORDED_FAILURE: dict[str, _Failure] = {}
+
+
+async def revoke_rental_probe_pass(ctx: Context, why: str) -> bool:
+    """The machine may no longer be the one the last probe proved: revoke that pass.
+
+    The node then stands as revoked (`_PASS_REVOKED`): it scores nothing and is hidden until a probe passes on the
+    machine it is now, which confirms every listed card as a CUDA device of its model, even on a cycle the
+    validator cannot start the probe on. The probe runs on the next idle cycle, this one too when the probe check
+    is still ahead. A rented node is left alone as before. A node with no pass on record has nothing to revoke: it
+    stays never-passed, so it is still listed only by a probe. True when the pass was dropped.
+    """
+    # A dry run shares Redis with the live validator, so it leaves the live pass alone.
+    if settings.DRY_RUN:
+        return False
+    try:
+        if not await _proven(ctx):
+            return False
+        # no TTL, like the proof: only a passed probe's stamp ends it; an expiry would
+        # hide a node no probe can reach for good
+        await ctx.services.redis.set(
+            f"{_REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}", _PASS_REVOKED_VALUE
+        )
+        # the proof outlives the stamp, so it goes too, or _proven would still read the node as passed
+        await ctx.services.redis.delete(f"{_REDIS_PROVEN_PREFIX}:{ctx.executor.uuid}")
+        _PROVEN_SEEN[ctx.executor.uuid] = False
+    except Exception:
+        logger.warning(
+            _m(f"Rental probe pass could not be dropped ({why}); the node keeps its last pass",
+               extra=get_extra_info(ctx.default_extra)),
+            exc_info=True,
+        )
+        return False
+    logger.info(_m(f"Rental probe pass dropped: {why}", extra=get_extra_info(ctx.default_extra)))
+    return True
+
+
+async def revoke_rental_probe_pass_for_card_refusal(ctx: Context, why: str) -> None:
+    """A claimed card the all-cards work-proof could not run on revokes the pass at most once per probe interval.
+
+    The same machine refuses the same card every cycle (unenforced, the run does not fail the node), and the probe
+    that answers the first refusal proves every listed card in a renter's container. Revoking again on each repeat
+    would start a probe every cycle instead of every RENTAL_PROBE_INTERVAL_HOURS (review of lio#2515), so a refusal
+    within the interval of the last revocation leaves the pass alone; the interval itself then probes again.
+    """
+    if settings.DRY_RUN:
+        return
+    key = f"{_REDIS_CARD_REFUSAL_REVOKED_PREFIX}:{ctx.executor.uuid}"
+    try:
+        if await ctx.services.redis.get(key) is not None:
+            return
+    except Exception:
+        _read_failed(ctx, "when its pass was last dropped for a refused card")
+        return
+    if not await revoke_rental_probe_pass(ctx, why):
+        return
+    try:
+        await ctx.services.redis.set(key, str(time.time()), ex=int(settings.RENTAL_PROBE_INTERVAL_HOURS * 3600))
+    except Exception:
+        logger.warning(
+            _m("Rental probe could not record when its pass was dropped for a refused card",
+               extra=get_extra_info(ctx.default_extra)),
+            exc_info=True,
+        )
 
 
 async def _stamp_failure(ctx: Context, failure: _Failure) -> None:
@@ -833,16 +1232,20 @@ async def _stamp_failure(ctx: Context, failure: _Failure) -> None:
             f"{failure.step}:{failure.create_step or ''}",
         )
     except Exception:
+        _UNRECORDED_FAILURE[ctx.executor.uuid] = failure
         logger.warning(
             _m(
-                "Rental probe failed but the failure could not be recorded; a cycle without a verdict may relist the node",
+                "Rental probe failed but the failure could not be recorded; this process holds the node until a pass",
                 extra=get_extra_info(ctx.default_extra),
             ),
             exc_info=True,
         )
+        return
+    _UNRECORDED_FAILURE.pop(ctx.executor.uuid, None)
 
 
 async def _clear_failure(ctx: Context) -> None:
+    _UNRECORDED_FAILURE.pop(ctx.executor.uuid, None)
     try:
         await ctx.services.redis.delete(f"{_REDIS_FAILED_PREFIX}:{ctx.executor.uuid}")
     except Exception:
@@ -1015,7 +1418,7 @@ async def _probe(
         login = await _step_ssh_login(ctx, outcome, private_key, ssh_port, deadline_at=deadline_at)
         if login is None:
             return outcome
-        _step_gpu_count(ctx, outcome, login)
+        _step_gpu_count(ctx, outcome, login, beside_fillers)
         if outcome.failed_step is None:
             _step_egress(ctx, outcome, login)
         if outcome.failed_step is None and outcome.inconclusive_reason is None:
@@ -1170,7 +1573,7 @@ async def _step_ssh_login(
     return login
 
 
-def _step_gpu_count(ctx: Context, outcome: _ProbeOutcome, login: _Login) -> None:
+def _step_gpu_count(ctx: Context, outcome: _ProbeOutcome, login: _Login, beside_fillers: bool = False) -> None:
     """Step 4: `nvidia-smi -L` inside the container must list the GPUs this node advertises, and the
     container must be able to open each of them (_usable_gpus)."""
     expected = _expected_gpu_count(ctx)
@@ -1181,7 +1584,7 @@ def _step_gpu_count(ctx: Context, outcome: _ProbeOutcome, login: _Login) -> None
         smi = login.result
         smi_out = (smi.stdout or "").partition(_DEVICE_NODES_MARK)[0]
         seen = _count_gpus(smi_out)
-        short = _usable_gpus(smi.stdout or "").short_of(expected)
+        short = _usable_gpus(smi.stdout or "", _gpu_details(ctx), beside_fillers).short_of(expected)
         gpu_ok = smi.exit_status == 0 and seen == expected and short is None
         if gpu_ok:
             detail = None
@@ -1189,14 +1592,13 @@ def _step_gpu_count(ctx: Context, outcome: _ProbeOutcome, login: _Login) -> None
             summary = (
                 f"expected {expected} GPU(s), nvidia-smi -L listed {seen} (exit {smi.exit_status})"
                 + (f", {short}" if short else "")
-                + " | output: "
-            )
-            # the record keeps the last _TAIL_CHARS of a detail: the output gets only the room the summary
-            # leaves, so the usable count is never cut off
-            room = max(_TAIL_CHARS - len(summary), 0)
+            )[: _TAIL_CHARS - len(_OUTPUT_SEP)] + _OUTPUT_SEP
+            # the record keeps the last _TAIL_CHARS of a detail: the summary is cut at its end and the output
+            # gets only the room it leaves, so the usable count at its start is never cut off
+            room = _TAIL_CHARS - len(summary)
             detail = summary + ((smi.stderr or smi_out or "")[-room:] if room else "")
         else:
-            detail = f"expected {expected} GPU(s), nvidia-smi -L listed {seen} but {short}"
+            detail = f"expected {expected} GPU(s), nvidia-smi -L listed {seen} but {short}"[:_TAIL_CHARS]
     outcome.steps.append(_Step(STEP_GPU_COUNT, login.command_seconds, gpu_ok, detail))
     if not gpu_ok:
         outcome.failed_step = STEP_GPU_COUNT
@@ -1538,10 +1940,9 @@ async def _login_and_list_gpus(
     while True:
         login.login_attempts += 1
         try:
-            conn = await asyncssh.connect(
+            conn = await node_ssh_connect(
                 host=host,
                 port=port,
-                **await public_host_sock(host, port, _SSH_LOGIN_TIMEOUT_SECONDS),
                 username="root",
                 client_keys=[pkey],
                 known_hosts=None,
@@ -1618,13 +2019,15 @@ def _count_gpus(nvidia_smi_output: str) -> int:
 @dataclass(frozen=True)
 class _UsableGpus:
     """What a process in the renter container can open: the GPU device nodes it was given (only those of
-    its listed cards when the kernel's minors are readable) and the CUDA device count (None: no reading)."""
+    its listed cards when the kernel's minors are readable) and how many listed GPUs CUDA confirmed as
+    working devices of the listed model (None: no reading), with why the others were not."""
 
     device_nodes: int
-    cuda_count: int | None
+    cuda_confirmed: int | None
     cuda_error: str | None
     unknown_uuids: int = 0
     cut_short: bool = False
+    cuda_problems: tuple[str, ...] = ()
 
     def short_of(self, expected: int) -> str | None:
         """Every shortfall found, after the count of listed GPUs the container can use."""
@@ -1643,24 +2046,107 @@ class _UsableGpus:
             )
         if self.cuda_error is not None:
             reasons.append(f"CUDA failed to start ({self.cuda_error})")
-        elif self.cuda_count is not None and self.cuda_count < expected:
-            reasons.append(f"CUDA sees {self.cuda_count} device(s)")
+        elif self.cuda_confirmed is not None and self.cuda_confirmed < expected:
+            shown = self.cuda_problems[:_SHOWN_CUDA_PROBLEMS]
+            more = len(self.cuda_problems) - len(shown)
+            reasons.append(
+                f"CUDA confirmed {self.cuda_confirmed} as working devices of the listed model ("
+                + "; ".join(shown)
+                + (f"; {more} more" if more > 0 else "")
+                + ")"
+            )
         if not reasons:
             return None
         # cut short: the device node and CUDA readings are incomplete, so no card is confirmed
-        cuda = expected if self.cuda_count is None else self.cuda_count
+        cuda = expected if self.cuda_confirmed is None else self.cuda_confirmed
         unread = self.cut_short or self.cuda_error is not None
         usable = 0 if unread else min(self.device_nodes, cuda, expected)
         return f"{usable} of {expected} GPU(s) confirmed usable: {'; '.join(reasons)}"
 
 
-def _usable_gpus(output: str) -> _UsableGpus:
-    """Parse GPU_LIST_COMMAND's sections. A missing section reads as nothing usable: the command always
-    prints its marks, so output without them did not come from it."""
+# the record keeps _TAIL_CHARS of a detail: a few problems name the failure, the rest are counted
+_SHOWN_CUDA_PROBLEMS = 3
+# CUDA reports a little less memory than NVML (the driver's reserve); another model is far off
+_MEMORY_TOLERANCE = 0.1
+_CUDA_SOURCES = {"cuda": "CUDA", "torch": "PyTorch"}
+
+
+def _listed_gpus(smi_text: str, details: list[dict] | None) -> dict[str, tuple[str | None, float | None]]:
+    """Each listed GPU's UUID with the name and memory (MiB) a CUDA device of it must report. The name is
+    NVML's in the container (the same driver's spelling), else the listing's."""
+    smi_names = dict(
+        (uuid, name.strip())
+        for name, uuid in re.findall(r"^GPU \d+: (.+?) \(UUID: (GPU-[0-9a-fA-F-]+)\)", smi_text, re.MULTILINE)
+    )
+    if not details:
+        return {uuid: (name, None) for uuid, name in smi_names.items()}
+    listed = {}
+    for d in details:
+        if not isinstance(d, dict) or not d.get("uuid"):
+            continue
+        try:
+            memory = float(d.get("capacity")) or None
+        except (TypeError, ValueError):
+            memory = None
+        listed[d["uuid"]] = (smi_names.get(d["uuid"]) or d.get("name"), memory)
+    return listed
+
+
+def _confirm_cuda_devices(
+    lines: list[str], listed: dict[str, tuple[str | None, float | None]], beside_fillers: bool = False
+) -> tuple[int, tuple[str, ...]]:
+    """How many listed GPUs every CUDA source (the driver API, and PyTorch when the image has it) confirmed
+    as a distinct working device of the listed model, and why the others were not."""
+    confirmed = set(listed)
+    problems: list[str] = []
+    for source, label in _CUDA_SOURCES.items():
+        rows = [line.split("\t") for line in lines if line.startswith(f"{source}\t")]
+        if not rows:
+            continue
+        seen: dict[str, int] = {}
+        matched = set()
+        for row in rows:
+            if len(row) >= 4 and row[2] == "error":
+                problems.append(f"{label} device {row[1]} failed: {row[3][:80]}")
+            elif len(row) >= 6 and row[2] in ("ok", "busy"):
+                uuid, memory, name = row[3], row[4], row[5]
+                seen[uuid] = seen.get(uuid, 0) + 1
+                if uuid not in listed:
+                    problems.append(f"{label} device {row[1]} is {uuid}, no listed GPU")
+                    continue
+                want_name, want_memory = listed[uuid]
+                if not memory.isdigit():
+                    problems.append(f"{label} device {row[1]} ({uuid}) reported no readable memory size")
+                elif want_name and name != want_name:
+                    problems.append(f"{label} device {row[1]} ({uuid}) is a {name!r}, listed as {want_name!r}")
+                elif want_memory and abs(int(memory) - want_memory) > want_memory * _MEMORY_TOLERANCE:
+                    problems.append(
+                        f"{label} device {row[1]} ({uuid}) has {memory} MiB, listed with {want_memory:.0f} MiB"
+                    )
+                elif row[2] == "busy" and not beside_fillers:
+                    problems.append(f"{label} device {row[1]} ({uuid}) has no free memory and no filler runs beside")
+                else:
+                    # busy beside a filler: the filler holds that memory; the device's identity still had to match
+                    matched.add(uuid)
+        twice = {uuid for uuid, n in seen.items() if n > 1}
+        if twice:
+            # two devices behind one UUID are one card: it counts once, the listed cards it hides are missing
+            problems.append(f"{label} reports {len(twice)} GPU UUID(s) on more than one device")
+        missing = len(set(listed) - set(seen))
+        if missing:
+            problems.append(f"{missing} listed GPU(s) are no {label} device")
+        confirmed &= matched
+    return len(confirmed), tuple(problems)
+
+
+def _usable_gpus(output: str, details: list[dict] | None = None, beside_fillers: bool = False) -> _UsableGpus:
+    """Parse GPU_LIST_COMMAND's sections against the listed GPUs (`details`; none: the container's
+    nvidia-smi listing). A missing section reads as nothing usable: the command always prints its marks,
+    so output without them did not come from it."""
     smi_text, _, rest = output.partition(_DEVICE_NODES_MARK)
     nodes_text, _, rest = rest.partition(_GPU_MINORS_MARK)
     minors_text, _, rest = rest.partition(_MIG_MODE_MARK)
-    mig_text, cuda_mark, cuda_text = rest.partition(_CUDA_COUNT_MARK)
+    mig_text, cuda_mark, cuda_text = rest.partition(_CUDA_DEVICES_MARK)
     node_minors = {
         int(minor, 16)
         for major, minor in re.findall(r"^/dev/nvidia\d+ ([0-9a-f]+):([0-9a-f]+)$", nodes_text, re.MULTILINE)
@@ -1679,16 +2165,20 @@ def _usable_gpus(output: str) -> _UsableGpus:
     if not cuda_mark:
         # the command prints every mark, the CUDA one last: without it the output was cut short
         return _UsableGpus(usable, None, None, unknown, cut_short=True)
-    cuda = cuda_text.strip().splitlines()[-1].strip() if cuda_text.strip() else ""
-    if cuda == f"error {_NO_LIBCUDA}":
+    lines = [line.strip("\r") for line in cuda_text.strip().splitlines() if line.strip()]
+    if not lines:
+        # an image without python3: no reading; the device nodes decide
+        return _UsableGpus(usable, None, None, unknown)
+    if lines[0] == f"error {_NO_LIBCUDA}":
         # no renter process can use a GPU without the driver library, whatever the device nodes say
         return _UsableGpus(usable, None, _NO_LIBCUDA, unknown)
     if re.search(r"^\s*Enabled\s*$", mig_text, re.MULTILINE):
         # CUDA enumerates MIG instances, not cards
         return _UsableGpus(usable, None, None, unknown)
-    if cuda.isdigit():
-        return _UsableGpus(usable, int(cuda), None, unknown)
-    return _UsableGpus(usable, None, cuda[:80] or None, unknown)
+    if not lines[0].startswith("cuda\tcount\t"):
+        return _UsableGpus(usable, None, lines[0][:80], unknown)
+    confirmed, problems = _confirm_cuda_devices(lines, _listed_gpus(smi_text, details), beside_fillers)
+    return _UsableGpus(usable, confirmed, None, unknown, cuda_problems=problems)
 
 
 async def _teardown(ctx: Context, created: ContainerCreated, pod_id: str) -> str | None:

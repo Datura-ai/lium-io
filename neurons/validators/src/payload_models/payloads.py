@@ -2,7 +2,7 @@ import enum
 import posixpath
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from datura.requests.base import BaseRequest
 from datura.requests.miner_requests import PodLog
@@ -198,6 +198,8 @@ class MinerJobEnryptedFiles(BaseModel):
     # DAH-2794: the same obfuscated source the binary was frozen from, so a pipeline that can
     # deliver it over stdin needs no upload and one that cannot still has the binary.
     machine_scrape_source: str
+    # DAH-5899: file_encrypt_service.ScrapeBinaryBuild; None when the binary is already in tmp_directory
+    machine_scrape_binary_build: Any = None
     # score_file_name: str
 
 
@@ -281,6 +283,22 @@ class ExternalVolumeInfo(BaseModel):
     iam_user_access_key: str = Field(repr=False)
     iam_user_secret_key: str = Field(repr=False)
     session_token: str | None = Field(default=None, repr=False)
+    # an S3-compatible store other than AWS (DAH-7653); absent means AWS S3, as before
+    endpoint: str | None = None
+    region: str | None = None
+
+
+def storage_repository_spec(volume_info: ExternalVolumeInfo, password: str | None) -> dict[str, object]:
+    """The executor's restic repository for this volume; every restic path builds it here, so none drops a field."""
+    return {
+        "bucket": volume_info.name,
+        "access_key_id": volume_info.iam_user_access_key,
+        "secret_access_key": volume_info.iam_user_secret_key,
+        "session_token": volume_info.session_token,
+        "password": password,
+        # the executor's RepositorySpec defaults both to AWS when absent
+        **{key: value for key in ("endpoint", "region") if (value := getattr(volume_info, key, None))},
+    }
 
 
 class BootstrapRestoreSpec(BaseModel):
@@ -781,6 +799,8 @@ class ContainerStopped(ContainerBaseResponse):
 
 class ContainerDeleted(ContainerBaseResponse):
     message_type: ContainerResponseType = ContainerResponseType.ContainerDeleted
+    # the ContainerDeleteRequest's command_id, so the backend can tell which delete send this confirms
+    command_id: str = ""
 
 
 class SshPubKeyAdded(ContainerBaseResponse):
@@ -822,6 +842,10 @@ class FailedContainerErrorCodes(enum.Enum):
     # DAH-2703: the container we created was gone from the host before creation finished — a
     # host-side reaper, not a container that failed on its own.
     ContainerVanished = "ContainerVanished"
+    # DAH-6737: our own step (the undo's egress guard refused) left no container of the pod running, as Docker
+    # reports it: not billed, and not the host's fault (no hold, no provider penalty). A pod bridge lost on the host
+    # is ExecutorUnreachable, the host's
+    PodDownNotHostFault = "PodDownNotHostFault"
 
 
 class FailedContainerErrorTypes(enum.Enum):
@@ -918,6 +942,7 @@ class PodGpuResetResult(ContainerBaseResponse):
     container_restarted: bool = False
     gpus: list[GpuResetOutcome] = []
     detail: str | None = None
+    pod_stopped: bool | None = None
 
 
 class GpuClockOutcome(BaseModel):

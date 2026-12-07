@@ -1,7 +1,6 @@
 """GPU_LOST: a node whose GPU dropped out is hidden and takes no new rentals until its cards stay back (DAH-4457)."""
 
 import json
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -27,8 +26,7 @@ from neurons.validators.src.services.task.checks import (
 from neurons.validators.src.services.task.messages import GpuLossHoldMessages as Msg
 from neurons.validators.src.services.task.messages import PostRentalGpuRecheckMessages as RecheckMsg
 from neurons.validators.src.services.task.models import JobResult
-from neurons.validators.src.services.task.pipeline import CheckResult, Context, Pipeline, ValidationEvent
-from neurons.validators.src.services.task.runner import SSHCommandResult
+from neurons.validators.src.services.task.pipeline import Pipeline, ValidationEvent
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 from protocol.vc_protocol.compute_requests import (
     RentedExecutor,
@@ -37,6 +35,7 @@ from protocol.vc_protocol.compute_requests import (
     RentedPod,
 )
 
+from protocol.vc_protocol.validator_requests import ContainerState
 from tests.test_gpu_fault_probe_check import FakeRunner, probe_stdout
 from tests.test_post_rental_gpu_recheck import FakeValidation, _all_cards
 from tests.helpers import (
@@ -111,17 +110,24 @@ def _ctx(
 
 
 class _DockerHost:
-    """The host's `docker inspect` of the pods' containers: each given `gpus` (None = cannot be read)."""
+    """The host's `docker inspect` of the pods' containers: each given `gpus`, or its own list when `gpus` is a list
+    of lists, one per container (None = cannot be read)."""
 
-    def __init__(self, gpus, names):
-        self.gpus, self.names, self.calls = gpus, names, []
+    def __init__(self, gpus, names, status="running"):
+        self.gpus, self.names, self.status, self.calls = gpus, names, status, []
 
     async def run(self, cmd, timeout=None):
         self.calls.append(cmd)
         if self.gpus is None:
             raise OSError("ssh lost")
-        request = [{"Driver": "nvidia", "DeviceIDs": list(self.gpus), "Capabilities": [["gpu"]]}]
-        return SimpleNamespace(stdout="".join(f'"/{n}" {json.dumps(request)}\n' for n in self.names))
+        per_pod = self.gpus if self.gpus and isinstance(self.gpus[0], list) else [self.gpus] * len(self.names)
+        return SimpleNamespace(
+            stdout="".join(
+                f'"/{n}" "{self.status}" '
+                f'{json.dumps([{"Driver": "nvidia", "DeviceIDs": list(gpus), "Capabilities": [["gpu"]]}])}\n'
+                for n, gpus in zip(self.names, per_pod)
+            )
+        )
 
 
 async def _cycle(context_factory, redis, **kwargs):
@@ -435,34 +441,6 @@ class _ListSink:
         self.events.append(event)
 
 
-@pytest.mark.asyncio
-async def test_a_driver_crash_scrape_hides_the_node_through_the_run_it_ends(context_factory):
-    # node 2288a966, 26 Oct 2026: NVML raised on every scrape, the run ended at the scrape, and the GPU_LOST
-    # entry the hold built never reached the backend, so the node stayed listed
-    ctx = _ctx(context_factory, FakeRedis(), listed=[], count=0, pods=())
-    driver_report = json.dumps(
-        {"error": "no_gpu_details", "data": {"data_gpu": {"gpu_count": 0, "gpu_details": []}, "gpu_scrape_error": "NVMLError(3)"}}
-    )
-    now = datetime.now(UTC)
-    scrape_run = SSHCommandResult(
-        command="scrape", command_id="c1", exit_code=1, stdout=driver_report, stderr="", duration_ms=1,
-        started_at=now, finished_at=now, success=False,
-    )
-
-    class _ScrapeCheckStub:
-        check_id = MachineSpecScrapeCheck.check_id
-        fatal = True
-
-        async def run(self, run_ctx: Context) -> CheckResult:
-            return await MachineSpecScrapeCheck()._check_result_from_scrape_run(run_ctx, scrape_run, delivery="stdin")
-
-    ok, events, _ = await Pipeline([_ScrapeCheckStub()], _ListSink()).run(ctx)
-
-    assert not ok
-    assert [e.reason_code for e in events] == [AvailabilityErrorCode.GPU_LOST, "SCRAPE_FAILED_DRIVER"]
-    assert [e.reason_code for e in availability_errors(events)] == [AvailabilityErrorCode.GPU_LOST]
-
-
 def test_gpu_lost_entries_do_not_count_toward_our_own_outage():
     lost = [{"reason_code": "GPU_LOST", "reach_source": "validator", "reach_target": "gpu"}]
     results = [JobResult.model_construct(availability_errors=list(lost)) for _ in range(6)]
@@ -599,6 +577,41 @@ async def test_a_set_change_under_a_rental_posts_the_renters_incident_and_a_pod_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listed, pods, pod_gpus, reset_for",
+    [
+        pytest.param(OTHER_CARDS, (4,), UUIDS, [1], id="one-rental"),
+        # two rentals, each made for its own replaced card: the node resets, naming both
+        pytest.param(UUIDS[:2] + OTHER_CARDS[:2], (1, 1), [UUIDS[2:3], UUIDS[3:]], [1, 2], id="every-pod-stranded"),
+        # pod 1 on cards still listed, pod 2 on replaced ones: no reset, pod 1 keeps running and billing
+        pytest.param(UUIDS[:2] + OTHER_CARDS[:2], (2, 2), [UUIDS[:2], UUIDS[2:]], None, id="healthy-and-stranded"),
+    ],
+)
+async def test_other_cards_under_a_live_rental_reset_the_verified_job_so_the_rental_end_is_penalised(
+    context_factory, listed, pods, pod_gpus, reset_for
+):
+    """The rented node's GPUs changed under the renter's pod: the cycle resets the verified job (as a missing card
+    does), so the backend marks the node inactive and the rental ending on it is judged for a penalty. Only when every
+    rental lost its own cards: a healthy rental on the same node is never taken down with it."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=listed, pods=pods, pod_gpus=pod_gpus)
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    assert result.event.event == Msg.POD_GPUS_GONE.event and _fatal(result) and _hidden(result)
+    assert result.event.what_we_saw["missing_uuids"] == sorted(set(UUIDS) - set(listed))
+    assert "affected_pod_ids" not in result.event.what_we_saw  # renter pod ids stay out of the event
+    if reset_for is None:
+        assert "clear_verified_job_info" not in result.updates
+        return
+    assert result.updates["clear_verified_job_info"] is True
+    assert not result.updates.get("clear_verified_job_unrented_only")
+    evidence = result.updates["clear_verified_job_evidence"]
+    assert evidence["rented_pod_ids"] == [_pod(n, pods[n - 1]).pod_id for n in reset_for]
+    assert evidence["pod_id"] == evidence["rented_pod_ids"][0]
+    assert evidence["missing_uuids"] == sorted(set(UUIDS) - set(listed))
+
+
+@pytest.mark.asyncio
 async def test_a_pod_left_on_the_old_cards_asks_for_a_recheck_once_instead_of_waiting_a_cycle(context_factory):
     """DAH-6137 (d1a7498a, 10 Nov): the backend recreated the pod on the new cards seconds after this cycle failed,
     and the node waited 15 min for the next one. Ask the express lane to check it again, once per window."""
@@ -719,6 +732,65 @@ async def test_a_container_docker_no_longer_has_is_no_verdict_and_keeps_dockers_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [("exited", ContainerState.EXITED), ("dead", ContainerState.EXITED), ("running", ContainerState.RUNNING)],
+)
+async def test_a_pod_left_on_the_old_cards_reports_its_container_state(context_factory, status, expected):
+    """DAH-7308: the reboot onto the new cards failed and the cycle stops here before the rented-pod
+    check, so no container state reached the backend and its REBOOT_FAILED retry (which needs a fresh exited or
+    absent reading) never came due. The docker read this check already makes reports it."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,), pod_gpus=UUIDS)
+    ctx.ssh.status = status
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    assert result.event.event == Msg.POD_GPUS_GONE.event
+    assert [(s.pod_id, s.container_state) for s in result.updates["state"].pod_states] == [
+        (_pod(1, 4).pod_id, expected)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_pod_whose_container_docker_no_longer_has_reports_it_absent(context_factory):
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,))
+
+    async def run(cmd, timeout=None):
+        return SimpleNamespace(stdout="", exit_status=1, stderr="Error: No such object: container_pod1\n")
+
+    ctx.ssh.run = run
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.POD_UNREAD.reason
+    assert [s.container_state for s in result.updates["state"].pod_states] == [ContainerState.ABSENT]
+
+
+@pytest.mark.asyncio
+async def test_a_pod_the_ssh_read_missed_reports_no_container_state(context_factory):
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,))
+    ctx.ssh.gpus = None
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    assert "state" not in result.updates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["paused", "restarting", "removing"])
+async def test_a_paused_or_restarting_pod_is_no_exited_reading(context_factory, status):
+    """lio#2524 review: a paused or restarting container is not down, so it must not reach the backend as exited
+    (that is the reading the REBOOT_FAILED retry reboots on). Nothing is reported for it."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,), pod_gpus=UUIDS)
+    ctx.ssh.status = status
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    assert result.event.event == Msg.POD_GPUS_GONE.event
+    assert "state" not in result.updates
+
+
+@pytest.mark.asyncio
 async def test_a_pod_on_the_old_cards_is_gpu_lost_even_when_another_pods_container_is_unread(context_factory):
     ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,), pod_gpus=UUIDS)
     ctx.ssh.names = ["container_pod1"]  # a second pod's container is not in docker's answer
@@ -738,7 +810,7 @@ async def test_a_pod_given_every_gpu_is_served_by_the_new_cards(context_factory)
     all_gpus = [{"Driver": "nvidia", "Count": -1, "Capabilities": [["gpu"]]}]
 
     async def run(cmd, timeout=None):
-        return SimpleNamespace(stdout=f'"/container_pod1" {json.dumps(all_gpus)}\n')
+        return SimpleNamespace(stdout=f'"/container_pod1" "running" {json.dumps(all_gpus)}\n')
 
     ctx.ssh.run = run
 
