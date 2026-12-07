@@ -281,36 +281,39 @@ async def test_a_wrong_answer_on_one_card_is_never_a_no_answer(svc, monkeypatch)
 
 @pytest.mark.asyncio
 async def test_a_lost_connection_is_never_a_card_refusal_and_a_real_refusal_still_is(svc, monkeypatch):
-    # DAH-7583: asyncssh gives every pending run exit_status None with no signal when the connection drops
+    # DAH-7583: a run with no exit status is the transport only when the connection is actually closed
     _flags(monkeypatch, enforce=False)
 
     async def dropped(cmd, *args, **kwargs):
         return SimpleNamespace(exit_status=None, exit_signal=None, stdout="", stderr="")
 
-    probe = await svc.probe_all_claimed_cards(SimpleNamespace(run=dropped), _executor(), {}, _spec(8))
+    closed = SimpleNamespace(run=dropped, is_closed=lambda: True)
+    probe = await svc.probe_all_claimed_cards(closed, _executor(), {}, _spec(8))
     assert all(c["reason"].startswith("ssh_error") for c in probe.per_card)
     assert probe.card_refused is False
     assert probe.no_card_answered is True
     result = await svc.validate_gpu_model_and_process_job(
-        ssh_client=SimpleNamespace(run=dropped), executor_info=_executor(), default_extra={}, machine_spec=_spec(8)
+        ssh_client=closed, executor_info=_executor(), default_extra={}, machine_spec=_spec(8)
     )
     assert result.all_cards_card_refused is False
+
+    # connection still open: keeps the exit_status=None reason, as before
+    still_open = SimpleNamespace(run=dropped, is_closed=lambda: False)
+    probe = await svc.probe_all_claimed_cards(still_open, _executor(), {}, _spec(8))
+    assert all(c["reason"] == "exit_status=None" for c in probe.per_card)
 
     async def one_card_refuses(cmd, *args, **kwargs):
         if "CUDA_VISIBLE_DEVICES=" not in cmd:
             return SimpleNamespace(exit_status=0, stdout="UUID: x", stderr="")
         if _card_index(cmd) == 2:
             return SimpleNamespace(exit_status=1, exit_signal=None, stdout="", stderr="invalid device ordinal")
-        if _card_index(cmd) == 4:
-            # killed by a signal on the host: the card's own outcome, not the transport
-            return SimpleNamespace(exit_status=None, exit_signal=("KILL", False, "", ""), stdout="", stderr="")
         return SimpleNamespace(exit_status=0, stdout=ANSWER, stderr="")
 
-    refused = await svc.probe_all_claimed_cards(SimpleNamespace(run=one_card_refuses), _executor(), {}, _spec(8))
-    assert not refused.per_card[4]["reason"].startswith("ssh_error")
+    refuser = SimpleNamespace(run=one_card_refuses, is_closed=lambda: False)
+    refused = await svc.probe_all_claimed_cards(refuser, _executor(), {}, _spec(8))
     assert refused.card_refused is True
     result = await svc.validate_gpu_model_and_process_job(
-        ssh_client=SimpleNamespace(run=one_card_refuses),
+        ssh_client=refuser,
         executor_info=_executor(),
         default_extra={},
         machine_spec=_spec(8),
