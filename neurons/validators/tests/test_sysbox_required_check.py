@@ -410,11 +410,26 @@ async def test_log_mode_passes_a_node_below_the_minimum_sysbox_and_records_it(co
 
 
 @pytest.mark.asyncio
-async def test_off_mode_ignores_the_sysbox_version(context_factory):
+async def test_off_mode_ignores_the_sysbox_version(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "off")
     ctx = context_factory(state=_sysbox_state("0.6.6"))
 
     result = await SysboxRequiredCheck().run(ctx)
 
-    assert settings.SYSBOX_MIN_VERSION_ENFORCE == "off"
     assert result.passed is True
     assert "sysbox_below_minimum" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_a_version_with_a_prefix_is_still_compared(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state("v0.7.1"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+
+
+def test_a_malformed_minimum_version_is_refused_at_startup():
+    with pytest.raises(ValueError):
+        type(settings)(SYSBOX_MIN_VERSION="0.7.x")

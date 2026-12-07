@@ -387,7 +387,7 @@ class Settings(BaseSettings):
     # checked; log = passes, the event records the old version; on = fails. Ships off: providers get 48 hours' notice
     # to re-run the installer first. The security owner sets log at the announcement and on when the notice ends.
     SYSBOX_MIN_VERSION_ENFORCE: Literal["off", "log", "on"] = Field(env="SYSBOX_MIN_VERSION_ENFORCE", default="off")
-    SYSBOX_MIN_VERSION: str = Field(env="SYSBOX_MIN_VERSION", default="0.7.2")
+    SYSBOX_MIN_VERSION: str = Field(env="SYSBOX_MIN_VERSION", default="0.7.2", pattern=r"^\d+\.\d+\.\d+$")
     # DAH-7354: lium-sysbox-runc (nvidia_docker_sysbox_setup.sh --install-runtime-wrapper) as Docker's sysbox-runc
     # runtime on Sysbox hosts, rented ones too (it reloads Docker, restarts nothing). off (default) = install nothing;
     # allowlist = SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS only; all = every host; remove = --remove-runtime-wrapper.

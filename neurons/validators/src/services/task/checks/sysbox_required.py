@@ -75,7 +75,7 @@ class SysboxRequiredCheck:
         if settings.SYSBOX_MIN_VERSION_ENFORCE == "off":
             return None
         version = (ctx.state.specs or {}).get("sysbox_version")
-        installed = _VERSION.match(version or "")
+        installed = _VERSION.search(version or "")
         if not installed:
             return None
         minimum = tuple(int(part) for part in settings.SYSBOX_MIN_VERSION.split("."))
