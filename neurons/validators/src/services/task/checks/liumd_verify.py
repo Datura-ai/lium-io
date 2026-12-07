@@ -542,7 +542,10 @@ class LiumdVerifyCheck:
             timing = data.get("timing") or {}
             wall_ms = timing.get("wall_clock_ms")
             wall_clock_s = float(wall_ms or 0) / 1000.0 or step.ms / 1000.0
-            if self._cards_need_retry(card_outcomes, wall_clock_s, len(cards.challenges)):
+            # Shadow never retries: a retry is a second call and doubles the sampled time.
+            if self.mode == "enforce" and self._cards_need_retry(
+                card_outcomes, wall_clock_s, len(cards.challenges)
+            ):
                 retry = await self._retry_cards(
                     ctx, client, primary, cards, budget, answer.round_trip_ms
                 )

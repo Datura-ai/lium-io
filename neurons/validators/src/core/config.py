@@ -392,7 +392,7 @@ class Settings(BaseSettings):
         env="LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS", default=90
     )
     LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS: int = Field(
-        env="LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS", default=240
+        env="LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS", default=180
     )
     # Enforce runs early, so its cap must leave the rest of the 15-minute cycle for later checks.
     # A combined call uses the sum of the two per-step caps.
@@ -400,7 +400,7 @@ class Settings(BaseSettings):
         env="LIUMD_ENFORCE_MATMUL_TIMEOUT_SECONDS", default=120
     )
     LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS: int = Field(
-        env="LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS", default=240
+        env="LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS", default=180
     )
     # DAH-6804: the boot-time layer reset (nvidia_docker_sysbox_setup.sh --install-layer-reset) on Sysbox hosts whose
     # unit is missing or older than the setup script's, on hosts with no rental. off (default) = install nothing;
