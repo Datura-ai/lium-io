@@ -34,7 +34,7 @@ def _version(text: object) -> tuple[int, ...] | None:
 
 class SysboxUpgradeCheck:
     """Start the bundled setup script's unattended Sysbox upgrade on a host with no rental whose Sysbox is older than
-    that script pins. Last before the score: the script waits for this cycle's containers to go, then stops the
+    that script pins. After the score: the script waits for this cycle's containers to go, then stops the
     executor. The next cycle's scrape shows the result; the host allows one attempt per version a day. Non-fatal."""
 
     check_id = "executor.validate.sysbox_upgrade"

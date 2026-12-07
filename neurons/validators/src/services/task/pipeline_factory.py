@@ -509,9 +509,9 @@ class PipelineFactory:
                 IdleDiskWriteCheck(),
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
-                SysboxUpgradeCheck(),
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE,
+                SysboxUpgradeCheck(),
                 FinalizeCheck(),
             ],
         )
@@ -664,9 +664,9 @@ class PipelineFactory:
                 IdleDiskWriteCheck(),
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
-                SysboxUpgradeCheck(),
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE,
+                SysboxUpgradeCheck(),
                 FinalizeCheck(),
             ],
         )
