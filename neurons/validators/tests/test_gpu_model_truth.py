@@ -368,7 +368,7 @@ async def test_another_owners_filler_is_never_stopped_for_the_full_check(context
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enforced", [True, False], ids=["enforced", "enforcement_off"])
-@pytest.mark.parametrize("full_check", [REAL_H100[1], None], ids=["cards_answer", "no_answer"])
+@pytest.mark.parametrize("full_check", [REAL_H100[1], None], ids=["cards_answer", "wrong_answer"])
 async def test_a_judged_filler_nodes_sample_turn_stops_the_filler_for_the_full_check_when_enforced(context_factory, monkeypatch, enforced, full_check):
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", enforced)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforced)
