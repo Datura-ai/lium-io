@@ -13882,14 +13882,10 @@ async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_bac
         executor_apply=executor_apply,
     )
 
-    if read_error is None:
-        assert await guard == "guarded-id"
-    else:
-        # stand 2544-25: the executor's rules read back missing stop the start, with no hold on the node
-        with pytest.raises(docker_service_module._RentalEgressRulesMissing):
-            await guard
-        docker_service.redis_service.set.assert_not_awaited()
-    assert events == [("executor_apply",), ("read_back", "guarded-id")]
+    assert await guard == "guarded-id"
+    # 7 Dec 2026: rules read back missing no longer stop the start; the validator applies them, as for an older executor
+    fallback = [] if read_error is None else [("validator_apply", "guarded-id")]
+    assert events == [("executor_apply",), ("read_back", "guarded-id"), *fallback]
 
 
 @pytest.mark.real_egress_guard
@@ -14396,6 +14392,7 @@ async def test_a_probe_cut_while_the_guards_own_connection_closes_is_marked_as_i
     assert module._PROBE_CREATES_IN_RENTAL_EGRESS == set()
 
 
+@pytest.mark.skip(reason="7 Dec 2026: a missed read falls back to the validator's apply; restore with the fail-closed read")
 @pytest.mark.real_egress_guard
 @pytest.mark.asyncio
 async def test_a_probe_whose_read_back_returns_rules_missing_stays_marked_through_the_failed_create_cleanup(

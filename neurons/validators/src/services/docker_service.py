@@ -3225,7 +3225,10 @@ async def require_rental_egress_rules(
     if error is None and found is not None and (
         found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
     ):
-        raise _RentalEgressRulesMissing("the node's rental network isolation is not in place")
+        # 7 Dec 2026: this read hid about 5% of the nodes on executor 1.212; until it says why, the validator's own
+        # guard writes the rules as for an older executor
+        logger.warning("rental egress rules read back missing, the validator's guard applies: %r", found)
+        return None
     return executor_apply
 
 
@@ -4731,9 +4734,13 @@ class DockerService:
                     logger.warning(
                         _m("Executor rental egress apply did not answer: reading back", extra={**default_extra, "error": repr(exc)[:300]})
                     )
-                reading_back.append(True)
                 _, failed = await read_back_rental_egress(ssh, ensured)
-                return ensured, failed
+                if not failed:
+                    return ensured, failed
+                # as require_rental_egress_rules: a missed read falls back to the validator's own apply below
+                logger.warning(
+                    _m("Rental egress rules read back missing: applying from the validator", extra={**default_extra, "error": failed[:300]})
+                )
             # the pod's bridge is required in the applied rules, whatever the host's labels say
             _, failed = await apply_rental_egress_guard(ssh, attempts=None, required_network_id=ensured)
             return ensured, failed
@@ -4752,7 +4759,6 @@ class DockerService:
             timeout = max(0.0, min(timeout, left))
         network_id = None
         guard_ends = asyncio.get_running_loop().time() + timeout
-        reading_back: list[bool] = []
         try:
             # one deadline over the whole guard (session, reservation, bridge, rules): a stall anywhere is this
             # guard's refusal, never the caller's own outer timeout
@@ -4770,10 +4776,6 @@ class DockerService:
                     extra={**default_extra, "network": network, "error": error[:300]},
                 )
             )
-            if reading_back:
-                # the executor's own rules read back missing or unread: new rentals stop until a later read finds them,
-                # as the create's preflight; not a host fault, so no hold (DAH-6855)
-                raise _RentalEgressRulesMissing(f"the node's rental network isolation is not in place: {error[:300]}")
             refused = RentalEgressGuardRefused(f"rental network guard not applied on this node: {error[:300]}")
             if executor_uuid:
                 await self.hold_node_until_probe_passes(executor_uuid, "rental_egress_guard", default_extra, refused)
