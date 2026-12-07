@@ -106,12 +106,53 @@ class LiumdVerifyCheck:
         return LiumdExecClient(ctx.config.validator_keypair, timeout_s=timeout_s)
 
     async def run(self, ctx: Context) -> CheckResult:
+        if self.mode == "shadow" and self.steps is None:
+            try:
+                step = await self._due(ctx)
+            except Exception as exc:  # noqa: BLE001
+                return self._skipped(ctx, f"cadence_error: {type(exc).__name__}: {exc}")
+            if step is None:
+                return self._skipped(ctx, "not a sampled cycle")
+            inner = LiumdVerifyCheck(self._client_factory, mode="shadow", steps=(step,))
+            return await inner.run(ctx)
         try:
             return await self._run(ctx)
         except Exception as exc:  # noqa: BLE001
             if self.mode == "enforce":
                 return self._fail(ctx, "internal_error", f"{type(exc).__name__}: {exc}")
             return self._fallback(ctx, "call", "internal_error", f"{type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _shadow_steps() -> list[str]:
+        steps = []
+        if settings.VALIDATOR_LIUMD_MATMUL == "shadow":
+            steps.append("matmul")
+        if settings.VALIDATOR_LIUMD_VERIFYX == "shadow":
+            steps.append("verifyx")
+        return steps
+
+    async def _due(self, ctx: Context) -> str | None:
+        """The step this sampled cycle runs, or None when this is not a sampled cycle."""
+        steps = self._shadow_steps()
+        if not steps:
+            return None
+        every = max(1, int(settings.LIUMD_SHADOW_EVERY_N_CYCLES))
+        key = f"liumd_shadow_cycle:{ctx.executor.uuid}"
+        try:
+            counter = await ctx.services.redis.incr(key, ex=7 * 24 * 3600)
+        except Exception:  # noqa: BLE001 — a missing cadence store skips the sample, never fails the node
+            logger.info(
+                _m(
+                    "[liumd_shadow] cadence unavailable",
+                    extra=get_extra_info({**ctx.default_extra, "executor_uuid": ctx.executor.uuid}),
+                )
+            )
+            return None
+        if counter % every != 0:
+            return None
+        if len(steps) == 1:
+            return steps[0]
+        return steps[(counter // every - 1) % len(steps)]
 
     def _selected(self) -> tuple[bool, bool]:
         matmul = settings.VALIDATOR_LIUMD_MATMUL == self.mode
@@ -836,62 +877,6 @@ class LiumdVerifyCheck:
                 ),
             )
         )
-
-
-class LiumdShadowCheck(LiumdVerifyCheck):
-    """One sampled shadow run, after both SSH checks have decided.
-
-    One Redis counter per executor, incremented once per cycle. The run happens when
-    `counter % LIUMD_SHADOW_EVERY_N_CYCLES == 0`. When both steps are in shadow, the sampled
-    cycles alternate between them, so one cycle never carries both extra runs.
-    """
-
-    fatal = False
-
-    def __init__(self, client_factory=None):
-        super().__init__(client_factory, mode="shadow")
-        self.check_id = "executor.liumd_shadow"
-
-    @staticmethod
-    def _shadow_steps() -> list[str]:
-        steps = []
-        if settings.VALIDATOR_LIUMD_MATMUL == "shadow":
-            steps.append("matmul")
-        if settings.VALIDATOR_LIUMD_VERIFYX == "shadow":
-            steps.append("verifyx")
-        return steps
-
-    async def _due(self, ctx: Context) -> str | None:
-        steps = self._shadow_steps()
-        if not steps:
-            return None
-        every = max(1, int(settings.LIUMD_SHADOW_EVERY_N_CYCLES))
-        key = f"liumd_shadow_cycle:{ctx.executor.uuid}"
-        try:
-            counter = await ctx.services.redis.incr(key, ex=7 * 24 * 3600)
-        except Exception:  # noqa: BLE001 — a missing cadence store skips the sample, never fails the node
-            logger.info(
-                _m(
-                    "[liumd_shadow] cadence unavailable",
-                    extra=get_extra_info({**ctx.default_extra, "executor_uuid": ctx.executor.uuid}),
-                )
-            )
-            return None
-        if counter % every != 0:
-            return None
-        if len(steps) == 1:
-            return steps[0]
-        return steps[(counter // every - 1) % len(steps)]
-
-    async def run(self, ctx: Context) -> CheckResult:
-        try:
-            step = await self._due(ctx)
-        except Exception as exc:  # noqa: BLE001
-            return self._skipped(ctx, f"cadence_error: {type(exc).__name__}: {exc}")
-        if step is None:
-            return self._skipped(ctx, "not a sampled cycle")
-        inner = LiumdVerifyCheck(self._client_factory, mode="shadow", steps=(step,))
-        return await inner.run(ctx)
 
 
 def json_errors(data: dict[str, Any] | None) -> str:

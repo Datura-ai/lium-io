@@ -63,7 +63,6 @@ from .checks import (
     HardwareIdentityCheck,
     IdleDiskWriteCheck,
     InspectorRentedCheck,
-    LiumdShadowCheck,
     LiumdVerifyCheck,
     LoginUserCheck,
     MachineSpecScrapeCheck,
@@ -513,7 +512,7 @@ class PipelineFactory:
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
                 # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
-                LiumdShadowCheck(),
+                LiumdVerifyCheck(mode="shadow"),
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE,
                 FinalizeCheck(),
@@ -669,7 +668,7 @@ class PipelineFactory:
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
                 # Shadow runs last, after every scored check, one sampled cycle in N; it only logs.
-                LiumdShadowCheck(),
+                LiumdVerifyCheck(mode="shadow"),
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE,
                 FinalizeCheck(),

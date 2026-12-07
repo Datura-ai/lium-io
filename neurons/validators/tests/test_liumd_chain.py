@@ -12,7 +12,7 @@ from services.liumd_chain import (
     canonical,
     chain_problem,
 )
-from services.task.checks.liumd_verify import LiumdShadowCheck, LiumdVerifyCheck
+from services.task.checks.liumd_verify import LiumdVerifyCheck
 
 NONCE = "n-123"
 
@@ -143,7 +143,7 @@ async def test_shadow_cadence_every_n_cycles(monkeypatch):
     monkeypatch.setattr(config.settings, "VALIDATOR_LIUMD_MATMUL", "shadow")
     monkeypatch.setattr(config.settings, "VALIDATOR_LIUMD_VERIFYX", "shadow")
     monkeypatch.setattr(config.settings, "LIUMD_SHADOW_EVERY_N_CYCLES", 4)
-    check = LiumdShadowCheck()
+    check = LiumdVerifyCheck(mode="shadow")
     ctx = _ctx()
     got = [await check._due(ctx) for _ in range(8)]
     assert got == [None, None, None, "matmul", None, None, None, "verifyx"]
@@ -156,7 +156,7 @@ async def test_shadow_cadence_alternates_one_step_per_cycle(monkeypatch):
     monkeypatch.setattr(config.settings, "VALIDATOR_LIUMD_MATMUL", "shadow")
     monkeypatch.setattr(config.settings, "VALIDATOR_LIUMD_VERIFYX", "shadow")
     monkeypatch.setattr(config.settings, "LIUMD_SHADOW_EVERY_N_CYCLES", 1)
-    check = LiumdShadowCheck()
+    check = LiumdVerifyCheck(mode="shadow")
     ctx = _ctx()
     got = [await check._due(ctx) for _ in range(4)]
     assert got == ["matmul", "verifyx", "matmul", "verifyx"]
@@ -169,7 +169,7 @@ async def test_shadow_cadence_single_step_runs_only_that_step(monkeypatch):
     monkeypatch.setattr(config.settings, "VALIDATOR_LIUMD_MATMUL", "shadow")
     monkeypatch.setattr(config.settings, "VALIDATOR_LIUMD_VERIFYX", "off")
     monkeypatch.setattr(config.settings, "LIUMD_SHADOW_EVERY_N_CYCLES", 1)
-    check = LiumdShadowCheck()
+    check = LiumdVerifyCheck(mode="shadow")
     ctx = _ctx()
     assert [await check._due(ctx) for _ in range(3)] == ["matmul", "matmul", "matmul"]
 
@@ -181,9 +181,9 @@ def test_mode_flags_select_their_own_steps(monkeypatch):
     monkeypatch.setattr(config.settings, "VALIDATOR_LIUMD_VERIFYX", "shadow")
     assert LiumdVerifyCheck(mode="enforce")._selected() == (True, False)
     assert LiumdVerifyCheck(mode="shadow")._selected() == (False, True)
-    assert LiumdShadowCheck._shadow_steps() == ["verifyx"]
+    assert LiumdVerifyCheck._shadow_steps() == ["verifyx"]
 
     monkeypatch.setattr(config.settings, "VALIDATOR_LIUMD_MATMUL", "off")
     monkeypatch.setattr(config.settings, "VALIDATOR_LIUMD_VERIFYX", "off")
     assert LiumdVerifyCheck(mode="enforce")._selected() == (False, False)
-    assert LiumdShadowCheck._shadow_steps() == []
+    assert LiumdVerifyCheck._shadow_steps() == []
