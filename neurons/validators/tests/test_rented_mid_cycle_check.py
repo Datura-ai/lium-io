@@ -183,8 +183,8 @@ def test_rechecked_right_before_the_gpu_and_network_tests(fast_path):
     names = [type(check).__name__ for check in PipelineFactory.build_checks(fast_path=fast_path)]
     before = [names[i + 1] for i, name in enumerate(names) if name == "RentedMidCycleCheck"]
     # serial: once before the rental check and once after it, since its probe can take up to 300 s
-    serial = ["RentalVerificationCheck", "LocalVerifyCheck", "CapabilityCheck"]
-    expected = ["LocalVerifyCheck", "CapabilityCheck", "VerifyXCheck"] if fast_path else serial
+    serial = ["RentalVerificationCheck", "LiumdVerifyCheck", "CapabilityCheck"]
+    expected = ["LiumdVerifyCheck", "CapabilityCheck", "VerifyXCheck"] if fast_path else serial
     assert before == expected
     assert names.index("TenantEnforcementCheck") < names.index("RentedMidCycleCheck")
 

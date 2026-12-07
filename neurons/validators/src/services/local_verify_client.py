@@ -218,6 +218,11 @@ class LocalVerifyAnswer:
     specs: dict[str, Any] = field(default_factory=dict)
     build_sha: str = ""
     target: str = ""
+    # The chain check reads the answer exactly as it arrived: a step dict is canonicalised whole,
+    # so a field this client drops must not disappear from the chained bytes.
+    raw_steps: dict[str, Any] = field(default_factory=dict)
+    raw_specs: Any = None
+    chain: dict[str, Any] | None = None
 
     def step(self, name: str) -> StepEvidence:
         return self.steps.get(name) or StepEvidence(status="skipped")
@@ -247,6 +252,9 @@ def parse_answer(raw: Any, *, intent: dict[str, Any], round_trip_ms: int) -> Loc
         specs=raw.get("specs") if isinstance(raw.get("specs"), dict) else {},
         build_sha=str(raw.get("build_sha") or "")[:EXECUTOR_VERSION_MAX_CHARS],
         target=str(raw.get("target") or "")[:EXECUTOR_VERSION_MAX_CHARS],
+        raw_steps=steps,
+        raw_specs=raw.get("specs"),
+        chain=raw.get("chain") if isinstance(raw.get("chain"), dict) else None,
     )
 
 

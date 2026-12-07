@@ -3424,6 +3424,21 @@ class LocalVerifyMessages:
         category="transport",
         impact="The matmul and VerifyX verdicts below come from the executor's local run, judged by the validator",
     )
+    ENFORCE_FAILED = MessageTemplate(
+        event="Local verification failed in enforce mode",
+        reason="LOCAL_VERIFY_FAILED",
+        severity="error",
+        category="transport",
+        impact="The GPU step could not be proven this cycle; the SSH path is not run in enforce mode",
+        remediation="Check liumd, the host's GPU state and the chain fields in the answer.",
+    )
+    SHADOW = MessageTemplate(
+        event="Local verification shadow comparison",
+        reason="LOCAL_VERIFY_SHADOW",
+        severity="info",
+        category="transport",
+        impact="None — the SSH verdict stands; this line only records the comparison",
+    )
 
 
 class RentedPodResourcesMessages:

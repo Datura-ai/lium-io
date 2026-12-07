@@ -1,13 +1,16 @@
-"""The liumd transport for the GPU checks: one signed `liumd run` in place of the SSH commands.
+"""The liumd transport for the GPU checks, in shadow or enforce.
 
-`VALIDATOR_LIUMD_VERIFY` selects the steps this check asks liumd for. The challenge objects are
-the ones the SSH checks build (`prepare_matmul_challenge`, `_card_challenge`,
-`prepare_verifyx_challenge`), and the answers are judged by the functions those checks end in
-(`evaluate_matmul_output`, `evaluate_verifyx_capture`). A step that is judged and passes is left in
-`ctx.state.local_verify` and the consuming check skips its own run. A refusal, transport failure,
-missing step or failed judgement leaves that step to the SSH path, so the new transport can only
-save time, never change a verdict on its own. The all-cards work-proof is judged here too: its
-per-card outcomes, wall-clock and one retry follow `probe_all_claimed_cards` exactly.
+`VALIDATOR_LIUMD_MATMUL` and `VALIDATOR_LIUMD_VERIFYX` select the mode per step. In `shadow` the
+SSH check has already decided; this run repeats the step through `liumd run` on a sampled cycle
+(`LIUMD_SHADOW_EVERY_N_CYCLES`) and only logs the comparison. In `enforce` the SSH step is not
+run: this check is fatal, fail-closed, and a passing answer is left in `ctx.state.local_verify`
+for the consuming check.
+
+The challenge objects are the ones the SSH checks build (`prepare_matmul_challenge`,
+`_card_challenge`, `prepare_verifyx_challenge`), and the answers are judged by the functions
+those checks end in (`evaluate_matmul_output`, `evaluate_verifyx_capture`). The chain is checked
+first: specs, matmul and VerifyX are sealed in order, so changing one link breaks it and every
+later one. The all-cards work-proof keeps its per-card outcomes, wall-clock and one retry.
 """
 
 from __future__ import annotations
@@ -18,8 +21,8 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from datura.requests.validator_requests import DeviceChallenge, MatmulStep, VerifyXStep
-
 from services.gpu_spec_table import matmul_probe_vram_mb
+from services.liumd_chain import chain_problem, compare_metrics, json_dumps
 from services.liumd_exec_client import LiumdExecClient, LiumdRefusal
 from services.local_verify_client import (
     DETAIL_MAX_CHARS,
@@ -40,8 +43,8 @@ from services.matrix_validation_service import (
     ValidationResult,
 )
 from services.verifyx_validation_service import (
-    SSHCapture,
     VERIFYX_COMMAND_TIMEOUT_SECONDS,
+    SSHCapture,
     VerifyXChallenge,
 )
 
@@ -82,10 +85,20 @@ class _CardsPlan:
 
 
 class LiumdVerifyCheck:
-    check_id = "executor.liumd_verify"
-    fatal = False
+    """One signed `liumd run` for the selected steps.
 
-    def __init__(self, client_factory=None):
+    `mode="enforce"` is fatal and fail-closed: any refusal, timeout, missing step, failed
+    judgement or broken chain fails the node, and the SSH step is not run. `mode="shadow"` is
+    log-only: the SSH step has already decided, this run only records the comparison.
+    """
+
+    def __init__(self, client_factory=None, *, mode: str = "shadow", steps=None):
+        if mode not in ("shadow", "enforce"):
+            raise ValueError(f"unknown liumd mode {mode!r}")
+        self.mode = mode
+        self.steps = tuple(steps) if steps else None
+        self.check_id = f"executor.liumd_{mode}"
+        self.fatal = mode == "enforce"
         self._client_factory = client_factory or self._default_client
 
     @staticmethod
@@ -95,14 +108,28 @@ class LiumdVerifyCheck:
     async def run(self, ctx: Context) -> CheckResult:
         try:
             return await self._run(ctx)
-        except Exception as exc:  # noqa: BLE001 — a bug here must not end the node's cycle
-            return self._fallback(
-                ctx, "call", "internal_error", f"{type(exc).__name__}: {exc}"
-            )
+        except Exception as exc:  # noqa: BLE001
+            if self.mode == "enforce":
+                return self._fail(ctx, "internal_error", f"{type(exc).__name__}: {exc}")
+            return self._fallback(ctx, "call", "internal_error", f"{type(exc).__name__}: {exc}")
 
     def _selected(self) -> tuple[bool, bool]:
-        mode = settings.VALIDATOR_LIUMD_VERIFY
-        return mode in ("matmul", "both"), mode in ("verifyx", "both")
+        matmul = settings.VALIDATOR_LIUMD_MATMUL == self.mode
+        verifyx = settings.VALIDATOR_LIUMD_VERIFYX == self.mode
+        if self.steps is not None:
+            matmul = matmul and "matmul" in self.steps
+            verifyx = verifyx and "verifyx" in self.steps
+        return matmul, verifyx
+
+    def _cap_seconds(self, want_matmul: bool, want_verifyx: bool) -> float:
+        if self.mode == "enforce":
+            return float(settings.LIUMD_VERIFY_TIMEOUT_SECONDS)
+        caps = []
+        if want_matmul:
+            caps.append(float(settings.LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS))
+        if want_verifyx:
+            caps.append(float(settings.LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS))
+        return sum(caps)
 
     async def _run(self, ctx: Context) -> CheckResult:
         want_matmul, want_verifyx = self._selected()
@@ -110,20 +137,20 @@ class LiumdVerifyCheck:
             return self._skipped(ctx, "disabled")
         specs = ctx.state.specs
         if not specs:
-            return self._skipped(ctx, "no specs")
+            return self._miss(ctx, "no_specs", "no specs to build a challenge from")
         if get_filler_only_container(ctx):
-            return self._skipped(ctx, "filler only")
+            return self._miss(ctx, "filler_only", "filler-only node")
         if ctx.config.validator_keypair is None:
-            return self._fallback(
-                ctx, "call", "no_keypair", "pipeline has no validator keypair to sign with"
-            )
+            return self._miss(ctx, "no_keypair", "pipeline has no validator keypair to sign with")
 
         budget = min(
-            float(settings.LIUMD_VERIFY_TIMEOUT_SECONDS), float(task_seconds_left(ctx)) - 30.0
+            self._cap_seconds(want_matmul, want_verifyx), float(task_seconds_left(ctx)) - 30.0
         )
-        floor = _MIN_MATMUL_SECONDS if want_matmul else _MIN_VERIFYX_SECONDS
+        floor = (_MIN_MATMUL_SECONDS if want_matmul else 0) + (
+            _MIN_VERIFYX_SECONDS if want_verifyx else 0
+        )
         if budget < floor:
-            return self._skipped(ctx, "no task time")
+            return self._miss(ctx, "no_task_time", f"{budget:.0f}s left below the {floor}s floor")
 
         primary: MatmulChallenge | None = None
         cards: _CardsPlan | None = None
@@ -134,28 +161,21 @@ class LiumdVerifyCheck:
 
         try:
             if want_matmul:
-                if budget < _MIN_MATMUL_SECONDS:
-                    fallbacks["matmul"] = "no_task_time"
-                else:
-                    try:
-                        matmul_step, primary, cards = self._prepare_matmul(ctx, specs)
-                    except _NothingToSend as exc:
-                        fallbacks["matmul"] = exc.reason
-                        self._metric(ctx, "fallback", "matmul", exc.reason, detail=exc.detail)
+                try:
+                    matmul_step, primary, cards = self._prepare_matmul(ctx, specs)
+                except _NothingToSend as exc:
+                    fallbacks["matmul"] = exc.reason
+                    self._metric(ctx, "fallback", "matmul", exc.reason, detail=exc.detail)
             if want_verifyx:
-                if budget < _MIN_VERIFYX_SECONDS:
-                    fallbacks["verifyx"] = "no_task_time"
-                else:
-                    try:
-                        verifyx_step, verifyx_challenge = self._prepare_verifyx(ctx, specs)
-                    except _NothingToSend as exc:
-                        fallbacks["verifyx"] = exc.reason
-                        self._metric(ctx, "fallback", "verifyx", exc.reason, detail=exc.detail)
+                try:
+                    verifyx_step, verifyx_challenge = self._prepare_verifyx(ctx, specs)
+                except _NothingToSend as exc:
+                    fallbacks["verifyx"] = exc.reason
+                    self._metric(ctx, "fallback", "verifyx", exc.reason, detail=exc.detail)
 
             if matmul_step is None and verifyx_step is None:
-                return self._fallback(
+                return self._miss(
                     ctx,
-                    "call",
                     next(iter(fallbacks.values()), "not_prepared"),
                     "; ".join(f"{k}={v}" for k, v in fallbacks.items()),
                 )
@@ -175,14 +195,31 @@ class LiumdVerifyCheck:
             try:
                 answer = await client.run(ctx.ssh, intent)
             except LocalVerifyUnavailable as exc:
-                return self._fallback(ctx, "call", exc.reason, exc.detail)
+                return self._miss(ctx, exc.reason, exc.detail)
             if isinstance(answer, LiumdRefusal):
-                return self._fallback(
+                return self._miss(
                     ctx,
-                    "call",
                     f"refused_{answer.error}",
                     f"exit {answer.exit_status}: {answer.detail}",
                 )
+
+            problem = chain_problem(
+                nonce=answer.nonce,
+                specs=answer.raw_specs,
+                raw_steps=answer.raw_steps,
+                chain=answer.chain,
+            )
+            specs_problem = self._specs_problem(ctx, answer)
+            if problem:
+                if self.mode == "enforce":
+                    return self._fail(ctx, problem, "the answer's chain did not verify")
+                self._metric(ctx, "fallback", "chain", problem)
+            if specs_problem:
+                if self.mode == "enforce":
+                    return self._fail(
+                        ctx, specs_problem, "the answer's specs do not match this node's specs"
+                    )
+                self._metric(ctx, "fallback", "specs", specs_problem)
 
             outcome = LocalVerifyOutcome(
                 round_trip_ms=answer.round_trip_ms,
@@ -191,29 +228,59 @@ class LiumdVerifyCheck:
                 fallbacks=fallbacks,
             )
             if matmul_step is not None and primary is not None:
-                await self._judge_matmul(
-                    ctx, client, answer, primary, cards, outcome, budget
-                )
+                await self._judge_matmul(ctx, client, answer, primary, cards, outcome, budget)
             if verifyx_step is not None and verifyx_challenge is not None:
                 self._judge_verifyx(ctx, answer, verifyx_challenge, outcome)
 
-            consumed = [
-                name for name in ("matmul", "verifyx") if getattr(outcome, name) is not None
+            wanted = [
+                name
+                for name, asked in (("matmul", want_matmul), ("verifyx", want_verifyx))
+                if asked
             ]
-            what = {
-                "round_trip_ms": outcome.round_trip_ms,
-                "executor_elapsed_ms": outcome.executor_elapsed_ms,
-                "executor_version": outcome.executor_version,
-                "steps": {name: step.status for name, step in answer.steps.items()},
-                "consumed": consumed,
-                "fallbacks": outcome.fallbacks,
-                "deadline_hit": answer.deadline_hit,
-            }
-            template = Msg.CONSUMED if consumed else Msg.FALLBACK
+            if self.mode == "enforce":
+                for name in wanted:
+                    value = getattr(outcome, name)
+                    if value is None:
+                        return self._fail(
+                            ctx,
+                            f"{name}_{outcome.fallbacks.get(name, 'missing')}",
+                            "the judged step did not pass",
+                        )
+                    if name == "matmul" and not value.success:
+                        return self._fail(ctx, "matmul_failed", value.error_message or "")
+                what = {
+                    "round_trip_ms": outcome.round_trip_ms,
+                    "executor_elapsed_ms": outcome.executor_elapsed_ms,
+                    "executor_version": outcome.executor_version,
+                    "steps": {name: step.status for name, step in answer.steps.items()},
+                    "consumed": wanted,
+                    "fallbacks": outcome.fallbacks,
+                    "deadline_hit": answer.deadline_hit,
+                }
+                return CheckResult(
+                    passed=True,
+                    event=render_message(Msg.CONSUMED, ctx=ctx, check_id=self.check_id, what=what),
+                    updates={"state": replace(ctx.state, local_verify=outcome)},
+                )
+
+            comparison = self._shadow_what(ctx, answer, outcome, wanted)
+            if problem:
+                comparison["match"] = False
+                comparison["chain"] = problem
+            if specs_problem:
+                comparison["match"] = False
+                comparison["specs"] = specs_problem
+            self._metric(
+                ctx,
+                "shadow",
+                "+".join(wanted),
+                "match" if comparison["match"] else "mismatch",
+                detail=json_dumps(comparison.get("diff") or {}),
+                **comparison,
+            )
             return CheckResult(
                 passed=True,
-                event=render_message(template, ctx=ctx, check_id=self.check_id, what=what),
-                updates={"state": replace(ctx.state, local_verify=outcome)},
+                event=render_message(Msg.SHADOW, ctx=ctx, check_id=self.check_id, what=comparison),
             )
         finally:
             if primary is not None:
@@ -222,13 +289,99 @@ class LiumdVerifyCheck:
                 for challenge in cards.challenges:
                     challenge.close()
 
+    @staticmethod
+    def _specs_problem(ctx: Context, answer: LocalVerifyAnswer) -> str | None:
+        """The GPU count and UUIDs the answer sealed against the ones this cycle already read."""
+        try:
+            from .machine_spec_scrape import normalize_liumd_specs
+
+            fresh = normalize_liumd_specs(answer.raw_specs or {})
+        except Exception:  # noqa: BLE001 — an unreadable answer is a failed link, not ours
+            return "specs_unreadable"
+        claimed = (ctx.state.specs or {}).get("gpu") or {}
+        got = fresh.get("gpu") or {}
+        if int(got.get("count") or 0) != int(claimed.get("count") or 0):
+            return "gpu_count"
+        claimed_uuids = sorted(str(d.get("uuid")) for d in (claimed.get("details") or []))
+        got_uuids = sorted(str(d.get("uuid")) for d in (got.get("details") or []))
+        if claimed_uuids != got_uuids:
+            return "gpu_uuid"
+        return None
+
+    def _shadow_what(
+        self,
+        ctx: Context,
+        answer: LocalVerifyAnswer,
+        outcome: LocalVerifyOutcome,
+        wanted: list[str],
+    ) -> dict[str, Any]:
+        what: dict[str, Any] = {
+            "steps": wanted,
+            "executor_version": outcome.executor_version,
+            "round_trip_ms": outcome.round_trip_ms,
+            "executor_elapsed_ms": outcome.executor_elapsed_ms,
+            "deadline_hit": answer.deadline_hit,
+            "match": True,
+            "diff": {},
+        }
+        if "matmul" in wanted:
+            ssh_metrics = getattr(ctx.state, "gpu_metrics", None) or {}
+            liumd = outcome.matmul
+            liumd_metrics = (liumd.metrics if liumd else None) or {}
+            metrics_match, metrics_diff = compare_metrics(ssh_metrics, liumd_metrics)
+            claimed = int((ctx.state.specs.get("gpu") or {}).get("count") or 0)
+            cards = len((liumd.card_metrics if liumd else None) or {})
+            what.update(
+                {
+                    "ssh_ok": bool(ssh_metrics),
+                    "liumd_ok": bool(liumd and liumd.success),
+                    "ssh_uuid": (ssh_metrics or {}).get("uuid"),
+                    "liumd_uuid": (liumd.returned_uuid if liumd else None),
+                    "claimed_cards": claimed,
+                    "liumd_cards": cards,
+                    "diff": metrics_diff,
+                }
+            )
+            what["match"] = (
+                what["match"]
+                and what["ssh_ok"] == what["liumd_ok"]
+                and (claimed <= 1 or cards == claimed)
+                and metrics_match
+            )
+        if "verifyx" in wanted:
+            ssh_net = ctx.state.specs.get("network") or {}
+            liumd_net = ((outcome.verifyx.data if outcome.verifyx else None) or {}).get(
+                "network"
+            ) or {}
+            pairs = {
+                "download_speed": ("ema_verifyx_download_speed", 0.25),
+                "upload_speed": ("ema_verifyx_upload_speed", 0.25),
+                "capacity_download_speed": ("ema_verifyx_download_speed", 0.25),
+            }
+            diff: dict[str, Any] = {}
+            for field, (ssh_field, tolerance) in pairs.items():
+                one = liumd_net.get(field)
+                two = ssh_net.get(ssh_field)
+                if isinstance(one, (int, float)) and isinstance(two, (int, float)) and two:
+                    if abs(one - two) > max(abs(one), abs(two)) * tolerance + 1.0:
+                        diff[field] = [one, two]
+            what.update(
+                {
+                    "ssh_ok": bool(ssh_net),
+                    "liumd_ok": bool(
+                        outcome.verifyx and (outcome.verifyx.data or {}).get("success")
+                    ),
+                    "diff": {**(what.get("diff") or {}), **diff},
+                }
+            )
+            what["match"] = what["match"] and what["ssh_ok"] == what["liumd_ok"] and not diff
+        return what
+
     def _prepare_matmul(
         self, ctx: Context, specs: dict
     ) -> tuple[MatmulStep, MatmulChallenge, _CardsPlan | None]:
         sizing = (
-            {"vram_budget_mb": settings.FIRST_PASS_MATMUL_VRAM_MB}
-            if ctx.config.first_pass
-            else {}
+            {"vram_budget_mb": settings.FIRST_PASS_MATMUL_VRAM_MB} if ctx.config.first_pass else {}
         )
         try:
             primary = ctx.services.validation.prepare_matmul_challenge(
@@ -329,13 +482,9 @@ class LiumdVerifyCheck:
         card_outcomes: list[dict[str, Any]] = []
         wall_clock_s = 0.0
         if cards_asked:
-            evidence = {
-                int(card.get("card_index")): card for card in (data.get("per_card") or [])
-            }
+            evidence = {int(card.get("card_index")): card for card in (data.get("per_card") or [])}
             card_outcomes = [
-                self._card_outcome(
-                    index, evidence.get(index), challenge, ctx
-                )
+                self._card_outcome(index, evidence.get(index), challenge, ctx)
                 for index, challenge in enumerate(cards.challenges)
             ]
             timing = data.get("timing") or {}
@@ -430,9 +579,7 @@ class LiumdVerifyCheck:
         judged.all_cards_card_refused = card_refused
         if cards_asked:
             judged.card_metrics = {
-                card["card_index"]: card["metrics"]
-                for card in card_outcomes
-                if card.get("metrics")
+                card["card_index"]: card["metrics"] for card in card_outcomes if card.get("metrics")
             }
         outcome.matmul = judged
         self._metric(ctx, "consumed", "matmul", "ok", step_ms=primary_ms)
@@ -508,9 +655,7 @@ class LiumdVerifyCheck:
                 self._metric(ctx, "fallback", "matmul", "retry_refused", detail=answer.detail)
                 return None
             data = answer.step("matmul").data or {}
-            evidence = {
-                int(card.get("card_index")): card for card in (data.get("per_card") or [])
-            }
+            evidence = {int(card.get("card_index")): card for card in (data.get("per_card") or [])}
             outcomes = [
                 self._card_outcome(index, evidence.get(index), challenge, ctx)
                 for index, challenge in enumerate(fresh)
@@ -579,9 +724,7 @@ class LiumdVerifyCheck:
             outcome["metrics"] = judged.metrics
         return outcome
 
-    def _prepare_verifyx(
-        self, ctx: Context, specs: dict
-    ) -> tuple[VerifyXStep, VerifyXChallenge]:
+    def _prepare_verifyx(self, ctx: Context, specs: dict) -> tuple[VerifyXStep, VerifyXChallenge]:
         overrides = (
             {
                 "memory_max_test_gb": settings.FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB,
@@ -644,6 +787,23 @@ class LiumdVerifyCheck:
             event=render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id, what={"why": why}),
         )
 
+    def _miss(self, ctx: Context, reason: str, detail: str = "") -> CheckResult:
+        if self.mode == "enforce":
+            return self._fail(ctx, reason, detail)
+        return self._skipped(ctx, f"{reason}: {detail}" if detail else reason)
+
+    def _fail(self, ctx: Context, reason: str, detail: str = "") -> CheckResult:
+        self._metric(ctx, "failed", "call", reason, detail=detail)
+        return CheckResult(
+            passed=False,
+            event=render_message(
+                Msg.ENFORCE_FAILED,
+                ctx=ctx,
+                check_id=self.check_id,
+                what={"reason": reason, "detail": detail[:DETAIL_MAX_CHARS]},
+            ),
+        )
+
     def _fallback(self, ctx: Context, step: str, reason: str, detail: str) -> CheckResult:
         detail = detail[:DETAIL_MAX_CHARS]
         self._metric(ctx, "fallback", step, reason, detail=detail)
@@ -657,13 +817,12 @@ class LiumdVerifyCheck:
             ),
         )
 
-    @staticmethod
     def _metric(
-        ctx: Context, outcome: str, step: str, reason: str, detail: str = "", **fields: Any
+        self, ctx: Context, outcome: str, step: str, reason: str, detail: str = "", **fields: Any
     ) -> None:
         logger.info(
             _m(
-                LIUMD_VERIFY_OUTCOME_EVENT,
+                "[liumd_shadow] outcome" if self.mode == "shadow" else LIUMD_VERIFY_OUTCOME_EVENT,
                 extra=get_extra_info(
                     {
                         **ctx.default_extra,
@@ -677,6 +836,62 @@ class LiumdVerifyCheck:
                 ),
             )
         )
+
+
+class LiumdShadowCheck(LiumdVerifyCheck):
+    """One sampled shadow run, after both SSH checks have decided.
+
+    One Redis counter per executor, incremented once per cycle. The run happens when
+    `counter % LIUMD_SHADOW_EVERY_N_CYCLES == 0`. When both steps are in shadow, the sampled
+    cycles alternate between them, so one cycle never carries both extra runs.
+    """
+
+    fatal = False
+
+    def __init__(self, client_factory=None):
+        super().__init__(client_factory, mode="shadow")
+        self.check_id = "executor.liumd_shadow"
+
+    @staticmethod
+    def _shadow_steps() -> list[str]:
+        steps = []
+        if settings.VALIDATOR_LIUMD_MATMUL == "shadow":
+            steps.append("matmul")
+        if settings.VALIDATOR_LIUMD_VERIFYX == "shadow":
+            steps.append("verifyx")
+        return steps
+
+    async def _due(self, ctx: Context) -> str | None:
+        steps = self._shadow_steps()
+        if not steps:
+            return None
+        every = max(1, int(settings.LIUMD_SHADOW_EVERY_N_CYCLES))
+        key = f"liumd_shadow_cycle:{ctx.executor.uuid}"
+        try:
+            counter = await ctx.services.redis.incr(key, ex=7 * 24 * 3600)
+        except Exception:  # noqa: BLE001 — a missing cadence store skips the sample, never fails the node
+            logger.info(
+                _m(
+                    "[liumd_shadow] cadence unavailable",
+                    extra=get_extra_info({**ctx.default_extra, "executor_uuid": ctx.executor.uuid}),
+                )
+            )
+            return None
+        if counter % every != 0:
+            return None
+        if len(steps) == 1:
+            return steps[0]
+        return steps[(counter // every - 1) % len(steps)]
+
+    async def run(self, ctx: Context) -> CheckResult:
+        try:
+            step = await self._due(ctx)
+        except Exception as exc:  # noqa: BLE001
+            return self._skipped(ctx, f"cadence_error: {type(exc).__name__}: {exc}")
+        if step is None:
+            return self._skipped(ctx, "not a sampled cycle")
+        inner = LiumdVerifyCheck(self._client_factory, mode="shadow", steps=(step,))
+        return await inner.run(ctx)
 
 
 def json_errors(data: dict[str, Any] | None) -> str:

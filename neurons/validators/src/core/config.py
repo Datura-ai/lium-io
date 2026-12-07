@@ -374,9 +374,25 @@ class Settings(BaseSettings):
     LIUMD_BINARY_PATH: str = Field(env="LIUMD_BINARY_PATH", default="/usr/local/bin/liumd")
     # The liumd facts read's whole-call budget (seconds); the intent's `deadline_s` is this - 30.
     LIUMD_SHADOW_TIMEOUT_SECONDS: int = Field(env="LIUMD_SHADOW_TIMEOUT_SECONDS", default=330)
-    # Which GPU steps one signed `liumd run` runs instead of the SSH checks. off = neither.
-    VALIDATOR_LIUMD_VERIFY: Literal["off", "matmul", "verifyx", "both"] = Field(
-        env="VALIDATOR_LIUMD_VERIFY", default="off"
+    # Each GPU step: off = SSH only; shadow = SSH decides, liumd runs beside it and only logs;
+    # enforce = liumd decides and the SSH step is not run.
+    VALIDATOR_LIUMD_MATMUL: Literal["off", "shadow", "enforce"] = Field(
+        env="VALIDATOR_LIUMD_MATMUL", default="off"
+    )
+    VALIDATOR_LIUMD_VERIFYX: Literal["off", "shadow", "enforce"] = Field(
+        env="VALIDATOR_LIUMD_VERIFYX", default="off"
+    )
+    # Shadow sampling cadence: one sampled cycle in N, the same rule for every node. Staging 1,
+    # prod 4.
+    LIUMD_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    # Hard caps around the whole liumd call, one step at a time.
+    LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS", default=120
+    )
+    LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS", default=300
     )
     # The combined matmul (primary + all cards) and VerifyX run's whole-call budget.
     LIUMD_VERIFY_TIMEOUT_SECONDS: int = Field(env="LIUMD_VERIFY_TIMEOUT_SECONDS", default=720)

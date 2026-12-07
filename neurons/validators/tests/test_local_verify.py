@@ -1375,13 +1375,13 @@ async def test_a_scored_cycle_sends_no_verify_call(
 
 def test_pipeline_runs_local_verify_after_tenant_enforcement_and_before_both_consumers():
     names = [type(c).__name__ for c in PipelineFactory.build_checks()]
-    assert names.index("TenantEnforcementCheck") < names.index("LocalVerifyCheck")
+    assert names.index("TenantEnforcementCheck") < names.index("LiumdVerifyCheck")
     assert (
-        names.index("LocalVerifyCheck")
+        names.index("LiumdVerifyCheck")
         < names.index("VerifyXCheck")
         < names.index("CapabilityCheck")
     )
-    assert "LocalVerifyCheck" not in [
+    assert "LiumdVerifyCheck" not in [
         type(c).__name__ for c in PipelineFactory.build_dry_run_checks()
     ]
 
