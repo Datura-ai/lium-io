@@ -20,6 +20,7 @@ from services.node_host import trusted_session
 from ..messages import ContainerDownloadSpeedMessages as Msg
 from ..messages import container_network_remediation, render_message
 from ..pipeline import CheckResult, Context
+from .rented_gpu_drop import POD_STATUS_RUNNING
 from .rental_owner import rental_of_this_node
 
 logger = logging.getLogger(__name__)
@@ -88,8 +89,12 @@ _UPLOAD_PROBES = (
     f"echo \"{MARKER}_err ep=$1 $(head -c {_TAIL_CHARS} /tmp/e | tr '\\n' ' ')\"; }}; "
     + "; ".join(f"upl {name} {shlex.quote(url)}" for name, url in UPLOAD_ENDPOINTS)
 )
-_DOWNLOAD_SCRIPT = _DOWNLOAD_PROBES + "; exit 0"
-_FETCH_SCRIPT = _DOWNLOAD_PROBES + _UPLOAD_PROBES + "; exit 0"
+_EGRESS_PROBE = (
+    f'ip=$(timeout {_CONTROL_TIMEOUT_SECONDS} wget -qO- https://ifconfig.me/ip 2>/dev/null | head -c 64); '
+    f'echo "{MARKER}_ip ip=$ip"'
+)
+_DOWNLOAD_SCRIPT = _DOWNLOAD_PROBES + "; " + _EGRESS_PROBE + "; exit 0"
+_FETCH_SCRIPT = _DOWNLOAD_PROBES + _UPLOAD_PROBES + "; " + _EGRESS_PROBE + "; exit 0"
 
 
 def download_speed_command(sysbox: bool, script: str = _FETCH_SCRIPT) -> str:
@@ -189,6 +194,25 @@ def parse_download_speed(stdout: str) -> list[EndpointReading]:
     return [replace(r, network=network) for r in readings]
 
 
+def parse_egress_ip(stdout: str) -> str | None:
+    """The public address the probe container left on, from the marker line; None when the probe did not say."""
+    for line in (stdout or "").splitlines():
+        if line.startswith(f"{MARKER}_ip ip="):
+            value = line[len(f"{MARKER}_ip ip=") :].strip()
+            return value or None
+    return None
+
+
+def rented_pod_id(rented_executor) -> str | None:
+    """The pod on this node this cycle, or None when it is idle or its only pods are not running."""
+    if rented_executor is None:
+        return None
+    for pod in rented_executor.pods or []:
+        if getattr(pod, "status", None) in (None, POD_STATUS_RUNNING):
+            return str(getattr(pod, "pod_id", "") or "") or None
+    return None
+
+
 def phase_offset_seconds(uuid: str) -> float:
     """Where in each interval the node's measurement falls, stable per executor, so a deploy doesn't measure the fleet at once."""
     fraction = int(hashlib.sha256(uuid.encode()).hexdigest()[:12], 16) / 16**12
@@ -278,6 +302,11 @@ class _State:
     # node with no rental yet) restarts the count, and a state saved without the field starts from 0.
     failing_readings_on_rentals_network: int = 0
     upload_http_errors_in_a_row: int = 0
+    # the pod whose rental this reading belongs to: a new pod is a new rental and is measured at once
+    pod_id: str | None = None
+    # the public address the container's traffic left on, and the node's own scraped egress address
+    egress_ip: str | None = None
+    node_egress_ip: str | None = None
     # where the interval runs from when it is not `at`: a probe brought forward by a rented reading (and the streak it
     # starts) keeps the schedule, so it never delays the next interval measurement
     interval_from: float | None = None
@@ -285,10 +314,11 @@ class _State:
     def interval_anchor(self) -> float:
         return self.at if self.interval_from is None else self.interval_from
 
-    def next_due_at(self) -> float:
+    def next_due_at(self, interval_hours: float | None = None) -> float:
         if self.failures_in_a_row > 0:
             return self.at + RETRY_SECONDS
-        return self.interval_anchor() + settings.CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS * 3600
+        hours = settings.CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS if interval_hours is None else interval_hours
+        return self.interval_anchor() + hours * 3600
 
     @classmethod
     def from_raw(cls, raw: Any) -> _State | None:
@@ -301,6 +331,9 @@ class _State:
                 measured=bool(data.get("measured")),
                 failing_readings_on_rentals_network=int(data.get("failing_readings_on_rentals_network", 0)),
                 upload_http_errors_in_a_row=int(data.get("upload_http_errors_in_a_row", 0)),
+                pod_id=data.get("pod_id"),
+                egress_ip=data.get("egress_ip"),
+                node_egress_ip=data.get("node_egress_ip"),
                 interval_from=None if data.get("interval_from") is None else float(data["interval_from"]),
             )
         except (TypeError, ValueError, KeyError, AttributeError):
@@ -349,10 +382,14 @@ class ContainerDownloadSpeedCheck:
     container that did not run is no verdict. READINGS_BEFORE_VERDICT failing readings in a row (the second
     RETRY_SECONDS after the first) are the finding: a fail (CONTAINER_DOWNLOAD_SLOW, score 0) that stands
     until a reading passes, or CONTAINER_DOWNLOAD_SLOW_OBSERVED (logged only) when a failing reading in the
-    streak was not taken on the rentals network. Idle nodes only (no pod, no filler: both would share the link), once per
-    CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS at a per-node phase, and at once when no streak is open and the rented
-    throughput check's last reading of the node failed its network side by these minimums since this check's last
-    reading (that reading only makes the check due; the streak counts this check's own readings).
+    streak was not taken on the rentals network. On an idle node (no pod, no filler: both would share the link) once
+    per CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS at a per-node phase; with a running pod, on the first cycle of that
+    rental and then per CONTAINER_DOWNLOAD_SPEED_RENTED_INTERVAL_HOURS, because the rental is the only time the
+    renter's path exists; and at once when no streak is open and the rented throughput check's last reading of the
+    node failed its network side by these minimums since this check's last reading (that reading only makes the
+    check due; the streak counts this check's own readings). Each reading also records the public address the probe
+    container left on and the node's scraped egress address, so a node that serves renters on a different path than
+    the one the platform measured names itself in the event.
     """
 
     check_id = "executor.validate.container_download_speed"
@@ -362,9 +399,7 @@ class ContainerDownloadSpeedCheck:
         if not settings.CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED:
             return self._skipped(ctx, "CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED is off")
         rented_data = ctx.state.rented_data
-        rented_executor = rental_of_this_node(ctx)
-        if rented_executor is not None and rented_executor.pods:
-            return self._skipped(ctx, "rented")
+        pod_id = rented_pod_id(rental_of_this_node(ctx))
         if rented_data is not None and rented_data.get_filler_containers(ctx.executor.uuid):
             return self._skipped(ctx, "filler running")
 
@@ -384,15 +419,22 @@ class ContainerDownloadSpeedCheck:
             # first sight: due at the node's phase within the next interval
             state = _State(at=now - phase_offset_seconds(ctx.executor.uuid))
             await self._save(ctx, key, state)
-        # a failing rented reading only makes the check due now and never counts toward the streak; an open streak keeps
-        # its own retry spacing
-        due = now >= state.next_due_at()
+        # a pod on the node is the only time the renter's path exists: its first cycle is due at once, then on the
+        # shorter rented interval. A failing rented reading only makes the check due now and never counts toward the
+        # streak; an open streak keeps its own retry spacing.
+        interval = (
+            settings.CONTAINER_DOWNLOAD_SPEED_RENTED_INTERVAL_HOURS
+            if pod_id
+            else settings.CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS
+        )
+        due = now >= state.next_due_at(interval) or (pod_id is not None and pod_id != state.pod_id)
         if not due and not (state.failures_in_a_row == 0 and await rented_reading_failed_since(ctx, state.at)):
             return self._verdict(ctx, state, probed=False)
         anchor = state.interval_anchor()
         keep_schedule = not due or (state.failures_in_a_row > 0 and anchor < state.at)
 
-        readings = await self._measure(ctx)
+        readings, egress_ip = await self._measure(ctx)
+        node_egress_ip = (ctx.state.specs or {}).get("egress_ip")
         judgement = await self._judge(ctx, readings)
         failing, no_verdict = judgement.is_failing, judgement.has_no_verdict
         unmeasured = [r for r in readings if r.mbps is None]
@@ -416,6 +458,9 @@ class ContainerDownloadSpeedCheck:
             failing_readings_on_rentals_network=failing_on_rentals,
             upload_http_errors_in_a_row=upload_http_errors,
             interval_from=anchor if keep_schedule else None,
+            pod_id=pod_id,
+            egress_ip=egress_ip,
+            node_egress_ip=node_egress_ip,
         )
         logger.info(
             _m(
@@ -431,6 +476,10 @@ class ContainerDownloadSpeedCheck:
                         "would_fail": [r.endpoint for r in judgement.would_fail],
                         "failures_in_a_row": failures,
                         "upload_http_errors_in_a_row": upload_http_errors,
+                        "pod_id": pod_id,
+                        "egress_ip": egress_ip,
+                        "node_egress_ip": node_egress_ip,
+                        "egress_mismatch": bool(egress_ip and node_egress_ip and egress_ip != node_egress_ip),
                     }
                 ),
             )
@@ -438,20 +487,21 @@ class ContainerDownloadSpeedCheck:
         await self._save(ctx, key, state)
         return self._verdict(ctx, state, probed=True)
 
-    async def _measure(self, ctx: Context) -> list[EndpointReading]:
+    async def _measure(self, ctx: Context) -> tuple[list[EndpointReading], str | None]:
         result = await ctx.runner.run(
             download_speed_command(bool(ctx.state.sysbox_runtime)),
             timeout=COMMAND_TIMEOUT_SECONDS,
             retryable=False,
         )
         readings = parse_download_speed(result.stdout or "")
+        egress_ip = parse_egress_ip(result.stdout or "")
         if result.error_type is not None or all(r.error == "no_output" for r in readings):
             detail = f"{result.error_type or 'exit ' + str(result.exit_code)}: {(result.error_message or result.stderr or '')}"
             return [
                 EndpointReading(name, error="no_output", detail=detail[-_TAIL_CHARS:])
                 for name, _ in ENDPOINTS + UPLOAD_ENDPOINTS
-            ]
-        return readings
+            ], egress_ip
+        return readings, egress_ip
 
     async def _judge(
         self, ctx: Context, readings: list[EndpointReading], *, fleet: list[EndpointReading] | None = None
@@ -485,6 +535,10 @@ class ContainerDownloadSpeedCheck:
         enforced = state.failing_readings_on_rentals_network >= READINGS_BEFORE_VERDICT
         what: dict[str, Any] = {
             "endpoints": [asdict(r) for r in state.readings],
+            "pod_id": state.pod_id,
+            "egress_ip": state.egress_ip,
+            "node_egress_ip": state.node_egress_ip,
+            "egress_mismatch": bool(state.egress_ip and state.node_egress_ip and state.egress_ip != state.node_egress_ip),
             "min_mbps": settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS,
             "probed_this_cycle": probed,
             "failures_in_a_row": state.failures_in_a_row,
@@ -522,6 +576,9 @@ class ContainerDownloadSpeedCheck:
             "failing_readings_on_rentals_network": state.failing_readings_on_rentals_network,
             "upload_http_errors_in_a_row": state.upload_http_errors_in_a_row,
             "interval_from": state.interval_from,
+            "pod_id": state.pod_id,
+            "egress_ip": state.egress_ip,
+            "node_egress_ip": state.node_egress_ip,
         }
         try:
             await ctx.services.redis.set(key, json.dumps(payload), ex=_REDIS_TTL_SECONDS)

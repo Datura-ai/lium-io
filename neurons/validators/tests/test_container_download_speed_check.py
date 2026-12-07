@@ -130,6 +130,7 @@ def flags(*, reachable=True, enforced=True):
         CONTAINER_UPLOAD_SPEED_MIN_MBPS=10.0,
         CONTAINER_SPEED_FLEET_RULE_ENFORCED=enforced,
         CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS=6.0,
+        CONTAINER_DOWNLOAD_SPEED_RENTED_INTERVAL_HOURS=1.0,
     )
     clock = Clock()
 
@@ -650,7 +651,7 @@ async def test_container_that_did_not_run_is_no_verdict():
     assert res.passed and res.event.reason_code == Msg.UNMEASURED.reason
 
 
-async def test_cadence_once_per_interval_and_skips_rented_and_filler():
+async def test_cadence_once_per_interval_probes_a_rented_pod_and_skips_a_filler():
     with flags() as clock:
         ctx, runner, _ = make_ctx(FAST, FAST)
         check = ContainerDownloadSpeedCheck()
@@ -675,10 +676,13 @@ async def test_cadence_once_per_interval_and_skips_rented_and_filler():
         filler = RentedExecutorsResponse(
             executors={}, all_filler_containers_by_executor={EXECUTOR.uuid: ["filler_1"]}
         )
-        for rented_data in (pod, filler):
-            ctx, runner, _ = make_ctx(rented_data=rented_data)
-            res = await check.run(ctx)
-            assert not runner.commands and res.event.reason_code == Msg.SKIPPED.reason
+        ctx, runner, _ = make_ctx(rented_data=pod)
+        await check.run(ctx)
+        assert len(runner.commands) == 1  # the renter's path exists only while the pod does
+
+        ctx, runner, _ = make_ctx(rented_data=filler)
+        res = await check.run(ctx)
+        assert not runner.commands and res.event.reason_code == Msg.SKIPPED.reason
 
 
 async def test_first_sight_waits_for_the_node_phase():
