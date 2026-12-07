@@ -420,6 +420,48 @@ async def test_a_gpu_loss_hold_removes_the_providers_job_once_per_interval(conte
     assert retried.event.what_we_saw["removed_fillers"] == [filler] and validation.calls == 2
 
 
+@pytest.mark.asyncio
+async def test_a_passed_hold_ends_its_pace_so_a_fresh_hold_removes_the_providers_job_again(context_factory):
+    # review 6227154358: the interval paces one hold's retries; it must not outlive that hold and block the next one
+    filler = "filler_run-2"
+    runner, validation = FakeRunner(probe_stdout("ok")), FakeValidation(_all_cards("", ""))
+    services = build_services(validation=validation)
+    uuid = default_executor().uuid
+    pace = f"{module.POST_RENTAL_GPU_RECHECK_PREFIX}:providers_job_removed:miner-hotkey:{uuid}"
+    hold = json.dumps({**MARKER, "source": module.SOURCE_GPU_LOSS_HOLD})
+
+    def cycle():
+        ssh = AsyncMock()
+        ssh.run.side_effect = [_INSPECT_RUNNING, SimpleNamespace(exit_status=0, stdout=f"{filler}\n", stderr="")]
+        return context_factory(
+            services=services,
+            config=build_context_config(),
+            state=build_state(
+                specs={"gpu": {"count": 2}},
+                rented_data=RentedExecutorsResponse(
+                    all_filler_containers_by_executor={uuid: [filler]},
+                    default_job_owner_by_executor={uuid: "miner"},
+                    executors={},
+                ),
+            ),
+            runner=runner,
+            ssh=ssh,
+        )
+
+    services.redis.store[KEY] = hold
+    with patch.object(module, "get_filler_only_container", return_value={"id": filler}):
+        passed = await PostRentalGpuRecheckCheck().run(cycle())
+    assert passed.passed and passed.event.reason_code == Msg.PASSED.reason
+    assert KEY not in services.redis.store and pace not in services.redis.store
+
+    # a fresh hold on the same node, the provider's job placed again: this cycle removes it and runs the check
+    services.redis.store[KEY] = hold
+    fresh = cycle()
+    with patch.object(module, "get_filler_only_container", return_value={"id": filler}):
+        result = await PostRentalGpuRecheckCheck().run(fresh)
+    assert result.event.what_we_saw["removed_fillers"] == [filler] and validation.calls == 2
+
+
 # --- placement ----------------------------------------------------------------------------------------------
 
 

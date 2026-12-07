@@ -261,7 +261,9 @@ class PostRentalGpuRecheckCheck:
         if settings.DRY_RUN:
             return
         try:
+            # the provider's-job pace belongs to this hold: a later hold starts its own interval (review 6227154358)
             await ctx.services.redis.delete(key)
+            await ctx.services.redis.delete(_providers_job_removed_key(ctx))
         except Exception as exc:  # noqa: BLE001 — the pass stands; the recheck repeats next cycle
             what["marker_clear_error"] = str(exc)
 
