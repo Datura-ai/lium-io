@@ -7,12 +7,13 @@ import shlex
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
 
 import asyncssh
 from core.docker_utils import DockerCommand
+from datura.rental_egress import RULES_MISSING_STEP_DETAIL
 from payload_models.payloads import (
     ContainerCreated,
     ContainerCreateRequest,
@@ -35,10 +36,10 @@ from services.redis_service import (
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
 from ...node_host import node_ssh_connect, open_public_connection
 from ..availability import failed_check_event
-from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, OutboundInternetMessages
+from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, NO_TASK_TIME_REASONS, OutboundInternetMessages
 from ..messages import RentalProbeMessages as Msg
 from ..messages import render_message
-from ..pipeline import CheckResult, Context
+from ..pipeline import CheckResult, Context, updates_with_clear_verified_job_evidence
 from .outbound_internet import EGRESS_PROBE_SCRIPT, parse_egress_probe
 from .rental_owner import rental_of_this_node
 from .ssh_identification import SSH_ID_LINE_MAX, is_ssh2_identification, read_ssh_identification
@@ -75,6 +76,12 @@ _CREATE_STEPS_BEFORE_THE_HOST = frozenset(
         # renters got pods on the nodes whose probe create failed here on 21 Oct
         "ssh_connect",
     }
+)
+# create_container refusals whose verdict on the node is another check's, by (failure_step, step_detail): rules
+# read back missing only stop new rentals until a later cycle reads them back, so the probe reaches no verdict.
+# Any other failure at the same step (the rental network itself refused) stays the node's.
+_CREATE_REFUSALS_JUDGED_ELSEWHERE = frozenset(
+    {("rental_egress", RULES_MISSING_STEP_DETAIL), ("docker_run", RULES_MISSING_STEP_DETAIL)}
 )
 
 # What the provider is told for each failed step, in plain words. The mapped port is filled in.
@@ -386,6 +393,14 @@ class RentalProbeCheck:
 
     async def run(self, ctx: Context) -> CheckResult:
         result = await self._probe_and_judge(ctx)
+        # a skip or an inconclusive run also passes; only a probe that ran and passed carries the idle-check mark
+        probe_passed = result.passed and result.updates.get("idle_check_passed") is True
+        if probe_passed and _cycle_skipped_a_work_proof(ctx):
+            # DAH-7730: the proofs the standing failure deferred run now, in the time the probe left, so a node whose
+            # pass was dropped (a restart onto new GPUs) is listed this cycle instead of the next
+            deferred = await _run_the_deferred_proofs(ctx, result)
+            if deferred is not None:
+                return deferred
         if result.passed and ctx.state.verifyx_skipped_for_standing_probe_failure:
             # VerifyX did not judge the node this cycle: it relists after the next cycle runs it
             return CheckResult(
@@ -779,14 +794,18 @@ async def _skip_reason(ctx: Context, standing: _Failure | None = None) -> tuple[
     rented_executor = rental_of_this_node(ctx)
     if rented_executor and rented_executor.pods:
         return "rented", {"pods": [pod.pod_id for pod in rented_executor.pods]}
+    if not ctx.state.rental_network_usable:
+        # RentalNetworkCheck already hid the node: the create would refuse this lium-rentals network. Checked before
+        # the port deferral so has_standing_failure (which lets VerifyX judge this node) and this skip agree
+        return _NETWORK_UNUSABLE, {}
     if ctx.state.port_check_deferred:
         # DAH-5244: the port check republished its memory instead of starting a container on a Docker root
-        # whose sync stalls; the probe's create would wait in that same sync and fail the filler node at
-        # container_start. Bounded by the port check's own deferral streak, which ends in a real check.
+        # whose sync stalls (or, DAH-7833, whose batch start launched no test container); the probe's create
+        # would stall the same way and fail the filler node at container_start. Bounded by the port check's own
+        # deferral streak, which ends in a real check.
+        if ctx.state.port_check_deferred_cause == "no_test_container":
+            return "port check deferred: Docker started no port test container", {}
         return "port check deferred for disk pressure", {}
-    if not ctx.state.rental_network_usable:
-        # RentalNetworkCheck already hid the node: the create would refuse this lium-rentals network
-        return _NETWORK_UNUSABLE, {}
     if ctx.state.recommended_image_update_pending:
         # the node still holds the previous recommended image inside its pre-pull window: a probe of it is no verdict
         return _UPDATE_PENDING, {}
@@ -972,6 +991,129 @@ def _cycle_skipped_a_work_proof(ctx: Context) -> bool:
     )
 
 
+def _seconds_beyond(ctx: Context, check) -> float:
+    """Task time left beyond what a deferred proof needs to finish before the task is cancelled: VerifyX's own minimum
+    (it ends on its own budget, with NO_TASK_TIME), or the all-cards run's worst case (sized from the specs VerifyX
+    left): two capped runs per wave of cards and the kill between them, since a timed-out or slow run is retried,
+    then the single-card matmul CapabilityCheck runs after it, and its kill."""
+    from services.matrix_validation_service import (
+        MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS,
+        MATMUL_KILL_TIMEOUT_SECONDS,
+        MATRIX_VERIFY_TIMEOUT_SECONDS,
+    )
+
+    from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS, VerifyXCheck  # these import this module
+
+    if isinstance(check, VerifyXCheck):
+        needed = MIN_COLD_RETRY_SECONDS
+    else:
+        cards = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 1
+        waves = -(-cards // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
+        all_cards = 2 * MATRIX_VERIFY_TIMEOUT_SECONDS * waves + MATMUL_KILL_TIMEOUT_SECONDS
+        # CapabilityCheck then runs the single-card matmul too, killed when it times out
+        needed = all_cards + MATRIX_VERIFY_TIMEOUT_SECONDS + MATMUL_KILL_TIMEOUT_SECONDS
+    return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS - needed
+
+
+async def _probe_container_removed(ctx: Context, first) -> bool:
+    """Wait for this node's probe teardown (started in the background at the verdict) so the deferred proofs never
+    run beside the probe's container. The wait spends only the time beyond what the first proof needs; False when the
+    teardown is not done by then or did not remove the container."""
+    task = _TEARDOWN_OF_EXECUTOR.pop(ctx.executor.uuid, None)
+    if task is None:
+        return False
+    if not task.done():
+        await asyncio.wait({task}, timeout=max(0.0, _seconds_beyond(ctx, first)))
+    return task.done() and not task.cancelled() and task.exception() is None and task.result() is True
+
+
+async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckResult | None:
+    """VerifyX and the all-cards proof, whichever the standing failure deferred, run after the passed probe as the
+    pipeline would run them: each on the context the checks before it left, each after a RentedMidCycleCheck (a
+    renter's create since cycle start ends the run with that result). The first failure is the cycle's verdict;
+    when every one passes the probe's pass is kept and stamped like any other. Today's CYCLE_WITHOUT_* result when
+    the probe's container is not removed in time, too little time is left for the next proof to finish before
+    the task is cancelled, a proof ran out of task time (NO_TASK_TIME_REASONS: the validator's budget, not the node),
+    or a proof deferred again (the proof write failed, so the standing failure still reads): None while VerifyX has
+    not run, CYCLE_WITHOUT_ALLCARDS once it ran and passed."""
+    from .capability import CapabilityCheck  # these import this module
+    from .rented_mid_cycle import RentedMidCycleCheck
+    from .verifyx import VerifyXCheck
+
+    owed = []
+    if ctx.state.verifyx_skipped_for_standing_probe_failure:
+        owed.append(VerifyXCheck())
+    if ctx.state.allcards_skipped_for_standing_probe_failure:
+        owed.append(CapabilityCheck())
+    if not await _probe_container_removed(ctx, owed[0]):
+        return None
+    state = replace(
+        ctx.state, verifyx_skipped_for_standing_probe_failure=False, allcards_skipped_for_standing_probe_failure=False
+    )
+    current = ctx.model_copy(
+        update={
+            **updates_with_clear_verified_job_evidence(probe, RentalProbeCheck.check_id, ctx.idle_checks_passed),
+            "state": state,
+        }
+    )
+    events = []
+    verifyx_ran = False
+
+    def ended(result: CheckResult, check_id: str) -> CheckResult:
+        # the pipeline applies every finished check's updates before it stops, so what the run so far changed (the
+        # probe's pass, VerifyX's fresh specs) is published with the result that ends it, as on the ordinary path
+        so_far = {
+            name: getattr(current, name)
+            for name in type(ctx).model_fields
+            if getattr(current, name) != getattr(ctx, name)
+        }
+        own = updates_with_clear_verified_job_evidence(result, check_id, current.idle_checks_passed)
+        return result.model_copy(
+            update={"extra_events": [probe.event, *events, *result.extra_events], "updates": {**so_far, **own}}
+        )
+
+    def todays_result() -> CheckResult | None:
+        if not verifyx_ran:
+            return None  # run() reports the cycle without VerifyX
+        without = CheckResult(
+            passed=False,
+            event=render_message(
+                Msg.CYCLE_WITHOUT_ALLCARDS, ctx=ctx, check_id=RentalProbeCheck.check_id, what=probe.event.what_we_saw
+            ),
+            updates={"score": 0.0, "job_score": 0.0},
+        )
+        return ended(without, RentalProbeCheck.check_id)
+
+    for check in owed:
+        if _seconds_beyond(current, check) < 0:
+            # a proof cut off by the task's cancel leaves the wave with no result at all; today's result is better
+            return todays_result()
+        rented = await RentedMidCycleCheck().run(current)
+        if not rented.passed:
+            return ended(rented, RentedMidCycleCheck.check_id)
+        result = await check.run(current)
+        if not result.passed and result.event.reason_code in NO_TASK_TIME_REASONS:
+            return todays_result()
+        if not result.passed:
+            return ended(result, check.check_id)
+        events += [result.event, *result.extra_events]
+        if result.updates:
+            current = current.model_copy(
+                update=updates_with_clear_verified_job_evidence(result, check.check_id, current.idle_checks_passed)
+            )
+        if isinstance(check, VerifyXCheck) and not current.state.verifyx_skipped_for_standing_probe_failure:
+            verifyx_ran = True
+        if _cycle_skipped_a_work_proof(current):
+            return todays_result()
+    await _stamp_last_ok(ctx)
+    changed = {
+        name: getattr(current, name) for name in type(ctx).model_fields if getattr(current, name) != getattr(ctx, name)
+    }
+    # the pipeline emits extra events before the main one: the probe's first, so the run reads in the order it ran
+    events = [probe.event, *events]
+    return CheckResult(passed=True, event=events[-1], extra_events=events[:-1], updates=changed)
+
+
 async def _last_ok_at(ctx: Context) -> float | None:
     """Epoch of the last passed probe, None when there is none; raises when Redis cannot be read."""
     raw = await ctx.services.redis.get(f"{_REDIS_LAST_OK_PREFIX}:{ctx.executor.uuid}")
@@ -1115,7 +1257,13 @@ async def has_standing_failure(ctx: Context) -> bool:
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return False
-    return await _standing_failure(ctx) is not None or await _held_unproven(ctx)
+    if await _standing_failure(ctx) is not None:
+        return True
+    if not ctx.state.rental_network_usable and await _unproven_standing(ctx) is _NEVER_PASSED:
+        # the probe skips this node with its score kept (_may_probe: RentalNetworkCheck already hides it), so
+        # VerifyX and the all-cards proof judge it this cycle instead of deferring to a probe that will not run
+        return False
+    return await _held_unproven(ctx)
 
 
 async def _held_unproven(ctx: Context) -> bool:
@@ -1479,8 +1627,12 @@ async def _step_container_start(
                 f"create_container did not finish in {int(create_deadline)} s",
             )
         )
-        outcome.failed_step = STEP_CONTAINER_START
         outcome.create_step = "deadline"
+        if _create_was_in_rental_egress(pod_id):
+            # nothing ran on the container's side yet; the rules step's own verdict is the rental egress guard's
+            outcome.inconclusive_reason = "create cut at rental_egress"
+        else:
+            outcome.failed_step = STEP_CONTAINER_START
         return None
     except asyncio.CancelledError:
         # the run's outer timeout: create_container may have left `pod_<id>` half-made; _settle removes it by name
@@ -1495,6 +1647,7 @@ async def _step_container_start(
         outcome.inconclusive_reason = "create_container raised"
         return None
     finally:
+        _create_was_in_rental_egress(pod_id)  # forgotten whichever way the create ended
         await asyncio.shield(create_lock.release(ctx))
 
     if not isinstance(result, ContainerCreated):
@@ -1507,11 +1660,19 @@ async def _step_container_start(
             outcome.inconclusive_reason = "create returned a result without a failure step"
         elif create_step in _CREATE_STEPS_BEFORE_THE_HOST:
             outcome.inconclusive_reason = f"create failed on the validator's side at {create_step}"
+        elif (create_step, result.step_detail) in _CREATE_REFUSALS_JUDGED_ELSEWHERE:
+            outcome.inconclusive_reason = f"create refused at {create_step}"
         else:
             outcome.failed_step = STEP_CONTAINER_START
         return None
     outcome.steps.append(_Step(STEP_CONTAINER_START, time.perf_counter() - started, True))
     return result
+
+
+def _create_was_in_rental_egress(pod_id: str) -> bool:
+    from services.docker_service import probe_create_was_in_rental_egress  # docker_service imports this package
+
+    return probe_create_was_in_rental_egress(pod_id)
 
 
 async def _step_sshd_listen(
@@ -1671,6 +1832,9 @@ async def _step_teardown(
 # Passed probes' teardowns still running: the loop keeps only a weak reference to a task.
 _TEARDOWNS_AFTER_VERDICT: set[asyncio.Task] = set()
 _TEARDOWN_TASK_PREFIX = "rental-probe-teardown:"
+# executor uuid -> the teardown of a probe that passed in a cycle with deferred proofs (True once the container is
+# removed); the deferred proofs wait on it (DAH-7730)
+_TEARDOWN_OF_EXECUTOR: dict[str, asyncio.Task[bool]] = {}
 
 
 def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
@@ -1683,6 +1847,9 @@ def _teardown_after_verdict(ctx: Context, outcome: _ProbeOutcome) -> None:
     task = asyncio.create_task(_teardown_passed_probe(ctx, outcome), name=f"{_TEARDOWN_TASK_PREFIX}{ctx.miner_hotkey}")
     _TEARDOWNS_AFTER_VERDICT.add(task)
     task.add_done_callback(_TEARDOWNS_AFTER_VERDICT.discard)
+    if _cycle_skipped_a_work_proof(ctx):
+        # read (and dropped) at once by run(): a done task holds its context, so nothing else is kept
+        _TEARDOWN_OF_EXECUTOR[ctx.executor.uuid] = task
 
 
 async def wait_for_teardowns_after_verdict(miner_hotkey: str, max_seconds: float) -> None:
@@ -1697,7 +1864,8 @@ async def wait_for_teardowns_after_verdict(miner_hotkey: str, max_seconds: float
         await asyncio.wait(pending, timeout=min(_teardown_deadline_seconds(), max_seconds))
 
 
-async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> None:
+async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> bool:
+    """True once the probe's container is removed."""
     try:
         await outcome.teardown()
         step = next((s for s in outcome.steps if s.name == STEP_TEARDOWN), None)
@@ -1710,8 +1878,9 @@ async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> None:
                     extra=get_extra_info(extra),
                 )
             )
-        else:
-            logger.info(_m("Rental probe torn down after its verdict", extra=get_extra_info(extra)))
+            return False
+        logger.info(_m("Rental probe torn down after its verdict", extra=get_extra_info(extra)))
+        return True
     except Exception:
         logger.error(
             _m(
@@ -1720,6 +1889,7 @@ async def _teardown_passed_probe(ctx: Context, outcome: _ProbeOutcome) -> None:
             ),
             exc_info=True,
         )
+        return False
 
 
 async def _settle(

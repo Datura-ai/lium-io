@@ -1758,7 +1758,7 @@ class Validator:
         when the rollout window withholds its own result (rollout_grace_reason), and sent otherwise. Each result is
         judged on itself, whether or not it reached the cycle end (a miner job cancelled at the wait timeout, a
         session-lost verdict): what would withhold its verdict drops its reset, nothing else does. A run that raised
-        after holding its reset has no result to withhold: sent. A reset Redis cannot take (a connection or timeout
+        after holding its reset is judged on its error result. A reset Redis cannot take (a connection or timeout
         error) makes its run VALIDATOR_REDIS_UNAVAILABLE, as the same error did at base: the next withhold step takes
         that verdict out of the cycle, so the node is neither scored nor published without its reset, and the next
         cycle checks it again. Any other error ends the run as base's generic pipeline error did."""
@@ -1766,11 +1766,9 @@ class Validator:
             if held.result is not None and rollout_grace_reason(held.result, window, job_block) is not None:
                 continue
             try:
-                # the record as it is now: a later pass of the node this cycle may have written it (DAH-6951)
-                current = await self.redis_service.get_verified_job_info(
-                    held.reset["miner_hotkey"], held.reset["executor_id"]
-                )
-                await self.redis_service.clear_verified_job_info(**held.reset, current_info=current)
+                # reconciled with the record as it is now, in one transaction: a later pass of the node this cycle
+                # may have written it, an express pass may write it meanwhile (DAH-6951)
+                await self.redis_service.clear_verified_job_info(**held.reset, held=True)
             except Exception as exc:
                 if held.result is not None:
                     if isinstance(exc, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):

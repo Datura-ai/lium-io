@@ -550,13 +550,55 @@ def empty_intent() -> dict:
     )
 
 
+@pytest.mark.parametrize("body", [b'{"version": "1.2.3"}', b"[]", b'"ok"', b'{"capabilities": "x"}'])
+@pytest.mark.asyncio
+async def test_a_version_answered_without_a_capability_list_is_an_answer_without_any(keypair, body):
+    # stand checks 2544-03/04: an older image's 200 is a downgrade answer, so a remembered capability is dropped
+    from types import SimpleNamespace
+
+    from services import local_verify_client
+    from services.local_verify_client import applies_rental_egress
+
+    class _Content:
+        async def iter_chunked(self, _n):
+            yield body
+
+    class _Get:
+        async def __aenter__(self):
+            return SimpleNamespace(status=200, content=_Content())
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def get(self, *_a, **_k):
+            return _Get()
+
+    client = LocalVerifyClient(keypair, timeout_s=5, connect_timeout_s=2, session_factory=lambda **_k: _Session())
+    executor = SimpleNamespace(uuid="e1", address="203.0.113.7", port=8080)
+    key = ("e1", "203.0.113.7", 8080)
+    local_verify_client._APPLIES_RENTAL_EGRESS.add(key)
+    try:
+        assert await client.advertised(executor) == Advertised(set(), None, answered=True)
+        assert await applies_rental_egress(client, executor) is False
+        assert key not in local_verify_client._APPLIES_RENTAL_EGRESS
+    finally:
+        local_verify_client._APPLIES_RENTAL_EGRESS.discard(key)
+
+
 @pytest.mark.asyncio
 async def test_client_against_the_fake_executor(keypair, short_local_verify_timeouts):
     async with FakeExecutor(keypair) as executor:
         client = client_factory(keypair)(None)
         ssh = FakeSSH()
         advertised = await client.advertised(executor.executor_info)
-        assert advertised == Advertised({CAPABILITY}, executor.server.port)
+        assert advertised == Advertised({CAPABILITY}, executor.server.port, answered=True)
         intent = build_intent(
             executor_uuid=EXECUTOR_UUID,
             miner_hotkey=MINER_HOTKEY,
@@ -669,6 +711,35 @@ async def test_client_reports_absent_route_dead_tunnel_and_dead_host_as_fallback
         root_dir="/r",
     )
     assert await client.advertised(dead) == Advertised(set(), None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "answer", "applied"), [(200, True, True), (200, False, False), (401, True, False)])
+async def test_the_rental_egress_apply_is_signed_for_this_miners_nodes_and_now(
+    keypair, short_local_verify_timeouts, status, answer, applied
+):
+    # DAH-6855: the create's synchronous write on the executor, signed "<purpose>:<miner hotkey>:<timestamp>"
+    from datura.rental_egress import RENTAL_EGRESS_APPLY_PATH, RENTAL_EGRESS_APPLY_PURPOSE
+
+    seen = []
+
+    async def apply(request):
+        seen.append(await request.json())
+        return web.json_response({"applied": answer}, status=status)
+
+    app = web.Application()
+    app.router.add_post(RENTAL_EGRESS_APPLY_PATH, apply)
+    async with TestServer(app, host="127.0.0.1") as server:
+        info = ExecutorSSHInfo(
+            uuid=EXECUTOR_UUID, address="127.0.0.1", port=server.port, ssh_username="r", ssh_port=22,
+            python_path="/p", root_dir="/r",
+        )
+        assert await client_factory(keypair)(None).apply_rental_egress(info, MINER_HOTKEY) is applied
+
+    [body] = seen
+    assert body["miner_hotkey"] == MINER_HOTKEY and abs(body["timestamp"] - time.time()) < 5
+    message = f"{RENTAL_EGRESS_APPLY_PURPOSE}:{MINER_HOTKEY}:{body['timestamp']}"
+    assert keypair.verify(message, body["bound_signature"])
 
 
 # --- the check and its consumers ------------------------------------------------------------------

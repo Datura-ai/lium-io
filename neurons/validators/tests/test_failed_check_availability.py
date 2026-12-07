@@ -41,6 +41,7 @@ HIDES_AT_ONCE = [
     ("gpu.validate.nvlink_fault", "NVLINK_FAULT"),
     ("executor.validate.rental_probe", "RENTAL_PROBE_NOT_YET_PROVEN"),
     ("executor.validate.login_user", "LOGIN_USER_NOT_ROOT"),
+    ("executor.validate.image_version", "EXECUTOR_IMAGE_UNOFFICIAL"),
 ]
 
 
@@ -253,11 +254,77 @@ async def test_create_task_hides_a_node_on_an_allowlisted_failure() -> None:
 
 @pytest.mark.asyncio
 async def test_create_task_keeps_a_node_listed_on_any_other_failure() -> None:
+    # None, not []: the node keeps its stored listing state, so a node with nothing stored stays listed
     run = (False, [_event("gpu.validate.verifyx", "VERIFYX_FAILED")], MagicMock(success=False))
 
     result = await _create_task(_service(pipeline_run=run))
 
+    assert result.availability_errors is None
+
+
+def _ctx():
+    node = MagicMock(success=False, pipeline_id="p", default_extra={})
+    node.executor.uuid = "node"
+    return node
+
+
+@pytest.mark.parametrize(
+    ("check_id", "reason"),
+    [
+        ("gpu.validate.verifyx", "VERIFYX_FAILED"),
+        ("executor.validate.disk_space", "DISK_FREE_TOO_LOW"),
+        ("executor.validate.disk_space", "DISK_TOO_FULL"),
+        ("gpu.validate.capability", "SOME_REASON"),
+        ("gpu.post_rental_recheck", "SOME_REASON"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_fatal_failure_before_the_hold_rereads_keeps_the_stored_holds(check_id, reason) -> None:
+    """A stored hold (model mismatch, GPU-loss load test, NVLink fault) is re-read only by the checks that end with the
+    NVLink check; a run that failed before them sent [] and so cleared a hold nothing had re-read."""
+    events = [_event("gpu.scrape.machine_spec", "OK", "info"), _event(check_id, reason)]
+
+    result = await _create_task(_service(pipeline_run=(False, events, _ctx())))
+
+    assert result.availability_errors is None
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_the_hold_rereads_still_sends_an_empty_list() -> None:
+    events = [
+        _event("gpu.validate.nvlink_fault", "NVLINK_UNKNOWN", "info"),
+        _event("executor.validate.rental_probe", "SOME_REASON"),
+    ]
+
+    result = await _create_task(_service(pipeline_run=(False, events, _ctx())))
+
     assert result.availability_errors == []
+
+
+@pytest.mark.asyncio
+async def test_a_hide_at_once_failure_before_the_rereads_still_hides() -> None:
+    events = [_event("gpu.validate.fingerprint", "GPU_UUID_CHANGED")]
+
+    result = await _create_task(_service(pipeline_run=(False, events, _ctx())))
+
+    assert [e["reason_code"] for e in result.availability_errors] == ["VERIFICATION_FAILED"]
+
+
+@pytest.mark.parametrize("ending_reason", ["VERIFYX_FAILED", "GPU_LOST_POD_UNREAD"])
+@pytest.mark.asyncio
+async def test_a_gpu_loss_hold_whose_load_test_never_ran_is_published_after_an_early_failure(ending_reason) -> None:
+    # the scrape ended the hold, its load test never ran: the waiting hold goes out, also after a keep-stored reason
+    from services.task.messages import GpuLossHoldMessages
+
+    events = [
+        _event("gpu.loss_hold", GpuLossHoldMessages.CLEAN_AGAIN.reason, "info"),
+        _event("gpu.validate.verifyx", ending_reason),
+    ]
+
+    result = await _create_task(_service(pipeline_run=(False, events, _ctx())))
+
+    assert [e["reason_code"] for e in result.availability_errors] == ["GPU_LOST"]
+    assert result.availability_errors[0]["what_we_saw"]["load_test"] == "not run: the run ended at gpu.validate.verifyx"
 
 
 @pytest.mark.asyncio
@@ -296,6 +363,13 @@ def test_a_run_stopped_on_an_unread_pod_with_no_errors_sends_none_so_stored_rest
 def test_a_run_ended_on_an_unconfirmed_library_mismatch_sends_none_so_stored_restrictions_stay() -> None:
     # DAH-7050: the run stops before the checks that re-read the stored restrictions
     events = [_event("gpu.scrape.machine_spec", "OK", "info"), _event("gpu.validate.nvml_digest", "NVML_DIGEST_UNREAD", "warning")]
+
+    assert run_availability_errors(False, events) is None
+
+
+def test_a_run_ended_on_a_foreign_gpu_process_sends_none_so_stored_restrictions_stay() -> None:
+    # the GPU usage check is fatal and runs before the checks that re-read the stored restrictions
+    events = [_event("gpu.scrape.machine_spec", "OK", "info"), _event("gpu.validate.usage", "GPU_FOREIGN_PROCESS")]
 
     assert run_availability_errors(False, events) is None
 
@@ -341,3 +415,29 @@ async def test_a_lost_session_before_the_rental_probe_keeps_the_stored_restricti
     # the same run with an empty list (any other early end) does get the hold
     held = await rental_probe.with_the_unproven_hold(node, [RentalProbeCheck()], [lost], [])
     assert [e["reason_code"] for e in held] == ["VERIFICATION_FAILED"]
+
+
+@pytest.mark.parametrize(
+    ("check_id", "reason"),
+    [("gpu.validate.verifyx", "VERIFYX_FAILED"), ("executor.validate.disk_space", "DISK_FREE_TOO_LOW")],
+)
+@pytest.mark.asyncio
+async def test_a_node_no_probe_has_proven_stays_held_after_a_fatal_failure_before_the_probe(
+    monkeypatch, check_id, reason
+) -> None:
+    # never passed, or its pass revoked (a full swap to cards of the same model): keeping the stored list would lift
+    # nothing on a node whose stored list is empty, so the hold is still sent
+    from services.task.checks import rental_probe
+    from services.task.checks.rental_probe import RentalProbeCheck
+
+    async def held(ctx):
+        return True
+
+    monkeypatch.setattr(rental_probe, "_held_unproven", held)
+    monkeypatch.setattr(rental_probe, "rental_of_this_node", lambda ctx: None)
+    service = _service(pipeline_run=(False, [_event(check_id, reason)], _ctx()))
+    service.pipeline_factory.build_checks.return_value = [RentalProbeCheck()]
+
+    result = await _create_task(service)
+
+    assert [e["what_we_saw"]["failed_reason"] for e in result.availability_errors] == ["RENTAL_PROBE_NOT_YET_PROVEN"]

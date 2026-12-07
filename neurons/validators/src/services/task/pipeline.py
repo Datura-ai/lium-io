@@ -27,7 +27,7 @@ from services.inspector_validation_service import InspectorValidationService
 from services.container_cleanup import ContainerCleanup
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodContainerState
-from .availability import REASONS_THAT_HIDE_AT_ONCE, AvailabilityErrorCode
+from .availability import REASONS_THAT_HIDE_AT_ONCE, REASONS_THAT_KEEP_STORED, AvailabilityErrorCode
 from .messages import (
     LoginUserMessages,
     NodeAccountMessages,
@@ -81,6 +81,7 @@ class PodRecoverer(Protocol):
         pod_id: str,
         container_error: str | None,
         default_extra: dict[str, Any],
+        recorded_id: str | None = None,
     ) -> bool: ...
 
     async def recover_parked_pod_container(
@@ -95,6 +96,7 @@ class PodRecoverer(Protocol):
         local_volume_path: str | None,
         default_extra: dict[str, Any],
         stopped_by_recovery: bool = False,
+        recorded_id: str | None = None,
     ) -> bool: ...
 
     async def encrypted_volume_mount_missing(
@@ -111,6 +113,7 @@ class PodRecoverer(Protocol):
         pod_id: str,
         local_volume_path: str | None,
         default_extra: dict[str, Any],
+        container_id: str | None = None,
     ) -> bool: ...
 
     async def unmounted_stop_outcome(self, pod_id: str) -> str | None: ...
@@ -234,6 +237,9 @@ class ContextState:
     # DAH-5244: this cycle's verified ports and sysbox were republished from the last completed check's memory,
     # not measured; a consumer that keeps "last good ports" must not store them as fresh.
     port_check_deferred: bool = False
+    # DAH-7833: why it was deferred ("disk_pressure" or "no_test_container"), so the withheld verdict and the rental
+    # probe's skip name the same cause as the port check's own event
+    port_check_deferred_cause: str = "disk_pressure"
     # False once RentalNetworkCheck reads a lium-rentals network the create refuses; the rental probe then skips its create
     rental_network_usable: bool = True
     # VerifyXCheck skipped its run for a standing rental-probe failure; RentalProbeCheck then never passes the cycle
@@ -704,6 +710,16 @@ _TRANSPORT_REASONS = frozenset(
 )
 
 
+def _ending_decides_publication(passed: bool, events: list[ValidationEvent]) -> bool:
+    """A failed run ended by a reason that hides the node at once, keeps the stored list, or lost the transport
+    (nothing was read, so nothing is published): its publication."""
+    return (
+        not passed
+        and bool(events)
+        and events[-1].reason_code in REASONS_THAT_HIDE_AT_ONCE | REASONS_THAT_KEEP_STORED | _TRANSPORT_REASONS
+    )
+
+
 def _not_terminal(ran: _RanCheck) -> _RanCheck:
     return replace(ran, result=ran.result.model_copy(update={"fatal": False, "halt": False}), relabelled=True)
 
@@ -924,6 +940,15 @@ class Pipeline:
                 continue
             # reported, but not one of the run's events: the verdict and its publication read the last of those
             await self.sink.emit(res.event)
+            # except an availability error it holds (a confirmed miss a run that ended early never re-read): the run
+            # sends it too, ahead of the last event, so the node stays hidden and the verdict is unchanged. A run whose
+            # own end already decides what is published (hidden at once, or the stored list kept) is left as it is.
+            if (
+                res.event.is_availability_error
+                and all(e.reason_code != res.event.reason_code for e in events)
+                and not _ending_decides_publication(passed, events)
+            ):
+                events.insert(max(len(events) - 1, 0), res.event)
         return passed, events, end_ctx
 
     async def _run_checks(self, ctx: Context) -> Tuple[bool, list[ValidationEvent], Context]:

@@ -465,7 +465,8 @@ class RentedThroughputCheck:
     container that never reports and a disk write that fails or reports nothing are inconclusive too. Only an HTTP
     error or an endpoint the validator cannot reach either stays no verdict (not the node's doing). When the
     rented pods themselves moved DURING_* on that resource while the probe measured it (their own network namespace
-    and container cgroup counters, not the host's), a failing side is no verdict, counting only pods whose cgroup or
+    and container cgroup counters, not the host's), a failing side is no verdict (a failing network side only when
+    that traffic plus the probe reached each failed endpoint's floor, so the link carried it), counting only pods whose cgroup or
     namespace held just the container's own processes; a pod with a foreign (host) process adds nothing, and one that
     cannot be read makes it inconclusive; an unsure measurement stays inconclusive. Incomplete pod counters (a pod stopped, restarted or unreadable) make a
     failing side inconclusive too. Inconclusive = no strike and no pass however many in a row (owner decision: IO that
@@ -681,7 +682,26 @@ class RentedThroughputCheck:
             mb, iops = during[1]
             return (mb or 0) >= DURING_DISK_MB_PER_S or (iops or 0) >= DURING_DISK_IOPS
 
-        net = _excuse(net, net_load(own), net_load(maybe), net_unsure or net_incomplete)
+        failed = judged.failed
+        downloads = [r for r in endpoints if r.mbps is not None and r.endpoint not in _UPLOAD_NAMES]
+        if failed and len(failed) == len(downloads) and all(r in downloads for r in failed):
+            # every download failed: the best one is what the link carried
+            failed = (max(failed, key=lambda r: r.mbps),)
+
+        def net_explains(during: tuple[Any, Any]) -> bool:
+            # renter load excuses a failed endpoint only when it and the probe together reached that endpoint's floor:
+            # the link carried the floor, so the shortfall is the shared link; a collapsed link with a trickle is judged
+            return net_load(during) and all(
+                during[0] + (r.mbps or 0.0)
+                >= (
+                    settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS
+                    if r.endpoint in _UPLOAD_NAMES
+                    else settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS
+                )
+                for r in failed
+            )
+
+        net = _excuse(net, net_explains(own), net_explains(maybe), net_unsure or net_incomplete)
         disk_unsure = disk_is_busy or disk_busy is None
         if disk.mb_per_s is None:
             # the disk write failed or reported nothing (the renter can saturate the disk past the timeout): no strike
