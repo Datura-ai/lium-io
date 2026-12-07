@@ -554,10 +554,11 @@ class PipelineFactory:
         each deciding exactly as there, in an order that waits less.
 
         - The host prerequisites (port connectivity, port count, registry pull, sysbox, pid, docker CPU) and the
-          rental check run first, after `TenantEnforcementCheck` halted a rented node, so neither the executor's
-          `POST /verify` nor VerifyX can spend the rental check's time (DAH-5933 review).
-        - `LocalVerifyCheck` runs alone next: its VerifyX challenge measures the node's network, so nothing else
-          of ours may be pulling an image or copying a challenge while it does, and the matmul consumes its answer.
+          rental check run first, after `TenantEnforcementCheck` halted a rented node, so neither the liumd call
+          nor VerifyX can spend the rental check's time (DAH-5933 review).
+        - `LiumdVerifyCheck` runs alone next: its VerifyX challenge measures the node's network, so nothing else
+          of ours may be pulling an image or copying a challenge while it does, and the consumers read its judged
+          answer.
         - The GPU checks (matmul, fault probe, cached template) follow. `RentedSinceStartCheck` right after the matmul,
           and again right after the pinned-memory probe, halts a node whose customer pod either of them found started
           during the run, before any later GPU workload. Every check that re-reads the rentals mid-run is followed by

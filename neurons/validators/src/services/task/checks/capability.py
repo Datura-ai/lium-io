@@ -230,9 +230,9 @@ class CapabilityCheck:
 
         result = None
         failure_reason = None
-        # liumd phase 1: LocalVerifyCheck already ran this challenge through `POST /verify` and
-        # judged it with evaluate_matmul_output — the same function the SSH path ends in. Only a
-        # PASSING local result is consumed; anything else runs over SSH exactly as before.
+        # The liumd transport already ran this challenge through `liumd run` and judged it with
+        # the SSH path's own functions. Only a PASSING result is consumed; anything else runs over
+        # SSH exactly as before.
         allcards_deferred = False
         local = getattr(ctx.state, "local_verify", None)
         transport = "ssh"

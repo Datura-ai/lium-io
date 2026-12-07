@@ -368,10 +368,9 @@ class VerifyXCheck:
             if filler_refresh
             else {}
         )
-        # liumd phase 1: LocalVerifyCheck already ran this challenge through `POST /verify` and
-        # judged it with evaluate_verifyx_capture — the same function the SSH path ends in. Only a
-        # PASSING local result is consumed; anything else (and the cold-sample retry below) runs
-        # over SSH exactly as before.
+        # The liumd transport already ran this challenge through `liumd run` and judged it with
+        # the SSH path's own functions. Only a PASSING result is consumed; anything else (and the
+        # cold-sample retry below) runs over SSH exactly as before.
         local = getattr(ctx.state, "local_verify", None)
         transport = "ssh"
         if local is not None and local.verifyx is not None:

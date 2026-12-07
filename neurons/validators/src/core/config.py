@@ -347,19 +347,9 @@ class Settings(BaseSettings):
     # keep the full NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
     # (DAH-7126). A library without sizing ignores the keys and waits the full time.
     VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45)
-    # liumd phase 1 (DAH-2834): for an executor whose `/version` advertises `local_verify/1`, run the
-    # capability matmul and VerifyX with ONE signed `POST /verify` instead of the SSH commands, and
-    # judge the answer with the same unseal/verify code. The POST travels through a direct-tcpip
-    # channel of the pipeline's SSH session to the executor's loopback port (`/version` names it);
-    # the executor refuses any other peer. Any refusal, timeout, mismatch or local failure falls
-    # back to the SSH path for that step (logged per outcome, `[local_verify]`).
-    # Whole-call budget for `POST /verify` (seconds). Only the first pass calls it (a full-size VerifyX
-    # stays on SSH), so keep this above VERIFYX first-pass p90 (90 s) + matmul.
-    # The executor is told to stop 30 s earlier (`deadline_s` = this − 30, min 5) so a cut answer
-    # with finished steps inside still arrives inside the budget.
+    # `GET /version` / rental-egress client's whole-call timeout (seconds).
     LOCAL_VERIFY_TIMEOUT_SECONDS: int = Field(env="LOCAL_VERIFY_TIMEOUT_SECONDS", default=240)
-    # `GET /version` (connect, and twice this as its whole budget) and the tunnel's local bind and
-    # connect; the direct-tcpip channel open on the executor runs inside the whole-call budget.
+    # `GET /version` connect timeout; twice this is its whole budget.
     LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS: int = Field(env="LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS", default=5)
     VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(
         env="VALIDATOR_LIUMD_EVIDENCE_MODE", default="shadow"

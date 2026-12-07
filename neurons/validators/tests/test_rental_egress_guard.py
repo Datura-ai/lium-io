@@ -1700,9 +1700,9 @@ async def test_a_capable_executor_whose_version_is_briefly_unreadable_still_has_
     monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
     executor = SimpleNamespace(uuid="e1", address="203.0.113.7", port=8080)
     answers = iter([
-        Advertised({rental_egress.RENTAL_EGRESS_CAPABILITY}, None, answered=True),
-        Advertised(set(), None),  # unreadable at the moment
-        Advertised(set(), None, answered=True),  # answered without it
+        Advertised({rental_egress.RENTAL_EGRESS_CAPABILITY}, answered=True),
+        Advertised(set()),  # unreadable at the moment
+        Advertised(set(), answered=True),  # answered without it
     ])
     events = []
 
