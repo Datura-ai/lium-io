@@ -84,7 +84,6 @@ from .checks import (
     RentedPodOwnershipCheck,
     RentedPodResourcesCheck,
     RentedThroughputCheck,
-    PodNetworkProbeCheck,
     ScoreCheck,
     SpecChangeCheck,
     SshdAuthLogCheck,
@@ -467,7 +466,6 @@ class PipelineFactory:
                 RentedPodOwnershipCheck(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
-                PodNetworkProbeCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it
                 GpuModelVerdictCheck(),
                 TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED),
@@ -631,7 +629,6 @@ class PipelineFactory:
                 RentedPodOwnershipCheck(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
-                PodNetworkProbeCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it
                 GpuModelVerdictCheck(),
                 TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED),

@@ -2254,32 +2254,6 @@ def container_network_remediation(*, upload: bool = False, download: bool = True
 CONTAINER_DOWNLOAD_SLOW_REMEDIATION = container_network_remediation()
 
 
-class PodNetworkProbeMessages:
-    """The hardware challenge's network leg, run from a container on the rentals bridge instead of the host."""
-
-    OK = MessageTemplate(
-        event="Pod network measured from a container",
-        reason="POD_NETWORK_OK",
-        severity="info",
-        category="runtime",
-        impact="Proceed",
-    )
-    UNMEASURED = MessageTemplate(
-        event="Pod network measurement reached no verdict",
-        reason="POD_NETWORK_UNMEASURED",
-        severity="info",
-        category="runtime",
-        impact="Proceed",
-    )
-    SKIPPED = MessageTemplate(
-        event="Pod network measurement skipped",
-        reason="POD_NETWORK_SKIPPED",
-        severity="info",
-        category="runtime",
-        impact="Proceed",
-    )
-
-
 class ContainerDownloadSpeedMessages:
     SLOW = MessageTemplate(
         event="Downloads from inside a container on this node are too slow",

@@ -34,6 +34,7 @@ from ..pipeline import CheckResult, Context
 from .disk_space import DiskSpaceCheck
 from .rental_probe import has_standing_failure
 from .network_ema import compute_ema
+from .rental_owner import rental_of_this_node
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
@@ -1038,6 +1039,34 @@ def hold_verifyx_ema(ctx: Context, specs: dict[str, Any]) -> dict[str, Any]:
     return {**specs, "network": held}
 
 
+def _in_container(ctx: Context) -> bool:
+    """Run the probe in a container on the rentals bridge, only while the node is unrented and the run dir is known."""
+    if not getattr(settings, "VERIFYX_IN_CONTAINER", False):
+        return False
+    if not getattr(ctx.state, "remote_dir", None):
+        return False
+    rented = rental_of_this_node(ctx)
+    return not (rented is not None and rented.pods)
+
+
+async def _run_probe(ctx: Context, specs: dict, sizing: dict, *, run_dir: str | None = None, deadline: float | None = None):
+    """The one probe: in a container on the rentals bridge while the node is unrented, otherwise over SSH."""
+    service = ctx.services.verifyx
+    if _in_container(ctx):
+        return await service.validate_verifyx_in_container(
+            ctx, specs, challenge_config_overrides=sizing.get("challenge_config_overrides") if sizing else None
+        )
+    return await service.validate_verifyx_and_process_job(
+        shell=ctx.services.shell,
+        executor_info=ctx.executor,
+        default_extra=ctx.default_extra,
+        machine_spec=specs,
+        run_dir=run_dir,
+        deadline_monotonic=deadline,
+        **sizing,
+    )
+
+
 async def _verifyx_within(ctx: Context, specs: dict, sizing: dict, budget: float):
     """DAH-5933: the first sample cut at `budget`; None when the cut came first. A cut-off run, or one whose SSH
     call failed, is killed on the host as the cold retry's is, or kept for the next run to reap."""
@@ -1046,16 +1075,7 @@ async def _verifyx_within(ctx: Context, specs: dict, sizing: dict, budget: float
     result = None
     try:
         result = await asyncio.wait_for(
-            verifyx_service.validate_verifyx_and_process_job(
-                shell=ctx.services.shell,
-                executor_info=ctx.executor,
-                default_extra=ctx.default_extra,
-                machine_spec=specs,
-                run_dir=run_dir,
-                # the remote deadline is this one, so a run whose cleanup cannot connect stops with it (review F-24)
-                deadline_monotonic=time.monotonic() + budget,
-                **sizing,
-            ),
+            _run_probe(ctx, specs, sizing, run_dir=run_dir, deadline=time.monotonic() + budget),
             timeout=budget,
         )
     except TimeoutError:
@@ -1225,14 +1245,7 @@ class VerifyXColdRetryCheck:
         transport_error = None
         probe = asyncio.ensure_future(
             asyncio.wait_for(
-                verifyx_service.validate_verifyx_and_process_job(
-                    shell=ctx.services.shell,
-                    executor_info=ctx.executor,
-                    default_extra=ctx.default_extra,
-                    machine_spec=ctx.state.specs,
-                    run_dir=run_dir,
-                    **pending.sizing,
-                ),
+                _run_probe(ctx, ctx.state.specs, pending.sizing, run_dir=run_dir),
                 timeout=min(budget, VERIFYX_COMMAND_TIMEOUT_SECONDS),
             )
         )

@@ -117,6 +117,33 @@ def _tail_stderr(stderr: str | None) -> str | None:
     return data[-STDERR_TAIL_BYTES:].decode("utf-8", errors="ignore")
 
 
+def container_command(image: str, remote_dir: str, seed: int, cipher_text: str) -> str:
+    """The same executor, in a container on the rentals bridge, with the node's GPU.
+
+    The library is mounted rather than installed: the check hashes it first, and the executor is told where it is.
+    """
+    inner = (
+        "set -e; e=$(find /src -name verifyx_executor.py -print -quit); "
+        'l=/usr/lib/libverifyx.so; [ -f "$l" ] || l=$(find /src -name libverifyx.so -print -quit); '
+        '[ -n "$e" ] && [ -n "$l" ]; '
+        f'python3 "$e" --lib "$l" --seed {seed} --cipher_text {cipher_text}'
+    )
+    return (
+        "net=bridge; /usr/bin/docker network inspect lium-rentals >/dev/null 2>&1 && net=lium-rentals; "
+        f'/usr/bin/docker run --rm --network "$net" --gpus all '
+        f"-v /usr/lib/libverifyx.so:/usr/lib/libverifyx.so:ro "
+        f"-v {shlex.quote(remote_dir)}:/src:ro --entrypoint /bin/sh {shlex.quote(image)} -c {shlex.quote(inner)}"
+    )
+
+
+def container_hash_command(image: str) -> str:
+    """The digest of the library the container will load, read from inside the same image."""
+    return (
+        f"/usr/bin/docker run --rm -v /usr/lib/libverifyx.so:/usr/lib/libverifyx.so:ro "
+        f"--entrypoint sha256sum {shlex.quote(image)} /usr/lib/libverifyx.so"
+    )
+
+
 class VerifyXValidator:
     def __init__(self, lib_name: str, seed: int):
         lib_path = os.path.join(os.path.dirname(__file__), lib_name)
@@ -409,6 +436,35 @@ class VerifyXValidationService:
                 ssh_capture=capture,
                 default_extra=default_extra,
             )
+
+    async def validate_verifyx_in_container(
+        self, ctx, machine_spec: dict, challenge_config_overrides: dict | None = None
+    ) -> "VerifyXResponse":
+        """Prepare, run and judge the one probe with the executor in a container on the rentals bridge.
+
+        Same challenge, same evaluation and the same fields as the SSH path; only the namespace changes. The library
+        the container will load is hashed from inside the image first, so a node cannot swap it.
+        """
+        image = getattr(settings, "VERIFYX_CONTAINER_IMAGE", "python:3.12-slim")
+        timeout = getattr(settings, "VERIFYX_CONTAINER_TIMEOUT_SECONDS", 900)
+        challenge = self.prepare_verifyx_challenge(machine_spec, ctx.default_extra, challenge_config_overrides)
+        digest = await ctx.runner.run(container_hash_command(image), timeout=120, retryable=False)
+        got = (digest.stdout or "").strip().split(" ")[0]
+        if got != self.lib_sha256():
+            capture = SSHCapture(stdout="", stderr=f"library digest {got or 'unreadable'}", exit_status=None)
+            return self.evaluate_verifyx_capture(challenge, capture, ctx.default_extra)
+        result = await ctx.runner.run(
+            container_command(image, ctx.state.remote_dir, challenge.seed, challenge.cipher_text),
+            timeout=timeout,
+            retryable=False,
+        )
+        capture = SSHCapture(
+            stdout=result.stdout,
+            stderr=result.stderr,
+            exit_status=result.exit_code,
+            transport_error=result.error_type,
+        )
+        return self.evaluate_verifyx_capture(challenge, capture, ctx.default_extra)
 
     async def validate_verifyx_and_process_job(
         self,

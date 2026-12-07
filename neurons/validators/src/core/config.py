@@ -570,16 +570,11 @@ class Settings(BaseSettings):
     CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS: float = Field(
         env="CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS", default=6.0, gt=0
     )
-    # The hardware challenge's network leg, run from a container on the rentals bridge while a pod is up. Off until
-    # the staging run confirms the container path; RAM and disk stay at their smallest size, which is the lowest the
-    # challenge accepts (zero makes the executor answer nothing).
-    POD_NETWORK_PROBE_ENABLED: bool = Field(env="POD_NETWORK_PROBE_ENABLED", default=False)
-    POD_NETWORK_PROBE_INTERVAL_HOURS: float = Field(env="POD_NETWORK_PROBE_INTERVAL_HOURS", default=6.0, gt=0)
-    POD_NETWORK_PROBE_IMAGE: str = Field(env="POD_NETWORK_PROBE_IMAGE", default="python:3.12-slim")
-    POD_NETWORK_PROBE_TIMEOUT_SECONDS: int = Field(env="POD_NETWORK_PROBE_TIMEOUT_SECONDS", default=420, gt=0)
-    POD_NETWORK_PROBE_MEMORY_GB: float = Field(env="POD_NETWORK_PROBE_MEMORY_GB", default=1.0, gt=0)
-    POD_NETWORK_PROBE_MEMORY_PERCENT: float = Field(env="POD_NETWORK_PROBE_MEMORY_PERCENT", default=5.0, gt=0)
-    POD_NETWORK_PROBE_STORAGE_GB: float = Field(env="POD_NETWORK_PROBE_STORAGE_GB", default=1.0, gt=0)
+    # Run the hardware probe in a container on the rentals bridge while the node is unrented: one check, the same
+    # challenge and the same fields, executed where a pod would run.
+    VERIFYX_IN_CONTAINER: bool = Field(env="VERIFYX_IN_CONTAINER", default=False)
+    VERIFYX_CONTAINER_IMAGE: str = Field(env="VERIFYX_CONTAINER_IMAGE", default="python:3.12-slim")
+    VERIFYX_CONTAINER_TIMEOUT_SECONDS: int = Field(env="VERIFYX_CONTAINER_TIMEOUT_SECONDS", default=900, gt=0)
     # DiskSpaceCheck: free-space floor for an idle node, matching the renter listing of the same environment
     MIN_FREE_DISK_GB: int = Field(env="MIN_FREE_DISK_GB", default=50, ge=0)
     # ContainerDownloadSpeedCheck measures idle nodes only; a renter on a node listed at ~3 Gbps got
