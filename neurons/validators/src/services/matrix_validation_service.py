@@ -673,13 +673,21 @@ class ValidationService:
         if exit_status is None and getattr(result, "exit_signal", None) is None and ssh_client.is_closed() is True:
             # the connection is gone, so this is the transport, not the card's answer
             return {"card_index": index, "ok": False, "reason": "ssh_error: channel closed with no exit status"}
+        stdout = getattr(result, "stdout", "") or ""
+        stderr = getattr(result, "stderr", "") or ""
+        reason = None
+        if exit_status != 0:
+            output = f"{stderr}\n{stdout}".lower()
+            vram_busy = any(marker in output for marker in GPU_HELD_BY_ANOTHER_WORKLOAD_MARKERS)
+            reason = "vram_busy" if vram_busy else f"exit_status={exit_status}"
         return self.judge_card_output(
             index,
             challenge,
             status="ok" if exit_status == 0 else "failed",
-            stdout=getattr(result, "stdout", "") or "",
-            stderr=getattr(result, "stderr", "") or "",
+            stdout=stdout,
+            stderr=stderr,
             exit_status=exit_status,
+            reason=reason,
         )
 
     def prepare_matmul_challenge(
