@@ -106,6 +106,10 @@ async def _forget_unknown_rental_state(ctx: Context, pod_id: str) -> None:
 
 # cycle time kept after the rented pod reads, to report the result and close the shell
 POD_READ_RESERVE_SECONDS = 30
+# The in-pod authorized_keys read runs under the renter's CPU limit. A host-side `timeout` ends it past this bound,
+# so a renter's own load reads as keys unknown, not as a dead connection (DAH-7906).
+POD_KEYS_READ_TIMEOUT_SECONDS = 20
+_HOST_TIMEOUT_EXIT = 124
 
 def _scraped_container_ids(ctx: Context) -> dict[str, str]:
     return {
@@ -1687,12 +1691,16 @@ async def _check_pod_running_and_read_authorized_keys(
     restarting = False
     try:
         # Literal path, not ~: injection writes this exact file (DAH-2534).
+        # The `docker ps` above already answered on this session; the bound is on the host, so the channel closes.
         keys_result = await ssh_client.run(
-            DockerCommand.exec_command(target, "cat /root/.ssh/authorized_keys")
+            f"timeout -k 5 {POD_KEYS_READ_TIMEOUT_SECONDS} "
+            + DockerCommand.exec_command(target, "cat /root/.ssh/authorized_keys")
         )
         # `cat` finding no file exits 1 too: that is the missing-keys case, so only dockerd's own
-        # refusal reads as unknown.
-        if keys_result.exit_status != 0 and _DOCKER_DAEMON_ERROR in str(keys_result.stderr):
+        # refusal, or the host bound ending a read the pod's load held up, reads as unknown.
+        if keys_result.exit_status == _HOST_TIMEOUT_EXIT or (
+            keys_result.exit_status != 0 and _DOCKER_DAEMON_ERROR in str(keys_result.stderr)
+        ):
             ssh_keys = None
         else:
             ssh_keys = keys_result.stdout.strip().split("\n") if keys_result.stdout else []
