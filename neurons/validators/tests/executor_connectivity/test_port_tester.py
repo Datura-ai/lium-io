@@ -183,7 +183,7 @@ async def test_a_cancelled_wave_stops_its_probes_in_the_probe_process():
 
 
 @pytest.mark.asyncio
-async def test_the_probe_session_keeps_no_cookie_a_node_sends():
+async def test_the_probe_keeps_no_cookie_a_node_sends():
     seen = []
 
     async def answer(request):
@@ -197,7 +197,6 @@ async def test_the_probe_session_keeps_no_cookie_a_node_sends():
         engine = ProbeEngine()
         assert await engine.probe("127.0.0.1", PortPair(1, port), TOKEN)
         assert await engine.probe("127.0.0.1", PortPair(1, port), TOKEN)
-        # a default jar drops cookies from IP hosts only; a hostname node's cookies would be kept
         assert seen == [None, None]
     finally:
         await runner.cleanup()
@@ -205,7 +204,7 @@ async def test_the_probe_session_keeps_no_cookie_a_node_sends():
 
 @pytest.mark.asyncio
 async def test_a_node_whose_probes_hang_never_delays_another_nodes_probes_or_its_own(monkeypatch):
-    # the total bound is a quarter of the FD limit; pinned here so the test does not depend on the host's limit
+    # the total bound depends on the host's FD limit; pinned here so the test does not
     monkeypatch.setattr(port_tester, "MAX_PROBE_SOCKETS", 400)
 
     # accepts and never answers: each probe holds its socket for the whole read budget, like dropped packets
@@ -231,6 +230,15 @@ async def test_a_node_whose_probes_hang_never_delays_another_nodes_probes_or_its
     finally:
         silent.close()
         await runner.cleanup()
+
+
+def test_the_socket_bound_is_at_most_4000_and_a_quarter_of_the_fd_limit():
+    # DAH-7852: a quarter of prod's soft limit let ~16k probes run at once after a restart, too many to read in time
+    import resource
+
+    soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    assert port_tester.MAX_PROBE_SOCKETS <= 4000
+    assert soft == resource.RLIM_INFINITY or port_tester.MAX_PROBE_SOCKETS <= soft // 4
 
 
 @pytest.mark.asyncio

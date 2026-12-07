@@ -332,13 +332,15 @@ async def public_host_sock(host: str, port: int = 22, connect_timeout: float | N
 
 
 async def open_public_connection(
-    host: str, port: int, **kwargs
+    host: str, port: int, connect_timeout: float | None = None, **kwargs
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    """``asyncio.open_connection`` that dials a hostname only at an address it was validated against."""
-    pinned = await public_host_sock(host, port)
-    if pinned:
-        return await asyncio.open_connection(**pinned, **kwargs)
-    return await asyncio.open_connection(host, port, **kwargs)
+    """``asyncio.open_connection`` that dials a hostname only at an address it was validated against.
+    ``connect_timeout`` bounds the dial; the name lookup keeps its own deadline (NODE_DNS_TIMEOUT_SECONDS)."""
+    infos = await resolve_node_host(host, port)
+    async with asyncio.timeout(connect_timeout):
+        if infos:
+            return await asyncio.open_connection(sock=await _dial_first(asyncio.get_running_loop(), infos), **kwargs)
+        return await asyncio.open_connection(host, port, **kwargs)
 
 
 def dial_validated(infos: list, timeout: float | None) -> socket.socket:
