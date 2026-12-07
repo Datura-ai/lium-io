@@ -17,6 +17,7 @@ from neurons.validators.src.services.node_host import (
     dial_validated,
     for_payload_miner,
     node_owner,
+    node_ssh_connect,
     open_public_connection,
     public_host_connector,
     public_host_sock,
@@ -764,3 +765,72 @@ async def test_a_lookup_waiting_for_its_miners_slot_sleeps_until_one_is_given_ba
         await asyncio.gather(*stalled, return_exceptions=True)
     finally:
         release.set()
+
+
+class _SilentNodeConnection:
+    """An SSH connection to a node that stopped reading: its close never completes."""
+
+    def __init__(self):
+        self.aborted = False
+
+    def close(self):
+        pass
+
+    async def wait_closed(self):
+        while not self.aborted:
+            await asyncio.sleep(0.01)
+
+    def abort(self):
+        self.aborted = True
+
+
+def _fake_ssh(monkeypatch, conn=None):
+    """asyncssh.connect as node_host calls it: records its arguments; its context closes like asyncssh's own."""
+    seen = {}
+
+    async def no_dial(host, port, connect_timeout=None):
+        seen["dial_timeout"] = connect_timeout
+        return {}
+
+    class _Context:
+        def __await__(self):
+            return self.__aenter__().__await__()
+
+        async def __aenter__(self):
+            return conn
+
+        async def __aexit__(self, *exc_info):
+            conn.close()
+            await conn.wait_closed()
+
+    def connect(**kwargs):
+        seen.update(kwargs)
+        return _Context()
+
+    monkeypatch.setattr(node_host, "public_host_sock", no_dial)
+    monkeypatch.setattr(node_host.asyncssh, "connect", connect)
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_a_node_ssh_session_is_bounded_from_dial_to_login_unless_the_caller_sets_its_own(monkeypatch):
+    seen = _fake_ssh(monkeypatch, _SilentNodeConnection())
+    await node_ssh_connect("gpu-node1.example.net")
+    assert seen["connect_timeout"] == seen["dial_timeout"] == node_host.NODE_SSH_CONNECT_TIMEOUT_SECONDS
+
+    await node_ssh_connect("gpu-node1.example.net", connect_timeout=5)
+    assert seen["connect_timeout"] == seen["dial_timeout"] == 5
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_never_answers_the_close_is_dropped_after_the_close_limit(monkeypatch):
+    monkeypatch.setattr(node_host, "NODE_SSH_CLOSE_TIMEOUT_SECONDS", 0.05)
+    conn = _SilentNodeConnection()
+    _fake_ssh(monkeypatch, conn)
+
+    async def session():
+        async with node_ssh_connect("gpu-node1.example.net") as ssh:
+            assert ssh is conn
+
+    await asyncio.wait_for(session(), 2)
+    assert conn.aborted
