@@ -379,6 +379,24 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
     assert kwargs["local_volume_path"] == "/root" and kwargs["ssh_client"] is ssh
 
 
+@pytest.mark.asyncio
+async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(svc, monkeypatch):
+    # gateway review at 37f8176: the run kept a container under the pod's name that this edit did not make; the undo
+    # has no replacement id, and must not remove that container by the pod's name
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    kept = docker_service._SameNameContainerKept("a container named the pod already exists, but this create did not make it")
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=kept))
+    name = _pod_name(payload)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert not [c for c in _docker(ssh.commands, "rm") if c.split()[-1] == name or f" {name} " in c]
+
+
 @pytest.mark.parametrize(
     ("present", "error", "restore_fails", "after_undo", "code"),
     [

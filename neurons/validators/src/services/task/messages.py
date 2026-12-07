@@ -1753,6 +1753,17 @@ class TenantEnforcementMessages:
         impact="Score set to 0; verification cleared",
         remediation="Start container and ensure it stays healthy.",
     )
+    POD_CONTAINER_REPLACED = MessageTemplate(
+        event="Another container runs under the rented pod's name",
+        reason="POD_CONTAINER_REPLACED",
+        severity="error",
+        category="runtime",
+        impact="Score set to 0; verification cleared",
+        remediation=(
+            "The container running under the pod's name is not the one created for the pod. Leave the pod's own"
+            " container in place; never rename, recreate or replace it."
+        ),
+    )
     REBOOT_FAILED_HOST_FAULT = MessageTemplate(
         event="Host cannot start a GPU container after a failed pod reboot",
         reason="REBOOT_FAILED_HOST_FAULT",
