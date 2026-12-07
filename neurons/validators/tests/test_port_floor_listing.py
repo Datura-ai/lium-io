@@ -1123,6 +1123,50 @@ async def test_a_stale_split_nodes_reprobe_is_the_measurement_published_and_paid
         assert (limited.unpaid_gpu_count if limited else 0) == {0: 7, 3: 4, 21: 0}[answering]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_runtime_fault", [False, True], ids=["hung", "host-down"])
+async def test_a_stale_split_nodes_hung_reprobe_keeps_the_cycles_completed_reading(
+    context_factory, monkeypatch, host_runtime_fault
+):
+    """DAH-7833 review 3 (arhangel66): the re-probe's batch start hung, so no test container ran and no port was
+    measured. Like PortConnectivityCheck, that is no reading: the cycle's completed 21 stand and stay the check on
+    record. The host-down fault (DinD sshd never answered) is still published as measured, as there."""
+    from neurons.validators.src.services.task.checks import port_connectivity
+    from services.executor_connectivity.models import PortVerificationResult
+
+    ctx = stale_split_ctx(context_factory, Firewalled(blocked=set()), 40023)
+    _, ctx = await apply(ctx, PortConnectivityCheck())
+    _, ctx = await apply(ctx, PortCountCheck())
+    assert ctx.state.specs["available_port_count"] == 21
+    dind = PortPair(40023, 40023)
+    monkeypatch.setattr(
+        ctx.services.connectivity.orchestrator,
+        "verify",
+        AsyncMock(
+            return_value=PortVerificationResult(
+                selected_ports=(dind,),
+                successful_ports=(dind,),
+                failed_ports=(),
+                dind_port=dind,
+                dind_ok=not host_runtime_fault,
+                sysbox_runtime=True,
+                status="ok",
+                batch_start_hung=True,
+                host_runtime_fault=host_runtime_fault,
+            )
+        ),
+    )
+
+    _, final = await apply(ctx, TenantEnforcementCheck())
+
+    assert ctx.services.connectivity.orchestrator.verify.await_count == 1
+    measured = (ctx.miner_hotkey, EXECUTOR_UUID) not in port_connectivity._COMPLETED_CHECK_SAVED_AT
+    if host_runtime_fault:
+        assert final.state.specs["available_port_count"] == 1 and measured
+    else:
+        assert final.state.specs["available_port_count"] == 21 and not measured
+
+
 class DroppedConnectionOrchestrator:
     def __init__(self, error: Exception):
         self.error = error

@@ -1364,8 +1364,8 @@ async def _reprobe_split_shortfall(
 
     Returns the shortfall (None once the node has its ports, or a rental started since the snapshot) and the
     updates publishing the re-probed ports and counts, the set the backend allocates from; for a new rental,
-    those updates plus {"rented_data": the fresh read without the stale pods}. On a probe error the
-    shortfall stands and nothing is published, since an unprobed port is never credited."""
+    those updates plus {"rented_data": the fresh read without the stale pods}. On a probe error or a hung batch
+    start the shortfall stands and nothing is published, since an unprobed port is never credited."""
     rented_data = ctx.state.rented_data
     filler_ports = rented_data.get_filler_ports(ctx.executor.uuid) if rented_data else []
     try:
@@ -1387,6 +1387,11 @@ async def _reprobe_split_shortfall(
         )
     except Exception:
         logger.warning(_m("SPLIT_PORT_REPROBE_FAILED", extra=get_extra_info(ctx.default_extra)), exc_info=True)
+        return split_short, {}
+    if result.batch_start_hung and not result.host_runtime_fault:
+        # DAH-7833: no test container started, so no port was measured; the cycle's completed reading stands, as
+        # in PortConnectivityCheck (the host-down fault is a measurement there too)
+        logger.warning(_m("SPLIT_PORT_REPROBE_UNMEASURED", extra=get_extra_info(ctx.default_extra)))
         return split_short, {}
     # this re-probe supersedes the completed check on record: the next pressured cycle checks before it defers
     port_connectivity._COMPLETED_CHECK_SAVED_AT.pop((ctx.miner_hotkey, ctx.executor.uuid), None)
