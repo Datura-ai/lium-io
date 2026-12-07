@@ -35,7 +35,7 @@ from services.redis_service import (
 from ...const import MIN_POD_PORT_COUNT, POD_CONTAINER_PREFIX
 from ...node_host import node_ssh_connect, open_public_connection
 from ..availability import failed_check_event
-from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, OutboundInternetMessages
+from ..messages import NO_OUTBOUND_INTERNET_REMEDIATION, NO_TASK_TIME_REASONS, OutboundInternetMessages
 from ..messages import RentalProbeMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context, updates_with_clear_verified_job_evidence
@@ -1010,11 +1010,15 @@ async def _probe_container_removed(ctx: Context, first) -> bool:
 
 async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckResult | None:
     """VerifyX and the all-cards proof, whichever the standing failure deferred, run after the passed probe as the
-    pipeline would run them: each on the context the checks before it left. The first failure is the cycle's verdict;
-    when every one passes the probe's pass is kept and stamped like any other. None (today's CYCLE_WITHOUT_* result)
-    when the probe's container is not removed in time, too little time is left for the next proof to finish before
-    the task is cancelled, or a proof deferred again (the proof write failed, so the standing failure still reads)."""
+    pipeline would run them: each on the context the checks before it left, each after a RentedMidCycleCheck (a
+    renter's create since cycle start ends the run with that result). The first failure is the cycle's verdict;
+    when every one passes the probe's pass is kept and stamped like any other. Today's CYCLE_WITHOUT_* result when
+    the probe's container is not removed in time, too little time is left for the next proof to finish before
+    the task is cancelled, a proof ran out of task time (NO_TASK_TIME_REASONS: the validator's budget, not the node),
+    or a proof deferred again (the proof write failed, so the standing failure still reads): None while VerifyX has
+    not run, CYCLE_WITHOUT_ALLCARDS once it ran and passed."""
     from .capability import CapabilityCheck  # these import this module
+    from .rented_mid_cycle import RentedMidCycleCheck
     from .verifyx import VerifyXCheck
 
     owed = []
@@ -1034,11 +1038,30 @@ async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckRes
         }
     )
     events = []
+    verifyx_ran = False
+
+    def todays_result() -> CheckResult | None:
+        if not verifyx_ran:
+            return None  # run() reports the cycle without VerifyX
+        return CheckResult(
+            passed=False,
+            event=render_message(
+                Msg.CYCLE_WITHOUT_ALLCARDS, ctx=ctx, check_id=RentalProbeCheck.check_id, what=probe.event.what_we_saw
+            ),
+            extra_events=[probe.event, *events],
+            updates={"score": 0.0, "job_score": 0.0},
+        )
+
     for check in owed:
         if _seconds_beyond(current, check) < 0:
             # a proof cut off by the task's cancel leaves the wave with no result at all; today's result is better
-            return None
+            return todays_result()
+        rented = await RentedMidCycleCheck().run(current)
+        if not rented.passed:
+            return rented.model_copy(update={"extra_events": [probe.event, *events, *rented.extra_events]})
         result = await check.run(current)
+        if not result.passed and result.event.reason_code in NO_TASK_TIME_REASONS:
+            return todays_result()
         if not result.passed:
             return result.model_copy(update={"extra_events": [probe.event, *events, *result.extra_events]})
         events += [result.event, *result.extra_events]
@@ -1046,8 +1069,10 @@ async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckRes
             current = current.model_copy(
                 update=updates_with_clear_verified_job_evidence(result, check.check_id, current.idle_checks_passed)
             )
+        if isinstance(check, VerifyXCheck) and not current.state.verifyx_skipped_for_standing_probe_failure:
+            verifyx_ran = True
         if _cycle_skipped_a_work_proof(current):
-            return None
+            return todays_result()
     await _stamp_last_ok(ctx)
     changed = {
         name: getattr(current, name) for name in type(ctx).model_fields if getattr(current, name) != getattr(ctx, name)
