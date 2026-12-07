@@ -19,7 +19,7 @@ set -e
 
 # 0.7.1 (DAH-3833): 0.6.6 cannot start an image with 44+ layers under Docker 29's containerd image store,
 # and 0.7.0 brings the runc container-escape fixes (CVE-2025-52565, CVE-2025-52881)
-SYSBOX_VERSION="0.7.1"
+SYSBOX_VERSION="0.7.2"
 # DAH-6804: the boot-time layer reset's version, written into its unit; the validator reinstalls it (--install-layer-reset)
 # on Sysbox hosts whose unit is missing or older. Bump it whenever shift_sysbox_layers_back_at_boot's output changes.
 # 1 is reserved for units written before this marker. Two open branches must never ship one number: the one merged
@@ -32,8 +32,8 @@ LAYER_RESET_VERSION=7
 SYSBOX_RUNTIME_WRAPPER_VERSION=1
 # nestybox publishes amd64 and arm64 .debs; arm64 is for GB300 / Grace hosts (check_arch refuses the rest)
 case "$(uname -m)" in
-    aarch64|arm64) SYSBOX_ARCH=arm64; SYSBOX_SHA="04ca894ae0b53f0fa54eaacc173ce40363c9a95ea5450f773716a84ef650a69b" ;;
-    *) SYSBOX_ARCH=amd64; SYSBOX_SHA="9d6d5484f980d0a17f86c492c1262015c2afb66280bdb97215b79fde6a0261c5" ;;
+    aarch64|arm64) SYSBOX_ARCH=arm64; SYSBOX_SHA="b565c1ae4fbd4df4892e771edf121e4308db5b4699402b45768d00cda52ea2e9" ;;
+    *) SYSBOX_ARCH=amd64; SYSBOX_SHA="50cde0e1124c2f028792ca66ab6b3949730ec38768dca1ef93d669802275ddd9" ;;
 esac
 SYSBOX_DEB_NAME="sysbox-ce_${SYSBOX_VERSION}.linux_${SYSBOX_ARCH}.deb"
 SYSBOX_DEB_URL="https://github.com/nestybox/sysbox/releases/download/v${SYSBOX_VERSION}/${SYSBOX_DEB_NAME}"
