@@ -1084,6 +1084,18 @@
           "title": "Command Id",
           "type": "string"
         },
+        "container_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Id"
+        },
         "container_name": {
           "title": "Container Name",
           "type": "string"
@@ -5844,6 +5856,18 @@
     },
     "RentedPod": {
       "properties": {
+        "container_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container Id"
+        },
         "container_name": {
           "title": "Container Name",
           "type": "string"
@@ -6906,7 +6930,7 @@
       "$ref": "#/$defs/RentedExecutorsResponse"
     }
   },
-  "protocol_version": "2.17.0",
+  "protocol_version": "2.18.0",
   "socket_replies": {
     "RentedMachineResponse": {
       "$ref": "#/$defs/RentedMachineResponse"

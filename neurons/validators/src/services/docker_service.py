@@ -39,6 +39,12 @@ from core.docker_utils import (
     df_command,
     parse_df_available_bytes,
 )
+from datura.rental_egress import (
+    HELPER_TIMEOUT_SECONDS,
+    NO_BOOT_UNIT,
+    RULES_MISSING_STEP_DETAIL,
+    verify_rules,
+)
 from datura.requests.miner_requests import ExecutorSSHInfo
 from fastapi import Depends
 from payload_models.payloads import (
@@ -220,12 +226,14 @@ from services.rental_docker_observability import (
     rental_run_spec_log_fields,
     run_logged_rental_docker_sdk_operation,
 )
+from services.local_verify_client import LocalVerifyClient, applies_rental_egress
 from services.rental_docker_sdk import (
     DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     FILLER_VOLUME_LABELS,
     HOST_KILL_EXIT_CODES,
     ContainerCreateRefused,
     ContainerExecSpec,
+    ContainerNameHeldByOtherCreate,
     ContainerNameTakenOnRetry,
     ContainerGoneBeforeExec,
     ContainerRunSpec,
@@ -1446,7 +1454,7 @@ def failed_create_error_code(
     """The error code of a failed create, edit or reboot (DAH-6737). `pod_left_down`: Docker reported no container of
     the pod running afterwards (nothing was there to restore counts as down); a running or unread pod stays billed.
 
-    Down after the host's egress guard refused the replacement, or after the pod's guarded bridge was lost (removed
+    Down after the host's egress guard refused the replacement (or its rules read back missing), or after the pod's guarded bridge was lost (removed
     on the host, or Docker refusing to move the stopped pod onto it, at the start or at the undo): ExecutorUnreachable,
     the host's. Down after the undo's own guard was refused, the one refusal the validator can prove is its own:
     PodDownNotHostFault, not billed and not the host's, whatever the replacement failed on, a vanished replacement
@@ -1455,6 +1463,9 @@ def failed_create_error_code(
         return FailedContainerErrorCodes.ExecutorUnreachable
     if pod_left_down and undo_guard_refused:
         return FailedContainerErrorCodes.PodDownNotHostFault
+    # rules read back missing: no host fault was proven, so the undo's own refusal above decides first
+    if pod_left_down and isinstance(last_exc, _RentalEgressRulesMissing):
+        return FailedContainerErrorCodes.ExecutorUnreachable
     if container_vanished:
         return FailedContainerErrorCodes.ContainerVanished
     if filler_refused:
@@ -1578,6 +1589,8 @@ def failure_step_detail(exc: BaseException, current_step: str | None) -> str | N
         return FLATTEN_WAIT_FAILED_STEP_DETAIL
     if isinstance(exc, CustomBuildFailed):
         return None
+    if isinstance(exc, _RentalEgressRulesMissing):
+        return RULES_MISSING_STEP_DETAIL
     if _is_dead_docker_ssh_session(exc):
         return DEAD_DOCKER_SSH_SESSION_HINT
     return None
@@ -2248,13 +2261,19 @@ def _layer_upper_scope(name: str, plaintext_path: str, upper_dir: str | None) ->
     )
 
 
-async def _container_id_to_start(docker_client: RentalDockerSdkClient, container_name: str) -> str:
+async def _container_id_to_start(
+    docker_client: RentalDockerSdkClient, container_name: str, expected_id: str | None = None
+) -> str:
     """The id a start of ``container_name`` runs and a failed start's cleanup stops. Raises when the container is gone:
-    starting by name could then run another container that took the name, which the cleanup could not follow."""
+    starting by name could then run another container that took the name, which the cleanup could not follow.
+    ``expected_id``: the caller checked that container; any other one under the name is refused too."""
     identity = await docker_client.container_identity(container_name=container_name)
     if not identity:
         raise RentalDockerOperationError(f"container {container_name} no longer exists")
-    return identity.partition("@")[0]
+    container_id = identity.partition("@")[0]
+    if expected_id and container_id != expected_id:
+        raise RentalDockerOperationError(f"container {container_name} is not the one this start is for")
+    return container_id
 
 
 async def _record_validator_start(ssh_client: asyncssh.SSHClientConnection, container_name: str) -> None:
@@ -2354,6 +2373,8 @@ class _EditSwap:
         # The replacement's own Docker ID, once `docker run` returned it. The undo removes by this ID:
         # a concurrent retry may hold the pod name by then, and removing by name would delete it.
         self.replacement_id: str | None = None
+        # the run kept a same-name container this edit did not make (_SameNameContainerKept): the undo never removes by name
+        self.name_held_by_other = False
         # set when `docker kill` got no exit event and killing the processes directly did not stop it either
         self.unkillable = False
         # the pod's plaintext volume path, set with bring_up: the keep check reads the layer under it
@@ -2707,7 +2728,9 @@ class _EditSwap:
             # read only where it decides the reply's code: a guard refusal (the replacement's or the undo's) or the pod's
             # bridge lost before its start are the failures that can leave the pod down
             ours_may_leave_it_down = (
-                isinstance(_last_attempt_exception(exc), (RentalEgressGuardRefused, *_BRIDGE_LOST))
+                isinstance(
+                    _last_attempt_exception(exc), (RentalEgressGuardRefused, _RentalEgressRulesMissing, *_BRIDGE_LOST)
+                )
                 or self.undo_guard_refused
                 or self.undo_bridge_lost is not None
             )
@@ -2779,8 +2802,9 @@ class _EditSwap:
         cards, so it cannot start; the container gets its name back, stopped. A kept one (``keep_parked``)
         is brought up the same way, remounted only if it was mounted when parked, and takes the pod name only once it is seen running."""
         q_name, q_parked = shlex.quote(self.container_name), shlex.quote(self.parked_name)
-        q_replacement = shlex.quote(self.replacement_id) if self.replacement_id else q_name
-        await self._run(f"/usr/bin/docker rm -fv {q_replacement} 2>/dev/null || true")
+        if self.replacement_id or not self.name_held_by_other:
+            q_replacement = shlex.quote(self.replacement_id) if self.replacement_id else q_name
+            await self._run(f"/usr/bin/docker rm -fv {q_replacement} 2>/dev/null || true")
         error: str | None = None
         if self.keep_parked and start:
             # a kept one comes back mounted or not as it was parked, and keeps its kept name until it runs:
@@ -3143,6 +3167,69 @@ def _is_filler_create_beside_customer_create(payload: ContainerCreateRequest) ->
         payload.workload_kind == WorkloadKind.FILLER
         and customer_creates.ran_since_filler_started(payload)
     )
+
+
+class _RentalEgressRulesMissing(ContainerCreateRefused):
+    """The rental network's isolation rules were read back missing on the node: the container is never created."""
+
+
+# DAH-6855: rental probe creates (pod ids) inside the rental_egress step; one left here when the probe's deadline cut
+# the create stalled there, on a step whose verdict is the rental egress guard's, not the container start's
+_PROBE_CREATES_IN_RENTAL_EGRESS: set[str] = set()
+
+
+def probe_create_was_in_rental_egress(pod_id: str) -> bool:
+    """Whether the rental probe's create for `pod_id` was still in the rental_egress step; forgets it either way."""
+    try:
+        _PROBE_CREATES_IN_RENTAL_EGRESS.remove(pod_id)
+    except KeyError:
+        return False
+    return True
+
+
+async def require_rental_egress_rules(
+    connect_ssh: Callable[[], AbstractAsyncContextManager[asyncssh.SSHClientConnection]],
+    executor_info: ExecutorSSHInfo,
+    keypair,
+    miner_hotkey: str,
+) -> Callable[[], Awaitable[bool]] | None:
+    """DAH-6855: no rental is placed on a host whose rental bridges lack the rental egress rules. On an executor that
+    writes the rules itself, the create has the executor write them now (synchronously) and reads them back once for
+    every rental bridge the host has (the template, every pod's own, a legacy pod's): a read that finds any missing
+    refuses the create before anything on the node changes. A read that cannot run proceeds (fail-open, as the guard),
+    and an older executor's rules are written by the validator's guard as before. The pod's own bridge is made and
+    guarded right before its start (``_guard_pod_network_before_start``), which binds the container to it by ID.
+    Returns the executor's own apply when it writes the rules, for that pre-start guard to call then read back (the
+    validator writes no rule there); None for an older executor, whose rules the guard writes."""
+    client = LocalVerifyClient(
+        keypair,
+        timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
+        connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
+    )
+    if not await applies_rental_egress(client, executor_info):
+        return None
+    executor_apply = partial(client.apply_rental_egress, executor_info, miner_hotkey)
+    await executor_apply()
+
+    async def run(command: str):
+        # its own connection under one deadline for dial, command and close, aborted when it fires: an unanswered
+        # read never holds the session the create and its cleanup go on with (MaxSessions=1)
+        return await _run_on_own_ssh_connection(connect_ssh, command, HELPER_TIMEOUT_SECONDS)
+
+    try:
+        found, error = await verify_rules(run)
+    except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
+        logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
+        return executor_apply
+    # a boot copy not in place is refused here too, before anything changes, as the pre-start read-back would
+    if error is None and found is not None and (
+        found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
+    ):
+        # 7 Dec 2026: this read hid about 5% of the nodes on executor 1.212; until it says why, the validator's own
+        # guard writes the rules as for an older executor
+        logger.warning("rental egress rules read back missing, the validator's guard applies: %r", found)
+        return None
+    return executor_apply
 
 
 def _refuse_start_after_delete(payload: ContainerCreateRequest) -> None:
@@ -3906,13 +3993,21 @@ async def _run_on_own_ssh_connection(
     # one deadline for the dial, the command and the close, and the connection is aborted when it
     # fires: a command the host cannot end (rm in D state, a wait on a wedged container) never holds
     # the session (MaxSessions=1) of the connection the forced removal and its kill run on
-    async with asyncio.timeout(host_timeout + _OWN_SSH_CONNECTION_MARGIN_SEC):
-        async with connect_ssh() as own_ssh:
-            try:
-                return await own_ssh.run(_host_bounded_command(command, host_timeout))
-            except BaseException:
-                own_ssh.abort()
-                raise
+    own_ssh = result = None
+    try:
+        async with asyncio.timeout(host_timeout + _OWN_SSH_CONNECTION_MARGIN_SEC):
+            async with connect_ssh() as own_ssh:
+                try:
+                    result = await own_ssh.run(_host_bounded_command(command, host_timeout))
+                except BaseException:
+                    own_ssh.abort()
+                    raise
+    except Exception:
+        if result is None:
+            raise
+        # the command already answered: a close that stalls or fails afterwards does not undo what it read
+        own_ssh.abort()
+    return result
 
 
 def _is_vloopback_driver(driver: str) -> bool:
@@ -4528,6 +4623,8 @@ class DockerService:
         flatten_beside_other_create: Callable[[], bool] | None = None,
         pod_id: str | None = None,
         connect_own_ssh: Callable[[], Any] | None = None,
+        executor_apply: Callable[[], Awaitable[bool]] | None = None,
+        synthetic_probe: bool = False,
     ) -> str | None:
         """`_run_rental_docker_create_attempts`, then the release of the flattened copy's lease (when a
         flatten ran) however the create ended: success (the container now keeps the copy), failure or
@@ -4555,6 +4652,8 @@ class DockerService:
                     flatten_lease=flatten_lease,
                     pod_id=pod_id,
                     bridge_hold=bridge_hold,
+                    executor_apply=executor_apply,
+                    synthetic_probe=synthetic_probe,
                 )
             return container_id
         finally:
@@ -4586,6 +4685,8 @@ class DockerService:
         executor_uuid: str | None = None,
         hold: _PodBridgeHold | None = None,
         deadline: float | None = None,
+        executor_apply: Callable[[], Awaitable[bool]] | None = None,
+        probe_pod_id: str | None = None,
     ) -> str | None:
         """The pod's own bridge exists and is in the host's link-local egress drop before the pod starts (DAH-6737),
         under the same host lock as the periodic guard. Fail closed: a bridge the drop could not be confirmed on is
@@ -4597,10 +4698,14 @@ class DockerService:
         validator process's reaper removes it until the hold's release; a hold with a connection of its own runs the
         whole guard on one it opens, aborted when the guard's deadline fires, so a stalled command never keeps the
         session the caller's next commands need (MaxSessions=1). ``deadline`` (event loop time): the caller's own, which
-        the guard ends before, so a stall in it is the guard's refusal, never the caller's timeout."""
+        the guard ends before, so a stall in it is the guard's refusal, never the caller's timeout. ``executor_apply``
+        (DAH-6855, a create on an executor that writes its own rules): the executor writes them, covering the new bridge,
+        and the validator only reads them back, the same fail-closed way; restart and an edit's undo have no executor
+        keypair and keep the validator's own apply."""
         from services.rental_docker_sdk import pools_exhausted
         from services.task.checks.rental_egress_guard import (
             apply_rental_egress_guard,
+            read_back_rental_egress,
             read_host_ipv4_networks,
             reserve_pod_bridge,
         )
@@ -4614,6 +4719,28 @@ class DockerService:
                 if not pools_exhausted(exc):
                     raise
                 ensured = await docker_client.ensure_network(network, await read_host_ipv4_networks(ssh))
+            if executor_apply is not None:
+                # a probe deadline cut from here until the whole guard returned (the signed apply, the read-back, its
+                # own connection's close) is the rental egress guard's verdict, as in the preflight; not discarded on a
+                # cancel, so the probe still sees it (it forgets it however the create ended)
+                if probe_pod_id:
+                    _PROBE_CREATES_IN_RENTAL_EGRESS.add(probe_pod_id)
+                # its answer is not trusted: the read-back below decides. A stalled answer gets only the part of the
+                # guard's deadline the read-back does not need, so rules already in place are still read
+                try:
+                    async with asyncio.timeout_at(guard_ends - HELPER_TIMEOUT_SECONDS):
+                        await executor_apply()
+                except Exception as exc:  # noqa: BLE001 - a failed or stalled answer is checked by the read-back too
+                    logger.warning(
+                        _m("Executor rental egress apply did not answer: reading back", extra={**default_extra, "error": repr(exc)[:300]})
+                    )
+                _, failed = await read_back_rental_egress(ssh, ensured)
+                if not failed:
+                    return ensured, failed
+                # as require_rental_egress_rules: a missed read falls back to the validator's own apply below
+                logger.warning(
+                    _m("Rental egress rules read back missing: applying from the validator", extra={**default_extra, "error": failed[:300]})
+                )
             # the pod's bridge is required in the applied rules, whatever the host's labels say
             _, failed = await apply_rental_egress_guard(ssh, attempts=None, required_network_id=ensured)
             return ensured, failed
@@ -4631,10 +4758,15 @@ class DockerService:
             left = deadline - asyncio.get_running_loop().time() - _PRE_START_GUARD_DEADLINE_MARGIN_SECONDS
             timeout = max(0.0, min(timeout, left))
         network_id = None
+        guard_ends = asyncio.get_running_loop().time() + timeout
         try:
             # one deadline over the whole guard (session, reservation, bridge, rules): a stall anywhere is this
             # guard's refusal, never the caller's own outer timeout
             network_id, error = await asyncio.wait_for(_guard(), timeout=timeout)
+            if executor_apply is not None and probe_pod_id and not error:
+                # the guard passed (its own connection closed): a later cut is the container start's. A refusal
+                # it returned keeps the mark through the failed-create cleanup that follows, as a raised one does
+                _PROBE_CREATES_IN_RENTAL_EGRESS.discard(probe_pod_id)
         except Exception as exc:  # noqa: BLE001 — every failure refuses the start
             error = str(exc) or type(exc).__name__
         if error:
@@ -4673,6 +4805,8 @@ class DockerService:
         flatten_lease: list[str],
         pod_id: str | None = None,
         bridge_hold: _PodBridgeHold | None = None,
+        executor_apply: Callable[[], Awaitable[bool]] | None = None,
+        synthetic_probe: bool = False,
     ) -> str | None:
         """`docker run` through the SDK with the same-command retry on known Docker races.
 
@@ -4715,6 +4849,8 @@ class DockerService:
                 network=run_spec.network,
                 default_extra=default_extra,
                 hold=bridge_hold,
+                executor_apply=executor_apply,
+                probe_pod_id=pod_id if synthetic_probe else None,
             )
         # after the guard: its own time never uses up the port retries' budget
         deadline = time.monotonic() + _PORT_ALLOCATED_RETRY_BUDGET_SEC
@@ -4730,6 +4866,9 @@ class DockerService:
                 return container_id if isinstance(container_id, str) else None
             except ContainerCreateRefused:
                 raise
+            except ContainerNameHeldByOtherCreate as exc:
+                # another create's labelled container under the pod's name: kept, resumed or not
+                raise _SameNameContainerKept(str(exc)) from exc
             except Exception as exc:
                 # A re-sent create for this pod meets its earlier attempt's container under the
                 # pod's own (unique) name: 409 "The container name "/pod_<id>" is already in use".
@@ -12054,6 +12193,19 @@ class DockerService:
                             "refusing to start a split rental sent without a memory limit"
                         )
 
+                # DAH-6855: before anything changes the node (a filler removed, an edited pod parked), so a
+                # refusal here leaves it as it was
+                current_step = "rental_egress"
+                if synthetic_probe:
+                    _PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)
+                executor_apply = await require_rental_egress_rules(
+                    partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy),
+                    executor_info,
+                    keypair,
+                    payload.miner_hotkey,
+                )
+                _PROBE_CREATES_IN_RENTAL_EGRESS.discard(payload.pod_id)
+
                 # No logout counterpart below: the SDK login is a POST /auth to the executor's
                 # Docker daemon and the credential stays in this validator's client, so nothing is
                 # written to the executor's ~/.docker/config.json for a `docker logout` to clear.
@@ -13106,6 +13258,8 @@ class DockerService:
                             spare_port_pairs=_spare_port_pairs(payload.available_ports, port_maps),
                             pod_id=payload.pod_id,
                             connect_own_ssh=connect_own_ssh,
+                            executor_apply=executor_apply,
+                            synthetic_probe=synthetic_probe,
                             # a filler removes no probe, so it has no live re-removal to run on a bind refusal
                             remove_port_checks_listed_live=(
                                 None
@@ -13218,6 +13372,7 @@ class DockerService:
 
                         raise Exception("Run docker run command but container is not running")
                 except Exception as docker_run_error:
+                    edit_swap.name_held_by_other = isinstance(docker_run_error, _SameNameContainerKept)
                     container_missing = await self.cleanup_failed_container_creation(
                         ssh_client=ssh_client,
                         default_extra=default_extra,
@@ -13226,7 +13381,11 @@ class DockerService:
                         remove_volume=created_local_volume,
                         container_id=container_id or created_container_id(docker_run_error),
                         pod_id=payload.pod_id,
-                        keep_container=isinstance(docker_run_error, _SameNameContainerKept),
+                        # a pre-start guard refusal comes before this create made any container: one by the pod's
+                        # name is a re-sent create's running pod, never removed
+                        keep_container=isinstance(
+                            docker_run_error, (_SameNameContainerKept, RentalEgressGuardRefused, _RentalEgressRulesMissing)
+                        ),
                     )
                     container_vanished = container_created and container_missing
                     # DAH-2211: inline cleanup of custom-build artifacts on docker_run failure; named by pod, so
@@ -13742,6 +13901,7 @@ class DockerService:
                     local_volume_path=local_volume_path,
                     volume_encryption_status=volume_encryption_status,
                     command_id=payload.command_id,
+                    container_id=container_id,
                 )
                 # Last, so nothing can fail after it: the pod is usable, the reply goes now, and
                 # the steps after it take over this create's sessions and close them.
@@ -14329,6 +14489,7 @@ class DockerService:
         local_volume_path: str | None,
         pod_id: str,
         default_extra: dict[str, Any],
+        expected_id: str | None = None,
     ) -> None:
         # start a container that already exists and restore the two things a bare `docker start`
         # drops: the gocryptfs plaintext mount of an encrypted rental volume, and the sshd the
@@ -14351,7 +14512,7 @@ class DockerService:
             ) as docker_client:
                 # the id a failed start's pending stop follows (a start keeps it; an edit's park renames the container). Read
                 # first, and everything after goes by it: a container that takes the name meanwhile is not this start's
-                container_id = await _container_id_to_start(docker_client, container_name)
+                container_id = await _container_id_to_start(docker_client, container_name, expected_id)
                 # an unreadable state fails the request before any start: cleanup could otherwise stop a running pod
                 before = await docker_client.inspect_container_state(container_name=container_id)
                 stopped_before = not before.running and not before.restarting
@@ -15090,6 +15251,7 @@ class DockerService:
         container_error: str | None,
         local_volume_path: str | None,
         default_extra: dict[str, Any],
+        recorded_id: str | None = None,
     ) -> bool:
         # DAH-2306: bring back a still-rented pod the host could not auto-restart after a reboot.
         # The reboot leaves the vloopback mountpoint dir behind, dockerd's `unless-stopped` restart
@@ -15123,6 +15285,7 @@ class DockerService:
                 stale_cgroup=stale_cgroup,
                 local_volume_path=local_volume_path,
                 default_extra=default_extra,
+                recorded_id=recorded_id,
             )
         finally:
             self._pods_in_recovery.discard(container_name)
@@ -15140,8 +15303,11 @@ class DockerService:
         local_volume_path: str | None,
         default_extra: dict[str, Any],
         stale_cgroup: bool = False,
+        recorded_id: str | None = None,
     ) -> bool:
         log_extra = {**default_extra, "container_name": container_name}
+        # every docker step goes by the recorded id, and the start refuses another container under the name
+        pod_name, container_name = container_name, recorded_id or container_name
         try:
             encryption_state = await self._local_volume_encryption_state(
                 ssh_client, container_name
@@ -15203,10 +15369,11 @@ class DockerService:
                 executor_info=executor_info,
                 private_key=private_key,
                 known_hosts_policy=known_hosts_policy,
-                container_name=container_name,
+                container_name=pod_name,
                 local_volume_path=local_volume_path,
                 pod_id=pod_id,
                 default_extra=log_extra,
+                expected_id=recorded_id,
             )
             with node_owner(miner_hotkey):  # a hostname node's DNS counts against its miner
                 try:
@@ -15281,6 +15448,7 @@ class DockerService:
         local_volume_path: str | None,
         default_extra: dict[str, Any],
         stopped_by_recovery: bool = False,
+        recorded_id: str | None = None,
     ) -> bool:
         """Give a stranded ``<name>__prev`` its name back and start it. True once renamed and started.
 
@@ -15295,6 +15463,7 @@ class DockerService:
         A lone ``<name>__stopped`` this process parked (a stop whose mark could not be written) gets its
         STOPPED mark before the rename, so the attribution outlives a start that fails and parks it again;
         one it has no record of is treated as any parked pod, since the name alone is forgeable.
+        ``recorded_id``: the container created for the pod; any other container found is left as it is.
         """
         parked = f"{container_name}{EDIT_PARKED_SUFFIX}"
         stopped_anchor = f"{container_name}{RECOVERY_STOPPED_SUFFIX}"
@@ -15302,7 +15471,7 @@ class DockerService:
         log_extra = {**default_extra, "container_name": container_name, "parked": parked}
         try:
             listed = await ssh_client.run(
-                f'/usr/bin/docker ps -a --format "{{{{.ID}}}} {{{{.Names}}}}" '
+                f'/usr/bin/docker ps -a --no-trunc --format "{{{{.ID}}}} {{{{.Names}}}}" '
                 f"--filter name=^{q_name}$ --filter name=^{q_parked}$ --filter name=^{shlex.quote(stopped_anchor)}$",
                 timeout=_VLOOPBACK_REPAIR_COMMAND_TIMEOUT_SEC,
             )
@@ -15311,7 +15480,10 @@ class DockerService:
             if listed.exit_status != 0 or [row[1:] for row in rows] not in expected:
                 return False
             container_id, current_name = rows[0][0], rows[0][1]
-            encryption_state = await self._local_volume_encryption_state(ssh_client, current_name)
+            if recorded_id and container_id != recorded_id:
+                return False
+            # from here by its id: a container renamed into its place meanwhile is never read, renamed or started
+            encryption_state = await self._local_volume_encryption_state(ssh_client, container_id)
             if encryption_state is _VolumeEncryptionState.UNKNOWN or (
                 encryption_state is _VolumeEncryptionState.ENCRYPTED
                 and not _can_remount_encrypted_volume(local_volume_path)
@@ -15397,7 +15569,7 @@ class DockerService:
         try:
             # the unclean stop left the volume's mountpoint dir behind; without this the first start
             # fails with "file exists" and waits a cycle for the stale-mount recovery (ticket-0729)
-            await self._repair_stale_mountpoint_of_container_volume(ssh_client, container_name, log_extra)
+            await self._repair_stale_mountpoint_of_container_volume(ssh_client, container_id, log_extra)
             with node_owner(miner_hotkey):
                 await self.start_existing_container(
                     executor_info=executor_info,
@@ -15407,15 +15579,14 @@ class DockerService:
                     local_volume_path=local_volume_path,
                     pod_id=pod_id,
                     default_extra=log_extra,
+                    expected_id=container_id,
                 )
         except (asyncio.CancelledError, Exception) as exc:
             # as in the stale-mount recovery: a cancellation between `docker start` and the remount
             # would leave the pod up with its plaintext path unmounted
             cancelled = isinstance(exc, asyncio.CancelledError)
             parked_again = await _cleanup_to_completion(
-                self._put_back_parked_container(
-                    ssh_client, container_id, container_name, parked, None if cancelled else str(exc)
-                )
+                self._put_back_parked_container(ssh_client, container_id, parked, None if cancelled else str(exc))
             )
             if cancelled:
                 raise
@@ -15506,14 +15677,13 @@ class DockerService:
         self,
         ssh_client: asyncssh.SSHClientConnection,
         container_id: str,
-        container_name: str,
         parked: str,
         start_error: str | None,
     ) -> bool:
         # stop a half-started container, then park it again by its own id so the next cycle's
         # recovery retries; a stale-mount or leftover-cgroup start error keeps the name for the pod recovery,
         # which repairs exactly those
-        stopped = await self._stop_half_recovered_container(ssh_client, container_name)
+        stopped = await self._stop_half_recovered_container(ssh_client, container_id)
         if not stopped or (
             start_error
             and (_is_stale_vloopback_mountpoint_error(start_error) or _is_stale_container_cgroup_error(start_error))
@@ -15572,6 +15742,7 @@ class DockerService:
         pod_id: str,
         local_volume_path: str | None,
         default_extra: dict[str, Any],
+        container_id: str | None = None,
     ) -> bool:
         """Remount a running pod's encrypted volume (never re-initialised) and its sshd, what
         ``start_existing_container`` adds after a start. True once remounted. Anything else stops the
@@ -15579,7 +15750,7 @@ class DockerService:
         pod takes the renter's writes unencrypted onto the host disk. The stop is marked first
         (STOPPED_BY_RECOVERY, or parked as ``<name>__stopped`` when the mark cannot be written), so the
         next cycle's ``recover_parked_pod_container`` starts the pod with its mount once the
-        plaintext path is known."""
+        plaintext path is known. ``container_id``: the container the caller checked, remounted and stopped by it."""
         _UNMOUNTED_STOP_OUTCOMES.pop(pod_id, None)  # only this call's stop is reported
         # under the pod's shared lock, like a start: a pending stop's retry that read the pod unmounted must not stop it
         # once this remount restored it. The two locks of _pod_start_exclusion, the Redis one entered before the try so
@@ -15606,7 +15777,7 @@ class DockerService:
                     await self._restore_mount_and_sshd_after_start(
                         docker_client=docker_client,
                         ssh_client=ssh_client,
-                        container_name=container_name,
+                        container_name=container_id or container_name,
                         local_volume_path=local_volume_path,
                         pod_id=pod_id,
                         default_extra=default_extra,
@@ -15620,6 +15791,7 @@ class DockerService:
                         container_name,
                         pod_id,
                         fence_path=None if redis_held or host_held else (local_volume_path or ""),
+                        container_id=container_id,
                     )
                 )
                 logger.error(
@@ -15652,6 +15824,7 @@ class DockerService:
         container_name: str,
         pod_id: str,
         fence_path: str | None = None,
+        container_id: str | None = None,
     ) -> bool:
         # marked before the stop (at most the mark's 5 s bound), since no later cycle restarts an
         # unmarked pod stopped under its own name, and a stop whose reply is lost may still have
@@ -15665,6 +15838,7 @@ class DockerService:
             marked = False
         # parked under the recovery's own suffix, not an edit's __prev: without the mark, the name is what says we stopped it
         parked = f"{container_name}{RECOVERY_STOPPED_SUFFIX}"
+        container_name = container_id or container_name  # parked under the pod's name, renamed or stopped by the id
         is_parked = False
         if not marked:
             # recorded in the validator DB before the park, so a validator restart keeps the attribution (F-31).
@@ -15675,10 +15849,11 @@ class DockerService:
                 _UNMARKED_RECOVERY_STOPS_DROPPED_UNLOADED.discard(pod_id)
                 _UNMARKED_RECOVERY_STOPS.add(pod_id)
             is_parked = await self._park_by_id(ssh_client, container_name, parked)
-            if is_parked:
-                container_name = parked
-            else:
+            if not is_parked:
                 await _drop_unmarked_recovery_stop(pod_id)
+            elif not container_id:
+                # only a legacy call without an id stops by the parked name, which another container can take meanwhile
+                container_name = parked
         outcome = (
             await self._stop_outcome(ssh_client, container_name)
             if fence_path is None

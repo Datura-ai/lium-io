@@ -786,7 +786,7 @@ async def test_the_filler_removed_at_ssh_connect_goes_first_and_only_once(
     svc.probe_prerun_host = AsyncMock(side_effect=recorded("host probed", svc.probe_prerun_host, probes_seconds))
     svc._restore_gpu_power_for_uncapped_pod = recorded("power restore", AsyncMock())
     svc.reclaim_dphn_cache_for_rental = recorded("cache reclaim", AsyncMock(return_value=False))
-    svc._run_rental_docker_create_with_port_retry = recorded("docker run", AsyncMock())
+    svc._run_rental_docker_create_with_port_retry = recorded("docker run", AsyncMock(return_value="cid"))
 
     result = await _run_create_container(svc, _deploy_payload(active_volume_names=["volume_x"]))
 
