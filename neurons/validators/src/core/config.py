@@ -383,6 +383,11 @@ class Settings(BaseSettings):
         env="SYSBOX_LAYER_RESET_INSTALL", default="off"
     )
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default="")
+    # An unrented node whose Sysbox is older than SYSBOX_MIN_VERSION is not listed (SysboxRequiredCheck). off = not
+    # checked; log (default) = passes, the event records the old version; on = fails. Not on yet: providers get 48
+    # hours' notice to re-run the installer first. The security owner sets on when the notice ends.
+    SYSBOX_MIN_VERSION_ENFORCE: Literal["off", "log", "on"] = Field(env="SYSBOX_MIN_VERSION_ENFORCE", default="log")
+    SYSBOX_MIN_VERSION: str = Field(env="SYSBOX_MIN_VERSION", default="0.7.2", pattern=r"^\d+\.\d+\.\d+$")
     # Sysbox itself on hosts with no rental whose version is older than the bundled setup script pins: the validator
     # starts that script's --upgrade-sysbox as a host unit (SysboxUpgradeCheck). It stops the executor, restarts Docker
     # and starts the executor again, so it ships off; the security owner sets allowlist, then all.

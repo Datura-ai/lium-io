@@ -28,6 +28,7 @@ from datura.requests.validator_requests import (
     SSHPubKeySubmitRequest,
     GetPodLogsRequest,
     AuthenticationPayload,
+    ssh_pubkey_removal_blob,
     ssh_pubkey_signing_blob,
 )
 from fastapi import Depends
@@ -38,6 +39,7 @@ from payload_models.payloads import (
     RestoreContainerRequest,
     ContainerBaseRequest,
     ContainerCreateRequest,
+    ContainerDeleteOnNodeLeftRequest,
     ContainerDeleteRequest,
     ContainerStartRequest,
     ContainerStopRequest,
@@ -284,6 +286,10 @@ def _bypasses_renting_in_progress(payload: ContainerBaseRequest) -> bool:
     if not isinstance(payload, ContainerDeleteRequest):
         return False
     if payload.workload_kind == WorkloadKind.FILLER:
+        return True
+    if isinstance(payload, ContainerDeleteOnNodeLeftRequest):
+        # DAH-6531: it checks the pod's creates itself; the source create's pending flag outlives its run while its
+        # receipt is processed, and declining here would drop the delete
         return True
     # DAH-2728: the pending-pod flag this guard reads is set by the very create this delete is
     # about to cancel, so declining here would leave that create to finish and orphan its
@@ -694,6 +700,10 @@ class MinerService:
         """
         pubkey = self._normalize_public_key(public_key)
         return f"0x{keypair.sign(ssh_pubkey_signing_blob(pubkey, nonce, miner_hotkey)).hex()}"
+
+    def _sign_validator_removal(self, keypair: bittensor.Keypair, public_key: bytes | str) -> str:
+        """Sign the removal message (datura.ssh_pubkey_removal_blob), which no upload accepts."""
+        return f"0x{keypair.sign(ssh_pubkey_removal_blob(self._normalize_public_key(public_key))).hex()}"
 
     def _owner_hotkey_signatures(
         self, keypair: bittensor.Keypair, public_key: bytes | str, nonce: str | None, miner_hotkey: str
@@ -1387,6 +1397,10 @@ class MinerService:
             return
         try:
             early = tally.add(job.get("results") or [])
+            # DAH-6951: a run whose verified-job reset is still held waits for the cycle end, which decides the reset
+            # first: a reset Redis refuses withholds the run, so it must not have hidden the node already
+            held = {id(h.result) for h in self.task_service.held_resets.get(tally.job_batch_id, [])}
+            early = [result for result in early if id(result) not in held]
             if not early or not job.get("miner_coldkey"):
                 return
             if await self._rollout_window_may_open(tally):
@@ -1419,19 +1433,19 @@ class MinerService:
     async def _rollout_window_may_open(tally: RunningOutageTally) -> bool:
         """DAH-6951: True when this cycle's end may open an executor rollout window, which withholds an unreachable
         verdict: the registry digest moved since cycle start (a push mid-cycle). Nothing goes early then, as in a
-        cycle that starts inside a window. A seen push holds for the rest of the cycle. A registry that cannot be read
+        cycle that starts inside a window. Each early publish reads the registry itself, so a push after an earlier
+        publish's read is still seen; a seen push holds for the rest of the cycle. A registry that cannot be read
         opens no window at the cycle end either (observe_executor_rollout keeps the window it had), so it holds
         nothing. No rollout_digest (no window can open this cycle, RolloutWindow.a_new_window_may_open): no read."""
         if tally.rollout_digest is None or tally.rollout_began:
             return tally.rollout_began
-        # one read per cycle, shared by every miner answering
-        if tally.digest_read is None:
-            tally.digest_read = asyncio.ensure_future(fetch_executor_image_digest())
+        # read for this publish: an earlier read cannot see a push that landed after it
         try:
-            digest = normalize_sha256_digest(await tally.digest_read)
+            digest = normalize_sha256_digest(await fetch_executor_image_digest())
         except Exception:
             digest = None
-        tally.rollout_began = digest is not None and digest != tally.rollout_digest
+        # monotonic: an older read finishing after a newer one never clears a push the newer one saw
+        tally.rollout_began |= digest is not None and digest != tally.rollout_digest
         return tally.rollout_began
 
     async def publish_machine_specs(
@@ -2192,7 +2206,7 @@ class MinerService:
         try:
             remove_request = SSHPubKeyRemoveRequest(
                 public_key=public_key,
-                validator_signature=self._sign_validator_pubkey(my_key, public_key),
+                validator_signature=self._sign_validator_removal(my_key, public_key),
                 executor_id=executor_id,
                 miner_hotkey=miner_hotkey,
             )
@@ -2684,7 +2698,9 @@ class MinerService:
                             log_extra=default_extra,
                         )
 
-                    if executor:
+                    # the node-left delete's endpoint may be the replacement's by now: the entry keyed by it is
+                    # not the left node's (DAH-6531)
+                    if executor and not isinstance(payload, ContainerDeleteOnNodeLeftRequest):
                         logger.info(
                             _m(
                                 "Remove rented machine from redis",

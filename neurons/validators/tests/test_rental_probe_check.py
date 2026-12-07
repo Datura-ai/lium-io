@@ -1925,11 +1925,13 @@ async def test_a_cycle_the_probe_create_cannot_use_rents_nothing(state, reason):
 
 
 @pytest.mark.asyncio
-async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_score():
+# deferred: review of lio#2622 at 15fbbf8, the port deferral was read first and carried the unproven hold
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_score(deferred):
     """Stand 2529-07 (lio#2529 at ee5c29e): the network skip took the unproven hold, zeroing the score that
     RentalNetworkCheck keeps (it already hides the node) and adding a second hold."""
     redis = FakeRedis(last_ok=None)
-    ctx, docker, _ = make_probe_context(redis=redis, rental_network_usable=False)
+    ctx, docker, _ = make_probe_context(redis=redis, rental_network_usable=False, port_check_deferred=deferred)
     with probe_settings():
         result = await RentalProbeCheck().run(ctx)
 
@@ -1937,6 +1939,27 @@ async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_
     assert result.event.what_we_saw["reason"] == "lium-rentals network not usable for a rental"
     assert not result.updates and result.extra_events == []
     assert docker.create_calls == [] and not redis.stamped()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usable", "failed_step", "defers"),
+    [
+        (False, None, False),  # the probe skips with the score kept, so VerifyX and the all-cards proof judge
+        (True, None, True),  # the probe runs for the unproven node: they leave it the cycle's time
+        (False, STEP_SSH_LOGIN, True),  # a failed probe step stands whatever the network: still deferred
+    ],
+)
+async def test_an_unproven_node_on_an_unusable_network_is_judged_by_verifyx(usable, failed_step, defers):
+    """Follow-up of lio#2529: VerifyX deferred to a probe that the network hold skips, and the probe check then turned
+    that skip into CYCLE_WITHOUT_VERIFYX, zeroing an unproven node whose stored VerifyX figure was usable."""
+    redis = FakeRedis(last_ok=None, failed_step=failed_step)
+    ctx, _, _ = make_probe_context(redis=redis, rental_network_usable=usable)
+    with probe_settings():
+        assert await module.has_standing_failure(ctx) is defers
+        if not defers:
+            result = await RentalProbeCheck().run(ctx)  # VerifyX ran, so no skip flag is set
+            assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
 
 
 @pytest.mark.asyncio

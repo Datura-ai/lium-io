@@ -463,8 +463,10 @@ class ResultHandler:
                 await self.redis_service.set_verified_job_info(
                     miner_hotkey=miner_hotkey,
                     executor_id=executor_id,
-                    prev_info={**verified_job_info, GPU_ANCHOR_KEY: reanchor_uuids} if reanchor_uuids else verified_job_info,
+                    # a cleared anchor marks the re-anchor as this pass's own change (kept over a concurrent write)
+                    prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if reanchor_uuids else verified_job_info,
                     success=False,
+                    uuids=reanchor_uuids,
                 )
 
     @staticmethod

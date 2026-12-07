@@ -16,7 +16,11 @@ from typing import Annotated, Any, Optional
 import docker
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
-from datura.requests.validator_requests import ssh_pubkey_signing_blob, upload_nonce_issued_at
+from datura.requests.validator_requests import (
+    ssh_pubkey_removal_blob,
+    ssh_pubkey_signing_blob,
+    upload_nonce_issued_at,
+)
 from fastapi import APIRouter, Depends, Query, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
@@ -277,6 +281,25 @@ def _validate_validator_signature(payload: UploadSShKeyPayload, require_nonce: b
         raise HTTPException(status_code=401, detail="Invalid validator signature")
 
 
+def _validate_validator_removal_signature(payload: UploadSShKeyPayload) -> None:
+    """Require the validator's signature over the removal message (datura.ssh_pubkey_removal_blob).
+
+    A removal signature never verifies on /upload_ssh_key, so a captured removal cannot re-add the key it
+    removed. For now the bare-key signature is also accepted here, so removals keep working while signers on
+    older versions still send it; that form is dropped in a follow-up once every signer sends the removal message.
+    """
+    try:
+        if match_validator_hotkey(ssh_pubkey_removal_blob(payload.public_key), payload.validator_signature) is None:
+            if match_validator_hotkey(payload.public_key, payload.validator_signature) is None:
+                raise HTTPException(status_code=401, detail="Invalid validator signature")
+            logger.info("Removal accepted with the bare-key signature (older signer)")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Validator removal signature verification failed: %s", exc)
+        raise HTTPException(status_code=401, detail="Invalid validator signature")
+
+
 def _accepted_miner_hotkeys() -> set[str]:
     return accepted_miner_hotkeys(
         own=settings.MINER_HOTKEY_SS58_ADDRESS,
@@ -369,7 +392,7 @@ async def remove_ssh_key(
     logger.info("remove_ssh_key route entered")
     _validate_ssh_key_consistency(payload)
     logger.info("remove_ssh_key SSH key consistency validated")
-    _validate_validator_signature(payload)
+    _validate_validator_removal_signature(payload)
     logger.info("remove_ssh_key validator signature validated")
     logger.info("remove_ssh_key service call started")
     response = await miner_service.remove_ssh_key(payload)

@@ -779,14 +779,15 @@ async def _skip_reason(ctx: Context, standing: _Failure | None = None) -> tuple[
     rented_executor = rental_of_this_node(ctx)
     if rented_executor and rented_executor.pods:
         return "rented", {"pods": [pod.pod_id for pod in rented_executor.pods]}
+    if not ctx.state.rental_network_usable:
+        # RentalNetworkCheck already hid the node: the create would refuse this lium-rentals network. Checked before
+        # the port deferral so has_standing_failure (which lets VerifyX judge this node) and this skip agree
+        return _NETWORK_UNUSABLE, {}
     if ctx.state.port_check_deferred:
         # DAH-5244: the port check republished its memory instead of starting a container on a Docker root
         # whose sync stalls; the probe's create would wait in that same sync and fail the filler node at
         # container_start. Bounded by the port check's own deferral streak, which ends in a real check.
         return "port check deferred for disk pressure", {}
-    if not ctx.state.rental_network_usable:
-        # RentalNetworkCheck already hid the node: the create would refuse this lium-rentals network
-        return _NETWORK_UNUSABLE, {}
     if ctx.state.recommended_image_update_pending:
         # the node still holds the previous recommended image inside its pre-pull window: a probe of it is no verdict
         return _UPDATE_PENDING, {}
@@ -1115,7 +1116,13 @@ async def has_standing_failure(ctx: Context) -> bool:
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return False
-    return await _standing_failure(ctx) is not None or await _held_unproven(ctx)
+    if await _standing_failure(ctx) is not None:
+        return True
+    if not ctx.state.rental_network_usable and await _unproven_standing(ctx) is _NEVER_PASSED:
+        # the probe skips this node with its score kept (_may_probe: RentalNetworkCheck already hides it), so
+        # VerifyX and the all-cards proof judge it this cycle instead of deferring to a probe that will not run
+        return False
+    return await _held_unproven(ctx)
 
 
 async def _held_unproven(ctx: Context) -> bool:
