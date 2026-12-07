@@ -518,7 +518,7 @@ async def test_register_pubkey_answers_by_the_deadline_with_the_uploads_that_fin
     executor_service, test_executor, monkeypatch
 ):
     """DAH-5734 (4 Nov): dead executors kept the answer past the validator's wait and it skipped the whole hotkey."""
-    dead = Executor(uuid=uuid4(), validator="//TestValidator", address="127.0.0.2", port=8001)
+    dead = Executor(uuid=uuid4(), validator="//TestValidator", address="executor-b.test", port=8001)
     accepted = ExecutorSSHInfo.parse_obj(
         {
             "ssh_username": "root", "ssh_port": 22, "python_path": "/p", "root_dir": "/r",
@@ -572,7 +572,7 @@ async def test_register_pubkey_counts_the_deadline_from_the_validators_signed_ti
     executor_service, test_executor, monkeypatch
 ):
     """DAH-5734 (4 Nov 14:16Z): picked up 6 s after the validator signed, the answer left as its 30 s ran out."""
-    dead = Executor(uuid=uuid4(), validator="//TestValidator", address="127.0.0.2", port=8001)
+    dead = Executor(uuid=uuid4(), validator="//TestValidator", address="executor-b.test", port=8001)
 
     async def upload(executor, *_args, **_kwargs):
         if executor is dead:
@@ -773,6 +773,32 @@ async def test_central_miner_gives_a_validator_nothing_of_a_miner_whose_nodes_ar
     assert registration.accepted == []
     executor_service.send_pubkey_to_executor.assert_not_awaited()
     executor_service.remove_pubkey_from_executor.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_deregister_names_each_executor_that_did_not_confirm_the_removal(executor_service, test_executor):
+    """A refusal (401), an error and an executor that did not answer are each reported back; a 200 is a removal."""
+    confirmed, refused, silent = test_executor, Executor(uuid=uuid4(), validator="v", address="executor-b.test", port=8001), \
+        Executor(uuid=uuid4(), validator="v", address="executor-c.test", port=8001)
+    executor_service.get_executors_for_validator = AsyncMock(return_value=[confirmed, refused, silent])
+    answers = {"127.0.0.1": _response(200), "executor-b.test": _response(401, b"refused")}
+
+    def _post(url, **_kwargs):
+        host = url.split("//")[1].split(":")[0]
+        ctx = MagicMock()
+        if host not in answers:
+            ctx.__aenter__ = AsyncMock(side_effect=aiohttp.ClientConnectionError("no answer"))
+        else:
+            ctx.__aenter__ = AsyncMock(return_value=answers[host])
+        ctx.__aexit__ = AsyncMock(return_value=None)
+        return ctx
+
+    session = _make_mock_session()
+    session.post = MagicMock(side_effect=_post)
+    with patch("services.executor_service.aiohttp.ClientSession", return_value=session):
+        not_removed = await executor_service.deregister_pubkey("v", "m", _SSH_KEY.encode(), "0xaa")
+
+    assert not_removed == [str(refused.uuid), str(silent.uuid)]
 
 
 @pytest.mark.asyncio
