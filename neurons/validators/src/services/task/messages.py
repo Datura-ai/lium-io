@@ -2063,6 +2063,13 @@ class PortConnectivityMessages:
         category="runtime",
         impact="Proceed",
     )
+    VERIFY_DEFERRED_NO_TEST_CONTAINER = MessageTemplate(
+        event="Port verification deferred: Docker started no port test container",
+        reason="PORT_VERIFY_DEFERRED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
 
 
 class DiskSpaceMessages:
@@ -2120,6 +2127,14 @@ class PortCountMessages:
     # cycle's end (executor_rollout.withhold_renter_gpu_reset_verdicts), neither scored nor hidden
     VERDICT_WITHHELD_PORT_CHECK_DEFERRED = MessageTemplate(
         event="Port check deferred for disk pressure; this cycle's verdict is withheld",
+        reason="PORT_VERDICT_WITHHELD_DEFERRED",
+        severity="info",
+        category="runtime",
+        impact="No score this cycle; the listing stays as the last completed port check left it",
+    )
+    # DAH-7833: the same withholding when the deferral was a batch start that launched no port test container
+    VERDICT_WITHHELD_NO_TEST_CONTAINER = MessageTemplate(
+        event="Port check deferred: Docker started no port test container; this cycle's verdict is withheld",
         reason="PORT_VERDICT_WITHHELD_DEFERRED",
         severity="info",
         category="runtime",

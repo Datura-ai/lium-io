@@ -792,8 +792,11 @@ async def _skip_reason(ctx: Context, standing: _Failure | None = None) -> tuple[
         return _NETWORK_UNUSABLE, {}
     if ctx.state.port_check_deferred:
         # DAH-5244: the port check republished its memory instead of starting a container on a Docker root
-        # whose sync stalls; the probe's create would wait in that same sync and fail the filler node at
-        # container_start. Bounded by the port check's own deferral streak, which ends in a real check.
+        # whose sync stalls (or, DAH-7833, whose batch start launched no test container); the probe's create
+        # would stall the same way and fail the filler node at container_start. Bounded by the port check's own
+        # deferral streak, which ends in a real check.
+        if ctx.state.port_check_deferred_cause == "no_test_container":
+            return "port check deferred: Docker started no port test container", {}
         return "port check deferred for disk pressure", {}
     if ctx.state.recommended_image_update_pending:
         # the node still holds the previous recommended image inside its pre-pull window: a probe of it is no verdict

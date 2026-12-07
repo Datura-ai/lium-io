@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from core.docker_utils import ContainerDeathDiagnostics, DockerCommand, collect_container_death_diagnostics
 from core.utils import _m, get_extra_info
-from protocol.vc_protocol.compute_requests import RentedPod
+from protocol.vc_protocol.compute_requests import RentedExecutorsResponse, RentedPod
 from protocol.vc_protocol.validator_requests import (
     ContainerState,
     PodContainerState,
@@ -54,6 +54,7 @@ from .port_count import (
     port_floor_what,
     split_port_shortfall,
     split_ports_event,
+    verdict_withheld_template,
 )
 
 logger = logging.getLogger(__name__)
@@ -513,7 +514,7 @@ class TenantEnforcementCheck:
                             CheckResult(
                                 passed=False,
                                 event=render_message(
-                                    PortCountMessages.VERDICT_WITHHELD_PORT_CHECK_DEFERRED,
+                                    verdict_withheld_template(ctx.state),
                                     ctx=ctx,
                                     check_id=self.check_id,
                                     what={"stale_pod": stale_what},
@@ -1470,8 +1471,9 @@ async def _reprobe_split_shortfall(
 
     Returns the shortfall (None once the node has its ports, or a rental started since the snapshot) and the
     updates publishing the re-probed ports and counts, the set the backend allocates from; for a new rental,
-    those updates plus {"rented_data": the fresh read without the stale pods}. On a probe error the
-    shortfall stands and nothing is published, since an unprobed port is never credited."""
+    those updates plus {"rented_data": the fresh read without the stale pods}. On a probe error or a hung batch
+    start the shortfall stands and nothing is published, since an unprobed port is never credited; after a hung
+    start a new rental is still handed back, with the cycle's completed reading as its ports."""
     rented_data = ctx.state.rented_data
     filler_ports = rented_data.get_filler_ports(ctx.executor.uuid) if rented_data else []
     try:
@@ -1493,6 +1495,15 @@ async def _reprobe_split_shortfall(
         )
     except Exception:
         logger.warning(_m("SPLIT_PORT_REPROBE_FAILED", extra=get_extra_info(ctx.default_extra)), exc_info=True)
+        return split_short, {}
+    if result.batch_start_hung and not result.host_runtime_fault:
+        # DAH-7833: no test container started, so no port was measured; the cycle's completed reading stands, as
+        # in PortConnectivityCheck (the host-down fault is a measurement there too)
+        logger.warning(_m("SPLIT_PORT_REPROBE_UNMEASURED", extra=get_extra_info(ctx.default_extra)))
+        _, rented_now = await _fresh_rental_read(ctx, stale_pods)
+        if rented_now is not None:
+            # a rental that started since the snapshot is judged as rented on that completed reading
+            return None, {"state": ctx.state, "port_count": ctx.port_count, "rented_data": rented_now}
         return split_short, {}
     # this re-probe supersedes the completed check on record: the next pressured cycle checks before it defers
     port_connectivity._COMPLETED_CHECK_SAVED_AT.pop((ctx.miner_hotkey, ctx.executor.uuid), None)
@@ -1522,22 +1533,35 @@ async def _reprobe_split_shortfall(
     if split_short is None:
         return None, updates
     # a rent or filler that started after the cycle's rental snapshot holds ports the re-probe found busy
+    fresh, rented_now = await _fresh_rental_read(ctx, stale_pods)
+    if fresh is None:
+        return split_short, updates
+    if rented_now is not None:
+        # rented again: handed back to be judged as rented; the stale pods are dropped so they are not re-judged
+        _, updates = published(fresh.get_filler_ports(ctx.executor.uuid))
+        return None, {**updates, "rented_data": rented_now}
+    return published(fresh.get_filler_ports(ctx.executor.uuid))
+
+
+async def _fresh_rental_read(
+    ctx: Context, stale_pods: list[RentedPod]
+) -> tuple[RentedExecutorsResponse | None, RentedExecutorsResponse | None]:
+    """The backend's rented list read now (None if it did not answer) and, when a rental started on this node since
+    the cycle's snapshot, that read with the stale pods dropped so they are not re-judged (else None)."""
     try:
         fresh = await ctx.services.backend.get_rented_executors_now()
     except Exception as exc:  # noqa: BLE001
         logger.warning("Rented-executors re-read failed; the split port verdict stands: %s", exc)
-        fresh = None
+        return None, None
     if fresh is None:
-        return split_short, updates
+        return None, None
     rental = rental_of_this_node(ctx, rented_data=fresh)
     stale_ids = {pod.pod_id for pod in stale_pods}
     new_pods = [pod for pod in rental.pods if pod.pod_id not in stale_ids] if rental else []
-    if new_pods:
-        # rented again: handed back to be judged as rented; the stale pods are dropped so they are not re-judged
-        executors = {**fresh.executors, ctx.executor.uuid: rental.model_copy(update={"pods": new_pods})}
-        _, updates = published(fresh.get_filler_ports(ctx.executor.uuid))
-        return None, {**updates, "rented_data": fresh.model_copy(update={"executors": executors})}
-    return published(fresh.get_filler_ports(ctx.executor.uuid))
+    if not new_pods:
+        return fresh, None
+    executors = {**fresh.executors, ctx.executor.uuid: rental.model_copy(update={"pods": new_pods})}
+    return fresh, fresh.model_copy(update={"executors": executors})
 
 
 async def _every_listed_pod_stale(
