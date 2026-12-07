@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, fields, replace
 from typing import Any, Awaitable, Callable, List, Optional, Protocol, Tuple, runtime_checkable
 
 import asyncssh
+import redis.exceptions
 from pydantic import BaseModel, Field
 
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -927,6 +928,9 @@ class Pipeline:
         for chk in self.on_completion:
             try:
                 res = await chk.run(end_ctx)
+            except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError):
+                # the validator's own Redis: what it holds is unknown, so the cycle is withheld, never sent without it
+                raise
             except Exception as exc:  # noqa: BLE001 — a completion step never changes the run's verdict
                 logger.warning(_m("Completion check failed", extra={**end_ctx.default_extra, "error": repr(exc)[:300]}))
                 continue

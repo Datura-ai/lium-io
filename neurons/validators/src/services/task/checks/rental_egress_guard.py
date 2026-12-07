@@ -136,6 +136,7 @@ class RentalEgressGuardCheck:
         on_completion: bool | None = None,
         last_run: dict[tuple, float] | None = None,
         missing: dict[tuple, dict] | None = None,
+        restored: set[tuple] | None = None,
     ) -> None:
         self._interval = interval_seconds
         # rented_only: the instance before TenantEnforcementCheck, rented nodes only. The completion instance runs
@@ -152,6 +153,9 @@ class RentalEgressGuardCheck:
         # the last read that found rules missing, per node, shared too: its error stands on every cycle until a
         # definitive read finds them present or nothing to guard; an unread or skipped cycle never clears it
         self._missing: dict[tuple, dict] = {} if missing is None else missing
+        # nodes whose stored miss this process has read: from then on its memory is the store's copy, so Redis is read
+        # once per node per process, not on every check of every node
+        self._restored: set[tuple] = set() if restored is None else restored
 
     def _skip(self, ctx: Context, reason: str) -> CheckResult:
         return CheckResult(
@@ -174,6 +178,7 @@ class RentalEgressGuardCheck:
             raise redis.exceptions.TimeoutError("held rental egress miss not read from Redis") from exc
         except Exception as exc:  # noqa: BLE001 - whatever left it unread, the stored miss is not known
             raise redis.exceptions.ConnectionError("held rental egress miss not read from Redis") from exc
+        self._restored.add(key)
         if stored:
             self._missing[key] = json.loads(stored)
 
@@ -205,7 +210,7 @@ class RentalEgressGuardCheck:
         rental = rental_of_this_node(ctx)
         if self._rented_only and not (rental and rental.pods):
             return self._skip(ctx, "guarded at the other position")
-        if key not in self._missing:
+        if key not in self._missing and key not in self._restored:
             await self._restore_miss(ctx, key)
         result = await self._run(ctx, key)
         held = self._missing.get(key)

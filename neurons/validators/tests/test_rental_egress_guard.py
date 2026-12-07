@@ -1211,6 +1211,74 @@ async def test_an_unread_held_miss_store_never_sends_a_list_without_it(context_f
 
 
 @pytest.mark.asyncio
+async def test_the_store_is_read_once_per_node_per_process_after_a_read_that_answers(context_factory, monkeypatch):
+    import redis.exceptions
+
+    from helpers import FakeRedis, build_services
+
+    class Counted(FakeRedis):
+        gets = 0
+        fail_next = True
+
+        async def get(self, key):
+            self.gets += 1
+            if self.fail_next:
+                self.fail_next = False
+                raise redis.exceptions.ConnectionError("pool timeout")
+            return await super().get(key)
+
+    _capable(monkeypatch)
+    _rented(monkeypatch)
+    redis_ = Counted()
+    services = build_services(redis=redis_)
+    check = RentalEgressGuardCheck(rented_only=True)
+
+    with pytest.raises(redis.exceptions.ConnectionError):
+        await check.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+    for _ in range(3):
+        assert _reported(await check.run(context_factory(ssh=_ssh(helper_rc=4), services=services))) == []
+
+    # the failed read is retried by the next check; once one answers, memory is the store's copy
+    assert redis_.gets == 2
+
+
+@pytest.mark.asyncio
+async def test_an_unread_store_at_completion_withholds_the_run(context_factory, monkeypatch):
+    # a run that ended before the in-run read: the completion read of the store fails, so the run is not sent without
+    # the miss it may hold (the validator's own Redis failure withholds the cycle)
+    from unittest.mock import AsyncMock
+
+    import redis.exceptions
+
+    from helpers import FakeRedis, build_services
+    from services.task.messages import GpuCountMessages
+    from services.task.pipeline import CheckResult, Pipeline
+
+    class Unread(FakeRedis):
+        async def get(self, key):
+            raise redis.exceptions.ConnectionError("pool timeout")
+
+    class _Fatal:
+        check_id = "gpu.count"
+        fatal = True
+
+        async def run(self, ctx):
+            return CheckResult(
+                passed=False,
+                event=rental_egress_guard.render_message(
+                    GpuCountMessages.COUNT_EXCEEDS, ctx=ctx, check_id=self.check_id, what={}
+                ),
+            )
+
+    _capable(monkeypatch)
+    services = build_services(redis=Unread())
+    pipeline = Pipeline([_RootLogin(), _Fatal(), RentalEgressGuardCheck()], AsyncMock())
+
+    with pytest.raises(redis.exceptions.ConnectionError):
+        await pipeline.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+
+
+@pytest.mark.asyncio
 async def test_a_failed_read_is_fail_open_and_never_hides_the_node(context_factory, monkeypatch):
     from services.task.availability import availability_errors
 
