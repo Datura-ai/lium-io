@@ -220,6 +220,16 @@ class Settings(BaseSettings):
     # ships CUDA 13.0. Non-compliant unrented executors are fully gated (multiplier 0).
     # Currently-rented executors are always exempt.
     MIN_NVIDIA_DRIVER_VERSION: str = Field(env="MIN_NVIDIA_DRIVER_VERSION", default="580.65.06")
+    # A second floor per driver branch (the major version): a driver is compared with the floor of the highest listed
+    # branch at or below its own; one older than the lowest listed branch is below. off = not checked; log (default) =
+    # the NVML check event records the floor a driver is below, nothing else changes; on = below it counts as below
+    # MIN_NVIDIA_DRIVER_VERSION (the incentive gate and the rental probe). Set on only with the security owner.
+    NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE: Literal["off", "log", "on"] = Field(
+        env="NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", default="log"
+    )
+    NVIDIA_DRIVER_BRANCH_FLOORS: str = Field(
+        env="NVIDIA_DRIVER_BRANCH_FLOORS", default="580.159.03,595.71.05", pattern=r"^\d+(\.\d+)+(,\d+(\.\d+)+)*$"
+    )
 
     TIME_DELTA_FOR_EMISSION: float = 0.01
 
