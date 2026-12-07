@@ -856,6 +856,10 @@ class Validator:
                                 extra=get_extra_info({**self.default_extra, "job_batch_id": job_batch_id}),
                             ),
                         )
+                        if settings.SETTLEMENT_MODE != SETTLEMENT_OFF:
+                            await self.deliver_kept_cycle_reports(
+                                job_batch_id, asyncio.get_running_loop().time() + SETTLEMENT_REPORTING_BUDGET_SECONDS
+                            )
                     else:
                         # PHASE 3: Accumulate scores with burning applied
                         for miner_hotkey, score in cycle_scores.items():
@@ -1105,6 +1109,12 @@ class Validator:
                         extra=get_extra_info({**self.default_extra, "cycle_id": job_batch_id}),
                     )
                 )
+        await self.deliver_kept_cycle_reports(job_batch_id, deadline)
+
+    async def deliver_kept_cycle_reports(self, job_batch_id: str, deadline: float) -> None:
+        """Send the reports kept from earlier cycles until the loop time `deadline`. Every cycle runs it, also one that
+        reports nothing of its own: a kept report sent only after the backend froze its window counts in none."""
+        loop = asyncio.get_running_loop()
         try:
             await asyncio.wait_for(self._deliver_kept_settlement_reports(), timeout=max(0.0, deadline - loop.time()))
         except TimeoutError:

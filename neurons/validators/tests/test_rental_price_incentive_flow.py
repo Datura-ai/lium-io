@@ -933,3 +933,36 @@ async def test_a_cycle_with_no_tao_price_keeps_the_previous_weights(
     assert validator.live_cycle_ids == ["earlier-cycle"]
 
 
+@pytest.mark.asyncio
+async def test_a_cycle_with_no_tao_price_still_sends_the_reports_kept_from_earlier_cycles(
+    validator_with_rental_price,
+    create_job_result,
+    create_neuron_info,
+    price_provider_holder,
+    monkeypatch,
+):
+    # review lio#2625: a kept report held back past its window's freeze counts in no window
+    validator = validator_with_rental_price
+    monkeypatch.setattr(settings, "SETTLEMENT_MODE", "enforce")
+    validator.report_cycle_scores = AsyncMock()
+    validator._deliver_kept_settlement_reports = AsyncMock()
+    price_provider = AsyncMock()
+    price_provider.get_tao_price.return_value = None
+    price_provider.get_alpha_rate.return_value = ALPHA_RATE
+    price_provider_holder["provider"] = price_provider
+    miners = [
+        create_neuron_info(uid=100, hotkey="burner1"),
+        create_neuron_info(uid=101, hotkey="burner2"),
+        create_neuron_info(uid=2, hotkey="miner_a"),
+    ]
+    all_job_results = {
+        "miner_a": [_job(create_job_result, executor_id="exec-a", gpu_model="H100", gpu_count=8, is_rented=True)],
+    }
+    validator.backend_client.get_all_rented_executors = AsyncMock(return_value=_make_rented_data(["exec-a"]))
+
+    await _run_sync_with_jobs(validator, miners, all_job_results)
+
+    validator.report_cycle_scores.assert_not_awaited()
+    validator._deliver_kept_settlement_reports.assert_awaited_once()
+
+
