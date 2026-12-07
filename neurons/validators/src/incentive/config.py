@@ -44,9 +44,8 @@ RENTAL_PRICES_PER_HOUR["NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"
 # node got $0.47 per GPU-hour after cap dilution, close to the $0.50 median rent price,
 # so idle pay competed with renting. A validator-only pin: lium-core keeps 0.65 for its other readers.
 RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 5090"] = 0.40
-# H200 and H200 NVL idle rate = 2.00 for every node size (Rustam, 7 Dec 2026). Rented H200 cards fell from
-# 202 to 112 in 6 weeks and 91 cards sat idle in paid tiers. A validator-only pin: lium-core keeps
-# 2.85 and 2.90 for its other readers.
+# H200 and H200 NVL idle rate = 2.00 for every node size (Rustam, 7 Dec 2026): renter demand for H200 fell
+# and idle supply grew. A validator-only pin: lium-core keeps its own value for its other readers.
 RENTAL_PRICES_PER_HOUR["NVIDIA H200"] = 2.0
 RENTAL_PRICES_PER_HOUR["NVIDIA H200 NVL"] = 2.0
 # `NVIDIA B300 SXM6 PC`: provider-observed on real hardware, 21 Sep 2026 (nvidia-smi: name NVIDIA B300
@@ -55,8 +54,8 @@ RENTAL_PRICES_PER_HOUR["NVIDIA H200 NVL"] = 2.0
 # from the AC entry, so a re-price of the AC card moves both names.
 RENTAL_PRICES_PER_HOUR["NVIDIA B300 SXM6 PC"] = RENTAL_PRICES_PER_HOUR["NVIDIA B300 SXM6 AC"]
 # `NVIDIA GB300` is a different card from the B300, so its own base model and idle tier (it never fills
-# the B300 cap). Idle rate = 1.50 (Rustam, 7 Dec 2026): in its first 10 days renters paid $477 in all,
-# idle pay reached $2,900 per day at the B300 rate, and no Lium filler runs on its ARM host.
+# the B300 cap). Idle rate = 1.50 (Rustam, 7 Dec 2026): renter demand is low, idle pay at the B300 rate
+# was far above it, and no Lium filler runs on its ARM host.
 RENTAL_PRICES_PER_HOUR["NVIDIA GB300"] = 1.5
 # DAH-6008: `NVIDIA GB200` (Grace Blackwell superchip GPU), its own base model as GB300 is. Idle rate = 1.50,
 # as GB300: no rental so far.
@@ -176,9 +175,8 @@ RENTAL_PRICES_PER_HOUR.update({
 # demand seen for that card, so idle pay does not fund idle capacity beyond it; the values
 # are in the table below.
 #
-# H100 and RTX PRO 6000 = 5 single cards and 4 full chassis (Rustam, 7 Dec 2026). H100: 5 to 8 idle
-# 8-card nodes got full idle pay on 24 to 29 Nov 2026. RTX PRO 6000: listed cards grew from 202 to 281
-# in two weeks, rented cards stayed near 162.
+# H100 and RTX PRO 6000 = 5 single cards and 4 full chassis (Rustam, 7 Dec 2026): idle supply grew
+# faster than renter demand.
 #
 # GB300 and GB200 = 1 single card and 1 full chassis (Rustam, 7 Dec 2026): see their idle rate above.
 #
