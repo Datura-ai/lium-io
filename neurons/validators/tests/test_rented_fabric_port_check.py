@@ -151,6 +151,28 @@ async def test_unread_scrape_gives_no_verdict_and_keeps_the_baseline(context_fac
 
 
 @pytest.mark.asyncio
+async def test_a_port_whose_state_was_not_read_is_never_reported_lost(context_factory):
+    # review: a failed sysfs read leaves the state empty; that is no verdict, not a lost port
+    services = _services()
+    await _run(context_factory, services, [_port("mlx5_0"), _port("mlx5_1")], pods=POD_IDS[:1])
+    result = await _run(context_factory, services, [_port("mlx5_0"), _port("mlx5_1", "")], pods=POD_IDS[:1])
+    assert result.event.reason_code == Msg.UNREAD.reason and _posts(services) == []
+    # a port read as down beside it is still reported, alone
+    await _run(context_factory, services, [_port("mlx5_0", "1: DOWN"), _port("mlx5_1", "")], pods=POD_IDS[:1])
+    assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_0"])]
+
+
+@pytest.mark.asyncio
+async def test_an_unread_port_never_posts_a_recovery(context_factory):
+    services = _services()
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[:1])
+    result = await _run(context_factory, services, [_port("mlx5_0", "")], pods=POD_IDS[:1])
+    assert result.event.reason_code == Msg.UNREAD.reason
+    assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_0"])]
+
+
+@pytest.mark.asyncio
 async def test_rental_end_drops_the_baseline(context_factory):
     services = _services()
     await _run(context_factory, services, [_port("mlx5_0")])
@@ -219,7 +241,9 @@ async def test_a_failed_read_writes_nothing(context_factory, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(services.redis, "get", unreadable)
-        await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[:1])
+        result = await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[:1])
+    # review: no baseline read, no verdict (it logged OK before)
+    assert result.event.reason_code == Msg.UNREAD.reason
     assert services.redis.store == stored  # the baseline and the pods owed a recovery survive
     await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
     assert _posts(services)[0] == (POD_IDS[0], "down", ["mlx5_0"])

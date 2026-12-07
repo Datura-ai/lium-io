@@ -8,7 +8,8 @@ Per rented executor a Redis mark `rented_fabric_port:<executor_uuid>` (FabricMar
 ports seen ACTIVE while it runs (`active_port_keys`), when the current fault started (`since`) and the pods posted
 the fault (`notified_down_ports_by_pod`, pod id -> the down ports the backend answered for). A port in
 `active_port_keys` that is not ACTIVE now, or is gone from the scrape, is down; a scrape that lists no device at all
-loses every port. Each rented pod is posted `POST /internal/pods/{pod_id}/fabric-port` with `state=down` once per
+loses every port. A port whose state could not be read is neither down nor back, and the Redis mark unread gives no
+verdict. Each rented pod is posted `POST /internal/pods/{pod_id}/fabric-port` with `state=down` once per
 set of down ports, and `state=recovered` once every port is back; the backend decides whom to tell (a cluster
 member's renter, and Lium). A backend that is down, older (404) or answers `notify_failed` is no answer: the next
 cycle posts the fault again. A pod enters `notified_down_ports_by_pod` before its first `down` post, answered or
@@ -92,8 +93,23 @@ def port_key(port: dict) -> str:
     return f"{str(port.get('device') or '')[:MAX_PORT_TEXT_LENGTH]}/{str(port.get('port') or '')[:8]}"
 
 
+@dataclass
+class PortVerdict:
+    baseline: list[str]  # the port keys seen ACTIVE during this rental
+    down: list[FabricPort]
+
+    @property
+    def down_keys(self) -> list[str]:
+        return [f"{port.device}/{port.port}" for port in self.down]
+
+
+def _state_unread(port: dict) -> bool:
+    # the scrape lists the port but could not read its sysfs state: no verdict on it, neither down nor back
+    return not str(port.get("state") or "").strip()
+
+
 def down_ports(baseline: list[str], ports: list[dict]) -> list[FabricPort]:
-    """Every baseline port not ACTIVE now: its scraped row, or a `gone` row when the scrape lost it."""
+    """Every baseline port read and not ACTIVE now: its scraped row, or a `gone` row when the scrape lost it."""
     by_key = {port_key(port): port for port in ports if isinstance(port, dict)}
     down = []
     for key in sorted(baseline):
@@ -101,7 +117,7 @@ def down_ports(baseline: list[str], ports: list[dict]) -> list[FabricPort]:
         device, _, number = key.rpartition("/")
         if port is None:
             down.append(FabricPort(device=device, port=number, state="gone"))
-        elif not _is_active(port):
+        elif not _is_active(port) and not _state_unread(port):
             text = {
                 name: str(port.get(name) or "")[:MAX_PORT_TEXT_LENGTH] or None
                 for name in ("link_layer", "phys_state", "driver")
@@ -129,30 +145,31 @@ class RentedFabricPortCheck:
                 await self._delete_mark(ctx, key)
             return CheckResult(passed=True, event=render_message(Msg.NOT_RENTED, ctx=ctx, check_id=self.check_id))
 
-        stored = await self._read_mark(ctx, key)
-        mark = stored or FabricMark()
+        unread = CheckResult(passed=True, event=render_message(Msg.UNREAD, ctx=ctx, check_id=self.check_id))
+        mark = await self._read_mark(ctx, key)
+        if mark is None:
+            # no baseline to judge against; nothing is written, so the baseline and the pods owed a recovery survive
+            return unread
         pod_ids = [pod.pod_id for pod in pods]
         if not set(mark.pods) & set(pod_ids):
             mark = FabricMark()  # an earlier rental's ports, or none yet
-        judged = self._judge_ports_against_mark(ctx, mark)
-        if judged is None:
-            return CheckResult(passed=True, event=render_message(Msg.UNREAD, ctx=ctx, check_id=self.check_id))
-        baseline, active_now, down = judged
+        verdict = self._judge_ports_against_mark(ctx, mark)
+        if verdict is None:
+            return unread
+        baseline, down = verdict.baseline, verdict.down
         now = datetime.now(UTC).isoformat()
         since = (mark.since or now) if down else None
         notified = {pod_id: keys for pod_id, keys in mark.notified_down_ports_by_pod.items() if pod_id in pod_ids}
 
         outcomes: list[PodNotice] = []
         if not settings.DRY_RUN:
-            down_keys = [key_ for key_ in baseline if key_ not in active_now]
             outcomes = await self._tell_pods(
-                ctx, pods, down, down_keys, baseline, since or mark.since or now, now, notified
+                ctx, pods, down, verdict.down_keys, baseline, since or mark.since or now, now, notified
             )
             # the fault's start stays until every pod was posted the recovery. Saved every cycle, so the TTL never
-            # runs out under a long fault; never after a failed read, which would erase the baseline and the pods owed.
-            if stored is not None:
-                kept_since = since or (mark.since if notified else None)
-                await self._save_mark(ctx, key, FabricMark(pod_ids, baseline, kept_since, notified))
+            # runs out under a long fault.
+            kept_since = since or (mark.since if notified else None)
+            await self._save_mark(ctx, key, FabricMark(pod_ids, baseline, kept_since, notified))
 
         what = {
             "executor_uuid": ctx.executor.uuid,
@@ -166,10 +183,8 @@ class RentedFabricPortCheck:
         return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
 
     @staticmethod
-    def _judge_ports_against_mark(
-        ctx: Context, mark: FabricMark
-    ) -> tuple[list[str], set[str], list[FabricPort]] | None:
-        """(baseline port keys, keys ACTIVE now, down ports), or None when the scrape gives no verdict."""
+    def _judge_ports_against_mark(ctx: Context, mark: FabricMark) -> PortVerdict | None:
+        """The rental's ports and those down now, or None when the scrape gives no verdict."""
         specs = ctx.state.specs or {}
         ports = specs.get("infiniband_ports")
         error = str(specs.get("infiniband_scrape_error") or "")
@@ -177,9 +192,13 @@ class RentedFabricPortCheck:
             ports = []
         elif error or not isinstance(ports, list):
             return None
-        active_now = {port_key(port) for port in ports if isinstance(port, dict) and _is_active(port)}
-        baseline = sorted(set(mark.active_port_keys) | active_now)[:MAX_PORTS]
-        return baseline, active_now, down_ports(baseline, ports)
+        rows = [port for port in ports if isinstance(port, dict)]
+        baseline = sorted(set(mark.active_port_keys) | {port_key(port) for port in rows if _is_active(port)})[:MAX_PORTS]
+        down = down_ports(baseline, rows)
+        # with no read port down, an unread one could be down or back: no fault and no recovery this cycle
+        if not down and any(_state_unread(port) and port_key(port) in baseline for port in rows):
+            return None
+        return PortVerdict(baseline, down)
 
     async def _tell_pods(
         self,
