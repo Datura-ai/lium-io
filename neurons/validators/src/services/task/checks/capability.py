@@ -6,6 +6,7 @@ import json
 import logging
 import time
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
@@ -244,7 +245,7 @@ class CapabilityCheck:
                 )
             except Exception as exc:
                 failure_reason = str(exc)
-        allcards = await judge_all_cards(ctx, specs, result, allcards_skip, fillers_removed=bool(stop.fillers))
+        allcards = await judge_all_cards(ctx, specs, result, allcards_skip, removed_fillers=stop.fillers)
         if allcards is not None and not allcards_enforced():
             # shadow: the verdict is logged, never acted on
             logger.info(_m("All-cards verdict (shadow)", extra=get_extra_info({**ctx.default_extra, **allcards.as_dict()})))
@@ -404,7 +405,7 @@ async def judge_all_cards(
     result: ValidationResult | None,
     skip_reason: str | None,
     *,
-    fillers_removed: bool = False,
+    removed_fillers: Sequence[str] = (),
 ) -> AllCardsVerdict | None:
     """The all-cards verdict of this cycle, or None on a single-card node or a run that failed before the proof.
 
@@ -433,10 +434,10 @@ async def judge_all_cards(
     if probe.connection_lost:
         reason = "connection_lost"
     else:
-        # fillers_removed: this cycle stopped Lium's fillers for the full check, so a filler the backend still lists
-        # holds no card (as in the post-rental recheck)
+        # removed_fillers: the fillers this cycle stopped for the full check; the backend can still list them, but they
+        # hold no card (as in the post-rental recheck)
         on_workload, snapshot = await unanswered_cards_on_lium_workload(
-            ctx, specs, probe, fillers_removed=fillers_removed
+            ctx, specs, probe, removed_fillers=removed_fillers
         )
         if not on_workload:
             return await _all_cards_failed(ctx, probe.failure_reason)
@@ -510,15 +511,15 @@ async def _redis_set(ctx: Context, template: str, ttl_seconds: int, *, value: st
 
 
 async def unanswered_cards_on_lium_workload(
-    ctx: Context, specs: dict, probe: AllCardsProbe, *, fillers_removed: bool = False
+    ctx: Context, specs: dict, probe: AllCardsProbe, *, removed_fillers: Sequence[str] = ()
 ) -> tuple[bool, RentedExecutorsResponse | None]:
     """Whether every card that gave no answer has a Lium workload assigned to it by the backend now (that card was
     not the node's to give this cycle), and the fresh snapshot read. Shared by CapabilityCheck and the post-rental
-    recheck, so both judge the same run the same way. `fillers_removed`: the caller removed every filler before the
-    run, so a filler the backend still lists holds no card."""
+    recheck, so both judge the same run the same way. `removed_fillers`: the filler containers the caller removed
+    before the run; the backend can still list them, but they hold no card."""
     if probe.channel_cut_on_live_connection:
         return False, None
-    assigned, snapshot = await _lium_workload_gpu_uuids(ctx, count_fillers=not fillers_removed)
+    assigned, snapshot = await _lium_workload_gpu_uuids(ctx, removed_fillers=removed_fillers)
     details = (specs.get("gpu") or {}).get("details") or []
     card_uuids = [
         ((details[i].get("uuid") or "") if i < len(details) else "").strip().lower() for i in probe.unanswered_cards
@@ -527,10 +528,12 @@ async def unanswered_cards_on_lium_workload(
 
 
 async def _lium_workload_gpu_uuids(
-    ctx: Context, *, count_fillers: bool = True
+    ctx: Context, *, removed_fillers: Sequence[str] = ()
 ) -> tuple[set[str], RentedExecutorsResponse | None]:
     """The GPU UUIDs the backend has a Lium workload assigned to on this node right now (lower case), and the fresh
-    snapshot they came from. Only the backend's assignment counts, never the node's word; no answer is no card."""
+    snapshot they came from. Only the backend's assignment counts, never the node's word; no answer is no card.
+    Fillers count by container name, as in `lium_workload_live_now`: one listed under a name the caller did not
+    remove (started since) holds cards."""
     try:
         fresh = await ctx.services.backend.get_rented_executors_now()
     except Exception as exc:  # noqa: BLE001
@@ -539,7 +542,8 @@ async def _lium_workload_gpu_uuids(
     if fresh is None:
         return set(), None
     uuids: list[str] = []
-    if count_fillers and not uuid_listed_under_another_miner(ctx, fresh):
+    other_fillers = [name for name in fresh.get_filler_containers(ctx.executor.uuid) if name not in removed_fillers]
+    if (other_fillers or not removed_fillers) and not uuid_listed_under_another_miner(ctx, fresh):
         uuids += fresh.get_filler_gpu_uuids(ctx.executor.uuid)
     rental = rental_of_this_node(ctx, rented_data=fresh)
     for pod in rental.pods if rental else []:

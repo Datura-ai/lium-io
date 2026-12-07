@@ -447,14 +447,25 @@ async def test_a_skipped_cycle_still_fails_a_failed_single_card_run(context_fact
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fillers_removed, outcome", [(False, "deferred"), (True, "failed")])
+@pytest.mark.parametrize(
+    "removed_fillers, listed, outcome",
+    [
+        ((), "filler_e741", "deferred"),
+        (("filler_e741",), "filler_e741", "failed"),
+        # a filler under another name was started after the stop: it holds the card
+        (("filler_e741",), "filler_b02c", "deferred"),
+    ],
+)
 async def test_a_filler_this_cycle_stopped_holds_no_card_though_the_backend_still_lists_it(
-    context_factory, fillers_removed, outcome
+    context_factory, removed_fillers, listed, outcome
 ):
     """arhangel66 review 6095315017: after the full-check stop the backend can still return the stopped filler's cards;
-    they are free, so card 0's missing answer fails here as it does in the post-rental recheck."""
+    they are free, so card 0's missing answer fails here as it does in the post-rental recheck. Fillers count by name,
+    so one the stop did not remove still holds its cards."""
     services = build_services(redis=_proven(FakeRedis()))
-    services.backend.get_rented_executors_now.return_value = _filler_on([0])
+    snapshot = _filler_on([0])
+    snapshot.all_filler_containers_by_executor = {"executor-123": [listed]}
+    services.backend.get_rented_executors_now.return_value = snapshot
     ctx = context_factory(services=services, state=build_state(specs=_spec(8)))
     probe = AllCardsProbe(
         passed=False,
@@ -466,7 +477,7 @@ async def test_a_filler_this_cycle_stopped_holds_no_card_though_the_backend_stil
     )
     result = ValidationResult(success=False, error_message="All-cards GPU work-proof failed", all_cards=probe)
 
-    verdict = await capability.judge_all_cards(ctx, _spec(8), result, None, fillers_removed=fillers_removed)
+    verdict = await capability.judge_all_cards(ctx, _spec(8), result, None, removed_fillers=removed_fillers)
 
     assert verdict.outcome == outcome
 

@@ -127,7 +127,7 @@ async def record_gpu_drop(ctx: Context, missing_uuids: list[str]) -> None:
     )
 
 
-async def _all_cards_no_verdict(ctx: Context, probe: AllCardsProbe, *, fillers_removed: bool) -> bool:
+async def _all_cards_no_verdict(ctx: Context, probe: AllCardsProbe, *, removed_fillers: list[str]) -> bool:
     # Only a lost connection to the whole node (`AllCardsProbe.connection_lost`) and unanswered cards the backend has a
     # Lium workload on now say nothing about the cards, as CapabilityCheck judges them. A run over the wall clock with
     # every card answering differs on purpose: CapabilityCheck fails it, while this check, which has no shadow mode,
@@ -141,12 +141,12 @@ async def _all_cards_no_verdict(ctx: Context, probe: AllCardsProbe, *, fillers_r
         return probe.over_wall_clock
     if probe.connection_lost:
         return True
-    # fillers_removed: the backend can still list the fillers this recheck removed, whose cards are free now
+    # removed_fillers: the backend can still list the fillers this recheck removed, whose cards are free now
     return (
         not probe.wrong_answer
         and (
             await unanswered_cards_on_lium_workload(
-                ctx, ctx.state.specs or {}, probe, fillers_removed=fillers_removed
+                ctx, ctx.state.specs or {}, probe, removed_fillers=removed_fillers
             )
         )[0]
     )
@@ -301,7 +301,7 @@ class PostRentalGpuRecheckCheck:
         if all_cards_probe is not None and all_cards_probe.passed:
             await record_all_cards_pass(ctx)
         if all_cards_probe is not None and not all_cards_probe.passed:
-            if await _all_cards_no_verdict(ctx, all_cards_probe, fillers_removed=bool(what.get("removed_fillers"))):
+            if await _all_cards_no_verdict(ctx, all_cards_probe, removed_fillers=what.get("removed_fillers") or []):
                 inconclusive = True
             else:
                 failures.append(f"all-cards matmul: {all_cards_probe.failure_reason}")
