@@ -439,6 +439,10 @@ async def test_a_collapse_fail_hides_the_node_at_once(context_factory, held):
     assert entry.reason_code == AvailabilityErrorCode.GPU_THERMAL_COLLAPSE
     assert (entry.reach_source, entry.reach_target) == ("validator", "gpu")
     assert entry.what_we_saw.get("held_from_rental", False) is held
+    if held:
+        # a retained hold may be a power brake at full clock: no cycle reading names a collapse (QA 6225328924)
+        assert result.event.event == entry.message == Msg.COLLAPSED.event
+        assert "collapsed" not in entry.message
 
 
 @pytest.mark.asyncio

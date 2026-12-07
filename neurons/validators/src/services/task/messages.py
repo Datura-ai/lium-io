@@ -439,7 +439,8 @@ class GpuThermalThrottleMessages:
         "rentals and wait for running ones to end before work that shuts the node down.",
     )
     COLLAPSED = MessageTemplate(
-        event="GPU clock collapsed under load",
+        # the check names the cause when this cycle saw one; a retained hold may be a brake at full clock
+        event="GPU on hold after a slowdown or power brake under load",
         reason="GPU_THERMAL_COLLAPSE",
         severity="error",
         # an availability error: the backend hides the node and refuses new rentals at once
