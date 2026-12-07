@@ -19,7 +19,11 @@ from protocol.vc_protocol.compute_requests import (
     GPU_RUNTIME_NVML_MISMATCH_REASON,
     FillerRunActiveResponse,
 )
-from services.redis_service import FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL, filler_removed_by_validator_key
+from services.redis_service import (
+    FILLER_REMOVED_BY_VALIDATOR_PREFIX,
+    FILLER_STOPPED_BY_HOST_BEFORE_REMOVAL,
+    filler_removed_by_validator_key,
+)
 from services.upload_nonce import upload_nonce_for_miner
 
 from ...const import (
@@ -123,6 +127,10 @@ async def _removal_mark(ctx: Context, filler_container: str) -> str | None:
     key = filler_removed_by_validator_key(ctx.executor.uuid, filler_container)
     try:
         mark = await ctx.services.redis.get(key)
+        if mark is None:
+            # review 4829060503: a removal by the previous release left only the unscoped mark; honour it for its TTL.
+            # shortcut: drop this read one release after this rollout, once every unscoped mark (2 h TTL) has lapsed
+            mark = await ctx.services.redis.get(f"{FILLER_REMOVED_BY_VALIDATOR_PREFIX}{filler_container}")
     except Exception:  # noqa: BLE001 — no mark readable: probe the container as before
         return None
     return mark.decode() if isinstance(mark, bytes) else mark

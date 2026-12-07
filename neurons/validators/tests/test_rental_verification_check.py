@@ -914,7 +914,7 @@ async def test_a_host_stop_seen_before_our_removal_still_books():
 
 
 @pytest.mark.asyncio
-async def test_a_mark_for_another_node_or_the_old_unscoped_key_books_as_today():
+async def test_a_mark_for_another_node_books_as_today():
     """(c) No mark for this node's container: the missing container books FILLER_KILLED as before."""
     backend_client = _killed_filler_backend()
     filler = "filler_11111111-2222-3333-4444-555555555555"
@@ -922,11 +922,27 @@ async def test_a_mark_for_another_node_or_the_old_unscoped_key_books_as_today():
         backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
     )
     ctx.services.redis.store[f"filler_removed_by_validator:other-node:{filler}"] = "1"
-    ctx.services.redis.store[f"filler_removed_by_validator:{filler}"] = "1"
 
     result = await _run_filler_check(ctx)
 
     assert result.passed is False and result.event.reason_code == Msg.FILLER_KILLED.reason
+
+
+@pytest.mark.asyncio
+async def test_the_previous_releases_unscoped_mark_is_still_not_a_kill():
+    """review 4829060503: a removal by the release before this one left only `filler_removed_by_validator:<container>`;
+    within its TTL that container's absence is ours, as it was on that release."""
+    backend_client = _killed_filler_backend()
+    filler = "filler_11111111-2222-3333-4444-555555555555"
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+    ctx.services.redis.store[f"filler_removed_by_validator:{filler}"] = "1"
+
+    result = await _run_filler_check(ctx)
+
+    assert result.passed is True and result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
+    assert backend_client.filler_run_container_missing_flags == [True]
 
 
 @pytest.mark.asyncio
