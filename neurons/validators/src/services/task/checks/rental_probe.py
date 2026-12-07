@@ -76,6 +76,9 @@ _CREATE_STEPS_BEFORE_THE_HOST = frozenset(
         "ssh_connect",
     }
 )
+# docker_service.REGISTRY_ACCESS_UNCONFIRMED_STEP (a literal: docker_service imports this package). The image
+# registry did not answer the digest ask (rate limit, outage, refusal): a third party's outcome, never the node's.
+_REGISTRY_ACCESS_UNCONFIRMED_STEP = "registry_access_unconfirmed"
 
 # What the provider is told for each failed step, in plain words. The mapped port is filled in.
 _REMEDIATION_BY_STEP: dict[str, str] = {
@@ -1507,6 +1510,8 @@ async def _step_container_start(
             outcome.inconclusive_reason = "create returned a result without a failure step"
         elif create_step in _CREATE_STEPS_BEFORE_THE_HOST:
             outcome.inconclusive_reason = f"create failed on the validator's side at {create_step}"
+        elif create_step == _REGISTRY_ACCESS_UNCONFIRMED_STEP:
+            outcome.inconclusive_reason = "the image registry did not answer for the probe image"
         else:
             outcome.failed_step = STEP_CONTAINER_START
         return None

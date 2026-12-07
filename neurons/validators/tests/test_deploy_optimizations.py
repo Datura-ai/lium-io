@@ -97,10 +97,7 @@ class _FakeRentalDockerClient:
         self.image_exists_result = image_exists_result
         self.image_exists_error = image_exists_error
         self.image_exists_calls = []
-        self.repo_digests = ()
-        self.local_image_current = True
-        self.local_image_current_error = None
-        self.freshness_calls = []
+        self.repo_digests = ("image@sha256:current",)
         self.pulled_images = []
         self.run_specs = []
         self.exec_specs = []
@@ -122,11 +119,8 @@ class _FakeRentalDockerClient:
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
         return self.repo_digests if await self.image_exists(image=image) else None
 
-    async def local_image_is_current(self, *, image: str, auth_config: dict[str, str] | None = None) -> bool:
-        self.freshness_calls.append({"image": image, "auth_config": auth_config})
-        if self.local_image_current_error is not None:
-            raise self.local_image_current_error
-        return self.local_image_current
+    async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
+        return "sha256:current"
 
     async def pull(self, *, image: str) -> None:
         self.pulled_images.append(image)
