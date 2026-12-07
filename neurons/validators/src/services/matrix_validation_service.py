@@ -571,6 +571,9 @@ class ValidationService:
             return {"card_index": index, "ok": False, "reason": f"ssh_error: {e}"}
 
         exit_status = getattr(result, "exit_status", 0)
+        if exit_status is None and getattr(result, "exit_signal", None) is None and ssh_client.is_closed() is True:
+            # the connection is gone, so this is the transport, not the card's answer
+            return {"card_index": index, "ok": False, "reason": "ssh_error: channel closed with no exit status"}
         stdout = getattr(result, "stdout", "") or ""
         # the card is there and another workload holds it (the capability check reads it the same way,
         # VERIFY_FAILED_VRAM_UNAVAILABLE); a card CUDA cannot see says "no CUDA-capable device" instead
