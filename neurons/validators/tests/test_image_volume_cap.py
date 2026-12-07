@@ -249,15 +249,19 @@ def test_volume_subpath_needs_api_1_45(version, supported):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("storage", "mount"), [
-    (1, "--mount type=volume,dst=/var/lib/docker,volume-driver=vloopback:v2,volume-opt=size=3g,volume-opt=sparse=true "
+@pytest.mark.parametrize(("storage", "volume", "mount"), [
+    (1, 2, "--mount type=volume,dst=/var/lib/docker,volume-driver=vloopback:v2,volume-opt=size=3g,volume-opt=sparse=true "
         # `docker save` stages its copy in the inner dockerd's temp dir: a second volume of the same size, so a built
         # image that fills the first still exports
         "--mount type=volume,dst=/var/lib/docker/tmp,volume-driver=vloopback:v2,volume-opt=size=3g,"
         "volume-opt=sparse=true "),
-    (None, None),
+    # one sparse file stops at ext4's 16 TiB: the build volume is clamped like the pod's own volume
+    (8191, 16383, "--mount type=volume,dst=/var/lib/docker,volume-driver=vloopback:v2,volume-opt=size=16383g,"
+        "volume-opt=sparse=true --mount type=volume,dst=/var/lib/docker/tmp,volume-driver=vloopback:v2,"
+        "volume-opt=size=16383g,volume-opt=sparse=true "),
+    (None, 2, None),
 ])
-async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_disk(svc, monkeypatch, storage, mount):  # noqa: F811
+async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_disk(svc, monkeypatch, storage, volume, mount):  # noqa: F811,E501
     # the build container's /var/lib/docker (the DinD image's VOLUME) took host disk with no size; it is one sparse
     # volume of the pod's whole order (1 GiB layer + 2 GiB volume here), and the build log is on it
     ssh_client = _make_dind_ssh()
@@ -265,7 +269,7 @@ async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_dis
     monkeypatch.setattr(svc, "stream_log", AsyncMock())
     monkeypatch.setattr(svc, "_pick_loopback_driver_for_new_volume", AsyncMock(return_value="vloopback:v2"))
     payload = _base_payload(dockerfile_content='FROM ubuntu:24.04\nVOLUME ["/lium-fill"]\n')
-    payload = payload.model_copy(update={"storage_limit_gb": storage})
+    payload = payload.model_copy(update={"storage_limit_gb": storage, "volume_limit_gb": volume})
 
     await svc._custom_build_image(ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={})
 

@@ -10770,10 +10770,11 @@ class DockerService:
             if payload.storage_limit_gb is not None:
                 # The build writes its layers, its cache and its log under /var/lib/docker: one sparse loopback
                 # volume there, sized to the disk the renter ordered (the backend sends no storage limit only where
-                # the node cannot cap a pod at all), removed with the build container (`rm -fv`).
+                # the node cannot cap a pod at all), removed with the build container (`rm -fv`). One sparse file
+                # cannot pass ext4's 16 TiB, the same ceiling the pod's own volume is clamped to.
                 build_storage = custom_build_storage_mount(
                     await self._pick_loopback_driver_for_new_volume(ssh_client, setup_timeout_s, default_extra, None),
-                    payload.storage_limit_gb + (payload.volume_limit_gb or 0),
+                    min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB),
                 )
             run_dind = (
                 f"timeout -k 5 {setup_timeout_s} "
