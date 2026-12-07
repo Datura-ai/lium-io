@@ -95,6 +95,7 @@ from .checks import (
     NeedrestartGuardCheck,
     SysboxLayerResetCheck,
     SysboxRuntimeWrapperCheck,
+    SysboxUpgradeCheck,
     HostPidMaxCheck,
     PidHostRequiredCheck,
     RentalNetworkCheck,
@@ -518,6 +519,7 @@ class PipelineFactory:
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE_READ,
                 _RENTAL_EGRESS_GUARD_IDLE,
+                SysboxUpgradeCheck(),
                 FinalizeCheck(),
             ],
         )
@@ -673,6 +675,7 @@ class PipelineFactory:
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE_READ,
                 _RENTAL_EGRESS_GUARD_IDLE,
+                SysboxUpgradeCheck(),
                 FinalizeCheck(),
             ],
         )
