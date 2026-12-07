@@ -983,7 +983,8 @@ def _cycle_skipped_a_work_proof(ctx: Context) -> bool:
 def _seconds_beyond(ctx: Context, check) -> float:
     """Task time left beyond what a deferred proof needs to finish before the task is cancelled: VerifyX's own minimum
     (it ends on its own budget, with NO_TASK_TIME), or the all-cards run's worst case (sized from the specs VerifyX
-    left): two capped runs per wave of cards and the kill between them, since a timed-out or slow run is retried."""
+    left): two capped runs per wave of cards and the kill between them, since a timed-out or slow run is retried,
+    then the single-card matmul CapabilityCheck runs after it, and its kill."""
     from services.matrix_validation_service import (
         MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS,
         MATMUL_KILL_TIMEOUT_SECONDS,
@@ -997,7 +998,9 @@ def _seconds_beyond(ctx: Context, check) -> float:
     else:
         cards = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 1
         waves = -(-cards // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
-        needed = 2 * MATRIX_VERIFY_TIMEOUT_SECONDS * waves + MATMUL_KILL_TIMEOUT_SECONDS
+        all_cards = 2 * MATRIX_VERIFY_TIMEOUT_SECONDS * waves + MATMUL_KILL_TIMEOUT_SECONDS
+        # CapabilityCheck then runs the single-card matmul too, killed when it times out
+        needed = all_cards + MATRIX_VERIFY_TIMEOUT_SECONDS + MATMUL_KILL_TIMEOUT_SECONDS
     return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS - needed
 
 

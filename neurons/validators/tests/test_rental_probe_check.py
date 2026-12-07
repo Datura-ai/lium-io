@@ -783,8 +783,9 @@ async def test_a_probe_that_clears_a_standing_failure_in_a_cycle_without_the_all
     ctx, docker, _ = make_probe_context(redis=redis)
     ctx = _with_too_little_time_for_verifyx(ctx, allcards_skipped_for_standing_probe_failure=True)
     # QA on f31938d8 (Scenario 3): 280 s left fits one 120 s run plus the margin, but a timed-out run is retried after
-    # a kill, and the task's cancel cut that retry off with no result for the wave. The worst case (2 x 120 s + 10 s
-    # kill + 60 s margin = 310 s) does not fit, so the run does not start
+    # a kill, then the single-card matmul runs, and the task's cancel cut that off with no result for the wave. The worst
+    # case (2 x 120 s + 10 s kill for the all-cards run, 120 s + 10 s for the single card, 60 s margin = 440 s) does not
+    # fit, so the run does not start
     with (
         probe_settings(),
         renter_path(),
@@ -1061,7 +1062,7 @@ async def test_the_all_cards_run_does_not_start_when_verifyx_left_too_little_tim
     ctx = _with_seconds_left(
         ctx, 400, verifyx_skipped_for_standing_probe_failure=True, allcards_skipped_for_standing_probe_failure=True
     )
-    # VerifyX takes 250 s: 150 s left, under the 310 s an 8-card run's worst case needs
+    # VerifyX takes 250 s: 150 s left, under the 440 s an 8-card run's worst case needs
     verifyx = _deferred_check(
         "gpu.validate.verifyx",
         VerifyXMessages.VERIFY_SUCCESS,
@@ -1079,6 +1080,22 @@ async def test_the_all_cards_run_does_not_start_when_verifyx_left_too_little_tim
     assert result.updates["score"] == 0.0 and result.updates["job_score"] == 0.0
     assert result.updates["state"].specs == {"gpu": {"count": 8}}  # VerifyX's specs are published
     assert not redis.stamped()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("seconds_left", "starts"), [(430, False), (445, True)])
+async def test_the_all_cards_run_starts_only_when_its_single_card_matmul_fits_too(seconds_left, starts):
+    """Review on b65bbc0a: CapabilityCheck runs the single-card matmul after the all-cards run, so its 120 s cap and
+    kill count too: one wave needs 2 x 120 + 10 + 120 + 10 + 60 margin = 440 s. 430 s fit the all-cards run alone."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(ctx, seconds_left, allcards_skipped_for_standing_probe_failure=True)
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert (len(allcards.contexts) == 1) is starts
+    assert result.passed is starts
 
 
 @pytest.mark.asyncio
