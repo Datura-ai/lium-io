@@ -809,13 +809,13 @@ async def test_run_container_refuses_a_same_named_network_that_does_not_isolate(
 async def test_run_container_creates_the_container_with_the_spec_labels_and_the_cpu_label():
     api_client = FakeApiClient()
 
-    await RentalDockerSdkClient(api_client).run_container(
-        ContainerRunSpec(image="img", name="pod_t", labels={"io.lium.pod_id": "t"}, cpu_count=4)
-    )
+    spec = ContainerRunSpec(image="img", name="pod_t", labels={"io.lium.pod_id": "t"}, cpu_count=4)
+    await RentalDockerSdkClient(api_client).run_container(spec)
 
     assert api_client.created_container["labels"] == {
         "io.lium.pod_id": "t",
         "io.lium.cpu_count": "4",
+        rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
     }
 
 
@@ -2070,9 +2070,34 @@ def test_a_retried_create_never_adopts_a_same_name_container_on_another_bridge()
         RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
     assert api.started == []
 
-    api.container_states = [{"Id": "ours", "Config": {"Image": "img"}, "HostConfig": {"NetworkMode": "guarded-id"}}]
+    ours = {"Image": "img", "Labels": {rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token}}
+    api.container_states = [{"Id": "ours", "Config": ours, "HostConfig": {"NetworkMode": "guarded-id"}}]
     assert RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True) == "ours"
     assert api.started == ["ours"]
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [None, {}, {rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: "another-create"}],
+    ids=["no-labels", "label-missing", "label-different"],
+)
+def test_a_retried_create_adopts_only_the_container_this_create_labelled(labels):
+    api, spec = _guarded_pod_api()
+    occupant = {"Image": "img", "Labels": labels}
+    api.container_states = [{"Id": "occupant", "Config": occupant, "HostConfig": {"NetworkMode": "guarded-id"}}]
+
+    # its own type: the create's caller keeps a container another create made, never removes it as its own leftover
+    with pytest.raises(rental_docker_sdk.ContainerNameHeldByOtherCreate, match="did not make it"):
+        RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
+    assert api.started == []
+
+
+def test_a_create_stamps_its_own_label():
+    api, spec = _guarded_pod_api()
+
+    RentalDockerSdkClient(api)._run_container_sync(spec)
+
+    assert api.created_container["labels"][rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL] == spec.create_token
 
 
 @pytest.mark.asyncio

@@ -14,13 +14,17 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 import services.docker_service as ds_module
-from protocol.vc_protocol.compute_requests import PodRentalActiveResponse
+from protocol.vc_protocol.compute_requests import PodRentalActiveResponse, RentedExecutorsResponse
 from services.docker_service import DockerService, own_sweep_removals
 
 NEWER = "11111111-1111-1111-1111-111111111111"
 LEFTOVER = "22222222-2222-2222-2222-222222222222"
 CLOSED = PodRentalActiveResponse(active=False)
 ACTIVE = PodRentalActiveResponse(active=True, status="PENDING")
+
+
+def _snapshot(*retained: str) -> AsyncMock:
+    return AsyncMock(return_value=RentedExecutorsResponse(executors={}, retained_container_names=list(retained)))
 
 
 @pytest.fixture(autouse=True)
@@ -35,14 +39,18 @@ def retry_ssh_mock(monkeypatch):
     return mock
 
 
-async def _sweep(answers: dict, retry_ssh_mock, backend: bool = True) -> tuple[list[str], str]:
+async def _sweep(answers: dict, retry_ssh_mock, backend: bool = True, snapshot: AsyncMock | None = None) -> tuple[list[str], str]:
     async def rental_active(pod_id):
         answer = answers[pod_id]
         if isinstance(answer, BaseException):
             raise answer
         return answer
 
-    backend_client = Mock(get_pod_rental_active=AsyncMock(side_effect=rental_active)) if backend else None
+    backend_client = (
+        Mock(get_pod_rental_active=AsyncMock(side_effect=rental_active), get_rented_executors_now=snapshot or _snapshot())
+        if backend
+        else None
+    )
     svc = DockerService(
         ssh_service=Mock(),
         redis_service=Mock(get=AsyncMock(return_value=None)),
@@ -80,6 +88,57 @@ async def test_a_pod_whose_rental_is_not_confirmed_closed_is_kept_with_its_volum
 
     assert removed == ["pod_target"]
     assert f"volume_{NEWER}" not in sent and f"volume_{LEFTOVER}" not in sent
+
+
+@pytest.mark.asyncio
+async def test_a_closed_pod_the_backend_retains_is_kept_with_its_volume(retry_ssh_mock):
+    """A moved pod's old container is kept on the node it left until the backend's removal time, and its
+    rental is always closed: a create there keeps it as the stale reapers do."""
+    removed, sent = await _sweep(
+        {NEWER: CLOSED, LEFTOVER: CLOSED}, retry_ssh_mock, snapshot=_snapshot(f"pod_{LEFTOVER}")
+    )
+    assert removed == ["pod_target", f"pod_{NEWER}"]
+    assert f"pod_{LEFTOVER}" not in sent and f"volume_{LEFTOVER}" not in sent
+    assert f"volume_{NEWER}" in sent
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [AsyncMock(return_value=None), AsyncMock(side_effect=RuntimeError("backend down")), AsyncMock(side_effect=TimeoutError())],
+    ids=["no-answer", "error", "timeout"],
+)
+@pytest.mark.asyncio
+async def test_a_closed_pod_is_kept_when_the_retained_list_cannot_be_read(retry_ssh_mock, snapshot):
+    removed, sent = await _sweep({NEWER: CLOSED, LEFTOVER: CLOSED}, retry_ssh_mock, snapshot=snapshot)
+
+    assert removed == ["pod_target"]
+    assert f"volume_{NEWER}" not in sent and f"volume_{LEFTOVER}" not in sent
+
+
+@pytest.mark.asyncio
+async def test_a_hung_retained_list_read_is_bounded_and_keeps_the_pod(retry_ssh_mock, monkeypatch):
+    monkeypatch.setattr(ds_module, "_POD_RENTAL_ACTIVE_TIMEOUT_SECONDS", 0.05)
+
+    async def hang():
+        await asyncio.sleep(3600)
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    removed, _ = await _sweep({NEWER: CLOSED, LEFTOVER: CLOSED}, retry_ssh_mock, snapshot=AsyncMock(side_effect=hang))
+
+    assert removed == ["pod_target"]
+    assert loop.time() - started < 1
+
+
+@pytest.mark.parametrize("suffix", ["__prev", "__stopped"])
+@pytest.mark.asyncio
+async def test_a_parked_twin_of_a_retained_pod_is_kept(retry_ssh_mock, suffix):
+    backend_client = Mock(get_pod_rental_active=AsyncMock(return_value=CLOSED), get_rented_executors_now=_snapshot(f"pod_{LEFTOVER}"))
+    svc = DockerService(ssh_service=Mock(), redis_service=Mock(), attestation_service=Mock(), backend_client=backend_client)
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(return_value=Mock(exit_status=0, stdout=f"pod_{LEFTOVER}{suffix}\n", stderr=""))
+
+    assert await svc.clean_existing_containers(ssh_client=ssh_client, default_extra={}, pod_name="pod_target") == []
 
 
 @pytest.mark.asyncio
@@ -128,7 +187,7 @@ async def test_lookups_are_capped_per_sweep_and_unchecked_pods_kept(retry_ssh_mo
     """A provider can leave thousands of stopped pod_<uuid> containers: one sweep asks about at most the cap."""
     cap = ds_module.MAX_UNLISTED_POD_LOOKUPS
     ids = [f"{i:08d}-0000-0000-0000-000000000000" for i in range(cap + 5)]
-    backend_client = Mock(get_pod_rental_active=AsyncMock(return_value=CLOSED))
+    backend_client = Mock(get_pod_rental_active=AsyncMock(return_value=CLOSED), get_rented_executors_now=_snapshot())
     svc = DockerService(
         ssh_service=Mock(),
         redis_service=Mock(get=AsyncMock(return_value=None)),

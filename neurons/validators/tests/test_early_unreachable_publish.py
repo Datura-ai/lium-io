@@ -2,7 +2,8 @@
 miner answers, while the cycle's share so far does not look like our own outage."""
 
 import asyncio
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -36,10 +37,11 @@ def _result(errors, *, rented=False, passed=False, batch=BATCH) -> JobResult:
     )
 
 
-def _service(tally: RunningOutageTally | None) -> MinerService:
+def _service(tally: RunningOutageTally | None, held_resets: dict | None = None) -> MinerService:
     service = MinerService.__new__(MinerService)
     service.outage_tally = tally
     service.publish_machine_specs = AsyncMock()
+    service.task_service = SimpleNamespace(held_resets=held_resets or {})
     return service
 
 
@@ -246,29 +248,73 @@ async def test_a_push_mid_cycle_holds_the_early_publish_for_the_rollout_withhold
 
 
 @pytest.mark.asyncio
-async def test_one_registry_read_per_cycle_is_shared_by_every_miner(monkeypatch):
-    """DAH-6951: one registry read per cycle, shared by the miners answering meanwhile and reused by later ones."""
-    gate = asyncio.Event()
-
-    async def slow_read():
-        await gate.wait()
-        return OLD
-
-    reads = AsyncMock(side_effect=slow_read)
+async def test_a_push_after_an_earlier_read_still_holds_a_later_early_publish(monkeypatch):
+    """DAH-6951: each early publish reads the registry itself; a push seen after an earlier publish's read holds
+    every later early publish of the cycle."""
+    reads = AsyncMock(side_effect=[OLD, NEW])
     monkeypatch.setattr("services.miner_service.fetch_executor_image_digest", reads)
     service = _service(RunningOutageTally(BATCH, rollout_digest=OLD))
-    both = asyncio.gather(
-        service.publish_unreachable_early(_job(_healthy(9) + [_result([SSH])])),
-        service.publish_unreachable_early(_job([_result([SSH])])),
-    )
-    await asyncio.sleep(0)
-    gate.set()
-    await both
-    # a miner answering later in the cycle reuses the cycle's answer
+
+    await service.publish_unreachable_early(_job(_healthy(9) + [_result([SSH])]))
+    await service.publish_unreachable_early(_job([_result([SSH])]))
     await service.publish_unreachable_early(_job([_result([SSH])]))
 
-    reads.assert_awaited_once()
-    assert service.publish_machine_specs.await_count == 3
+    assert reads.await_count == 2 and service.publish_machine_specs.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_an_older_registry_read_finishing_last_never_clears_a_seen_push(monkeypatch):
+    """Two early publishes read the registry at once; the older read (from before the push) finishes after the newer
+    one saw it. The seen push still holds the rest of the cycle."""
+    older_done = asyncio.Event()
+
+    async def read():
+        if reads.await_count == 1:
+            await older_done.wait()
+            return OLD
+        return NEW
+
+    reads = AsyncMock(side_effect=read)
+    monkeypatch.setattr("services.miner_service.fetch_executor_image_digest", reads)
+    tally = RunningOutageTally(BATCH, rollout_digest=OLD)
+
+    older = asyncio.ensure_future(MinerService._rollout_window_may_open(tally))
+    await asyncio.sleep(0)
+    assert await MinerService._rollout_window_may_open(tally) is True
+    older_done.set()
+    await older
+
+    assert tally.rollout_began is True and await MinerService._rollout_window_may_open(tally) is True
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_reset_is_held_waits_for_the_cycle_end_where_a_failed_reset_withholds_it():
+    """DAH-6951: a run whose verified-job reset is still held is not published early; the cycle end decides the reset
+    first, and a reset Redis refuses withholds the run (VALIDATOR_REDIS_UNAVAILABLE), so the node was never hidden
+    on a verdict the cycle then withholds. A run with nothing held goes early as before."""
+    import redis.exceptions
+
+    from core.validator import Validator
+    from services.executor_rollout import RolloutWindow
+    from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
+    from services.task.service import HeldReset
+
+    held_run, other = _result([SSH]), _result([SSH])
+    held = HeldReset(str(held_run.executor_info.uuid), {"miner_hotkey": "miner-hotkey"}, held_run)
+    service = _service(RunningOutageTally(BATCH), held_resets={BATCH: [held]})
+
+    await service.publish_unreachable_early(_job(_healthy(9) + [held_run, other]))
+    [(published, *_), _] = service.publish_machine_specs.await_args
+    assert published == [other]
+
+    validator = Validator.__new__(Validator)
+    validator.default_extra = {}
+    validator.miner_service = SimpleNamespace(task_service=SimpleNamespace(take_held_resets=lambda batch: [held]))
+    validator.redis_service = MagicMock(clear_verified_job_info=AsyncMock(side_effect=redis.exceptions.ConnectionError()))
+    window = RolloutWindow(digest=OLD, previous_digest=None, started_at=None, opened_job_block=None, cycles_seen=0,
+                           grace_cycles=2)
+    await validator.send_held_verified_job_resets(BATCH, window, 7500)
+    assert held_run.failure_reason_code == VALIDATOR_REDIS_UNAVAILABLE
 
 
 @pytest.mark.parametrize(

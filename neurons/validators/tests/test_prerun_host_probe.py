@@ -274,6 +274,37 @@ def test_probe_through_sh_multiline_label_cannot_forge_another_section(tmp_path)
 # ------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_a_slow_host_listing_is_ended_on_the_host_and_the_probe_falls_back(svc_fixture):
+    """1-2 Dec 2026 node 66a1903d: the probe ran unbounded on the host, a slow listing kept sshd's only session
+    after the channel close, and the create failed at prerun_host_probe ("channel close not confirmed")."""
+    opened: list[str] = []
+
+    async def create_process(command, *args, **kwargs):
+        opened.append(command)
+        # what the host answers once `timeout` ends the slow listing: exit 124, the sections read so far
+        ended = Mock(exit_status=124, stdout="PS\tpod-a\n", stderr="")
+        return Mock(wait=AsyncMock(return_value=ended), wait_closed=AsyncMock(), close=Mock())
+
+    probe = await svc_fixture.probe_prerun_host(
+        Mock(create_process=create_process),
+        docker_image="img:1",
+        with_power=True,
+        miner_hotkey="hk",
+        log_extra={},
+        with_label=False,
+    )
+
+    assert probe is None
+    timeout_s = ds_module._PRERUN_HOST_PROBE_TIMEOUT_SECONDS
+    assert opened == [
+        ds_module._host_bounded_command(
+            prerun_host_probe_command(docker_image="img:1", image_label=None, with_power=True, miner_hotkey="hk"),
+            timeout_s,
+        )
+    ]
+
+
 # ------------------------------------------------------------------
 # consumers: same result, no listing command
 # ------------------------------------------------------------------
@@ -755,7 +786,7 @@ async def test_the_filler_removed_at_ssh_connect_goes_first_and_only_once(
     svc.probe_prerun_host = AsyncMock(side_effect=recorded("host probed", svc.probe_prerun_host, probes_seconds))
     svc._restore_gpu_power_for_uncapped_pod = recorded("power restore", AsyncMock())
     svc.reclaim_dphn_cache_for_rental = recorded("cache reclaim", AsyncMock(return_value=False))
-    svc._run_rental_docker_create_with_port_retry = recorded("docker run", AsyncMock())
+    svc._run_rental_docker_create_with_port_retry = recorded("docker run", AsyncMock(return_value="cid"))
 
     result = await _run_create_container(svc, _deploy_payload(active_volume_names=["volume_x"]))
 

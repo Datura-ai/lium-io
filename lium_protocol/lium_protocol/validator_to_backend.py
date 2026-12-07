@@ -95,6 +95,9 @@ class FailedContainerErrorCodes(enum.Enum):
     ContainerVanished = "ContainerVanished"
     # DAH-3338: the miner knows the executor but could not reach it; distinct from InvalidExecutorId
     ExecutorUnreachable = "ExecutorUnreachable"
+    # a ContainerDeleteOnNodeLeftRequest found a container under the pod's name that the left placement did not
+    # make, or reached another boot; nothing was deleted
+    NotTheNodeLeft = "NotTheNodeLeft"
     # DAH-6737: the validator's own step left no container of the pod running: not billed, not a host fault
     PodDownNotHostFault = "PodDownNotHostFault"
 
@@ -468,6 +471,8 @@ class ContainerCreated(PodContainerResponse):
     volume_encryption_status: VolumeEncryptionStatus | None = None
     # the ContainerCreateRequest's command_id, echoed so the backend can tell which dispatch this completes
     command_id: str = ""
+    # the id Docker gave the container this create made; None from an older validator
+    container_id: str | None = None
 
 
 @VALIDATOR_MESSAGES.register
@@ -485,6 +490,9 @@ class ContainerStopped(PodContainerResponse):
 @VALIDATOR_MESSAGES.register
 class ContainerDeleted(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.ContainerDeleted
+    # the ContainerDeleteRequest's command_id, echoed so the backend can tell which delete send this confirms (a
+    # delayed answer to an earlier send must not confirm a later one); empty from an older validator
+    command_id: str = ""
 
 
 @VALIDATOR_MESSAGES.register
@@ -507,7 +515,8 @@ class SshPubKeyRemoved(PodContainerResponse):
 class FailedContainerRequest(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.FailedRequest
     # the failed request's command_id, echoed for an AddSshPublicKeyRequest, (since lium-io#2028) a
-    # ContainerCreateRequest and (DAH-7216) a ContainerDeleteRequest; empty otherwise and from older validators
+    # ContainerCreateRequest and (DAH-7216) a ContainerDeleteRequest, incl. a ContainerDeleteOnNodeLeftRequest; empty
+    # otherwise and from older validators
     command_id: str = ""
     error_type: FailedContainerErrorTypes = FailedContainerErrorTypes.ContainerCreationFailed
     error_code: FailedContainerErrorCodes | None = None
