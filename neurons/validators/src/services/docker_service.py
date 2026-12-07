@@ -126,6 +126,7 @@ from services.container_cleanup import (
     evict_cache_volumes_oldest_first,
     idle_filler_images_size_command,
     image_repository,
+    rented_list_unknown_reason,
 )
 from services.cvm_quote_broker import ensure_quote_broker, quote_socket_pod_mount
 from services.node_host import node_owner, node_ssh_connect
@@ -6822,7 +6823,7 @@ class DockerService:
         """The `pod_<uuid>` names in ``names`` the stale sweep must keep although their rental closed: the old
         container of a pod moved off this node, which the backend keeps here until its removal time and lists in
         the fleet snapshot's retained_container_names (the reapers keep the same list). A snapshot that cannot be
-        read in time keeps all of them: a removal cannot be undone."""
+        read in time, or one that lists nothing anywhere in the fleet, keeps all of them: a removal cannot be undone."""
         pods = set()
         for name in names:
             try:
@@ -6838,7 +6839,10 @@ class DockerService:
                 snapshot = await self.backend_client.get_rented_executors_now()
         except Exception as exc:
             logger.warning(_m("Retained pod list could not be read", extra=get_extra_info({**default_extra, "error_type": exc.__class__.__name__})))
-        if snapshot is None:
+        # an empty fleet answer is a backend hiccup to the reapers (rented_list_unknown_reason), so it keeps them here too
+        if (unknown_reason := rented_list_unknown_reason(snapshot)) is not None:
+            if snapshot is not None:
+                logger.warning(_m("Retained pod list is untrusted; keeping every closed unlisted pod", extra=get_extra_info({**default_extra, "reason": unknown_reason})))
             kept = pods
         else:
             retained = set(snapshot.retained_container_names)
