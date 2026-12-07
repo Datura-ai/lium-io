@@ -577,7 +577,8 @@ async def test_delete_skips_the_wipe_while_a_backup_dispatch_holds_the_volume(do
 
     assert isinstance(result, ContainerDeleted)
     assert not any(step == ("ssh", _bounded(WIPE_CMD, _VOLUME_WIPE_TIMEOUT_SEC)) for step in order)
-    assert ("remove", payload.container_name) in order
+    # a skipped wipe keeps the SDK stop with its grace, as a failed one does
+    assert order[:2] == [("stop", payload.container_name), ("remove", payload.container_name)]
 
 
 @pytest.mark.parametrize(
