@@ -401,6 +401,12 @@ IMAGE_JUPYTER_DOCKER_PORT = 8888
 # mochoa/s3fs-volume-plugin carries s3fs 1.86, whose retried requests go out unsigned, so S3 refuses a renter's read
 # after a network blip and it fails with an I/O error
 S3FS_PLUGIN_IMAGE = "daturaai/compute-subnet-validator:s3fs-volume-plugin"
+# DAH-7320: without a cache dir s3fs checks every open file under that file's own lock, and an upload holds that
+# lock to its end, so a lookup (mkdir, stat) beside a large write waited up to minutes and a re-read went to S3 again.
+# The dir is in this volume's own plugin instance, so it is per volume and goes with the instance; del_cache empties
+# it at every mount and clean exit, and ensure_diskfree keeps 20 GB of the node's disk free (s3fs then streams
+# writes to S3 instead of staging them).
+S3FS_CACHE_OPTIONS = "use_cache=/var/cache/s3fs,del_cache,ensure_diskfree=20480"
 S3FS_PLUGIN_INSTALL_RETRIES = 2
 S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
 
@@ -9453,6 +9459,7 @@ class DockerService:
         mount_options: str = "allow_other,umask=0000"
         if sysbox_subuid_base is not None:
             mount_options = f"allow_other,umask=0000,uid={sysbox_subuid_base},gid={sysbox_subuid_base}"
+        mount_options += f",{S3FS_CACHE_OPTIONS}"
 
         stale = await self._remove_s3fs_plugin_of_another_build(ssh_client, plugin_alias, volume_info.name)
         if stale is not None:
