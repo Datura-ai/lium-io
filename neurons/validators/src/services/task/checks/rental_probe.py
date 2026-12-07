@@ -66,6 +66,7 @@ _CREATE_STEPS_BEFORE_THE_HOST = frozenset(
         "start",
         "prepare_request",
         "port_mapping",
+        "validate_request",
         "pending_pod",
         "ssh_key_import",
         "attestation",

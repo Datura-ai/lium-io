@@ -11598,7 +11598,28 @@ class DockerService:
                     failure_step=current_step,
                 )
 
-            # An empty user_public_keys is a keyless pod (Jupyter / web terminal; keys added later).
+            current_step = "validate_request"
+            # A keyless pod is reached only through Jupyter (keys can be added later), so no keys needs Jupyter.
+            if not payload.user_public_keys and not payload.enable_jupyter:
+                log_text = _m(
+                    "No public keys",
+                    extra=get_extra_info(default_extra),
+                )
+                logger.error(log_text)
+
+                # Port release now handled by backend
+
+                return FailedContainerRequest(
+                    miner_hotkey=payload.miner_hotkey,
+                    executor_id=payload.executor_id,
+                    pod_id=payload.pod_id,
+                    workload_kind=payload.workload_kind,
+                    msg=str(log_text),
+                    error_type=FailedContainerErrorTypes.ContainerCreationFailed,
+                    error_code=FailedContainerErrorCodes.NoSshKeys,
+                    failure_step=current_step,
+                )
+
             # DAH-3980: started before the host connection, the port line above reaches the backend
             # ~1.5 s earlier; every return from here on calls finish_stream_logs. Cleared here, not
             # in the task: a create failing before the task first runs must keep its finish request.
