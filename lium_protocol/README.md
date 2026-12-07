@@ -6,7 +6,7 @@ The validator↔backend wire, once. Pydantic v2 models for:
 - `lium_protocol.backend_to_validator` — every message the backend sends down that socket (`BackendMessageType`, 20 types: container lifecycle (with the identity-checked delete on a node a moved pod left), ssh keys, backups, Jupyter, the estimate request, the staging-only forced cycle, the one-node recheck), plus the three typeless replies it sends there (`SOCKET_REPLIES`: `Response`, `RentedMachineResponse`, `RevenuePerGpuTypeResponse` — no `message_type`, told apart by the request the validator is waiting for).
 - `lium_protocol.http` — the bodies of the backend HTTP API the validator reads between cycles (`HTTP_MODELS`, 10 bodies).
 
-No application code: nothing here imports the validator or the backend. `PROTOCOL_VERSION` (`2.18.0`) is semver over the wire.
+No application code: nothing here imports the validator or the backend. `PROTOCOL_VERSION` (`2.19.0`) is semver over the wire.
 
 ## Using it
 
@@ -100,6 +100,7 @@ To undo a wire change that is not released yet, `git revert` alone is not enough
   - `ContainerDeleted.command_id` (optional, default empty): the `ContainerDeleteRequest`'s `command_id`, echoed, as `SshPubKeyAdded` and a delete's `FailedContainerRequest` already do. Empty from an older validator.
   - `ContainerDeleteOnNodeLeftRequest` (backend → validator) and `FailedContainerErrorCodes.NotTheNodeLeft`: the delete of a moved pod's container on the node it left; the validator removes only the container labelled with this pod and `create_command_id`, and answers anything else `NotTheNodeLeft`. Its `ContainerDeleted` and `FailedContainerRequest` echo the delete's `command_id`.
   - `ContainerCreated.container_id` and `RentedPod.container_id` (optional): the id Docker gave the container a create made, and the id the backend last reported for the pod; the validator checks that the container running under the pod's name is that container. None from an older peer: the pod is known by its name alone, as before.
+- `2.19.0` — `RentedPod.gpu_uuids` (optional) and `RentedExecutorsResponse.filler_gpu_uuids_by_executor` (optional, default empty): the GPU UUIDs the backend assigned to each pod, and per executor the GPU UUIDs its active fillers hold (a whole-node filler lists every card). An older backend sends neither.
 - `1.0.0` — first release.
 
 ## Tests
