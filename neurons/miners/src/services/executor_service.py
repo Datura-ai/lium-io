@@ -753,8 +753,13 @@ class ExecutorService:
 
         Return:
             The ids of the executors that did not confirm the removal (refused, errored or did not answer).
+
+        Raises:
+            LookupError: no executor matched, so nothing could confirm a removal.
         """
         executors = await self.get_executors_for_validator(validator_hotkey, miner_hotkey, executor_id)
+        if not executors:
+            raise LookupError(f"no executor found to remove the key from (executor_id={executor_id})")
         tasks = [
             asyncio.create_task(
                 self.remove_pubkey_from_executor(executor, pubkey.decode("utf-8"), validator_signature),

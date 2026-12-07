@@ -766,7 +766,8 @@ async def test_central_miner_gives_a_validator_nothing_of_a_miner_whose_nodes_ar
     with patch.object(MinerPortalAPI, "fetch_executors", AsyncMock(return_value=others_nodes)):
         assert await executor_service.get_executors_for_validator("signing-validator", "other-miner") == []
         registration = await executor_service.register_pubkey("signing-validator", "other-miner", _SSH_KEY.encode(), "0xaa")
-        await executor_service.deregister_pubkey("signing-validator", "other-miner", _SSH_KEY.encode(), "0xaa")
+        with pytest.raises(LookupError, match="no executor found"):
+            await executor_service.deregister_pubkey("signing-validator", "other-miner", _SSH_KEY.encode(), "0xaa")
         with pytest.raises(Exception, match="not found executor"):
             await executor_service.get_pod_logs("signing-validator", "other-miner", others_nodes[0]["id"], "c")
 
@@ -799,6 +800,19 @@ async def test_deregister_names_each_executor_that_did_not_confirm_the_removal(e
         not_removed = await executor_service.deregister_pubkey("v", "m", _SSH_KEY.encode(), "0xaa")
 
     assert not_removed == [str(refused.uuid), str(silent.uuid)]
+
+
+@pytest.mark.asyncio
+async def test_deregister_with_no_matching_executor_is_not_a_removal(executor_service):
+    """A targeted executor that is gone (or an empty list after a restart) confirms nothing, so it is never removed."""
+    executor_service.get_executors_for_validator = AsyncMock(return_value=[])
+    executor_service.remove_pubkey_from_executor = AsyncMock()
+    target = str(uuid4())
+
+    with pytest.raises(LookupError, match=target):
+        await executor_service.deregister_pubkey("v", "m", _SSH_KEY.encode(), "0xaa", target)
+
+    executor_service.remove_pubkey_from_executor.assert_not_awaited()
 
 
 @pytest.mark.asyncio
