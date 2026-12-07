@@ -85,3 +85,11 @@ def test_executor_configs_ride_the_reply_and_are_empty_from_an_older_backend() -
     )
     assert RentedExecutorsResponse.model_validate(OLDER_BACKEND_REPLY).executor_configs == {}
     assert newer.executor_configs[executor].tier == "flex"
+
+
+def test_filler_revenue_by_executor_is_optional_and_empty_from_an_older_backend() -> None:
+    assert RentedExecutorsResponse.model_validate(OLDER_BACKEND_REPLY).filler_revenue_by_executor == {}
+    own = {"6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c": {"usd_per_gpu_hour": 0.25, "gpu_hours": 96.0}}
+    reply = RentedExecutorsResponse.model_validate({**OLDER_BACKEND_REPLY, "filler_revenue_by_executor": own})
+    entry = reply.filler_revenue_by_executor["6f1d2c3b-4a5e-4f60-9b7c-8d9e0f1a2b3c"]
+    assert (entry.usd_per_gpu_hour, entry.gpu_hours) == (0.25, 96.0)

@@ -1807,3 +1807,67 @@ async def test_a_split_flex_node_moved_out_of_an_over_cap_bucket_takes_its_secur
     assert [_paid_rate(stayer) for stayer in stayers] == pytest.approx([HOURLY_RATE / 2] * 2)
     assert _paid_rate(mover) == pytest.approx(mover.hourly_rate / 2 + SPOT_FACTOR * 2.0 / 2)
     _assert_pool_pays_exactly(incentive)
+
+
+# what the node's own fillers earned per GPU-hour over the trailing 24 hours, next to _GOOD_ENTRY's 2.0 for its configuration
+_OWN_SAMPLES: dict[str, tuple] = {
+    # id: (the node's own entry, the average a Spot node is priced by)
+    "own-below-the-configuration": ({"usd_per_gpu_hour": 0.5, "gpu_hours": 100}, 0.5),
+    "own-above-the-configuration": ({"usd_per_gpu_hour": 3.0, "gpu_hours": 100}, 3.0),
+    "own-fillers-earned-nothing": ({"usd_per_gpu_hour": 0.0, "gpu_hours": 100}, None),
+    "own-sample-too-thin": ({"usd_per_gpu_hour": 0.5, "gpu_hours": 1.9}, 2.0),
+    "own-not-a-number": ({"usd_per_gpu_hour": float("inf"), "gpu_hours": 100}, 2.0),
+    "older-backend-sends-none": (None, 2.0),
+}
+
+
+def _own(entry: dict | None) -> dict:
+    return {"filler_revenue_by_executor": {_EXECUTOR_ID: entry}} if entry else {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own, priced_by", _OWN_SAMPLES.values(), ids=_OWN_SAMPLES.keys())
+async def test_a_spot_node_is_priced_by_what_its_own_fillers_earned(context_factory, own, priced_by):
+    spot = await _handled(context_factory, _spot_reply(**_own(own)))
+
+    assert spot.is_spot is True
+    assert spot.filler_revenue_per_gpu_hour == priced_by
+
+
+@pytest.mark.asyncio
+async def test_a_secure_node_keeps_its_configuration_s_average_and_a_flex_node_reads_its_own_for_the_spot_half(
+    context_factory,
+):
+    own = _own({"usd_per_gpu_hour": 0.5, "gpu_hours": 100})
+
+    secure = await _handled(context_factory, _spot_reply(spot_executor_ids=[], **own))
+    flex = await _handled(context_factory, _spot_reply(**_ON_ALL_TIER_LISTS, **own))
+
+    assert (secure.is_spot, secure.filler_revenue_per_gpu_hour) == (False, 2.0)
+    assert (flex.is_flex, flex.filler_revenue_per_gpu_hour) == (True, 2.0)
+    assert flex.filler_revenue_per_gpu_hour_at_spot_sample == 0.5
+
+
+def test_an_unreadable_own_average_is_dropped_and_the_reply_still_parses(caplog):
+    good = {"usd_per_gpu_hour": 0.5, "gpu_hours": 100}
+    malformed = {"node-1": good, "node-2": {"usd_per_gpu_hour": "lots"}, "node-3": None, "node-4": 7}
+
+    with caplog.at_level(logging.WARNING):
+        data = RentedExecutorsResponse.model_validate({**_reply([_GOOD_ENTRY]), "filler_revenue_by_executor": malformed})
+        not_a_map = RentedExecutorsResponse.model_validate({**_reply([_GOOD_ENTRY]), "filler_revenue_by_executor": [good]})
+
+    assert list(data.filler_revenue_by_executor) == ["node-1"]
+    assert data.get_spot_filler_revenue_per_gpu_hour("node-1", "H100", 8, 2) == 0.5
+    assert data.get_spot_filler_revenue_per_gpu_hour("node-2", "H100", 8, 2) == 2.0
+    assert not_a_map.filler_revenue_by_executor == {}
+    assert len([r for r in caplog.records if "filler_revenue_by_executor" in r.message]) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_spot_node_whose_own_fillers_earn_less_than_its_configuration_is_paid_less():
+    weak = _spot("spot-weak", filler_revenue_per_gpu_hour=0.5)
+    strong = _spot("spot-strong", filler_revenue_per_gpu_hour=3.0)
+
+    await _run([weak, strong], _config(cap=16))
+
+    assert (weak.effective_rate, strong.effective_rate) == pytest.approx((SPOT_FACTOR * 0.5, SPOT_FACTOR * 3.0))

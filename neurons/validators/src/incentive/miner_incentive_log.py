@@ -680,9 +680,9 @@ class MinerLogLine(BaseModel):
             result,
             reason=ZeroIncentiveReason.SPOT_NO_FILLER_REVENUE_FOR_GPU_CONFIG,
             message=(
-                f"No subnet incentive: there is no average filler revenue yet for the "
-                f"{result.gpu_count}x {result.gpu_model} configuration, and spot-tier pay is "
-                "measured against it."
+                f"No subnet incentive: spot-tier pay is measured against what the node's own Default Jobs "
+                f"earned over the last 24 hours, or against the {result.gpu_count}x {result.gpu_model} "
+                "configuration's average until the node has enough hours, and neither has a positive figure yet."
             ),
             extra_fields={"filler_revenue_per_gpu_hour": result.filler_revenue_per_gpu_hour},
         )

@@ -156,6 +156,13 @@ class FillerRevenueByGpuConfig(BaseModel):
     gpu_hours: float  # the filler GPU-hours the average was taken over
 
 
+class FillerRevenueOfExecutor(BaseModel):
+    """What Lium's fillers earned per GPU-hour on one node over the trailing 24 hours: the same sum as
+    FillerRevenueByGpuConfig, taken over the node's own filler runs."""
+    usd_per_gpu_hour: float
+    gpu_hours: float  # the node's filler GPU-hours the average was taken over
+
+
 class MaintenanceWindow(BaseModel):
     """A provider maintenance window, UTC, half-open: [starting_at, expiring_at)."""
 
@@ -243,6 +250,9 @@ class RentedExecutorsResponse(BaseModel):
     # Average filler revenue per GPU configuration: what the spot-node pay and the secure floor are
     # measured against. Defaults to empty so an older backend pays spot nodes nothing, as before.
     filler_revenue_by_gpu_config: list[FillerRevenueByGpuConfig] = []
+    # executor_id → the same average over the node's own filler runs: a Spot node, and the Spot half of a FLEX
+    # node, is priced by it. Defaults to empty so an older backend prices them by the configuration's average.
+    filler_revenue_by_executor: dict[str, FillerRevenueOfExecutor] = {}
     # executor_id → the hotkey the backend lists the executor under. Only that hotkey may take over a
     # verified record stored under the bare executor id (RedisService.get_verified_job_info).
     executor_owner_hotkeys: dict[str, str] = {}
@@ -273,6 +283,17 @@ class RentedExecutorsResponse(BaseModel):
                 return None
             return entry.usd_per_gpu_hour
         return None
+
+    def get_spot_filler_revenue_per_gpu_hour(
+        self, executor_uuid: str, base_model: str | None, gpu_count: int, min_gpu_hours: float
+    ) -> float | None:
+        """The average a Spot node is priced by: what its own fillers earned per GPU-hour when that sample
+        is usable, else its configuration's. A usable own sample that earned nothing reads None: the node
+        is not paid by what other nodes earned."""
+        own = self.filler_revenue_by_executor.get(str(executor_uuid))
+        if own is not None and own.gpu_hours >= min_gpu_hours and math.isfinite(own.usd_per_gpu_hour):
+            return own.usd_per_gpu_hour if own.usd_per_gpu_hour > 0 else None
+        return self.get_filler_revenue_per_gpu_hour(base_model, gpu_count, min_gpu_hours)
 
     def get_filler_revenue_usd_per_hour(self, base_model: str | None, min_gpu_hours: float) -> float | None:
         """What Lium's fillers earned per hour in total on a GPU model, over every configuration with a
@@ -324,6 +345,27 @@ class RentedExecutorsResponse(BaseModel):
             except ValidationError as e:
                 logger.warning(
                     "dropped an invalid filler_revenue_by_gpu_config entry: %s",
+                    e.errors(include_url=False, include_input=False),
+                )
+        return entries
+
+    @field_validator("filler_revenue_by_executor", mode="before")
+    @classmethod
+    def drop_unreadable_filler_revenue_of_executors(cls, value: Any) -> dict[str, FillerRevenueOfExecutor]:
+        # As for the configuration averages: a malformed entry must never fail the whole reply.
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            logger.warning("filler_revenue_by_executor is not a map (%s); read as empty", type(value).__name__)
+            return {}
+        entries: dict[str, FillerRevenueOfExecutor] = {}
+        for executor_id, entry in value.items():
+            try:
+                entries[str(executor_id)] = FillerRevenueOfExecutor.model_validate(entry)
+            except ValidationError as e:
+                logger.warning(
+                    "dropped an unreadable filler_revenue_by_executor entry for %s: %s",
+                    executor_id,
                     e.errors(include_url=False, include_input=False),
                 )
         return entries

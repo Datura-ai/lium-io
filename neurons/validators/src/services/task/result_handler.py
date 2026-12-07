@@ -205,24 +205,26 @@ class ResultHandler:
         rented_data = context.state.rented_data
         pay_flags = rental_pay_flags(rented_data, executor_info.uuid)
         is_spot = pay_flags["is_spot"]
-        filler_revenue_per_gpu_hour = (
-            rented_data.get_filler_revenue_per_gpu_hour(
-                BASE_GPU_MAP.get(gpu_model or ""),
-                gpu_count,
-                settings.get_filler_revenue_min_gpu_hours(is_spot),
+        base_model = BASE_GPU_MAP.get(gpu_model or "")
+        # a Spot node, and the Spot half of a FLEX node, is priced by what the node's own fillers earned
+        spot_filler_revenue_per_gpu_hour = (
+            rented_data.get_spot_filler_revenue_per_gpu_hour(
+                executor_info.uuid, base_model, gpu_count, settings.get_filler_revenue_min_gpu_hours(is_spot=True)
             )
-            if rented_data
+            if rented_data and (is_spot or pay_flags["is_flex"])
             else None
         )
-        filler_revenue_per_gpu_hour_at_spot_sample = (
-            rented_data.get_filler_revenue_per_gpu_hour(
-                BASE_GPU_MAP.get(gpu_model or ""),
-                gpu_count,
-                settings.get_filler_revenue_min_gpu_hours(is_spot=True),
+        if is_spot:
+            filler_revenue_per_gpu_hour = spot_filler_revenue_per_gpu_hour
+        else:
+            filler_revenue_per_gpu_hour = (
+                rented_data.get_filler_revenue_per_gpu_hour(
+                    base_model, gpu_count, settings.get_filler_revenue_min_gpu_hours(is_spot=False)
+                )
+                if rented_data
+                else None
             )
-            if pay_flags["is_flex"]
-            else None
-        )
+        filler_revenue_per_gpu_hour_at_spot_sample = spot_filler_revenue_per_gpu_hour if pay_flags["is_flex"] else None
         filler_revenue_usd_per_hour = (
             rented_data.get_filler_revenue_usd_per_hour(
                 BASE_GPU_MAP.get(gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS

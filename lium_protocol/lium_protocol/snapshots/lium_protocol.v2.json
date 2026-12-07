@@ -3293,6 +3293,25 @@
       "title": "FillerRevenueByGpuConfig",
       "type": "object"
     },
+    "FillerRevenueOfExecutor": {
+      "description": "What Lium's fillers earned per GPU-hour on one node over the trailing 24 hours: the same sum as\nFillerRevenueByGpuConfig, taken over the node's own filler runs.",
+      "properties": {
+        "gpu_hours": {
+          "title": "Gpu Hours",
+          "type": "number"
+        },
+        "usd_per_gpu_hour": {
+          "title": "Usd Per Gpu Hour",
+          "type": "number"
+        }
+      },
+      "required": [
+        "usd_per_gpu_hour",
+        "gpu_hours"
+      ],
+      "title": "FillerRevenueOfExecutor",
+      "type": "object"
+    },
     "FillerRunActiveResponse": {
       "properties": {
         "active": {
@@ -5481,6 +5500,14 @@
           },
           "default": {},
           "title": "Filler Ports By Executor",
+          "type": "object"
+        },
+        "filler_revenue_by_executor": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FillerRevenueOfExecutor"
+          },
+          "default": {},
+          "title": "Filler Revenue By Executor",
           "type": "object"
         },
         "filler_revenue_by_gpu_config": {

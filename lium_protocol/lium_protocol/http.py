@@ -78,6 +78,15 @@ class FillerRevenueByGpuConfig(pydantic.BaseModel):
     gpu_hours: float
 
 
+class FillerRevenueOfExecutor(pydantic.BaseModel):
+    """What Lium's fillers earned per GPU-hour on one node over the trailing 24 hours: the same sum as
+    FillerRevenueByGpuConfig, taken over the node's own filler runs."""
+
+    usd_per_gpu_hour: float
+    # the node's filler GPU-hours the average was taken over; the validator ignores a thin sample
+    gpu_hours: float
+
+
 class FillerInfo(pydantic.BaseModel):
     """One active filler run on a node, as the backend reports it."""
 
@@ -135,6 +144,9 @@ class RentedExecutorsResponse(pydantic.BaseModel):
     manual_rental_executors: dict[str, ManualRentalInfo] = {}
     # average filler revenue per GPU configuration, read by the spot-node pay and the secure floor
     filler_revenue_by_gpu_config: list[FillerRevenueByGpuConfig] = []
+    # executor_id → the same average over the node's own filler runs; a Spot node, and the Spot half of a
+    # FLEX node, is priced by it
+    filler_revenue_by_executor: dict[str, FillerRevenueOfExecutor] = {}
     # executor_id → the hotkey its node is listed under (pool hotkey for a custodied account), for
     # every listed executor; the validator's verified record treats a write by any other hotkey as foreign
     executor_owner_hotkeys: dict[str, str] = {}

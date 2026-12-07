@@ -1172,11 +1172,13 @@ def _filler_revenue_now(rented_data: RentedExecutorsResponse | None, previous: J
     """This cycle's filler average for the carried GPU configuration (the held scrape may list none)."""
     if rented_data is None:
         return previous.filler_revenue_per_gpu_hour
-    return rented_data.get_filler_revenue_per_gpu_hour(
-        BASE_GPU_MAP.get(previous.gpu_model or ""),
-        previous.gpu_count,
-        settings.get_filler_revenue_min_gpu_hours(is_spot),
-    )
+    base_model = BASE_GPU_MAP.get(previous.gpu_model or "")
+    min_gpu_hours = settings.get_filler_revenue_min_gpu_hours(is_spot)
+    if is_spot:
+        return rented_data.get_spot_filler_revenue_per_gpu_hour(
+            previous.executor_info.uuid, base_model, previous.gpu_count, min_gpu_hours
+        )
+    return rented_data.get_filler_revenue_per_gpu_hour(base_model, previous.gpu_count, min_gpu_hours)
 
 
 def _flex_spot_sample_filler_revenue_now(
