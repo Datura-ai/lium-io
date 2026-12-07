@@ -64,9 +64,9 @@ LIUMD_VERIFY_OUTCOME_EVENT = "[liumd_verify] outcome"
 # The per-card failures that are not the node's refusal: slowness, the transport, our own error.
 _NOT_THE_NODES_REFUSAL = frozenset({"timeout", "timeout_after_retry", "validator_error"})
 
-# Below these, the step is left to the SSH path rather than started and cut at the intent deadline.
-_MIN_MATMUL_SECONDS = 90
-_MIN_VERIFYX_SECONDS = 120
+# Below these, the step is not started: shadow skips it, enforce fails closed.
+_MIN_MATMUL_SECONDS = 60
+_MIN_VERIFYX_SECONDS = 150
 
 
 class _NothingToSend(Exception):
@@ -163,13 +163,23 @@ class LiumdVerifyCheck:
         return matmul, verifyx
 
     def _cap_seconds(self, want_matmul: bool, want_verifyx: bool) -> float:
-        if self.mode == "enforce":
-            return float(settings.LIUMD_VERIFY_TIMEOUT_SECONDS)
         caps = []
         if want_matmul:
-            caps.append(float(settings.LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS))
+            caps.append(
+                float(
+                    settings.LIUMD_ENFORCE_MATMUL_TIMEOUT_SECONDS
+                    if self.mode == "enforce"
+                    else settings.LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS
+                )
+            )
         if want_verifyx:
-            caps.append(float(settings.LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS))
+            caps.append(
+                float(
+                    settings.LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS
+                    if self.mode == "enforce"
+                    else settings.LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS
+                )
+            )
         return sum(caps)
 
     async def _run(self, ctx: Context) -> CheckResult:
@@ -184,8 +194,9 @@ class LiumdVerifyCheck:
         if ctx.config.validator_keypair is None:
             return self._miss(ctx, "no_keypair", "pipeline has no validator keypair to sign with")
 
+        margin = 60.0 if self.mode == "shadow" else 30.0
         budget = min(
-            self._cap_seconds(want_matmul, want_verifyx), float(task_seconds_left(ctx)) - 30.0
+            self._cap_seconds(want_matmul, want_verifyx), float(task_seconds_left(ctx)) - margin
         )
         floor = (_MIN_MATMUL_SECONDS if want_matmul else 0) + (
             _MIN_VERIFYX_SECONDS if want_verifyx else 0

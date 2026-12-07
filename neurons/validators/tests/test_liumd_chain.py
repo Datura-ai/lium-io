@@ -174,6 +174,22 @@ async def test_shadow_cadence_single_step_runs_only_that_step(monkeypatch):
     assert [await check._due(ctx) for _ in range(3)] == ["matmul", "matmul", "matmul"]
 
 
+def test_hard_caps_leave_room_in_a_fifteen_minute_cycle(monkeypatch):
+    from core import config
+
+    monkeypatch.setattr(config.settings, "LIUMD_ENFORCE_MATMUL_TIMEOUT_SECONDS", 120)
+    monkeypatch.setattr(config.settings, "LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS", 240)
+    monkeypatch.setattr(config.settings, "LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS", 90)
+    monkeypatch.setattr(config.settings, "LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS", 240)
+    enforce = LiumdVerifyCheck(mode="enforce")
+    assert enforce._cap_seconds(True, True) == 360
+    assert enforce._cap_seconds(True, False) == 120
+    assert enforce._cap_seconds(False, True) == 240
+    shadow = LiumdVerifyCheck(mode="shadow")
+    assert shadow._cap_seconds(True, False) == 90
+    assert shadow._cap_seconds(False, True) == 240
+
+
 def test_mode_flags_select_their_own_steps(monkeypatch):
     from core import config
 
