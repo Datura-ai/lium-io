@@ -11009,8 +11009,15 @@ class DockerService:
                 # volume there, sized to the disk the renter ordered (the backend sends no storage limit only where
                 # the node cannot cap a pod at all), removed with the build container (`rm -fv`). One sparse file
                 # cannot pass ext4's 16 TiB, the same ceiling the pod's own volume is clamped to.
+                try:
+                    driver = await self._pick_loopback_driver_for_new_volume(
+                        ssh_client, setup_timeout_s, default_extra, None
+                    )
+                except NoUsableLoopbackPluginError:
+                    # the node cannot create volumes: a host fault, as the pod's own volume create would report it
+                    return CustomBuildOutcome(False, "volume_creation", "the node could not create the build's storage volume")
                 build_storage = custom_build_storage_mount(
-                    await self._pick_loopback_driver_for_new_volume(ssh_client, setup_timeout_s, default_extra, None),
+                    driver,
                     min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB),
                 )
             run_dind = (

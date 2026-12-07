@@ -12,6 +12,7 @@ from payload_models.payloads import ContainerCreateRequest, CustomOptions
 from services.docker_service import (
     IMAGE_VOLUME_ENCRYPTED_SENTENCE,
     IMAGE_VOLUME_UNSUPPORTED_SENTENCE,
+    NoUsableLoopbackPluginError,
     RequestedCapabilityUnavailable,
     image_volume_subpath,
 )
@@ -260,6 +261,8 @@ def test_volume_subpath_needs_api_1_45(version, supported):
         "volume-opt=sparse=true --mount type=volume,dst=/var/lib/docker/tmp,volume-driver=vloopback:v2,"
         "volume-opt=size=16383g,volume-opt=sparse=true "),
     (None, 2, None),
+    # no usable loopback plugin on the node: a host fault at volume_creation, not the renter's build
+    (1, 2, NoUsableLoopbackPluginError),
 ])
 async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_disk(svc, monkeypatch, storage, volume, mount):  # noqa: F811,E501
     # the build container's /var/lib/docker (the DinD image's VOLUME) took host disk with no size; it is one sparse
@@ -267,11 +270,19 @@ async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_dis
     ssh_client = _make_dind_ssh()
     monkeypatch.setattr(svc, "execute_and_stream_logs", _make_esl())
     monkeypatch.setattr(svc, "stream_log", AsyncMock())
-    monkeypatch.setattr(svc, "_pick_loopback_driver_for_new_volume", AsyncMock(return_value="vloopback:v2"))
+    no_plugin = mount is NoUsableLoopbackPluginError
+    pick = AsyncMock(side_effect=NoUsableLoopbackPluginError("setup failed", "vloopback:v3", {})) if no_plugin else (
+        AsyncMock(return_value="vloopback:v2"))
+    monkeypatch.setattr(svc, "_pick_loopback_driver_for_new_volume", pick)
     payload = _base_payload(dockerfile_content='FROM ubuntu:24.04\nVOLUME ["/lium-fill"]\n')
     payload = payload.model_copy(update={"storage_limit_gb": storage, "volume_limit_gb": volume})
 
-    await svc._custom_build_image(ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={})
+    outcome = await svc._custom_build_image(ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={})
+
+    if no_plugin:
+        assert (outcome.ok, outcome.failure_step) == (False, "volume_creation")
+        assert docker_service_module.is_host_fault_create_failure(outcome.failure_step)
+        return
 
     run_dind = next(c for c in ssh_client.calls if "run -d --runtime=sysbox-runc" in c)
     if mount:
