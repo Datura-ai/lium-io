@@ -826,6 +826,8 @@ async def test_enforced_pressure_republishes_the_last_verified_ports_without_a_c
     result = await PortConnectivityCheck().run(ctx)
 
     assert result.passed and result.event.reason_code == Msg.VERIFY_DEFERRED.reason
+    assert result.event.event == Msg.VERIFY_DEFERRED.event
+    assert result.event.what_we_saw["message"].startswith("sync -f on the Docker root took ")
     assert connectivity.called_with is None
     state = result.updates["state"]
     assert state.verified_port_count == 3 and state.verified_port_pairs == MEMORY_PAIRS
@@ -2186,5 +2188,8 @@ async def test_a_hung_batch_start_from_the_real_service_republishes_unless_dind_
     if deferred:
         assert result.event.reason_code == Msg.VERIFY_DEFERRED.reason
         assert result.updates["state"].specs["verified_ports"] == [40020, 40021, 40022]
+        # DAH-7833 review 2 (arhangel66): the title says what the detail says, not the disk-backlog title
+        assert result.event.event == Msg.VERIFY_DEFERRED_NO_TEST_CONTAINER.event
+        assert result.event.what_we_saw["message"].startswith("no port test container started; ")
     else:
         assert result.event.reason_code != Msg.VERIFY_DEFERRED.reason

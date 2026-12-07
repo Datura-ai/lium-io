@@ -1978,6 +1978,13 @@ class PortConnectivityMessages:
         category="runtime",
         impact="Proceed",
     )
+    VERIFY_DEFERRED_NO_TEST_CONTAINER = MessageTemplate(
+        event="Port verification deferred: Docker started no port test container",
+        reason="PORT_VERIFY_DEFERRED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
 
 
 class DiskSpaceMessages:

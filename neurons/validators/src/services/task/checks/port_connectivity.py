@@ -22,7 +22,7 @@ from ..host_disk import (
     parse_disk_pressure,
 )
 from ..messages import PortConnectivityMessages as Msg
-from ..messages import TenantEnforcementMessages, render_message
+from ..messages import MessageTemplate, TenantEnforcementMessages, render_message
 from ..pipeline import CheckResult, Context
 from .rental_owner import rental_of_this_node
 from .task_time import task_seconds_left
@@ -237,6 +237,7 @@ class PortConnectivityCheck:
                     extra,
                     busy_ports=set(rented_ports) | set(filler_ports),
                     cause="no port test container started",
+                    template=Msg.VERIFY_DEFERRED_NO_TEST_CONTAINER,
                 )
         if result.dind_skipped:
             # DAH-6376: no DinD probe ran, so Sysbox is unmeasured, neither a pass nor a miss: it keeps the request
@@ -622,6 +623,7 @@ class PortConnectivityCheck:
         *,
         busy_ports: set[int],
         cause: str | None = None,
+        template: MessageTemplate = Msg.VERIFY_DEFERRED,
     ) -> CheckResult:
         """No containers on a Docker root whose sync already stalls: the last completed check's ports are
         republished (PortCountCheck withholds an idle node's verdict; a rented node's free GPUs stay listed on them
@@ -656,7 +658,7 @@ class PortConnectivityCheck:
             port_check_deferred=True,
         )
         event = render_message(
-            Msg.VERIFY_DEFERRED,
+            template,
             ctx=ctx,
             check_id=self.check_id,
             what={
