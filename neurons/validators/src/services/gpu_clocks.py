@@ -558,17 +558,24 @@ async def _reset_leftovers(
     except Exception:
         recorded, own = set(gpu_uuids), set()  # unknown (review): every failed reset counts, never a silent pass
     gpu_uuids = [uuid for uuid in gpu_uuids if uuid not in own]
-    try:
-        failures = await _reset_gpu_clocks(runner, redis, gpu_uuids, purpose=purpose, pod_id=keep_pod_id, forget=False)
-    except Exception:
-        failures = dict.fromkeys(gpu_uuids, _NO_ANSWER)  # the SSH call failed: no GPU answered
+    for _ in range(2):
+        try:
+            failures = await _reset_gpu_clocks(
+                runner, redis, gpu_uuids, purpose=purpose, pod_id=keep_pod_id, forget=False
+            )
+        except Exception:
+            failures = dict.fromkeys(gpu_uuids, _NO_ANSWER)  # the SSH call failed: no GPU answered
+        # a call no GPU answered is most likely a dropped connection (the runner has no retry): run it once more, so
+        # one drop does not refuse the create on a healthy node (review lio#2657)
+        if not gpu_uuids or any(failure != _NO_ANSWER for failure in failures.values()):
+            break
     try:
         await _forget(redis, [uuid for uuid, failure in failures.items() if failure is None])
     except Exception:
         pass  # the GPUs are reset; a record left over costs the next create one more -rgc (review)
     # fail closed on a recorded GPU and on any answered failure; a completed exit 3/4 on an unrecorded GPU (no clock
-    # control from here) is not counted. An unrecorded GPU with no answer fails a create too: in the week of 8-GPU
-    # creates read (30 Nov-7 Dec), 12 of about 3,500 had one. The validation check still only logs it.
+    # control from here) is not counted. An unrecorded GPU with no answer fails a create too: its clocks are unknown,
+    # so a renter could get clocks someone else lowered. The validation check still only logs it.
     refused = [
         uuid for uuid in gpu_uuids
         if failures[uuid] is not None
