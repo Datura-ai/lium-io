@@ -582,6 +582,28 @@ def test_a_start_request_failing_before_docker_is_reported_as_a_start_failure(mi
     assert result.error_type == FailedContainerErrorTypes.ContainerStartFailed
 
 
+@pytest.mark.asyncio
+async def test_a_node_left_delete_whose_miner_names_another_executor_keeps_that_executors_rental_entry(
+    mocker, miner_service
+):
+    # DAH-6531 (2394-11): the endpoint the left node had may be the replacement's now; the entry keyed by it is not
+    # the left node's to erase
+    from payload_models.payloads import ContainerDeleteOnNodeLeftRequest, FailedContainerRequest
+
+    _wire_common_mocks(mocker, miner_service, str(uuid4()))
+    delete = mocker.patch("services.miner_service.DockerService.delete_container", AsyncMock())
+    pod_id = str(uuid4())
+    payload = ContainerDeleteOnNodeLeftRequest(
+        miner_hotkey="5TestMiner", executor_id=str(uuid4()), miner_address="192.0.2.1", miner_port=8000,
+        pod_id=pod_id, container_name=f"pod_{pod_id}",
+        create_command_id=str(uuid4()),
+    )
+
+    assert isinstance(await miner_service._handle_container(payload), FailedContainerRequest)
+    miner_service.redis_service.remove_rented_machine.assert_not_awaited()
+    delete.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -632,3 +654,13 @@ def test_each_executors_binding_answer_is_logged_and_an_older_or_odd_one_never_f
     # a miner with no executors in the answer logs nothing
     miner_service_module._log_miner_bindings(AcceptSSHKeyRequest(executors=[]), {})
     assert logger.info.call_count == 1
+
+
+def test_storage_repository_spec_passes_a_non_aws_endpoint_only_when_sent():
+    from payload_models.payloads import ExternalVolumeInfo
+
+    aws = ExternalVolumeInfo(name="b", plugin="s3", iam_user_access_key="a", iam_user_secret_key="s")
+    assert "endpoint" not in miner_service_module._storage_repository_spec(aws, None)
+    other = aws.model_copy(update={"endpoint": "s3.example.com", "region": "decentralized"})
+    spec = miner_service_module._storage_repository_spec(other, None)
+    assert (spec["endpoint"], spec["region"]) == ("s3.example.com", "decentralized")

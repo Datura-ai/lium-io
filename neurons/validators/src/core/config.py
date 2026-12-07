@@ -411,6 +411,18 @@ class Settings(BaseSettings):
         env="SYSBOX_LAYER_RESET_INSTALL", default="off"
     )
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default="")
+    # An unrented node whose Sysbox is older than SYSBOX_MIN_VERSION is not listed (SysboxRequiredCheck). off = not
+    # checked; log (default) = passes, the event records the old version; on = fails. Not on yet: providers get 48
+    # hours' notice to re-run the installer first. The security owner sets on when the notice ends.
+    SYSBOX_MIN_VERSION_ENFORCE: Literal["off", "log", "on"] = Field(env="SYSBOX_MIN_VERSION_ENFORCE", default="log")
+    SYSBOX_MIN_VERSION: str = Field(env="SYSBOX_MIN_VERSION", default="0.7.2", pattern=r"^\d+\.\d+\.\d+$")
+    # Sysbox itself on hosts with no rental whose version is older than the bundled setup script pins: the validator
+    # starts that script's --upgrade-sysbox as a host unit (SysboxUpgradeCheck). It stops the executor, restarts Docker
+    # and starts the executor again, so all (default) reaches each host in its own six-hour slot within 48 hours, not
+    # the fleet at once; SYSBOX_UPGRADE_HOTKEYS (comma-separated miner hotkeys) do not wait for a slot, and allowlist
+    # upgrades only them. off stops it: the security owner sets it if upgraded hosts start failing.
+    SYSBOX_UPGRADE: Literal["off", "allowlist", "all"] = Field(env="SYSBOX_UPGRADE", default="all")
+    SYSBOX_UPGRADE_HOTKEYS: str = Field(env="SYSBOX_UPGRADE_HOTKEYS", default="")
     # DAH-7354: lium-sysbox-runc (nvidia_docker_sysbox_setup.sh --install-runtime-wrapper) as Docker's sysbox-runc
     # runtime on Sysbox hosts, rented ones too (it reloads Docker, restarts nothing). off (default) = install nothing;
     # allowlist = SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS only; all = every host; remove = --remove-runtime-wrapper.

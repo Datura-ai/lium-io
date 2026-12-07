@@ -36,6 +36,7 @@ MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS = 8
 # A run with a timeout and no wrong answer is retried once as a whole, after the first run's processes are killed;
 # the retry decides, and a card that times out again fails (`timeout_after_retry`). Worst case: two runs of
 # MATRIX_VERIFY_TIMEOUT_SECONDS per wave plus the kill in between. Rationale: DAH-6576.
+MATMUL_KILL_TIMEOUT_SECONDS = 10
 
 # VRAM (MB) the work-proof leaves untouched: a quarter of the card, clamped between the two.
 # The reserve must clear what an idle card may legally hold (GPU_HELD_VRAM_MB_LIMIT, 2048 MB —
@@ -343,7 +344,9 @@ class ValidationService:
             # SIGKILL: a SIGTERM can be ignored/slow on a wedged process; -9 is strictly
             # more reliable outside pure D-state (where no signal lands anyway)
             result = await ssh_client.run(
-                executor_payload.kill_runs("matrix", executor_payload.MATRIX, run_tag), timeout=10, check=False
+                executor_payload.kill_runs("matrix", executor_payload.MATRIX, run_tag),
+                timeout=MATMUL_KILL_TIMEOUT_SECONDS,
+                check=False,
             )
             if result.exit_status == 0:
                 return True
@@ -667,6 +670,9 @@ class ValidationService:
             return {"card_index": index, "ok": False, "reason": f"ssh_error: {e}"}
 
         exit_status = getattr(result, "exit_status", 0)
+        if exit_status is None and getattr(result, "exit_signal", None) is None and ssh_client.is_closed() is True:
+            # the connection is gone, so this is the transport, not the card's answer
+            return {"card_index": index, "ok": False, "reason": "ssh_error: channel closed with no exit status"}
         return self.judge_card_output(
             index,
             challenge,

@@ -58,6 +58,9 @@ class RentedPod(BaseModel):
     # pod with an ssh_port whatever its status, and counts only RUNNING (or None = backend predates
     # the field) pods towards the our-own-outage share.
     status: str | None = None
+    # the id of the container this validator reported creating for the pod. None = not reported yet or an
+    # older backend; the pod is then known by its name alone.
+    container_id: str | None = None
 
     @field_validator("container_name", mode="before")
     @classmethod
@@ -173,6 +176,14 @@ class FillerInfo(BaseModel):
     error_type: str | None = None
 
 
+class ExecutorConfig(BaseModel):
+    """How the backend says one node is to be paid."""
+
+    # the tier the validator must pay the node by right now, with pins, restrictions and a running
+    # rental's starting tier already applied by the backend
+    tier: Literal["secure", "flex", "spot"]
+
+
 class RentedExecutorsResponse(BaseModel):
     """Response with executors dict and banned GUIDs."""
     # epoch s when the backend client sent this read (set by the client, never by the backend): a create stamped
@@ -202,6 +213,9 @@ class RentedExecutorsResponse(BaseModel):
     # demoted for penalties; never a banned hotkey, pin or no-incentive rental. Defaults
     # to empty so a backend that does not send it pays no spot node.
     provider_spot_executor_ids: list[str] = []
+    # executor_id → its pay record. Only a FLEX tier is read from it so far; Spot and secure still come from
+    # the lists above. Defaults to empty so a backend that does not send it names no FLEX node.
+    executor_configs: dict[str, ExecutorConfig] = {}
     new_rentals_paused_executor_ids: list[str] = []  # executor_ids paused from unrented incentives
     # DAH-2703: executor_ids whose Lium filler container is destroyed during create (see
     # FillerRunDao.CREATE_KILL_*). Such a run never reaches RUNNING, so the ISSUE-050 liveness
@@ -316,6 +330,27 @@ class RentedExecutorsResponse(BaseModel):
                     e.errors(include_url=False, include_input=False),
                 )
         return entries
+
+    @field_validator("executor_configs", mode="before")
+    @classmethod
+    def drop_unreadable_executor_configs(cls, value: Any) -> dict[str, ExecutorConfig]:
+        # A tier a later backend adds must not fail the reply: drop that entry, and read a malformed map as empty.
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            logger.warning("executor_configs is not a map (%s); read as empty", type(value).__name__)
+            return {}
+        configs: dict[str, ExecutorConfig] = {}
+        for executor_id, config in value.items():
+            try:
+                configs[str(executor_id)] = ExecutorConfig.model_validate(config)
+            except ValidationError as e:
+                logger.warning(
+                    "dropped an unreadable executor_configs entry for %s: %s",
+                    executor_id,
+                    e.errors(include_url=False, include_input=False),
+                )
+        return configs
 
     @field_validator("provider_spot_executor_ids", mode="before")
     @classmethod

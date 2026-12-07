@@ -21,7 +21,8 @@
                 "created_at": "2026-09-08T20:33:00Z",
                 "gpu_count": 2,
                 "ssh_port": 40001,
-                "status": "RUNNING"
+                "status": "RUNNING",
+                "container_id": "4f2a9c1e7b3d5a6c8e0f1b2d3c4a5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d"
               }
             ]
           }
@@ -60,6 +61,7 @@
           }
         },
         "spot_executor_ids": [],
+        "executor_configs": {},
         "new_rentals_paused_executor_ids": [],
         "filler_create_kill_executor_ids": [],
         "provider_discord_connected_executor_ids": [

@@ -239,6 +239,7 @@ class ContainerRequestType(enum.Enum):
     InstallJupyterServer = "InstallJupyterServer"
     ResetPodGpuRequest = "ResetPodGpuRequest"
     LockPodGpuClocksRequest = "LockPodGpuClocksRequest"
+    ContainerDeleteOnNodeLeftRequest = "ContainerDeleteOnNodeLeftRequest"
 
 
 class ForcedValidationCycleRequest(BaseModel):
@@ -283,6 +284,22 @@ class ExternalVolumeInfo(BaseModel):
     iam_user_access_key: str = Field(repr=False)
     iam_user_secret_key: str = Field(repr=False)
     session_token: str | None = Field(default=None, repr=False)
+    # an S3-compatible store other than AWS (DAH-7653); absent means AWS S3, as before
+    endpoint: str | None = None
+    region: str | None = None
+
+
+def storage_repository_spec(volume_info: ExternalVolumeInfo, password: str | None) -> dict[str, object]:
+    """The executor's restic repository for this volume; every restic path builds it here, so none drops a field."""
+    return {
+        "bucket": volume_info.name,
+        "access_key_id": volume_info.iam_user_access_key,
+        "secret_access_key": volume_info.iam_user_secret_key,
+        "session_token": volume_info.session_token,
+        "password": password,
+        # the executor's RepositorySpec defaults both to AWS when absent
+        **{key: value for key in ("endpoint", "region") if (value := getattr(volume_info, key, None))},
+    }
 
 
 class BootstrapRestoreSpec(BaseModel):
@@ -515,6 +532,15 @@ class ContainerDeleteRequest(ContainerBaseRequest):
     container_name: str
     local_volume: str | None = None
     external_volume: str | None = None
+
+
+class ContainerDeleteOnNodeLeftRequest(ContainerDeleteRequest):
+    """lium_protocol ContainerDeleteOnNodeLeftRequest: the delete for the node a moved pod left
+    (DockerService._delete_on_node_left). Only the pod's container labelled create_command_id is removed."""
+
+    message_type: ContainerRequestType = ContainerRequestType.ContainerDeleteOnNodeLeftRequest
+    # the create command id of the placement on the node left: only a container that create made is removed
+    create_command_id: str
 
 
 class GetPodLogsRequestFromServer(ContainerBaseRequest):
@@ -769,6 +795,9 @@ class ContainerCreated(ContainerBaseResponse):
     volume_encryption_status: VolumeEncryptionStatus | None = None
     # protocol 2.13.0: the ContainerCreateRequest's command_id, so the backend can tell which dispatch this completes
     command_id: str = ""
+    # the id Docker gave the container this create made; the backend lists it with the pod so a later
+    # cycle checks it is still that container
+    container_id: str | None = None
 
 
 class ContainerStarted(ContainerBaseResponse):
@@ -783,6 +812,8 @@ class ContainerStopped(ContainerBaseResponse):
 
 class ContainerDeleted(ContainerBaseResponse):
     message_type: ContainerResponseType = ContainerResponseType.ContainerDeleted
+    # the ContainerDeleteRequest's command_id, so the backend can tell which delete send this confirms
+    command_id: str = ""
 
 
 class SshPubKeyAdded(ContainerBaseResponse):
@@ -824,6 +855,8 @@ class FailedContainerErrorCodes(enum.Enum):
     # DAH-2703: the container we created was gone from the host before creation finished — a
     # host-side reaper, not a container that failed on its own.
     ContainerVanished = "ContainerVanished"
+    # a delete for the node a moved pod left found another placement's container or another boot; nothing deleted
+    NotTheNodeLeft = "NotTheNodeLeft"
     # DAH-6737: our own step (the undo's egress guard refused) left no container of the pod running, as Docker
     # reports it: not billed, and not the host's fault (no hold, no provider penalty). A pod bridge lost on the host
     # is ExecutorUnreachable, the host's
