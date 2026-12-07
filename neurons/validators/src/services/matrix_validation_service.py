@@ -951,7 +951,7 @@ class ValidationService:
     ) -> ValidationResult:
         # The SSH transport of the capability matmul: prepare_matmul_challenge → one remote
         # `decrypt_challenge.py` run → evaluate_matmul_output. The local transport (checks/
-        # local_verify.py) calls the same two functions around `POST /verify`.
+        # transport) calls the same two functions around `liumd run`.
         # DAH-2671 item 3: all-claimed-cards work-proof. Shadow (MATMUL_ALLCARDS_CHECK_ENABLED
         # without enforcement) logs timing + per-card outcome and NEVER changes the returned result;
         # enforcement fails any claimed card without its own right answer, and the aggregate

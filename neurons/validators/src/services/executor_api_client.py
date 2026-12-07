@@ -1,7 +1,7 @@
 """The wire shared by the validator and the executor (`lium.local_verify/1`).
 
 The intent, its signature and the answer parser are shared with `liumd run`: the liumd client
-reads the same document and judges the same `StepResult` objects. `LocalVerifyClient` keeps only
+reads the same document and judges the same `StepResult` objects. `ExecutorApiClient` keeps only
 the executor's `GET /version` advertisement, which the rental-egress guard reads, and its signed
 rental-egress apply. The old loopback `POST /verify` transport is gone.
 """
@@ -29,13 +29,7 @@ from datura.requests.validator_requests import (
     local_verify_signing_blob,
 )
 
-# The judged results are the SSH path's own types. Imported at runtime, not under TYPE_CHECKING:
-# `Context` (pipeline.py) is a pydantic model and resolves `LocalVerifyOutcome`'s annotations
-# when it is built — a name only the type checker sees leaves every cycle unbuildable
-# (test_rented_machine_check.test_context_annotations_resolve_at_runtime).
-from services.matrix_validation_service import ValidationResult
 from services.node_host import node_session
-from services.verifyx_validation_service import VerifyXResponse
 
 # One definition for both sides (datura, #1339): the executor's payloads/verify.py and
 # local_verify_service.py import the same names, so the two ends cannot drift apart.
@@ -96,7 +90,7 @@ async def _read_bounded(response, limit: int) -> bytes:
     return b"".join(chunks)
 
 
-class LocalVerifyUnavailable(Exception):
+class LiumdUnavailable(Exception):
     """The local path did not produce a usable answer; `reason` is the metric label."""
 
     def __init__(self, reason: str, detail: str = ""):
@@ -153,19 +147,6 @@ def sign_intent(intent: dict[str, Any], keypair) -> dict[str, Any]:
 
 
 @dataclass
-class LocalVerifyOutcome:
-    """What the consuming checks read (`ctx.state.local_verify`). A field is set only when the
-    local step ran AND passed the validator's judgement; None means "run it over SSH"."""
-
-    matmul: ValidationResult | None = None
-    verifyx: VerifyXResponse | None = None
-    round_trip_ms: int = 0
-    executor_elapsed_ms: int = 0
-    executor_version: str = ""
-    fallbacks: dict[str, str] = field(default_factory=dict)  # step -> reason
-
-
-@dataclass
 class StepEvidence:
     status: str
     ms: int = 0
@@ -194,7 +175,7 @@ class StepEvidence:
 
 
 @dataclass
-class LocalVerifyAnswer:
+class LiumdAnswer:
     nonce: str
     executor_uuid: str
     executor_version: str
@@ -215,20 +196,20 @@ class LocalVerifyAnswer:
         return self.steps.get(name) or StepEvidence(status="skipped")
 
 
-def parse_answer(raw: Any, *, intent: dict[str, Any], round_trip_ms: int) -> LocalVerifyAnswer:
+def parse_answer(raw: Any, *, intent: dict[str, Any], round_trip_ms: int) -> LiumdAnswer:
     """The answer must be to THIS intent: same schema, nonce and executor, steps as objects."""
     if not isinstance(raw, dict):
-        raise LocalVerifyUnavailable("malformed", "answer is not an object")
+        raise LiumdUnavailable("malformed", "answer is not an object")
     if raw.get("schema") != SCHEMA:
-        raise LocalVerifyUnavailable("schema_mismatch", f"got {raw.get('schema')!r}"[:100])
+        raise LiumdUnavailable("schema_mismatch", f"got {raw.get('schema')!r}"[:100])
     if raw.get("nonce") != intent["nonce"]:
-        raise LocalVerifyUnavailable("nonce_mismatch", "answer does not echo the intent nonce")
+        raise LiumdUnavailable("nonce_mismatch", "answer does not echo the intent nonce")
     if raw.get("executor_uuid") != intent["executor_uuid"]:
-        raise LocalVerifyUnavailable("executor_mismatch", f"got {raw.get('executor_uuid')!r}"[:100])
+        raise LiumdUnavailable("executor_mismatch", f"got {raw.get('executor_uuid')!r}"[:100])
     steps = raw.get("steps")
     if not isinstance(steps, dict):
-        raise LocalVerifyUnavailable("malformed", "steps is not an object")
-    return LocalVerifyAnswer(
+        raise LiumdUnavailable("malformed", "steps is not an object")
+    return LiumdAnswer(
         nonce=raw["nonce"],
         executor_uuid=raw["executor_uuid"],
         executor_version=str(raw.get("executor_version") or "")[:EXECUTOR_VERSION_MAX_CHARS],
@@ -260,7 +241,7 @@ class Advertised:
 _APPLIES_RENTAL_EGRESS: set[tuple] = set()
 
 
-async def applies_rental_egress(client: "LocalVerifyClient", executor_info) -> bool:
+async def applies_rental_egress(client: "ExecutorApiClient", executor_info) -> bool:
     """Whether this executor writes the rental egress rules itself, from its /version or, while that cannot be read,
     from its last answer."""
     advertised = await client.advertised(executor_info)
@@ -272,7 +253,7 @@ async def applies_rental_egress(client: "LocalVerifyClient", executor_info) -> b
     return key in _APPLIES_RENTAL_EGRESS
 
 
-class LocalVerifyClient:
+class ExecutorApiClient:
     """`GET /version` over the executor's API port and the signed rental-egress apply."""
 
     def __init__(self, keypair, *, timeout_s: int, connect_timeout_s: int, session_factory=None):

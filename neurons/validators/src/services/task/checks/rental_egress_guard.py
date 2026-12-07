@@ -76,7 +76,7 @@ from datura.rental_egress import (  # noqa: F401
 )
 from datura import rental_egress
 from datura.rental_egress import error_of as _error
-from services.local_verify_client import LocalVerifyClient, applies_rental_egress
+from services.executor_api_client import ExecutorApiClient, applies_rental_egress
 from services.rental_docker_sdk import POD_NETWORK_LABEL, parse_host_ipv4_networks
 
 from core.config import settings
@@ -98,7 +98,7 @@ BUDGET_MARGIN_SECONDS = 30
 async def advertised_capabilities(ctx: Context) -> set[str]:
     """``RENTAL_EGRESS_CAPABILITY`` when the executor applies the rules itself (its last readable ``/version`` said
     so), else nothing, which keeps the SSH write path."""
-    client = LocalVerifyClient(
+    client = ExecutorApiClient(
         None,
         timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,

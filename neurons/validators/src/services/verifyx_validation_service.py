@@ -450,7 +450,7 @@ class VerifyXValidationService:
         launch once nothing is left (DAH-5933 review)."""
         # The SSH transport: library checksum over the shell → prepare_verifyx_challenge → one
         # remote `verifyx_executor.py` run → evaluate_verifyx_capture. The local transport
-        # (checks/local_verify.py) calls the same prepare/evaluate around `POST /verify`.
+        # The liumd transport calls the same prepare/evaluate around `liumd run`.
         try:
             # Verify checksum before proceeding with validation
             lib_name = self.gated_lib_name()

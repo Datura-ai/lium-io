@@ -2714,7 +2714,7 @@ async def test_an_unanswered_rental_egress_read_never_holds_up_the_create(docker
             return await applied()
 
     applied = AsyncMock(return_value=True)
-    monkeypatch.setattr(docker_service_module, "LocalVerifyClient", Capable)
+    monkeypatch.setattr(docker_service_module, "ExecutorApiClient", Capable)
     monkeypatch.setattr(docker_service_module, "HELPER_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(docker_service_module, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
     read_connection = Mock(aborted=False)

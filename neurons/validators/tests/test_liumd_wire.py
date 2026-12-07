@@ -17,16 +17,15 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from datura.requests.validator_requests import MatmulStep
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from services.local_verify_client import (
+from services.executor_api_client import (
     CAPABILITY,
     EXECUTOR_DEADLINE_MARGIN_SECONDS,
     EXECUTOR_DEADLINE_MAX_SECONDS,
     EXECUTOR_VERSION_MAX_CHARS,
     SCHEMA,
     Advertised,
-    LocalVerifyClient,
-    LocalVerifyOutcome,
-    LocalVerifyUnavailable,
+    ExecutorApiClient,
+    LiumdUnavailable,
     build_intent,
     canonical_intent_message,
     executor_deadline_s,
@@ -52,7 +51,7 @@ def keypair():
 
 
 @pytest.fixture
-def short_local_verify_timeouts(monkeypatch):
+def short_liumd_timeouts(monkeypatch):
     monkeypatch.setattr(settings, "LOCAL_VERIFY_TIMEOUT_SECONDS", 5)
     monkeypatch.setattr(settings, "LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS", 2)
 
@@ -78,7 +77,7 @@ def matmul_service(monkeypatch, *, sealed: str | None = "challenge") -> mvs.Vali
 
 
 def client_factory(keypair):
-    return lambda ctx: LocalVerifyClient(
+    return lambda ctx: ExecutorApiClient(
         keypair,
         timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
@@ -134,7 +133,7 @@ def test_answer_must_echo_the_intent():
         ({**good, "steps": []}, "malformed"),
         ([], "malformed"),
     ):
-        with pytest.raises(LocalVerifyUnavailable) as exc:
+        with pytest.raises(LiumdUnavailable) as exc:
             parse_answer(bad, intent=intent, round_trip_ms=5)
         assert exc.value.reason == reason
 
@@ -208,8 +207,8 @@ async def test_a_version_answered_without_a_capability_list_is_an_answer_without
     # stand checks 2544-03/04: an older image's 200 is a downgrade answer, so a remembered capability is dropped
     from types import SimpleNamespace
 
-    from services import local_verify_client
-    from services.local_verify_client import applies_rental_egress
+    from services import executor_api_client
+    from services.executor_api_client import applies_rental_egress
 
     class _Content:
         async def iter_chunked(self, _n):
@@ -232,22 +231,22 @@ async def test_a_version_answered_without_a_capability_list_is_an_answer_without
         def get(self, *_a, **_k):
             return _Get()
 
-    client = LocalVerifyClient(keypair, timeout_s=5, connect_timeout_s=2, session_factory=lambda **_k: _Session())
+    client = ExecutorApiClient(keypair, timeout_s=5, connect_timeout_s=2, session_factory=lambda **_k: _Session())
     executor = SimpleNamespace(uuid="e1", address="203.0.113.7", port=8080)
     key = ("e1", "203.0.113.7", 8080)
-    local_verify_client._APPLIES_RENTAL_EGRESS.add(key)
+    executor_api_client._APPLIES_RENTAL_EGRESS.add(key)
     try:
         assert await client.advertised(executor) == Advertised(set(), answered=True)
         assert await applies_rental_egress(client, executor) is False
-        assert key not in local_verify_client._APPLIES_RENTAL_EGRESS
+        assert key not in executor_api_client._APPLIES_RENTAL_EGRESS
     finally:
-        local_verify_client._APPLIES_RENTAL_EGRESS.discard(key)
+        executor_api_client._APPLIES_RENTAL_EGRESS.discard(key)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("status", "answer", "applied"), [(200, True, True), (200, False, False), (401, True, False)])
 async def test_the_rental_egress_apply_is_signed_for_this_miners_nodes_and_now(
-    keypair, short_local_verify_timeouts, status, answer, applied
+    keypair, short_liumd_timeouts, status, answer, applied
 ):
     # DAH-6855: the create's synchronous write on the executor, signed "<purpose>:<miner hotkey>:<timestamp>"
     from datura.rental_egress import RENTAL_EGRESS_APPLY_PATH, RENTAL_EGRESS_APPLY_PURPOSE
@@ -321,7 +320,7 @@ def test_executor_controlled_strings_never_reach_a_label_uncapped():
     assert len(answer.executor_version) == EXECUTOR_VERSION_MAX_CHARS
 
 
-def test_pipeline_runs_local_verify_after_tenant_enforcement_and_before_both_consumers(monkeypatch):
+def test_pipeline_runs_liumd_before_both_consumers(monkeypatch):
     monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "enforce")
     names = [type(c).__name__ for c in PipelineFactory.build_checks()]
     assert names.index("TenantEnforcementCheck") < names.index("LiumdVerifyCheck")
@@ -338,7 +337,7 @@ def test_pipeline_runs_local_verify_after_tenant_enforcement_and_before_both_con
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("retry_download", "used", "transport"),
-    [(760.0, "retry", "ssh"), (30.0, "first", "local_verify")],
+    [(760.0, "retry", "ssh"), (30.0, "first", "liumd")],
 )
 async def test_transport_names_the_sample_the_cold_retry_kept(
     monkeypatch, retry_download, used, transport
@@ -369,7 +368,7 @@ async def test_transport_names_the_sample_the_cold_retry_kept(
         state=build_state(
             specs=SPECS,
             rented_data=RentedExecutorsResponse(executors={}, banned_guids=[], network_ema={}),
-            local_verify=LocalVerifyOutcome(verifyx=local_answer),
+            liumd_verifyx=local_answer,
         ),
     )
 

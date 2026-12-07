@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 from helpers import build_context_config, build_services, build_state, make_context
 from services.liumd_exec_client import LiumdRefusal
-from services.local_verify_client import LocalVerifyAnswer, LocalVerifyUnavailable
+from services.executor_api_client import LiumdAnswer, LiumdUnavailable
 from services.nvidia_devices import KernelGpuView
 from services.task import liumd_facts
 from services.task.checks import gpu_identity, machine_spec_scrape
@@ -126,7 +126,7 @@ LIUMD_SPECS = {
 
 
 def _answer(specs):
-    return LocalVerifyAnswer(
+    return LiumdAnswer(
         nonce="nonce",
         executor_uuid="executor-123",
         executor_version="liumd/0.1.0",
@@ -257,7 +257,7 @@ async def test_a_provider_reported_host_power_limit_is_dropped(monkeypatch):
     ("outcome", "reason"),
     [
         (None, "no_early_read"),
-        (LocalVerifyUnavailable("not_supported", "exit 127: no liumd on this host"), "not_supported"),
+        (LiumdUnavailable("not_supported", "exit 127: no liumd on this host"), "not_supported"),
         (_answer({}), "malformed"),
         (_answer({"cpu": {}}), "malformed"),
     ],
@@ -281,7 +281,7 @@ async def test_an_unusable_liumd_document_fails_the_scrape(monkeypatch, outcome,
 @pytest.mark.asyncio
 async def test_a_failed_liumd_read_fails_the_scrape(monkeypatch):
     _liumd_on(monkeypatch)
-    _start_reading(monkeypatch, LocalVerifyUnavailable("binary_refresh_failed", "curl exit None"))
+    _start_reading(monkeypatch, LiumdUnavailable("binary_refresh_failed", "curl exit None"))
     runner = DummySSHCommandRunner(result=make_command_result(success=False))
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
@@ -554,7 +554,7 @@ async def test_enforce_fails_when_the_binary_sends_no_identity_block(monkeypatch
 async def test_a_missing_liumd_scrape_fails_in_every_mode(monkeypatch, mode):
     _liumd_on(monkeypatch)
     monkeypatch.setattr(machine_spec_scrape.settings, "VALIDATOR_LIUMD_EVIDENCE_MODE", mode)
-    _start_reading(monkeypatch, LocalVerifyUnavailable("not_supported", "exit 127: no liumd"))
+    _start_reading(monkeypatch, LiumdUnavailable("not_supported", "exit 127: no liumd"))
     runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))

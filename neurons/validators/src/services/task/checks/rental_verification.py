@@ -293,7 +293,7 @@ class RentalVerificationCheck:
                 )
 
             # the backend found the node rented: a customer rental the cycle's snapshot did not see stops as rented,
-            # before any further executor work (LocalVerify, VerifyX) loads the renter's pod
+            # before any further executor work (the liumd check, VerifyX) loads the renter's pod
             if response.success and response.reason_code in _RENTED_REASON_CODES:
                 return await self._backend_found_a_rental(ctx, response)
             # Check if verification was successful

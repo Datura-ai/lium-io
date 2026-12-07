@@ -1661,7 +1661,7 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
     from services import docker_service
 
     events = []
-    monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, capable))
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", _executor(events, capable))
     monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
     call = docker_service.require_rental_egress_rules(_reads(events, answer), SimpleNamespace(), None, "miner-hk")
@@ -1691,11 +1691,11 @@ async def test_a_pre_start_read_back_judges_its_own_bridge_never_another_creates
 async def test_a_capable_executor_whose_version_is_briefly_unreadable_still_has_its_rules_read(monkeypatch):
     # stand check: a /version that cannot be read at the moment never skips the read-back of an executor last seen
     # applying the rules; a readable answer without the capability (a downgrade) puts it back on the older path
-    from services import docker_service, local_verify_client
-    from services.local_verify_client import Advertised
+    from services import docker_service, executor_api_client
+    from services.executor_api_client import Advertised
     from services.rental_docker_sdk import ContainerCreateRefused
 
-    monkeypatch.setattr(local_verify_client, "_APPLIES_RENTAL_EGRESS", set())
+    monkeypatch.setattr(executor_api_client, "_APPLIES_RENTAL_EGRESS", set())
     monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
     executor = SimpleNamespace(uuid="e1", address="203.0.113.7", port=8080)
@@ -1710,7 +1710,7 @@ async def test_a_capable_executor_whose_version_is_briefly_unreadable_still_has_
         async def advertised(self, executor_info):
             return next(answers)
 
-    monkeypatch.setattr(docker_service, "LocalVerifyClient", Client)
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", Client)
 
     async def create():
         await docker_service.require_rental_egress_rules(_reads(events, False), executor, None, "miner-hk")

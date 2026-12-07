@@ -371,11 +371,11 @@ class VerifyXCheck:
         # The liumd transport already ran this challenge through `liumd run` and judged it with
         # the SSH path's own functions. Only a PASSING result is consumed; anything else (and the
         # cold-sample retry below) runs over SSH exactly as before.
-        local = getattr(ctx.state, "local_verify", None)
+        local = ctx.state.liumd_verifyx
         transport = "ssh"
-        if local is not None and local.verifyx is not None:
-            result = local.verifyx
-            transport = "local_verify"
+        if local is not None:
+            result = local
+            transport = "liumd"
         else:
             budget = task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS
             if budget < MIN_COLD_RETRY_SECONDS:

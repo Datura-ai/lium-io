@@ -234,11 +234,11 @@ class CapabilityCheck:
         # the SSH path's own functions. Only a PASSING result is consumed; anything else runs over
         # SSH exactly as before.
         allcards_deferred = False
-        local = getattr(ctx.state, "local_verify", None)
+        local = ctx.state.liumd_matmul
         transport = "ssh"
-        if local is not None and local.matmul is not None:
-            result = local.matmul
-            transport = "local_verify"
+        if local is not None:
+            result = local
+            transport = "liumd"
         else:
             # A standing rental-probe failure: the all-cards run (up to minutes on a large node) would leave the
             # probe, the only check that clears it, too little cycle time to ever run (review). The single-card

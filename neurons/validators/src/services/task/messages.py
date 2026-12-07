@@ -3492,7 +3492,7 @@ class CachedTemplateMessages:
     )
 
 
-class LocalVerifyMessages:
+class LiumdVerifyMessages:
     """liumd phase 1: one signed `POST /verify` in place of the SSH-driven matmul and VerifyX."""
 
     SKIPPED = MessageTemplate(
