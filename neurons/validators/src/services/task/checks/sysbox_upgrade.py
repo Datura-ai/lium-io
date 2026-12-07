@@ -29,10 +29,11 @@ _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 _PINNED = re.compile(r'^SYSBOX_VERSION="(\d+\.\d+\.\d+)"$', re.M)
 
 
-# "all" does not reach every host at once: each host has one two-hour slot in every 48 hours, by its id, so a
-# fault on some kind of host shows on a handful of them while SYSBOX_UPGRADE can still be set to off
-SLOT_SECONDS = 2 * 3600
-SLOTS = 24
+# "all" does not reach every host at once: each host has one six-hour slot in every 48 hours, by its id, so a
+# fault on some kind of host shows on an eighth of them while SYSBOX_UPGRADE can still be set to off. Six hours:
+# the cycle that reads the Sysbox version and reaches this check comes to an idle host up to 3.5 hours apart
+SLOT_SECONDS = 6 * 3600
+SLOTS = 8
 
 
 def in_slot(executor_uuid: str) -> bool:

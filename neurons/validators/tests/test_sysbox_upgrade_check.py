@@ -97,7 +97,7 @@ async def test_a_host_that_tried_today_is_not_reported_as_started(context_factor
 
 def test_every_host_has_exactly_one_slot_in_48_hours(monkeypatch):
     hours = []
-    for hour in range(0, 48, 2):
+    for hour in range(0, 48, 6):
         monkeypatch.setattr(sysbox_upgrade.time, "time", lambda hour=hour: 1_800_000_000 + hour * 3600)
         hours.append(sysbox_upgrade.in_slot("executor-123"))
 
