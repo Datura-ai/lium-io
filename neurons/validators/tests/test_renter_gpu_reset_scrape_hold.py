@@ -29,7 +29,7 @@ from services.executor_rollout import (
     session_kept_hotkeys,
 )
 from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetReport, renter_gpu_reset_recent
-from services.node_host import NODE_SSH_CONNECT_TIMEOUT_SECONDS
+from services.docker_service import POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS
 from services.redis_service import (
     GPU_RESET_PENDING_KIND,
     LAST_SCORED_RESULT_TTL_SECONDS,
@@ -883,7 +883,7 @@ async def test_the_reset_session_connect_is_bounded():
 
     await _run_reset(_redis_service(), new=connect)
 
-    assert connect.call_args.kwargs["connect_timeout"] == NODE_SSH_CONNECT_TIMEOUT_SECONDS
+    assert connect.call_args.kwargs["connect_timeout"] == POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS
 
 
 @pytest.mark.asyncio

@@ -116,11 +116,6 @@ def _log_dialed(infos: list, sockaddr: tuple) -> None:
 NODE_DNS_MAX_WORKERS = 32
 NODE_DNS_PER_MINER = 4
 NODE_DNS_TIMEOUT_SECONDS = 15.0
-# a pod GPU operation's SSH session: the dial (lookup included) and then the handshake and login each end within this;
-# asyncssh's own login limit. Passed by that path only: other callers keep their own connect behaviour
-NODE_SSH_CONNECT_TIMEOUT_SECONDS = 120.0
-# a node that stops reading leaves the close waiting on TCP retransmits (~15 min): past this the session is dropped
-NODE_SSH_CLOSE_TIMEOUT_SECONDS = 10.0
 NODE_DNS_EXECUTOR = ThreadPoolExecutor(max_workers=NODE_DNS_MAX_WORKERS, thread_name_prefix="node-dns")
 _NODE_OWNER: contextvars.ContextVar[str | None] = contextvars.ContextVar("node_owner", default=None)
 _dns_slot_lock = threading.Lock()
@@ -466,13 +461,11 @@ def node_session(connector_kwargs: dict | None = None, **kwargs) -> aiohttp.Clie
 class node_ssh_connect:
     """``asyncssh.connect`` to a node's address, dialled only at an address checked to be public (``public_host_sock``;
     known_hosts is still matched against ``host``). Used like ``asyncssh.connect``: awaited for a connection, or as
-    ``async with node_ssh_connect(...) as conn``. The ``async with`` form's close is bounded by
-    NODE_SSH_CLOSE_TIMEOUT_SECONDS."""
+    ``async with node_ssh_connect(...) as conn``."""
 
     def __init__(self, host: str, port: int = 22, **kwargs) -> None:
         self._host, self._port, self._kwargs = host, port, kwargs
         self._connect = None
-        self._conn = None
 
     async def _open(self):
         pinned = await public_host_sock(self._host, self._port, self._kwargs.get("connect_timeout"))
@@ -486,12 +479,7 @@ class node_ssh_connect:
 
     async def __aenter__(self) -> asyncssh.SSHClientConnection:
         self._connect = await self._open()
-        self._conn = await self._connect.__aenter__()
-        return self._conn
+        return await self._connect.__aenter__()
 
     async def __aexit__(self, *exc_info):
-        try:  # asyncssh's own exit: close, then wait until the node has closed too
-            return await asyncio.wait_for(self._connect.__aexit__(*exc_info), NODE_SSH_CLOSE_TIMEOUT_SECONDS)
-        except TimeoutError:
-            self._conn.abort()
-            return False
+        return await self._connect.__aexit__(*exc_info)
