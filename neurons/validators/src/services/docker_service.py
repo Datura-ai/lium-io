@@ -6524,6 +6524,7 @@ class DockerService:
             unlisted_pods = [name for name in stale_containers if name != pod_name and name.startswith(POD_CONTAINER_PREFIX)]
             if unlisted_pods:
                 closed = await self._pods_with_closed_rental(unlisted_pods, default_extra)
+                closed -= await self._pods_the_backend_retains(closed, default_extra)
                 stale_containers = [name for name in stale_containers if name not in unlisted_pods or name in closed]
             container_names = " ".join(shlex.quote(name) for name in stale_containers)
             if not container_names:
@@ -6620,6 +6621,35 @@ class DockerService:
         if kept:
             logger.info(_m("Keeping unlisted pods whose rental is not confirmed closed", extra=get_extra_info({**default_extra, "container_names": kept})))
         return {name for name, is_closed in zip(names, answers) if is_closed}
+
+    async def _pods_the_backend_retains(self, names: set[str], default_extra: dict) -> set[str]:
+        """The `pod_<uuid>` names in ``names`` the stale sweep must keep although their rental closed: the old
+        container of a pod moved off this node, which the backend keeps here until its removal time and lists in
+        the fleet snapshot's retained_container_names (the reapers keep the same list). A snapshot that cannot be
+        read in time keeps all of them: a removal cannot be undone."""
+        pods = set()
+        for name in names:
+            try:
+                UUID(unparked_name(name).removeprefix(POD_CONTAINER_PREFIX))
+            except ValueError:
+                continue
+            pods.add(name)
+        if not pods:
+            return set()
+        snapshot = None
+        try:
+            async with asyncio.timeout(_POD_RENTAL_ACTIVE_TIMEOUT_SECONDS):
+                snapshot = await self.backend_client.get_rented_executors_now()
+        except Exception as exc:
+            logger.warning(_m("Retained pod list could not be read", extra=get_extra_info({**default_extra, "error_type": exc.__class__.__name__})))
+        if snapshot is None:
+            kept = pods
+        else:
+            retained = set(snapshot.retained_container_names)
+            kept = {name for name in pods if name in retained or unparked_name(name) in retained}
+        if kept:
+            logger.info(_m("Keeping unlisted pods the backend retains on this node", extra=get_extra_info({**default_extra, "container_names": sorted(kept)})))
+        return kept
 
     @staticmethod
     async def _remove_volumes(ssh_client: asyncssh.SSHClientConnection, volume_names: list[str]) -> None:
