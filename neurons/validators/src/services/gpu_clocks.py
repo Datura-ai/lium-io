@@ -524,7 +524,7 @@ async def reset_leftover_clock_locks(
     which GPUs have a record, every failed reset counts. A GPU whose record names `keep_pod_id` (the pod's own edit or reboot) keeps its lock and
     record (review). `expected` (uuid -> the record read before the GPU lock) resets only a GPU whose record is
     still that one: a new renter's lock taken meanwhile is left alone (review F-83). A GPU with no record whose reset gave no
-    answer is logged per GPU, not counted, for now (review 6076421144: staged until a week of 8-GPU creates is read)."""
+    answer is logged per GPU; it refuses a create, and the validation check (`purpose="check"`) does not count it."""
     if not gpu_uuids:
         host = await _run(runner, HOST_GPUS_COMMAND)
         gpu_uuids = [gpu.uuid for gpu in parse_host_gpus(host.stdout or "")]
@@ -567,12 +567,18 @@ async def _reset_leftovers(
     except Exception:
         pass  # the GPUs are reset; a record left over costs the next create one more -rgc (review)
     # fail closed on a recorded GPU and on any answered failure; a completed exit 3/4 on an unrecorded GPU (no clock
-    # control from here) is not counted. An unrecorded GPU with no answer has no sign we lowered its clocks: logged only
-    # shortcut: staged rollout (review 6076421144), flip to counted after a week of reset_outcome lines from 8-GPU creates
+    # control from here) is not counted. An unrecorded GPU with no answer fails a create too: in the week of 8-GPU
+    # creates read (30 Nov-7 Dec), 12 of about 3,500 had one. The validation check still only logs it.
     refused = [
         uuid for uuid in gpu_uuids
         if failures[uuid] is not None
-        and (uuid in recorded or (failures[uuid] not in _NO_CLOCK_CONTROL and not _no_answer(failures[uuid])))
+        and (
+            uuid in recorded
+            or (
+                failures[uuid] not in _NO_CLOCK_CONTROL
+                and (purpose != "check" or not _no_answer(failures[uuid]))
+            )
+        )
     ]
     for uuid in (u for u in gpu_uuids if u not in recorded and _no_answer(failures[u])):
         logger.warning(
