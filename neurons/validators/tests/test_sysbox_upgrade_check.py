@@ -77,3 +77,10 @@ async def test_a_refused_start_is_reported_and_keeps_the_score(context_factory, 
     result = await _run(context_factory, monkeypatch, _ssh("upgrade_failed launch\n"))
 
     assert (result.passed, result.event.reason_code, result.updates) == (True, Msg.LAUNCH_FAILED.reason, {})
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_tried_today_is_not_reported_as_started(context_factory, monkeypatch):
+    result = await _run(context_factory, monkeypatch, _ssh("upgrade_skipped attempted_today\n"))
+
+    assert (result.passed, result.event.reason_code) == (True, Msg.OUTDATED.reason)

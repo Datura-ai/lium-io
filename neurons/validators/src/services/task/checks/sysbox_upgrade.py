@@ -11,12 +11,16 @@ from .sysbox_layer_reset import host_may_be_rented, run_setup_option, setup_scri
 
 UNIT = "lium-sysbox-upgrade"
 HOST_SCRIPT = "/var/lib/lium/sysbox-upgrade.sh"
+ATTEMPT_FILE = "/var/lib/lium/sysbox-upgrade.attempt"
 # a host unit, not a child of this session: the upgrade stops the executor container this session runs through.
 # mv, not a write in place: a unit still running reads the old file. systemd-run refuses a unit name still in use.
+# The script records its attempt in ATTEMPT_FILE and allows one a day; asking here keeps a host that cannot upgrade
+# from being handed the script every cycle.
 LAUNCH_COMMAND = (
     "if command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sh -c '"
+    f'if [ -n "$(find {ATTEMPT_FILE} -mmin -1440 2>/dev/null)" ]; then echo upgrade_skipped attempted_today; else '
     f"mkdir -p /var/lib/lium && cat > {HOST_SCRIPT}.new && mv {HOST_SCRIPT}.new {HOST_SCRIPT} && "
-    f"systemd-run --quiet --collect --unit={UNIT} bash {HOST_SCRIPT} --upgrade-sysbox && echo upgrade_launched"
+    f"systemd-run --quiet --collect --unit={UNIT} bash {HOST_SCRIPT} --upgrade-sysbox && echo upgrade_launched; fi"
     "' 2>/dev/null || echo upgrade_failed launch; else echo upgrade_skipped no_nsenter; fi"
 )
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
@@ -49,5 +53,8 @@ class SysboxUpgradeCheck:
         if not wanted or host_may_be_rented(ctx):
             return CheckResult(passed=True, event=render_message(Msg.OUTDATED, ctx=ctx, check_id=self.check_id, what=what))
         what["launch"] = await run_setup_option(ctx.ssh, shipped[0], LAUNCH_COMMAND)
-        template = Msg.LAUNCHED if what["launch"] == "upgrade_launched" else Msg.LAUNCH_FAILED
+        if what["launch"] == "upgrade_launched":
+            template = Msg.LAUNCHED
+        else:
+            template = Msg.OUTDATED if what["launch"].startswith("upgrade_skipped ") else Msg.LAUNCH_FAILED
         return CheckResult(passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))

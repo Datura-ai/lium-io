@@ -17,7 +17,7 @@ def _gate(tmp_path, installed: str, validator_containers: str = "", attempt: str
         marker.parent.mkdir()
         marker.write_text(attempt)
     script = (
-        f'SYSBOX_VERSION=0.7.2\nUPGRADE_ATTEMPT_FILE="{marker}"\n'
+        f'SYSBOX_VERSION=0.7.2\nUPGRADE_ATTEMPT_FILE="{marker}"\nhost_path() {{ echo "{tmp_path}$1"; }}\n'
         f'sysbox_runc_version() {{ echo "{installed}"; }}\n'
         f'docker() {{ printf "%s" "{validator_containers}"; }}\nsleep() {{ :; }}\n'
         + _function("version3_ge")
@@ -64,9 +64,32 @@ def test_an_unattended_run_starts_the_executor_and_the_default_job_again_on_exit
     script = (
         f'docker() {{ echo "$*" >> "{log}"; }}\n'
         'DOWNLOADED_DEB="" VLOOPBACK_TEST_NAME="" UNATTENDED_UPGRADE=true EXECUTOR_STOPPED_DIR=/opt/executor\n'
+        'DAEMON_JSON_BACKUP=""\n'
         "filler_list='filler_a '\n" + _function("cleanup") + "trap cleanup EXIT\nexit 1\n"
     )
 
     subprocess.run(["bash", "-c", script])
 
     assert log.read_text().splitlines() == ["start filler_a", "compose -f /opt/executor/docker-compose.yml up -d"]
+
+
+def test_a_docker_that_did_not_come_back_gets_its_old_configuration_before_the_executor_starts(tmp_path):
+    log = tmp_path / "calls.log"
+    (tmp_path / "etc/docker").mkdir(parents=True)
+    (tmp_path / "etc/docker/daemon.json").write_text("written by this run")
+    (tmp_path / "backup.json").write_text("the one docker ran with")
+    script = (
+        f'host_path() {{ echo "{tmp_path}$1"; }}\n'
+        f'docker() {{ if [ "$1" = ps ]; then [ -f "{tmp_path}/restarted" ]; else echo "docker $*" >> "{log}"; fi; }}\n'
+        f'systemctl() {{ touch "{tmp_path}/restarted"; echo "systemctl $*" >> "{log}"; }}\n'
+        'DOWNLOADED_DEB="" VLOOPBACK_TEST_NAME="" UNATTENDED_UPGRADE=true EXECUTOR_STOPPED_DIR=/opt/executor\n'
+        f'DAEMON_JSON_BACKUP="{tmp_path}/backup.json"\n' + _function("cleanup") + "trap cleanup EXIT\nexit 1\n"
+    )
+
+    subprocess.run(["bash", "-c", script])
+
+    assert (tmp_path / "etc/docker/daemon.json").read_text() == "the one docker ran with"
+    assert log.read_text().splitlines() == [
+        "systemctl restart docker",
+        "docker compose -f /opt/executor/docker-compose.yml up -d",
+    ]

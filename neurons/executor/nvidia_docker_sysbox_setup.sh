@@ -55,6 +55,7 @@ VLOOPBACK_TEST_NAME=""
 # --upgrade-sysbox: nobody is at the keyboard, so every exit starts again what this run stopped
 UNATTENDED_UPGRADE=false
 EXECUTOR_STOPPED_DIR=""
+DAEMON_JSON_BACKUP=""
 UPGRADE_ATTEMPT_FILE="/var/lib/lium/sysbox-upgrade.attempt"
 
 G='\033[0;32m' Y='\033[1;33m' R='\033[0;31m' B='\033[1;34m' N='\033[0m'
@@ -69,6 +70,16 @@ cleanup() {
     if [ -n "$DOWNLOADED_DEB" ]; then rm -f "$DOWNLOADED_DEB"; fi
     if [ -n "$VLOOPBACK_TEST_NAME" ]; then vloopback_remove_test_objects >/dev/null 2>&1 || true; fi
     if [ "$UNATTENDED_UPGRADE" = true ]; then
+        if [ -n "$DAEMON_JSON_BACKUP" ] && ! docker ps >/dev/null 2>&1; then
+            # Docker did not come back with the configuration this run wrote: the one it ran with goes back
+            if [ -s "$DAEMON_JSON_BACKUP" ]; then
+                cp "$DAEMON_JSON_BACKUP" "$(host_path /etc/docker/daemon.json)"
+            else
+                rm -f "$(host_path /etc/docker/daemon.json)"
+            fi
+            systemctl restart docker >/dev/null 2>&1 || true
+            for _ in $(seq 1 30); do docker ps >/dev/null 2>&1 && break; sleep 1; done
+        fi
         # shellcheck disable=SC2086  # one name per word
         if [ -n "${filler_list:-}" ]; then docker start $filler_list >/dev/null 2>&1 || true; fi
         if [ -n "$EXECUTOR_STOPPED_DIR" ]; then
@@ -222,6 +233,8 @@ unattended_upgrade_gate() {
     fi
     mkdir -p "$(dirname "$UPGRADE_ATTEMPT_FILE")"
     echo "$SYSBOX_VERSION $(date +%s)" > "$UPGRADE_ATTEMPT_FILE"
+    DAEMON_JSON_BACKUP="$(dirname "$UPGRADE_ATTEMPT_FILE")/daemon.json.before-upgrade"
+    cp "$(host_path /etc/docker/daemon.json)" "$DAEMON_JSON_BACKUP" 2>/dev/null || : > "$DAEMON_JSON_BACKUP"
 }
 
 abort_on_active_rentals() {
@@ -2251,6 +2264,14 @@ if [ "$has_executor" = true ]; then
         ok "Executor containers stopped (compose file not found — restart manually after setup)."
         EXECUTOR_COMPOSE_DIR=""  # Clear so we don't try to restart
     fi
+fi
+
+if [ "$UNATTENDED_UPGRADE" = true ]; then
+    # the executor is down, so no rental can start from here on; one that started since the check above, or a Docker
+    # that cannot say, ends the run before Docker is touched
+    late_pods=$(docker ps -a --filter "name=pod_" --format '{{.Names}}') \
+        || { fail "Docker did not list its containers. Nothing was changed."; exit 1; }
+    [ -z "$late_pods" ] || { fail "A rental started. Nothing was changed."; exit 1; }
 fi
 
 # every Default Job, also one already stopped (by hand or an earlier run): all are kept and started after setup
