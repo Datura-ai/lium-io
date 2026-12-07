@@ -133,8 +133,8 @@ class GpuFingerprintCheck:
                 what={"gpu_uuids": current_uuids, "previous": prev_uuids, "reanchored": True, **seen},
             )
             updates = {"gpu_reanchor": True}
-            # DAH-7595: the default job's missing-container re-check tells the backend the node moved; only when no card
-            # stayed, since a partial change may still be the same machine
+            # DAH-7595: set when no card of the anchored set is left (the node moved); a partial change may still be the
+            # same machine
             if set(anchor).isdisjoint(current):
                 updates["gpu_set_moved"] = {"previous": anchor, "current": current}
             return CheckResult(passed=True, event=event, updates=updates)

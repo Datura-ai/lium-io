@@ -128,10 +128,62 @@ async def test_get_filler_run_active_sends_the_gpu_set_move_and_the_check_start(
     mock_get.assert_awaited_once_with(
         "GET",
         "/internal/filler-runs/run-1/active"
-        "?container_missing=true&gpu_set_moved=true&check_started_at=2026-12-07T12%3A00%3A00%2B00%3A00",
+        "?container_missing=true&gpu_set_moved=true&check_started_at=2026-12-07T12:00:00%2B00:00",
         FillerRunActiveResponse,
         timeout=10,
     )
+
+
+@pytest.mark.asyncio
+async def test_a_check_start_without_the_move_flag_is_not_sent(client):
+    with patch.object(client, "_signed_request", AsyncMock(return_value=None)) as mock_get:
+        await client.get_filler_run_active(
+            "run-1", container_missing=True, check_started_at=datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+        )
+
+    mock_get.assert_awaited_once_with(
+        "GET", "/internal/filler-runs/run-1/active?container_missing=true", FillerRunActiveResponse, timeout=10
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_re_check_reaches_the_server_with_the_query_it_signed(reset_session):
+    # aiohttp normalises the query before sending, so the signature has to cover the target as it arrives
+    from aiohttp import web
+
+    keypair = bittensor.Keypair.create_from_uri("//recheck")
+    received = {}
+
+    async def handler(request: web.Request) -> web.Response:
+        received["target"] = request.raw_path
+        received["headers"] = dict(request.headers)
+        return web.json_response({"active": True})
+
+    app = web.Application()
+    app.router.add_get("/api/internal/filler-runs/run-1/active", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    try:
+        client = BackendClient(base_url=f"http://127.0.0.1:{port}/api", keypair=keypair)
+        await client.get_filler_run_active(
+            "run-1",
+            container_missing=True,
+            gpu_set_moved=True,
+            check_started_at=datetime(2026, 12, 7, 12, 0, 5, 123456, tzinfo=UTC),
+        )
+    finally:
+        await BackendClient.close_session()
+        await runner.cleanup()
+
+    target = received["target"].removeprefix("/api")
+    assert "check_started_at=" in target
+    headers = received["headers"]
+    message = BackendClient.signed_request_message("GET", target, b"", headers["timestamp"])
+    assert keypair.verify(message, bytes.fromhex(headers["signature"].removeprefix("0x")))
 
 
 @pytest.mark.asyncio

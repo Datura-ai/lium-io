@@ -332,8 +332,8 @@ async def test_rest_request_job_validates_paused_unrented_executors(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_each_check_gets_the_time_the_miner_answered_with_the_address_it_checks(monkeypatch):
-    """The backend weighs a moved node's missing default job against its latest address edit by this time, so it is the
-    miner's answer (the address every check connects to), never later than the check itself."""
+    """The value is the time of the miner's answer (the address every check connects to), never later than the check
+    itself."""
     service = _miner_service()
     task_started: list[tuple[datetime, datetime]] = []
 
