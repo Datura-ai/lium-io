@@ -834,6 +834,45 @@ async def test_enforced_pressure_republishes_the_last_verified_ports_without_a_c
     assert state.specs["disk_pressure"]["pressure"] is True and state.specs["disk_pressure"]["syncfs_timed_out"] is True
 
 
+class HungStartConnectivityService(DummyConnectivityService):
+    """DAH-7833: no batch test container started; only the DinD probe's port answered."""
+
+    def __init__(self):
+        super().__init__(success=True, sysbox_runtime=True, verified_port_count=1)
+
+    async def verify_ports(self, *args, **kwargs) -> PortVerificationResult:
+        return dataclasses.replace(await super().verify_ports(*args, **kwargs), batch_start_hung=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state_builder, deferred", [(_rented_state, True), (build_state, False)], ids=["rented", "idle"])
+async def test_a_hung_batch_start_republishes_the_last_verified_ports_instead_of_its_one_port(
+    context_factory, monkeypatch, state_builder, deferred
+):
+    monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
+    redis_service = DummyRedis()
+    ctx, _ = _gate_ctx(
+        context_factory,
+        redis_service=redis_service,
+        state=state_builder(),
+        reading=QUICK,
+        connectivity=HungStartConnectivityService(),
+    )
+    _remember(redis_service, ctx)
+
+    result = await PortConnectivityCheck().run(ctx)
+
+    state = result.updates["state"]
+    if deferred:
+        assert result.event.reason_code == Msg.VERIFY_DEFERRED.reason
+        assert state.specs["verified_ports"] == [40020, 40021, 40022]
+        assert redis_service.verified_ports[("miner-hotkey", "executor-123")]["pairs"] == MEMORY_PAIRS
+        assert redis_service.deferrals[("miner-hotkey", "executor-123", False)] == 1
+    else:
+        # an idle node's writer would be the miner's: the reading stands, as before
+        assert state.specs["verified_ports"] == [8000]
+
+
 @pytest.mark.asyncio
 async def test_a_deferred_cycle_drops_a_grace_marker_from_the_providers_specs(context_factory, monkeypatch):
     monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
