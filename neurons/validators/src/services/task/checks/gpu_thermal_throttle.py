@@ -49,8 +49,9 @@ same for every cause: a busy card under half its clock gives the renter a fracti
 
 DAH-7770: a hardware power brake (0x80) keeps the reported clock at max, so the low-clock rule never sees it. A busy
 card with the brake bit is a finding on its own (a warning), and collapses as above once a busy reading in a later
-cycle sees the same GPU braked again with no busy unbraked reading between (``gpu_power_brake_seen``). A held card
-clears only on a busy reading without the brake too.
+cycle sees the same GPU braked again with no busy unbraked reading between (``gpu_power_brake_seen``). Only a brake
+reported together with HW_SLOWDOWN (0x88, 0x8c) is confirmed so; a bare 0x80 stays a warning until its prod count is
+known. A held card clears only on a busy reading without the brake too.
 
 A GPU whose clocks a renter locked (DAH-4663, a ``gpu_clock_lock:<uuid>`` record in Redis) is spared only the
 low-clock finding: the lock holds its clock down on purpose, but a thermal or hardware slowdown is still judged.
@@ -235,6 +236,9 @@ def judge_gpu(detail: dict[str, Any]) -> dict[str, Any] | None:
         + (["clock_below_half_of_max"] if low_clock else []),
         "causes": causes,
         "power_brake": power_brake,
+        # Only the brake reported with HW_SLOWDOWN (0x88, 0x8c) is confirmed into a hold: it is the only class the
+        # prod log replay covers (review 6223273500). A bare 0x80 is never logged on main, so it only warns for now.
+        "brake_confirmable": power_brake and bool(reasons & CLOCKS_EVENT_REASON_HW_SLOWDOWN),
         # Hard evidence of a heat fault: half the clock gone AND the driver says why. A brake at full clock
         # collapses only once confirmed (GpuThermalThrottleCheck._confirm_brakes).
         "collapsed": bool(thermal_reasons)
@@ -310,7 +314,7 @@ class GpuThermalThrottleCheck:
                 for finding in throttled
                 if finding["uuid"] not in locked or finding["reasons"] != ["clock_below_half_of_max"]
             ]
-        confirmed = await self._confirm_brakes(ctx, [finding for finding in throttled if finding["power_brake"]])
+        confirmed = await self._confirm_brakes(ctx, [finding for finding in throttled if finding["brake_confirmable"]])
         for finding in throttled:
             if finding["uuid"] in confirmed:
                 finding["collapsed"] = True
@@ -331,7 +335,7 @@ class GpuThermalThrottleCheck:
             probe_findings = [finding for finding in map(judge_gpu, readings) if finding is not None]
             for finding in probe_findings:
                 # a held card still braking under the validator's load: the hold already confirms it
-                if finding["power_brake"] and finding["uuid"] in held:
+                if finding["brake_confirmable"] and finding["uuid"] in held:
                     finding["collapsed"] = True
             collapsed = [finding for finding in probe_findings if finding["collapsed"]]
             throttled = throttled + probe_findings
