@@ -122,7 +122,7 @@ from services.container_cleanup import (
     image_repository,
 )
 from services.cvm_quote_broker import ensure_quote_broker, quote_socket_pod_mount
-from services.node_host import node_owner, node_ssh_connect
+from services.node_host import NODE_SSH_CONNECT_TIMEOUT_SECONDS, node_owner, node_ssh_connect
 from services.default_docker_image_digest_service import fetch_docker_hub_digest
 from services.gpu_power_limit import (
     NVIDIA_SMI_TIMEOUT_SECONDS,
@@ -17052,6 +17052,7 @@ class DockerService:
                 username=executor_info.ssh_username,
                 client_keys=[pkey],
                 known_hosts=known_hosts_policy,
+                connect_timeout=NODE_SSH_CONNECT_TIMEOUT_SECONDS,
             ) as ssh_client:
                 report = await operate(
                     SSHCommandRunner(ssh_client, max_retries=0), private_key, known_hosts_policy, default_extra

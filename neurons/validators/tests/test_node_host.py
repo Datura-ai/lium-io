@@ -813,10 +813,10 @@ def _fake_ssh(monkeypatch, conn=None):
 
 
 @pytest.mark.asyncio
-async def test_a_node_ssh_session_is_bounded_from_dial_to_login_unless_the_caller_sets_its_own(monkeypatch):
+async def test_a_node_ssh_session_gets_only_the_connect_limit_its_caller_passes(monkeypatch):
     seen = _fake_ssh(monkeypatch, _SilentNodeConnection())
     await node_ssh_connect("gpu-node1.example.net")
-    assert seen["connect_timeout"] == seen["dial_timeout"] == node_host.NODE_SSH_CONNECT_TIMEOUT_SECONDS
+    assert "connect_timeout" not in seen and seen["dial_timeout"] is None
 
     await node_ssh_connect("gpu-node1.example.net", connect_timeout=5)
     assert seen["connect_timeout"] == seen["dial_timeout"] == 5

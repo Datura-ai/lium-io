@@ -29,6 +29,7 @@ from services.executor_rollout import (
     session_kept_hotkeys,
 )
 from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetReport, renter_gpu_reset_recent
+from services.node_host import NODE_SSH_CONNECT_TIMEOUT_SECONDS
 from services.redis_service import (
     GPU_RESET_PENDING_KIND,
     LAST_SCORED_RESULT_TTL_SECONDS,
@@ -874,6 +875,15 @@ async def test_a_reset_whose_session_failed_does_not_say_the_pod_was_not_stopped
     result = await _run_reset(_redis_service(), side_effect=OSError("dropped"))
 
     assert result.error_code == GpuResetErrorCode.ExecutorUnreachable and result.pod_stopped is None
+
+
+@pytest.mark.asyncio
+async def test_the_reset_session_connect_is_bounded():
+    connect = MagicMock(side_effect=OSError("dropped"))
+
+    await _run_reset(_redis_service(), new=connect)
+
+    assert connect.call_args.kwargs["connect_timeout"] == NODE_SSH_CONNECT_TIMEOUT_SECONDS
 
 
 @pytest.mark.asyncio
