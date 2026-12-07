@@ -17,7 +17,7 @@ def _gate(tmp_path, installed: str, validator_containers: str = "", attempt: str
         marker.parent.mkdir()
         marker.write_text(attempt)
     script = (
-        f'SYSBOX_VERSION=0.7.2\nUPGRADE_ATTEMPT_FILE="{marker}"\nhost_path() {{ echo "{tmp_path}$1"; }}\n'
+        f'SYSBOX_VERSION=0.7.2\nUPGRADE_ATTEMPT_FILE="{marker}"\n'
         f'sysbox_runc_version() {{ echo "{installed}"; }}\n'
         f'docker() {{ printf "%s" "{validator_containers}"; }}\nsleep() {{ :; }}\n'
         + _function("version3_ge")

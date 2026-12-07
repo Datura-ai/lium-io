@@ -233,8 +233,6 @@ unattended_upgrade_gate() {
     fi
     mkdir -p "$(dirname "$UPGRADE_ATTEMPT_FILE")"
     echo "$SYSBOX_VERSION $(date +%s)" > "$UPGRADE_ATTEMPT_FILE"
-    DAEMON_JSON_BACKUP="$(dirname "$UPGRADE_ATTEMPT_FILE")/daemon.json.before-upgrade"
-    cp "$(host_path /etc/docker/daemon.json)" "$DAEMON_JSON_BACKUP" 2>/dev/null || : > "$DAEMON_JSON_BACKUP"
 }
 
 abort_on_active_rentals() {
@@ -2267,11 +2265,17 @@ if [ "$has_executor" = true ]; then
 fi
 
 if [ "$UNATTENDED_UPGRADE" = true ]; then
+    # the validator came in through the executor, so a listing without one was a failed listing: with the executor
+    # still up a rental could start under the Docker restart
+    [ -n "$EXECUTOR_STOPPED_DIR" ] || { fail "No running executor was listed. Nothing was changed."; exit 1; }
     # the executor is down, so no rental can start from here on; one that started since the check above, or a Docker
     # that cannot say, ends the run before Docker is touched
     late_pods=$(docker ps -a --filter "name=pod_" --format '{{.Names}}') \
         || { fail "Docker did not list its containers. Nothing was changed."; exit 1; }
     [ -z "$late_pods" ] || { fail "A rental started. Nothing was changed."; exit 1; }
+    # from here this run may change Docker's configuration: cleanup puts this copy back if Docker does not return
+    DAEMON_JSON_BACKUP="$(dirname "$UPGRADE_ATTEMPT_FILE")/daemon.json.before-upgrade"
+    cp "$(host_path /etc/docker/daemon.json)" "$DAEMON_JSON_BACKUP" 2>/dev/null || : > "$DAEMON_JSON_BACKUP"
 fi
 
 # every Default Job, also one already stopped (by hand or an earlier run): all are kept and started after setup
