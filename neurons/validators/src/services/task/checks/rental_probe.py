@@ -981,23 +981,20 @@ def _cycle_skipped_a_work_proof(ctx: Context) -> bool:
 
 
 def _seconds_beyond(ctx: Context, check) -> float:
-    """Task time left beyond what a deferred proof needs to finish before the task is cancelled, in its worst case:
-    VerifyX's capped remote run and its kill (a shorter budget can cut a run that would pass, which ends in NO_TASK_TIME
-    after the work was spent), or the all-cards run's (sized from the specs VerifyX left): two capped runs per wave of
-    cards and the kill between them, since a timed-out or slow run is retried, then the single-card matmul
-    CapabilityCheck runs after it, and its kill."""
+    """Task time left beyond what a deferred proof needs to finish before the task is cancelled: VerifyX's own minimum
+    (it ends on its own budget, with NO_TASK_TIME), or the all-cards run's worst case (sized from the specs VerifyX
+    left): two capped runs per wave of cards and the kill between them, since a timed-out or slow run is retried,
+    then the single-card matmul CapabilityCheck runs after it, and its kill."""
     from services.matrix_validation_service import (
         MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS,
         MATMUL_KILL_TIMEOUT_SECONDS,
         MATRIX_VERIFY_TIMEOUT_SECONDS,
     )
-    from services.verifyx_validation_service import VERIFYX_COMMAND_TIMEOUT_SECONDS, VERIFYX_KILL_TIMEOUT_SECONDS
 
-    from .verifyx import COLD_RETRY_MARGIN_SECONDS, VerifyXCheck  # these import this module
+    from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS, VerifyXCheck  # these import this module
 
     if isinstance(check, VerifyXCheck):
-        # the budget at which the service keeps the run uncut (verifyx_validation_service: `cut`)
-        needed = VERIFYX_COMMAND_TIMEOUT_SECONDS + VERIFYX_KILL_TIMEOUT_SECONDS
+        needed = MIN_COLD_RETRY_SECONDS
     else:
         cards = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 1
         waves = -(-cards // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
