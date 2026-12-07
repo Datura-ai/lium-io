@@ -2047,6 +2047,14 @@ class PortCountMessages:
         category="runtime",
         impact="No score this cycle; the listing stays as the last completed port check left it",
     )
+    # DAH-7833: the same withholding when the deferral was a batch start that launched no port test container
+    VERDICT_WITHHELD_NO_TEST_CONTAINER = MessageTemplate(
+        event="Port check deferred: Docker started no port test container; this cycle's verdict is withheld",
+        reason="PORT_VERDICT_WITHHELD_DEFERRED",
+        severity="info",
+        category="runtime",
+        impact="No score this cycle; the listing stays as the last completed port check left it",
+    )
     INSUFFICIENT_PORTS = MessageTemplate(
         event="Insufficient available ports",
         reason="INSUFFICIENT_PORTS",

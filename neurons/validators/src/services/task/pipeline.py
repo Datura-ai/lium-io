@@ -234,6 +234,9 @@ class ContextState:
     # DAH-5244: this cycle's verified ports and sysbox were republished from the last completed check's memory,
     # not measured; a consumer that keeps "last good ports" must not store them as fresh.
     port_check_deferred: bool = False
+    # DAH-7833: why it was deferred ("disk_pressure" or "no_test_container"), so the withheld verdict and the rental
+    # probe's skip name the same cause as the port check's own event
+    port_check_deferred_cause: str = "disk_pressure"
     # False once RentalNetworkCheck reads a lium-rentals network the create refuses; the rental probe then skips its create
     rental_network_usable: bool = True
     # VerifyXCheck skipped its run for a standing rental-probe failure; RentalProbeCheck then never passes the cycle

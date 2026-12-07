@@ -660,6 +660,7 @@ class PortConnectivityCheck:
             probed_port_count=len(pairs),
             verified_port_pairs=list(pairs),
             port_check_deferred=True,
+            port_check_deferred_cause=gate.defer_cause,
         )
         event = render_message(
             template,

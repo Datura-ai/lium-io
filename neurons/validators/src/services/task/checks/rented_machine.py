@@ -54,6 +54,7 @@ from .port_count import (
     port_floor_what,
     split_port_shortfall,
     split_ports_event,
+    verdict_withheld_template,
 )
 
 logger = logging.getLogger(__name__)
@@ -485,7 +486,7 @@ class TenantEnforcementCheck:
                             CheckResult(
                                 passed=False,
                                 event=render_message(
-                                    PortCountMessages.VERDICT_WITHHELD_PORT_CHECK_DEFERRED,
+                                    verdict_withheld_template(ctx.state),
                                     ctx=ctx,
                                     check_id=self.check_id,
                                     what={"stale_pod": stale_what},

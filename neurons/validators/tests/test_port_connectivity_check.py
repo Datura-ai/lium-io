@@ -1206,6 +1206,8 @@ async def test_a_deferred_cycle_withholds_an_idle_nodes_verdict_and_never_carrie
     assert connectivity.called_with is None
     reason = PortCountMessages.VERDICT_WITHHELD_PORT_CHECK_DEFERRED.reason
     assert not counted.passed and counted.event.reason_code == reason
+    # control for the hung-start case: a disk-pressure deferral keeps its own wording
+    assert counted.event.event == PortCountMessages.VERDICT_WITHHELD_PORT_CHECK_DEFERRED.event
     assert "listing_hidden" not in counted.event.model_dump_json()
     standing, withheld = withhold_renter_gpu_reset_verdicts(
         {"miner": [_failed("deferred-node", reason), _failed("other-node", "INSUFFICIENT_PORTS")]}
@@ -2203,3 +2205,48 @@ async def test_a_hung_batch_start_from_the_real_service_republishes_unless_dind_
         assert logged["port_check_deferred_cause"] == "no_test_container"
     else:
         assert result.event.reason_code != Msg.VERIFY_DEFERRED.reason
+
+
+@pytest.mark.asyncio
+async def test_a_hung_start_on_an_idle_node_withholds_and_skips_the_probe_for_its_own_cause(context_factory, monkeypatch):
+    # DAH-7833 review 6 (arhangel66, scenario 2): the withheld-verdict event and the rental probe's skip reason said
+    # disk pressure on a hung start with a normal disk reading; both now name the cause the port check deferred for
+    from neurons.validators.src.services.executor_connectivity.service import ExecutorConnectivityService
+    from neurons.validators.src.services.task.checks.port_count import PortCountCheck
+    from neurons.validators.src.services.task.checks.rental_probe import _skip_reason
+    from neurons.validators.src.services.task.messages import PortCountMessages
+
+    monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
+    orchestrator = MagicMock()
+    orchestrator.verify = AsyncMock(
+        return_value=PortVerificationResult(
+            selected_ports=(PortPair(8000, 8000),),
+            successful_ports=(PortPair(8000, 8000),),
+            failed_ports=(),
+            dind_port=PortPair(8000, 8000),
+            dind_ok=True,
+            sysbox_runtime=True,
+            status="ok",
+            batch_start_hung=True,
+        )
+    )
+    redis_service = DummyRedis()
+    ctx, _ = _gate_ctx(
+        context_factory,
+        redis_service=redis_service,
+        state=_filler_state(),
+        reading=QUICK,
+        connectivity=ExecutorConnectivityService(orchestrator=orchestrator),
+    )
+    _remember(redis_service, ctx, pairs=[(port, port) for port in range(40020, 40044)])
+    connected = await PortConnectivityCheck().run(ctx)
+    after = ctx.model_copy(update=connected.updates)
+    counted = await PortCountCheck().run(after)
+    skip, _ = await _skip_reason(after)
+
+    assert connected.updates["state"].port_check_deferred_cause == "no_test_container"
+    assert not counted.passed
+    assert counted.event.reason_code == PortCountMessages.VERDICT_WITHHELD_PORT_CHECK_DEFERRED.reason
+    assert counted.event.event == PortCountMessages.VERDICT_WITHHELD_NO_TEST_CONTAINER.event
+    assert "disk pressure" not in counted.event.event
+    assert skip == "port check deferred: Docker started no port test container"

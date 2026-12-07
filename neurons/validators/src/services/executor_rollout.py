@@ -593,7 +593,7 @@ def withhold_renter_gpu_reset_verdicts(
                 _m(
                     "Verdict withheld: the validator's Redis was unavailable"
                     if redis_fault
-                    else "Verdict withheld: the port check was deferred for disk pressure"
+                    else "Verdict withheld: the port check was deferred (its event names the cause)"
                     if port_check_deferred
                     else "Verdict withheld: the renter is resetting the node's GPUs, its power tier is unknown, or the task had no time left for a check",
                     extra={
