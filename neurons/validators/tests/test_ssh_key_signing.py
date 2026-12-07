@@ -452,3 +452,30 @@ async def test_a_hotkey_only_the_miner_reports_gets_no_signature(rest_miner_serv
         )
 
     assert [list(body["owner_hotkey_signatures"]) for body in submitted] == [["5PortalOld"], ["5PortalOld"]]
+
+
+@pytest.mark.asyncio
+async def test_removal_signature_is_over_the_removal_blob_only(rest_miner_service, validator_keypair):
+    """ticket-1463: the removal signature must not be one /upload_ssh_key accepts, or a captured removal re-adds the key."""
+    from datura.requests.validator_requests import ssh_pubkey_removal_blob, ssh_pubkey_signing_blob
+
+    sent = []
+
+    async def _make_rest_request(method, url, json_data, headers, timeout, log_extra, operation_name):
+        sent.append(json_data)
+        return 200, {"message_type": "SSHKeyRemoved"}
+
+    rest_miner_service._make_rest_request = _make_rest_request
+    removed = await rest_miner_service._remove_ssh_key_via_rest(
+        base_url="http://192.0.2.10:8091",
+        my_key=validator_keypair,
+        public_key=_SSH_KEY.encode(),
+        miner_hotkey="miner-a",
+        executor_id=None,
+        log_extra={},
+    )
+
+    signature = sent[0]["validator_signature"]
+    assert removed is True
+    assert validator_keypair.verify(ssh_pubkey_removal_blob(_SSH_KEY), signature)
+    assert not validator_keypair.verify(ssh_pubkey_signing_blob(_SSH_KEY), signature)

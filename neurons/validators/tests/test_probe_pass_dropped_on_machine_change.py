@@ -98,10 +98,11 @@ def test_a_card_the_node_cannot_run_the_proof_on_is_a_refusal(reasons, refused):
 
 
 class _Validation:
-    def __init__(self, card_refused: bool):
-        self.card_refused = card_refused
+    def __init__(self, card_refused: bool, reasons: list[str] | None = None):
+        self.reasons = reasons if reasons is not None else ["", "no_answer" if card_refused else ""]
 
     async def validate_gpu_model_and_process_job(self, *, ssh_client, executor_info, default_extra, machine_spec):
+        failed = [f"card {i}: {r}" for i, r in enumerate(self.reasons) if r]
         return ValidationResult(
             success=True,
             expected_uuid="test-uuid-123",
@@ -110,14 +111,11 @@ class _Validation:
             stderr="",
             error_message="",
             all_cards=AllCardsProbe(
-                passed=not self.card_refused,
-                failure_reason="card 1: no_answer" if self.card_refused else "",
+                passed=not failed,
+                failure_reason="; ".join(failed),
                 elapsed_seconds=1.0,
                 over_wall_clock=False,
-                per_card=[
-                    {"card_index": 0, "ok": True, "reason": ""},
-                    {"card_index": 1, "ok": not self.card_refused, "reason": "no_answer" if self.card_refused else ""},
-                ],
+                per_card=[{"card_index": i, "ok": not r, "reason": r} for i, r in enumerate(self.reasons)],
             ),
         )
 
@@ -131,6 +129,17 @@ async def test_an_unenforced_all_cards_refusal_drops_the_probe_pass(card_refused
     # the run itself still passes: unenforced, the all-cards run fails no node
     assert result.passed
     assert (services.redis.store.get(STAMP) == rental_probe._PASS_REVOKED_VALUE) is card_refused
+
+
+@pytest.mark.asyncio
+async def test_a_connection_lost_during_the_unenforced_all_cards_run_keeps_the_probe_pass(context_factory):
+    # review scenario 2 on lium-io#2440: every card's run ended with the connection, which says nothing about a card
+    lost = "ssh_error: channel closed with no exit status"
+    services = _services(validation=_Validation(False, reasons=[lost, lost]))
+    ctx = context_factory(services=services, config=build_context_config(), state=build_state(specs={"gpu": {"count": 2}}))
+    result = await CapabilityCheck().run(ctx)
+    assert result.passed
+    assert services.redis.store.get(STAMP) == "1764230400"
 
 
 @pytest.mark.asyncio

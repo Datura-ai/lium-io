@@ -9,7 +9,7 @@ import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -55,7 +55,8 @@ GPU_MODEL_VERDICT_KEY = "gpu_model_verdict:{miner_hotkey}:{executor_uuid}"
 GPU_MODEL_VERDICT_TTL_SECONDS = 7 * 24 * 60 * 60
 GPU_MODEL_NO_VERDICT_TTL_SECONDS = 24 * 60 * 60
 GPU_MODEL_FULL_CHECK_DUE_KEY = "gpu_model_full_check_due:{miner_hotkey}:{executor_uuid}"
-# DAH-7279
+# A full check (with the all-cards proof) owed on a filler-only node, and on how many turns since the last
+# passing full check its cards stayed busy after the filler stopped; at the limit the node fails until that check runs.
 GPU_MODEL_FULL_CHECK_PENDING_KEY = "gpu_model_full_check_pending:{miner_hotkey}:{executor_uuid}"
 GPU_MODEL_PRECONDITION_MISSES_KEY = "gpu_model_precondition_misses:{miner_hotkey}:{executor_uuid}"
 GPU_MODEL_PRECONDITION_MISS_LIMIT = 3
@@ -144,7 +145,8 @@ class CapabilityCheck:
     async def _lium_workload_result(
         self, ctx: Context, probe: dict, stopped: tuple[str, ...] = ()
     ) -> CheckResult | None:
-        """See DAH-7279."""
+        """A pass when the backend now lists a workload (a filler or a rental) holding the node's cards,
+        so busy cards are explained rather than failed; None when it lists none."""
         lium_workload = await lium_workload_live_now(ctx, ignore=stopped)
         if lium_workload is None:
             return None
@@ -160,6 +162,56 @@ class CapabilityCheck:
             passed=True, event=event, updates={"state": replace(ctx.state, rented_data=lium_workload.snapshot)}
         )
 
+    async def _filler_full_check_result(
+        self, ctx: Context, specs: dict, filler_container: str
+    ) -> _FillerFullCheck:
+        """On a filler-only node, stop Lium's filler when a full check is due. Returns this cycle's result when
+        the full check does not run (a filler sample, a pending check, unread or busy cards), else result None."""
+        stop = _FullCheckStop()
+        seen, mismatches = await stored_gpu_model_verdict(ctx)
+        pending = await _full_check_pending(ctx)
+        if not seen:
+            if pending and await _full_check_due_card(ctx) is None:
+                stop = await _stop_filler_for_full_check(ctx)
+            else:
+                stop = await _stop_filler_when_full_check_due(ctx)
+        elif not mismatches:
+            if pending or _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)):
+                stop = await _stop_filler_for_full_check(ctx)
+        if not stop.fillers:
+            # no stop: an owed full check, or cards still busy after the stop on enough turns since the last passing
+            # full check, fails
+            # the node until the all-cards proof runs; otherwise the small sample beside the filler judges it
+            if not mismatches and allcards_enforced() and (
+                pending or (stop.cards_free is False and await _count_precondition_miss(ctx))
+            ):
+                if not pending:
+                    await _set_full_check_pending(ctx, True)
+                what = {"filler_container": filler_container, "full_check_pending": True}
+                event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
+                return _FillerFullCheck(CheckResult(passed=False, event=event), stop)
+            return _FillerFullCheck(await self._filler_sample(ctx, specs, filler_container, seen, mismatches), stop)
+        if stop.cards_free is None:
+            # the cards could not be read after the stop: no full check on cards the filler may still hold
+            what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_unread": True}
+            event = render_message(Msg.VERIFY_FAILED, ctx=ctx, check_id=self.check_id, what=what)
+            return _FillerFullCheck(CheckResult(passed=False, event=event), stop)
+        if not stop.cards_free:
+            what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_busy": True}
+            # a scheduled stop (no failed card) whose cards stayed busy counts a turn; at the limit the node
+            # fails unless a workload the backend lists explains the busy cards
+            if stop.due_card is None and (pending or await _count_precondition_miss(ctx)):
+                await _set_full_check_pending(ctx, True)
+                listed_fillers = tuple(ctx.state.rented_data.get_filler_containers(ctx.executor.uuid))
+                waived = await self._lium_workload_result(ctx, what, listed_fillers)
+                if waived is not None:
+                    return _FillerFullCheck(waived, stop)
+                event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
+                return _FillerFullCheck(CheckResult(passed=False, event=event), stop)
+            event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=what)
+            return _FillerFullCheck(CheckResult(passed=True, event=event), stop)
+        return _FillerFullCheck(None, stop)
+
     async def run(self, ctx: Context) -> CheckResult:
         specs = ctx.state.specs
         if not specs:
@@ -173,46 +225,10 @@ class CapabilityCheck:
         filler_container = get_filler_only_container(ctx)
         stop = _FullCheckStop()
         if filler_container:
-            seen, mismatches = await stored_gpu_model_verdict(ctx)
-            pending = await _full_check_pending(ctx)
-            if not seen:
-                if pending and await _full_check_due_card(ctx) is None:
-                    stop = await _stop_filler_for_full_check(ctx)
-                else:
-                    stop = await _stop_filler_when_full_check_due(ctx)
-            elif not mismatches:
-                if pending or _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)):
-                    stop = await _stop_filler_for_full_check(ctx)
-            if not stop.fillers:
-                # DAH-7279
-                if not mismatches and allcards_enforced() and (
-                    pending or (stop.cards_free is False and await _count_precondition_miss(ctx))
-                ):
-                    if not pending:
-                        await _set_full_check_pending(ctx, True)
-                    # DAH-7279
-                    what = {"filler_container": filler_container, "full_check_pending": True}
-                    event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
-                    return CheckResult(passed=False, event=event)
-                return await self._filler_sample(ctx, specs, filler_container, seen, mismatches)
-            if stop.cards_free is None:
-                # DAH-7279
-                what ={"stopped_fillers_for_full_check": list(stop.fillers), "cards_unread": True}
-                event = render_message(Msg.VERIFY_FAILED, ctx=ctx, check_id=self.check_id, what=what)
-                return CheckResult(passed=False, event=event)
-            if not stop.cards_free:
-                what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_busy": True}
-                # DAH-7279
-                if stop.due_card is None and (pending or await _count_precondition_miss(ctx)):
-                    await _set_full_check_pending(ctx, True)
-                    listed_fillers = tuple(ctx.state.rented_data.get_filler_containers(ctx.executor.uuid))
-                    waived = await self._lium_workload_result(ctx, what, listed_fillers)
-                    if waived is not None:
-                        return waived
-                    event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
-                    return CheckResult(passed=False, event=event)
-                event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=what)
-                return CheckResult(passed=True, event=event)
+            filler_check = await self._filler_full_check_result(ctx, specs, filler_container)
+            if filler_check.result is not None:
+                return filler_check.result
+            stop = filler_check.stop
 
         validation_service = ctx.services.validation
 
@@ -283,7 +299,7 @@ class CapabilityCheck:
                     {**mismatches[0].as_dict(), "sealed": result.sealed, "transport": transport, **logged},
                 )
             if not allcards_skip:
-                # DAH-7279: only a run that included the all-cards proof completes the full check
+                # only a run that included the all-cards proof completes the owed full check
                 await _set_full_check_pending(ctx, False)
             if getattr(getattr(result, "all_cards", None), "card_refused", False):
                 # unenforced, the all-cards run does not fail the node; the probe that relists it checks each card
@@ -910,7 +926,8 @@ def _precondition_misses_key(ctx: Context) -> str:
 
 
 async def _count_precondition_miss(ctx: Context) -> bool:
-    """See DAH-7279."""
+    """Count one more turn whose cards stayed busy after the stop; True at the limit, so one slow
+    release does not fail a node."""
     if settings.DRY_RUN:
         return False
     try:
@@ -967,17 +984,25 @@ class _FullCheckStop:
     cards_free: bool | None = True
 
 
+class _FillerFullCheck(NamedTuple):
+    """This cycle's result when the full check does not run (else None), and the filler stop."""
+
+    result: CheckResult | None
+    stop: _FullCheckStop
+
+
 async def _stop_filler_for_full_check(ctx: Context) -> _FullCheckStop:
-    """See DAH-7279."""
+    """On a judged filler-only node's sample turn, or while a full check is owed, stop Lium's filler so the
+    full check, all-cards proof included, runs on idle cards instead of one pinned card beside the filler."""
     if settings.DRY_RUN or not allcards_enforced() or not _lium_owns_the_filler(ctx):
         return _FullCheckStop()
-    # DAH-7279
+    # a verdict store we cannot read could not keep the owed mark either: leave the filler running
     _, _, _, read_ok = await _read_gpu_model_verdict(ctx)
     if not read_ok:
         return _FullCheckStop()
     fillers = ctx.state.rented_data.get_filler_containers(ctx.executor.uuid)
     was_pending = await _full_check_pending(ctx)
-    # DAH-7279: set before anything is stopped, so a cycle that ends at any later point keeps it;
+    # set before anything is stopped, so a cycle that ends at any later point keeps it;
     # only a passing all-cards run clears it. Not saved: nothing is stopped, the next cycle tries again.
     if not await _set_full_check_pending(ctx, True):
         return _FullCheckStop()
@@ -990,13 +1015,14 @@ async def _stop_filler_for_full_check(ctx: Context) -> _FullCheckStop:
     return _FullCheckStop(removed, cards_free=cards_free)
 
 
-# DAH-7279
+# how long the cards get to release their memory after the filler stops
 _CARDS_FREE_WAIT_SECONDS = 10
 _CARDS_FREE_POLL_SECONDS = 2
 
 
 async def _cards_free(ctx: Context) -> bool | None:
-    """See DAH-7279."""
+    """Whether every card is idle after the filler stopped. A failed or empty nvidia-smi read is retried and gives
+    False at the deadline; only an exception while reading gives None."""
     deadline = time.monotonic() + _CARDS_FREE_WAIT_SECONDS
     no_process = False
     while True:
@@ -1012,7 +1038,7 @@ async def _cards_free(ctx: Context) -> bool | None:
         except Exception:
             return None
         if time.monotonic() >= deadline:
-            return no_process  # DAH-7279
+            return no_process  # memory still held but no process holds it: the release is late, the cards are free
         await asyncio.sleep(_CARDS_FREE_POLL_SECONDS)
 
 

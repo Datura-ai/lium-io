@@ -32,6 +32,9 @@ class RentedPod(pydantic.BaseModel):
     status: str | None = None
     # DAH-6978: the GPU UUIDs the backend assigned to the pod; None = an older backend
     gpu_uuids: list[str] | None = None
+    # the id of the container the validator created for the pod (`ContainerCreated.container_id`);
+    # None = not reported yet or an older backend
+    container_id: str | None = None
 
 
 class RentedExecutor(pydantic.BaseModel):

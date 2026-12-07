@@ -270,6 +270,47 @@ async def test_a_wrong_answer_on_one_card_is_never_a_no_answer(svc, monkeypatch)
     assert result.all_cards.wrong_answer is True  # DAH-6332
 
 
+@pytest.mark.asyncio
+async def test_a_lost_connection_is_never_a_card_refusal_and_a_real_refusal_still_is(svc, monkeypatch):
+    # DAH-7583: a run with no exit status is the transport only when the connection is actually closed
+    monkeypatch.setattr(mvs.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", False)
+
+    async def dropped(cmd, *args, **kwargs):
+        return SimpleNamespace(exit_status=None, exit_signal=None, stdout="", stderr="")
+
+    closed = SimpleNamespace(run=dropped, is_closed=lambda: True)
+    probe = await svc.probe_all_claimed_cards(closed, _executor(), {}, _spec(8))
+    assert all(c["reason"].startswith("ssh_error") for c in probe.per_card)
+    assert probe.card_refused is False
+    result = await svc.validate_gpu_model_and_process_job(
+        ssh_client=closed, executor_info=_executor(), default_extra={}, machine_spec=_spec(8)
+    )
+    assert result.all_cards.card_refused is False
+
+    # connection still open: keeps the exit_status=None reason, as before
+    still_open = SimpleNamespace(run=dropped, is_closed=lambda: False)
+    probe = await svc.probe_all_claimed_cards(still_open, _executor(), {}, _spec(8))
+    assert all(c["reason"] == "exit_status=None" for c in probe.per_card)
+
+    async def one_card_refuses(cmd, *args, **kwargs):
+        if "CUDA_VISIBLE_DEVICES=" not in cmd:
+            return SimpleNamespace(exit_status=0, stdout="UUID: x", stderr="")
+        if _card_index(cmd) == 2:
+            return SimpleNamespace(exit_status=1, exit_signal=None, stdout="", stderr="invalid device ordinal")
+        return SimpleNamespace(exit_status=0, stdout=ANSWER, stderr="")
+
+    refuser = SimpleNamespace(run=one_card_refuses, is_closed=lambda: False)
+    refused = await svc.probe_all_claimed_cards(refuser, _executor(), {}, _spec(8))
+    assert refused.card_refused is True
+    result = await svc.validate_gpu_model_and_process_job(
+        ssh_client=refuser,
+        executor_info=_executor(),
+        default_extra={},
+        machine_spec=_spec(8),
+    )
+    assert result.all_cards.card_refused is True
+
+
 @pytest.mark.parametrize(
     ("spec", "reason"),
     [

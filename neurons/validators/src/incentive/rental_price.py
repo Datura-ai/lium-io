@@ -148,6 +148,8 @@ class PortLimitedRemainder(BaseModel):
     unpaid_gpu_count: int
     # the count is this deferred cycle's filler ports (DAH-5851), not a measure of the node's free ports
     port_check_deferred: bool = False
+    # why it was deferred (ContextState.port_check_deferred_cause): the provider is told this cause
+    port_check_deferred_cause: str = "disk_pressure"
 
 
 class DiskLimitedRemainder(BaseModel):
@@ -683,6 +685,7 @@ class RentalPriceIncentive(DefaultIncentive):
         # free GPUs below one whole split can't be listed or rented, so they get no idle pay either
         if free_split_count > 0 and available >= MIN_PORT_COUNT and paid_split_count >= free_split_count:
             return None
+        cause: Any = result.spec.get("port_check_deferred_cause")
         return PortLimitedRemainder(
             available_port_count=available,
             required_port_count=max(free_split_count, MIN_PORT_COUNT),
@@ -693,6 +696,8 @@ class RentalPriceIncentive(DefaultIncentive):
             if paid_split_count == 0
             else (free_split_count - paid_split_count) * result.gpu_splitting_min_count,
             port_check_deferred=port_check_deferred,
+            # an older validator's spec carries no cause: its deferrals were all disk pressure
+            port_check_deferred_cause=cause if isinstance(cause, str) else "disk_pressure",
         )
 
     @staticmethod

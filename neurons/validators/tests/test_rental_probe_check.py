@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
 import pytest
+from datura.rental_egress import RULES_MISSING_STEP_DETAIL
 from neurons.validators.src.services.task import pipeline_factory
 from neurons.validators.src.services.task.checks import rental_probe as module
 from neurons.validators.src.services.task.checks.rental_probe import (
@@ -28,10 +29,14 @@ from neurons.validators.src.services.task.checks.rental_probe import (
     STEP_TEARDOWN,
     RentalProbeCheck,
 )
+from neurons.validators.src.services.task.checks.capability import CapabilityCheck
+from neurons.validators.src.services.task.checks.verifyx import VerifyXCheck
+from neurons.validators.src.services.task.messages import CapabilityMessages, TenantEnforcementMessages, VerifyXMessages
 from neurons.validators.src.services.task.messages import RentalProbeMessages as Msg
 from neurons.validators.src.services.task.messages import render_message
 from neurons.validators.src.services.task.availability import run_availability_errors
 from neurons.validators.src.services.task.pipeline import (
+    CheckResult,
     Pipeline,
     updates_with_clear_verified_job_evidence,
 )
@@ -51,6 +56,7 @@ from protocol.vc_protocol.compute_requests import (
     RentedPod,
 )
 
+from services.redis_service import PENDING_RENTER_CREATE
 from services.ssh_service import SSHService
 from tests.helpers import (
     build_context_config,
@@ -235,6 +241,11 @@ class FakeRedis:
         # the probe's create-lock acquires and releases, in order
         self.create_lock_events: list[str] = []
         self.expiries: dict[str, int | None] = {}
+        # the renter creates running on the node now, as RentedMidCycleCheck reads them
+        self.pending_pods: list[dict] = []
+
+    async def get_pending_pods(self, miner_hotkey, executor_id):
+        return self.pending_pods
 
     def executor_create_lock(self, executor_id):
         assert executor_id == EXECUTOR.uuid
@@ -747,10 +758,11 @@ async def test_a_standing_failure_ends_with_a_passed_probe():
 
 @pytest.mark.asyncio
 async def test_a_probe_that_clears_a_standing_failure_in_a_cycle_without_verifyx_does_not_pass_the_cycle():
-    """VerifyX skipped this cycle for the standing failure: the cycle must not relist the node unjudged."""
+    """VerifyX skipped this cycle for the standing failure, and too little time is left to run it after the probe:
+    the cycle must not relist the node unjudged."""
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
-    ctx = ctx.model_copy(update={"state": replace(ctx.state, verifyx_skipped_for_standing_probe_failure=True)})
+    ctx = _with_too_little_time_for_verifyx(ctx, verifyx_skipped_for_standing_probe_failure=True)
     with probe_settings(), renter_path():
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
@@ -767,14 +779,383 @@ async def test_a_probe_that_clears_a_standing_failure_in_a_cycle_without_verifyx
 @pytest.mark.asyncio
 async def test_a_probe_that_clears_a_standing_failure_in_a_cycle_without_the_all_cards_run_does_not_pass_the_cycle():
     """lio-deployment#129 review: the all-cards work proof was deferred for the standing failure; the cycle must not
-    relist the node before every card proved itself."""
+    relist the node before every card proved itself (too little time left to run it after the probe)."""
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
-    ctx = ctx.model_copy(update={"state": replace(ctx.state, allcards_not_proven=True)})
-    with probe_settings(), renter_path():
+    ctx = _with_too_little_time_for_verifyx(ctx, allcards_not_proven=True)
+    # QA on f31938d8 (Scenario 3): 280 s left fits one 120 s run plus the margin, but a timed-out run is retried after
+    # a kill, then the single-card matmul runs, and the task's cancel cut that off with no result for the wave. The worst
+    # case (2 x 120 s + 10 s kill for the all-cards run, 120 s + 10 s for the single card, 60 s margin = 440 s) does not
+    # fit, so the run does not start
+    with (
+        probe_settings(),
+        renter_path(),
+        patch.object(CapabilityCheck, "run", autospec=True) as allcards,
+    ):
         result = await RentalProbeCheck().run(ctx)
+    assert not allcards.called
     assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_ALLCARDS.reason
     assert redis.standing_failure() is None and not redis.stamped()   # the dropped pass is not stamped
+
+
+def _with_too_little_time_for_verifyx(ctx, **skipped):
+    """280 s left of a 900 s job: enough for a standing failure's probe (270 s), not for VerifyX after it (300 s)."""
+    return ctx.model_copy(
+        update={"state": replace(ctx.state, **skipped), "started_at_monotonic": time.monotonic() - 500}
+    )
+
+
+def _with_seconds_left(ctx, seconds: float, **skipped):
+    """`seconds` of task time left (JOB_TIME_OUT 900 - 120 margin), with the given work proofs skipped."""
+    return ctx.model_copy(
+        update={"state": replace(ctx.state, **skipped), "started_at_monotonic": time.monotonic() - (780 - seconds)}
+    )
+
+
+def _deferred_check(
+    check_id: str, template, passed: bool = True, updates: dict | None = None, state: dict | None = None, order=None
+):
+    """A stand-in for a check's run(self, ctx) -> CheckResult, patched in with autospec so the real signature holds.
+    A failure is passed=False with no updates of its own, as VerifyX's NO_TASK_TIME; `state` lands in the state it
+    was given, as VerifyX's own update does."""
+
+    async def run(self, ctx):
+        run.contexts.append(ctx)
+        if order is not None:
+            order.append(check_id)
+        changes = {**(updates or {}), **({"state": replace(ctx.state, **state)} if state else {})}
+        return CheckResult(passed=passed, event=render_message(template, ctx=ctx, check_id=check_id), updates=changes)
+
+    run.contexts = []
+    return run
+
+
+@contextmanager
+def deferred_proofs(verifyx, allcards):
+    with (
+        patch.object(VerifyXCheck, "run", autospec=True, side_effect=verifyx),
+        patch.object(CapabilityCheck, "run", autospec=True, side_effect=allcards),
+    ):
+        yield
+
+
+def _teardown_that_ends_on(gate: asyncio.Event, order: list, removed: bool = True):
+    """The probe's background teardown, finishing only when `gate` is set."""
+
+    async def teardown(ctx, outcome):
+        await gate.wait()
+        order.append("container removed")
+        return removed
+
+    return teardown
+
+
+@pytest.mark.asyncio
+async def test_the_deferred_verifyx_and_all_cards_run_after_the_probe_and_the_cycle_passes():
+    """DAH-7730 (viren 176d2293, 4 Dec): a restart onto new GPUs dropped the pass, the next cycle skipped VerifyX and
+    the all-cards run for the probe, the probe passed with ~6 min left, and the node still waited a whole cycle. With
+    VerifyX's minimum left, both run after the probe, in pipeline order, and the cycle keeps the pass."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = ctx.model_copy(
+        update={
+            "state": replace(
+                ctx.state,
+                verifyx_skipped_for_standing_probe_failure=True,
+                allcards_not_proven=True,
+            )
+        }
+    )
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS, state={"specs": {"v": 1}})
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK, updates={"job_score": 1.0})
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True
+    reasons = [event.reason_code for event in [*result.extra_events, result.event]]
+    assert reasons == [Msg.PROBE_OK.reason, VerifyXMessages.VERIFY_SUCCESS.reason, CapabilityMessages.VERIFY_OK.reason]
+    # each ran unskipped, on what the checks before it left: VerifyX sees the probe's pass, the all-cards run VerifyX's
+    (seen_by_verifyx,), (seen_by_allcards,) = verifyx.contexts, allcards.contexts
+    assert not seen_by_verifyx.state.verifyx_skipped_for_standing_probe_failure
+    assert not seen_by_verifyx.state.allcards_not_proven
+    assert RentalProbeCheck.check_id in seen_by_verifyx.idle_checks_passed
+    assert seen_by_allcards.state.specs == {"v": 1}
+    assert result.updates["state"].specs == {"v": 1} and result.updates["job_score"] == 1.0
+    assert not result.updates["state"].verifyx_skipped_for_standing_probe_failure
+    assert redis.standing_failure() is None and redis.stamped()  # a kept pass holds the next probe an interval
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_verifyx_that_fails_after_the_probe_is_the_cycles_verdict():
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = ctx.model_copy(update={"state": replace(ctx.state, verifyx_skipped_for_standing_probe_failure=True)})
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_FAILED, passed=False)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == VerifyXMessages.VERIFY_FAILED.reason
+    assert [event.reason_code for event in result.extra_events] == [Msg.PROBE_OK.reason]
+    assert allcards.contexts == []  # the all-cards run was not owed
+    # the probe's pass stands in what is published, as when the pipeline stops at a failing VerifyX after it
+    assert RentalProbeCheck.check_id in result.updates["idle_checks_passed"]
+    # the failure is VerifyX's, not the probe's: the probe's failure is cleared, its interval stamp is not written
+    assert redis.standing_failure() is None and not redis.stamped()
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_verifyx_out_of_task_time_keeps_todays_cycle_without_verifyx():
+    """Review PRR_kwDOMRv4ws8AAAABcnMdQw: running short is the validator's budget, not the node, so the cycle ends
+    with today's result, never VerifyX's NO_TASK_TIME."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = ctx.model_copy(update={"state": replace(ctx.state, verifyx_skipped_for_standing_probe_failure=True)})
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.NO_TASK_TIME, passed=False)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert len(verifyx.contexts) == 1
+    assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
+    assert redis.standing_failure() is None and not redis.stamped()
+
+
+@pytest.mark.asyncio
+async def test_the_real_verifyx_cut_off_on_a_short_budget_keeps_todays_cycle_without_verifyx():
+    """The real VerifyXCheck, started with its minimum left and cut off by its budget (`_verifyx_within` None)."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(ctx, 301, verifyx_skipped_for_standing_probe_failure=True)
+    verifyx_module = sys.modules[VerifyXCheck.__module__]
+    cut_off = AsyncMock(return_value=None)
+    with (
+        probe_settings(),
+        renter_path(),
+        patch.object(verifyx_module, "_verifyx_within", cut_off),
+        patch.object(verifyx_module, "_reap_stale_runs", AsyncMock()),
+        patch.object(verifyx_module, "_keep_ema_copy", AsyncMock()),
+        patch.object(verifyx_module, "_mark_unseeded", AsyncMock()),
+    ):
+        result = await RentalProbeCheck().run(ctx)
+    assert cut_off.await_count == 1  # VerifyX itself ran and ran out of its budget
+    assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
+    assert not redis.stamped()
+
+
+@pytest.mark.asyncio
+async def test_a_renters_create_before_a_deferred_proof_ends_the_run_as_the_pipeline_would():
+    """Review PRR_kwDOMRv4ws8AAAABcnMdQw: the pipeline runs RentedMidCycleCheck before VerifyX and the all-cards run;
+    the deferred run does too, so neither starts beside a renter's starting pod."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(
+        ctx, 600, verifyx_skipped_for_standing_probe_failure=True, allcards_not_proven=True
+    )
+
+    async def verifyx_then_a_rent(self, ctx):
+        redis.pending_pods.append({"pod_id": "renter-pod", PENDING_RENTER_CREATE: True})
+        return await verifyx_run(self, ctx)
+
+    verifyx_run = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx_then_a_rent, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert len(verifyx_run.contexts) == 1 and allcards.contexts == []
+    assert result.passed is False and result.event.reason_code == TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason
+    reasons = [event.reason_code for event in result.extra_events]
+    assert reasons == [Msg.PROBE_OK.reason, VerifyXMessages.VERIFY_SUCCESS.reason]
+    assert not redis.stamped()
+
+
+@pytest.mark.asyncio
+async def test_the_deferred_verifyx_starts_only_after_a_late_teardown_removes_the_probe_container():
+    """coord c2423: the probe's teardown runs in the background after the verdict; VerifyX on the same GPUs waits for
+    the container's removal (no sleep), and that wait is task time like any other."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(ctx, 600, verifyx_skipped_for_standing_probe_failure=True)
+    gate, order = asyncio.Event(), []
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS, order=order)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    asyncio.get_running_loop().call_later(0.2, gate.set)
+    with (
+        probe_settings(),
+        renter_path(),
+        deferred_proofs(verifyx, allcards),
+        patch.object(module, "_teardown_passed_probe", _teardown_that_ends_on(gate, order)),
+    ):
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True
+    assert order == ["container removed", "gpu.validate.verifyx"]
+    assert module._TEARDOWN_OF_EXECUTOR == {}
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_past_the_time_beyond_verifyx_keeps_todays_cycle_without_verifyx():
+    """The wait spends only the time beyond VerifyX's 300 s; a container still up then means no deferred proof."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(ctx, 300.5, verifyx_skipped_for_standing_probe_failure=True)
+    gate, order = asyncio.Event(), []
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS, order=order)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with (
+        probe_settings(),
+        renter_path(),
+        deferred_proofs(verifyx, allcards),
+        patch.object(module, "_teardown_passed_probe", _teardown_that_ends_on(gate, order)),
+    ):
+        started = time.monotonic()
+        result = await RentalProbeCheck().run(ctx)
+        waited = time.monotonic() - started
+        gate.set()
+        await teardowns_after_verdict()
+    assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
+    assert verifyx.contexts == [] and waited < 5
+    assert order == ["container removed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [False, None])
+async def test_a_teardown_that_did_not_remove_the_container_keeps_todays_cycle_without_verifyx(removed):
+    """False: the teardown step failed (the pass stamp is cleared); None: no teardown was started for the node."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(ctx, 600, verifyx_skipped_for_standing_probe_failure=True)
+    gate, order = asyncio.Event(), []
+    gate.set()
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    teardown = (
+        patch.object(module, "_teardown_passed_probe", _teardown_that_ends_on(gate, order, removed=False))
+        if removed is False
+        else patch.object(module, "_teardown_after_verdict", lambda ctx, outcome: None)
+    )
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards), teardown:
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
+    assert verifyx.contexts == []
+
+
+@pytest.mark.asyncio
+async def test_a_probe_that_did_not_run_defers_nothing():
+    """A skipped or inconclusive probe also returns passed=True, without the idle-check mark: no deferred proof runs."""
+    ctx, docker, _ = make_probe_context(redis=FakeRedis(failed_step=STEP_GPU_COUNT))
+    ctx = _with_seconds_left(ctx, 600, verifyx_skipped_for_standing_probe_failure=True)
+    skipped = CheckResult(
+        passed=True, event=render_message(Msg.PROBE_OK, ctx=ctx, check_id=RentalProbeCheck.check_id), updates={}
+    )
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with (
+        deferred_proofs(verifyx, allcards),
+        patch.object(RentalProbeCheck, "_probe_and_judge", AsyncMock(return_value=skipped)),
+    ):
+        result = await RentalProbeCheck().run(ctx)
+    assert result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason and verifyx.contexts == []
+
+
+@pytest.mark.asyncio
+async def test_the_all_cards_run_does_not_start_when_verifyx_left_too_little_time_for_it():
+    """Review 4807968645: VerifyX may spend all the time it reserved; the all-cards run (two capped 120 s runs per wave
+    of 8 cards and the kill between them, plus the margin) would then be cut off by the task's cancel and the wave
+    would end with no result at all."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(
+        ctx, 400, verifyx_skipped_for_standing_probe_failure=True, allcards_not_proven=True
+    )
+    # VerifyX takes 250 s: 150 s left, under the 440 s an 8-card run's worst case needs
+    verifyx = _deferred_check(
+        "gpu.validate.verifyx",
+        VerifyXMessages.VERIFY_SUCCESS,
+        updates={"started_at_monotonic": ctx.started_at_monotonic - 250},
+        state={"specs": {"gpu": {"count": 8}}},
+    )
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert len(verifyx.contexts) == 1 and allcards.contexts == []
+    # review PRR_kwDOMRv4ws8AAAABcnMdQw (non-blocking): VerifyX ran and passed, so the cycle names only the all-cards run
+    assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_ALLCARDS.reason
+    reasons = [event.reason_code for event in result.extra_events]
+    assert reasons == [Msg.PROBE_OK.reason, VerifyXMessages.VERIFY_SUCCESS.reason]
+    assert result.updates["score"] == 0.0 and result.updates["job_score"] == 0.0
+    assert result.updates["state"].specs == {"gpu": {"count": 8}}  # VerifyX's specs are published
+    assert not redis.stamped()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("seconds_left", "starts"), [(299, False), (301, True), (360, True)])
+async def test_the_deferred_verifyx_starts_with_its_own_minimum_left(seconds_left, starts):
+    """QA on 70265043 (Scenario 1): the ticket's case is a probe passing with ~6 min left (360 s). Requiring VerifyX's
+    600 s cap to fit kept that node out of the wave; it starts with its own 240 s minimum plus the 60 s margin, as in
+    the pipeline. A run its budget cuts is killed and keeps today's result (the real-VerifyX cut-off test)."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(ctx, seconds_left, verifyx_skipped_for_standing_probe_failure=True)
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert (len(verifyx.contexts) == 1) is starts
+    assert result.passed is starts
+    if not starts:
+        assert result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("seconds_left", "starts"), [(430, False), (445, True)])
+async def test_the_all_cards_run_starts_only_when_its_single_card_matmul_fits_too(seconds_left, starts):
+    """Review on b65bbc0a: CapabilityCheck runs the single-card matmul after the all-cards run, so its 120 s cap and
+    kill count too: one wave needs 2 x 120 + 10 + 120 + 10 + 60 margin = 440 s. 430 s fit the all-cards run alone."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(ctx, seconds_left, allcards_not_proven=True)
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS)
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert (len(allcards.contexts) == 1) is starts
+    assert result.passed is starts
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_all_cards_failure_publishes_the_specs_verifyx_measured_before_it():
+    """QA on f31938d8 (Scenario 3, ordinary failure): VerifyX passed with a fresh RAM reading, then the all-cards run
+    failed. The pipeline publishes VerifyX's specs with that failure; the deferred run sent the earlier RAM."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(
+        ctx, 700, verifyx_skipped_for_standing_probe_failure=True, allcards_not_proven=True
+    )
+    fresh = {**(ctx.state.specs or {}), "ram": {"total": 80000000}}
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS, state={"specs": fresh})
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_FAILED, passed=False)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert allcards.contexts[0].state.specs == fresh
+    assert result.passed is False and result.event.reason_code == CapabilityMessages.VERIFY_FAILED.reason
+    assert result.updates["state"].specs == fresh
+    assert not redis.stamped()
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_proof_that_skips_again_keeps_todays_cycle_without_a_verdict():
+    """VerifyX skipped again (its proof write failed, so the standing failure still reads): nothing is stamped."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(
+        ctx, 600, verifyx_skipped_for_standing_probe_failure=True, allcards_not_proven=True
+    )
+    verifyx = _deferred_check(
+        "gpu.validate.verifyx",
+        VerifyXMessages.STANDING_PROBE_FAILURE_SKIPPED,
+        state={"verifyx_skipped_for_standing_probe_failure": True},
+    )
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
+    assert allcards.contexts == [] and not redis.stamped()
 
 
 @pytest.mark.asyncio
@@ -1099,6 +1480,33 @@ async def test_a_create_that_cannot_open_its_ssh_session_is_inconclusive():
     assert result.passed is True
     assert result.event.reason_code == Msg.INCONCLUSIVE.reason
     assert not redis.stamped() and redis.standing_failure() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["rental_egress", "docker_run"])
+async def test_a_create_refused_for_missing_rental_egress_rules_leaves_no_standing_failure(step):
+    """Regression (stand 2544-04, 2544-25 for the pre-start read-back at docker_run): the refusal only stops new
+    rentals until the rules read back; the probe stamped it as a container_start failure, a standing score 0."""
+    refused = create_failed(step).model_copy(update={"step_detail": RULES_MISSING_STEP_DETAIL})
+    ctx, docker, redis = make_probe_context(docker=FakeDocker(create_result=refused))
+    with probe_settings(), renter_path():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True
+    assert result.event.reason_code == Msg.INCONCLUSIVE.reason
+    assert not redis.stamped() and redis.standing_failure() is None
+    assert result.updates.get("score") != 0.0
+    assert len(redis.removed_pending) == 1
+
+
+@pytest.mark.asyncio
+async def test_any_other_failure_at_the_rental_egress_step_still_fails_the_probe():
+    """Regression (review): the rental network refused at the same step (no rules-missing tag) stays the node's."""
+    ctx, docker, redis = make_probe_context(docker=FakeDocker(create_result=create_failed("rental_egress")))
+    with probe_settings(), renter_path():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == Msg.PROBE_FAILED.reason
+    assert redis.standing_failure() == STEP_CONTAINER_START
+    assert result.updates["score"] == 0.0
 
 
 @pytest.mark.asyncio
@@ -1564,6 +1972,34 @@ async def test_a_create_that_hangs_is_cut_off_and_its_container_removed_by_name(
 
 
 @pytest.mark.asyncio
+async def test_a_create_cut_off_inside_its_rental_egress_step_leaves_no_standing_failure():
+    """Regression (stand 2544-07): the rules step stalled past the create's deadline and the probe stamped a
+    container_start failure; nothing ran on the container's side, and that step's verdict is the guard's."""
+    from services import docker_service
+
+    class StalledInRentalEgress(FakeDocker):
+        async def create_container(self, payload, executor_info, keypair, private_key, **_):
+            self.create_calls.append((payload, executor_info, keypair, private_key))
+            docker_service._PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)  # as the create marks it
+            await asyncio.sleep(30)
+            return created()
+
+    ctx, docker, redis = make_probe_context(docker=StalledInRentalEgress())
+    with (
+        probe_settings(),
+        renter_path(),
+        patch.object(module, "_CREATE_DEADLINE_SECONDS", 0.05),
+        patch.object(module, "_MIN_CREATE_DEADLINE_SECONDS", 0),
+    ):
+        result = await RentalProbeCheck().run(ctx)
+
+    assert result.passed is True and result.event.reason_code == Msg.INCONCLUSIVE.reason
+    assert not redis.stamped() and redis.standing_failure() is None
+    assert result.updates.get("score") != 0.0
+    assert docker_service._PROBE_CREATES_IN_RENTAL_EGRESS == set()
+
+
+@pytest.mark.asyncio
 async def test_teardown_failure_after_a_clean_run_neither_penalises_nor_keeps_the_stamp(caplog):
     """Regression: the container is left on the node binding the verified ports (PortCount then fails the
     next cycle) and the probe keeps a success stamp, so nothing looks at the node again for six hours.
@@ -1718,8 +2154,10 @@ def test_the_probe_runs_last_before_scoring_and_never_in_dry_run():
     ]
     assert "RentalProbeCheck" not in dry and "IdleDiskWriteCheck" not in dry
     fast = [type(check).__name__ for check in pipeline_factory.PipelineFactory.build_fast_path_checks()]
-    # the rental egress guard sits between ScoreCheck and FinalizeCheck (DAH-6442)
-    assert fast[-6:-3] == ["RentalProbeCheck", "IdleDiskWriteCheck", "VerifyXColdRetryCheck"]
+    # the rental egress guard sits between ScoreCheck and FinalizeCheck (DAH-6442), in the run and at completion
+    # (DAH-6855)
+    score = fast.index("ScoreCheck")
+    assert fast[score - 3 : score] == ["RentalProbeCheck", "IdleDiskWriteCheck", "VerifyXColdRetryCheck"]
 
 
 @pytest.mark.asyncio
@@ -1925,11 +2363,13 @@ async def test_a_cycle_the_probe_create_cannot_use_rents_nothing(state, reason):
 
 
 @pytest.mark.asyncio
-async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_score():
+# deferred: review of lio#2622 at 15fbbf8, the port deferral was read first and carried the unproven hold
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_score(deferred):
     """Stand 2529-07 (lio#2529 at ee5c29e): the network skip took the unproven hold, zeroing the score that
     RentalNetworkCheck keeps (it already hides the node) and adding a second hold."""
     redis = FakeRedis(last_ok=None)
-    ctx, docker, _ = make_probe_context(redis=redis, rental_network_usable=False)
+    ctx, docker, _ = make_probe_context(redis=redis, rental_network_usable=False, port_check_deferred=deferred)
     with probe_settings():
         result = await RentalProbeCheck().run(ctx)
 
@@ -1937,6 +2377,27 @@ async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_
     assert result.event.what_we_saw["reason"] == "lium-rentals network not usable for a rental"
     assert not result.updates and result.extra_events == []
     assert docker.create_calls == [] and not redis.stamped()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usable", "failed_step", "defers"),
+    [
+        (False, None, False),  # the probe skips with the score kept, so VerifyX and the all-cards proof judge
+        (True, None, True),  # the probe runs for the unproven node: they leave it the cycle's time
+        (False, STEP_SSH_LOGIN, True),  # a failed probe step stands whatever the network: still deferred
+    ],
+)
+async def test_an_unproven_node_on_an_unusable_network_is_judged_by_verifyx(usable, failed_step, defers):
+    """Follow-up of lio#2529: VerifyX deferred to a probe that the network hold skips, and the probe check then turned
+    that skip into CYCLE_WITHOUT_VERIFYX, zeroing an unproven node whose stored VerifyX figure was usable."""
+    redis = FakeRedis(last_ok=None, failed_step=failed_step)
+    ctx, _, _ = make_probe_context(redis=redis, rental_network_usable=usable)
+    with probe_settings():
+        assert await module.has_standing_failure(ctx) is defers
+        if not defers:
+            result = await RentalProbeCheck().run(ctx)  # VerifyX ran, so no skip flag is set
+            assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
 
 
 @pytest.mark.asyncio
@@ -2658,7 +3119,7 @@ async def test_an_unproven_nodes_first_probe_gets_the_cycle_time_and_relists_aft
     redis = FakeRedis(last_ok=None)
     ctx, _, _ = make_probe_context(redis=redis)
     assert await module.has_standing_failure(ctx) is True
-    ctx = ctx.model_copy(update={"state": replace(ctx.state, verifyx_skipped_for_standing_probe_failure=True)})
+    ctx = _with_too_little_time_for_verifyx(ctx, verifyx_skipped_for_standing_probe_failure=True)
     with probe_settings(), renter_path():
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason
@@ -2686,7 +3147,7 @@ async def test_a_failed_proof_write_on_a_deferred_cycle_does_not_repeat_the_defe
     node as never passed and deferred VerifyX again. The pass this process saw is the proof."""
     redis = RedisFailingProofWrites(last_ok=None)
     ctx, _, _ = make_probe_context(redis=redis)
-    ctx = ctx.model_copy(update={"state": replace(ctx.state, verifyx_skipped_for_standing_probe_failure=True)})
+    ctx = _with_too_little_time_for_verifyx(ctx, verifyx_skipped_for_standing_probe_failure=True)
     with probe_settings(), renter_path():
         result = await RentalProbeCheck().run(ctx)
     assert result.event.reason_code == Msg.CYCLE_WITHOUT_VERIFYX.reason

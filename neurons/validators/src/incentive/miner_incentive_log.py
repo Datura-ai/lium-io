@@ -142,6 +142,12 @@ class ZeroIncentiveReason(StrEnum):
 # The reason code a failed run carries when no check produced one (an exception in the pipeline).
 UNCLASSIFIED_VALIDATION_FAILURE = "PIPELINE_VALIDATION_ERROR"
 
+# port_check_deferred_cause → the reason the provider message gives for the deferral
+_DEFERRED_BECAUSE = {
+    "disk_pressure": "writes were still being flushed to the Docker filesystem",
+    "no_test_container": "Docker started no port test container",
+}
+
 
 class IncentiveReason(BaseModel):
     """One structured zero-incentive reason as it travels on the wire (DAH-2340).
@@ -589,13 +595,16 @@ class MinerLogLine(BaseModel):
         if port_limited.port_check_deferred:
             # DAH-5851: the count is this deferred cycle's filler ports; the node's own free ports were not measured,
             # so naming it as the node's free ports (or asking for more ports) would misstate the node
+            because = _DEFERRED_BECAUSE.get(
+                port_limited.port_check_deferred_cause, _DEFERRED_BECAUSE["disk_pressure"]
+            )
             return MinerLogLine._no_payout(
                 result,
                 reason=ZeroIncentiveReason.PORT_CHECK_DEFERRED_REMAINDER,
                 message=(
                     f"No unrented incentive this cycle for {unpaid} of the free GPUs on this partially rented "
-                    "node: its port check was deferred because writes were still being flushed to the Docker "
-                    "filesystem, and idle pay counts only ports measured in the same cycle "
+                    f"node: its port check was deferred because {because}, "
+                    "and idle pay counts only ports measured in the same cycle "
                     f"({port_limited.available_port_count} this time). The free GPUs stay listed on the ports "
                     "from the last completed check and the rented GPUs keep earning. How many of the free GPUs "
                     "earn after this depends on the free ports the next completed port check measures."
