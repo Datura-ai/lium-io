@@ -64,13 +64,17 @@ def test_an_unattended_run_starts_the_executor_and_the_default_job_again_on_exit
     script = (
         f'docker() {{ echo "$*" >> "{log}"; }}\n'
         'DOWNLOADED_DEB="" VLOOPBACK_TEST_NAME="" UNATTENDED_UPGRADE=true EXECUTOR_STOPPED_DIR=/opt/executor\n'
-        'DAEMON_JSON_BACKUP=""\n'
+        'DAEMON_JSON_BACKUP="" EXECUTOR_STOPPED_IDS="abc def"\n'
         "filler_list='filler_a '\n" + _function("cleanup") + "trap cleanup EXIT\nexit 1\n"
     )
 
     subprocess.run(["bash", "-c", script])
 
-    assert log.read_text().splitlines() == ["start filler_a", "compose -f /opt/executor/docker-compose.yml up -d"]
+    assert log.read_text().splitlines() == [
+        "start filler_a",
+        "start abc def",
+        "compose -f /opt/executor/docker-compose.yml up -d",
+    ]
 
 
 def test_a_docker_that_did_not_come_back_gets_its_old_configuration_before_the_executor_starts(tmp_path):
@@ -81,15 +85,17 @@ def test_a_docker_that_did_not_come_back_gets_its_old_configuration_before_the_e
     script = (
         f'host_path() {{ echo "{tmp_path}$1"; }}\n'
         f'docker() {{ if [ "$1" = ps ]; then [ -f "{tmp_path}/restarted" ]; else echo "docker $*" >> "{log}"; fi; }}\n'
-        f'systemctl() {{ touch "{tmp_path}/restarted"; echo "systemctl $*" >> "{log}"; }}\n'
+        f'systemctl() {{ [ "$*" = "restart docker" ] && touch "{tmp_path}/restarted"; echo "systemctl $*" >> "{log}"; }}\n'
         'DOWNLOADED_DEB="" VLOOPBACK_TEST_NAME="" UNATTENDED_UPGRADE=true EXECUTOR_STOPPED_DIR=/opt/executor\n'
-        f'DAEMON_JSON_BACKUP="{tmp_path}/backup.json"\n' + _function("cleanup") + "trap cleanup EXIT\nexit 1\n"
+        f'DAEMON_JSON_BACKUP="{tmp_path}/backup.json" EXECUTOR_STOPPED_IDS=""\n' + _function("cleanup") + "trap cleanup EXIT\nexit 1\n"
     )
 
     subprocess.run(["bash", "-c", script])
 
     assert (tmp_path / "etc/docker/daemon.json").read_text() == "the one docker ran with"
     assert log.read_text().splitlines() == [
+        "systemctl restart sysbox",
+        "systemctl reset-failed docker",
         "systemctl restart docker",
         "docker compose -f /opt/executor/docker-compose.yml up -d",
     ]

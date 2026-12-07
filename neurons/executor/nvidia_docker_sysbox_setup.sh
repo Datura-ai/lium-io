@@ -55,6 +55,7 @@ VLOOPBACK_TEST_NAME=""
 # --upgrade-sysbox: nobody is at the keyboard, so every exit starts again what this run stopped
 UNATTENDED_UPGRADE=false
 EXECUTOR_STOPPED_DIR=""
+EXECUTOR_STOPPED_IDS=""
 DAEMON_JSON_BACKUP=""
 UPGRADE_ATTEMPT_FILE="/var/lib/lium/sysbox-upgrade.attempt"
 
@@ -77,11 +78,19 @@ cleanup() {
             else
                 rm -f "$(host_path /etc/docker/daemon.json)"
             fi
+            # a package that stopped mid-configure leaves the old sysbox-mgr running over the new binaries, and no
+            # sysbox container starts; nothing of sysbox's runs here, Docker is down
+            systemctl restart sysbox >/dev/null 2>&1 || true
+            # the failed starts used up systemd's start limit: without the reset this restart is refused as well
+            systemctl reset-failed docker >/dev/null 2>&1 || true
             systemctl restart docker >/dev/null 2>&1 || true
             for _ in $(seq 1 30); do docker ps >/dev/null 2>&1 && break; sleep 1; done
         fi
         # shellcheck disable=SC2086  # one name per word
         if [ -n "${filler_list:-}" ]; then docker start $filler_list >/dev/null 2>&1 || true; fi
+        # the containers this run stopped start as they were: the runner alone would pull the executor image first
+        # shellcheck disable=SC2086  # one id per word
+        if [ -n "$EXECUTOR_STOPPED_IDS" ]; then docker start $EXECUTOR_STOPPED_IDS >/dev/null 2>&1 || true; fi
         if [ -n "$EXECUTOR_STOPPED_DIR" ]; then
             docker compose -f "$EXECUTOR_STOPPED_DIR/docker-compose.yml" up -d >/dev/null 2>&1 || true
         fi
@@ -2250,7 +2259,10 @@ if [ "$has_executor" = true ]; then
         ok "Executor stopped via compose ($EXECUTOR_COMPOSE_DIR)."
         if [ "$UNATTENDED_UPGRADE" = true ]; then
             # compose leaves the containers the runner started; while they run a rental could still start
-            docker ps -q --filter "name=executor" | xargs -r docker stop >/dev/null \
+            EXECUTOR_STOPPED_IDS=$(docker ps -q --filter "name=executor") \
+                || { fail "Docker did not list the executor's containers. Nothing was changed."; exit 1; }
+            # shellcheck disable=SC2086  # one id per word
+            [ -z "$EXECUTOR_STOPPED_IDS" ] || docker stop $EXECUTOR_STOPPED_IDS >/dev/null \
                 || { fail "The executor's containers did not stop. Nothing was changed."; exit 1; }
         fi
     elif [ "$UNATTENDED_UPGRADE" = true ]; then
