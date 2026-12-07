@@ -846,8 +846,8 @@ async def test_a_filler_the_validator_removed_itself_is_not_a_kill_and_is_still_
 
 @pytest.mark.asyncio
 async def test_a_filler_missing_in_a_cycle_the_gpu_set_moved_is_still_a_kill_and_is_reported():
-    """DAH-7595 review r4795861165: a GPU set that flips gets no free pass, so a node cannot repeat a move to hide a
-    killed filler. The missing report still goes out, and the backend ends the old run on it."""
+    """A filler missing in a cycle whose GPU set moved is judged as in any other cycle, and the missing report is still
+    sent."""
     backend_client = _killed_filler_backend()
     ssh_client = FillerSSHClient(running=False, removed_from_host=True)
     ctx = _filler_context(backend_client=backend_client, ssh_client=ssh_client)

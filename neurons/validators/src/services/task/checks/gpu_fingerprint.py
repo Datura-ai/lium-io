@@ -133,8 +133,8 @@ class GpuFingerprintCheck:
                 what={"gpu_uuids": current_uuids, "previous": prev_uuids, "reanchored": True, **seen},
             )
             updates = {"gpu_reanchor": True}
-            # DAH-7595: the backend is told the node moved, from this check's own anchor sets, never the host's report;
-            # only when no card stayed, since a partial change may still be the same machine
+            # DAH-7595: the backend is told the node moved: the stored anchor and this cycle's scrape list the check
+            # accepted in its place; only when no card stayed, since a partial change may still be the same machine
             if set(anchor).isdisjoint(current):
                 updates["gpu_set_moved"] = {"previous": anchor, "current": current}
             return CheckResult(passed=True, event=event, updates=updates)
