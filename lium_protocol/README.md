@@ -88,7 +88,7 @@ To undo a wire change that is not released yet, `git revert` alone is not enough
 - `2.15.0` — `SshPubKeyRemoved.command_id` (optional, default empty): the `RemoveSshPublicKeysRequest`'s `command_id`, echoed, as `SshPubKeyAdded` does since 1.14.0; a removal's `FailedContainerRequest` echoes it too. The backend confirms a removal only on the answer to that send, so a delayed answer to an earlier send cannot confirm a later one. Empty from an older validator.
 - `2.17.0` — `ExecutorSpecRequest.rented_pod_faults` (optional): the rented pods this cycle's pod checks judged, by pod id, each with the host-side fault codes found on it (`RENTED_POD_PROC_FUSE_DISCONNECTED`: sysbox-fs died or restarted under the pod and its `/proc` answers "Transport endpoint is not connected"); `[]` = judged and clean, a pod not listed was not judged. None from an older validator and for a cycle that judged no pod.
 - `2.16.0` — `GpuResetErrorCode.GpusLostOnHost`: a renter's GPU reset found the GPUs gone from the host driver (the host GPU listing failed, timed out or came back empty); the provider has to reboot the host. The validator sends it once the backend accepts it; a validator released before that sends `ResetNotSupported` with the same detail for this case.
-- `2.18.0` — ten changes:
+- `2.18.0` — eleven changes:
   - `RentedExecutorsResponse.fillers_by_executor` (optional, default empty): each executor's active filler runs as `FillerInfo` (`filler_id`, `container_name`, `gpu_count`, optional `error_type`).
   - `GpuResetErrorCode.ResetUnconfirmed`: the reset ran but the clock reset after it gave no answer. Sent only once the backend accepts it.
   - `FailedContainerErrorCodes.PodDownNotHostFault`: a failed edit or reboot left no container of the pod running; the backend stops billing and charges the host nothing.
@@ -99,6 +99,7 @@ To undo a wire change that is not released yet, `git revert` alone is not enough
   - `RentedExecutorsResponse.executor_configs` (optional, default empty): executor_id → `ExecutorConfig`, whose `tier` (`secure`, `flex` or `spot`) is the tier the validator must pay the node by right now. An older backend omits it, so no node is FLEX. An idle node paid as FLEX adds `flex_midpoint_weight`, `flex_secure_half_rate` and `flex_spot_half_rate` to its `incentive_formula_inputs`.
   - `ContainerDeleted.command_id` (optional, default empty): the `ContainerDeleteRequest`'s `command_id`, echoed, as `SshPubKeyAdded` and a delete's `FailedContainerRequest` already do. Empty from an older validator.
   - `ContainerDeleteOnNodeLeftRequest` (backend → validator) and `FailedContainerErrorCodes.NotTheNodeLeft`: the delete of a moved pod's container on the node it left; the validator removes only the container labelled with this pod and `create_command_id`, and answers anything else `NotTheNodeLeft`. Its `ContainerDeleted` and `FailedContainerRequest` echo the delete's `command_id`.
+  - `ContainerCreated.container_id` and `RentedPod.container_id` (optional): the id Docker gave the container a create made, and the id the backend last reported for the pod; the validator checks that the container running under the pod's name is that container. None from an older peer: the pod is known by its name alone, as before.
 - `1.0.0` — first release.
 
 ## Tests
