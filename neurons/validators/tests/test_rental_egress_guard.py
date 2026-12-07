@@ -908,6 +908,11 @@ def test_the_helper_runs_only_iptables_in_the_host_root(tmp_path, monkeypatch, s
 # DAH-6855: an executor that applies the rules itself; the validator only reads them back.
 
 
+# 7 Dec 2026: on prod the read hid about 5% of the nodes on executor 1.212, so a missed read now falls back to the
+# validator's own apply. These hold the fail-closed read and come back with it.
+_FAIL_CLOSED_READ_OFF = pytest.mark.skip(reason="a missed read falls back to the validator's apply")
+
+
 def _capable(monkeypatch, capabilities=(rental_egress.RENTAL_EGRESS_CAPABILITY,)):
     async def advertised(ctx):
         return set(capabilities)
@@ -945,6 +950,7 @@ async def test_rules_in_place_on_a_capable_executor_are_read_and_never_written(c
     assert check._last_run  # read once per interval while they are in place
 
 
+@_FAIL_CLOSED_READ_OFF
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("boot_line", "reason_code"),
@@ -967,6 +973,25 @@ async def test_a_capable_executor_without_its_boot_copy_is_hidden_as_its_creates
 
 
 @pytest.mark.asyncio
+async def test_rules_read_back_missing_on_a_capable_executor_are_applied_by_the_validator_and_the_node_stays_rentable(
+    context_factory, monkeypatch
+):
+    from services.task.availability import availability_errors
+
+    _capable(monkeypatch)
+    ssh = _ssh(helper_stdout="")
+    check = RentalEgressGuardCheck(on_completion=False)
+
+    result = await check.run(context_factory(ssh=ssh))
+
+    assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
+    assert availability_errors([result.event]) == []
+    assert check._missing == {}
+    assert len(_helper_calls(ssh)) == 2  # the read that missed, then the validator's apply
+
+
+@_FAIL_CLOSED_READ_OFF
+@pytest.mark.asyncio
 async def test_a_rules_listing_that_shows_them_missing_stands_when_the_boot_copy_read_after_it_fails(
     context_factory, monkeypatch
 ):
@@ -980,6 +1005,7 @@ async def test_a_rules_listing_that_shows_them_missing_stands_when_the_boot_copy
     assert len(_helper_calls(ssh)) == 1  # the boot read is not even run on a miss
 
 
+@_FAIL_CLOSED_READ_OFF
 @pytest.mark.asyncio
 @pytest.mark.parametrize("listed", ["", f"-N {CHAINS[1]}\n", _listed(CHAINS[0], "br-ffffffffffff")])
 async def test_rules_missing_on_a_capable_executor_are_an_availability_error_read_again_next_cycle(
@@ -1044,6 +1070,7 @@ async def test_a_capable_executor_with_nothing_to_guard_reads_nothing_and_cleans
     assert result.event.reason_code == "RENTAL_EGRESS_GUARD_SKIPPED" and _helper_calls(ssh) == []
 
 
+@_FAIL_CLOSED_READ_OFF
 @pytest.mark.asyncio
 async def test_the_completion_instance_reads_a_capable_executor_the_run_never_reached(context_factory, monkeypatch):
     # PR review 2544-30: a run that ended before the in-run guard must still be read, only read
@@ -1418,6 +1445,7 @@ async def test_a_read_during_a_chain_swap_never_reports_rules_that_stayed_in_for
         assert found["missing"] == []
 
 
+@_FAIL_CLOSED_READ_OFF
 @pytest.mark.asyncio
 async def test_an_idle_capable_executor_without_its_rules_is_hidden_by_the_runs_own_events(context_factory, monkeypatch):
     """The idle read is a step of the run, not a completion step, so its error is one the backend hides the node for;
@@ -1440,6 +1468,7 @@ async def test_an_idle_capable_executor_without_its_rules_is_hidden_by_the_runs_
     assert len(_helper_calls(ssh)) == 1 and _read_only(ssh)  # the rules, once; a miss needs no boot-copy read
 
 
+@_FAIL_CLOSED_READ_OFF
 @pytest.mark.asyncio
 async def test_a_run_ended_early_by_a_fatal_check_still_sends_a_confirmed_miss(context_factory, monkeypatch):
     # stand check: the in-run read never runs when a fatal check ends the run first, and its empty error list would
@@ -1477,6 +1506,7 @@ async def test_a_run_ended_early_by_a_fatal_check_still_sends_a_confirmed_miss(c
     assert [e["reason_code"] for e in run_availability_errors(ok, events)] == ["RENTAL_EGRESS_RULES_MISSING"]
 
 
+@_FAIL_CLOSED_READ_OFF
 @pytest.mark.parametrize(
     ("template_name", "published"),
     [
@@ -1600,15 +1630,15 @@ def _reads(events, answer):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("capable", "answer", "refused", "expected"),
+    ("capable", "answer", "falls_back", "expected"),
     [
         (True, True, False, ["apply", "read"]),
-        (True, False, True, ["apply", "read"]),  # a pod's own bridge missing after the write: never created
+        (True, False, True, ["apply", "read"]),  # missing after the write: the validator's guard writes them
         (True, None, False, ["apply", "read"]),  # unreadable: fail-open, as the guard
         (True, "stalled", False, ["apply", "read", "aborted"]),  # bounded, its connection aborted
         (True, "unopened", False, ["apply"]),  # a dial that never answers: bounded, proceeds
         (False, False, False, []),  # an older executor: the guard writes them, as before, with no wait
-        (True, "no-boot", True, ["apply", "read"]),  # PR review: live rules, boot copy not in place: refused here too
+        (True, "no-boot", True, ["apply", "read"]),  # live rules, boot copy not in place: the guard writes it
         # PR review on lio#2544: another create's new bridge, whose apply has not run yet, is that create's to read
         (True, "fresh", False, ["apply", "read"]),
     ],
@@ -1624,23 +1654,20 @@ def _reads(events, answer):
     ],
 )
 async def test_a_rental_container_never_starts_before_a_capable_executor_has_written_its_rules(
-    monkeypatch, capable, answer, refused, expected
+    monkeypatch, capable, answer, falls_back, expected
 ):
     # PR review: the create has the executor write the rules (synchronously) and reads every rental bridge back, a
     # pod's own included, before anything on the node changes; the read has a deadline
     from services import docker_service
-    from services.rental_docker_sdk import ContainerCreateRefused
 
     events = []
     monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, capable))
     monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
     call = docker_service.require_rental_egress_rules(_reads(events, answer), SimpleNamespace(), None, "miner-hk")
-    if refused:
-        with pytest.raises(ContainerCreateRefused):
-            await asyncio.wait_for(call, 5)
-    else:
-        await asyncio.wait_for(call, 5)
+    executor_apply = await asyncio.wait_for(call, 5)
+    # 7 Dec 2026: a missed read no longer refuses the create; None hands the rules to the validator's own guard
+    assert (executor_apply is None) == (falls_back or not capable)
     assert [e[0] for e in events] == expected
     if capable:
         assert events[0] == ("apply", "miner-hk")
@@ -1659,6 +1686,7 @@ async def test_a_pre_start_read_back_judges_its_own_bridge_never_another_creates
         assert error is None and found["missing"] == [f"br-{FRESH_NET_ID[:12]}"]
 
 
+@_FAIL_CLOSED_READ_OFF
 @pytest.mark.asyncio
 async def test_a_capable_executor_whose_version_is_briefly_unreadable_still_has_its_rules_read(monkeypatch):
     # stand check: a /version that cannot be read at the moment never skips the read-back of an executor last seen

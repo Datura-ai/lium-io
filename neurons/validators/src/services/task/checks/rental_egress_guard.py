@@ -186,6 +186,20 @@ class RentalEgressGuardCheck:
                 # completion reads too: a run that ended before the in-run guard would otherwise never read
                 run = self._runner(ctx)
                 guarded, error = await (verify_rules(run) if reads_only else apply_rules(run))
+                # 7 Dec 2026: on about 5% of the nodes on executor 1.212 the read came back missing every cycle and
+                # hid a node this apply had guarded until then. Until the read says why, a miss is logged and the
+                # validator applies as for an older executor.
+                if reads_only and error is None and guarded and (
+                    guarded["missing"] or [b for b in guarded.get("boot", []) if b != NO_BOOT_UNIT]
+                ):
+                    logger.warning(
+                        _m(
+                            "Rental egress guard: rules read back missing, applied from the validator",
+                            extra=get_extra_info({"executor_uuid": executor_uuid, "read": guarded}),
+                        )
+                    )
+                    reads_only = False
+                    guarded, error = await apply_rules(run)
         except InventoryUnknown as exc:
             # Rules stay as they are: an unread host is never taken for an empty one. Not a run.
             self._not_a_run(key, last)
