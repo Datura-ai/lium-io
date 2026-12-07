@@ -340,6 +340,8 @@ class GpuThermalThrottleCheck:
             collapsed = [finding for finding in probe_findings if finding["collapsed"]]
             throttled = throttled + probe_findings
             if readings:
+                # the load reading keeps the brake sightings as the cycle's own would: a clean one forgets them
+                await self._confirm_brakes(ctx, [f for f in probe_findings if f["brake_confirmable"]], readings)
                 held, since = await self._update_hold(ctx, collapsed, readings)
             load_probe = {"seconds": LOAD_PROBE_SECONDS, "readings": len(readings), "still_held": held}
         if (collapsed or held) and not rented:
@@ -434,9 +436,16 @@ class GpuThermalThrottleCheck:
         except asyncio.TimeoutError:
             pass  # wait_for cancelled the SSH call; the remote processes are already gone or logged above
 
-    async def _confirm_brakes(self, ctx: Context, braked: list[dict[str, Any]]) -> set[str]:
+    async def _confirm_brakes(
+        self,
+        ctx: Context,
+        braked: list[dict[str, Any]],
+        readings: list[dict[str, Any]] | None = None,
+    ) -> set[str]:
         """The GPUs braked in this reading that a busy reading in an earlier cycle saw braked too, with no busy
-        reading without the brake between them (DAH-7770); keeps the first sightings in Redis."""
+        reading without the brake between them (DAH-7770); keeps the first sightings in Redis.
+
+        readings: the rows of the scrape under the validator's load instead of the cycle's scrape."""
         key = f"{BRAKE_SEEN_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         seen: set[str] = set()
         try:
@@ -446,9 +455,8 @@ class GpuThermalThrottleCheck:
         except (*GPU_DROP_REDIS_ERRORS, TypeError, ValueError):
             self._log_redis_unavailable(ctx, "read")
         braked_uuids = {finding["uuid"] for finding in braked if isinstance(finding["uuid"], str)}
-        clean = {
-            detail.get("uuid") for detail in ctx.state.gpu_details or [] if isinstance(detail, dict) and _clears_hold(detail)
-        }
+        rows = ctx.state.gpu_details if readings is None else readings
+        clean = {detail.get("uuid") for detail in rows or [] if isinstance(detail, dict) and _clears_hold(detail)}
         seen_now = (seen - clean) | braked_uuids
         # A dry run shares Redis with the live validator, so it leaves the live sightings alone.
         if not settings.DRY_RUN and seen_now != seen:

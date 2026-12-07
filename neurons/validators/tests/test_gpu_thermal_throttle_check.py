@@ -726,6 +726,27 @@ async def test_a_held_card_braking_under_the_validators_load_stays_collapsed(con
 
 
 @pytest.mark.asyncio
+async def test_a_clean_reading_under_the_validators_load_forgets_the_brake_sightings(context_factory):
+    # review 6226933548: the load's clean reading clears the hold as the cycle's own does, so the next brake only warns
+    redis = FakeRedis()
+    braked = h100(clocks_event_reasons=LOGGED_BRAKE)
+    await run(context_factory, braked, redis=redis)
+    await run(context_factory, braked, redis=redis)
+
+    recovered = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(h100()))
+    forgotten = _brake_key(context_factory) not in redis.store
+    first = await run(context_factory, braked, redis=redis)
+    second = await run(context_factory, braked, redis=redis)
+
+    assert recovered.passed is True
+    assert forgotten
+    assert first.passed is True
+    assert first.event.reason_code == Msg.THROTTLED.reason
+    assert second.passed is False
+    assert second.event.reason_code == Msg.COLLAPSED.reason
+
+
+@pytest.mark.asyncio
 async def test_the_power_cap_bit_alone_at_full_clock_is_no_brake(context_factory):
     # a capped card (the PEARL filler's lowered limit) reports SW_POWER_CAP, never the brake
     redis = FakeRedis()
