@@ -2250,3 +2250,42 @@ async def test_a_hung_start_on_an_idle_node_withholds_and_skips_the_probe_for_it
     assert counted.event.event == PortCountMessages.VERDICT_WITHHELD_NO_TEST_CONTAINER.event
     assert "disk pressure" not in counted.event.event
     assert skip == "port check deferred: Docker started no port test container"
+
+
+@pytest.mark.asyncio
+async def test_a_hung_start_on_a_rented_node_hands_its_cause_to_idle_pay_scoring(context_factory, monkeypatch):
+    # DAH-7833 review 7 (arhangel66, scenario 3): the provider's idle-pay message said disk pressure on a hung start;
+    # the spec scoring reads now carries the cause next to the deferred idle-pay port count
+    from neurons.validators.src.services.executor_connectivity.service import ExecutorConnectivityService
+    from neurons.validators.src.services.task.checks.port_count import PortCountCheck
+
+    monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
+    orchestrator = MagicMock()
+    orchestrator.verify = AsyncMock(
+        return_value=PortVerificationResult(
+            selected_ports=(PortPair(8000, 8000),),
+            successful_ports=(PortPair(8000, 8000),),
+            failed_ports=(),
+            dind_port=PortPair(8000, 8000),
+            dind_ok=True,
+            sysbox_runtime=True,
+            status="ok",
+            batch_start_hung=True,
+        )
+    )
+    redis_service = DummyRedis()
+    ctx, _ = _gate_ctx(
+        context_factory,
+        redis_service=redis_service,
+        state=_rented_state(),
+        reading=QUICK,
+        connectivity=ExecutorConnectivityService(orchestrator=orchestrator),
+    )
+    _remember(redis_service, ctx)
+    connected = await PortConnectivityCheck().run(ctx)
+    after = ctx.model_copy(update=connected.updates)
+
+    _, _, counted_state = PortCountCheck._count(after, after.state.rented_data)
+
+    assert "deferred_idle_pay_port_count" in counted_state.specs
+    assert counted_state.specs["port_check_deferred_cause"] == "no_test_container"

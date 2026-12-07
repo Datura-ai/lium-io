@@ -207,7 +207,15 @@ class PortCountCheck:
                 "verified_ports": verified_ports,
                 "port_range": ctx.executor.port_range,
                 "port_mappings": ctx.executor.port_mappings,
-                **({"deferred_idle_pay_port_count": len(filler_ports)} if deferred else {}),
+                **(
+                    {
+                        "deferred_idle_pay_port_count": len(filler_ports),
+                        # the provider's idle-pay message names the cause the check deferred for
+                        "port_check_deferred_cause": ctx.state.port_check_deferred_cause,
+                    }
+                    if deferred
+                    else {}
+                ),
             },
         )
         return port_count, is_rented, updated_state
