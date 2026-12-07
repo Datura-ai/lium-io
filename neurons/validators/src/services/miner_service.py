@@ -382,7 +382,11 @@ async def _gocryptfs_mount_is_live(ssh_client, container_name: str, plaintext_pa
             continue
         separator = fields.index("-")
         if fields[4] == plaintext_path and fields[separator + 1] == "fuse.gocryptfs":
-            return True
+            # a dead gocryptfs daemon keeps its mountinfo entry; the path's own ENOTCONN tells it
+            stat = await ssh_client.run(
+                f"docker exec {container_q} stat -c %i {shlex.quote(plaintext_path)}", timeout=30
+            )
+            return "Transport endpoint is not connected" not in f"{stat.stdout or ''}{stat.stderr or ''}"
     return False
 
 

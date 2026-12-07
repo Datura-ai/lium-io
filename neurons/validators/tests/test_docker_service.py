@@ -10132,20 +10132,24 @@ def test_volume_setup_exec_runs_the_setup_script_under_the_exec_default_umask(tm
 
 
 @pytest.mark.parametrize(
-    ("mounts", "mounted"),
+    ("mounts", "answers", "mounted"),
     [
-        ("", False),  # missing
-        ("/lium-cipher /workspace fuse.gocryptfs rw 0 0\n", True),  # the rental's own
-        ("/another-cipher /workspace fuse.gocryptfs rw 0 0\n", False),  # foreign source at the path
-        ("/lium-cipher /elsewhere fuse.gocryptfs rw 0 0\n", False),  # own source, wrong destination
-        ("/lium-cipher /workspace ext4 rw 0 0\n", False),  # not gocryptfs
+        ("", True, False),  # missing
+        ("/lium-cipher {ws} fuse.gocryptfs rw 0 0\n", True, True),  # the rental's own
+        ("/lium-cipher {ws} fuse.gocryptfs rw 0 0\n", False, False),  # listed, daemon dead (ENOTCONN)
+        ("/another-cipher {ws} fuse.gocryptfs rw 0 0\n", True, False),  # foreign source at the path
+        ("/lium-cipher /elsewhere fuse.gocryptfs rw 0 0\n", True, False),  # own source, wrong destination
+        ("/lium-cipher {ws} ext4 rw 0 0\n", True, False),  # not gocryptfs
     ],
 )
-def test_gocryptfs_mount_check_counts_only_the_rentals_own_mount(tmp_path, mounts, mounted):
+def test_gocryptfs_mount_check_counts_only_the_rentals_own_live_mount(tmp_path, mounts, answers, mounted):
     # both the setup script and the setup exec skip/accept the mount on this check
+    workspace = tmp_path / "workspace"
+    if answers:  # a dead FUSE mount fails every stat of its path, as a missing directory does
+        workspace.mkdir()
     mounts_file = tmp_path / "mounts"
-    mounts_file.write_text(mounts)
-    check = docker_service_module._gocryptfs_mount_check("/workspace", str(mounts_file))
+    mounts_file.write_text(mounts.format(ws=workspace))
+    check = docker_service_module._gocryptfs_mount_check(str(workspace), str(mounts_file))
     assert (subprocess.run(["sh", "-c", check], check=False).returncode == 0) is mounted
     for script in (
         _build_gocryptfs_setup_and_mount_script(
@@ -10156,6 +10160,16 @@ def test_gocryptfs_mount_check_counts_only_the_rentals_own_mount(tmp_path, mount
         ),
     ):
         assert docker_service_module._gocryptfs_mount_check("/workspace") in script
+
+
+def test_gocryptfs_setup_script_releases_a_dead_mount_before_touching_the_path():
+    # mkdir -p of a dead FUSE path fails on ENOTCONN under set -e, so the release must come first
+    script = _build_gocryptfs_setup_and_mount_script(
+        "/root", pad_hex="00", wrapped_hex="00", pad_var="a", wrapped_var="b", passfile_path="/p", allow_init=False
+    )
+    release = docker_service_module._gocryptfs_dead_mount_release("/root")
+    assert "fusermount -u -z /root" in release and "umount -l /root" in release
+    assert script.index(release) < script.index("mkdir -p /lium-cipher /root")
 
 
 def _run_gocryptfs_setup_script_in_sandbox(script: str) -> tuple[int, str, str]:
@@ -11320,6 +11334,30 @@ async def test_encrypted_volume_mount_missing(docker_service, stdout, exit_statu
     assert await docker_service.encrypted_volume_mount_missing(ssh_client, "pod_pod-1", None) is (
         expected_missing and "/lium-cipher /wrong" not in stdout
     )
+
+
+@pytest.mark.parametrize(
+    "stat_result, expected_missing",
+    [
+        pytest.param(("", "stat: can't stat '/workspace': Transport endpoint is not connected", 1), True, id="dead"),
+        pytest.param(("42\n", "", 0), False, id="live"),
+        pytest.param(("", "Error response from daemon: timeout", 1), False, id="cannot_tell"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_encrypted_volume_mount_missing_sees_a_listed_mount_whose_daemon_died(
+    docker_service, stat_result, expected_missing
+):
+    # a dead daemon: /proc/mounts still lists the gocryptfs mount while the path answers ENOTCONN
+    stdout, stderr, exit_status = stat_result
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(
+        side_effect=[
+            _make_ssh_command_result(stdout="/lium-cipher\n\n----\n" + _GOCRYPTFS_MOUNT, exit_status=0),
+            SimpleNamespace(stdout=stdout, stderr=stderr, exit_status=exit_status),
+        ]
+    )
+    assert await docker_service.encrypted_volume_mount_missing(ssh_client, "pod_pod-1", "/workspace") is expected_missing
 
 
 @pytest.mark.asyncio
