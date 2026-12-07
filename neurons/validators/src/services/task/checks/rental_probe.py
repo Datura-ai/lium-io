@@ -981,18 +981,23 @@ def _cycle_skipped_a_work_proof(ctx: Context) -> bool:
 
 
 def _seconds_beyond(ctx: Context, check) -> float:
-    """Task time left beyond what a deferred proof needs to finish before the task is cancelled: VerifyX's own minimum,
-    or for the all-cards run one capped run per wave of cards (sized from the specs VerifyX left)."""
-    from services.matrix_validation_service import MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS, MATRIX_VERIFY_TIMEOUT_SECONDS
+    """Task time left beyond what a deferred proof needs to finish before the task is cancelled: VerifyX's own minimum
+    (it ends on its own budget, with NO_TASK_TIME), or the all-cards run's worst case (sized from the specs VerifyX
+    left): two capped runs per wave of cards and the kill between them, since a timed-out or slow run is retried."""
+    from services.matrix_validation_service import (
+        MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS,
+        MATMUL_KILL_TIMEOUT_SECONDS,
+        MATRIX_VERIFY_TIMEOUT_SECONDS,
+    )
 
     from .verifyx import COLD_RETRY_MARGIN_SECONDS, MIN_COLD_RETRY_SECONDS, VerifyXCheck  # these import this module
 
     if isinstance(check, VerifyXCheck):
         needed = MIN_COLD_RETRY_SECONDS
     else:
-        # shortcut: one try per wave; a slow run's retry past this still loses the wave, as in the pipeline today
         cards = ((ctx.state.specs or {}).get("gpu") or {}).get("count") or 1
-        needed = MATRIX_VERIFY_TIMEOUT_SECONDS * -(-cards // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
+        waves = -(-cards // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
+        needed = 2 * MATRIX_VERIFY_TIMEOUT_SECONDS * waves + MATMUL_KILL_TIMEOUT_SECONDS
     return task_seconds_left(ctx) - COLD_RETRY_MARGIN_SECONDS - needed
 
 
@@ -1040,17 +1045,30 @@ async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckRes
     events = []
     verifyx_ran = False
 
+    def ended(result: CheckResult, check_id: str) -> CheckResult:
+        # the pipeline applies every finished check's updates before it stops, so what the run so far changed (the
+        # probe's pass, VerifyX's fresh specs) is published with the result that ends it, as on the ordinary path
+        so_far = {
+            name: getattr(current, name)
+            for name in type(ctx).model_fields
+            if getattr(current, name) != getattr(ctx, name)
+        }
+        own = updates_with_clear_verified_job_evidence(result, check_id, current.idle_checks_passed)
+        return result.model_copy(
+            update={"extra_events": [probe.event, *events, *result.extra_events], "updates": {**so_far, **own}}
+        )
+
     def todays_result() -> CheckResult | None:
         if not verifyx_ran:
             return None  # run() reports the cycle without VerifyX
-        return CheckResult(
+        without = CheckResult(
             passed=False,
             event=render_message(
                 Msg.CYCLE_WITHOUT_ALLCARDS, ctx=ctx, check_id=RentalProbeCheck.check_id, what=probe.event.what_we_saw
             ),
-            extra_events=[probe.event, *events],
             updates={"score": 0.0, "job_score": 0.0},
         )
+        return ended(without, RentalProbeCheck.check_id)
 
     for check in owed:
         if _seconds_beyond(current, check) < 0:
@@ -1058,12 +1076,12 @@ async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckRes
             return todays_result()
         rented = await RentedMidCycleCheck().run(current)
         if not rented.passed:
-            return rented.model_copy(update={"extra_events": [probe.event, *events, *rented.extra_events]})
+            return ended(rented, RentedMidCycleCheck.check_id)
         result = await check.run(current)
         if not result.passed and result.event.reason_code in NO_TASK_TIME_REASONS:
             return todays_result()
         if not result.passed:
-            return result.model_copy(update={"extra_events": [probe.event, *events, *result.extra_events]})
+            return ended(result, check.check_id)
         events += [result.event, *result.extra_events]
         if result.updates:
             current = current.model_copy(

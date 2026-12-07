@@ -782,11 +782,12 @@ async def test_a_probe_that_clears_a_standing_failure_in_a_cycle_without_the_all
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
     ctx = _with_too_little_time_for_verifyx(ctx, allcards_skipped_for_standing_probe_failure=True)
-    # 280 s left fits one 120 s run plus the margin; a 300 s cap per run does not
+    # QA on f31938d8 (Scenario 3): 280 s left fits one 120 s run plus the margin, but a timed-out run is retried after
+    # a kill, and the task's cancel cut that retry off with no result for the wave. The worst case (2 x 120 s + 10 s
+    # kill + 60 s margin = 310 s) does not fit, so the run does not start
     with (
         probe_settings(),
         renter_path(),
-        patch("services.matrix_validation_service.MATRIX_VERIFY_TIMEOUT_SECONDS", 300),
         patch.object(CapabilityCheck, "run", autospec=True) as allcards,
     ):
         result = await RentalProbeCheck().run(ctx)
@@ -892,7 +893,9 @@ async def test_a_deferred_verifyx_that_fails_after_the_probe_is_the_cycles_verdi
         result = await RentalProbeCheck().run(ctx)
     assert result.passed is False and result.event.reason_code == VerifyXMessages.VERIFY_FAILED.reason
     assert [event.reason_code for event in result.extra_events] == [Msg.PROBE_OK.reason]
-    assert not result.updates and allcards.contexts == []  # the all-cards run was not owed
+    assert allcards.contexts == []  # the all-cards run was not owed
+    # the probe's pass stands in what is published, as when the pipeline stops at a failing VerifyX after it
+    assert RentalProbeCheck.check_id in result.updates["idle_checks_passed"]
     # the failure is VerifyX's, not the probe's: the probe's failure is cleared, its interval stamp is not written
     assert redis.standing_failure() is None and not redis.stamped()
 
@@ -1050,14 +1053,15 @@ async def test_a_probe_that_did_not_run_defers_nothing():
 
 @pytest.mark.asyncio
 async def test_the_all_cards_run_does_not_start_when_verifyx_left_too_little_time_for_it():
-    """Review 4807968645: VerifyX may spend all the time it reserved; the all-cards run (one capped 120 s run per wave of
-    8 cards, plus the margin) would then be cut off by the task's cancel and the wave would end with no result at all."""
+    """Review 4807968645: VerifyX may spend all the time it reserved; the all-cards run (two capped 120 s runs per wave
+    of 8 cards and the kill between them, plus the margin) would then be cut off by the task's cancel and the wave
+    would end with no result at all."""
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
     ctx = _with_seconds_left(
         ctx, 400, verifyx_skipped_for_standing_probe_failure=True, allcards_skipped_for_standing_probe_failure=True
     )
-    # VerifyX takes 250 s: 150 s left, under the 180 s an 8-card run needs
+    # VerifyX takes 250 s: 150 s left, under the 310 s an 8-card run's worst case needs
     verifyx = _deferred_check(
         "gpu.validate.verifyx",
         VerifyXMessages.VERIFY_SUCCESS,
@@ -1072,7 +1076,28 @@ async def test_the_all_cards_run_does_not_start_when_verifyx_left_too_little_tim
     assert result.passed is False and result.event.reason_code == Msg.CYCLE_WITHOUT_ALLCARDS.reason
     reasons = [event.reason_code for event in result.extra_events]
     assert reasons == [Msg.PROBE_OK.reason, VerifyXMessages.VERIFY_SUCCESS.reason]
-    assert result.updates == {"score": 0.0, "job_score": 0.0}
+    assert result.updates["score"] == 0.0 and result.updates["job_score"] == 0.0
+    assert result.updates["state"].specs == {"gpu": {"count": 8}}  # VerifyX's specs are published
+    assert not redis.stamped()
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_all_cards_failure_publishes_the_specs_verifyx_measured_before_it():
+    """QA on f31938d8 (Scenario 3, ordinary failure): VerifyX passed with a fresh RAM reading, then the all-cards run
+    failed. The pipeline publishes VerifyX's specs with that failure; the deferred run sent the earlier RAM."""
+    redis = FakeRedis(failed_step=STEP_GPU_COUNT)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx = _with_seconds_left(
+        ctx, 700, verifyx_skipped_for_standing_probe_failure=True, allcards_skipped_for_standing_probe_failure=True
+    )
+    fresh = {**(ctx.state.specs or {}), "ram": {"total": 80000000}}
+    verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS, state={"specs": fresh})
+    allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_FAILED, passed=False)
+    with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
+        result = await RentalProbeCheck().run(ctx)
+    assert allcards.contexts[0].state.specs == fresh
+    assert result.passed is False and result.event.reason_code == CapabilityMessages.VERIFY_FAILED.reason
+    assert result.updates["state"].specs == fresh
     assert not redis.stamped()
 
 
