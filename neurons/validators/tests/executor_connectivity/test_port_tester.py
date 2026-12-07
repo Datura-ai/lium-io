@@ -317,6 +317,24 @@ def test_the_probe_process_counts_a_waves_lookups_against_its_miner():
     assert seen == ["miner:hk1", "name:node.example.net"]
 
 
+def test_the_probe_process_logs_like_the_validator():
+    # review: its lines came out as plain text (no level, no logger) and its INFO lines not at all
+    import json
+    import subprocess
+
+    code = _STAND_INS + (
+        "import logging, os\n"
+        "from services.executor_connectivity import port_tester\n"
+        "r, w = os.pipe(); os.close(w)\n"
+        "port_tester.child_main(4, os.fdopen(r, 'rb', buffering=0), open(os.devnull, 'wb', buffering=0))\n"
+        "logging.getLogger('services.node_host').info('probe-info')\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env=os.environ)
+    assert done.returncode == 0, done.stderr[-2000:]
+    record = json.loads(next(line for line in done.stderr.splitlines() if "probe-info" in line))
+    assert (record["level"], record["logger"], record["message"]) == ("INFO", "services.node_host", "probe-info")
+
+
 def test_a_reply_the_validator_has_not_read_yet_never_stalls_the_probe_process():
     # a reply bigger than the pipe buffer (~64 KB) that the busy validator has not read yet: the probe process must
     # keep taking requests instead of freezing in a blocking write (review)

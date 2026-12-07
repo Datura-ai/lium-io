@@ -7,7 +7,7 @@ import sys
 import time
 from typing import BinaryIO
 
-from core.utils import _m, get_extra_info
+from core.utils import _m, configure_logs_of_other_modules, get_extra_info
 from services.executor_connectivity.models import PortPair
 from services.node_host import current_node_owner, node_owner, open_public_connection
 
@@ -134,6 +134,8 @@ def child_main(max_sockets: int, requests: BinaryIO, replies: BinaryIO) -> None:
     Request: {"id", "host", "ports": [[internal, external], ...], "token", "owner"} or {"cancel": id}.
     Reply: {"id", "ok": [bool per port], "durations": [seconds]}. Ends when the validator closes ``requests``.
     """
+    # the validator's own logging (JSON, its levels), so the probe process's lines parse like the validator's (review)
+    configure_logs_of_other_modules()
     asyncio.run(_serve(ProbeEngine(max_sockets), requests, replies))
 
 
