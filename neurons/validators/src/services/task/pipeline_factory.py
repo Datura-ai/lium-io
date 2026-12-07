@@ -8,6 +8,7 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import cast
 
 import asyncssh
@@ -198,6 +199,7 @@ class PipelineFactory:
         encrypted_private_key: str | None = None,
         task_started_at: float | None = None,
         deadline_monotonic: float | None = None,
+        check_started_at: datetime | None = None,
     ) -> Context:
         """Build the base validation context with all configuration.
 
@@ -212,6 +214,7 @@ class PipelineFactory:
                 create_container / delete_container calls (DAH-3436); None disables the probe
             task_started_at: time.monotonic() at the executor task's start, which its timeout counts from
             deadline_monotonic: an express recheck's own earlier deadline (time.monotonic()), or None
+            check_started_at: when the miner's answer this check connects from arrived, or None
             encrypted_files: Encrypted validation files
             tdx_attestation_passed: Whether TDX attestation passed
             gpu_attestation_passed: NVIDIA CC GPU attestation outcome (None = not performed)
@@ -250,6 +253,7 @@ class PipelineFactory:
             pipeline_id=pipeline_id,
             started_at_monotonic=task_started_at or time.monotonic(),
             deadline_monotonic=deadline_monotonic,
+            check_started_at=check_started_at,
             executor=executor_info,
             miner_hotkey=miner_info.miner_hotkey,
             miner_coldkey=miner_info.miner_coldkey,

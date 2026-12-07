@@ -592,7 +592,10 @@ class RentalVerificationCheck:
         # removal verdict: whether the host removed it or it exited on its own is decided below,
         # from the death diagnostics (DAH-2730).
         filler_run: FillerRunActiveResponse | None = await ctx.services.backend.get_filler_run_active(
-            filler_run_id, container_missing=True
+            filler_run_id,
+            container_missing=True,
+            gpu_set_moved=ctx.gpu_set_moved is not None,
+            check_started_at=ctx.check_started_at,
         )
 
         if filler_run is None:

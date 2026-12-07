@@ -4,6 +4,7 @@ import logging
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, fields, replace
+from datetime import datetime
 from typing import Any, Awaitable, Callable, List, Optional, Protocol, Tuple, runtime_checkable
 
 import asyncssh
@@ -313,6 +314,8 @@ class Context(BaseModel):
     started_at_monotonic: float = Field(default_factory=time.monotonic)
     # an express recheck's own deadline (time.monotonic()), when it cancels the task before its timeout does
     deadline_monotonic: float | None = None
+    # when the miner's answer this check connects from arrived (wall clock); None outside a miner job
+    check_started_at: datetime | None = None
     executor: ExecutorSSHInfo
     miner_hotkey: str
     miner_coldkey: str | None = None
@@ -352,8 +355,8 @@ class Context(BaseModel):
     # Set by GpuFingerprintCheck when the node lists a full set of other GPUs (full_set_changed): ResultHandler
     # makes this cycle's set the anchor.
     gpu_reanchor: bool = False
-    # DAH-7595: with gpu_reanchor, the anchored set it replaced and the new one ({"previous": [...], "current": [...]});
-    # sent to the backend on this cycle's report, so it ends the jobs bound to the machine the node moved from
+    # DAH-7595: with gpu_reanchor, when no card of the anchored set stayed: the anchor it replaced and this cycle's scrape
+    # list the check accepted in its place ({"previous": [...], "current": [...]})
     gpu_set_moved: dict[str, list[str]] | None = None
     # Set by SpecChangeCheck: the reset records this cycle's model:count, so the next cycle audits the node as it is now
     gpu_respec: bool = False

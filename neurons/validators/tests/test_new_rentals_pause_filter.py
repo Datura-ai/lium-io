@@ -331,14 +331,14 @@ async def test_rest_request_job_validates_paused_unrented_executors(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_a_cycle_result_carries_the_time_the_miner_answered_with_the_address_it_checked(monkeypatch):
-    """DAH-7595: the backend weighs a move report against the node's latest address edit by this time, not the cycle's
-    start, so it is the miner's answer (the address every check connects to), never later than the check itself."""
+async def test_each_check_gets_the_time_the_miner_answered_with_the_address_it_checks(monkeypatch):
+    """The backend weighs a moved node's missing default job against its latest address edit by this time, so it is the
+    miner's answer (the address every check connects to), never later than the check itself."""
     service = _miner_service()
-    task_started: list[datetime] = []
+    task_started: list[tuple[datetime, datetime]] = []
 
     async def create_task(**kwargs):
-        task_started.append(datetime.now(UTC))
+        task_started.append((kwargs["check_started_at"], datetime.now(UTC)))
         return await _create_task_result(**kwargs)
 
     service.task_service.create_task = AsyncMock(side_effect=create_task)
@@ -352,8 +352,9 @@ async def test_a_cycle_result_carries_the_time_the_miner_answered_with_the_addre
 
     result = await service._request_job_to_miner(_payload(), MagicMock(), _rented_data(paused_ids=[]), {})
 
-    [job] = result["results"]
-    assert asked_at <= job.check_started_at <= task_started[0]
+    assert len(result["results"]) == 1
+    [(check_started_at, started)] = task_started
+    assert asked_at <= check_started_at <= started
 
 
 def test_rented_executors_response_defaults_provider_email_held_executor_ids():

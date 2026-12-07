@@ -241,10 +241,6 @@ class ExecutorSpecRequest(BaseValidatorRequest):
     rental_held_failures: list[ValidationEvent] | None = None
     # DAH-6784: the check_ids of the idle-only checks this cycle ran in full and passed; None from an older publisher.
     idle_checks_passed: list[str] | None = None
-    # DAH-7595: the GPU check re-anchored the node to a set sharing no card with the previous one: {"previous": [...],
-    # "current": [...]} from the validator's own anchor, set whatever the rest of the cycle decides. None otherwise;
-    # an older backend ignores the key.
-    gpu_set_moved: dict[str, list[str]] | None = None
     # When an express recheck outside the cycle started (lium_protocol 2.11.0); None for a cycle's own report.
     check_started_at: datetime | None = None
 

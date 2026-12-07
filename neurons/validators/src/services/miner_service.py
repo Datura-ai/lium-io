@@ -1544,7 +1544,6 @@ class MinerService:
                             event.model_dump(mode="json") for event in result.rental_held_failures
                         ],
                         "idle_checks_passed": result.idle_checks_passed,
-                        "gpu_set_moved": result.gpu_set_moved,
                         "check_started_at": (
                             result.check_started_at.isoformat() if result.check_started_at else None
                         ),
@@ -2350,7 +2349,7 @@ class MinerService:
             msg = _parse_miner_response(response_data)
             # DAH-6596: what the miner's answer says is as old as the answer, not as the rows built from it after the run
             answered_at = time.monotonic()
-            # DAH-7595: every check below connects to an address from this answer, so it looked at the node no earlier
+            # every check below connects to an address from this answer, so it looked at the node no earlier
             answered_wall_at = datetime.now(UTC)
 
             # Track whether SSH key was successfully accepted
@@ -2409,6 +2408,7 @@ class MinerService:
                             hold_rollout_resets=hold_rollout_resets,
                             # DAH-5933 review: an express recheck's wait ends before JOB_TIME_OUT; the checks budget against it
                             deadline_monotonic=None if job_timeout is None else job_started_at + job_timeout,
+                            check_started_at=answered_wall_at,
                         ),
                         timeout=timeout,
                     )
@@ -2431,9 +2431,6 @@ class MinerService:
                 finally:
                     self._release_cycle_claims(executors)
                 results = self._filter_task_results(executors, raw_results, default_extra)
-                for result in results:
-                    # the backend reads this, not the cycle's start, against the node's latest address edit
-                    result.check_started_at = answered_wall_at
                 results.extend(
                     self._build_manual_rental_results(payload, rented_data, existing=results)
                 )

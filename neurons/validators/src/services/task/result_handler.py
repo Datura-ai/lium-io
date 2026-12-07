@@ -323,7 +323,6 @@ class ResultHandler:
             rented_pod_faults=context.state.rented_pod_faults,
             rental_held_failures=list(context.state.rental_held_failures),
             idle_checks_passed=list(dict.fromkeys(context.idle_checks_passed)),
-            gpu_set_moved=context.gpu_set_moved,
         )
 
     @staticmethod

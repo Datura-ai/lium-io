@@ -201,6 +201,7 @@ class TaskService:
         first_pass: bool = False,
         hold_rollout_resets: bool = False,
         deadline_monotonic: float | None = None,
+        check_started_at: datetime | None = None,
     ):
         """New pipeline-based validation task implementation.
 
@@ -282,6 +283,7 @@ class TaskService:
                     encrypted_private_key=encrypted_private_key,
                     task_started_at=task_started_at,
                     deadline_monotonic=deadline_monotonic,
+                    check_started_at=check_started_at,
                 )
 
                 # Build and run validation pipeline

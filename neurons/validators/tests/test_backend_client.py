@@ -116,6 +116,25 @@ async def test_get_filler_run_active_flags_missing_container(client):
 
 
 @pytest.mark.asyncio
+async def test_get_filler_run_active_sends_the_gpu_set_move_and_the_check_start(client):
+    with patch.object(client, "_signed_request", AsyncMock(return_value=None)) as mock_get:
+        await client.get_filler_run_active(
+            "run-1",
+            container_missing=True,
+            gpu_set_moved=True,
+            check_started_at=datetime(2026, 12, 7, 12, 0, tzinfo=UTC),
+        )
+
+    mock_get.assert_awaited_once_with(
+        "GET",
+        "/internal/filler-runs/run-1/active"
+        "?container_missing=true&gpu_set_moved=true&check_started_at=2026-12-07T12%3A00%3A00%2B00%3A00",
+        FillerRunActiveResponse,
+        timeout=10,
+    )
+
+
+@pytest.mark.asyncio
 async def test_get_filler_run_active_without_flag_keeps_plain_path(client):
     with patch.object(client, "_signed_request", AsyncMock(return_value=None)) as mock_get:
         await client.get_filler_run_active("run-1")
