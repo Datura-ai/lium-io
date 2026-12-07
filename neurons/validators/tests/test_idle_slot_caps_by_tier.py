@@ -283,6 +283,7 @@ async def test_idle_h200_node_is_rated_at_two_dollars(gpu_model: str, gpu_count:
     await _run_with_production_config(jobs)
 
     assert jobs["miner"][0].hourly_rate == pytest.approx(2.0)
+    assert jobs["miner"][0].effective_rate == pytest.approx(2.0)
 
 
 @pytest.mark.asyncio
