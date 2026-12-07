@@ -113,8 +113,8 @@ def _transport_unreachable_event(*, executor_uuid: str, error: BaseException) ->
 
 @dataclass(eq=False)
 class HeldReset:
-    """DAH-3405: one verified-job reset held for its cycle's end, with its run's result once handle_result returned
-    (None: the run raised after the reset was held, so nothing withholds it and it is sent)."""
+    """DAH-3405: one verified-job reset held for its cycle's end, with its run's result: handle_result's, or the error
+    result when the run raised after the reset was held (DAH-6951). None only while the run is still going."""
 
     executor_id: str
     reset: dict
@@ -219,6 +219,8 @@ class TaskService:
         is_opening_ssh_connection = False
         # Once the shell is open the node is proven reachable, whatever fails afterwards.
         has_reached_the_node = False
+        # the run's held resets; the error path below attaches its result to them too
+        held: list[HeldReset] = []
 
         try:
             # Decrypt private key. The encrypted form is kept for the rental probe (DAH-3436), whose
@@ -311,8 +313,6 @@ class TaskService:
 
                 # executor_rollout imports services.task, so it is imported here and not at the top
                 from services.executor_rollout import a_rollout_may_withhold_the_reset
-
-                held: list[HeldReset] = []
 
                 def hold_reset(reset: dict) -> bool:
                     """DAH-3405: filed before any further await, so neither a cancel nor an error can lose it."""
@@ -446,7 +446,7 @@ class TaskService:
                 # there says nothing, and must not clear what the cycle before it found.
                 availability_problems = [] if has_reached_the_node and failure_reason_code != VALIDATOR_REDIS_UNAVAILABLE else None
             logger.error(log_text, exc_info=True)
-            return JobResult(
+            error_result = JobResult(
                 spec=None,
                 executor_info=executor_info,
                 score=0,
@@ -465,6 +465,12 @@ class TaskService:
                 failure_reason_code=failure_reason_code,
                 validation_event=event,
             )
+            # DAH-6951: a run that raised after holding its reset (a Redis write in handle_result) is decided on this
+            # result at the cycle end, so a reset Redis cannot take withholds it instead of scoring it unreset
+            # every held entry, also one handle_result already attached its (now discarded) result to
+            for entry in held:
+                entry.result = error_result
+            return error_result
 
 
 TaskServiceDep = Annotated[TaskService, Depends(TaskService)]
