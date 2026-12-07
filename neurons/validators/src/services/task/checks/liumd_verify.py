@@ -562,7 +562,6 @@ class LiumdVerifyCheck:
             stderr_tail=step.stderr_tail,
             exit_status=step.exit_status,
             default_extra=ctx.default_extra,
-            lib_sha256=(step.data or {}).get("lib_sha256"),
             record_tally=self.mode != "shadow",
         )
         if response is not None:
