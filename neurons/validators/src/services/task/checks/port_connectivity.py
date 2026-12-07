@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, replace
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.const import DEFAULT_JOB_OWNER_LIUM, MIN_PORT_COUNT, PORT_VERIFY_FIRST_MISS_TTL_SECONDS
@@ -90,8 +90,11 @@ class _PressureGate:
     # DAH-5851: an idle node's deferred cycle is withheld, and the backend sweeps a row unpublished for 45 min,
     # so an idle node defers once in a row; a rented one up to DISK_PRESSURE_MAX_DEFERRALS
     max_deferrals: int = DISK_PRESSURE_MAX_DEFERRALS
+    # the disk reading's own verdict; never set for a deferral the reading did not ask for
     would_defer: bool = False
     deferred: bool = False
+    # DAH-7833: why this cycle deferred, so the structured fields name the cause the event text names
+    defer_cause: Literal["disk_pressure", "no_test_container"] = "disk_pressure"
 
     def event_fields(self) -> _PressureGateFields:
         if self.reading is None:
@@ -538,7 +541,7 @@ class PortConnectivityCheck:
             and _has_fresh_completed_check((ctx.miner_hotkey, ctx.executor.uuid))
         ):
             return gate
-        return await self._reserve_pressure_deferral(ctx, replace(gate, would_defer=True))
+        return await self._reserve_pressure_deferral(ctx, replace(gate, defer_cause="no_test_container"))
 
     async def _reserve_pressure_deferral(self, ctx: Context, gate: _PressureGate) -> _PressureGate:
         deferred = True
@@ -638,7 +641,8 @@ class PortConnectivityCheck:
             "sysbox_runtime": sysbox,
             "verified_port_count": len(pairs),
             "probed_port_count": len(pairs),
-            "disk_pressure_deferred": True,
+            "disk_pressure_deferred": gate.defer_cause == "disk_pressure",
+            "port_check_deferred_cause": gate.defer_cause,
             "disk_pressure_deferrals_in_a_row": deferrals,
             "verified_ports_now_busy": len(gate.memory.pairs) - len(pairs),
         }

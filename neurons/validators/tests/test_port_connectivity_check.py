@@ -834,6 +834,10 @@ async def test_enforced_pressure_republishes_the_last_verified_ports_without_a_c
     assert state.specs["verified_ports"] == [40020, 40021, 40022]
     assert state.sysbox_runtime is True and state.specs["sysbox_runtime"] is True  # the remembered sysbox
     assert state.specs["disk_pressure"]["pressure"] is True and state.specs["disk_pressure"]["syncfs_timed_out"] is True
+    # the disk-pressure control: its structured fields name disk pressure (DAH-7833 review 5)
+    assert result.event.what_we_saw["disk_pressure_would_defer"] is True
+    assert result.updates["default_extra"]["disk_pressure_deferred"] is True
+    assert result.updates["default_extra"]["port_check_deferred_cause"] == "disk_pressure"
 
 
 class HungStartConnectivityService(DummyConnectivityService):
@@ -2191,5 +2195,11 @@ async def test_a_hung_batch_start_from_the_real_service_republishes_unless_dind_
         # DAH-7833 review 2 (arhangel66): the title says what the detail says, not the disk-backlog title
         assert result.event.event == Msg.VERIFY_DEFERRED_NO_TEST_CONTAINER.event
         assert result.event.what_we_saw["message"].startswith("no port test container started; ")
+        # review 5: the structured fields name the same cause; the normal disk reading asked for no deferral
+        assert result.event.what_we_saw["disk_pressure"]["pressure"] is False
+        assert result.event.what_we_saw["disk_pressure_would_defer"] is False
+        logged = result.updates["default_extra"]
+        assert logged["disk_pressure_deferred"] is False
+        assert logged["port_check_deferred_cause"] == "no_test_container"
     else:
         assert result.event.reason_code != Msg.VERIFY_DEFERRED.reason
