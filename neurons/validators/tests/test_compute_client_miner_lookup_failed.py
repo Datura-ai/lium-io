@@ -1,7 +1,9 @@
 """A backend request whose miner cannot be looked up is answered with its own failure reply, never dropped."""
 
+import asyncio
 import functools
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -30,6 +32,9 @@ from payload_models.payloads import (
     ResetPodGpuRequest,
     RestoreContainerRequest,
 )
+from clients.compute_client import ComputeClient
+from clients.subtensor_client import SubtensorClient
+from core.config import settings
 from services.miner_service import MinerService
 
 from tests.test_compute_client_command_dedup import client  # noqa: F401  (pytest fixture)
@@ -92,6 +97,49 @@ async def test_reset_failure_is_the_commands_cached_answer(lookup_fails):
     assert [type(reply) for reply in replies] == [PodGpuResetResult, PodGpuResetResult]
     assert all(reply.request_id == "req" and reply.ok is False for reply in replies)
     assert lookup_fails.get_miner_axon_info.await_count == 1
+
+
+@pytest.fixture
+def stuck_chain(client, monkeypatch):  # noqa: F811
+    """The real lookup on a cold miner cache, whose chain read outlasts the answer the test waits for.
+    The read ends by itself: the loop's shutdown joins its thread."""
+    monkeypatch.setattr(settings, "MINER_LOOKUP_TIMEOUT_SECONDS", 0.2)
+    subtensor = SubtensorClient.__new__(SubtensorClient)
+    subtensor.miners = []
+    subtensor._chain_reads_in_thread = True
+    subtensor._chain_read_lock = asyncio.Lock()
+    subtensor._miners_fetch_lock = asyncio.Lock()
+
+    async def fetch_miners():
+        subtensor.miners = await subtensor._run_chain_read(time.sleep, 3)
+
+    subtensor.fetch_miners = fetch_miners
+    client.subtensor_client = subtensor
+    client.get_miner_axon_info = functools.partial(ComputeClient.get_miner_axon_info, client)
+    client.miner_service._handle_container_error = functools.partial(MinerService._handle_container_error, None)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_a_stuck_cold_cache_lookup_still_answers_the_reset(stuck_chain):
+    await asyncio.wait_for(stuck_chain._drive_miner_job(REQUESTS[0][0].model_copy()), 1.5)
+
+    replies = list(stuck_chain.message_queue)
+    assert [type(reply) for reply in replies] == [PodGpuResetResult]
+    assert replies[0].ok is False and replies[0].request_id == "req"
+
+
+@pytest.mark.asyncio
+async def test_a_reset_waiting_behind_a_stuck_chain_read_still_answers(stuck_chain):
+    first = asyncio.create_task(stuck_chain._drive_miner_job(REQUESTS[0][0].model_copy()))
+    await asyncio.sleep(0.05)  # the first lookup now holds the chain read
+    second = REQUESTS[0][0].model_copy(update={"request_id": "req-2"})
+
+    await asyncio.wait_for(asyncio.gather(first, stuck_chain._drive_miner_job(second)), 1.5)
+
+    replies = list(stuck_chain.message_queue)
+    assert sorted(reply.request_id for reply in replies) == ["req", "req-2"]
+    assert all(isinstance(reply, PodGpuResetResult) and reply.ok is False for reply in replies)
 
 
 @pytest.mark.asyncio
