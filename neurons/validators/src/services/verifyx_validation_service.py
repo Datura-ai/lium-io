@@ -410,6 +410,31 @@ class VerifyXValidationService:
                 default_extra=default_extra,
             )
 
+    def judge_step(
+        self,
+        challenge: "VerifyXChallenge",
+        *,
+        status: str,
+        ms: int,
+        stdout: str | None,
+        stderr_tail: str | None,
+        exit_status: int | None,
+        default_extra: dict,
+    ) -> tuple["VerifyXResponse | None", str | None]:
+        """Judge one already-captured step; the liumd transport and a future local one share this."""
+        if status != "ok" or stdout is None:
+            return None, f"step_{status}"
+        if ms > VERIFYX_COMMAND_TIMEOUT_SECONDS * 1000:
+            return None, "step_overtime"
+        response = self.evaluate_verifyx_capture(
+            challenge,
+            SSHCapture(stdout=stdout, stderr=stderr_tail, exit_status=exit_status),
+            default_extra,
+        )
+        if response.data and response.data.get("success"):
+            return response, None
+        return None, "local_failed"
+
     async def validate_verifyx_and_process_job(
         self,
         shell,

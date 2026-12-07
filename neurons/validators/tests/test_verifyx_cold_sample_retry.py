@@ -763,10 +763,12 @@ async def test_reaping_stale_runs_is_bounded_per_cycle(context_factory, monkeypa
 def test_the_cold_retry_runs_after_every_other_check_right_before_scoring(fast_path):
     checks = PipelineFactory.build_checks(fast_path=fast_path)
     names = [type(c).__name__ for c in checks]
-    assert names.index("VerifyXCheck") < names.index("VerifyXColdRetryCheck") == names.index("ScoreCheck") - 1
+    assert names.index("VerifyXCheck") < names.index("VerifyXColdRetryCheck") == names.index("ScoreCheck") - 2
     # review 5771536147: the retry check judges the disk of the sample it keeps, so nothing but scoring follows it
     # (the idle egress guard, DAH-6442, runs after scoring and judges nothing)
-    assert names[names.index("VerifyXColdRetryCheck") + 1 :] == ["ScoreCheck", "RentalEgressGuardCheck", "FinalizeCheck"]
+    assert names[names.index("VerifyXColdRetryCheck") + 1 :] == [
+        "LiumdVerifyCheck", "ScoreCheck", "RentalEgressGuardCheck", "FinalizeCheck"
+    ]
     assert not any(isinstance(c, ParallelStage) for c in checks[names.index("VerifyXColdRetryCheck") :])
 
 
