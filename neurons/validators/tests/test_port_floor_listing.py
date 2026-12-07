@@ -1124,17 +1124,27 @@ async def test_a_stale_split_nodes_reprobe_is_the_measurement_published_and_paid
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [False, True], ids=["idle", "replacement-rental"])
 @pytest.mark.parametrize("host_runtime_fault", [False, True], ids=["hung", "host-down"])
 async def test_a_stale_split_nodes_hung_reprobe_keeps_the_cycles_completed_reading(
-    context_factory, monkeypatch, host_runtime_fault
+    context_factory, monkeypatch, host_runtime_fault, replacement
 ):
     """DAH-7833 review 3 (arhangel66): the re-probe's batch start hung, so no test container ran and no port was
     measured. Like PortConnectivityCheck, that is no reading: the cycle's completed 21 stand and stay the check on
-    record. The host-down fault (DinD sshd never answered) is still published as measured, as there."""
+    record. The host-down fault (DinD sshd never answered) is still published as measured, as there.
+    Review 4: a rental that started since the snapshot is still read after a hung re-probe and judged as rented,
+    not left on the idle shortfall verdict that hides the node."""
     from neurons.validators.src.services.task.checks import port_connectivity
     from services.executor_connectivity.models import PortVerificationResult
 
-    ctx = stale_split_ctx(context_factory, Firewalled(blocked=set()), 40023)
+    new_rental = RentedExecutor(
+        miner_hotkey="miner-hotkey",
+        executor_ip_address="127.0.0.1",
+        executor_ip_port="8001",
+        pods=[RentedPod(pod_id="pod-new", container_name="container_pod-new", rented_ports=[40000], gpu_count=1)],
+    )
+    rented_now = RentedExecutorsResponse(executors={EXECUTOR_UUID: new_rental} if replacement else {})
+    ctx = stale_split_ctx(context_factory, Firewalled(blocked=set()), 40023, rented_now=rented_now)
     _, ctx = await apply(ctx, PortConnectivityCheck())
     _, ctx = await apply(ctx, PortCountCheck())
     assert ctx.state.specs["available_port_count"] == 21
@@ -1157,14 +1167,19 @@ async def test_a_stale_split_nodes_hung_reprobe_keeps_the_cycles_completed_readi
         ),
     )
 
-    _, final = await apply(ctx, TenantEnforcementCheck())
+    if replacement:
+        ctx.ssh.running.add("container_pod-new")
+        ctx.services.backend.active_pods.add("pod-new")
+    tenant_result, final = await apply(ctx, TenantEnforcementCheck())
 
     assert ctx.services.connectivity.orchestrator.verify.await_count == 1
     measured = (ctx.miner_hotkey, EXECUTOR_UUID) not in port_connectivity._COMPLETED_CHECK_SAVED_AT
     if host_runtime_fault:
-        assert final.state.specs["available_port_count"] == 1 and measured
+        assert final.state.specs["available_port_count"] == final.port_count == 1 and measured
     else:
-        assert final.state.specs["available_port_count"] == 21 and not measured
+        assert final.state.specs["available_port_count"] == final.port_count == 21 and not measured
+    assert tenant_result.passed is replacement  # idle and short: hidden; rented again: judged as rented
+    assert final.rented is replacement
 
 
 class DroppedConnectionOrchestrator:
