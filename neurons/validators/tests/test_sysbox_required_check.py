@@ -21,6 +21,7 @@ from protocol.vc_protocol.compute_requests import (
     RentedPod,
 )
 
+from core.config import settings
 from services.executor_connectivity.models import DindLogCause
 from tests.helpers import build_state
 
@@ -346,3 +347,74 @@ async def test_no_sysbox_under_another_miners_rental_on_a_different_endpoint_fai
 
     assert result.passed is False
     assert result.event.reason_code == Msg.SYSBOX_MISSING.reason
+
+
+def _sysbox_state(version, **overrides):
+    return build_state(sysbox_runtime=True, specs={"sysbox_version": version}, **overrides)
+
+
+@pytest.mark.asyncio
+async def test_unrented_node_below_the_minimum_sysbox_fails_when_enforced(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state("0.7.1"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.SYSBOX_OUTDATED.reason
+    assert settings.SYSBOX_MIN_VERSION in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_rented_node_below_the_minimum_sysbox_passes_when_enforced(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state("0.7.1", rented_data=_rented_data()))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["0.7.2", "0.10.0", "1.0.0"])
+async def test_node_at_or_above_the_minimum_sysbox_passes_when_enforced(context_factory, monkeypatch, version):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state(version))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+    assert "sysbox_below_minimum" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, "", "unknown"])
+async def test_node_with_an_unreadable_sysbox_version_passes_when_enforced(context_factory, monkeypatch, version):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state(version))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+async def test_log_mode_passes_a_node_below_the_minimum_sysbox_and_records_it(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "log")
+    ctx = context_factory(state=_sysbox_state("0.6.6"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.what_we_saw["sysbox_below_minimum"] == "0.6.6"
+
+
+@pytest.mark.asyncio
+async def test_off_mode_ignores_the_sysbox_version(context_factory):
+    ctx = context_factory(state=_sysbox_state("0.6.6"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert settings.SYSBOX_MIN_VERSION_ENFORCE == "off"
+    assert result.passed is True
+    assert "sysbox_below_minimum" not in result.event.what_we_saw
