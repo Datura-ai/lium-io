@@ -30,6 +30,9 @@ class RentedPod(pydantic.BaseModel):
     ssh_port: int | None = None
     # DAH-2870: the pod's status (`RUNNING`, `REBOOT_PENDING`, ...); None = an older backend
     status: str | None = None
+    # the id of the container the validator created for the pod (`ContainerCreated.container_id`);
+    # None = not reported yet or an older backend
+    container_id: str | None = None
 
 
 class RentedExecutor(pydantic.BaseModel):
