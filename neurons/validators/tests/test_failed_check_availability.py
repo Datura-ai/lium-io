@@ -41,6 +41,7 @@ HIDES_AT_ONCE = [
     ("gpu.validate.nvlink_fault", "NVLINK_FAULT"),
     ("executor.validate.rental_probe", "RENTAL_PROBE_NOT_YET_PROVEN"),
     ("executor.validate.login_user", "LOGIN_USER_NOT_ROOT"),
+    ("executor.validate.image_version", "EXECUTOR_IMAGE_UNOFFICIAL"),
 ]
 
 
