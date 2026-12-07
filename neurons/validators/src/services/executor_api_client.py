@@ -73,10 +73,6 @@ MAX_ANSWER_BYTES = 2 * 1024 * 1024
 MAX_CAPABILITIES = 32
 MAX_CAPABILITY_CHARS = 64
 DETAIL_MAX_CHARS = 300
-# Both ends of the tunnel: the listener this process binds (port 0 = ephemeral) and the address
-# sshd connects to inside the executor's container, where uvicorn listens on 0.0.0.0.
-
-
 async def _read_bounded(response, limit: int) -> bytes:
     """The body up to `limit` bytes; one byte more marks it oversized (the caller checks the
     length). `StreamReader.read(n)` may return short, so this collects until the cap or EOF."""
@@ -256,9 +252,8 @@ async def applies_rental_egress(client: "ExecutorApiClient", executor_info) -> b
 class ExecutorApiClient:
     """`GET /version` over the executor's API port and the signed rental-egress apply."""
 
-    def __init__(self, keypair, *, timeout_s: int, connect_timeout_s: int, session_factory=None):
+    def __init__(self, keypair, *, connect_timeout_s: int, session_factory=None):
         self.keypair = keypair
-        self.timeout_s = timeout_s
         self.connect_timeout_s = connect_timeout_s
         self._session_factory = session_factory or node_session
 
@@ -294,10 +289,8 @@ class ExecutorApiClient:
 
     async def advertised(self, executor_info) -> Advertised:
         """What the executor's `/version` advertises; nothing on any error (an old image has none).
-        Read over plain HTTP: a proxy that changes the port can only point the tunnel at another
-        loopback port of the executor's container, a peer the miner already controls; whatever
-        answers there is judged as the executor's own answer would be (nonce echo, unseal) or
-        falls back to SSH."""
+        Read over plain HTTP; the returned capability list decides whether the executor writes
+        its rental-egress rules itself."""
         nothing = Advertised(capabilities=set())
         timeout = aiohttp.ClientTimeout(
             total=self.connect_timeout_s * 2, connect=self.connect_timeout_s

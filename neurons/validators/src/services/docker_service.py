@@ -3203,7 +3203,6 @@ async def require_rental_egress_rules(
     validator writes no rule there); None for an older executor, whose rules the guard writes."""
     client = ExecutorApiClient(
         keypair,
-        timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
     if not await applies_rental_egress(client, executor_info):

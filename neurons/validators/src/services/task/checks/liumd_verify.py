@@ -160,7 +160,7 @@ class LiumdVerifyCheck:
         if not specs:
             return self._miss(ctx, "no_specs", "no specs to build a challenge from")
         if get_filler_only_container(ctx):
-            return self._miss(ctx, "filler_only", "filler-only node")
+            return self._skipped(ctx, "filler only")
         if ctx.config.validator_keypair is None:
             return self._miss(ctx, "no_keypair", "pipeline has no validator keypair to sign with")
 
@@ -267,10 +267,8 @@ class LiumdVerifyCheck:
                         return self._fail(
                             ctx,
                             f"{name}_{fallbacks.get(name, 'missing')}",
-                            "the judged step did not pass",
+                            "the answer did not produce a judged result",
                         )
-                    if name == "matmul" and not value.success:
-                        return self._fail(ctx, "matmul_failed", value.error_message or "")
                 what = {
                     "round_trip_ms": answer.round_trip_ms,
                     "executor_elapsed_ms": answer.elapsed_ms,
@@ -316,8 +314,7 @@ class LiumdVerifyCheck:
             if primary is not None:
                 primary.close()
             if cards is not None:
-                for challenge in cards.challenges:
-                    challenge.close()
+                cards.close()
 
     @staticmethod
     def _specs_problem(ctx: Context, answer: LiumdAnswer) -> str | None:
@@ -326,16 +323,16 @@ class LiumdVerifyCheck:
             from .machine_spec_scrape import normalize_liumd_specs
 
             fresh = normalize_liumd_specs(answer.raw_specs or {})
+            claimed = (ctx.state.specs or {}).get("gpu") or {}
+            got = fresh.get("gpu") or {}
+            if int(got.get("count") or 0) != int(claimed.get("count") or 0):
+                return "gpu_count"
+            claimed_uuids = sorted(str(d.get("uuid")) for d in (claimed.get("details") or []))
+            got_uuids = sorted(str(d.get("uuid")) for d in (got.get("details") or []))
+            if claimed_uuids != got_uuids:
+                return "gpu_uuid"
         except Exception:  # noqa: BLE001 — an unreadable answer is a failed link, not ours
             return "specs_unreadable"
-        claimed = (ctx.state.specs or {}).get("gpu") or {}
-        got = fresh.get("gpu") or {}
-        if int(got.get("count") or 0) != int(claimed.get("count") or 0):
-            return "gpu_count"
-        claimed_uuids = sorted(str(d.get("uuid")) for d in (claimed.get("details") or []))
-        got_uuids = sorted(str(d.get("uuid")) for d in (got.get("details") or []))
-        if claimed_uuids != got_uuids:
-            return "gpu_uuid"
         return None
 
     def _shadow_what(
@@ -404,29 +401,35 @@ class LiumdVerifyCheck:
                 primary.close()
                 raise _NothingToSend("allcards_unbuildable", prepared.failure_reason)
             cards = prepared
-        devices = (
-            [
-                DeviceChallenge(
-                    index=index,
-                    uuid=cards.card_uuids[index],
-                    dim_n=challenge.params.dim_n,
-                    dim_k=challenge.params.dim_k,
-                    seed=challenge.params.seed,
-                    cipher_text=challenge.params.cipher_text,
-                )
-                for index, challenge in enumerate(cards.challenges)
-            ]
-            if cards is not None and cards.challenges
-            else None
-        )
-        step = MatmulStep(
-            dim_n=primary.params.dim_n,
-            dim_k=primary.params.dim_k,
-            seed=primary.params.seed,
-            cipher_text=primary.params.cipher_text,
-            devices=devices,
-            primary=True,
-        )
+        try:
+            devices = (
+                [
+                    DeviceChallenge(
+                        index=index,
+                        uuid=cards.card_uuids[index],
+                        dim_n=challenge.params.dim_n,
+                        dim_k=challenge.params.dim_k,
+                        seed=challenge.params.seed,
+                        cipher_text=challenge.params.cipher_text,
+                    )
+                    for index, challenge in enumerate(cards.challenges)
+                ]
+                if cards is not None and cards.challenges
+                else None
+            )
+            step = MatmulStep(
+                dim_n=primary.params.dim_n,
+                dim_k=primary.params.dim_k,
+                seed=primary.params.seed,
+                cipher_text=primary.params.cipher_text,
+                devices=devices,
+                primary=True,
+            )
+        except Exception:
+            primary.close()
+            if cards is not None:
+                cards.close()
+            raise
         return step, primary, cards
 
     async def _consume_matmul(
@@ -521,7 +524,7 @@ class LiumdVerifyCheck:
             self._metric(
                 ctx, "fallback", "matmul", "local_failed", detail=judged.error_message or ""
             )
-            return None
+            return judged
         self._metric(ctx, "consumed", "matmul", "ok", step_ms=primary_ms)
         return judged
 
@@ -559,9 +562,15 @@ class LiumdVerifyCheck:
             stderr_tail=step.stderr_tail,
             exit_status=step.exit_status,
             default_extra=ctx.default_extra,
+            lib_sha256=(step.data or {}).get("lib_sha256"),
+            record_tally=self.mode != "shadow",
         )
         if response is not None:
-            self._metric(ctx, "consumed", "verifyx", "ok", step_ms=step.ms)
+            if reason:
+                fallbacks["verifyx"] = reason
+                self._metric(ctx, "fallback", "verifyx", reason, step_ms=step.ms)
+            else:
+                self._metric(ctx, "consumed", "verifyx", "ok", step_ms=step.ms)
             return response
         fallbacks["verifyx"] = reason or "local_failed"
         self._metric(ctx, "fallback", "verifyx", fallbacks["verifyx"], step_ms=step.ms)

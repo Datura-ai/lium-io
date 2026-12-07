@@ -347,8 +347,6 @@ class Settings(BaseSettings):
     # keep the full NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
     # (DAH-7126). A library without sizing ignores the keys and waits the full time.
     VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45)
-    # `GET /version` / rental-egress client's whole-call timeout (seconds).
-    LOCAL_VERIFY_TIMEOUT_SECONDS: int = Field(env="LOCAL_VERIFY_TIMEOUT_SECONDS", default=240)
     # `GET /version` connect timeout; twice this is its whole budget.
     LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS: int = Field(env="LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS", default=5)
     VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(

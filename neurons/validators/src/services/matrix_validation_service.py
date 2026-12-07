@@ -435,12 +435,22 @@ class ValidationService:
         reason: str | None = None,
     ) -> dict:
         """Judge one card's raw output; both transports use this and only this."""
+        if status not in {"ok", "failed", "timeout", "skipped", "missing"}:
+            status, reason = "failed", "malformed_status"
+        if isinstance(exit_status, bool) or (
+            exit_status is not None and not isinstance(exit_status, int)
+        ):
+            status, reason = "failed", "malformed_exit_status"
+        if status == "ok" and exit_status not in (None, 0):
+            status, reason = "failed", f"exit_status={exit_status}"
         stdout = (stdout or "").strip()
         stderr = (stderr or "").strip()
         output = f"{stderr}\n{stdout}".lower()
         vram_busy = any(marker in output for marker in GPU_HELD_BY_ANOTHER_WORKLOAD_MARKERS)
         if status == "timeout":
             return {"card_index": index, "ok": False, "reason": "timeout"}
+        if status == "missing":
+            return {"card_index": index, "ok": False, "reason": "missing"}
         if status != "ok":
             if reason is None:
                 if vram_busy:
@@ -449,7 +459,7 @@ class ValidationService:
                     reason = f"exit_status={exit_status}"
                 else:
                     reason = f"step_{status}"
-            return {"card_index": index, "ok": False, "reason": reason}
+            return {"card_index": index, "ok": False, "reason": reason[:100]}
         if not stdout:
             return {"card_index": index, "ok": False, "reason": "empty_output"}
         try:
@@ -607,11 +617,6 @@ class ValidationService:
         # the local wait, and a channel that dies mid-run (ssh_error) leaves the process untouched
         reason = outcome.get("reason") or ""
         return reason in ("timeout", "timeout_after_retry") or reason.startswith("ssh_error")
-
-    def prepare_card_challenge(
-        self, gpu_model: str, sized_vram_mb: int, card_uuid: str, default_extra: dict
-    ) -> "MatmulChallenge | None":
-        return self._card_challenge(gpu_model, sized_vram_mb, card_uuid, default_extra)
 
     def _card_challenge(
         self, gpu_model: str, sized_vram_mb: int, card_uuid: str, default_extra: dict

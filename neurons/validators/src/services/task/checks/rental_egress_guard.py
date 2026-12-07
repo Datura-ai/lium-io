@@ -100,7 +100,6 @@ async def advertised_capabilities(ctx: Context) -> set[str]:
     so), else nothing, which keeps the SSH write path."""
     client = ExecutorApiClient(
         None,
-        timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
     return {RENTAL_EGRESS_CAPABILITY} if await applies_rental_egress(client, ctx.executor) else set()

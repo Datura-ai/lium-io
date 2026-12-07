@@ -52,7 +52,6 @@ def keypair():
 
 @pytest.fixture
 def short_liumd_timeouts(monkeypatch):
-    monkeypatch.setattr(settings, "LOCAL_VERIFY_TIMEOUT_SECONDS", 5)
     monkeypatch.setattr(settings, "LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS", 2)
 
 
@@ -79,7 +78,6 @@ def matmul_service(monkeypatch, *, sealed: str | None = "challenge") -> mvs.Vali
 def client_factory(keypair):
     return lambda ctx: ExecutorApiClient(
         keypair,
-        timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
 
@@ -231,7 +229,7 @@ async def test_a_version_answered_without_a_capability_list_is_an_answer_without
         def get(self, *_a, **_k):
             return _Get()
 
-    client = ExecutorApiClient(keypair, timeout_s=5, connect_timeout_s=2, session_factory=lambda **_k: _Session())
+    client = ExecutorApiClient(keypair, connect_timeout_s=2, session_factory=lambda **_k: _Session())
     executor = SimpleNamespace(uuid="e1", address="203.0.113.7", port=8080)
     key = ("e1", "203.0.113.7", 8080)
     executor_api_client._APPLIES_RENTAL_EGRESS.add(key)

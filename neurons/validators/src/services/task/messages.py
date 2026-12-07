@@ -3493,7 +3493,7 @@ class CachedTemplateMessages:
 
 
 class LiumdVerifyMessages:
-    """liumd phase 1: one signed `POST /verify` in place of the SSH-driven matmul and VerifyX."""
+    """The liumd transport's events."""
 
     SKIPPED = MessageTemplate(
         event="Local verification skipped",
@@ -3501,14 +3501,6 @@ class LiumdVerifyMessages:
         severity="info",
         category="transport",
         impact="None — nothing for the local path to run this cycle",
-    )
-    NOT_ADVERTISED = MessageTemplate(
-        event="Executor does not advertise local verification",
-        reason="LOCAL_VERIFY_NOT_ADVERTISED",
-        severity="info",
-        category="transport",
-        impact="None — the matmul and VerifyX run over SSH as before",
-        remediation="Update the executor image to take the one-call path.",
     )
     FALLBACK = MessageTemplate(
         event="Local verification not used, SSH path taken",

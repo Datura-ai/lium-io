@@ -420,20 +420,29 @@ class VerifyXValidationService:
         stderr_tail: str | None,
         exit_status: int | None,
         default_extra: dict,
+        lib_sha256: str | None = None,
+        record_tally: bool = True,
     ) -> tuple["VerifyXResponse | None", str | None]:
         """Judge one already-captured step; the liumd transport and a future local one share this."""
         if status != "ok" or stdout is None:
             return None, f"step_{status}"
         if ms > VERIFYX_COMMAND_TIMEOUT_SECONDS * 1000:
             return None, "step_overtime"
+        expected = getattr(challenge, "expected_lib_sha256", None)
+        if expected:
+            if not lib_sha256:
+                return None, "lib_sha_missing"
+            if lib_sha256 != expected:
+                return None, "lib_sha_mismatch"
         response = self.evaluate_verifyx_capture(
             challenge,
             SSHCapture(stdout=stdout, stderr=stderr_tail, exit_status=exit_status),
             default_extra,
+            record_tally=record_tally,
         )
         if response.data and response.data.get("success"):
             return response, None
-        return None, "local_failed"
+        return response, "local_failed"
 
     async def validate_verifyx_and_process_job(
         self,
