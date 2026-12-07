@@ -367,6 +367,13 @@ def test_a_run_ended_on_an_unconfirmed_library_mismatch_sends_none_so_stored_res
     assert run_availability_errors(False, events) is None
 
 
+def test_a_run_ended_on_a_foreign_gpu_process_sends_none_so_stored_restrictions_stay() -> None:
+    # the GPU usage check is fatal and runs before the checks that re-read the stored restrictions
+    events = [_event("gpu.scrape.machine_spec", "OK", "info"), _event("gpu.validate.usage", "GPU_FOREIGN_PROCESS")]
+
+    assert run_availability_errors(False, events) is None
+
+
 def test_a_run_stopped_on_an_unread_pod_keeps_the_errors_it_collected() -> None:
     unreachable = build_ssh_unreachable_event(executor_uuid="node-9", host="192.0.2.10", port=2200, error="refused")
     events = [unreachable, _event("gpu.validate.loss_hold", "GPU_LOST_POD_UNREAD", "warning")]
