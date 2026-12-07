@@ -1076,6 +1076,39 @@ class NeedrestartGuardMessages:
     )
 
 
+class SysboxUpgradeMessages:
+    OK = MessageTemplate(
+        event="Sysbox not older than the setup script installs",
+        reason="SYSBOX_UPGRADE_OK",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    OUTDATED = MessageTemplate(
+        event="Sysbox older than the setup script installs",
+        reason="SYSBOX_UPGRADE_OUTDATED",
+        severity="info",
+        category="env",
+        impact="Proceed; score not changed",
+        remediation="Re-run the executor installer (nvidia_docker_sysbox_setup.sh) while the node has no rental.",
+    )
+    LAUNCHED = MessageTemplate(
+        event="Sysbox upgrade started on the host",
+        reason="SYSBOX_UPGRADE_LAUNCHED",
+        severity="info",
+        category="env",
+        impact="Proceed; the executor restarts within minutes",
+    )
+    LAUNCH_FAILED = MessageTemplate(
+        event="Sysbox upgrade could not be started on the host",
+        reason="SYSBOX_UPGRADE_LAUNCH_FAILED",
+        severity="warning",
+        category="env",
+        impact="Proceed; score not changed",
+        remediation=OUTDATED.remediation,
+    )
+
+
 class SysboxLayerResetMessages:
     OUTDATED = MessageTemplate(
         event="Host boot-time layer reset missing or old",

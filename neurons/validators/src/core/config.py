@@ -383,6 +383,11 @@ class Settings(BaseSettings):
         env="SYSBOX_LAYER_RESET_INSTALL", default="off"
     )
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default="")
+    # Sysbox itself on hosts with no rental whose version is older than the bundled setup script pins: the validator
+    # starts that script's --upgrade-sysbox as a host unit (SysboxUpgradeCheck). It stops the executor, restarts Docker
+    # and starts the executor again, so it ships off; the security owner sets allowlist, then all.
+    SYSBOX_UPGRADE: Literal["off", "allowlist", "all"] = Field(env="SYSBOX_UPGRADE", default="off")
+    SYSBOX_UPGRADE_HOTKEYS: str = Field(env="SYSBOX_UPGRADE_HOTKEYS", default="")
     # DAH-7354: lium-sysbox-runc (nvidia_docker_sysbox_setup.sh --install-runtime-wrapper) as Docker's sysbox-runc
     # runtime on Sysbox hosts, rented ones too (it reloads Docker, restarts nothing). off (default) = install nothing;
     # allowlist = SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS only; all = every host; remove = --remove-runtime-wrapper.

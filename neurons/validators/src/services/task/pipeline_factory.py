@@ -95,6 +95,7 @@ from .checks import (
     NeedrestartGuardCheck,
     SysboxLayerResetCheck,
     SysboxRuntimeWrapperCheck,
+    SysboxUpgradeCheck,
     HostPidMaxCheck,
     PidHostRequiredCheck,
     RentalNetworkCheck,
@@ -508,6 +509,7 @@ class PipelineFactory:
                 IdleDiskWriteCheck(),
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
+                SysboxUpgradeCheck(),
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE,
                 FinalizeCheck(),
@@ -662,6 +664,7 @@ class PipelineFactory:
                 IdleDiskWriteCheck(),
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
+                SysboxUpgradeCheck(),
                 ScoreCheck(),
                 _RENTAL_EGRESS_GUARD_IDLE,
                 FinalizeCheck(),

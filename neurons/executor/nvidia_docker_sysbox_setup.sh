@@ -8,6 +8,7 @@ set -e
 #   sudo bash nvidia_docker_sysbox_setup.sh --check   only the preflight, one PASS/FIX line per requirement; exit 1 on any FIX
 #   sudo bash nvidia_docker_sysbox_setup.sh --install-layer-reset   only (re)install the boot-time layer reset (validators run it)
 #   sudo bash nvidia_docker_sysbox_setup.sh --remove-layer-reset    only take the boot-time layer reset out (validators run it)
+#   sudo bash nvidia_docker_sysbox_setup.sh --upgrade-sysbox        the install, unattended, on a host whose Sysbox is older (validators run it)
 # After sysbox works, install mode also sets up the vloopback volume plugin (pinned by digest,
 # DATA_DIR=<Docker data-root>/loopback) and mounts a 1 GB test volume into a sysbox container; the run exits 1
 # with a doc link when that fails.
@@ -51,6 +52,10 @@ VLOOPBACK_INSTALL_TIMEOUT=300
 VLOOPBACK_RUN_TIMEOUT=120
 VLOOPBACK_CLEANUP_TIMEOUT=30
 VLOOPBACK_TEST_NAME=""
+# --upgrade-sysbox: nobody is at the keyboard, so every exit starts again what this run stopped
+UNATTENDED_UPGRADE=false
+EXECUTOR_STOPPED_DIR=""
+UPGRADE_ATTEMPT_FILE="/var/lib/lium/sysbox-upgrade.attempt"
 
 G='\033[0;32m' Y='\033[1;33m' R='\033[0;31m' B='\033[1;34m' N='\033[0m'
 ok()   { echo -e "  ${G}✓${N} $1"; }
@@ -63,6 +68,13 @@ step() { echo -e "\n${B}[$1/$2]${N} $3"; }
 cleanup() {
     if [ -n "$DOWNLOADED_DEB" ]; then rm -f "$DOWNLOADED_DEB"; fi
     if [ -n "$VLOOPBACK_TEST_NAME" ]; then vloopback_remove_test_objects >/dev/null 2>&1 || true; fi
+    if [ "$UNATTENDED_UPGRADE" = true ]; then
+        # shellcheck disable=SC2086  # one name per word
+        if [ -n "${filler_list:-}" ]; then docker start $filler_list >/dev/null 2>&1 || true; fi
+        if [ -n "$EXECUTOR_STOPPED_DIR" ]; then
+            docker compose -f "$EXECUTOR_STOPPED_DIR/docker-compose.yml" up -d >/dev/null 2>&1 || true
+        fi
+    fi
 }
 trap cleanup EXIT
 
@@ -177,6 +189,39 @@ failure_diagnostics() {
     echo "    CDI specs:           $(ls /var/run/cdi/nvidia.yaml /etc/cdi/nvidia.yaml 2>/dev/null || echo none)"
     echo "    daemon.json cdi:     $(daemon_feature_state cdi)"
     echo "    daemon.json time-ns: $(daemon_feature_state time-namespaces)"
+}
+
+unattended_upgrade_gate() {
+    # 1 = nothing to do now. One attempt per pinned version a day: a host that cannot upgrade must not lose its
+    # executor to a retry every validator cycle
+    local installed attempt quiet=0
+    installed=$(sysbox_runc_version || true)
+    if [ -z "$installed" ] || version3_ge "$installed" "$SYSBOX_VERSION"; then
+        echo "upgrade_skipped not_older"
+        return 1
+    fi
+    attempt=$(cat "$UPGRADE_ATTEMPT_FILE" 2>/dev/null || true)
+    if [[ "$attempt" =~ ^([0-9.]+)\ ([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" = "$SYSBOX_VERSION" ] \
+        && [ $(( $(date +%s) - BASH_REMATCH[2] )) -lt 86400 ]; then
+        echo "upgrade_skipped attempted_today"
+        return 1
+    fi
+    # the validator launches this from inside its check cycle: stopping the executor under it would fail that cycle
+    for _ in $(seq 1 180); do
+        if docker ps --format '{{.Names}}' 2>/dev/null | grep -qE '^(container_|lium_storage_check_)'; then
+            quiet=0
+        else
+            quiet=$((quiet + 1))
+        fi
+        [ "$quiet" -ge 12 ] && break
+        sleep 5
+    done
+    if [ "$quiet" -lt 12 ]; then
+        echo "upgrade_skipped validator_busy"
+        return 1
+    fi
+    mkdir -p "$(dirname "$UPGRADE_ATTEMPT_FILE")"
+    echo "$SYSBOX_VERSION $(date +%s)" > "$UPGRADE_ATTEMPT_FILE"
 }
 
 abort_on_active_rentals() {
@@ -1946,6 +1991,7 @@ CHECK_MODE_OPTION=""
 case "${1:-}" in
     "") ;;
     --check) CHECK_MODE_OPTION="--check" ;;
+    --upgrade-sysbox) UNATTENDED_UPGRADE=true ;;
     --install-layer-reset)
         # DAH-6804: what the validator runs on Sysbox hosts whose layer reset is missing or old. Installs the unit and
         # Docker's drop-in only: never runs the reset, never restarts Docker, so running pods are not touched. One
@@ -2027,8 +2073,12 @@ case "${1:-}" in
         echo "Env: SYSBOX_SKIP_KERNEL_CHECK=1, EXECUTOR_PORT, SSH_PORT (see the header of this script)"
         exit 0
         ;;
-    *)  fail "Unknown option: $1 (use --check, --install-layer-reset, --remove-layer-reset, --install-runtime-wrapper, --remove-runtime-wrapper or --help)"; exit 2 ;;
+    *)  fail "Unknown option: $1 (use --check, --upgrade-sysbox, --install-layer-reset, --remove-layer-reset, --install-runtime-wrapper, --remove-runtime-wrapper or --help)"; exit 2 ;;
 esac
+
+if [ "$UNATTENDED_UPGRADE" = true ]; then
+    unattended_upgrade_gate || exit 0
+fi
 
 # ── 1. Pre-flight ────────────────────────────────────────
 
@@ -2182,9 +2232,13 @@ if [ "$has_executor" = true ]; then
     find_executor_compose || EXECUTOR_COMPOSE_DIR=""
     warn "Executor containers will be stopped and restarted after setup."
     if [ -n "$EXECUTOR_COMPOSE_DIR" ] && [ -f "$EXECUTOR_COMPOSE_DIR/docker-compose.yml" ]; then
+        EXECUTOR_STOPPED_DIR="$EXECUTOR_COMPOSE_DIR"
         docker compose -f "$EXECUTOR_COMPOSE_DIR/docker-compose.yml" down 2>/dev/null \
             || { fail "Failed to stop executor. Run 'docker compose down' manually from: $EXECUTOR_COMPOSE_DIR"; exit 1; }
         ok "Executor stopped via compose ($EXECUTOR_COMPOSE_DIR)."
+    elif [ "$UNATTENDED_UPGRADE" = true ]; then
+        fail "Executor compose file not found: unattended, the executor could not be started again. Nothing was changed."
+        exit 1
     else
         # Compose file missing — stop and remove executor containers directly
         executor_ids=$(docker ps --filter "name=executor" -q 2>/dev/null || true)
