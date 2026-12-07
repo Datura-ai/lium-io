@@ -532,7 +532,8 @@ class Settings(BaseSettings):
     # A node whose containers cannot reach the internet passed every check. CHECK runs the rental probe's
     # `egress` step, which resolves and fetches pypi.org inside its renter container, and fails the
     # probe on it with NO_OUTBOUND_INTERNET (score 0). Slow still passes. Decider: taiberium; backup jam6099.
-    # The same flag gates ContainerOutboundCheck, which runs that probe every cycle on the node's container networks.
+    # The same flag gates ContainerOutboundCheck, which runs that probe every cycle on the node's container networks
+    # in shadow only (logged and reported, never scored; no setting turns it live).
     NO_OUTBOUND_INTERNET_CHECK_ENABLED: bool = Field(env="NO_OUTBOUND_INTERNET_CHECK_ENABLED", default=True)
     # ticket-0361: a node failed 16 rents in 24 h, every one a template it did not have cached; its
     # dockerd pulls through the mirror docker.m.daocloud.io, whose DNS lookup times out, while cached

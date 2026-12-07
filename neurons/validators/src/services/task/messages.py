@@ -2279,7 +2279,15 @@ class RentedThroughputMessages:
 
 
 class ContainerOutboundMessages:
-    """The per-cycle outbound check's passing outcomes; its failure is OutboundInternetMessages.NO_OUTBOUND_INTERNET."""
+    """The per-cycle outbound check's outcomes. Shadow only: every one passes, none changes the score."""
+
+    WOULD_FAIL = MessageTemplate(
+        event="Containers on this node could not reach the internet on consecutive readings",
+        reason="CONTAINER_NO_OUTBOUND_WOULD_FAIL",
+        severity="warning",
+        category="runtime",
+        impact="Shadow observation only: score was NOT changed",
+    )
 
     NO_OUTBOUND_ONCE = MessageTemplate(
         event="A container on this node could not reach the internet once; the next reading decides",

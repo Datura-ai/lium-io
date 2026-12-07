@@ -1,5 +1,6 @@
 """Every cycle, the rental probe's egress probe runs in a container on the node's docker networks; a node whose
-containers reach none of the targets fails under NO_OUTBOUND_INTERNET once the next reading confirms it."""
+containers reach none of the targets is reported CONTAINER_NO_OUTBOUND_WOULD_FAIL once the next reading confirms it.
+Shadow only: no result ever fails, is fatal or carries updates."""
 
 from __future__ import annotations
 
@@ -242,36 +243,53 @@ def test_the_rental_probe_keeps_its_one_target_reading():
     assert parse_egress_probe("lium_egress ep=pypi tool=none http=000").verdict == "unmeasured"
 
 
-async def test_idle_outage_fails_the_cycle_only_when_the_next_reading_confirms_it():
-    with flags() as clock:
+def shadow_only(res) -> bool:
+    """Passed, never fatal, no state updates: no effect on the score, idle pay or rentability."""
+    return res.passed and not res.fatal and not res.updates
+
+
+async def test_idle_outage_is_a_would_fail_reading_only_when_the_next_reading_confirms_it(caplog):
+    with flags() as clock, caplog.at_level("INFO"):
         ctx = make_ctx(FakeRunner(DOWN, DOWN), FleetRedis())
         first, second = await cycles(clock, ctx, 2)
-    assert first.passed and first.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
-    assert not second.passed and second.event.reason_code == NO_OUTBOUND_INTERNET
-    assert second.fatal is True  # idle: the cycle fails, so no score and no new rental
+    assert first.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
+    assert second.event.reason_code == Msg.WOULD_FAIL.reason
+    assert shadow_only(first) and shadow_only(second) and not ContainerOutboundCheck.fatal
+    lines = [r for r in caplog.records if "CONTAINER_OUTBOUND" in r.getMessage()]
+    assert [r.msg.extra["shadow_verdict"] for r in lines] == [None, "would_fail"]
+    assert all(r.msg.extra["enforced"] is False for r in lines)
+    # never the enforced reason: providers see nothing new until going live is its own change
+    assert NO_OUTBOUND_INTERNET not in {first.event.reason_code, second.event.reason_code}
 
 
 async def test_recovery_passes_and_clears_the_streak():
     with flags() as clock:
         ctx = make_ctx(FakeRunner(DOWN, DOWN, UP, DOWN), FleetRedis())
         results = await cycles(clock, ctx, 4)
-    assert [r.passed for r in results] == [True, False, True, True]
+    assert all(shadow_only(r) for r in results)
+    assert results[1].event.reason_code == Msg.WOULD_FAIL.reason
     assert results[2].event.reason_code == Msg.OK.reason
     # the streak restarted: one failure after the recovery is not a verdict
     assert results[3].event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
 
 
-async def test_rented_outage_zeroes_the_score_like_rented_throughput_and_never_stops_the_rental():
+async def test_a_lasting_outage_reports_would_fail_every_cycle():
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(DOWN, DOWN, DOWN, DOWN), FleetRedis())
+        results = await cycles(clock, ctx, 4)
+    assert [r.event.reason_code for r in results[1:]] == [Msg.WOULD_FAIL.reason] * 3
+    assert all(shadow_only(r) for r in results)
+
+
+async def test_rented_outage_never_touches_the_score_or_the_rental():
     pod = RentedPod(pod_id="p1", container_name="pod_p1", status="RUNNING")
     with flags() as clock:
         runner = FakeRunner(DOWN, DOWN)
         ctx = make_ctx(runner, FleetRedis(), rented_data=rented(pod))
         _, second = await cycles(clock, ctx, 2)
     assert "for n in lium-rentals-pod_p1 lium-rentals;" in runner.commands[0]  # the pod's own network, in our container
-    assert not second.passed and second.fatal is None and not ContainerOutboundCheck.fatal
-    assert second.event.reason_code == NO_OUTBOUND_INTERNET
-    assert second.updates["rented_throughput_passed"] is False
-    assert "no outbound" in second.updates["rented_throughput_slow_detail"]
+    assert second.event.reason_code == Msg.WOULD_FAIL.reason
+    assert shadow_only(second)  # no rented_throughput_passed update, so calculate_scores is unchanged
 
 
 async def test_a_fleet_wide_failure_penalises_nobody_and_alerts(caplog):
