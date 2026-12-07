@@ -3170,7 +3170,10 @@ def _is_filler_create_beside_customer_create(payload: ContainerCreateRequest) ->
 
 
 class _RentalEgressRulesMissing(ContainerCreateRefused):
-    """The rental network's isolation rules were read back missing on the node: the container is never created."""
+    """The rental network's isolation rules were read back missing on the node: the container is never created, or
+    an existing one never started; ``pod_running`` as on :class:`RentalEgressGuardRefused`."""
+
+    pod_running = False
 
 
 # DAH-6855: rental probe creates (pod ids) inside the rental_egress step; one left here when the probe's deadline cut
@@ -3185,6 +3188,24 @@ def probe_create_was_in_rental_egress(pod_id: str) -> bool:
     except KeyError:
         return False
     return True
+
+
+async def executor_rental_egress_apply(
+    executor_info: ExecutorSSHInfo, miner_hotkey: str
+) -> Callable[[], Awaitable[bool]] | None:
+    """DAH-6855: the executor's own signed apply when it writes the rental egress rules itself (its /version, or its
+    last readable one, says so), for a start's pre-start guard to call and then only read back; None for an older
+    executor, whose rules the validator writes. For the starts with no keypair of their own: a restart, an edit's undo,
+    a parked pod's recovery, a stale mount's recovery and a GPU reset (signed with this validator's hotkey, as every
+    other request to it)."""
+    timeouts = dict(
+        timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
+        connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
+    )
+    if not await applies_rental_egress(LocalVerifyClient(None, **timeouts), executor_info):
+        return None
+    client = LocalVerifyClient(settings.get_bittensor_wallet().get_hotkey(), **timeouts)
+    return partial(client.apply_rental_egress, executor_info, miner_hotkey)
 
 
 async def require_rental_egress_rules(
@@ -4684,6 +4705,8 @@ class DockerService:
         deadline: float | None = None,
         executor_apply: Callable[[], Awaitable[bool]] | None = None,
         probe_pod_id: str | None = None,
+        executor_info: ExecutorSSHInfo | None = None,
+        miner_hotkey: str | None = None,
     ) -> str | None:
         """The pod's own bridge exists and is in the host's link-local egress drop before the pod starts (DAH-6737),
         under the same host lock as the periodic guard. Fail closed: a bridge the drop could not be confirmed on is
@@ -4697,8 +4720,10 @@ class DockerService:
         session the caller's next commands need (MaxSessions=1). ``deadline`` (event loop time): the caller's own, which
         the guard ends before, so a stall in it is the guard's refusal, never the caller's timeout. ``executor_apply``
         (DAH-6855, a create on an executor that writes its own rules): the executor writes them, covering the new bridge,
-        and the validator only reads them back, the same fail-closed way; restart and an edit's undo have no executor
-        keypair and keep the validator's own apply."""
+        and the validator only reads them back, the same fail-closed way. A start with no apply of its own (a restart,
+        an edit's undo, a parked pod's recovery, a GPU reset) passes ``executor_info`` and ``miner_hotkey``: the guard
+        learns there whether the executor writes its rules and, if so, takes the same read-back route, so a capable
+        executor's rules are never written by the validator on any start."""
         from services.rental_docker_sdk import pools_exhausted
         from services.task.checks.rental_egress_guard import (
             apply_rental_egress_guard,
@@ -4741,6 +4766,10 @@ class DockerService:
         own = hold.connect if hold is not None and hold.connect is not None else connect
 
         async def _guard() -> tuple[str, str | None]:
+            nonlocal executor_apply
+            if executor_apply is None and executor_info is not None and miner_hotkey:
+                # under the guard's deadline; an unanswered /version keeps the executor's last answer
+                executor_apply = await executor_rental_egress_apply(executor_info, miner_hotkey)
             if own is not None:
                 # its own session: a start_existing_container (which opens SSH only after the start), or a hold's
                 return await _on_own_ssh(own, _ensure_and_apply)
@@ -12582,6 +12611,7 @@ class DockerService:
                         network=rental_network_for(container_name),
                         connect_own_ssh=connect_own_ssh,
                         deadline=deadline,
+                        executor_apply=executor_apply,
                     )
                     edit_swap.plaintext_path = local_volume_path
                     current_step = "park_current_container"
@@ -14439,6 +14469,7 @@ class DockerService:
                 local_volume_path=payload.local_volume_path,
                 pod_id=payload.pod_id,
                 default_extra=default_extra,
+                miner_hotkey=payload.miner_hotkey,
             )
         except Exception as exc:
             log_text = _m(
@@ -14461,7 +14492,8 @@ class DockerService:
                 error_type=FailedContainerErrorTypes.ContainerStartFailed,
                 error_code=(
                     FailedContainerErrorCodes.ExecutorUnreachable
-                    if isinstance(exc, RentalEgressGuardRefused) and not exc.pod_running
+                    # refused, or a capable executor's rules read back missing (DAH-6855): the pod stays down
+                    if isinstance(exc, (RentalEgressGuardRefused, _RentalEgressRulesMissing)) and not exc.pod_running
                     # the bridge guarded for this start was lost on the host: refused on a stopped pod, which the
                     # cleanup keeps down; the host's, not billed (DAH-6737, review on lium-platform#3246)
                     else FailedContainerErrorCodes.ExecutorUnreachable
@@ -14487,6 +14519,7 @@ class DockerService:
         local_volume_path: str | None,
         pod_id: str,
         default_extra: dict[str, Any],
+        miner_hotkey: str,
         expected_id: str | None = None,
     ) -> None:
         # start a container that already exists and restore the two things a bare `docker start`
@@ -14551,8 +14584,10 @@ class DockerService:
                         connect=guard_ssh,
                         executor_uuid=executor_info.uuid,
                         hold=bridge_hold,
+                        executor_info=executor_info,
+                        miner_hotkey=miner_hotkey,
                     )
-                except RentalEgressGuardRefused as refused:
+                except (RentalEgressGuardRefused, _RentalEgressRulesMissing) as refused:
                     refused.pod_running = running_before
                     raise
                 stale_mount_error: Exception | None = None
@@ -15070,13 +15105,15 @@ class DockerService:
         network: str | None = None,
         connect_own_ssh: Callable[[], Any] | None = None,
         deadline: float | None = None,
+        executor_apply: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         """`docker start` plus :meth:`_restore_mount_and_sshd_after_start`, on clients the caller already
         holds — the undo of a failed edit (``_EditSwap.restore``), whose SSH session is open anyway. ``network``: the
         pod's own bridge, named after the pod, never after the kept name the undo starts the container by (F-39).
         ``connect_own_ssh``: the pod bridge's guard, renewals and release run on connections it opens, so the undo's
         own reads (what Docker reports for the pod) keep ``ssh_client``'s session. ``deadline``: the undo's, which the
-        guard ends before."""
+        guard ends before. ``executor_apply``: the edit's own, on an executor that writes its rules (DAH-6855), so the
+        undo's guard only reads them back, as the edit's create did."""
         network = network or rental_network_for(container_name)
         starts: list[asyncio.Future] = []
 
@@ -15119,6 +15156,7 @@ class DockerService:
                     default_extra=default_extra,
                     hold=bridge_hold,
                     deadline=deadline,
+                    executor_apply=executor_apply,
                 )
                 try:
                     try:
@@ -15371,6 +15409,7 @@ class DockerService:
                 local_volume_path=local_volume_path,
                 pod_id=pod_id,
                 default_extra=log_extra,
+                miner_hotkey=miner_hotkey,
                 expected_id=recorded_id,
             )
             with node_owner(miner_hotkey):  # a hostname node's DNS counts against its miner
@@ -15577,6 +15616,7 @@ class DockerService:
                     local_volume_path=local_volume_path,
                     pod_id=pod_id,
                     default_extra=log_extra,
+                    miner_hotkey=miner_hotkey,
                     expected_id=container_id,
                 )
         except (asyncio.CancelledError, Exception) as exc:
@@ -17309,6 +17349,7 @@ class DockerService:
                     local_volume_path=payload.local_volume_path,
                     pod_id=payload.pod_id,
                     default_extra=default_extra,
+                    miner_hotkey=payload.miner_hotkey,
                 )
 
             return await reset_pod_gpus(

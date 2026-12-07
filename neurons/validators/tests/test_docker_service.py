@@ -3409,6 +3409,7 @@ async def test_start_existing_container_repairs_a_stale_vloopback_mountpoint_and
             local_volume_path="/root",
             pod_id="pod-id",
             default_extra={},
+            miner_hotkey="miner-hotkey",
         )
 
     if repaired:
@@ -3485,6 +3486,7 @@ async def test_a_stopped_pod_start_keeps_its_bridge_from_every_reaper_from_the_g
         local_volume_path="/root",
         pod_id="pod-id",
         default_extra={},
+        miner_hotkey="miner-hotkey",
     )
     if bridge_lost:
         with pytest.raises(RentalPodBridgeGone):
@@ -3649,6 +3651,7 @@ async def test_a_start_cancelled_during_the_remount_stops_the_container(docker_s
             local_volume_path="/workspace",
             pod_id="pod-id",
             default_extra={},
+            miner_hotkey="miner-hotkey",
         )
 
     assert docker_service.rental_docker_client_factory.client.stopped_containers == ["cid"]
@@ -3672,6 +3675,7 @@ def _start_existing(docker_service, executor_uuid="exec-1"):
         local_volume_path="/workspace",
         pod_id="pod-id",
         default_extra={},
+        miner_hotkey="miner-hotkey",
     )
 
 
@@ -13890,6 +13894,54 @@ async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_bac
             await guard
         docker_service.redis_service.set.assert_not_awaited()
     assert events == [("executor_apply",), ("read_back", "guarded-id")]
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capable", [True, False])
+async def test_a_restart_learns_whether_the_executor_writes_its_rules(docker_service, monkeypatch, capable):
+    # DAH-6855: a restart, an edit's undo, a parked pod's recovery or a GPU reset has no apply of its own; the guard
+    # asks the executor, so a capable one writes its rules and the validator only reads them back
+    events = []
+
+    async def validator_apply(ssh, attempts=None, required_network_id=None):
+        events.append(("validator_apply", required_network_id))
+        return {}, None
+
+    async def read_back(ssh, required_network_id):
+        events.append(("read_back", required_network_id))
+        return {}, None
+
+    async def advertised(client, executor_info):
+        return capable
+
+    async def executor_apply(self, executor_info, miner_hotkey):
+        events.append(("executor_apply", executor_info.uuid, miner_hotkey))
+        return True
+
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", validator_apply)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.read_back_rental_egress", read_back)
+    monkeypatch.setattr(docker_service_module, "applies_rental_egress", advertised)
+    monkeypatch.setattr(docker_service_module.LocalVerifyClient, "apply_rental_egress", executor_apply)
+    monkeypatch.setattr(type(docker_service_module.settings), "get_bittensor_wallet", lambda self: Mock())
+    client = Mock(ensure_network=AsyncMock(return_value="guarded-id"))
+
+    assert (
+        await docker_service._guard_pod_network_before_start(
+            docker_client=client,
+            ssh_client=Mock(),
+            network=rental_network_for("pod_a"),
+            default_extra={},
+            executor_uuid="exec-1",
+            executor_info=Mock(uuid="exec-1"),
+            miner_hotkey="miner-hotkey",
+        )
+        == "guarded-id"
+    )
+    if capable:
+        assert events == [("executor_apply", "exec-1", "miner-hotkey"), ("read_back", "guarded-id")]
+    else:
+        assert events == [("validator_apply", "guarded-id")]
 
 
 @pytest.mark.real_egress_guard

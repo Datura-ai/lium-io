@@ -1022,6 +1022,39 @@ async def test_rules_missing_on_a_capable_executor_are_an_availability_error_rea
 
 
 @pytest.mark.asyncio
+async def test_a_confirmed_miss_outlives_a_validator_restart_until_a_read_finds_the_rules(context_factory, monkeypatch):
+    # a restarted validator's first cycles that read nothing must not send an empty list: the backend would clear the
+    # stored miss and list the node again with its rules still missing
+    from helpers import build_services
+    from services.task.availability import AvailabilityErrorCode, availability_errors
+
+    _capable(monkeypatch)
+    monkeypatch.setattr(
+        rental_egress_guard,
+        "rental_of_this_node",
+        lambda ctx: SimpleNamespace(pods=[SimpleNamespace(docker_container_name="pod")]),
+    )
+    services = build_services()
+
+    def reported(result):
+        return [e.reason_code for e in availability_errors([result.event])]
+
+    missing = [AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING]
+    before = RentalEgressGuardCheck(rented_only=True)
+    listed = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-other")
+    assert reported(await before.run(context_factory(ssh=_ssh(helper_stdout=listed), services=services))) == missing
+
+    restarted = RentalEgressGuardCheck(rented_only=True)  # the process's memory is gone, Redis is not
+    unread = await restarted.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+    present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
+    recovered = await restarted.run(context_factory(ssh=_ssh(helper_stdout=present), services=services))
+    after_clear = RentalEgressGuardCheck(rented_only=True)
+    unread_again = await after_clear.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+
+    assert [reported(r) for r in (unread, recovered, unread_again)] == [missing, [], []]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_read_is_fail_open_and_never_hides_the_node(context_factory, monkeypatch):
     from services.task.availability import availability_errors
 
