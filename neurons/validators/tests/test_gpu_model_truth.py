@@ -368,8 +368,8 @@ async def test_another_owners_filler_is_never_stopped_for_the_full_check(context
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enforced", [True, False], ids=["enforced", "enforcement_off"])
-@pytest.mark.parametrize("full_check", [REAL_H100[1], None], ids=["a", "b"])
-async def test_dah7279_case_1(context_factory, monkeypatch, enforced, full_check):
+@pytest.mark.parametrize("full_check", [REAL_H100[1], None], ids=["cards_answer", "wrong_answer"])
+async def test_a_judged_filler_nodes_sample_turn_stops_the_filler_for_the_full_check_when_enforced(context_factory, monkeypatch, enforced, full_check):
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", enforced)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforced)
     redis = FakeRedis()
@@ -390,8 +390,8 @@ async def test_dah7279_case_1(context_factory, monkeypatch, enforced, full_check
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("card_back", [False, True], ids=["a", "b"])
-async def test_dah7279_case_2(context_factory, monkeypatch, card_back):
+@pytest.mark.parametrize("card_back", [False, True], ids=["card_still_gone", "card_back"])
+async def test_a_failed_full_check_keeps_the_filler_node_failing_with_no_sample_off_its_turn(context_factory, monkeypatch, card_back):
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     redis = FakeRedis()
@@ -423,10 +423,9 @@ def _failed_proof():
 @pytest.mark.parametrize(
     "failure",
     [_failed_proof(), ValidationResult(success=False, timed_out=True, error_message="timeout")],
-    ids=["a", "b"],
+    ids=["failed_proof", "timeout"],
 )
-async def test_dah7279_case_3(context_factory, monkeypatch, failure):
-    """Details on DAH-7279."""
+async def test_a_failed_all_cards_proof_fails_without_a_model_mismatch_until_a_full_check_passes(context_factory, monkeypatch, failure):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=failure)
     result = await CapabilityCheck().run(_lium_filler(ctx))
@@ -457,10 +456,9 @@ async def test_dah7279_case_3(context_factory, monkeypatch, failure):
         ValidationResult(success=False, validator_error=True, error_message="Failed to execute SSH command: x"),
         None,
     ],
-    ids=["a", "b", "c"],
+    ids=["cipher_error", "ssh_error", "raised"],
 )
-async def test_dah7279_case_4(context_factory, monkeypatch, failure):
-    """Details on DAH-7279."""
+async def test_a_validator_side_full_check_error_keeps_the_check_owed_without_blaming_the_cards(context_factory, monkeypatch, failure):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, service = _filler_ctx(context_factory, redis, None, success=False, failure=failure)
     service.raises = failure is None
@@ -487,12 +485,12 @@ async def _judged_filler_node(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("busy", ["a", "b"])
-async def test_dah7279_case_5(context_factory, monkeypatch, busy):
+@pytest.mark.parametrize("busy", ["memory_held", "one_filler_left"])
+async def test_cards_still_busy_after_the_stop_are_inconclusive_not_failed(context_factory, monkeypatch, busy):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, service = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
-    ctx = _lium_filler(ctx, memory_used=4000 if busy == "a" else 0)
-    if busy == "b":
+    ctx = _lium_filler(ctx, memory_used=4000 if busy == "memory_held" else 0)
+    if busy == "one_filler_left":
         ctx.state.rented_data.all_filler_containers_by_executor = {"executor-123": ["filler_active", "filler_two"]}
 
         async def remove_first(ctx, fillers):
@@ -507,7 +505,7 @@ async def test_dah7279_case_5(context_factory, monkeypatch, busy):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_case_6(context_factory, monkeypatch):
+async def test_a_filler_back_during_a_failed_full_check_stores_no_verdict(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
 
     async def filler_back(ctx, ignore=()):
@@ -530,9 +528,8 @@ async def _workload_b(ctx, ignore=()):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("workload_back", [False, True], ids=["a", "b"])
-async def test_dah7279_review_item_1(context_factory, monkeypatch, workload_back):
-    """Details on DAH-7279."""
+@pytest.mark.parametrize("workload_back", [False, True], ids=["no_workload", "workload_listed"])
+async def test_an_owed_full_check_with_busy_cards_fails_unless_a_listed_workload_holds_them(context_factory, monkeypatch, workload_back):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
     assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
@@ -548,8 +545,7 @@ async def test_dah7279_review_item_1(context_factory, monkeypatch, workload_back
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_4(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_the_stopped_filler_itself_never_explains_busy_cards(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
     assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
@@ -563,8 +559,7 @@ async def test_dah7279_review_item_4(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_2(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_busy_cards_fail_the_node_at_the_miss_limit_and_a_full_check_resets_the_count(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     bound = 3
 
@@ -583,8 +578,7 @@ async def test_dah7279_review_item_2(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_3(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_a_full_check_deferred_for_a_standing_probe_failure_passes_but_stays_owed(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
     assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
@@ -601,8 +595,7 @@ async def test_dah7279_review_item_3(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_6(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_a_passing_all_cards_run_clears_the_owed_full_check(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
     assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
@@ -613,21 +606,20 @@ async def test_dah7279_review_item_6(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("how", ["a", "b", "c"])
-async def test_dah7279_review_item_5(context_factory, monkeypatch, how):
-    """Details on DAH-7279."""
+@pytest.mark.parametrize("how", ["none_removed", "verdict_unreadable", "another_owner"])
+async def test_an_owed_full_check_fails_the_node_while_the_filler_cannot_be_stopped(context_factory, monkeypatch, how):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
     assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
 
     monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: False)
-    if how == "a":
+    if how == "none_removed":
 
         async def none_removed(ctx, fillers):
             return []
 
         monkeypatch.setattr(capability, "remove_lium_fillers", none_removed)
-    elif how == "b":
+    elif how == "verdict_unreadable":
         read = capability._read_gpu_model_verdict
 
         async def read_fails(ctx):
@@ -635,7 +627,7 @@ async def test_dah7279_review_item_5(context_factory, monkeypatch, how):
 
         monkeypatch.setattr(capability, "_read_gpu_model_verdict", read_fails)
     ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
-    result = await CapabilityCheck().run(_lium_filler(ctx, owner="miner" if how == "c" else "lium"))
+    result = await CapabilityCheck().run(_lium_filler(ctx, owner="miner" if how == "another_owner" else "lium"))
     assert service.budgets == []
     assert result.passed is False
     assert await capability._full_check_pending(ctx) is True
@@ -649,10 +641,9 @@ async def test_dah7279_review_item_5(context_factory, monkeypatch, how):
         ({"memory_used": [4000, 4000, 0], "apps": ""}, 60, 3),
         ({"memory_used": 4000, "apps": ""}, 0, 1),
     ],
-    ids=["a", "b", "c"],
+    ids=["memory_frees", "memory_frees_no_process", "no_process_at_deadline"],
 )
-async def test_dah7279_review_item_7(context_factory, monkeypatch, reads, wait, gpu_reads):
-    """Details on DAH-7279."""
+async def test_cards_count_as_free_once_memory_frees_or_no_process_holds_it(context_factory, monkeypatch, reads, wait, gpu_reads):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     monkeypatch.setattr(capability, "_CARDS_FREE_WAIT_SECONDS", wait)
     monkeypatch.setattr(capability, "_CARDS_FREE_POLL_SECONDS", 0)
@@ -665,8 +656,7 @@ async def test_dah7279_review_item_7(context_factory, monkeypatch, reads, wait, 
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_8(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_unreadable_cards_after_the_stop_fail_and_keep_the_check_owed_without_counting_a_miss(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, service = _filler_ctx(context_factory, redis, REAL_H100[1])
     result = await CapabilityCheck().run(_lium_filler(ctx, read_error=ConnectionResetError("closed")))
@@ -681,7 +671,7 @@ async def test_dah7279_review_item_8(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_case_7(context_factory, monkeypatch):
+async def test_an_unreachable_verdict_store_never_stops_the_filler(context_factory, monkeypatch):
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     monkeypatch.setattr(capability, "_filler_matmul_sample_due", lambda ctx, cycle: True)
@@ -696,7 +686,7 @@ async def test_dah7279_case_7(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_case_8(context_factory, monkeypatch, sample_never_due):
+async def test_a_judged_filler_node_off_its_sample_turn_is_left_running(context_factory, monkeypatch, sample_never_due):
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     redis = FakeRedis()
@@ -712,8 +702,7 @@ async def test_dah7279_case_8(context_factory, monkeypatch, sample_never_due):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_9(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_a_listed_filler_the_stop_missed_does_not_excuse_busy_cards(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     ctx, _ = _filler_ctx(context_factory, redis, None, success=False, failure=_failed_proof())
     assert (await CapabilityCheck().run(_lium_filler(ctx))).passed is False
@@ -737,8 +726,7 @@ async def test_dah7279_review_item_9(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_10(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_an_owed_full_check_on_an_unjudged_node_fails_while_the_filler_cannot_be_stopped(context_factory, monkeypatch):
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
 
@@ -757,8 +745,7 @@ async def test_dah7279_review_item_10(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_13(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_an_owed_full_check_on_an_unjudged_node_runs_and_clears_once_the_filler_stops(context_factory, monkeypatch):
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(capability.settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", True)
     redis = FakeRedis()
@@ -773,8 +760,7 @@ async def test_dah7279_review_item_13(context_factory, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("where", ["removal", "after_removal"])
-async def test_dah7279_review_item_11(context_factory, monkeypatch, where):
-    """Details on DAH-7279."""
+async def test_a_cancelled_cycle_keeps_the_full_check_owed(context_factory, monkeypatch, where):
     redis = await _judged_filler_node(context_factory, monkeypatch)
 
     async def cancelled(*args, **kwargs):
@@ -789,8 +775,7 @@ async def test_dah7279_review_item_11(context_factory, monkeypatch, where):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_12(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_a_filler_that_never_stops_fails_the_node_at_the_miss_limit(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
 
     async def none_removed(ctx, fillers):
@@ -814,8 +799,7 @@ async def _full_check_runs_next_cycle(context_factory, monkeypatch, redis):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_14(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_the_owed_mark_is_set_before_the_full_check_runs(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     seen = []
 
@@ -831,8 +815,7 @@ async def test_dah7279_review_item_14(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_15(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_an_all_cards_proof_skipped_for_a_standing_probe_failure_runs_the_next_cycle(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     standing = capability.has_standing_failure
 
@@ -850,8 +833,7 @@ async def test_dah7279_review_item_15(context_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_16(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_an_error_before_the_full_check_keeps_it_owed_for_the_next_cycle(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     standing = capability.has_standing_failure
 
@@ -870,8 +852,7 @@ async def test_dah7279_review_item_16(context_factory, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("where", ["remove_lium_fillers", "_cards_free"])
-async def test_dah7279_review_item_17(context_factory, monkeypatch, where):
-    """Details on DAH-7279."""
+async def test_an_error_while_stopping_the_filler_keeps_the_full_check_owed(context_factory, monkeypatch, where):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     real = getattr(capability, where)
 
@@ -889,8 +870,7 @@ async def test_dah7279_review_item_17(context_factory, monkeypatch, where):
 
 
 @pytest.mark.asyncio
-async def test_dah7279_review_item_18(context_factory, monkeypatch):
-    """Details on DAH-7279."""
+async def test_the_filler_is_not_stopped_when_the_owed_mark_cannot_be_written(context_factory, monkeypatch):
     redis = await _judged_filler_node(context_factory, monkeypatch)
     real_set, removed = redis.set, []
 

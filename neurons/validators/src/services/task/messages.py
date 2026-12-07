@@ -1025,6 +1025,16 @@ class SysboxRequiredMessages:
             "host is not overloaded; the sysbox check runs again on the next cycle."
         ),
     )
+    # Same reason code as SYSBOX_MISSING: the backend, the provider portal and the docs already treat it as
+    # "up but not listed"; the event and the remediation say what is wrong.
+    SYSBOX_OUTDATED = MessageTemplate(
+        event="Sysbox older than the minimum on an unrented executor",
+        reason="SYSBOX_REQUIRED_MISSING",
+        severity="warning",
+        category="policy",
+        impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
+        remediation="Re-run the executor installer (nvidia_docker_sysbox_setup.sh) while the node has no rental.",
+    )
     SYSBOX_OK = MessageTemplate(
         event="Sysbox requirement satisfied",
         reason="SYSBOX_REQUIRED_OK",
@@ -1073,6 +1083,39 @@ class NeedrestartGuardMessages:
         severity="info",
         category="env",
         impact="Proceed",
+    )
+
+
+class SysboxUpgradeMessages:
+    OK = MessageTemplate(
+        event="Sysbox not older than the setup script installs",
+        reason="SYSBOX_UPGRADE_OK",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    OUTDATED = MessageTemplate(
+        event="Sysbox older than the setup script installs",
+        reason="SYSBOX_UPGRADE_OUTDATED",
+        severity="info",
+        category="env",
+        impact="Proceed; score not changed",
+        remediation="Re-run the executor installer (nvidia_docker_sysbox_setup.sh) while the node has no rental.",
+    )
+    LAUNCHED = MessageTemplate(
+        event="Sysbox upgrade started on the host",
+        reason="SYSBOX_UPGRADE_LAUNCHED",
+        severity="info",
+        category="env",
+        impact="Proceed; the executor restarts within minutes",
+    )
+    LAUNCH_FAILED = MessageTemplate(
+        event="Sysbox upgrade could not be started on the host",
+        reason="SYSBOX_UPGRADE_LAUNCH_FAILED",
+        severity="warning",
+        category="env",
+        impact="Proceed; score not changed",
+        remediation=OUTDATED.remediation,
     )
 
 
@@ -1326,7 +1369,8 @@ class RentalNetworkMessages:
         "(a running rental is kept)",
         remediation=(
             "Every rental on this node is refused: the lium-rentals network must be a bridge with inter-container "
-            "traffic off. While no pod container exists, running or stopped, run `docker network rm lium-rentals`; "
+            "traffic off. While no Lium pod or filler container exists, running or stopped, run "
+            "`docker network rm lium-rentals`; "
             "the validator recreates it at the next rental, or create it yourself with `docker network create -d "
             "bridge -o com.docker.network.bridge.enable_icc=false lium-rentals` (add "
             "`-o com.docker.network.driver.mtu=<MTU>` if the uplink MTU is below 1500)."
@@ -1563,6 +1607,36 @@ class RentalEgressGuardMessages:
         category="prep",
         impact="Proceed; retried at the next interval",
     )
+    # An executor that applies the rules itself: the validator only reads them back.
+    PRESENT = MessageTemplate(
+        event="Rental egress rules in place",
+        reason="RENTAL_EGRESS_GUARD_PRESENT",
+        severity="info",
+        category="prep",
+        impact="Proceed",
+    )
+    NOT_READ = MessageTemplate(
+        event="Rental egress rules could not be read",
+        reason="RENTAL_EGRESS_GUARD_NOT_READ",
+        severity="warning",
+        category="prep",
+        impact="Proceed; read again at the next interval",
+    )
+    MISSING = MessageTemplate(
+        event="Rental egress rules missing on this node",
+        reason="RENTAL_EGRESS_RULES_MISSING",
+        severity="error",
+        # an availability error: no new rental is placed on the node, a running rental is kept
+        category=AVAILABILITY_CATEGORY,
+        impact="Not rentable until the executor's rental network rules are back (a running rental is kept)",
+        remediation="The executor puts these rules back itself: when it starts, whenever a rental network or rental "
+        "container starts, and every 10 minutes (30 seconds after a failed try). Restarting the executor container "
+        "(docker restart with its name from docker ps) applies them at once. Its log says RENTAL_EGRESS_APPLIED when "
+        "they went in and RENTAL_EGRESS_NOT_APPLIED with the reason when they did not; the node is listed again on "
+        "the next check that finds them. Write to support with that log line if the log shows "
+        "RENTAL_EGRESS_NOT_APPLIED, or if this error stays for more than 30 minutes while it shows "
+        "RENTAL_EGRESS_APPLIED (then a host firewall rule ahead of Docker's own likely lets rental traffic past them).",
+    )
 
 
 class InspectorMessages:
@@ -1741,6 +1815,17 @@ class TenantEnforcementMessages:
         category="runtime",
         impact="Score set to 0; verification cleared",
         remediation="Start container and ensure it stays healthy.",
+    )
+    POD_CONTAINER_REPLACED = MessageTemplate(
+        event="Another container runs under the rented pod's name",
+        reason="POD_CONTAINER_REPLACED",
+        severity="error",
+        category="runtime",
+        impact="Score set to 0; verification cleared",
+        remediation=(
+            "The container running under the pod's name is not the one created for the pod. Leave the pod's own"
+            " container in place; never rename, recreate or replace it."
+        ),
     )
     REBOOT_FAILED_HOST_FAULT = MessageTemplate(
         event="Host cannot start a GPU container after a failed pod reboot",

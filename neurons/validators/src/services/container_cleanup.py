@@ -15,6 +15,8 @@ import asyncssh
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from core.docker_utils import ALPINE_HELPER_IMAGE, DockerCommand, df_command, parse_df_available_bytes
 from core.utils import _m
+# One pattern with the executor's rental egress rules; imported here, not in services.const (preflight image)
+from datura.rental_egress import RENTAL_CONTAINER_NAME as LEGACY_LIUM_CONTAINER_NAME
 from services.const import (
     DPHN_CACHE_LISTING_FLOOR_GB,
     CACHE_SWEEP_CONTAINER_NAME,
@@ -26,7 +28,6 @@ from services.const import (
     FILLER_CONTAINER_GRACE_MINUTES,
     FILLER_CONTAINER_PREFIX,
     FILLER_LIST_READ_MARGIN_MINUTES,
-    LEGACY_LIUM_CONTAINER_NAME,
     LIUM_HEALTH_CHECK_CONTAINER_NAME,
     LIUM_POD_ID_LABEL,
     POD_CONTAINER_PREFIX,
@@ -220,8 +221,10 @@ def listed_container_names(rented_data: Optional[RentedExecutorsResponse]) -> se
     for fillers in rented_data.all_filler_containers_by_executor.values():
         names.update(fillers)
     names.update(name for name in rented_data.filler_containers_by_executor.values() if name)
-    # DAH-5510: a moved pod's old container is kept on the node it left until the backend's removal time
-    names.update(getattr(rented_data, "retained_container_names", None) or [])
+    # a moved pod's old container is kept on the node it left until the backend's removal time,
+    # under its own name or parked by an edit or a recovery stop
+    retained = getattr(rented_data, "retained_container_names", None) or []
+    names.update(f"{name}{suffix}" for name in retained for suffix in ("", *PARKED_SUFFIXES))
     return names
 
 

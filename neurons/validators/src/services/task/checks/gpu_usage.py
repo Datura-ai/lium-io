@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import shlex
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -37,6 +38,7 @@ from services.redis_service import (
     FILLER_IMAGE_REPOSITORY_PREFIX,
     STOPPED_BY_RECOVERY_PREFIX,
     STOPPED_BY_RECOVERY_STOPPED,
+    verifyx_stale_runs_key,
 )
 from services.gpu_wedge import (
     COMPUTE_APPS_QUERY_COMMAND,
@@ -179,15 +181,20 @@ class GpuUsageCheck:
 
         # the fillers the caller already settled with the backend, so no container is asked about twice
         workload_containers: set[str] = lium_workload_containers(ctx) | filler_containers
+        outside_workloads = [
+            process for process in gpu_processes if process.get("container_name") not in workload_containers
+        ]
+        not_judged = await _executor_pids_not_judged(
+            ctx, [process for process in outside_workloads if _runs_in_the_executors_own_cgroup(process)]
+        )
         foreign_processes: list[ForeignGpuProcess] = [
             ForeignGpuProcess(
                 pid=process.get("pid"),
                 container_name=process.get("container_name"),
                 cgroup=process.get("info"),
             )
-            for process in gpu_processes
-            if process.get("container_name") not in workload_containers
-            and not _runs_in_the_executors_own_cgroup(process)
+            for process in outside_workloads
+            if process.get("pid") not in not_judged
         ]
         foreign_processes = await _drop_containers_the_backend_still_owns(ctx, foreign_processes, backend_verdicts)
 
@@ -1066,6 +1073,63 @@ def _runs_in_the_executors_own_cgroup(process: dict) -> bool:
     """
     cgroup: str = process.get("info") or ""
     return bool(cgroup) and ".." not in cgroup
+
+
+# One line per pid: "gone <pid>" once it has exited, or "ours <pid>" while its process group is the pid one of the
+# given run dirs recorded and that group's leader works in that dir (the binding kill_remote_verifyx uses). The
+# executor runs with the host PID namespace, so the pids are the scrape's own.
+_VALIDATOR_RUN_PIDS = (
+    "for p in {pids}; do g=$(sed 's/.*) //' /proc/$p/stat 2>/dev/null | cut -d' ' -f3); "
+    "[ -n \"$g\" ] || {{ echo gone $p; continue; }}; "
+    "for d in {dirs}; do [ \"$(cat \"$d\"/pid 2>/dev/null)\" = \"$g\" ] && [ /proc/$g/cwd -ef \"$d\" ] "
+    "&& echo ours $p && break; done; done; true"  # a pid that binds to no dir must not fail the whole read
+)
+VALIDATOR_RUN_READ_TIMEOUT_SECONDS = 15
+
+
+async def _runs_this_validator_left_running(ctx: Context) -> list[str]:
+    """The run dirs of VerifyX runs this validator launched here, cut off and could not clean up (its own record,
+    never the executor's listing). An unreadable record names none."""
+    try:
+        async with asyncio.timeout(VALIDATOR_RUN_READ_TIMEOUT_SECONDS):
+            runs = await ctx.services.redis.hgetall(verifyx_stale_runs_key(ctx.miner_hotkey, ctx.executor.uuid))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Validator run record unreadable, no process bound: %s", exc)
+        return []
+    return [d.decode() if isinstance(d, bytes) else d for d in (runs or {})]
+
+
+async def _executor_pids_not_judged(ctx: Context, processes: list[dict]) -> set[int]:
+    """The pids among `processes` (the executor's own cgroup) that are not judged as holders of the card: one bound to
+    a run this validator launched and recorded, or one that exited before the judgment.
+
+    Their cgroup shape alone is open to any `docker exec` into the executor, and a run dir on the executor is open to
+    its owner, so only a run in this validator's own record binds. A read that fails binds nothing, so such a process
+    is judged like any other holder of the card.
+    """
+    pids = [pid for process in processes if isinstance(pid := process.get("pid"), int) and pid > 0]
+    if not pids:
+        return set()
+    run_dirs = await _runs_this_validator_left_running(ctx)
+    try:
+        result = await ctx.runner.run(
+            _VALIDATOR_RUN_PIDS.format(
+                pids=" ".join(map(str, pids)), dirs=" ".join(shlex.quote(d) for d in run_dirs)
+            ),
+            timeout=VALIDATOR_RUN_READ_TIMEOUT_SECONDS,
+            retryable=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Validator run read failed, no process bound: %s", exc)
+        return set()
+    if not result.success:
+        return set()
+    spared = set()
+    for line in result.stdout.splitlines():
+        word, _, pid = line.strip().partition(" ")
+        if pid.isdigit() and (word == "gone" or (word == "ours" and run_dirs)):
+            spared.add(int(pid))
+    return spared & set(pids)
 
 
 def _held_vram_without_owner(

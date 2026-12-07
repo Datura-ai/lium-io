@@ -9,6 +9,7 @@ import socket as socket_module
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
@@ -21,6 +22,7 @@ import requests
 import urllib3
 
 from core.utils import _m, get_extra_info
+from datura.rental_egress import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME, is_rental_network  # noqa: F401 - re-exported
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.const import RENTAL_CPU_COUNT_LABEL
 from services.node_host import NodeHostError, dial_validated, reports_registered_host_key, resolve_node_host
@@ -33,6 +35,7 @@ _REGISTRY_DIGEST_TIMEOUT_SECONDS = 10
 _DOCKER_EXEC_READY_TIMEOUT_SECONDS = 15
 _DOCKER_EXEC_READY_POLL_INTERVAL_SECONDS = 0.5
 _DOCKER_EXEC_TRANSIENT_RETRY_DELAYS_SECONDS = (1, 2, 4, 8)
+RENTAL_CREATE_TOKEN_LABEL = "io.lium.create-token"
 # Docker's default pools give each bridge a /16 or /20, about 30 per host; past that every create fails
 # "fully subnetted". A pod bridge then gets a /28 of its own from this range, never one a host route uses.
 POD_NETWORK_FALLBACK_RANGE = ipaddress.ip_network("10.200.0.0/16")
@@ -102,24 +105,18 @@ _DOCKER_EXECUTOR = ThreadPoolExecutor(
 # a link: the host is the only other station on it. `lium-rentals` stays as the host's template (its
 # MTU, set by the provider, is copied into every rental's own bridge) and as the network the
 # validator's own probes measure on. Published ports still arrive through the host and NAT egress is
-# untouched.
-RENTAL_NETWORK_NAME = "lium-rentals"
+# untouched. The names and the pod label are the ones the executor's egress rules follow (datura.rental_egress).
 RENTAL_NETWORK_ICC_OPTION = "com.docker.network.bridge.enable_icc"
 RENTAL_NETWORK_MTU_OPTION = "com.docker.network.driver.mtu"
 RENTAL_NETWORK_OPTIONS = {RENTAL_NETWORK_ICC_OPTION: "false"}
 RENTAL_NETWORK_LABELS = {"io.lium.purpose": "rental-isolation"}
 # marks a rental's own bridge; only these are ever removed, and only once no container references them
-POD_NETWORK_LABEL = "io.lium.network"
 POD_NETWORK_LABELS = {**RENTAL_NETWORK_LABELS, POD_NETWORK_LABEL: "pod"}
 
 
 def rental_network_for(container_name: str) -> str:
     """The bridge of this rental container alone (DAH-6737); a renamed-aside edit original keeps sharing it."""
     return f"{RENTAL_NETWORK_NAME}-{container_name}"
-
-
-def is_rental_network(name: str) -> bool:
-    return name == RENTAL_NETWORK_NAME or name.startswith(f"{RENTAL_NETWORK_NAME}-")
 # a filler create sweeps only unmounted volumes with this label: a customer's volume never has it
 FILLER_VOLUME_LABELS = {"io.lium.workload": "filler"}
 logger = logging.getLogger(__name__)
@@ -174,6 +171,10 @@ class RentalPodNetworkMoveFailed(RentalDockerOperationError):
 
 class ContainerNameTakenOnRetry(RentalDockerOperationError):
     """A transport retry of `run_container` found the spec's name already held by a container on another image."""
+
+
+class ContainerNameHeldByOtherCreate(ContainerNameTakenOnRetry):
+    """The same name, image and bridge, but another create's label: never this create's own leftover to remove."""
 
 
 class RentalDockerTransportDropped(RentalDockerConnectionError):
@@ -476,6 +477,8 @@ class ContainerRunSpec:
     # a capped pod: once created, a volume mount at a target not in `volumes`/`driver_volumes` (one Docker made for
     # an image VOLUME, with no size) raises UnplannedContainerVolume and the container is left unstarted
     refuse_unplanned_volumes: bool = False
+    # stamped on this spec's create as RENTAL_CREATE_TOKEN_LABEL: a transport retry adopts only the container it made
+    create_token: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # DAH-6302: Docker reads nano_cpus 0 as no limit, so a share that rounded down to 0 gets one core
@@ -1311,8 +1314,8 @@ class RentalDockerSdkClient:
                     labels={
                         **spec.labels,
                         **({RENTAL_CPU_COUNT_LABEL: str(spec.cpu_count)} if spec.cpu_count else {}),
-                    }
-                    or None,
+                        RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
+                    },
                 )
             except Exception:
                 if spec.network and spec.network != RENTAL_NETWORK_NAME:
@@ -1374,6 +1377,12 @@ class RentalDockerSdkClient:
             raise ContainerNameTakenOnRetry(
                 "Docker SDK run container refused after a transport retry: a container named "
                 f"{spec.name} already exists on network {mode!r}, not the guarded {spec.network_id!r}"
+            )
+        labels = (config.get("Labels") if isinstance(config, dict) else None) or {}
+        if existing_image == spec.image and labels.get(RENTAL_CREATE_TOKEN_LABEL) != spec.create_token:
+            raise ContainerNameHeldByOtherCreate(
+                "Docker SDK run container refused after a transport retry: a container named "
+                f"{spec.name} already exists, but this create did not make it"
             )
         if existing_image == spec.image:
             existing_id = info.get("Id")

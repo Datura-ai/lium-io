@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
 import pytest
+from datura.rental_egress import RULES_MISSING_STEP_DETAIL
 from neurons.validators.src.services.task import pipeline_factory
 from neurons.validators.src.services.task.checks import rental_probe as module
 from neurons.validators.src.services.task.checks.rental_probe import (
@@ -1102,6 +1103,33 @@ async def test_a_create_that_cannot_open_its_ssh_session_is_inconclusive():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["rental_egress", "docker_run"])
+async def test_a_create_refused_for_missing_rental_egress_rules_leaves_no_standing_failure(step):
+    """Regression (stand 2544-04, 2544-25 for the pre-start read-back at docker_run): the refusal only stops new
+    rentals until the rules read back; the probe stamped it as a container_start failure, a standing score 0."""
+    refused = create_failed(step).model_copy(update={"step_detail": RULES_MISSING_STEP_DETAIL})
+    ctx, docker, redis = make_probe_context(docker=FakeDocker(create_result=refused))
+    with probe_settings(), renter_path():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True
+    assert result.event.reason_code == Msg.INCONCLUSIVE.reason
+    assert not redis.stamped() and redis.standing_failure() is None
+    assert result.updates.get("score") != 0.0
+    assert len(redis.removed_pending) == 1
+
+
+@pytest.mark.asyncio
+async def test_any_other_failure_at_the_rental_egress_step_still_fails_the_probe():
+    """Regression (review): the rental network refused at the same step (no rules-missing tag) stays the node's."""
+    ctx, docker, redis = make_probe_context(docker=FakeDocker(create_result=create_failed("rental_egress")))
+    with probe_settings(), renter_path():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == Msg.PROBE_FAILED.reason
+    assert redis.standing_failure() == STEP_CONTAINER_START
+    assert result.updates["score"] == 0.0
+
+
+@pytest.mark.asyncio
 async def test_a_node_without_an_ssh_host_key_fails_the_probe():
     ctx, docker, redis = make_probe_context(
         docker=FakeDocker(create_result=create_failed("docker_sdk_ssh_host_key"))
@@ -1564,6 +1592,34 @@ async def test_a_create_that_hangs_is_cut_off_and_its_container_removed_by_name(
 
 
 @pytest.mark.asyncio
+async def test_a_create_cut_off_inside_its_rental_egress_step_leaves_no_standing_failure():
+    """Regression (stand 2544-07): the rules step stalled past the create's deadline and the probe stamped a
+    container_start failure; nothing ran on the container's side, and that step's verdict is the guard's."""
+    from services import docker_service
+
+    class StalledInRentalEgress(FakeDocker):
+        async def create_container(self, payload, executor_info, keypair, private_key, **_):
+            self.create_calls.append((payload, executor_info, keypair, private_key))
+            docker_service._PROBE_CREATES_IN_RENTAL_EGRESS.add(payload.pod_id)  # as the create marks it
+            await asyncio.sleep(30)
+            return created()
+
+    ctx, docker, redis = make_probe_context(docker=StalledInRentalEgress())
+    with (
+        probe_settings(),
+        renter_path(),
+        patch.object(module, "_CREATE_DEADLINE_SECONDS", 0.05),
+        patch.object(module, "_MIN_CREATE_DEADLINE_SECONDS", 0),
+    ):
+        result = await RentalProbeCheck().run(ctx)
+
+    assert result.passed is True and result.event.reason_code == Msg.INCONCLUSIVE.reason
+    assert not redis.stamped() and redis.standing_failure() is None
+    assert result.updates.get("score") != 0.0
+    assert docker_service._PROBE_CREATES_IN_RENTAL_EGRESS == set()
+
+
+@pytest.mark.asyncio
 async def test_teardown_failure_after_a_clean_run_neither_penalises_nor_keeps_the_stamp(caplog):
     """Regression: the container is left on the node binding the verified ports (PortCount then fails the
     next cycle) and the probe keeps a success stamp, so nothing looks at the node again for six hours.
@@ -1718,8 +1774,10 @@ def test_the_probe_runs_last_before_scoring_and_never_in_dry_run():
     ]
     assert "RentalProbeCheck" not in dry and "IdleDiskWriteCheck" not in dry
     fast = [type(check).__name__ for check in pipeline_factory.PipelineFactory.build_fast_path_checks()]
-    # the rental egress guard sits between ScoreCheck and FinalizeCheck (DAH-6442)
-    assert fast[-6:-3] == ["RentalProbeCheck", "IdleDiskWriteCheck", "VerifyXColdRetryCheck"]
+    # the rental egress guard sits between ScoreCheck and FinalizeCheck (DAH-6442), in the run and at completion
+    # (DAH-6855)
+    score = fast.index("ScoreCheck")
+    assert fast[score - 3 : score] == ["RentalProbeCheck", "IdleDiskWriteCheck", "VerifyXColdRetryCheck"]
 
 
 @pytest.mark.asyncio
@@ -1925,11 +1983,13 @@ async def test_a_cycle_the_probe_create_cannot_use_rents_nothing(state, reason):
 
 
 @pytest.mark.asyncio
-async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_score():
+# deferred: review of lio#2622 at 15fbbf8, the port deferral was read first and carried the unproven hold
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_score(deferred):
     """Stand 2529-07 (lio#2529 at ee5c29e): the network skip took the unproven hold, zeroing the score that
     RentalNetworkCheck keeps (it already hides the node) and adding a second hold."""
     redis = FakeRedis(last_ok=None)
-    ctx, docker, _ = make_probe_context(redis=redis, rental_network_usable=False)
+    ctx, docker, _ = make_probe_context(redis=redis, rental_network_usable=False, port_check_deferred=deferred)
     with probe_settings():
         result = await RentalProbeCheck().run(ctx)
 
@@ -1937,6 +1997,27 @@ async def test_an_unusable_network_on_an_unproven_node_is_a_skip_that_keeps_its_
     assert result.event.what_we_saw["reason"] == "lium-rentals network not usable for a rental"
     assert not result.updates and result.extra_events == []
     assert docker.create_calls == [] and not redis.stamped()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usable", "failed_step", "defers"),
+    [
+        (False, None, False),  # the probe skips with the score kept, so VerifyX and the all-cards proof judge
+        (True, None, True),  # the probe runs for the unproven node: they leave it the cycle's time
+        (False, STEP_SSH_LOGIN, True),  # a failed probe step stands whatever the network: still deferred
+    ],
+)
+async def test_an_unproven_node_on_an_unusable_network_is_judged_by_verifyx(usable, failed_step, defers):
+    """Follow-up of lio#2529: VerifyX deferred to a probe that the network hold skips, and the probe check then turned
+    that skip into CYCLE_WITHOUT_VERIFYX, zeroing an unproven node whose stored VerifyX figure was usable."""
+    redis = FakeRedis(last_ok=None, failed_step=failed_step)
+    ctx, _, _ = make_probe_context(redis=redis, rental_network_usable=usable)
+    with probe_settings():
+        assert await module.has_standing_failure(ctx) is defers
+        if not defers:
+            result = await RentalProbeCheck().run(ctx)  # VerifyX ran, so no skip flag is set
+            assert result.passed and result.event.reason_code == Msg.SKIPPED.reason
 
 
 @pytest.mark.asyncio

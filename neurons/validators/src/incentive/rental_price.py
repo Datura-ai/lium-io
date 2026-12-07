@@ -79,6 +79,12 @@ SECURE_FILLER_REVENUE_FLOOR_FACTOR = 1.0
 SPOT_IDLE_SECURE_RATE_SHARE = 0.8
 # The share of the secure rental incentive that a rented spot node earns (ENABLE_SPOT_RENTAL_INCENTIVE).
 SPOT_RENTAL_INCENTIVE_FACTOR = 0.5
+# An idle FLEX node is paid the midpoint of what the same node is paid idle as secure and as spot:
+# the weight of each of the two in its rate.
+FLEX_MIDPOINT_WEIGHT = 0.5
+# The share of the secure rental incentive that a rented FLEX node earns. Its own constant: it does not
+# follow SPOT_RENTAL_INCENTIVE_FACTOR or ENABLE_SPOT_RENTAL_INCENTIVE.
+FLEX_RENTAL_INCENTIVE_FACTOR = 0.75
 
 
 # ── Spec measurements ────────────────────────────────────────────────────────
@@ -959,6 +965,9 @@ class RentalPriceIncentive(DefaultIncentive):
             max_cap = cap_spec.get(bucket, 0)
             result.count_bucket = bucket
             result.max_cap = max_cap
+            if result.is_flex:
+                result.flex_spot_half_rate = self._flex_spot_half_rate(result) if max_cap > 0 else 0.0
+                self._unbucketed_rental_cost += result.gpu_count * result.flex_spot_half_rate
 
             # accumulate raw unrented GPU count and weighted rate sum per bucket
             if result.hourly_rate > 0 and max_cap > 0:
@@ -969,7 +978,7 @@ class RentalPriceIncentive(DefaultIncentive):
                 self._weighted_rate_sum_by_bucket[key] = (
                     self._weighted_rate_sum_by_bucket.get(key, 0.0)
                     + result.gpu_count
-                    * result.hourly_rate
+                    * self._bucket_rate(result)
                     * result.sysbox_multiplier
                     * result.driver_multiplier
                 )
@@ -1027,7 +1036,7 @@ class RentalPriceIncentive(DefaultIncentive):
 
             weighted_rate = (
                 result.gpu_count
-                * result.hourly_rate
+                * self._bucket_rate(result)
                 * result.sysbox_multiplier
                 * result.driver_multiplier
             )
@@ -1204,10 +1213,13 @@ class RentalPriceIncentive(DefaultIncentive):
         result.burn_share = self.burn_share
         result.total_rental_cost = self.total_rental_cost
         result.unrented_cap_multiplier = self.cap_multiplier_by_bucket.get(key, 0.0)
-        diluted_rate: float = result.hourly_rate * result.unrented_cap_multiplier
+        diluted_rate: float = self._bucket_rate(result) * result.unrented_cap_multiplier
         floored_rate: float = self._floored_rate(result, diluted_rate)
         # effective_rate is the bucket part only; a floor top-up is its own term (floor_top_up_rate)
         result.effective_rate = diluted_rate * result.sysbox_multiplier * result.driver_multiplier
+        if result.is_flex:
+            result.flex_midpoint_weight = FLEX_MIDPOINT_WEIGHT
+            result.flex_secure_half_rate = floored_rate * result.sysbox_multiplier * result.driver_multiplier
         self._set_cycle_formula_context(result)
 
         # calculate incentive score
@@ -1221,10 +1233,19 @@ class RentalPriceIncentive(DefaultIncentive):
         result.record_incentive_log(report)
 
         top_up_rate: float = (floored_rate - diluted_rate) * result.sysbox_multiplier * result.driver_multiplier
-        if top_up_rate > 0:
-            top_up_incentive: float = self._pay_unbucketed(result, top_up_rate)
+        # a FLEX node's spot half is paid where a floor top-up is, from the unbucketed share
+        unbucketed_rate: float = top_up_rate + (result.flex_spot_half_rate or 0.0)
+        if unbucketed_rate > 0:
+            top_up_incentive: float = self._pay_unbucketed(result, unbucketed_rate)
             result.incentive += top_up_incentive
-            if top_up_incentive > 0:
+            if result.is_flex:
+                result.floor_top_up_rate = top_up_rate
+                result.record_incentive_log(
+                    MinerLogLine.flex_pay_above_bucket_rate_calculated(
+                        result, top_up_incentive, self.unbucketed_paid_fraction
+                    )
+                )
+            elif top_up_incentive > 0:
                 result.record_incentive_log(
                     MinerLogLine.secure_filler_revenue_floor_applied(
                         result,
@@ -1415,6 +1436,22 @@ class RentalPriceIncentive(DefaultIncentive):
         """The ceiling of a spot node's rate: SPOT_IDLE_SECURE_RATE_SHARE of what an idle secure node like it is paid."""
         return SPOT_IDLE_SECURE_RATE_SHARE * result.hourly_rate * result.sysbox_multiplier * result.driver_multiplier
 
+    def _flex_spot_half_rate(self, result: JobResult) -> float:
+        """The spot half of an idle FLEX rate per GPU: FLEX_MIDPOINT_WEIGHT x the spot rate of _price_spot_node
+        before the spot cap and pool, which a FLEX node is in neither of. 0 where a spot node is paid 0."""
+        if not result.has_lium_filler or result.filler_revenue_per_gpu_hour_at_spot_sample is None:
+            return 0.0
+        return FLEX_MIDPOINT_WEIGHT * min(
+            FILLER_REVENUE_PAY_FACTOR * result.filler_revenue_per_gpu_hour_at_spot_sample,
+            self._spot_secure_rate(result),
+        )
+
+    @staticmethod
+    def _bucket_rate(result: JobResult) -> float:
+        """The rate per GPU a secure bucket budgets and pays before its cap: the listed rate, or the secure half
+        of it for a FLEX node, which the cap still counts with all its GPUs."""
+        return result.hourly_rate * (FLEX_MIDPOINT_WEIGHT if result.is_flex else 1.0)
+
     def _floored_rate(self, result: JobResult, diluted_rate: float) -> float:
         """Secure floor: a rate diluted by the bucket cap is raised to SECURE_FILLER_REVENUE_FLOOR_FACTOR x
         the filler average,
@@ -1427,14 +1464,16 @@ class RentalPriceIncentive(DefaultIncentive):
             or not result.hourly_rate
         ):
             return diluted_rate
-        return max(diluted_rate, SECURE_FILLER_REVENUE_FLOOR_FACTOR * result.filler_revenue_per_gpu_hour)
+        # diluted_rate of a FLEX node is its secure half, so the floor is weighed the same
+        floor_weight: float = FLEX_MIDPOINT_WEIGHT if result.is_flex else 1.0
+        return max(diluted_rate, floor_weight * SECURE_FILLER_REVENUE_FLOOR_FACTOR * result.filler_revenue_per_gpu_hour)
 
     def _secure_floor_top_up(self) -> float:
         """USD/hour the secure floor adds on top of the bucket sums, paid from the unbucketed share."""
         top_up: float = 0.0
         for base_model, result in self._secure_floor_candidates:
             cap_multiplier: float = self.cap_multiplier_by_bucket.get((base_model, result.count_bucket), 0.0)
-            diluted: float = result.hourly_rate * cap_multiplier
+            diluted: float = self._bucket_rate(result) * cap_multiplier
             top_up += (
                 result.gpu_count
                 * (self._floored_rate(result, diluted) - diluted)
@@ -1703,8 +1742,10 @@ class RentalPriceIncentive(DefaultIncentive):
         # For rented or non-eligible GPUs, use parent's default scoring logic
         return await super().calculate_executor_score(job_result)
 
-    def _spot_rental_factor(self, job_result: JobResult) -> float:
-        # A rented spot node is scored as a rented secure node, then paid a fixed share of it.
+    def _rental_tier_factor(self, job_result: JobResult) -> float:
+        # A rented FLEX or spot node is scored as a rented secure node, then paid a fixed share of it.
+        if job_result.is_flex:
+            return FLEX_RENTAL_INCENTIVE_FACTOR
         return SPOT_RENTAL_INCENTIVE_FACTOR if earns_spot_rental_incentive(job_result) else 1.0
 
     async def estimate_executor(

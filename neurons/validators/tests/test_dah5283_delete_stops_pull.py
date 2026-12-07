@@ -242,7 +242,8 @@ async def test_a_delete_during_the_resume_wait_keeps_waiting_and_never_starts_do
                 raise _not_found()
             if step is not None:
                 raise step
-            return {"Id": "first", "Config": {"Image": spec.image}}
+            # the first create's container, carrying the labels that create stamped
+            return {"Id": "first", "Config": {"Image": spec.image, "Labels": {sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token}}}
 
         api.inspect_container = inspect_container
         with pytest.raises(_CreateCancelledByDelete):
