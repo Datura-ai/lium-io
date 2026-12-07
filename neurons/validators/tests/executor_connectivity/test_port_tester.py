@@ -203,6 +203,28 @@ async def test_the_probe_keeps_no_cookie_a_node_sends():
 
 
 @pytest.mark.asyncio
+async def test_a_node_dripping_its_answer_gets_one_read_bound_in_total(monkeypatch):
+    # review: a 3 s bound per read let a node sending a byte every 2.9 s hold a probe's slot for minutes
+    monkeypatch.setattr(port_tester, "PROBE_READ_SECONDS", 0.5)
+
+    async def drip(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.0 200 OK\r\nContent-Length: 200\r\n\r\n")
+        for _ in range(200):
+            writer.write(b"x")
+            await writer.drain()
+            await asyncio.sleep(0.1)
+
+    server = await asyncio.start_server(drip, "127.0.0.1", 0)
+    try:
+        started = time.monotonic()
+        assert not await ProbeEngine().probe("127.0.0.1", PortPair(1, server.sockets[0].getsockname()[1]), TOKEN)
+        assert time.monotonic() - started < 2
+    finally:
+        server.close()
+
+
+@pytest.mark.asyncio
 async def test_a_node_whose_probes_hang_never_delays_another_nodes_probes_or_its_own(monkeypatch):
     # the total bound depends on the host's FD limit; pinned here so the test does not
     monkeypatch.setattr(port_tester, "MAX_PROBE_SOCKETS", 400)

@@ -96,16 +96,18 @@ class ProbeEngine:
             writer.write(
                 f"GET / HTTP/1.0\r\nHost: {authority}:{port.external}\r\nAccept-Encoding: identity\r\n\r\n".encode()
             )
-            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), PROBE_READ_SECONDS)
-            if not head.startswith(b"HTTP/1."):
-                return False
-            length = _content_length(head)
-            body = b""
-            while len(body) <= PROBE_BODY_LIMIT and (length is None or len(body) < length):
-                chunk = await asyncio.wait_for(reader.read(PROBE_BODY_LIMIT + 1 - len(body)), PROBE_READ_SECONDS)
-                if not chunk:
-                    break
-                body += chunk
+            # one bound for the whole answer: a node dripping a byte at a time cannot hold a shared slot longer (review)
+            async with asyncio.timeout(PROBE_READ_SECONDS):
+                head = await reader.readuntil(b"\r\n\r\n")
+                if not head.startswith(b"HTTP/1."):
+                    return False
+                length = _content_length(head)
+                body = b""
+                while len(body) <= PROBE_BODY_LIMIT and (length is None or len(body) < length):
+                    chunk = await reader.read(PROBE_BODY_LIMIT + 1 - len(body))
+                    if not chunk:
+                        break
+                    body += chunk
             if len(body) > PROBE_BODY_LIMIT:
                 return False
             return body[:length].decode(errors="replace").strip() == expected
