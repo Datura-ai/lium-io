@@ -2201,7 +2201,8 @@ for name in $all_containers; do
         container_*|lium_storage_check_*) has_validator=true ;;  # a validator's scrape or its vloopback test
         executor-*|executor_*)
             has_executor=true
-            if [ -z "$EXECUTOR_COMPOSE_DIR" ]; then
+            # the runner's own containers carry a path inside the runner: keep looking for one that exists on the host
+            if [ ! -f "$EXECUTOR_COMPOSE_DIR/docker-compose.yml" ]; then
                 EXECUTOR_COMPOSE_DIR=$(docker inspect "$name" --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' 2>/dev/null || true)
             fi
             ;;
@@ -2247,6 +2248,11 @@ if [ "$has_executor" = true ]; then
         docker compose -f "$EXECUTOR_COMPOSE_DIR/docker-compose.yml" down 2>/dev/null \
             || { fail "Failed to stop executor. Run 'docker compose down' manually from: $EXECUTOR_COMPOSE_DIR"; exit 1; }
         ok "Executor stopped via compose ($EXECUTOR_COMPOSE_DIR)."
+        if [ "$UNATTENDED_UPGRADE" = true ]; then
+            # compose leaves the containers the runner started; while they run a rental could still start
+            docker ps -q --filter "name=executor" | xargs -r docker stop >/dev/null \
+                || { fail "The executor's containers did not stop. Nothing was changed."; exit 1; }
+        fi
     elif [ "$UNATTENDED_UPGRADE" = true ]; then
         fail "Executor compose file not found: unattended, the executor could not be started again. Nothing was changed."
         exit 1
