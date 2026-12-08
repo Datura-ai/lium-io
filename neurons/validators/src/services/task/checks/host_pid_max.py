@@ -98,14 +98,14 @@ class HostPidMaxCheck:
         if not await self._record(ctx, key, unusable=unusable, read_started=read_started):
             # a newer read already decided this node, so its verdict stands for this cycle too
             what["superseded_by_newer_read"] = True
-            if _LAST_READ_UNUSABLE[key]:
+            unusable = _LAST_READ_UNUSABLE[key]
+            if unusable:
                 what["held_from_last_read"] = True
-                return self._unusable(ctx, what)
-            return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
-        if not unusable:
-            return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
-        what["why"] = why or f"below {settings.RENTAL_PIDS_LIMIT_HOST_MARGIN} reserved for the host"
-        return self._unusable(ctx, what)
+        elif unusable:
+            what["why"] = why or f"below {settings.RENTAL_PIDS_LIMIT_HOST_MARGIN} reserved for the host"
+        if unusable:
+            return self._unusable(ctx, what)
+        return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
 
     @staticmethod
     async def _record(ctx: Context, key: str, unusable: bool, read_started: float) -> bool:

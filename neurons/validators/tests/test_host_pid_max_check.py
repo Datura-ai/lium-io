@@ -107,11 +107,7 @@ async def test_a_usable_pid_max_passes(exit_status, stdout):
 
 @pytest.mark.asyncio
 async def test_a_read_with_no_answer_says_nothing_about_the_host():
-    ssh = AsyncMock()
-    ssh.run = AsyncMock(side_effect=asyncio.TimeoutError)
-    ssh.create_process = create_process_answering_through(lambda command: ssh.run(command))
-
-    result = await HostPidMaxCheck().run(_ctx(ssh))
+    result = await HostPidMaxCheck().run(_ctx(_unread()))
 
     assert result.passed is True
     assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
@@ -154,15 +150,6 @@ async def test_a_held_cycle_is_the_same_refusal_as_the_read_that_set_it():
 
 
 @pytest.mark.asyncio
-async def test_the_hold_outlives_the_process_through_its_record():
-    services = _hold_services()
-    await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))
-    host_pid_max._LAST_READ_UNUSABLE.clear()  # a validator restart
-
-    assert (await HostPidMaxCheck().run(_ctx(_unread(), services=services))).passed is False
-
-
-@pytest.mark.asyncio
 async def test_a_clean_read_ends_the_hold_even_when_its_record_was_not_deleted():
     services = _hold_services()
     assert (await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))).passed is False
@@ -190,34 +177,22 @@ def _gated_ssh(exit_status: int, stdout: str):
 
 
 @pytest.mark.asyncio
-async def test_the_newest_read_wins_over_an_older_usable_answer():
+@pytest.mark.parametrize(("older", "newer", "listed"), [("4194304\n", "4096\n", False), ("4096\n", "4194304\n", True)])
+async def test_the_newest_read_wins_over_an_older_answer(older, newer, listed):
     services = _hold_services()
-    older_ssh, older_release = _gated_ssh(0, "4194304\n")
-    older = asyncio.create_task(HostPidMaxCheck().run(_ctx(older_ssh, services=services)))
+    older_ssh, older_release = _gated_ssh(0, older)
+    older_ctx = _ctx(older_ssh, services=services)
+    older_run = asyncio.create_task(HostPidMaxCheck().run(older_ctx))
     await asyncio.sleep(0)  # the older read starts first
-    newer = await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))
+    assert (await HostPidMaxCheck().run(_ctx(_ssh(0, newer), services=services))).passed is listed
     older_release.set()
-    late = await older
+    late = await older_run
 
-    assert newer.passed is False
-    assert late.passed is False  # the newer refusal decides, not the older answer
+    assert late.passed is listed  # the newer answer decides, not the older one
     assert late.event.what_we_saw["superseded_by_newer_read"] is True
-    assert (await HostPidMaxCheck().run(_ctx(_unread(), services=services))).passed is False
-    host_pid_max._LAST_READ_UNUSABLE.clear()  # a validator restart: the record still holds it
-    assert (await HostPidMaxCheck().run(_ctx(_unread(), services=services))).passed is False
-
-
-@pytest.mark.asyncio
-async def test_the_newest_read_wins_over_an_older_unusable_answer():
-    services = _hold_services()
-    older_ssh, older_release = _gated_ssh(0, "4096\n")
-    older = asyncio.create_task(HostPidMaxCheck().run(_ctx(older_ssh, services=services)))
-    await asyncio.sleep(0)
-    assert (await HostPidMaxCheck().run(_ctx(_ssh(0, "4194304\n"), services=services))).passed is True
-    older_release.set()
-
-    assert (await older).passed is True
-    assert (await HostPidMaxCheck().run(_ctx(_unread(), services=services))).passed is True
+    # a superseded refusal is the newer read's answer, not a held result a dropped session reads again
+    assert _a_finding(_RanCheck(HostPidMaxCheck(), late, older_ctx.state, 0.0, 0.0)) is not listed
+    assert (await HostPidMaxCheck().run(_ctx(_unread(), services=services))).passed is listed
 
 
 @pytest.mark.asyncio
@@ -249,18 +224,19 @@ async def test_a_refusal_holds_only_the_node_of_its_own_miner():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resent", [str, str.upper])
 @pytest.mark.parametrize("restarted", [False, True])
-async def test_a_refusal_holds_when_the_miner_resends_the_uuid_in_another_case(restarted):
+async def test_a_refusal_holds_for_the_same_uuid_in_any_case_and_across_a_restart(resent, restarted):
     services = _hold_services()
     lower = "0e25f768-1a2b-4c3d-8e9f-0123456789ab"
     refused = _ctx(_ssh(0, "4096\n"), services=services)
     refused.executor.uuid = lower
     assert (await HostPidMaxCheck().run(refused)).passed is False
     if restarted:
-        host_pid_max._LAST_READ_UNUSABLE.clear()  # the Redis record alone decides
+        host_pid_max._LAST_READ_UNUSABLE.clear()  # a validator restart: the Redis record alone decides
 
     unread = _ctx(_unread(), services=services)
-    unread.executor.uuid = lower.upper()
+    unread.executor.uuid = resent(lower)
 
     assert (await HostPidMaxCheck().run(unread)).passed is False
 
@@ -436,18 +412,3 @@ async def test_a_held_refusal_on_a_dropped_session_does_not_stop_a_rented_nodes_
     assert later.ran
     assert AvailabilityErrorCode.HOST_PID_MAX_UNUSABLE in [e.reason_code for e in events]
 
-
-@pytest.mark.asyncio
-async def test_a_refusal_a_newer_read_answered_stays_the_verdict_on_a_dropped_session():
-    """Only a result held from no answer is marked: a cycle superseded by a newer answered refusal is that answer."""
-    services = _hold_services()
-    older_ssh, older_release = _gated_ssh(0, "4194304\n")
-    older_ctx = _ctx(older_ssh, services=services)
-    older = asyncio.create_task(HostPidMaxCheck().run(older_ctx))
-    await asyncio.sleep(0)
-    await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))
-    older_release.set()
-    late = await older
-
-    assert late.event.what_we_saw["superseded_by_newer_read"] is True
-    assert _a_finding(_RanCheck(HostPidMaxCheck(), late, older_ctx.state, 0.0, 0.0))
