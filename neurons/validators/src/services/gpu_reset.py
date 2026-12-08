@@ -759,6 +759,10 @@ async def _reset_unit_gone(runner: SSHCommandRunner) -> bool | None:
     except Exception as exc:
         logger.error("could not read the hung GPU reset unit: %s", exc)
         return None
+    # the runner turns a timeout or a dropped session into exit code -1 instead of raising
+    if state.exit_code < 0 or procs.exit_code < 0:
+        logger.error("could not read the hung GPU reset unit: the host did not answer")
+        return None
     # a collected unit reads "inactive"; anything else (running, stopping, no answer) may still be resetting.
     # "failed" alone is no proof: systemd also fails a unit whose processes survive its final SIGKILL (a reset in
     # D state on a wedged GPU), so the unit's cgroup must also be empty

@@ -116,7 +116,8 @@ class FakeHost:
         self.reset_raises = False
         self.reset_hangs = False
         self.reset_unit_stuck = False
-        self.unit_read_raises = False  # the session drops while the validator reads a unit that outlived its wait
+        # the session drops while the validator reads a unit that outlived its wait: the real runner returns -1, never raises
+        self.unit_read_drops = False
         self.reset_unit_state, self.reset_unit_procs = "inactive", 0
         # processes of an earlier reset's unit, still there when this reset begins
         self.prior_unit_procs = 0
@@ -205,6 +206,8 @@ class FakeHost:
         if cmd == gpu_reset.HOST_SYSTEMD_PROBE:
             return make_command_result(True, "" if self.systemd else "no-systemd\n")
         if cmd == gpu_reset.FABRIC_RESET_UNIT_PROCS:
+            if self.unit_read_drops:
+                return make_command_result(False, stderr="connection lost", exit_code=-1)
             if not self.hung_units and not self.reset_unit_stuck:
                 if isinstance(self.prior_unit_procs, int):
                     return make_command_result(True, f"{self.prior_unit_procs}\n")
@@ -218,8 +221,8 @@ class FakeHost:
             verb, unit = shlex.split(cmd)[-2:]
             self.fm_log.append((verb, unit))
             if unit == gpu_reset.FABRIC_RESET_UNIT:
-                if self.unit_read_raises:
-                    raise RuntimeError("ssh dropped")
+                if self.unit_read_drops:
+                    return make_command_result(False, stderr="connection lost", exit_code=-1)
                 if self.hung_units and not self.reset_unit_stuck and self.reset_unit_procs == 0:
                     # the unit finished late: its own loop started the fabric again before it was gone
                     for u in reversed(self.hung_units):
@@ -563,7 +566,7 @@ async def test_a_unit_that_outlives_the_wait_is_left_when_the_host_stops_answeri
     keep_waiting, calls = _unit_ends_after(host, 99, monkeypatch)
 
     def drop_on_the_second_read() -> bool:
-        host.unit_read_raises = len(calls) >= 1
+        host.unit_read_drops = len(calls) >= 1
         return keep_waiting()
 
     report, start = await _reset(host, backend=U, keep_waiting=drop_on_the_second_read)
