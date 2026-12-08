@@ -30,6 +30,7 @@ from typing import Any
 
 import asyncssh
 from services.executor_api_client import (
+    COLLECT_SCHEMA,
     DETAIL_MAX_CHARS,
     MAX_ANSWER_BYTES,
     LiumdAnswer,
@@ -61,6 +62,10 @@ def liumd_command() -> str:
     return liumd_paths_sh() + 'exec "$b" run'
 
 
+def collect_command() -> str:
+    return liumd_paths_sh() + 'exec "$b" collect host'
+
+
 # The refusal codes each exit status may carry (lium.local_verify/1's ErrorCode). Anything else in
 # a refusal document is reported as `unexpected_error`, so a log label never carries peer text.
 REFUSAL_ERRORS_BY_EXIT: dict[int, frozenset[str]] = {
@@ -85,6 +90,19 @@ class LiumdRefusal:
     # Whether the document echoed this intent's nonce and executor (liumd echoes them whenever
     # the intent carried both, even for a refusal).
     echoed: bool
+    round_trip_ms: int
+
+
+@dataclass(frozen=True)
+class LiumdHostSnapshot:
+    """`liumd collect host` answered one typed host snapshot."""
+
+    nonce: str
+    executor_uuid: str
+    collected_at: int
+    elapsed_ms: int
+    snapshot: dict[str, Any]
+    build_sha: str
     round_trip_ms: int
 
 
@@ -132,6 +150,10 @@ def _text(data: bytes, limit: int = DETAIL_MAX_CHARS) -> str:
     return data.decode("utf-8", errors="replace")[:limit]
 
 
+def _int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 class LiumdExecClient:
     """One `liumd run` per call on the pipeline's SSH connection."""
 
@@ -152,13 +174,16 @@ class LiumdExecClient:
         return self._interpret(finished, intent, round_trip_ms)
 
     async def _exchange(
-        self, ssh: asyncssh.SSHClientConnection, signed: dict[str, Any]
+        self,
+        ssh: asyncssh.SSHClientConnection,
+        signed: dict[str, Any],
+        command: str | None = None,
     ) -> _Finished:
         try:
             # env={} and send_env=[] override whatever the connection's options would send;
             # () would mean "the connection's defaults".
             process = await ssh.create_process(
-                liumd_command(),
+                command or liumd_command(),
                 env={},
                 send_env=[],
                 request_pty=False,
@@ -176,7 +201,8 @@ class LiumdExecClient:
                 # The command exited before reading the intent (126/127: no liumd); its exit
                 # status and stderr below say why.
                 pass
-            stderr_task = asyncio.ensure_future(_drain_tail(process.stderr, STDERR_TAIL_BYTES, MAX_STDERR_BYTES, process.close)
+            stderr_task = asyncio.ensure_future(
+                _drain_tail(process.stderr, STDERR_TAIL_BYTES, MAX_STDERR_BYTES, process.close)
             )
             try:
                 stdout, oversized = await _read_capped(process.stdout, MAX_ANSWER_BYTES)
@@ -199,13 +225,9 @@ class LiumdExecClient:
         finished: _Finished, intent: dict[str, Any], round_trip_ms: int
     ) -> LiumdAnswer | LiumdRefusal:
         if finished.oversized:
-            raise LiumdUnavailable(
-                "malformed", f"answer longer than {MAX_ANSWER_BYTES} bytes"
-            )
+            raise LiumdUnavailable("malformed", f"answer longer than {MAX_ANSWER_BYTES} bytes")
         if finished.stderr_flood:
-            raise LiumdUnavailable(
-                "malformed", f"stderr longer than {MAX_STDERR_BYTES} bytes"
-            )
+            raise LiumdUnavailable("malformed", f"stderr longer than {MAX_STDERR_BYTES} bytes")
         status = finished.exit_status
         if status is None:
             raise LiumdUnavailable("transport", "channel closed without an exit status")
@@ -223,9 +245,7 @@ class LiumdExecClient:
             except ValueError:
                 raise LiumdUnavailable("malformed", f"exit {status}: refusal is not JSON")
             if not isinstance(doc, dict):
-                raise LiumdUnavailable(
-                    "malformed", f"exit {status}: refusal is not an object"
-                )
+                raise LiumdUnavailable("malformed", f"exit {status}: refusal is not an object")
             error = doc.get("error")
             detail = doc.get("detail")
             return LiumdRefusal(
@@ -238,6 +258,86 @@ class LiumdExecClient:
                 ),
                 round_trip_ms=round_trip_ms,
             )
-        raise LiumdUnavailable(
-            "unexpected_exit", f"exit {status}: {_text(finished.stderr_tail)}"
-        )
+        raise LiumdUnavailable("unexpected_exit", f"exit {status}: {_text(finished.stderr_tail)}")
+
+
+class LiumdCollectClient(LiumdExecClient):
+    """One `liumd collect host` per call on the pipeline's SSH connection.
+
+    Same channel and reading bounds as `liumd run`; a host without liumd is `not_supported` and
+    the caller keeps the SSH path. Only a document with this intent's nonce and executor is
+    accepted as an answer.
+    """
+
+    async def collect_host(
+        self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any]
+    ) -> LiumdHostSnapshot | LiumdRefusal:
+        signed = sign_intent(intent, self.keypair)
+        started = time.perf_counter()
+        try:
+            finished = await asyncio.wait_for(
+                self._exchange(ssh, signed, collect_command()), self.timeout_s
+            )
+        except TimeoutError:
+            raise LiumdUnavailable("timeout", f"no exit status within {self.timeout_s}s")
+        round_trip_ms = int((time.perf_counter() - started) * 1000)
+        return self._interpret_collect(finished, intent, round_trip_ms)
+
+    @staticmethod
+    def _interpret_collect(
+        finished: _Finished, intent: dict[str, Any], round_trip_ms: int
+    ) -> LiumdHostSnapshot | LiumdRefusal:
+        if finished.oversized:
+            raise LiumdUnavailable("malformed", f"answer longer than {MAX_ANSWER_BYTES} bytes")
+        if finished.stderr_flood:
+            raise LiumdUnavailable("malformed", f"stderr longer than {MAX_STDERR_BYTES} bytes")
+        status = finished.exit_status
+        if status is None:
+            raise LiumdUnavailable("transport", "channel closed without an exit status")
+        if status in NOT_SUPPORTED_EXITS:
+            raise LiumdUnavailable("not_supported", f"exit {status}: no liumd on this host")
+        if status == 0:
+            try:
+                doc = json.loads(finished.stdout)
+            except ValueError:
+                raise LiumdUnavailable("malformed", "answer is not JSON")
+            if not isinstance(doc, dict):
+                raise LiumdUnavailable("malformed", "answer is not an object")
+            if doc.get("schema") != COLLECT_SCHEMA:
+                raise LiumdUnavailable("malformed", "answer is not a collect document")
+            if doc.get("nonce") != intent.get("nonce") or doc.get("executor_uuid") != intent.get(
+                "executor_uuid"
+            ):
+                raise LiumdUnavailable("malformed", "answer does not echo this intent")
+            snapshot = doc.get("snapshot")
+            if not isinstance(snapshot, dict):
+                raise LiumdUnavailable("malformed", "answer carries no snapshot object")
+            return LiumdHostSnapshot(
+                nonce=str(doc.get("nonce")),
+                executor_uuid=str(doc.get("executor_uuid")),
+                collected_at=_int(doc.get("collected_at")),
+                elapsed_ms=_int(doc.get("elapsed_ms")),
+                snapshot=snapshot,
+                build_sha=doc.get("build_sha") if isinstance(doc.get("build_sha"), str) else "",
+                round_trip_ms=round_trip_ms,
+            )
+        if status in REFUSAL_ERRORS_BY_EXIT:
+            try:
+                doc = json.loads(finished.stdout)
+            except ValueError:
+                raise LiumdUnavailable("malformed", f"exit {status}: refusal is not JSON")
+            if not isinstance(doc, dict):
+                raise LiumdUnavailable("malformed", f"exit {status}: refusal is not an object")
+            error = doc.get("error")
+            detail = doc.get("detail")
+            return LiumdRefusal(
+                exit_status=status,
+                error=error if error in REFUSAL_ERRORS_BY_EXIT[status] else "unexpected_error",
+                detail=detail[:DETAIL_MAX_CHARS] if isinstance(detail, str) else "",
+                echoed=(
+                    doc.get("nonce") == intent["nonce"]
+                    and doc.get("executor_uuid") == intent["executor_uuid"]
+                ),
+                round_trip_ms=round_trip_ms,
+            )
+        raise LiumdUnavailable("unexpected_exit", f"exit {status}: {_text(finished.stderr_tail)}")

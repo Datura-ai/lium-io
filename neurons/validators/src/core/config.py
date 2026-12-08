@@ -362,6 +362,13 @@ class Settings(BaseSettings):
     LIUMD_BINARY_PATH: str = Field(env="LIUMD_BINARY_PATH", default="/usr/local/bin/liumd")
     # The liumd facts read's whole-call budget (seconds); the intent's `deadline_s` is this - 30.
     LIUMD_SHADOW_TIMEOUT_SECONDS: int = Field(env="LIUMD_SHADOW_TIMEOUT_SECONDS", default=330)
+    # LiumdSnapshotShadowCheck: a sampled, log-only comparison of `liumd collect host` with the
+    # cycle's specs. Off by default; it never changes a score, an event or a verdict.
+    LIUMD_SNAPSHOT_SHADOW_ENABLED: bool = Field(env="LIUMD_SNAPSHOT_SHADOW_ENABLED", default=False)
+    LIUMD_SNAPSHOT_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_SNAPSHOT_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    LIUMD_SNAPSHOT_TIMEOUT_SECONDS: int = Field(env="LIUMD_SNAPSHOT_TIMEOUT_SECONDS", default=90)
     # Each GPU step: off = SSH only; shadow = SSH decides, liumd runs beside it and only logs;
     # enforce = liumd decides and the SSH step is not run.
     VALIDATOR_LIUMD_MATMUL: Literal["off", "shadow", "enforce"] = Field(
