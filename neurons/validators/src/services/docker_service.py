@@ -6043,19 +6043,20 @@ class DockerService:
                         docker_internal_ports.remove(jupyter_port)
                     docker_internal_ports.insert(1, jupyter_port)
 
-                # SSH and Jupyter lead the list, so the cut keeps them
+                # Pre-strip every external_port that will be reused so the random.choice
+                # / min branch below cannot pick a port still owned by pod_mapping.
+                for port in docker_internal_ports:
+                    if port in pod_mapping:
+                        available_ports.pop(pod_mapping[port]["external_port"], None)
+
+                # after the pre-strip, so a cut port's own external port is still kept back; SSH and Jupyter lead
+                # the list, so the cut keeps them
                 if len(docker_internal_ports) > MAX_POD_PORT_MAPPINGS:
                     logger.warning(
                         f"Pod {pod_id} asked for {len(docker_internal_ports)} port mappings, "
                         f"keeping the first {MAX_POD_PORT_MAPPINGS}, executor={executor_id}"
                     )
                     docker_internal_ports = docker_internal_ports[:MAX_POD_PORT_MAPPINGS]
-
-                # Pre-strip every external_port that will be reused so the random.choice
-                # / min branch below cannot pick a port still owned by pod_mapping.
-                for port in docker_internal_ports:
-                    if port in pod_mapping:
-                        available_ports.pop(pod_mapping[port]["external_port"], None)
 
                 for port in docker_internal_ports:
                     if port in pod_mapping:

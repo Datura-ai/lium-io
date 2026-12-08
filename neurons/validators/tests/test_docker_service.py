@@ -13825,6 +13825,37 @@ async def test_generate_portMappings_treats_an_initial_port_count_below_one_as_u
     assert {mapping[0] for mapping in result} == {22, 30000, 30001, 30002, 30003}
 
 
+@pytest.mark.asyncio
+async def test_generate_portMappings_over_the_ceiling_keeps_a_cut_ports_own_external_port_back(
+    docker_service, test_executor_id, test_miner_hotkey
+):
+    # docker port 40299 falls past the cut; the external port it already owns must not go to another docker port
+    pod_mapping_raw = [PayloadPortMapping(internal_port=30005, external_port=30005, docker_port=40299)]
+
+    result, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), list(range(40000, 40300)),
+        available_ports_raw=_free_ports(256), pod_mapping_raw=pod_mapping_raw,
+    )
+
+    assert result
+    assert 30005 not in {mapping[2] for mapping in result}
+
+
+@pytest.mark.asyncio
+async def test_generate_portMappings_over_the_ceiling_still_skips_ports_a_port_check_holds(
+    docker_service, test_executor_id, test_miner_hotkey
+):
+    docker_service.redis_service.probe_held_ports = AsyncMock(return_value={30001})
+
+    result, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), list(range(40000, 40300)),
+        available_ports_raw=_free_ports(400), pod_mapping_raw=[],
+    )
+
+    assert len(result) == 256
+    assert 30001 not in {mapping[2] for mapping in result}
+
+
 @pytest.mark.real_egress_guard
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["create", "start"])
