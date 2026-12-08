@@ -202,6 +202,8 @@ class ContextState:
     # attempted once per cycle. Bans match against these too.
     kernel_gpu_uuids: list[str] | None = None
     kernel_gpu_uuids_read_attempted: bool = False
+    # the list above is None because the validator's own read failed (SSH, timeout), not the node's
+    kernel_gpu_read_failed: bool = False
     # mounts that are not procfs at or under /proc/driver/nvidia/gpus ("<mount point> <fstype>");
     # non-empty = the kernel list above was withheld because it was read through them
     kernel_gpu_foreign_mounts: list[str] = field(default_factory=list)
@@ -407,6 +409,8 @@ class Context(BaseModel):
     # False once HardwareIdentityCheck has a finding; non-fatal on a live rental, so the score
     # gate lives in calculate_scores.
     hardware_identity_passed: bool = True
+    # with hardware_identity_passed False: the cause is the unreadable kernel GPU list, not an identity finding
+    kernel_gpu_uuids_missing: bool = False
     # False only once BannedProviderCheck finds the kernel GPU view overlaid; the check is
     # non-fatal on a live rental, so the score gate lives in calculate_scores.
     kernel_gpu_view_passed: bool = True

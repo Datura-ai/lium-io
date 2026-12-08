@@ -145,7 +145,11 @@ def calculate_scores(
     if not ctx.hardware_identity_passed:
         actual_score = 0.0
         job_score = 0.0
-        warning_messages.append("Host hardware identity does not match the hardware")
+        warning_messages.append(
+            "Kernel GPU list could not be read (/proc/driver/nvidia/gpus)"
+            if ctx.kernel_gpu_uuids_missing
+            else "Host hardware identity does not match the hardware"
+        )
 
     # Kernel GPU view gate: BannedProviderCheck is non-fatal on a live rental, so only this
     # line zeroes the score there.
