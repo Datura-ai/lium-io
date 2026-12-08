@@ -2487,6 +2487,26 @@ async def test_a_copy_of_another_nodes_filler_is_named_as_a_copy_not_as_an_outsi
     assert "copy of Lium's idle job of another of your nodes" in remediation
 
 
+@pytest.mark.parametrize("status", ["STOPPED", "FAILED"])
+@pytest.mark.asyncio
+async def test_a_copy_of_an_ended_run_of_another_node_does_not_say_the_original_still_runs(context_factory, status):
+    services = build_services()
+    services.backend.get_filler_run_active.return_value = FillerRunActiveResponse(
+        active=False, executor_id="another-node", status=status
+    )
+    state = build_state(
+        gpu_details=[{"gpu_utilization": 100, "memory_utilization": 61}],
+        gpu_processes=[{"pid": 3217038, "container_name": COPIED_FILLER}],
+        rented_data=RentedExecutorsResponse(executors={}, all_filler_containers_by_executor={}),
+    )
+    ctx = context_factory(services=services, config=build_context_config(), state=state)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert "copy of Lium's idle job of another of your nodes" in result.event.remediation
+    assert "keeps running" not in result.event.remediation
+
+
 @pytest.mark.asyncio
 async def test_an_unknown_filler_name_keeps_the_outside_workload_advice(context_factory):
     state = build_state(
