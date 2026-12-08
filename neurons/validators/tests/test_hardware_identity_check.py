@@ -18,6 +18,7 @@ from neurons.validators.src.services.task.checks.hardware_identity import (
     HW_ID_BOOT_SEPARATOR,
     HW_ID_BOOT_VALUE_SEPARATOR,
     HW_ID_FS_SEPARATOR,
+    HW_ID_HOLD_KEY_PREFIX,
     HW_ID_KEY_PREFIX,
     HW_ID_VALUES_SEPARATOR,
     HardwareIdentityCheck,
@@ -180,6 +181,27 @@ async def _seen(context_factory, redis, dmi, boot, **boot_layout):
     return (await _run(ctx)).passed
 
 
+def _record_key(hotkey="miner-hotkey"):
+    """the node's record: per miner hotkey and executor uuid (make_context's default hotkey)"""
+    return f"{HW_ID_KEY_PREFIX}:{hotkey}:{default_executor().uuid}"
+
+
+@pytest.mark.asyncio
+async def test_a_second_hotkey_with_the_same_executor_uuid_changes_nothing_for_the_first(context_factory, redis):
+    assert await _seen(context_factory, redis, A, B1)
+    first = await redis.get(_record_key())
+
+    # another hotkey reports the same executor uuid with another identity, twice (a change, then a confirmation)
+    for _ in range(2):
+        other = _ctx(context_factory, stdout=_stdout(values=B, boot=B1), redis=redis)
+        assert (await _run(other.model_copy(update={"miner_hotkey": "other-hotkey"}))).passed is True
+    assert await redis.get(_record_key("other-hotkey"))
+
+    assert await redis.get(_record_key()) == first
+    assert await redis.get(f"{HW_ID_HOLD_KEY_PREFIX}:miner-hotkey:{default_executor().uuid}") is None
+    assert await _seen(context_factory, redis, A, B1)             # the first miner's node reads as before
+
+
 @pytest.fixture
 def redis():
     return build_services().redis
@@ -217,7 +239,7 @@ async def test_a_boot_id_seen_without_a_dmi_change_is_remembered(context_factory
 
 @pytest.mark.asyncio
 async def test_an_existing_records_boot_id_seeds_the_history(context_factory, redis):
-    key = f"{HW_ID_KEY_PREFIX}:{default_executor().uuid}"
+    key = _record_key()
     await redis.set(key, json.dumps({"gpus": ["GPU-a"], "dmi": A, "boot": B1}))
     assert await _seen(context_factory, redis, B, B1) is False
     assert json.loads(await redis.get(key))["boots"] == [B1]
@@ -225,7 +247,7 @@ async def test_an_existing_records_boot_id_seeds_the_history(context_factory, re
 
 @pytest.mark.asyncio
 async def test_a_record_without_boot_history_keeps_flagging_a_dmi_change(context_factory, redis):
-    key = f"{HW_ID_KEY_PREFIX}:{default_executor().uuid}"
+    key = _record_key()
     await redis.set(key, json.dumps({"gpus": ["GPU-a"], "dmi": A}))
     assert await _seen(context_factory, redis, B, B2) is False
     assert json.loads(await redis.get(key))["boots"] == [B2]
@@ -381,7 +403,7 @@ async def test_one_change_to_a_new_identity_is_flagged_once_and_holds_nothing(co
 
 @pytest.mark.asyncio
 async def test_a_record_without_identity_history_is_seeded_with_its_identity(context_factory, redis):
-    await redis.set(f"{HW_ID_KEY_PREFIX}:{default_executor().uuid}", json.dumps({"gpus": ["GPU-a"], "dmi": A}))
+    await redis.set(_record_key(), json.dumps({"gpus": ["GPU-a"], "dmi": A}))
     assert await _seen(context_factory, redis, B, B1) is False
     assert await _seen(context_factory, redis, A, B1) is False
     assert await _seen(context_factory, redis, A, B1) is False

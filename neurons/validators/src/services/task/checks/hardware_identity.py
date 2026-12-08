@@ -285,8 +285,9 @@ class HardwareIdentityCheck:
 
         previous = hold = None
         drifted = False
-        key = f"{HW_ID_KEY_PREFIX}:{ctx.executor.uuid}"
-        hold_key = f"{HW_ID_HOLD_KEY_PREFIX}:{ctx.executor.uuid}"
+        # per miner, like gpu_loss_hold: the executor uuid alone is the miner's own word
+        key = f"{HW_ID_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        hold_key = f"{HW_ID_HOLD_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         try:
             raw = await ctx.services.redis.get(key)
             previous = json.loads(raw) if raw else None
