@@ -3985,9 +3985,55 @@ async def _ssh_connect_kwargs(executor_info: ExecutorSSHInfo, pkey: Any, known_h
 
 
 @contextlib.asynccontextmanager
-async def _connect_own_ssh(executor_info: ExecutorSSHInfo, pkey: Any, known_hosts_policy: Any):
-    async with node_ssh_connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as own_ssh:
+async def _connect_own_ssh(executor_info: ExecutorSSHInfo, pkey: Any, known_hosts_policy: Any, **options):
+    async with node_ssh_connect(
+        **await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy), **options
+    ) as own_ssh:
         yield own_ssh
+
+
+class _CreateOwnSsh:
+    """A create's "own connection" (pod bridge guard, its renewals and release, an edit's undo), dialled once when the
+    create connects and lent to one user at a time (MaxSessions=1). The executor removes the validator's uploaded key
+    EXECUTOR_UPLOADED_KEY_TTL_S (900 s) after its upload, and an open connection outlives that while a new dial does
+    not: a create whose image step ran 17 min was refused its pod bridge's guard (8 Dec, 5e0e8399). Only when the
+    connection is gone (a user aborted it after a stall, or it never opened) does a user dial its own."""
+
+    def __init__(self, dial: Callable[..., Any]):
+        self._dial = dial
+        self._lock = asyncio.Lock()
+        self._ready: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._holder = asyncio.create_task(self._hold())
+
+    async def _hold(self) -> None:
+        try:
+            async with self._dial(
+                keepalive_interval=_CREATE_CONTAINER_SSH_KEEPALIVE_INTERVAL_SEC,
+                keepalive_count_max=_CREATE_CONTAINER_SSH_KEEPALIVE_COUNT_MAX,
+            ) as ssh:
+                self._ready.set_result(ssh)
+                await asyncio.Event().wait()  # until the create ends
+        except Exception as exc:  # noqa: BLE001 - its users dial their own, and that dial's error is theirs
+            logger.warning(_m("Create's own SSH connection not opened", extra={"error": repr(exc)[:300]}))
+        finally:
+            if not self._ready.done():
+                self._ready.set_result(None)
+
+    async def aclose(self) -> None:
+        if self._ready.done() and (ssh := self._ready.result()) is not None:
+            ssh.abort()  # its users are done: nothing waits on a close the host may never answer
+        self._holder.cancel()
+        await asyncio.gather(self._holder, return_exceptions=True)
+
+    @contextlib.asynccontextmanager
+    async def __call__(self):
+        async with self._lock:
+            ssh = await asyncio.shield(self._ready)
+            if ssh is not None and not ssh.is_closed():
+                yield ssh
+                return
+        async with self._dial() as own_ssh:
+            yield own_ssh
 
 
 async def _run_on_own_ssh_connection(
@@ -12134,8 +12180,10 @@ class DockerService:
                     on_ssh_connected=start_early_probes,
                     log_extra=default_extra,
                 )
-                # DAH-6737: the pod bridge's guard, renewals and release dial their own, with the same pinned key
-                connect_own_ssh = partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy)
+                # DAH-6737: the pod bridge's guard, renewals and release run on a connection of their own, with the
+                # same pinned key, opened now while the key is there (closed after the edit's undo, entered below)
+                connect_own_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
+                connections.push_async_callback(connect_own_ssh.aclose)
                 # DAH-2740: undoes a failed edit while this SSH session is still open
                 edit_swap = await connections.enter_async_context(
                     _EditSwap(
