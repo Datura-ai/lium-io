@@ -11806,12 +11806,17 @@ class DockerService:
             )
 
         user_port_count = CustomOptions.user_port_count(payload.custom_options, payload.enable_jupyter)
-        if user_port_count > MAX_POD_PORT_MAPPINGS:
+        # a reboot or edit sends the pod's own mappings and keeps them whole, however many it already holds
+        own_ports = {22, 8888} if payload.enable_jupyter else {22}
+        held_port_count = len({port.docker_port for port in payload.pod_mapping or []} - own_ports)
+        # a stopped-pod restart sends no pod_mapping; no template exceeds 202 ports (prod 8 Dec) and lium-platform caps new ones at 200
+        port_limit = max(MAX_POD_PORT_MAPPINGS, held_port_count)
+        if user_port_count > port_limit:
             # refused before any port is taken or command runs, so nothing is left to clean up
             current_step = "port_count"
             log_text = _m(
                 f"The pod asks for {user_port_count} ports besides SSH and Jupyter; a pod can have at most "
-                f"{MAX_POD_PORT_MAPPINGS}. Remove ports from the template and try again.",
+                f"{port_limit}. Remove ports from the template and try again.",
                 extra=get_extra_info(default_extra),
             )
             logger.error(log_text)
