@@ -142,10 +142,13 @@ def _storage_payload(kind, engine="restic", **extra):
     "kind,engine,extra,reported",
     [
         ("backup", "restic", {}, True),
-        ("backup", "tar_aws_cli", {}, False),
+        # the legacy job reports its own progress only once it runs, so a failed dispatch is reported here too
+        ("backup", "tar_aws_cli", {}, True),
         ("restore", "restic", {}, True),
+        ("restore", "tar_aws_cli", {}, True),
         # a reconnect re-dispatch may find the executor down while the first runner still works; never fail it
         ("restore", "restic", {"recovery": True}, False),
+        ("restore", "tar_aws_cli", {"recovery": True}, False),
     ],
 )
 @pytest.mark.asyncio

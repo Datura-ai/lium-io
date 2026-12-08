@@ -1794,17 +1794,27 @@ class MinerService:
             return await self._route_container(payload)
 
     async def _report_storage_dispatch_failure(self, payload: ContainerBaseRequest, result: object) -> None:
-        """A Restic backup/restore that fails before its runner starts (executor unreachable, old image)
-        reports nothing itself, so the backend waited 20 min and logged "stopped reporting progress".
-        Report the failure now. The backend ignores a second report on a log that is already terminal."""
-        if not isinstance(result, FailedContainerRequest) or getattr(payload, "backup_engine", None) != "restic":
+        """A backup/restore that fails before its runner or job starts (executor unreachable, old image, miner
+        lookup failed) reports nothing itself, whatever its engine, so the backend waited 20 min and logged
+        "stopped reporting progress". Report the failure now, on the same progress route the job itself uses.
+        The backend ignores a second report on a log that is already terminal."""
+        if not isinstance(result, FailedContainerRequest):
             return
         if isinstance(payload, BackupContainerRequest):
-            operation_id, spec = payload.backup_log_id, self._restic_backup_operation_spec(payload)
+            operation_id, resource = payload.backup_log_id, "backup"
         elif isinstance(payload, RestoreContainerRequest) and not payload.recovery:
-            operation_id, spec = payload.restore_log_id, self._restic_restore_operation_spec(payload)
+            operation_id, resource = payload.restore_log_id, "restore"
         else:
+            # a recovery restore or a cancel: the operation it is about may still be running, so it is never failed
             return
+        spec = {
+            "action": resource,
+            "reporter": {
+                "api_url": settings.COMPUTE_REST_API_URL_EXTERNAL,
+                "auth_token": payload.auth_token,
+                "resource": resource,
+            },
+        }
         await report_launch_failure(UUID(operation_id), spec, RuntimeError(result.msg))
 
     async def _route_container(self, payload: ContainerBaseRequest):
