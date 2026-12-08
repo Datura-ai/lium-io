@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, Field
 
 from core.config import get_total_burn_emission, settings, shared_client
+from core.nvidia_driver import compliant_driver_version
 from core.utils import _m, get_logger
 from incentive.config import BASE_GPU_MAP
 from incentive.eligibility import earns_spot_rental_incentive, is_missing_discord_after_cutoff
@@ -1814,7 +1815,7 @@ class RentalPriceIncentive(DefaultIncentive):
             collateral_deposited=params.collateral_deposited,
             sysbox_runtime=params.sysbox_runtime,
             # Price estimates assume a compliant driver (no requirement penalty).
-            nvidia_driver_version=settings.MIN_NVIDIA_DRIVER_VERSION,
+            nvidia_driver_version=compliant_driver_version(),
         )
 
         await self.score_added_result("estimate", fake_result)
