@@ -30,6 +30,9 @@ from typing import Any
 
 import asyncssh
 from services.executor_api_client import (
+    COLLECT_DOMAIN_DOCKER,
+    COLLECT_DOMAIN_GPU_HEALTH,
+    COLLECT_DOMAIN_HOST,
     COLLECT_SCHEMA,
     DETAIL_MAX_CHARS,
     MAX_ANSWER_BYTES,
@@ -97,8 +100,8 @@ class LiumdRefusal:
 
 
 @dataclass(frozen=True)
-class LiumdHostSnapshot:
-    """`liumd collect host` answered one typed host snapshot."""
+class LiumdCollectSnapshot:
+    """`liumd collect <domain>` answered one typed snapshot."""
 
     nonce: str
     executor_uuid: str
@@ -107,6 +110,11 @@ class LiumdHostSnapshot:
     snapshot: dict[str, Any]
     build_sha: str
     round_trip_ms: int
+
+
+# The domain names the answer is valid for; one dataclass, the caller knows which it asked for.
+LiumdHostSnapshot = LiumdCollectSnapshot
+LiumdDockerSnapshot = LiumdCollectSnapshot
 
 
 @dataclass(frozen=True)
@@ -287,23 +295,25 @@ class LiumdCollectClient(LiumdExecClient):
 
     async def collect_host(
         self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any]
-    ) -> LiumdHostSnapshot | LiumdRefusal:
-        doc = await self._collect_doc(ssh, intent, intent["domain"])
-        if isinstance(doc, LiumdRefusal):
-            return doc
-        return LiumdHostSnapshot(**self._snapshot_fields(doc))
+    ) -> LiumdCollectSnapshot | LiumdRefusal:
+        return await self._collect(ssh, intent, COLLECT_DOMAIN_HOST)
 
     async def collect_gpu_health(
         self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any]
     ) -> LiumdGpuHealthSnapshot | LiumdRefusal:
-        doc = await self._collect_doc(ssh, intent, intent["domain"])
-        if isinstance(doc, LiumdRefusal):
-            return doc
-        return LiumdGpuHealthSnapshot(**self._snapshot_fields(doc))
+        answer = await self._collect(ssh, intent, COLLECT_DOMAIN_GPU_HEALTH)
+        if isinstance(answer, LiumdRefusal):
+            return answer
+        return LiumdGpuHealthSnapshot(**vars(answer))
 
-    async def _collect_doc(
+    async def collect_docker(
+        self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any]
+    ) -> LiumdCollectSnapshot | LiumdRefusal:
+        return await self._collect(ssh, intent, COLLECT_DOMAIN_DOCKER)
+
+    async def _collect(
         self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any], domain: str
-    ) -> dict[str, Any] | LiumdRefusal:
+    ) -> LiumdCollectSnapshot | LiumdRefusal:
         signed = sign_intent(intent, self.keypair)
         started = time.perf_counter()
         try:
@@ -313,24 +323,15 @@ class LiumdCollectClient(LiumdExecClient):
         except TimeoutError:
             raise LiumdUnavailable("timeout", f"no exit status within {self.timeout_s}s")
         round_trip_ms = int((time.perf_counter() - started) * 1000)
-        return self._interpret_snapshot(finished, intent, round_trip_ms)
+        return self._interpret_collect(finished, intent, round_trip_ms, domain)
 
     @staticmethod
-    def _snapshot_fields(doc: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "nonce": str(doc.get("nonce")),
-            "executor_uuid": str(doc.get("executor_uuid")),
-            "collected_at": _int(doc.get("collected_at")),
-            "elapsed_ms": _int(doc.get("elapsed_ms")),
-            "snapshot": doc["snapshot"],
-            "build_sha": doc.get("build_sha") if isinstance(doc.get("build_sha"), str) else "",
-            "round_trip_ms": _int(doc.get("round_trip_ms")),
-        }
-
-    @staticmethod
-    def _interpret_snapshot(
-        finished: _Finished, intent: dict[str, Any], round_trip_ms: int
-    ) -> dict[str, Any] | LiumdRefusal:
+    def _interpret_collect(
+        finished: _Finished,
+        intent: dict[str, Any],
+        round_trip_ms: int,
+        domain: str = COLLECT_DOMAIN_HOST,
+    ) -> LiumdCollectSnapshot | LiumdRefusal:
         if finished.oversized:
             raise LiumdUnavailable("malformed", f"answer longer than {MAX_ANSWER_BYTES} bytes")
         if finished.stderr_flood:
@@ -353,12 +354,20 @@ class LiumdCollectClient(LiumdExecClient):
                 "executor_uuid"
             ):
                 raise LiumdUnavailable("malformed", "answer does not echo this intent")
-            if doc.get("domain") != intent.get("domain"):
+            if doc.get("domain") != domain:
                 raise LiumdUnavailable("malformed", "answer is for another collection domain")
             snapshot = doc.get("snapshot")
             if not isinstance(snapshot, dict):
                 raise LiumdUnavailable("malformed", "answer carries no snapshot object")
-            return {**doc, "round_trip_ms": round_trip_ms}
+            return LiumdCollectSnapshot(
+                nonce=str(doc.get("nonce")),
+                executor_uuid=str(doc.get("executor_uuid")),
+                collected_at=_int(doc.get("collected_at")),
+                elapsed_ms=_int(doc.get("elapsed_ms")),
+                snapshot=snapshot,
+                build_sha=doc.get("build_sha") if isinstance(doc.get("build_sha"), str) else "",
+                round_trip_ms=round_trip_ms,
+            )
         if status in REFUSAL_ERRORS_BY_EXIT:
             try:
                 doc = json.loads(finished.stdout)

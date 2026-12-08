@@ -400,8 +400,15 @@ class Settings(BaseSettings):
     LIUMD_GPU_HEALTH_TIMEOUT_SECONDS: int = Field(
         env="LIUMD_GPU_HEALTH_TIMEOUT_SECONDS", default=90
     )
-    # Host-fact checks read the typed snapshot instead of their own SSH read. Off by default;
-    # staging turns it on after the shadow proves parity.
+    # LiumdDockerShadowCheck: a sampled, log-only comparison of `liumd collect docker` with the
+    # cycle's docker facts. Off by default; it never changes a score, an event or a verdict.
+    LIUMD_DOCKER_SHADOW_ENABLED: bool = Field(env="LIUMD_DOCKER_SHADOW_ENABLED", default=False)
+    LIUMD_DOCKER_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_DOCKER_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    LIUMD_DOCKER_SHADOW_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_DOCKER_SHADOW_TIMEOUT_SECONDS", default=90
+    )
     VALIDATOR_LIUMD_HOST_FACTS: bool = Field(env="VALIDATOR_LIUMD_HOST_FACTS", default=False)
     # Each GPU step: off = SSH only; shadow = SSH decides, liumd runs beside it and only logs;
     # enforce = liumd decides and the SSH step is not run.

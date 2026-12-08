@@ -63,6 +63,7 @@ from .checks import (
     HostPidMaxCheck,
     IdleDiskWriteCheck,
     InspectorRentedCheck,
+    LiumdDockerShadowCheck,
     LiumdGpuHealthShadowCheck,
     LiumdSnapshotShadowCheck,
     LiumdVerifyCheck,
@@ -139,6 +140,13 @@ def _gpu_health_shadow_checks() -> list[Check]:
     if not settings.LIUMD_GPU_HEALTH_SHADOW_ENABLED:
         return []
     return [LiumdGpuHealthShadowCheck()]
+
+
+def _docker_shadow_checks() -> list[Check]:
+    """The docker collection-parity shadow, only when its flag is on; log-only."""
+    if not settings.LIUMD_DOCKER_SHADOW_ENABLED:
+        return []
+    return [LiumdDockerShadowCheck()]
 
 
 def _liumd_checks(mode: str) -> list[Check]:
@@ -498,6 +506,10 @@ class PipelineFactory:
                 SysboxRequiredCheck(),
                 PidHostRequiredCheck(),
                 DockerCpuCheck(),
+                # The docker collection-parity sample reads the facts the checks above settled, right
+                # after the docker CPU read and before the rented halt, so a rented node is compared
+                # too. Log-only.
+                *_docker_shadow_checks(),
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
@@ -692,6 +704,8 @@ class PipelineFactory:
                 SysboxRequiredCheck(),
                 PidHostRequiredCheck(),
                 DockerCpuCheck(),
+                # same place as in build_checks(): before the rented halt
+                *_docker_shadow_checks(),
                 RentalVerificationCheck(),
                 # A renter's create since the cycle started halts the run before each GPU workload.
                 RentedMidCycleCheck(),

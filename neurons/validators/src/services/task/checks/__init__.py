@@ -30,6 +30,7 @@ from .hardware_identity import HardwareIdentityCheck
 from .host_pid_max import HostPidMaxCheck
 from .idle_disk_write import IdleDiskWriteCheck
 from .inspector import InspectorRentedCheck
+from .liumd_docker_shadow import LiumdDockerShadowCheck
 from .liumd_gpu_health_shadow import LiumdGpuHealthShadowCheck
 from .liumd_snapshot_shadow import LiumdSnapshotShadowCheck
 from .liumd_verify import LiumdVerifyCheck
@@ -111,6 +112,7 @@ __all__ = [
     "RentedPodResourcesCheck",
     "RentedThroughputCheck",
     "SshdAuthLogCheck",
+    "LiumdDockerShadowCheck",
     "LiumdGpuHealthShadowCheck",
     "LiumdSnapshotShadowCheck",
     "LiumdVerifyCheck",

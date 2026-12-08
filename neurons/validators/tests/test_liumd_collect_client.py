@@ -9,6 +9,7 @@ import pytest
 from services.executor_api_client import COLLECT_SCHEMA, LiumdUnavailable, build_collect_intent
 from services.liumd_exec_client import (
     LiumdCollectClient,
+    LiumdCollectSnapshot,
     LiumdGpuHealthSnapshot,
     LiumdHostSnapshot,
     LiumdRefusal,
@@ -123,6 +124,32 @@ async def test_a_missing_or_non_object_snapshot_is_malformed(keypair, collect_in
         await _collect(keypair, collect_intent, conn)
     assert exc.value.reason == "malformed"
 
+
+@pytest.mark.asyncio
+async def test_collect_docker_runs_the_docker_domain_on_the_same_channel(keypair):
+    intent = build_collect_intent(
+        executor_uuid="exec-1", miner_hotkey="5Miner", domain="docker", deadline_s=60
+    )
+    process = FakeProcess(_snapshot(intent, domain="docker"), 0)
+    conn = FakeConnection(process)
+    answer = await LiumdCollectClient(keypair, timeout_s=5).collect_docker(conn, intent)
+    assert isinstance(answer, LiumdCollectSnapshot)
+    assert "collect docker" in conn.calls[0][0]
+    sent = json.loads(process.stdin.data)
+    assert sent["domain"] == "docker"
+
+
+@pytest.mark.asyncio
+async def test_an_answer_for_another_domain_is_refused_as_malformed(keypair):
+    intent = build_collect_intent(
+        executor_uuid="exec-1", miner_hotkey="5Miner", domain="docker", deadline_s=60
+    )
+    conn = FakeConnection(FakeProcess(_snapshot(intent, domain="host"), 0))
+    with pytest.raises(LiumdUnavailable) as exc:
+        await LiumdCollectClient(keypair, timeout_s=5).collect_docker(conn, intent)
+    assert exc.value.reason == "malformed"
+
+
 @pytest.mark.asyncio
 async def test_gpu_health_uses_its_own_command_and_domain(keypair):
     intent = build_collect_intent(
@@ -142,7 +169,7 @@ async def test_gpu_health_uses_its_own_command_and_domain(keypair):
 
 
 @pytest.mark.asyncio
-async def test_an_answer_for_another_domain_is_refused_as_malformed(keypair):
+async def test_an_answer_for_another_domain_is_refused_for_gpu_health(keypair):
     intent = build_collect_intent(
         executor_uuid="exec-1", miner_hotkey="5Miner", domain="gpu_health", deadline_s=60
     )

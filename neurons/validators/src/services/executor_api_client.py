@@ -39,6 +39,7 @@ CAPABILITY = LOCAL_VERIFY_CAPABILITY
 COLLECT_SCHEMA = "lium.collect/1"
 COLLECT_DOMAIN_HOST = "host"
 COLLECT_DOMAIN_GPU_HEALTH = "gpu_health"
+COLLECT_DOMAIN_DOCKER = "docker"
 # The executor refuses an intent whose issued_at is more than its window (120 s default) from its
 # clock and whose expiry is further than about two windows out; stay inside both.
 INTENT_TTL_SECONDS = 120
@@ -77,6 +78,8 @@ MAX_ANSWER_BYTES = 2 * 1024 * 1024
 MAX_CAPABILITIES = 32
 MAX_CAPABILITY_CHARS = 64
 DETAIL_MAX_CHARS = 300
+
+
 async def _read_bounded(response, limit: int) -> bytes:
     """The body up to `limit` bytes; one byte more marks it oversized (the caller checks the
     length). `StreamReader.read(n)` may return short, so this collects until the cap or EOF."""
@@ -300,11 +303,15 @@ class ExecutorApiClient:
         }
         # the executor runs one apply at a time: at worst the one in progress, then this one, each bounded by the
         # helper's own timeout
-        timeout = aiohttp.ClientTimeout(total=2 * HELPER_TIMEOUT_SECONDS, connect=self.connect_timeout_s)
+        timeout = aiohttp.ClientTimeout(
+            total=2 * HELPER_TIMEOUT_SECONDS, connect=self.connect_timeout_s
+        )
         try:
             async with self._session_factory(timeout=timeout) as session:
                 async with session.post(
-                    f"{self.base_url(executor_info)}{RENTAL_EGRESS_APPLY_PATH}", json=body, allow_redirects=False
+                    f"{self.base_url(executor_info)}{RENTAL_EGRESS_APPLY_PATH}",
+                    json=body,
+                    allow_redirects=False,
                 ) as response:
                     if response.status != 200:
                         return False
