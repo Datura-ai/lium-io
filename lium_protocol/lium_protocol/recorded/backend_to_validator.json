@@ -419,7 +419,8 @@
           "GPU-1a2b3c4d-0000-4000-8000-000000000000"
         ],
         "request_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
-        "answer_until_receipt": true
+        "answer_until_receipt": true,
+        "command_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7"
       }
     },
     {
@@ -458,6 +459,15 @@
       "message": {
         "message_type": "RecheckExecutorRequest",
         "executor_id": "3f6c2a4e-8b1d-4c7a-9e2f-5d0b6a1c7e84"
+      }
+    },
+    {
+      "expect": "AwaitedGpuResets",
+      "message": {
+        "message_type": "AwaitedGpuResets",
+        "reset_command_ids": [
+          "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+        ]
       }
     }
   ]

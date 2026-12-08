@@ -204,6 +204,27 @@
       "title": "AuthenticationPayload",
       "type": "object"
     },
+    "AwaitedGpuResets": {
+      "description": "Sent once on every connect, before any resend: the `command_id`s of the resets sent with `answer_until_receipt`\nthat the backend still awaits from this validator. The validator drops every other answer it keeps until a receipt\n(a reset still running is left to finish), so an answer for a pod now served elsewhere does not stay forever. An\nanswer the backend no longer awaits is never resent, so dropping it never runs a reset twice. A backend that\nsends no list changes nothing; an older validator ignores the message.",
+      "properties": {
+        "message_type": {
+          "$ref": "#/$defs/BackendMessageType",
+          "default": "AwaitedGpuResets"
+        },
+        "reset_command_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Reset Command Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "reset_command_ids"
+      ],
+      "title": "AwaitedGpuResets",
+      "type": "object"
+    },
     "BackendMessageType": {
       "enum": [
         "ContainerCreateRequest",
@@ -226,7 +247,8 @@
         "LockPodGpuClocksRequest",
         "RecheckExecutorRequest",
         "ContainerDeleteOnNodeLeftRequest",
-        "GpuResetResultReceipt"
+        "GpuResetResultReceipt",
+        "AwaitedGpuResets"
       ],
       "title": "BackendMessageType",
       "type": "string"
@@ -6940,6 +6962,9 @@
     },
     "AddSshPublicKey": {
       "$ref": "#/$defs/AddSshPublicKeyRequest"
+    },
+    "AwaitedGpuResets": {
+      "$ref": "#/$defs/AwaitedGpuResets"
     },
     "BackupContainerRequest": {
       "$ref": "#/$defs/BackupContainerRequest"

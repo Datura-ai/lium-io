@@ -8,13 +8,14 @@ import pytest
 from clients.compute_client import ComputeClient, OutgoingMessages
 from core.config import settings
 from payload_models.payloads import (
+    AwaitedGpuResets,
     ContainerDeleteOnNodeLeftRequest,
     ContainerDeleteRequest,
     GpuResetResultReceipt,
     PodGpuResetResult,
     ResetPodGpuRequest,
 )
-from services.redis_service import BACKEND_COMMAND_PREFIX, RedisService
+from services.redis_service import BACKEND_COMMAND_PREFIX, BackendCommand, RedisService
 from test_compute_client_command_dedup import FakeRedis
 
 POD = dict(miner_hotkey="miner", executor_id="executor", pod_id="pod")
@@ -145,3 +146,129 @@ async def test_a_backend_without_receipts_keeps_the_answer_900_seconds_as_before
 
     assert client.miner_service.handle_container.await_count == 2
     assert await redis.smembers("kept_reset_answers:pod") == set()
+
+
+@pytest.mark.asyncio
+async def test_a_reset_whose_answer_cannot_be_kept_is_never_run(client):
+    service = client.miner_service.redis_service
+    service.index_kept_reset_answer = AsyncMock(side_effect=ConnectionError("redis down"))
+
+    await client.miner_driver(reset())
+
+    client.miner_service.handle_container.assert_not_awaited()
+    assert client.message_queue == [client.miner_service._handle_container_error.return_value]
+    assert await kept_answer(client) is None  # the claim is released: a resend may start it
+
+
+@pytest.mark.asyncio
+async def test_the_answer_is_stored_before_it_is_published(client):
+    service = client.miner_service.redis_service
+    store = service.update_backend_command
+    published_when_stored = []
+
+    async def update_backend_command(command_id, claim, value, ttl):
+        if value and BackendCommand.model_validate_json(value).state == "finished":
+            published_when_stored.append(list(client.message_queue))
+        await store(command_id, claim, value, ttl)
+
+    service.update_backend_command = update_backend_command
+
+    await client.miner_driver(reset())
+
+    assert published_when_stored == [[]]
+    assert client.message_queue == [client.miner_service.handle_container.return_value]
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_never_removes_a_running_claim(client):
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def handle_container(job):
+        started.set()
+        await finish.wait()
+        return PodGpuResetResult(**POD, request_id="reset", ok=True)
+
+    client.miner_service.handle_container.side_effect = handle_container
+    task = asyncio.create_task(client.miner_driver(reset()))
+    await asyncio.wait_for(started.wait(), 1)
+    await client.miner_driver(GpuResetResultReceipt(**POD, reset_command_id="reset"))
+    resend = asyncio.create_task(client.miner_driver(reset()))
+    await asyncio.sleep(0.01)
+    finish.set()
+    await asyncio.gather(task, resend)
+
+    assert client.miner_service.handle_container.await_count == 1
+
+
+def test_a_receipt_enabled_reset_requires_its_command_id():
+    with pytest.raises(ValueError, match="requires a command_id"):
+        ResetPodGpuRequest(
+            **POD, container_name="container", gpu_uuids=["GPU-1"], request_id="reset", answer_until_receipt=True
+        )
+
+
+def awaited(*ids):
+    return AwaitedGpuResets(message_type="AwaitedGpuResets", reset_command_ids=list(ids)).model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_a_node_moved_while_the_validator_was_offline_loses_its_answer_on_the_reconnect_list(client):
+    await client.miner_driver(reset())
+
+    await client.handle_message(awaited())
+
+    assert await kept_answer(client) is None
+    assert await client.miner_service.redis_service.redis.smembers("kept_reset_answers:pod") == set()
+
+
+@pytest.mark.asyncio
+async def test_a_listed_reset_survives_the_reconnect_and_still_replays(client):
+    await client.miner_driver(reset())
+
+    await client.handle_message(awaited("reset"))
+    await client.miner_driver(reset())
+
+    assert client.miner_service.handle_container.await_count == 1
+    response = client.miner_service.handle_container.return_value
+    assert client.message_queue == [response, response]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_list_drops_only_answers_kept_for_a_receipt(client):
+    redis = client.miner_service.redis_service.redis
+    await client.miner_driver(reset())
+    plain = reset(answer_until_receipt=False).model_copy(update={"command_id": "plain"})
+    await client.miner_driver(plain)
+
+    await client.handle_message(awaited())
+
+    assert await kept_answer(client) is None
+    assert await redis.get(BACKEND_COMMAND_PREFIX + "plain") is not None
+
+
+@pytest.mark.asyncio
+async def test_a_reset_still_running_keeps_its_claim_through_the_list(client):
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def handle_container(job):
+        started.set()
+        await finish.wait()
+        return PodGpuResetResult(**POD, request_id="reset", ok=True)
+
+    client.miner_service.handle_container.side_effect = handle_container
+    task = asyncio.create_task(client.miner_driver(reset()))
+    await asyncio.wait_for(started.wait(), 1)
+    await client.handle_message(awaited())
+    await client.miner_driver(reset())  # a resend while it runs: ignored, never a second run
+    finish.set()
+    await task
+
+    assert client.miner_service.handle_container.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_backend_that_sends_no_list_leaves_the_kept_answer(client):
+    await client.miner_driver(reset())
+    client.miner_service.redis_service.redis.now += 10 * 900
+
+    assert await kept_answer(client) is not None

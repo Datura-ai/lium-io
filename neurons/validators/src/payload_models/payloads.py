@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from datura.requests.base import BaseRequest
 from datura.requests.miner_requests import PodLog
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_serializer
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_serializer, model_validator
 
 # absolute, no `.`/`..` segment, no shell metacharacter; `/lium-cipher` (the encrypted volume's ciphertext mount) and
 # `/mnt` (where an attached Volume mounts) are reserved
@@ -260,6 +260,13 @@ class RecheckExecutorRequest(BaseModel):
     executor_id: str
 
 
+class AwaitedGpuResets(BaseModel):
+    """On every connect, before any resend: the resets kept until a receipt that the backend still awaits."""
+
+    message_type: Literal["AwaitedGpuResets"]
+    reset_command_ids: list[str]
+
+
 class WorkloadKind(enum.Enum):
     CUSTOMER_RENTAL = "CUSTOMER_RENTAL"
     FILLER = "FILLER"
@@ -510,6 +517,13 @@ class ResetPodGpuRequest(ContainerBaseRequest):
     # the backend acknowledges the result with GpuResetResultReceipt: the finished answer is kept until then (or the
     # pod's delete), so a resend after any outage replays it and never resets twice. False: kept 900 s, as before
     answer_until_receipt: bool = False
+
+    @model_validator(mode="after")
+    def _kept_answer_needs_its_command_id(self) -> "ResetPodGpuRequest":
+        # the answer is kept under the command_id: without one, a resend would run the reset again
+        if self.answer_until_receipt and not self.command_id:
+            raise ValueError("answer_until_receipt requires a command_id")
+        return self
 
 
 class GpuResetResultReceipt(ContainerBaseRequest):

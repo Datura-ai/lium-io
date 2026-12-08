@@ -1424,8 +1424,17 @@ class RedisService:
 
     async def drop_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
         """A receipt: the backend has the result, a resend would only replay it."""
-        await self.redis.delete(f"{BACKEND_COMMAND_PREFIX}{command_id}")
-        await self.redis.srem(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+        await self._drop_finished_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+
+    async def _drop_finished_reset_answer(self, index_key: str, command_id: str) -> None:
+        """Only a finished answer goes, compared and deleted in one step: a reset still running keeps its claim, so a
+        resend of it can never start a second run."""
+        value = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        if value is not None:
+            if BackendCommand.model_validate_json(value).state == "running":
+                return
+            await self.update_backend_command(command_id, value, "", 0)
+        await self.redis.srem(index_key, command_id)
 
     async def drop_kept_reset_answers_of_pod(self, pod_id: str) -> None:
         """The pod's delete: no reset of it is resent any more."""
@@ -1435,6 +1444,15 @@ class RedisService:
                 command_id = command_id.decode()
             await self.redis.delete(f"{BACKEND_COMMAND_PREFIX}{command_id}")
         await self.redis.delete(key)
+
+    async def keep_only_awaited_reset_answers(self, awaited: frozenset[str]) -> None:
+        """The backend's list on connect: an answer it no longer awaits is never resent, so it goes."""
+        async for key in self.redis.scan_iter(match=f"{KEPT_RESET_ANSWERS_PREFIX}*", count=100):
+            for command_id in await self.redis.smembers(key):
+                if isinstance(command_id, bytes):
+                    command_id = command_id.decode()
+                if command_id not in awaited:
+                    await self._drop_finished_reset_answer(key, command_id)
 
     async def clear_running_backend_commands(self) -> None:
         async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):
