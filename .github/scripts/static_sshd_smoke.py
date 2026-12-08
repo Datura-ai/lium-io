@@ -1,4 +1,4 @@
-"""DAH-7425 smoke test of the static sshd, the way the validator installs it, in an image without sshd.
+"""Smoke test of the static sshd, the way the validator installs it, in an image without sshd.
 
 Usage: static_sshd_smoke.py ASSETS_DIR ARCH IMAGE  (ASSETS_DIR/ARCH holds a build and its SHA256SUMS)
 

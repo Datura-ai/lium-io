@@ -4091,7 +4091,7 @@ def _jupyter_root_sed(root: str) -> str:
     return shlex.quote(f"s#--ServerApp.root_dir=/root #--ServerApp.root_dir={root} #")
 
 
-# DAH-7425: the pod gets the validator's own run_jupyter.sh (the image copy, build context executor_setup, then the
+# the pod gets the validator's own run_jupyter.sh (the image copy, build context executor_setup, then the
 # repo's), never the node's: an older executor's script runs apt without the lock the pod's SSH bootstrap holds
 # while it installs its tools in the background, so the two collide on dpkg's lock
 _RUN_JUPYTER_PATHS = (
@@ -8421,7 +8421,7 @@ class DockerService:
     async def _copy_static_sshd(
         self, docker_client: RentalDockerSdkClient, *, container_name: str, log_extra: dict
     ) -> str | None:
-        """DAH-7425: copy the pinned static sshd into an image that has none, so no package mirror is needed at rent.
+        """Copy the pinned static sshd into an image that has none, so no package mirror is needed at rent.
         Returns the in-container dir for the bootstrap's --static-dir; None leaves the image's own sshd (or, with no
         committed build for its arch, the package install). A failed copy step raises static_sshd.CopyFailed: the
         files left may be an older build or a mix of two, so the bootstrap must not start them, nor fall back to the

@@ -44,7 +44,7 @@ def test_bootstrap_installs_only_missing_python_support(tmp_path: Path, manager:
 @pytest.mark.skipif(shutil.which("flock") is None, reason="needs util-linux flock")
 @pytest.mark.parametrize("held", [False, True])
 def test_the_apt_install_waits_for_the_pods_ssh_bootstrap_install(tmp_path: Path, held: bool) -> None:
-    # Arrange: the SSH bootstrap's background apt install holds the shared lock (DAH-7425)
+    # Arrange: the SSH bootstrap's background apt install holds the shared lock
     for name, body in {"apt": "exit 0", "python3": "exit 0", "apt-get": 'echo "$1" >> "$LOG"'}.items():
         (tmp_path / name).write_text("#!/bin/sh\n" + body + "\n")
         (tmp_path / name).chmod(0o755)

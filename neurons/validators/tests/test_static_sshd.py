@@ -1,4 +1,4 @@
-"""DAH-7425: the pinned static sshd. The committed build is checked against its SHA256SUMS, an image without sshd
+"""The pinned static sshd. The committed build is checked against its SHA256SUMS, an image without sshd
 gets it at create (no package mirror), and a CRITICAL pin is pushed into running pods already on an older one."""
 
 from __future__ import annotations

@@ -3530,7 +3530,7 @@ class SshdAuthLogMessages:
 
 
 class StaticSshdPushMessages:
-    """DAH-7425: a pin marked CRITICAL (a critical OpenSSH/OpenSSL CVE) is pushed into running rented pods that run
+    """A pin marked CRITICAL (a critical OpenSSH/OpenSSL CVE) is pushed into running rented pods that run
     an older pinned static sshd. Never scored: the validator's own update, not the node's fault."""
 
     SKIPPED = MessageTemplate(

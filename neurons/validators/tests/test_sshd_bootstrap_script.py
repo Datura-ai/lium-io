@@ -739,7 +739,7 @@ def test_a_failed_step_never_ends_the_watchdog(harness):
     assert harness.sshd_start_attempts() == ["failed"] * 3
 
 
-# DAH-7425: the pinned static OpenSSH the validator copied in. The shims record their arguments.
+# the pinned static OpenSSH the validator copied in. The shims record their arguments.
 STATIC_SSHD = """#!/bin/sh
 touch "$SHIM_STATE/sshd_running"
 printf '%s\\n' "$*" >> "$SHIM_STATE/static_sshd_started"

@@ -30,7 +30,7 @@ SSH_DIR="${LIUM_SSH_DIR:-/root/.ssh}"
 SSHD_CONFIG="${LIUM_SSHD_CONFIG:-/etc/ssh/sshd_config}"
 PASSWD_FILE="${LIUM_PASSWD_FILE:-/etc/passwd}"
 PRIVSEP_DIR="${LIUM_PRIVSEP_DIR:-/var/empty}"
-# DAH-7425: --static-dir DIR names the pinned static OpenSSH the validator copied into the container. With it, an
+# --static-dir DIR names the pinned static OpenSSH the validator copied into the container. With it, an
 # image without sshd gets that build and no package manager runs; without it, the image's package manager installs sshd.
 STATIC_DIR=""
 
@@ -152,7 +152,7 @@ get_sshd_binary() {
 
 APT_ETC="${LIUM_APT_ETC:-/etc/apt}"
 APT_PACKAGES="openssh-server ncurses-term xauth python3 wget ca-certificates"
-# DAH-7425: the tools the package-installed sshd used to bring along, which the pinned build does not
+# the tools the package-installed sshd used to bring along, which the pinned build does not
 EXTRA_APT_PACKAGES="python3 wget ca-certificates openssh-client"
 EXTRAS_LOG="${LIUM_EXTRAS_LOG:-/tmp/lium-extras.log}"
 EXTRAS_DONE="$RUN_DIR/lium-extras.done"
@@ -244,7 +244,7 @@ apt_lists_usable() {
     log "Some package lists failed to download; installing from the rest"
 }
 
-# One apt user at a time in the pod: run_jupyter.sh takes this lock too (DAH-7425), so neither fails on the
+# One apt user at a time in the pod: run_jupyter.sh takes this lock too, so neither fails on the
 # other's dpkg lock nor installs from package lists the other's `update` just narrowed to main.
 # shortcut: an image without flock (util-linux) runs unlocked as before; add a mkdir lock if one turns up
 apt_install() {
@@ -305,7 +305,7 @@ install_sshd() {
 
 # every file of static_sshd.FILES: sshd execs sshd-session and sshd-auth per login, the config names sftp-server.
 # Each must match the stamp the validator writes last, so an older build or a mix of two left by a failed copy
-# never starts (DAH-7425).
+# never starts.
 static_sshd_ready() {
     [ -n "$STATIC_DIR" ] || return 1
     for f in sshd sshd-session sshd-auth sftp-server ssh-keygen; do
@@ -316,7 +316,7 @@ static_sshd_ready() {
 }
 
 # The image has no sshd and the validator gave the pinned build: no package manager runs, whatever the image's
-# mirrors are doing (DAH-7425)
+# mirrors are doing
 uses_static_sshd() {
     ! get_sshd_binary >/dev/null 2>&1 && static_sshd_ready
 }
@@ -572,7 +572,7 @@ watchdog_loop() {
             release_lock
         fi
         # the optional tools are part of the pod's invariant too: a mirror that was down at the bootstrap
-        # leaves them missing only until it serves again (DAH-7425)
+        # leaves them missing only until it serves again
         if [ $((passes % EXTRAS_EVERY_PASSES)) -eq 0 ] && uses_static_sshd; then
             spawn_extras_install
         fi
@@ -755,7 +755,7 @@ spawn_watchdog
 verify_sshd
 
 # 5. The pinned sshd is up: python3, wget, CA certs and the ssh client come from the image's mirrors in the
-#    background (DAH-7425); they never delay or fail the bootstrap. Readiness means SSH, not these tools: waiting
+#    background; they never delay or fail the bootstrap. Readiness means SSH, not these tools: waiting
 #    for them would put the mirrors back on the rent path (static_sshd/README.md, "Readiness means SSH").
 if uses_static_sshd; then
     spawn_extras_install

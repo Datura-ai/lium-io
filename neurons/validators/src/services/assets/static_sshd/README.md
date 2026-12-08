@@ -1,4 +1,4 @@
-# Pinned static sshd for rented pods (DAH-7425)
+# Pinned static sshd for rented pods
 
 A rented pod whose image has no sshd used to get one from `apt-get install openssh-server`, from the image's own
 package mirrors, at rent time. When those mirrors were down, the pod came up with no SSH. With `STATIC_SSHD_ENABLED`
@@ -40,7 +40,7 @@ which is what this build removes. An image that needs `python3` from its first s
 
 ## CVE updates
 
-One named owner and one named cover, recorded on the DAH-7425 ticket, watch OpenSSH and OpenSSL security releases.
+One named owner and one named cover, recorded on the internal ticket, watch OpenSSH and OpenSSL security releases.
 
 - Critical OpenSSH or OpenSSL CVE (remote code execution or authentication bypass reachable before login, or as the
   security reviewer rates it): a merged fix within 72 hours of the upstream release.

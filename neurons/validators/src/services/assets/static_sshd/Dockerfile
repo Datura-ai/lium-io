@@ -1,4 +1,4 @@
-# DAH-7425: static OpenSSH (musl, OpenSSL linked in) for rented pods whose image has no sshd. Every input is pinned in
+# static OpenSSH (musl, OpenSSL linked in) for rented pods whose image has no sshd. Every input is pinned in
 # versions.env; build.sh passes them. Built twice in CI: both builds and the committed copies must match byte for byte.
 ARG ALPINE_IMAGE
 FROM ${ALPINE_IMAGE} AS build

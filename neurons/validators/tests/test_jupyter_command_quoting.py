@@ -187,7 +187,7 @@ async def test_the_volume_script_copy_points_jupyter_at_the_template_path():
     ("local_volume", "encrypted"), [(None, False), ("vol", False), ("vol", True)], ids=["root", "volume", "encrypted"]
 )
 async def test_the_pod_gets_the_validators_apt_locked_script_not_the_nodes(local_volume, encrypted):
-    # DAH-7425: an older executor's /root/app/run_jupyter.sh runs apt without the lock the pod's SSH bootstrap holds
+    # an older executor's /root/app/run_jupyter.sh runs apt without the lock the pod's SSH bootstrap holds
     # while it installs in the background, so the script the pod runs must be the one this validator ships
     service = _RecordingDockerService()
 

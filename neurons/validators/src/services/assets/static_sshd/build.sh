@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the pinned static OpenSSH for this machine's architecture into DIR (DAH-7425). CI runs it twice per
+# Build the pinned static OpenSSH for this machine's architecture into DIR. CI runs it twice per
 # architecture and compares the outputs with each other and with the committed copy in ./<arch>/.
 # Usage: build.sh DIR
 set -eu

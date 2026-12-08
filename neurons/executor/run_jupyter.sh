@@ -74,7 +74,7 @@ apt_install_packages() {
     apt-get install -y python3 python3-dev python3-pip python3-venv build-essential bash
 }
 
-# The pod's SSH bootstrap installs tools with apt in the background, under the same lock (DAH-7425): without
+# The pod's SSH bootstrap installs tools with apt in the background, under the same lock: without
 # it, either install fails on the other's dpkg lock, or ours installs from lists the other just narrowed to main.
 # A bounded wait that ends in "Error:" on stderr, so the validator reports the failure instead of a dead Jupyter.
 # shortcut: an image without flock (util-linux) runs unlocked as before; add a mkdir lock if one turns up

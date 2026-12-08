@@ -9683,7 +9683,7 @@ async def test_run_jupyter_with_encrypted_volume_installs_into_plaintext_mount(
     install_command = install[0].kwargs["command"]
     assert install_command.startswith("sed ") and "| /usr/bin/docker exec" in install_command
     assert "docker exec -i -u 0 pod_test" in install_command
-    # DAH-7425: the validator feeds its own script; the node's copy is never read
+    # the validator feeds its own script; the node's copy is never read
     assert "/root/app/run_jupyter.sh" not in install_command and install[0].kwargs["stdin_data"]
     assert any(
         "/root/run_jupyter.sh --password=$JUPYTER_PASSWORD" in command

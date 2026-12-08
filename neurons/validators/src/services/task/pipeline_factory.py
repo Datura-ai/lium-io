@@ -449,7 +449,7 @@ class PipelineFactory:
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
-                # DAH-7425: a critical pinned sshd into running pods; it writes into them, so never in the dry run
+                # a critical pinned sshd into running pods; it writes into them, so never in the dry run
                 StaticSshdPushCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
@@ -609,7 +609,7 @@ class PipelineFactory:
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
-                # DAH-7425: a critical pinned sshd into running pods; it writes into them, so never in the dry run
+                # a critical pinned sshd into running pods; it writes into them, so never in the dry run
                 StaticSshdPushCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),

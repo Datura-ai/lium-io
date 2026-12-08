@@ -1,4 +1,4 @@
-"""DAH-7425: the pinned static OpenSSH a rented pod gets when its image has no sshd.
+"""The pinned static OpenSSH a rented pod gets when its image has no sshd.
 
 The binaries are built by .github/workflows/static-sshd.yml from assets/static_sshd/versions.env and committed per
 architecture with their SHA256SUMS. A pod that runs them carries that SHA256SUMS as its stamp, so the validator can

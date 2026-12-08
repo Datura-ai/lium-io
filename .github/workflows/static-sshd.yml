@@ -1,6 +1,6 @@
 name: static-sshd
 
-# DAH-7425: the static OpenSSH the validator copies into rented pods whose image has no sshd
+# the static OpenSSH the validator copies into rented pods whose image has no sshd
 # (neurons/validators/src/services/assets/static_sshd). Per architecture: the OpenSSH tarball's signature is checked
 # against the pinned release key, the build runs twice and both outputs must match byte for byte, and they must match
 # the committed copy. The build is uploaded as an artifact (what a pin change commits) and smoke-tested in images
