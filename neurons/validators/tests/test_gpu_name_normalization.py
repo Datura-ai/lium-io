@@ -57,3 +57,21 @@ def test_the_preflight_and_reference_lookup_accept_a_p100_board_name():
     from services.gpu_spec_table import reference_gpu_model
 
     assert reference_gpu_model("Tesla P100-PCIE-16GB", 16384) == "NVIDIA Tesla P100"
+
+
+def test_a_memory_size_inside_the_name_is_its_models_size_variant():
+    assert normalize_gpu_model("NVIDIA RTX PRO 5000 72GB Blackwell") == "NVIDIA RTX PRO 5000 Blackwell"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "NVIDIA H100 80GB HBM3",
+        "NVIDIA A100 80GB PCIe",
+        "NVIDIA A800 80GB PCIe",
+        "NVIDIA RTX PRO 5000 Blackwell",
+        "NVIDIA RTX PRO 9000 72GB Blackwell",
+    ],
+)
+def test_a_name_that_is_a_key_or_whose_family_is_not_passes_through(raw):
+    assert normalize_gpu_model(raw) == raw
