@@ -117,3 +117,26 @@ def test_a_docker_that_did_not_come_back_gets_its_old_configuration_before_the_e
         "systemctl restart docker",
         "docker compose -f /opt/executor/docker-compose.yml up -d",
     ]
+
+
+def test_a_run_the_kernel_preflight_refuses_records_why_in_its_outcome_line(tmp_path):
+    outcome = tmp_path / "sysbox-upgrade.outcome"
+    script = (
+        "docker() { :; }\nuname() { echo 5.15.0-91-generic; }\nkernel_supports_idmapped() { return 1; }\n"
+        "os_release_field() { echo 22.04; }\nself_cmd() { echo setup.sh; }\n"
+        "check_arch() { :; }\ncheck_docker() { :; }\n"
+        'DOWNLOADED_DEB="" VLOOPBACK_TEST_NAME="" UNATTENDED_UPGRADE=true EXECUTOR_STOPPED_DIR="" DAEMON_JSON_BACKUP=""\n'
+        f'EXECUTOR_STOPPED_IDS="" SYSBOX_VERSION=0.7.2 UPGRADE_OUTCOME_FILE="{outcome}" LAST_STEP=1 LAST_FAIL=""\n'
+        "PREFLIGHT_PASS=0 PREFLIGHT_FIX=0 PREFLIGHT_SKIP=0\n"
+        + "pf_pass() { :; }\n"
+        + _function("pf_fix")
+        + _function("check_kernel")
+        + _function("preflight_blocking")
+        + _function("cleanup")
+        + "trap cleanup EXIT\npreflight_blocking || exit 1\n"
+    )
+
+    subprocess.run(["bash", "-c", script], capture_output=True)
+
+    assert re.fullmatch(r"0\.7\.2 \d+ rc=1 step=1 preflight_refused Kernel 5\.15\.0-91-generic is below 5\.19 .*",
+                        outcome.read_text())

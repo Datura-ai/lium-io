@@ -298,6 +298,7 @@ pf_skip() { PREFLIGHT_SKIP=$((PREFLIGHT_SKIP + 1)); echo -e "  ${Y}SKIP${N} $1";
 pf_fix() {
     # $1 what is wrong; every further argument is one line of the fix
     PREFLIGHT_FIX=$((PREFLIGHT_FIX + 1))
+    PREFLIGHT_FIRST_FIX=${PREFLIGHT_FIRST_FIX:-$1}
     echo -e "  ${R}FIX${N}  $1"
     shift
     local line
@@ -1979,10 +1980,14 @@ preflight_blocking() {
     # ID-mapped mounts (or the override), Docker installed and running (the runtime is registered in its
     # daemon.json and it is restarted). Returns 1 when any of them is a FIX; install mode stops there.
     local fixes_before=$PREFLIGHT_FIX
+    PREFLIGHT_FIRST_FIX=""
     check_arch || true
     check_kernel || true
     check_docker || true
-    [ "$PREFLIGHT_FIX" -eq "$fixes_before" ]
+    [ "$PREFLIGHT_FIX" -eq "$fixes_before" ] && return 0
+    # an unattended run's outcome line says which requirement refused it, not only its exit code
+    LAST_FAIL="preflight_refused $PREFLIGHT_FIRST_FIX"
+    return 1
 }
 
 preflight_advisory() {
