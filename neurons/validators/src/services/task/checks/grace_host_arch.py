@@ -33,6 +33,4 @@ class GraceHostArchCheck:
             )
             return CheckResult(passed=True, event=event)
         event = render_message(Msg.REJECTED, ctx=ctx, check_id=self.check_id, what=what)
-        return CheckResult(
-            passed=False, event=event, updates={"clear_verified_job_info": True}
-        )
+        return CheckResult(passed=False, event=event, updates={"clear_verified_job_info": True})
