@@ -12,7 +12,7 @@ GRACE_MODULE_GPU_FAMILIES = frozenset({"GB200", "GB300"})
 
 class GraceHostArchCheck:
     """GB200/GB300 are Grace modules, so their host is aarch64. Pure data, before the rented short-circuit.
-    Fatal on an idle node; under a live rental only reported, so the renter's pod is not touched."""
+    Fatal on an idle node and takes it off the market; under a live rental only reported, so the renter's pod is not touched."""
 
     check_id = "gpu.validate.grace_host_arch"
     fatal = True
@@ -33,4 +33,4 @@ class GraceHostArchCheck:
             )
             return CheckResult(passed=True, event=event)
         event = render_message(Msg.REJECTED, ctx=ctx, check_id=self.check_id, what=what)
-        return CheckResult(passed=False, event=event)
+        return CheckResult(passed=False, event=event, updates={"clear_verified_job_info": True})
