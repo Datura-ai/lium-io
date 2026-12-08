@@ -3490,6 +3490,10 @@ class _PodGpuOperationLocks:
             if not self._holders[key]:
                 del self._holders[key], self._locks[key]
 
+    def waited_on(self, pod_id: str, executor: ExecutorKey) -> bool:
+        """True while another caller waits for the pod's lock (a delete, or a create's clock reset)."""
+        return self._holders.get((pod_id, executor), 0) > 1
+
 
 pod_gpu_operation_locks = _PodGpuOperationLocks()
 
@@ -17378,6 +17382,8 @@ class DockerService:
                 in_tee=bool(executor_info.tdx_quote),
                 encrypted_volume_mount=_LIUM_CIPHER_MOUNT,
                 local_volume_path=payload.local_volume_path,
+                # a host unit that outlived the reset's wait: the pod is started once it ends, unless a delete waits
+                keep_waiting=lambda: not pod_gpu_operation_locks.waited_on(payload.pod_id, executor_key(payload)),
             )
 
         report: GpuResetReport = await self._pod_gpu_operation(
