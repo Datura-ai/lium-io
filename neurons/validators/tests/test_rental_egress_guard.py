@@ -1632,15 +1632,16 @@ def _reads(events, answer):
 @pytest.mark.parametrize(
     ("capable", "answer", "falls_back", "expected"),
     [
-        (True, True, False, ["apply", "read"]),
-        (True, False, True, ["apply", "read"]),  # missing after the write: the validator's guard writes them
-        (True, None, False, ["apply", "read"]),  # unreadable: fail-open, as the guard
+        # the read's own connection is aborted once it is done: nothing more runs on it
+        (True, True, False, ["apply", "read", "aborted"]),
+        (True, False, True, ["apply", "read", "aborted"]),  # missing after the write: the validator's guard writes them
+        (True, None, False, ["apply", "read", "aborted"]),  # unreadable: fail-open, as the guard
         (True, "stalled", False, ["apply", "read", "aborted"]),  # bounded, its connection aborted
         (True, "unopened", False, ["apply"]),  # a dial that never answers: bounded, proceeds
         (False, False, False, []),  # an older executor: the guard writes them, as before, with no wait
-        (True, "no-boot", True, ["apply", "read"]),  # live rules, boot copy not in place: the guard writes it
+        (True, "no-boot", True, ["apply", "read", "aborted"]),  # live rules, boot copy not in place: the guard writes it
         # PR review on lio#2544: another create's new bridge, whose apply has not run yet, is that create's to read
-        (True, "fresh", False, ["apply", "read"]),
+        (True, "fresh", False, ["apply", "read", "aborted"]),
     ],
     ids=[
         "written-then-present",
@@ -1673,6 +1674,28 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
         assert events[0] == ("apply", "miner-hk")
     if "read" in [e[0] for e in events]:
         assert events[1] == ("read", True)  # read under the host lock
+
+
+@pytest.mark.asyncio
+async def test_the_create_reads_every_rental_bridge_back_on_one_ssh_connection(monkeypatch):
+    # 8 Dec 2026: one connection per read command made the step about 9 s of every create's time to running
+    from services import docker_service
+
+    events = []
+    monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, True))
+    reads = _reads(events, True)
+    dials = []
+
+    def connect():
+        dials.append(1)
+        return reads()
+
+    await asyncio.wait_for(
+        docker_service.require_rental_egress_rules(connect, SimpleNamespace(), None, "miner-hk"), 5
+    )
+
+    assert "read" in [e[0] for e in events]
+    assert len(dials) == 1
 
 
 @pytest.mark.asyncio
