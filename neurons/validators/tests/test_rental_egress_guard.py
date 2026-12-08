@@ -1102,6 +1102,17 @@ def _missing_codes():
     return [AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING]
 
 
+async def _seed_held_miss(context_factory, monkeypatch, services):
+    # a confirmed miss stored in Redis: the read finds our rules missing and the validator's repair after it fails
+    _capable(monkeypatch)
+    _rented(monkeypatch)
+    listed = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-other")
+    check = RentalEgressGuardCheck(rented_only=True)
+    result = await check.run(context_factory(ssh=_ssh(helper_rc=[0, 4], helper_stdout=listed), services=services))
+    assert _reported(result) == _missing_codes()
+    return check
+
+
 @pytest.mark.asyncio
 async def test_a_held_miss_checked_for_weeks_of_unread_and_unwritten_checks_outlives_a_restart(context_factory, monkeypatch):
     # gateway review: a confirmed miss, then weeks of checks that read nothing and whose writes fail, then a restart:
@@ -1126,15 +1137,9 @@ async def test_a_held_miss_checked_for_weeks_of_unread_and_unwritten_checks_outl
                 self.store.pop(key, None)
             return await super().get(key)
 
-    _capable(monkeypatch)
-    _rented(monkeypatch)
     redis_ = ExpiringRedis()
     services = build_services(redis=redis_)
-    check = RentalEgressGuardCheck(rented_only=True)
-    listed = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-other")
-    assert _reported(await check.run(context_factory(ssh=_ssh(helper_rc=[0, 4], helper_stdout=listed), services=services))) == (
-        _missing_codes()
-    )
+    check = await _seed_held_miss(context_factory, monkeypatch, services)
     redis_.writes_fail = True
     for day in range(1, 31):
         redis_.now = day * 24 * 3600
@@ -1153,14 +1158,8 @@ async def test_an_apply_that_leaves_the_boot_copy_not_installed_never_clears_a_h
     # the boot copy, which every create's read-back refuses: the stored miss stands
     from helpers import build_services
 
-    _rented(monkeypatch)
     services = build_services()
-    _capable(monkeypatch)
-    listed = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-other")
-    held = RentalEgressGuardCheck(rented_only=True)
-    assert _reported(await held.run(context_factory(ssh=_ssh(helper_rc=[0, 4], helper_stdout=listed), services=services))) == (
-        _missing_codes()
-    )
+    await _seed_held_miss(context_factory, monkeypatch, services)
     [stored] = list(services.redis.store)
 
     _capable(monkeypatch, capabilities=())
