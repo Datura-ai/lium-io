@@ -17359,9 +17359,10 @@ class DockerService:
                         miner_hotkey=payload.miner_hotkey,
                     )
                 except _GUARD_REFUSALS as refused:
-                    if refused.pod_running:
-                        raise
-                    # the pod stays down on the host's egress refusal: the host's, as on every other start path
+                    # the pod stays down on the host's egress refusal: the host's, as on every other start path. Never
+                    # keyed on refused.pod_running: this reset stopped the pod itself, so a container read as running
+                    # before the refused start is that stop's tail (still exiting, or a stop that did not hold), never
+                    # a pod this start brought up
                     raise GpuResetRefused(GpuResetErrorCode.ExecutorUnreachable, str(refused)) from refused
 
             return await reset_pod_gpus(
