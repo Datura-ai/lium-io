@@ -3258,6 +3258,34 @@ class SpecFloorMessages:
     )
 
 
+class GraceHostArchMessages:
+    """A Grace-module GPU (GB200, GB300) reported on a host that is not aarch64. REJECTED fails the validation."""
+
+    OK = MessageTemplate(
+        event="GPU model matches the host architecture",
+        reason="GRACE_HOST_ARCH_OK",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    REJECTED = MessageTemplate(
+        event="Grace-module GPU on a host that is not aarch64",
+        reason="GRACE_HOST_ARCH_REJECTED",
+        severity="error",
+        category="env",
+        impact="Validation fails",
+        remediation="GB200 and GB300 are Grace modules with an aarch64 host. Report the GPU model the machine has.",
+    )
+    REJECTED_WHILE_RENTED = MessageTemplate(
+        event="Grace-module GPU on a host that is not aarch64, left alone under a live rental",
+        reason="GRACE_HOST_ARCH_REJECTED_WHILE_RENTED",
+        severity="warning",
+        category="env",
+        impact="Proceed while the rental lasts",
+        remediation="GB200 and GB300 are Grace modules with an aarch64 host. Report the GPU model the machine has.",
+    )
+
+
 class DockerCpuMessages:
     """The Docker daemon sees fewer CPUs than the machine reports. MISMATCH fails the validation."""
 
