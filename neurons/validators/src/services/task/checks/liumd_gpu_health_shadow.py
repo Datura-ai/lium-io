@@ -309,26 +309,35 @@ class LiumdGpuHealthShadowCheck:
         report = read.report if read is not None and isinstance(read.report, dict) else {}
         if not report:
             return self._skipped(ctx, "no NVML read this cycle")
-        if ctx.config.validator_keypair is None:
-            return self._skipped(ctx, "no validator key")
-        timeout_s = float(settings.LIUMD_GPU_HEALTH_TIMEOUT_SECONDS)
-        intent = build_collect_intent(
-            executor_uuid=ctx.executor.uuid,
-            miner_hotkey=ctx.miner_hotkey,
-            domain=COLLECT_DOMAIN_GPU_HEALTH,
-            deadline_s=min(COLLECT_DEADLINE_MAX_SECONDS, executor_deadline_s(int(timeout_s))),
-        )
-        try:
-            answer = await _collect_client(ctx, timeout_s).collect_gpu_health(ctx.ssh, intent)
-        except LiumdUnavailable as exc:
-            return self._skipped(ctx, f"unavailable: {exc.reason}: {exc.detail}")
-        except Exception as exc:  # noqa: BLE001 — the sample is optional; never fail the cycle
-            return self._skipped(ctx, f"failed: {type(exc).__name__}: {exc}")
-        if not isinstance(answer, LiumdGpuHealthSnapshot):
-            return self._skipped(ctx, f"refused: {answer.error}: {answer.detail}")
-        comparisons = compare_gpu_health(answer.snapshot, report=report)
+        collected = ctx.state.gpu_health_snapshot
+        if isinstance(collected, dict) and isinstance(collected.get("snapshot"), dict):
+            snapshot = collected["snapshot"]
+            nonce = str(collected.get("nonce") or "")
+            build_sha = str(collected.get("build_sha") or "")
+            round_trip_ms = int(collected.get("round_trip_ms") or 0)
+        else:
+            if ctx.config.validator_keypair is None:
+                return self._skipped(ctx, "no validator key")
+            timeout_s = float(settings.LIUMD_GPU_HEALTH_TIMEOUT_SECONDS)
+            intent = build_collect_intent(
+                executor_uuid=ctx.executor.uuid,
+                miner_hotkey=ctx.miner_hotkey,
+                domain=COLLECT_DOMAIN_GPU_HEALTH,
+                deadline_s=min(COLLECT_DEADLINE_MAX_SECONDS, executor_deadline_s(int(timeout_s))),
+            )
+            try:
+                answer = await _collect_client(ctx, timeout_s).collect_gpu_health(ctx.ssh, intent)
+            except LiumdUnavailable as exc:
+                return self._skipped(ctx, f"unavailable: {exc.reason}: {exc.detail}")
+            except Exception as exc:  # noqa: BLE001 — the sample is optional; never fail the cycle
+                return self._skipped(ctx, f"failed: {type(exc).__name__}: {exc}")
+            if not isinstance(answer, LiumdGpuHealthSnapshot):
+                return self._skipped(ctx, f"refused: {answer.error}: {answer.detail}")
+            snapshot, nonce = answer.snapshot, answer.nonce
+            build_sha, round_trip_ms = answer.build_sha, answer.round_trip_ms
+        comparisons = compare_gpu_health(snapshot, report=report)
         for comparison in comparisons:
-            self._log_comparison(ctx, answer.nonce, comparison)
+            self._log_comparison(ctx, nonce, comparison)
         counts = self._counts(comparisons)
         logger.info(
             json.dumps(
@@ -337,9 +346,9 @@ class LiumdGpuHealthShadowCheck:
                     "check_id": self.check_id,
                     "executor_uuid": ctx.executor.uuid,
                     "miner_hotkey": ctx.miner_hotkey,
-                    "nonce": answer.nonce,
-                    "build_sha": answer.build_sha,
-                    "round_trip_ms": answer.round_trip_ms,
+                    "nonce": nonce,
+                    "build_sha": build_sha,
+                    "round_trip_ms": round_trip_ms,
                     "summary": counts,
                     # baseline-relative, so recorded rather than compared
                     "derived_old": {
@@ -358,7 +367,7 @@ class LiumdGpuHealthShadowCheck:
             check_id=self.check_id,
             what={
                 "delivery": "liumd_collect_gpu_health",
-                "round_trip_ms": answer.round_trip_ms,
+                "round_trip_ms": round_trip_ms,
                 "parity_fields": counts[PARITY]["total"],
                 "parity_mismatches": parity_bad,
                 "new_fields": counts[NEW]["total"],

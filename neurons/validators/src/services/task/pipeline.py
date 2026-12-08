@@ -231,6 +231,9 @@ class ContextState:
     # the typed host snapshot collected this cycle, with its nonce and timing; None when the
     # collection did not run or failed. The host-fact checks and the shadow read it.
     host_snapshot: dict | None = None
+    # the typed GPU health snapshot collected this cycle, same envelope; None when the collection
+    # did not run or failed. The GPU health check and its shadow read it.
+    gpu_health_snapshot: dict | None = None
     verified_port_count: int = 0
     # verified_port_count is out of the ports probed this cycle (at most BATCH_PORT_VERIFICATION_SIZE,
     # the lowest free ones), never the declared range: declared - probed were not probed at all,

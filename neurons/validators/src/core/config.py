@@ -410,6 +410,9 @@ class Settings(BaseSettings):
         env="LIUMD_DOCKER_SHADOW_TIMEOUT_SECONDS", default=90
     )
     VALIDATOR_LIUMD_HOST_FACTS: bool = Field(env="VALIDATOR_LIUMD_HOST_FACTS", default=False)
+    # The GPU health check reads the typed GPU health snapshot instead of its SSH NVML probe.
+    # Off by default; staging turns it on after the shadow proves parity.
+    VALIDATOR_LIUMD_GPU_HEALTH: bool = Field(env="VALIDATOR_LIUMD_GPU_HEALTH", default=False)
     # Each GPU step: off = SSH only; shadow = SSH decides, liumd runs beside it and only logs;
     # enforce = liumd decides and the SSH step is not run.
     VALIDATOR_LIUMD_MATMUL: Literal["off", "shadow", "enforce"] = Field(

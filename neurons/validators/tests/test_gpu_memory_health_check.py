@@ -21,9 +21,9 @@ from neurons.validators.src.services.task.checks.gpu_memory_health import GpuMem
 from neurons.validators.src.services.task.messages import GpuMemoryHealthMessages as Msg
 from neurons.validators.src.services.task.pipeline import Pipeline
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
+from services.task.models import JobResult
 
 from core.config import settings
-from services.task.models import JobResult
 from tests.helpers import default_executor
 from tests.test_gpu_fault_probe_check import FakeRunner, _probe_namespace, make_ctx
 
@@ -294,7 +294,9 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
 
     # a read of the card with no recovery action ends the run: the next reset-required read is a warning again
     read = {"available": True, "gpus": [{"index": 4, "uuid": "GPU-4", "recovery_action": 0}]}
-    assert (await check.run(ctx(_report("ok", flags=[], nvml=read)))).event.reason_code == Msg.OK.reason
+    assert (
+        await check.run(ctx(_report("ok", flags=[], nvml=read)))
+    ).event.reason_code == Msg.OK.reason
     assert (await check.run(ctx())).event.reason_code == Msg.RESET_ADVISED.reason
     # a pending remap alone is never escalated
     remap = _report("ok", flags=[], warnings=["gpu 1 (GPU-1): row remap pending"])
@@ -322,7 +324,10 @@ async def test_a_reset_run_of_a_card_no_longer_listed_ends(context_factory):
     await check.run(ctx(_report("ok", flags=[], nvml=unread)))
     assert gpu_memory_health._reset_required_streak[key] == {"GPU-4": 2}
 
-    swapped = {"available": True, "gpus": [{"index": 0, "uuid": "GPU-new", "recovery_action": None}]}
+    swapped = {
+        "available": True,
+        "gpus": [{"index": 0, "uuid": "GPU-new", "recovery_action": None}],
+    }
     await check.run(ctx(_report("ok", flags=[], nvml=swapped)))
     assert key not in gpu_memory_health._reset_required_streak
 
@@ -378,14 +383,18 @@ async def test_a_dropped_session_counts_a_reset_required_cycle_once(
 
 
 @pytest.mark.asyncio
-async def test_a_fault_read_before_the_session_drops_in_its_marker_write_is_kept(context_factory, monkeypatch):
+async def test_a_fault_read_before_the_session_drops_in_its_marker_write_is_kept(
+    context_factory, monkeypatch
+):
     # review r4481978351: the flagged reading finished, the session died while the recheck marker was saved
     import asyncssh
     from neurons.validators.src.services.task.checks import gpu_memory_health
 
     session = MagicMock(spec=asyncssh.SSHClientConnection)
     session.is_closed.return_value = False
-    ctx = make_ctx(context_factory, FakeRunner(_report("flagged", flags=FLAGS)), rented_data=_live_rental())
+    ctx = make_ctx(
+        context_factory, FakeRunner(_report("flagged", flags=FLAGS)), rented_data=_live_rental()
+    )
     ctx = ctx.model_copy(update={"ssh": session})
 
     async def drops_while_saving(*args, **kwargs):
@@ -398,7 +407,9 @@ async def test_a_fault_read_before_the_session_drops_in_its_marker_write_is_kept
             pass
 
     reconnect = AsyncMock()
-    ok, events, last = await Pipeline([GpuMemoryHealthCheck()], _Sink(), reconnect=reconnect).run(ctx)
+    ok, events, last = await Pipeline([GpuMemoryHealthCheck()], _Sink(), reconnect=reconnect).run(
+        ctx
+    )
 
     assert not ok and not reconnect.called
     # the fault stays the last event: the availability entry and the rollout window both read that one
@@ -407,3 +418,57 @@ async def test_a_fault_read_before_the_session_drops_in_its_marker_write_is_kept
     [entry] = availability_errors(events)
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
     assert last.clear_verified_job_info is True
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_path_reads_the_cards_without_the_ssh_probe(
+    context_factory, monkeypatch
+):
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    collected = {
+        "snapshot": {
+            "nvml": {"available": True},
+            "gpus": [
+                {
+                    "index": 2,
+                    "uuid": "GPU-2",
+                    "pci_bus": "0000:31:00.0",
+                    "ecc": {
+                        "mode_current": "enabled",
+                        "mode_pending": "enabled",
+                        "corrected_volatile": 0,
+                        "corrected_aggregate": 0,
+                        "uncorrected_volatile": 1,
+                        "uncorrected_aggregate": 1,
+                    },
+                    "remapped_rows": {
+                        "corrected": 0,
+                        "uncorrected": 1,
+                        "pending": True,
+                        "failure": False,
+                    },
+                    "recovery_action": 4,
+                }
+            ],
+            "kernel": {"boot_id": "boot-1", "xid_lines": [], "error": None},
+        },
+        "nonce": "n",
+        "executor_uuid": "executor-123",
+        "collected_at": 0,
+        "elapsed_ms": 5,
+        "build_sha": "sha",
+        "round_trip_ms": 9,
+    }
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_GPU_HEALTH", True)
+    monkeypatch.setattr(gpu_memory_health, "collect_gpu_health", AsyncMock(return_value=collected))
+    runner = FakeRunner()
+    ctx = make_ctx(context_factory, runner)
+
+    result = await gpu_memory_health.GpuMemoryHealthCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.FAILED.reason
+    assert "uncorrected ECC" in " ".join(result.event.what_we_saw["flags"])
+    assert result.updates["state"].gpu_health_snapshot == collected
+    assert runner.calls == []
