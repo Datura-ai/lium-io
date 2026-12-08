@@ -242,11 +242,14 @@ LEGACY_HOLD = {"since": 1, "dmi_identity_hashes": ["h1", "h2"]}
 
 @pytest.mark.asyncio
 async def test_a_hold_under_the_uuid_only_key_still_holds_the_node(context_factory, redis):
-    await redis.set(f"{HW_ID_HOLD_KEY_PREFIX}:{default_executor().uuid}", json.dumps(LEGACY_HOLD))
+    await redis.set(f"{HW_ID_HOLD_KEY_PREFIX}:{default_executor().uuid}", json.dumps(LEGACY_HOLD), ex=600)
     result = await _run(_ctx(context_factory, stdout=_stdout(values=A, boot=B1), redis=redis))
     assert result.passed is False
     assert result.event.what_we_saw["alternation_hold"] == LEGACY_HOLD
-    assert json.loads(await redis.get(f"{HW_ID_HOLD_KEY_PREFIX}:miner-hotkey:{default_executor().uuid}")) == LEGACY_HOLD
+    new_key = f"{HW_ID_HOLD_KEY_PREFIX}:miner-hotkey:{default_executor().uuid}"
+    assert json.loads(await redis.get(new_key)) == LEGACY_HOLD
+    # the carried-over hold ends when it would have, not a fresh full TTL later
+    assert redis.ttl[new_key] == 600
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ import time
 
 from core.config import settings
 from services.nvidia_devices import read_kernel_gpu_view
+from services.redis_service import get_or_adopt_legacy
 
 from ..messages import HardwareIdentityMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
@@ -287,13 +288,11 @@ class HardwareIdentityCheck:
         try:
             raw = await ctx.services.redis.get(key)
             previous = json.loads(raw) if raw else None
-            raw_hold = await ctx.services.redis.get(hold_key)
-            if not raw_hold:
-                # a hold set under the uuid-only key before the per-miner key carries over (a hold only adds a
-                # restriction); the old record itself is never read
-                raw_hold = await ctx.services.redis.get(f"{HW_ID_HOLD_KEY_PREFIX}:{ctx.executor.uuid}")
-                if raw_hold:
-                    await ctx.services.redis.set(hold_key, raw_hold, ex=HW_ID_TTL_SECONDS)
+            # a hold set under the uuid-only key before the per-miner key carries over with the TTL it had left (a
+            # hold only adds a restriction); the old record itself is never read
+            raw_hold = await get_or_adopt_legacy(
+                ctx.services.redis, hold_key, f"{HW_ID_HOLD_KEY_PREFIX}:{ctx.executor.uuid}"
+            )
             hold = json.loads(raw_hold) if raw_hold else None
             drifted = dmi_identity_drifted(previous, gpus, dmi_identity, boot_id)
             if gpus and dmi_identity and not overlays:
