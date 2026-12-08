@@ -229,19 +229,15 @@ _DETACH_OLD_JUMPS = (
 
 
 # No DOCKER-USER in any backend while an iptables answers: create it with the host's own ``iptables`` (the one dockerd
-# uses). A failed probe stays an error (4); only a host without any iptables is 3. The FORWARD jump is then ensured on
-# every run, whoever made the chain: a chain restored by a host firewall, or kept by a dockerd that does not manage
-# iptables, can exist with nothing jumping to it, and its rules would see no forwarded traffic.
+# uses). A failed probe stays an error (4); only a host without any iptables is 3. FORWARD's jump to DOCKER-USER is the
+# host's: our drops are reached by FORWARD's own jump to our chain, so the host's rules are never reordered.
 _ENSURE_DOCKER_USER = (
     '[ -n "$IPT" ] || { [ -n "$ERRS" ] && { printf %s "$ERRS" >&2; exit 4; }; '
     'for B in iptables iptables-nft iptables-legacy; do $HOST_NS $B -L FORWARD -n >/dev/null 2>&1 && '
     '{ IPT="$HOST_NS $B"; break; }; done; '
     f'[ -n "$IPT" ] || {{ echo "{NO_IPTABLES}" >&2; exit 3; }}; '
     "$IPT -N DOCKER-USER 2>/dev/null; "
-    '$IPT -L DOCKER-USER -n >/dev/null || { echo "DOCKER-USER not created" >&2; exit 4; }; }; '
-    # 1 is "no such rule"; any other failed check is an error, never a reason to insert a second jump
-    '$IPT -C FORWARD -j DOCKER-USER 2>/dev/null; RC=$?; '
-    '[ $RC -eq 0 ] || { [ $RC -eq 1 ] && $IPT -I FORWARD -j DOCKER-USER; } || fail "FORWARD jump to DOCKER-USER not ensured"'
+    '$IPT -L DOCKER-USER -n >/dev/null || { echo "DOCKER-USER not created" >&2; exit 4; }; }'
 )
 # A read changes nothing: no DOCKER-USER chain is reported (exit 3), never created.
 _NEED_DOCKER_USER = (
@@ -250,19 +246,20 @@ _NEED_DOCKER_USER = (
 )
 # Targets a DOCKER-USER rule ahead of our jump may have without letting link-local traffic past it.
 _NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG", "MARK", "CONNMARK")
-# The jump goes just ahead of the first FORWARD rule that can let traffic through, in one restore: no packet ever
-# passes with no jump in place. The host's rules that only drop, reject, log or mark stay ahead of it, so what they
-# block stays blocked. A jump with only such rules ahead is left where it is.
-_JUMP_FIRST = (
+# FORWARD's first unconditional jump to one of our chains
+_FORWARD_OURS = (
+    "printf '%s\\n' \"$FWD\" | awk '$1 == \"-A\" && NF == 4 && $3 == \"-j\" && "
+    f'($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}") {{ print $4; exit }}\''
+)
+# FORWARD's own jump to the new chain goes just ahead of the first rule that can let traffic through: the host's rules
+# that only drop, reject, log or mark stay ahead of it, and none of the host's rules moves. Our chains only drop and
+# otherwise return, so nothing the host's rules block can get through by being reached later.
+_FORWARD_JUMP = (
     'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; '
     "AT=$(printf '%s\\n' \"$FWD\" | awk '$1 != \"-A\" { next } "
-    "$0 == \"-A FORWARD -j DOCKER-USER\" { if (!bad) { ok = 1; exit } next } "
     '{ t = ""; for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") { t = $(i + 1); break } } '
-    f'!bad && (t == "" || t ~ /^({"|".join(_NOT_LETTING_THROUGH)})$/) {{ lead++; next }} {{ bad = 1 }} '
-    "END { print ok ? \"ok\" : lead + 1 }'); "
-    '[ "$AT" = ok ] || '
-    "printf '*filter\\n-D FORWARD -j DOCKER-USER\\n-I FORWARD %s -j DOCKER-USER\\nCOMMIT\\n' \"$AT\" | "
-    '${IPT}-restore --noflush || fail "FORWARD jump to DOCKER-USER not moved ahead"'
+    f't == "" || t ~ /^({"|".join(_NOT_LETTING_THROUGH)})$/ {{ n++; next }} {{ exit }} END {{ print n + 1 }}\'); '
+    '$IPT -I FORWARD "$AT" -j $NEW || fail "FORWARD jump not inserted"'
 )
 # targets that set the mark a rule ahead may match
 _SETS_MARK = ("MARK", "CONNMARK", "TPROXY")
@@ -281,7 +278,8 @@ _ACTIVE_CHAIN = (
 _VERDICTS = ("ACCEPT", "RETURN", "QUEUE", "NFQUEUE")
 _JUMPS = '{for (i = 3; i < NF; i++) if ($i == "-j") print $(i + 1)}'
 _AHEAD_CHAINS = (
-    "TODO=$({ printf '%s\\n' \"$FWD\" | awk '$0 == \"-A FORWARD -j DOCKER-USER\" {exit} $1 == \"-A\" "
+    "TODO=$({ printf '%s\\n' \"$FWD\" | awk '$0 == \"-A FORWARD -j DOCKER-USER\" "
+    f'|| $0 == "-A FORWARD -j {CHAINS[0]}" || $0 == "-A FORWARD -j {CHAINS[1]}" {{exit}} $1 == "-A" '
     + _JUMPS
     + "'; printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && NF == 4 && $3 == \"-j\" && "
     + f'($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}") {{exit}} $1 == "-A" '
@@ -331,16 +329,22 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
         ("read", 'RULES=$($IPT -S DOCKER-USER) || fail "DOCKER-USER not readable"'),
         (
             "pick",
-            f"ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && $3 == \"-j\" && ($4 == \"{a}\" || $4 == \"{b}\") "
-            "{ print $4; exit }'); "
+            # the chain FORWARD jumps to first is the one in force; DOCKER-USER's only on a host an older release set up
+            f'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; ACTIVE=$({_FORWARD_OURS}); '
+            f"[ -n \"$ACTIVE\" ] || ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && $3 == \"-j\" && "
+            f"($4 == \"{a}\" || $4 == \"{b}\") {{ print $4; exit }}'); "
             f'if [ "$ACTIVE" = {a} ]; then NEW={b}; OLD={a}; else NEW={a}; OLD={b}; fi',
         ),
-        ("unhook-new", "while $IPT -D DOCKER-USER -j $NEW 2>/dev/null; do :; done"),
+        (
+            "unhook-new",
+            "while $IPT -D DOCKER-USER -j $NEW 2>/dev/null; do :; done; "
+            "while $IPT -D FORWARD -j $NEW 2>/dev/null; do :; done",
+        ),
         # 1 is "no such rule"; anything else is a failed read, never taken for an unreferenced chain
         (
             "check-new",
-            '$IPT -C DOCKER-USER -j $NEW 2>/dev/null; RC=$?; [ $RC -eq 1 ] || '
-            '{ echo "jump to $NEW not removed: exit $RC" >&2; exit 4; }',
+            "for C in DOCKER-USER FORWARD; do $IPT -C $C -j $NEW 2>/dev/null; RC=$?; [ $RC -eq 1 ] || "
+            '{ echo "jump to $NEW not removed: exit $RC" >&2; exit 4; }; done',
         ),
         ("flush-new", "$IPT -F $NEW || fail"),
     ]
@@ -349,23 +353,23 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
             steps.append(("rule", f"$IPT -A $NEW {drop_rule(match, proto)} || fail"))
     steps += [
         ("swap", "$IPT -I DOCKER-USER -j $NEW || fail"),
-        ("unhook-old", "while $IPT -D DOCKER-USER -j $OLD 2>/dev/null; do :; done"),
+        ("forward-jump", _FORWARD_JUMP),
+        (
+            "unhook-old",
+            "while $IPT -D DOCKER-USER -j $OLD 2>/dev/null; do :; done; "
+            "while $IPT -D FORWARD -j $OLD 2>/dev/null; do :; done",
+        ),
         ("flush-old", "$IPT -F $OLD || fail"),
         ("old-releases", _DETACH_OLD_JUMPS),
     ]
     lines = _steps(steps)
-    # after the boot copy is written, so a host where the move fails still gets its drops back at boot; non-fatal in
-    # the boot copy, whose drops are what holds Docker's start
-    jump_first = f"step jump-first; {_JUMP_FIRST}"
     # the same rules, run by systemd on the host before dockerd starts any container after a reboot. Tried again for
     # BOOT_WAIT_SECONDS: rules that can never apply (no iptables) must not keep Docker, and so the validator, off the
     # host. The mark next to the script stays from the start until they apply, so a late or timed-out copy is reported
     late = '"${0%/*}/' + BOOT_LATE.rsplit("/", 1)[1] + '"'
     boot = (
         f"{{ : > {late}; }} 2>/dev/null; E=$(( $(date +%s) + ${{LIUM_EGRESS_BOOT_WAIT:-{BOOT_WAIT_SECONDS}}} )); "
-        "until ( "
-        + "; ".join(["HOST_NS=", *lines, f"( {jump_first} ) || :", "exit 0"])
-        + ' ); do [ "$(date +%s)" -lt "$E" ] || exit 1; '
+        "until ( " + "; ".join(["HOST_NS=", *lines, "exit 0"]) + ' ); do [ "$(date +%s)" -lt "$E" ] || exit 1; '
         f"sleep 1; done; rm -f {late}; exit 0"
     )
     mark = shlex.quote(host_root + BOOT_LATE)
@@ -374,7 +378,6 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
             *lines,
             f"step boot-late; if [ -f {mark} ]; then echo '{BOOT_LATE_LINE}'; rm -f {mark}; fi",
             f"step boot-restore; {_boot_restore(boot, host_root)}",
-            jump_first,
             "exit 0",
         ]
     )
@@ -482,8 +485,8 @@ def link_local_cleanup_script(host_root: str = HOST_ROOT) -> str:
         steps.append((
             f"remove-{chain}",
             f"if ERR=$($IPT -n -L {chain} 2>&1 >/dev/null); then "
-            f"while $IPT -D DOCKER-USER -j {chain} 2>/dev/null; do :; done; "
-            f"if $IPT -C DOCKER-USER -j {chain} 2>/dev/null; then echo 'jump to {chain} not removed' >&2; exit 4; fi; "
+            f"for C in DOCKER-USER FORWARD; do while $IPT -D $C -j {chain} 2>/dev/null; do :; done; "
+            f"if $IPT -C $C -j {chain} 2>/dev/null; then echo 'jump to {chain} not removed' >&2; exit 4; fi; done; "
             f"$IPT -F {chain} || fail; $IPT -X {chain} || fail; "
             f'else case "$ERR" in *"No chain"*|*"does not exist"*) ;; *) echo "$ERR" >&2; exit 4;; esac; fi'
         ))
@@ -570,11 +573,12 @@ def link_local_read_script() -> str:
             _BACKEND_PROBE,
             _NEED_DOCKER_USER,
             _ACTIVE_CHAIN,
-            '[ -n "$ACTIVE" ] || exit 0',
-            # rules no forwarded packet reaches are not in force: no FORWARD jump to DOCKER-USER reads as none of ours,
-            # and the FORWARD rules ahead of the jump are judged as those ahead of ours in DOCKER-USER
             'FWD=$($IPT -S FORWARD) || { echo "FORWARD not readable" >&2; exit 4; }',
-            "printf '%s\\n' \"$FWD\" | grep -qx -- '-A FORWARD -j DOCKER-USER' || exit 0",
+            # FORWARD's own jump to one of ours decides; without one (a host an older release set up), DOCKER-USER's,
+            # and rules no forwarded packet reaches are not in force: no FORWARD jump to DOCKER-USER reads as none
+            f"OWN=$({_FORWARD_OURS}); [ -z \"$OWN\" ] || ACTIVE=$OWN",
+            '[ -n "$ACTIVE" ] || exit 0',
+            "[ -n \"$OWN\" ] || printf '%s\\n' \"$FWD\" | grep -qx -- '-A FORWARD -j DOCKER-USER' || exit 0",
             # what a rule ahead is judged by: where the host routes link-local (an -o match), and the rules that can
             # set a mark (a --mark match); either one unread counts as matching anything
             f"echo '{_ROUTES_MARK}'; $HOST_NS ip -4 route show table all 2>/dev/null || echo '{_UNREAD}'",
@@ -744,18 +748,22 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
     DOCKER-USER listing ahead of the chain's, a bridge whose traffic a rule ahead of our jump can let through is
     missing too; with the FORWARD listing ahead of both, so is one a FORWARD rule ahead of the DOCKER-USER jump can let
     through, and every bridge when FORWARD has no such jump. With the host's routes and raw/mangle rules ahead of all
-    three, a rule ahead is judged by where link-local is routed and by which marks this traffic can carry."""
+    three, a rule ahead is judged by where link-local is routed and by which marks this traffic can carry. Where FORWARD
+    jumps to our chain itself, only the FORWARD rules ahead of that jump count."""
     ahead: list[list[str]] = []
     host, mark, rest = (read_stdout or "").partition(_HOST_MARK)
     if not mark:
         host, rest = "", host
     out_devs, mark_rules = _host_view(host)
     forward, mark, rest = rest.partition(_FORWARD_MARK)
+    own = False  # FORWARD jumps to our chain itself: only FORWARD's rules ahead of that jump count
     if not mark:
         forward, rest = "", forward
-    elif not _ahead_of(forward, "FORWARD", ("DOCKER-USER",), ahead):
-        # no jump to DOCKER-USER: none of our drops sees a forwarded packet
-        return dict.fromkeys(bridges, "no FORWARD jump to DOCKER-USER")
+    elif not (own := _ahead_of(forward, "FORWARD", CHAINS, ahead)):
+        ahead.clear()
+        if not _ahead_of(forward, "FORWARD", ("DOCKER-USER",), ahead):
+            # no jump to DOCKER-USER: none of our drops sees a forwarded packet
+            return dict.fromkeys(bridges, "no FORWARD jump to DOCKER-USER")
     in_forward = len(ahead)  # the rules ahead before this index are FORWARD's, the rest DOCKER-USER's
     chains: dict[str, list[list[str]]] = {}  # every chain of the listing, an empty one too
     for line in forward.splitlines():
@@ -765,7 +773,8 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
     listing, mark, chain = rest.partition(_CHAIN_MARK)
     if not mark:
         listing, chain = "", listing
-    _ahead_of(listing, "DOCKER-USER", CHAINS, ahead)
+    if not own:
+        _ahead_of(listing, "DOCKER-USER", CHAINS, ahead)
     present = set()
     for line in chain.splitlines():
         tokens = line.split()
