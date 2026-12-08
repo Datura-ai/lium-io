@@ -32,6 +32,12 @@ require_cmd() { command -v "$1" >/dev/null 2>&1 || die "Missing required command
 # =============== Guards ===============
 require_cmd apt-get
 
+# WSL's kernel cannot load the NVIDIA driver a node installs, so the DKMS build fails halfway and leaves dpkg broken:
+# stop before any package change (WSL2's kernel names microsoft; a custom WSL kernel still has the interop file)
+if [[ "$(uname -r)" == *[Mm]icrosoft* || -e /proc/sys/fs/binfmt_misc/WSLInterop ]]; then
+  die "This is Windows Subsystem for Linux (WSL). A Lium node needs native Ubuntu 24.04 on the GPU machine itself; see https://docs.lium.io/providers/nodes/quickstart#requirements. Nothing was installed."
+fi
+
 # Must be root or have sudo; every step runs `sudo -n`, so a password is asked at most once, here
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   require_cmd sudo
