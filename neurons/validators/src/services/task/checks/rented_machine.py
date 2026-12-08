@@ -114,6 +114,16 @@ _HOST_TIMEOUT_EXITS = (124, 137)  # GNU timeout: 124 after TERM, 128+9 when -k h
 _POD_KEYS_READ_DEADLINE_MARGIN_SECONDS = 8
 _POD_KEYS_READ_MIN_SECONDS = 1
 
+
+def _pod_exec_host_bound(deadline: float | None) -> int:
+    # the host bound for an in-pod command, ending (with the `-k 5` kill and the reply) before the caller's own
+    # bound would cancel it; under _POD_KEYS_READ_MIN_SECONDS means there is no time to start one
+    if deadline is None:
+        return POD_KEYS_READ_TIMEOUT_SECONDS
+    left = deadline - asyncio.get_running_loop().time() - _POD_KEYS_READ_DEADLINE_MARGIN_SECONDS
+    return min(POD_KEYS_READ_TIMEOUT_SECONDS, int(left))
+
+
 def _scraped_container_ids(ctx: Context) -> dict[str, str]:
     return {
         str(entry.get("name") or ""): str(entry.get("container_id") or "")
@@ -1700,10 +1710,7 @@ async def _check_pod_running_and_read_authorized_keys(
     target = running_ids[0] if pod_running else container_name
 
     restarting = False
-    keys_bound = POD_KEYS_READ_TIMEOUT_SECONDS
-    if deadline is not None:
-        left = deadline - asyncio.get_running_loop().time() - _POD_KEYS_READ_DEADLINE_MARGIN_SECONDS
-        keys_bound = min(keys_bound, int(left))
+    keys_bound = _pod_exec_host_bound(deadline)
     refused = False
     try:
         if keys_bound < _POD_KEYS_READ_MIN_SECONDS:
@@ -1741,7 +1748,7 @@ async def _check_pod_running_and_read_authorized_keys(
             restarting = False
 
     if ssh_keys and any(body in line for line in ssh_keys for body in FOREIGN_POD_KEY_BODIES):
-        ssh_keys = await _strip_foreign_pod_keys(ssh_client, target, ssh_keys, log_extra)
+        ssh_keys = await _strip_foreign_pod_keys(ssh_client, target, ssh_keys, log_extra, deadline)
 
     return PodRunningAndAuthorizedKeys(
         running=pod_running,
@@ -1756,8 +1763,18 @@ FOREIGN_POD_KEY_BODIES = ("AAAAC3NzaC1lZDI1NTE5AAAAIAx9Oh+/tmzVxj8PhhjL3VO4J2SGd
 
 
 async def _strip_foreign_pod_keys(
-    ssh_client, container_name: str, ssh_keys: list[str], log_extra: dict | None = None
+    ssh_client,
+    container_name: str,
+    ssh_keys: list[str],
+    log_extra: dict | None = None,
+    deadline: float | None = None,
 ) -> list[str]:
+    # the strip runs in the pod under the renter's load like the read, so it gets the same host bound: a strip the
+    # load holds up ends as a failed strip (retried next read), never as the caller's cancel read as a dead transport
+    strip_bound = _pod_exec_host_bound(deadline)
+    if strip_bound < _POD_KEYS_READ_MIN_SECONDS:
+        logger.warning(_m("I-78 foreign pod key strip deferred: no time left", extra={**(log_extra or {}), "container_name": container_name}))
+        return ssh_keys
     patterns = " ".join(f"-e {shlex.quote(body)}" for body in FOREIGN_POD_KEY_BODIES)
     # cat into the same file keeps its owner and mode; copy only on grep exit 0 or 1 (1 = every line went), never on
     # an error such as a full disk, which would leave an empty temp file and wipe the renter's keys.
@@ -1768,7 +1785,7 @@ async def _strip_foreign_pod_keys(
         f'grep -vF {patterns} "$f" > "$t" || [ $? -eq 1 ] && cat "$t" > "$f"; s=$?; rm -f "$t"; exit $s'
     )
     try:
-        result = await ssh_client.run(DockerCommand.exec_command(container_name, script))
+        result = await ssh_client.run(f"timeout -k 5 {strip_bound} " + DockerCommand.exec_command(container_name, script))
     except (asyncssh.Error, OSError):
         raise
     except Exception as exc:

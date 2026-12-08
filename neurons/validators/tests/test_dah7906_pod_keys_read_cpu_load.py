@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from neurons.validators.src.services.task.checks.rented_machine import (
+    FOREIGN_POD_KEY_BODIES,
     POD_KEYS_READ_TIMEOUT_SECONDS,
     PodRunningAndAuthorizedKeys,
     _check_pod_running_and_read_authorized_keys,
@@ -95,3 +96,48 @@ async def test_a_rented_node_whose_keys_read_was_unknown_keeps_a_running_pods_ve
     assert (unknown.passed, unknown.halt, unknown.updates["rented"]) == (plain.passed, plain.halt, True)
     assert unknown.event.reason_code == plain.event.reason_code
     assert unknown.event.reason_code != "EXECUTOR_TRANSPORT_UNREACHABLE"
+
+
+FOREIGN = f"ssh-ed25519 {FOREIGN_POD_KEY_BODIES[0]} x"
+RENTER = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIrenterkey renter@laptop"
+
+
+class HeldStripSSH:
+    """Review 6235306640: the read answers at once, then the foreign-key strip is held inside the pod."""
+
+    def __init__(self, read_seconds=0.0):
+        self.commands = []
+        self.read_seconds = read_seconds
+
+    async def run(self, command):
+        self.commands.append(command)
+        if "docker ps" in command:
+            return SimpleNamespace(stdout="cid", stderr="", exit_status=0)
+        if "grep -vF" in command:
+            if not command.startswith("timeout -k 5 "):
+                await asyncio.sleep(3600)  # unbounded: only the caller's cancel would end it
+            await asyncio.sleep(int(command.split()[3]))
+            return SimpleNamespace(stdout="", stderr="", exit_status=124)
+        await asyncio.sleep(self.read_seconds)
+        return SimpleNamespace(stdout=f"{RENTER}\n{FOREIGN}", stderr="", exit_status=0)
+
+
+@pytest.mark.asyncio
+async def test_a_held_foreign_key_strip_ends_on_the_host_before_the_callers_deadline():
+    ssh = HeldStripSSH()
+    deadline = asyncio.get_running_loop().time() + 9.5
+    async with asyncio.timeout_at(deadline):
+        result = await _check_pod_running_and_read_authorized_keys(ssh, "pod_x", deadline=deadline)
+    # the strip failed for now and is retried on the next read; the keys stay as read, no transport error
+    assert (result.running, result.authorized_keys) == (True, [RENTER, FOREIGN])
+    assert next(c for c in ssh.commands if "grep -vF" in c).startswith("timeout -k 5 1 ")
+
+
+@pytest.mark.asyncio
+async def test_no_strip_starts_when_it_could_not_end_before_the_callers_deadline():
+    ssh = HeldStripSSH(read_seconds=0.6)
+    deadline = asyncio.get_running_loop().time() + 9.5
+    async with asyncio.timeout_at(deadline):
+        result = await _check_pod_running_and_read_authorized_keys(ssh, "pod_x", deadline=deadline)
+    assert result.authorized_keys == [RENTER, FOREIGN]
+    assert not any("grep -vF" in c for c in ssh.commands)
