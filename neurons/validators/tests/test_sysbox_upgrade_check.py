@@ -97,10 +97,11 @@ async def test_a_host_that_tried_today_is_not_reported_as_started(context_factor
 
 
 def _launch_on_a_host_running(images: str, tmp_path: Path) -> tuple[str, bool]:
-    """The launch command's answer on a host whose `docker ps` lists `images`, and whether the upgrade unit started."""
+    """The launch command's answer on a host whose running containers were made from `images`, and whether the
+    upgrade unit started."""
     stubs = {
         "nsenter": 'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"',
-        "docker": f"printf '%s\\n' {images}",
+        "docker": f"if [ \"$1\" = ps ]; then echo c1 c2; else printf '%s\\n' {images}; fi",
         "find": "true",
         "mkdir": "true",
         "mv": "true",
