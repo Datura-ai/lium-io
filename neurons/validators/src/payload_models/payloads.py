@@ -60,7 +60,7 @@ class CustomOptions(BaseModel):
     @staticmethod
     def user_port_count(custom_options: 'CustomOptions | None', enable_jupyter: bool | None) -> int:
         """The port mappings a create asks for besides SSH and Jupyter, which the validator adds itself whatever the
-        list says. An initial_port_count below 1 is unset."""
+        list says. An initial_port_count of 0 asks for none; a negative one is unset."""
         if not custom_options:
             return 0
         if custom_options.internal_ports:

@@ -6029,8 +6029,8 @@ class DockerService:
                 jupyter_port_map: tuple[int, int] | None = None
 
                 user_defined = bool(internal_ports)
-                if initial_port_count is not None and initial_port_count < 1:
-                    # unset: a negative count would slice PREFERRED_POD_PORTS from its end
+                if initial_port_count is not None and initial_port_count < 0:
+                    # unset: a negative count would slice PREFERRED_POD_PORTS from its end; 0 stays SSH only
                     initial_port_count = None
                 # a copy: the edits below must not reach the caller's list or the shared PREFERRED_POD_PORTS
                 docker_internal_ports = list(internal_ports or self._get_preferred_ports(initial_port_count))

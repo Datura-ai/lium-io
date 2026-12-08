@@ -13781,9 +13781,12 @@ async def test_generate_portMappings_keeps_held_ports_when_no_other_port_is_free
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("initial_port_count", [0, -3])
-async def test_generate_portMappings_treats_an_initial_port_count_below_one_as_unset(
-    docker_service, test_executor_id, test_miner_hotkey, initial_port_count, monkeypatch
+@pytest.mark.parametrize(
+    ("initial_port_count", "mapped"),
+    [(0, {22}), (-3, {22, 30000, 30001, 30002, 30003})],
+)
+async def test_generate_portMappings_maps_ssh_only_for_zero_and_treats_a_negative_count_as_unset(
+    docker_service, test_executor_id, test_miner_hotkey, initial_port_count, mapped, monkeypatch
 ):
     monkeypatch.setattr("services.docker_service.PREFERRED_POD_PORTS", [30000, 30001, 30002, 30003])
     available_raw = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(30000, 30010)]
@@ -13793,7 +13796,7 @@ async def test_generate_portMappings_treats_an_initial_port_count_below_one_as_u
         available_ports_raw=available_raw, pod_mapping_raw=[],
     )
 
-    assert {mapping[0] for mapping in result} == {22, 30000, 30001, 30002, 30003}
+    assert {mapping[0] for mapping in result} == mapped
 
 
 async def _create_with_ports(docker_service, monkeypatch, custom_options, enable_jupyter=False):
