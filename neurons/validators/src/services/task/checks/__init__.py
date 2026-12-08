@@ -32,6 +32,7 @@ from .idle_disk_write import IdleDiskWriteCheck
 from .inspector import InspectorRentedCheck
 from .liumd_docker_shadow import LiumdDockerShadowCheck
 from .liumd_gpu_health_shadow import LiumdGpuHealthShadowCheck
+from .liumd_network_shadow import LiumdNetworkShadowCheck
 from .liumd_snapshot_shadow import LiumdSnapshotShadowCheck
 from .liumd_verify import LiumdVerifyCheck
 from .login_user import LoginUserCheck
@@ -114,6 +115,7 @@ __all__ = [
     "SshdAuthLogCheck",
     "LiumdDockerShadowCheck",
     "LiumdGpuHealthShadowCheck",
+    "LiumdNetworkShadowCheck",
     "LiumdSnapshotShadowCheck",
     "LiumdVerifyCheck",
     "MachineSpecScrapeCheck",

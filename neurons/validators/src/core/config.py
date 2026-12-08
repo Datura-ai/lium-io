@@ -409,6 +409,16 @@ class Settings(BaseSettings):
     LIUMD_DOCKER_SHADOW_TIMEOUT_SECONDS: int = Field(
         env="LIUMD_DOCKER_SHADOW_TIMEOUT_SECONDS", default=90
     )
+    # LiumdNetworkShadowCheck: a sampled, log-only comparison of `liumd collect network` with the
+    # cycle's network facts. Off by default; it never changes a score, an event or a verdict.
+    LIUMD_NETWORK_SHADOW_ENABLED: bool = Field(env="LIUMD_NETWORK_SHADOW_ENABLED", default=False)
+    LIUMD_NETWORK_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_NETWORK_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    # The read touches procfs, sysfs and resolv.conf only, so its budget is one SSH round trip.
+    LIUMD_NETWORK_SHADOW_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_NETWORK_SHADOW_TIMEOUT_SECONDS", default=60
+    )
     VALIDATOR_LIUMD_HOST_FACTS: bool = Field(env="VALIDATOR_LIUMD_HOST_FACTS", default=False)
     # The GPU health check reads the typed GPU health snapshot instead of its SSH NVML probe.
     # Off by default; staging turns it on after the shadow proves parity.

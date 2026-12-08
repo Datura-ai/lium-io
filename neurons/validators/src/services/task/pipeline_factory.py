@@ -65,6 +65,7 @@ from .checks import (
     InspectorRentedCheck,
     LiumdDockerShadowCheck,
     LiumdGpuHealthShadowCheck,
+    LiumdNetworkShadowCheck,
     LiumdSnapshotShadowCheck,
     LiumdVerifyCheck,
     LoginUserCheck,
@@ -147,6 +148,13 @@ def _docker_shadow_checks() -> list[Check]:
     if not settings.LIUMD_DOCKER_SHADOW_ENABLED:
         return []
     return [LiumdDockerShadowCheck()]
+
+
+def _network_shadow_checks() -> list[Check]:
+    """The network collection-parity shadow, only when its flag is on; log-only."""
+    if not settings.LIUMD_NETWORK_SHADOW_ENABLED:
+        return []
+    return [LiumdNetworkShadowCheck()]
 
 
 def _liumd_checks(mode: str) -> list[Check]:
@@ -515,6 +523,9 @@ class PipelineFactory:
                 RentedPodResourcesCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
+                # The network collection-parity sample reads the facts the checks above settled, after the
+                # port and network checks and before the rented halt, so a rented node is compared too.
+                *_network_shadow_checks(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it
@@ -683,6 +694,9 @@ class PipelineFactory:
                 RentedPodResourcesCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
+                # The network collection-parity sample reads the facts the checks above settled, after the
+                # port and network checks and before the rented halt, so a rented node is compared too.
+                *_network_shadow_checks(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it

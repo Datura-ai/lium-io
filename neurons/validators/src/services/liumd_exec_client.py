@@ -33,6 +33,7 @@ from services.executor_api_client import (
     COLLECT_DOMAIN_DOCKER,
     COLLECT_DOMAIN_GPU_HEALTH,
     COLLECT_DOMAIN_HOST,
+    COLLECT_DOMAIN_NETWORK,
     COLLECT_SCHEMA,
     DETAIL_MAX_CHARS,
     MAX_ANSWER_BYTES,
@@ -115,6 +116,7 @@ class LiumdCollectSnapshot:
 # The domain names the answer is valid for; one dataclass, the caller knows which it asked for.
 LiumdHostSnapshot = LiumdCollectSnapshot
 LiumdDockerSnapshot = LiumdCollectSnapshot
+LiumdNetworkSnapshot = LiumdCollectSnapshot
 
 
 @dataclass(frozen=True)
@@ -310,6 +312,11 @@ class LiumdCollectClient(LiumdExecClient):
         self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any]
     ) -> LiumdCollectSnapshot | LiumdRefusal:
         return await self._collect(ssh, intent, COLLECT_DOMAIN_DOCKER)
+
+    async def collect_network(
+        self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any]
+    ) -> LiumdNetworkSnapshot | LiumdRefusal:
+        return await self._collect(ssh, intent, COLLECT_DOMAIN_NETWORK)
 
     async def _collect(
         self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any], domain: str
