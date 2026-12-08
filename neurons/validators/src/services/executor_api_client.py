@@ -41,6 +41,7 @@ COLLECT_DOMAIN_HOST = "host"
 COLLECT_DOMAIN_GPU_HEALTH = "gpu_health"
 COLLECT_DOMAIN_DOCKER = "docker"
 COLLECT_DOMAIN_NETWORK = "network"
+COLLECT_DOMAIN_RENTALS = "rentals"
 # The executor refuses an intent whose issued_at is more than its window (120 s default) from its
 # clock and whose expiry is further than about two windows out; stay inside both.
 INTENT_TTL_SECONDS = 120

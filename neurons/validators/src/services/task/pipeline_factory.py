@@ -66,6 +66,7 @@ from .checks import (
     LiumdDockerShadowCheck,
     LiumdGpuHealthShadowCheck,
     LiumdNetworkShadowCheck,
+    LiumdRentalsShadowCheck,
     LiumdSnapshotShadowCheck,
     LiumdVerifyCheck,
     LoginUserCheck,
@@ -155,6 +156,13 @@ def _network_shadow_checks() -> list[Check]:
     if not settings.LIUMD_NETWORK_SHADOW_ENABLED:
         return []
     return [LiumdNetworkShadowCheck()]
+
+
+def _rentals_shadow_checks() -> list[Check]:
+    """The rentals collection-parity shadow, only when its flag is on; log-only."""
+    if not settings.LIUMD_RENTALS_SHADOW_ENABLED:
+        return []
+    return [LiumdRentalsShadowCheck()]
 
 
 def _liumd_checks(mode: str) -> list[Check]:
@@ -523,9 +531,10 @@ class PipelineFactory:
                 RentedPodResourcesCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
-                # The network collection-parity sample reads the facts the checks above settled, after the
-                # port and network checks and before the rented halt, so a rented node is compared too.
+                # The network and rentals samples read the facts the checks above settled, before
+                # the rented halt and before the throughput check starts a container beside the pod.
                 *_network_shadow_checks(),
+                *_rentals_shadow_checks(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it
@@ -694,9 +703,9 @@ class PipelineFactory:
                 RentedPodResourcesCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
-                # The network collection-parity sample reads the facts the checks above settled, after the
-                # port and network checks and before the rented halt, so a rented node is compared too.
+                # same place as in build_checks(): after the pod checks, before the rented halt
                 *_network_shadow_checks(),
+                *_rentals_shadow_checks(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it

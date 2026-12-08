@@ -3617,6 +3617,25 @@ class LiumdNetworkMessages:
     )
 
 
+class LiumdRentalsMessages:
+    """The rentals shadow: log-only, one JSON line per compared field."""
+
+    SHADOW = MessageTemplate(
+        event="Liumd rentals snapshot shadow comparison",
+        reason="LIUMD_RENTALS_SHADOW",
+        severity="info",
+        category="transport",
+        impact="None — the rented pod checks stand; this line only records the comparison",
+    )
+    SKIPPED = MessageTemplate(
+        event="Liumd rentals snapshot shadow skipped",
+        reason="LIUMD_RENTALS_SKIPPED",
+        severity="info",
+        category="transport",
+        impact="None — the sample did not run this cycle",
+    )
+
+
 class RentedPodResourcesMessages:
     """DAH-4564 — a host script `docker update --cpuset-cpus`-pins a rented pod, or cuts its CPU quota,
     below 95% of the cores rented: RESOURCES_REDUCED zeroes the score. A raised oom_score_adj is recorded

@@ -419,6 +419,16 @@ class Settings(BaseSettings):
     LIUMD_NETWORK_SHADOW_TIMEOUT_SECONDS: int = Field(
         env="LIUMD_NETWORK_SHADOW_TIMEOUT_SECONDS", default=60
     )
+    # LiumdRentalsShadowCheck: a sampled, log-only comparison of `liumd collect rentals` with the
+    # cycle's docker rows, the backend's rented pods and fillers, and the rented pod checks' state.
+    # Off by default; it never changes a score, an event or a verdict.
+    LIUMD_RENTALS_SHADOW_ENABLED: bool = Field(env="LIUMD_RENTALS_SHADOW_ENABLED", default=False)
+    LIUMD_RENTALS_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_RENTALS_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    LIUMD_RENTALS_SHADOW_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_RENTALS_SHADOW_TIMEOUT_SECONDS", default=90
+    )
     VALIDATOR_LIUMD_HOST_FACTS: bool = Field(env="VALIDATOR_LIUMD_HOST_FACTS", default=False)
     # The GPU health check reads the typed GPU health snapshot instead of its SSH NVML probe.
     # Off by default; staging turns it on after the shadow proves parity.

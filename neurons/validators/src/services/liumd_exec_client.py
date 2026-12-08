@@ -34,6 +34,7 @@ from services.executor_api_client import (
     COLLECT_DOMAIN_GPU_HEALTH,
     COLLECT_DOMAIN_HOST,
     COLLECT_DOMAIN_NETWORK,
+    COLLECT_DOMAIN_RENTALS,
     COLLECT_SCHEMA,
     DETAIL_MAX_CHARS,
     MAX_ANSWER_BYTES,
@@ -117,6 +118,7 @@ class LiumdCollectSnapshot:
 LiumdHostSnapshot = LiumdCollectSnapshot
 LiumdDockerSnapshot = LiumdCollectSnapshot
 LiumdNetworkSnapshot = LiumdCollectSnapshot
+LiumdRentalsSnapshot = LiumdCollectSnapshot
 
 
 @dataclass(frozen=True)
@@ -317,6 +319,11 @@ class LiumdCollectClient(LiumdExecClient):
         self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any]
     ) -> LiumdNetworkSnapshot | LiumdRefusal:
         return await self._collect(ssh, intent, COLLECT_DOMAIN_NETWORK)
+
+    async def collect_rentals(
+        self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any]
+    ) -> LiumdRentalsSnapshot | LiumdRefusal:
+        return await self._collect(ssh, intent, COLLECT_DOMAIN_RENTALS)
 
     async def _collect(
         self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any], domain: str
