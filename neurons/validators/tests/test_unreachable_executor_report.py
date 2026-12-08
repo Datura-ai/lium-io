@@ -108,6 +108,18 @@ def test_uuid_case_does_not_split_a_returned_executor_from_its_known_id(flag_on)
     assert results == []
 
 
+def test_a_braced_id_in_both_lists_is_not_reported_unreachable(flag_on):
+    # the returned executor's id is made canonical; the known list must be too, or the same node reads as unreached
+    other = str(uuid4())
+    braced = "{" + LISTED.upper() + "}"
+    msg = accepted([braced, other], [braced, other])
+
+    results = build(msg, RentedExecutorsResponse(executors={}))
+
+    assert results == []
+    assert msg.known_executor_ids == [LISTED.lower(), other]
+
+
 def test_a_miner_that_reached_none_of_its_nodes_adds_nothing(flag_on):
     ids = [str(uuid4()) for _ in range(3)]
     msg = accepted([], ids)
