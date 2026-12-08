@@ -931,6 +931,8 @@ async def test_a_cycle_with_no_tao_price_keeps_the_previous_weights(
 
     assert validator.miner_scores == {"miner_a": 7.0}
     assert validator.live_cycle_ids == ["earlier-cycle"]
+    # review lio#2625: a scored_at makes the backend book an emission row and a zero-incentive notice
+    assert [r.scored_at for rs in all_job_results.values() for r in rs] == [None, None]
 
 
 @pytest.mark.asyncio

@@ -841,11 +841,13 @@ class Validator:
 
                     # A cycle can run across wall-clock boundaries. Stamp every executor
                     # once, after scoring is final, so accounting and UTC day bucketing use
-                    # one stable boundary across all downstream views.
+                    # one stable boundary across all downstream views. A cycle with no TAO price is not scored:
+                    # its specs go out spec-only (scored_at None), so the backend books no emission row or notice
                     scored_at = datetime.now(UTC)
-                    for results in incentive.job_results.values():
-                        for result in results:
-                            result.scored_at = scored_at
+                    if not incentive.price_missing:
+                        for results in incentive.job_results.values():
+                            for result in results:
+                                result.scored_at = scored_at
 
                     if incentive.price_missing:
                         # with no TAO price, live or saved, skip this weight update and keep the previous weights,
