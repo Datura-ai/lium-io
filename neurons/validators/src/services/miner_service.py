@@ -2215,7 +2215,7 @@ class MinerService:
                 miner_hotkey=miner_hotkey,
             )
 
-            status, _ = await self._make_rest_request(
+            status, data = await self._make_rest_request(
                 method="POST",
                 url=f"{base_url}/api/validator/ssh-pubkey-remove",
                 json_data=self._serialize_request(remove_request),
@@ -2225,13 +2225,17 @@ class MinerService:
                 operation_name="SSH key removal",
             )
 
-            if status != 200:
+            # the miner answers a refusal as 200 + FailedRequest: only SSHKeyRemoved means every executor removed it
+            message_type = data.get("message_type") if isinstance(data, dict) else None
+            if status != 200 or message_type != RequestType.SSHKeyRemoved.value:
                 logger.warning(
                     _m(
                         "Failed to remove SSH key via REST API. Validator key may still be present on miner",
                         extra=get_extra_info({
                             **log_extra,
                             "status": status,
+                            "message_type": message_type,
+                            "details": data.get("details") if isinstance(data, dict) else None,
                             "miner_hotkey": miner_hotkey,
                             "executor_id": executor_id,
                         }),
