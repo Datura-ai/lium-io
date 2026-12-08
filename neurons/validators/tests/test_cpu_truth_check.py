@@ -4,6 +4,7 @@ RED→GREEN: before the check existed, nothing compared the advertised CPU(s) co
 kernel-present population, so a host advertising 176 cores over 44 real ones passed unnoticed. The
 mismatch test fails closed; an inability to measure never fails.
 """
+
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -64,3 +65,35 @@ async def test_offlined_cores_not_a_spoof(context_factory):
     assert result.event.reason_code == Msg.CPU_OK.reason
 
 
+@pytest.mark.asyncio
+async def test_the_snapshot_population_is_used_when_the_flag_is_on(context_factory, monkeypatch):
+    from core.config import settings
+    from tests.helpers import build_state
+
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_HOST_FACTS", True)
+    state = build_state(
+        specs={"cpu": {"count": 176}},
+        host_snapshot={
+            "snapshot": {"cpu": {"present_threads": 44}},
+            "nonce": "n",
+        },
+    )
+    # no SSH at all: the snapshot must be the source
+    ctx = context_factory(state=state, ssh=None)
+    result = await CpuTruthCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.what_we_saw["present"] == 44
+    assert result.event.what_we_saw["source"] == "liumd_snapshot"
+
+
+@pytest.mark.asyncio
+async def test_a_missing_snapshot_falls_back_to_ssh(context_factory, monkeypatch):
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_HOST_FACTS", True)
+    ctx = context_factory(state=_state(128), ssh=_fake_ssh(present="0-127"))
+    result = await CpuTruthCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.what_we_saw["source"] == "ssh"

@@ -20,17 +20,9 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from services.executor_api_client import (
-    COLLECT_DOMAIN_HOST,
-    DETAIL_MAX_CHARS,
-    LiumdUnavailable,
-    build_collect_intent,
-)
 from services.gpu_spec_table import classify_gpu_model
-from services.liumd_exec_client import LiumdCollectClient, LiumdRefusal
 
 from core.config import settings
-from core.utils import _m, get_extra_info
 
 from ..messages import LiumdSnapshotMessages as Msg
 from ..messages import render_message
@@ -333,40 +325,20 @@ class LiumdSnapshotShadowCheck:
     replays_after_session_drop = True
     fatal = False
 
-    def __init__(self, client_factory=None):
-        self._client_factory = client_factory or self._default_client
-
-    @staticmethod
-    def _default_client(ctx: Context, timeout_s: float) -> LiumdCollectClient:
-        return LiumdCollectClient(ctx.config.validator_keypair, timeout_s=timeout_s)
-
     async def run(self, ctx: Context) -> CheckResult:
-        if ctx.config.validator_keypair is None:
-            return self._skipped(ctx, "no validator key to sign the intent")
         try:
             due = await self._due(ctx)
         except Exception as exc:  # noqa: BLE001 — a cadence read drops the sample, never the node
             return self._skipped(ctx, f"cadence_error: {type(exc).__name__}: {exc}")
         if not due:
             return self._skipped(ctx, "not a sampled cycle")
-        budget = float(settings.LIUMD_SNAPSHOT_TIMEOUT_SECONDS)
-        intent = build_collect_intent(
-            executor_uuid=ctx.executor.uuid,
-            miner_hotkey=ctx.miner_hotkey,
-            domain=COLLECT_DOMAIN_HOST,
-            deadline_s=max(5, min(600, int(budget) - 30)),
-        )
-        try:
-            answer = await self._client_factory(ctx, budget).collect_host(ctx.ssh, intent)
-        except LiumdUnavailable as exc:
-            return self._unavailable(ctx, exc.reason, exc.detail)
-        except Exception as exc:  # noqa: BLE001 — the sample must never fail the cycle
-            return self._unavailable(ctx, "internal_error", f"{type(exc).__name__}: {exc}")
-        if isinstance(answer, LiumdRefusal):
-            return self._unavailable(ctx, answer.error or "refused", answer.detail)
-
+        collected = ctx.state.host_snapshot
+        if not isinstance(collected, dict) or not isinstance(collected.get("snapshot"), dict):
+            return self._skipped(ctx, "no host snapshot this cycle")
+        snapshot = collected["snapshot"]
+        nonce = str(collected.get("nonce") or "")
         comparisons = compare_host_snapshot(
-            answer.snapshot,
+            snapshot,
             specs=ctx.state.specs,
             gpu_details=ctx.state.gpu_details,
             gpu_uuids=ctx.state.gpu_uuids,
@@ -374,7 +346,7 @@ class LiumdSnapshotShadowCheck:
             gpu_identity=ctx.state.gpu_identity,
         )
         for comparison in comparisons:
-            self._log_comparison(ctx, answer.nonce, comparison)
+            self._log_comparison(ctx, nonce, comparison)
         counts = self._counts(comparisons)
         logger.info(
             json.dumps(
@@ -383,9 +355,9 @@ class LiumdSnapshotShadowCheck:
                     "check_id": self.check_id,
                     "executor_uuid": ctx.executor.uuid,
                     "miner_hotkey": ctx.miner_hotkey,
-                    "nonce": answer.nonce,
-                    "build_sha": answer.build_sha,
-                    "round_trip_ms": answer.round_trip_ms,
+                    "nonce": nonce,
+                    "build_sha": collected.get("build_sha") or "",
+                    "round_trip_ms": collected.get("round_trip_ms") or 0,
                     "summary": counts,
                 },
                 separators=(",", ":"),
@@ -399,7 +371,7 @@ class LiumdSnapshotShadowCheck:
             check_id=self.check_id,
             what={
                 "delivery": "liumd_collect",
-                "round_trip_ms": answer.round_trip_ms,
+                "round_trip_ms": collected.get("round_trip_ms") or 0,
                 "parity_fields": counts["parity"]["total"],
                 "parity_mismatches": parity_bad,
                 "new_fields": counts["new"]["total"],
@@ -445,36 +417,6 @@ class LiumdSnapshotShadowCheck:
             bucket["total"] += 1
             bucket[comparison.status] += 1
         return counts
-
-    def _unavailable(self, ctx: Context, reason: str, detail: str) -> CheckResult:
-        logger.info(
-            json.dumps(
-                {
-                    "event": SHADOW_EVENT,
-                    "check_id": self.check_id,
-                    "executor_uuid": ctx.executor.uuid,
-                    "miner_hotkey": ctx.miner_hotkey,
-                    "status": "unavailable",
-                    "reason": reason,
-                    "detail": (detail or "")[:DETAIL_MAX_CHARS],
-                },
-                separators=(",", ":"),
-                sort_keys=True,
-            )
-        )
-        logger.warning(
-            _m(
-                "liumd collect host shadow unavailable",
-                extra=get_extra_info(
-                    {
-                        **ctx.default_extra,
-                        "reason": reason,
-                        "detail": (detail or "")[:DETAIL_MAX_CHARS],
-                    }
-                ),
-            )
-        )
-        return self._skipped(ctx, reason)
 
     def _skipped(self, ctx: Context, reason: str) -> CheckResult:
         event = render_message(

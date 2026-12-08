@@ -9,17 +9,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
-from services.liumd_binary_refresh import ensure_liumd_binary, refresh_liumd_from_answer
-from services.liumd_exec_client import LiumdExecClient
 from services.executor_api_client import (
+    COLLECT_DOMAIN_HOST,
     DETAIL_MAX_CHARS,
     LiumdAnswer,
     LiumdUnavailable,
+    build_collect_intent,
     build_intent,
     executor_deadline_s,
 )
+from services.liumd_binary_refresh import ensure_liumd_binary, refresh_liumd_from_answer
+from services.liumd_exec_client import LiumdCollectClient, LiumdExecClient, LiumdHostSnapshot
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -43,7 +46,12 @@ def start_liumd_facts(
         logger.warning(
             _m(
                 "liumd facts read not started",
-                extra=get_extra_info({**ctx.default_extra, "error": f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS]}),
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "error": f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS],
+                    }
+                ),
             )
         )
         return None
@@ -116,3 +124,93 @@ async def _facts_only(ctx: Context, client_factory: Callable[[Context, float], A
 
 def _default_client(ctx: Context, timeout_s: float) -> LiumdExecClient:
     return LiumdExecClient(ctx.config.validator_keypair, timeout_s=timeout_s)
+
+
+def start_liumd_host_snapshot(
+    ctx: Context, client_factory: Callable[[Context, float], Any] | None = None
+) -> asyncio.Task | None:
+    """Start the typed host snapshot read beside the facts read; None when nothing needs it."""
+    if not (settings.LIUMD_SNAPSHOT_SHADOW_ENABLED or settings.VALIDATOR_LIUMD_HOST_FACTS):
+        return None
+    if ctx.config.validator_keypair is None:
+        return None
+    try:
+        return asyncio.create_task(_host_snapshot(ctx, client_factory or _default_collect_client))
+    except Exception as exc:  # noqa: BLE001 — a start failure leaves the snapshot absent
+        logger.warning(
+            _m(
+                "liumd host snapshot not started",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "error": f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+
+
+async def _host_snapshot(ctx: Context, client_factory) -> dict[str, Any] | None:
+    budget = float(settings.LIUMD_SNAPSHOT_TIMEOUT_SECONDS)
+    intent = build_collect_intent(
+        executor_uuid=ctx.executor.uuid,
+        miner_hotkey=ctx.miner_hotkey,
+        domain=COLLECT_DOMAIN_HOST,
+        deadline_s=max(5, min(600, int(budget) - 30)),
+    )
+    try:
+        answer = await client_factory(ctx, budget).collect_host(ctx.ssh, intent)
+    except LiumdUnavailable as exc:
+        logger.warning(
+            _m(
+                "liumd host snapshot unavailable",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "reason": exc.reason,
+                        "detail": exc.detail[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+    except Exception as exc:  # noqa: BLE001 — the snapshot is optional; never fail the cycle
+        logger.warning(
+            _m(
+                "liumd host snapshot failed",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "error": f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+    if not isinstance(answer, LiumdHostSnapshot):
+        logger.warning(
+            _m(
+                "liumd host snapshot refused",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "detail": (answer.detail or answer.error)[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+    return {
+        "snapshot": answer.snapshot,
+        "nonce": answer.nonce,
+        "executor_uuid": answer.executor_uuid,
+        "collected_at": answer.collected_at,
+        "elapsed_ms": answer.elapsed_ms,
+        "build_sha": answer.build_sha,
+        "round_trip_ms": answer.round_trip_ms,
+    }
+
+
+def _default_collect_client(ctx: Context, timeout_s: float) -> LiumdCollectClient:
+    return LiumdCollectClient(ctx.config.validator_keypair, timeout_s=timeout_s)

@@ -9,20 +9,19 @@ from collections.abc import Iterator
 from dataclasses import dataclass, fields, replace
 from typing import Any
 
-from services import executor_payload
 from services.file_encrypt_service import ORIGINAL_KEYS
 from services.gpu_spec_table import classify_gpu_model, list_sxm_on_pcie_adapter_as_pcie
 from services.nvidia_devices import read_kernel_gpu_view
 
 from core.config import settings
 from core.utils import _m, get_extra_info
+from services import executor_payload
 
 from ..messages import MachineSpecMessages as Msg
 from ..messages import MessageTemplate, render_message
 from ..models import ValidationEvent
 from ..pipeline import CheckResult, Context
 from .banned_provider import KernelGpuViews, kernel_gpu_view_with_source
-from .gpu_loss_hold import GpuLossHoldCheck
 from .gpu_identity import (
     PARTIAL_READ_REASONS,
     enforced,
@@ -30,6 +29,7 @@ from .gpu_identity import (
     event_fields,
     log_gpu_identity,
 )
+from .gpu_loss_hold import GpuLossHoldCheck
 from .rented_gpu_drop import RentedGpuDropCheck, missing_gpus_under_reset
 
 logger = logging.getLogger(__name__)
@@ -294,7 +294,11 @@ def _interconnect_summary(specs: dict[str, Any]) -> dict[str, Any] | None:
     # what the scrape said about GPU-to-GPU wiring, minus the matrix (it is in specs for the backend)
     interconnect = specs.get("interconnect")
     if not isinstance(interconnect, dict):
-        return {"scrape_error": specs.get("interconnect_scrape_error")} if specs.get("interconnect_scrape_error") else None
+        return (
+            {"scrape_error": specs.get("interconnect_scrape_error")}
+            if specs.get("interconnect_scrape_error")
+            else None
+        )
     summary = {key: value for key, value in interconnect.items() if key != "matrix"}
     if specs.get("interconnect_scrape_error"):
         summary["scrape_error"] = specs["interconnect_scrape_error"]
@@ -338,16 +342,26 @@ async def scrape_gpu_details(ctx: Context, timeout: int) -> list[dict[str, Any]]
     DAH-6469: GpuThermalThrottleCheck reads the cards under its own load with it. It writes nothing to ctx.state, so
     the checks after it keep the cycle's own scrape."""
     if ctx.config.machine_scrape_source:
-        command, stdin_text = f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -I -", ctx.config.machine_scrape_source
+        command, stdin_text = (
+            f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -I -",
+            ctx.config.machine_scrape_source,
+        )
     elif ctx.state.remote_dir and ctx.config.machine_scrape_filename:
-        command, stdin_text = _binary_command(ctx.state.remote_dir, ctx.config.machine_scrape_filename), None
+        command, stdin_text = (
+            _binary_command(ctx.state.remote_dir, ctx.config.machine_scrape_filename),
+            None,
+        )
     else:
         return []
-    scrape_run = await ctx.runner.run(command, timeout=timeout, retryable=False, stdin_text=stdin_text)
+    scrape_run = await ctx.runner.run(
+        command, timeout=timeout, retryable=False, stdin_text=stdin_text
+    )
     if not scrape_run.success:
         return []
     try:
-        specs = _deobfuscate(json.loads(_decrypt_payload(ctx, scrape_run.stdout)), ctx.config.obfuscation_keys)
+        specs = _deobfuscate(
+            json.loads(_decrypt_payload(ctx, scrape_run.stdout)), ctx.config.obfuscation_keys
+        )
     except Exception:  # noqa: BLE001 - no token this validator can read: no reading
         return []
     gpu_info = specs.get("gpu") if isinstance(specs, dict) else None
@@ -393,9 +407,7 @@ class MachineSpecScrapeCheck:
         except TimeoutError:
             return self._fail_liumd(ctx, None, "liumd read timed out", reason="timeout")
         except Exception as exc:  # an internal read bug must fail the scrape, not escape the check
-            return self._fail_liumd(
-                ctx, None, f"{type(exc).__name__}: {exc}"[:300], reason="error"
-            )
+            return self._fail_liumd(ctx, None, f"{type(exc).__name__}: {exc}"[:300], reason="error")
         if not isinstance(answer, LiumdAnswer):
             return self._fail_liumd(ctx, answer)
         if not answer.specs:
@@ -404,12 +416,15 @@ class MachineSpecScrapeCheck:
         specs = _normalize_liumd_document(answer.specs)
         gpu_info = specs.get("gpu")
         raw_gpu_details = gpu_info.get("details", []) if isinstance(gpu_info, dict) else None
-        if not isinstance(gpu_info, dict) or not isinstance(raw_gpu_details, list) or not all(
-            isinstance(detail, dict) for detail in raw_gpu_details
+        if (
+            not isinstance(gpu_info, dict)
+            or not isinstance(raw_gpu_details, list)
+            or not all(isinstance(detail, dict) for detail in raw_gpu_details)
         ):
             return self._fail_liumd(ctx, answer, "malformed liumd specs")
         if not raw_gpu_details:
             return await self._fail_without_gpus(ctx, answer, specs)
+        host_snapshot = await self._collect_host_snapshot(ctx, budget)
         identity = evaluate_gpu_identity(
             specs.get("gpu_identity"),
             len(raw_gpu_details),
@@ -435,7 +450,22 @@ class MachineSpecScrapeCheck:
                     ctx, specs, gpu_details=_normalize_gpu_details(raw_gpu_details)
                 )
             return self._fail_gpu_identity(ctx, identity, answer, extra_events=lost_events)
-        return self._result_from_specs(ctx, specs, kernel_views=kernel_views)
+        return self._result_from_specs(
+            ctx, specs, kernel_views=kernel_views, host_snapshot=host_snapshot
+        )
+
+    @staticmethod
+    async def _collect_host_snapshot(ctx: Context, budget: float) -> dict | None:
+        from ..liumd_facts import start_liumd_host_snapshot
+
+        task = start_liumd_host_snapshot(ctx)
+        if task is None:
+            return None
+        try:
+            return await asyncio.wait_for(task, timeout=min(30.0, budget))
+        except Exception:  # noqa: BLE001 — the typed snapshot is optional; the scrape already decided
+            task.cancel()
+            return None
 
     async def _fail_without_gpus(
         self, ctx: Context, answer: Any, specs: dict[str, Any]
@@ -448,7 +478,11 @@ class MachineSpecScrapeCheck:
                 Msg.SCRAPE_GPU_RESET_IN_PROGRESS,
                 ctx=ctx,
                 check_id=self.check_id,
-                what={**what, "held_reason_code": failure.template.reason, **failure.cause_event_fields()},
+                what={
+                    **what,
+                    "held_reason_code": failure.template.reason,
+                    **failure.cause_event_fields(),
+                },
             )
             return CheckResult(passed=False, event=event)
         gpu_lost_events = await _report_rented_gpu_loss(ctx, specs)
@@ -493,6 +527,7 @@ class MachineSpecScrapeCheck:
         *,
         what: dict[str, Any] | None = None,
         kernel_views: KernelGpuViews | None = None,
+        host_snapshot: dict | None = None,
     ) -> CheckResult:
         specs.pop("port_verify_first_miss", None)
         specs.pop("split_disk", None)
@@ -506,15 +541,21 @@ class MachineSpecScrapeCheck:
         for detail in raw_gpu_details:
             if isinstance(detail, dict):
                 detail.pop("power_host_limit", None)
-        gpu_details = list_sxm_on_pcie_adapter_as_pcie(specs, _normalize_gpu_details(raw_gpu_details))
+        gpu_details = list_sxm_on_pcie_adapter_as_pcie(
+            specs, _normalize_gpu_details(raw_gpu_details)
+        )
         gpu_model = gpu_details[0].get("name") if gpu_count > 0 and gpu_details else None
         gpu_model_count = f"{gpu_model}:{gpu_count}" if gpu_model is not None else None
         gpu_uuids = ",".join(
-            detail["uuid"] for detail in gpu_details if isinstance(detail.get("uuid"), str) and detail["uuid"]
+            detail["uuid"]
+            for detail in gpu_details
+            if isinstance(detail.get("uuid"), str) and detail["uuid"]
         )
         sysbox_runtime = specs.get("sysbox_runtime", False)
         hardware_supports = specs.get("storage_limit_supported", False)
-        gpu_splitting_config = ctx.state.rented_data.gpu_splitting_config if ctx.state.rented_data else {}
+        gpu_splitting_config = (
+            ctx.state.rented_data.gpu_splitting_config if ctx.state.rented_data else {}
+        )
         gpu_splitting_min_count = gpu_splitting_config.get(ctx.executor.uuid)
         supports_gpu_splitting = hardware_supports and gpu_splitting_min_count is not None
         extra_info = {
@@ -548,6 +589,7 @@ class MachineSpecScrapeCheck:
             gpu_model_count=gpu_model_count,
             gpu_uuids=gpu_uuids,
             gpu_identity=gpu_identity if isinstance(gpu_identity, dict) else None,
+            host_snapshot=host_snapshot,
         )
         if kernel_views is not None:
             # the scrape's own read is the cycle's kernel view; BannedProviderCheck reuses it
@@ -578,8 +620,8 @@ class MachineSpecScrapeCheck:
         *,
         reason: str | None = None,
     ) -> CheckResult:
-        from services.liumd_exec_client import LiumdRefusal
         from services.executor_api_client import LiumdUnavailable
+        from services.liumd_exec_client import LiumdRefusal
 
         if reason is None:
             if isinstance(answer, LiumdUnavailable):

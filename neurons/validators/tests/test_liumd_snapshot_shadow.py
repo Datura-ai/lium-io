@@ -8,7 +8,6 @@ import logging
 import pytest
 import services.task.checks.liumd_snapshot_shadow as snapshot_shadow
 from services.gpu_spec_table import classify_gpu_model
-from services.liumd_exec_client import LiumdHostSnapshot, LiumdRefusal
 from services.task.checks.liumd_snapshot_shadow import (
     LiumdSnapshotShadowCheck,
     compare_host_snapshot,
@@ -22,10 +21,19 @@ _VRAM = 81559
 _CLASSIFIED = classify_gpu_model(_MODEL, _VRAM)
 
 SNAPSHOT = {
-    "cpu": {"model": "Intel(R) Xeon(R) Platinum 8480C", "threads": 16, "sockets": 1},
+    "cpu": {
+        "model": "Intel(R) Xeon(R) Platinum 8480C",
+        "threads": 16,
+        "sockets": 1,
+        "present_threads": 16,
+    },
     "memory": {"total_bytes": 137438953472},
     "disks": [{"path": "/", "total_bytes": 1073741824000}],
-    "os": {"description": "Ubuntu 22.04.4 LTS", "kernel": "5.15.0-118-generic", "arch": "x86_64"},
+    "os": {
+        "description": "Ubuntu 22.04.4 LTS",
+        "kernel": "5.15.0-118-generic",
+        "arch": "x86_64",
+    },
     "drivers": {"nvidia": "550.90.07", "cuda_driver": 12040},
     "tdx": {"cpu_supported": True},
     "gpus": [
@@ -94,39 +102,29 @@ class _Redis:
         return self.counter
 
 
-class _StubClient:
-    def __init__(self, answers):
-        self.answers = list(answers)
-        self.intents: list[dict] = []
-
-    async def collect_host(self, ssh, intent):
-        self.intents.append(intent)
-        answer = self.answers.pop(0)
-        return answer(intent) if callable(answer) else answer
-
-
-def _snapshot(intent, snapshot=None) -> LiumdHostSnapshot:
-    return LiumdHostSnapshot(
-        nonce=intent["nonce"],
-        executor_uuid=intent["executor_uuid"],
-        collected_at=1_800_000_000,
-        elapsed_ms=12,
-        snapshot=json.loads(json.dumps(snapshot or SNAPSHOT)),
-        build_sha="abc1234",
-        round_trip_ms=900,
-    )
+def _collected(snapshot=None) -> dict:
+    return {
+        "snapshot": json.loads(json.dumps(snapshot or SNAPSHOT)),
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "executor_uuid": "executor-123",
+        "collected_at": 1_800_000_000,
+        "elapsed_ms": 12,
+        "build_sha": "abc1234",
+        "round_trip_ms": 900,
+    }
 
 
-def _context(*, redis=None, keypair=object()):
+def _context(*, redis=None, host_snapshot="default"):
     return make_context(
         services=build_services(redis=redis or _Redis()),
-        config=build_context_config(validator_keypair=keypair),
+        config=build_context_config(validator_keypair=object()),
         state=build_state(
             specs=SPECS,
             gpu_details=GPU_DETAILS,
             gpu_uuids="GPU-1,GPU-2",
             gpu_count=2,
             gpu_identity=GPU_IDENTITY,
+            host_snapshot=_collected() if host_snapshot == "default" else host_snapshot,
         ),
     )
 
@@ -149,8 +147,7 @@ def _records(caplog) -> list[dict]:
 @pytest.mark.asyncio
 async def test_every_parity_field_matches_and_one_line_per_field_is_logged(caplog):
     caplog.set_level(logging.INFO, logger=snapshot_shadow.__name__)
-    check = LiumdSnapshotShadowCheck(client_factory=lambda ctx, timeout: _StubClient([_snapshot]))
-    result = await check.run(_context())
+    result = await LiumdSnapshotShadowCheck().run(_context())
     assert result.passed is True
     assert result.updates == {}
     records = _records(caplog)
@@ -177,12 +174,7 @@ async def test_a_different_value_is_logged_and_never_fails_the_node(caplog):
     changed = json.loads(json.dumps(SNAPSHOT))
     changed["gpus"][0]["vram_mb"] = 80000
     changed["gpus"][0]["model"] = "NVIDIA A10"
-
-    def answer(intent):
-        return _snapshot(intent, changed)
-
-    check = LiumdSnapshotShadowCheck(client_factory=lambda ctx, timeout: _StubClient([answer]))
-    result = await check.run(_context())
+    result = await LiumdSnapshotShadowCheck().run(_context(host_snapshot=_collected(changed)))
     assert result.passed is True
     fields = {record["field"]: record for record in _records(caplog) if "field" in record}
     assert fields["gpu_details.GPU-1.capacity"]["status"] == "different"
@@ -214,59 +206,19 @@ def test_missing_sides_get_their_own_status_and_new_facts_are_marked_new():
 
 
 @pytest.mark.asyncio
-async def test_the_flag_off_makes_no_call(monkeypatch):
-    monkeypatch.setattr(settings, "LIUMD_SNAPSHOT_SHADOW_ENABLED", False)
-    client = _StubClient([])
-    check = LiumdSnapshotShadowCheck(client_factory=lambda ctx, timeout: client)
-    # The factory is the flag's real gate in pipeline_factory; the check itself still guards
-    # against a missing key and an unsampled cycle.
-    result = await check.run(_context(keypair=None))
+async def test_no_snapshot_logs_a_skip_and_never_fails():
+    result = await LiumdSnapshotShadowCheck().run(_context(host_snapshot=None))
     assert result.passed is True
-    assert client.intents == []
+    assert result.updates == {}
 
 
 @pytest.mark.asyncio
-async def test_an_unsampled_cycle_makes_no_call(monkeypatch):
-    monkeypatch.setattr(settings, "LIUMD_SNAPSHOT_SHADOW_EVERY_N_CYCLES", 4)
-    client = _StubClient([])
-    check = LiumdSnapshotShadowCheck(client_factory=lambda ctx, timeout: client)
-    result = await check.run(_context(redis=_Redis(counter=3)))
-    assert result.passed is True
-    assert client.intents == []
-
-
-@pytest.mark.asyncio
-async def test_a_refusal_or_unavailable_answer_is_logged_and_skipped(caplog):
+async def test_an_unsampled_cycle_makes_no_record(caplog, monkeypatch):
     caplog.set_level(logging.INFO, logger=snapshot_shadow.__name__)
-    refusal = LiumdRefusal(
-        exit_status=5,
-        error="busy",
-        detail="another verify is running",
-        echoed=True,
-        round_trip_ms=5,
-    )
-    check = LiumdSnapshotShadowCheck(client_factory=lambda ctx, timeout: _StubClient([refusal]))
-    result = await check.run(_context())
+    monkeypatch.setattr(settings, "LIUMD_SNAPSHOT_SHADOW_EVERY_N_CYCLES", 4)
+    result = await LiumdSnapshotShadowCheck().run(_context(redis=_Redis(counter=3)))
     assert result.passed is True
-    assert any(
-        record.get("status") == "unavailable" and record.get("reason") == "busy"
-        for record in _records(caplog)
-    )
-
-
-def test_the_intent_is_a_collect_intent_for_host():
-    ctx = _context()
-    client = _StubClient([_snapshot])
-    check = LiumdSnapshotShadowCheck(client_factory=lambda c, timeout: client)
-    import asyncio
-
-    asyncio.run(check.run(ctx))
-    intent = client.intents[0]
-    assert intent["schema"] == "lium.collect/1"
-    assert intent["domain"] == "host"
-    assert intent["executor_uuid"] == ctx.executor.uuid
-    assert intent["miner_hotkey"] == ctx.miner_hotkey
-    assert 5 <= intent["deadline_s"] <= 600
+    assert _records(caplog) == []
 
 
 def test_the_flag_is_the_only_gate(monkeypatch):

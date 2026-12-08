@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncssh
 
+from core.config import settings
+
 from ..messages import CpuTruthMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
@@ -40,10 +42,17 @@ class CpuTruthCheck:
         if advertised is None:
             return self._unknown(ctx, reason="advertised CPU count missing from specs")
 
-        try:
-            present = await self._read_present(ctx.ssh)
-        except (asyncssh.Error, OSError) as exc:
-            return self._unknown(ctx, reason="ssh transport error", details={"error": repr(exc)})
+        source = "ssh"
+        present = host_snapshot_present(ctx) if settings.VALIDATOR_LIUMD_HOST_FACTS else None
+        if present is not None:
+            source = "liumd_snapshot"
+        else:
+            try:
+                present = await self._read_present(ctx.ssh)
+            except (asyncssh.Error, OSError) as exc:
+                return self._unknown(
+                    ctx, reason="ssh transport error", details={"error": repr(exc)}
+                )
 
         if present is None:
             return self._unknown(
@@ -56,6 +65,7 @@ class CpuTruthCheck:
             "executor_uuid": ctx.executor.uuid,
             "advertised": advertised,
             "present": present,
+            "source": source,
             "margin_cores": CPU_TRUTH_MARGIN_CORES,
         }
         if advertised - present > CPU_TRUTH_MARGIN_CORES:
@@ -84,9 +94,7 @@ class CpuTruthCheck:
             return None
         return _count_cpu_list((getattr(res, "stdout", "") or "").strip())
 
-    def _unknown(
-        self, ctx: Context, *, reason: str, details: dict | None = None
-    ) -> CheckResult:
+    def _unknown(self, ctx: Context, *, reason: str, details: dict | None = None) -> CheckResult:
         event = render_message(
             Msg.CPU_UNKNOWN,
             ctx=ctx,
@@ -94,6 +102,18 @@ class CpuTruthCheck:
             what={"executor_uuid": ctx.executor.uuid, "reason": reason, **(details or {})},
         )
         return CheckResult(passed=True, event=event)
+
+
+def host_snapshot_present(ctx: Context) -> int | None:
+    """The kernel-present CPU population from the typed host snapshot, when it was collected."""
+    collected = ctx.state.host_snapshot
+    cpu = collected.get("snapshot", {}).get("cpu") if isinstance(collected, dict) else None
+    value = cpu.get("present_threads") if isinstance(cpu, dict) else None
+    try:
+        present = int(value)
+    except (TypeError, ValueError):
+        return None
+    return present if present > 0 else None
 
 
 def advertised_cpu_count(ctx: Context) -> int | None:
