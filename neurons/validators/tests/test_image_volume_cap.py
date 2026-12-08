@@ -284,7 +284,7 @@ async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_dis
             await svc._custom_build_image(ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={})
         return
 
-    outcome = await svc._custom_build_image(ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={})
+    await svc._custom_build_image(ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={})
 
     run_dind = next(c for c in ssh_client.calls if "run -d --runtime=sysbox-runc" in c)
     if mount:
