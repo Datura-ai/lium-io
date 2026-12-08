@@ -240,6 +240,7 @@ class ContainerRequestType(enum.Enum):
     ResetPodGpuRequest = "ResetPodGpuRequest"
     LockPodGpuClocksRequest = "LockPodGpuClocksRequest"
     ContainerDeleteOnNodeLeftRequest = "ContainerDeleteOnNodeLeftRequest"
+    GpuResetResultReceipt = "GpuResetResultReceipt"
 
 
 class ForcedValidationCycleRequest(BaseModel):
@@ -506,6 +507,17 @@ class ResetPodGpuRequest(ContainerBaseRequest):
     request_id: str
     # the plaintext path of an encrypted pod volume: the restart remounts it; without it such a pod is refused
     local_volume_path: str | None = None
+    # the backend acknowledges the result with GpuResetResultReceipt: the finished answer is kept until then (or the
+    # pod's delete), so a resend after any outage replays it and never resets twice. False: kept 900 s, as before
+    answer_until_receipt: bool = False
+
+
+class GpuResetResultReceipt(ContainerBaseRequest):
+    """The backend handled the PodGpuResetResult of the reset whose command_id is `reset_command_id`."""
+
+    message_type: ContainerRequestType = ContainerRequestType.GpuResetResultReceipt
+    # not command_id, which miner_driver dedupes on
+    reset_command_id: str
 
 
 class LockPodGpuClocksRequest(ContainerBaseRequest):

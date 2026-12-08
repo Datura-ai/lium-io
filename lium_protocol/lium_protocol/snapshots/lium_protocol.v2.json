@@ -225,7 +225,8 @@
         "ResetPodGpuRequest",
         "LockPodGpuClocksRequest",
         "RecheckExecutorRequest",
-        "ContainerDeleteOnNodeLeftRequest"
+        "ContainerDeleteOnNodeLeftRequest",
+        "GpuResetResultReceipt"
       ],
       "title": "BackendMessageType",
       "type": "string"
@@ -3784,6 +3785,72 @@
       "title": "GpuResetOutcome",
       "type": "object"
     },
+    "GpuResetResultReceipt": {
+      "description": "The backend handled the `PodGpuResetResult` of the reset sent with `command_id` = `reset_command_id`. Sent for\nevery result it reads, a replay or a late one included; the validator drops that reset's kept answer.",
+      "properties": {
+        "command_id": {
+          "default": "",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "executor_id": {
+          "title": "Executor Id",
+          "type": "string"
+        },
+        "message_type": {
+          "$ref": "#/$defs/BackendMessageType",
+          "default": "GpuResetResultReceipt"
+        },
+        "miner_address": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Miner Address"
+        },
+        "miner_hotkey": {
+          "title": "Miner Hotkey",
+          "type": "string"
+        },
+        "miner_port": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Miner Port"
+        },
+        "pod_id": {
+          "title": "Pod Id",
+          "type": "string"
+        },
+        "reset_command_id": {
+          "title": "Reset Command Id",
+          "type": "string"
+        },
+        "workload_kind": {
+          "$ref": "#/$defs/WorkloadKind",
+          "default": "CUSTOMER_RENTAL"
+        }
+      },
+      "required": [
+        "miner_hotkey",
+        "executor_id",
+        "pod_id",
+        "reset_command_id"
+      ],
+      "title": "GpuResetResultReceipt",
+      "type": "object"
+    },
     "IncentiveReason": {
       "description": "One structured zero-incentive reason (DAH-2340). `reason` is an append-only machine-readable code\nthe backend keys off; `message_for_miner` is free text; `context` grows by key, never renames.",
       "properties": {
@@ -5970,6 +6037,11 @@
     "ResetPodGpuRequest": {
       "description": "1.16.0: the renter asked to reset the GPUs of their running pod. `gpu_uuids` is every GPU\nthe backend holds for the pod; `gpu_indices` picks some of them by pod index (the pod's GPUs sorted by\nhost PCI bus id, the 0..n-1 order `nvidia-smi` shows inside the pod), None for all of them. Answered by\n`validator_to_backend.PodGpuResetResult` with the same `request_id`.",
       "properties": {
+        "answer_until_receipt": {
+          "default": false,
+          "title": "Answer Until Receipt",
+          "type": "boolean"
+        },
         "command_id": {
           "default": "",
           "title": "Command Id",
@@ -6904,6 +6976,9 @@
     },
     "GetPodLogsRequestFromServer": {
       "$ref": "#/$defs/GetPodLogsRequestFromServer"
+    },
+    "GpuResetResultReceipt": {
+      "$ref": "#/$defs/GpuResetResultReceipt"
     },
     "InstallJupyterServer": {
       "$ref": "#/$defs/InstallJupyterServerRequest"

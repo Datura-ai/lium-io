@@ -47,6 +47,8 @@ class BackendMessageType(enum.Enum):
     RecheckExecutorRequest = "RecheckExecutorRequest"
     # delete a moved pod's container on the node it left, by its create id (and its boot, when the backend knows it)
     ContainerDeleteOnNodeLeftRequest = "ContainerDeleteOnNodeLeftRequest"
+    # the backend handled a PodGpuResetResult; the validator stops keeping that reset's answer
+    GpuResetResultReceipt = "GpuResetResultReceipt"
 
 
 BACKEND_MESSAGES: Registry[BackendMessage] = Registry(BackendMessageType)
@@ -338,6 +340,19 @@ class ResetPodGpuRequest(ContainerRequest):
     request_id: str
     # the plaintext path of an encrypted pod volume: the restart remounts it; without it such a pod is refused
     local_volume_path: str | None = None
+    # True: the backend sends GpuResetResultReceipt once it has handled the result, and the validator keeps the
+    # finished answer until then or the pod's delete, so a resend replays it. False (an older backend): kept 900 s
+    answer_until_receipt: bool = False
+
+
+@BACKEND_MESSAGES.register
+class GpuResetResultReceipt(ContainerRequest):
+    """The backend handled the `PodGpuResetResult` of the reset sent with `command_id` = `reset_command_id`. Sent for
+    every result it reads, a replay or a late one included; the validator drops that reset's kept answer."""
+
+    message_type: BackendMessageType = BackendMessageType.GpuResetResultReceipt
+    # not `command_id`: the validator dedupes requests on that
+    reset_command_id: str
 
 
 @BACKEND_MESSAGES.register

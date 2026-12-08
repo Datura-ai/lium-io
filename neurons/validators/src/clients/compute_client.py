@@ -44,6 +44,7 @@ from payload_models.payloads import (
     FailedContainerErrorTypes,
     FailedContainerRequest,
     ExecutorRentFinishedRequest,
+    GpuResetResultReceipt,
     ForcedValidationCycleRequest,
     RecheckExecutorRequest,
     GetEstimateRequest,
@@ -192,7 +193,7 @@ HOST_FAULT_ERROR_CODES = frozenset(
 
 
 # requests the driver handles without calling the miner, so without its axon lookup
-_NO_MINER_CALL_REQUESTS = (ExecutorRentFinishedRequest,)
+_NO_MINER_CALL_REQUESTS = (ExecutorRentFinishedRequest, GpuResetResultReceipt)
 _STORAGE_REQUESTS = (BackupContainerRequest, RestoreContainerRequest, CancelStorageOperationRequest)
 
 
@@ -1142,6 +1143,15 @@ class ComputeClient:
             return await self._run_miner_job(job_request)
         if existing is not None:
             return await self._handle_backend_command_duplicate(job_request, existing)
+        # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs.
+        # Indexed from the claim on, so a delete during the run drops the claim and the answer is never kept.
+        kept = isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
+        if kept:
+            try:
+                await redis_service.index_kept_reset_answer(job_request.pod_id, command_id)
+            except Exception:
+                logger.exception("Failed to index a kept GPU reset answer: %s", command_id)
+                kept = False
 
         responses: list[str] = []
         token = command_responses.set(responses)
@@ -1164,7 +1174,7 @@ class ComputeClient:
             )
             try:
                 await redis_service.update_backend_command(
-                    command_id, claim, value, settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
+                    command_id, claim, value, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
                 )
             except Exception:
                 logger.exception("Failed to finish backend command: %s", command_id)
@@ -1236,6 +1246,12 @@ class ComputeClient:
         # past it and find nothing to cancel — and the create it raced then orphans its container.
         # DAH-6531: a node-left delete may be refused (another host, or a create of the pod running), so it leaves the
         # source create's records alone; that create retires its own record on exit
+        if isinstance(job_request, ContainerDeleteRequest):
+            # deleted or moved off this node: the backend never resends a reset of the pod here again
+            try:
+                await self.miner_service.redis_service.drop_kept_reset_answers_of_pod(job_request.pod_id)
+            except Exception:
+                logger.exception("Failed to drop the kept GPU reset answers of pod %s", job_request.pod_id)
         if isinstance(job_request, ContainerDeleteRequest) and not isinstance(
             job_request, ContainerDeleteOnNodeLeftRequest
         ):
@@ -1910,6 +1926,10 @@ class ComputeClient:
             # DAH-5380: a receipt names the dispatch it answers; a late one for an older create keeps a reboot's state
             await self.miner_service.redis_service.remove_pending_pod(
                 job_request.miner_hotkey, job_request.executor_id, job_request.pod_id, command_id=job_request.create_command_id
+            )
+        elif isinstance(job_request, GpuResetResultReceipt):
+            await self.miner_service.redis_service.drop_kept_reset_answer(
+                job_request.pod_id, job_request.reset_command_id
             )
         elif isinstance(job_request, GetPodLogsRequestFromServer):
             response: (

@@ -57,6 +57,8 @@ CREATE_DISPATCH_ORDER_PREFIX = "create_dispatch_order:"
 CREATE_DISPATCH_ORDER_TTL_SECONDS = 24 * 3600
 CREATE_DISPATCH_ORDER_KEPT = 20
 BACKEND_COMMAND_PREFIX = "backend_command:"
+# a pod's GPU reset answers kept until their receipt (command ids), so the pod's delete drops them too
+KEPT_RESET_ANSWERS_PREFIX = "kept_reset_answers:"
 # DAH-5592: a create's replies that failed it for a host fault (the backend stops billing on these), by command id; sent
 # again on every backend socket for HOST_FAULT_FAILURE_RESEND_SECONDS, since one the backend lost (its database and
 # broker down, then a restart) is not otherwise sent again. The backend ignores a copy of one it already has.
@@ -1396,12 +1398,16 @@ class RedisService:
     async def update_backend_command(
         self, command_id: str, claim: str, value: str, ttl: int
     ) -> None:
+        """ttl 0 keeps the value until it is deleted."""
         # Compare ownership atomically: a stale job must not touch a retry's claim.
         await self.redis.eval(
             """
             if redis.call('GET', KEYS[1]) == ARGV[1] then
                 if ARGV[2] == '' then
                     return redis.call('DEL', KEYS[1])
+                end
+                if ARGV[3] == '0' then
+                    return redis.call('SET', KEYS[1], ARGV[2])
                 end
                 return redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
             end
@@ -1412,6 +1418,23 @@ class RedisService:
             value,
             ttl,
         )
+
+    async def index_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
+        await self.redis.sadd(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+
+    async def drop_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
+        """A receipt: the backend has the result, a resend would only replay it."""
+        await self.redis.delete(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        await self.redis.srem(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+
+    async def drop_kept_reset_answers_of_pod(self, pod_id: str) -> None:
+        """The pod's delete: no reset of it is resent any more."""
+        key = f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}"
+        for command_id in await self.redis.smembers(key):
+            if isinstance(command_id, bytes):
+                command_id = command_id.decode()
+            await self.redis.delete(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        await self.redis.delete(key)
 
     async def clear_running_backend_commands(self) -> None:
         async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):
