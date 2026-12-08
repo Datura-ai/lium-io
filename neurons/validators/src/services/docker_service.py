@@ -1583,11 +1583,14 @@ def _flatten_reserved_bytes(
 
 
 # name, --storage-opt size (empty without one), bytes written and the volume at /var/lib/docker (a Sysbox pod's
-# sparse inner-Docker volume; empty without one), for every container on the node
+# sparse inner-Docker volume; empty without one), for every container on the node. One inspect per listed id: a
+# container removed between the list and its inspect (a short-lived scan container) holds no grant and is skipped,
+# once the list no longer has it; any other inspect failure fails the read
 _WRITABLE_LAYERS_COMMAND = (
-    "/usr/bin/docker ps -aq | xargs -r /usr/bin/docker inspect --size "
+    "L=$(/usr/bin/docker ps -aq) || exit 1; for ID in $L; do /usr/bin/docker inspect --size "
     "--format '{{.Name}} {{index .HostConfig.StorageOpt \"size\"}} {{.SizeRw}} "
-    "{{range .Mounts}}{{if eq .Destination \"" + _DEFAULT_DOCKER_ROOT_DIR + "\"}}{{.Name}}{{end}}{{end}}'"
+    "{{range .Mounts}}{{if eq .Destination \"" + _DEFAULT_DOCKER_ROOT_DIR + "\"}}{{.Name}}{{end}}{{end}}' "
+    '"$ID" 2>/dev/null || { G=$(/usr/bin/docker ps -aq --filter "id=$ID") || exit 1; [ -z "$G" ] || exit 1; }; done'
 )
 
 

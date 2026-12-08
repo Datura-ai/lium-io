@@ -3,6 +3,7 @@ a directory of the pod's own workspace volume, and the build of a custom Dockerf
 volume."""
 
 import posixpath
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -290,3 +291,36 @@ async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_dis
         assert mount in run_dind
     else:  # the node caps no pod at all: nothing to size it to
         assert "--mount" not in run_dind
+
+
+_STUB_DOCKER = """#!/bin/sh
+if [ "$1" = ps ] && [ "$3" = --filter ]; then I=${4#id=}; case " $GONE " in *" $I "*) ;; *) echo "$I";; esac; exit 0; fi
+if [ "$1" = ps ]; then printf '%s\\n' $LISTED; exit 0; fi
+RC=0
+for I; do case " $LISTED " in *" $I "*) case " $GONE $BROKEN " in
+  *" $I "*) echo "Error: No such object: $I" >&2; RC=1;; *) echo "/$I 10G 0 ";; esac;; esac; done
+exit $RC
+"""
+
+
+def _grant_read(tmp_path, listed: str, gone: str = "", broken: str = ""):
+    """The real grant read against a stub docker: `gone` ids fail inspect and leave the list (removed meanwhile),
+    `broken` ids fail inspect and stay listed."""
+    stub = tmp_path / "docker"
+    stub.write_text(_STUB_DOCKER)
+    stub.chmod(0o755)
+    command = docker_service_module._WRITABLE_LAYERS_COMMAND.replace("/usr/bin/docker", str(stub))
+    env = {"LISTED": listed, "GONE": gone, "BROKEN": broken, "PATH": "/usr/bin:/bin"}
+    return subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True)
+
+
+def test_a_container_removed_between_the_list_and_its_inspect_is_skipped_by_the_grant_read(tmp_path):
+    # a short-lived scan container vanished between `docker ps` and `inspect --size`: the read exited non-zero and
+    # the build export was refused as "pod grants unreadable"
+    read = _grant_read(tmp_path, "aaa bbb ccc", gone="bbb")
+    assert read.returncode == 0 and read.stdout.splitlines() == ["/aaa 10G 0 ", "/ccc 10G 0 "]
+
+
+def test_an_inspect_failure_of_a_container_still_listed_fails_the_grant_read(tmp_path):
+    # its grant is unknown, not gone: the read fails rather than count it as nothing
+    assert _grant_read(tmp_path, "aaa bbb", broken="bbb").returncode == 1
