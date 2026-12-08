@@ -992,9 +992,9 @@ async def test_remove_s3fs_volume_plugin_ignores_unsafe_volume_name(
     [
         # Sysbox cannot ID-shift a FUSE mount, so s3fs must report the objects as
         # owned by the host uid sysbox maps container root to.
-        (231072, "allow_other,umask=0000,uid=231072,gid=231072,use_cache=/var/cache/s3fs,del_cache,ensure_diskfree=20480"),
+        (231072, "allow_other,umask=0000,uid=231072,gid=231072,use_cache=/var/cache/s3fs,del_cache,fake_diskfree=21504,ensure_diskfree=1024"),
         # DAH-7320: every Volume mounts with a cache dir, so a lookup never waits behind an upload
-        (None, "allow_other,umask=0000,use_cache=/var/cache/s3fs,del_cache,ensure_diskfree=20480"),
+        (None, "allow_other,umask=0000,use_cache=/var/cache/s3fs,del_cache,fake_diskfree=21504,ensure_diskfree=1024"),
     ],
 )
 async def test_create_s3fs_volume_mount_options(

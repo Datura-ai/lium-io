@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from payload_models.payloads import CacheVolume, ContainerCreateRequest, WorkloadKind
+from payload_models.payloads import CacheVolume, ContainerCreateRequest, ExternalVolumeInfo, WorkloadKind
 from services.const import DPHN_CACHE_FREE_MARGIN_GB, DPHN_CACHE_LISTING_FLOOR_GB
 from services.container_cleanup import (
     FILLER_IMAGE_REPOSITORIES,
@@ -852,6 +852,22 @@ async def test_a_fresh_sized_rental_fits_only_under_the_df_guard_too(docker_serv
     monkeypatch.setattr(docker_service, "_get_existing_vloopback_bytes", AsyncMock(return_value=500 * 1024**3))
     rental = _rental(100, 50)
     rental.disk_share = 1.0
+
+    assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, rental, {}) is bool(removed)
+    assert _removed_volumes(ssh_client) == removed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "removed"), [(225, [_KIMI]), (235, [])])
+async def test_a_rental_with_a_volume_needs_its_s3fs_cache_reserve_free_too(docker_service, monkeypatch, free_gb, removed):
+    # DAH-7320: as the df_guard case, plus the 20 GB the Volume's s3fs cache may take
+    ssh_client = HostSshClient([_KIMI, "volume_pod"], free_gb=free_gb)
+    monkeypatch.setattr(docker_service, "_get_existing_vloopback_bytes", AsyncMock(return_value=500 * 1024**3))
+    rental = _rental(100, 50)
+    rental.disk_share = 1.0
+    rental.external_volume_info = ExternalVolumeInfo(
+        name="celium-volume", plugin="s3fs", iam_user_access_key="k", iam_user_secret_key="s"
+    )
 
     assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, rental, {}) is bool(removed)
     assert _removed_volumes(ssh_client) == removed
