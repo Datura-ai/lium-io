@@ -962,6 +962,20 @@ class ExecutorImageMessages:
         category="policy",
         impact="Score set to 0 until the node runs the official executor image",
     )
+    # the UNOFFICIAL verdict when no image digest was read (the scrape could not bind the executor's own container):
+    # nothing showed a mismatch, so the provider is told the image could not be verified
+    UNVERIFIED = MessageTemplate(
+        event="Executor image could not be verified",
+        reason="EXECUTOR_IMAGE_UNOFFICIAL",
+        severity="error",
+        category="policy",
+        impact="Score set to 0 until the executor's image can be verified",
+        remediation=(
+            "The machine scrape could not identify the executor's own container, so its image was not read. "
+            "Check that the executor container is running and that `docker ps` works on the host; the image "
+            "is read again on the next cycle."
+        ),
+    )
 
 
 class SysboxRequiredMessages:

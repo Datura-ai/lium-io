@@ -266,12 +266,36 @@ async def test_a_fault_that_hides_the_node_stays_the_verdict_when_the_session_dr
 
         async def run(self, ctx: Context) -> CheckResult:
             ctx.ssh.is_closed.return_value = dropped
-            return CheckResult(passed=False, event=_event(reason), fatal=True)
+            # an image verdict is a finding only on a digest it read (the unbound case is the next test)
+            event = _event(reason).model_copy(update={"what_we_saw": {"observed_digest": "sha256:" + "b" * 64}})
+            return CheckResult(passed=False, event=event, fatal=True)
 
     ok, events, _ = await Pipeline([_ReadsAFault()], _NullSink(), reconnect=AsyncMock()).run(_ctx(_session()))
 
     assert not ok and [e.reason_code for e in events] == [reason]
     assert failed_check_event(ok, events).what_we_saw["failed_reason"] == reason
+
+
+@pytest.mark.parametrize("dropped", [True, False])
+async def test_an_unbound_image_verdict_follows_the_transport_path_only_when_the_session_dropped(dropped):
+    # no digest read: a closed session also leaves the scrape unbound, so on a dead session the run ends on the
+    # transport failure (rollout grace applies); on a live one it still hides the node
+    class _ImageUnbound:
+        check_id = "executor.validate.image_version"
+        fatal = True
+        replays_after_session_drop = False
+
+        async def run(self, ctx: Context) -> CheckResult:
+            ctx.ssh.is_closed.return_value = dropped
+            event = _event("EXECUTOR_IMAGE_UNOFFICIAL").model_copy(update={"what_we_saw": {"observed_digest": None}})
+            return CheckResult(passed=False, event=event, fatal=True)
+
+    ok, events, _ = await Pipeline([_ImageUnbound()], _NullSink(), reconnect=AsyncMock()).run(_ctx(_session()))
+
+    if dropped:
+        _ends_on_the_dead_session(ok, events, own="EXECUTOR_IMAGE_UNOFFICIAL")
+    else:
+        assert not ok and [e.reason_code for e in events] == ["EXECUTOR_IMAGE_UNOFFICIAL"]
 
 
 async def test_an_availability_finding_stays_the_verdict_when_the_session_drops():

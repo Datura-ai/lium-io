@@ -499,12 +499,19 @@ REASONS_THAT_KEEP_STORED = frozenset(
 )
 
 
+# what_we_saw key of the image check's skip when the released image could not be read: the node's image is unverified
+EXPECTED_IMAGE_UNREAD = "expected_image_unread"
+
+
 def run_availability_errors(ok: bool, events: list[ValidationEvent]) -> list[dict] | None:
     """The availability errors a run sends: its own, plus the failed check's entry. A run ended by a reason in
-    REASONS_THAT_KEEP_STORED sends None when it found none, so the backend keeps what it stored."""
+    REASONS_THAT_KEEP_STORED, or one that could not verify the executor image, sends None when it found none, so the
+    backend keeps what it stored (an image hold is lifted only by a run that read the image)."""
     failed = failed_check_event(ok, events)
     errors = [e.model_dump(mode="json") for e in availability_errors([*events, failed] if failed else events)]
     if not ok and events and events[-1].reason_code in REASONS_THAT_KEEP_STORED:
+        return errors or None
+    if any(event.what_we_saw.get(EXPECTED_IMAGE_UNREAD) for event in events):
         return errors or None
     return errors
 
