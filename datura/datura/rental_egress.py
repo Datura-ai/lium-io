@@ -257,7 +257,7 @@ _JUMP_FIRST = (
     'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; '
     "AT=$(printf '%s\\n' \"$FWD\" | awk '$1 != \"-A\" { next } "
     "$0 == \"-A FORWARD -j DOCKER-USER\" { if (!bad) { ok = 1; exit } next } "
-    '{ t = ""; for (i = 3; i < NF; i++) if ($i == "-j") t = $(i + 1) } '
+    '{ t = ""; for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") { t = $(i + 1); break } } '
     f'!bad && (t == "" || t ~ /^({"|".join(_NOT_LETTING_THROUGH)})$/) {{ lead++; next }} {{ bad = 1 }} '
     "END { print ok ? \"ok\" : lead + 1 }'); "
     '[ "$AT" = ok ] || '

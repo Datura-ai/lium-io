@@ -576,7 +576,7 @@ case "$op" in
   -N|-F|-A|-I|-D|-X) mutating=1 ;;
 esac
 [ "$op" = -S ] && [ -z "$chain" ] && { echo "iptables: table \`filter' is incompatible, use 'nft' tool." >&2; exit 1; }
-[ "$op $chain" = "-S FORWARD" ] && { echo "-N FORWARD"; sed 's/^/-A FORWARD -j /' "$STATE/FORWARD" 2>/dev/null; exit 0; }
+[ "$op $chain" = "-S FORWARD" ] && { echo "-N FORWARD"; sed -e '/^-/s/^/-A FORWARD /' -e '/^-A/!s/^/-A FORWARD -j /' "$STATE/FORWARD" 2>/dev/null; exit 0; }
 case "$op" in
   -L) [ -f "$STATE/$chain" ] || { echo "iptables: No chain/target/match by that name." >&2; exit 1; } ;;
   -S) echo "-N DOCKER-USER"; grep -v RETURN "$STATE/DOCKER-USER" | sed 's/^/-A DOCKER-USER -j /' ;;
@@ -1510,6 +1510,8 @@ def test_a_failed_move_of_the_forward_jump_still_writes_the_boot_copy_and_the_co
         ),
         # a jump into a host chain ahead of ours is moved behind it too
         (["LOG", "HOST-FWD", "DOCKER-USER"], ["LOG", "DOCKER-USER", "HOST-FWD"]),
+        # a goto into a host chain can accept just the same
+        (["-d 10.0.0.0/8 -g HOST-FWD", "DOCKER-USER"], ["DOCKER-USER", "-d 10.0.0.0/8 -g HOST-FWD"]),
         # already where it belongs: nothing restored
         (["DROP -d 10.0.0.0/8", "DOCKER-USER", "ACCEPT"], None),
         (["DOCKER-USER", "DROP -d 10.0.0.0/8", "ACCEPT"], None),
