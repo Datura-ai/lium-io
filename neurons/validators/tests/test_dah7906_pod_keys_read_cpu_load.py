@@ -1,5 +1,7 @@
 """DAH-7906: a renter's own CPU load slowing the in-pod keys read is keys unknown, not the node unreachable."""
 import asyncio
+import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -141,3 +143,51 @@ async def test_no_strip_starts_when_it_could_not_end_before_the_callers_deadline
         result = await _check_pod_running_and_read_authorized_keys(ssh, "pod_x", deadline=deadline)
     assert result.authorized_keys == [RENTER, FOREIGN]
     assert not any("grep -vF" in c for c in ssh.commands)
+
+
+class QuickSSH:
+    """Every command answers at once; the pod lists the renter's key and a foreign one."""
+
+    def __init__(self):
+        self.commands = []
+
+    async def run(self, command):
+        self.commands.append(command)
+        if "docker ps" in command:
+            return SimpleNamespace(stdout="cid", stderr="", exit_status=0)
+        return SimpleNamespace(stdout=f"{RENTER}\n{FOREIGN}", stderr="", exit_status=0)
+
+
+def _strip_command():
+    ssh = QuickSSH()
+    asyncio.run(_check_pod_running_and_read_authorized_keys(ssh, "pod_x", deadline=None))
+    return next(c for c in ssh.commands if "grep -vF" in c)
+
+
+def _run_strip_script_locally(tmp_path, write_by_offset):
+    """The strip's host command, with docker exec replaced by a local `env` + `sh -c` over a temp keys file."""
+    import shlex
+    import subprocess
+
+    command = _strip_command()
+    script = shlex.split(command)[-1].replace("/root/.ssh", str(tmp_path))
+    keys = tmp_path / "authorized_keys"
+    keys.write_text(f"{RENTER}\n{FOREIGN}\n")
+    env = {**os.environ, "LIUM_KEYS_WRITE_BY": str(int(time.time()) + write_by_offset)}
+    subprocess.run(["sh", "-c", script], env=env, timeout=30)
+    return keys.read_text()
+
+
+def test_the_strip_writes_only_before_the_hosts_own_bound_ends(tmp_path):
+    """DAH-7906 QA scenario 1: the host's `timeout` ended the exec client while the held filter in the pod later
+    rewrote the keys file. The host stamps its own write-by time into the exec; past it the script writes nothing."""
+    assert _run_strip_script_locally(tmp_path, write_by_offset=60) == f"{RENTER}\n"
+    assert _run_strip_script_locally(tmp_path, write_by_offset=-1) == f"{RENTER}\n{FOREIGN}\n"
+
+
+def test_the_write_by_time_is_set_by_the_host_shell_before_the_exec():
+    command = _strip_command()
+    bound = POD_KEYS_READ_TIMEOUT_SECONDS
+    assert command.startswith(
+        f"timeout -k 5 {bound} /usr/bin/docker exec -u 0 -i -e LIUM_KEYS_WRITE_BY=$(($(date +%s)+{bound}-1)) "
+    )

@@ -1778,14 +1778,21 @@ async def _strip_foreign_pod_keys(
     patterns = " ".join(f"-e {shlex.quote(body)}" for body in FOREIGN_POD_KEY_BODIES)
     # cat into the same file keeps its owner and mode; copy only on grep exit 0 or 1 (1 = every line went), never on
     # an error such as a full disk, which would leave an empty temp file and wipe the renter's keys.
+    # The host's `timeout` ends only the docker exec client, not the script in the pod (DAH-7906 QA): a held grep
+    # would still write later, over keys the renter added since. So the write starts only before the host's own
+    # bound ends (its clock, a second early); past it the strip fails and is retried on the next read.
     script = (
         # DAH-6441: under the add/remove lock, or a key removed between this grep and the cat comes back
         _authorized_keys_lock("/root/.ssh", 1)
         + "f=/root/.ssh/authorized_keys; t=$(mktemp) || exit 1; "
-        f'grep -vF {patterns} "$f" > "$t" || [ $? -eq 1 ] && cat "$t" > "$f"; s=$?; rm -f "$t"; exit $s'
+        f'grep -vF {patterns} "$f" > "$t" || [ $? -eq 1 ] && [ "$(date +%s)" -lt "$LIUM_KEYS_WRITE_BY" ] '
+        '&& cat "$t" > "$f"; s=$?; rm -f "$t"; exit $s'
     )
+    write_by = {"LIUM_KEYS_WRITE_BY": f"$(($(date +%s)+{strip_bound}-1))"}
     try:
-        result = await ssh_client.run(f"timeout -k 5 {strip_bound} " + DockerCommand.exec_command(container_name, script))
+        result = await ssh_client.run(
+            f"timeout -k 5 {strip_bound} " + DockerCommand.exec_command(container_name, script, host_env=write_by)
+        )
     except (asyncssh.Error, OSError):
         raise
     except Exception as exc:
