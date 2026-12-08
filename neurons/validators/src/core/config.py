@@ -572,7 +572,7 @@ class Settings(BaseSettings):
     )
     # Run the hardware probe in a container on the rentals bridge while the node is unrented: one check, the same
     # challenge and the same fields, executed where a pod would run.
-    VERIFYX_IN_CONTAINER: bool = Field(env="VERIFYX_IN_CONTAINER", default=False)
+    VERIFYX_IN_CONTAINER: bool = Field(env="VERIFYX_IN_CONTAINER", default=True)
     VERIFYX_CONTAINER_IMAGE: str = Field(env="VERIFYX_CONTAINER_IMAGE", default="python:3.12-slim")
     VERIFYX_CONTAINER_TIMEOUT_SECONDS: int = Field(env="VERIFYX_CONTAINER_TIMEOUT_SECONDS", default=900, gt=0)
     # DiskSpaceCheck: free-space floor for an idle node, matching the renter listing of the same environment
