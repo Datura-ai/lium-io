@@ -725,11 +725,6 @@ def _ahead_of(listing: str, chain: str, targets, ahead: list[list[str]]) -> bool
     return False
 
 
-def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
-    """``miss_reasons``'s bridges, in ``bridges`` order."""
-    return list(miss_reasons(read_stdout, bridges))
-
-
 def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
     """The bridges of ``bridges`` whose drop the chain in force lacks (``iptables -S`` output, either rule order), each
     with why: the drops are not there, or which rule ahead of them lets its traffic through.
