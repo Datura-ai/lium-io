@@ -43,7 +43,7 @@ async def test_matching_host_passes(gpu_model, machine_arch, context_factory):
     ],
 )
 @pytest.mark.asyncio
-async def test_grace_gpu_on_other_host_fails_idle_node_fatally(
+async def test_grace_gpu_on_other_host_fails_and_delists_idle_node(
     gpu_model, machine_arch, context_factory
 ):
     result = await _run(context_factory, gpu_model=gpu_model, machine_arch=machine_arch)
@@ -51,6 +51,7 @@ async def test_grace_gpu_on_other_host_fails_idle_node_fatally(
     assert (result.passed, result.fatal) == (False, None)
     assert GraceHostArchCheck.fatal is True
     assert result.event.reason_code == Msg.REJECTED.reason
+    assert result.updates == {"clear_verified_job_info": True}
 
 
 @pytest.mark.asyncio
@@ -61,3 +62,4 @@ async def test_grace_gpu_on_other_host_under_live_rental_passes(context_factory)
 
     assert result.passed is True
     assert result.event.reason_code == Msg.REJECTED_WHILE_RENTED.reason
+    assert result.updates == {}
