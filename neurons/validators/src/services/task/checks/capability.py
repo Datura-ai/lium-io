@@ -231,8 +231,9 @@ class CapabilityCheck:
         result = None
         failure_reason = None
         # The liumd transport already ran this challenge through `liumd run` and judged it with
-        # the SSH path's own functions. Only a PASSING result is consumed; anything else runs over
-        # SSH exactly as before.
+        # the SSH path's own functions. In enforce a failed judgement has already ended the run,
+        # and a pass is consumed here; in shadow only a pass is consumed and anything else runs
+        # over SSH as before.
         allcards_deferred = False
         local = ctx.state.liumd_matmul
         transport = "ssh"

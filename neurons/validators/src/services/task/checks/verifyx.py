@@ -369,8 +369,9 @@ class VerifyXCheck:
             else {}
         )
         # The liumd transport already ran this challenge through `liumd run` and judged it with
-        # the SSH path's own functions. Only a PASSING result is consumed; anything else (and the
-        # cold-sample retry below) runs over SSH exactly as before.
+        # the SSH path's own functions. In enforce a failed judgement has already ended the run,
+        # and a pass is consumed here; in shadow only a pass is consumed and anything else (and
+        # the cold-sample retry below) runs over SSH as before.
         local = ctx.state.liumd_verifyx
         transport = "ssh"
         if local is not None:

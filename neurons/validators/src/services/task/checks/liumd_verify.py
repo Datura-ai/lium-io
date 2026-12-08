@@ -15,6 +15,7 @@ thresholds, per-card reasons or all-cards retry.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import replace
 from typing import Any
 
@@ -23,8 +24,10 @@ from services.liumd_chain import chain_problem
 from services.liumd_exec_client import LiumdExecClient, LiumdRefusal
 from services.executor_api_client import (
     DETAIL_MAX_CHARS,
+    EXECUTOR_DEADLINE_MARGIN_SECONDS,
     LiumdAnswer,
     LiumdUnavailable,
+    StepEvidence,
     build_intent,
     executor_deadline_s,
 )
@@ -32,6 +35,8 @@ from services.matrix_validation_service import (
     AllCardsPlan,
     AllCardsProbe,
     ELAPSED_SOURCE_EXECUTOR,
+    MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS,
+    MATRIX_VERIFY_TIMEOUT_SECONDS,
     MatmulChallenge,
     ValidationResult,
 )
@@ -44,6 +49,7 @@ from ..messages import LiumdVerifyMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
 from .capability import get_filler_only_container
+from .rented_mid_cycle import renter_pod_created_since_cycle_start
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
@@ -91,6 +97,12 @@ class LiumdVerifyCheck:
                 return self._skipped(ctx, f"cadence_error: {type(exc).__name__}: {exc}")
             if step is None:
                 return self._skipped(ctx, "not a sampled cycle")
+            try:
+                pod = await renter_pod_created_since_cycle_start(ctx)
+            except Exception as exc:  # noqa: BLE001 — an unread mark drops this sample, never the node
+                return self._skipped(ctx, f"rental_check_error: {type(exc).__name__}: {exc}")
+            if pod:
+                return self._skipped(ctx, f"renter pod since cycle start: {pod}")
             steps = (step,)
         try:
             return await self._run(ctx, steps=steps)
@@ -139,18 +151,38 @@ class LiumdVerifyCheck:
             verifyx = verifyx and "verifyx" in steps
         return matmul, verifyx
 
-    def _cap_seconds(self, want_matmul: bool, want_verifyx: bool) -> float:
+    def _cards_cap_seconds(self, cards_count: int) -> float:
+        # The SSH path's per-card cap, one wave at a time, plus each worker's startup and the
+        # client's margin. The executor's own matmul timeout is the same per-card cap, so a wave
+        # that runs to it still reaches us.
+        waves = -(-cards_count // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
+        return float(
+            waves * MATRIX_VERIFY_TIMEOUT_SECONDS
+            + cards_count * 5
+            + EXECUTOR_DEADLINE_MARGIN_SECONDS
+        )
+
+    def _primary_cap_seconds(self) -> float:
+        return float(MATRIX_VERIFY_TIMEOUT_SECONDS + EXECUTOR_DEADLINE_MARGIN_SECONDS)
+
+    def _verifyx_cap_seconds(self) -> float:
         if self.mode == "enforce":
-            matmul, verifyx = (
-                settings.LIUMD_ENFORCE_MATMUL_TIMEOUT_SECONDS,
-                settings.LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS,
-            )
-        else:
-            matmul, verifyx = (
-                settings.LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS,
-                settings.LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS,
-            )
-        return (matmul if want_matmul else 0) + (verifyx if want_verifyx else 0)
+            return float(settings.LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS)
+        return float(settings.LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS)
+
+    def _cap_seconds(self, want_matmul: bool, want_verifyx: bool, cards_count: int = 0) -> float:
+        matmul = 0.0
+        if want_matmul:
+            matmul = self._primary_cap_seconds()
+            if cards_count:
+                matmul += self._cards_cap_seconds(cards_count)
+        return matmul + (self._verifyx_cap_seconds() if want_verifyx else 0.0)
+
+    def _floor_seconds(self, want_matmul: bool, want_verifyx: bool, cards_count: int = 0) -> float:
+        matmul = 0
+        if want_matmul:
+            matmul = _MIN_MATMUL_SECONDS * (2 if cards_count else 1)
+        return matmul + (_MIN_VERIFYX_SECONDS if want_verifyx else 0)
 
     async def _run(self, ctx: Context, steps=None) -> CheckResult:
         want_matmul, want_verifyx = self._selected(steps)
@@ -163,16 +195,6 @@ class LiumdVerifyCheck:
             return self._skipped(ctx, "filler only")
         if ctx.config.validator_keypair is None:
             return self._miss(ctx, "no_keypair", "pipeline has no validator keypair to sign with")
-
-        margin = 60.0 if self.mode == "shadow" else 30.0
-        budget = min(
-            self._cap_seconds(want_matmul, want_verifyx), float(task_seconds_left(ctx)) - margin
-        )
-        floor = (_MIN_MATMUL_SECONDS if want_matmul else 0) + (
-            _MIN_VERIFYX_SECONDS if want_verifyx else 0
-        )
-        if budget < floor:
-            return self._miss(ctx, "no_task_time", f"{budget:.0f}s left below the {floor}s floor")
 
         primary: MatmulChallenge | None = None
         cards: AllCardsPlan | None = None
@@ -202,52 +224,81 @@ class LiumdVerifyCheck:
                     "; ".join(f"{k}={v}" for k, v in fallbacks.items()),
                 )
 
-            intent = build_intent(
-                executor_uuid=ctx.executor.uuid,
-                miner_hotkey=ctx.miner_hotkey,
-                matmul=matmul_step,
-                verifyx=verifyx_step,
-                parallel_gpu=False,
-                deadline_s=executor_deadline_s(int(budget)),
+            cards_asked = cards is not None and bool(cards.challenges)
+            cards_count = len(cards.challenges) if cards_asked else 0
+            margin = 60.0 if self.mode == "shadow" else 30.0
+            budget = min(
+                self._cap_seconds(want_matmul, want_verifyx, cards_count),
+                float(task_seconds_left(ctx)) - margin,
             )
-            for name in ("docker", "ports", "inspector"):
-                intent["steps"][name] = False
-
-            client = self._client_factory(ctx, budget)
-            try:
-                answer = await client.run(ctx.ssh, intent)
-            except LiumdUnavailable as exc:
-                return self._miss(ctx, exc.reason, exc.detail)
-            if isinstance(answer, LiumdRefusal):
+            floor = self._floor_seconds(want_matmul, want_verifyx, cards_count)
+            if budget < floor:
                 return self._miss(
-                    ctx,
-                    f"refused_{answer.error}",
-                    f"exit {answer.exit_status}: {answer.detail}",
+                    ctx, "no_task_time", f"{budget:.0f}s left below the {floor}s floor"
                 )
 
-            problem = chain_problem(
-                nonce=answer.nonce,
-                specs=answer.raw_specs,
-                raw_steps=answer.raw_steps,
-                chain=answer.chain,
-            )
-            specs_problem = self._specs_problem(ctx, answer)
-            if problem:
-                if self.mode == "enforce":
-                    return self._fail(ctx, problem, "the answer's chain did not verify")
-                self._metric(ctx, "fallback", "chain", problem)
-            if specs_problem:
-                if self.mode == "enforce":
-                    return self._fail(
-                        ctx, specs_problem, "the answer's specs do not match this node's specs"
+            split = self.mode == "enforce" and cards_asked and matmul_step is not None
+            card_answer: LiumdAnswer | None = None
+            cards_elapsed_s: float | None = None
+            problem = specs_problem = None
+            if split:
+                # The all-cards verdict fails a node whose cards serialise, so its wall clock is
+                # timed here: the executor's own timing is the one thing this check cannot trust.
+                cards_wire = matmul_step.model_copy(update={"primary": False})
+                primary_wire = matmul_step.model_copy(update={"devices": None, "primary": True})
+                rest_floor = _MIN_MATMUL_SECONDS + (
+                    _MIN_VERIFYX_SECONDS if want_verifyx else 0
+                )
+                cards_budget = min(self._cards_cap_seconds(cards_count), budget - rest_floor)
+                if cards_budget < _MIN_MATMUL_SECONDS:
+                    return self._miss(
+                        ctx, "no_task_time", f"{cards_budget:.0f}s left for the cards"
                     )
-                self._metric(ctx, "fallback", "specs", specs_problem)
+                started = time.perf_counter()
+                card_answer = await self._exchange(ctx, cards_budget, cards_wire, None)
+                if isinstance(card_answer, CheckResult):
+                    return card_answer
+                cards_elapsed_s = time.perf_counter() - started
+                failure = self._enforced_answer(ctx, card_answer)
+                if failure is not None:
+                    return failure
+                answer = await self._exchange(
+                    ctx, budget - cards_budget, primary_wire, verifyx_step
+                )
+                if isinstance(answer, CheckResult):
+                    return answer
+                failure = self._enforced_answer(ctx, answer)
+                if failure is not None:
+                    return failure
+            else:
+                answer = await self._exchange(ctx, budget, matmul_step, verifyx_step)
+                if isinstance(answer, CheckResult):
+                    return answer
+                problem, specs_problem = self._answer_problem(ctx, answer)
+                if problem:
+                    if self.mode == "enforce":
+                        return self._fail(ctx, problem, "the answer's chain did not verify")
+                    self._metric(ctx, "fallback", "chain", problem)
+                if specs_problem:
+                    if self.mode == "enforce":
+                        return self._fail(
+                            ctx, specs_problem, "the answer's specs do not match this node's specs"
+                        )
+                    self._metric(ctx, "fallback", "specs", specs_problem)
 
+            answers = [answer] if card_answer is None else [card_answer, answer]
             matmul_result = None
             verifyx_response = None
             if matmul_step is not None and primary is not None:
                 matmul_result = await self._consume_matmul(
-                    ctx, answer, primary, cards, fallbacks
+                    ctx,
+                    card_answer.step("matmul") if card_answer is not None else answer.step("matmul"),
+                    answer.step("matmul"),
+                    primary,
+                    cards,
+                    fallbacks,
+                    cards_elapsed_s=cards_elapsed_s,
+                    combined=card_answer is None,
                 )
             if verifyx_step is not None and verifyx_challenge is not None:
                 verifyx_response = self._consume_verifyx(
@@ -269,14 +320,17 @@ class LiumdVerifyCheck:
                             f"{name}_{fallbacks.get(name, 'missing')}",
                             "the answer did not produce a judged result",
                         )
+                steps_seen = {name: step.status for name, step in answer.steps.items()}
+                if card_answer is not None:
+                    steps_seen["matmul_cards"] = card_answer.step("matmul").status
                 what = {
-                    "round_trip_ms": answer.round_trip_ms,
-                    "executor_elapsed_ms": answer.elapsed_ms,
+                    "round_trip_ms": sum(a.round_trip_ms for a in answers),
+                    "executor_elapsed_ms": sum(a.elapsed_ms for a in answers),
                     "executor_version": answer.executor_version,
-                    "steps": {name: step.status for name, step in answer.steps.items()},
+                    "steps": steps_seen,
                     "consumed": wanted,
                     "fallbacks": fallbacks,
-                    "deadline_hit": answer.deadline_hit,
+                    "deadline_hit": any(a.deadline_hit for a in answers),
                 }
                 return CheckResult(
                     passed=True,
@@ -315,6 +369,57 @@ class LiumdVerifyCheck:
                 primary.close()
             if cards is not None:
                 cards.close()
+
+    async def _exchange(
+        self,
+        ctx: Context,
+        budget: float,
+        matmul: MatmulStep | None,
+        verifyx: VerifyXStep | None,
+    ) -> "LiumdAnswer | CheckResult":
+        intent = build_intent(
+            executor_uuid=ctx.executor.uuid,
+            miner_hotkey=ctx.miner_hotkey,
+            matmul=matmul,
+            verifyx=verifyx,
+            parallel_gpu=False,
+            deadline_s=executor_deadline_s(int(budget)),
+        )
+        for name in ("docker", "ports", "inspector"):
+            intent["steps"][name] = False
+        client = self._client_factory(ctx, budget)
+        try:
+            answer = await client.run(ctx.ssh, intent)
+        except LiumdUnavailable as exc:
+            return self._miss(ctx, exc.reason, exc.detail)
+        if isinstance(answer, LiumdRefusal):
+            return self._miss(
+                ctx,
+                f"refused_{answer.error}",
+                f"exit {answer.exit_status}: {answer.detail}",
+            )
+        return answer
+
+    def _answer_problem(self, ctx: Context, answer: LiumdAnswer) -> tuple[str | None, str | None]:
+        return (
+            chain_problem(
+                nonce=answer.nonce,
+                specs=answer.raw_specs,
+                raw_steps=answer.raw_steps,
+                chain=answer.chain,
+            ),
+            self._specs_problem(ctx, answer),
+        )
+
+    def _enforced_answer(self, ctx: Context, answer: LiumdAnswer) -> CheckResult | None:
+        problem, specs_problem = self._answer_problem(ctx, answer)
+        if problem:
+            return self._fail(ctx, problem, "the answer's chain did not verify")
+        if specs_problem:
+            return self._fail(
+                ctx, specs_problem, "the answer's specs do not match this node's specs"
+            )
+        return None
 
     @staticmethod
     def _specs_problem(ctx: Context, answer: LiumdAnswer) -> str | None:
@@ -435,22 +540,33 @@ class LiumdVerifyCheck:
     async def _consume_matmul(
         self,
         ctx: Context,
-        answer: LiumdAnswer,
+        cards_step: StepEvidence,
+        primary_step: StepEvidence,
         primary: MatmulChallenge,
         cards: AllCardsPlan | None,
         fallbacks: dict[str, str],
+        *,
+        cards_elapsed_s: float | None = None,
+        combined: bool,
     ) -> ValidationResult | None:
-        step = answer.step("matmul")
-        data = step.data or {}
+        data = cards_step.data or {}
         cards_asked = cards is not None and bool(cards.challenges)
-        if step.status != "ok" and not cards_asked:
-            fallbacks["matmul"] = f"step_{step.status}"
-            self._metric(ctx, "fallback", "matmul", fallbacks["matmul"], step_ms=step.ms)
+        if primary_step.status != "ok" and not cards_asked:
+            fallbacks["matmul"] = f"step_{primary_step.status}"
+            self._metric(
+                ctx, "fallback", "matmul", fallbacks["matmul"], step_ms=primary_step.ms
+            )
             return None
 
         all_cards = None
         if cards_asked:
             evidence = {int(card.get("card_index")): card for card in (data.get("per_card") or [])}
+            if not evidence:
+                fallbacks["matmul"] = f"cards_{cards_step.status}"
+                self._metric(
+                    ctx, "fallback", "matmul", fallbacks["matmul"], step_ms=cards_step.ms
+                )
+                return None
             card_outcomes = []
             for index, challenge in enumerate(cards.challenges):
                 card = evidence.get(index) or {}
@@ -464,9 +580,12 @@ class LiumdVerifyCheck:
                         exit_status=card.get("exit_status"),
                     )
                 )
-            timing = data.get("timing") or {}
-            wall_ms = timing.get("wall_clock_ms")
-            wall_clock_s = float(wall_ms or 0) / 1000.0 or step.ms / 1000.0
+            if cards_elapsed_s is not None:
+                wall_clock_s = cards_elapsed_s
+            else:
+                timing = data.get("timing") or {}
+                wall_ms = timing.get("wall_clock_ms")
+                wall_clock_s = float(wall_ms or 0) / 1000.0 or cards_step.ms / 1000.0
             all_cards = ctx.services.validation.judge_all_cards(
                 cards, card_outcomes, wall_clock_s
             )
@@ -492,24 +611,34 @@ class LiumdVerifyCheck:
                 return failure
 
         if cards_asked:
-            primary_evidence = data.get("primary")
+            if combined:
+                primary_evidence = data.get("primary")
+            else:
+                primary_evidence = {
+                    "status": primary_step.status,
+                    "stdout": primary_step.stdout,
+                    "stderr_tail": primary_step.stderr_tail,
+                    "ms": primary_step.ms,
+                }
             if not primary_evidence:
                 fallbacks["matmul"] = "primary_missing"
-                self._metric(ctx, "fallback", "matmul", "primary_missing", step_ms=step.ms)
+                self._metric(
+                    ctx, "fallback", "matmul", "primary_missing", step_ms=primary_step.ms
+                )
                 return None
             primary_status = primary_evidence.get("status")
             primary_stdout = primary_evidence.get("stdout")
             primary_stderr = primary_evidence.get("stderr_tail")
             primary_ms = primary_evidence.get("ms") or 0
         else:
-            primary_status = step.status
-            primary_stdout = step.stdout
-            primary_stderr = step.stderr_tail
-            primary_ms = step.ms
+            primary_status = primary_step.status
+            primary_stdout = primary_step.stdout
+            primary_stderr = primary_step.stderr_tail
+            primary_ms = primary_step.ms
         if primary_status != "ok" or not (primary_stdout or "").strip():
             reason = f"primary_{primary_status or 'empty'}"
             fallbacks["matmul"] = reason
-            self._metric(ctx, "fallback", "matmul", reason, step_ms=step.ms)
+            self._metric(ctx, "fallback", "matmul", reason, step_ms=primary_step.ms)
             return None
         judged = ctx.services.validation.judge_primary(
             primary,

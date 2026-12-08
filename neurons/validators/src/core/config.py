@@ -375,18 +375,12 @@ class Settings(BaseSettings):
     LIUMD_SHADOW_EVERY_N_CYCLES: int = Field(
         env="LIUMD_SHADOW_EVERY_N_CYCLES", default=4, ge=1
     )
-    # Hard caps around the whole liumd call, one step at a time.
-    LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS: int = Field(
-        env="LIUMD_SHADOW_MATMUL_TIMEOUT_SECONDS", default=90
-    )
+    # The VerifyX cap around the liumd call; matmul is sized from the card count and the SSH
+    # check's own per-card timeout, so it needs no setting.
     LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS: int = Field(
         env="LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS", default=210
     )
     # Enforce runs early, so its cap must leave the rest of the 15-minute cycle for later checks.
-    # A combined call uses the sum of the two per-step caps.
-    LIUMD_ENFORCE_MATMUL_TIMEOUT_SECONDS: int = Field(
-        env="LIUMD_ENFORCE_MATMUL_TIMEOUT_SECONDS", default=90
-    )
     LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS: int = Field(
         env="LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS", default=210
     )
