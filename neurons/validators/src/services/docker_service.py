@@ -12187,6 +12187,12 @@ class DockerService:
                 # same pinned key, opened now while the key is there (closed after the edit's undo, entered below)
                 connect_own_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
                 connections.push_async_callback(connect_own_ssh.aclose)
+                # an edit's undo holds the pod's host start lock for its whole start, beside the guard's connection:
+                # one more connection of its own, opened now for the same reason
+                start_lock_ssh = None
+                if local_volume:
+                    start_lock_ssh = _CreateOwnSsh(partial(_connect_own_ssh, executor_info, pkey, known_hosts_policy))
+                    connections.push_async_callback(start_lock_ssh.aclose)
                 # DAH-2740: undoes a failed edit while this SSH session is still open
                 edit_swap = await connections.enter_async_context(
                     _EditSwap(
@@ -12661,6 +12667,7 @@ class DockerService:
                         # the pod's bridge, also when the undo starts the original by its kept name (F-39)
                         network=rental_network_for(container_name),
                         connect_own_ssh=connect_own_ssh,
+                        start_lock_ssh=start_lock_ssh,
                         deadline=deadline,
                     )
                     edit_swap.plaintext_path = local_volume_path
@@ -14919,7 +14926,13 @@ class DockerService:
         return result.exit_status if result.exit_status in (0, 1, 2) else None
 
     @contextlib.asynccontextmanager
-    async def _pod_start_exclusion(self, executor_info: ExecutorSSHInfo, private_key: str | None, pod_id: str):
+    async def _pod_start_exclusion(
+        self,
+        executor_info: ExecutorSSHInfo,
+        private_key: str | None,
+        pod_id: str,
+        connect: Callable[[], Any] | None = None,
+    ):
         """Held by every start and remount of the pod: the Redis pod lock (orders the two processes' work), and the
         pod's host start lock, held shared over its own SSH session (_pod_start_fence_hold_command). A start goes
         ahead when Redis is unreachable, but never without the host lock: that is what makes a concurrent pending
@@ -14928,23 +14941,35 @@ class DockerService:
             if not private_key:  # nothing can be started without the key
                 yield
                 return
-            async with self._hold_pod_start_host_lock(executor_info, private_key, pod_id):
+            async with self._hold_pod_start_host_lock(executor_info, private_key, pod_id, connect):
                 yield
 
     @contextlib.asynccontextmanager
-    async def _hold_pod_start_host_lock(self, executor_info: ExecutorSSHInfo, private_key: str, pod_id: str):
-        policy = await self._prepare_known_hosts_policy(executor_info, None, {"pod_id": pod_id})
-        if policy is None:
-            raise RentalDockerOperationError("no pinned host key to hold the pod's start lock over")
-        async with _connect_own_ssh(executor_info, asyncssh.import_private_key(private_key), policy) as own_ssh:
-            # bounded only while waiting: a pending stop's fence holds the lock for at most its host timeout
-            async with asyncio.timeout(_FENCED_STOP_TIMEOUT_SEC + 10 + _OWN_SSH_CONNECTION_MARGIN_SEC):
-                process = await own_ssh.create_process(_pod_start_fence_hold_command(pod_id))
-                taken = (await process.stdout.readline()).strip()
-            # "none" (no flock or lock dir) holds nothing a pending stop's fence would see: no start goes ahead without it
-            if taken != "held":
-                raise RentalDockerOperationError("the pod's host start lock could not be taken")
-            yield
+    async def _hold_pod_start_host_lock(
+        self, executor_info: ExecutorSSHInfo, private_key: str, pod_id: str, connect: Callable[[], Any] | None = None
+    ):
+        """``connect``: a connection opened earlier (a create's, while its uploaded key was still there), used instead
+        of dialling one now."""
+        if connect is None:
+            policy = await self._prepare_known_hosts_policy(executor_info, None, {"pod_id": pod_id})
+            if policy is None:
+                raise RentalDockerOperationError("no pinned host key to hold the pod's start lock over")
+            connect = partial(_connect_own_ssh, executor_info, asyncssh.import_private_key(private_key), policy)
+        async with connect() as own_ssh:
+            process = None
+            try:
+                # bounded only while waiting: a pending stop's fence holds the lock for at most its host timeout
+                async with asyncio.timeout(_FENCED_STOP_TIMEOUT_SEC + 10 + _OWN_SSH_CONNECTION_MARGIN_SEC):
+                    process = await own_ssh.create_process(_pod_start_fence_hold_command(pod_id))
+                    taken = (await process.stdout.readline()).strip()
+                # "none" (no flock or lock dir) holds nothing a pending stop's fence would see: no start goes ahead
+                if taken != "held":
+                    raise RentalDockerOperationError("the pod's host start lock could not be taken")
+                yield
+            finally:
+                # a lent connection outlives this hold: end the holder, so the lock does not stay with the connection
+                if process is not None:
+                    process.close()
 
     async def _stop_if_still_the_run_read(
         self,
@@ -15149,14 +15174,16 @@ class DockerService:
         remount: bool = True,
         network: str | None = None,
         connect_own_ssh: Callable[[], Any] | None = None,
+        start_lock_ssh: Callable[[], Any] | None = None,
         deadline: float | None = None,
     ) -> None:
         """`docker start` plus :meth:`_restore_mount_and_sshd_after_start`, on clients the caller already
         holds — the undo of a failed edit (``_EditSwap.restore``), whose SSH session is open anyway. ``network``: the
         pod's own bridge, named after the pod, never after the kept name the undo starts the container by (F-39).
         ``connect_own_ssh``: the pod bridge's guard, renewals and release run on connections it opens, so the undo's
-        own reads (what Docker reports for the pod) keep ``ssh_client``'s session. ``deadline``: the undo's, which the
-        guard ends before."""
+        own reads (what Docker reports for the pod) keep ``ssh_client``'s session. ``start_lock_ssh``: the connection the
+        pod's host start lock is held over (one dialled now without it). ``deadline``: the undo's, which the guard ends
+        before."""
         network = network or rental_network_for(container_name)
         starts: list[asyncio.Future] = []
 
@@ -15183,7 +15210,7 @@ class DockerService:
         # unmounted and then stop it after this undo restarted and remounted it
         # kept from every reaper from its guard until the started container references it
         async with _pod_bridge_held(network, connect_own_ssh, deadline) as bridge_hold:
-            async with self._pod_start_exclusion(executor_info, private_key, pod_id):
+            async with self._pod_start_exclusion(executor_info, private_key, pod_id, start_lock_ssh):
                 # unreadable state or id fails the undo before any start, like start_existing_container: a start the
                 # cleanup below could not follow by id would leave the pod up without its remount. The id is read first and
                 # everything after goes by it, so a container that takes the name meanwhile is neither judged nor remounted
