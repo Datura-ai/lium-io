@@ -237,13 +237,15 @@ class LiumdVerifyCheck:
                     ctx, "no_task_time", f"{budget:.0f}s left below the {floor}s floor"
                 )
 
-            split = self.mode == "enforce" and cards_asked and matmul_step is not None
+            split = cards_asked and matmul_step is not None
             card_answer: LiumdAnswer | None = None
             cards_elapsed_s: float | None = None
             problem = specs_problem = None
+            card_problem = card_specs_problem = None
             if split:
                 # The all-cards verdict fails a node whose cards serialise, so its wall clock is
                 # timed here: the executor's own timing is the one thing this check cannot trust.
+                # Shadow sends the same two calls, so it exercises what enforce runs.
                 cards_wire = matmul_step.model_copy(update={"primary": False})
                 primary_wire = matmul_step.model_copy(update={"devices": None, "primary": True})
                 rest_floor = _MIN_MATMUL_SECONDS + (
@@ -259,32 +261,46 @@ class LiumdVerifyCheck:
                 if isinstance(card_answer, CheckResult):
                     return card_answer
                 cards_elapsed_s = time.perf_counter() - started
-                failure = self._enforced_answer(ctx, card_answer)
-                if failure is not None:
-                    return failure
+                if self.mode == "enforce":
+                    failure = self._enforced_answer(ctx, card_answer)
+                    if failure is not None:
+                        return failure
+                else:
+                    card_problem, card_specs_problem = self._log_shadow_answer(ctx, card_answer)
                 answer = await self._exchange(
                     ctx, budget - cards_budget, primary_wire, verifyx_step
                 )
                 if isinstance(answer, CheckResult):
                     return answer
-                failure = self._enforced_answer(ctx, answer)
-                if failure is not None:
-                    return failure
+                if self.mode == "enforce":
+                    failure = self._enforced_answer(ctx, answer)
+                    if failure is not None:
+                        return failure
+                else:
+                    answer_problem, answer_specs_problem = self._log_shadow_answer(ctx, answer)
+                    problem = (
+                        "; ".join(x for x in (card_problem, answer_problem) if x) or None
+                    )
+                    specs_problem = (
+                        "; ".join(
+                            x for x in (card_specs_problem, answer_specs_problem) if x
+                        )
+                        or None
+                    )
             else:
                 answer = await self._exchange(ctx, budget, matmul_step, verifyx_step)
                 if isinstance(answer, CheckResult):
                     return answer
-                problem, specs_problem = self._answer_problem(ctx, answer)
-                if problem:
-                    if self.mode == "enforce":
+                if self.mode == "enforce":
+                    problem, specs_problem = self._answer_problem(ctx, answer)
+                    if problem:
                         return self._fail(ctx, problem, "the answer's chain did not verify")
-                    self._metric(ctx, "fallback", "chain", problem)
-                if specs_problem:
-                    if self.mode == "enforce":
+                    if specs_problem:
                         return self._fail(
                             ctx, specs_problem, "the answer's specs do not match this node's specs"
                         )
-                    self._metric(ctx, "fallback", "specs", specs_problem)
+                else:
+                    problem, specs_problem = self._log_shadow_answer(ctx, answer)
 
             answers = [answer] if card_answer is None else [card_answer, answer]
             matmul_result = None
@@ -420,6 +436,16 @@ class LiumdVerifyCheck:
                 ctx, specs_problem, "the answer's specs do not match this node's specs"
             )
         return None
+
+    def _log_shadow_answer(
+        self, ctx: Context, answer: LiumdAnswer
+    ) -> tuple[str | None, str | None]:
+        problem, specs_problem = self._answer_problem(ctx, answer)
+        if problem:
+            self._metric(ctx, "fallback", "chain", problem)
+        if specs_problem:
+            self._metric(ctx, "fallback", "specs", specs_problem)
+        return problem, specs_problem
 
     @staticmethod
     def _specs_problem(ctx: Context, answer: LiumdAnswer) -> str | None:

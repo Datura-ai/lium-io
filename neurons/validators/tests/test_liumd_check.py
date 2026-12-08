@@ -95,7 +95,7 @@ def _matmul_validation(cards: AllCardsPlan | None = None) -> SimpleNamespace:
         },
         judge_all_cards=MagicMock(return_value=SimpleNamespace(passed=True, failure_reason="")),
         all_cards_failure=MagicMock(return_value=None),
-        judge_primary=MagicMock(return_value=SimpleNamespace(success=True)),
+        judge_primary=MagicMock(return_value=SimpleNamespace(success=True, metrics={})),
     )
 
 
@@ -250,3 +250,70 @@ async def test_enforce_times_the_cards_call_on_the_validator(monkeypatch):
     assert "devices" not in intents[1]["steps"]["matmul"]
     measured = validation.judge_all_cards.call_args.args[2]
     assert measured != 0.001  # the executor's timing is not what judged the cards
+
+
+@pytest.mark.asyncio
+async def test_shadow_sends_the_same_two_calls_as_enforce(monkeypatch):
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "shadow")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
+    monkeypatch.setattr(LiumdVerifyCheck, "_due", lambda self, ctx: _ready("matmul"))
+    monkeypatch.setattr(liumd, "renter_pod_created_since_cycle_start", _no_renter)
+    cards = AllCardsPlan(
+        gpu_model="H100",
+        sized_vram_mb=1000,
+        card_uuids=["GPU-1", "GPU-2"],
+        challenges=[_challenge(1), _challenge(2)],
+    )
+    validation = _matmul_validation(cards)
+    ctx = _context(validation=validation)
+    client = _StubClient(
+        [
+            lambda intent: _answer(
+                intent,
+                {
+                    "matmul": _step(
+                        data={
+                            "per_card": [
+                                {"card_index": 0, "status": "ok", "stdout": "a", "exit_status": 0},
+                                {"card_index": 1, "status": "ok", "stdout": "b", "exit_status": 0},
+                            ],
+                            "timing": {"wall_clock_ms": 1},
+                        }
+                    )
+                },
+            ),
+            lambda intent: _answer(intent, {"matmul": _step()}),
+        ]
+    )
+    check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="shadow")
+
+    result = await check.run(ctx)
+
+    assert result.passed is True
+    assert len(client.intents) == 2
+    assert client.intents[0]["steps"]["matmul"]["primary"] is False
+    assert client.intents[1]["steps"]["matmul"]["primary"] is True
+    measured = validation.judge_all_cards.call_args.args[2]
+    assert measured != 0.001
+
+
+@pytest.mark.asyncio
+async def test_shadow_logs_a_chain_problem_without_failing(monkeypatch):
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "shadow")
+    monkeypatch.setattr(LiumdVerifyCheck, "_due", lambda self, ctx: _ready("matmul"))
+    monkeypatch.setattr(liumd, "renter_pod_created_since_cycle_start", _no_renter)
+    monkeypatch.setattr(liumd, "chain_problem", lambda **_: "bad_chain")
+    ctx = _context(validation=_matmul_validation())
+    check = LiumdVerifyCheck(
+        lambda _ctx, _budget: _StubClient(
+            [lambda intent: _answer(intent, {"matmul": _step()})]
+        ),
+        mode="shadow",
+    )
+    metrics = []
+    check._metric = lambda *a, **k: metrics.append(a)
+
+    result = await check.run(ctx)
+
+    assert result.passed is True
+    assert any(m[1:] == ("fallback", "chain", "bad_chain") for m in metrics)
