@@ -201,6 +201,7 @@ class BootstrapHarness:
             "LIUM_VULKAN_ICD_DIR": str(self.vulkan_icd_dir),
             "LIUM_APT_ETC": str(self.apt_etc),
             "LIUM_EXTRAS_LOG": str(self.root / "extras.log"),
+            "LIUM_SSHD_MODE_FILE": str(self.root / "sshd-mode"),
             **extra_env,
         }
         return subprocess.run(
@@ -792,6 +793,21 @@ def test_an_image_without_sshd_gets_the_pinned_build_and_no_package_manager(harn
     assert (harness.root / "empty").is_dir()
     # the watchdog restarts the same build
     assert f"--watchdog-loop --static-dir {static_dir}" in (harness.state / "nohup_calls").read_text()
+
+
+def test_a_rerun_with_no_arguments_after_a_pod_restart_starts_the_same_pinned_build(harness):
+    # the executor's restart recovery runs the script with no arguments; it must not fall back to the mirrors
+    static_dir, env = _static(harness)
+    assert harness.run("--static-dir", str(static_dir), **env).returncode == 0
+    (harness.state / "sshd_running").unlink()  # the restart ended sshd
+    (harness.state / "static_sshd_started").unlink()
+
+    result = harness.run("--grace", "0", **env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert harness.apt_calls() == []
+    assert harness.sshd_start_attempts() == []
+    assert _lines(harness.state / "static_sshd_started") == [f"-f {static_dir}/sshd_config"]
 
 
 @pytest.mark.parametrize("files", [("sshd",), ("sshd", "sshd-session", "ssh-keygen")])

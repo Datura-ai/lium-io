@@ -654,6 +654,15 @@ while [ "$#" -gt 0 ]; do
 done
 GRACE_SECS="$(int_or "${GRACE_SECS:-}" "" 300)"
 
+# The chosen sshd is kept beside this script, so a re-run with no arguments (the executor's recovery after a pod
+# restart) starts the same pinned build, never the image's package manager.
+MODE_FILE="${LIUM_SSHD_MODE_FILE:-$SCRIPT_PATH.static-dir}"
+if [ -n "$STATIC_DIR" ]; then
+    printf '%s\n' "$STATIC_DIR" > "$MODE_FILE" || log "Could not record the pinned sshd dir in $MODE_FILE"
+elif [ -f "$MODE_FILE" ]; then
+    STATIC_DIR="$(cat "$MODE_FILE" 2>/dev/null || true)"
+fi
+
 # Headless Vulkan: the NVIDIA toolkit injects the driver libraries but, on many hosts, no ICD
 # file, or only the GLX one, which needs an X server. Register the EGL library, which works
 # without one. Best effort: it never fails the bootstrap.
