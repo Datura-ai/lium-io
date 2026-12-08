@@ -361,7 +361,7 @@ class LiumdVerifyCheck:
                 )
 
             comparison = self._shadow_what(
-                ctx, answer, matmul_result, verifyx_response, wanted
+                ctx, answers, matmul_result, verifyx_response, wanted
             )
             if problem:
                 comparison["match"] = False
@@ -469,18 +469,19 @@ class LiumdVerifyCheck:
     def _shadow_what(
         self,
         ctx: Context,
-        answer: LiumdAnswer,
+        answers: list[LiumdAnswer],
         matmul: ValidationResult | None,
         verifyx: VerifyXResponse | None,
         wanted: list[str],
     ) -> dict[str, Any]:
+        answer = answers[-1]
         what: dict[str, Any] = {
             "steps": wanted,
             "match": True,
             "executor_version": answer.executor_version,
-            "round_trip_ms": answer.round_trip_ms,
-            "executor_elapsed_ms": answer.elapsed_ms,
-            "deadline_hit": answer.deadline_hit,
+            "round_trip_ms": sum(item.round_trip_ms for item in answers),
+            "executor_elapsed_ms": sum(item.elapsed_ms for item in answers),
+            "deadline_hit": any(item.deadline_hit for item in answers),
         }
         if "matmul" in wanted:
             ssh = getattr(ctx.state, "gpu_metrics", None) or {}

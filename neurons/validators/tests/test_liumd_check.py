@@ -69,6 +69,36 @@ def _challenge(card_index: int | None = None) -> SimpleNamespace:
     )
 
 
+def _two_cards() -> AllCardsPlan:
+    return AllCardsPlan(
+        gpu_model="H100",
+        sized_vram_mb=1000,
+        card_uuids=["GPU-1", "GPU-2"],
+        challenges=[_challenge(1), _challenge(2)],
+    )
+
+
+def _cards_answer(intent) -> LiumdAnswer:
+    return _answer(
+        intent,
+        {
+            "matmul": _step(
+                data={
+                    "per_card": [
+                        {"card_index": 0, "status": "ok", "stdout": "a", "exit_status": 0},
+                        {"card_index": 1, "status": "ok", "stdout": "b", "exit_status": 0},
+                    ],
+                    "timing": {"wall_clock_ms": 1},
+                }
+            )
+        },
+    )
+
+
+def _primary_answer(intent) -> LiumdAnswer:
+    return _answer(intent, {"matmul": _step()})
+
+
 @pytest.fixture(autouse=True)
 def _flags(monkeypatch):
     monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "off")
@@ -211,33 +241,9 @@ async def test_the_shadow_cadence_holds(monkeypatch):
 async def test_enforce_times_the_cards_call_on_the_validator(monkeypatch):
     monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
     monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
-    cards = AllCardsPlan(
-        gpu_model="H100",
-        sized_vram_mb=1000,
-        card_uuids=["GPU-1", "GPU-2"],
-        challenges=[_challenge(1), _challenge(2)],
-    )
-    validation = _matmul_validation(cards)
+    validation = _matmul_validation(_two_cards())
     ctx = _context(validation=validation)
-    client = _StubClient(
-        [
-            lambda intent: _answer(
-                intent,
-                {
-                    "matmul": _step(
-                        data={
-                            "per_card": [
-                                {"card_index": 0, "status": "ok", "stdout": "a", "exit_status": 0},
-                                {"card_index": 1, "status": "ok", "stdout": "b", "exit_status": 0},
-                            ],
-                            "timing": {"wall_clock_ms": 1},
-                        }
-                    )
-                },
-            ),
-            lambda intent: _answer(intent, {"matmul": _step()}),
-        ]
-    )
+    client = _StubClient([_cards_answer, _primary_answer])
     check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="enforce")
 
     result = await check.run(ctx)
@@ -253,38 +259,36 @@ async def test_enforce_times_the_cards_call_on_the_validator(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bad_call", [1, 2])
+async def test_a_chain_problem_on_either_split_call_fails_enforce(monkeypatch, bad_call):
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
+    calls = {"n": 0}
+
+    def chain_problem(**_):
+        calls["n"] += 1
+        return "bad_chain" if calls["n"] == bad_call else None
+
+    monkeypatch.setattr(liumd, "chain_problem", chain_problem)
+    ctx = _context(validation=_matmul_validation(_two_cards()))
+    client = _StubClient([_cards_answer, _primary_answer])
+    check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="enforce")
+
+    result = await check.run(ctx)
+
+    assert result.passed is False
+    assert len(client.intents) == bad_call
+
+
+@pytest.mark.asyncio
 async def test_shadow_sends_the_same_two_calls_as_enforce(monkeypatch):
     monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "shadow")
     monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(LiumdVerifyCheck, "_due", lambda self, ctx: _ready("matmul"))
     monkeypatch.setattr(liumd, "renter_pod_created_since_cycle_start", _no_renter)
-    cards = AllCardsPlan(
-        gpu_model="H100",
-        sized_vram_mb=1000,
-        card_uuids=["GPU-1", "GPU-2"],
-        challenges=[_challenge(1), _challenge(2)],
-    )
-    validation = _matmul_validation(cards)
+    validation = _matmul_validation(_two_cards())
     ctx = _context(validation=validation)
-    client = _StubClient(
-        [
-            lambda intent: _answer(
-                intent,
-                {
-                    "matmul": _step(
-                        data={
-                            "per_card": [
-                                {"card_index": 0, "status": "ok", "stdout": "a", "exit_status": 0},
-                                {"card_index": 1, "status": "ok", "stdout": "b", "exit_status": 0},
-                            ],
-                            "timing": {"wall_clock_ms": 1},
-                        }
-                    )
-                },
-            ),
-            lambda intent: _answer(intent, {"matmul": _step()}),
-        ]
-    )
+    client = _StubClient([_cards_answer, _primary_answer])
     check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="shadow")
 
     result = await check.run(ctx)
@@ -295,6 +299,32 @@ async def test_shadow_sends_the_same_two_calls_as_enforce(monkeypatch):
     assert client.intents[1]["steps"]["matmul"]["primary"] is True
     measured = validation.judge_all_cards.call_args.args[2]
     assert measured != 0.001
+
+
+@pytest.mark.asyncio
+async def test_the_shadow_line_counts_both_calls(monkeypatch):
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "shadow")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
+    monkeypatch.setattr(LiumdVerifyCheck, "_due", lambda self, ctx: _ready("matmul"))
+    monkeypatch.setattr(liumd, "renter_pod_created_since_cycle_start", _no_renter)
+    ctx = _context(validation=_matmul_validation(_two_cards()))
+
+    def cards_answer(intent):
+        answer = _cards_answer(intent)
+        answer.deadline_hit = True
+        return answer
+
+    client = _StubClient([cards_answer, _primary_answer])
+    check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="shadow")
+    shadow = []
+    check._metric = lambda *args, **fields: shadow.append(fields) if args[1] == "shadow" else None
+
+    result = await check.run(ctx)
+
+    assert result.passed is True
+    assert shadow[0]["round_trip_ms"] == 12
+    assert shadow[0]["executor_elapsed_ms"] == 10
+    assert shadow[0]["deadline_hit"] is True
 
 
 @pytest.mark.asyncio
