@@ -1103,19 +1103,26 @@ def _missing_codes():
 
 
 @pytest.mark.asyncio
-async def test_a_held_miss_checked_for_longer_than_its_expiry_outlives_a_restart(context_factory, monkeypatch):
-    # gateway review: a confirmed miss, then days of checks that read nothing, then a restart: still held
+async def test_a_held_miss_checked_for_weeks_of_unread_and_unwritten_checks_outlives_a_restart(context_factory, monkeypatch):
+    # gateway review: a confirmed miss, then weeks of checks that read nothing and whose writes fail, then a restart:
+    # still held, as the stored miss has no expiry for those checks to keep renewing
+    import redis.exceptions
+
     from helpers import FakeRedis, build_services
 
     class ExpiringRedis(FakeRedis):
         now = 0.0
+        writes_fail = False
 
         async def set(self, key, value, ex=None):
+            if self.writes_fail:
+                raise redis.exceptions.ConnectionError("pool timeout")
             await super().set(key, value, ex=ex)
-            self.ttl[key] = self.now + ex
+            if ex is not None:
+                self.ttl[key] = self.now + ex
 
         async def get(self, key):
-            if key in self.ttl and self.now >= self.ttl[key]:
+            if self.ttl.get(key) is not None and self.now >= self.ttl[key]:
                 self.store.pop(key, None)
             return await super().get(key)
 
@@ -1128,7 +1135,8 @@ async def test_a_held_miss_checked_for_longer_than_its_expiry_outlives_a_restart
     assert _reported(await check.run(context_factory(ssh=_ssh(helper_rc=[0, 4], helper_stdout=listed), services=services))) == (
         _missing_codes()
     )
-    for day in range(1, 9):
+    redis_.writes_fail = True
+    for day in range(1, 31):
         redis_.now = day * 24 * 3600
         unread = await check.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
         assert _reported(unread) == _missing_codes()
@@ -1185,12 +1193,18 @@ async def test_a_read_miss_whose_validator_repair_fails_is_held(context_factory,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["error", "stall"])
-async def test_an_unread_held_miss_store_never_sends_a_list_without_it(context_factory, monkeypatch, failure):
+@pytest.mark.parametrize("position", ["in_run", "completion"])
+async def test_an_unread_held_miss_store_never_sends_a_list_without_it(context_factory, monkeypatch, failure, position):
     # after a restart the stored miss may be there: a Redis read that fails or stalls ends the run as the
-    # validator's own Redis failure (the cycle is withheld), inside the guard's budget
+    # validator's own Redis failure (the cycle is withheld), inside the guard's budget; at completion too, for a run
+    # that ended before the in-run read
+    from unittest.mock import AsyncMock
+
     import redis.exceptions
 
     from helpers import FakeRedis, build_services
+    from services.task.messages import GpuCountMessages
+    from services.task.pipeline import CheckResult, Pipeline
 
     class Unread(FakeRedis):
         async def get(self, key):
@@ -1198,16 +1212,29 @@ async def test_an_unread_held_miss_store_never_sends_a_list_without_it(context_f
                 await asyncio.Event().wait()
             raise redis.exceptions.ConnectionError("pool timeout")
 
+    class _Fatal:
+        check_id = "gpu.count"
+        fatal = True
+
+        async def run(self, ctx):
+            return CheckResult(
+                passed=False,
+                event=rental_egress_guard.render_message(
+                    GpuCountMessages.COUNT_EXCEEDS, ctx=ctx, check_id=self.check_id, what={}
+                ),
+            )
+
     _capable(monkeypatch)
     _rented(monkeypatch)
     monkeypatch.setattr(rental_egress_guard, "_REDIS_TIMEOUT_SECONDS", 0.05)
-    services = build_services(redis=Unread())
+    ctx = context_factory(ssh=_ssh(helper_rc=4), services=build_services(redis=Unread()))
+    if position == "in_run":
+        run = RentalEgressGuardCheck(rented_only=True).run(ctx)
+    else:
+        run = Pipeline([_RootLogin(), _Fatal(), RentalEgressGuardCheck()], AsyncMock()).run(ctx)
 
     with pytest.raises((redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):
-        await asyncio.wait_for(
-            RentalEgressGuardCheck(rented_only=True).run(context_factory(ssh=_ssh(helper_rc=4), services=services)),
-            timeout=2,
-        )
+        await asyncio.wait_for(run, timeout=2)
 
 
 @pytest.mark.asyncio
@@ -1242,40 +1269,6 @@ async def test_the_store_is_read_once_per_node_per_process_after_a_read_that_ans
     assert redis_.gets == 2
 
 
-@pytest.mark.asyncio
-async def test_an_unread_store_at_completion_withholds_the_run(context_factory, monkeypatch):
-    # a run that ended before the in-run read: the completion read of the store fails, so the run is not sent without
-    # the miss it may hold (the validator's own Redis failure withholds the cycle)
-    from unittest.mock import AsyncMock
-
-    import redis.exceptions
-
-    from helpers import FakeRedis, build_services
-    from services.task.messages import GpuCountMessages
-    from services.task.pipeline import CheckResult, Pipeline
-
-    class Unread(FakeRedis):
-        async def get(self, key):
-            raise redis.exceptions.ConnectionError("pool timeout")
-
-    class _Fatal:
-        check_id = "gpu.count"
-        fatal = True
-
-        async def run(self, ctx):
-            return CheckResult(
-                passed=False,
-                event=rental_egress_guard.render_message(
-                    GpuCountMessages.COUNT_EXCEEDS, ctx=ctx, check_id=self.check_id, what={}
-                ),
-            )
-
-    _capable(monkeypatch)
-    services = build_services(redis=Unread())
-    pipeline = Pipeline([_RootLogin(), _Fatal(), RentalEgressGuardCheck()], AsyncMock())
-
-    with pytest.raises(redis.exceptions.ConnectionError):
-        await pipeline.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
 
 
 @pytest.mark.asyncio

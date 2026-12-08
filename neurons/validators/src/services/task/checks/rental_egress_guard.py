@@ -99,9 +99,10 @@ BUDGET_MARGIN_SECONDS = 30
 
 # A confirmed miss is kept in Redis as well as in memory: a restarted validator's first cycles that read nothing must
 # still report it, or the backend clears the stored miss and lists the node with its rules still missing. Cleared only
-# by a definite read (rules present, or nothing to guard); the expiry only bounds a node that is never checked again.
+# by a definite read (rules present, or nothing to guard), never by time: an expiry would let a node whose reads stay
+# unreadable (or whose write failed) lose its hold on the next restart. A node that is never checked again keeps one
+# small key.
 _MISSING_REDIS_PREFIX = "rental_egress_missing"
-_MISSING_REDIS_TTL_SECONDS = 7 * 24 * 3600
 # each Redis call, inside the guard's own budget: the pool's own wait for a connection is far longer than a cycle
 _REDIS_TIMEOUT_SECONDS = 5
 
@@ -183,10 +184,10 @@ class RentalEgressGuardCheck:
             self._missing[key] = json.loads(stored)
 
     async def _persist_miss(self, ctx: Context, key: tuple, read: dict) -> None:
-        """Written on every check that ends with the miss held, so its expiry runs from the node's last check."""
+        """Written on every check that ends with the miss held, so a write that failed is made by the next check."""
         try:
             async with self._redis_timeout(ctx):
-                await ctx.services.redis.set(_missing_redis_key(key), json.dumps(read), ex=_MISSING_REDIS_TTL_SECONDS)
+                await ctx.services.redis.set(_missing_redis_key(key), json.dumps(read))
         except Exception as exc:  # noqa: BLE001 - held in memory still; the next check writes it again
             logger.warning(_m("Rental egress guard: held miss not written to Redis", extra={"error": repr(exc)[:300]}))
 
