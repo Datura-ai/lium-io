@@ -1010,51 +1010,55 @@ def test_the_direct_kill_reads_a_killed_init_as_gone():
 CID = "ab" * 32
 
 
-def _sweep(tmp_path, cid, cgroups):
-    """Run the direct kill with its two docker lookups and the /proc cgroup glob pointed at real children and
-    fake cgroup files (tmp_path/<pid>/cgroup); returns (stdout, {name: still running})."""
+def _cgroup_kill(tmp_path, cid, dirs):
+    """Run the direct kill on a real child (the init), its id lookup answering `cid`, against a fake host cgroup tree
+    (tmp_path/<dir>, with a cgroup.kill file where dirs[dir] is True); returns (stdout, {dir: cgroup.kill text})."""
     import subprocess
 
+    for d, has_kill in dirs.items():
+        (tmp_path / d).mkdir(parents=True, exist_ok=True)
+        if has_kill:
+            (tmp_path / d / "cgroup.kill").write_text("")
     init = subprocess.Popen(["sleep", "60"])
-    kids = {name: subprocess.Popen(["sleep", "60"]) for name in cgroups}
     try:
-        for name, text in cgroups.items():
-            (tmp_path / str(kids[name].pid)).mkdir()
-            (tmp_path / str(kids[name].pid) / "cgroup").write_text(text)
         script = DockerCommand.kill_container_processes("pod_x")
         pid_lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
         id_lookup = "$(/usr/bin/docker inspect -f '{{.Id}}' pod_x 2>/dev/null)"
-        assert pid_lookup in script and id_lookup in script and "/proc/[0-9]*/cgroup" in script
-        script = (script.replace(pid_lookup, str(init.pid)).replace(id_lookup, f"'{cid}'")
-                  .replace("/proc/[0-9]*/cgroup", f"{tmp_path}/[0-9]*/cgroup"))
+        host = "nsenter -t 1 -m -C -- "
+        assert pid_lookup in script and id_lookup in script and host in script and "/sys/fs/cgroup" in script
+        script = (script.replace(pid_lookup, str(init.pid)).replace(id_lookup, f"'{cid}'").replace(host, "")
+                  .replace("/sys/fs/cgroup", str(tmp_path)))
         ran = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20)
-        for kid in kids.values():
-            try:
-                kid.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
-        return ran.stdout, {name: kid.poll() is None for name, kid in kids.items()}
     finally:
-        for p in [init, *kids.values()]:
-            p.kill()
-            p.wait()
+        init.kill()
+        init.wait()
+    return ran.stdout, {d: (tmp_path / d / "cgroup.kill").read_text() for d, has in dirs.items() if has}
 
 
-def test_the_direct_kill_kills_every_process_in_the_containers_cgroup(tmp_path):
-    out, alive = _sweep(tmp_path, CID, {
-        "in_pod": f"0::/system.slice/docker-{CID}.scope\n",
-        "in_pod_child_cgroup": f"0::/docker/{CID}/sub\n",
-        "elsewhere": f"0::/system.slice/docker-{'cd' * 32}.scope\n",
+def test_the_direct_kill_kills_the_containers_whole_cgroup(tmp_path):
+    out, kills = _cgroup_kill(tmp_path, CID, {
+        f"system.slice/docker-{CID}.scope": True,
+        f"system.slice/docker-{'cd' * 32}.scope": True,
     })
-    assert alive == {"in_pod": False, "in_pod_child_cgroup": False, "elsewhere": True}, out
-    assert "others=2 " in out and out.strip().endswith("init=gone"), out
+    assert kills == {f"system.slice/docker-{CID}.scope": "1\n", f"system.slice/docker-{'cd' * 32}.scope": ""}, out
+    assert "others=killed " in out and out.strip().endswith("init=gone"), out
+
+
+def test_a_cgroup_without_cgroup_kill_reads_as_failed(tmp_path):
+    out, _ = _cgroup_kill(tmp_path, CID, {f"docker/{CID}": False})   # cgroup v1, or a kernel before 5.14
+    assert "others=failed " in out, out
+
+
+def test_no_cgroup_left_reads_as_none(tmp_path):
+    out, _ = _cgroup_kill(tmp_path, CID, {"system.slice": False})
+    assert "others=none " in out, out
 
 
 @pytest.mark.parametrize("cid", ["", "ab", CID[:-1], CID.upper(), "x" * 64, f"{CID[:-1]}*"])
-def test_the_cgroup_sweep_kills_nothing_without_a_full_container_id(tmp_path, cid):
-    out, alive = _sweep(tmp_path, cid, {"any": f"0::/docker/{CID}\n", "root": "0::/\n"})
-    assert alive == {"any": True, "root": True}, out
-    assert "others=0 " in out, out
+def test_the_cgroup_kill_touches_nothing_without_a_full_container_id(tmp_path, cid):
+    out, kills = _cgroup_kill(tmp_path, cid, {f"docker/{CID}": True, "docker": False})
+    assert kills == {f"docker/{CID}": ""}, out
+    assert "others=skipped " in out, out
 
 
 def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone():

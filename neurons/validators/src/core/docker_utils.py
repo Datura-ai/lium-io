@@ -36,6 +36,14 @@ _DIND_IMAGE_FOR_HOST_CPU = (
     f'"$([ "$(uname -m)" = aarch64 ] && echo {DOCKER_DIND_IMAGE_AARCH64} || echo {DOCKER_DIND_IMAGE})"'
 )
 
+# $1: a container's full id (64 hex, checked by the caller). Writes 1 to cgroup.kill of each topmost cgroup named by
+# it; prints killed, none (no such cgroup: nothing left) or failed (a cgroup without a writable cgroup.kill)
+_CGROUP_KILL_SCRIPT = (
+    'k=0; f=0; for d in $(find /sys/fs/cgroup -type d -name "*$1*" -prune 2>/dev/null); do '
+    'if [ -e "$d/cgroup.kill" ] && echo 1 > "$d/cgroup.kill"; then k=$((k+1)); else f=$((f+1)); fi; done; '
+    'if [ $f -gt 0 ]; then echo failed; elif [ $k -gt 0 ]; then echo killed; else echo none; fi'
+)
+
 
 class DockerCommand:
     """Builds safe docker command strings."""
@@ -116,9 +124,10 @@ class DockerCommand:
         event": the process is wedged, typically in uninterruptible I/O on a dead mount), `docker rm -f`
         fails forever and the container keeps its published ports. The executor runs `pid: host` and
         privileged, so the host pids are visible: killing the shim makes containerd report the task
-        as exited and dockerd then lets `docker rm -f` through. Then every other process whose cgroup
-        names the container's full id is killed too (``others=<n>``), so none of the pod's processes
-        outlives it on the host. Prints what was killed and
+        as exited and dockerd then lets `docker rm -f` through. Then the container's own cgroup (named by
+        its full id) is killed through cgroup.kill, so none of the pod's processes outlives it on the
+        host: ``others=killed|none|failed`` (``failed``: no cgroup.kill, a cgroup v1 host or a kernel
+        before 5.14; ``skipped``: no full id). Prints what was killed and
         ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
         zombie: the wedge), ``init=unknown`` when its start time could not be read from a /proc entry that is still there, else ``init=gone``; exit 0 always.
         """
@@ -133,11 +142,13 @@ class DockerCommand:
             "kill -9 $pid 2>/dev/null; "
             "if [ -n \"$shim\" ] && grep -qa containerd-shim /proc/$shim/cmdline 2>/dev/null; "
             "then kill -9 $shim 2>/dev/null; else shim=; fi; "
-            # every other process of the container: a pid whose cgroup names the full 64-hex container id
-            f"cid=$(/usr/bin/docker inspect -f '{{{{.Id}}}}' {quoted} 2>/dev/null); others=0; "
+            # every other process of the container: the kernel kills the whole cgroup (cgroup.kill), so no pid is
+            # matched and then signalled; the host's cgroup tree, entered like gpu_reset's host reads
+            f"cid=$(/usr/bin/docker inspect -f '{{{{.Id}}}}' {quoted} 2>/dev/null); others=skipped; "
             "case \"$cid\" in *[!0-9a-f]*) cid= ;; esac; "
-            "if [ ${#cid} -eq 64 ]; then for f in /proc/[0-9]*/cgroup; do p=${f%/cgroup}; p=${p##*/}; "
-            "if grep -qF \"$cid\" \"$f\" 2>/dev/null && kill -9 \"$p\" 2>/dev/null; then others=$((others+1)); fi; done; fi; "
+            "if [ ${#cid} -eq 64 ]; then "
+            f"others=$(nsenter -t 1 -m -C -- /bin/sh -c {shlex.quote(_CGROUP_KILL_SCRIPT)} sh \"$cid\" 2>/dev/null) "
+            "|| others=failed; [ -n \"$others\" ] || others=failed; fi; "
             f"sleep 3; now=$({stat} | cut -d' ' -f1,20); init=gone; "
             # no /proc entry at all: init exited and was reaped before the lookup, Docker just has not caught up
             "if [ -z \"$started\" ]; then [ -e /proc/$pid ] && init=unknown; "

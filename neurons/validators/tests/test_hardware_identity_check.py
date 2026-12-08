@@ -237,20 +237,23 @@ async def test_a_boot_id_seen_without_a_dmi_change_is_remembered(context_factory
     assert await _seen(context_factory, redis, B, B1) is False
 
 
-@pytest.mark.asyncio
-async def test_an_existing_records_boot_id_seeds_the_history(context_factory, redis):
-    key = _record_key()
-    await redis.set(key, json.dumps({"gpus": ["GPU-a"], "dmi": A, "boot": B1}))
-    assert await _seen(context_factory, redis, B, B1) is False
-    assert json.loads(await redis.get(key))["boots"] == [B1]
+LEGACY_HOLD = {"since": 1, "dmi_identity_hashes": ["h1", "h2"]}
 
 
 @pytest.mark.asyncio
-async def test_a_record_without_boot_history_keeps_flagging_a_dmi_change(context_factory, redis):
-    key = _record_key()
-    await redis.set(key, json.dumps({"gpus": ["GPU-a"], "dmi": A}))
-    assert await _seen(context_factory, redis, B, B2) is False
-    assert json.loads(await redis.get(key))["boots"] == [B2]
+async def test_a_hold_under_the_uuid_only_key_still_holds_the_node(context_factory, redis):
+    await redis.set(f"{HW_ID_HOLD_KEY_PREFIX}:{default_executor().uuid}", json.dumps(LEGACY_HOLD))
+    result = await _run(_ctx(context_factory, stdout=_stdout(values=A, boot=B1), redis=redis))
+    assert result.passed is False
+    assert result.event.what_we_saw["alternation_hold"] == LEGACY_HOLD
+    assert json.loads(await redis.get(f"{HW_ID_HOLD_KEY_PREFIX}:miner-hotkey:{default_executor().uuid}")) == LEGACY_HOLD
+
+
+@pytest.mark.asyncio
+async def test_a_record_under_the_uuid_only_key_is_not_read(context_factory, redis):
+    await redis.set(f"{HW_ID_KEY_PREFIX}:{default_executor().uuid}", json.dumps({"gpus": ["GPU-a"], "dmi": A, "boots": [B1],
+                                                                                 "dmis": []}))
+    assert await _seen(context_factory, redis, B, B1)              # a first sighting under the per-miner key
 
 
 @pytest.mark.asyncio
@@ -399,14 +402,6 @@ async def test_one_change_to_a_new_identity_is_flagged_once_and_holds_nothing(co
     assert await _seen(context_factory, redis, A, B1)
     assert await _seen(context_factory, redis, B, B1) is False
     assert await _seen(context_factory, redis, B, B1)
-
-
-@pytest.mark.asyncio
-async def test_a_record_without_identity_history_is_seeded_with_its_identity(context_factory, redis):
-    await redis.set(_record_key(), json.dumps({"gpus": ["GPU-a"], "dmi": A}))
-    assert await _seen(context_factory, redis, B, B1) is False
-    assert await _seen(context_factory, redis, A, B1) is False
-    assert await _seen(context_factory, redis, A, B1) is False
 
 
 @pytest.mark.asyncio

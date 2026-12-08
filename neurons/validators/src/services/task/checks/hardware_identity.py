@@ -200,17 +200,13 @@ def trusted_boot_id(section: str) -> str:
 
 
 def boot_history(previous: dict | None) -> list[str]:
-    """Trusted boot ids this node was seen with; a record from before the history seeds it with its one boot id."""
-    if not previous:
-        return []
-    return list(previous.get("boots") or ([previous["boot"]] if previous.get("boot") else []))
+    """Trusted boot ids this node was seen with."""
+    return list((previous or {}).get("boots") or [])
 
 
 def dmi_history(previous: dict | None) -> list[str]:
-    """Digests of the DMI identities this node was seen with; a record from before the history seeds it."""
-    if not previous:
-        return []
-    return list(previous.get("dmis") or ([digest([previous["dmi"]])] if previous.get("dmi") else []))
+    """Digests of the DMI identities this node was seen with."""
+    return list((previous or {}).get("dmis") or [])
 
 
 def dmi_identity_drifted(previous: dict | None, gpus: list[str], dmi_identity: str, boot_id: str = "") -> bool:
@@ -292,6 +288,12 @@ class HardwareIdentityCheck:
             raw = await ctx.services.redis.get(key)
             previous = json.loads(raw) if raw else None
             raw_hold = await ctx.services.redis.get(hold_key)
+            if not raw_hold:
+                # a hold set under the uuid-only key before the per-miner key carries over (a hold only adds a
+                # restriction); the old record itself is never read
+                raw_hold = await ctx.services.redis.get(f"{HW_ID_HOLD_KEY_PREFIX}:{ctx.executor.uuid}")
+                if raw_hold:
+                    await ctx.services.redis.set(hold_key, raw_hold, ex=HW_ID_TTL_SECONDS)
             hold = json.loads(raw_hold) if raw_hold else None
             drifted = dmi_identity_drifted(previous, gpus, dmi_identity, boot_id)
             if gpus and dmi_identity and not overlays:
