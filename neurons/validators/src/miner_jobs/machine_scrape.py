@@ -879,9 +879,30 @@ def list_workload_container_ids(deadline):
     return sorted(workloads)
 
 
+def arc_evictable_bytes(stats, arcstats_path, pc_percent_path):
+    """What the kernel's shrinker can take from the ARC, as OpenZFS's arc_evictable_memory() reports it: the clean
+    MRU/MFU buffers, never below the floor c_min. A non-zero zfs_arc_pc_percent moves that floor with the page cache."""
+    names = ("mru_evictable_data", "mru_evictable_metadata", "mfu_evictable_data", "mfu_evictable_metadata", "size", "c_min")
+    for name in names:
+        if name not in stats:
+            raise ValueError(f"{name} not in {arcstats_path}")
+    try:
+        with open(pc_percent_path) as param:
+            pc_percent = param.read().strip()
+    except FileNotFoundError:
+        pc_percent = "0"
+    except OSError as exc:
+        raise ValueError(f"{pc_percent_path}: {exc}") from exc
+    if pc_percent != "0":
+        raise ValueError(f"zfs_arc_pc_percent is {pc_percent}: the ARC's floor follows the page cache")
+    clean = sum(stats[name] for name in names[:4])
+    return max(min(clean, stats["size"] - stats["c_min"]), 0)
+
+
 def get_host_memory(list_workloads=list_workload_container_ids, host_root=HOST_MEMORY_ROOT, meminfo_path="/proc/meminfo",
                     vmstat_path="/proc/vmstat", stat_path="/proc/stat", read_kmsg=read_kmsg_records,
-                    arcstats_path="/proc/spl/kstat/zfs/arcstats"):
+                    arcstats_path="/proc/spl/kstat/zfs/arcstats",
+                    arc_pc_percent_path="/sys/module/zfs/parameters/zfs_arc_pc_percent"):
     errors = {}
     facts = {"hm_errors": errors}
     # the workloads are listed right before and after the memory reads; a change between them (a container started,
@@ -911,15 +932,25 @@ def get_host_memory(list_workloads=list_workload_container_ids, host_root=HOST_M
     facts["hm_anon_pages_kb"] = mem.get("AnonPages")
     facts["hm_page_tables_kb"] = mem.get("PageTables")
     facts["hm_kernel_stack_kb"] = mem.get("KernelStack")
-    # the ZFS ARC is in neither Cached nor KReclaimable, yet the kernel gives it back under pressure; no ZFS = None
-    facts["hm_zfs_arc_kb"] = None
+    # the ZFS ARC is in neither Cached nor KReclaimable, and the kernel takes back only its evictable part under
+    # pressure; no ZFS = None
+    facts["hm_zfs_arc_kb"] = facts["hm_zfs_arc_evictable_kb"] = None
     try:
         with open(arcstats_path) as arcstats:
-            facts["hm_zfs_arc_kb"] = next(int(p[2]) // 1024 for p in (l.split() for l in arcstats) if len(p) == 3 and p[0] == "size")
+            stats = {p[0]: int(p[2]) for p in (l.split() for l in arcstats) if len(p) == 3 and p[2].lstrip("-").isdigit()}
     except FileNotFoundError:
         pass
     except Exception as exc:
-        errors["hm_zfs_arc_kb"] = repr(exc)
+        errors["hm_zfs_arc_kb"] = errors["hm_zfs_arc_evictable_kb"] = f"{arcstats_path}: {exc}"
+    else:
+        if "size" in stats:
+            facts["hm_zfs_arc_kb"] = stats["size"] // 1024
+        else:
+            errors["hm_zfs_arc_kb"] = f"size not in {arcstats_path}"
+        try:
+            facts["hm_zfs_arc_evictable_kb"] = arc_evictable_bytes(stats, arcstats_path, arc_pc_percent_path) // 1024
+        except ValueError as exc:
+            errors["hm_zfs_arc_evictable_kb"] = str(exc)
     for name, key in (("SwapTotal", "hm_swap_total_kb"), ("HugePages_Total", "hm_hugepages_total"), ("Mapped", "hm_mapped_kb")):
         if name not in mem:
             errors[key] = f"{name} not in /proc/meminfo"
@@ -990,7 +1021,8 @@ def get_host_memory(list_workloads=list_workload_container_ids, host_root=HOST_M
                 errors[key] = "a huge page pool is reserved and a workload's hugetlb charge is not accounted"
 
     # what the kernel cannot give back outside the workloads: the no-cache figure without the reclaimable kernel memory
-    # (the workloads' own reclaimable slab is in their memory.current, so only the host's share comes out) and the ARC
+    # (the workloads' own reclaimable slab is in their memory.current, so only the host's share comes out) and the ARC's
+    # evictable part
     unreclaimable_key = "hm_outside_workloads_unreclaimable_kb"
     facts[unreclaimable_key] = None
     if facts.get("hm_outside_workloads_no_cache_kb") is None:
@@ -999,10 +1031,11 @@ def get_host_memory(list_workloads=list_workload_container_ids, host_root=HOST_M
         errors[unreclaimable_key] = "KReclaimable not in /proc/meminfo"
     elif slab_unknown:
         errors[unreclaimable_key] = "a workload cgroup reports no slab_reclaimable (cgroup v1)"
-    elif "hm_zfs_arc_kb" in errors:
-        errors[unreclaimable_key] = errors["hm_zfs_arc_kb"]
+    elif "hm_zfs_arc_evictable_kb" in errors:
+        errors[unreclaimable_key] = errors["hm_zfs_arc_evictable_kb"]
     else:
-        value = facts["hm_outside_workloads_no_cache_kb"] - (mem["KReclaimable"] - slab_reclaimable) - (facts["hm_zfs_arc_kb"] or 0)
+        arc = facts["hm_zfs_arc_evictable_kb"] or 0
+        value = facts["hm_outside_workloads_no_cache_kb"] - (mem["KReclaimable"] - slab_reclaimable) - arc
         if value < 0:
             errors[unreclaimable_key] = "a workload grew between the host and container reads (negative residual)"
         else:

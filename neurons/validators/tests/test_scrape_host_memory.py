@@ -27,6 +27,7 @@ HELPERS = {
     "read_kmsg_records",
     "container_memory_kb",
     "list_workload_container_ids",
+    "arc_evictable_bytes",
     "get_host_memory",
 }
 NS = build_scrape_namespace(SRC / "miner_jobs" / "machine_scrape.py", HELPERS, {"os": os, "time": time, "docker_api_get": None})
@@ -79,6 +80,7 @@ def _host(tmp_path: Path, *, pod_cgroup: bool = True) -> dict:
         "vmstat_path": str(tmp_path / "vmstat"),
         "stat_path": str(tmp_path / "stat"),
         "arcstats_path": str(tmp_path / "no-zfs"),
+        "arc_pc_percent_path": str(tmp_path / "no-zfs-param"),
     }
 
 
@@ -486,7 +488,7 @@ def test_host_memory_keys_are_wired_through_both_obfuscation_tables() -> None:
     all_keys = dict_literal_keys(service, "all_keys")
     used = {k for k in original_keys if k.startswith(("hm_", "data_host_memory"))}
 
-    assert len(used) == 30
+    assert len(used) == 31
     for key in used:
         assert f'"{key}"' in scrape
         assert key in all_keys
@@ -545,13 +547,59 @@ def test_a_large_reclaimable_slab_is_not_counted_as_unreclaimable(tmp_path: Path
     assert facts["hm_outside_workloads_unreclaimable_kb"] == 4000
 
 
-def test_the_zfs_arc_is_not_counted_as_unreclaimable(tmp_path: Path) -> None:
+def _arcstats(size: int, c_min: int, clean: int) -> str:
+    """arcstats with `clean` bytes spread over the four evictable MRU/MFU lists"""
+    parts = (clean // 2, clean // 4, clean // 8, clean - clean // 2 - clean // 4 - clean // 8)
+    lists = ("mru_evictable_data", "mru_evictable_metadata", "mfu_evictable_data", "mfu_evictable_metadata")
+    return "13 1 0x01 96 26112 1 2\nname type data\nhits 4 100\n" + f"size 4 {size}\nc_min 4 {c_min}\n" + "".join(
+        f"{name} 4 {value}\n" for name, value in zip(lists, parts)
+    )
+
+
+@pytest.mark.parametrize(
+    "c_min_kb, clean_kb, evictable_kb",
+    [
+        # review on lium-platform#3763: an 8000 kB ARC of which the shrinker can take 2000 kB
+        (1000, 2000, 2000),
+        # 7000 kB clean, but the ARC never shrinks below c_min
+        (4000, 7000, 4000),
+    ],
+)
+def test_only_the_evictable_zfs_arc_is_not_counted_as_unreclaimable(
+    tmp_path: Path, c_min_kb: int, clean_kb: int, evictable_kb: int
+) -> None:
     paths = _host(tmp_path)
-    Path(paths["arcstats_path"]).write_text("13 1 0x01 96 26112 1 2\nname type data\nhits 4 100\nsize 4 2048000\nc 4 9\n")
+    Path(paths["arcstats_path"]).write_text(_arcstats(8000 * 1024, c_min_kb * 1024, clean_kb * 1024))
     facts = NS["get_host_memory"](list_workloads=workloads, read_kmsg=lambda: [], **paths)
 
-    assert facts["hm_zfs_arc_kb"] == 2000
-    assert facts["hm_outside_workloads_unreclaimable_kb"] == 12000 - 2000
+    assert facts["hm_zfs_arc_kb"] == 8000
+    assert facts["hm_zfs_arc_evictable_kb"] == evictable_kb
+    assert facts["hm_outside_workloads_unreclaimable_kb"] == 12000 - evictable_kb
+    assert not {"hm_zfs_arc_kb", "hm_zfs_arc_evictable_kb"} & set(facts["hm_errors"])
+
+
+@pytest.mark.parametrize(
+    "arcstats, pc_percent, reason",
+    [
+        ("name type data\nsize 4 8192000\n", None, "mru_evictable_data not in {arcstats}"),
+        (_arcstats(8000 * 1024, 1000 * 1024, 2000 * 1024), "50\n",
+         "zfs_arc_pc_percent is 50: the ARC's floor follows the page cache"),
+    ],
+)
+def test_an_unknown_evictable_arc_leaves_the_unreclaimable_figure_unknown(
+    tmp_path: Path, arcstats: str, pc_percent: str | None, reason: str
+) -> None:
+    paths = _host(tmp_path)
+    Path(paths["arcstats_path"]).write_text(arcstats)
+    if pc_percent is not None:
+        Path(paths["arc_pc_percent_path"]).write_text(pc_percent)
+    facts = NS["get_host_memory"](list_workloads=workloads, read_kmsg=lambda: [], **paths)
+
+    assert facts["hm_zfs_arc_kb"] == 8000  # the ARC's size is still reported
+    assert facts["hm_zfs_arc_evictable_kb"] is None
+    assert facts["hm_errors"]["hm_zfs_arc_evictable_kb"] == reason.format(arcstats=paths["arcstats_path"])
+    assert facts["hm_outside_workloads_unreclaimable_kb"] is None
+    assert facts["hm_errors"]["hm_outside_workloads_unreclaimable_kb"] == facts["hm_errors"]["hm_zfs_arc_evictable_kb"]
 
 
 def test_a_cgroup_v1_workload_leaves_the_unreclaimable_figure_unknown(tmp_path: Path) -> None:
