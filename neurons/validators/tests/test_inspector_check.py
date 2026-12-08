@@ -382,3 +382,28 @@ async def test_a_pod_the_backend_knows_or_cannot_answer_about_stays_a_provider_f
 
     assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
     assert result.event.what_we_saw["verdict"]["unmatched_containers"] == [f"pod_{NEVER_A_POD}"]
+
+
+@pytest.mark.parametrize("suffix", ["__prev", "__stopped"])
+@pytest.mark.asyncio
+async def test_the_rented_pods_own_parked_container_is_a_finding_on_that_pod(context_factory, suffix):
+    ctx, services = _off_platform_case(context_factory, f"pod_pod-1{suffix}", None)
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    verdict = result.event.what_we_saw["verdict"]
+    assert (verdict["affected_pod_ids"], verdict["off_platform_containers"]) == (["pod-1"], [])
+    services.backend.get_pod_rental_active.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_parked_container_of_a_pod_the_backend_knows_stays_a_provider_finding(context_factory):
+    answer = PodRentalActiveResponse(active=True, status="RUNNING", executor_id="another-node")
+    ctx, services = _off_platform_case(context_factory, f"pod_{NEVER_A_POD}__prev", answer)
+
+    result = await InspectorRentedCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.MALICIOUS_FINDINGS.reason
+    assert result.event.what_we_saw["verdict"]["off_platform_containers"] == []
+    services.backend.get_pod_rental_active.assert_awaited_once_with(NEVER_A_POD)
