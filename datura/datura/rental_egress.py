@@ -76,6 +76,10 @@ LINK_LOCAL_CIDR = str(ipaddress.ip_network("169.254.169.254/16", strict=False))
 # ("is incompatible, use 'nft' tool"). Those chains are never read; only their DOCKER-USER jumps are detached
 # (OLD_CHAINS).
 CHAINS = ("LIUM-EGRESS-HOST-A", "LIUM-EGRESS-HOST-B")
+# The same rules again, reached by FORWARD's own jump ahead of the host's rules that can let traffic through. A pair of
+# its own: a release that knows only CHAINS swaps and flushes those through DOCKER-USER, and must never flush the chain
+# FORWARD jumps to. DOCKER-USER's chain stays as that release keeps it until no writer of that release is left.
+FORWARD_CHAINS = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
 BRIDGE_NAME_OPTION = "com.docker.network.bridge.name"
 _IFNAME = re.compile(r"[A-Za-z0-9_.-]{1,15}")
 # One host-wide lock around every apply, cleanup and read: two miners can report the same host, the executor and a
@@ -248,20 +252,24 @@ _NEED_DOCKER_USER = (
 _NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG", "MARK", "CONNMARK")
 
 
-def _first_ours(listing: str) -> str:
-    """The first of our chains the ``-S`` listing in shell variable ``listing`` jumps to unconditionally."""
+def _first_ours(listing: str, chains: tuple[str, str]) -> str:
+    """The first of ``chains`` the ``-S`` listing in shell variable ``listing`` jumps to unconditionally."""
     return (
         f"printf '%s\\n' \"${listing}\" | awk '$1 == \"-A\" && NF == 4 && $3 == \"-j\" && "
-        f'($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}") {{ print $4; exit }}\''
+        f'($4 == "{chains[0]}" || $4 == "{chains[1]}") {{ print $4; exit }}\''
     )
 
 
-def _unhook(chain: str) -> str:
-    """Every jump to ``chain`` out of DOCKER-USER and FORWARD."""
-    return f"for C in DOCKER-USER FORWARD; do while $IPT -D $C -j {chain} 2>/dev/null; do :; done; done"
+def _unhook(hook: str, var: str) -> str:
+    """Every jump to the chain in ``var`` out of ``hook``, then a check that none is left (1 is "no such rule"; any
+    other failed check is a failed read, never taken for an unreferenced chain)."""
+    return (
+        f"while $IPT -D {hook} -j {var} 2>/dev/null; do :; done; $IPT -C {hook} -j {var} 2>/dev/null; RC=$?; "
+        f'[ $RC -eq 1 ] || {{ echo "jump to {var} not removed: exit $RC" >&2; exit 4; }}'
+    )
 
 
-_FORWARD_OURS = _first_ours("FWD")
+_FORWARD_OURS = _first_ours("FWD", FORWARD_CHAINS)
 # FORWARD's own jump to the new chain goes just ahead of the first rule that can let traffic through: the host's rules
 # that only drop, reject, log or mark stay ahead of it, and none of the host's rules moves. Our chains only drop and
 # otherwise return, so nothing the host's rules block can get through by being reached later.
@@ -270,7 +278,7 @@ _FORWARD_JUMP = (
     "AT=$(printf '%s\\n' \"$FWD\" | awk '$1 != \"-A\" { next } "
     '{ t = ""; for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") { t = $(i + 1); break } } '
     f't == "" || t ~ /^({"|".join(_NOT_LETTING_THROUGH)})$/ {{ n++; next }} {{ exit }} END {{ print n + 1 }}\'); '
-    '$IPT -I FORWARD "$AT" -j $NEW || fail "FORWARD jump not inserted"'
+    '$IPT -I FORWARD "$AT" -j $FNEW || fail "FORWARD jump not inserted"'
 )
 # targets that set the mark a rule ahead may match
 _SETS_MARK = ("MARK", "CONNMARK", "TPROXY")
@@ -278,7 +286,7 @@ _SETS_MARK = ("MARK", "CONNMARK", "TPROXY")
 # keeps that jump until the other chain is ready; the read decides, per bridge, whether a rule ahead lets traffic past.
 _ACTIVE_CHAIN = (
     'RULES=$($IPT -S DOCKER-USER) || { echo "DOCKER-USER not readable" >&2; exit 4; }; '
-    f'ACTIVE=$({_first_ours("RULES")})'
+    f'ACTIVE=$({_first_ours("RULES", CHAINS)})'
 )
 # The host's own chains a FORWARD or DOCKER-USER rule ahead of ours jumps to, and those they jump to, each listed on its
 # own so a rule ahead is judged by what its chain does. Never the whole table: a chain elsewhere that this iptables
@@ -288,8 +296,7 @@ _ACTIVE_CHAIN = (
 _VERDICTS = ("ACCEPT", "RETURN", "QUEUE", "NFQUEUE")
 _JUMPS = '{for (i = 3; i < NF; i++) if ($i == "-j") print $(i + 1)}'
 _AHEAD_CHAINS = (
-    "TODO=$({ printf '%s\\n' \"$FWD\" | awk '$0 == \"-A FORWARD -j DOCKER-USER\" "
-    f'|| $0 == "-A FORWARD -j {CHAINS[0]}" || $0 == "-A FORWARD -j {CHAINS[1]}" {{exit}} $1 == "-A" '
+    "TODO=$({ printf '%s\\n' \"$FWD\" | awk '$0 == \"-A FORWARD -j DOCKER-USER\" {exit} $1 == \"-A\" "
     + _JUMPS
     + "'; printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && NF == 4 && $3 == \"-j\" && "
     + f'($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}") {{exit}} $1 == "-A" '
@@ -304,6 +311,8 @@ _AHEAD_CHAINS = (
 )
 # between the DOCKER-USER listing and the chain's in the read's output
 _CHAIN_MARK = "# chain in force"
+# after DOCKER-USER's chain: the chain FORWARD jumps to itself
+_FORWARD_CHAIN_MARK = "# forward chain in force"
 # between the FORWARD listing and the DOCKER-USER one
 _FORWARD_MARK = "# docker-user listing"
 # ahead of the FORWARD listing: the host's routes, then its raw and mangle rules, each "# unread" when not read
@@ -332,35 +341,36 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
     (the newer) and takes the other out before flushing it.
     """
     a, b = CHAINS
+    fa, fb = FORWARD_CHAINS
     steps = [
         ("probe", _BACKEND_PROBE),
         ("docker-user", _ENSURE_DOCKER_USER),
-        ("chains", f"$IPT -N {a} 2>/dev/null; $IPT -N {b} 2>/dev/null"),
+        ("chains", f"for C in {a} {b} {fa} {fb}; do $IPT -N $C 2>/dev/null; done"),
         ("read", 'RULES=$($IPT -S DOCKER-USER) || fail "DOCKER-USER not readable"'),
         (
             "pick",
-            # the chain FORWARD jumps to first is the one in force; DOCKER-USER's only on a host an older release set up
-            f'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; ACTIVE=$({_FORWARD_OURS}); '
-            f'[ -n "$ACTIVE" ] || ACTIVE=$({_first_ours("RULES")}); '
-            f'if [ "$ACTIVE" = {a} ]; then NEW={b}; OLD={a}; else NEW={a}; OLD={b}; fi',
+            f"ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && $3 == \"-j\" && ($4 == \"{a}\" || $4 == \"{b}\") "
+            "{ print $4; exit }'); "
+            f'if [ "$ACTIVE" = {a} ]; then NEW={b}; OLD={a}; else NEW={a}; OLD={b}; fi; '
+            f'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; FACTIVE=$({_FORWARD_OURS}); '
+            f'if [ "$FACTIVE" = {fa} ]; then FNEW={fb}; FOLD={fa}; else FNEW={fa}; FOLD={fb}; fi',
         ),
-        ("unhook-new", _unhook("$NEW")),
-        # 1 is "no such rule"; anything else is a failed read, never taken for an unreferenced chain
-        (
-            "check-new",
-            "for C in DOCKER-USER FORWARD; do $IPT -C $C -j $NEW 2>/dev/null; RC=$?; [ $RC -eq 1 ] || "
-            '{ echo "jump to $NEW not removed: exit $RC" >&2; exit 4; }; done',
-        ),
-        ("flush-new", "$IPT -F $NEW || fail"),
+        ("unhook-new", f"{_unhook('DOCKER-USER', '$NEW')}; {_unhook('FORWARD', '$FNEW')}"),
+        ("flush-new", "$IPT -F $NEW || fail; $IPT -F $FNEW || fail"),
     ]
     for match in dict.fromkeys(([bridge] if bridge else []) + legacy_bridges):
         for proto in PROTOCOLS:
-            steps.append(("rule", f"$IPT -A $NEW {drop_rule(match, proto)} || fail"))
+            for chain in ("$NEW", "$FNEW"):
+                steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto)} || fail"))
     steps += [
         ("swap", "$IPT -I DOCKER-USER -j $NEW || fail"),
         ("forward-jump", _FORWARD_JUMP),
-        ("unhook-old", _unhook("$OLD")),
-        ("flush-old", "$IPT -F $OLD || fail"),
+        (
+            "unhook-old",
+            "while $IPT -D DOCKER-USER -j $OLD 2>/dev/null; do :; done; "
+            "while $IPT -D FORWARD -j $FOLD 2>/dev/null; do :; done",
+        ),
+        ("flush-old", "$IPT -F $OLD || fail; $IPT -F $FOLD || fail"),
         ("old-releases", _DETACH_OLD_JUMPS),
     ]
     lines = _steps(steps)
@@ -481,7 +491,7 @@ def link_local_cleanup_script(host_root: str = HOST_ROOT) -> str:
             f'echo "{NO_IPTABLES}" >&2; exit 3; }}',
         ),
     ]
-    for chain in CHAINS:
+    for chain in CHAINS + FORWARD_CHAINS:
         # a chain iptables says does not exist is done; one that exists must lose its jumps, rules and itself
         steps.append((
             f"remove-{chain}",
@@ -568,18 +578,18 @@ NON_ROOT_HELPER = f"/usr/bin/docker run --rm --privileged --pid=host --network h
 
 
 def link_local_read_script() -> str:
-    """Print the rules of the chain in force (nothing when DOCKER-USER jumps to neither of ours). Reads only."""
+    """Print the rules of the chains in force: DOCKER-USER's (a host where FORWARD jumps to DOCKER-USER) and the one
+    FORWARD jumps to itself; nothing when neither is reached. Reads only."""
     return "; ".join(
         [
             _BACKEND_PROBE,
             _NEED_DOCKER_USER,
             _ACTIVE_CHAIN,
             'FWD=$($IPT -S FORWARD) || { echo "FORWARD not readable" >&2; exit 4; }',
-            # FORWARD's own jump to one of ours decides; without one (a host an older release set up), DOCKER-USER's,
-            # and rules no forwarded packet reaches are not in force: no FORWARD jump to DOCKER-USER reads as none
-            f"OWN=$({_FORWARD_OURS}); [ -z \"$OWN\" ] || ACTIVE=$OWN",
-            '[ -n "$ACTIVE" ] || exit 0',
-            "[ -n \"$OWN\" ] || printf '%s\\n' \"$FWD\" | grep -qx -- '-A FORWARD -j DOCKER-USER' || exit 0",
+            # rules no forwarded packet reaches are not in force: DOCKER-USER's chain only behind FORWARD's jump there
+            "printf '%s\\n' \"$FWD\" | grep -qx -- '-A FORWARD -j DOCKER-USER' || ACTIVE=",
+            f"OWN=$({_FORWARD_OURS})",
+            '[ -n "$ACTIVE$OWN" ] || exit 0',
             # what a rule ahead is judged by: where the host routes link-local (an -o match), and the rules that can
             # set a mark (a --mark match); either one unread counts as matching anything
             f"echo '{_ROUTES_MARK}'; $HOST_NS ip -4 route show table all 2>/dev/null || echo '{_UNREAD}'",
@@ -590,7 +600,9 @@ def link_local_read_script() -> str:
             f"echo '{_FORWARD_MARK}'",
             "printf '%s\\n' \"$RULES\"",
             f"echo '{_CHAIN_MARK}'",
-            "$IPT -S $ACTIVE || exit 4",
+            '[ -z "$ACTIVE" ] || $IPT -S $ACTIVE || exit 4',
+            f"echo '{_FORWARD_CHAIN_MARK}'",
+            '[ -z "$OWN" ] || $IPT -S $OWN || exit 4',
         ]
     )
 
@@ -749,23 +761,16 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
     DOCKER-USER listing ahead of the chain's, a bridge whose traffic a rule ahead of our jump can let through is
     missing too; with the FORWARD listing ahead of both, so is one a FORWARD rule ahead of the DOCKER-USER jump can let
     through, and every bridge when FORWARD has no such jump. With the host's routes and raw/mangle rules ahead of all
-    three, a rule ahead is judged by where link-local is routed and by which marks this traffic can carry. Where FORWARD
-    jumps to our chain itself, only the FORWARD rules ahead of that jump count."""
-    ahead: list[list[str]] = []
+    three, a rule ahead is judged by where link-local is routed and by which marks this traffic can carry. FORWARD's own
+    jump to a chain of ours (``FORWARD_CHAINS``, listed last) is a second guard, judged by the FORWARD rules ahead of
+    that jump only: a bridge either guard keeps is not missing."""
     host, mark, rest = (read_stdout or "").partition(_HOST_MARK)
     if not mark:
         host, rest = "", host
     out_devs, mark_rules = _host_view(host)
     forward, mark, rest = rest.partition(_FORWARD_MARK)
-    own = False  # FORWARD jumps to our chain itself: only FORWARD's rules ahead of that jump count
     if not mark:
         forward, rest = "", forward
-    elif not (own := _ahead_of(forward, "FORWARD", CHAINS, ahead)):
-        ahead.clear()
-        if not _ahead_of(forward, "FORWARD", ("DOCKER-USER",), ahead):
-            # no jump to DOCKER-USER: none of our drops sees a forwarded packet
-            return dict.fromkeys(bridges, "no FORWARD jump to DOCKER-USER")
-    in_forward = len(ahead)  # the rules ahead before this index are FORWARD's, the rest DOCKER-USER's
     chains: dict[str, list[list[str]]] = {}  # every chain of the listing, an empty one too
     for line in forward.splitlines():
         tokens = line.split()
@@ -774,8 +779,53 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
     listing, mark, chain = rest.partition(_CHAIN_MARK)
     if not mark:
         listing, chain = "", listing
-    if not own:
+    chain, _, forward_chain = chain.partition(_FORWARD_CHAIN_MARK)
+    # each guard: (the rules ahead of it, how many of those are FORWARD's, its chain's listing)
+    guards: list[tuple[list[list[str]], int, str]] = []
+    ahead: list[list[str]] = []
+    if forward and _ahead_of(forward, "FORWARD", FORWARD_CHAINS, ahead):
+        guards.append((ahead, len(ahead), forward_chain))
+    ahead = []
+    if not forward or _ahead_of(forward, "FORWARD", ("DOCKER-USER",), ahead):
+        in_forward = len(ahead)
         _ahead_of(listing, "DOCKER-USER", CHAINS, ahead)
+        guards.append((ahead, in_forward, chain))
+    if not guards:
+        # no jump to DOCKER-USER or to our chain: none of our drops sees a forwarded packet
+        return dict.fromkeys(bridges, "no FORWARD jump to DOCKER-USER")
+    # every rule that may set a mark before the filter rules ahead: the raw and mangle ones, and the filter ones listed
+    setters = (
+        None
+        if mark_rules is None
+        else mark_rules + [r for g in guards for r in g[0]] + [rule for rules in chains.values() for rule in rules]
+    )
+
+    def marked(bridge: str) -> bool:
+        return setters is None or any(
+            _target(rule) in _SETS_MARK and _matches(rule, bridge, out_devs) for rule in setters
+        )
+
+    def reason(bridge: str, ahead: list[list[str]], in_forward: int, present: set) -> str | None:
+        lacking = [proto for proto in PROTOCOLS if _chunks(drop_rule(bridge, proto).split()) not in present]
+        if lacking:
+            return f"no {'/'.join(lacking)} drop in the chain in force"
+        for i, rule in enumerate(ahead):
+            if _lets_through_from(rule, bridge, chains, out_devs=out_devs, marked=marked(bridge)):
+                where = "FORWARD" if i < in_forward else "DOCKER-USER"
+                return f"{where} rule ahead lets it through: {' '.join(rule)[:200]}"
+        return None
+
+    found = [(ahead, in_forward, _present_drops(listing)) for ahead, in_forward, listing in guards]
+    missing = {}
+    for bridge in bridges:
+        whys = [reason(bridge, *guard) for guard in found]
+        if all(whys):
+            missing[bridge] = whys[0]  # FORWARD's own guard's reason first: it is the one this release keeps
+    return missing
+
+
+def _present_drops(chain: str) -> set:
+    """The drops of a chain's ``-S`` listing that are in force: none after a rule that can let traffic through."""
     present = set()
     for line in chain.splitlines():
         tokens = line.split()
@@ -787,25 +837,7 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
             chunks = _chunks(tokens[2:])
             if chunks is not None:
                 present.add(chunks)
-    # every rule that may set a mark before the filter rules ahead: the raw and mangle ones, and the filter ones listed
-    setters = None if mark_rules is None else mark_rules + ahead + [rule for rules in chains.values() for rule in rules]
-
-    def marked(bridge: str) -> bool:
-        return setters is None or any(
-            _target(rule) in _SETS_MARK and _matches(rule, bridge, out_devs) for rule in setters
-        )
-
-    def reason(bridge: str) -> str | None:
-        lacking = [proto for proto in PROTOCOLS if _chunks(drop_rule(bridge, proto).split()) not in present]
-        if lacking:
-            return f"no {'/'.join(lacking)} drop in the chain in force"
-        for i, rule in enumerate(ahead):
-            if _lets_through_from(rule, bridge, chains, out_devs=out_devs, marked=marked(bridge)):
-                chain = "FORWARD" if i < in_forward else "DOCKER-USER"
-                return f"{chain} rule ahead lets it through: {' '.join(rule)[:200]}"
-        return None
-
-    return {bridge: why for bridge in bridges if (why := reason(bridge)) is not None}
+    return present
 
 
 async def inventory(
