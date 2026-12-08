@@ -1,8 +1,4 @@
-"""GraceHostArchCheck: GB200/GB300 are Grace modules, so a node listing one runs on an aarch64 host.
-
-RED→GREEN: before the check, an x86 node reporting "NVIDIA GB300" passed every GPU check, since the
-GPU die is the same as on B300 and only the host differs.
-"""
+"""GraceHostArchCheck: GB200/GB300 are Grace modules, so a node listing one runs on an aarch64 host."""
 
 from __future__ import annotations
 
