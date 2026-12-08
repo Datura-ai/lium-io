@@ -53,11 +53,13 @@ def running_filler_sshd_bootstrap_command(name: str) -> str:
     script = base64.b64encode(_BOOTSTRAP_SCRIPT.read_bytes()).decode()
     quoted = shlex.quote(name)
     # DAH-6634: no exec into an Engy filler (its image, any tag or digest): no verdict, as for a young filler
-    engy = "|".join(f"{r}|{r}:*|{r}@*" for r in NO_EXEC_FILLER_IMAGE_REPOSITORIES)
+    no_exec_image_patterns = "|".join(
+        f"{repository}|{repository}:*|{repository}@*" for repository in NO_EXEC_FILLER_IMAGE_REPOSITORIES
+    )
     return (
         f"s=$(/usr/bin/docker inspect -f '{{{{.State.Running}}}} {{{{.State.StartedAt}}}} {{{{.Config.Image}}}}' "
         f"{quoted}) || exit 3; "
-        f'set -- $s; case "$3" in {engy}) exit 3;; esac; '
+        f'set -- $s; case "$3" in {no_exec_image_patterns}) exit 3;; esac; '
         '[ "$1" = true ] || exit 3; t=$(date -d "$2" +%s) || exit 3; '
         f"[ $(($(date +%s) - t)) -ge {RUNNING_FILLER_GRACE_SECONDS} ] || exit 3; "
         f"printf %s {script} | base64 -d | "
