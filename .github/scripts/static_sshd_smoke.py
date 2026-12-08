@@ -75,6 +75,10 @@ def main(assets_dir, arch, image):
         port = sh("docker", "port", NAME, "22").stdout.decode().splitlines()[0].rsplit(":", 1)[1]
 
         key_login(key, port)
+        # a command sent with no login shell finds the image's own tools (python, pip, node in /usr/local)
+        path = sh(*ssh_args(key, port, "-i", key, "-o", "IdentitiesOnly=yes"), "echo $PATH").stdout.decode()
+        path = path.strip().split(":")
+        assert "/usr/local/bin" in path and "/usr/local/sbin" in path, path
         pw = sh(*ssh_args(key, port, "-o", "PubkeyAuthentication=no",
                           "-o", "PreferredAuthentications=password,keyboard-interactive"), "true", check=False)
         assert pw.returncode != 0 and b"Permission denied (publickey)" in pw.stderr, pw.stderr

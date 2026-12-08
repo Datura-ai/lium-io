@@ -25,6 +25,8 @@ RUN umask 022 && tar xzf "openssh-${OPENSSH_VERSION}.tar.gz" && cd "openssh-${OP
     && ./configure --prefix=/opt/lium/ssh --sysconfdir=/etc/ssh --libexecdir=/opt/lium/ssh \
         --with-privsep-path=/var/empty --with-pid-dir=/run --with-ssl-dir=/opt/ossl \
         --without-pam --without-kerberos5 --without-selinux --without-security-key-builtin \
+        --with-default-path=/usr/local/bin:/usr/bin:/bin:/opt/lium/ssh/bin \
+        --with-superuser-path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         --with-ldflags=-static --with-cflags="-ffile-prefix-map=/src=." \
     && make -j"$(nproc)" sshd sshd-session sshd-auth ssh-keygen sftp-server \
     && mkdir /out \
