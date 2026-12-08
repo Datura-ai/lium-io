@@ -8528,28 +8528,6 @@ async def test_resolve_volume_sizing_fresh_df_guard_bound(docker_service):
 
 
 @pytest.mark.asyncio
-async def test_a_rental_with_a_volume_keeps_its_s3fs_cache_reserve_out_of_the_pod_volume(docker_service):
-    # DAH-7320: same node as the df_guard case; the Volume's s3fs cache may take 20 GB of it, so
-    # df_guard is (50-20-10)*1.5 = 30GB -> volume 20GB
-    payload = _make_sizing_payload(
-        disk_share=0.9,
-        storage_limit_gb=1,
-        external_volume_info=ExternalVolumeInfo(
-            name="celium-volume", plugin="s3fs", iam_user_access_key="k", iam_user_secret_key="s"
-        ),
-    )
-    ssh_client = _make_sizing_ssh_client(
-        df_avail_bytes=50 * _SIZING_GB,
-        volume_ls_stdout="volume_abc vloopback\n",
-        volume_inspect_stdout="<no value>|1000g\n",
-    )
-
-    result = await docker_service.resolve_volume_sizing(ssh_client, payload, "tag", {})
-
-    assert (result.capped_by, result.volume_limit_gb) == ("df_guard", 20)
-
-
-@pytest.mark.asyncio
 async def test_resolve_volume_sizing_below_min_raises(docker_service):
     # Arrange: df_avail=30GB, no volumes, share=0.5 -> pool 10GB, slice 5GB,
     # volume 3GB < min_volume_gb=10.

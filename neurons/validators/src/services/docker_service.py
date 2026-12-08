@@ -404,13 +404,9 @@ S3FS_PLUGIN_IMAGE = "daturaai/compute-subnet-validator:s3fs-volume-plugin"
 # DAH-7320: without a cache dir s3fs checks every open file under that file's own lock, and an upload holds that
 # lock to its end, so a lookup (mkdir, stat) beside a large write waited up to minutes and a re-read went to S3 again.
 # The dir is in this volume's own plugin instance, so it is per volume and goes with the instance; del_cache empties
-# it at every mount and clean exit. fake_diskfree makes s3fs see only S3FS_CACHE_RESERVE_GB (+1 GB) of free disk
-# from mount time on, and ensure_diskfree keeps 1 GB of that free, so the cache never grows past the reserve (s3fs
-# then streams writes to S3 instead of staging them); the rent sizing keeps the reserve out of the pod's volume.
-S3FS_CACHE_RESERVE_GB = 20
-S3FS_CACHE_OPTIONS = (
-    f"use_cache=/var/cache/s3fs,del_cache,fake_diskfree={(S3FS_CACHE_RESERVE_GB + 1) * 1024},ensure_diskfree=1024"
-)
+# it at every mount and clean exit, and ensure_diskfree keeps 20 GB of the node's disk free (s3fs then streams
+# writes to S3 instead of staging them).
+S3FS_CACHE_OPTIONS = "use_cache=/var/cache/s3fs,del_cache,ensure_diskfree=20480"
 S3FS_PLUGIN_INSTALL_RETRIES = 2
 S3FS_PLUGIN_INSTALL_RETRY_WAIT_SECONDS = 5
 
@@ -7743,8 +7739,6 @@ class DockerService:
         # the pod's writes take disk too and the reclaim only looks every ~15 min: a cache stays only
         # if the listing floor is still free beside the volume
         needs_free_gb += DPHN_CACHE_LISTING_FLOOR_GB
-        if payload.external_volume_info:
-            needs_free_gb += S3FS_CACHE_RESERVE_GB
         return RentalDiskFit(own_gb, existing_gb, disk_share, fresh_sizing, needs_free_gb)
 
     async def select_affordable_cache_volumes(
@@ -10265,9 +10259,6 @@ class DockerService:
                 path="fresh_fallback",
             )
 
-        if payload.external_volume_info:
-            # the Volume's s3fs cache may fill up to its reserve on this disk (S3FS_CACHE_OPTIONS)
-            df_avail_bytes -= S3FS_CACHE_RESERVE_GB * _FRESH_SIZING_GB_BYTES
         # Clamp negative intermediates: a nearly-full disk must degrade to the
         # 1 GB floor (or a min-size rejection), never to a negative candidate
         # winning min().
