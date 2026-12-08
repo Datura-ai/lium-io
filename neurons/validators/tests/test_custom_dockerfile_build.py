@@ -527,6 +527,7 @@ async def test_the_build_container_has_the_pods_pids_and_log_caps(svc, monkeypat
         f"--log-opt max-size={settings.RENTAL_LOG_MAX_SIZE} --log-opt max-file={settings.RENTAL_LOG_MAX_FILE} "
         in run_dind
     )
+    assert "--log-driver json-file --log-opt max-size=" in run_dind
 
 
 @pytest.mark.parametrize("raw", ["", "10.0.0.0/8,not-a-cidr", "169.254.0.0/16,168.63.129.16/32,100.100.100.200/32"])
