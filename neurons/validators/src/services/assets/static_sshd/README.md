@@ -28,6 +28,16 @@ next to the binaries, adds the `sshd` privilege separation user if missing, gene
 `/etc/ssh`, starts sshd, and its watchdog restarts the same build. A pod whose stamp already matches is not copied
 again. If the copy fails, the bootstrap fails on the missing build; it never falls back to the mirrors.
 
+**Readiness means SSH, not tools (decided).** A package-installed sshd brought `python3`, `wget`, CA certificates
+and the ssh client in the same `apt-get` run, before sshd started, so on an image without them a pod was ready only
+once the mirrors had served everything, and a mirror outage meant no pod at all. With the pinned build, the pod is
+reported ready as soon as its sshd serves; those tools come from the image's mirrors in the background, and the
+watchdog re-runs an unfinished install every 5 minutes. So on an image that has neither sshd nor `python3` (a plain
+Ubuntu image, for example), `python3` can be missing for the first minutes after the pod is ready, and for as long
+as the image's mirrors are down. Waiting for the tools before readiness would put the mirrors back on the rent path,
+which is what this build removes. An image that needs `python3` from its first second should ship it.
+`/run/lium-extras.done` in the pod marks the install finished; `/tmp/lium-extras.log` is its log.
+
 ## CVE updates
 
 One named owner and one named cover, recorded on the DAH-7425 ticket, watch OpenSSH and OpenSSL security releases.

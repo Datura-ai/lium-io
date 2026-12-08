@@ -755,7 +755,8 @@ spawn_watchdog
 verify_sshd
 
 # 5. The pinned sshd is up: python3, wget, CA certs and the ssh client come from the image's mirrors in the
-#    background (DAH-7425); they never delay or fail the bootstrap.
+#    background (DAH-7425); they never delay or fail the bootstrap. Readiness means SSH, not these tools: waiting
+#    for them would put the mirrors back on the rent path (static_sshd/README.md, "Readiness means SSH").
 if uses_static_sshd; then
     spawn_extras_install
 fi
