@@ -4,14 +4,14 @@ import json
 import logging
 import re
 import shlex
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import redis.exceptions
 
-from services import executor_payload
 from core.config import settings
 from core.utils import _m, get_extra_info
+from services import executor_payload
 
 from ..availability import ReachSource, ReachTarget
 from ..messages import GpuMemoryHealthMessages as Msg
@@ -50,7 +50,7 @@ CARD_HEALTH_TTL_SECONDS = 86400
 _REDIS_ERRORS: tuple[type[BaseException], ...] = (redis.exceptions.RedisError, OSError)
 # a state Redis failed to store: the next read judges against it, so a confirmed fault is not lost
 # shortcut: kept in this process only, so a validator restart during a Redis outage drops it; persist if it bites
-_unsaved_card_health: dict[str, "CardHealthState"] = {}
+_unsaved_card_health: dict[str, CardHealthState] = {}
 
 
 @dataclass
@@ -477,7 +477,10 @@ class GpuMemoryHealthCheck:
                 return CheckResult(
                     passed=False,
                     event=event,
-                    updates={"clear_verified_job_info": True},
+                    updates={
+                        "clear_verified_job_info": True,
+                        "state": replace(ctx.state, memory_health=read),
+                    },
                     fatal=not has_live_rental(ctx),
                 )
             message = Msg.FLAGGED
@@ -495,4 +498,8 @@ class GpuMemoryHealthCheck:
             what["stderr_tail"] = run.stderr[-OUTPUT_TAIL_CHARS:]
             message = Msg.UNKNOWN
         event = render_message(message, ctx=ctx, check_id=self.check_id, what=what)
-        return CheckResult(passed=True, event=event)
+        return CheckResult(
+            passed=True,
+            event=event,
+            updates={"state": replace(ctx.state, memory_health=read)},
+        )

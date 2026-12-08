@@ -181,7 +181,8 @@ async def test_a_broken_card_fails_an_idle_node_and_stops_its_pipeline(context_f
         True,
         Msg.FAILED.reason,
     )
-    assert result.updates == {"clear_verified_job_info": True}
+    assert result.updates["clear_verified_job_info"] is True
+    assert result.updates["state"].memory_health is not None
     assert result.event.what_we_saw["flags"] == FLAGS
     assert success is False
     assert runner.calls[0]["cmd"].endswith("-I - --nvml-only")
@@ -199,7 +200,8 @@ async def test_a_broken_card_under_a_live_rental_fails_without_stopping_verifica
     result = await GpuMemoryHealthCheck().run(ctx)
 
     assert (result.passed, result.fatal) == (False, False)
-    assert result.updates == {"clear_verified_job_info": True}
+    assert result.updates["clear_verified_job_info"] is True
+    assert result.updates["state"].memory_health is not None
     # DAH-4683: the backend hides the node and refuses new rentals; the live pod is untouched
     [entry] = availability_errors([result.event])
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
@@ -279,7 +281,8 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
     result = await check.run(ctx())
 
     assert (result.passed, result.fatal) == (False, False)
-    assert result.updates == {"clear_verified_job_info": True}
+    assert result.updates["clear_verified_job_info"] is True
+    assert result.updates["state"].memory_health is not None
     [entry] = availability_errors([result.event])
     assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
     assert entry.what_we_saw["flags"] == RESET_REQUIRED
