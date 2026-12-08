@@ -109,7 +109,10 @@ POD_READ_RESERVE_SECONDS = 30
 # The in-pod authorized_keys read runs under the renter's CPU limit. A host-side `timeout` ends it past this bound,
 # so a renter's own load reads as keys unknown, not as a dead connection (DAH-7906).
 POD_KEYS_READ_TIMEOUT_SECONDS = 20
-_HOST_TIMEOUT_EXIT = 124
+_HOST_TIMEOUT_EXITS = (124, 137)  # GNU timeout: 124 after TERM, 128+9 when -k had to KILL
+# kept between the host bound and the caller's deadline: `timeout -k 5` kills 5 s after the bound, plus the reply
+_POD_KEYS_READ_DEADLINE_MARGIN_SECONDS = 8
+_POD_KEYS_READ_MIN_SECONDS = 1
 
 def _scraped_container_ids(ctx: Context) -> dict[str, str]:
     return {
@@ -372,10 +375,10 @@ class TenantEnforcementCheck:
             try:
                 # bounded by the cycle time budget: a read hung on a dead shell ends as a TimeoutError (an OSError),
                 # so the cycle reports the node unreachable instead of being dropped without a result
-                async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+                async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)) as bound:
                     recorded_id = pod.container_id
                     pod_read = await _check_pod_running_and_read_authorized_keys(
-                        ctx.ssh, pod_container_name, ctx.default_extra, recorded_id
+                        ctx.ssh, pod_container_name, ctx.default_extra, recorded_id, deadline=bound.when()
                     )
                 if pod_read.running and not _is_the_created_container(recorded_id, pod_read.container_id):
                     first_id = pod_read.container_id
@@ -1582,9 +1585,10 @@ async def _every_listed_pod_stale(
     for other in rented_pods[stale_pod_index + 1 :]:
         try:
             # the main loop's read budget; a hung read counts as live and the loop's own read then reports it
-            async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+            async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)) as bound:
                 other_state = await _check_pod_running_and_read_authorized_keys(
-                    ctx.ssh, other.docker_container_name, ctx.default_extra, other.container_id
+                    ctx.ssh, other.docker_container_name, ctx.default_extra, other.container_id,
+                    deadline=bound.when(),
                 )
         except (asyncssh.Error, OSError):
             return False
@@ -1647,9 +1651,9 @@ async def _reread_pod_identity(
     if current is None or not current.container_id:
         return "deferred", None, ""
     # the second Docker read gets the budget left after the backend read; a hang ends as an OSError (unreachable)
-    async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+    async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)) as bound:
         pod_read = await _check_pod_running_and_read_authorized_keys(
-            ctx.ssh, container_name, ctx.default_extra, current.container_id
+            ctx.ssh, container_name, ctx.default_extra, current.container_id, deadline=bound.when()
         )
     if pod_read.running and _is_the_created_container(current.container_id, pod_read.container_id):
         return "ok", pod_read, current.container_id
@@ -1664,8 +1668,15 @@ RENTED_POD_RESTARTING = "RENTED_POD_RESTARTING"
 
 
 async def _check_pod_running_and_read_authorized_keys(
-    ssh_client, container_name: str, log_extra: dict | None = None, recorded_id: str | None = None
+    ssh_client,
+    container_name: str,
+    log_extra: dict | None = None,
+    recorded_id: str | None = None,
+    deadline: float | None = None,
 ) -> PodRunningAndAuthorizedKeys:
+    # deadline: the loop time at which the caller's own bound cancels this read. The keys read's host bound ends
+    # before it, so a read the pod's load holds up returns as keys unknown instead of being cancelled into a
+    # transport failure (DAH-7906 review).
     # asyncssh.Error / OSError mean the SSH session itself is dead -> caller must
     # treat this as "pod state unknown", not "pod down". Other exceptions are
     # genuine docker / business failures and keep the legacy fall-through.
@@ -1689,27 +1700,35 @@ async def _check_pod_running_and_read_authorized_keys(
     target = running_ids[0] if pod_running else container_name
 
     restarting = False
+    keys_bound = POD_KEYS_READ_TIMEOUT_SECONDS
+    if deadline is not None:
+        left = deadline - asyncio.get_running_loop().time() - _POD_KEYS_READ_DEADLINE_MARGIN_SECONDS
+        keys_bound = min(keys_bound, int(left))
+    refused = False
     try:
-        # Literal path, not ~: injection writes this exact file (DAH-2534).
-        # The `docker ps` above already answered on this session; the bound is on the host, so the channel closes.
-        keys_result = await ssh_client.run(
-            f"timeout -k 5 {POD_KEYS_READ_TIMEOUT_SECONDS} "
-            + DockerCommand.exec_command(target, "cat /root/.ssh/authorized_keys")
-        )
-        # `cat` finding no file exits 1 too: that is the missing-keys case, so only dockerd's own
-        # refusal, or the host bound ending a read the pod's load held up, reads as unknown.
-        if keys_result.exit_status == _HOST_TIMEOUT_EXIT or (
-            keys_result.exit_status != 0 and _DOCKER_DAEMON_ERROR in str(keys_result.stderr)
-        ):
+        if keys_bound < _POD_KEYS_READ_MIN_SECONDS:
+            # too little of the caller's time left for the read to end on its own: keys unknown, not a cancelled read
             ssh_keys = None
         else:
-            ssh_keys = keys_result.stdout.strip().split("\n") if keys_result.stdout else []
+            # Literal path, not ~: injection writes this exact file (DAH-2534).
+            # `docker ps` above already answered on this session; the bound is on the host, so the channel closes.
+            keys_result = await ssh_client.run(
+                f"timeout -k 5 {keys_bound} "
+                + DockerCommand.exec_command(target, "cat /root/.ssh/authorized_keys")
+            )
+            refused = keys_result.exit_status != 0 and _DOCKER_DAEMON_ERROR in str(keys_result.stderr)
+            # `cat` finding no file exits 1 too: that is the missing-keys case, so only dockerd's own refusal, or
+            # the host bound ending a read the pod's load held up (124, or 137 once it had to kill), reads as unknown.
+            if refused or keys_result.exit_status in _HOST_TIMEOUT_EXITS:
+                ssh_keys = None
+            else:
+                ssh_keys = keys_result.stdout.strip().split("\n") if keys_result.stdout else []
     except (asyncssh.Error, OSError):
         raise
     except Exception:
         ssh_keys = []
 
-    if pod_running and ssh_keys is None:
+    if pod_running and refused:
         # Docker's own state, not the refusal text: a running container whose read failed is not restarting
         try:
             state = await ssh_client.run(

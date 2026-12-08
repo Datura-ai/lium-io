@@ -1,4 +1,5 @@
 """DAH-7906: a renter's own CPU load slowing the in-pod keys read is keys unknown, not the node unreachable."""
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +36,52 @@ async def test_a_keys_read_the_pods_load_holds_up_is_bounded_on_the_host_and_rea
     result = await _check_pod_running_and_read_authorized_keys(ssh, "pod_x")
     assert (result.running, result.authorized_keys, result.restarting) == (True, None, False)
     assert any("cat /root/.ssh/authorized_keys" in c and c.startswith("timeout ") for c in ssh.commands)
+
+
+class HostBoundSSH:
+    """Like the review's FIFO: the in-pod read is held until the host's `timeout` ends it after its own bound."""
+
+    def __init__(self, exit_status=124):
+        self.commands = []
+        self.exit_status = exit_status
+
+    async def run(self, command):
+        self.commands.append(command)
+        if "docker ps" in command:
+            return SimpleNamespace(stdout="cid", stderr="", exit_status=0)
+        if command.startswith("timeout -k 5 "):
+            await asyncio.sleep(int(command.split()[3]))
+            return SimpleNamespace(stdout="", stderr="", exit_status=self.exit_status)
+        return SimpleNamespace(stdout="false\n", stderr="", exit_status=0)
+
+
+@pytest.mark.asyncio
+async def test_the_host_bound_ends_before_the_callers_deadline_so_a_held_read_is_never_cancelled():
+    # review on #2675: with ~14 s of the caller's bound left, the 20 s host bound lost to the caller's cancel and the
+    # node read as unreachable while the SSH session still answered
+    ssh = HostBoundSSH()
+    deadline = asyncio.get_running_loop().time() + 9.5
+    async with asyncio.timeout_at(deadline):
+        result = await _check_pod_running_and_read_authorized_keys(ssh, "pod_x", deadline=deadline)
+    assert (result.running, result.authorized_keys) == (True, None)
+    assert ssh.commands[1].startswith("timeout -k 5 1 ")
+
+
+@pytest.mark.asyncio
+async def test_no_keys_read_starts_when_it_could_not_end_before_the_callers_deadline():
+    ssh = HostBoundSSH()
+    deadline = asyncio.get_running_loop().time() + 5
+    result = await _check_pod_running_and_read_authorized_keys(ssh, "pod_x", deadline=deadline)
+    assert (result.running, result.authorized_keys) == (True, None)
+    assert not any("authorized_keys" in c for c in ssh.commands)
+
+
+@pytest.mark.asyncio
+async def test_a_read_the_host_bound_had_to_kill_is_unknown_not_missing_keys():
+    ssh = HostBoundSSH(exit_status=137)
+    deadline = asyncio.get_running_loop().time() + 9.5
+    result = await _check_pod_running_and_read_authorized_keys(ssh, "pod_x", deadline=deadline)
+    assert result.authorized_keys is None
 
 
 @pytest.mark.asyncio
