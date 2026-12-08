@@ -1410,14 +1410,17 @@ def _stub_host(tmp_path, extra: str = ""):
     return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state)}, state
 
 
-# iptables-restore --noflush for the one batch the apply sends: the FORWARD jump moved to the top
+# iptables-restore --noflush for the one batch the apply sends: the FORWARD jump moved to position N
 _RESTORE_STUB = r"""#!/bin/sh
 [ "$1" = --noflush ] || exit 2
+echo x >> "$STATE/restores"
 while read -r line; do case "$line" in
   "*filter"|COMMIT) ;;
   "-D FORWARD -j DOCKER-USER") awk '$0 == "DOCKER-USER" && !d { d = 1; next } 1' "$STATE/FORWARD" > "$STATE/t"
       mv "$STATE/t" "$STATE/FORWARD" ;;
-  "-I FORWARD 1 -j DOCKER-USER") { echo DOCKER-USER; cat "$STATE/FORWARD"; } > "$STATE/t"; mv "$STATE/t" "$STATE/FORWARD" ;;
+  "-I FORWARD "*" -j DOCKER-USER") set -- $line
+      awk -v n="$3" 'NR == n { print "DOCKER-USER" } { print } END { if (NR < n) print "DOCKER-USER" }' "$STATE/FORWARD" > "$STATE/t"
+      mv "$STATE/t" "$STATE/FORWARD" ;;
   *) exit 2 ;;
 esac; done
 """
@@ -1463,12 +1466,63 @@ def test_a_failed_move_of_the_forward_jump_still_leaves_the_drops_installed(tmp_
         ["sh", "-c", link_local_drop_script(*bridges[:1], bridges[1:])], env=env, capture_output=True, text=True
     )
 
-    assert done.returncode == 4 and "not moved to the top" in done.stderr
+    assert done.returncode == 4 and "not moved ahead" in done.stderr
     read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
     # only the bridge the rule ahead lets through stays missing; every other bridge's drops are in force
     assert rental_egress.miss_reasons(read.stdout, bridges) == {
         "br-0123456789ab": "FORWARD rule ahead lets it through: -j ACCEPT -i br-0123456789ab"
     }
+
+
+def test_a_failed_move_of_the_forward_jump_still_writes_the_boot_copy_and_the_copy_completes(tmp_path):
+    """The move runs after the boot copy is written, and inside the boot copy a failed move does not hold Docker's start:
+    its drops are back either way."""
+    env, state = _stub_host(tmp_path)
+    root = tmp_path / "root"
+    (root / "run" / "systemd" / "system").mkdir(parents=True)
+    (tmp_path / "bin" / "systemctl").write_text(
+        '#!/bin/sh\ncase "$1 $3" in "show NeedDaemonReload") echo no ;; show*) echo loaded ;; esac\n'
+    )
+    (tmp_path / "bin" / "systemctl").chmod(0o755)
+    for name in ("iptables-nft", "iptables-legacy"):
+        (tmp_path / "bin" / f"{name}-restore").write_text("#!/bin/sh\nexit 1\n")
+    (state / "FORWARD").write_text("ACCEPT -i br-0123456789ab\nDOCKER-USER\n")
+    script = link_local_drop_script("br-0123456789ab", [], str(root))
+
+    done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+
+    assert done.returncode == 4 and "not moved ahead" in done.stderr
+    boot = root / rental_egress_guard.BOOT_SCRIPT.lstrip("/")
+    assert rental_egress.drop_rule("br-0123456789ab", "tcp") in boot.read_text()
+    restored = subprocess.run(
+        ["sh", str(boot)], env={**env, "LIUM_EGRESS_BOOT_WAIT": "2"}, capture_output=True, text=True, timeout=20
+    )
+    assert restored.returncode == 0, restored.stderr
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        # the host's own drop and reject stay ahead; the jump goes just before the accept
+        (
+            ["DROP -d 10.0.0.0/8", "REJECT -d 192.168.0.0/16", "ACCEPT -i br-0123456789ab", "DOCKER-USER"],
+            ["DROP -d 10.0.0.0/8", "REJECT -d 192.168.0.0/16", "DOCKER-USER", "ACCEPT -i br-0123456789ab"],
+        ),
+        # a jump into a host chain ahead of ours is moved behind it too
+        (["LOG", "HOST-FWD", "DOCKER-USER"], ["LOG", "DOCKER-USER", "HOST-FWD"]),
+        # already where it belongs: nothing restored
+        (["DROP -d 10.0.0.0/8", "DOCKER-USER", "ACCEPT"], None),
+        (["DOCKER-USER", "DROP -d 10.0.0.0/8", "ACCEPT"], None),
+    ],
+)
+def test_the_forward_jump_goes_just_ahead_of_the_first_rule_that_can_let_traffic_through(tmp_path, before, after):
+    env, state = _stub_host(tmp_path)
+    (state / "FORWARD").write_text("".join(f"{rule}\n" for rule in before))
+
+    subprocess.run(["sh", "-c", link_local_drop_script("br-0123456789ab", [])], env=env, check=True)
+
+    assert (state / "FORWARD").read_text().splitlines() == (after or before)
+    assert (state / "restores").exists() == (after is not None)
 
 
 def _local_runner(env):

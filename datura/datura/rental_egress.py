@@ -243,15 +243,6 @@ _ENSURE_DOCKER_USER = (
     '$IPT -C FORWARD -j DOCKER-USER 2>/dev/null; RC=$?; '
     '[ $RC -eq 0 ] || { [ $RC -eq 1 ] && $IPT -I FORWARD -j DOCKER-USER; } || fail "FORWARD jump to DOCKER-USER not ensured"'
 )
-# The jump goes back to the top of FORWARD, as dockerd itself puts it at start, in one restore: no packet ever passes
-# with no jump in place. Its own step after the swap, so a host where it fails still gets the drops.
-_JUMP_FIRST = (
-    'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; '
-    "[ \"$(printf '%s\\n' \"$FWD\" | awk '$1 == \"-A\" { print; exit }')\" = '-A FORWARD -j DOCKER-USER' ] || "
-    "printf '*filter\\n-D FORWARD -j DOCKER-USER\\n-I FORWARD 1 -j DOCKER-USER\\nCOMMIT\\n' | ${IPT}-restore --noflush "
-    '|| fail "FORWARD jump to DOCKER-USER not moved to the top"'
-)
-
 # A read changes nothing: no DOCKER-USER chain is reported (exit 3), never created.
 _NEED_DOCKER_USER = (
     '[ -n "$IPT" ] || { [ -n "$ERRS" ] && { printf %s "$ERRS" >&2; exit 4; }; '
@@ -259,6 +250,20 @@ _NEED_DOCKER_USER = (
 )
 # Targets a DOCKER-USER rule ahead of our jump may have without letting link-local traffic past it.
 _NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG", "MARK", "CONNMARK")
+# The jump goes just ahead of the first FORWARD rule that can let traffic through, in one restore: no packet ever
+# passes with no jump in place. The host's rules that only drop, reject, log or mark stay ahead of it, so what they
+# block stays blocked. A jump with only such rules ahead is left where it is.
+_JUMP_FIRST = (
+    'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; '
+    "AT=$(printf '%s\\n' \"$FWD\" | awk '$1 != \"-A\" { next } "
+    "$0 == \"-A FORWARD -j DOCKER-USER\" { if (!bad) { ok = 1; exit } next } "
+    '{ t = ""; for (i = 3; i < NF; i++) if ($i == "-j") t = $(i + 1) } '
+    f'!bad && (t == "" || t ~ /^({"|".join(_NOT_LETTING_THROUGH)})$/) {{ lead++; next }} {{ bad = 1 }} '
+    "END { print ok ? \"ok\" : lead + 1 }'); "
+    '[ "$AT" = ok ] || '
+    "printf '*filter\\n-D FORWARD -j DOCKER-USER\\n-I FORWARD %s -j DOCKER-USER\\nCOMMIT\\n' \"$AT\" | "
+    '${IPT}-restore --noflush || fail "FORWARD jump to DOCKER-USER not moved ahead"'
+)
 # targets that set the mark a rule ahead may match
 _SETS_MARK = ("MARK", "CONNMARK", "TPROXY")
 # The chain in force: the first of our two that DOCKER-USER jumps to unconditionally, whatever is ahead of it. The swap
@@ -347,16 +352,20 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
         ("unhook-old", "while $IPT -D DOCKER-USER -j $OLD 2>/dev/null; do :; done"),
         ("flush-old", "$IPT -F $OLD || fail"),
         ("old-releases", _DETACH_OLD_JUMPS),
-        ("jump-first", _JUMP_FIRST),
     ]
     lines = _steps(steps)
+    # after the boot copy is written, so a host where the move fails still gets its drops back at boot; non-fatal in
+    # the boot copy, whose drops are what holds Docker's start
+    jump_first = f"step jump-first; {_JUMP_FIRST}"
     # the same rules, run by systemd on the host before dockerd starts any container after a reboot. Tried again for
     # BOOT_WAIT_SECONDS: rules that can never apply (no iptables) must not keep Docker, and so the validator, off the
     # host. The mark next to the script stays from the start until they apply, so a late or timed-out copy is reported
     late = '"${0%/*}/' + BOOT_LATE.rsplit("/", 1)[1] + '"'
     boot = (
         f"{{ : > {late}; }} 2>/dev/null; E=$(( $(date +%s) + ${{LIUM_EGRESS_BOOT_WAIT:-{BOOT_WAIT_SECONDS}}} )); "
-        "until ( " + "; ".join(["HOST_NS=", *lines, "exit 0"]) + ' ); do [ "$(date +%s)" -lt "$E" ] || exit 1; '
+        "until ( "
+        + "; ".join(["HOST_NS=", *lines, f"( {jump_first} ) || :", "exit 0"])
+        + ' ); do [ "$(date +%s)" -lt "$E" ] || exit 1; '
         f"sleep 1; done; rm -f {late}; exit 0"
     )
     mark = shlex.quote(host_root + BOOT_LATE)
@@ -365,6 +374,7 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
             *lines,
             f"step boot-late; if [ -f {mark} ]; then echo '{BOOT_LATE_LINE}'; rm -f {mark}; fi",
             f"step boot-restore; {_boot_restore(boot, host_root)}",
+            jump_first,
             "exit 0",
         ]
     )
