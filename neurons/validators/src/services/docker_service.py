@@ -4020,8 +4020,11 @@ class _CreateOwnSsh:
                 self._ready.set_result(None)
 
     async def aclose(self) -> None:
-        if self._ready.done() and (ssh := self._ready.result()) is not None:
-            ssh.abort()  # its users are done: nothing waits on a close the host may never answer
+        # its users are done: nothing waits on a close the host may never answer. Never raises: the create's own outcome,
+        # a failure included, is what leaves the exit stack this runs in
+        ssh = self._ready.result() if self._ready.done() else None
+        if (abort := getattr(ssh, "abort", None)) is not None:
+            abort()
         self._holder.cancel()
         await asyncio.gather(self._holder, return_exceptions=True)
 
