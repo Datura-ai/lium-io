@@ -8,8 +8,8 @@ Per rented executor a Redis mark `rented_fabric_port:<executor_uuid>` (FabricMar
 ports seen ACTIVE while it runs (`active_port_keys`), when the current fault started (`since`) and the pods posted
 the fault (`notified_down_ports_by_pod`, pod id -> the down ports the backend answered for). A port in
 `active_port_keys` that is not ACTIVE now, or is gone from the scrape, is down; a scrape that lists no device at all
-loses every port. A port whose state could not be read is neither down nor back, and the Redis mark unread gives no
-verdict. Each rented pod is posted `POST /internal/pods/{pod_id}/fabric-port` with `state=down` once per
+loses every port. A port whose state could not be read is neither down nor back (one already posted down stays down
+until it reads ACTIVE), and the Redis mark unread gives no verdict. Each rented pod is posted `POST /internal/pods/{pod_id}/fabric-port` with `state=down` once per
 set of down ports, and `state=recovered` once every port is back; the backend decides whom to tell (a cluster
 member's renter, and Lium). A backend that is down, older (404) or answers `notify_failed` is no answer: the next
 cycle posts the fault again. A pod enters `notified_down_ports_by_pod` before its first `down` post, answered or
@@ -22,12 +22,12 @@ changes the score.
 
 from __future__ import annotations
 
-import json
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 import redis.exceptions
+from pydantic import BaseModel, ValidationError
 from protocol.vc_protocol.compute_requests import FabricPort, RentedFabricPortResponse, RentedPod
 from services.roce_link_probe import _is_active
 
@@ -53,34 +53,18 @@ _RETRY_DELIVERY = "notify_failed"
 NO_DEVICES_ERROR = "lists no devices"
 
 
-@dataclass
-class FabricMark:
-    pods: list[str] = field(default_factory=list)
-    active_port_keys: list[str] = field(default_factory=list)
+class FabricMark(BaseModel):
+    pods: list[str] = []
+    active_port_keys: list[str] = []
     since: str | None = None
-    notified_down_ports_by_pod: dict[str, list[str]] = field(default_factory=dict)
+    notified_down_ports_by_pod: dict[str, list[str]] = {}
 
     @classmethod
     def load(cls, raw: bytes | str | None) -> FabricMark:
         try:
-            data = json.loads(raw) if raw else {}
-        except (TypeError, ValueError):
-            data = {}
-        if not isinstance(data, dict):
+            return cls.model_validate_json(raw) if raw else cls()
+        except ValidationError:
             return cls()
-
-        def strings(value) -> list[str]:
-            return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
-
-        notified = data.get("notified_down_ports_by_pod")
-        return cls(
-            pods=strings(data.get("pods")),
-            active_port_keys=strings(data.get("active_port_keys")),
-            since=data.get("since") if isinstance(data.get("since"), str) else None,
-            notified_down_ports_by_pod=(
-                {str(pod): strings(keys) for pod, keys in notified.items()} if isinstance(notified, dict) else {}
-            ),
-        )
 
 
 @dataclass
@@ -108,8 +92,9 @@ def _state_unread(port: dict) -> bool:
     return not str(port.get("state") or "").strip()
 
 
-def down_ports(baseline: list[str], ports: list[dict]) -> list[FabricPort]:
-    """Every baseline port read and not ACTIVE now: its scraped row, or a `gone` row when the scrape lost it."""
+def down_ports(baseline: list[str], ports: list[dict], was_down: frozenset[str] = frozenset()) -> list[FabricPort]:
+    """Every baseline port read and not ACTIVE now: its scraped row, or a `gone` row when the scrape lost it. A port
+    already posted down stays down while its state is unread: only a read ACTIVE brings it back."""
     by_key = {port_key(port): port for port in ports if isinstance(port, dict)}
     down = []
     for key in sorted(baseline):
@@ -117,6 +102,8 @@ def down_ports(baseline: list[str], ports: list[dict]) -> list[FabricPort]:
         device, _, number = key.rpartition("/")
         if port is None:
             down.append(FabricPort(device=device, port=number, state="gone"))
+        elif _state_unread(port) and key in was_down:
+            down.append(FabricPort(device=device, port=number, state="unread"))
         elif not _is_active(port) and not _state_unread(port):
             text = {
                 name: str(port.get(name) or "")[:MAX_PORT_TEXT_LENGTH] or None
@@ -169,7 +156,9 @@ class RentedFabricPortCheck:
             # the fault's start stays until every pod was posted the recovery. Saved every cycle, so the TTL never
             # runs out under a long fault.
             kept_since = since or (mark.since if notified else None)
-            await self._save_mark(ctx, key, FabricMark(pod_ids, baseline, kept_since, notified))
+            await self._save_mark(ctx, key, FabricMark(
+                    pods=pod_ids, active_port_keys=baseline, since=kept_since, notified_down_ports_by_pod=notified
+                ))
 
         what = {
             "executor_uuid": ctx.executor.uuid,
@@ -194,7 +183,8 @@ class RentedFabricPortCheck:
             return None
         rows = [port for port in ports if isinstance(port, dict)]
         baseline = sorted(set(mark.active_port_keys) | {port_key(port) for port in rows if _is_active(port)})[:MAX_PORTS]
-        down = down_ports(baseline, rows)
+        was_down = frozenset(key for keys in mark.notified_down_ports_by_pod.values() for key in keys)
+        down = down_ports(baseline, rows, was_down)
         # with no read port down, an unread one could be down or back: no fault and no recovery this cycle
         if not down and any(_state_unread(port) and port_key(port) in baseline for port in rows):
             return None
@@ -260,7 +250,7 @@ class RentedFabricPortCheck:
 
     async def _save_mark(self, ctx: Context, key: str, mark: FabricMark) -> None:
         try:
-            await ctx.services.redis.set(key, json.dumps(asdict(mark)), ex=MARK_TTL_SECONDS)
+            await ctx.services.redis.set(key, mark.model_dump_json(), ex=MARK_TTL_SECONDS)
         except _REDIS_ERRORS as e:
             self._redis_unavailable(ctx, "set", e)
 

@@ -168,8 +168,31 @@ async def test_an_unread_port_never_posts_a_recovery(context_factory):
     await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
     await _run(context_factory, services, [_port("mlx5_0", "1: DOWN")], pods=POD_IDS[:1])
     result = await _run(context_factory, services, [_port("mlx5_0", "")], pods=POD_IDS[:1])
-    assert result.event.reason_code == Msg.UNREAD.reason
+    assert result.event.reason_code == Msg.DOWN.reason  # posted down, so it stays down until it reads ACTIVE
     assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_0"])]
+
+
+@pytest.mark.asyncio
+async def test_a_down_port_read_empty_once_stays_down_and_posts_nothing_new(context_factory):
+    # review: one empty read of one of two down ports must not post a smaller fault, then the full one again
+    services = _services()
+    await _run(context_factory, services, [_port("mlx5_0"), _port("mlx5_1")], pods=POD_IDS[:1])
+    both_down = [_port("mlx5_0", "1: DOWN"), _port("mlx5_1", "1: DOWN")]
+    await _run(context_factory, services, both_down, pods=POD_IDS[:1])
+    await _run(context_factory, services, [_port("mlx5_0", ""), _port("mlx5_1", "1: DOWN")], pods=POD_IDS[:1])
+    await _run(context_factory, services, both_down, pods=POD_IDS[:1])
+    assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_0", "mlx5_1"])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("since", ["5", '"2026-12-08T00:00:00+00:00", "pods": 1', '"x"}garbage'])
+async def test_a_mark_that_does_not_validate_reads_as_empty(context_factory, since):
+    # read as stored, mlx5_9 would be a lost baseline port; a mark that fails validation carries no baseline
+    services = _services()
+    key = f"{RENTED_FABRIC_PORT_KEY_PREFIX}:{default_executor().uuid}"
+    await services.redis.set(key, f'{{"pods": ["{POD_IDS[0]}"], "active_port_keys": ["mlx5_9/1"], "since": {since}}}')
+    result = await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    assert result.event.reason_code == Msg.OK.reason and _posts(services) == []
 
 
 @pytest.mark.asyncio
