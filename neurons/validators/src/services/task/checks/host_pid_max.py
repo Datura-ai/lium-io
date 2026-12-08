@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 
 from services.host_pid_max import READ_HOST_PID_MAX_COMMAND, parse_host_pid_max, pid_max_refused
 
@@ -48,6 +49,15 @@ _LAST_READ_STARTED: dict[str, float] = {}
 _RECORD_LOCKS: dict[str, asyncio.Lock] = {}
 
 
+def _canonical_id(value: str) -> str:
+    # one record per machine: a miner resending the uuid in another case or form must not find no refusal
+    # (lio#2626 canonicalizes it where the miner's answer is parsed; this key does not rely on that)
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        return value
+
+
 class HostPidMaxCheck:
     check_id = "executor.validate.host_pid_max"
     replays_after_session_drop = True
@@ -65,7 +75,7 @@ class HostPidMaxCheck:
         if isinstance(result, CheckResult):
             return result
         # executor uuids are unique only within a miner
-        key = f"{UNUSABLE_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+        key = f"{UNUSABLE_KEY_PREFIX}:{ctx.miner_hotkey}:{_canonical_id(ctx.executor.uuid)}"
         if result is None:
             held = _LAST_READ_UNUSABLE.get(key)
             if held is None:

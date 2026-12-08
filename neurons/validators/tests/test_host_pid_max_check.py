@@ -249,6 +249,23 @@ async def test_a_refusal_holds_only_the_node_of_its_own_miner():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restarted", [False, True])
+async def test_a_refusal_holds_when_the_miner_resends_the_uuid_in_another_case(restarted):
+    services = _hold_services()
+    lower = "0e25f768-1a2b-4c3d-8e9f-0123456789ab"
+    refused = _ctx(_ssh(0, "4096\n"), services=services)
+    refused.executor.uuid = lower
+    assert (await HostPidMaxCheck().run(refused)).passed is False
+    if restarted:
+        host_pid_max._LAST_READ_UNUSABLE.clear()  # the Redis record alone decides
+
+    unread = _ctx(_unread(), services=services)
+    unread.executor.uuid = lower.upper()
+
+    assert (await HostPidMaxCheck().run(unread)).passed is False
+
+
+@pytest.mark.asyncio
 async def test_with_the_record_unreadable_an_unread_cycle_proceeds():
     services = build_services()
     services.redis.get = AsyncMock(side_effect=ConnectionError("redis down"))
