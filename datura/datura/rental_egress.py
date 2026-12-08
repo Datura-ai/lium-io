@@ -241,11 +241,11 @@ _ENSURE_DOCKER_USER = (
     '$IPT -L DOCKER-USER -n >/dev/null || { echo "DOCKER-USER not created" >&2; exit 4; }; }; '
     # 1 is "no such rule"; any other failed check is an error, never a reason to insert a second jump
     '$IPT -C FORWARD -j DOCKER-USER 2>/dev/null; RC=$?; '
-    '[ $RC -eq 0 ] || { [ $RC -eq 1 ] && $IPT -I FORWARD -j DOCKER-USER; } || fail "FORWARD jump to DOCKER-USER not ensured"; '
-    # A FORWARD rule ahead of the jump (one dockerd inserted at the top for a network made after its start, or a host
-    # firewall's) can accept a bridge's traffic before our drops see it, and the read rightly calls that bridge
-    # unguarded. The jump goes back to the top, as dockerd itself puts it at start, in one restore: no packet ever
-    # passes with no jump in place.
+    '[ $RC -eq 0 ] || { [ $RC -eq 1 ] && $IPT -I FORWARD -j DOCKER-USER; } || fail "FORWARD jump to DOCKER-USER not ensured"'
+)
+# The jump goes back to the top of FORWARD, as dockerd itself puts it at start, in one restore: no packet ever passes
+# with no jump in place. Its own step after the swap, so a host where it fails still gets the drops.
+_JUMP_FIRST = (
     'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; '
     "[ \"$(printf '%s\\n' \"$FWD\" | awk '$1 == \"-A\" { print; exit }')\" = '-A FORWARD -j DOCKER-USER' ] || "
     "printf '*filter\\n-D FORWARD -j DOCKER-USER\\n-I FORWARD 1 -j DOCKER-USER\\nCOMMIT\\n' | ${IPT}-restore --noflush "
@@ -347,6 +347,7 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
         ("unhook-old", "while $IPT -D DOCKER-USER -j $OLD 2>/dev/null; do :; done"),
         ("flush-old", "$IPT -F $OLD || fail"),
         ("old-releases", _DETACH_OLD_JUMPS),
+        ("jump-first", _JUMP_FIRST),
     ]
     lines = _steps(steps)
     # the same rules, run by systemd on the host before dockerd starts any container after a reboot. Tried again for

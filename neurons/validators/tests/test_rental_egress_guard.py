@@ -1451,6 +1451,26 @@ def test_the_apply_moves_the_forward_jump_above_a_rule_that_lets_a_bridge_throug
     assert read() == dict.fromkeys(bridges, "no tcp/udp drop in the chain in force")
 
 
+def test_a_failed_move_of_the_forward_jump_still_leaves_the_drops_installed(tmp_path):
+    """The move runs after the swap: a host whose restore fails reports the failure but already has the drops in force."""
+    env, state = _stub_host(tmp_path)
+    bridges = ["br-0123456789ab", "docker0"]
+    for name in ("iptables-nft", "iptables-legacy"):
+        (tmp_path / "bin" / f"{name}-restore").write_text("#!/bin/sh\nexit 1\n")
+    (state / "FORWARD").write_text("ACCEPT -i br-0123456789ab\nDOCKER-USER\n")
+
+    done = subprocess.run(
+        ["sh", "-c", link_local_drop_script(*bridges[:1], bridges[1:])], env=env, capture_output=True, text=True
+    )
+
+    assert done.returncode == 4 and "not moved to the top" in done.stderr
+    read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
+    # only the bridge the rule ahead lets through stays missing; every other bridge's drops are in force
+    assert rental_egress.miss_reasons(read.stdout, bridges) == {
+        "br-0123456789ab": "FORWARD rule ahead lets it through: -j ACCEPT -i br-0123456789ab"
+    }
+
+
 def _local_runner(env):
     """Runs the helper commands here, with iptables resolved on PATH (the stub) instead of in the host root."""
 
