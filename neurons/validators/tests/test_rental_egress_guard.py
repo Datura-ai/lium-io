@@ -116,8 +116,7 @@ def test_script_rebuilds_the_rules_in_a_fresh_chain_and_swaps_it_in():
         "$IPT -A $NEW",
         "$IPT -I DOCKER-USER -j $NEW",
         '$IPT -I FORWARD "$AT" -j $NEW',
-        "$IPT -D DOCKER-USER -j $OLD",
-        "$IPT -D FORWARD -j $OLD",
+        "$IPT -D $C -j $OLD",
         "$IPT -F $OLD",
     ]
     assert [script.index(step) for step in order] == sorted(script.index(step) for step in order)
@@ -1455,20 +1454,6 @@ def test_the_apply_puts_a_jump_to_our_chain_above_a_rule_that_lets_a_bridge_thro
     assert read() == {}
 
 
-def test_a_provider_drop_ahead_of_an_accept_in_docker_user_still_comes_first(tmp_path):
-    """Review at e73a380: the host's accept, then its drop, then DOCKER-USER, which accepts. Only our chain, which drops
-    and otherwise returns, goes ahead of the accept; the host's drop still comes before DOCKER-USER's accept."""
-    env, state = _stub_host(tmp_path)
-    (state / "FORWARD").write_text("ACCEPT -i eth0\nDROP -d 10.0.0.0/8\nDOCKER-USER\n")
-    (state / "DOCKER-USER").write_text("ACCEPT -d 10.0.0.0/8\nRETURN\n")
-
-    subprocess.run(["sh", "-c", link_local_drop_script("br-0123456789ab", [])], env=env, check=True)
-
-    forward = (state / "FORWARD").read_text().splitlines()
-    assert forward == [rental_egress.CHAINS[0], "ACCEPT -i eth0", "DROP -d 10.0.0.0/8", "DOCKER-USER"]
-    assert (state / "DOCKER-USER").read_text().splitlines()[1:] == ["ACCEPT -d 10.0.0.0/8", "RETURN"]
-
-
 def test_a_failed_forward_jump_keeps_the_previous_chain_in_force(tmp_path):
     """The old chain is unhooked and flushed only after the jump to the new one is in FORWARD: a failed insert reports
     the failure and leaves the previous drops where they were."""
@@ -1508,16 +1493,23 @@ def test_a_failed_forward_jump_keeps_the_previous_chain_in_force(tmp_path):
         (["DROP -d 10.0.0.0/8", "DOCKER-USER", "ACCEPT"], ["DROP -d 10.0.0.0/8", "OURS", "DOCKER-USER", "ACCEPT"]),
         # DOCKER-USER is a host chain that can accept too
         (["DOCKER-USER", "DROP -d 10.0.0.0/8", "ACCEPT"], ["OURS", "DOCKER-USER", "DROP -d 10.0.0.0/8", "ACCEPT"]),
+        # review at e73a380: the host's drop stays ahead of DOCKER-USER's accept; none of the host's rules moves
+        (
+            ["ACCEPT -i eth0", "DROP -d 10.0.0.0/8", "DOCKER-USER"],
+            ["OURS", "ACCEPT -i eth0", "DROP -d 10.0.0.0/8", "DOCKER-USER"],
+        ),
     ],
 )
 def test_the_forward_jump_goes_just_ahead_of_the_first_rule_that_can_let_traffic_through(tmp_path, before, after):
     env, state = _stub_host(tmp_path)
     (state / "FORWARD").write_text("".join(f"{rule}\n" for rule in before))
+    (state / "DOCKER-USER").write_text("ACCEPT -d 10.0.0.0/8\nRETURN\n")
 
     subprocess.run(["sh", "-c", link_local_drop_script("br-0123456789ab", [])], env=env, check=True)
 
     ours = rental_egress.CHAINS[0]
     assert (state / "FORWARD").read_text().splitlines() == [ours if rule == "OURS" else rule for rule in after]
+    assert (state / "DOCKER-USER").read_text().splitlines()[1:] == ["ACCEPT -d 10.0.0.0/8", "RETURN"]
 
 
 def _local_runner(env):

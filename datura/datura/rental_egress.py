@@ -246,11 +246,22 @@ _NEED_DOCKER_USER = (
 )
 # Targets a DOCKER-USER rule ahead of our jump may have without letting link-local traffic past it.
 _NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG", "MARK", "CONNMARK")
-# FORWARD's first unconditional jump to one of our chains
-_FORWARD_OURS = (
-    "printf '%s\\n' \"$FWD\" | awk '$1 == \"-A\" && NF == 4 && $3 == \"-j\" && "
-    f'($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}") {{ print $4; exit }}\''
-)
+
+
+def _first_ours(listing: str) -> str:
+    """The first of our chains the ``-S`` listing in shell variable ``listing`` jumps to unconditionally."""
+    return (
+        f"printf '%s\\n' \"${listing}\" | awk '$1 == \"-A\" && NF == 4 && $3 == \"-j\" && "
+        f'($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}") {{ print $4; exit }}\''
+    )
+
+
+def _unhook(chain: str) -> str:
+    """Every jump to ``chain`` out of DOCKER-USER and FORWARD."""
+    return f"for C in DOCKER-USER FORWARD; do while $IPT -D $C -j {chain} 2>/dev/null; do :; done; done"
+
+
+_FORWARD_OURS = _first_ours("FWD")
 # FORWARD's own jump to the new chain goes just ahead of the first rule that can let traffic through: the host's rules
 # that only drop, reject, log or mark stay ahead of it, and none of the host's rules moves. Our chains only drop and
 # otherwise return, so nothing the host's rules block can get through by being reached later.
@@ -267,8 +278,7 @@ _SETS_MARK = ("MARK", "CONNMARK", "TPROXY")
 # keeps that jump until the other chain is ready; the read decides, per bridge, whether a rule ahead lets traffic past.
 _ACTIVE_CHAIN = (
     'RULES=$($IPT -S DOCKER-USER) || { echo "DOCKER-USER not readable" >&2; exit 4; }; '
-    "ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && NF == 4 && $3 == \"-j\" && "
-    f'($4 == "{CHAINS[0]}" || $4 == "{CHAINS[1]}") {{ print $4; exit }}\')'
+    f'ACTIVE=$({_first_ours("RULES")})'
 )
 # The host's own chains a FORWARD or DOCKER-USER rule ahead of ours jumps to, and those they jump to, each listed on its
 # own so a rule ahead is judged by what its chain does. Never the whole table: a chain elsewhere that this iptables
@@ -331,15 +341,10 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
             "pick",
             # the chain FORWARD jumps to first is the one in force; DOCKER-USER's only on a host an older release set up
             f'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; ACTIVE=$({_FORWARD_OURS}); '
-            f"[ -n \"$ACTIVE\" ] || ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && $3 == \"-j\" && "
-            f"($4 == \"{a}\" || $4 == \"{b}\") {{ print $4; exit }}'); "
+            f'[ -n "$ACTIVE" ] || ACTIVE=$({_first_ours("RULES")}); '
             f'if [ "$ACTIVE" = {a} ]; then NEW={b}; OLD={a}; else NEW={a}; OLD={b}; fi',
         ),
-        (
-            "unhook-new",
-            "while $IPT -D DOCKER-USER -j $NEW 2>/dev/null; do :; done; "
-            "while $IPT -D FORWARD -j $NEW 2>/dev/null; do :; done",
-        ),
+        ("unhook-new", _unhook("$NEW")),
         # 1 is "no such rule"; anything else is a failed read, never taken for an unreferenced chain
         (
             "check-new",
@@ -354,11 +359,7 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
     steps += [
         ("swap", "$IPT -I DOCKER-USER -j $NEW || fail"),
         ("forward-jump", _FORWARD_JUMP),
-        (
-            "unhook-old",
-            "while $IPT -D DOCKER-USER -j $OLD 2>/dev/null; do :; done; "
-            "while $IPT -D FORWARD -j $OLD 2>/dev/null; do :; done",
-        ),
+        ("unhook-old", _unhook("$OLD")),
         ("flush-old", "$IPT -F $OLD || fail"),
         ("old-releases", _DETACH_OLD_JUMPS),
     ]
