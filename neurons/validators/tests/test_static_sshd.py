@@ -257,12 +257,30 @@ async def test_a_reload_that_did_not_happen_is_a_failed_push_and_leaves_the_old_
     assert not any("SHA256SUMS.new" in c for c in commands)  # still reads as older, so the next check retries
 
 
-def _run_reload(tmp_path, *, pid, exe, kill_fails=False):
+LISTEN_22 = "  0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n"
+LISTEN_22_V6 = (
+    "  0: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A "
+    "00000000:00000000 00:00000000 00000000     0        0 1 1\n"
+)
+# a connection from port 22 and a listener on another port: neither is sshd listening
+NO_LISTENER = (
+    "  0: 0100007F:0016 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 1 1\n"
+    "  1: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n"
+)
+
+
+def _run_reload(tmp_path, *, pid, exe, kill_fails=False, tcp=LISTEN_22, tcp6=""):
     pidfile = tmp_path / "sshd.pid"
     if pid is not None:
         pidfile.write_text(str(pid))
-    script = static_sshd.RELOAD_SCRIPT.replace("/run/sshd.pid", str(pidfile)).replace(
-        f"{static_sshd.IN_CONTAINER_DIR}/sshd", exe
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    (tmp_path / "tcp").write_text(header + tcp)
+    (tmp_path / "tcp6").write_text(header + tcp6)
+    script = (
+        static_sshd.RELOAD_SCRIPT.replace("/run/sshd.pid", str(pidfile))
+        .replace(f"{static_sshd.IN_CONTAINER_DIR}/sshd", exe)
+        .replace("/proc/net/tcp6", f"{tmp_path}/tcp6")
+        .replace("/proc/net/tcp ", f"{tmp_path}/tcp ")
     )
     if kill_fails:
         script = "kill() { return 1; }; " + script
@@ -272,24 +290,36 @@ def _run_reload(tmp_path, *, pid, exe, kill_fails=False):
 @pytest.mark.skipif(not os.path.exists("/proc/self/exe"), reason="needs /proc")
 @pytest.mark.parametrize(
     "case,status",
-    [("ok", 0), ("missing pid", 3), ("wrong executable", 4), ("failed signal", 1)],
+    [
+        ("ok", 0),
+        ("missing pid", 3),
+        ("wrong executable", 4),
+        ("failed signal", 1),
+        ("listener down", 0),
+        ("listener down, stale pid", 0),
+        ("listener on ipv6 only, missing pid", 3),
+    ],
 )
-def test_the_reload_script_says_reloaded_only_when_the_signal_reached_our_sshd(tmp_path, case, status):
+def test_the_reload_script_says_reloaded_only_when_the_signal_reached_our_sshd_or_nothing_listens(
+    tmp_path, case, status
+):
     proc = subprocess.Popen(["sleep", "30"])
     try:
         exe = os.readlink(f"/proc/{proc.pid}/exe")
         res = _run_reload(
             tmp_path,
-            pid=None if case == "missing pid" else proc.pid,
-            exe="/nonexistent/sshd" if case == "wrong executable" else exe,
+            pid=None if "missing pid" in case or case == "listener down" else proc.pid,
+            exe="/nonexistent/sshd" if case in ("wrong executable", "listener down, stale pid") else exe,
             kill_fails=case == "failed signal",
+            tcp=NO_LISTENER if "listener" in case else LISTEN_22,
+            tcp6=LISTEN_22_V6 if "ipv6" in case else "",
         )
     finally:
         proc.kill()
         proc.wait()
 
     assert res.returncode == status, res
-    assert (res.stdout.strip() == "reloaded") is (case == "ok")
+    assert (res.stdout.strip() == "reloaded") is (status == 0)
 
 
 @pytest.mark.asyncio

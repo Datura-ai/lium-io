@@ -37,7 +37,11 @@ STAMP_SCRIPT = 'set -eu; cat > "$1/SHA256SUMS.new"; mv -f "$1/SHA256SUMS.new" "$
 # SIGHUP makes the listener re-exec itself from the new file; open sessions keep the old one until they end.
 # /proc/PID/exe reads "<path> (deleted)" once the file was replaced, hence the prefix match. Prints "reloaded" and
 # exits 0 only when the signal reached our sshd; any other case exits non-zero so the push is retried.
+# With nothing listening on port 22 there is nothing to reload: the files are in place, so it succeeds and the stamp
+# gets written; otherwise the missing stamp would keep the restart from ever starting sshd again.
 RELOAD_SCRIPT = (
+    'if [ -r /proc/net/tcp ] && ! grep -qsE ":0016 0+:0+ 0A " /proc/net/tcp /proc/net/tcp6; then '
+    "echo reloaded; exit 0; fi; "
     f'p=$(cat /run/sshd.pid 2>/dev/null) || exit 3; case "$(readlink /proc/$p/exe 2>/dev/null)" in '
     f'{IN_CONTAINER_DIR}/sshd|"{IN_CONTAINER_DIR}/sshd (deleted)") kill -HUP "$p" && echo reloaded;; *) exit 4;; esac'
 )
