@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import asyncssh
 import pytest
@@ -534,11 +534,13 @@ def _filler_context(
     return make_context(services=services, state=state, ssh=ssh_client)
 
 
-async def _run_filler_check(ctx: Context, *, check_enabled: bool = True, enforcement: bool = False) -> CheckResult:
+async def _run_filler_check(
+    ctx: Context, *, check_enabled: bool = True, enforcement: bool = False, restore_caps: bool = True
+) -> CheckResult:
     with patch("neurons.validators.src.services.task.checks.rental_verification.settings") as mock_settings:
         mock_settings.FILLER_LIVENESS_CHECK_ENABLED = check_enabled
         mock_settings.FILLER_LIVENESS_ENFORCEMENT_ENABLED = enforcement
-        return await RentalVerificationCheck().run(ctx)
+        return await RentalVerificationCheck(restore_removed_filler_caps=restore_caps).run(ctx)
 
 
 def _killed_filler_backend() -> DummyBackendClient:
@@ -1399,3 +1401,70 @@ async def test_states_that_do_not_prove_a_death_are_never_punished(docker_status
 
     assert result.passed is True
     assert result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
+
+
+_RESTORE_PATH = "neurons.validators.src.services.task.checks.rental_verification.restore_filler_pod_gpu_power_limits"
+
+
+@pytest.mark.parametrize("enforcement", [False, True])
+@pytest.mark.asyncio
+async def test_removed_filler_container_gets_its_own_power_caps_restored(enforcement: bool):
+    """The run stays RUNNING until the backend closes it and that close sends no delete, so this
+    check is the only one that sees the container gone while the node still counts as Lium's."""
+    ctx = _filler_context(backend_client=_killed_filler_backend(), ssh_client=FillerSSHClient(running=False))
+
+    with patch(_RESTORE_PATH, new=AsyncMock(return_value=2)) as restore:
+        result = await _run_filler_check(ctx, enforcement=enforcement)
+
+    assert result.event.reason_code == Msg.FILLER_KILLED.reason
+    restore.assert_awaited_once()
+    assert restore.await_args.args[2] == "11111111-2222-3333-4444-555555555555"
+    assert restore.await_args.kwargs["own_records_only"] is True
+
+
+@pytest.mark.asyncio
+async def test_exited_filler_container_keeps_its_power_caps():
+    ctx = _filler_context(
+        backend_client=_killed_filler_backend(),
+        ssh_client=FillerSSHClient(running=False, removed_from_host=False),
+    )
+
+    with patch(_RESTORE_PATH, new=AsyncMock()) as restore:
+        await _run_filler_check(ctx, enforcement=True)
+
+    restore.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "diagnostics",
+    [
+        ContainerDeathDiagnostics(status="removing"),
+        ContainerDeathDiagnostics(capture_error="inspect: Cannot connect to the Docker daemon"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_filler_container_not_proven_gone_keeps_its_power_caps(diagnostics: ContainerDeathDiagnostics):
+    """A container mid-removal may still run, and an unreadable one proves nothing."""
+    ctx = _filler_context(backend_client=_killed_filler_backend(), ssh_client=FillerSSHClient(running=False))
+
+    with (
+        patch(
+            "neurons.validators.src.services.task.checks.rental_verification.collect_container_death_diagnostics",
+            return_value=diagnostics,
+        ),
+        patch(_RESTORE_PATH, new=AsyncMock()) as restore,
+    ):
+        await _run_filler_check(ctx, enforcement=True)
+
+    restore.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dry_run_never_restores_power_caps():
+    ctx = _filler_context(backend_client=_killed_filler_backend(), ssh_client=FillerSSHClient(running=False))
+
+    with patch(_RESTORE_PATH, new=AsyncMock()) as restore:
+        result = await _run_filler_check(ctx, enforcement=True, restore_caps=False)
+
+    assert result.event.reason_code == Msg.FILLER_KILLED.reason
+    restore.assert_not_awaited()

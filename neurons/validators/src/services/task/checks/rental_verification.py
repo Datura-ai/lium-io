@@ -19,6 +19,7 @@ from protocol.vc_protocol.compute_requests import (
     GPU_RUNTIME_NVML_MISMATCH_REASON,
     FillerRunActiveResponse,
 )
+from services.gpu_power_limit import restore_filler_pod_gpu_power_limits
 
 from ...const import FILLER_CONTAINER_PREFIX, FILLER_LIVENESS_GRACE_MINUTES
 from ..messages import MessageTemplate, render_message
@@ -103,6 +104,10 @@ class RentalVerificationCheck:
 
     check_id = "executor.validate.rental_verification"
     fatal = True
+
+    def __init__(self, restore_removed_filler_caps: bool = True):
+        # False in the dry-run pipeline: it must not run nvidia-smi -pl or consume Redis restore records.
+        self.restore_removed_filler_caps = restore_removed_filler_caps
 
     async def run(self, ctx: Context) -> CheckResult:
         """Run rental verification check via backend API.
@@ -577,6 +582,20 @@ class RentalVerificationCheck:
                 what={**what_we_saw, "enforced": False},
             )
             return CheckResult(passed=True, event=event, updates={})
+
+        if diagnostics.container_missing and self.restore_removed_filler_caps:
+            # The run stays RUNNING until the backend closes it, and that close sends no delete, so
+            # neither the delete's restore nor the power check's stale-cap restore (it skips a node
+            # with an active Lium job) would lift this filler's cap. Only a container that no longer
+            # exists at all is restored ("removing" may still run), and only the GPUs whose record
+            # names this pod: a replacement filler on the same GPUs must never run uncapped (DAH-2356).
+            await restore_filler_pod_gpu_power_limits(
+                ctx.ssh,
+                ctx.services.redis,
+                filler_container.removeprefix(FILLER_CONTAINER_PREFIX),
+                log_extra=ctx.default_extra,
+                own_records_only=True,
+            )
 
         event = render_message(
             Msg.FILLER_KILLED,

@@ -545,7 +545,8 @@ class PipelineFactory:
                 CapabilityCheck(),
                 GpuFaultProbeCheck(),
                 PinnedMemoryProbeCheck(),
-                RentalVerificationCheck(),
+                # restore_removed_filler_caps=False: same reason as GpuPowerLimitCheck above.
+                RentalVerificationCheck(restore_removed_filler_caps=False),
                 # RentalProbeCheck(),  # SKIP: creates and removes a container on the executor
                 ScoreCheck(),
                 FinalizeCheck(),

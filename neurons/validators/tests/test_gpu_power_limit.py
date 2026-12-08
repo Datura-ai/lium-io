@@ -588,6 +588,42 @@ async def test_pod_restore_drops_corrupt_index() -> None:
     assert redis.store == {}
 
 
+@pytest.mark.asyncio
+async def test_own_records_only_restores_the_gpus_whose_record_names_this_pod() -> None:
+    ssh = fake_ssh(FakeRun(stdout=STATE_CSV), *_set_ok(400))
+    redis = FakeRedis({
+        _restore_key("GPU-a"): _record("GPU-a", 400),
+        _pod_index_key(POD_ID): json.dumps(["GPU-a"]),
+    })
+
+    restored = await restore_filler_pod_gpu_power_limits(ssh, redis, POD_ID, own_records_only=True)
+
+    assert restored == 1
+    assert _commands(ssh)[1:] == _set_commands("GPU-a", 400)
+    assert _restore_key("GPU-a") not in redis.store
+    assert _pod_index_key(POD_ID) not in redis.store
+
+
+@pytest.mark.asyncio
+async def test_own_records_only_leaves_a_gpu_whose_frozen_record_names_another_pod() -> None:
+    # The record was kept frozen through a replacement filler's cap (an earlier restore failed), so
+    # that filler may be running on GPU-a right now: lifting its cap is the DAH-2356 failure.
+    other_pod_record = GpuPowerRestoreRecord(
+        gpu_uuid="GPU-a", watts=400, pod_id="pod-2", executor_id=EXECUTOR_ID, capped_at=time.time()
+    ).model_dump_json()
+    ssh = fake_ssh()
+    redis = FakeRedis({
+        _restore_key("GPU-a"): other_pod_record,
+        _pod_index_key(POD_ID): json.dumps(["GPU-a"]),
+    })
+
+    restored = await restore_filler_pod_gpu_power_limits(ssh, redis, POD_ID, own_records_only=True)
+
+    assert restored == 0
+    ssh.run.assert_not_called()
+    assert redis.store[_restore_key("GPU-a")] == other_pod_record
+
+
 # ---------------------------- read_gpu_power_restore_records (read_failed flag) ----------------------------
 
 

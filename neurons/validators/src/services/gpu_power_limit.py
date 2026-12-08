@@ -682,6 +682,8 @@ async def restore_filler_pod_gpu_power_limits(
     redis: RedisService,
     pod_id: str,
     log_extra: dict[str, object] | None = None,
+    *,
+    own_records_only: bool = False,
 ) -> int:
     """Restore exactly the GPUs this filler pod capped (its pod index), then drop the index.
 
@@ -689,6 +691,9 @@ async def restore_filler_pod_gpu_power_limits(
     never swept, and a filler we never capped costs one Redis read — no SSH. Best-effort: a record
     whose restore failed is kept for the safety nets; the index is dropped either way (the per-GPU
     records, not the index, are the source of truth). Returns the restored count.
+
+    ``own_records_only`` skips a GPU whose frozen record names another pod: a caller that did not
+    delete the container itself cannot rule out that a replacement filler now runs under that record.
     """
     index_key = _pod_index_key(pod_id)
     try:
@@ -704,6 +709,9 @@ async def restore_filler_pod_gpu_power_limits(
         _log(logging.ERROR, f"gpu power restore: dropping corrupt pod index {raw_index!r} for {pod_id}", {}, log_extra)
         await _delete_pod_index(redis, pod_id, log_extra)
         return 0
+    if own_records_only:
+        read_result = await read_gpu_power_restore_records(redis, capped_uuids, log_extra)
+        capped_uuids = [record.gpu_uuid for record in read_result.records if record.pod_id == pod_id]
     restored = await restore_tracked_gpu_power_limits(ssh, redis, capped_uuids, log_extra)
     await _delete_pod_index(redis, pod_id, log_extra)
     return restored
