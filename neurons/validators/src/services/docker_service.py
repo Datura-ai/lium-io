@@ -3444,6 +3444,9 @@ class _PendingDeletionRegistry:
 POD_GPU_OPERATION_DELETE_WAIT_SECONDS = 120
 # the longest a renter's clock lock holds the pod; a GPU reset has none, so its container restart is never cut off
 POD_GPU_OPERATION_DEADLINE_SECONDS = 600
+# a pod GPU operation's SSH connect, dial (lookup included) through login: asyncssh's own login limit, so a dead address
+# no longer waits on the kernel's SYN retries before that limit starts
+POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS = 120.0
 
 
 class _PodGpuOperationLocks:
@@ -17255,6 +17258,7 @@ class DockerService:
                 username=executor_info.ssh_username,
                 client_keys=[pkey],
                 known_hosts=known_hosts_policy,
+                connect_timeout=POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS,
             ) as ssh_client:
                 report = await operate(
                     SSHCommandRunner(ssh_client, max_retries=0), private_key, known_hosts_policy, default_extra
