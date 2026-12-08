@@ -244,8 +244,25 @@ apt_lists_usable() {
     log "Some package lists failed to download; installing from the rest"
 }
 
-# apt-get install of the given packages from the main package lists, else from all of the image's sources
+# One apt user at a time in the pod: run_jupyter.sh takes this lock too (DAH-7425), so neither fails on the
+# other's dpkg lock nor installs from package lists the other's `update` just narrowed to main.
+# shortcut: an image without flock (util-linux) runs unlocked as before; add a mkdir lock if one turns up
 apt_install() {
+    if ! command -v flock >/dev/null 2>&1; then
+        apt_install_unlocked "$@"
+        return
+    fi
+    (
+        if ! flock -w $((APT_LOCK_WAIT_TRIES * 5)) 9; then
+            log "Another apt install in the pod still holds $RUN_DIR/lium-apt.lock; not installing"
+            exit 1
+        fi
+        apt_install_unlocked "$@"
+    ) 9>> "$RUN_DIR/lium-apt.lock"
+}
+
+# apt-get install of the given packages from the main package lists, else from all of the image's sources
+apt_install_unlocked() {
     export DEBIAN_FRONTEND=noninteractive
     if main_dir="$(apt_main_only_dir)"; then
         apt_main="-o Dir::Etc::SourceList=$main_dir/sources.list -o Dir::Etc::SourceParts=$main_dir/parts"

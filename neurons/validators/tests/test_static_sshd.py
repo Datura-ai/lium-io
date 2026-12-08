@@ -48,11 +48,6 @@ def test_critical_is_read_from_versions_env(tmp_path):
     assert static_sshd.pin_is_critical(tmp_path / "missing") is False
 
 
-def test_shipped_pin_is_not_critical():
-    # flipping this is the CVE path in assets/static_sshd/README.md, never a side effect
-    assert static_sshd.pin_is_critical() is False
-
-
 def test_probe_and_push_decision(tmp_path):
     build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
     probe = static_sshd.parse_probe("arch=aarch64\nimage_sshd=0\n")

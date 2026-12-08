@@ -17,8 +17,10 @@ of the race-safe flow runs for real without root or a container:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -908,6 +910,21 @@ def test_the_optional_tools_install_never_fails(harness, apt_exit, outcome):
                for c in harness.apt_calls())
     # only a finished install stops the watchdog from running it again
     assert (harness.run_dir / "lium-extras.done").exists() is (apt_exit == 0)
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs util-linux flock")
+@pytest.mark.parametrize("held", [False, True])
+def test_the_optional_tools_install_waits_for_the_pods_other_apt_install(harness, held):
+    # run_jupyter.sh holds this lock across its own update and install
+    with open(harness.run_dir / "lium-apt.lock", "a") as lock:
+        if held:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
+        result = harness.run("--install-extras", LIUM_APT_LOCK_WAIT_TRIES="0")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (harness.apt_calls() == []) is held
+    assert ("Optional tools not installed" in result.stdout) is held
 
 
 @pytest.mark.parametrize("done", [False, True])

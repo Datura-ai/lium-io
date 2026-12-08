@@ -69,6 +69,31 @@ detect_package_manager() {
     fi
 }
 
+apt_install_packages() {
+    apt-get update
+    apt-get install -y python3 python3-dev python3-pip python3-venv build-essential bash
+}
+
+# The pod's SSH bootstrap installs tools with apt in the background, under the same lock (DAH-7425): without
+# it, either install fails on the other's dpkg lock, or ours installs from lists the other just narrowed to main.
+# A bounded wait that ends in "Error:" on stderr, so the validator reports the failure instead of a dead Jupyter.
+# shortcut: an image without flock (util-linux) runs unlocked as before; add a mkdir lock if one turns up
+apt_locked() {
+    lock="${LIUM_RUN_DIR:-/run}/lium-apt.lock"
+    wait_secs="${LIUM_APT_LOCK_WAIT_SECS:-300}"
+    if ! command -v flock >/dev/null 2>&1; then
+        apt_install_packages
+        return
+    fi
+    (
+        if ! flock -w "$wait_secs" 9; then
+            echo "Error: another apt install in the pod still holds $lock after ${wait_secs}s" >&2
+            exit 1
+        fi
+        apt_install_packages
+    ) 9>> "$lock"
+}
+
 # Install system packages function
 install_system_packages() {
     pkg_manager=$(detect_package_manager)
@@ -94,8 +119,7 @@ install_system_packages() {
             ;;
         "apt")
             echo "Installing packages with apt (Ubuntu/Debian)..."
-            apt-get update
-            apt-get install -y python3 python3-dev python3-pip python3-venv build-essential bash
+            apt_locked
             ;;
         "dnf")
             echo "Installing packages with dnf (Fedora/CentOS 8+)..."
