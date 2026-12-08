@@ -24,6 +24,7 @@ from .gpu_power_limit import GpuPowerLimitCheck
 from .gpu_thermal_throttle import GpuThermalThrottleCheck
 from .gpu_usage import GpuUsageCheck
 from .gpu_vram_precheck import GpuVramPrecheck
+from .grace_host_arch import GraceHostArchCheck
 from .spec_floor import SpecFloorCheck
 from .gpu_model_verdict import GpuModelVerdictCheck
 from .hardware_identity import HardwareIdentityCheck
@@ -40,6 +41,7 @@ from .post_rental_gpu_recheck import PostRentalGpuRecheckCheck
 from .provider_side_load import ProviderSideLoadCheck
 from .registry_pull import RegistryPullCheck
 from .container_download_speed import ContainerDownloadSpeedCheck
+from .container_outbound import ContainerOutboundCheck
 from .idle_disk_write import IdleDiskWriteCheck
 from .rental_probe import RentalProbeCheck
 from .port_count import PortCountCheck
@@ -100,6 +102,7 @@ __all__ = [
     "GpuThermalThrottleCheck",
     "GpuUsageCheck",
     "GpuVramPrecheck",
+    "GraceHostArchCheck",
     "SpecFloorCheck",
     "GpuModelVerdictCheck",
     "HardwareIdentityCheck",
@@ -122,6 +125,7 @@ __all__ = [
     "ProviderSideLoadCheck",
     "RegistryPullCheck",
     "ContainerDownloadSpeedCheck",
+    "ContainerOutboundCheck",
     "IdleDiskWriteCheck",
     "RentalProbeCheck",
     "RentalVerificationCheck",

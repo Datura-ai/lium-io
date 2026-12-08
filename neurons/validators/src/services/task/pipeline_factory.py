@@ -36,6 +36,7 @@ from .checks import (
     CapabilityCheck,
     CollateralStatusCheck,
     ContainerDownloadSpeedCheck,
+    ContainerOutboundCheck,
     CpuTruthCheck,
     CustomBuildOrphanSweepCheck,
     RentalEgressGuardCheck,
@@ -58,6 +59,7 @@ from .checks import (
     GpuThermalThrottleCheck,
     GpuUsageCheck,
     GpuVramPrecheck,
+    GraceHostArchCheck,
     SpecFloorCheck,
     GpuModelVerdictCheck,
     HardwareIdentityCheck,
@@ -378,6 +380,7 @@ class PipelineFactory:
                 # here — before the rented short-circuit (TenantEnforcementCheck)
                 # — to gate rented and idle executors alike.
                 GpuVramPrecheck(),
+                GraceHostArchCheck(),
                 # pure-data hard floors on the scraped specs, before the rented short-circuit like the VRAM gate
                 SpecFloorCheck(),
                 # DAH-2928: pure-data, non-fatal report on specs.disk_health from the scrape. A
@@ -466,6 +469,8 @@ class PipelineFactory:
                 RentedPodOwnershipCheck(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
+                # F-2121: every cycle, rented and idle; starts a container too, so never in the dry run either
+                ContainerOutboundCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it
                 GpuModelVerdictCheck(),
                 TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED),
@@ -595,6 +600,7 @@ class PipelineFactory:
                 GpuCountCheck(),
                 GpuModelValidCheck(),
                 GpuVramPrecheck(),
+                GraceHostArchCheck(),
                 SpecFloorCheck(),
                 DiskHealthCheck(),
                 GpuMemoryHealthCheck(),
@@ -629,6 +635,8 @@ class PipelineFactory:
                 RentedPodOwnershipCheck(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
+                # F-2121: every cycle, rented and idle; starts a container too, so never in the dry run either
+                ContainerOutboundCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it
                 GpuModelVerdictCheck(),
                 TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED),
@@ -725,6 +733,7 @@ class PipelineFactory:
                 GpuCountCheck(),
                 GpuModelValidCheck(),
                 GpuVramPrecheck(),
+                GraceHostArchCheck(),
                 SpecFloorCheck(),
                 # DAH-2928: pure-data report on specs.disk_health, same place as in build_checks.
                 DiskHealthCheck(),

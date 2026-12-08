@@ -2378,6 +2378,48 @@ class RentedThroughputMessages:
     )
 
 
+class ContainerOutboundMessages:
+    """The per-cycle outbound check's outcomes. Shadow only: every one passes, none changes the score."""
+
+    WOULD_FAIL = MessageTemplate(
+        event="Containers on this node could not reach the internet on consecutive readings",
+        reason="CONTAINER_NO_OUTBOUND_WOULD_FAIL",
+        severity="warning",
+        category="runtime",
+        impact="Shadow observation only: score was NOT changed",
+    )
+
+    NO_OUTBOUND_ONCE = MessageTemplate(
+        event="A container on this node could not reach the internet once; the next reading decides",
+        reason="CONTAINER_NO_OUTBOUND_ONCE",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    OK = MessageTemplate(
+        event="Container outbound internet verified",
+        reason="CONTAINER_OUTBOUND_OK",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    # the probe container did not run, the validator cannot reach the targets either, or many nodes failed together
+    UNMEASURED = MessageTemplate(
+        event="Container outbound internet reached no verdict",
+        reason="CONTAINER_OUTBOUND_UNMEASURED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    SKIPPED = MessageTemplate(
+        event="Container outbound internet check skipped",
+        reason="CONTAINER_OUTBOUND_SKIPPED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+
+
 class IdleDiskWriteMessages:
     # DAH-5320: shadow only; the reading itself is the IDLE_DISK_WRITE log line
     LOGGED = MessageTemplate(
@@ -3255,6 +3297,34 @@ class SpecFloorMessages:
             "Report the machine's real specs: at least one CPU core, 4 GB of RAM per GPU, one card per "
             "counted GPU, and each card's own GPU UUID."
         ),
+    )
+
+
+class GraceHostArchMessages:
+    """A Grace-module GPU (GB200, GB300) reported on a host that is not aarch64. REJECTED fails the validation."""
+
+    OK = MessageTemplate(
+        event="GPU model matches the host architecture",
+        reason="GRACE_HOST_ARCH_OK",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    REJECTED = MessageTemplate(
+        event="Grace-module GPU on a host that is not aarch64",
+        reason="GRACE_HOST_ARCH_REJECTED",
+        severity="error",
+        category="env",
+        impact="Validation fails",
+        remediation="GB200 and GB300 are Grace modules with an aarch64 host. Report the GPU model the machine has.",
+    )
+    REJECTED_WHILE_RENTED = MessageTemplate(
+        event="Grace-module GPU on a host that is not aarch64, left alone under a live rental",
+        reason="GRACE_HOST_ARCH_REJECTED_WHILE_RENTED",
+        severity="warning",
+        category="env",
+        impact="Proceed while the rental lasts",
+        remediation="GB200 and GB300 are Grace modules with an aarch64 host. Report the GPU model the machine has.",
     )
 
 

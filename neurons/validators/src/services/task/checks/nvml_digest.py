@@ -4,6 +4,8 @@ import asyncio
 import logging
 import re
 
+from core.config import settings
+from core.nvidia_driver import driver_below_branch_floor
 from core.utils import _m, get_extra_info
 from services.const import LIB_NVIDIA_ML_DIGESTS, LIB_NVIDIA_ML_DIGESTS_AARCH64
 
@@ -87,9 +89,11 @@ class NvmlDigestCheck:
             return CheckResult(passed=False, event=event, updates=updates)
 
         if lib_digest == expected_digest:
-            event = render_message(
-                Msg.DIGEST_OK, ctx=ctx, check_id=self.check_id, what={"driver": driver_version, "libnvidia_ml": lib_digest}
-            )
+            what = {"driver": driver_version, "libnvidia_ml": lib_digest}
+            # recorded only: the gate itself (on) is driver_below_minimum, read by the incentive and the rental probe
+            if settings.NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE != "off" and (floor := driver_below_branch_floor(driver_version)):
+                what["driver_below_branch_floor"] = floor
+            event = render_message(Msg.DIGEST_OK, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(passed=True, event=event)
 
         # DAH-7050: a mismatch resets only once confirmed
