@@ -87,14 +87,14 @@ class LiumdVerifyCheck:
         if self.mode == "shadow":
             try:
                 step = await self._due(ctx)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 — a cadence read drops this sample, never the node
                 return self._skipped(ctx, f"cadence_error: {type(exc).__name__}: {exc}")
             if step is None:
                 return self._skipped(ctx, "not a sampled cycle")
             steps = (step,)
         try:
             return await self._run(ctx, steps=steps)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 — the step reports its own failure, never crashes the cycle
             if self.mode == "enforce":
                 return self._fail(ctx, "internal_error", f"{type(exc).__name__}: {exc}")
             return self._fallback(ctx, "call", "internal_error", f"{type(exc).__name__}: {exc}")

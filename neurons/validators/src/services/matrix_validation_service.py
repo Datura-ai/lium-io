@@ -411,7 +411,7 @@ class ValidationService:
         elif over_wall_clock:
             failure_reason = (
                 f"aggregate wall-clock {elapsed:.1f}s over {wall_clock_threshold}s "
-                f"(serialisation on fewer real cards than claimed)"
+                "(serialisation on fewer real cards than claimed)"
             )
         else:
             failure_reason = ""
