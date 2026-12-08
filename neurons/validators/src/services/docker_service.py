@@ -11008,14 +11008,11 @@ class DockerService:
                 # The build writes its layers, its cache and its log under /var/lib/docker: one sparse loopback
                 # volume there, sized to the disk the renter ordered (the backend sends no storage limit only where
                 # the node cannot cap a pod at all), removed with the build container (`rm -fv`). One sparse file
-                # cannot pass ext4's 16 TiB, the same ceiling the pod's own volume is clamped to.
-                try:
-                    driver = await self._pick_loopback_driver_for_new_volume(
-                        ssh_client, setup_timeout_s, default_extra, None
-                    )
-                except NoUsableLoopbackPluginError:
-                    # the node cannot create volumes: a host fault, as the pod's own volume create would report it
-                    return CustomBuildOutcome(False, "volume_creation", "the node could not create the build's storage volume")
+                # cannot pass ext4's 16 TiB, the same ceiling the pod's own volume is clamped to. No usable plugin
+                # raises NoUsableLoopbackPluginError to the caller, which reports it as the pod's own volume create does.
+                driver = await self._pick_loopback_driver_for_new_volume(
+                    ssh_client, setup_timeout_s, default_extra, None
+                )
                 build_storage = custom_build_storage_mount(
                     driver,
                     min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB),
@@ -12649,12 +12646,21 @@ class DockerService:
                 # rental Docker SDK client.
                 if is_custom_build:
                     current_step = "docker_build"
-                    build_ok, build_failure_step, build_log_tail = await self._custom_build_image(
-                        ssh_client=ssh_client,
-                        payload=payload,
-                        log_tag=log_tag,
-                        default_extra=default_extra,
-                    )
+                    try:
+                        build_ok, build_failure_step, build_log_tail = await self._custom_build_image(
+                            ssh_client=ssh_client,
+                            payload=payload,
+                            log_tag=log_tag,
+                            default_extra=default_extra,
+                        )
+                    except NoUsableLoopbackPluginError:
+                        # the node cannot create the build's volume: a host fault with the plugin's own diagnostic,
+                        # as the pod's own volume create reports it, never the renter's build
+                        current_step = "volume_creation"
+                        await self._cleanup_custom_build_artifacts(
+                            ssh_client=ssh_client, pod_id=payload.pod_id, default_extra=default_extra
+                        )
+                        raise
                     if not build_ok:
                         # Best-effort scratch dir cleanup; image is most likely
                         # absent on failure but `image rm` is idempotent.

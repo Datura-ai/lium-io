@@ -277,12 +277,13 @@ async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_dis
     payload = _base_payload(dockerfile_content='FROM ubuntu:24.04\nVOLUME ["/lium-fill"]\n')
     payload = payload.model_copy(update={"storage_limit_gb": storage, "volume_limit_gb": volume})
 
-    outcome = await svc._custom_build_image(ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={})
-
     if no_plugin:
-        assert (outcome.ok, outcome.failure_step) == (False, "volume_creation")
-        assert docker_service_module.is_host_fault_create_failure(outcome.failure_step)
+        # raised to create_container, which files it at volume_creation (test_custom_dockerfile_build)
+        with pytest.raises(NoUsableLoopbackPluginError):
+            await svc._custom_build_image(ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={})
         return
+
+    outcome = await svc._custom_build_image(ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={})
 
     run_dind = next(c for c in ssh_client.calls if "run -d --runtime=sysbox-runc" in c)
     if mount:

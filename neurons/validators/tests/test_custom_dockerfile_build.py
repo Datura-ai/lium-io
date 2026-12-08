@@ -752,6 +752,28 @@ def _log_record_texts(caplog) -> list[str]:
 
 
 @pytest.mark.asyncio
+async def test_a_node_with_no_usable_loopback_plugin_fails_the_build_as_a_host_volume_fault(svc, monkeypatch):
+    # F-65: filed at volume_creation with the plugin's own diagnostic, as the pod's own volume create files it
+    ssh_client = _make_dind_ssh()
+    _patch_create_container_happy(svc, monkeypatch, ssh_client)
+    monkeypatch.setattr(svc, "_cleanup_custom_build_artifacts", AsyncMock())
+    no_plugin = docker_service.NoUsableLoopbackPluginError("setup failed", "vloopback:v3", {"vloopback": "disabled"})
+    monkeypatch.setattr(svc, "_custom_build_image", AsyncMock(side_effect=no_plugin))
+    payload = _base_payload(dockerfile_content="FROM ubuntu:24.04\n")
+
+    result = await svc.create_container(
+        payload=payload,
+        executor_info=_executor_info_for(payload),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "volume_creation" and result.build_log_tail is None
+    assert result.step_detail.startswith("no usable vloopback plugin on host")
+
+
+@pytest.mark.asyncio
 async def test_A16d_a_credential_in_the_build_tail_never_reaches_a_log_record(svc, monkeypatch, caplog):
     """BuildKit's `--progress=plain` echoes `ARG HF_TOKEN=…` and `user:TOKEN@host` lines as the renter
     wrote them. The tail goes to the renter (the secret's owner) in `build_log_tail`; the validator's
