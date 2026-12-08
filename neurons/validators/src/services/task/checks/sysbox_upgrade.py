@@ -14,13 +14,17 @@ from .sysbox_layer_reset import host_may_be_rented, run_setup_option, setup_scri
 UNIT = "lium-sysbox-upgrade"
 HOST_SCRIPT = "/var/lib/lium/sysbox-upgrade.sh"
 ATTEMPT_FILE = "/var/lib/lium/sysbox-upgrade.attempt"
+ENGY_IMAGE = "engy-golden-serve"
 # a host unit, not a child of this session: the upgrade stops the executor container this session runs through.
 # mv, not a write in place: a unit still running reads the old file. systemd-run refuses a unit name still in use.
+# An Engy container is a default job, not a rental, so host_may_be_rented does not see it; the upgrade kills it and
+# it cannot start again.
 # The script records its attempt in ATTEMPT_FILE and allows one a day; asking here keeps a host that cannot upgrade
 # from being handed the script every cycle.
 LAUNCH_COMMAND = (
     "if command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sh -c '"
-    f'if [ -n "$(find {ATTEMPT_FILE} -mmin -1440 2>/dev/null)" ]; then echo upgrade_skipped attempted_today; else '
+    f'if [ -n "$(find {ATTEMPT_FILE} -mmin -1440 2>/dev/null)" ]; then echo upgrade_skipped attempted_today; '
+    f'elif docker ps --format "{{{{.Image}}}}" | grep -q {ENGY_IMAGE}; then echo upgrade_skipped engy_container_runs; else '
     f"mkdir -p /var/lib/lium && cat > {HOST_SCRIPT}.new && mv {HOST_SCRIPT}.new {HOST_SCRIPT} && "
     f"systemd-run --quiet --collect --unit={UNIT} bash {HOST_SCRIPT} --upgrade-sysbox && echo upgrade_launched; fi"
     "' 2>/dev/null || echo upgrade_failed launch; else echo upgrade_skipped no_nsenter; fi"

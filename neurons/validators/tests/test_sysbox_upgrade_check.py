@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -93,6 +94,40 @@ async def test_a_host_that_tried_today_is_not_reported_as_started(context_factor
     result = await _run(context_factory, monkeypatch, _ssh("upgrade_skipped attempted_today\n"))
 
     assert (result.passed, result.event.reason_code) == (True, Msg.OUTDATED.reason)
+
+
+def _launch_on_a_host_running(images: str, tmp_path: Path) -> tuple[str, bool]:
+    """The launch command's answer on a host whose `docker ps` lists `images`, and whether the upgrade unit started."""
+    stubs = {
+        "nsenter": 'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"',
+        "docker": f"printf '%s\\n' {images}",
+        "find": "true",
+        "mkdir": "true",
+        "mv": "true",
+        "systemd-run": f"touch {tmp_path}/unit_started",
+    }
+    for name, body in stubs.items():
+        stub = tmp_path / name
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+    command = LAUNCH_COMMAND.replace(sysbox_upgrade.HOST_SCRIPT, f"{tmp_path}/sysbox-upgrade.sh")
+    answer = subprocess.run(
+        ["sh", "-c", command], input="script", capture_output=True, text=True, env={"PATH": f"{tmp_path}:/usr/bin:/bin"}
+    )
+    return answer.stdout.strip(), (tmp_path / "unit_started").exists()
+
+
+def test_a_host_that_runs_an_engy_container_is_not_upgraded(tmp_path):
+    """The upgrade kills a running Engy container, and that container cannot start again."""
+    answer = _launch_on_a_host_running("ghcr.io/hanlinai/engy-golden-serve:prod daturaai/pytorch:latest", tmp_path)
+
+    assert answer == ("upgrade_skipped engy_container_runs", False)
+
+
+def test_a_host_with_no_engy_container_starts_the_upgrade_unit(tmp_path):
+    answer = _launch_on_a_host_running("daturaai/pytorch:latest", tmp_path)
+
+    assert answer == ("upgrade_launched", True)
 
 
 def test_every_host_has_exactly_one_slot_in_48_hours(monkeypatch):
