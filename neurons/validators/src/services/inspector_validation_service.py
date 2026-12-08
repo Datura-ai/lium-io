@@ -11,10 +11,20 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import asyncssh
-from core.checksums import sha256_from_executor, sha256_from_path
+from core.checksums import (
+    ARM_VERIFIER_NOT_AVAILABLE,
+    ARM_VERIFIER_NOT_AVAILABLE_ERROR,
+    EXECUTOR_ARCH_UNKNOWN,
+    EXECUTOR_ARCH_UNKNOWN_ERROR,
+    aarch64_lib_path,
+    executor_arch,
+    sha256_from_executor,
+    sha256_from_path,
+)
 from datura.requests.miner_requests import ExecutorSSHInfo
 
 from core.config import settings
+from services import executor_payload
 from core.utils import _m, get_extra_info
 
 if TYPE_CHECKING:
@@ -33,6 +43,8 @@ _REFRESH_DETAIL_CHARS = 400
 # the collector's start may wait 75 s for health and 10 s for the container index on a busy host, plus its canary
 INSPECTOR_COMMAND_TIMEOUT_SECONDS = 120
 INSPECTOR_STDERR_CAPTURE_TIMEOUT_SECONDS = 10
+# each step of ending a stream whose reply was not read whole waits this long for the channel to close
+PROCESS_CLOSE_WAIT_SECONDS = 5
 INSPECTOR_STDERR_CAPTURE_MAX_BYTES = 8192
 # One protocol response is one line. asyncssh's readline() hands back a PARTIAL line once a single
 # line outgrows the channel receive window (2 MiB by default: the session pauses reading and
@@ -232,7 +244,7 @@ class InspectorValidationService:
         validator = None
         command = self._interactive_command(executor)
         diagnostics: dict[str, Any] = {
-            "command": command,
+            "command": executor_payload.label(executor_payload.INSPECTOR, "--interactive"),
             "executor_uuid": executor.uuid,
             # DAH-3275: what vouches for the sensor binary this report came from. On a dstack
             # CVM the executor image (and the .so in it) is part of the stack the validator
@@ -245,7 +257,35 @@ class InspectorValidationService:
         try:
             if not sensor_attested:
                 executor_checksum = await sha256_from_executor(shell, self.lib_path)
-                if self.local_checksum != executor_checksum:
+                # the CPU first: an ARM host holding the x86 build matches the native digest and must not pass
+                arch = await executor_arch(shell)
+                if arch == "aarch64":
+                    # an ARM executor holds the aarch64 build: compare against the validator's copy of that
+                    source = aarch64_lib_path(self.lib_path)
+                    if source is None:
+                        return self._failure_response(
+                            error=ARM_VERIFIER_NOT_AVAILABLE_ERROR,
+                            message=Msg.FAILED_LIB_MISMATCH,
+                            diagnostics={**diagnostics, "library_refresh": ARM_VERIFIER_NOT_AVAILABLE},
+                            default_extra=default_extra,
+                        )
+                    if sha256_from_path(source) != executor_checksum:
+                        # shortcut: no in-place refresh of the aarch64 build, the arm64 executor image carries it;
+                        # thread `source` through _refresh_on_mismatch if ARM hosts need the refresh too
+                        return self._failure_response(
+                            error="Executor libinspector.so is not the validator's aarch64 build; update the executor image",
+                            message=Msg.FAILED_LIB_MISMATCH,
+                            diagnostics={**diagnostics, "executor_sha256": executor_checksum or None},
+                            default_extra=default_extra,
+                        )
+                elif self.local_checksum != executor_checksum and arch is None:
+                    return self._failure_response(
+                        error=EXECUTOR_ARCH_UNKNOWN_ERROR,
+                        message=Msg.FAILED_LIB_MISMATCH,
+                        diagnostics={**diagnostics, "library_refresh": EXECUTOR_ARCH_UNKNOWN},
+                        default_extra=default_extra,
+                    )
+                elif self.local_checksum != executor_checksum:
                     failure = await self._refresh_on_mismatch(
                         shell,
                         executor_checksum,
@@ -262,11 +302,14 @@ class InspectorValidationService:
             validator.start_session()
             process = await ssh.create_process(command)
 
-            if settings.INSPECTOR_ENSURE_COLLECTOR_ON_RENTED_CHECK:
-                try:
-                    await self._send_message(process, {"cmd": "start-collector"})
-                except Exception as exc:
-                    diagnostics["collector_ensure_error"] = str(exc)
+            try:
+                await self._send_message(process, {"cmd": "start-collector"})
+            except Exception as exc:
+                diagnostics["collector_ensure_error"] = str(exc)
+                if not isinstance(exc, InspectorInteractiveError):
+                    # its reply was not read whole and may still arrive: on this stream it would answer the handshake
+                    await self._end_process(process)
+                    process = await ssh.create_process(command)
 
             open_json = validator.handshake_start()
             handshake_reply = await self._send_message(
@@ -560,8 +603,8 @@ class InspectorValidationService:
         )
 
     def _interactive_command(self, executor: ExecutorSSHInfo) -> str:
-        script = f"{executor.root_dir.rstrip('/')}/src/inspector_executor.py"
-        return f"{shlex.quote(executor.python_path)} {shlex.quote(script)} --interactive"
+        # the script and interpreter are the validator's (services.executor_payload), not the executor's reported paths
+        return executor_payload.run_once("inspector", executor_payload.INSPECTOR, "--interactive")
 
     async def _send_message(self, process, payload: dict[str, Any]) -> str:
         cmd = str(payload.get("cmd", ""))
@@ -677,13 +720,30 @@ class InspectorValidationService:
         stderr_text = "".join(captured).strip()
         return stderr_text or None
 
+    @staticmethod
+    def _terminate(process) -> None:
+        terminate = getattr(process, "terminate", None)
+        if terminate:
+            terminate()
+
+    async def _end_process(self, process) -> None:
+        """End `process` without another command and wait until its channel is closed: a host allowing one
+        session at a time refuses the next one while it is open. TERM, then KILL, then a local channel close."""
+        for escalate in ("terminate", "kill", "close"):
+            step = getattr(process, escalate, None)
+            if step:
+                step()
+            try:
+                await asyncio.wait_for(process.wait_closed(), timeout=PROCESS_CLOSE_WAIT_SECONDS)
+                return
+            except TimeoutError:
+                continue
+
     async def _close_process(self, process) -> None:
         try:
             await self._send_message(process, {"cmd": "quit"})
         except Exception:
-            terminate = getattr(process, "terminate", None)
-            if terminate:
-                terminate()
+            self._terminate(process)
         wait = getattr(process, "wait", None)
         if wait:
             try:

@@ -1,4 +1,5 @@
 from typing import Optional
+from sqlmodel import func, select, update
 from daos.base import BaseDao
 from models.executor import Executor
 
@@ -44,19 +45,36 @@ class ExecutorDao(BaseDao):
         self.session.delete(executor)
         self.session.commit()
 
-    def get_executors_for_validator(self, validator_key: str, executor_id: Optional[str] = None) -> list[Executor]:
-        """Get executors that opened to valdiator
+    def delete_by_uuid(self, uuid) -> bool:
+        """False when no executor has this uuid; nothing is deleted then."""
+        executor = self.find_by_uuid(uuid)
+        if not executor:
+            return False
+        self.session.delete(executor)
+        self.session.commit()
+        return True
 
-        Args:
-            validator_key (str): validator hotkey string
-
-        Return:
-            List[Executor]: list of Executors
-        """
+    def get_executors_for_validator(self, validator_keys: set[str], executor_id: Optional[str] = None) -> list[Executor]:
+        """The executors whose rows are keyed to any of `validator_keys` (and with `executor_id`, when given)."""
+        query = self.session.query(Executor).filter(Executor.validator.in_(validator_keys))
         if executor_id:
-            return list(self.session.query(Executor).filter_by(validator=validator_key, uuid=executor_id))
+            query = query.filter_by(uuid=executor_id)
+        return list(query)
 
-        return list(self.session.query(Executor).filter_by(validator=validator_key))
+    def count_executors_for_validator(self, validator_key: str) -> int:
+        count_query = select(func.count(Executor.uuid)).where(Executor.validator == validator_key)
+        return self.session.exec(count_query).one()
+
+    def move_executors_to_validator(self, old_validator_key: str, new_validator_key: str) -> int:
+        """Re-key every executor of `old_validator_key` to `new_validator_key`; returns the rows moved."""
+        move_query = (
+            update(Executor)
+            .where(Executor.validator == old_validator_key)
+            .values(validator=new_validator_key)
+        )
+        result = self.session.exec(move_query)
+        self.session.commit()
+        return result.rowcount
 
     def get_all_executors(self) -> list[Executor]:
         return list(self.session.query(Executor).all())

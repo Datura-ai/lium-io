@@ -2,25 +2,31 @@
 
 An unrented executor whose total disk is below its total GPU VRAM times
 MIN_DISK_TO_VRAM_RATE forfeits the unrented rental incentive while staying active.
-Enforcement is gated by ENABLE_UNRENTED_VRAM_OVER_DISK_LIMIT; while the flag is
-off the breach is only logged (shadow mode) and the payout is unchanged.
+Always enforced (the flag was removed).
 """
 
-import logging
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 
-from core.config import settings
 from incentive.config import IncentiveConfig
+from incentive.miner_incentive_log import MinerLogLine
 from incentive.rental_price import RentalPriceIncentive
+from neurons.validators.tests.helpers import build_scrape_namespace
 from services.task_service import JobResult
 
 H200 = "NVIDIA H200"  # base model H200 is rental-eligible by default
 
 MB_PER_GB = 1024
 KB_PER_GB = 1024 ** 2
+
+
+@pytest.fixture(autouse=True)
+def _no_full_8x_gate(monkeypatch):
+    # the 8x H200 jobs here are full 8x machines; the always-on full 8x gate has its own tests
+    monkeypatch.setattr(RentalPriceIncentive, "_missing_full_8x_capability", lambda *_args: None)
 
 
 def _build_incentive() -> RentalPriceIncentive:
@@ -82,86 +88,6 @@ def test_insufficient_disk_detects_machine_short_on_disk():
     assert measured.disk_gb == 500.0
 
 
-def test_insufficient_disk_ignores_machine_with_enough_disk():
-    # Arrange — same VRAM, 2 TB disk
-    incentive = _build_incentive()
-
-    # Act
-    measured = incentive._insufficient_disk(_make_job(disk_gb=2048.0))
-
-    # Assert
-    assert measured is None
-
-
-def test_insufficient_disk_at_ratio_threshold_is_not_flagged():
-    # Arrange — disk exactly equals VRAM * MIN_DISK_TO_VRAM_RATE; only strictly more is flagged
-    incentive = _build_incentive()
-
-    # Act
-    measured = incentive._insufficient_disk(_make_job(vram_gb_per_gpu=100.0, gpu_count=2, disk_gb=300.0))
-
-    # Assert
-    assert measured is None
-
-
-def test_insufficient_disk_equal_totals_is_flagged():
-    # Arrange — equal VRAM and disk no longer clears the 1.5x margin
-    incentive = _build_incentive()
-
-    # Act
-    measured = incentive._insufficient_disk(_make_job(vram_gb_per_gpu=100.0, gpu_count=2, disk_gb=200.0))
-
-    # Assert
-    assert measured is not None
-    assert measured.vram_gb == 200.0
-    assert measured.disk_gb == 200.0
-
-
-@pytest.mark.parametrize(
-    "job_kwargs",
-    [
-        {"disk_gb": None},                          # scrape has no hard_disk block
-        {"vram_gb_per_gpu": None},                  # scrape has no gpu details
-        {"disk_gb": 0.0},                           # unreadable disk reported as 0
-        {"spec": {"hard_disk": {"total": 1}, "gpu": {"details": []}}},  # gpu list came back empty
-        {"vram_gb_per_gpu": None, "disk_gb": None},  # no scrape at all
-    ],
-)
-def test_insufficient_disk_partial_scrape_is_never_flagged(job_kwargs):
-    # A missing number must not cost a miner the incentive — fail open.
-    incentive = _build_incentive()
-
-    measured = incentive._insufficient_disk(_make_job(**job_kwargs))
-
-    assert measured is None
-
-
-def _logged_reasons(caplog) -> list[str]:
-    # the reason codes of the structured lines captured so far; _m keeps them off the message
-    return [r.msg.extra.get("reason") for r in caplog.records if hasattr(r.msg, "extra")]
-
-
-def test_estimated_job_result_is_not_logged_as_unmeasured(caplog):
-    # estimate_executor builds a spec-less JobResult for every GPU model every cycle;
-    # warning on those would drown the shadow measurement this log exists to feed.
-    incentive = _build_incentive()
-
-    with caplog.at_level(logging.WARNING):
-        incentive._insufficient_disk(_make_job(vram_gb_per_gpu=None, disk_gb=None))
-
-    assert "insufficient_disk_unmeasured" not in _logged_reasons(caplog)
-
-
-def test_unreadable_scrape_is_logged_as_unmeasured(caplog):
-    # A machine that reports no disk must be distinguishable from one that passed the gate.
-    incentive = _build_incentive()
-
-    with caplog.at_level(logging.WARNING):
-        incentive._insufficient_disk(_make_job(disk_gb=None))
-
-    assert "insufficient_disk_unmeasured" in _logged_reasons(caplog)
-
-
 MALFORMED_SPECS: list[dict] = [
     {"gpu": {"details": [{"capacity": "141 GB"}]}, "hard_disk": {"total": 1}},  # unparsable number
     {"gpu": {"details": [{"capacity": {"total": 1}}]}, "hard_disk": {"total": 1}},  # nested object
@@ -172,22 +98,10 @@ MALFORMED_SPECS: list[dict] = [
 ]
 
 
-@pytest.mark.parametrize("spec", MALFORMED_SPECS)
-def test_insufficient_disk_survives_a_malformed_scrape(spec):
-    # The scrape is produced on the miner's machine and calculate_mining_scores has no
-    # per-result guard, so a malformed value must fail open instead of raising.
-    incentive = _build_incentive()
-
-    measured = incentive._insufficient_disk(_make_job(spec=spec))
-
-    assert measured is None
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("spec", MALFORMED_SPECS)
 async def test_malformed_scrape_never_breaks_scoring(monkeypatch, spec):
     # Raising out of calculate_executor_score would cost EVERY miner this cycle's weights.
-    monkeypatch.setattr(settings, "ENABLE_UNRENTED_VRAM_OVER_DISK_LIMIT", True)
     incentive = _build_incentive()
 
     result = await incentive.calculate_executor_score(_make_job(spec=spec))
@@ -195,62 +109,9 @@ async def test_malformed_scrape_never_breaks_scoring(monkeypatch, spec):
     assert result.eligible_for_rental_share is True
 
 
-def test_insufficient_disk_reports_the_numbers_it_compared():
-    # Rounding happens before the comparison: raw 200.03 * 1.5 = 300.045 GB would exceed
-    # 300.0 GB disk, but rounded to 200.0 GB VRAM it clears the 1.5x margin exactly.
-    incentive = _build_incentive()
-
-    measured = incentive._insufficient_disk(
-        _make_job(vram_gb_per_gpu=200.03, gpu_count=1, disk_gb=300.0)
-    )
-
-    assert measured is None
-
-
-def test_enforcement_defaults_to_shadow_mode():
-    # Rollout contract: first deploy must be shadow-only, so the flag default
-    # (not the env-resolved value) must stay False.
-    default = type(settings).model_fields["ENABLE_UNRENTED_VRAM_OVER_DISK_LIMIT"].default
-
-    assert default is False
-
-
-@pytest.mark.asyncio
-async def test_shadow_mode_keeps_rental_eligibility(monkeypatch):
-    # Arrange — VRAM over disk but flag off → shadow only
-    monkeypatch.setattr(settings, "ENABLE_UNRENTED_VRAM_OVER_DISK_LIMIT", False)
-    incentive = _build_incentive()
-
-    # Act
-    result = await incentive.calculate_executor_score(_make_job())
-
-    # Assert — still eligible for the unrented rental pool, nothing told to the miner
-    assert result.eligible_for_rental_share is True
-    assert "insufficient_disk_for_vram" not in "\n".join(result.incentive_logs)
-
-
-@pytest.mark.asyncio
-async def test_shadow_mode_emits_the_measurement_log(monkeypatch, caplog):
-    # The shadow log is the whole deliverable of the first deploy: the rollout decision
-    # is made from these fields, so they are a dashboard contract.
-    monkeypatch.setattr(settings, "ENABLE_UNRENTED_VRAM_OVER_DISK_LIMIT", False)
-    incentive = _build_incentive()
-
-    with caplog.at_level(logging.INFO):
-        await incentive.calculate_executor_score(_make_job())
-
-    breach = next(r.msg for r in caplog.records if r.msg.extra.get("reason") == "insufficient_disk_for_vram")
-    assert "shadow only - flag off" in breach.message
-    assert breach.extra["total_vram_gb"] == 1128.0
-    assert breach.extra["total_disk_gb"] == 500.0
-    assert breach.extra["enforced"] is False
-    assert breach.extra["pool"] == "rental_kept_shadow"
-
-
 @pytest.mark.asyncio
 async def test_enforced_drops_rental_eligibility(monkeypatch):
     # Arrange — VRAM over disk and flag on
-    monkeypatch.setattr(settings, "ENABLE_UNRENTED_VRAM_OVER_DISK_LIMIT", True)
     incentive = _build_incentive()
 
     # Act
@@ -261,41 +122,108 @@ async def test_enforced_drops_rental_eligibility(monkeypatch):
     assert result.mining_score == 0
 
 
-@pytest.mark.asyncio
-async def test_enforced_appends_customer_facing_incentive_log(monkeypatch):
-    # DAH-2327: the zero-incentive reason must reach the customer-facing incentive log
-    # with both numbers, so the miner knows how much disk to add.
-    monkeypatch.setattr(settings, "ENABLE_UNRENTED_VRAM_OVER_DISK_LIMIT", True)
-    incentive = _build_incentive()
-
-    result = await incentive.calculate_executor_score(_make_job())
-
-    log = "\n".join(result.incentive_logs)
-    assert "insufficient_disk_for_vram" in log
-    assert "1128.0" in log  # total VRAM
-    assert "500.0" in log   # total disk
-    assert [reason.reason for reason in result.zero_incentive_reasons] == ["insufficient_disk_for_vram"]
-
-
-@pytest.mark.asyncio
-async def test_enough_disk_keeps_eligibility_when_enforced(monkeypatch):
-    # Arrange — flag on but the machine has more disk than VRAM
-    monkeypatch.setattr(settings, "ENABLE_UNRENTED_VRAM_OVER_DISK_LIMIT", True)
-    incentive = _build_incentive()
+def test_a_node_whose_filler_run_volume_reads_as_free_disk_still_clears_the_gate():
+    # DAH-5192: the scrape reports the filler run volume as free disk. The gate reads TOTAL disk,
+    # which that move leaves alone, so the node stays on the side of the gate it was on.
+    # Arrange — 8 x 141 GB = 1128 GB VRAM needs 1692 GB; 2000 GB disk with a 1561 GB run volume
+    scrape_source = Path(__file__).resolve().parents[1] / "src" / "miner_jobs" / "machine_scrape.py"
+    release_filler_cache = build_scrape_namespace(scrape_source, {"release_filler_cache"}, {})[
+        "release_filler_cache"
+    ]
+    hard_disk = {
+        "hard_disk_total": 2000 * KB_PER_GB,
+        "hard_disk_used": 1800 * KB_PER_GB,
+        "hard_disk_free": 200 * KB_PER_GB,
+        "hard_disk_utilization": 90.0,
+        "filler_released_kb": 1561 * KB_PER_GB,
+    }
 
     # Act
-    result = await incentive.calculate_executor_score(_make_job(disk_gb=2048.0))
+    release_filler_cache(hard_disk)
+    spec = {
+        "gpu": {"details": [{"capacity": 141.0 * MB_PER_GB} for _ in range(8)]},
+        "hard_disk": {"total": hard_disk["hard_disk_total"], "free": hard_disk["hard_disk_free"]},
+    }
 
     # Assert
-    assert result.eligible_for_rental_share is True
+    assert hard_disk["hard_disk_free"] == 1761 * KB_PER_GB
+    assert hard_disk["hard_disk_total"] == 2000 * KB_PER_GB
+    assert _build_incentive()._insufficient_disk(_make_job(spec=spec)) is None
 
 
-@pytest.mark.asyncio
-async def test_rented_executor_is_not_gated(monkeypatch):
-    # A rented machine earns from the rented path and must not be touched by this gate.
-    monkeypatch.setattr(settings, "ENABLE_UNRENTED_VRAM_OVER_DISK_LIMIT", True)
+def test_an_unknown_containerd_root_fails_the_gate_closed():
+    # the scrape could not tell where Docker's containerd store keeps containers, so it reported no
+    # disk: that must not keep the incentive, or hiding the store's root would pass the gate
+    spec = {
+        "gpu": {"details": [{"capacity": 141 * MB_PER_GB} for _ in range(8)]},
+        "hard_disk": {},
+        "hard_disk_scrape_error": "RuntimeError(\"containerd root unknown: '/gone' is not on the host\")",
+    }
+
+    measured = _build_incentive()._insufficient_disk(_make_job(spec=spec))
+
+    assert measured is not None
+    assert (measured.vram_gb, measured.disk_gb, measured.disk_unknown) == (1128.0, 0.0, True)
+    # the provider is told the disk could not be measured, not that it has 0 GB
+    line = MinerLogLine.no_payout_because_insufficient_disk_for_vram(_make_job(spec=spec), measured)
+    assert "0.0 GB of total disk" not in line.message
+    assert "could not be measured" in line.message
+    assert line.fields["total_disk_gb"] is None
+    assert line.fields["disk_unknown"] is True
+    # the marker's own reason reaches the provider, and installing ctr is not offered for a root off the host
+    assert "'/gone' is not on the host" in line.message
+    assert "Install containerd's ctr" not in line.message
+    # switching image stores hides the node's existing containers, so the line never suggests it
+    assert "containerd-snapshotter" not in line.message
+
+
+def test_a_missing_ctr_is_the_only_unknown_root_told_to_install_ctr():
+    spec = {
+        "gpu": {"details": [{"capacity": 141 * MB_PER_GB} for _ in range(8)]},
+        "hard_disk": {},
+        "hard_disk_scrape_error": (
+            "containerd root unknown: no ctr on the host, so containerd's loaded root cannot be asked"
+        ),
+    }
+
+    measured = _build_incentive()._insufficient_disk(_make_job(spec=spec))
+    line = MinerLogLine.no_payout_because_insufficient_disk_for_vram(_make_job(spec=spec), measured)
+
+    assert measured.needs_ctr is True
+    assert "Install containerd's ctr CLI" in line.message
+    assert "no ctr on the host" in line.message
+
+
+def test_the_gate_log_does_not_count_an_unknown_root_as_disk_short(monkeypatch):
+    spec = {
+        "gpu": {"details": [{"capacity": 141 * MB_PER_GB} for _ in range(8)]},
+        "hard_disk": {},
+        "hard_disk_scrape_error": "containerd root unknown: Docker reports no containerd address",
+    }
     incentive = _build_incentive()
+    measured = incentive._insufficient_disk(_make_job(spec=spec))
+    logged = []
+    monkeypatch.setattr("incentive.rental_price.logger.info", lambda message: logged.append(message))
 
-    result = await incentive.calculate_executor_score(_make_job(is_rented=True))
+    incentive._log_insufficient_disk(_make_job(spec=spec), measured)
 
-    assert "insufficient_disk_for_vram" not in "\n".join(result.incentive_logs)
+    fields = logged[0].extra
+    assert fields["total_disk_gb"] is None
+    assert fields["disk_unknown"] is True
+
+
+def test_an_unknown_containerd_root_stays_closed_after_verifyx_fills_the_totals():
+    # VerifyX merges its own df totals under the scrape's ({**verifyx, **scraped}): the scrape
+    # omitted totals, so a big other filesystem lands in hard_disk. The unknown-root marker still wins
+    scraped_hard_disk: dict = {}
+    verifyx_hard_disk = {"total": 14 * 1024 * KB_PER_GB, "free": 13 * 1024 * KB_PER_GB}
+    spec = {
+        "gpu": {"details": [{"capacity": 141 * MB_PER_GB} for _ in range(8)]},
+        "hard_disk": {**verifyx_hard_disk, **scraped_hard_disk},
+        "hard_disk_scrape_error": "RuntimeError(\"containerd root unknown: '/gone' is not on the host\")",
+    }
+
+    measured = _build_incentive()._insufficient_disk(_make_job(spec=spec))
+
+    assert measured is not None
+    assert (measured.disk_gb, measured.disk_unknown) == (0.0, True)

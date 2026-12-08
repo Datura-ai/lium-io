@@ -18,7 +18,7 @@ from __future__ import annotations
 import enum
 import json
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import pydantic
 
@@ -56,6 +56,12 @@ class ValidatorMessageType(enum.Enum):
     FailedAddDebugSshKey = "FailedAddDebugSshKey"
     JupyterServerInstalled = "JupyterServerInstalled"
     JupyterInstallationFailed = "JupyterInstallationFailed"
+    # 1.16.0: the answer to ResetPodGpuRequest
+    PodGpuResetResult = "PodGpuResetResult"
+    # 2.4.0: the answer to LockPodGpuClocksRequest
+    PodGpuClocksResult = "PodGpuClocksResult"
+    # 2.5.0: after its start sweep, the creates a new connector runs again (DAH-5437)
+    ResumedCreatesReport = "ResumedCreatesReport"
 
 
 VALIDATOR_MESSAGES: Registry[ValidatorMessage] = Registry(ValidatorMessageType)
@@ -89,6 +95,11 @@ class FailedContainerErrorCodes(enum.Enum):
     ContainerVanished = "ContainerVanished"
     # DAH-3338: the miner knows the executor but could not reach it; distinct from InvalidExecutorId
     ExecutorUnreachable = "ExecutorUnreachable"
+    # a ContainerDeleteOnNodeLeftRequest found a container under the pod's name that the left placement did not
+    # make, or reached another boot; nothing was deleted
+    NotTheNodeLeft = "NotTheNodeLeft"
+    # DAH-6737: the validator's own step left no container of the pod running: not billed, not a host fault
+    PodDownNotHostFault = "PodDownNotHostFault"
 
 
 class FailedContainerErrorTypes(enum.Enum):
@@ -102,6 +113,16 @@ class FailedContainerErrorTypes(enum.Enum):
 
 class ContainerWarningCode(enum.Enum):
     ExternalVolumeFailed = "ExternalVolumeFailed"
+    # the external volume is attached, nested Docker is turned off for it on this node
+    DockerInDockerDisabled = "DockerInDockerDisabled"
+    # DAH-5301: a reboot found a pod GPU hung and reset it before the new container started
+    HungGpuReset = "HungGpuReset"
+    # ...or found one hung and could not reset it: MIG, an NVLink peer outside the pod, a process
+    # outside the pod on it, or the driver refused the reset
+    HungGpuNotResetMig = "HungGpuNotResetMig"
+    HungGpuNotResetNvlinkShared = "HungGpuNotResetNvlinkShared"
+    HungGpuNotResetInUse = "HungGpuNotResetInUse"
+    HungGpuNotResetUnsupported = "HungGpuNotResetUnsupported"
 
 
 class ValidatorMessage(Message, DeliveryStamps):
@@ -165,6 +186,8 @@ class PodContainerState(pydantic.BaseModel):
 
 # The backend bounds `ExecutorSpecRequest.pod_states` and one `PodStatesReport` chunk at this many entries.
 POD_STATES_MAX_ITEMS = 256
+# `ExecutorSpecRequest.rental_held_failures`: at most one entry per check in a cycle, and a cycle runs fewer checks.
+RENTAL_HELD_FAILURES_MAX_ITEMS = 128
 
 
 class PodSshResult(enum.StrEnum):
@@ -227,7 +250,7 @@ class ValidationEvent(pydantic.BaseModel):
 @VALIDATOR_MESSAGES.register
 class PodStatesReport(ValidatorMessage):
     """DAH-3338: one chunk of the container states one cycle saw on one node, sent after that cycle's
-    `ExecutorSpecRequest` when the validator's POD_STATES_REPORT_ENABLED is on. The backend writes the
+    `ExecutorSpecRequest`. The backend writes the
     states onto the rental rows and nothing else (no cycle row, no validation report); the write is
     idempotent. `job_batch_id` is the cycle; `chunk_index` counts from 0 up to `chunk_total - 1`."""
 
@@ -239,6 +262,19 @@ class PodStatesReport(ValidatorMessage):
     chunk_index: int = pydantic.Field(ge=0)
     chunk_total: int = pydantic.Field(ge=1)
     pod_states: list[PodContainerState] = pydantic.Field(min_length=1, max_length=POD_STATES_MAX_ITEMS)
+
+
+@VALIDATOR_MESSAGES.register
+class ResumedCreatesReport(ValidatorMessage):
+    """2.5.0 (DAH-5437): sent once, first on the connector's first authenticated socket after its start sweep.
+    `pod_ids` are the creates the previous connector was running that were cut off; the validator keeps no copy
+    of a create request, so the backend sends each listed create again from its own records, and each gets its
+    own reply. A create sent before this socket authenticated, still waiting and not listed, was lost with the
+    old connector: the backend fails it at once. An older validator never sends this, and the backend then
+    changes nothing."""
+
+    message_type: ValidatorMessageType = ValidatorMessageType.ResumedCreatesReport
+    pod_ids: list[str] = pydantic.Field(default_factory=list)
 
 
 @VALIDATOR_MESSAGES.register
@@ -295,6 +331,25 @@ class ExecutorSpecRequest(ValidatorMessage):
     # This cycle's SSH probe of each pod with an ssh_port rented on the node, successes included. None = the
     # publisher does not probe; [] = it probed and the node has no pod to probe.
     pod_ssh: list[PodSshObservation] | None = pydantic.Field(default=None, max_length=POD_STATES_MAX_ITEMS)
+    # This cycle's DinD test container started on the host and its sshd never answered (a failing container
+    # runtime). None from a publisher that predates the field.
+    host_runtime_fault: bool | None = None
+    # 2.17.0: the rented pods this cycle's pod checks judged, by pod id, each with the host-side fault codes found on
+    # it (`RENTED_POD_PROC_FUSE_DISCONNECTED`); [] = judged and clean. A pod not listed was not judged. None = no check
+    # judged a pod, or a publisher that predates the field.
+    rented_pod_faults: dict[str, list[str]] | None = pydantic.Field(default=None, max_length=POD_STATES_MAX_ITEMS)
+    # A rented node's check failures this cycle, in check order. [] = none; None from a validator that does not
+    # send it.
+    rental_held_failures: list[ValidationEvent] | None = pydantic.Field(
+        default=None, max_length=RENTAL_HELD_FAILURES_MAX_ITEMS
+    )
+    # The check_ids of the checks that can reset a node idle-only (`ResetVerifiedJobRequest.unrented_only`) that this
+    # cycle ran in full on the node and passed; a skipped run, or a pass reached without that check's own probe, is not
+    # listed. [] when none did; None from a validator that does not send it.
+    idle_checks_passed: list[str] | None = None
+    # When an express recheck outside the cycle started; its `job_batch_id` is still the cycle's. None for a cycle's
+    # own report and from a publisher that predates the field.
+    check_started_at: datetime | None = None
 
 
 @VALIDATOR_MESSAGES.register
@@ -342,6 +397,9 @@ class ResetVerifiedJobRequest(ValidatorMessage):
     miner_hotkey: str
     executor_uuid: str
     reason: ResetVerifiedJobReason = ResetVerifiedJobReason.DEFAULT
+    # the check meant the reset for an idle node only; the backend applies it only while no customer pod runs
+    # on the node. False (an older validator) = applied as before; an older backend ignores the field.
+    unrented_only: bool = False
 
 
 @VALIDATOR_MESSAGES.register
@@ -411,6 +469,10 @@ class ContainerCreated(PodContainerResponse):
     volume_limit_gb: int | None = None
     local_volume_path: str | None = None
     volume_encryption_status: VolumeEncryptionStatus | None = None
+    # the ContainerCreateRequest's command_id, echoed so the backend can tell which dispatch this completes
+    command_id: str = ""
+    # the id Docker gave the container this create made; None from an older validator
+    container_id: str | None = None
 
 
 @VALIDATOR_MESSAGES.register
@@ -428,23 +490,34 @@ class ContainerStopped(PodContainerResponse):
 @VALIDATOR_MESSAGES.register
 class ContainerDeleted(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.ContainerDeleted
+    # the ContainerDeleteRequest's command_id, echoed so the backend can tell which delete send this confirms (a
+    # delayed answer to an earlier send must not confirm a later one); empty from an older validator
+    command_id: str = ""
 
 
 @VALIDATOR_MESSAGES.register
 class SshPubKeyAdded(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.SshPubKeyAdded
     user_public_keys: list[str] = []
+    # the AddSshPublicKeyRequest's command_id, echoed so the backend can tell which send this confirms
+    command_id: str = ""
 
 
 @VALIDATOR_MESSAGES.register
 class SshPubKeyRemoved(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.SshPubKeyRemoved
     user_public_keys: list[str] = []
+    # 2.15.0: the RemoveSshPublicKeysRequest's command_id, echoed so the backend can tell which send this confirms
+    command_id: str = ""
 
 
 @VALIDATOR_MESSAGES.register
 class FailedContainerRequest(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.FailedRequest
+    # the failed request's command_id, echoed for an AddSshPublicKeyRequest, (since lium-io#2028) a
+    # ContainerCreateRequest and (DAH-7216) a ContainerDeleteRequest, incl. a ContainerDeleteOnNodeLeftRequest; empty
+    # otherwise and from older validators
+    command_id: str = ""
     error_type: FailedContainerErrorTypes = FailedContainerErrorTypes.ContainerCreationFailed
     error_code: FailedContainerErrorCodes | None = None
     # renter-safe headline: customer-facing events may show it, so never executor host details
@@ -511,3 +584,71 @@ class JupyterServerInstalled(PodContainerResponse):
 class JupyterInstallationFailed(PodContainerResponse):
     message_type: ValidatorMessageType = ValidatorMessageType.JupyterInstallationFailed
     msg: str
+
+
+class GpuResetErrorCode(enum.Enum):
+    """1.16.0: why a pod GPU reset did not run, or did not finish."""
+
+    MigEnabled = "MigEnabled"
+    NvlinkPeersOutsidePod = "NvlinkPeersOutsidePod"
+    GpuInUseOutsidePod = "GpuInUseOutsidePod"
+    ResetNotSupported = "ResetNotSupported"
+    GpuNotInContainer = "GpuNotInContainer"
+    ContainerNotFound = "ContainerNotFound"
+    OperationInProgress = "OperationInProgress"
+    ExecutorUnreachable = "ExecutorUnreachable"
+    # 2.4.0: sysbox or TEE pod, no supported clocks, or the driver refused the lock
+    ClockLockNotSupported = "ClockLockNotSupported"
+    # 2.16.0: the host GPU listing failed, timed out or came back empty: the GPUs are gone from the host driver
+    GpusLostOnHost = "GpusLostOnHost"
+    # a clock reset (-rac/-rmc after a successful -rgc) gave no answer, so it could not be confirmed
+    ResetUnconfirmed = "ResetUnconfirmed"
+
+
+class GpuResetOutcome(pydantic.BaseModel):
+    index: int
+    uuid: str
+    result: Literal["reset", "latch_cleared", "failed"]
+    detail: str | None = None
+
+
+@VALIDATOR_MESSAGES.register
+class PodGpuResetResult(PodContainerResponse):
+    """1.16.0: the answer to `backend_to_validator.ResetPodGpuRequest`, same `request_id`. `gpus` is
+    one outcome per GPU the validator reset (possibly more than asked: NVLink peers inside the pod are
+    reset together); empty when a precheck refused before anything changed."""
+
+    message_type: ValidatorMessageType = ValidatorMessageType.PodGpuResetResult
+    request_id: str
+    ok: bool
+    error_code: GpuResetErrorCode | None = None
+    container_restarted: bool = False
+    gpus: list[GpuResetOutcome] = []
+    detail: str | None = None
+    # the pod's container was down during this reset (its `docker stop` was sent, or it was found stopped by an
+    # earlier reset). False: it was seen running and never touched, so it runs as before (container_restarted is
+    # then false too). None: not known (refused before its state was read, a lost session, an older validator)
+    pod_stopped: bool | None = None
+
+
+class GpuClockOutcome(pydantic.BaseModel):
+    index: int
+    uuid: str
+    result: Literal["locked", "reset", "failed"]
+    applied_min_mhz: int | None = None
+    applied_max_mhz: int | None = None
+    detail: str | None = None
+
+
+@VALIDATOR_MESSAGES.register
+class PodGpuClocksResult(PodContainerResponse):
+    """2.4.0: the answer to `backend_to_validator.LockPodGpuClocksRequest`, same `request_id`.
+    `gpus` is one outcome per GPU touched, with the clamped range applied; empty when a precheck refused
+    before anything changed, when `detail` says why. `error_code` reuses `GpuResetErrorCode`."""
+
+    message_type: ValidatorMessageType = ValidatorMessageType.PodGpuClocksResult
+    request_id: str
+    ok: bool
+    error_code: GpuResetErrorCode | None = None
+    gpus: list[GpuClockOutcome] = []
+    detail: str | None = None

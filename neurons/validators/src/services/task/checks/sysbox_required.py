@@ -1,18 +1,28 @@
 from __future__ import annotations
 
+import re
+
+from services.executor_connectivity.dind_probe import DIND_SSHD_NOT_READY
 from services.executor_connectivity.models import DIND_INNER_DOCKERD_CODES
+
+from core.config import settings
 
 from ..messages import MessageTemplate, render_message
 from ..messages import SysboxRequiredMessages as Msg
 from ..models import ValidationEvent
 from ..pipeline import CheckResult, Context
+from .rental_owner import rental_of_this_node
 
 # DAH-3634: probe causes that get their own reason code instead of SYSBOX_REQUIRED_MISSING, keyed
 # by `ContextState.dind_probe_error.code`, written by dind_probe.diagnose_docker_run_error.
 _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE: dict[str, MessageTemplate] = {
     Msg.NVIDIA_RUNTIME_MISMATCH.reason: Msg.NVIDIA_RUNTIME_MISMATCH,
     Msg.NVIDIA_CONTAINER_HOOK_FAILED.reason: Msg.NVIDIA_CONTAINER_HOOK_FAILED,
+    Msg.NVIDIA_TOOLKIT_CDI_MODE.reason: Msg.NVIDIA_TOOLKIT_CDI_MODE,
 }
+
+
+_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
 class SysboxRequiredCheck:
@@ -29,8 +39,7 @@ class SysboxRequiredCheck:
 
     async def run(self, ctx: Context) -> CheckResult:
         # Determine rental status the same way as port_count.py / rented_machine.py.
-        rented_data = ctx.state.rented_data
-        rented_executor = rented_data.executors.get(ctx.executor.uuid) if rented_data else None
+        rented_executor = rental_of_this_node(ctx)
         is_rented = rented_executor is not None and len(rented_executor.pods) > 0
 
         if not ctx.state.sysbox_runtime and not is_rented:
@@ -39,13 +48,38 @@ class SysboxRequiredCheck:
             # genuinely missing runtime, so a transient miss must not flip the executor instantly.
             return CheckResult(passed=False, event=self._render_missing_sysbox_event(ctx, is_rented))
 
-        event = render_message(
-            Msg.SYSBOX_OK,
-            ctx=ctx,
-            check_id=self.check_id,
-            what={"sysbox_runtime": ctx.state.sysbox_runtime, "is_rented": is_rented},
-        )
+        what: dict[str, bool | str] = {"sysbox_runtime": ctx.state.sysbox_runtime, "is_rented": is_rented}
+        outdated = self._version_below_minimum(ctx)
+        if outdated and not is_rented:
+            what["sysbox_below_minimum"] = outdated
+            if settings.SYSBOX_MIN_VERSION_ENFORCE == "on":
+                event = render_message(
+                    Msg.SYSBOX_OUTDATED,
+                    ctx=ctx,
+                    check_id=self.check_id,
+                    what=what,
+                    remediation=(
+                        f"Sysbox {outdated} is older than {settings.SYSBOX_MIN_VERSION}. "
+                        f"{Msg.SYSBOX_OUTDATED.remediation}"
+                    ),
+                )
+                return CheckResult(passed=False, event=event)
+
+        event = render_message(Msg.SYSBOX_OK, ctx=ctx, check_id=self.check_id, what=what)
         return CheckResult(passed=True, event=event)
+
+    @staticmethod
+    def _version_below_minimum(ctx: Context) -> str | None:
+        """The node's Sysbox version when it reads as x.y.z below the minimum; None when unchecked or unreadable
+        (an unread version is the scrape's failure, not proof of an old Sysbox)."""
+        if settings.SYSBOX_MIN_VERSION_ENFORCE == "off":
+            return None
+        version = (ctx.state.specs or {}).get("sysbox_version")
+        installed = _VERSION.search(version or "")
+        if not installed:
+            return None
+        minimum = tuple(int(part) for part in settings.SYSBOX_MIN_VERSION.split("."))
+        return version if tuple(int(part) for part in installed.groups()) < minimum else None
 
     def _render_missing_sysbox_event(self, ctx: Context, is_rented: bool) -> ValidationEvent:
         """The failure event for an unrented node with no sysbox verdict: the plain SYSBOX_MISSING
@@ -56,6 +90,11 @@ class SysboxRequiredCheck:
             "is_rented": is_rented,
         }
         remediation = None
+        # the node's own `docker run --runtime=sysbox-runc --gpus all` error (machine_scrape
+        # check_sysbox_gpu_compatibility): the event names why, not only that sysbox is missing
+        scrape_error = (ctx.state.specs or {}).get("sysbox_runtime_scrape_error")
+        if scrape_error:
+            what["sysbox_scrape_error"] = scrape_error
         cause = ctx.state.dind_probe_error
         template = Msg.SYSBOX_MISSING
         nvidia_template = _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE.get(cause.code) if cause else None
@@ -76,6 +115,12 @@ class SysboxRequiredCheck:
             # with no line names the symptom, not the cause, so the generic guidance stays.
             if cause.code in DIND_INNER_DOCKERD_CODES and cause.dockerd_line:
                 remediation += " Fix that on the host first; reinstalling sysbox does not change it."
+            elif cause.code == DIND_SSHD_NOT_READY.code:
+                # DAH-5844: the container never answered at all, so the notice must not say sysbox is missing
+                template = Msg.DIND_PROBE_UNREACHABLE
+                remediation += f" {template.remediation}"
+        elif scrape_error:
+            remediation = f"The node's sysbox GPU test failed: {scrape_error} {template.remediation}"
         return render_message(
             template,
             ctx=ctx,

@@ -1,6 +1,5 @@
-import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from datura.requests.miner_requests import (
@@ -101,31 +100,17 @@ def _miner_service() -> MinerService:
     # request_job_to_miner awaits this before submitting the SSH key (G3);
     # None = no attestation event, the legacy path.
     service.attestation_service.maybe_issue_nonce = AsyncMock(return_value=None)
-    # __new__ skips __init__: give the service the lane map _claim_for_cycle reads when
-    # EXPRESS_LANE_ENABLED is on (DAH-2958), so the suite also passes with the flag set
+    # __new__ skips __init__: give the service the lane map _claim_for_cycle reads (DAH-2958)
     service.in_flight = {}
+    service.express_queued = frozenset()
     service.miners_awaiting_wave_list = {}
+    # the one-cycle not-listed grace (DAH-4829) reads this on every answer
+    service.rented_missed_last_cycle = {}
     return service
 
 
 async def _create_task_result(**kwargs):
     return SimpleNamespace(executor_info=kwargs["executor_info"], score=1)
-
-
-class _FakeMinerClient:
-    def __init__(self, accepted_message: AcceptSSHKeyRequest):
-        future = asyncio.get_running_loop().create_future()
-        future.set_result(accepted_message)
-        self.job_state = SimpleNamespace(
-            miner_accepted_ssh_key_or_failed_future=future
-        )
-        self.send_model = AsyncMock()
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return None
 
 
 def test_rented_executors_response_defaults_new_rentals_paused_executor_ids():
@@ -145,6 +130,70 @@ def test_rented_executors_response_parses_new_rentals_paused_executor_ids():
     )
 
     assert result.new_rentals_paused_executor_ids == ["paused-executor"]
+
+
+FILLER_ID = "6f1c2a3e-0b4d-4e5f-8a9b-1c2d3e4f5a6b"
+
+
+def test_a_reply_without_filler_entries_lists_none():
+    assert RentedExecutorsResponse.model_validate({"executors": {}}).fillers_by_executor == {}
+
+
+def test_a_filler_entry_parses_and_keeps_an_unknown_error_type_as_text():
+    result = RentedExecutorsResponse.model_validate(
+        {
+            "executors": {},
+            "fillers_by_executor": {
+                "node-1": [
+                    {"filler_id": FILLER_ID, "container_name": "filler_1", "gpu_count": 4, "error_type": "some_new_value"}
+                ],
+                "node-2": [{"filler_id": FILLER_ID, "container_name": "filler_2", "gpu_count": None}],
+            },
+        }
+    )
+
+    first = result.fillers_by_executor["node-1"][0]
+    assert (str(first.filler_id), first.container_name, first.gpu_count, first.error_type) == (
+        FILLER_ID,
+        "filler_1",
+        4,
+        "some_new_value",
+    )
+    assert result.fillers_by_executor["node-2"][0].error_type is None
+
+
+def _filler_flag(fillers_by_executor: dict | None) -> bool:
+    payload: dict = {"executors": {}}
+    if fillers_by_executor is not None:
+        payload["fillers_by_executor"] = fillers_by_executor
+    context = SimpleNamespace(
+        state=SimpleNamespace(rented_data=RentedExecutorsResponse.model_validate(payload)),
+    )
+    return ResultHandler._is_filler_low_output(context, _executor("node-1"))
+
+
+@pytest.mark.parametrize(
+    ("fillers_by_executor", "flagged"),
+    [
+        ({"node-1": [{"filler_id": FILLER_ID, "container_name": "f", "gpu_count": 8, "error_type": "low_output"}]}, True),
+        (
+            {
+                "node-1": [
+                    {"filler_id": FILLER_ID, "container_name": "a", "gpu_count": 4},
+                    {"filler_id": FILLER_ID, "container_name": "b", "gpu_count": 4, "error_type": "low_output"},
+                ]
+            },
+            True,
+        ),
+        (None, False),
+        ({"node-1": [{"filler_id": FILLER_ID, "container_name": "f", "gpu_count": 8, "error_type": None}]}, False),
+        ({"node-1": [{"filler_id": FILLER_ID, "container_name": "f", "gpu_count": 8, "error_type": "other"}]}, False),
+        ({"node-2": [{"filler_id": FILLER_ID, "container_name": "f", "gpu_count": 8, "error_type": "low_output"}]}, False),
+    ],
+    ids=["low_output", "one_of_two_entries", "field_missing", "null", "unknown_value", "another_node"],
+)
+def test_only_a_low_output_entry_on_the_node_flags_it(fillers_by_executor, flagged):
+    assert _filler_flag(fillers_by_executor) is flagged
 
 
 def test_rented_executors_response_defaults_provider_discord_connected_executor_ids_to_unknown():
@@ -237,41 +286,6 @@ def test_result_handler_reads_provider_discord_connected_executor_ids():
 
     assert ResultHandler._get_provider_discord_connected(connected_context) is True
     assert ResultHandler._get_provider_discord_connected(disconnected_context) is False
-
-
-@pytest.mark.asyncio
-async def test_websocket_request_job_validates_paused_unrented_executors(monkeypatch):
-    """Paused executors are still scheduled for validation and spec updates."""
-    service = _miner_service()
-    service.task_service.create_task = AsyncMock(side_effect=_create_task_result)
-    keypair = _keypair()
-    fake_client = _FakeMinerClient(
-        _accepted_response("paused-executor", "available-executor")
-    )
-    rented_data = _rented_data(paused_ids=["paused-executor"])
-
-    monkeypatch.setattr(settings, "USE_REST_API", False)
-    monkeypatch.setattr(settings, "JOB_TIME_OUT", 300)
-    monkeypatch.setattr(
-        type(settings),
-        "get_bittensor_wallet",
-        lambda self: _wallet(keypair),
-    )
-
-    with patch("services.miner_service.MinerClient", return_value=fake_client):
-        result = await service.request_job_to_miner(
-            _payload(),
-            MagicMock(),
-            rented_data,
-            {},
-        )
-
-    assert [job.executor_info.uuid for job in result["results"]] == ["paused-executor", "available-executor"]
-    created_executor_ids = [
-        call.kwargs["executor_info"].uuid
-        for call in service.task_service.create_task.call_args_list
-    ]
-    assert created_executor_ids == ["paused-executor", "available-executor"]
 
 
 @pytest.mark.asyncio

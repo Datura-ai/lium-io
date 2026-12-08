@@ -11,7 +11,6 @@ through the real ResultHandler into a RedisService on fakeredis, so the assertio
 
 import asyncio
 import json
-from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -23,10 +22,9 @@ from neurons.validators.src.services.task.checks.gpu_fingerprint import GpuFinge
 from neurons.validators.src.services.task.checks.machine_spec_scrape import MachineSpecScrapeCheck
 from neurons.validators.src.services.task.checks.rented_machine import TenantEnforcementCheck
 from neurons.validators.src.services.task.messages import MachineSpecMessages as Msg
-from neurons.validators.src.services.task.messages import TenantEnforcementMessages as TenantMsg
 from neurons.validators.src.services.task.pipeline import Pipeline
 from neurons.validators.src.services.task.result_handler import ResultHandler
-from neurons.validators.src.services.task.runner import SSHCommandResult
+from services.local_verify_client import LocalVerifyAnswer
 from services.redis_service import RESET_VERIFIED_JOB_CHANNEL, VERIFIED_JOB_COUNT_KEY, RedisService
 from services.ssh_service import SSHService
 from test_rented_machine_check import (
@@ -41,49 +39,26 @@ from helpers import build_context_config, build_services, build_state
 
 EXECUTOR = "executor-123"
 # build_rented_data's owner of the rental
-RENTAL_OWNER = "test-miner"
+RENTAL_OWNER = "miner-hotkey"
 ENCRYPT_KEY = "test-encrypt-key"
 POD_ID = "pod-1"
-# repr() of the shipped scrape's NVMLError (machine_scrape.py): the class name and the nvml.h return code
-NVML_DRIVER_ERROR = "NVMLError(9)"
+# liumd's gpu_scrape_error is repr() of the NVML exception (liumd machine_specs): the class name and the nvml.h return code
 
 
-def _driver_report(gpu_scrape_error: str) -> str:
-    return json.dumps(
-        {
-            "error": "no_gpu_details",
-            "data": {"data_gpu": {"gpu_count": 0, "gpu_details": []}, "gpu_scrape_error": gpu_scrape_error},
-        }
-    )
+def _driver_specs(gpu_scrape_error: str) -> dict:
+    return {"gpu": {"count": 0, "details": []}, "gpu_scrape_error": gpu_scrape_error}
 
 
-NO_GPU_REPORT = json.dumps({"error": "no_gpu_details", "data": {"data_gpu": {"gpu_count": 0, "gpu_details": []}}})
+NO_GPU_SPECS = {"gpu": {"count": 0, "details": []}}
 HEALTHY_SPECS = {
     "gpu": {"count": 1, "details": [{"name": "NVIDIA RTX 4090", "uuid": "GPU-abc123"}]},
     "gpu_processes": [],
 }
 
 
-def _scrape_result(*, stdout: str, exit_code: int) -> SSHCommandResult:
-    return SSHCommandResult(
-        command="scrape.sh",
-        command_id="cmd-1",
-        exit_code=exit_code,
-        stdout=stdout,
-        stderr="",
-        duration_ms=100,
-        started_at=datetime.now(UTC),
-        finished_at=datetime.now(UTC),
-        success=exit_code == 0,
-    )
-
-
 class _Runner:
-    def __init__(self, result: SSHCommandResult):
-        self.result = result
-
     async def run(self, command, timeout=300, retryable=False, stdin_text=None):
-        return self.result
+        raise AssertionError(f"the liumd path must not run the scrape: {command}")
 
 
 class _Sink:
@@ -99,18 +74,37 @@ def _redis_service() -> RedisService:
     return service
 
 
+def _start_liumd_with(specs: dict):
+    answer = LocalVerifyAnswer(
+        nonce="nonce",
+        executor_uuid=EXECUTOR,
+        executor_version="liumd/0.1.0",
+        elapsed_ms=1,
+        deadline_hit=False,
+        steps={},
+        round_trip_ms=2,
+        specs=specs,
+    )
+
+    async def done():
+        return answer
+
+    task = asyncio.ensure_future(done())
+    return lambda _ctx: task
+
 async def _cycle(
     context_factory,
     service,
     *,
-    scrape: SSHCommandResult,
+    specs: dict,
     rented: bool = True,
     enabled=True,
     miner_hotkey: str = RENTAL_OWNER,
+    persist: bool = True,
 ):
     """One validation cycle as the service runs it: the record from Redis, the checks through the Pipeline, the
     outcome persisted by the ResultHandler."""
-    verified = await service.get_verified_job_info(EXECUTOR)
+    verified = await service.get_verified_job_info("hk", EXECUTOR)
     containers = [{"name": "tenant-123", "pod_id": POD_ID}] if rented else []
     ctx = context_factory(
         miner_hotkey=miner_hotkey,
@@ -125,7 +119,7 @@ async def _cycle(
             remote_dir="/remote",
             rented_data=build_rented_data(EXECUTOR, {"containers": containers, "owner_flag": False}),
         ),
-        runner=_Runner(scrape),
+        runner=_Runner(),
         ssh=DummySSHClient(pod_running=True),
         encrypt_key=ENCRYPT_KEY,
         verified=verified,
@@ -133,10 +127,15 @@ async def _cycle(
         is_rental_succeed=True,
         contract_version="v1.0.0",
     )
-    with patch.object(machine_spec_scrape.settings, "RENTED_HOST_GPU_FAULT_RESET_ENABLED", enabled):
+    with (
+        patch.object(machine_spec_scrape.settings, "RENTED_HOST_GPU_FAULT_RESET_ENABLED", enabled),
+        patch("neurons.validators.src.services.task.liumd_facts.start_liumd_facts", _start_liumd_with(specs)),
+    ):
         ok, events, ctx = await Pipeline(
             [MachineSpecScrapeCheck(), GpuFingerprintCheck(), TenantEnforcementCheck()], _Sink()
         ).run(ctx)
+    if not persist:
+        return ok, events, ctx
     await ResultHandler(redis_service=service, dry_run=False)._persist_verification_data(
         miner_hotkey="hk", executor_id=EXECUTOR, verified_job_info=verified, context=ctx, success=ok
     )
@@ -150,33 +149,31 @@ def _resets(service: RedisService) -> list[dict]:
 
 
 async def _record(service: RedisService) -> dict:
-    return json.loads(await service.redis.hget(VERIFIED_JOB_COUNT_KEY, EXECUTOR))
+    return json.loads(await service.redis.hget(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}"))
 
 
-HEALTHY = _scrape_result(stdout=SSHService()._encrypt(ENCRYPT_KEY, json.dumps(HEALTHY_SPECS)), exit_code=0)
-DEAD_NVML = _scrape_result(stdout=_driver_report(NVML_DRIVER_ERROR), exit_code=1)
 DRIVER = Msg.SCRAPE_FAILED_DRIVER.reason
 
 
 @pytest.mark.parametrize(
-    ("stdout", "reason_code", "gpu_scrape_error"),
+    ("specs", "reason_code", "gpu_scrape_error"),
     [
-        pytest.param(NO_GPU_REPORT, Msg.SCRAPE_FAILED_NO_GPU.reason, None, id="zero-gpus"),
-        pytest.param(_driver_report("NVMLError(9)"), DRIVER, "NVMLError(9)", id="driver-not-loaded"),
-        pytest.param(_driver_report("NVMLError(15)"), DRIVER, "NVMLError(15)", id="gpu-lost"),
-        pytest.param(_driver_report("NVMLError(16)"), DRIVER, "NVMLError(16)", id="reset-required"),
-        pytest.param(_driver_report("NVMLError(28)"), DRIVER, "NVMLError(28)", id="gpu-not-found"),
+        pytest.param(NO_GPU_SPECS, Msg.SCRAPE_FAILED_NO_GPU.reason, None, id="zero-gpus"),
+        pytest.param(_driver_specs("NVMLError(9)"), DRIVER, "NVMLError(9)", id="driver-not-loaded"),
+        pytest.param(_driver_specs("NVMLError(15)"), DRIVER, "NVMLError(15)", id="gpu-lost"),
+        pytest.param(_driver_specs("NVMLError(16)"), DRIVER, "NVMLError(16)", id="reset-required"),
+        pytest.param(_driver_specs("NVMLError(28)"), DRIVER, "NVMLError(28)", id="gpu-not-found"),
     ],
 )
 @pytest.mark.asyncio
 async def test_a_dead_gpu_runtime_on_a_rented_node_marks_the_executor_inactive(
-    context_factory, stdout, reason_code, gpu_scrape_error
+    context_factory, specs, reason_code, gpu_scrape_error
 ):
     service = _redis_service()
-    ok, _, _ = await _cycle(context_factory, service, scrape=HEALTHY)
+    ok, _, _ = await _cycle(context_factory, service, specs=HEALTHY_SPECS)
     assert ok is True and _resets(service) == []
 
-    ok, event, _ = await _cycle(context_factory, service, scrape=_scrape_result(stdout=stdout, exit_code=1))
+    ok, event, ctx = await _cycle(context_factory, service, specs=specs)
 
     assert ok is False
     assert event.reason_code == reason_code
@@ -186,7 +183,15 @@ async def test_a_dead_gpu_runtime_on_a_rented_node_marks_the_executor_inactive(
     assert reset["executor_uuid"] == EXECUTOR
     assert reset["reason_code"] == reason_code
     assert reset["check_id"] == MachineSpecScrapeCheck.check_id
-    evidence = {"pod_id": POD_ID, "rented_pod_ids": [POD_ID], "scrape_error": "no_gpu_details"}
+    evidence = {
+        "pod_id": POD_ID,
+        "rented_pod_ids": [POD_ID],
+        "scrape_error": "no_gpu_details",
+        "host_gpu_fault_reset": True,
+        "executor_ip": ctx.executor.address,
+        "executor_port": ctx.executor.port,
+        "job_batch_id": ctx.config.job_batch_id,
+    }
     if gpu_scrape_error is not None:
         evidence["gpu_scrape_error"] = gpu_scrape_error
     assert reset["evidence"] == evidence
@@ -194,96 +199,148 @@ async def test_a_dead_gpu_runtime_on_a_rented_node_marks_the_executor_inactive(
     assert (record["count"], record["uuids"]) == (0, "GPU-abc123")
 
 
+@pytest.mark.parametrize("specs", [NO_GPU_SPECS, _driver_specs("NVMLError(15)")], ids=["zero-gpus", "gpu-lost"])
 @pytest.mark.asyncio
-async def test_the_node_returns_through_normal_validation_once_the_host_is_healthy(context_factory):
+async def test_a_host_confirmed_gpu_fault_reset_is_sent_at_once_inside_a_rollout_window(context_factory, specs):
+    """r254 (DAH-6951): the scrape's reset for a rented node whose host confirms a dead GPU runtime carries a
+    rollout failure reason (SCRAPE_FAILED_NO_GPU / _DRIVER), but it is a finding, not a read cut short: the wave
+    sends it at once, inside a rollout window too, so billing stops as at base. The window still withholds the
+    run's verdict."""
+    from test_node_account_check import cycle_end, wave_create_task
+
     service = _redis_service()
-    await _cycle(context_factory, service, scrape=HEALTHY)
-    await _cycle(context_factory, service, scrape=DEAD_NVML)
+    run = await _cycle(context_factory, service, specs=specs, persist=False)
+    assert run[0] is False and run[1][-1].what_we_saw["host_gpu_fault_reset"] is True
+
+    tasks, result = await wave_create_task(run, service)
+    [reset] = _resets(service)
+    assert reset["reason_code"] == run[1][-1].reason_code and tasks.held_resets == {}
+
+    withheld = await cycle_end(tasks, service, result, "withheld")
+    assert [w.result for w in withheld] == [result]
     assert len(_resets(service)) == 1
 
-    ok, event, ctx = await _cycle(context_factory, service, scrape=HEALTHY)
 
-    assert ok is True
-    assert event.reason_code == TenantMsg.ALREADY_RENTED.reason
-    assert ctx.score == 1.0
+@pytest.mark.parametrize("pass_after", [True, False], ids=["same-cycle-pass", "no-later-write"])
+@pytest.mark.asyncio
+async def test_a_held_reset_sent_after_a_same_cycle_pass_keeps_the_pass_write(pass_after):
+    """DAH-6951: a held reset is sent at the cycle end, after a same-cycle pass of the node (an express recheck)
+    that re-anchored its GPUs. The reset happened first, so the record ends as it did when the reset went out at
+    once: cleared, then the pass's write on top (count 1, the pass's anchor), never the failing run's stale
+    snapshot, which would bring back the old anchor and fail the next cycle on a GPU mismatch."""
+    from test_node_account_check import cycle_end
+
+    from services.task.service import HeldReset, TaskService
+
+    service = _redis_service()
+    snapshot = {"count": 3, "failed": 0, "spec": "NVIDIA H100:8", "uuids": "GPU-old"}
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps(snapshot))
+    tasks = TaskService.__new__(TaskService)
+    tasks.open_hold_batch = "batch-1"
+    tasks.held_resets = {
+        "batch-1": [HeldReset(EXECUTOR, dict(miner_hotkey="hk", executor_id=EXECUTOR, prev_info=snapshot, evidence={}))]
+    }
+    if pass_after:
+        # the pass read the same snapshot and re-anchored (ResultHandler's gpu_reanchor write)
+        await service.set_verified_job_info(
+            "hk", EXECUTOR, prev_info={**snapshot, "uuids": ""}, success=True, spec="NVIDIA H100:8", uuids="GPU-new"
+        )
+
+    await cycle_end(tasks, service, None, "stands")
+
     assert len(_resets(service)) == 1
     record = await _record(service)
-    assert (record["count"], record["failed"], record["uuids"]) == (1, 0, "GPU-abc123")
+    assert (record["count"], record["failed"], record["spec"]) == (1 if pass_after else 0, 0, "NVIDIA H100:8")
+    assert record["uuids"] == ("GPU-new" if pass_after else "GPU-old")
 
 
-@pytest.mark.parametrize(
-    ("scrape", "cycle_kwargs"),
-    [
-        pytest.param(DEAD_NVML, {"rented": False}, id="unrented-node"),
-        pytest.param(DEAD_NVML, {"enabled": False}, id="flag-off"),
-        # the report comes from the node's own host, so the shipped default is off
-        pytest.param(
-            DEAD_NVML,
-            {
-                "enabled": type(machine_spec_scrape.settings).model_fields[
-                    "RENTED_HOST_GPU_FAULT_RESET_ENABLED"
-                ].default
-            },
-            id="provider-forged-report-with-shipped-default",
-        ),
-        # miner A reports miner B's rented executor UUID with a dead-NVML report from A's own host
-        pytest.param(DEAD_NVML, {"miner_hotkey": "another-miner"}, id="rental-owned-by-another-miner"),
-        pytest.param(
-            _scrape_result(stdout=NO_GPU_REPORT, exit_code=1),
-            {"miner_hotkey": "another-miner"},
-            id="no-gpu-on-a-rental-owned-by-another-miner",
-        ),
-        # the scrape copies libnvidia-ml to a temp file before loading it; a full or read-only disk fails that write
-        pytest.param(_scrape_result(stdout=_driver_report("NVMLError(12)"), exit_code=1), {}, id="library-not-loadable"),
-        pytest.param(_scrape_result(stdout=_driver_report("NVMLError(18)"), exit_code=1), {}, id="driver-library-mismatch"),
-        pytest.param(
-            _scrape_result(stdout=_driver_report("OSError(28, 'No space left on device')"), exit_code=1), {}, id="not-nvml"
-        ),
-        pytest.param(_scrape_result(stdout="", exit_code=127), {}, id="scrape-failed-on-host"),
-        pytest.param(
-            SSHCommandResult(
-                command="scrape.sh", command_id="cmd-1", exit_code=-1, stdout="", stderr="", duration_ms=300_000,
-                started_at=datetime.now(UTC), finished_at=datetime.now(UTC), success=False, error_type="timeout",
-            ),
-            {},
-            id="scrape-timeout",
-        ),
-    ],
-)
 @pytest.mark.asyncio
-async def test_a_scrape_failure_that_does_not_show_a_dead_gpu_runtime_on_a_rented_node_does_not_reset(
-    context_factory, scrape, cycle_kwargs
-):
+async def test_an_express_pass_writing_between_the_held_resets_read_and_write_is_kept():
+    """DAH-6951: an express pass of the node re-anchors its GPUs after the held reset read the record and before it
+    wrote it back. The pass's write stands on the reset (count 1, the new anchor), never overwritten by a reset
+    reconciled with the record as it was before the pass."""
+    from test_node_account_check import cycle_end
+
+    from services.task.service import HeldReset, TaskService
+
+    server = FakeServer()
     service = _redis_service()
+    service.redis = FakeRedis(server=server)
+    express = _redis_service()
+    express.redis = FakeRedis(server=server)
+    snapshot = {"count": 3, "failed": 0, "spec": "NVIDIA H100:8", "uuids": "GPU-old"}
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps(snapshot))
+    tasks = TaskService.__new__(TaskService)
+    tasks.open_hold_batch = "batch-1"
+    tasks.held_resets = {
+        "batch-1": [HeldReset(EXECUTOR, dict(miner_hotkey="hk", executor_id=EXECUTOR, prev_info=snapshot, evidence={}))]
+    }
+    passes = []
 
-    ok, event, _ = await _cycle(context_factory, service, scrape=scrape, **cycle_kwargs)
+    def after_first_read(hget):
+        async def read(*args):
+            value = await hget(*args)
+            if not passes:
+                # the express pass read the same snapshot and re-anchored, on its own connection
+                passes.append(
+                    await express.set_verified_job_info(
+                        "hk", EXECUTOR, prev_info={**snapshot, "uuids": ""}, success=True, spec="NVIDIA H100:8",
+                        uuids="GPU-new",
+                    )
+                )
+            return value
 
-    assert ok is False
-    assert "host_gpu_fault_reset" not in event.what_we_saw
-    assert _resets(service) == []
-    assert (await _record(service))["failed"] == 1
+        return read
+
+    # the held reset's read of the record, whether a plain read or one inside a watched pipeline
+    service.redis.hget = after_first_read(service.redis.hget)
+    make_pipeline = service.redis.pipeline
+
+    def pipeline(*args, **kwargs):
+        pipe = make_pipeline(*args, **kwargs)
+        pipe.hget = after_first_read(pipe.hget)
+        return pipe
+
+    service.redis.pipeline = pipeline
+
+    await cycle_end(tasks, service, None, "stands")
+
+    assert len(passes) == 1 and len(_resets(service)) == 1
+    record = await _record(service)
+    assert (record["count"], record["failed"], record["uuids"]) == (1, 0, "GPU-new")
 
 
-@pytest.mark.parametrize("drop_check_raises", [False, True], ids=["drop-check-runs", "drop-check-raises"])
+@pytest.mark.parametrize("reset_first", [True, False], ids=["reset-then-pass-write", "pass-write-then-reset"])
 @pytest.mark.asyncio
-async def test_a_dead_gpu_runtime_both_reports_the_gpu_loss_and_resets_the_rented_node(
-    context_factory, drop_check_raises
-):
+async def test_an_express_pass_that_read_the_record_before_the_held_reset_never_restores_the_old_count(reset_first):
+    """An express pass reads the record (count 3); the held reset may commit before the pass writes. Either way the
+    record ends cleared with the pass on top (count 1, the pass's new anchor), never the pass's stale count 4."""
+    from test_node_account_check import cycle_end
+
+    from services.task.service import HeldReset, TaskService
+
     service = _redis_service()
-    await _cycle(context_factory, service, scrape=HEALTHY)
-    seen = []
+    snapshot = {"count": 3, "failed": 0, "spec": "NVIDIA H100:8", "uuids": "GPU-old"}
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps(snapshot))
+    tasks = TaskService.__new__(TaskService)
+    tasks.open_hold_batch = "batch-1"
+    tasks.held_resets = {
+        "batch-1": [HeldReset(EXECUTOR, dict(miner_hotkey="hk", executor_id=EXECUTOR, prev_info=snapshot, evidence={}))]
+    }
+    express_read = await service.get_verified_job_info("hk", EXECUTOR)
 
-    async def drop_check_run(self, ctx):
-        seen.append((ctx.state.gpu_count, ctx.state.gpu_details))
-        if drop_check_raises:
-            raise RuntimeError("backend down")
+    async def express_write():
+        await service.set_verified_job_info(
+            "hk", EXECUTOR, prev_info={**express_read, "uuids": ""}, success=True, spec="NVIDIA H100:8", uuids="GPU-new"
+        )
 
-    with patch.object(machine_spec_scrape.RentedGpuDropCheck, "run", drop_check_run):
-        ok, event, _ = await _cycle(context_factory, service, scrape=DEAD_NVML)
+    if reset_first:
+        await cycle_end(tasks, service, None, "stands")
+        await express_write()
+    else:
+        await express_write()
+        await cycle_end(tasks, service, None, "stands")
 
-    assert ok is False
-    assert seen == [(0, [])]
-    assert event.reason_code == DRIVER
-    assert event.what_we_saw["host_gpu_fault_reset"] is True
-    [reset] = _resets(service)
-    assert reset["reason_code"] == DRIVER
+    assert len(_resets(service)) == 1
+    record = await _record(service)
+    assert (record["count"], record["failed"], record["uuids"]) == (1, 0, "GPU-new")

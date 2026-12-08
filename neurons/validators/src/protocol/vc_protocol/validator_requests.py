@@ -27,6 +27,7 @@ class RequestType(enum.Enum):
     GpuEstimatesRequest = "GpuEstimatesRequest"
     EstimateResponse = "EstimateResponse"
     PodStatesReport = "PodStatesReport"
+    ResumedCreatesReport = "ResumedCreatesReport"
 
 
 class BaseValidatorRequest(BaseRequest, DeliveryStamps):
@@ -126,13 +127,9 @@ class PodSshObservation(pydantic.BaseModel):
 
 # The backend bounds ExecutorSpecRequest.pod_states at 256 entries (lium-platform#312,
 # `Field(max_length=256)`); a longer list fails its validation and the WHOLE spec is dropped, node
-# listing included. One PodStatesReport chunk holds the same number. With
-# settings.POD_STATES_REPORT_ENABLED every state of the cycle goes out in report chunks after the
-# spec, and the spec keeps this bounded head as a copy for a backend that does not read the report
-# yet (a copy that is reaped ids only when 256 or more are queued). With the flag off the spec is
-# the only carrier: StaleContainerCleanupCheck hands its queued `reaped` ids at least
-# REAPED_POD_STATES_FLOOR slots (they sit first in the list, so this cut never reaches them) and
-# the last rented pods' observed states are cut every cycle until the queue drains.
+# listing included. One PodStatesReport chunk holds the same number. Every state of the cycle goes
+# out in report chunks after the spec, and the spec keeps this bounded head as a copy (a copy that
+# is reaped ids only when 256 or more are queued).
 POD_STATES_MAX_ITEMS = 256
 
 
@@ -167,6 +164,15 @@ class PodStatesReport(BaseValidatorRequest):
     chunk_index: int = pydantic.Field(ge=0)
     chunk_total: int = pydantic.Field(ge=1)
     pod_states: list[PodContainerState] = pydantic.Field(min_length=1, max_length=POD_STATES_MAX_ITEMS)
+
+
+class ResumedCreatesReport(BaseValidatorRequest):
+    """DAH-5437 (lium_protocol 2.5.0): the cut-off creates this connector's start sweep asks the backend to send
+    again from its own records (no request is stored here), sent once, first on its first authenticated socket. The backend fails at once a create it sent before that socket authenticated
+    that still waits and is not listed, e.g. one whose in-flight record Redis lost."""
+
+    message_type: RequestType = RequestType.ResumedCreatesReport
+    pod_ids: list[str] = pydantic.Field(default_factory=list)
 
 
 class ExecutorSpecRequest(BaseValidatorRequest):
@@ -225,6 +231,18 @@ class ExecutorSpecRequest(BaseValidatorRequest):
     # The node's SSH host public key, sent only when this cycle connected with known_hosts pinned to it.
     # The backend trusts a heartbeat key only from here; None when the cycle did not reach the node.
     ssh_host_key: str | None = None
+    # DAH-5651: this cycle's DinD test container on the host never answered. None from an older validator;
+    # the backend reads it with a silent rented pod as a down host.
+    host_runtime_fault: bool | None = None
+    # lium_protocol 2.17.0: the rented pods this cycle's pod checks judged, each with its host-side fault codes
+    # ([] = clean).
+    rented_pod_faults: dict[str, list[str]] | None = None
+    # DAH-7358: a rented node's check failures this cycle, in check order. [] = none; None from an older publisher.
+    rental_held_failures: list[ValidationEvent] | None = None
+    # DAH-6784: the check_ids of the idle-only checks this cycle ran in full and passed; None from an older publisher.
+    idle_checks_passed: list[str] | None = None
+    # When an express recheck outside the cycle started (lium_protocol 2.11.0); None for a cycle's own report.
+    check_started_at: datetime | None = None
 
 
 class RentedMachineRequest(BaseValidatorRequest):
@@ -286,6 +304,8 @@ class ResetVerifiedJobContainerEvidence(_AbsentWhenNone):
     container_finished_at: str | None = None
     container_missing: bool | None = None
     diagnostics_capture_error: str | None = None
+    # DAH-7436: sysbox-mgr refuses the container id ("redundant container registration"); only a recreate runs it
+    container_sysbox_registration_refused: bool | None = None
 
 
 class ResetVerifiedJobEvidence(_AbsentWhenNone):
@@ -296,6 +316,8 @@ class ResetVerifiedJobEvidence(_AbsentWhenNone):
     pod_id: str | None = None
     container_name: str | None = None
     container: ResetVerifiedJobContainerEvidence | None = None
+    # DAH-4658: GpuFingerprintCheck in warn mode: the hard verdict (GPU_MISSING tells a missing card from a swap)
+    anchor_hard_would_be: str | None = None
 
 
 class ResetVerifiedJobRequest(BaseValidatorRequest):
@@ -310,6 +332,9 @@ class ResetVerifiedJobRequest(BaseValidatorRequest):
     reason_code: str | None = None
     check_id: str | None = None
     evidence: ResetVerifiedJobEvidence | None = None
+    # DAH-6784: the reset is for an idle node only; the backend applies it only while no customer pod runs there.
+    # Its own field so an evidence cut cannot drop it; an older backend ignores it.
+    unrented_only: bool = False
 
 
 class DuplicateExecutorsRequest(BaseValidatorRequest):

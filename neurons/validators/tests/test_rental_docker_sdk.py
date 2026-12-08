@@ -1,8 +1,10 @@
 import base64
 import json
 import os
+import shutil
 import socket
 import struct
+import subprocess
 import threading
 from unittest.mock import Mock
 
@@ -25,7 +27,10 @@ from services.rental_docker_sdk import (
     PortBinding,
     RentalDockerConnectionError,
     RentalDockerOperationError,
+    RentalPodBridgeGone,
     RentalDockerSdkClient,
+    ContainerNameTakenOnRetry,
+    created_container_id,
     RentalDockerSdkClientFactory,
     VolumeMount,
     build_authorized_keys_exec_spec,
@@ -88,6 +93,7 @@ class FakeApiClient:
         self.login_calls = []
         self.inspected_images = []
         self.missing_images = set()
+        self.configless_images = set()
         self.inspect_image_error = None
         self.repo_digests = []
         self.remote_digest = "sha256:remote"
@@ -104,7 +110,8 @@ class FakeApiClient:
         self.container_states = None
         self.inspect_container_error = None
         self.events = []
-        self.pruned_images = False
+        self.repo_tags = []
+        self.removed_images = []
         self.created_volumes = []
         self.removed_volumes = []
         self.networks = {}  # name -> what inspect_network returns
@@ -146,7 +153,8 @@ class FakeApiClient:
             raise self.inspect_image_error
         if image in self.missing_images:
             raise ImageNotFound("missing image")
-        return {"Id": "image-id", "RepoDigests": self.repo_digests}
+        config = None if image in self.configless_images else {"Labels": None}
+        return {"Id": "image-id", "RepoDigests": self.repo_digests, "RepoTags": self.repo_tags, "Config": config}
 
     def inspect_distribution(self, image, auth_config=None):
         self.distribution_calls.append({"image": image, "auth_config": auth_config})
@@ -190,8 +198,8 @@ class FakeApiClient:
             return self.container_states[0]
         return {"State": {"Running": True, "Restarting": False}}
 
-    def prune_images(self):
-        self.pruned_images = True
+    def remove_image(self, image):
+        self.removed_images.append(image)
         return {"ImagesDeleted": []}
 
     def create_volume(self, **kwargs):
@@ -526,6 +534,17 @@ async def test_local_image_repo_digests_reads_one_inspect_and_none_for_a_missing
 
 
 @pytest.mark.asyncio
+async def test_an_image_record_with_no_config_is_not_present_so_the_create_pulls_it():
+    # DAH-7272: a half-finished pull leaves a record whose Config is null; using it failed the label read
+    api_client = FakeApiClient()
+    api_client.repo_digests = ["daturaai/pytorch@sha256:abc"]
+    api_client.configless_images.add("daturaai/pytorch:prod")
+    client = RentalDockerSdkClient(api_client)
+
+    assert await client.local_image_repo_digests(image="daturaai/pytorch:prod") is None
+
+
+@pytest.mark.asyncio
 async def test_local_image_is_current_when_a_repo_digest_matches_the_registry():
     api_client = FakeApiClient()
     api_client.repo_digests = ["ghcr.io/org/app@sha256:old", "ghcr.io/org/app@sha256:remote"]
@@ -648,7 +667,7 @@ async def test_run_container_maps_spec_to_docker_sdk_api():
     assert api_client.host_config_kwargs["mem_limit"] == "8g"
     assert api_client.host_config_kwargs["storage_opt"] == {"size": "20g"}
     assert api_client.host_config_kwargs["pids_limit"] == 8192
-    assert api_client.started == ["pod_test"]
+    assert api_client.started == ["container-id"]  # by ID, never a same-name successor
 
 
 # --- DAH-3199: a rental joins the ICC-off bridge, never docker0 ---
@@ -765,6 +784,62 @@ async def test_run_container_refuses_a_same_named_network_that_does_not_isolate(
     # fail closed: no container is created on a network that would let co-tenants talk
     assert api_client.created_container is None
     assert api_client.started == []
+
+
+@pytest.mark.asyncio
+async def test_run_container_creates_the_container_with_the_spec_labels_and_the_cpu_label():
+    api_client = FakeApiClient()
+
+    spec = ContainerRunSpec(image="img", name="pod_t", labels={"io.lium.pod_id": "t"}, cpu_count=4)
+    await RentalDockerSdkClient(api_client).run_container(spec)
+
+    assert api_client.created_container["labels"] == {
+        "io.lium.pod_id": "t",
+        "io.lium.cpu_count": "4",
+        rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
+    }
+
+
+@pytest.mark.parametrize(
+    "bridge", ["kept", "gone_since_the_guard", "made_again_since_the_guard", "removed_at_the_create", "removed_at_the_start"]
+)
+@pytest.mark.asyncio
+async def test_run_container_never_creates_a_pods_own_bridge(bridge):
+    # DAH-6737: a pod's bridge is made only by ensure_network, before the egress drop; one removed between the drop
+    # and the start (another create's cleanup) fails the attempt instead of starting on a bridge the drop never saw.
+    # F-28: the container is bound to the guarded bridge's ID, so a same-name bridge made since is never used, and
+    # one removed inside the create or start call is the same refusal, not a generic Docker error
+    api_client = FakeApiClient()
+    pod_net = "lium-rentals-pod_test"
+    api_client.networks[pod_net] = {**_bridge_network({RENTAL_NETWORK_ICC_OPTION: "false"}), "Id": "guarded-id"}
+    if bridge == "gone_since_the_guard":
+        del api_client.networks[pod_net]
+    elif bridge == "made_again_since_the_guard":
+        api_client.networks[pod_net] = {**api_client.networks[pod_net], "Id": "other-id"}
+    elif bridge in ("removed_at_the_create", "removed_at_the_start"):
+        call = "create_container" if bridge == "removed_at_the_create" else "start"
+        real = getattr(api_client, call)
+
+        def removed(*args, **kwargs):
+            api_client.networks.pop(pod_net)
+            if call == "start":
+                real(*args, **kwargs)
+            raise APIError("network guarded-id not found")
+
+        setattr(api_client, call, removed)
+    client = RentalDockerSdkClient(api_client)
+    spec = _rental_spec(network=pod_net)
+    spec.network_id = "guarded-id"
+
+    if bridge == "kept":
+        await client.run_container(spec)
+        assert api_client.host_config_kwargs["network_mode"] == "guarded-id"
+    else:
+        with pytest.raises(RentalPodBridgeGone, match="gone since its egress drop"):
+            await client.run_container(spec)
+        if bridge in ("gone_since_the_guard", "made_again_since_the_guard"):
+            assert api_client.created_container is None and api_client.started == []
+    assert api_client.created_networks == []
 
 
 @pytest.mark.asyncio
@@ -1212,7 +1287,7 @@ def test_stdin_exec_spec_builders_keep_values_out_of_argv():
 
 
 @pytest.mark.asyncio
-async def test_delete_helpers_call_sdk_volume_and_prune_apis():
+async def test_delete_helpers_call_sdk_volume_apis():
     api_client = FakeApiClient()
     client = RentalDockerSdkClient(api_client)
 
@@ -1223,7 +1298,6 @@ async def test_delete_helpers_call_sdk_volume_and_prune_apis():
         timeout=133,
         labels=FILLER_VOLUME_LABELS,
     )
-    await client.prune_images()
     await client.remove_volume(volume_name="volume_test", force=True)
 
     assert api_client.created_volumes == [
@@ -1236,8 +1310,17 @@ async def test_delete_helpers_call_sdk_volume_and_prune_apis():
         }
     ]
     assert api_client.timeout == 60
-    assert api_client.pruned_images is True
     assert api_client.removed_volumes == [("volume_test", {"force": True})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("repo_tags", "expect_removed"), [([], True), (["daturaai/pytorch:latest"], False)])
+async def test_an_image_is_removed_by_id_only_once_no_tag_names_it(repo_tags, expect_removed):
+    api_client = FakeApiClient()
+    api_client.repo_tags = repo_tags
+
+    assert await RentalDockerSdkClient(api_client).remove_image_if_untagged(image_id="sha256:pod") is expect_removed
+    assert api_client.removed_images == (["sha256:pod"] if expect_removed else [])
 
 
 @pytest.mark.asyncio
@@ -1344,6 +1427,35 @@ def test_require_rental_docker_ssh_host_key_strips_present_key():
     )
 
     assert require_rental_docker_ssh_host_key(executor_info) == "ssh-ed25519 AAAATESTKEY"
+
+
+@pytest.mark.parametrize(
+    ("reported", "registered", "accepted"),
+    [
+        ("ssh-ed25519 AAAATESTKEY", "ssh-ed25519 AAAAOTHERKEY", False),
+        ("ssh-ed25519 AAAATESTKEY", "ssh-ed25519 AAAAOTHERKEY\nssh-ed25519 AAAATESTKEY node", True),
+        ("ssh-ed25519 AAAATESTKEY\nssh-ed25519 AAAAOTHERKEY", "ssh-ed25519 AAAATESTKEY", False),
+    ],
+)
+def test_require_rental_docker_ssh_host_key_checks_a_hostnames_registered_key(reported, registered, accepted):
+    # the model refuses a multi-line reported key from a node; the check refuses it all the same
+    executor_info = ExecutorSSHInfo.model_construct(
+        uuid="executor-id",
+        address="node.example",
+        port=8000,
+        ssh_username="root",
+        ssh_port=2222,
+        python_path="/usr/bin/python",
+        root_dir="/root",
+        ssh_host_key=reported,
+        expected_ssh_host_key=registered,
+    )
+
+    if accepted:
+        assert require_rental_docker_ssh_host_key(executor_info) == reported
+    else:
+        with pytest.raises(RentalDockerConnectionError, match="not the host key registered"):
+            require_rental_docker_ssh_host_key(executor_info)
 
 
 def test_rental_ssh_adapter_uses_explicit_key_and_known_hosts(monkeypatch, tmp_path):
@@ -1678,3 +1790,309 @@ def test_rental_ssh_adapter_hands_paramiko_a_socket_to_the_pinned_address(tmp_pa
     finally:
         connected["sock"].close()
         listener.close()
+
+
+@pytest.mark.asyncio
+async def test_container_identity_is_id_and_start_time_and_none_once_the_container_is_gone():
+    api_client = Mock()
+    api_client.inspect_container = Mock(return_value={"Id": "cid", "State": {"StartedAt": "t1"}})
+    client = RentalDockerSdkClient(api_client)
+
+    assert await client.container_identity(container_name="pod_x") == "cid@t1"
+
+    api_client.inspect_container = Mock(side_effect=NotFound("gone"))
+    assert await client.container_identity(container_name="pod_x") is None
+
+
+def _run_key_append(spec, env=None) -> subprocess.CompletedProcess:
+    return subprocess.run(list(spec.argv), input=spec.stdin, capture_output=True, text=True, env=env)
+
+
+def test_authorized_keys_append_adds_the_keys_within_the_deadline(tmp_path):
+    target = tmp_path / "ssh" / "authorized_keys"
+    target.parent.mkdir()
+    target.write_text("existing\n")
+
+    completed = _run_key_append(
+        build_authorized_keys_exec_spec(container_name="pod_key", public_keys=["k1", "k2"], target_path=str(target))
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert target.read_text() == "existing\nk1\nk2\n"
+
+
+def test_authorized_keys_append_past_its_deadline_appends_nothing(tmp_path):
+    # DAH-6441: a stalled add must never append after the backend confirmed a removal
+    target = tmp_path / "ssh" / "authorized_keys"
+    target.parent.mkdir()
+    target.write_text("existing\n")
+
+    completed = _run_key_append(
+        build_authorized_keys_exec_spec(
+            container_name="pod_key", public_keys=["k1"], target_path=str(target), append_deadline_seconds=-1
+        )
+    )
+
+    assert completed.returncode == 75
+    assert target.read_text() == "existing\n"
+
+
+def test_authorized_keys_append_that_cannot_read_its_keys_appends_nothing(tmp_path):
+    blocker = tmp_path / "ssh"
+    blocker.write_text("a file where the directory should be")
+
+    completed = _run_key_append(
+        build_authorized_keys_exec_spec(
+            container_name="pod_key", public_keys=["k1"], target_path=str(blocker / "authorized_keys")
+        )
+    )
+
+    assert completed.returncode == 1
+    assert blocker.read_text() == "a file where the directory should be"
+
+
+def test_authorized_keys_append_needs_no_date_or_mktemp_in_the_image(tmp_path):
+    # minimal rental images: only the tools the add always used (sh, cat, mkdir, chmod) are on PATH
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for tool in ("sh", "cat", "mkdir", "chmod"):
+        (tools / tool).symlink_to(shutil.which(tool))
+    target = tmp_path / "ssh" / "authorized_keys"
+    spec = build_authorized_keys_exec_spec(container_name="pod_key", public_keys=["k1", "k2"], target_path=str(target))
+
+    completed = subprocess.run(
+        [str(tools / "sh"), *spec.argv[1:]], input=spec.stdin, capture_output=True, text=True, env={"PATH": str(tools)}
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert target.read_text() == "k1\nk2\n"
+    assert "date" not in spec.argv[2] and "mktemp" not in spec.argv[2]
+
+
+def test_authorized_keys_append_reads_the_clock_whole_as_sysboxfs_needs(tmp_path):
+    # DAH-6441: in a Sysbox pod /proc/uptime fails the shell's byte-wise `read` (rc 1, empty) but a whole read works;
+    # a `read` that always fails stands in for it, so the clock must come from cat alone
+    target = tmp_path / "ssh" / "authorized_keys"
+    spec = build_authorized_keys_exec_spec(container_name="pod_key", public_keys=["k1"], target_path=str(target))
+
+    completed = subprocess.run(
+        ["sh", "-c", "read() { return 1; }; " + spec.argv[2]], input=spec.stdin, capture_output=True, text=True
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert target.read_text() == "k1\n"
+
+
+@pytest.mark.skipif(shutil.which("busybox") is None, reason="busybox not installed")
+def test_authorized_keys_append_runs_under_busybox_ash(tmp_path):
+    target = tmp_path / "ssh" / "authorized_keys"
+    spec = build_authorized_keys_exec_spec(container_name="pod_key", public_keys=["k1"], target_path=str(target))
+
+    completed = subprocess.run(
+        [shutil.which("busybox"), "sh", "-c", spec.argv[2]], input=spec.stdin, capture_output=True, text=True
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert target.read_text() == "k1\n"
+
+
+def test_rental_ssh_adapter_failed_reconnect_reads_as_a_transport_not_reopened(monkeypatch, tmp_path):
+    """A call's retry finds the SSH session dead and cannot connect again: through the retry's own wrappers this
+    is the node not answering (ssh_connect), not the call's step."""
+    import paramiko
+    from urllib3._collections import RecentlyUsedContainer
+
+    key_path = tmp_path / "id_executor"
+    known_hosts_path = tmp_path / "known_hosts"
+    key_path.write_text("PRIVATE KEY")
+    known_hosts_path.write_text("[192.0.2.10]:2222 ssh-ed25519 AAAATESTKEY\n")
+
+    class FakeSSHClient:
+        def load_host_keys(self, path):
+            pass
+
+        def set_missing_host_key_policy(self, policy):
+            pass
+
+        def connect(self, **params):
+            raise TimeoutError("timed out")
+
+        def get_transport(self):
+            return None
+
+    monkeypatch.setattr(paramiko, "SSHClient", FakeSSHClient)
+    adapter_class = _build_rental_ssh_http_adapter_class(key_path=key_path, known_hosts_path=known_hosts_path)
+    adapter = adapter_class.__new__(adapter_class)
+    adapter._create_paramiko_client("ssh://root@192.0.2.10:2222")
+    adapter.pools = RecentlyUsedContainer(1)
+    adapter.ssh_host = "192.0.2.10"
+    adapter._connect_deferred = False
+
+    with pytest.raises(rental_docker_sdk.RentalDockerReconnectFailed) as raised:
+        adapter.get_connection("http+docker://ssh/v1.43/images/create")
+
+    # as the retry raises it: the pull's wrapper, then the retry's transport error over it
+    try:
+        try:
+            raise rental_docker_sdk.RentalDockerOperationError("Docker SDK pull failed") from raised.value
+        except rental_docker_sdk.RentalDockerOperationError as wrapped:
+            raise rental_docker_sdk.RentalDockerTransportError("pull failed once more after re-opening") from wrapped
+    except rental_docker_sdk.RentalDockerTransportError as retried:
+        assert rental_docker_sdk.is_rental_docker_transport_error(raised.value)
+        assert rental_docker_sdk.is_transport_not_reopened(retried)
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="flock not installed")
+@pytest.mark.parametrize("remove", [False, True])
+def test_authorized_keys_edit_waits_for_the_other_edit_and_never_writes_past_it(tmp_path, monkeypatch, remove):
+    # DAH-6441: a remove's read-filter-write must not interleave with an add, or it writes back a file missing the add
+    monkeypatch.setattr(rental_docker_sdk, "AUTHORIZED_KEYS_LOCK_WAIT_SECONDS", 1)
+    target = tmp_path / "ssh" / "authorized_keys"
+    target.parent.mkdir()
+    target.write_text("k1\n")
+    lock = str(target.parent / ".lium-cp.lock")
+    build = build_remove_authorized_keys_exec_spec if remove else build_authorized_keys_exec_spec
+    spec = build(container_name="pod_key", public_keys=["k1"], target_path=str(target))
+    holder = subprocess.Popen(["flock", "-o", lock, "sleep", "30"])
+    try:
+        while subprocess.run(["flock", "-n", lock, "true"]).returncode == 0:
+            pass
+        completed = _run_key_append(spec)
+    finally:
+        holder.kill()
+        holder.wait()
+
+    assert completed.returncode == (1 if remove else 75)
+    assert target.read_text() == "k1\n"
+
+
+def test_authorized_keys_remove_drops_only_the_listed_keys(tmp_path):
+    target = tmp_path / "ssh" / "authorized_keys"
+    target.parent.mkdir()
+    target.write_text("k1\nk2\nk3\n")
+
+    completed = _run_key_append(
+        build_remove_authorized_keys_exec_spec(container_name="pod_key", public_keys=["k1", "k3"], target_path=str(target))
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert target.read_text() == "k2\n"
+
+
+def _path_without_flock(tmp_path) -> str:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("sh", "mkdir", "cat", "chmod", "touch", "mktemp", "rm", "grep"):
+        (bin_dir / tool).symlink_to(shutil.which(tool))
+    return str(bin_dir)
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_authorized_keys_edit_without_flock_runs_unlocked_as_before(tmp_path, remove):
+    # no lock that a killed edit could leave behind and so block every later edit on the pod
+    target = tmp_path / "ssh" / "authorized_keys"
+    target.parent.mkdir()
+    target.write_text("k1\nk2\n")
+    build = build_remove_authorized_keys_exec_spec if remove else build_authorized_keys_exec_spec
+    spec = build(container_name="pod_key", public_keys=["k1"], target_path=str(target))
+
+    completed = _run_key_append(spec, env={"PATH": _path_without_flock(tmp_path)})
+
+    assert completed.returncode == 0, completed.stderr
+    assert target.read_text() == ("k2\n" if remove else "k1\nk2\nk1\n")
+    assert sorted(p.name for p in target.parent.iterdir()) == ["authorized_keys"]
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="flock not installed")
+@pytest.mark.parametrize("remove", [False, True])
+def test_authorized_keys_edit_takes_the_lock_with_a_flock_that_has_no_wait_option(tmp_path, remove):
+    # Alpine images have BusyBox flock, which takes -n but no -w
+    target = tmp_path / "ssh" / "authorized_keys"
+    target.parent.mkdir()
+    target.write_text("k1\nk2\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    busybox_like = bin_dir / "flock"
+    busybox_like.write_text(f'#!/bin/sh\ncase " $* " in *" -w "*) exit 1;; esac\nexec {shutil.which("flock")} "$@"\n')
+    busybox_like.chmod(0o755)
+    build = build_remove_authorized_keys_exec_spec if remove else build_authorized_keys_exec_spec
+    spec = build(container_name="pod_key", public_keys=["k1"], target_path=str(target))
+
+    completed = _run_key_append(spec, env={"PATH": f"{bin_dir}:/usr/bin:/bin"})
+
+    assert completed.returncode == 0, completed.stderr
+    assert target.read_text() == ("k2\n" if remove else "k1\nk2\nk1\n")
+
+
+# --- DAH-6302: a CPU share of 0 never means no CPU limit ---
+
+
+@pytest.mark.parametrize(("cpu_count", "nano_cpus"), [(0, 1_000_000_000), (3, 3_000_000_000), (None, None)])
+def test_a_cpu_share_that_rounded_down_to_0_gets_one_core_not_no_limit(cpu_count, nano_cpus):
+    spec = ContainerRunSpec(image="registry.example/app:tag", name="pod_test", cpu_count=cpu_count)
+
+    assert rental_docker_sdk._build_host_config_kwargs(spec).get("nano_cpus") == nano_cpus
+
+
+def _guarded_pod_api() -> tuple[FakeApiClient, ContainerRunSpec]:
+    api = FakeApiClient()
+    net = f"{RENTAL_NETWORK_NAME}-pod_a"
+    api.networks[net] = {**_bridge_network({RENTAL_NETWORK_ICC_OPTION: "false"}), "Id": "guarded-id"}
+    return api, ContainerRunSpec(name="pod_a", image="img", network=net, network_id="guarded-id")
+
+
+def test_a_retried_create_never_adopts_a_same_name_container_on_another_bridge():
+    # gateway review at 129a43b: a restored container that took the pod's name sits on its own network; the transport
+    # retry must not adopt (and start) it as this create's container
+    api, spec = _guarded_pod_api()
+    api.container_states = [{"Id": "successor", "Config": {"Image": "img"}, "HostConfig": {"NetworkMode": "other-id"}}]
+
+    with pytest.raises(ContainerNameTakenOnRetry, match="not the guarded 'guarded-id'"):
+        RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
+    assert api.started == []
+
+    ours = {"Image": "img", "Labels": {rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token}}
+    api.container_states = [{"Id": "ours", "Config": ours, "HostConfig": {"NetworkMode": "guarded-id"}}]
+    assert RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True) == "ours"
+    assert api.started == ["ours"]
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [None, {}, {rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: "another-create"}],
+    ids=["no-labels", "label-missing", "label-different"],
+)
+def test_a_retried_create_adopts_only_the_container_this_create_labelled(labels):
+    api, spec = _guarded_pod_api()
+    occupant = {"Image": "img", "Labels": labels}
+    api.container_states = [{"Id": "occupant", "Config": occupant, "HostConfig": {"NetworkMode": "guarded-id"}}]
+
+    # its own type: the create's caller keeps a container another create made, never removes it as its own leftover
+    with pytest.raises(rental_docker_sdk.ContainerNameHeldByOtherCreate, match="did not make it"):
+        RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
+    assert api.started == []
+
+
+def test_a_create_stamps_its_own_label():
+    api, spec = _guarded_pod_api()
+
+    RentalDockerSdkClient(api)._run_container_sync(spec)
+
+    assert api.created_container["labels"][rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL] == spec.create_token
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_carries_the_created_id_so_its_cleanup_never_removes_a_same_name_successor():
+    api, spec = _guarded_pod_api()
+
+    def start(container_name):
+        api.started.append(container_name)
+        raise RuntimeError("start failed")
+
+    api.start = start
+
+    with pytest.raises(RentalDockerOperationError) as failed:
+        await RentalDockerSdkClient(api).run_container(spec)
+
+    assert api.started == ["container-id"]  # by ID, not by the name a successor may hold
+    assert created_container_id(failed.value) == "container-id"

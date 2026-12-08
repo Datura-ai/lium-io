@@ -22,231 +22,137 @@ guards against, from the 90-day penalty-reversal pass (lium-ads reports/PENALTY_
         backend unnamed while every other test stays green.
 """
 
-import asyncio
-import json
-from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
-from clients.compute_client import ComputeClient
-from neurons.validators.src.services.redis_service import RESET_VERIFIED_JOB_CHANNEL, RedisService
-from neurons.validators.src.services.task.checks.rented_machine import (
-    _PENALTY_EVIDENCE_STR_MAX,
-    TenantEnforcementCheck,
-    _penalty_evidence_from_diagnostics,
-)
-from neurons.validators.src.services.task.messages import TenantEnforcementMessages as Msg
-from neurons.validators.src.services.task.models import ValidationEvent
-from neurons.validators.src.services.task.pipeline import CheckResult, updates_with_clear_verified_job_evidence
-from protocol.vc_protocol.validator_requests import ResetVerifiedJobReason, ResetVerifiedJobRequest
-from test_rented_machine_check import (
-    DummyBackendClient,
-    DummyScoreCalculator,
-    DummySSHClient,
-    MockContainerCleanup,
-    build_rented_data,
-)
+from services.task.result_handler import ResultHandler
 
-from helpers import build_context_config, build_services, build_state
-
-
-def _event(reason_code: str, check_id: str | None) -> ValidationEvent:
-    return ValidationEvent(
-        event="x", reason_code=reason_code, severity="warning", impact="none", check_id=check_id,
-        when=datetime.now(timezone.utc),
-    )
+from helpers import build_state
 
 
 @pytest.mark.asyncio
-async def test_pod_not_running_reset_carries_the_containers_death_diagnostics(context_factory):
-    ssh = DummySSHClient(pod_running=False)
-    backend = DummyBackendClient(active=True)
-    ctx = context_factory(
-        services=build_services(
-            score_calculator=DummyScoreCalculator(actual_score=1.0, job_score=1.0, warning=""),
-            container_cleanup=MockContainerCleanup(),
-            backend=backend,
-        ),
-        config=build_context_config(),
-        state=build_state(
-            gpu_processes=[], gpu_details=[], gpu_model="NVIDIA RTX 4090",
-            rented_data=build_rented_data(
-                "executor-123", {"containers": [{"name": "tenant-123", "pod_id": "pod-1"}], "owner_flag": False}
-            ),
-        ),
-        ssh=ssh,
-        collateral_deposited=True,
-        is_rental_succeed=True,
-        contract_version="v1.0.0",
+async def test_the_reset_carries_the_address_and_cycle_this_check_ran_in(context_factory):
+    # DAH-2865: the backend drops a reset that arrives after the node moved to another address under the same id,
+    # timed by its cycle however late it arrives
+    redis = AsyncMock()
+    ctx = context_factory(state=build_state()).model_copy(
+        update={"clear_verified_job_info": True, "clear_verified_job_evidence": {"reason_code": "SPEC_CHANGED"}}
     )
 
-    result = await TenantEnforcementCheck().run(ctx)
+    await ResultHandler(redis_service=redis, dry_run=False)._persist_verification_data(
+        "miner-hotkey", "executor-123", {"count": 7, "failed": 0, "spec": "s", "uuids": "GPU-a"}, ctx, success=False
+    )
 
-    assert result.passed is False
-    assert result.updates["clear_verified_job_reason"] == ResetVerifiedJobReason.POD_NOT_RUNNING.value
-    evidence = result.updates["clear_verified_job_evidence"]
-    assert evidence["reason_code"] == Msg.POD_NOT_RUNNING.reason
-    assert evidence["check_id"] == TenantEnforcementCheck().check_id
-    assert evidence["pod_id"] == "pod-1" and evidence["container_name"] == "tenant-123"
-    # The DummySSHClient's `docker inspect` answers Status exited / ExitCode 255 / FinishedAt — the fields that
-    # separate "the workload exited" from "the host lost the container" reach the backend as sent.
-    assert evidence["container"]["container_status"] == "exited"
-    assert evidence["container"]["container_exit_code"] == 255
-    assert evidence["container"]["container_finished_at"] == ssh.container_finished_at
-    assert evidence["container"]["container_missing"] is False
-    # Logs and host context stay in Loki; they are not part of the penalty row.
-    assert "container_logs_tail" not in evidence["container"]
-    assert "container_host_context" not in evidence["container"]
-
-
-def test_host_answers_to_docker_inspect_are_typed_and_bounded_before_they_travel():
-    """A host that answers `docker inspect` with a 10 kB error string, a string exit code, a non-bool OOM flag and a
-    nested object for a field must not get any of that onto the penalty row: strings are cut, wrong types dropped."""
-    hostile = {
-        "container_status": "x" * 5000,
-        "container_exit_code": "137",
-        "container_oom_killed": "yes",
-        "container_missing": 0,
-        "container_error": {"nested": ["a" * 5000]},
-        "container_finished_at": None,
-        "container_logs_tail": "must not travel",
-        "diagnostics_capture_error": ["inspect: " + "e" * 5000],
+    assert redis.clear_verified_job_info.await_args.kwargs["evidence"] == {
+        "reason_code": "SPEC_CHANGED",
+        "executor_ip": ctx.executor.address,
+        "executor_port": ctx.executor.port,
+        "job_batch_id": ctx.config.job_batch_id,
     }
-    evidence = _penalty_evidence_from_diagnostics(hostile)
-    assert evidence == {"container_status": "x" * _PENALTY_EVIDENCE_STR_MAX, "container_finished_at": None}
-    assert len(json.dumps(evidence)) < 2 * _PENALTY_EVIDENCE_STR_MAX
-    # And the honest shape passes through with its types intact.
-    honest = {"container_status": "exited", "container_exit_code": 2, "container_oom_killed": False,
-              "container_missing": False, "container_finished_at": "2026-09-10T13:45:00Z"}
-    assert _penalty_evidence_from_diagnostics(honest) == honest
 
 
-def test_a_check_that_clears_the_job_without_naming_itself_is_named_by_the_pipeline():
-    result = CheckResult(passed=False, event=_event("SPEC_CHANGED", None), updates={"clear_verified_job_info": True})
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unrented_only", [True, False])
+async def test_an_idle_only_reset_travels_as_its_own_field_not_in_the_evidence(context_factory, unrented_only):
+    # DAH-6784: the backend may cut an oversized evidence to its keys; the idle-only mark must not ride in it
+    from services.redis_service import RedisService
 
-    updates = updates_with_clear_verified_job_evidence(result, "gpu.validate.spec_change")
-
-    assert updates["clear_verified_job_info"] is True
-    assert updates["clear_verified_job_evidence"] == {"reason_code": "SPEC_CHANGED", "check_id": "gpu.validate.spec_change"}
-    # A check that attached its own evidence keeps every key of it — the names it chose win over the event's.
-    rich = CheckResult(
-        passed=False,
-        event=_event("EVENT_SAYS_OTHERWISE", "event.says.otherwise"),
-        updates={
+    redis = AsyncMock()
+    ctx = context_factory(state=build_state()).model_copy(
+        update={
             "clear_verified_job_info": True,
-            "clear_verified_job_evidence": {
-                "reason_code": "POD_NOT_RUNNING",
-                "check_id": "executor.validate.rented_state",
-                "container": {"container_exit_code": 2},
-            },
-        },
+            "clear_verified_job_evidence": {"reason_code": "NODE_ACCOUNT_MISMATCH", "container_logs": "x" * 8192},
+            "clear_verified_job_unrented_only": unrented_only,
+        }
     )
-    assert updates_with_clear_verified_job_evidence(rich, "pipeline.says.otherwise")["clear_verified_job_evidence"] == {
-        "reason_code": "POD_NOT_RUNNING",
-        "check_id": "executor.validate.rented_state",
-        "container": {"container_exit_code": 2},
+    await ResultHandler(redis_service=redis, dry_run=False)._persist_verification_data(
+        "miner-hotkey", "executor-123", {"count": 7, "failed": 0, "spec": "s", "uuids": "GPU-a"}, ctx, success=False
+    )
+    kwargs = redis.clear_verified_job_info.await_args.kwargs
+    assert kwargs["unrented_only"] is unrented_only
+
+    service = object.__new__(RedisService)
+    service.hset, service.publish = AsyncMock(), AsyncMock()
+    await RedisService.clear_verified_job_info(service, "miner-hotkey", "executor-123", **{
+        k: kwargs[k] for k in ("prev_info", "reason", "evidence", "unrented_only")
+    })
+    published = service.publish.await_args.args[1]
+    assert published["unrented_only"] is unrented_only
+    assert "unrented_only" not in published["evidence"]
+
+
+def test_a_later_clearing_check_never_inherits_an_idle_only_mark():
+    # the pipeline copies each check's updates onto the context: a clearing check without the mark resets it to False
+    from datetime import UTC, datetime
+
+    from services.task.models import ValidationEvent
+    from services.task.pipeline import CheckResult, updates_with_clear_verified_job_evidence
+
+    event = ValidationEvent(
+        event="banned", reason_code="GPU_BANNED", severity="error", impact="", check_id="gpu.validate.banned",
+        when=datetime.now(UTC),
+    )
+    plain = CheckResult(passed=False, event=event, updates={"clear_verified_job_info": True})
+    marked = CheckResult(
+        passed=False, event=event, updates={"clear_verified_job_info": True, "clear_verified_job_unrented_only": True}
+    )
+    assert updates_with_clear_verified_job_evidence(plain, "x")["clear_verified_job_unrented_only"] is False
+    assert updates_with_clear_verified_job_evidence(marked, "x")["clear_verified_job_unrented_only"] is True
+
+
+def test_a_passing_idle_only_check_appends_its_id_and_a_failed_one_does_not():
+    # DAH-6784: the backend lifts a hold an idle-only check left only when that check's id is listed
+    from datetime import UTC, datetime
+
+    from services.task.models import ValidationEvent
+    from services.task.pipeline import CheckResult, updates_with_clear_verified_job_evidence
+
+    def result(passed):
+        event = ValidationEvent(
+            event="probe", reason_code="PROBE", severity="info", impact="", check_id="executor.validate.rental_probe",
+            when=datetime.now(UTC),
+        )
+        return CheckResult(passed=passed, event=event, updates={"idle_check_passed": True})
+
+    assert updates_with_clear_verified_job_evidence(result(True), "x", ("executor.validate.node_account",)) == {
+        "idle_checks_passed": ("executor.validate.node_account", "executor.validate.rental_probe")
     }
+    assert updates_with_clear_verified_job_evidence(result(False), "x", ("a",)) == {}
 
 
-def test_a_check_that_does_not_clear_the_job_adds_no_evidence():
-    result = CheckResult(
-        passed=False, event=_event("EXECUTOR_TRANSPORT_UNREACHABLE", "executor.validate.rented_state"),
-        updates={"default_extra": {"rented": True}},
+def test_a_check_that_names_its_proven_parts_appends_those_ids():
+    # DAH-6784: node_account lists the parts it proved, so a hold one part left lifts only on proof of that part
+    from datetime import UTC, datetime
+
+    from services.task.models import ValidationEvent
+    from services.task.pipeline import CheckResult, updates_with_clear_verified_job_evidence
+
+    event = ValidationEvent(
+        event="ok", reason_code="NODE_ACCOUNT_OK", severity="info", impact="", check_id="executor.validate.node_account",
+        when=datetime.now(UTC),
     )
-    assert updates_with_clear_verified_job_evidence(result, "executor.validate.rented_state") == {"default_extra": {"rented": True}}
+    parts = ("executor.validate.node_account.host_key",)
+    marked = CheckResult(passed=True, event=event, updates={"idle_check_passed": parts})
+    assert updates_with_clear_verified_job_evidence(marked, "x", ("a",)) == {"idle_checks_passed": ("a", *parts)}
+    for bad in ((), ("x", 1), ["x"], "x"):
+        odd = CheckResult(passed=True, event=event, updates={"idle_check_passed": bad})
+        assert updates_with_clear_verified_job_evidence(odd, "x") == {}
 
 
 @pytest.mark.asyncio
-async def test_the_publish_splits_names_from_evidence_and_an_empty_evidence_is_none():
-    service = RedisService.__new__(RedisService)
-    service.hset = AsyncMock()
-    service.publish = AsyncMock()
+@pytest.mark.parametrize("success", [True, False])
+async def test_the_result_carries_the_idle_only_checks_that_passed_once_each(context_factory, success):
+    from types import SimpleNamespace
 
-    await service.clear_verified_job_info(
-        miner_hotkey="hk", executor_id="ex-1", prev_info={}, reason=ResetVerifiedJobReason.POD_NOT_RUNNING,
-        evidence={"reason_code": "POD_NOT_RUNNING", "check_id": "executor.validate.rented_state",
-                  "container": {"container_exit_code": 2, "container_oom_killed": False}},
+    ctx = context_factory(state=build_state(specs={"gpu": {"count": 1}})).model_copy(
+        update={"idle_checks_passed": ("executor.validate.rental_probe", "executor.validate.rental_probe")}
     )
-    channel, payload = service.publish.await_args.args
-    assert payload["reason"] == ResetVerifiedJobReason.POD_NOT_RUNNING.value
-    assert payload["reason_code"] == "POD_NOT_RUNNING"
-    assert payload["check_id"] == "executor.validate.rented_state"
-    assert payload["evidence"] == {"container": {"container_exit_code": 2, "container_oom_killed": False}}
-
-    await service.clear_verified_job_info(miner_hotkey="hk", executor_id="ex-2", prev_info={})
-    _, bare = service.publish.await_args.args
-    assert bare["reason"] == ResetVerifiedJobReason.DEFAULT.value
-    assert bare["reason_code"] is None and bare["check_id"] is None and bare["evidence"] is None
-
-
-class _OneMessagePubsub:
-    """A pubsub that delivers one redis message and then stops the client's forever-loop."""
-
-    def __init__(self, channel: str, payload: dict) -> None:
-        self.message = {"channel": channel.encode(), "data": json.dumps(payload).encode()}
-        self.closed = False
-
-    async def listen(self):
-        yield self.message
-        raise asyncio.CancelledError  # the only way out of `while True`; not caught by `except Exception`
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-
-async def _queued_reset_request(payload: dict) -> ResetVerifiedJobRequest:
-    """Feed one RESET_VERIFIED_JOB_CHANNEL message through compute_client's redis loop; the queued request."""
-    client = ComputeClient.__new__(ComputeClient)
-    client.lock = asyncio.Lock()
-    client.message_queue = []
-    client.logging_extra = {}
-    client.my_hotkey = lambda: "vk"
-    pubsub = _OneMessagePubsub(RESET_VERIFIED_JOB_CHANNEL, payload)
-    client.miner_service = MagicMock()
-    client.miner_service.redis_service = AsyncMock()
-    client.miner_service.redis_service.subscribe = AsyncMock(return_value=pubsub)
-    with pytest.raises(asyncio.CancelledError):
-        await client.subscribe_mesages_from_redis()
-    assert pubsub.closed
-    (request,) = client.message_queue
-    assert isinstance(request, ResetVerifiedJobRequest)
-    return request
-
-
-@pytest.mark.asyncio
-async def test_the_published_reset_reaches_the_backend_queue_with_its_names_and_evidence():
-    """compute_client.py builds the ResetVerifiedJobRequest from the redis payload; if it stopped reading the
-    three new keys every reset would reach the backend unnamed again while every other test stayed green
-    (taiberium, 11 Sep). The payload is the one `clear_verified_job_info` publishes, not a hand-written copy."""
-    service = RedisService.__new__(RedisService)
-    service.hset = AsyncMock()
-    service.publish = AsyncMock()
-    await service.clear_verified_job_info(
-        miner_hotkey="hk", executor_id="ex-1", prev_info={}, reason=ResetVerifiedJobReason.POD_NOT_RUNNING,
-        evidence={"reason_code": "POD_NOT_RUNNING", "check_id": "executor.validate.rented_state", "pod_id": "pod-1",
-                  "container_name": "tenant-123", "container": {"container_exit_code": 2, "container_oom_killed": False}},
+    result = await ResultHandler(redis_service=AsyncMock(), dry_run=True).handle_result(
+        context=ctx,
+        miner_info=SimpleNamespace(miner_hotkey="miner-hotkey", job_batch_id="batch-1"),
+        executor_info=ctx.executor,
+        verified_job_info={},
+        log_text="x",
+        success=success,
     )
-    _, payload = service.publish.await_args.args
-
-    request = await _queued_reset_request(payload)
-
-    assert request.validator_hotkey == "vk" and request.miner_hotkey == "hk" and request.executor_uuid == "ex-1"
-    assert request.reason == ResetVerifiedJobReason.POD_NOT_RUNNING
-    assert request.reason_code == "POD_NOT_RUNNING" and request.check_id == "executor.validate.rented_state"
-    assert request.evidence.pod_id == "pod-1" and request.evidence.container_name == "tenant-123"
-    assert request.evidence.container.container_exit_code == 2 and request.evidence.container.container_oom_killed is False
-    assert request.evidence.container.container_status is None
-    # what send_model puts on the wire (model_dump_json, nothing excluded) is the redis payload's evidence
-    # unchanged: the six container fields the host did not answer are absent, not null — the backend's JSONB
-    # row (lium-platform#325) must not fill up with nulls the validator never saw
-    wire = json.loads(request.model_dump_json())
-    assert wire["evidence"] == payload["evidence"] == {
-        "pod_id": "pod-1", "container_name": "tenant-123",
-        "container": {"container_exit_code": 2, "container_oom_killed": False},
-    }
-
-    await service.clear_verified_job_info(miner_hotkey="hk", executor_id="ex-2", prev_info={})
-    _, bare = service.publish.await_args.args
-    plain = await _queued_reset_request(bare)
-    assert plain.reason == ResetVerifiedJobReason.DEFAULT
-    assert plain.reason_code is None and plain.check_id is None and plain.evidence is None
+    assert result.idle_checks_passed == ["executor.validate.rental_probe"]

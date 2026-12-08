@@ -2,7 +2,8 @@ import asyncio
 import re
 import time
 
-import bittensor
+from bittensor_wallet import Keypair
+from datura.rental_egress import RENTAL_EGRESS_APPLY_PATH
 from fastapi.responses import JSONResponse
 from payloads.miner import MinerAuthPayload
 from pydantic import ValidationError
@@ -18,13 +19,16 @@ AUTHENTICATED_REQUEST_TIMEOUT_SECONDS = 30
 # Everything not listed here must carry a miner signature in its body. A GET has
 # no body, so a GET route is reachable only when it is named below: either public
 # by design or verifying its own signature (the validator's, sent in headers).
-PUBLIC_GET_PATHS = frozenset({"/version", "/update-status"})
+# /miner-identity returns the miner hotkey (public on chain) and the account claim (not a secret).
+PUBLIC_GET_PATHS = frozenset({"/version", "/update-status", "/miner-identity"})
 SELF_AUTHENTICATED_GET_PATTERNS = (
     re.compile(r"^/containers/[^/]+/logs/?$"),  # verify_container_logs_signature
 )
 # POST routes that verify a validator signature themselves instead of the miner's
 # (/verify: the validator's hotkey over the whole intent, nonce'd and time-windowed).
-SELF_AUTHENTICATED_POST_PATHS = frozenset({"/hardware_utilization", "/ping", "/verify"})
+SELF_AUTHENTICATED_POST_PATHS = frozenset(
+    {"/hardware_utilization", "/ping", "/verify", RENTAL_EGRESS_APPLY_PATH}
+)
 SELF_AUTHENTICATED_POST_PATTERNS = (
     re.compile(r"^/containers(/[^/]+)?/?$"),  # verify_container_signature
 )
@@ -41,25 +45,28 @@ class MinerMiddleware(BaseHTTPMiddleware):
         super().__init__(app)
 
     async def dispatch(self, request, call_next):
+        # The router dispatches on the ASGI scope path; request.url is rebuilt from
+        # headers too, so every decision here reads the same value the router does.
+        path = request.scope["path"]
         if request.method == "GET":
-            if _is_get_path_allowed(request.url.path):
+            if _is_get_path_allowed(path):
                 return await call_next(request)
             logger.error(
                 _m(
                     "Auth failed. GET route is not on the allowlist",
-                    extra={"url": request.url.path, "client_host": request.client.host},
+                    extra={"url": path, "client_host": request.client.host},
                 )
             )
             return JSONResponse(status_code=401, content="Unauthorized")
 
         # Skip middleware for endpoints with their own signature verification
-        if request.url.path in SELF_AUTHENTICATED_POST_PATHS or any(
-            pattern.match(request.url.path) for pattern in SELF_AUTHENTICATED_POST_PATTERNS
+        if path in SELF_AUTHENTICATED_POST_PATHS or any(
+            pattern.match(path) for pattern in SELF_AUTHENTICATED_POST_PATTERNS
         ):
             return await call_next(request)
-            
+
         default_extra = {
-            'url': request.url.path,
+            'url': path,
             'client_host': request.client.host,
         }
         try:
@@ -79,7 +86,7 @@ class MinerMiddleware(BaseHTTPMiddleware):
 
             verified = False
             for hotkey in hotkeys_to_verify:
-                keypair = bittensor.Keypair(ss58_address=hotkey)
+                keypair = Keypair(ss58_address=hotkey)
                 try:
                     if keypair.verify(payload.data_to_sign, payload.signature):
                         verified = True

@@ -1,6 +1,7 @@
 from ctypes import *
 import sys
 import os
+import difflib
 import glob
 import http.client
 import json
@@ -9,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 import psutil
 from functools import wraps
 import hashlib
@@ -99,7 +101,9 @@ COMMANDS = {
         "docker", "run", "--rm",
         "--runtime=sysbox-runc",
         "--gpus", "all",
-        "daturaai/compute-subnet-executor:latest", "nvidia-smi"
+        # the P2P matrix as a rental sees it under this runtime; `|| true` keeps the GPU verdict on `nvidia-smi`
+        "daturaai/compute-subnet-executor:latest",
+        "sh", "-c", "nvidia-smi && echo LIUM_RENTAL_P2P && (nvidia-smi topo -p2p r || true)",
     ],
     "CHECK_STORAGE_LIMIT_ABILITY": [
         "docker", "run", "--rm",
@@ -680,24 +684,49 @@ DOCKER_SOCKET_PATH = "/var/run/docker.sock"
 # let a scrape round hang on it.
 DOCKER_API_TIMEOUT_SECONDS = 20
 VLOOPBACK_DRIVER_PREFIX = "vloopback"
+# DAH-5045: the Engy checkpoint cache, reported for its download progress. DAH-5260: unlike the Dolphin cache
+# it reads as free disk, since a customer create removes it when the renter needs the space.
+ENGY_CACHE_VOLUME_PREFIX = "engy_cache_"
+# the label a filler create puts on its own run volume (services/rental_docker_sdk.py FILLER_VOLUME_LABELS)
+FILLER_VOLUME_LABEL_KEY = "io.lium.workload"
+FILLER_VOLUME_LABEL_VALUE = "filler"
+
+
+class DeadlineSocket(socket.socket):
+    # a socket whose every read waits only until the wall-clock `deadline` (time.monotonic()): a reply trickled in
+    # many parts, each inside a per-read timeout, still ends at the deadline
+    deadline = None
+
+    def recv_into(self, *args):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("the docker read ran out of its time budget")
+        self.settimeout(remaining)
+        return super().recv_into(*args)
 
 
 class UnixSocketHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, socket_path, timeout):
+    def __init__(self, socket_path, timeout, deadline=None):
         super().__init__("localhost", timeout=timeout)
         self.socket_path = socket_path
+        self.deadline = deadline
 
     def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if self.deadline is None:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        else:
+            self.sock = DeadlineSocket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.deadline = self.deadline
         self.sock.settimeout(self.timeout)
         self.sock.connect(self.socket_path)
 
 
-def docker_api_get(path):
+def docker_api_get(path, timeout=DOCKER_API_TIMEOUT_SECONDS, deadline=None):
     # read one docker daemon endpoint over its unix socket; the scrape runs inside the privileged
     # executor container, where the host socket is bind-mounted. The CLI reports these sizes as
-    # human strings ("45.08GB"); the API returns exact integers.
-    conn = UnixSocketHTTPConnection(DOCKER_SOCKET_PATH, DOCKER_API_TIMEOUT_SECONDS)
+    # human strings ("45.08GB"); the API returns exact integers. With a `deadline` the whole reply, every part of
+    # its body included, must arrive by then.
+    conn = UnixSocketHTTPConnection(DOCKER_SOCKET_PATH, timeout, deadline)
     try:
         conn.request("GET", path)
         response = conn.getresponse()
@@ -709,9 +738,569 @@ def docker_api_get(path):
         conn.close()
 
 
-def get_vloopback_volume_bytes(docker_root_dir):
+# DAH-6379 host memory facts: what the host uses outside the workload containers, swap, hugepages, the mappings
+# outside the containers (where NVIDIA driver memory shows) and the last OOM since boot. Every field the host does not
+# let us read is None with its reason in hm_errors; nothing here fails the scrape.
+HOST_MEMORY_ROOT = "/proc/1/root"  # the host's filesystem: the executor shares the host PID namespace
+WORKLOAD_CONTAINER_PREFIXES = ("pod_", "filler_")
+# one container's memory cgroup on the host: cgroup v2 under systemd or cgroupfs, then v1 (memory controller)
+CONTAINER_MEMORY_CGROUPS = (
+    ("/sys/fs/cgroup/system.slice/docker-{id}.scope", "memory.current"),
+    ("/sys/fs/cgroup/docker/{id}", "memory.current"),
+    ("/sys/fs/cgroup/memory/system.slice/docker-{id}.scope", "memory.usage_in_bytes"),
+    ("/sys/fs/cgroup/memory/docker/{id}", "memory.usage_in_bytes"),
+)
+KMSG_PATH = "/dev/kmsg"
+KMSG_MAX_READS = 200000
+# both workload listings together, out of the scrape's own 300 s budget: past it the listing is unknown, never a timeout
+HOST_MEMORY_INVENTORY_SECONDS = 5
+
+
+def parse_meminfo_kb(text):
+    # /proc/meminfo as {name: kB}; HugePages_* are page counts, not kB, and are returned as is
+    values = {}
+    for line in text.splitlines():
+        name, _, rest = line.partition(":")
+        parts = rest.split()
+        if parts and parts[0].isdigit():
+            values[name.strip()] = int(parts[0])
+    return values
+
+
+def parse_memory_stat_kb(text):
+    # a cgroup's memory.stat (bytes) as {name: kB}
+    values = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            values[parts[0]] = int(parts[1]) // 1024
+    return values
+
+
+def last_oom_from_kmsg(records, boot_epoch):
+    # ("global" | "memcg", epoch seconds) of the newest OOM kill in /dev/kmsg records ("pri,seq,usec,flags;msg"), or None
+    last = None
+    for record in records:
+        header, _, message = record.partition(";")
+        fields = header.split(",")
+        # facility 0 (kernel) only: a user process can write a look-alike text to /dev/kmsg
+        if not fields[0].isdigit() or int(fields[0]) >> 3 != 0:
+            continue
+        # only the kernel's victim records count: its warnings ("Out of memory and no killable processes...") are no kill
+        if message.startswith("Memory cgroup out of memory: Killed process "):
+            kind = "memcg"
+        elif message.startswith(("Out of memory: Killed process ", "Out of memory (oom_kill_allocating_task): Killed process ")):
+            kind = "global"
+        else:
+            continue
+        if len(fields) >= 3 and fields[2].isdigit():
+            last = (kind, round(boot_epoch + int(fields[2]) / 1e6, 3))
+    return last
+
+
+def read_kmsg_records(path=KMSG_PATH):
+    # every record still in the kernel ring buffer, without blocking at its end; raises unless the scan reached the
+    # end whole, so a partial scan is never read as "the newest kill" (records are oldest first)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    records = []
+    try:
+        for _ in range(KMSG_MAX_READS):
+            try:
+                chunk = os.read(fd, 8192)
+            except BlockingIOError:
+                return records
+            except OSError as exc:
+                if exc.errno == 32:  # EPIPE: a record was overwritten before it was read
+                    raise RuntimeError("a kernel log record was overwritten during the read") from exc
+                raise
+            if not chunk:
+                return records
+            records.append(chunk.decode("utf-8", "replace"))
+        raise RuntimeError(f"the kernel log did not end within {KMSG_MAX_READS} reads")
+    finally:
+        os.close(fd)
+
+
+def container_memory_kb(container_id, host_root=HOST_MEMORY_ROOT):
+    # (memory.current kB, memory.stat {name: kB}, the huge pages its hugetlb.*.current files hold in kB or None when it
+    # has none) of one container's cgroup on the host; raises when none is readable
+    for directory, usage_file in CONTAINER_MEMORY_CGROUPS:
+        base = host_root + directory.format(id=container_id)
+        if os.path.isdir(base):
+            with open(f"{base}/{usage_file}") as usage, open(f"{base}/memory.stat") as stat:
+                current, stats = int(usage.read().strip()) // 1024, parse_memory_stat_kb(stat.read())
+            # usage only: hugetlb.<size>.current, never hugetlb.<size>.rsvd.current (reservations)
+            hugetlb_files = [n for n in os.listdir(base) if n.startswith("hugetlb.") and n.count(".") == 2 and n.endswith(".current")]
+            hugetlb = None
+            for name in hugetlb_files:
+                with open(f"{base}/{name}") as pages:
+                    hugetlb = (hugetlb or 0) + int(pages.read().strip()) // 1024
+            return current, stats, hugetlb
+    raise FileNotFoundError(f"no memory cgroup for container {container_id[:12]}")
+
+
+def list_workload_container_ids(deadline):
+    # the running pod and filler containers as sorted (full id, State.StartedAt), listed now: an older listing misses a
+    # pod started since, and the start time tells a restart of the same container apart (rental_docker_sdk
+    # container_identity). Every docker read shares the wall-clock `deadline` (time.monotonic()); no nested helper,
+    # which the obfuscator does not rename consistently.
+    workloads = []
+    paths = ["/containers/json"]
+    while paths:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("the docker listing ran out of its time budget")
+        path = paths.pop(0)
+        reply = docker_api_get(path, remaining, deadline)
+        if path == "/containers/json":
+            paths = [
+                f"/containers/{container['Id']}/json"
+                for container in reply
+                if any(name.lstrip("/").startswith(WORKLOAD_CONTAINER_PREFIXES) for name in container.get("Names") or [])
+            ]
+        else:
+            started_at = (reply.get("State") or {}).get("StartedAt")
+            if not started_at:
+                raise ValueError(f"docker inspect has no State.StartedAt for {path}")
+            workloads.append((reply["Id"], started_at))
+    if time.monotonic() > deadline:
+        raise TimeoutError("the docker listing ran out of its time budget")
+    return sorted(workloads)
+
+
+def get_host_memory(list_workloads=list_workload_container_ids, host_root=HOST_MEMORY_ROOT, meminfo_path="/proc/meminfo",
+                    vmstat_path="/proc/vmstat", stat_path="/proc/stat", read_kmsg=read_kmsg_records):
+    errors = {}
+    facts = {"hm_errors": errors}
+    # the workloads are listed right before and after the memory reads; a change between them (a container started,
+    # stopped or restarted) nulls the subtraction. Both listings share one short time budget.
+    deadline = time.monotonic() + HOST_MEMORY_INVENTORY_SECONDS
+    try:
+        workloads = list_workloads(deadline)
+    except Exception as exc:
+        workloads = None
+        inventory_error = f"docker inventory failed: {exc!r}"
+    with open(meminfo_path) as meminfo:
+        mem = parse_meminfo_kb(meminfo.read())
+
+    facts["hm_mem_total_kb"] = mem.get("MemTotal")
+    facts["hm_mem_available_kb"] = mem.get("MemAvailable")
+    facts["hm_swap_total_kb"] = mem.get("SwapTotal")
+    facts["hm_swap_used_kb"] = mem["SwapTotal"] - mem["SwapFree"] if "SwapFree" in mem and "SwapTotal" in mem else None
+    facts["hm_shmem_kb"] = mem.get("Shmem")
+    facts["hm_page_cache_kb"] = mem.get("Cached")
+    facts["hm_hugepages_total"] = mem.get("HugePages_Total")
+    facts["hm_hugepages_free"] = mem.get("HugePages_Free")
+    facts["hm_hugepage_size_kb"] = mem.get("Hugepagesize")
+    facts["hm_mapped_kb"] = mem.get("Mapped")
+    for name, key in (("SwapTotal", "hm_swap_total_kb"), ("HugePages_Total", "hm_hugepages_total"), ("Mapped", "hm_mapped_kb")):
+        if name not in mem:
+            errors[key] = f"{name} not in /proc/meminfo"
+
+    # the workload containers' cgroups: memory.current counts their anon, page cache and shmem
+    current = file_ = shmem = file_mapped = 0
+    hugetlb_unaccounted = False
+    unread = []
+    for container_id, _started_at in workloads or []:
+        try:
+            usage, stat, hugetlb_pages = container_memory_kb(container_id, host_root)
+        except Exception as exc:
+            unread.append(f"{container_id[:12]}: {exc!r}")
+            continue
+        current += usage
+        # memory.stat has a hugetlb line only with hugetlb accounting on (cgroup v2 memory_hugetlb_accounting), and pages
+        # faulted before that remount are in hugetlb.*.current but not in it: trusted only when the two agree
+        hugetlb_unaccounted = hugetlb_unaccounted or stat.get("hugetlb") is None or stat["hugetlb"] != hugetlb_pages
+        # v1's usage counts child cgroups, as its total_* stats do (its plain ones are local); v2's are hierarchical
+        # swap cache is in neither the cgroup's file nor the host's Cached (the kernel counts it in the node's file
+        # pages only, the cgroup's in swapcached): both sides leave it in use, nothing to take out
+        file_ += stat.get("total_cache", stat.get("file", 0))
+        shmem += stat.get("total_shmem", stat.get("shmem", 0))
+        file_mapped += stat.get("total_mapped_file", stat.get("file_mapped", 0))
+    if workloads is not None:
+        try:
+            if list_workloads(deadline) != workloads:
+                inventory_error = "the workload containers changed during the memory reads"
+                workloads = None
+        except Exception as exc:
+            inventory_error = f"docker inventory failed: {exc!r}"
+            workloads = None
+    facts["hm_workload_containers"] = None if workloads is None else len(workloads)
+    if workloads is None:
+        errors["hm_workload_containers"] = inventory_error
+    outside_keys = ("hm_outside_workloads_kb", "hm_outside_workloads_no_cache_kb", "hm_mapped_outside_workloads_kb")
+    if workloads is None or unread or not all(n in mem for n in ("MemTotal", "MemFree", "Buffers", "Cached", "Shmem", "Mapped")):
+        for key in outside_keys:
+            facts[key] = None
+            errors[key] = inventory_error if workloads is None else "; ".join(unread) or "a /proc/meminfo field is missing"
+    else:
+        used = mem["MemTotal"] - mem["MemFree"]
+        # all page cache counted as used, then without it (shmem and tmpfs, /dev/shm included, stay counted: not reclaimable)
+        facts["hm_outside_workloads_kb"] = used - current
+        facts["hm_outside_workloads_no_cache_kb"] = (used - mem["Buffers"] - mem["Cached"] + mem["Shmem"]) - (current - file_ + shmem)
+        # mapped pages no workload cgroup owns: an upper bound for NVIDIA driver and other host mappings
+        facts["hm_mapped_outside_workloads_kb"] = mem["Mapped"] - file_mapped
+        # host and cgroup figures are read moments apart: a workload that grew in between leaves a residual below zero
+        if any(facts[key] < 0 for key in outside_keys):
+            for key in outside_keys:
+                facts[key] = None
+                errors[key] = "a workload grew between the host and container reads (negative residual)"
+        # MemTotal - MemFree holds the whole huge page pool: a host-only pool stays host use, and a pod's share is in its
+        # memory.current only under hugetlb accounting; without it a running workload's share is unknown
+        pool = mem.get("Hugetlb", mem.get("HugePages_Total", 0) * mem.get("Hugepagesize", 0))
+        # a pool whose every page is free (Hugetlb is the default pool alone, all of it free) holds no workload's share,
+        # so whatever the accounting it stays host use
+        all_free = all(k in mem for k in ("Hugetlb", "HugePages_Free", "Hugepagesize")) and (
+            mem["Hugetlb"] == mem["HugePages_Free"] * mem["Hugepagesize"]
+        )
+        if pool and not all_free and hugetlb_unaccounted and facts["hm_outside_workloads_kb"] is not None:
+            for key in outside_keys[:2]:
+                facts[key] = None
+                errors[key] = "a huge page pool is reserved and a workload's hugetlb charge is not accounted"
+
+    try:
+        with open(vmstat_path) as vmstat:
+            counters = dict(line.split()[:2] for line in vmstat if len(line.split()) >= 2)
+        facts["hm_oom_kills_since_boot"] = int(counters["oom_kill"])
+    except Exception as exc:
+        facts["hm_oom_kills_since_boot"] = None
+        errors["hm_oom_kills_since_boot"] = repr(exc)
+
+    facts["hm_last_oom_kind"] = facts["hm_last_oom_at"] = None
+    try:
+        with open(stat_path) as stat:
+            boot_epoch = next(int(line.split()[1]) for line in stat if line.startswith("btime "))
+        last = last_oom_from_kmsg(read_kmsg(), boot_epoch)
+        if last:
+            facts["hm_last_oom_kind"], facts["hm_last_oom_at"] = last
+        elif facts["hm_oom_kills_since_boot"]:
+            errors["hm_last_oom_at"] = "OOM kills since boot, none left in the kernel log"
+    except Exception as exc:
+        errors["hm_last_oom_at"] = repr(exc)
+    return facts
+
+
+def get_executor_pid_mode():
+    # PidMode of the executor's own container (hostname = container id): "host", or "" when private.
+    # A missing or non-string value raises, so the scrape reports unknown instead of a failing mode.
+    inspection = docker_api_get(f"/containers/{socket.gethostname()}/json")
+    host_config = inspection.get("HostConfig") if isinstance(inspection, dict) else None
+    pid_mode = host_config.get("PidMode") if isinstance(host_config, dict) else None
+    if not isinstance(pid_mode, str):
+        raise ValueError(f"docker inspect has no HostConfig.PidMode: {pid_mode!r}")
+    return pid_mode
+
+
+NEEDRESTART_GUARD_FILE = "/etc/needrestart/conf.d/lium-container-runtime.conf"
+# the services nvidia_docker_sysbox_setup.sh keeps needrestart from restarting under running pods (DAH-6384)
+NEEDRESTART_GUARD_SERVICES = ("sysbox", "docker", "containerd", "nvidia-fabricmanager", "nvidia-persistenced")
+# the units needrestart matches each guard against: qr(^sysbox) covers the sysbox package's three units
+NEEDRESTART_GUARD_UNITS = {
+    "sysbox": ("sysbox.service", "sysbox-mgr.service", "sysbox-fs.service"),
+    "docker": ("docker.service",),
+    "containerd": ("containerd.service",),
+    "nvidia-fabricmanager": ("nvidia-fabricmanager.service",),
+    "nvidia-persistenced": ("nvidia-persistenced.service",),
+}
+
+
+def needrestart_data_line(line, literal, plain_setting):
+    # What Perl stores on a data-only line, or None if the line may run code: ("set",), ("open", key) for
+    # $nrconf{key} = { or [, ("close",), or ("entry", pattern, value, is_qr) for one hash/list entry, where the key is a
+    # literal or a qr<delim>...<delim> that neither interpolates (@x, $x, ${...}) nor runs code ((?{...}))
+    if re.fullmatch(plain_setting, line):
+        return ("set",)
+    opener = re.fullmatch(r"[ \t]*\$nrconf\{(\w+)\}\s*=\s*[\[{]\s*([}\]]\s*;\s*)?(#.*)?", line)
+    if opener:
+        return ("set",) if opener.group(2) else ("open", opener.group(1))
+    if re.fullmatch(r"[ \t]*[}\]]\s*;\s*(#.*)?", line):
+        return ("close",)
+    rest = r"\s*(?:=>\s*" + literal + r"\s*)?,?\s*(#.*)?"
+    entry = re.fullmatch(r"[ \t]*" + literal + rest, line)
+    if entry:
+        key = entry.group(1)  # Perl drops one pair of quotes: "'^docker'" is another key than "^docker"
+        return ("entry", key[1:-1] if key[0] in "'\"" else key, entry.group(3), False)
+    start = re.match(r"[ \t]*qr([^\w\s])", line)
+    if not start:
+        return None
+    opening = start.group(1)
+    closing = {"(": ")", "{": "}", "[": "]", "<": ">"}.get(opening, opening)
+    depth, i = 1, start.end()
+    while i < len(line):  # Perl nests bracketing delimiters and skips backslash escapes
+        if line[i] == "\\":
+            i += 2
+            continue
+        if line[i] == closing:
+            depth -= 1
+            if depth == 0:
+                body = line[start.end() : i]
+                after = re.fullmatch(rest, line[i + 1 :])
+                if re.search(r"[@$]#?[\w{:$]|\(\?\??\{", body) or not after:  # @. and a closing $ do not interpolate
+                    return None
+                return ("entry", body, after.group(1), True)
+        elif line[i] == opening and opening != closing:
+            depth += 1
+        i += 1
+    return None
+
+
+# DAH-6804: the boot-time layer reset nvidia_docker_sysbox_setup.sh installs, and the version line it writes first
+SYSBOX_LAYER_RESET_UNIT = "/etc/systemd/system/lium-sysbox-layer-reset.service"
+SYSBOX_LAYER_RESET_VERSION_LINE = re.compile(r"# lium-layer-reset-version=(\d{1,5})")
+
+
+def get_sysbox_layer_reset_version(host_root="/proc/1/root"):
+    # 0 = not installed, 1 = installed before the setup script wrote a version line, N = that version
+    if os.path.samefile(host_root + "/", "/"):  # as get_needrestart_guard
+        raise RuntimeError("no host view: the executor is not in the host PID namespace")
+    try:
+        with open(host_root + SYSBOX_LAYER_RESET_UNIT) as unit_file:
+            first_line = unit_file.readline().rstrip("\n")
+    except FileNotFoundError:
+        return 0
+    match = SYSBOX_LAYER_RESET_VERSION_LINE.fullmatch(first_line)
+    return int(match.group(1)) if match else 1
+
+
+def get_needrestart_guard(host_root="/proc/1/root"):
+    # "present", "partial", "missing" or "no_needrestart", the services the host file leaves unguarded, and why a
+    # "partial" could not prove the guard effective (None when it could read everything).
+    # Hosts set up before the setup script wrote the file (16 Nov) have needrestart and no guard. The setup script
+    # writes the guard file on hosts without needrestart too, so only the binary or the stock config counts.
+    def unknowable(why):  # a config the scrape cannot prove leaves every service unguarded; `why` names file and line
+        return "partial", list(NEEDRESTART_GUARD_SERVICES), why
+
+    if os.path.samefile(host_root + "/", "/"):  # as docker_utils' [ /proc/1/root/ -ef / ]
+        raise RuntimeError("no host view: the executor is not in the host PID namespace")
+    if not (os.path.exists(host_root + "/usr/sbin/needrestart") or os.path.isfile(host_root + "/etc/needrestart/needrestart.conf")):
+        return "no_needrestart", [], None
+    try:
+        with open(host_root + NEEDRESTART_GUARD_FILE) as guard_file:
+            text = guard_file.read()
+    except FileNotFoundError:
+        return "missing", list(NEEDRESTART_GUARD_SERVICES), None
+    literal = r"""(-?\d+(\.\d+)?|'[^'\\]*'|"[^"\\$@]*")"""
+
+    def perl_false(value):  # a literal Perl reads as false: any numeric zero, '' or '0' (the string "0.0" is true)
+        if re.fullmatch(r"-?\d+(\.\d+)?", value):
+            return float(value) == 0
+        return value[1:-1] in ("", "0") if re.fullmatch(literal, value) else False
+
+    zero = ("0", "'0'", '"0"')  # the guard's own spellings: only these keep a service guarded
+
+    plain_setting = r"[ \t]*\$nrconf\{(\w+)\}\s*=\s*" + literal + r"\s*;\s*(#.*)?"
+    # A reason names a file, a physical line and what is wrong there, never the line itself: a local config line
+    # can hold a secret, and the reason reaches the validator log and the published machine specs.
+    last_values = {}  # service -> (value, where) of its last guard line
+    guard_rules = {}  # Perl key -> (pattern, value, where) of every guard-file rule that is not one of the five keys
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        # only the exact line the setup script writes is understood; any other live Perl (another
+        # delimiter, two statements on a line, a map reset) may undo a guard, so it guards nothing
+        match = re.fullmatch(r"[ \t]*\$nrconf\{override_rc\}->\{qr\(\^([\w.-]+)\)\}\s*=\s*([^;#]+?)\s*;\s*(#.*)?", line)
+        where = f"{NEEDRESTART_GUARD_FILE} line {number}"
+        if not match:
+            return unknowable(f"{where} is not a guard line")
+        # a value may only be literals and numeric operators: anything else (a name, a variable, a brace, a heredoc
+        # that eats the next lines) may set rules the line-by-line bookkeeping below never sees. %, * and / where a
+        # term belongs are a hash, a glob or a match, not arithmetic
+        value = re.sub(literal, "0", match.group(2))
+        if re.search(r"[^\d\s.+*/%()!~?:-]", value) or re.search(r"(^|[^\d)\s])\s*[%*/]", value):
+            return unknowable(f"{where} runs code in its value")
+        if match.group(1) in NEEDRESTART_GUARD_SERVICES:
+            last_values[match.group(1)] = (match.group(2), where)  # Perl keeps the last assignment
+        else:
+            guard_rules[("qr", "^" + match.group(1))] = ("^" + match.group(1), match.group(2), where)
+    # needrestart evals needrestart.conf, whose stock loader block then evals conf.d/*.conf in name order. Config
+    # is Perl, and code anywhere (a tie on %nrconf, a sub, %nrconf = ()) can undo the guard in ways no text scan
+    # rules out, so every file must be data only: literal settings, {/[ structures of qr// and literal entries,
+    # and the loader. A later file may only set other keys to literals; anything else leaves it unknowable.
+    loader = [
+        "if(-d q(/etc/needrestart/conf.d)) {",
+        "foreach my $fn (sort </etc/needrestart/conf.d/*.conf>) {",
+        'print STDERR "$LOGPREF eval $fn\\n" if($nrconf{verbosity} > 1);',  # needrestart 3.4 (Ubuntu 20.04): verbose
+        "eval do { local(@ARGV, $/) = $fn; <>};",
+        'die "Error parsing $fn: $@" if($@);',
+        "}",
+        "}",
+    ]
+
+    def live_lines(conf_text):  # (physical line number, line) of every line that is not blank or a comment
+        return [(n, ln) for n, ln in enumerate(conf_text.splitlines(), 1) if ln.strip() and not ln.lstrip().startswith("#")]
+
+    conf_dir = host_root + "/etc/needrestart/conf.d"
+    guard_name = os.path.basename(NEEDRESTART_GUARD_FILE)
+    main_path = "/etc/needrestart/needrestart.conf"
+    try:
+        with open(host_root + main_path) as conf_file:
+            main = live_lines(conf_file.read())
+    except FileNotFoundError:  # no main config, so nothing loads conf.d and the guard file is never read
+        return unknowable(f"no {main_path}, so conf.d is never loaded")
+    # the stock files differ only in 3.4's log condition and its one computed setting, matched exactly
+    old_log = 'print STDERR "$LOGPREF eval $fn\\n" if($nrconf{verbose});'
+    stock_code = ["$nrconf{skip_mapfiles} = (-d '/proc/sys/kernel/grsecurity' ? -1 : 0);"]
+    flat = [" ".join(ln.split()).replace(old_log, loader[2]) for _, ln in main]
+    at = next((i for i in range(len(flat)) if flat[i : i + len(loader)] == loader), None)
+    if at is None:
+        # a recognisable loader that was changed: anchor on its opener, its conf.d glob or its $LOGPREF log line,
+        # the only loader lines no other Perl block shares (eval/die are generic idioms a site loader also uses),
+        # and name the first line that differs from there on, not only the file
+        # every opener, glob or (below a conf.d line) log line is a candidate start; each is aligned line by line
+        # against the stock loader, inserted and deleted lines allowed, and the one with the most aligned lines wins
+        # (an exact opener in some other block aligns little); ties go to the opener, then the glob. The log line
+        # names no directory, so it is a candidate only when a line just above it still names conf.d
+        conf_d_above = lambda i: any("/etc/needrestart/conf.d" in f for f in flat[max(i - 2, 0) : i])  # noqa: E731
+        # a trailing comment does not stop a line from locating the loader (no loader line holds a #); the alignment
+        # below still compares the lines as written, so a commented loader line is the one named
+        bare = [re.sub(r"\s*#.*$", "", f) for f in flat]
+        candidates = [
+            (i, j) for j in (0, 1, 2) for i, f in enumerate(bare) if f == loader[j] and (j < 2 or conf_d_above(i))
+        ]
+        if not candidates:
+            return unknowable(f"{main_path} has no stock conf.d loader")
+
+        def aligned(i, j):  # window from the candidate's start, two spare lines for inserted ones; its matched runs
+            start = max(i - j, 0)
+            blocks = difflib.SequenceMatcher(None, loader, flat[start : i - j + len(loader) + 2], autojunk=False)
+            return start, blocks.get_matching_blocks()[:-1]
+
+        i, j = min(candidates, key=lambda c: (-sum(m.size for m in aligned(*c)[1]), c[1], c[0]))
+        start, runs = aligned(i, j)
+        if not runs:  # the anchor matched only with its comment stripped and no loader line aligns: it differs
+            return unknowable(f"{main_path} line {main[i][0]} differs from the stock conf.d loader")
+        first = runs[0]
+        if first.a:
+            # the first aligned line is below the opener: the line in the opener's place is the (edited) opener only
+            # if it opens a block (a trailing comment allowed), however much its condition changed; a setting there
+            # means the opener is missing, and the line after it is where the loader starts
+            top = start + first.b - first.a
+            if top >= 0 and re.search(r"\{\s*(#.*)?$", flat[top]):
+                bad = top
+            else:
+                bad = start + first.b if first.a == 1 else max(top + 1, 0)
+        elif start > 0 and bare[start - 1] in loader[1:-2]:
+            # a loader line just above the opener (moved above it, as the glob swapped with the opener): it is where
+            # the loader begins, so it is the first line that differs
+            bad = start - 1
+        else:
+            # the first line after an unbroken aligned run: an inserted line, or the line now in a deleted one's place
+            bad = next(
+                (start + m.b + m.size for m, n in zip(runs, runs[1:]) if (n.a, n.b) != (m.a + m.size, m.b + m.size)),
+                start + runs[-1].b + runs[-1].size,
+            )
+            if bad >= len(flat):
+                return unknowable(f"{main_path} line {main[-1][0]} ends inside the conf.d loader")
+        return unknowable(f"{main_path} line {main[bad][0]} differs from the stock conf.d loader")
+    if at + len(loader) != len(main):
+        return unknowable(f"{main_path} line {main[at + len(loader)][0]} runs code after the conf.d loader")
+    earlier = [(main_path, [line for line, f in zip(main[:at], flat) if f not in stock_code])]
+    # the stock *.conf glob skips dotfiles, so a .backup.conf is never loaded
+    names = sorted(n for n in os.listdir(conf_dir) if n.endswith(".conf") and not n.startswith(".") and n != guard_name)
+    for name in names:
+        path = "/etc/needrestart/conf.d/" + name
+        with open(host_root + path) as conf_file:
+            lines = live_lines(conf_file.read())
+        if name < guard_name:
+            earlier.append((path, lines))
+            continue
+        for number, ln in lines:
+            if not ((m := re.fullmatch(plain_setting, ln)) and m.group(1) != "override_rc"):
+                return unknowable(f"{path} line {number}, loaded after the guard, is not a literal setting")
+    # Perl keeps the last assignment to a key: files load in name order, the guard file after the earlier ones
+    rules = {}
+    for path, lines in earlier:
+        block = None
+        for number, ln in lines:
+            data = needrestart_data_line(ln, literal, plain_setting)
+            if data is None:
+                return unknowable(f"{path} line {number}, loaded before the guard, is not plain data")
+            if data[0] == "open":
+                block = data[1]
+            elif data[0] == "close":
+                block = None
+            elif data[0] == "entry" and block == "override_rc":
+                # the parser that accepted the line also gives its rule, so no delimiter is read one way and kept another.
+                # The guard file overwrites only the same Perl key: qr(^<service>) with any delimiter stringifies alike,
+                # while the string '^<service>' is another key that stays next to it.
+                if not (data[3] and data[1] in ["^" + s for s in NEEDRESTART_GUARD_SERVICES]):
+                    rules[("qr" if data[3] else "str", data[1])] = (data[1], data[2], f"{path} line {number}")
+    rules.update(guard_rules)
+    other_rules = list(rules.values())
+    # A service is unguarded when a rule proves it (a readable pattern that matches its unit, a literal value that is
+    # not 0) or when a rule might (a pattern Python cannot read, a computed value). The reason names the first such
+    # rule only when no proven rule explains every unguarded service.
+    unguarded = []
+    unproven = None
+    for service in NEEDRESTART_GUARD_SERVICES:
+        proven, unsure, other_zero = False, None, None
+        for pattern, value, where in other_rules:
+            if value in zero:
+                continue
+            try:
+                matches = any(re.search(pattern, unit) for unit in NEEDRESTART_GUARD_UNITS[service])
+            except re.error:  # it may still match in Perl
+                unsure = unsure or f"{where} has a rule pattern the scrape cannot evaluate"
+                continue
+            if not matches:
+                continue
+            if value is None or (re.fullmatch(literal, value) and not perl_false(value)):
+                proven = True
+            elif re.fullmatch(literal, value):  # false in Perl too, but not a zero the guard writes
+                other_zero = other_zero or f"{where} sets a zero other than the guard's 0"
+            else:
+                unsure = unsure or f"{where} sets a computed value the scrape cannot evaluate"
+        value, where = last_values.get(service, (None, None))
+        if value is None:
+            proven = True  # no guard line for it
+        elif value not in zero:
+            if re.fullmatch(literal, value) and not perl_false(value):
+                proven = True
+            elif re.fullmatch(literal, value):
+                other_zero = other_zero or f"{where} sets {service} to a zero other than the guard's 0"
+            else:
+                unsure = unsure or f"{where} sets {service} to a computed value the scrape cannot evaluate"
+        unsure = unsure or other_zero
+        if proven or unsure:
+            unguarded.append(service)
+            if not proven:
+                unproven = unproven or unsure
+    return ("partial" if unguarded else "present"), unguarded, unproven
+
+
+def vloopback_plugin_data_dirs(docker_root_dir):
+    # each installed vloopback plugin's DATA_DIR as docker reports it, as a host path seen from here. DATA_DIR
+    # is a path inside the plugin: under a bind mount (the v2/v3 plugins mount the host's / at /srv) it is on
+    # the host, otherwise it is in the plugin's own rootfs. Read, not guessed: a plugin set to any other dir
+    # (by hand, or another release) is found too.
+    data_dirs = []
+    for plugin in docker_api_get("/plugins") or []:
+        if not (plugin.get("Name") or "").startswith(VLOOPBACK_DRIVER_PREFIX):
+            continue
+        settings = plugin.get("Settings") or {}
+        env = dict(entry.split("=", 1) for entry in settings.get("Env") or [] if "=" in entry)
+        data_dir = env.get("DATA_DIR") or ""
+        if not data_dir.startswith("/"):
+            continue
+        host_dir, matched = None, -1
+        for mount in settings.get("Mounts") or []:
+            destination = (mount.get("Destination") or "").rstrip("/")
+            source = mount.get("Source")
+            if source and (data_dir == destination or data_dir.startswith(destination + "/")) and len(destination) > matched:
+                host_dir, matched = source.rstrip("/") + data_dir[len(destination):], len(destination)
+        if host_dir is None:
+            host_dir = f"{docker_root_dir}/plugins/{plugin.get('Id')}/rootfs{data_dir}"
+        # a DATA_DIR the plugin has never written (or a mount source gone from the host) holds no volume
+        if os.path.isdir(f"/proc/1/root{host_dir}"):
+            data_dirs.append(f"/proc/1/root{host_dir}")
+    return data_dirs
+
+
+def get_vloopback_volume_bytes(docker_root_dir, filler_only=False, sizes=None):
     # disk held by loopback-backed volumes, which /system/df misses entirely: it only accounts for
     # the `local` driver. The plugin keeps one backing file per volume, named after the volume.
+    # filler_only: just the volumes a filler create labelled as its own (pass it positionally: the
+    # obfuscator renames arguments, not call keywords). sizes: a dict to fill with bytes per volume.
     volumes = (docker_api_get("/volumes") or {}).get("Volumes") or []
     names = [
         volume.get("Name")
@@ -719,30 +1308,91 @@ def get_vloopback_volume_bytes(docker_root_dir):
         if (volume.get("Driver") or "").startswith(VLOOPBACK_DRIVER_PREFIX)
         and volume.get("Name")
         and "/" not in volume.get("Name")
+        and (not filler_only or (volume.get("Labels") or {}).get(FILLER_VOLUME_LABEL_KEY) == FILLER_VOLUME_LABEL_VALUE)
     ]
     if not names:
         return 0
 
-    # DATA_DIR is set to <DockerRootDir>/loopback at install time, but the plugin writes it inside
-    # its own rootfs; reachable here because the executor container shares the host PID namespace.
-    data_dirs = glob.glob(
-        f"/proc/1/root{docker_root_dir}/plugins/*/rootfs{docker_root_dir}/loopback"
-    )
+    data_dirs = vloopback_plugin_data_dirs(docker_root_dir)
     if not data_dirs:
         # every volume would be counted as 0 and the breakdown would silently under-report by
         # terabytes; fail like the rest of the docker half so the miss lands in an error key
-        raise RuntimeError(f"no vloopback plugin data dir under {docker_root_dir} for {len(names)} volumes")
+        raise RuntimeError(f"docker reports no existing vloopback plugin DATA_DIR for {len(names)} volumes")
 
     total = 0
+    mount_points = None
     for name in names:
         for data_dir in data_dirs:
             try:
                 # st_blocks, not st_size: a preallocated volume takes its whole declared size on
                 # disk while holding nothing, a sparse one takes only what it wrote.
-                total += os.stat(os.path.join(data_dir, name)).st_blocks * 512
+                size = os.stat(os.path.join(data_dir, name)).st_blocks * 512
+                total += size
+                if sizes is not None:
+                    # the pod's share is what its filesystem holds: a preallocated file is its full
+                    # size from the start, a sparse one keeps the blocks of deleted data
+                    if mount_points is None:
+                        mount_points = host_mount_points()
+                    used = None
+                    for mount in glob.glob(f"/proc/1/root{docker_root_dir}/plugins/*/propagated-mount/{name}"):
+                        used = mounted_fs_used_bytes(mount[len("/proc/1/root"):], mount_points)
+                        if used is not None:
+                            break
+                    sizes[name] = size if used is None else used
                 break
             except OSError:
                 continue
+    return total
+
+
+def host_mount_points():
+    # the host's mount points, from its own mount table: os.path.ismount under /proc/1/root resolves the
+    # parent with realpath into this container's filesystem, so a host mount reads as a plain dir
+    try:
+        with open("/proc/1/mountinfo") as mountinfo:
+            fields = [line.split() for line in mountinfo]
+    except (OSError, ValueError):
+        return set()
+    # the kernel escapes only space, tab, newline and backslash (as \ooo); backslash last. No lambda
+    # or re callback: the obfuscator renames a lambda's body but not its argument (F-5)
+    mount_points = set()
+    for f in fields:
+        if len(f) > 4:
+            mount_points.add(f[4].replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\"))
+    return mount_points
+
+
+def mounted_fs_used_bytes(host_path, mount_points):
+    # bytes in use on the filesystem mounted at host_path; None when nothing is mounted there (a stopped pod)
+    if host_path not in mount_points:
+        return None
+    try:
+        stat = os.statvfs(f"/proc/1/root{host_path}")
+    except OSError:
+        return None
+    return (stat.f_blocks - stat.f_bfree) * stat.f_frsize
+
+
+def get_dmcrypt_volume_bytes(docker_root_dir, sizes):
+    # DAH-5487 dm-crypt pod volumes: `local` volumes of type ext4 over /dev/mapper/lium-<pod id>, which
+    # /system/df skips (a volume with mount options). On disk they hold their loop file under lium-crypt.
+    total = 0
+    mount_points = None
+    for volume in (docker_api_get("/volumes") or {}).get("Volumes") or []:
+        device = str((volume.get("Options") or {}).get("device") or "")
+        match = re.fullmatch(r"/dev/mapper/lium-([0-9a-f-]{36})", device)
+        if volume.get("Driver") != "local" or not match or not volume.get("Name"):
+            continue
+        try:
+            size = os.stat(f"/proc/1/root{docker_root_dir}/lium-crypt/{match.group(1)}.img").st_blocks * 512
+        except OSError:
+            continue
+        total += size
+        mountpoint = volume.get("Mountpoint")
+        if mount_points is None:
+            mount_points = host_mount_points()
+        used = mounted_fs_used_bytes(mountpoint, mount_points) if mountpoint else None
+        sizes[volume["Name"]] = size if used is None else used
     return total
 
 
@@ -778,52 +1428,254 @@ def get_host_disk_usage():
     return shutil.disk_usage("/")
 
 
-def get_docker_disk_usage():
-    # what actually filled the disk, split by kind, in kB to match the other hard_disk fields
-    df = docker_api_get("/system/df")
-    containers = sum(
-        max(int(container.get("SizeRw") or 0), 0) for container in df.get("Containers") or []
-    )
-    volumes = sum(
+def cache_volume_bytes(df, prefixes):
+    # local-driver volumes: /system/df walks each one's _data, so this is what the files really hold
+    return sum(
         max(int((volume.get("UsageData") or {}).get("Size") or 0), 0)
         for volume in df.get("Volumes") or []
+        if str(volume.get("Name") or "").startswith(prefixes)
     )
+
+
+# DAH-6981: a local volume's _data is a plain directory on docker's own filesystem, so statvfs reads the whole disk;
+# only a walk of its blocks sizes it. Walked only for volumes the containers mount that nothing else sized (that is,
+# when /system/df failed), all inside one shared budget; a container whose volume stays unsized is reported as such.
+LOCAL_VOLUME_WALK_SECONDS = 20
+
+
+def local_volume_bytes(path, deadline):
+    # blocks held under one volume's directory on this filesystem (like du -x: a DinD volume holds its own overlay
+    # mounts), hard links counted once; None past `deadline` (time.monotonic()) or when the walk cannot read it
+    try:
+        root_dev = os.lstat(path).st_dev
+    except OSError:
+        return None
+    total = 0
+    seen = set()
+    stack = [path]
+    while stack:
+        if time.monotonic() > deadline:
+            return None
+        try:
+            entries = os.scandir(stack.pop())
+        except FileNotFoundError:
+            continue  # removed while walking: holds nothing now
+        except OSError:
+            return None
+        try:
+            with entries:
+                # lazily, the budget checked per entry: one huge directory cannot run past it
+                for entry in entries:
+                    if time.monotonic() > deadline:
+                        return None
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if st.st_dev != root_dev:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    elif st.st_nlink > 1:
+                        if (st.st_dev, st.st_ino) in seen:
+                            continue
+                        seen.add((st.st_dev, st.st_ino))
+                    total += st.st_blocks * 512
+        except OSError:
+            return None
+    return total
+
+
+def is_pod_disk_volume(mount):
+    # a volume that holds the pod's data on this node's disk: the `local` driver (plain and dm-crypt) or vloopback.
+    # An attached volume (the s3fs plugin at /mnt) or any other external driver is not on this disk: never sized,
+    # never required for the pod's size to be complete
+    driver = str(mount.get("Driver") or "local")
+    return (
+        mount.get("Type") == "volume"
+        and bool(mount.get("Name"))
+        and (driver == "local" or driver.startswith(VLOOPBACK_DRIVER_PREFIX))
+    )
+
+
+def get_docker_disk_usage():
+    # what actually filled the disk, split by kind, in kB to match the other hard_disk fields.
+    # Each pod's own sizes are read without /system/df: that one call walks every image and local volume and
+    # times out on busy rented nodes, and a miss there dropped every pod's size (pod backups failed SIZE_UNKNOWN).
+    # Without it only the image, local-volume and aggregate fields go; its reason comes back under docker_df_error.
     docker_root_dir = (docker_api_get("/info") or {}).get("DockerRootDir") or "/var/lib/docker"
-    volumes += get_vloopback_volume_bytes(docker_root_dir)
+    # writable layer per container (all: a stopped pod keeps its disk); docker walks only the containers' own layers
+    container_error = None
+    try:
+        container_list = docker_api_get("/containers/json?all=1&size=1") or []
+    except Exception as exc:
+        container_error = repr(exc)
+        # an older daemon ignores the type filters, so its full /system/df answer still lists the containers
+        try:
+            container_list = (docker_api_get("/system/df") or {}).get("Containers") or []
+            container_error = None
+        except Exception:
+            container_list = []
+    try:
+        # images, local volumes and build cache only: the containers are read above
+        df = docker_api_get("/system/df?type=image&type=volume&type=build-cache")
+        df_error = None
+    except Exception as exc:
+        df = None
+        df_error = repr(exc)
+    df_volumes = (df or {}).get("Volumes") or []
+    containers = sum(max(int(container.get("SizeRw") or 0), 0) for container in container_list)
+    volumes = sum(max(int((volume.get("UsageData") or {}).get("Size") or 0), 0) for volume in df_volumes)
+    # A filler's own run volume is preallocated to its full size, but any rental removes the filler
+    # and its volume first (a paying pod never shares the node with one), so it reads as free disk:
+    # renters were shown half of an idle node's disk. DAH-5260: so does the Engy checkpoint cache
+    # (1561 GB on an 8x B300), which a customer create removes when the renter needs the space.
+    # The Dolphin cache (~40 GB) stays used.
+    engy_cache = cache_volume_bytes(df or {}, ENGY_CACHE_VOLUME_PREFIX)
+    filler_run_volumes = get_vloopback_volume_bytes(docker_root_dir, True)
+    by_volume = {
+        str(volume.get("Name")): max(int((volume.get("UsageData") or {}).get("Size") or 0), 0)
+        for volume in df_volumes
+        if volume.get("Name")
+    }
+    volumes += get_vloopback_volume_bytes(docker_root_dir, False, by_volume) - filler_run_volumes
+    volumes -= engy_cache
+    volumes += get_dmcrypt_volume_bytes(docker_root_dir, by_volume)
     containers += get_container_log_bytes(docker_root_dir)
 
-    # BuildCache rides in the same answer and holds image layers a custom build left behind.
-    # Folded into images: unenumerated docker bytes read as the provider's own data downstream.
-    build_cache = sum(
-        max(int(record.get("Size") or 0), 0) for record in df.get("BuildCache") or []
-    )
+    # DAH-6981: the local volumes the containers mount that nothing above sized (no /system/df answer) are walked
+    # from their own Mountpoint, the pods' volumes only, in one budget
+    mounted = {
+        str(mount.get("Name"))
+        for container in container_list
+        for mount in container.get("Mounts") or []
+        if is_pod_disk_volume(mount)
+    }
+    unsized_names = mounted - set(by_volume)
+    if unsized_names:
+        deadline = time.monotonic() + LOCAL_VOLUME_WALK_SECONDS
+        try:
+            volume_list = (docker_api_get("/volumes") or {}).get("Volumes") or []
+        except Exception:
+            # the pods stay listed as unsized; their backups read SIZE_UNKNOWN, never a partial size
+            volume_list = []
+        for volume in volume_list:
+            if volume.get("Name") in unsized_names and volume.get("Driver") == "local" and volume.get("Mountpoint"):
+                size = local_volume_bytes(f"/proc/1/root{volume['Mountpoint']}", deadline)
+                if size is not None:
+                    by_volume[volume["Name"]] = size
 
-    return {
+    # DAH-5059: each pod's own share, so the pod page can show used against its limits: the writable
+    # layer per container name, plus the anonymous volumes it mounts (a dind image's VOLUME
+    # /var/lib/docker has no name the backend knows); named volumes stand alone under their name.
+    # DAH-6981: a container with any volume still unsized is listed in unsized_containers, so its backup fails
+    # SIZE_UNKNOWN and its page hides the figure; left out of by_container when the missing one is its own.
+    by_container = {}
+    unsized_containers = []
+    for container in container_list:
+        name = str((container.get("Names") or [""])[0]).lstrip("/")
+        if not name:
+            continue
+        volume_names = [
+            str(mount.get("Name"))
+            for mount in container.get("Mounts") or []
+            if is_pod_disk_volume(mount)
+        ]
+        anonymous = [v for v in volume_names if re.fullmatch(r"[0-9a-f]{64}", v)]
+        if any(v not in by_volume for v in volume_names):
+            unsized_containers.append(name)
+        if any(v not in by_volume for v in anonymous):
+            continue
+        by_container[name] = max(int(container.get("SizeRw") or 0), 0) + sum(by_volume[v] for v in anonymous)
+
+    usage = {
+        "hard_disk_by_container": {name: size // 1024 for name, size in by_container.items()},
+        "hard_disk_by_volume": {name: size // 1024 for name, size in by_volume.items()},
+        "hard_disk_unsized_containers": unsized_containers,
+    }
+    if df is None:
+        # popped by the caller into hard_disk_docker_scrape_error; the aggregates below would under-report
+        if container_error:
+            usage["docker_df_error"] = f"/system/df: {df_error}; /containers: {container_error}"
+        else:
+            usage["docker_df_error"] = df_error
+        return usage
+    if container_error:
+        # popped by the caller into hard_disk_docker_scrape_error; the pod sizes are missing, not zero
+        usage["docker_df_error"] = f"/containers: {container_error}"
+    # BuildCache holds image layers a custom build left behind. Folded into images: unenumerated docker
+    # bytes read as the provider's own data downstream.
+    build_cache = sum(max(int(record.get("Size") or 0), 0) for record in df.get("BuildCache") or [])
+    usage.update({
         "hard_disk_images": (int(df.get("LayersSize") or 0) + build_cache) // 1024,
         "hard_disk_containers": containers // 1024,
         "hard_disk_volumes": volumes // 1024,
-    }
+        "filler_released_kb": (filler_run_volumes + engy_cache) // 1024,
+        # DAH-5045: how far the Engy checkpoint download has got, in GB (10**9 bytes)
+        "hard_disk_engy_cache_used_gb": engy_cache // 10**9,
+    })
+    return usage
 
 
-def get_container_cpu_percents(docker_path: str) -> tuple[float, dict[str, float]]:
+def release_filler_cache(hard_disk):
+    # DAH-5192: report the filler run volumes and the Engy cache as free disk (a rental removes them), so the
+    # listing floor, the disk a renter is offered and the filler fit checks see that space. The Dolphin cache
+    # is not in it: it stays used. The key is dropped: not part of the reported block.
+    cache_kb = hard_disk.pop("filler_released_kb", 0)
+    if not cache_kb or not hard_disk.get("hard_disk_total"):
+        return
+    used_kb = max(hard_disk["hard_disk_used"] - cache_kb, 0)
+    hard_disk["hard_disk_free"] += hard_disk["hard_disk_used"] - used_kb
+    hard_disk["hard_disk_used"] = used_kb
+    hard_disk["hard_disk_utilization"] = used_kb / hard_disk["hard_disk_total"] * 100
+
+
+def get_container_cpu_percents(docker_path: str) -> tuple[float, dict[str, float], dict[str, tuple[int, int]]]:
     # per-container CPU in core-percent ("897.45%" = ~9 cores). `stats --no-stream` does its own
     # two-sample delta, one call for all containers. Keyed by the 12-char id stats prints.
     # The host CPU is sampled over the SAME window (reset counter -> stats -> read), because the
     # host-minus-containers attribution is only valid when both sides cover the same seconds —
-    # data_cpu's own sample runs ~10s later, after two `docker run` capability tests.
+    # data_cpu's own sample runs seconds later, after the two `docker run` capability tests.
     # `timeout 30` bounds a wedged docker daemon: the signal degrades instead of hanging the
     # whole (fatal) machine scrape.
     psutil.cpu_percent(interval=None)
-    result = run_cmd(f'timeout 30 {docker_path} stats --no-stream --format "{{{{.ID}}}}|{{{{.CPUPerc}}}}"')
+    result = run_cmd(f'timeout 30 {docker_path} stats --no-stream --format "{{{{.ID}}}}|{{{{.CPUPerc}}}}|{{{{.NetIO}}}}"')
     host_cpu_percent = psutil.cpu_percent(interval=None)
     # An unparsable row means a container whose CPU the window cannot account for — let the
     # ValueError escape so the caller voids the whole CPU signal for this cycle (fail-safe)
     # instead of silently booking that container's load to the provider.
     cpu_percent_by_short_id = {}
     for line in result.strip().splitlines():
-        short_id, _, raw_percent = line.partition('|')
+        short_id, _, rest = line.partition('|')
+        raw_percent = rest.partition('|')[0]
         cpu_percent_by_short_id[short_id.strip()] = float(raw_percent.strip().rstrip('%'))
-    return host_cpu_percent, cpu_percent_by_short_id
+    return host_cpu_percent, cpu_percent_by_short_id, parse_container_net_io(result)
+
+
+_DOCKER_SIZE_UNITS = {"B": 1, "kB": 10**3, "KB": 10**3, "MB": 10**6, "GB": 10**9, "TB": 10**12, "PB": 10**15}
+
+
+def docker_size_bytes(size_text: str) -> int:
+    size_text = size_text.strip()
+    number = size_text.rstrip("kKMGTPB")
+    return int(float(number) * _DOCKER_SIZE_UNITS[size_text[len(number):]])
+
+
+def parse_container_net_io(stats_output: str) -> dict[str, tuple[int, int]]:
+    # `docker stats` NetIO: "<received> / <sent>" since the container started, in decimal units
+    # ("1.23GB / 456MB", 3 significant digits). Keyed by the 12-char id. A row that does not parse
+    # is left out: the traffic shown to the provider is informational, it must not void the CPU signal.
+    net_io_by_short_id = {}
+    for line in stats_output.strip().splitlines():
+        fields = line.split('|')
+        if len(fields) < 3:
+            continue
+        received, _, sent = fields[2].partition('/')
+        try:
+            net_io_by_short_id[fields[0].strip()] = (docker_size_bytes(received), docker_size_bytes(sent))
+        except (KeyError, ValueError):
+            continue
+    return net_io_by_short_id
 
 
 def get_docker_info(content: bytes):
@@ -847,9 +1699,9 @@ def get_docker_info(content: bytes):
         # appears in ps without a stats row, which voids the CPU attribution for the cycle
         # (fail-safe) instead of silently counting that container's CPU as provider-side.
         try:
-            host_cpu_percent, cpu_percents = get_container_cpu_percents(docker_path)
+            host_cpu_percent, cpu_percents, net_io = get_container_cpu_percents(docker_path)
         except Exception:
-            host_cpu_percent, cpu_percents = None, {}
+            host_cpu_percent, cpu_percents, net_io = None, {}, {}
 
         result = run_cmd(f'{docker_path} ps --no-trunc --format "{{{{.ID}}}}"')
         container_ids = result.strip().split('\n')
@@ -864,6 +1716,9 @@ def get_docker_info(content: bytes):
             data["docker_host_cpu_percent"] = host_cpu_percent
 
         containers = []
+        # the executor is the container this scrape runs in, never another one on its image (the monitor,
+        # or a burner); with no such match none is reported, which excuses nothing
+        own_pid = str(os.getpid())
 
         for container_id in container_ids:
             # Get the image ID of the container
@@ -887,12 +1742,28 @@ def get_docker_info(content: bytes):
             if repo_digests:
                 digest = repo_digests[0].split('@')[1]
                 if repo_digests[0].split('@')[0] == 'daturaai/compute-subnet-executor':
-                    data["docker_container_id"] = container_id
+                    # `docker top` lists the container's processes by cgroup, in host pids under the required
+                    # `pid: host`; a hostname can name any container, and a daemonized sshd leaves the init's tree
+                    try:
+                        in_container = own_pid in run_cmd(f'{docker_path} top {container_id} -eo pid').split()[1:]
+                    except RuntimeError:
+                        in_container = False
+                    if in_container:
+                        data["docker_container_id"] = container_id
 
-            container_entry = {'each_container_id': container_id, 'each_digest': digest or '', "each_name": container_name}
+            # the image repository the container runs, which names a Lium filler's workload
+            repository = repo_digests[0].split('@')[0] if repo_digests else ''
+            container_entry = {
+                'each_container_id': container_id,
+                'each_digest': digest or '',
+                "each_name": container_name,
+                'each_repository': repository,
+            }
             cpu_percent = cpu_percents.get(container_id[:12])
             if cpu_percent is not None:
                 container_entry['each_cpu_percent'] = cpu_percent
+            if container_id[:12] in net_io:
+                container_entry['each_net_rx_bytes'], container_entry['each_net_tx_bytes'] = net_io[container_id[:12]]
             containers.append(container_entry)
 
         data["docker_containers"] = containers
@@ -968,10 +1839,19 @@ def get_gpu_processes(pids: set, containers: list[dict]):
                     container_name = container['each_name']
                     break
 
+            # what runs, read only inside our own filler containers: a renter's command line can hold secrets
+            cmdline = ""
+            if container_name and container_name.startswith("filler_"):
+                try:
+                    cmdline = run_cmd(f"tr '\\0' ' ' < /proc/{pid}/cmdline").strip()[:512]
+                except:
+                    pass
+
             processes.append({
                 "processes_pid": pid,
                 "processes_info": info,
-                "processes_container_name": container_name
+                "processes_container_name": container_name,
+                "processes_cmdline": cmdline
             })
         except:
             pass
@@ -979,7 +1859,41 @@ def get_gpu_processes(pids: set, containers: list[dict]):
     return processes
 
 
-def check_sysbox_gpu_compatibility() -> tuple[bool, str]:
+# literal: the validator's stale-container cleanup removes leftovers by this prefix
+CAPABILITY_CHECK_NAME_PREFIX = "lium_capability_check_"
+
+
+def run_capability_check(command):
+    # Named and removed after: `--rm` only fires once the container has run, so a run cut off by its
+    # timeout, or refused by the NVIDIA hook at start, used to leave a Created container behind.
+    name = f"{CAPABILITY_CHECK_NAME_PREFIX}{os.getpid()}_{os.urandom(3).hex()}"
+    try:
+        return subprocess.run(
+            command[:3] + ["--name", name] + command[3:],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30
+        )
+    finally:
+        run_storage_probe(["docker", "rm", "-f", name], VLOOPBACK_CLEANUP_TIMEOUT_SECONDS)
+
+
+RENTAL_P2P_MARKER = "LIUM_RENTAL_P2P"
+
+
+def rental_p2p_output(stdout):
+    """The `topo -p2p r` table printed inside the sysbox check container, or None when it printed none."""
+    if RENTAL_P2P_MARKER not in stdout:
+        return None
+    table = stdout.split(RENTAL_P2P_MARKER, 1)[1]
+    return table if table.strip() else None
+
+
+SYSBOX_CHECK_DETAIL_CAP = 500
+
+
+def check_sysbox_gpu_compatibility() -> tuple[bool, str, str | None]:
     """
     Checks if the system supports running Docker containers with the sysbox-runc runtime
     and NVIDIA GPU access (--gpus all).
@@ -990,27 +1904,24 @@ def check_sysbox_gpu_compatibility() -> tuple[bool, str]:
     test_command = COMMANDS["CHECK_SYSBOX_COMPATIBILITY"]
 
     try:
-        result = subprocess.run(
-            test_command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=30
-        )
+        result = run_capability_check(test_command)
 
         if result.returncode == 0:
-            return True, "Sysbox runtime supports GPU access."
+            return True, "Sysbox runtime supports GPU access.", rental_p2p_output(result.stdout)
         else:
-            return False, "Sysbox runtime does not support GPU access."
+            # docker's own error (unknown runtime, OCI hook failure, ...) so the validator log says why
+            detail = (result.stderr or "").strip()[-SYSBOX_CHECK_DETAIL_CAP:]
+            message = "Sysbox runtime does not support GPU access."
+            return False, f"{message} {detail}" if detail else message, None
 
     except subprocess.TimeoutExpired:
-        return False, "Test command timed out."
+        return False, "Test command timed out.", None
 
     except FileNotFoundError:
-        return False, "Docker is not installed or not found in PATH."
+        return False, "Docker is not installed or not found in PATH.", None
 
     except Exception as e:
-        return False, f"An unexpected error occurred: {e}"
+        return False, f"An unexpected error occurred: {e}", None
 
 
 # ticket-0331 (22 Sep 2026): the `--storage-opt` probe passed on a host where every rental volume failed to
@@ -1137,7 +2048,26 @@ def check_vloopback_volume_ability(runtime):
         remove_error = remove_storage_check(name)
     if verdict[0] == "pass" and remove_error:
         return "fail", "VLOOPBACK_VOLUME_REMOVE_FAILED", remove_error
+    if verdict[0] == "pass":
+        loop_device = docker_root_loop_without_dio(docker_root_dir)
+        if loop_device:
+            return "pass", "DOCKER_ROOT_LOOP_NO_DIO", f"data-root {docker_root_dir} is on {loop_device} with dio=0"
     return verdict
+
+
+def docker_root_loop_without_dio(docker_root_dir):
+    # the loop device under docker's data root when it runs buffered (no direct I/O), else "":
+    # heavy container writes then stall Docker itself
+    try:
+        with open(HOST_MOUNTS_PATH, errors="surrogateescape") as mounts_file:
+            mounts_text = mounts_file.read()
+    except OSError:
+        return ""
+    device = block_device_holding(mounts_text, docker_root_dir)
+    disk = whole_disk_of(device) if device else ""
+    if disk.startswith("loop") and read_sysfs_text(f"{SYS_CLASS_BLOCK_PATH}/{disk}/loop/dio") == "0":
+        return disk
+    return ""
 
 
 def vloopback_check_payload(storage_opt_supported, sysbox_supported):
@@ -1162,6 +2092,26 @@ def vloopback_check_payload(storage_opt_supported, sysbox_supported):
 
 SYSBOX_RUNC_CANDIDATES = ("sysbox-runc", "/usr/bin/sysbox-runc", "/usr/local/bin/sysbox-runc")
 SYSBOX_VERSION_PATTERN = re.compile(r"^\s*version:\s*([0-9A-Za-z.+~_-]{1,32})", re.MULTILINE)
+
+
+# A VM whose CPUID hides the brand string (a TDX guest, some clouds) makes lscpu print "Model name: 06/cf",
+# the raw family/model in hex. Intel family 6 ids from arch/x86/include/asm/intel-family.h; the raw id stays
+# in the name, so the validator's TDX host check still reads it.
+INTEL_FAMILY6_SERVER_CPUS = {
+    "8f": "Intel Xeon 4th Gen Scalable (Sapphire Rapids)",
+    "cf": "Intel Xeon 5th Gen Scalable (Emerald Rapids)",
+    "ad": "Intel Xeon 6 (Granite Rapids)",
+    "ae": "Intel Xeon 6 (Granite Rapids-D)",
+    "af": "Intel Xeon 6 (Sierra Forest)",
+}
+
+
+def cpu_model_name(lscpu_model: str) -> str:
+    raw = re.fullmatch(r"\s*0*([0-9a-fA-F]+)/([0-9a-fA-F]+)\s*", lscpu_model or "")
+    if not raw or int(raw.group(1), 16) != 6:
+        return lscpu_model
+    name = INTEL_FAMILY6_SERVER_CPUS.get(raw.group(2).lower())
+    return f"{name}, CPUID {lscpu_model.strip()}" if name else lscpu_model
 
 
 def get_sysbox_version() -> str | None:
@@ -1191,13 +2141,7 @@ def check_storage_limit_ability() -> tuple[bool, str]:
     test_command = COMMANDS["CHECK_STORAGE_LIMIT_ABILITY"]
 
     try:
-        result = subprocess.run(
-            test_command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=30
-        )
+        result = run_capability_check(test_command)
 
         if result.returncode == 0:
             return True, "Storage limit is supported."
@@ -1209,6 +2153,25 @@ def check_storage_limit_ability() -> tuple[bool, str]:
 
     except Exception as e:
         return False, f"An unexpected error occurred: {e}"
+
+
+def run_checks_concurrently(checks):
+    # Each capability test is a `docker run --gpus all` that takes seconds and shares nothing with
+    # the other, so they run side by side instead of one after the other; each keeps its own timeout.
+    results = [None] * len(checks)
+    threads = [
+        threading.Thread(target=store_check_result, args=(check, results, index))
+        for index, check in enumerate(checks)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return results
+
+
+def store_check_result(check, results, index):
+    results[index] = check()
 
 
 NVIDIA_PARAMS_PATH = "/proc/driver/nvidia/params"
@@ -1306,6 +2269,93 @@ def get_host_boot_id() -> str:
         return ""
 
 
+# The node is listed at the geo of the address the validator connects to; behind a reverse proxy
+# that is the proxy's. The backend geolocates the host's own egress address instead (Cloudflare's
+# trace echoes the caller's IP). "" when the fetch fails: the backend then keeps the connect address.
+# The trace runs where renter pods' traffic leaves: in a short-lived container on the network a
+# running pod is on (else the one pods are created on), from the executor's own image so nothing is
+# pulled. Never inside a pod itself. When that fails it runs in the host's network namespace (the
+# executor has pid: host and is privileged); never in the executor container's own route.
+# The name is resolved in the container first, since its resolv.conf may point at docker's
+# embedded DNS, which the host namespace cannot reach.
+EGRESS_TRACE_HOST = "www.cloudflare.com"
+EGRESS_TRACE_PATH = "/cdn-cgi/trace"
+EGRESS_TRACE_TIMEOUT_SECONDS = 5
+# container start on top of the trace itself
+EGRESS_PROBE_START_SECONDS = 20
+EGRESS_PROBE_NAME_PREFIX = "lium_egress_probe_"
+# the network pods are created on (services/rental_docker_sdk.py RENTAL_NETWORK_NAME)
+EGRESS_RENTAL_NETWORK = "lium-rentals"
+
+
+def get_egress_probe_network():
+    # a running pod's network, else the one pods are created on; raises on a pod sharing another
+    # container's namespace or none, so the trace falls back to the host
+    for container in docker_api_get("/containers/json"):
+        if any(name.startswith("/pod_") for name in container.get("Names") or []):
+            info = docker_api_get(f"/containers/{container['Id']}/json")
+            mode = info["HostConfig"]["NetworkMode"]
+            networks = (info.get("NetworkSettings") or {}).get("Networks") or {}
+            # a pod is bound to its own bridge by ID (DAH-6737): never probe on a tenant's bridge, the template instead
+            if any(name.startswith(f"{EGRESS_RENTAL_NETWORK}-") for name in networks):
+                return EGRESS_RENTAL_NETWORK
+            if mode in ("default", "bridge"):
+                # a legacy pod moved onto another network at start keeps mode "default"
+                mode = next(iter((info.get("NetworkSettings") or {}).get("Networks") or {}), "bridge")
+            elif not mode or mode == "none" or mode.startswith("container:"):
+                raise ValueError(f"pod network mode {mode!r}")
+            # a pod's own bridge is that tenant's alone (DAH-6737); the template has the same egress path
+            return EGRESS_RENTAL_NETWORK if mode.startswith(f"{EGRESS_RENTAL_NETWORK}-") else mode
+    return EGRESS_RENTAL_NETWORK
+
+
+def get_egress_ip() -> str:
+    try:
+        trace_addr = socket.getaddrinfo(
+            EGRESS_TRACE_HOST, 443, socket.AF_INET, socket.SOCK_STREAM
+        )[0][4][0]
+        env = {**os.environ}
+        env.pop("LD_LIBRARY_PATH", None)
+    except Exception:
+        return ""
+    curl = [
+        "curl", "-q", "--noproxy", "*", "-fsS", "--max-time", str(EGRESS_TRACE_TIMEOUT_SECONDS),
+        "--resolve", f"{EGRESS_TRACE_HOST}:443:{trace_addr}",
+        f"https://{EGRESS_TRACE_HOST}{EGRESS_TRACE_PATH}",
+    ]
+    commands = []
+    probe_name = f"{EGRESS_PROBE_NAME_PREFIX}{os.getpid()}_{os.urandom(3).hex()}"
+    try:
+        network = get_egress_probe_network()
+        image = docker_api_get(f"/containers/{socket.gethostname()}/json")["Image"]
+        commands.append(
+            ["docker", "run", "--rm", "--name", probe_name, "--network", network, "--entrypoint", "curl", image]
+            + curl[1:]
+        )
+    except Exception:
+        pass
+    commands.append(["nsenter", "-t", "1", "-n"] + curl)
+    for command in commands:
+        is_probe = command[0] == "docker"
+        try:
+            body = subprocess.run(
+                command, capture_output=True, text=True, check=True, env=env,
+                timeout=EGRESS_TRACE_TIMEOUT_SECONDS + (EGRESS_PROBE_START_SECONDS if is_probe else 5),
+            ).stdout[:4096]
+        except Exception:
+            if is_probe:
+                # --rm misses a container whose run was cut off by the timeout
+                try:
+                    subprocess.run(["docker", "rm", "-f", probe_name], capture_output=True, env=env, timeout=30)
+                except Exception:
+                    pass
+            continue
+        for line in body.splitlines():
+            if line.startswith("ip="):
+                return line[3:].strip()[:64]
+    return ""
+
+
 def read_sysfs_value(path: str) -> str:
     try:
         with open(path) as sysfs_file:
@@ -1331,6 +2381,7 @@ class InfinibandPort:
         sm_lid: str,
         pkey: str,
         gids: list[str],
+        driver: str,
     ) -> None:
         self.device = device
         self.port = port
@@ -1344,6 +2395,7 @@ class InfinibandPort:
         self.sm_lid = sm_lid
         self.pkey = pkey
         self.gids = gids
+        self.driver = driver
 
     def as_payload(self) -> dict[str, str | list[str]]:
         return {
@@ -1359,7 +2411,17 @@ class InfinibandPort:
             "ib_sm_lid": self.sm_lid,
             "ib_pkey": self.pkey,
             "ib_gids": self.gids,
+            "ib_driver": self.driver,
         }
+
+
+def read_driver_name(device_path: str) -> str:
+    # The kernel driver behind an RDMA device ("mlx5_core", "efa", ...). AWS EFA reports no
+    # Ethernet or InfiniBand link layer, so the driver is the one fact that names it. "" if unreadable.
+    try:
+        return os.path.basename(os.readlink(f"{device_path}/device/driver"))
+    except Exception:
+        return ""
 
 
 def read_infiniband_port(
@@ -1385,6 +2447,7 @@ def read_infiniband_port(
         read_sysfs_value(f"{port_path}/sm_lid"),
         read_sysfs_value(f"{port_path}/pkeys/0"),
         [gid for gid in gids if gid],
+        read_driver_name(device_path),
     )
 
 
@@ -1569,7 +2632,7 @@ def summarize_gpu_interconnect(topo_output, p2p_output, nvlink_output):
     }
 
 
-def get_gpu_interconnect():
+def get_gpu_interconnect(rental_p2p=None):
     """Run the three nvidia-smi topology tables and summarize them; never fails the scrape.
 
     `topo -m` is required - without it there is nothing to report and the reason travels in
@@ -1582,11 +2645,13 @@ def get_gpu_interconnect():
     except Exception as exc:
         return GpuInterconnectObservation(None, f"{NVIDIA_SMI_TOPO_MATRIX_CMD}: {exc!r}"[:400])
 
-    p2p_output = None
-    try:
-        p2p_output = run_cmd(NVIDIA_SMI_TOPO_P2P_READ_CMD)
-    except Exception as exc:
-        errors.append(f"{NVIDIA_SMI_TOPO_P2P_READ_CMD}: {exc!r}"[:200])
+    # a sysbox rental can read NS on pairs this scrape container reads OK: list what the rental sees
+    p2p_output = rental_p2p
+    if p2p_output is None:
+        try:
+            p2p_output = run_cmd(NVIDIA_SMI_TOPO_P2P_READ_CMD)
+        except Exception as exc:
+            errors.append(f"{NVIDIA_SMI_TOPO_P2P_READ_CMD}: {exc!r}"[:200])
 
     nvlink_output = None
     try:
@@ -1977,6 +3042,100 @@ def get_disk_health() -> DiskHealthObservation:
     return DiskHealthObservation(docker_root_dir, read_only_mounts, write_probe, write_probe_error)
 
 
+# Cards whose GPU has no memory of its own and uses the host RAM (DGX Spark): NVML answers Not Supported
+# for their memory, and for their power cap.
+UNIFIED_MEMORY_GPU_NAMES = ("NVIDIA GB10",)
+
+
+def read_gpu_memory_mb(handle, name):
+    """(total, used) MB of one card. On a unified-memory card the total is the host RAM's and its own
+    use cannot be told apart from the host's, so it is None."""
+    try:
+        memory_info = nvmlDeviceGetMemoryInfo(handle)
+    except NVMLError as exc:
+        if name not in UNIFIED_MEMORY_GPU_NAMES or exc.value != NVML_ERROR_NOT_SUPPORTED:
+            raise
+        return psutil.virtual_memory().total // (1024 ** 2), None
+    return memory_info.c_nvmlMemory_t_total / (1024 ** 2), memory_info.c_nvmlMemory_t_used / (1024 ** 2)
+
+
+def read_gpu_details(device_count, gpu_process_ids):
+    """The detail rows of every card NVML can read, and the first per-card error (repr) or None."""
+    gpu_details = []
+    first_error = None
+    for i in range(device_count):
+        try:
+            handle = nvmlDeviceGetHandleByIndex(i)
+            cuda_compute_capability = nvmlDeviceGetCudaComputeCapability(handle)
+            major = cuda_compute_capability[0]
+            minor = cuda_compute_capability[1]
+
+            # Get GPU utilization rates
+            utilization = nvmlDeviceGetUtilizationRates(handle)
+            name = nvmlDeviceGetName(handle)
+            memory_total_mb, memory_used_mb = read_gpu_memory_mb(handle, name)
+
+            gpu_details.append(
+                {
+                    "gpu.name": name,
+                    "gpu.uuid": nvmlDeviceGetUUID(handle),
+                    "gpu.capacity": memory_total_mb,  # in MB
+                    # Not interchangeable with gpu.memory_utilization below: that one is NVML's
+                    # memory-BUS duty cycle, which drops to 0 on a loaded-but-idle GPU.
+                    # Reads a few hundred MB above `nvidia-smi memory.used` because NVML v1 counts the
+                    # driver-reserved block (measured: 386 MB on an A4000, 728 MB on a B200).
+                    "gpu.memory_used_mb": memory_used_mb,  # in MB
+                    "gpu.cuda": f"{major}.{minor}",
+                    "gpu.power_limit": (
+                        safeNvmlValue(lambda: nvmlDeviceGetPowerManagementLimit(handle) / 1000)
+                        if name in UNIFIED_MEMORY_GPU_NAMES
+                        else nvmlDeviceGetPowerManagementLimit(handle) / 1000
+                    ),
+                    "gpu.power_default_limit": safeNvmlValue(
+                        lambda: nvmlDeviceGetPowerManagementDefaultLimit(handle) / 1000
+                    ),
+                    # The lowest cap the host accepts (`nvidia-smi -q -d POWER` "Min Power Limit"). A
+                    # BIOS/driver clamp near the default (measured 409/450 W on 4090s, 518/575 W on
+                    # 5090s) makes `-pl <watts>` settle here instead of at the requested cap, so a
+                    # power-cap guard that only knows the stock default reads a false refusal.
+                    "gpu.power_min_limit": safeNvmlValue(
+                        lambda: nvmlDeviceGetPowerManagementLimitConstraints(handle)[0] / 1000
+                    ),
+                    "gpu.power_max_limit": safeNvmlValue(
+                        lambda: nvmlDeviceGetPowerManagementLimitConstraints(handle)[1] / 1000
+                    ),
+                    "gpu.graphics_speed": nvmlDeviceGetClockInfo(handle, NVML_CLOCK_GRAPHICS),
+                    # DGX Spark (GB10) reports its memory clock as N/A: None instead of dropping the card's row
+                    "gpu.memory_speed": (
+                        safeNvmlValue(lambda: nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM))
+                        if name in UNIFIED_MEMORY_GPU_NAMES
+                        else nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM)
+                    ),
+                    "gpu.pcie": nvmlDeviceGetCurrPcieLinkWidth(handle),
+                    "gpu.speed_pcie": nvmlDeviceGetPcieSpeed(handle),
+                    "gpu.utilization": utilization.c_nvmlUtilization_t_gpu,
+                    "gpu.memory_utilization": utilization.c_nvmlUtilization_t_memory,
+                    # Thermal-throttle readings (GpuThermalThrottleCheck): a card whose cooling failed keeps
+                    # its utilisation high while the clock collapses. None on a driver that lacks the call.
+                    "gpu.temperature": safeNvmlValue(lambda: nvmlDeviceGetTemperature(handle, NVML_TEMPERATURE_GPU)),
+                    "gpu.max_graphics_speed": safeNvmlValue(
+                        lambda: nvmlDeviceGetMaxClockInfo(handle, NVML_CLOCK_GRAPHICS)
+                    ),
+                    "gpu.clocks_event_reasons": safeNvmlValue(lambda: nvmlDeviceGetClocksEventReasons(handle)),
+                }
+            )
+
+            processes = nvmlDeviceGetComputeRunningProcesses_v2(handle)
+
+            # Collect process IDs
+            for proc in processes:
+                gpu_process_ids.add(proc.c_nvmlProcessInfo_v2_t_pid)
+        except Exception as exc:
+            # one hung card (e.g. NVML 999) must not hide the cards after it: skip it, read the rest
+            first_error = first_error or repr(exc)
+    return gpu_details, first_error
+
+
 def get_machine_specs():
     """Get Specs of miner machine."""
     data = {}
@@ -2007,62 +3166,11 @@ def get_machine_specs():
             "gpu_details": []
         }
 
-        for i in range(device_count):
-            handle = nvmlDeviceGetHandleByIndex(i)
-            cuda_compute_capability = nvmlDeviceGetCudaComputeCapability(handle)
-            major = cuda_compute_capability[0]
-            minor = cuda_compute_capability[1]
-
-            # Get GPU utilization rates
-            utilization = nvmlDeviceGetUtilizationRates(handle)
-            memory_info = nvmlDeviceGetMemoryInfo(handle)
-
-            data["data_gpu"]["gpu_details"].append(
-                {
-                    "gpu.name": nvmlDeviceGetName(handle),
-                    "gpu.uuid": nvmlDeviceGetUUID(handle),
-                    "gpu.capacity": memory_info.c_nvmlMemory_t_total / (1024 ** 2),  # in MB
-                    # Not interchangeable with gpu.memory_utilization below: that one is NVML's
-                    # memory-BUS duty cycle, which drops to 0 on a loaded-but-idle GPU.
-                    # Reads a few hundred MB above `nvidia-smi memory.used` because NVML v1 counts the
-                    # driver-reserved block (measured: 386 MB on an A4000, 728 MB on a B200).
-                    "gpu.memory_used_mb": memory_info.c_nvmlMemory_t_used / (1024 ** 2),  # in MB
-                    "gpu.cuda": f"{major}.{minor}",
-                    "gpu.power_limit": nvmlDeviceGetPowerManagementLimit(handle) / 1000,
-                    "gpu.power_default_limit": safeNvmlValue(
-                        lambda: nvmlDeviceGetPowerManagementDefaultLimit(handle) / 1000
-                    ),
-                    # The lowest cap the host accepts (`nvidia-smi -q -d POWER` "Min Power Limit"). A
-                    # BIOS/driver clamp near the default (measured 409/450 W on 4090s, 518/575 W on
-                    # 5090s) makes `-pl <watts>` settle here instead of at the requested cap, so a
-                    # power-cap guard that only knows the stock default reads a false refusal.
-                    "gpu.power_min_limit": safeNvmlValue(
-                        lambda: nvmlDeviceGetPowerManagementLimitConstraints(handle)[0] / 1000
-                    ),
-                    "gpu.power_max_limit": safeNvmlValue(
-                        lambda: nvmlDeviceGetPowerManagementLimitConstraints(handle)[1] / 1000
-                    ),
-                    "gpu.graphics_speed": nvmlDeviceGetClockInfo(handle, NVML_CLOCK_GRAPHICS),
-                    "gpu.memory_speed": nvmlDeviceGetClockInfo(handle, NVML_CLOCK_MEM),
-                    "gpu.pcie": nvmlDeviceGetCurrPcieLinkWidth(handle),
-                    "gpu.speed_pcie": nvmlDeviceGetPcieSpeed(handle),
-                    "gpu.utilization": utilization.c_nvmlUtilization_t_gpu,
-                    "gpu.memory_utilization": utilization.c_nvmlUtilization_t_memory,
-                    # Thermal-throttle readings (GpuThermalThrottleCheck): a card whose cooling failed keeps
-                    # its utilisation high while the clock collapses. None on a driver that lacks the call.
-                    "gpu.temperature": safeNvmlValue(lambda: nvmlDeviceGetTemperature(handle, NVML_TEMPERATURE_GPU)),
-                    "gpu.max_graphics_speed": safeNvmlValue(
-                        lambda: nvmlDeviceGetMaxClockInfo(handle, NVML_CLOCK_GRAPHICS)
-                    ),
-                    "gpu.clocks_event_reasons": safeNvmlValue(lambda: nvmlDeviceGetClocksEventReasons(handle)),
-                }
-            )
-
-            processes = nvmlDeviceGetComputeRunningProcesses_v2(handle)
-
-            # Collect process IDs
-            for proc in processes:
-                gpu_process_ids.add(proc.c_nvmlProcessInfo_v2_t_pid)
+        gpu_details, gpu_error = read_gpu_details(device_count, gpu_process_ids)
+        data["data_gpu"]["gpu_details"] = gpu_details
+        if gpu_error:
+            # same field and repr as a whole-scrape NVML failure, so the checks read the NVML code alike
+            data["gpu_scrape_error"] = gpu_error
 
         nvmlShutdown()
     except Exception as exc:
@@ -2089,13 +3197,16 @@ def get_machine_specs():
 
     data["data_cpu"] = {"cpu_count": 0, "cpu_model": "", "cpu_clocks": []}
     
-    is_supported, log_text = check_sysbox_gpu_compatibility()
+    sysbox_check, storage_limit_check = run_checks_concurrently(
+        [check_sysbox_gpu_compatibility, check_storage_limit_ability]
+    )
+    is_supported, log_text, rental_p2p = sysbox_check
     data["data_sysbox_runtime"] = is_supported
     if not is_supported:
         data["data_sysbox_runtime_scrape_error"] = log_text
     data["data_sysbox_version"] = get_sysbox_version()
         
-    is_supported, log_text = check_storage_limit_ability()
+    is_supported, log_text = storage_limit_check
     data["data_storage_limit_supported"] = is_supported
     if not is_supported:
         data["data_storage_limit_scrape_error"] = log_text
@@ -2106,6 +3217,7 @@ def get_machine_specs():
     if ncu_profiling.scrape_error:
         data["data_ncu_profiling_scrape_error"] = ncu_profiling.scrape_error
     data["data_boot_id"] = get_host_boot_id()
+    data["data_egress_ip"] = get_egress_ip()
 
     power_cap_probe = probe_gpu_power_cap_ability()
     data["data_container_cap_eff"] = power_cap_probe.cap_eff
@@ -2118,14 +3230,14 @@ def get_machine_specs():
     if infiniband.scrape_error:
         data["data_infiniband_scrape_error"] = infiniband.scrape_error
 
-    interconnect = get_gpu_interconnect()
+    interconnect = get_gpu_interconnect(rental_p2p)
     data["data_interconnect"] = interconnect.payload
     if interconnect.scrape_error:
         data["data_interconnect_scrape_error"] = interconnect.scrape_error
 
     try:
         lscpu_output = run_cmd("lscpu")
-        data["data_cpu"]["cpu_model"] = re.search(r"Model name:\s*(.*)$", lscpu_output, re.M).group(1)
+        data["data_cpu"]["cpu_model"] = cpu_model_name(re.search(r"Model name:\s*(.*)$", lscpu_output, re.M).group(1))
         data["data_cpu"]["cpu_count"] = int(re.search(r"CPU\(s\):\s*(.*)", lscpu_output).group(1))
         data["data_cpu"]["cpu_utilization"] = psutil.cpu_percent(interval=1)
     except Exception as exc:
@@ -2158,6 +3270,12 @@ def get_machine_specs():
         # print(f"Error reading /proc/meminfo; Exc: {exc}", file=sys.stderr)
         data["ram_scrape_error"] = repr(exc)
 
+    # DAH-6379: unreadable fields are None with a reason inside; a whole-block failure is reported, never raised
+    try:
+        data["data_host_memory"] = get_host_memory()
+    except Exception as exc:
+        data["data_host_memory_scrape_error"] = repr(exc)
+
     data["data_hard_disk"] = {}
     try:
         disk_usage = get_host_disk_usage()
@@ -2173,6 +3291,11 @@ def get_machine_specs():
 
     try:
         data["data_hard_disk"].update(get_docker_disk_usage())
+        df_error = data["data_hard_disk"].pop("docker_df_error", None)
+        if df_error:
+            # the per-pod sizes above stand; only the /system/df aggregates are missing
+            data["hard_disk_docker_scrape_error"] = df_error
+        release_filler_cache(data["data_hard_disk"])
     except Exception as exc:
         # kept apart from hard_disk_scrape_error: the docker socket is the fragile half, and a
         # node that loses only the breakdown must keep reporting total/used/free.
@@ -2189,6 +3312,30 @@ def get_machine_specs():
     except Exception as exc:
         data["data_disk_health_scrape_error"] = repr(exc)
 
+    # DAH: the executor's PID namespace mode, read from its own container (hostname = container id).
+    # "host" is required: backups read /proc/<rental pid> of the host. Missing key = unknown, never fails.
+    try:
+        data["data_executor_pid_mode"] = get_executor_pid_mode()
+    except Exception as exc:
+        data["data_executor_pid_mode_scrape_error"] = repr(exc)
+
+    # DAH: hosts set up before 16 Nov lack the needrestart guard; missing key = unknown, never fails
+    try:
+        (
+            data["data_needrestart_guard"],
+            data["data_needrestart_guard_unguarded"],
+            data["data_needrestart_guard_reason"],
+        ) = get_needrestart_guard()
+    except Exception as exc:
+        data["data_needrestart_guard_scrape_error"] = repr(exc)
+
+    # DAH-6804: Sysbox hosts only; missing key = not a Sysbox host or unknown, never fails
+    if data.get("data_sysbox_version"):
+        try:
+            data["data_sysbox_layer_reset_version"] = get_sysbox_layer_reset_version()
+        except Exception as exc:
+            data["data_sysbox_layer_reset_scrape_error"] = repr(exc)
+
     data["data_os"] = ""
     try:
         data["data_os"] = run_cmd('lsb_release -d | grep -Po "Description:\\s*\\K.*"').strip()
@@ -2204,6 +3351,10 @@ def get_machine_specs():
         data["kernel_scrape_error"] = repr(exc)
 
     
+    # aarch64 (GB300 Grace) ships a different libnvidia-ml; the validator picks its digest list by this
+    # os.uname(), not platform.machine(): the obfuscator renames the bare name `platform` (never its import)
+    data["data_machine_arch"] = os.uname().machine
+
     data["data_network"] = {}
 
     data["data_md5_checksums"] = {

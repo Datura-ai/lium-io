@@ -1,6 +1,5 @@
 """A settings validation error at startup names the failing field and never repeats the input value."""
 
-import logging
 
 import pytest
 from pydantic import ValidationError
@@ -26,43 +25,25 @@ def test_type_error_names_the_field_and_omits_the_value(monkeypatch: pytest.Monk
     assert "input_value" not in text
 
 
-def test_custom_validator_error_names_the_field_and_omits_the_value(monkeypatch: pytest.MonkeyPatch):
-    text = _startup_error(
-        monkeypatch,
-        ENABLE_VOLUME_ENCRYPTION="true",
-        VOLUME_MASTER_SECRET=f"x{MARKER}",
-    )
-
-    assert "VOLUME_MASTER_SECRET" in text
-    assert MARKER not in text
-    assert "input_value" not in text
-
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "daturaai/compute-subnet-executor",  # no tag: no digest to read, the check would skip every cycle
+        "daturaai/compute-subnet-executor:",
+        "daturaai/compute-subnet-executor@sha256:" + "0" * 64,
+        "registry.example.com:5000/daturaai/compute-subnet-executor:latest",
+    ],
+)
+def test_an_executor_image_ref_without_a_readable_tag_fails_startup(monkeypatch: pytest.MonkeyPatch, ref: str):
+    assert "EXECUTOR_IMAGE_REF" in _startup_error(monkeypatch, EXECUTOR_IMAGE_REF=ref)
 
 
 @pytest.mark.parametrize(
-    ("secret", "warned"),
-    [
-        ("x" * 32, True),
-        ("password" * 4, True),
-        ("abc" * 11, True),
-        ("4b1d9e07c2a85f36e0d7b9a41c6f2e8d", False),
-        # weak, yet not provably so: a phrase or a 16-byte unit draws no warning
-        ("test-master-secret-32-chars-long!!", False),
-        ("0123456789abcdef" * 2, False),
-        # 8 characters of 3 UTF-8 bytes each: a 24-byte unit, not a short one
-        ("\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b" * 4, False),
-    ],
+    "ref", ["daturaai/compute-subnet-executor:latest", "daturaai/compute-subnet-executor-dev:dev", "executor:v1.2"]
 )
-def test_a_volume_secret_that_repeats_a_unit_of_at_most_8_bytes_starts_with_a_warning_that_omits_it(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, secret: str, warned: bool
-):
-    monkeypatch.setenv("ENABLE_VOLUME_ENCRYPTION", "true")
-    monkeypatch.setenv("VOLUME_MASTER_SECRET", secret)
+def test_a_tagged_docker_hub_executor_image_ref_is_accepted(monkeypatch: pytest.MonkeyPatch, ref: str):
+    monkeypatch.setenv("EXECUTOR_IMAGE_REF", ref)
 
-    with caplog.at_level(logging.WARNING, logger="core.config"):
-        settings = Settings(_env_file=None)
+    assert Settings(_env_file=None).EXECUTOR_IMAGE_REF == ref
 
-    warnings = [record.getMessage() for record in caplog.records if "VOLUME_MASTER_SECRET" in record.getMessage()]
-    assert settings.VOLUME_MASTER_SECRET == secret
-    assert len(warnings) == (1 if warned else 0)
-    assert all(secret not in warning for warning in warnings)
+

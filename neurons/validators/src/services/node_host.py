@@ -1,7 +1,14 @@
-"""A node registered by hostname (dynamic DNS) is resolved before the validator dials it.
+"""The validator's dial helpers: every outbound connection is opened here, by one of two kinds.
 
-The hostname stays the node's address everywhere (its identity does not change when the IP behind
-it does); this check only refuses a name that points anywhere but the public internet.
+- ``trusted_session``: an address from the validator's own settings (the backend, the portal, a registry).
+- the node helpers (``node_session``, ``node_ssh_connect``, ``open_public_connection``, ``public_host_connector``): an
+  address a miner or node supplies. It must be public (datura's ``is_public_ip``), a name is resolved once and the
+  checked address is the one dialled, and a redirect is never followed.
+
+ruff (TID251, root pyproject.toml) refuses the raw constructors anywhere else, so a new call site picks one.
+
+A node registered by hostname (dynamic DNS) keeps the hostname as its address everywhere (its identity does not
+change when the IP behind it does); the check only refuses a name that points anywhere but the public internet.
 """
 
 import asyncio
@@ -10,12 +17,15 @@ import contextvars
 import functools
 import ipaddress
 import logging
+import os
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import aiohttp
+import asyncssh
 from aiohttp.abc import AbstractResolver, ResolveResult
+from datura.public_address import carried_ipv4, is_public_ip as _is_public_ip
 
 from core.utils import _m, get_extra_info
 
@@ -38,20 +48,46 @@ def is_ip_literal(host: str) -> bool:
     return True
 
 
+def host_key_body(openssh: str | None) -> str:
+    """`<type> <base64>` of an OpenSSH public key line, without its comment."""
+    return " ".join((openssh or "").split()[:2])
+
+
+def registered_host_keys(executor) -> set[str]:
+    """Host keys the portal recorded for a hostname node (one per line); empty for an IP or an unrecorded name."""
+    if is_ip_literal(executor.address):
+        return set()
+    return {host_key_body(line) for line in (executor.expected_ssh_host_key or "").splitlines()} - {""}
+
+
+def reports_registered_host_key(executor) -> bool:
+    """A hostname can be repointed at another machine: every key it reports must be one the portal recorded
+    (known_hosts is built from all reported lines, so one unregistered line is enough to trust another machine)."""
+    registered = registered_host_keys(executor)
+    reported = {host_key_body(line) for line in (executor.ssh_host_key or "").splitlines()} - {""}
+    return not registered or (bool(reported) and reported <= registered)
+
+
 class _CheckedAddresses(list):
     """``resolve_public_host``'s results for a name; keeps the name so the dial can log both."""
 
     host: str = ""
 
 
-def _refused(host: str, port: int, reason: str, addresses: list[str] | None = None) -> NodeHostError:
+class NonPublicAddressError(NodeHostError):
+    """The address, or one the name resolves to, is not public. Unlike a failed lookup, retrying does not change it."""
+
+
+def _refused(
+    host: str, port: int, reason: str, addresses: list[str] | None = None, error: type[NodeHostError] = NodeHostError
+) -> NodeHostError:
     logger.warning(
         _m(
             f"Refused hostname node {host}:{port}: {reason}",
             extra=get_extra_info({"host": host, "port": port, "addresses": addresses or [], "reason": reason}),
         )
     )
-    return NodeHostError(f"{host} {reason}")
+    return error(f"{host} {reason}")
 
 
 def _log_dialed(infos: list, sockaddr: tuple) -> None:
@@ -172,6 +208,29 @@ class _QuotaSlotExecutor:
         return future
 
 
+ALLOWED_PRIVATE_NETWORKS = tuple(  # comma-separated CIDRs
+    ipaddress.ip_network(n.strip()) for n in os.environ.get("NODE_ADDRESS_ALLOWED_NETWORKS", "").split(",") if n.strip()
+)
+
+
+def is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """datura's public-address rule, plus the private network a dev stack names (DAH-7120; unset in production)."""
+    ip = carried_ipv4(ip) or ip  # a mapped or NAT64 form of an allowed IPv4 is allowed too, as on main
+    if any(ip in network for network in ALLOWED_PRIVATE_NETWORKS) and ip.is_private and not (
+        ip.is_loopback or ip.is_link_local or ip.is_unspecified
+    ):
+        return True
+    return _is_public_ip(ip)
+
+
+def _check_literal(host: str, port: int) -> None:
+    """A node registered by IP address is dialled as given, so the address itself must be public: the miner reports it,
+    and 127.0.0.1 or the metadata address would have the validator connect to its own host."""
+    address = host.strip("[]").split("%", 1)[0]
+    if not is_public_ip(ipaddress.ip_address(address)):
+        raise _refused(host, port, "is not a public address", [address], NonPublicAddressError)
+
+
 async def resolve_public_host(host: str, port: int = 22, executor=None) -> list:
     """The getaddrinfo results to dial for ``host``: [] for an IP literal (dial it as is), else every
     address the name resolves to, all of them global; NodeHostError otherwise.
@@ -180,6 +239,7 @@ async def resolve_public_host(host: str, port: int = 22, executor=None) -> list:
     (``loop.getaddrinfo``); a caller whose lookups a miner's DNS can stall passes its own pool, so
     they cannot fill the one every other connection of the validator resolves in."""
     if is_ip_literal(host):
+        _check_literal(host, port)
         return []
     loop = asyncio.get_running_loop()
     try:
@@ -194,9 +254,10 @@ async def resolve_public_host(host: str, port: int = 22, executor=None) -> list:
     addresses = {ipaddress.ip_address(info[4][0]) for info in infos}
     if not addresses:
         raise _refused(host, port, "resolves to no address")
-    blocked = sorted(str(a) for a in addresses if not a.is_global)
+    blocked = sorted(str(a) for a in addresses if not is_public_ip(a))
     if blocked:
-        raise _refused(host, port, f"resolves to a non-public address: {', '.join(blocked)}", blocked)
+        reason = f"resolves to a non-public address: {', '.join(blocked)}"
+        raise _refused(host, port, reason, blocked, NonPublicAddressError)
     checked = _CheckedAddresses(infos)
     checked.host = host
     return checked
@@ -207,6 +268,7 @@ async def resolve_node_host(host: str, port: int) -> list:
     not answered within NODE_DNS_TIMEOUT_SECONDS. A caller's own, shorter deadline still applies.
     Concurrent lookups of one name by one miner share a single lookup, whatever port each dials."""
     if is_ip_literal(host):
+        _check_literal(host, port)
         return []
     loop = asyncio.get_running_loop()
     key = dns_quota_key(host)
@@ -255,7 +317,7 @@ async def _resolve_in_quota(host: str, port: int, key: str) -> list:
 async def public_host_sock(host: str, port: int = 22, connect_timeout: float | None = None) -> dict:
     """Return the extra ``asyncssh.connect`` kwargs that make it dial only a validated address.
 
-    An IP literal needs nothing ({}: unchanged behaviour). A name is resolved once and refused
+    A public IP literal needs nothing ({}); a non-public one is refused (NodeHostError). A name is resolved once and refused
     (NodeHostError) unless every address is global; a TCP socket is then opened to one of those
     addresses and returned as ``{"sock": ...}``. asyncssh runs over that socket instead of
     resolving the name again (which a rebinding DNS server could answer with a private address),
@@ -357,6 +419,67 @@ class PublicHostResolver(AbstractResolver):
         pass
 
 
+class PublicHostConnector(aiohttp.TCPConnector):
+    """aiohttp dials an IP literal as given, without asking the resolver, so the public-address rule for a literal is
+    applied here: for the first request and for any address a response redirects to."""
+
+    async def _resolve_host(self, host: str, port: int, traces=None) -> list[ResolveResult]:
+        if is_ip_literal(host):
+            _check_literal(host, port)
+        return await super()._resolve_host(host, port, traces)
+
+
 def public_host_connector(**kwargs) -> aiohttp.TCPConnector:
-    """A TCPConnector for HTTP requests to a node's address (a hostname is pinned, see above)."""
-    return aiohttp.TCPConnector(resolver=PublicHostResolver(), **kwargs)
+    """A TCPConnector for HTTP requests to a node's address (a hostname is pinned, a literal checked, see above)."""
+    return PublicHostConnector(resolver=PublicHostResolver(), **kwargs)
+
+
+def trusted_session(connector_kwargs: dict | None = None, **kwargs) -> aiohttp.ClientSession:
+    """An aiohttp session for an address from the validator's own settings. Never for an address a miner or node
+    supplies: use ``node_session``."""
+    if connector_kwargs is not None:
+        kwargs["connector"] = aiohttp.TCPConnector(**connector_kwargs)
+    return aiohttp.ClientSession(**kwargs)
+
+
+async def _refuse_redirect(_session, _context, params: aiohttp.TraceRequestRedirectParams) -> None:
+    raise aiohttp.ClientConnectionError(f"{params.url} answered with a redirect, which is not followed")
+
+
+def node_session(connector_kwargs: dict | None = None, **kwargs) -> aiohttp.ClientSession:
+    """An aiohttp session for requests to an address a miner or node supplies: a name is pinned and a literal checked
+    (``public_host_connector``), and a redirect ends the request instead of being followed."""
+    trace = aiohttp.TraceConfig()
+    trace.on_request_redirect.append(_refuse_redirect)
+    return aiohttp.ClientSession(
+        connector=public_host_connector(**(connector_kwargs or {})),
+        trace_configs=[*kwargs.pop("trace_configs", []), trace],
+        **kwargs,
+    )
+
+
+class node_ssh_connect:
+    """``asyncssh.connect`` to a node's address, dialled only at an address checked to be public (``public_host_sock``;
+    known_hosts is still matched against ``host``). Used like ``asyncssh.connect``: awaited for a connection, or as
+    ``async with node_ssh_connect(...) as conn``."""
+
+    def __init__(self, host: str, port: int = 22, **kwargs) -> None:
+        self._host, self._port, self._kwargs = host, port, kwargs
+        self._connect = None
+
+    async def _open(self):
+        pinned = await public_host_sock(self._host, self._port, self._kwargs.get("connect_timeout"))
+        return asyncssh.connect(host=self._host, port=self._port, **pinned, **self._kwargs)
+
+    def __await__(self):
+        async def connected() -> asyncssh.SSHClientConnection:
+            return await (await self._open())
+
+        return connected().__await__()
+
+    async def __aenter__(self) -> asyncssh.SSHClientConnection:
+        self._connect = await self._open()
+        return await self._connect.__aenter__()
+
+    async def __aexit__(self, *exc_info):
+        return await self._connect.__aexit__(*exc_info)

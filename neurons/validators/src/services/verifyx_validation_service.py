@@ -1,3 +1,4 @@
+import asyncio
 import ctypes
 import json
 import math
@@ -6,13 +7,30 @@ import os
 import logging
 import re
 import shlex
+import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, NamedTuple, Optional, Tuple, List
 
+import asyncssh
+
 from core.config import FeatureFlag, settings
+from services import executor_payload
+from services.verifyx_network_probe import (
+    is_cloudflare_probe_failure as _is_cloudflare_probe_failure,
+    is_positive_number as _is_positive_number,
+)
 from core.utils import _m, get_extra_info
-from core.checksums import sha256_from_executor, sha256_from_path
+from core.checksums import (
+    ARM_VERIFIER_NOT_AVAILABLE,
+    ARM_VERIFIER_NOT_AVAILABLE_ERROR,
+    EXECUTOR_ARCH_UNKNOWN,
+    EXECUTOR_ARCH_UNKNOWN_ERROR,
+    aarch64_lib_path,
+    executor_arch,
+    sha256_from_executor,
+    sha256_from_path,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -30,16 +48,11 @@ STDERR_TAIL_BYTES = 2048
 # minutes, so this is generous — it only cuts true hangs (same silent-hang class as the
 # matrix check, DAH-2365) instead of blocking until the outer JOB_TIME_OUT cancellation.
 VERIFYX_COMMAND_TIMEOUT_SECONDS = 600
+# AsyncSSH applies run(timeout=) only once the channel is open, so the cleanup is bounded from outside too
+VERIFYX_KILL_TIMEOUT_SECONDS = 10
 
 # LIB_PATH is the Cloudflare capacity build (celium-gpu-verifier#25).
 LIB_PATH = "/usr/lib/libverifyx.so"
-# Transport / Cloudflare-side faults only. The word "cloudflare" in an error is not enough:
-# a host that failed the probe for its own reason can mention that URL.
-_CLOUDFLARE_PROBE_FAIL_RX = re.compile(
-    r"429|timeout|timed out|outage|connection refused|rate.?limit"
-    r"|\bDownload request failed for https://speed\.cloudflare\.com/\S*: error sending request\b",
-    re.I,
-)
 # Cloudflare's own 429 on either direction, in the verifier's words (celium-gpu-verifier network.rs
 # validate_speedtest_response). A download 429 means the verifier skipped the upload; an upload 429
 # came after a measured download. The reqwest transport error is left out on purpose: it prints no
@@ -56,6 +69,10 @@ class VerifyXFailureClass(str, Enum):
     EMPTY_RESPONSE = "EMPTY_RESPONSE"
     CIPHER_REJECTED = "CIPHER_REJECTED"
     UNKNOWN = "UNKNOWN"
+
+
+# printed to stderr by the bounded run's wrapper once its deadline has passed on the host
+VERIFYX_DEADLINE_MARKER = "lium-verifyx-deadline-reached"
 
 
 class SSHCapture(NamedTuple):
@@ -228,6 +245,24 @@ class NetworkGateTally:
 NETWORK_GATE_TALLY = NetworkGateTally()
 
 
+# DAH-5933: `timeout -k 10 SECONDS CMD...` for a host without it: the watchdog leads its own process group, which
+# kill_remote_verifyx kills by the recorded PID; at the deadline TERM to the group, then KILL after 10 s.
+_PYTHON_WATCHDOG = (
+    "import os,signal,subprocess,sys\n"
+    "os.setpgid(0,0)\n"
+    "p=subprocess.Popen(sys.argv[2:])\n"
+    "try:\n sys.exit(p.wait(float(sys.argv[1])))\n"
+    "except subprocess.TimeoutExpired:\n pass\n"
+    "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+    # the marker is best effort: a closed SSH reader (EPIPE) must never stop the kill below
+    f"try:\n os.write(2,{(VERIFYX_DEADLINE_MARKER + chr(10)).encode()!r})\nexcept OSError:\n pass\n"
+    "os.killpg(0,signal.SIGTERM)\n"
+    "try:\n p.wait(10)\n"
+    "except subprocess.TimeoutExpired:\n os.killpg(0,signal.SIGKILL)\n"
+    "sys.exit(124)\n"
+)
+
+
 class VerifyXValidationService:
     def __init__(self):
         self.lib_name = LIB_PATH
@@ -283,7 +318,13 @@ class VerifyXValidationService:
             "storage_min_available_gb": settings.verifyx.STORAGE_MIN_AVAILABLE_GB,
             "storage_throughput_test_gb": settings.verifyx.STORAGE_THROUGHPUT_TEST_GB,
             "network_timeout_seconds": settings.verifyx.NETWORK_TIMEOUT_SECONDS,
-            "enable_xet_challenge": settings.verifyx.ENABLE_XET_CHALLENGE,
+            # every run, not only the first pass: without the floor each speed-test direction waits the whole
+            # timeout and one slow leg stretches the test far past it (package tries keep the full timeout)
+            "network_floor_mbps": min(
+                settings.verifyx.NETWORK_MIN_DOWNLOAD_SPEED_MBPS, settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS
+            ),
+            "network_min_timeout_seconds": settings.VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS,
+            "enable_xet_challenge": True,
         }
         if challenge_config_overrides:
             challenge_config.update(challenge_config_overrides)
@@ -306,16 +347,29 @@ class VerifyXValidationService:
             cipher_text=cipher_text,
             challenge_input=challenge_input,
             log_extra=log_extra,
-            expected_lib_sha256=self.lib_sha256(lib_name),
+            expected_lib_sha256=self.lib_sha256(self._executor_lib_path(lib_name, machine_spec)),
         )
+
+    @staticmethod
+    def _executor_lib_path(lib_name: str, machine_spec: dict) -> str:
+        """The library the executor holds: the aarch64 build on an ARM host (when this validator has it),
+        so `/verify` and the SSH checksum gate accept the same file for one architecture."""
+        if machine_spec.get("machine_arch") == "aarch64":
+            return aarch64_lib_path(lib_name) or lib_name
+        return lib_name
 
     def evaluate_verifyx_capture(
         self,
         challenge: "VerifyXChallenge",
         capture: SSHCapture,
         default_extra: dict,
+        *,
+        record_tally: bool = True,
     ) -> "VerifyXResponse":
-        """Judge the executor's `verifyx_executor.py` output — SSH capture or `/verify` step alike."""
+        """Judge the executor's `verifyx_executor.py` output — SSH capture or `/verify` step alike.
+
+        `record_tally=False` is the evaluation-only mode (the liumd shadow): the verdict is the
+        same, but nothing is counted in the process-wide NETWORK_GATE_TALLY."""
         if capture.transport_error is not None:
             return self._failure_response(
                 error=f"SSH transport error ({capture.transport_error})",
@@ -344,8 +398,10 @@ class VerifyXValidationService:
 
         try:
             payload = challenge.validator.verify_response(challenge_response)
-            verification_result = _perform_verification_checks(payload)
-            _log_verifyx_network_speeds(verification_result.get("network") or {}, default_extra)
+            verification_result = _perform_verification_checks(payload, record_tally=record_tally)
+            _log_verifyx_network_speeds(
+                verification_result.get("network") or {}, payload["response_data"], default_extra
+            )
             return VerifyXResponse(data=verification_result)
         except Exception as e:
             return self._failure_response(
@@ -361,17 +417,47 @@ class VerifyXValidationService:
         default_extra: dict,
         machine_spec: dict,
         challenge_config_overrides: dict | None = None,
+        run_dir: str | None = None,
+        deadline_monotonic: float | None = None,
     ):
+        """`deadline_monotonic` (time.monotonic()) bounds a run the validator cuts off: the remote run gets what is
+        left of it after the checksum and the challenge, under a watchdog of its own, and None comes back without a
+        launch once nothing is left (DAH-5933 review)."""
         # The SSH transport: library checksum over the shell → prepare_verifyx_challenge → one
         # remote `verifyx_executor.py` run → evaluate_verifyx_capture. The local transport
         # (checks/local_verify.py) calls the same prepare/evaluate around `POST /verify`.
         try:
             # Verify checksum before proceeding with validation
             lib_name = self.gated_lib_name()
-            local_checksum = self.lib_sha256(lib_name)
+            source = lib_name
+            # the CPU first: an ARM host holding the x86 build matches the native digest and must not pass as current
+            try:
+                arch = await executor_arch(shell)
+            except (asyncssh.Error, OSError) as e:
+                capture = SSHCapture(transport_error=f"{type(e).__name__}: {e}")
+                return self._failure_response(
+                    error=f"SSH transport error ({capture.transport_error})",
+                    ssh_capture=capture,
+                    default_extra=default_extra,
+                )
+            if arch == "aarch64":
+                # an ARM executor holds the aarch64 build: check it against (and send) the validator's copy of that
+                source = aarch64_lib_path(lib_name)
+                if source is None:
+                    logger.warning(_m(ARM_VERIFIER_NOT_AVAILABLE, extra=get_extra_info(default_extra)))
+                    return VerifyXResponse(
+                        error=ARM_VERIFIER_NOT_AVAILABLE_ERROR,
+                        diagnostics={"event": ARM_VERIFIER_NOT_AVAILABLE, "executor_arch": "aarch64"},
+                    )
+            local_checksum = self.lib_sha256(source)
             executor_checksum = await sha256_from_executor(shell, lib_name)
 
             if local_checksum != executor_checksum:
+                if arch is None:
+                    logger.warning(_m(EXECUTOR_ARCH_UNKNOWN, extra=get_extra_info(default_extra)))
+                    return VerifyXResponse(
+                        error=EXECUTOR_ARCH_UNKNOWN_ERROR, diagnostics={"event": EXECUTOR_ARCH_UNKNOWN}
+                    )
                 mismatch_extra = {
                     **default_extra,
                     "local_sha256": local_checksum,
@@ -403,7 +489,7 @@ class VerifyXValidationService:
                         diagnostics={"event": "VERIFYX_LIBRARY_WRITE_DENIED"},
                     )
                 refreshed = await self._refresh_executor_library(
-                    shell, local_checksum, default_extra
+                    shell, local_checksum, default_extra, source=source
                 )
                 if not refreshed:
                     return VerifyXResponse(error=OUTDATED_LIBRARY_ERROR)
@@ -427,11 +513,35 @@ class VerifyXValidationService:
                 machine_spec, default_extra, challenge_config_overrides, lib_name=lib_name
             )
 
-            command = self._verifyx_command(executor_info, challenge, lib_name)
+            seconds = VERIFYX_COMMAND_TIMEOUT_SECONDS
+            cut = None
+            if deadline_monotonic is not None:
+                remaining = deadline_monotonic - time.monotonic()
+                left = int(remaining)
+                if left <= 0:
+                    return None
+                # The caller's own wait, on this clock, cuts the run at the deadline and kills it
+                # (checks/verifyx.py `_verifyx_within`); the host's watchdog is only the backstop for a kill that never
+                # lands, so it fires after that cut and the kill's own timeout. A run that returns before the cut is
+                # judged as any run: the host's clock never decides a cut (review at ea74f37). Never past the fixed
+                # command cap, which a budget near it would otherwise exceed by the kill's timeout.
+                seconds = min(seconds, left + VERIFYX_KILL_TIMEOUT_SECONDS)
+                # cut only at the deadline, and only when the budget cannot afford the full command and the kill: a
+                # budget that can keeps the uncut 600 s wait, so a run answering before the deadline is always judged
+                # (review r4656251199)
+                cut = remaining if remaining < VERIFYX_COMMAND_TIMEOUT_SECONDS + VERIFYX_KILL_TIMEOUT_SECONDS else None
+            command = self._verifyx_command(
+                executor_info, challenge, lib_name, run_dir, deadline_monotonic is not None, seconds
+            )
 
             logger.info(_m("VerifyX Python Script Command", extra=get_extra_info(challenge.log_extra)))
 
-            ssh_capture = await self._run_ssh_command(shell, command)
+            try:
+                ssh_capture = await asyncio.wait_for(self._run_ssh_command(shell, command), cut)
+            except TimeoutError:
+                return None  # cut, as by the caller's wait: the caller kills the run
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return None  # answered past the deadline (a watchdog the cap fired near it): the caller's cut, not a verdict
             return self.evaluate_verifyx_capture(challenge, ssh_capture, default_extra)
 
         except Exception as e:
@@ -467,7 +577,7 @@ class VerifyXValidationService:
         )
 
     async def _refresh_executor_library(
-        self, shell, expected_sha256: str, default_extra: dict
+        self, shell, expected_sha256: str, default_extra: dict, source: str = LIB_PATH
     ) -> bool:
         """One attempt to put the validator's libverifyx.so on the executor.
 
@@ -476,7 +586,8 @@ class VerifyXValidationService:
         upload the validator's own file (the source of truth). Log every outcome,
         including the fetch error. Returns True when the executor hash matches.
         """
-        url = settings.verifyx.LIBRARY_FETCH_URL
+        # the aarch64 build is published next to the x86 one under its own file name
+        url = settings.verifyx.LIBRARY_FETCH_URL.replace(os.path.basename(LIB_PATH), os.path.basename(source))
         tmp = "/tmp/libverifyx.so.fetch"
         curl_cmd = (
             f"curl -fsSL --max-time 60 -o {shlex.quote(tmp)} {shlex.quote(url)}; "
@@ -530,7 +641,7 @@ class VerifyXValidationService:
                 ),
             )
         )
-        put_error = await self._put_validator_library(shell)
+        put_error = await self._put_validator_library(shell, source)
         if put_error:
             logger.warning(
                 _m(
@@ -550,29 +661,114 @@ class VerifyXValidationService:
         )
         return True
 
-    async def _put_validator_library(self, shell) -> str | None:
+    async def _put_validator_library(self, shell, source: str = LIB_PATH) -> str | None:
         """SFTP the validator's libverifyx.so onto the executor. Returns an error string or None."""
         start = getattr(getattr(shell, "ssh_client", None), "start_sftp_client", None)
         if start is None:
             return "no SFTP client"
         try:
             async with start() as sftp:
-                await sftp.put(LIB_PATH, LIB_PATH)
+                await sftp.put(source, LIB_PATH)
         except TypeError:
             try:
                 sftp = start()
-                await sftp.put(LIB_PATH, LIB_PATH)
+                await sftp.put(source, LIB_PATH)
             except Exception as e:
                 return f"{type(e).__name__}: {e}"
         except Exception as e:
             return f"{type(e).__name__}: {e}"
         return None
 
-    def _verifyx_command(self, executor_info, challenge: "VerifyXChallenge", lib_name: str) -> str:
-        return (
-            f"{executor_info.python_path} {executor_info.root_dir}/src/verifyx_executor.py "
+    def _verifyx_command(
+        self,
+        executor_info,
+        challenge: "VerifyXChallenge",
+        lib_name: str,
+        run_dir: str | None = None,
+        python_watchdog: bool = False,
+        seconds: int = VERIFYX_COMMAND_TIMEOUT_SECONDS,
+    ) -> str:
+        # the script and interpreter are the validator's (services.executor_payload), not the executor's reported paths
+        command = (
+            f"{executor_payload.run(executor_payload.VERIFYX)} "
             f"--seed {challenge.seed} --cipher_text {challenge.cipher_text}"
         )
+        if run_dir is None:
+            return executor_payload.run_once(
+                "verifyx", executor_payload.VERIFYX, f"--seed {challenge.seed} --cipher_text {challenge.cipher_text}"
+            )
+        # A run the validator may cut off: its own scratch dir (cwd, so the disk-test file lands in
+        # it on the same filesystem) and its PID on record, for kill_remote_verifyx.
+        d = shlex.quote(run_dir)
+        # inside the run's dir, so the removal below and kill_remote_verifyx's take the script with it
+        install = executor_payload.install("verifyx", executor_payload.VERIFYX, parent=".")
+        if python_watchdog:
+            # DAH-5933 review F-29/F-32: the bounded first sample runs under the executor's own Python watchdog, the
+            # backstop that stops it after the validator's own cut if that cut's kill never landed. Its marker,
+            # written right before its kill, is a diagnostic in the stderr tail only: nothing decides on it.
+            # the watchdog runs under the validator's interpreter, never the executor's reported python_path (DAH-6681).
+            # -I: a `-c` program puts its working dir first on sys.path, so a look-alike stdlib module there would run
+            start = (
+                f"mkdir {d} && cd {d} || exit 1; "
+                f"{install}; "
+                f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -I -c {shlex.quote(_PYTHON_WATCHDOG)} "
+                f"{int(seconds)} {command} & "
+            )
+        else:
+            # a host whose `timeout` lacks -k (busybox) skips the retry, so the first sample stands
+            start = (
+                f"timeout -k 1 1 true 2>/dev/null || {{ echo 'no timeout -k' >&2; exit 1; }}; "
+                f"mkdir {d} && cd {d} || exit 1; {install}; timeout -k 10 {int(seconds)} {command} & "
+            )
+        # a remote deadline of its own: the run cannot outlive its budget even if the kill never lands
+        # the pid appears whole (mv), then the run reads the cleanup's `gone` mark: a cleanup writes that mark before
+        # it reads the pid, so either it reads this pid and kills the run, or the run reads its mark and stops itself.
+        # A run that cannot record itself stops too. The leader first: one that has not made its group yet dies
+        # before it can start the run, and the group signal then takes any run it started
+        return (
+            f"{start}{{ echo $! > pid.new && mv pid.new pid && [ ! -e gone ]; }} 2>/dev/null || kill -KILL $! -$! 2>/dev/null; "
+            f"wait $!; rc=$?; cd .. && rm -rf {d}; exit $rc"
+        )
+
+    async def kill_remote_verifyx(self, shell, run_dir: str, default_extra: dict) -> bool:
+        """Kill a VerifyX run started with `run_dir` and cut off by the validator; True once it is gone or bound to stop.
+
+        First it marks the run's dir `gone`, making the dir if the run has not yet: a run not yet at its own mkdir
+        then fails it and never starts, and one past it reads the mark right after recording its pid. Then it kills
+        only the recorded PID's process group (the executor runs with the host PID namespace, so a pattern kill could
+        hit a renter's process), and only while that PID still works in the run's dir (a reused PID is spared), and
+        removes the scratch dir with any half-written disk-test file, which a SIGKILL leaves behind. With no pid it
+        leaves the dir: the run removes it when it stops, and a mark no run took is cleared 30 min on."""
+        d = shlex.quote(run_dir)
+        try:
+            capture = await asyncio.wait_for(
+                self._run_ssh_command(
+                    shell,
+                    "find . -maxdepth 2 -path './.verifyx-*/gone' -mmin +30 2>/dev/null "
+                    '| while read -r g; do rm -rf "${g%/gone}"; done; '
+                    f'mkdir {d} 2>/dev/null; : > {d}/gone || exit 1; p=$(cat {d}/pid 2>/dev/null); [ -n "$p" ] || exit 0; '
+                    f'[ /proc/"$p"/cwd -ef {d} ] && kill -KILL -"$p" "$p" 2>/dev/null; rm -rf {d} && [ ! -e {d} ]',
+                    timeout=VERIFYX_KILL_TIMEOUT_SECONDS,
+                ),
+                timeout=VERIFYX_KILL_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            capture = SSHCapture(transport_error="TimeoutError: cleanup SSH did not finish")
+        if capture.transport_error is None and capture.exit_status == 0:
+            return True
+        logger.warning(
+            _m(
+                "Failed to kill remote VerifyX process",
+                extra=get_extra_info(
+                    {
+                        **default_extra,
+                        "transport_error": capture.transport_error,
+                        "exit_status": capture.exit_status,
+                    }
+                ),
+            )
+        )
+        return False
 
     async def _run_ssh_command(
         self, shell, command: str, timeout: float = VERIFYX_COMMAND_TIMEOUT_SECONDS
@@ -672,10 +868,12 @@ def _verify_memory_test(challenge_data: dict, response_data: dict) -> Tuple[dict
     return stats, errors
 
 
-def _verify_network_test(challenge_data: dict, response_data: dict) -> Tuple[dict, List[str]]:
+def _verify_network_test(
+    challenge_data: dict, response_data: dict, *, record_tally: bool = True
+) -> Tuple[dict, List[str]]:
     """The gated answer's network: Cloudflare capacity is the number. A Cloudflare probe
     failure (429, timeout, outage) falls back to the package download instead of a zero."""
-    return _verify_network_capacity_test(challenge_data, response_data)
+    return _verify_network_capacity_test(challenge_data, response_data, record_tally=record_tally)
 
 
 def _verify_network_package_test(challenge_data: dict, response_data: dict) -> Tuple[dict, List[str]]:
@@ -721,21 +919,6 @@ def _verify_network_package_test(challenge_data: dict, response_data: dict) -> T
     return stats, errors
 
 
-def _is_cloudflare_probe_failure(network_execution: dict) -> bool:
-    """True only for a probe-side transport or Cloudflare fault in the probe's own error.
-
-    A failed probe with no error, or an error that only names the Cloudflare URL, is a
-    host-caused failure and does not fall back to the package download.
-    """
-    capacity = (network_execution.get("speedtest") or {}).get("download_mbps")
-    if _is_positive_number(capacity):
-        return False
-    err = str(network_execution.get("error") or "").strip()
-    if not err:
-        return False
-    return bool(_CLOUDFLARE_PROBE_FAIL_RX.search(err))
-
-
 def _cloudflare_upload_mark(network_execution: dict) -> dict:
     """`{"cloudflare_upload_fallback": True}` when the upload of 0.0 the probe reports is no
     measurement of the host: Cloudflare answered 429 on the upload, or on the download so the
@@ -756,14 +939,18 @@ def _package_fallback_stats(
     package_speed,
     upload_speed,
     errors: list[str],
+    record_tally: bool = True,
 ) -> Tuple[dict, List[str]]:
-    """Use the package download as the gated number when Cloudflare failed. Never feed 0."""
-    NETWORK_GATE_TALLY.probe_fallback += 1
-    logger.warning(
-        "VerifyX Cloudflare probe failed; using the package download reading "
-        f"package_mbps={_format_mbps(package_speed)} "
-        f"error={network_execution.get('error', 'Unknown error')}"
-    )
+    """Use the package download as the gated number when Cloudflare failed. Never feed 0.
+    `record_tally=False` (an evaluation-only judgement) leaves NETWORK_GATE_TALLY untouched and
+    logs nothing: this warning carries no transport marker, so it would read as a live fallback."""
+    if record_tally:
+        NETWORK_GATE_TALLY.probe_fallback += 1
+        logger.warning(
+            "VerifyX Cloudflare probe failed; using the package download reading "
+            f"package_mbps={_format_mbps(package_speed)} "
+            f"error={network_execution.get('error', 'Unknown error')}"
+        )
     success = True
     if package_speed < settings.verifyx.NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS:
         errors.append(
@@ -779,12 +966,16 @@ def _package_fallback_stats(
         "success": success,
         "cloudflare_fallback": True,
         "execution_time_ms": network_execution.get("execution_time_ms"),
-        **_cloudflare_upload_mark(network_execution),
+        # the download fell back on a Cloudflare fault, so the verifier never ran the upload: its 0.0
+        # is no measurement (review 5695182456); verifyx.py caps the kept probes at MAX_KEPT_UPLOAD_PROBES
+        **({} if _is_positive_number(upload_speed) else {"cloudflare_upload_fallback": True}),
     }
     return stats, errors
 
 
-def _verify_network_capacity_test(challenge_data: dict, response_data: dict) -> Tuple[dict, List[str]]:
+def _verify_network_capacity_test(
+    challenge_data: dict, response_data: dict, *, record_tally: bool = True
+) -> Tuple[dict, List[str]]:
     """libverifyx.so's network: `download_speed` is the Cloudflare capacity. A Cloudflare
     probe failure falls back to the package download instead of a zero. The package download
     keeps its own floor and is published as `package_download_speed`."""
@@ -807,6 +998,7 @@ def _verify_network_capacity_test(challenge_data: dict, response_data: dict) -> 
                 capacity_speed=capacity_speed,
                 package_speed=package_speed,
                 upload_speed=upload_speed,
+                record_tally=record_tally,
                 errors=[
                     f"Network execution failed: {network_execution.get('error', 'Unknown error')}"
                 ],
@@ -866,6 +1058,7 @@ def _verify_network_capacity_test(challenge_data: dict, response_data: dict) -> 
                 package_speed=package_download_speed,
                 upload_speed=upload_speed,
                 errors=errors,
+                record_tally=record_tally,
             )
         errors.append("Network performance data unavailable")
         return {**stats, "success": False, **_cloudflare_upload_mark(network_execution)}, errors
@@ -962,10 +1155,6 @@ def _verify_xet_test(challenge_data: dict, response_data: dict) -> Tuple[dict, L
     }, errors
 
 
-def _is_positive_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
-
-
 def _is_speed_reading(value: object) -> bool:
     """A usable Mbps reading: a finite positive number, or 0 (how a failed direction reads).
 
@@ -983,11 +1172,30 @@ def _format_mbps(value: object) -> str:
     return "none"
 
 
-def _log_verifyx_network_speeds(network: dict, default_extra: dict) -> None:
+def _verifyx_test_times_ms(response_data: dict) -> dict:
+    # how long each VerifyX test ran on the executor; a time it did not report is None
+    network_execution = response_data.get("network_execution") or {}
+    download = network_execution.get("download") or {}
+    size, speed_mbps = download.get("size"), download.get("speed_mbps")
+    return {
+        "memory_ms": (response_data.get("memory_execution") or {}).get("execution_time_ms"),
+        "storage_ms": (response_data.get("storage_execution") or {}).get("execution_time_ms"),
+        "network_ms": network_execution.get("execution_time_ms"),
+        # the library always reports the download's `time_ms` as 0; its speed is size * 8 / 1e6 / seconds
+        "package_ms": (
+            round(size * 8 / (speed_mbps * 1000))
+            if _is_positive_number(size) and _is_positive_number(speed_mbps)
+            else None
+        ),
+    }
+
+
+def _log_verifyx_network_speeds(network: dict, response_data: dict, default_extra: dict) -> None:
     package_download_mbps = network.get("package_download_speed")
     cloudflare_download_mbps = network.get("capacity_download_speed")
     cloudflare_upload_mbps = network.get("upload_speed")
     exec_id = default_extra.get("executor_uuid") or "none"
+    test_times_ms = _verifyx_test_times_ms(response_data)
     message = (
         "VerifyX network speeds "
         f"package_download_mbps={_format_mbps(package_download_mbps)} "
@@ -995,7 +1203,8 @@ def _log_verifyx_network_speeds(network: dict, default_extra: dict) -> None:
         f"cloudflare_upload_mbps={_format_mbps(cloudflare_upload_mbps)} "
         f"success={network.get('success')} "
         f"cloudflare_fallback={network.get('cloudflare_fallback', False)} "
-        f"exec={exec_id}"
+        + "".join(f"{key}={value} " for key, value in test_times_ms.items())
+        + f"exec={exec_id}"
     )
     logger.info(
         _m(
@@ -1007,17 +1216,20 @@ def _log_verifyx_network_speeds(network: dict, default_extra: dict) -> None:
                     "cloudflare_download_mbps": cloudflare_download_mbps,
                     "cloudflare_upload_mbps": cloudflare_upload_mbps,
                     "network_success": network.get("success"),
+                    **test_times_ms,
                 }
             ),
         )
     )
 
 
-def _perform_verification_checks(payload: dict) -> Dict[str, Any]:
+def _perform_verification_checks(payload: dict, *, record_tally: bool = True) -> Dict[str, Any]:
     challenge_data = payload["challenge_data"]
     response_data = payload["response_data"]
 
-    network_stats, network_errors = _verify_network_test(challenge_data, response_data)
+    network_stats, network_errors = _verify_network_test(
+        challenge_data, response_data, record_tally=record_tally
+    )
     memory_stats, memory_errors = _verify_memory_test(challenge_data, response_data)
     storage_stats, storage_errors = _verify_storage_test(challenge_data, response_data)
     all_errors = network_errors + memory_errors + storage_errors
@@ -1042,21 +1254,23 @@ def _perform_verification_checks(payload: dict) -> Dict[str, Any]:
 
     if "xet_execution" in response_data:
         xet_stats, xet_errors = _verify_xet_test(challenge_data, response_data)
-        log_extra = {
-            "xet_status": xet_stats.get("status"),
-            "xet_success": xet_stats.get("success"),
-            "xet_bytes_downloaded": xet_stats.get("bytes_downloaded"),
-            "xet_speed_mbps": xet_stats.get("speed_mbps"),
-            "xet_elapsed_ms": xet_stats.get("elapsed_ms"),
-            "xet_token_fetch_ms": xet_stats.get("token_fetch_ms"),
-            "xet_hash": xet_stats.get("hash"),
-            "xet_error": xet_stats.get("error"),
-            "xet_errors": xet_errors,
-        }
-        if xet_stats.get("success"):
-            logger.info(_m("VerifyX Xet execution passed", extra=get_extra_info(log_extra)))
-        else:
-            logger.warning(_m("VerifyX Xet execution failed", extra=get_extra_info(log_extra)))
+        # Evaluation-only (record_tally=False, the liumd shadow): no unmarked Xet log either.
+        if record_tally:
+            log_extra = {
+                "xet_status": xet_stats.get("status"),
+                "xet_success": xet_stats.get("success"),
+                "xet_bytes_downloaded": xet_stats.get("bytes_downloaded"),
+                "xet_speed_mbps": xet_stats.get("speed_mbps"),
+                "xet_elapsed_ms": xet_stats.get("elapsed_ms"),
+                "xet_token_fetch_ms": xet_stats.get("token_fetch_ms"),
+                "xet_hash": xet_stats.get("hash"),
+                "xet_error": xet_stats.get("error"),
+                "xet_errors": xet_errors,
+            }
+            if xet_stats.get("success"):
+                logger.info(_m("VerifyX Xet execution passed", extra=get_extra_info(log_extra)))
+            else:
+                logger.warning(_m("VerifyX Xet execution failed", extra=get_extra_info(log_extra)))
         result["xet"] = xet_stats
 
     return result

@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import functools
 import ipaddress
 import json
@@ -13,31 +14,45 @@ from pathlib import Path
 from typing import Annotated, Any, Optional
 
 import docker
-from datura.requests.validator_requests import ssh_pubkey_signing_blob
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
+from datura.requests.validator_requests import (
+    ssh_pubkey_removal_blob,
+    ssh_pubkey_signing_blob,
+    upload_nonce_issued_at,
+)
 from fastapi import APIRouter, Depends, Query, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 from services.miner_service import MinerService
+from services.ssh_service import check_authorized_key
 from services.pod_log_service import PodLogService
 from services.hardware_service import get_docker_client, get_system_metrics, get_container_metrics
 from services.update_status_service import ExpectedDigestCache, collect_update_status
 from core.config import settings
+from core.logger import _m
 
-from payloads.miner import UploadSShKeyPayload, GetPodLogsPaylod
-from payloads.backend import ContainerUtilizationPayload, SignaturePayload
+from payloads.miner import UploadSShKeyPayload, GetPodLogsPaylod, MinerIdentityResponse
+from payloads.backend import ContainerUtilizationPayload, RentalEgressApplyPayload, SignaturePayload
+from datura.rental_egress import RENTAL_EGRESS_APPLY_PATH, RENTAL_EGRESS_CAPABILITY
 from payloads.verify import CAPABILITY as LOCAL_VERIFY_CAPABILITY, VerifyIntent
 from dependencies.auth import (
     match_validator_hotkey,
     verify_allowed_hotkey_signature,
     verify_ping_signature,
+    spend_rental_egress_apply_signature,
+    verify_rental_egress_apply_signature,
     verify_container_signature,
     verify_container_logs_signature,
     verify_signature,
 )
+from services import rental_egress_service
+from services.validator_trust_service import validator_trust
 from services.local_verify_service import (
     BusyError,
     LocalVerifyService,
     NonceCache,
+    accepted_miner_hotkeys,
     canonical_intent_message,
     check_intent_target,
     check_intent_window,
@@ -234,6 +249,11 @@ def _validate_ssh_key_consistency(payload: UploadSShKeyPayload) -> None:
     if len(pk_normalized.encode()) > MAX_PUBLIC_KEY_BYTES:
         logger.warning("Rejecting a public_key of %d bytes", len(pk_normalized.encode()))
         raise HTTPException(status_code=400, detail=f"Public key longer than {MAX_PUBLIC_KEY_BYTES} bytes")
+    try:
+        check_authorized_key(pk_normalized)
+    except ValueError as exc:
+        logger.warning("Rejecting a public_key that is not a plain public key line: %s", exc)
+        raise HTTPException(status_code=400, detail="Public key is not a plain public key line")
 
 
 def _validate_validator_signature(payload: UploadSShKeyPayload, require_nonce: bool = False) -> None:
@@ -245,9 +265,14 @@ def _validate_validator_signature(payload: UploadSShKeyPayload, require_nonce: b
     the bare-public-key format. `require_nonce` is the G3 enforcement phase:
     attestation-relevant requests without a nonce are rejected outright.
     """
-    if require_nonce and not payload.nonce:
-        logger.warning("Rejecting SSH-key upload without an attestation nonce (enforcement on)")
+    issued_at = upload_nonce_issued_at(payload.nonce)
+    # I-78: enforcement wants the dated nonce, so an old captured signature (none, or a bare one) is refused
+    if require_nonce and issued_at is None:
+        logger.warning("Rejecting SSH-key upload without a dated validator nonce (enforcement on)")
         raise HTTPException(status_code=401, detail="Attestation nonce required")
+    if issued_at is not None and abs(time.time() - issued_at) > settings.UPLOAD_NONCE_MAX_AGE_SECONDS:
+        logger.warning("Rejecting SSH-key upload with a nonce minted %ds away", int(time.time() - issued_at))
+        raise HTTPException(status_code=401, detail="Stale upload nonce")
     try:
         signed_blob = ssh_pubkey_signing_blob(payload.public_key, payload.nonce)
         if match_validator_hotkey(signed_blob, payload.validator_signature) is None:
@@ -258,6 +283,91 @@ def _validate_validator_signature(payload: UploadSShKeyPayload, require_nonce: b
     except Exception as exc:
         logger.warning("Validator signature verification failed: %s", exc)
         raise HTTPException(status_code=401, detail="Invalid validator signature")
+
+
+def _validate_validator_removal_signature(payload: UploadSShKeyPayload) -> None:
+    """Require the validator's signature over the removal message (datura.ssh_pubkey_removal_blob).
+
+    A removal signature never verifies on /upload_ssh_key, so a captured removal cannot re-add the key it
+    removed. For now the bare-key signature is also accepted here, so removals keep working while signers on
+    older versions still send it; that form is dropped in a follow-up once every signer sends the removal message.
+    """
+    try:
+        if match_validator_hotkey(ssh_pubkey_removal_blob(payload.public_key), payload.validator_signature) is None:
+            if match_validator_hotkey(payload.public_key, payload.validator_signature) is None:
+                raise HTTPException(status_code=401, detail="Invalid validator signature")
+            logger.info("Removal accepted with the bare-key signature (older signer)")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Validator removal signature verification failed: %s", exc)
+        raise HTTPException(status_code=401, detail="Invalid validator signature")
+
+
+def _accepted_miner_hotkeys() -> set[str]:
+    return accepted_miner_hotkeys(
+        own=settings.MINER_HOTKEY_SS58_ADDRESS,
+        pool=settings.LIUM_POOL_HOTKEY,
+        shared_portal_hotkey=settings.DEFAULT_MINER_HOTKEY,
+    )
+
+
+def _owner_set_signed(payload: UploadSShKeyPayload, own_hotkey: str) -> bool:
+    """DAH-6740: the validator also signed this key for this node's own hotkey as one of the listing owner's.
+
+    Only the own hotkey counts here: the pool hotkey is accepted by every pool node, so signing it for an own-key
+    listing would bind the key to nothing. The validator (and the backend's health check, on the validator's word) signs
+    only the hotkeys the portal itself names for the listing's owner, never what a miner reports, and an upload needs
+    this node's own or the central miner's auth (MinerMiddleware).
+    """
+    signature = (payload.owner_hotkey_signatures or {}).get(own_hotkey)
+    if not own_hotkey or not signature:
+        return False
+    try:
+        blob = ssh_pubkey_signing_blob(payload.public_key, payload.nonce, own_hotkey)
+        return match_validator_hotkey(blob, signature) is not None
+    except Exception:
+        return False
+
+
+def _check_miner_binding(payload: UploadSShKeyPayload) -> str:
+    """Check the validator issued this key for this executor's own miner hotkey or the pool's.
+
+    Returns the result: bound, owner_set, or legacy (no miner-bound signature), bad_signature or mismatch. Logs
+    `ssh_key_miner_binding` for the last three, and refuses the upload only with REQUIRE_MINER_BOUND_SSH_KEY.
+    """
+    own_hotkey = settings.MINER_HOTKEY_SS58_ADDRESS
+    if not payload.miner_hotkey or not payload.validator_miner_signature:
+        miner_binding = "legacy"
+    else:
+        blob = ssh_pubkey_signing_blob(payload.public_key, payload.nonce, payload.miner_hotkey)
+        try:
+            signed = match_validator_hotkey(blob, payload.validator_miner_signature) is not None
+        except Exception:
+            signed = False
+        if not signed:
+            miner_binding = "bad_signature"
+        elif payload.miner_hotkey not in _accepted_miner_hotkeys():
+            miner_binding = "mismatch"
+        else:
+            return "bound"
+    if _owner_set_signed(payload, own_hotkey):
+        return "owner_set"
+    enforced = settings.REQUIRE_MINER_BOUND_SSH_KEY
+    logger.warning(
+        _m(
+            "ssh_key_miner_binding",
+            extra={
+                "miner_binding": miner_binding,
+                "signed_miner_hotkey": payload.miner_hotkey,
+                "executor_miner_hotkey": own_hotkey,
+                "enforced": enforced,
+            },
+        )
+    )
+    if enforced:
+        raise HTTPException(status_code=403, detail="SSH key was not issued for this miner")
+    return miner_binding
 
 
 @apis_router.post("/upload_ssh_key")
@@ -271,10 +381,12 @@ async def upload_ssh_key(
     # request); removals never carry a nonce.
     _validate_validator_signature(payload, require_nonce=settings.REQUIRE_ATTESTATION_NONCE)
     logger.info("upload_ssh_key validator signature validated")
+    miner_binding = _check_miner_binding(payload)
     logger.info("upload_ssh_key service call started")
     response = await miner_service.upload_ssh_key(payload)
     logger.info("upload_ssh_key service call completed")
-    return response
+    # DAH-6740: the validator counts these before the check is enforced
+    return {**response, "ssh_key_miner_binding": miner_binding}
 
 
 @apis_router.post("/remove_ssh_key")
@@ -284,7 +396,7 @@ async def remove_ssh_key(
     logger.info("remove_ssh_key route entered")
     _validate_ssh_key_consistency(payload)
     logger.info("remove_ssh_key SSH key consistency validated")
-    _validate_validator_signature(payload)
+    _validate_validator_removal_signature(payload)
     logger.info("remove_ssh_key validator signature validated")
     logger.info("remove_ssh_key service call started")
     response = await miner_service.remove_ssh_key(payload)
@@ -335,6 +447,15 @@ async def hardware_utilization(
     return await _run_metrics_call("hardware_utilization", get_system_metrics)
 
 
+@apis_router.post(RENTAL_EGRESS_APPLY_PATH)
+async def rental_egress_apply(payload: RentalEgressApplyPayload = Depends(verify_rental_egress_apply_signature)):
+    """DAH-6855: write the rental egress rules now and answer when done, so a validator's create has them in place
+    on the network it just made before its container exists. The same reconcile as the executor's own worker; a call
+    that arrives while one runs waits for the next, which starts after it."""
+    spend_rental_egress_apply_signature(payload)
+    return {"applied": await rental_egress_service.requested_apply()}
+
+
 @apis_router.post("/containers/{container_name}")
 async def container_hardware_utilization(
     container_name: str,
@@ -370,28 +491,127 @@ async def ping(_: None = Depends(verify_ping_signature)):
     return {"status": "pong"}
 
 
-def _capabilities() -> list[str]:
-    # What a validator may call beyond the routes every executor has. Read per request so a flag
-    # flip is visible without a restart of anything but this process.
-    return [LOCAL_VERIFY_CAPABILITY] if settings.EXECUTOR_LOCAL_VERIFY_ENABLED else []
-
-
 @apis_router.get("/version")
 async def get_version():
     """
     Get the executor version information.
 
     Returns:
-        dict: {"version": "x.y.z", "capabilities": [...]} plus, while `local_verify/1` is
-        advertised, `local_verify_port`: the loopback port the validator's SSH tunnel targets for
+        dict: {"version": "x.y.z", "capabilities": [...], "local_verify_port": ...}:
+        `local_verify_port` is the loopback port the validator's SSH tunnel targets for
         `POST /verify` (this process's own INTERNAL_PORT; the miner's EXTERNAL_PORT may differ).
         Read over plain HTTP, so a proxy can change it: a wrong port only fails the tunnel's
         connect, and the validator then runs its SSH checks as before.
     """
-    version = {"version": _get_version(), "capabilities": _capabilities()}
-    if settings.EXECUTOR_LOCAL_VERIFY_ENABLED:
-        version["local_verify_port"] = settings.INTERNAL_PORT
-    return version
+    return {
+        "version": _get_version(),
+        # RENTAL_EGRESS_CAPABILITY: this executor applies the rental egress rules itself (services/rental_egress_service.py)
+        "capabilities": [LOCAL_VERIFY_CAPABILITY, RENTAL_EGRESS_CAPABILITY],
+        "local_verify_port": settings.INTERNAL_PORT,
+        # DAH-6590: the validator address and revision this node trusts, so a switch is measured per node
+        "validator_trust": validator_trust.report(),
+    }
+
+
+# A hex nonce of 16 to 64 bytes: long enough that an answer cannot be prepared before the request,
+# short enough that the echo stays small.
+MINER_IDENTITY_NONCE_PATTERN = r"^[0-9a-fA-F]{32,128}$"
+
+
+@apis_router.get("/miner-identity", response_model_exclude_none=True)
+async def get_miner_identity(
+    nonce: Annotated[str, Query(pattern=MINER_IDENTITY_NONCE_PATTERN)],
+    # only on request: a long mapping list would overrun the answer size a caller that does not read it allows
+    declared_ports: Annotated[bool, Query()] = False,
+) -> MinerIdentityResponse:
+    """
+    The miner hotkey this executor is configured for (`MINER_HOTKEY_SS58_ADDRESS`), with the
+    caller's nonce echoed back so the answer belongs to this request. Lets a service that is about
+    to list this executor under an account confirm that the machine at this address is set up for
+    that account's hotkey. Public: the hotkey is public on chain.
+
+    With `MINER_ACCOUNT_CLAIM` set (`lium mine --register` writes it), the answer also carries it as
+    `account_claim`: every node of an e-mail or Google portal account reports the same pool hotkey, so
+    the claim is what ties the node to the account that installed it. It is not a secret.
+    """
+    claim = settings.MINER_ACCOUNT_CLAIM or None
+    port = _ssh_host_key_port()
+    return MinerIdentityResponse(
+        miner_hotkey=settings.MINER_HOTKEY_SS58_ADDRESS,
+        nonce=nonce,
+        account_claim=claim,
+        ssh_host_key_port=port,
+        declared_ports=(
+            {
+                "port_range": settings.RENTING_PORT_RANGE,
+                "port_mappings": settings.RENTING_PORT_MAPPINGS,
+                # the SSH port this executor reports to validators (miner_service), which they exclude from rental ports
+                "ssh_port": settings.SSH_PUBLIC_PORT or settings.SSH_PORT,
+                # the port sshd listens on here; a mapping from it forwards to sshd, so no pod can be reached on it
+                "ssh_internal_port": settings.SSH_PORT,
+            }
+            if declared_ports
+            else None
+        ),
+        # off the event loop: an RSA signature still costs ~ms, and this endpoint is public
+        host_key_proofs=(
+            await asyncio.to_thread(_host_key_proofs, nonce, settings.MINER_HOTKEY_SS58_ADDRESS, claim) if port else None
+        ),
+    )
+
+
+def identity_proof_message(nonce: str, miner_hotkey: str, account_claim: str | None) -> bytes:
+    """What each `host_key_proofs` signature signs; the portal (lium-platform node_control.py) builds the same bytes."""
+    return b"\n".join([b"lium-miner-identity-v1", nonce.encode(), miner_hotkey.encode(), (account_claim or "").encode()])
+
+
+# ECDSA signs with the hash its curve size calls for (RFC 5656), RSA with SHA-256 (rsa-sha2-256)
+_ECDSA_HASH = {256: hashes.SHA256, 384: hashes.SHA384, 521: hashes.SHA512}
+
+
+def _sign_with_host_key(key, message: bytes) -> bytes | None:
+    if isinstance(key, ed25519.Ed25519PrivateKey):
+        return key.sign(message)
+    if isinstance(key, ec.EllipticCurvePrivateKey) and key.curve.key_size in _ECDSA_HASH:
+        return key.sign(message, ec.ECDSA(_ECDSA_HASH[key.curve.key_size]()))
+    if isinstance(key, rsa.RSAPrivateKey):
+        return key.sign(message, padding.PKCS1v15(), hashes.SHA256())
+    return None
+
+
+@functools.lru_cache(maxsize=16)
+def _load_host_key(path: str, mtime_ns: int, size: int):
+    """Parsed once per key file version: loading (and checking) an RSA private key costs ~100 ms, signing does not."""
+    return serialization.load_ssh_private_key(Path(path).read_bytes(), password=None)
+
+
+def _host_key_proofs(nonce: str, miner_hotkey: str, account_claim: str | None) -> dict[str, str] | None:
+    """A signature by each of sshd's persisted host keys over this answer, keyed by its `<type> <base64>` public line
+    (DAH-5729). The portal binds a hostname node only when every key its SSH scan returned signed the check, so an SSH
+    port, or one key type of it, forwarded to another machine is refused. None when no key can be read."""
+    message = identity_proof_message(nonce, miner_hotkey, account_claim)
+    proofs: dict[str, str] = {}
+    for path in sorted(Path(settings.SSH_HOST_KEYS_DIR).glob("ssh_host_*_key")):
+        try:
+            stat = path.stat()
+            key = _load_host_key(str(path), stat.st_mtime_ns, stat.st_size)
+        except Exception:  # any odd file in the keys dir (e.g. an sk-* FIDO key) is skipped, never a 500
+            continue
+        signature = _sign_with_host_key(key, message)
+        if signature is None:
+            continue
+        public = key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+        proofs[public.decode()] = base64.b64encode(signature).decode()
+    return proofs or None
+
+
+def _ssh_host_key_port() -> int | None:
+    """The SSH port validators dial, only when sshd's host keys survive a recreated container: the keys dir is a
+    mounted volume holding keys. ssh_host_keys.sh fills the dir even without a volume (CVM), hence the mount test."""
+    keys_dir = Path(settings.SSH_HOST_KEYS_DIR)
+    if not (os.path.ismount(keys_dir) and any(keys_dir.glob("ssh_host_*"))):
+        return None
+    return settings.SSH_PUBLIC_PORT or settings.SSH_PORT
 
 
 def _is_loopback_client(request: Request) -> bool:
@@ -425,12 +645,10 @@ def _get_local_verify_service() -> LocalVerifyService:
 
 
 async def _admit_verify_intent(request: Request) -> VerifyIntent:
-    """The guards a `/verify` intent passes before anything runs: the flag, the loopback peer, the
-    body, the validator signature, the time window and the miner it names. Returns the admitted
-    intent; raises the HTTP refusal otherwise. Claims no nonce, so a refusal here leaves the signed
-    intent usable."""
-    if not settings.EXECUTOR_LOCAL_VERIFY_ENABLED:
-        raise HTTPException(status_code=404, detail="Not Found")
+    """The guards a `/verify` intent passes before anything runs: the loopback peer, the body,
+    the validator signature, the time window and the miner it names. Returns the admitted intent;
+    raises the HTTP refusal otherwise. Claims no nonce, so a refusal here leaves the signed intent
+    usable."""
     if not _is_loopback_client(request):
         # Logged so a provider can see why a validator that still posts over the network gets the
         # SSH checks instead: the peer is the docker gateway or the CVM's slirp address, not loopback.
@@ -460,7 +678,7 @@ async def _admit_verify_intent(request: Request) -> VerifyIntent:
 
     refused = check_intent_window(
         intent, time.time(), settings.LOCAL_VERIFY_INTENT_WINDOW_SECONDS
-    ) or check_intent_target(intent, settings.MINER_HOTKEY_SS58_ADDRESS)
+    ) or check_intent_target(intent, _accepted_miner_hotkeys())
     if refused:
         logger.warning("local verify refused: %s nonce=%s", refused, intent.nonce)
         raise HTTPException(status_code=401, detail=f"Intent refused: {refused}")
@@ -481,7 +699,7 @@ async def local_verify(request: Request):
     Auth is the validator hotkey signature every validator-facing route here uses
     (`dependencies.auth.verify_signature`), over the canonical JSON of the request body as sent
     (minus `signature`), plus a nonce that is refused when seen before and an issued_at/expires_at
-    window. Flag off → 404. (An image without the route answers 422 from MinerMiddleware instead;
+    window. (An image without the route answers 422 from MinerMiddleware;
     the validator treats every non-200 as "use SSH".)
     """
     intent = await _admit_verify_intent(request)
@@ -504,7 +722,7 @@ async def local_verify(request: Request):
         result.deadline_hit,
         {name: step.status for name, step in result.steps.items()},
     )
-    return result.model_dump(by_alias=True)
+    return {**result.model_dump(by_alias=True), "validator_trust": validator_trust.report()}
 
 
 _expected_digest_cache = ExpectedDigestCache()

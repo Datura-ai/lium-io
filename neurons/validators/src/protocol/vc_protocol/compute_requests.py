@@ -2,6 +2,7 @@ import logging
 import math
 from datetime import datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, RootModel, ValidationError, field_validator
 
@@ -15,9 +16,12 @@ GPU_RUNTIME_NVML_MISMATCH_REASON = "GPU_RUNTIME_NVML_MISMATCH"
 GPU_RUNTIME_DEVICE_FAULT_REASON = "GPU_RUNTIME_DEVICE_FAULT"
 # DAH-2671: the rental-verification container was created with `--cpus=<advertised>` and the host's
 # Docker daemon rejected the count — the machine has fewer physical cores than the miner reported.
-# Unlike the two GPU faults above this is spec fraud, not a broken runtime, and it is rolled out
-# shadow-first (see RENTAL_CPU_LIMIT_* in core/config.py).
+# Unlike the two GPU faults above this is spec fraud, not a broken runtime; it zeroes the score.
 CPU_QUOTA_EXCEEDS_HOST_REASON = "CPU_QUOTA_EXCEEDS_HOST"
+
+
+def _executor_key(executor_id: Any) -> str:
+    return str(executor_id).strip().lower()
 
 
 class Error(BaseModel, extra="allow"):
@@ -54,6 +58,11 @@ class RentedPod(BaseModel):
     # pod with an ssh_port whatever its status, and counts only RUNNING (or None = backend predates
     # the field) pods towards the our-own-outage share.
     status: str | None = None
+    # The GPU UUIDs the backend assigned to this pod. None = backend predates the field: no card of the pod is known to be held by it.
+    gpu_uuids: list[str] | None = None
+    # the id of the container this validator reported creating for the pod. None = not reported yet or an
+    # older backend; the pod is then known by its name alone.
+    container_id: str | None = None
 
     @field_validator("container_name", mode="before")
     @classmethod
@@ -90,6 +99,9 @@ class RentedExecutor(BaseModel):
     executor_ip_port: str
     pods: list[RentedPod]
     owner_flag: bool = False
+    # DAH-5244 (protocol 2.1.0): a pod on the node has an open rental contracted as a self-rent. A backend
+    # before 2.1.0 omits it, so every rental reads as a third party's - today's behaviour.
+    self_rent: bool = False
 
     def get_rented_ports(self) -> list[int]:
         """Aggregate rented ports from all pods."""
@@ -135,6 +147,10 @@ class ManualRentalInfo(BaseModel):
     gpu_count: int
 
 
+# the window the backend takes each filler average over
+FILLER_REVENUE_WINDOW_HOURS = 24
+
+
 class FillerRevenueByGpuConfig(BaseModel):
     """What Lium's fillers earned per GPU-hour, on average, on one GPU configuration ("8x B200"),
     over the trailing 24 hours: usd_per_gpu_hour = filler revenue / filler GPU-hours, per
@@ -145,8 +161,36 @@ class FillerRevenueByGpuConfig(BaseModel):
     gpu_hours: float  # the filler GPU-hours the average was taken over
 
 
+class MaintenanceWindow(BaseModel):
+    """A provider maintenance window, UTC, half-open: [starting_at, expiring_at)."""
+
+    starting_at: datetime
+    expiring_at: datetime
+
+
+class FillerInfo(BaseModel):
+    """One active filler run on a node, as the backend reports it."""
+
+    filler_id: UUID
+    container_name: str
+    gpu_count: int | None = None  # the run's own GPU count (the node's for a whole-node run); null when unknown
+    # a problem the backend reports on this filler; a plain string so a new value never fails the response
+    error_type: str | None = None
+
+
+class ExecutorConfig(BaseModel):
+    """How the backend says one node is to be paid."""
+
+    # the tier the validator must pay the node by right now, with pins, restrictions and a running
+    # rental's starting tier already applied by the backend
+    tier: Literal["secure", "flex", "spot"]
+
+
 class RentedExecutorsResponse(BaseModel):
     """Response with executors dict and banned GUIDs."""
+    # epoch s when the backend client sent this read (set by the client, never by the backend): a create stamped
+    # after it may have a pod this list does not hold
+    read_at: float | None = None
     executors: dict[str, RentedExecutor]  # key = executor_id
     # Legacy single-filler map (one container per executor), kept for a backend that predates the
     # list field. Read via get_filler_containers' fallback, never directly.
@@ -160,6 +204,8 @@ class RentedExecutorsResponse(BaseModel):
     # these ports never show up in executors[].pods and port verification used to probe them and
     # collide. Empty for a backend that predates the field — the collision simply stays.
     filler_ports_by_executor: dict[str, list[int]] = {}
+    # executor_id -> the GPU UUIDs its active fillers hold (a whole-node filler lists every card). Empty for a backend that predates the field: then no card is known to be held by a filler.
+    filler_gpu_uuids_by_executor: dict[str, list[str]] = {}
     banned_guids: list[str] = []
     banned_hotkeys: list[str] = []
     banned_coldkeys: list[str] = []
@@ -171,16 +217,29 @@ class RentedExecutorsResponse(BaseModel):
     # demoted for penalties; never a banned hotkey, pin or no-incentive rental. Defaults
     # to empty so a backend that does not send it pays no spot node.
     provider_spot_executor_ids: list[str] = []
+    # executor_id → its pay record. Only a FLEX tier is read from it so far; Spot and secure still come from
+    # the lists above. Defaults to empty so a backend that does not send it names no FLEX node.
+    executor_configs: dict[str, ExecutorConfig] = {}
     new_rentals_paused_executor_ids: list[str] = []  # executor_ids paused from unrented incentives
     # DAH-2703: executor_ids whose Lium filler container is destroyed during create (see
     # FillerRunDao.CREATE_KILL_*). Such a run never reaches RUNNING, so the ISSUE-050 liveness
     # probe has nothing to check. Additive with an empty default: an older backend penalizes nobody.
     filler_create_kill_executor_ids: list[str] = []
     provider_discord_connected_executor_ids: list[str] | None = None  # executor_ids whose provider has connected Discord
-    # executor_ids the backend keeps unlisted until the provider confirms an e-mail address. Such a node has
-    # no listing, so it is also absent from the Discord list above; the validator reports both reasons.
+    # executor_ids that earn nothing from either pool until the provider confirms an e-mail address: a new
+    # node the backend keeps unlisted, and a listed node once the provider's e-mail grace is over. Listing
+    # and rentals are untouched. A held new node is also absent from the Discord list above.
     # Additive with an empty default: an older backend names nobody.
     provider_email_held_executor_ids: list[str] = []
+    # executor_ids inside a running provider maintenance window (DAH-4709): no incentive from either pool,
+    # rented or not. Additive with an empty default: an older backend names nobody.
+    maintenance_executor_ids: list[str] = []
+    # executor_id → its active filler runs (DAH-7419); an entry may carry a problem the backend reports on that
+    # filler. Additive with an empty default: an older backend names no filler.
+    fillers_by_executor: dict[str, list[FillerInfo]] = {}
+    # executor_id → its maintenance window (DAH-4709): a node whose cycle started inside it fails
+    # PROVIDER_MAINTENANCE. Additive with an empty default: an older backend names no window.
+    maintenance_windows_by_executor: dict[str, MaintenanceWindow] = {}
     # executor_id → "miner" | "lium"; absent = no default job. Parsed leniently as str for
     # forward-compatibility (a future owner value must not break parsing of the whole response).
     default_job_owner_by_executor: dict[str, str] = {}
@@ -191,11 +250,19 @@ class RentedExecutorsResponse(BaseModel):
     # Average filler revenue per GPU configuration: what the spot-node pay and the secure floor are
     # measured against. Defaults to empty so an older backend pays spot nodes nothing, as before.
     filler_revenue_by_gpu_config: list[FillerRevenueByGpuConfig] = []
-    # executor_id → the miner hotkey of the executor's MinerExecutor row (the portal's record of who
-    # owns it), for every listed executor. A write to the verified-job record by another hotkey is
-    # foreign (ResultHandler). Defaults to empty: an older backend names no owner and every write
-    # is let through.
+    # executor_id → the hotkey the backend lists the executor under. Only that hotkey may take over a
+    # verified record stored under the bare executor id (RedisService.get_verified_job_info).
     executor_owner_hotkeys: dict[str, str] = {}
+    # executor_ids of the nodes of banned pool accounts, listed as soon as a node is added, so a node
+    # added after an account ban fails the ban check in its first cycle. An older backend bans none.
+    banned_executor_ids: list[str] = []
+    # DAH-5510: old containers of pods moved off a down node, which the backend keeps on that node until their
+    # removal time (it sends the delete then and drops them from this list); the stale reapers keep each one
+    # and its volume_<pod_id>. An older backend names none.
+    retained_container_names: list[str] = []
+    # DAH-3333: pod ids whose volume_<pod_id> the reapers keep while still removing the container (a balance stop
+    # keeps the renter's disk, never the running container). An older backend names none.
+    retained_volume_pod_ids: list[str] = []
 
     def get_filler_revenue_per_gpu_hour(
         self, base_model: str | None, gpu_count: int, min_gpu_hours: float
@@ -214,14 +281,33 @@ class RentedExecutorsResponse(BaseModel):
             return entry.usd_per_gpu_hour
         return None
 
+    def get_filler_revenue_usd_per_hour(self, base_model: str | None, min_gpu_hours: float) -> float | None:
+        """What Lium's fillers earned per hour in total on a GPU model, over every configuration with a
+        usable sample (the trailing 24 hours of each average); None when there is none."""
+        if not base_model:
+            return None
+        totals: list[float] = [
+            entry.usd_per_gpu_hour * entry.gpu_hours / FILLER_REVENUE_WINDOW_HOURS
+            for entry in self.filler_revenue_by_gpu_config
+            if entry.base_model == base_model
+            and entry.gpu_hours >= min_gpu_hours
+            and entry.usd_per_gpu_hour > 0
+            and math.isfinite(entry.usd_per_gpu_hour)
+            and math.isfinite(entry.gpu_hours)
+        ]
+        return sum(totals) if totals else None
+
     def is_provider_banned(
         self,
         *,
         miner_hotkey: str,
         miner_coldkey: str | None = None,
         gpu_uuids: list[str] | None = None,
+        executor_uuid: str | None = None,
     ) -> bool:
         if miner_hotkey in self.banned_hotkeys:
+            return True
+        if executor_uuid and _executor_key(executor_uuid) in {_executor_key(i) for i in self.banned_executor_ids}:
             return True
         if miner_coldkey and miner_coldkey in self.banned_coldkeys:
             return True
@@ -248,6 +334,27 @@ class RentedExecutorsResponse(BaseModel):
                     e.errors(include_url=False, include_input=False),
                 )
         return entries
+
+    @field_validator("executor_configs", mode="before")
+    @classmethod
+    def drop_unreadable_executor_configs(cls, value: Any) -> dict[str, ExecutorConfig]:
+        # A tier a later backend adds must not fail the reply: drop that entry, and read a malformed map as empty.
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            logger.warning("executor_configs is not a map (%s); read as empty", type(value).__name__)
+            return {}
+        configs: dict[str, ExecutorConfig] = {}
+        for executor_id, config in value.items():
+            try:
+                configs[str(executor_id)] = ExecutorConfig.model_validate(config)
+            except ValidationError as e:
+                logger.warning(
+                    "dropped an unreadable executor_configs entry for %s: %s",
+                    executor_id,
+                    e.errors(include_url=False, include_input=False),
+                )
+        return configs
 
     @field_validator("provider_spot_executor_ids", mode="before")
     @classmethod
@@ -323,6 +430,9 @@ class PodRentalActiveResponse(BaseModel):
     # it revives a pod. Absent — an older backend, or a pod it does not know — means recovery of an
     # encrypted volume must stand down rather than guess a path.
     local_volume_path: str | None = None
+    # DAH-7635: the backend lets the container go before the rental closes: its delete can no longer be cancelled,
+    # and the reap is what closes that delete as done. Absent (an older backend) means wait for the close.
+    cleanup_allowed: bool = False
 
 
 class PodHostRebootRecoveredResponse(BaseModel):
@@ -351,6 +461,24 @@ class RentedGpuDropResponse(BaseModel):
     delivery: str | None = None
 
 
+class RentedPodTarget(BaseModel):
+    """One row of `GET /internal/executors/rented?light=true` (DAH-5215 watch): only what the SSH probe dials."""
+    pod_id: str
+    ip: str
+    miner_hotkey: str = ""  # the probe's per-miner DNS quota; "" from an older backend
+    port: int | None = None  # the pod's mapped SSH port
+    status: str | None = None
+
+
+class RentedPodTargets(RootModel[list[RentedPodTarget] | RentedExecutorsResponse]):
+    """The light list, or the full rented list from a backend that ignores `light=true`."""
+
+
+class PodSshReachabilityResponse(BaseModel):
+    # False when nothing was written (no open rental, or the state was already recorded).
+    recorded: bool
+
+
 GPU_DROP_DELIVERY_DISABLED = "disabled"
 GPU_DROP_DELIVERY_NOT_RENTED = "not_rented"
 
@@ -369,6 +497,15 @@ class FillerRunActiveResponse(BaseModel):
     status: str | None = None
     started_at: datetime | None = None
 
+
+
+class StorageOperationActiveResponse(BaseModel):
+    """DAH-6148: whether the backend still has a storage operation open (pending or running), and
+    when its runner last reported progress (before the first report: when it was created)."""
+
+    active: bool
+    status: str | None = None
+    last_report_at: datetime | None = None
 
 # DAH-2757: the states in which the backend still owns the container. `active` is not enough — the
 # backend sets it for RUNNING alone, and a filler the snapshot missed is usually still STARTING.

@@ -5,21 +5,28 @@ and converting the validation context into a JobResult for reporting.
 """
 
 import logging
+import time
 from datetime import datetime
-from typing import Any, Optional
-from uuid import UUID
+from typing import Any, Callable, Optional
 
 from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import MinerJobRequestPayload
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import ResetVerifiedJobReason, ValidationEvent
-from services.gpu_spec_table import normalize_gpu_model
-from services.redis_service import INSPECTOR_EVENT_CHANNEL, RedisService
+from services.gpu_spec_table import (
+    classify_gpu_model,
+    list_sxm_on_pcie_adapter_as_pcie,
+    reference_gpu_model,
+)
+from services.redis_service import GPU_ANCHOR_KEY, INSPECTOR_EVENT_CHANNEL, RedisService
 
 from core.config import settings
 from core.utils import _m, get_extra_info
 from incentive.config import BASE_GPU_MAP
 
+from .checks.rental_owner import rental_of_this_node
 from .checks.verifyx import hold_verifyx_ema, verifyx_ema_hold_reason
+from .event_report_fit import fit_event_report
 from .models import JobResult
 from .pipeline import Context
 
@@ -36,25 +43,67 @@ def _canonicalize_published_gpu_names(specs: dict) -> dict:
         return specs
 
     canonical_details = [
-        {**detail, "name": normalize_gpu_model(detail.get("name"))}
+        {
+            **detail,
+            "name": classify_gpu_model(detail.get("name"), detail.get("capacity")),
+        }
         if isinstance(detail, dict) and detail.get("name")
         else detail
         for detail in details
     ]
+    canonical_details = list_sxm_on_pcie_adapter_as_pcie(specs, canonical_details)
     if canonical_details == details:
         return specs
 
     return {**specs, "gpu": {**gpu, "details": canonical_details}}
 
 
+def pods_rented_gpu_count(rented_data: RentedExecutorsResponse | None, executor_uuid: str) -> int | None:
+    """GPUs the node's rented pods hold, or None when a pod does not report its count."""
+    return rental_gpu_count(rented_data.executors.get(executor_uuid) if rented_data else None)
 
-def _executor_key(executor_uuid: str) -> str:
-    """The backend's form of an executor id. A miner can send it without dashes or in braces, and
-    the backend still reads it as the same id."""
-    try:
-        return str(UUID(executor_uuid))
-    except ValueError:
-        return executor_uuid.lower()
+
+def rental_gpu_count(rented_executor: RentedExecutor | None) -> int | None:
+    """GPUs one rental record's pods hold, or None when it has no pod or a pod does not report its count."""
+    if not rented_executor or not rented_executor.pods:
+        return None
+    pod_gpu_counts: list[int | None] = [pod.gpu_count for pod in rented_executor.pods]
+    if any(count is None or count <= 0 for count in pod_gpu_counts):
+        return None
+    return sum(pod_gpu_counts)
+
+
+def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid) -> dict[str, Any]:
+    """The pay flags one rental list gives a node. A result and a row credited in its place (DAH-7118) both read
+    them here, so a credited row's flags come from the same list as its layout."""
+    uuid = str(executor_uuid)
+    is_spot = bool(rented_data and executor_uuid in rented_data.spot_executor_ids)
+    connected = rented_data.provider_discord_connected_executor_ids if rented_data else None
+    is_on_spot_pay_list = bool(is_spot and executor_uuid in rented_data.provider_spot_executor_ids)
+    executor_config = rented_data.executor_configs.get(uuid) if rented_data else None
+    # the FLEX rule is the rental_price algorithm's; under another one the node stays the Spot node the lists make it
+    is_flex = bool(
+        executor_config and executor_config.tier == "flex" and settings.incentive.algorithm == "rental_price"
+    )
+    return {
+        "is_spot": is_spot and not is_flex,
+        "is_on_spot_pay_list": is_on_spot_pay_list and not is_flex,
+        "is_flex": is_flex,
+        "is_new_rentals_paused": bool(rented_data and executor_uuid in rented_data.new_rentals_paused_executor_ids),
+        "is_in_maintenance": bool(rented_data and executor_uuid in rented_data.maintenance_executor_ids),
+        "is_provider_email_held": bool(
+            rented_data and executor_uuid in rented_data.provider_email_held_executor_ids
+        ),
+        "provider_discord_connected": connected is None or uuid in connected,
+        "default_job_owner": rented_data.get_default_job_owner(executor_uuid) if rented_data else None,
+        "has_lium_filler": bool(rented_data and rented_data.get_filler_containers(executor_uuid)),
+        # DAH-7419: only the exact value the validator acts on counts; another, a null or a missing error_type does not
+        "is_filler_low_output": bool(
+            rented_data
+            and any(filler.error_type == "low_output" for filler in rented_data.fillers_by_executor.get(uuid, []))
+        ),
+    }
+
 
 class ResultHandler:
     """Handles post-pipeline result processing and persistence."""
@@ -78,6 +127,7 @@ class ResultHandler:
         log_text: str,
         success: bool,
         validation_event: ValidationEvent | None = None,
+        hold_reset: Callable[[dict], bool] | None = None,
     ) -> JobResult:
         """Handle task result by persisting verification data and building JobResult.
 
@@ -89,6 +139,8 @@ class ResultHandler:
             log_text: Log message for this result
             success: Whether validation succeeded
             validation_event: Structured final validation outcome
+            hold_reset: given a verified-job reset's clear_verified_job_info arguments, files it for the cycle end
+                and returns True, or returns False and the reset is sent here (DAH-3405)
 
         Returns:
             JobResult containing all validation outcomes
@@ -103,6 +155,9 @@ class ResultHandler:
                     "success": success,
                     "score": context.score,
                     "job_score": context.job_score,
+                    "job_batch_id": miner_info.job_batch_id,
+                    # counted from the executor task's start, as the per-node task limit is
+                    "pipeline_elapsed_s": round(time.monotonic() - context.started_at_monotonic, 1),
                 },
             )
         )
@@ -121,6 +176,7 @@ class ResultHandler:
                 verified_job_info=verified_job_info,
                 context=context,
                 success=success,
+                hold_reset=hold_reset,
             )
         else:
             logger.info("DRY_RUN: Skipping Redis persistence")
@@ -140,36 +196,36 @@ class ResultHandler:
             parts = gpu_model_count.split(":")
             gpu_model = parts[0]
             gpu_count = int(parts[1])
+        # DAH-5088: the result is scored under its reference model's key (rate, base, caps, price
+        # anchor, per-type pool); the card's own name stays in the published specs.
+        gpu_details = context.state.gpu_details or []
+        capacity_mb = gpu_details[0].get("capacity") if gpu_details else None
+        gpu_model = reference_gpu_model(gpu_model, capacity_mb) or gpu_model
 
-        is_spot = bool(
-            context.state.rented_data
-            and executor_info.uuid in context.state.rented_data.spot_executor_ids
-        )
-        is_on_spot_pay_list = bool(
-            is_spot
-            and executor_info.uuid in context.state.rented_data.provider_spot_executor_ids
-        )
-        is_new_rentals_paused = bool(
-            context.state.rented_data
-            and executor_info.uuid in context.state.rented_data.new_rentals_paused_executor_ids
-        )
-        is_provider_email_held = bool(
-            context.state.rented_data
-            and executor_info.uuid in context.state.rented_data.provider_email_held_executor_ids
-        )
-        default_job_owner = (
-            context.state.rented_data.get_default_job_owner(executor_info.uuid)
-            if context.state.rented_data
-            else None
-        )
-        provider_discord_connected = self._get_provider_discord_connected(context)
         rented_data = context.state.rented_data
-        has_lium_filler = bool(
-            rented_data and rented_data.get_filler_containers(executor_info.uuid)
-        )
+        pay_flags = rental_pay_flags(rented_data, executor_info.uuid)
+        is_spot = pay_flags["is_spot"]
         filler_revenue_per_gpu_hour = (
             rented_data.get_filler_revenue_per_gpu_hour(
-                BASE_GPU_MAP.get(gpu_model or ""), gpu_count, settings.FILLER_REVENUE_MIN_GPU_HOURS
+                BASE_GPU_MAP.get(gpu_model or ""),
+                gpu_count,
+                settings.get_filler_revenue_min_gpu_hours(is_spot),
+            )
+            if rented_data
+            else None
+        )
+        filler_revenue_per_gpu_hour_at_spot_sample = (
+            rented_data.get_filler_revenue_per_gpu_hour(
+                BASE_GPU_MAP.get(gpu_model or ""),
+                gpu_count,
+                settings.get_filler_revenue_min_gpu_hours(is_spot=True),
+            )
+            if pay_flags["is_flex"]
+            else None
+        )
+        filler_revenue_usd_per_hour = (
+            rented_data.get_filler_revenue_usd_per_hour(
+                BASE_GPU_MAP.get(gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
             )
             if rented_data
             else None
@@ -181,7 +237,8 @@ class ResultHandler:
             {
                 **(context.state.specs or {}),
                 "tdx_attestation_passed": context.tdx_attestation_passed,
-                "is_spot": is_spot,
+                # the raw Spot list: FLEX pay does not change the tier the backend stores and shows
+                "is_spot": bool(rented_data and executor_info.uuid in rented_data.spot_executor_ids),
             }
         )
         specs = self._specs_with_verifyx_ema_hold(context, specs, validation_event)
@@ -248,16 +305,13 @@ class ResultHandler:
             ssh_pub_keys=context.ssh_pub_keys,
             is_rented=context.rented,
             rented_gpu_count=self._get_rented_gpu_count(context),
-            is_spot=is_spot,
-            is_on_spot_pay_list=is_on_spot_pay_list,
-            is_new_rentals_paused=is_new_rentals_paused,
+            rental_pod_ids=self._get_rental_pod_ids(context),
+            **pay_flags,
             is_provider_banned=context.is_provider_banned,
-            provider_discord_connected=provider_discord_connected,
-            is_provider_email_held=is_provider_email_held,
             rental_created_at=self._get_rental_created_at(context),
-            default_job_owner=default_job_owner,
-            has_lium_filler=has_lium_filler,
             filler_revenue_per_gpu_hour=filler_revenue_per_gpu_hour,
+            filler_revenue_per_gpu_hour_at_spot_sample=filler_revenue_per_gpu_hour_at_spot_sample,
+            filler_revenue_usd_per_hour=filler_revenue_usd_per_hour,
             tdx_attestation_passed=context.tdx_attestation_passed,
             gpu_attestation_passed=context.gpu_attestation_passed,
             executor_image_report=executor_image_report,
@@ -265,6 +319,10 @@ class ResultHandler:
             # DAH-3338: the whole list; MinerService.publish_machine_specs bounds the spec's copy
             # and cuts the PodStatesReport chunks.
             pod_states=list(context.state.pod_states) or None,
+            host_runtime_fault=context.state.host_runtime_fault,
+            rented_pod_faults=context.state.rented_pod_faults,
+            rental_held_failures=list(context.state.rental_held_failures),
+            idle_checks_passed=list(dict.fromkeys(context.idle_checks_passed)),
         )
 
     @staticmethod
@@ -273,7 +331,7 @@ class ResultHandler:
         specs: dict[str, Any],
         validation_event: ValidationEvent | None,
     ) -> dict[str, Any]:
-        """``specs`` with the VerifyX EMA held when this cycle must not move it and the flag is on."""
+        """``specs`` with the VerifyX EMA held when this cycle must not move it."""
         # The pipeline names the fatal check that ended the run in the last event's summary.
         failed_check_id = (
             validation_event.what_we_saw.get("steps_failed") if validation_event else None
@@ -282,13 +340,10 @@ class ResultHandler:
         if not ema_hold_reason:
             return specs
         held_specs = hold_verifyx_ema(context, specs)
-        hold_enabled = settings.VERIFYX_EMA_HOLD_ENABLED
         if held_specs.get("network") != specs.get("network"):
             logger.info(
                 _m(
-                    "VerifyX EMA held: this cycle's sample does not move it"
-                    if hold_enabled
-                    else "VerifyX EMA hold is off: this cycle's sample would not have moved it",
+                    "VerifyX EMA held: this cycle's sample does not move it",
                     extra=get_extra_info(
                         {
                             "executor_id": context.executor.uuid,
@@ -299,7 +354,7 @@ class ResultHandler:
                     ),
                 )
             )
-        return held_specs if hold_enabled else specs
+        return held_specs
 
     @staticmethod
     def _get_rented_gpu_count(context: Context) -> int | None:
@@ -308,16 +363,20 @@ class ResultHandler:
         None (not rented, no pod data, or a backend that doesn't report per-pod gpu_count yet)
         keeps today's whole-box rented scoring.
         """
-        rented_data = context.state.rented_data
-        if not rented_data or not context.rented:
+        if not context.rented:
             return None
-        rented_executor = rented_data.executors.get(context.executor.uuid)
-        if not rented_executor or not rented_executor.pods:
+        return pods_rented_gpu_count(context.state.rented_data, context.executor.uuid)
+
+    @staticmethod
+    def _get_rental_pod_ids(context: Context) -> list[str] | None:
+        """The snapshot's rental of this node as the verdict read it: [] idle, its pod ids rented, None when the two
+        disagree or the rental lists no pod."""
+        rental = rental_of_this_node(context)
+        if not context.rented:
+            return [] if rental is None else None
+        if rental is None or not rental.pods:
             return None
-        pod_gpu_counts: list[int | None] = [pod.gpu_count for pod in rented_executor.pods]
-        if any(count is None or count <= 0 for count in pod_gpu_counts):
-            return None
-        return sum(pod_gpu_counts)
+        return sorted(str(pod.pod_id) for pod in rental.pods)
 
     @staticmethod
     def _get_rental_created_at(context: Context) -> datetime | None:
@@ -331,36 +390,13 @@ class ResultHandler:
         return max(created_dates) if created_dates else None
 
     @staticmethod
-    def _get_provider_discord_connected(context: Context) -> bool:
-        rented_data = context.state.rented_data
-        if not rented_data:
-            return True
-
-        connected_executor_ids = rented_data.provider_discord_connected_executor_ids
-        if connected_executor_ids is None:
-            return True
-
-        return str(context.executor.uuid) in connected_executor_ids
+    def _is_filler_low_output(context: Context, executor_info: ExecutorSSHInfo) -> bool:
+        """The backend reports a problem on one of the node's filler entries (DAH-7419)."""
+        return rental_pay_flags(context.state.rented_data, executor_info.uuid)["is_filler_low_output"]
 
     @staticmethod
-    def _get_record_owner(context: Context) -> str | None:
-        """The backend's owner of this executor (the hotkey its node is listed under: the pool hotkey
-        for a custodied account, else its miner hotkey), or None.
-
-        None lets every write to the verified record through. An executor missing from a map the
-        backend does send is logged: the backend creates the row on the node's first report, so
-        a new node has none for a cycle or so."""
-        rented_data = context.state.rented_data
-        owners = rented_data.executor_owner_hotkeys if rented_data else {}
-        owner = owners.get(_executor_key(str(context.executor.uuid)))
-        if owners and not owner:
-            logger.info(
-                _m(
-                    "VERIFIED_RECORD_OWNER_UNKNOWN",
-                    extra={"executor_uuid": str(context.executor.uuid)},
-                )
-            )
-        return owner or None
+    def _get_provider_discord_connected(context: Context) -> bool:
+        return rental_pay_flags(context.state.rented_data, context.executor.uuid)["provider_discord_connected"]
 
     async def _persist_verification_data(
         self,
@@ -369,6 +405,7 @@ class ResultHandler:
         verified_job_info: dict,
         context: Context,
         success: bool,
+        hold_reset: Callable[[dict], bool] | None = None,
     ) -> None:
         """Persist verification data to Redis based on validation outcome.
 
@@ -378,8 +415,8 @@ class ResultHandler:
             verified_job_info: Previous verification info
             context: Pipeline context with verification state
             success: Whether validation succeeded
+            hold_reset: see handle_result
         """
-        record_owner = self._get_record_owner(context)
         if success:
             # On success, update verification data if we have GPU info
             gpu_model_count = context.state.gpu_model_count or ""
@@ -389,32 +426,47 @@ class ResultHandler:
                 await self.redis_service.set_verified_job_info(
                     miner_hotkey=miner_hotkey,
                     executor_id=executor_id,
-                    prev_info=verified_job_info,
+                    # a full set of other cards: this cycle's set becomes the anchor
+                    prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if context.gpu_reanchor else verified_job_info,
                     success=True,
                     spec=gpu_model_count,
                     uuids=gpu_uuids,
-                    record_owner=record_owner,
                 )
         else:
             # On failure, either clear or mark as failed
             if context.clear_verified_job_info:
                 reason = self._resolve_clear_reason(context.clear_verified_job_reason)
-                await self.redis_service.clear_verified_job_info(
+                # DAH-2865: the address and cycle this check ran in, so the backend can drop a reset that arrives
+                # after the provider moved the node to another address under the same id, however late it arrives
+                evidence = {
+                    **(context.clear_verified_job_evidence or {}),
+                    "executor_ip": context.executor.address,
+                    "executor_port": context.executor.port,
+                    **({"job_batch_id": context.config.job_batch_id} if context.config.job_batch_id else {}),
+                }
+                reset = dict(
                     miner_hotkey=miner_hotkey,
                     executor_id=executor_id,
                     prev_info=verified_job_info,
                     reason=reason,
-                    evidence=context.clear_verified_job_evidence,
-                    anchor_broken=context.gpu_anchor_broken,
-                    record_owner=record_owner,
+                    evidence=evidence,
+                    unrented_only=context.clear_verified_job_unrented_only,
+                    reanchor_uuids=(context.state.gpu_uuids or '') if context.gpu_reanchor else '',
+                    respec=(context.state.gpu_model_count or '') if context.gpu_respec else '',
                 )
+                if hold_reset is not None and hold_reset(reset):
+                    return
+                await self.redis_service.clear_verified_job_info(**reset)
             else:
+                # a full set of other cards stays anchored when a later check failed, or it re-anchors every cycle
+                reanchor_uuids = (context.state.gpu_uuids or '') if context.gpu_reanchor else ''
                 await self.redis_service.set_verified_job_info(
                     miner_hotkey=miner_hotkey,
                     executor_id=executor_id,
-                    prev_info=verified_job_info,
+                    # a cleared anchor marks the re-anchor as this pass's own change (kept over a concurrent write)
+                    prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if reanchor_uuids else verified_job_info,
                     success=False,
-                    record_owner=record_owner,
+                    uuids=reanchor_uuids,
                 )
 
     @staticmethod
@@ -436,10 +488,10 @@ class ResultHandler:
             return ResetVerifiedJobReason.DEFAULT
 
     async def _publish_inspector_event(self, event: dict, miner_hotkey: str) -> None:
-        payload = {
-            **event,
-            "miner_hotkey": miner_hotkey,
-        }
+        # DAH-6478: capped here, before Redis; an oversized message drops the connector's whole subscription
+        payload = fit_event_report({**event, "miner_hotkey": miner_hotkey})
+        if payload is None:
+            return
         try:
             await self.redis_service.publish(
                 INSPECTOR_EVENT_CHANNEL,

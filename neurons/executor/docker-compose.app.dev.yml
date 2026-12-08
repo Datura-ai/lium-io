@@ -14,6 +14,8 @@ services:
       - /etc/nvidia-container-runtime/config.toml:/etc/nvidia-container-runtime/config.toml
       - reserve_data:/var/lium-reserve
       - pod_logs:/var/lib/executor-pod-logs
+      # DAH-5729: sshd host keys survive recreation (ssh_host_keys.sh)
+      - ssh_host_keys:/var/lib/executor-ssh-host-keys
     pid: host
     privileged: true
     # A renter's workload gets the whole host's cores and nearly all its RAM, with nothing reserved
@@ -25,19 +27,6 @@ services:
     oom_score_adj: -900
     environment:
       - NVIDIA_DRIVER_CAPABILITIES=all
-    labels:
-      autoheal: true
-    healthcheck:
-      # probe the app itself on the loopback (no docker networking involved):
-      # a wedged agent goes unhealthy and autoheal restarts it, while nvidia-smi
-      # only proved the GPU driver was alive. Conservative thresholds so a
-      # host-IO storm (~2.5 min of continuous failure needed) cannot trigger
-      # false restarts.
-      test: [ "CMD-SHELL", "curl -fsS --max-time 5 http://127.0.0.1:${INTERNAL_PORT}/version || exit 1" ]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 120s
     deploy:
       resources:
         reservations:
@@ -61,14 +50,7 @@ services:
     depends_on:
       - executor
 
-  autoheal:
-    restart: always
-    image: willfarrell/autoheal
-    # autoheal is what restarts a wedged executor, so it must itself survive a host OOM.
-    oom_score_adj: -900
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-
 volumes:
   reserve_data:
   pod_logs:
+  ssh_host_keys:

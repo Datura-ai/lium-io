@@ -1,33 +1,36 @@
 from __future__ import annotations
 
 import json
-import logging
 import shlex
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from services import executor_payload
 from core.config import settings
-from core.utils import _m, get_extra_info
 
 from ..messages import PinnedMemoryProbeMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
-
-logger = logging.getLogger(__name__)
+from .capability import get_filler_only_container, lium_workload_live_now
 
 # Stdlib-only, shipped over stdin like the kernel-fault probe (DAH-3035): nothing to upload or update.
 PROBE_SOURCE_PATH = Path(__file__).resolve().parents[3] / "miner_jobs" / "pinned_memory_probe.py"
 PROBE_SOURCE = PROBE_SOURCE_PATH.read_text()
 PROBE_JSON_MARKER = "PINNED_MEMORY_PROBE_JSON:"
-# The probe bounds itself: 20 s to count the devices, `nvidia-smi conf-compute` capped at 10 s, one 30 s
-# budget for every card's setup and copy together. This cap sits above that sum and only catches an
-# interpreter that never printed or an SSH channel that stalled (scored UNKNOWN, not a fault).
-PROBE_TIMEOUT_SECONDS = 90
+# The probe bounds itself: 20 s to count the devices, `nvidia-smi conf-compute` capped at 10 s, 60 s for every
+# card's setup, then 10 s per card from its own copy start, ending at the latest 10 s after the setup budget
+# (DAH-6451), plus up to 6 s per card to reap a worker still in teardown (about 2 s per card on a real 8x H200 TDX
+# node). This cap sits above that sum (148 s for 8 cards) and only catches an interpreter that never printed or an SSH
+# channel that stalled (scored UNKNOWN, not a fault).
+PROBE_TIMEOUT_SECONDS = 150
 OUTPUT_TAIL_CHARS = 800
 # the report is executor-controlled: bound what is copied into the event
 MAX_FAULT_LINES = 16
 MAX_FAULT_CHARS = 300
 MAX_GPUS = 16
+# what the probe reports for a card whose copy never finished inside the budget
+HUNG_COPY_FAULT_SUFFIX = ": worker hung during copy"
 
 
 class PinnedMemoryProbeCheck:
@@ -40,10 +43,14 @@ class PinnedMemoryProbeCheck:
     allocates 64 MB with cuMemAllocHost on each card, copies it H2D and back through the async copy engines and
     compares it on the host; it also reports the cpuinfo tdx_guest flag and `nvidia-smi conf-compute -f` as evidence.
 
-    PINNED_MEMORY_PROBE_CHECK_ENABLED runs it, PINNED_MEMORY_PROBE_ENFORCEMENT_ENABLED lets a fault fail the
-    (fatal) check, which keeps the node unrentable. Both default on: the probe is a few-ms copy per card, and only
-    wrong data, a copy error or a copy that hangs counts as a fault. A probe that could not run (no libcuda, a
+    PINNED_MEMORY_PROBE_CHECK_ENABLED (default on, a few-ms copy per card) runs it; a fault fails the (fatal)
+    check, which keeps the node unrentable. Wrong data, a copy error, a copy that hangs or a
+    driver error naming a broken GPU (BROKEN_GPU_CODES) counts as a fault. A probe that could not run (no libcuda, a
     context or allocation refused, a memlock limit) passes with PINNED_MEMORY_PROBE_UNKNOWN.
+
+    A Lium filler holds the cards, so the probe skips a filler-only node the way the kernel-fault probe does,
+    and a copy that only hung is re-checked against the backend's live workload the way CapabilityCheck does:
+    on 19 Oct a copy hung on an honest 8x B200 beside our own filler.
     """
 
     check_id = "gpu.validate.pinned_memory"
@@ -55,7 +62,17 @@ class PinnedMemoryProbeCheck:
                 passed=True, event=render_message(Msg.DISABLED, ctx=ctx, check_id=self.check_id)
             )
 
-        command = f"{shlex.quote(ctx.executor.python_path)} -I -"
+        filler_container = get_filler_only_container(ctx)
+        if filler_container:
+            event = render_message(
+                Msg.FILLER_SKIPPED,
+                ctx=ctx,
+                check_id=self.check_id,
+                what={"filler_container": filler_container},
+            )
+            return CheckResult(passed=True, event=event)
+
+        command = f"{shlex.quote(executor_payload.EXECUTOR_PYTHON)} -I -"
         run = await ctx.runner.run(
             command, timeout=PROBE_TIMEOUT_SECONDS, retryable=False, stdin_text=PROBE_SOURCE
         )
@@ -97,26 +114,28 @@ class PinnedMemoryProbeCheck:
                 if isinstance(faults, list)
                 else ""
             )
-            enforce = settings.PINNED_MEMORY_PROBE_ENFORCEMENT_ENABLED
             what["error"] = (error or "fault")[: MAX_FAULT_LINES * MAX_FAULT_CHARS]
-            # logged directly: a passing check's event is not the cycle's log line, and the shadow count needs one
-            logger.warning(
-                _m(
-                    "PINNED_MEMORY_PROBE_FAILED",
-                    extra=get_extra_info(
-                        {**ctx.default_extra, "enforced": enforce, "error": what["error"]}
-                    ),
-                )
-            )
-            event = render_message(
-                Msg.PROBE_FAILED,
-                ctx=ctx,
-                check_id=self.check_id,
-                severity=None if enforce else "warning",
-                impact=None if enforce else "Shadow observation only: score was NOT changed",
-                what=what,
-            )
-            return CheckResult(passed=not enforce, event=event)
+            # wrong data is never waived; only a copy that hung may have lost the card to a Lium workload
+            if _only_hung_copies(faults):
+                lium_workload = await lium_workload_live_now(ctx)
+                if lium_workload is not None:
+                    event = render_message(
+                        Msg.WORKLOAD_SKIPPED,
+                        ctx=ctx,
+                        check_id=self.check_id,
+                        what={
+                            **what,
+                            "workload": lium_workload.kind,
+                            "containers": list(lium_workload.container_names),
+                        },
+                    )
+                    return CheckResult(
+                        passed=True,
+                        event=event,
+                        updates={"state": replace(ctx.state, rented_data=lium_workload.snapshot)},
+                    )
+            event = render_message(Msg.PROBE_FAILED, ctx=ctx, check_id=self.check_id, what=what)
+            return CheckResult(passed=False, event=event)
         what["error"] = _cap(report.get("error")) or f"probe status {_cap(status)!r}"
         return CheckResult(
             passed=True,
@@ -134,6 +153,14 @@ def _parse_report(stdout: str) -> dict[str, Any] | None:
                 return None
             return parsed if isinstance(parsed, dict) else None
     return None
+
+
+def _only_hung_copies(faults: Any) -> bool:
+    return (
+        isinstance(faults, list)
+        and bool(faults)
+        and all(isinstance(fault, str) and fault.endswith(HUNG_COPY_FAULT_SUFFIX) for fault in faults)
+    )
 
 
 def _cap(value: Any) -> Any:

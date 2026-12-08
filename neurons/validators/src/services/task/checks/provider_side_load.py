@@ -5,14 +5,21 @@ import logging
 import math
 from dataclasses import dataclass
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any
 
 from core.config import settings
 from core.utils import _m, get_extra_info
 from services.const import LIUM_INFRA_CONTAINER_PREFIXES
+from services.storage_operations import (
+    STORAGE_HELPER_KEY_MARK,
+    report_exited_detached_helper,
+    settle_excused_storage_helper_keys,
+)
 
 from .cpu_truth import advertised_cpu_count
 from .custom_build_orphan_sweep import BUILD_DIND_PREFIX
+from .rental_owner import rental_of_this_node
 from .gpu_usage import (
     carries_a_rental_prefix,
     lium_workload_containers,
@@ -36,6 +43,18 @@ PROVIDER_SIDE_DISK_LIMIT_KB = 100 * 1024 * 1024  # 100 GB outside docker
 # own stack is matched by image digest instead and stays uncapped - the scrape itself runs in
 # that container and can hold several cores, and zeroing an honest node is the worse error.
 CLAIMED_EXCUSE_CORES = PROVIDER_SIDE_CPU_CORES_LIMIT
+
+# DAH-6148: a Lium backup runs restic in a `lium-storage-<operation>` helper container (executor
+# storage/restic.py). It is on no rental list and usually starts between the scrape and the second
+# look, so its cores landed on the provider. Only the helpers this validator started on the node
+# are excused (storage_operations.settle_excused_storage_helper_keys: by exact name while the
+# backend has the operation open; files on the node are the provider's to write, so never asked),
+# and only up to restic's GOMAXPROCS: a container that merely wears the prefix, or takes a
+# helper's name after its operation ended, stays the provider's.
+STORAGE_HELPER_EXCUSE_CORES = 8.0
+# ...and only while its runner reported within this (it reports every 30 s; Rustam, DAH-6148)
+STORAGE_REPORT_MAX_AGE_SECONDS = 10 * 60
+STORAGE_REPORT_MAX_FUTURE_SECONDS = 60
 
 # A second look before any money is withheld, the same rule the foreign-GPU twin follows with
 # the live card. The scrape's window is about two seconds, and Lium's own housekeeping
@@ -113,12 +132,17 @@ def provider_cores_outside_lium(
     Matching by both id and name, because the scrape reports full ids and `docker stats`
     reports the first 12 characters.
     """
-    lium_short_ids: set[str] = {key[:12] for key in lium_container_keys}
-    lium_percent: float = sum(
-        row.measured_cpu_percent
-        for row in rows
-        if row.name in lium_container_keys or row.container_id[:12] in lium_short_ids
-    )
+    lium_short_ids: set[str] = {
+        key[:12] for key in lium_container_keys if not key.startswith(STORAGE_HELPER_KEY_MARK)
+    }
+    lium_percent = helper_percent = 0.0
+    for row in rows:
+        if f"{STORAGE_HELPER_KEY_MARK}{row.name}" in lium_container_keys:
+            # a helper this validator started: excused up to the cap below
+            helper_percent += row.measured_cpu_percent
+        elif row.name in lium_container_keys or row.container_id[:12] in lium_short_ids:
+            lium_percent += row.measured_cpu_percent
+    lium_percent += min(helper_percent, STORAGE_HELPER_EXCUSE_CORES * 100)
     # Floor, not round: 1.96 cores must not become 2.0 and cross the limit on its own. The
     # inner round absorbs float noise first, so an exact 1.6 does not floor to 1.5.
     provider_cores = max(0.0, host_cores - lium_percent / 100)
@@ -246,11 +270,12 @@ async def lium_containers(ctx: Context) -> set[str] | None:
     # A custom image builds in `lium-dind-build-<pod_id>`, which is on no rental list and burns
     # cores. The pod id keeps the name rename-proof: it has to match a pod the BACKEND reports
     # here, the same rule the orphan sweep removes such a container by.
-    rented_executor = ctx.state.rented_data.executors.get(ctx.executor.uuid)
+    rented_executor = rental_of_this_node(ctx)
     if rented_executor:
         containers.update(f"{BUILD_DIND_PREFIX}{pod.pod_id}" for pod in rented_executor.pods)
     specs = ctx.state.specs or {}
     containers.update(await late_started_containers_the_backend_owns(ctx, containers))
+    containers.update(await excused_storage_helper_keys(ctx))
     stack_ids: set[str] = executor_stack_container_ids(specs)
     if settings.PROVIDER_SIDE_LOAD_STACK_EXCUSE_CAP_ENABLED and stack_excuse_is_over_its_cap(specs):
         # like the name tier: over the cap the whole tier excuses nothing
@@ -261,13 +286,54 @@ async def lium_containers(ctx: Context) -> set[str] | None:
     return containers
 
 
-def executor_stack_container_ids(specs: dict[str, Any]) -> set[str]:
-    """Ids of the containers running the executor's own image.
+async def excused_storage_helper_keys(ctx: Context) -> set[str]:
+    return await settle_excused_storage_helper_keys(
+        ctx.services.redis, ctx.executor.uuid, lambda op: storage_operation_open(ctx, op)
+    )
 
-    `docker.container_id` names one of them, but the stack runs that image TWICE - `executor`
-    and `monitor` - so the id alone leaves the second one looking like a stranger's workload.
-    They are matched by image digest instead. The stack's other containers (postgres, autoheal)
-    run other images and stay on the provider's side, where their idle load belongs.
+
+async def storage_operation_open(ctx: Context, operation_id: str) -> bool | None:
+    """True while the backend has the operation open and its runner reported within
+    STORAGE_REPORT_MAX_AGE_SECONDS; False once the backend ended it; None when it did not answer
+    or the open operation went quiet (the record stays, nothing is excused this cycle)."""
+    try:
+        answer = await ctx.services.backend.get_storage_operation_active(operation_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Storage operation %s status unreadable: %s", operation_id, exc)
+        return None
+    if answer is None or not answer.active:
+        return None if answer is None else False
+    # a cancel the backend is running stops the helper itself and reports CANCELLED; a dead helper then is not lost
+    if answer.status != "CANCEL_REQUESTED" and ctx.runner is not None and await report_exited_detached_helper(
+        lambda command: _stdout(ctx, command), ctx.services.redis, operation_id
+    ):
+        return False
+    # the progress token lives on the node, so open alone is not proof the helper still works
+    # for Lium: an operation whose runner stopped reporting excuses nothing
+    if answer.last_report_at is None:
+        return None
+    last_report_at = answer.last_report_at
+    if last_report_at.tzinfo is None:
+        last_report_at = last_report_at.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - last_report_at).total_seconds()
+    # a report "from the future" would pass any age check: past a minute of clock skew, no answer
+    fresh = -STORAGE_REPORT_MAX_FUTURE_SECONDS <= age <= STORAGE_REPORT_MAX_AGE_SECONDS
+    return True if fresh else None
+
+
+async def _stdout(ctx: Context, command: str) -> str | None:
+    result = await ctx.runner.run(command, timeout=CPU_RESAMPLE_TIMEOUT_SECONDS, retryable=False)
+    return result.stdout if result.success else None
+
+
+def executor_stack_container_ids(specs: dict[str, Any]) -> set[str]:
+    """Ids of the executor's own stack: `docker.container_id` (the executor, where the scrape
+    runs) and at most ONE other container on its image digest (the monitor).
+
+    Any container started from the executor image carries its digest, so a match alone proves
+    nothing (DAH-6251). A single match is the monitor; with two or more, none is excused, since
+    their scrape-time load cannot say which one is the monitor. The stack's other containers (postgres, autoheal) run other images and
+    stay on the provider's side, where their idle load belongs.
     """
     docker_info = specs.get("docker")
     executor_id = (
@@ -276,20 +342,32 @@ def executor_stack_container_ids(specs: dict[str, Any]) -> set[str]:
     rows = docker_containers(specs)
     executor_digest = next((row.digest for row in rows if row.container_id == executor_id), "")
     ids: set[str] = {executor_id}
-    if executor_digest:
-        ids.update(row.container_id for row in rows if row.digest == executor_digest)
+    others = [
+        row for row in rows if executor_digest and row.digest == executor_digest and row.container_id != executor_id
+    ]
+    # two or more matches cannot tell the monitor from a burner on the same image: excuse none
+    if len(others) == 1:
+        ids.add(others[0].container_id)
     # an empty id is "the scrape did not say", never a container to excuse
     ids.discard("")
     return ids
 
 
 def executor_stack_excuse(specs: dict[str, Any]) -> tuple[int, float]:
-    """How many containers the executor's image digest excuses, and the cores they held in the
-    scrape window. Any container started from that image carries the digest, so this tier is as
-    free to claim as a name: the stack is two containers, and what they hold is the scrape."""
+    """How many containers the executor's stack excuses (at most two), and the cores they held in
+    the scrape window."""
     stack_ids = executor_stack_container_ids(specs)
     rows = [row for row in docker_containers(specs) if row.container_id in stack_ids]
     return len(rows), round(sum(row.cpu_percent or 0.0 for row in rows) / 100, 2)
+
+
+def executor_monitor_cores(specs: dict[str, Any]) -> float:
+    """Cores of the stack's second container (the monitor), recorded to size its own cap."""
+    docker_info = specs.get("docker")
+    executor_id = docker_info.get("container_id") if isinstance(docker_info, dict) else None
+    monitor_ids = executor_stack_container_ids(specs) - {executor_id}
+    rows = [row for row in docker_containers(specs) if row.container_id in monitor_ids]
+    return round(sum(row.cpu_percent or 0.0 for row in rows) / 100, 2)
 
 
 def stack_excuse_is_over_its_cap(specs: dict[str, Any]) -> bool:
@@ -303,7 +381,8 @@ def compute_provider_side_load(
     across all cores) minus the core-percents of LIUM's containers only, in cores. A container
     Lium did not put there is the provider's own workload and stays in the total - subtracting
     it would let the provider mine another subnet with `docker run` and read as idle. Disk:
-    hard_disk.used minus the docker breakdown (images+containers+volumes, DAH-2514), in kB —
+    hard_disk.data_root_used minus data_root_docker_used (the docker breakdown on data-root's filesystem;
+    older scrapes: used minus images+containers+volumes, DAH-2514), in kB —
     includes the OS baseline, so thresholds must leave room for it.
 
     Each part needs all its inputs present, numeric and well-shaped, else stays None — never
@@ -329,8 +408,13 @@ def compute_provider_side_load(
 
     try:
         hard_disk = specs.get("hard_disk") or {}
-        used_kb = int(hard_disk.get("used"))
-        docker_parts_kb = [int(hard_disk.get(key)) for key in ("images", "containers", "volumes")]
+        if "data_root_docker_used" in hard_disk:
+            # data-root's own used kB less only the docker bytes on that filesystem (a split store holds the rest)
+            used_kb = int(hard_disk.get("data_root_used"))
+            docker_parts_kb = [int(hard_disk.get("data_root_docker_used"))]
+        else:
+            used_kb = int(hard_disk.get("used"))
+            docker_parts_kb = [int(hard_disk.get(key)) for key in ("images", "containers", "volumes")]
         if used_kb >= 0 and all(part_kb >= 0 for part_kb in docker_parts_kb):
             disk_kb = max(0, used_kb - sum(docker_parts_kb))
     except (TypeError, ValueError, AttributeError, OverflowError):
@@ -417,9 +501,9 @@ class ProviderSideLoadCheck:
     because he never touches the card.
 
     The verdict comes from the specs the scrape already collects: host CPU minus every Lium
-    container's CPU, and disk used minus the docker breakdown. Above the floors the node is
-    judged, rented or idle alike — the provider cheats the renter in the first case and the
-    marketplace in the second.
+    container's CPU, and disk used minus the docker breakdown. Above the floors an idle node is
+    judged; beside a Lium pod or filler the reading is logged only, since it carries Lium's own
+    load. A workload the provider runs all day shows on the idle cycles.
 
     Shadow by default like every other money-withholding gate: without
     PROVIDER_SIDE_LOAD_ENFORCEMENT_ENABLED the verdict is logged, not scored. An inability to
@@ -482,6 +566,7 @@ class ProviderSideLoadCheck:
         return {
             "executor_stack_containers": stack_containers,
             "executor_stack_cores": stack_cores,
+            "executor_monitor_cores": executor_monitor_cores(ctx.state.specs or {}),
             "executor_uuid": ctx.executor.uuid,
             "provider_cpu_cores": provider_side_load.cpu_cores,
             "provider_disk_gb": (
@@ -507,16 +592,35 @@ class ProviderSideLoadCheck:
         )
         if (measured.cpu_cores or 0.0) < PROVIDER_SIDE_CPU_CORES_LIMIT:
             return measured
+        if lium_container_keys is not None:
+            # the second look trusts only a fresh read of the helpers: a backup that started since
+            # the first read is excused, one the backend ended since is not
+            lium_container_keys = {
+                key for key in lium_container_keys if not key.startswith(STORAGE_HELPER_KEY_MARK)
+            } | await excused_storage_helper_keys(ctx)
         return replace(
             measured,
             cpu_cores=await self._resample_cpu_cores(ctx, lium_container_keys),
         )
 
-    async def run(self, ctx: Context) -> CheckResult:
-        if not settings.PROVIDER_SIDE_LOAD_CHECK_ENABLED:
-            event = render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id)
-            return CheckResult(passed=True, event=event)
+    @staticmethod
+    def _is_cpu_verdict_scored(
+        ctx: Context, provider_side_load: ProviderSideLoad, lium_container_keys: set[str] | None
+    ) -> bool:
+        """Only the CPU half withholds money. A high disk figure is reported and never scored:
+        it is read once, with no second look, and every docker category nobody enumerated
+        (loopback volumes, json logs, BuildCache so far) lands in it and would zero an honest
+        node. The shadow week measures the disk numbers before that half is armed.
+        Beside a Lium pod or filler the host reading carries Lium's own load; a rental-named key of
+        `lium_containers` is one the backend reported or confirmed after the cycle's snapshot."""
+        late_workloads: set[str] = {
+            key for key in lium_container_keys or () if carries_a_rental_prefix(key)
+        }
+        return provider_side_load.is_cpu_above_limit and not (
+            lium_workload_containers(ctx) | late_workloads
+        )
 
+    async def run(self, ctx: Context) -> CheckResult:
         lium_container_keys = await lium_containers(ctx)
         provider_side_load = await self.measure_provider_side_load(ctx, lium_container_keys)
         if not provider_side_load.is_measured:
@@ -539,18 +643,14 @@ class ProviderSideLoadCheck:
             event = render_message(Msg.LOAD_OK, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(passed=True, event=event, updates=updates)
 
-        # Only the CPU half withholds money. A high disk figure is reported and never scored:
-        # it is read once, with no second look, and every docker category nobody enumerated
-        # (loopback volumes, json logs, BuildCache so far) lands in it and would zero an honest
-        # node. The shadow week measures the disk numbers before that half is armed.
-        enforce: bool = (
-            settings.PROVIDER_SIDE_LOAD_ENFORCEMENT_ENABLED
-            and provider_side_load.is_cpu_above_limit
-        )
+        is_cpu_verdict_scored = self._is_cpu_verdict_scored(ctx, provider_side_load, lium_container_keys)
+        enforce: bool = settings.PROVIDER_SIDE_LOAD_ENFORCEMENT_ENABLED and is_cpu_verdict_scored
         if enforce:
             impact = None
         elif not provider_side_load.is_cpu_above_limit:
             impact = "Disk is observed only: score was NOT changed"
+        elif not is_cpu_verdict_scored:
+            impact = "Observed only beside a Lium workload: score was NOT changed"
         else:
             impact = "Shadow observation only: score was NOT changed"
         event = render_message(

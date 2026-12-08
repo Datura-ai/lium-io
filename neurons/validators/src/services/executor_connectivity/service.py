@@ -1,8 +1,10 @@
 import logging
 import time
+from dataclasses import replace
 
 import asyncssh
 from core.utils import _m, get_extra_info
+from services.const import MIN_PORT_COUNT
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.executor_connectivity.orchestrator import ConnectivityOrchestrator
 from services.executor_connectivity.models import PortVerificationResult
@@ -33,6 +35,8 @@ class ExecutorConnectivityService:
         rented_pod_names: list[str] | None = None,
         filler_ports: list[int] | None = None,
         log_ctx: dict | None = None,
+        min_ports: int = MIN_PORT_COUNT,
+        dind_deadline_monotonic: float | None = None,
     ) -> PortVerificationResult:
         """Verify executor port connectivity and DinD capability."""
         log_ctx = log_ctx or {}
@@ -48,6 +52,8 @@ class ExecutorConnectivityService:
                 # customer rental — the sysbox fallback below reads it that way (DAH-2527)
                 unavailable_ports=(rented_ports or []) + (filler_ports or []),
                 log_ctx=log_ctx,
+                min_ports=min_ports,
+                dind_deadline_monotonic=dind_deadline_monotonic,
             )
             sysbox_result = verification.sysbox_runtime
             if not sysbox_result and rented_ports and sysbox_runtime:
@@ -65,24 +71,9 @@ class ExecutorConnectivityService:
                 )
                 sysbox_result = sysbox_runtime
 
-            result = PortVerificationResult(
-                selected_ports=verification.selected_ports,
-                successful_ports=verification.successful_ports,
-                failed_ports=verification.failed_ports,
-                dind_port=verification.dind_port,
-                dind_ok=verification.dind_ok,
-                sysbox_runtime=sysbox_result,
-                status=verification.status,
-                error=verification.error,
-                elapsed_sec=time.monotonic() - t1,
-                dind_error=verification.dind_error,
-                port_ranges=verification.port_ranges,
-                probe_tier=verification.probe_tier,
-                declared_port_count=verification.declared_port_count,
-                sysbox_measured=verification.sysbox_measured,
-            )
-
-            return result
+            # replace, not a field-by-field copy: a rebuilt result silently dropped every field added later
+            # (DAH-7833's batch_start_hung never reached PortConnectivityCheck)
+            return replace(verification, sysbox_runtime=sysbox_result, elapsed_sec=time.monotonic() - t1)
         except Exception as e:
             logger.error(
                 _m(
@@ -103,5 +94,6 @@ class ExecutorConnectivityService:
                 sysbox_runtime=sysbox_runtime,
                 status="error",
                 error=str(e),
+                connection_lost=isinstance(e, (asyncssh.ChannelOpenError, asyncssh.DisconnectError, ConnectionError)),
                 elapsed_sec=time.monotonic() - t1,
             )

@@ -21,12 +21,21 @@ import re
 import aiohttp
 
 from core.config import settings
+from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
 
 _MANIFEST_ACCEPT = (
     "application/vnd.docker.distribution.manifest.list.v2+json,"
     " application/vnd.docker.distribution.manifest.v2+json"
+)
+# Executor image only: a multi-arch executor tag pushed by buildx is an OCI index, which Docker Hub
+# does not serve to the Docker types alone. Template digests keep the Docker types the executor's
+# cache side resolves with, so the two sides of the cache check cannot diverge.
+_EXECUTOR_MANIFEST_ACCEPT = (
+    "application/vnd.oci.image.index.v1+json,"
+    " application/vnd.oci.image.manifest.v1+json, "
+    + _MANIFEST_ACCEPT
 )
 _REGISTRY_AUTH_URL = "https://auth.docker.io/token"
 _REGISTRY_API = "https://registry-1.docker.io/v2"
@@ -64,7 +73,9 @@ def _shared_config_image_refs() -> tuple[str, ...]:
     return tuple(refs)
 
 
-async def fetch_registry_digest(session: aiohttp.ClientSession, image_ref: str) -> str | None:
+async def fetch_registry_digest(
+    session: aiohttp.ClientSession, image_ref: str, accept: str = _MANIFEST_ACCEPT  # type only  # noqa: TID251
+) -> str | None:
     """Return the registry manifest digest for ``repository:tag``, or None on any error."""
     repository, _, tag = image_ref.partition(":")
     if not repository or not tag:
@@ -86,7 +97,7 @@ async def fetch_registry_digest(session: aiohttp.ClientSession, image_ref: str) 
             f"{_REGISTRY_API}/{repository}/manifests/{tag}",
             headers={
                 "Authorization": f"Bearer {token}",
-                "Accept": _MANIFEST_ACCEPT,
+                "Accept": accept,
             },
         ) as manifest_response:
             manifest_response.raise_for_status()
@@ -108,7 +119,7 @@ async def fetch_default_image_digests() -> dict[str, str]:
     image_refs = _shared_config_image_refs()
     digests: dict[str, str] = {}
     timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with trusted_session(timeout=timeout) as session:
         for image_ref in image_refs:
             digest = await fetch_registry_digest(session, image_ref)
             if digest:
@@ -147,7 +158,7 @@ async def fetch_docker_hub_digest(image: str) -> str | None:
         repository = f"library/{repository}"
     # one bound for the token request and the HEAD together; aiohttp's `total` bounds each request alone
     try:
-        async with asyncio.timeout(_RENT_PATH_DIGEST_TIMEOUT_SECONDS), aiohttp.ClientSession() as session:
+        async with asyncio.timeout(_RENT_PATH_DIGEST_TIMEOUT_SECONDS), trusted_session() as session:
             return await fetch_registry_digest(session, f"{repository}:{tag}")
     except TimeoutError:
         logger.warning(
@@ -156,8 +167,55 @@ async def fetch_docker_hub_digest(image: str) -> str | None:
         return None
 
 
-async def fetch_executor_image_digest() -> str | None:
+def _executor_image_ref() -> str:
+    """EXECUTOR_IMAGE_REF as Docker Hub's registry API names it: an image without a namespace is under library/."""
     ref = settings.EXECUTOR_IMAGE_REF
+    return ref if "/" in ref.partition(":")[0] else f"library/{ref}"
+
+
+async def fetch_executor_image_digest() -> str | None:
+    ref = _executor_image_ref()
     timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        return await fetch_registry_digest(session, ref)
+    async with trusted_session(timeout=timeout) as session:
+        return await fetch_registry_digest(session, ref, accept=_EXECUTOR_MANIFEST_ACCEPT)
+
+
+# digest -> (published, monotonic time read). A build stays published; "not ours" is re-read after the TTL.
+_executor_build_cache: dict[str, tuple[bool, float]] = {}
+_NOT_PUBLISHED_TTL_SECONDS = 600
+
+
+async def executor_build_published(digest: str | None) -> bool | None:
+    """Whether `digest` is a build in EXECUTOR_IMAGE_REF's repository. False: no digest, or the registry
+    has no such manifest (404). None: the registry gave no answer this time (the caller fails open)."""
+    if not digest:
+        return False
+    cached = _executor_build_cache.get(digest)
+    now = asyncio.get_running_loop().time()
+    if cached is not None and (cached[0] or now - cached[1] < _NOT_PUBLISHED_TTL_SECONDS):
+        return cached[0]
+    repository = _executor_image_ref().partition(":")[0]
+    try:
+        async with trusted_session(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(
+                _REGISTRY_AUTH_URL,
+                params={"service": "registry.docker.io", "scope": f"repository:{repository}:pull"},
+            ) as token_response:
+                token_response.raise_for_status()
+                token = (await token_response.json()).get("token")
+            async with session.head(
+                f"{_REGISTRY_API}/{repository}/manifests/{digest}",
+                headers={"Authorization": f"Bearer {token}", "Accept": _EXECUTOR_MANIFEST_ACCEPT},
+            ) as response:
+                if response.status == 404:
+                    published = False
+                elif response.status == 200:
+                    published = True
+                else:
+                    logger.warning("Executor build lookup for %s got HTTP %s", digest, response.status)
+                    return None
+    except Exception as exc:
+        logger.warning("Executor build lookup for %s failed: %s", digest, exc)
+        return None
+    _executor_build_cache[digest] = (published, now)
+    return published

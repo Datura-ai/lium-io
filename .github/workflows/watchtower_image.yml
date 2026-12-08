@@ -15,7 +15,7 @@ on:
       tag:
         description: "Version tag to push; must equal project.version in watchtower/pyproject.toml"
         type: string
-        default: "1.1.1"
+        default: "1.2.0"
         required: true
       push_staging:
         description: "Also build with the staging digest endpoint baked in and push <tag>-staging"
@@ -36,7 +36,8 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     environment: dockerhub-push
-    timeout-minutes: 30
+    # arm64 builds under QEMU on this x86 runner
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
@@ -47,9 +48,18 @@ jobs:
       # the hotkey the dev executor build trusts too (executor_cd_dev.yml).
       STAGING_ENDPOINT_URL: https://staging.lium.io/api/watchtower/digest
       STAGING_VALIDATOR_HOTKEY: "5DHgdomxxHSQf7neJWcagvGhTMKpqvKWwuprEaFF8C653qty"
+      # the staging owner key (staging only, not on chain) and the message it signed: the staging image follows
+      # validator messages that key signs (scripts/staging_trust_override.sh)
+      STAGING_TRUST_OWNER_SS58: "5EeYEmUGfAJeTmVvYSmkpsUmVhiySd2Zch5nyt4tE1HygFX8"
+      STAGING_TRUST_MESSAGE: "lium-validator:5DHgdomxxHSQf7neJWcagvGhTMKpqvKWwuprEaFF8C653qty:1"
+      STAGING_TRUST_SIGNATURE: "0x462f3d57f5307db9dc0d1e820015204e57f5fea61f2a3fa330c0507b7554ce333fdc046406d3a4aaf74599109b25bbb5e842377706d4491ae2f8efad8bd35181"
+      STAGING_TRUST_API_URL: "https://staging.lium.io/api"
+      # One OCI index for x86 and ARM (GB300, GB10) hosts, as the executor (executor_cd_prod.yml):
+      # docker_build.sh writes it to an OCI archive and the push steps copy it with skopeo.
+      PLATFORMS: "linux/amd64,linux/arm64"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Resolve the tag and check it against watchtower/pyproject.toml
         id: tag
@@ -78,14 +88,28 @@ jobs:
             echo "overwrite=$OVERWRITE"
           } >> "$GITHUB_OUTPUT"
 
-      # docker_build.sh tags every build twice (`latest` or `staging`, and the version tag);
-      # only the version tag is pushed.
+      # pinned to reviewed commits: these run with id-token: write before the push
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          # the actions default to mutable tags (binfmt:latest, buildkit:buildx-stable-1); pin the images by digest
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver-opts: image=moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+
+      # Each build is one OCI archive (docker_build.sh, PLATFORMS set); only the version tag is pushed.
       # Build before the login: the base image (python) is a public docker.io image, and once the OIDC
       # token is the docker.io credential every pull uses it. It covers only the daturaai push
       # repositories, so a build after the login fails with `insufficient scope`.
       - name: Build the prod image
         env:
           DEPLOY_ENV: prod
+          # prod never follows the staging owner key: the job-level values are blanked for this build
+          STAGING_TRUST_OWNER_SS58: ""
+          STAGING_TRUST_MESSAGE: ""
+          STAGING_TRUST_SIGNATURE: ""
+          STAGING_TRUST_API_URL: ""
+          OCI_ARCHIVE: /tmp/lium-watchtower-prod.oci.tar
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           cd watchtower
@@ -95,6 +119,7 @@ jobs:
         if: steps.tag.outputs.push_staging == 'true'
         env:
           DEPLOY_ENV: staging
+          OCI_ARCHIVE: /tmp/lium-watchtower-staging.oci.tar
           WATCHTOWER_ENDPOINT_URL: ${{ env.STAGING_ENDPOINT_URL }}
           WATCHTOWER_VALIDATOR_HOTKEY: ${{ env.STAGING_VALIDATOR_HOTKEY }}
           TAG: ${{ steps.tag.outputs.tag }}
@@ -103,7 +128,7 @@ jobs:
           bash ./docker_build.sh
 
       - name: Log in to Docker Hub (OIDC, no stored token)
-        uses: docker/login-action@v4   # >= 4.5.0 for Docker Hub OIDC
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0 (>= 4.5.0 for Docker Hub OIDC)
         env:
           DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
           # The exchanged token is the docker password for the rest of the job (default 300 s);
@@ -136,22 +161,25 @@ jobs:
       - name: Push the prod image
         env:
           TAG: ${{ steps.tag.outputs.tag }}
-        run: docker push "$IMAGE_REPOSITORY:$TAG"
+        run: skopeo copy --all oci-archive:/tmp/lium-watchtower-prod.oci.tar "docker://docker.io/$IMAGE_REPOSITORY:$TAG"
 
       - name: Push the staging image
         if: steps.tag.outputs.push_staging == 'true'
         env:
           TAG: ${{ steps.tag.outputs.tag }}
-        run: docker push "$IMAGE_REPOSITORY:$TAG-staging"
+        run: skopeo copy --all oci-archive:/tmp/lium-watchtower-staging.oci.tar "docker://docker.io/$IMAGE_REPOSITORY:$TAG-staging"
 
       - name: Check the tags are on Docker Hub
         env:
           TAG: ${{ steps.tag.outputs.tag }}
           PUSH_STAGING: ${{ steps.tag.outputs.push_staging }}
         run: |
-          docker manifest inspect "$IMAGE_REPOSITORY:$TAG" > /dev/null
-          echo "published $IMAGE_REPOSITORY:$TAG"
-          if [ "$PUSH_STAGING" = "true" ]; then
-            docker manifest inspect "$IMAGE_REPOSITORY:$TAG-staging" > /dev/null
-            echo "published $IMAGE_REPOSITORY:$TAG-staging"
-          fi
+          # each tag must list both platforms: an amd64-only tag cannot start on a GB300 or GB10 host
+          for ref in "$IMAGE_REPOSITORY:$TAG" $([ "$PUSH_STAGING" = "true" ] && echo "$IMAGE_REPOSITORY:$TAG-staging"); do
+            platforms=$(docker manifest inspect "$ref" | jq -r '[.manifests[]?.platform.architecture] | sort | join(",")')
+            if [ "$platforms" != "amd64,arm64" ]; then
+              echo "::error::$ref lists platforms '$platforms', not amd64,arm64"
+              exit 1
+            fi
+            echo "published $ref ($platforms)"
+          done

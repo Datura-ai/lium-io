@@ -3,7 +3,7 @@ import subprocess
 import tempfile
 import re
 
-from workspace_mount import VolumeAccess, detect_volume_access
+from workspace_mount import VolumeAccess, aws_command, aws_credentials, detect_volume_access, load_secrets
 
 # Setup logger
 logging.basicConfig(level=logging.INFO)
@@ -69,8 +69,8 @@ def restore_failure_message(
     return message
 
 
-def run_command_args(command: list[str], command_label: str = "command"):
-    result = subprocess.run(command, capture_output=True, text=True)
+def run_command_args(command: list[str], input_data: str | None = None, command_label: str = "command"):
+    result = subprocess.run(command, input=input_data, capture_output=True, text=True)
     if result.returncode != 0:
         logger.error(f"Command failed: {command_label}")
         raise RuntimeError(
@@ -134,9 +134,6 @@ def docker_base_command(args, volumes=None, volume_args=None, entrypoint=None, i
         command.extend(["--entrypoint", entrypoint])
     command.extend(
         [
-            "-e", f"AWS_ACCESS_KEY_ID={args.backup_volume_iam_user_access_key}",
-            "-e", f"AWS_SECRET_ACCESS_KEY={args.backup_volume_iam_user_secret_key}",
-            "-e", "AWS_DEFAULT_REGION=us-east-1",
             "daturaai/aws-cli",
         ]
     )
@@ -155,17 +152,8 @@ def workspace_command(args, volume_access: VolumeAccess, entrypoint: str, intera
 
 
 def aws_head_object(args):
-    command = docker_base_command(args, entrypoint="aws") + [
-        "s3api",
-        "head-object",
-        "--bucket",
-        args.backup_volume_name,
-        "--key",
-        args.backup_source_path,
-        "--output",
-        "json",
-    ]
-    run_command_args(command, command_label="docker run aws s3api head-object")
+    command = aws_command("s3api", "head-object", "--bucket", args.backup_volume_name, "--key", args.backup_source_path, "--output", "json")
+    run_command_args(command, input_data=aws_credentials().decode(), command_label="docker run aws s3api head-object")
 
 
 def ensure_restore_path(args, volume_access: VolumeAccess, restore_path: str):
@@ -192,12 +180,7 @@ def ensure_restore_path(args, volume_access: VolumeAccess, restore_path: str):
 def aws_restore(args, volume_access: VolumeAccess, restore_path: str):
     # aws s3 cp s3://$BUCKET_NAME/backups/my-folder-2025-09-02.tar.gz - \
     # | tar -xzpf - -C $RESTORE_PATH
-    aws_command = docker_base_command(args, entrypoint="aws") + [
-        "s3",
-        "cp",
-        f"s3://{args.backup_volume_name}/{args.backup_source_path}",
-        "-",
-    ]
+    aws_cmd = aws_command("s3", "cp", f"s3://{args.backup_volume_name}/{args.backup_source_path}", "-")
     tar_command = workspace_command(args, volume_access, "tar", interactive=True) + [
         "--xattrs",
         "--acls",
@@ -211,8 +194,13 @@ def aws_restore(args, volume_access: VolumeAccess, restore_path: str):
     logger.info("Starting S3-to-tar streaming restore")
     tar_proc = None
     with tempfile.TemporaryFile() as aws_stderr_file:
-        aws_proc = subprocess.Popen(aws_command, stdout=subprocess.PIPE, stderr=aws_stderr_file)
+        aws_proc = subprocess.Popen(aws_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=aws_stderr_file)
         try:
+            try:
+                aws_proc.stdin.write(aws_credentials())   # its keys, on stdin only
+                aws_proc.stdin.close()
+            except BrokenPipeError:
+                pass   # aws exited before reading them; its exit status and stderr below carry the reason
             # tar reads the S3 object stream directly; no local archive is written.
             tar_proc = subprocess.Popen(
                 tar_command,
@@ -338,14 +326,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Restore storage script")
     parser.add_argument("--api-url", type=str, help="API URL")
-    parser.add_argument("--auth-token", type=str, help="Authentication token")
     parser.add_argument("--backup-volume-name", type=str, help="Backup volume name")
-    parser.add_argument(
-        "--backup-volume-iam_user_access_key", type=str, help="Backup volume IAM user access key"
-    )
-    parser.add_argument(
-        "--backup-volume-iam_user_secret_key", type=str, help="Backup volume IAM user secret key"
-    )
     parser.add_argument("--target-volume", type=str, help="Target volume for restore")
     parser.add_argument("--backup-source-path", type=str, help="Backup source path in S3")
     parser.add_argument("--restore-path", type=str, help="Restore path")
@@ -353,5 +334,6 @@ if __name__ == "__main__":
     parser.add_argument("--restore-log-id", type=str, help="Restore log ID")
 
     args = parser.parse_args()
+    args.auth_token = load_secrets()
     restore_storage(args)
     logger.info("Restore storage script completed")

@@ -26,8 +26,7 @@ Public surface
 
 Failure handling
 ----------------
-`build_gpu_flags` raises only one thing: `MissingRentedGpuError`, and only under
-KERNEL_GPU_VERDICT_ENFORCEMENT_ENABLED — a rented UUID the kernel cannot see must not become a
+`build_gpu_flags` raises only one thing: `MissingRentedGpuError` — a rented UUID the kernel cannot see must not become a
 container (DAH-2671, item 1). Every other probe failure (SSH error, missing
 nvidia-smi, etc.) is logged at WARNING and the function falls
 back to the legacy `--gpus`-only string. The pod still gets created — it
@@ -46,9 +45,10 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import asyncssh
-
-from core.config import settings
+from services.node_host import node_ssh_connect
 from services.rental_docker_sdk import GpuDockerConfig, build_gpu_docker_config
+
+from core.utils import _m
 
 if TYPE_CHECKING:
     from services.prerun_host_probe import PrerunHostProbe
@@ -104,18 +104,20 @@ def _emit_missing_rented_gpu(
     default_extra: dict | None,
 ) -> None:
     logger.warning(
-        _KERNEL_GPU_VERDICT_MISSING_MSG,
-        extra={
-            **(default_extra or {}),
-            "kernel_gpu_verdict": "missing_rented_gpu",
-            "executor_id": executor_id,
-            "executor_peer": _ssh_peer(ssh),
-            "requested_gpu_count": len(exc.requested_uuids),
-            "visible_gpu_count": len(exc.visible_uuids),
-            "requested_uuids": exc.requested_uuids,
-            "visible_uuids": exc.visible_uuids,
-            "missing_uuids": exc.missing_uuids,
-        },
+        _m(
+            _KERNEL_GPU_VERDICT_MISSING_MSG,
+            {
+                **(default_extra or {}),
+                "kernel_gpu_verdict": "missing_rented_gpu",
+                "executor_id": executor_id,
+                "executor_peer": _ssh_peer(ssh),
+                "requested_gpu_count": len(exc.requested_uuids),
+                "visible_gpu_count": len(exc.visible_uuids),
+                "requested_uuids": exc.requested_uuids,
+                "visible_uuids": exc.visible_uuids,
+                "missing_uuids": exc.missing_uuids,
+            },
+        )
     )
 
 
@@ -126,27 +128,28 @@ def _emit_kernel_xml_disagreement(
     xml_map: dict[str, int],
     *,
     proc_unreadable: bool,
-    enforce: bool,
     executor_id: str | None,
     default_extra: dict | None,
 ) -> None:
     logger.warning(
-        _KERNEL_GPU_VERDICT_DISAGREE_MSG,
-        extra={
-            **(default_extra or {}),
-            "kernel_gpu_verdict": "kernel_xml_disagreement",
-            "executor_id": executor_id,
-            "executor_peer": _ssh_peer(ssh),
-            # proc_unreadable distinguishes the honest case (an unreadable /proc map, which
-            # enforcement also refuses) from a real spoof (proc readable but missing a card the
-            # spoofable XML claims). Under shadow, placement is unchanged; only this line is emitted.
-            "proc_unreadable": proc_unreadable,
-            "enforced": enforce,
-            "requested_uuids": list(gpu_uuids),
-            "kernel_visible_uuids": sorted(proc_map),
-            "xml_visible_uuids": sorted(xml_map),
-            "xml_would_add_uuids": [u for u in gpu_uuids if u not in proc_map and u in xml_map],
-        },
+        _m(
+            _KERNEL_GPU_VERDICT_DISAGREE_MSG,
+            {
+                **(default_extra or {}),
+                "kernel_gpu_verdict": "kernel_xml_disagreement",
+                "executor_id": executor_id,
+                "executor_peer": _ssh_peer(ssh),
+                # proc_unreadable distinguishes the honest case (an unreadable /proc map, which
+                # enforcement also refuses) from a real spoof (proc readable but missing a card the
+                # spoofable XML claims).
+                "proc_unreadable": proc_unreadable,
+                "enforced": True,
+                "requested_uuids": list(gpu_uuids),
+                "kernel_visible_uuids": sorted(proc_map),
+                "xml_visible_uuids": sorted(xml_map),
+                "xml_would_add_uuids": [u for u in gpu_uuids if u not in proc_map and u in xml_map],
+            },
+        )
     )
 
 
@@ -154,19 +157,33 @@ def _emit_kernel_xml_disagreement(
 # is instant on a live host; the same bound CpuTruthCheck puts on its sysfs read.
 KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS = 15
 
-PROC_GPU_INFO_CMD = (
-    "for f in /proc/driver/nvidia/gpus/*/information; do "
-    '[ -r "$f" ] || continue; '
-    "awk -F: '"
-    '$1 == "GPU UUID" { uuid = $2 } '
-    '$1 == "Device Minor" { minor = $2 } '
-    "END { "
-    'gsub(/^[[:space:]]+|[[:space:]]+$/, "", uuid); '
-    'gsub(/^[[:space:]]+|[[:space:]]+$/, "", minor); '
-    'if (uuid != "" && minor != "") printf "%s, %s\\n", uuid, minor; '
-    "}' \"$f\"; "
-    "done 2>/dev/null"
-)
+
+def _proc_gpu_info_cmd(root: str = "", *, own_cards: bool = False, with_pci: bool = False) -> str:
+    # own_cards (DAH-7076): read `root`'s entry for each card under the container's own
+    # /proc/driver/nvidia/gpus (its runtime binds, by PCI bus id), so a host shared by several
+    # executors lists only this executor's cards. The bind's name stays when its target is stale.
+    loop = (
+        f'for d in /proc/driver/nvidia/gpus/*; do f="{root}$d/information"; '
+        if own_cards
+        else f"for f in {root}/proc/driver/nvidia/gpus/*/information; do "
+    )
+    fmt, args = ("%s, %s, %s\\n", "uuid, minor, pci") if with_pci else ("%s, %s\\n", "uuid, minor")
+    return (
+        loop + '[ -r "$f" ] || continue; '
+        "awk -F: -v info=\"$f\" '"
+        'BEGIN { n = split(info, parts, "/"); pci = parts[n-1] } '
+        '$1 == "GPU UUID" { uuid = $2 } '
+        '$1 == "Device Minor" { minor = $2 } '
+        "END { "
+        'gsub(/^[[:space:]]+|[[:space:]]+$/, "", uuid); '
+        'gsub(/^[[:space:]]+|[[:space:]]+$/, "", minor); '
+        f'if (uuid != "" && minor != "") printf "{fmt}", {args}; '
+        "}' \"$f\"; "
+        "done 2>/dev/null"
+    )
+
+
+PROC_GPU_INFO_CMD = _proc_gpu_info_cmd()
 
 
 async def build_gpu_flags(
@@ -205,6 +222,7 @@ async def build_gpu_docker_config_for_executor(
     executor_id: str | None = None,
     default_extra: dict | None = None,
     host_probe: PrerunHostProbe | None = None,
+    whole_host: bool | None = None,
 ) -> GpuDockerConfig:
     """Resolve structured GPU Docker options for SDK container creation.
 
@@ -225,6 +243,9 @@ async def build_gpu_docker_config_for_executor(
         else:
             per_gpu = await _query_all_gpu_nodes(ssh_client, host_probe=host_probe)
             is_partial_rental = False
+        # The live count alone can be fooled by GPUs that are off the bus at this create. The backend's
+        # whole_host=False (protocol 1.18.0) also makes the rental partial, so neither side can grant the devices alone.
+        is_partial_rental = is_partial_rental or whole_host is False
 
         # On partial rentals (some-but-not-all GPUs on the host), withhold every host-wide node:
         # /dev/nvidia-caps/* are per-GPU/per-MIG control nodes that would let a tenant peek at or
@@ -237,22 +258,22 @@ async def build_gpu_docker_config_for_executor(
         return build_gpu_docker_config(gpu_uuids, device_nodes=(*per_gpu, *shared))
     except Exception as exc:
         # 1a: the kernel-truth verdict (a rented UUID absent from procfs) otherwise dies as a bare
-        # WARNING. Surface it as a stable structured event so ops can alert on it; behavior is
-        # unchanged — we still fall back to the legacy --gpus string below.
-        if isinstance(exc, MissingRentedGpuError) and settings.KERNEL_GPU_VERDICT_CHECK_ENABLED:
+        # WARNING. Surface it as a stable structured event so ops can alert on it.
+        if isinstance(exc, MissingRentedGpuError):
             _emit_missing_rented_gpu(
                 ssh_client, exc, executor_id=executor_id, default_extra=default_extra
             )
-            if settings.KERNEL_GPU_VERDICT_ENFORCEMENT_ENABLED:
-                # Fail closed: falling through to the legacy --gpus string would still create the
-                # container on a host that cannot hand over a rented card, only without the --device
-                # entries. The caller records this create FAILED, the same way gpu_power_cap does.
-                raise
+            # Fail closed: falling through to the legacy --gpus string would still create the
+            # container on a host that cannot hand over a rented card, only without the --device
+            # entries. The caller records this create FAILED, the same way gpu_power_cap does.
+            raise
         logger.warning(
-            "nvidia_devices: probe failed, falling back to legacy --gpus only "
-            "(pod will not survive systemd daemon-reload on the executor)",
+            _m(
+                "nvidia_devices: probe failed, falling back to legacy --gpus only "
+                "(pod will not survive systemd daemon-reload on the executor)",
+                {"gpu_uuids": list(gpu_uuids) if gpu_uuids else None},
+            ),
             exc_info=True,
-            extra={"gpu_uuids": list(gpu_uuids) if gpu_uuids else None},
         )
         return build_gpu_docker_config(gpu_uuids)
 
@@ -297,22 +318,22 @@ async def _query_gpu_nodes_for_uuids(
     """
     errors: list[str] = []
     try:
-        uuid_to_minor = await _query_gpu_minor_map_from_proc(ssh, host_probe=host_probe)
+        uuid_to_minor = await query_gpu_minor_map_from_proc(ssh, host_probe=host_probe)
     except RuntimeError as exc:
         errors.append(str(exc))
         uuid_to_minor = {}
-    # An empty map is the real signal, not the exception: PROC_GPU_INFO_CMD swallows an
+    # An empty map is the real signal, not the exception: HOST_PROC_GPU_INFO_CMD swallows an
     # unreadable procfs (unexpanded glob, `|| continue`, stderr discarded) and exits 0, so an
     # honest host with no readable procfs would otherwise log identically to a spoof.
     proc_unreadable = not uuid_to_minor
     refused_xml_overwrite = False
 
-    if not uuid_to_minor or _missing_gpu_uuids(gpu_uuids, uuid_to_minor):
+    if not uuid_to_minor or missing_gpu_uuids(gpu_uuids, uuid_to_minor):
         # The kernel (procfs) map cannot satisfy the request; today we consult the NVML-backed
         # nvidia-smi XML, which the shim can spoof, and let it replace the kernel truth. 1b: treat a
-        # kernel-vs-XML disagreement (XML supplies a UUID the kernel lacks) as the finding. Under
-        # enforcement, refuse the overwrite — the kernel truth stands and the missing-GPU verdict
-        # below fires (fail closed). Under shadow, emit and preserve today's overwrite exactly.
+        # kernel-vs-XML disagreement (XML supplies a UUID the kernel lacks) as the finding: refuse
+        # the overwrite — the kernel truth stands and the missing-GPU verdict below fires (fail
+        # closed).
         try:
             xml_uuid_to_minor = await _query_gpu_minor_map_from_nvidia_smi_xml(ssh)
         except RuntimeError as exc:
@@ -320,25 +341,22 @@ async def _query_gpu_nodes_for_uuids(
             xml_uuid_to_minor = {}
 
         overwrite_with_xml = bool(xml_uuid_to_minor)
-        if xml_uuid_to_minor and settings.KERNEL_GPU_VERDICT_CHECK_ENABLED:
+        if xml_uuid_to_minor:
             xml_would_add = [
                 u for u in gpu_uuids if u not in uuid_to_minor and u in xml_uuid_to_minor
             ]
             if xml_would_add:
-                enforce = settings.KERNEL_GPU_VERDICT_ENFORCEMENT_ENABLED
                 _emit_kernel_xml_disagreement(
                     ssh,
                     gpu_uuids,
                     uuid_to_minor,
                     xml_uuid_to_minor,
                     proc_unreadable=proc_unreadable,
-                    enforce=enforce,
                     executor_id=executor_id,
                     default_extra=default_extra,
                 )
-                if enforce:
-                    overwrite_with_xml = False
-                    refused_xml_overwrite = True
+                overwrite_with_xml = False
+                refused_xml_overwrite = True
         if overwrite_with_xml:
             uuid_to_minor = xml_uuid_to_minor
 
@@ -356,7 +374,7 @@ async def _query_gpu_nodes_for_uuids(
         details = f": {'; '.join(errors)}" if errors else ""
         raise RuntimeError(f"GPU minor discovery returned no UUID/minor rows{details}")
 
-    missing = _missing_gpu_uuids(gpu_uuids, uuid_to_minor)
+    missing = missing_gpu_uuids(gpu_uuids, uuid_to_minor)
     if missing:
         raise MissingRentedGpuError(
             requested_uuids=gpu_uuids,
@@ -371,11 +389,12 @@ async def _query_gpu_nodes_for_uuids(
     return per_gpu, len(uuid_to_minor)
 
 
-def _missing_gpu_uuids(gpu_uuids: Sequence[str], uuid_to_minor: dict[str, int]) -> list[str]:
+def missing_gpu_uuids(gpu_uuids: Sequence[str], uuid_to_minor: dict[str, int]) -> list[str]:
     return [uuid for uuid in gpu_uuids if uuid not in uuid_to_minor]
 
 
-PROC_NVIDIA_GPUS_PATH = "/proc/driver/nvidia/gpus"
+PROC_NVIDIA_PATH = "/proc/driver/nvidia"
+PROC_NVIDIA_GPUS_PATH = f"{PROC_NVIDIA_PATH}/gpus"
 PROC_GPU_INFO_GLOB = f"{PROC_NVIDIA_GPUS_PATH}/*/information"
 # One round-trip: the mounts that sit on /proc/driver/nvidia (raw /proc/self/mountinfo lines), the
 # filesystem each information file really lives on (`stat -f %T`: "proc" for procfs), then the
@@ -383,12 +402,49 @@ PROC_GPU_INFO_GLOB = f"{PROC_NVIDIA_GPUS_PATH}/*/information"
 # its UUIDs are trusted.
 KERNEL_GPU_FS_SEPARATOR = "--kernel-gpu-fs--"
 KERNEL_GPU_VIEW_SEPARATOR = "--kernel-gpu-uuids--"
-KERNEL_GPU_VIEW_CMD = (
-    "grep -F ' /proc/driver/nvidia' /proc/self/mountinfo 2>/dev/null; "
-    f"echo {KERNEL_GPU_FS_SEPARATOR}; stat -f -c '%n %T' {PROC_GPU_INFO_GLOB} 2>/dev/null; "
-    f"stat -c '%n|%F' {PROC_GPU_INFO_GLOB} 2>/dev/null; "
-    f"echo {KERNEL_GPU_VIEW_SEPARATOR}; {PROC_GPU_INFO_CMD}"
+# The same files as the host's init process sees them. A container that shares the host's PID
+# namespace and is privileged can read them through /proc/1/root; elsewhere that path is the
+# container's own root or is not readable.
+HOST_PID1_ROOT = "/proc/1/root"
+HOST_PID1_MOUNTINFO = "/proc/1/mountinfo"
+# DAH-7076: the UUID-to-minor lookup the create step attaches by. The executor's own binds under
+# /proc/driver/nvidia/gpus are made when it starts; a GPU reset re-creates the card's host entry and
+# the bind keeps pointing at the deleted one until the executor restarts. Through PID 1's root a
+# pid:host executor reads the host's entries; where the PID namespace is not shared the same path is
+# the container's own view, as before. The container path runs only when that path lists nothing.
+HOST_PROC_GPU_INFO_CMD = (
+    f"{{ {_proc_gpu_info_cmd(HOST_PID1_ROOT, own_cards=True)}; }} | grep . || {{ {PROC_GPU_INFO_CMD}; }}"
 )
+# the host's whole list follows this executor's own cards in the host view's output
+HOST_ALL_CARDS_SEPARATOR = "--host-all-gpu-uuids--"
+# then the container's own evidence for its gpus path, whose names pick this executor's cards (r510)
+HOST_CONTAINER_MOUNTS_SEPARATOR = "--container-gpu-mounts--"
+HOST_CONTAINER_FILES_SEPARATOR = "--container-gpu-files--"
+
+
+def kernel_gpu_view_cmd(*, host_view: bool = False) -> str:
+    root = HOST_PID1_ROOT if host_view else ""
+    mountinfo = HOST_PID1_MOUNTINFO if host_view else "/proc/self/mountinfo"
+    glob = f"{root}{PROC_GPU_INFO_GLOB}"
+    return (
+        f"grep -F ' /proc/driver/nvidia' {mountinfo} 2>/dev/null; "
+        f"echo {KERNEL_GPU_FS_SEPARATOR}; stat -f -c '%n %T' {glob} 2>/dev/null; "
+        f"stat -c '%n|%F' {glob} 2>/dev/null; "
+        f"echo {KERNEL_GPU_VIEW_SEPARATOR}; "
+        + (
+            f"{_proc_gpu_info_cmd(root, own_cards=True, with_pci=True)}; echo {HOST_ALL_CARDS_SEPARATOR}; {_proc_gpu_info_cmd(root, with_pci=True)}; "
+            f"echo {HOST_CONTAINER_MOUNTS_SEPARATOR}; grep -F ' /proc/driver/nvidia' /proc/self/mountinfo 2>/dev/null; "
+            f"echo {HOST_CONTAINER_FILES_SEPARATOR}; stat -f -c '%n %T' {PROC_GPU_INFO_GLOB} 2>/dev/null; "
+            f"stat -c '%n|%F' {PROC_GPU_INFO_GLOB} 2>/dev/null; "
+            f'for d in {PROC_NVIDIA_GPUS_PATH}/*; do [ -e "$d" ] && echo "$d/information"; done'
+            if host_view
+            else _proc_gpu_info_cmd(root, with_pci=True)
+        )
+    )
+
+
+KERNEL_GPU_VIEW_CMD = kernel_gpu_view_cmd()
+HOST_KERNEL_GPU_VIEW_CMD = kernel_gpu_view_cmd(host_view=True)
 # procfs reports size 0 for the card's `information` node, so `stat -c %F` on a real node answers
 # "regular empty file"; a file the peer wrote into the runtime's tmpfs answers "regular file".
 INFORMATION_FILE_KINDS = ("regular file", "regular empty file")
@@ -403,9 +459,14 @@ class KernelGpuView(NamedTuple):
 
     uuids: list[str] | None  # None = unreadable, empty, or read through a foreign mount
     foreign_mounts: list[str]  # "<path> <fstype>" per mount or file on the gpus path that is not procfs
+    # Lower-cased UUID -> kernel device minor and PCI bus id, when the same read carried them.
+    minors: dict[str, int] | None = None
+    pcis: dict[str, str] | None = None
 
 
-def foreign_mounts_over_proc_nvidia_gpus(mountinfo: str, file_fs: str = "") -> list[str]:
+def foreign_mounts_over_proc_nvidia_gpus(
+    mountinfo: str, file_fs: str = "", *, host_view: bool = False, allow_reset_binds: bool = False
+) -> list[str]:
     """Mounts or files at or under /proc/driver/nvidia/gpus whose filesystem is not procfs.
 
     The 2026-08-19 ban (providerban ddae45d9) recorded a tmpfs overlay on exactly this path: the
@@ -419,6 +480,13 @@ def foreign_mounts_over_proc_nvidia_gpus(mountinfo: str, file_fs: str = "") -> l
     (no -L) in the same text catch the last shape: a symlink to some other procfs file, which is on
     procfs too but is not a regular file. A `proc` mount on the gpus subtree must be the bind of
     its own path (mountinfo root == mount point without /proc), not of another procfs file.
+
+    `host_view` judges the host's own mount table (PID 1's mountinfo). A host has no reason to
+    mount anything at or under /proc/driver/nvidia, so there every such mount is foreign, the
+    runtime's tmpfs and proc binds included: with them the table is a container's, not a host's.
+
+    `allow_reset_binds` (DAH-7076, only for the container's evidence when the host list decides) passes one more
+    shape: a proc bind of its own path whose root carries the kernel's `//deleted` marker, which a GPU reset leaves.
     """
     found: list[str] = []
     for line in mountinfo.splitlines():
@@ -430,9 +498,15 @@ def foreign_mounts_over_proc_nvidia_gpus(mountinfo: str, file_fs: str = "") -> l
         on_gpus = mount_point == PROC_NVIDIA_GPUS_PATH or mount_point.startswith(
             PROC_NVIDIA_GPUS_PATH + "/"
         )
-        if on_gpus and fstype != "proc":
+        if host_view and (
+            mount_point == PROC_NVIDIA_PATH or mount_point.startswith(PROC_NVIDIA_PATH + "/")
+        ):
             found.append(f"{mount_point} {fstype}")
-        elif on_gpus and root != mount_point[len("/proc") :]:
+        elif on_gpus and fstype != "proc":
+            found.append(f"{mount_point} {fstype}")
+        elif on_gpus and root != mount_point[len("/proc") :] and not (
+            allow_reset_binds and root == mount_point[len("/proc") :] + "//deleted"
+        ):
             found.append(f"{mount_point} proc:{root}")
     for line in file_fs.splitlines():
         if not line.strip():
@@ -451,7 +525,30 @@ def foreign_mounts_over_proc_nvidia_gpus(mountinfo: str, file_fs: str = "") -> l
     return found[:FOREIGN_MOUNTS_NAMED]
 
 
-async def read_kernel_gpu_view(ssh: asyncssh.SSHClientConnection) -> KernelGpuView:
+async def read_kernel_gpu_view(
+    ssh: asyncssh.SSHClientConnection, *, host_view: bool = False
+) -> KernelGpuView:
+    """The container's list, or with `host_view` the host's whole list (see _read_kernel_gpu_views)."""
+    return (await _read_kernel_gpu_views(ssh, host_view=host_view))[1]
+
+
+async def read_host_kernel_gpu_views(
+    ssh: asyncssh.SSHClientConnection,
+) -> tuple[KernelGpuView, KernelGpuView]:
+    """One host read (DAH-7076): this executor's own cards as the host lists them, and the host's whole list.
+
+    The own view's foreign mounts are the container's own gpus path's (r510), never the host table's.
+
+    A host shared by several executors lists every executor's cards; only the cards under the container's own
+    /proc/driver/nvidia/gpus are this executor's, so the first view is the one its bans and specs use. The
+    second is the same read's whole list, the full inventory a container handed a subset is checked against.
+    """
+    return await _read_kernel_gpu_views(ssh, host_view=True)
+
+
+async def _read_kernel_gpu_views(
+    ssh: asyncssh.SSHClientConnection, *, host_view: bool = False
+) -> tuple[KernelGpuView, KernelGpuView]:
     """GPU UUIDs as the kernel driver reports them in /proc/driver/nvidia/gpus/*/information.
 
     DAH-2662: the ban list is matched against the UUIDs the host *reports* (NVML, which an
@@ -467,10 +564,17 @@ async def read_kernel_gpu_view(ssh: asyncssh.SSHClientConnection) -> KernelGpuVi
     The read is bounded: it runs on the fatal-check path of every executor every cycle, and a
     wedged host would otherwise hold the check open for the executor's whole validation budget.
     A timeout is one more "unreadable" (None), never a failure of the host.
+
+    `host_view` reads the same files through PID 1's root (HOST_PID1_ROOT) and judges PID 1's
+    mount table instead, with the same rules plus one: no mount at or under /proc/driver/nvidia.
+    A container that was handed a subset of the cards sees only those under its own /proc; the
+    host's list is the full one. Same bound, same fail-open None.
     """
+    what = "host kernel GPU view" if host_view else "kernel GPU UUID read"
     try:
         res = await asyncio.wait_for(
-            ssh.run(KERNEL_GPU_VIEW_CMD), timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS
+            ssh.run(HOST_KERNEL_GPU_VIEW_CMD if host_view else KERNEL_GPU_VIEW_CMD),
+            timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS,
         )
         if res.exit_status != 0:
             raise RuntimeError(
@@ -479,44 +583,92 @@ async def read_kernel_gpu_view(ssh: asyncssh.SSHClientConnection) -> KernelGpuVi
             )
         mountinfo, _, rest = (res.stdout or "").partition(KERNEL_GPU_FS_SEPARATOR)
         file_fs, _, uuid_lines = rest.partition(KERNEL_GPU_VIEW_SEPARATOR)
+        container_evidence = ""
+        if host_view:
+            # judged as the paths the host itself has; a row without the prefix stays as it is
+            file_fs = "\n".join(line.removeprefix(HOST_PID1_ROOT) for line in file_fs.splitlines())
+            uuid_lines, found, container_evidence = uuid_lines.partition(HOST_CONTAINER_MOUNTS_SEPARATOR)
+            if not found:
+                raise RuntimeError("host GPU view printed no container evidence")
     except Exception as exc:
+        if host_view:
+            logger.info(
+                _m("%s failed: %s", {"executor_peer": _ssh_peer(ssh)}), what, repr(exc)[:500]
+            )
+            return _both(KernelGpuView(uuids=None, foreign_mounts=[]))
         # fail-open by design; the line is what tells ops the kernel view was missing on this host
         logger.warning(
-            "kernel GPU UUID read failed, bans matched on the reported list only: %s",
+            _m(
+                "kernel GPU UUID read failed, bans matched on the reported list only: %s",
+                {"executor_peer": _ssh_peer(ssh)},
+            ),
             repr(exc)[:500],
-            extra={"executor_peer": _ssh_peer(ssh)},
         )
-        return KernelGpuView(uuids=None, foreign_mounts=[])
-    foreign_mounts = foreign_mounts_over_proc_nvidia_gpus(mountinfo, file_fs)
+        return _both(KernelGpuView(uuids=None, foreign_mounts=[]))
+    foreign_mounts = foreign_mounts_over_proc_nvidia_gpus(mountinfo, file_fs, host_view=host_view)
+    if foreign_mounts and host_view:
+        # the usual case: PID 1 is the container's own init, so this is its mount table again
+        logger.info(
+            _m("%s not usable, mounts over %s: %s", {"executor_peer": _ssh_peer(ssh)}),
+            what,
+            PROC_NVIDIA_PATH,
+            foreign_mounts,
+        )
+        # the own view carries no mounts: an unusable host table is no finding on this executor
+        return KernelGpuView(uuids=None, foreign_mounts=[]), KernelGpuView(uuids=None, foreign_mounts=foreign_mounts)
+    if host_view:
+        # r510: the container's own gpus names pick this executor's cards, so an overlay there is this executor's
+        # foreign mount, as on main; only the reset's stale bind passes, and every name must be a bus id (checked as
+        # an information path)
+        container_mounts, _, container_files = container_evidence.partition(HOST_CONTAINER_FILES_SEPARATOR)
+        foreign_mounts = foreign_mounts_over_proc_nvidia_gpus(
+            container_mounts, container_files, allow_reset_binds=True
+        )
     if foreign_mounts:
         logger.warning(
-            "foreign mount over %s: %s",
+            _m("foreign mount over %s: %s", {"executor_peer": _ssh_peer(ssh)}),
             PROC_NVIDIA_GPUS_PATH,
             foreign_mounts,
-            extra={"executor_peer": _ssh_peer(ssh)},
         )
-        return KernelGpuView(uuids=None, foreign_mounts=foreign_mounts)
-    uuids = list(_parse_uuid_minor_csv(uuid_lines))
+        return _both(KernelGpuView(uuids=None, foreign_mounts=foreign_mounts))
+    own_lines, _, all_lines = (
+        uuid_lines.partition(HOST_ALL_CARDS_SEPARATOR) if host_view else (uuid_lines, "", uuid_lines)
+    )
     # positive evidence: every UUID row must come from a file stat placed on procfs; a host whose
     # stat printed nothing is unreadable (None), not a finding
     procfs_rows = [line for line in file_fs.splitlines() if line.strip().endswith(" proc")]
-    if len(procfs_rows) < len(uuids):
-        logger.warning(
-            "kernel GPU UUID read had no procfs evidence for every card; withheld",
-            extra={"executor_peer": _ssh_peer(ssh)},
+    views = []
+    for lines in (own_lines, all_lines):
+        minors, pcis = _parse_uuid_minor_pci_csv(lines)
+        uuids = list(minors)
+        if len(procfs_rows) < len(uuids):
+            logger.warning(
+                _m("%s had no procfs evidence for every card; withheld", {"executor_peer": _ssh_peer(ssh)}),
+                what,
+            )
+            return _both(KernelGpuView(uuids=None, foreign_mounts=[]))
+        views.append(
+            KernelGpuView(
+                uuids=uuids or None,
+                foreign_mounts=[],
+                minors=minors or None,
+                pcis=pcis or None,
+            )
         )
-        return KernelGpuView(uuids=None, foreign_mounts=[])
-    return KernelGpuView(uuids=uuids or None, foreign_mounts=[])
+    return views[0], views[1]
 
 
-async def _query_gpu_minor_map_from_proc(
+def _both(view: KernelGpuView) -> tuple[KernelGpuView, KernelGpuView]:
+    return view, view
+
+async def query_gpu_minor_map_from_proc(
     ssh: asyncssh.SSHClientConnection,
     *,
     host_probe: PrerunHostProbe | None = None,
 ) -> dict[str, int]:
     if host_probe is not None and host_probe.gpu_minor_map_stdout is not None:
         return _parse_uuid_minor_csv(host_probe.gpu_minor_map_stdout)
-    res = await ssh.run(PROC_GPU_INFO_CMD)
+    res = await ssh.run(HOST_PROC_GPU_INFO_CMD)
     if res.exit_status != 0:
         raise RuntimeError(
             "NVIDIA /proc GPU minor query failed on executor: "
@@ -544,10 +696,12 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
     RDMA verbs devices and the caps/IMEX directories), in the order the full command prints them
     after the common nodes — the pre-run probe (DAH-3257) lists both parts once and picks later.
     """
+    # DAH-6184: $nvswitch_globs is set by the prefix below. This SSH runs inside the executor
+    # container, where nvidia-modprobe creates /dev/nvidia-nvswitchctl on every host with the
+    # driver loaded; the host dockerd has no such node without a switch and fails the create.
     common_globs = (
         "/dev/nvidiactl /dev/nvidia-modeset /dev/nvidia-uvm "
-        "/dev/nvidia-uvm-tools /dev/nvidia-nvswitchctl "
-        "/dev/nvidia-nvswitch[0-9]* /dev/nvidia-nvlink[0-9]*"
+        "/dev/nvidia-uvm-tools $nvswitch_globs /dev/nvidia-nvlink[0-9]*"
     )
     whole_host_globs = "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm"
     if whole_host_only:
@@ -556,8 +710,14 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
         globs = f"{common_globs} {whole_host_globs}"
     else:
         globs = common_globs
+    # /proc is the host kernel's, so its switch list holds inside the container too.
+    nvswitch_prefix = (
+        'nvswitch_globs=""; '
+        '[ -n "$(ls -A /proc/driver/nvidia-nvswitch/devices 2>/dev/null)" ] && '
+        'nvswitch_globs="/dev/nvidia-nvswitchctl /dev/nvidia-nvswitch[0-9]*"; '
+    )
     cmd = (
-        f"for p in {globs}; do "
+        f"{'' if whole_host_only else nvswitch_prefix}for p in {globs}; do "
         '[ -e "$p" ] && printf "%s\\n" "$p"; '
         "done"
     )
@@ -613,6 +773,23 @@ def _parse_uuid_minor_csv(stdout: str) -> dict[str, int]:
     return uuid_to_minor
 
 
+def _parse_uuid_minor_pci_csv(stdout: str) -> tuple[dict[str, int], dict[str, str]]:
+    """`uuid, minor, pci` rows from the kernel view command; a row without a valid minor is dropped."""
+    minors: dict[str, int] = {}
+    pcis: dict[str, str] = {}
+    for line in _stdout_lines(stdout):
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2 or not parts[0]:
+            continue
+        try:
+            minors[parts[0]] = int(parts[1])
+        except ValueError:
+            continue
+        if len(parts) >= 3 and parts[2]:
+            pcis[parts[0]] = parts[2].lower()
+    return minors, pcis
+
+
 def _parse_nvidia_smi_xml_minor_map(stdout: str) -> dict[str, int]:
     try:
         root = ET.fromstring(stdout)
@@ -655,7 +832,7 @@ if __name__ == "__main__":
     USER = "shadeform"
 
     async def _main() -> None:
-        async with asyncssh.connect(HOST, username=USER, known_hosts=None) as ssh:
+        async with node_ssh_connect(HOST, username=USER, known_hosts=None) as ssh:
             print("=" * 60)
             print(f"host: {USER}@{HOST}")
             uuids_raw = await ssh.run(

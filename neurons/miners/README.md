@@ -2,10 +2,10 @@
 
 **[Provider Documentation](https://docs.lium.io/providers)** — docs.lium.io calls a miner a *provider*, the
 central miner the *self-hosted provider* ([setup guide](https://docs.lium.io/providers/self-hosted-provider)),
-and an executor a *node*. Most providers do not run this service themselves: opting into the
-[Lium.io Central Provider Server](https://docs.lium.io/providers/provider-configuration) from the
-[Provider Portal](https://provider.lium.io) lets Lium run it for you, and nodes are then set up with
-`lium mine` ([Node Quickstart](https://docs.lium.io/providers/nodes/quickstart)).
+and an executor a *node*. Most providers do not run this service: the
+[Lium.io Central Provider Server](https://docs.lium.io/providers/provider-configuration) runs it for them and is
+ON by default in the [Provider Portal](https://provider.lium.io); nodes are set up with `lium mine`
+([Node Quickstart](https://docs.lium.io/providers/nodes/quickstart)).
 
 ## Overview
 
@@ -81,6 +81,16 @@ Fill in your information for:
 
 ```
 cd neurons/miners && docker compose up -d
+```
+
+#### Updates
+
+The miner updates itself. The stack runs `miner-runner` and `watchtower`. Every 60 seconds `watchtower` checks for a new runner image and recreates the runner, and the runner pulls the current miner image and recreates the miner. A stack started from an older compose file may still run `containrrr/watchtower`, which stops on Docker Engine 29 and later; the runner replaces it with the `nickfedor/watchtower` release that `docker-compose.yml` pins by digest when it starts.
+
+A miner run without this stack (from source or from your own compose file) does not update itself. If yours is behind, run this once in the checkout:
+
+```
+cd neurons/miners && git pull && docker compose pull && docker compose up -d
 ```
 
 ## Managing Ethereum Address
@@ -159,7 +169,9 @@ Executors are machines running on GPUs that you can add to your central miner. T
     - `<gpu-price>`: GPU price per hour in USD for the executor.
 
     **Optional parameters:**
-    - `<validator-hotkey>`: The validator hotkey that you want to give access to this executor. If not provided, our validator_hotkey will be used as default.
+    - `<validator-hotkey>`: The validator hotkey that you want to give access to this executor. If not provided, the validator this miner trusts (see [Which validator the miner trusts](#which-validator-the-miner-trusts)) is used.
+
+    **Tier:** a node added with this command starts on the **Spot** tier; the command has no tier option. A node you deleted in the Provider Portal and add again at the same IP and port within 7 days keeps its earlier tier. To move it to **Secure**, open the node's page in the Provider Portal and click **Change Tier**; a node can change tier once every 24 hours.
 
 ### List Executors
 
@@ -272,7 +284,18 @@ docker exec -it <container-id or name> pdm run /root/app/src/cli.py show-contrac
 docker exec -it <container-id or name> pdm run /root/app/src/cli.py current-contract-version
 ```
 
-`show-contract-versions` lists the collateral contract versions with their addresses; `current-contract-version` prints the one this miner uses. (`migrate-validator-hotkey` is a one-off data migration for a past validator hotkey change and is not part of normal operation.)
+`show-contract-versions` lists the collateral contract versions with their addresses; `current-contract-version` prints the one this miner uses.
+
+### Which validator the miner trusts
+
+The miner accepts sign-in from the validator named in a message the SN51 subnet owner signed (`lium-validator:<validator hotkey>:<revision>`, checked against the owner coldkey read from chain), the same message the executor follows. It ships with the image (`src/validator_trust_message.json`) and is refreshed every few minutes from `<COMPUTE_REST_API_URL>/watchtower/validator-message`; a higher revision replaces the held one, and on any error the miner keeps the last good message. Every message taken is stored in the miner database, so a restart keeps the same validator with the backend and the chain unreachable. No setting or `.env` entry changes it. The validator and revision in use are logged at start (`Validator trust at start`) and on every change (`Validator trust: now trusting`).
+
+After a validator change, executor rows keyed to a validator this miner trusted before are served to the new one; no row migration is needed. `migrate-validator-hotkey` re-keys rows by hand if you want to: `--from-hotkey` names the hotkey the rows are keyed to, `--to-hotkey` defaults to the trusted validator, and `--dry-run` prints the row count without changing anything.
+
+```shell
+docker exec -it <container-id or name> pdm run /root/app/src/cli.py migrate-validator-hotkey --from-hotkey <old-hotkey> --dry-run
+docker exec -it <container-id or name> pdm run /root/app/src/cli.py migrate-validator-hotkey --from-hotkey <old-hotkey>
+```
 
 ### Finalizing a Reclaim Request
 

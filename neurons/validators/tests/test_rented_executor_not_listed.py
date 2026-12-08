@@ -10,7 +10,8 @@ synthesis next to it); the last tests drive the REST path end to end, so the emp
 and the result list are checked where the cycle reads them.
 """
 
-from unittest.mock import AsyncMock, Mock, patch
+import time
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -30,7 +31,6 @@ from services.task.availability import (
     silence_availability_errors_on_our_own_outage,
 )
 from tests.test_express_lane import _cycle_inputs, _executor_info, _job_result
-from tests.test_verification_started_report import _accepted, _FakeMinerClient
 
 MINER_HOTKEY = "5MinerHotkeyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 OTHER_MINER_HOTKEY = "5OtherMinerHotkeyBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
@@ -67,6 +67,12 @@ def make_service() -> MinerService:
     )
 
 
+def missed_last_cycle(service: MinerService, *executor_ids: str) -> MinerService:
+    """The one-cycle grace reports a node from its second consecutive miss: record the first."""
+    service.rented_missed_last_cycle[MINER_HOTKEY] = set(executor_ids)
+    return service
+
+
 def build(service: MinerService, rented_data: RentedExecutorsResponse, *, listed_ids=(LISTED,), executor_id=None):
     return service._build_not_listed_rented_results(make_payload(), rented_data, miner_returned(*listed_ids), executor_id)
 
@@ -79,7 +85,7 @@ def test_rented_executor_the_miner_left_out_gets_one_failed_row():
     with its other executors only. Today the cycle writes nothing about it."""
     rented_data = RentedExecutorsResponse(executors={MISSING: rented(), LISTED: rented()})
 
-    results = build(make_service(), rented_data)
+    results = build(missed_last_cycle(make_service(), MISSING), rented_data)
 
     assert [r.executor_info.uuid for r in results] == [MISSING]
     result = results[0]
@@ -142,6 +148,20 @@ def test_probe_agrees_with_the_builder():
     assert service._has_not_listed_rented_executors(make_payload(), None, [], None) is False
 
 
+def test_one_cycle_grace_reports_a_rented_node_from_its_second_consecutive_miss():
+    """5GN5FgYk/aad247c2, 19 Oct 14:16Z: left out of one answer, back in the next. 86 of 347 rows that day."""
+    service = make_service()
+    rented_data = RentedExecutorsResponse(executors={MISSING: rented(), LISTED: rented()})
+
+    first = build(service, rented_data)
+    back = build(service, rented_data, listed_ids=(LISTED, MISSING))
+    missed_again = build(service, rented_data)
+    second = build(service, rented_data)
+
+    assert first == [] and back == [] and missed_again == []
+    assert [r.executor_info.uuid for r in second] == [MISSING]
+
+
 # --- the DAH-2748 outage silencer ------------------------------------------------------------
 
 
@@ -162,7 +182,7 @@ def test_not_listed_rows_do_not_tip_the_outage_ratio():
     never measured, and they counted on both sides of the DAH-2748 ratio. One miner dropping eight
     rented nodes at once then read as our own outage and silenced a real SSH failure elsewhere."""
     rented_data = RentedExecutorsResponse(executors={str(uuid4()): rented() for _ in range(8)})
-    not_listed = build(make_service(), rented_data, listed_ids=())
+    not_listed = build(missed_last_cycle(make_service(), *rented_data.executors), rented_data, listed_ids=())
     assert len(not_listed) == 8
     ssh_failure = _ssh_unreachable_result(str(uuid4()))
     cycle = not_listed + [ssh_failure] + [_reached_result(str(uuid4())) for _ in range(5)]
@@ -181,7 +201,8 @@ def test_not_listed_rows_are_not_silenced_and_do_not_pad_the_checked_count():
     The not-listed rows neither dilute that share nor lose their error: the miner's answer is not
     a reading our egress can explain."""
     rented_data = RentedExecutorsResponse(executors={str(uuid4()): rented() for _ in range(20)})
-    not_listed = build(make_service(), rented_data, listed_ids=())
+    not_listed = build(missed_last_cycle(make_service(), *rented_data.executors), rented_data, listed_ids=())
+    assert len(not_listed) == 20
     ssh_failures = [_ssh_unreachable_result(str(uuid4())) for _ in range(8)]
     reached = [_reached_result(str(uuid4())) for _ in range(2)]
 
@@ -198,11 +219,9 @@ def test_not_listed_rows_are_not_silenced_and_do_not_pad_the_checked_count():
 @pytest.fixture
 def rest_service(mocker, monkeypatch, tmp_path):
     import services.file_encrypt_service as file_encrypt_service
-    from core.config import settings
 
     # the cycle inputs name a job-files directory that must exist; keep it under pytest's tmp_path
     monkeypatch.setattr(file_encrypt_service, "JOB_FILES_ROOT", tmp_path)
-    monkeypatch.setattr(settings, "USE_REST_API", True)
     my_key = Mock(ss58_address="validator-hotkey")
     my_key.sign.return_value = b"\x01\x02\x03"
     mocker.patch(
@@ -250,6 +269,7 @@ async def request(service: MinerService, rented_data: RentedExecutorsResponse):
 @pytest.mark.asyncio
 async def test_cycle_result_carries_the_listed_verdict_and_the_missing_rented_node(rest_service):
     rest_service.miner_returns(LISTED)
+    missed_last_cycle(rest_service, MISSING)
     rented_data = RentedExecutorsResponse(executors={MISSING: rented(), LISTED: rented()})
 
     out = await request(rest_service, rented_data)
@@ -263,10 +283,24 @@ async def test_cycle_result_carries_the_listed_verdict_and_the_missing_rented_no
 
 
 @pytest.mark.asyncio
+async def test_one_cycle_grace_a_miner_answering_zero_executors_twice_gets_the_row_on_the_second(rest_service):
+    rest_service.miner_returns()
+    rented_data = RentedExecutorsResponse(executors={MISSING: rented()})
+
+    first = await request(rest_service, rented_data)
+    second = await request(rest_service, rented_data)
+
+    assert MISSING not in [r.executor_info.uuid for r in first["results"]]
+    assert [r.executor_info.uuid for r in second["results"]] == [MISSING]
+    assert second["results"][0].failure_reason_code == "RENTED_EXECUTOR_NOT_LISTED"
+
+
+@pytest.mark.asyncio
 async def test_a_miner_whose_only_rented_node_is_down_gets_a_row_for_the_node_not_a_miner_failure(rest_service):
     """Zero executors used to end as one miner-level failure row (uuid 1111-…) and nothing about
     the node; now the node gets its own row."""
     rest_service.miner_returns()
+    missed_last_cycle(rest_service, MISSING)
     rented_data = RentedExecutorsResponse(executors={MISSING: rented()})
 
     out = await request(rest_service, rented_data)
@@ -275,18 +309,65 @@ async def test_a_miner_whose_only_rented_node_is_down_gets_a_row_for_the_node_no
     assert out["results"][0].failure_reason_code == "RENTED_EXECUTOR_NOT_LISTED"
 
 
+# --- DAH-6596: a row older than an express pass in the same wave ----------------------------------
+
+
 @pytest.mark.asyncio
-async def test_websocket_path_zero_executors_falls_through_to_the_rented_node_row(
-    rest_service, monkeypatch
-):
-    """The same fall-through on the WebSocket path, the default transport."""
-    from core.config import settings
+async def test_a_not_listed_row_built_before_a_same_wave_express_pass_is_not_published():
+    """16 Nov: the wave built the row at 19:09:53, the express lane passed the node at 19:13:54 and 19:14:48 under the
+    same cycle id, and the row published at 19:17:23 turned the node red again while its pod kept running."""
+    service = missed_last_cycle(make_service(), MISSING)
+    service.redis_service.publish = AsyncMock(return_value=1)
+    payload = make_payload()
+    [row] = build(service, RentedExecutorsResponse(executors={MISSING: rented(), LISTED: rented()}))
+    service.express_published[MISSING] = payload.job_batch_id
+    service.express_published_miner[MISSING] = payload.miner_hotkey
+    service.express_passed_at[MISSING] = row.observed_at + 1
 
-    monkeypatch.setattr(settings, "USE_REST_API", False)
-    rented_data = RentedExecutorsResponse(executors={MISSING: rented()})
+    await service.publish_machine_specs([row], payload.miner_hotkey, payload.miner_coldkey)
 
-    with patch("services.miner_service.MinerClient", return_value=_FakeMinerClient(_accepted())):
-        out = await request(rest_service, rented_data)
+    service.redis_service.publish.assert_not_awaited()
 
-    assert [r.executor_info.uuid for r in out["results"]] == [MISSING]
-    assert out["results"][0].failure_reason_code == "RENTED_EXECUTOR_NOT_LISTED"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["built_after_the_pass", "pass_in_an_older_cycle", "pass_for_another_miner"])
+async def test_a_not_listed_row_newer_than_any_express_pass_still_publishes(case):
+    service = missed_last_cycle(make_service(), MISSING)
+    service.redis_service.publish = AsyncMock(return_value=1)
+    payload = make_payload()
+    [row] = build(service, RentedExecutorsResponse(executors={MISSING: rented(), LISTED: rented()}))
+    service.express_published[MISSING] = payload.job_batch_id
+    service.express_published_miner[MISSING] = payload.miner_hotkey
+    service.express_passed_at[MISSING] = row.observed_at + 1
+    if case == "built_after_the_pass":
+        service.express_passed_at[MISSING] = row.observed_at - 1
+    elif case == "pass_in_an_older_cycle":
+        service.express_published[MISSING] = "2026-09-16 13:06:48"
+    else:
+        service.express_published_miner[MISSING] = OTHER_MINER_HOTKEY
+
+    await service.publish_machine_specs([row], payload.miner_hotkey, payload.miner_coldkey)
+
+    assert service.redis_service.publish.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_an_express_pass_while_the_wave_runs_its_other_nodes_makes_the_row_stale(rest_service):
+    # review 4601831891: the row is built after the miner's whole task run; it says what the miner answered before it
+    rest_service.miner_returns(LISTED)
+    missed_last_cycle(rest_service, MISSING)
+    payload = make_payload()
+
+    async def create_task(miner_info, executor_info, **_):
+        # the express lane passes the missing node while the wave checks the listed one
+        rest_service.express_published[MISSING] = payload.job_batch_id
+        rest_service.express_published_miner[MISSING] = payload.miner_hotkey
+        rest_service.express_passed_at[MISSING] = time.monotonic()
+        return _job_result(executor_info.uuid)
+
+    rest_service.task_service.create_task = AsyncMock(side_effect=create_task)
+
+    out = await request(rest_service, RentedExecutorsResponse(executors={MISSING: rented(), LISTED: rented()}))
+
+    [row] = [r for r in out["results"] if r.executor_info.uuid == MISSING]
+    assert rest_service._express_passed_after_miner_answer(row, payload.miner_hotkey)

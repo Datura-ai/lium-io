@@ -20,14 +20,21 @@ from protocol.vc_protocol.compute_requests import (
     NvmlReportAckResponse,
     PodHostRebootRecoveredResponse,
     PodRentalActiveResponse,
+    PodSshReachabilityResponse,
+    RentedExecutor,
+    StorageOperationActiveResponse,
     RentedExecutorsResponse,
     RentedGpuDropResponse,
+    RentedPod,
+    RentedPodTargets,
     VerificationStartedResponse,
 )
 from pydantic import BaseModel, ValidationError
 from tenacity import retry, retry_if_result, stop_after_attempt, wait_fixed
 
+from clients.validator_portal_api import portal_owner_hotkeys
 from core.utils import _m, get_extra_info
+from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
 
@@ -89,10 +96,18 @@ class BackendRejected(Exception):
         self.status = status
 
 
+class HealthCheckTimedOut(Exception):
+    """The executor health check got no answer within its wait: no API error, the wait ran out."""
+
+    def __init__(self, timeout: float):
+        super().__init__(f"no answer within {timeout} s")
+        self.timeout = timeout
+
+
 class BackendClient:
     """HTTP client with session pooling and validator signature headers."""
 
-    _session: ClassVar[aiohttp.ClientSession | None] = None
+    _session: ClassVar[aiohttp.ClientSession | None] = None  # type only  # noqa: TID251
     _session_lock: ClassVar[asyncio.Lock] = asyncio.Lock()
 
     # DAH-2360: writing to a stale pooled keep-alive connection fails with
@@ -116,18 +131,17 @@ class BackendClient:
         self.keypair = keypair
 
     @classmethod
-    async def get_session(cls) -> aiohttp.ClientSession:
+    async def get_session(cls) -> aiohttp.ClientSession:  # type only  # noqa: TID251
         if cls._session is None or cls._session.closed:
             async with cls._session_lock:
                 if cls._session is None or cls._session.closed:
-                    connector = aiohttp.TCPConnector(
-                        limit=100,
-                        limit_per_host=10,
-                        keepalive_timeout=cls.KEEPALIVE_TIMEOUT_SECONDS,
-                    )
-                    cls._session = aiohttp.ClientSession(
+                    cls._session = trusted_session(
+                        connector_kwargs=dict(
+                            limit=100,
+                            limit_per_host=10,
+                            keepalive_timeout=cls.KEEPALIVE_TIMEOUT_SECONDS,
+                        ),
                         timeout=aiohttp.ClientTimeout(total=None),
-                        connector=connector,
                     )
         return cls._session
 
@@ -136,14 +150,6 @@ class BackendClient:
         if cls._session is not None and not cls._session.closed:
             await cls._session.close()
             cls._session = None
-
-    def _get_signature_headers(self) -> dict[str, str]:
-        timestamp = int(time.time())
-        return {
-            "hotkey": self.keypair.ss58_address,
-            "timestamp": str(timestamp),
-            "signature": f"0x{self.keypair.sign(str(timestamp)).hex()}",
-        }
 
     @staticmethod
     def signed_request_message(method: str, path_with_query: str, body: bytes, timestamp: str) -> str:
@@ -170,6 +176,8 @@ class BackendClient:
         response_model: type[T],
         *,
         json_data: dict[str, Any] | None = None,
+        timeout: int = 30,
+        non_200_log_level: int = logging.ERROR,
         raise_on_4xx: bool = False,
     ) -> T | None:
         """A settlement call: the body is serialized once, and the signature covers these exact bytes."""
@@ -182,6 +190,8 @@ class BackendClient:
             add_signature=False,
             extra_headers=self._get_signed_request_headers(method, path, body),
             raw_body=body if json_data is not None else None,
+            timeout=timeout,
+            non_200_log_level=non_200_log_level,
             raise_on_4xx=raise_on_4xx,
         )
 
@@ -213,6 +223,7 @@ class BackendClient:
         timeout: int = 30,
         extra_headers: dict[str, str] | None = None,
         non_200_log_level: int = logging.ERROR,
+        raise_on_4xx: bool = False,
     ) -> T | None:
         return await self._request(
             "POST",
@@ -223,6 +234,7 @@ class BackendClient:
             timeout=timeout,
             extra_headers=extra_headers,
             non_200_log_level=non_200_log_level,
+            raise_on_4xx=raise_on_4xx,
         )
 
     async def _request(
@@ -246,7 +258,12 @@ class BackendClient:
         context = {"url": url, "method": method}
 
         try:
-            headers = self._get_signature_headers() if add_signature else {}
+            headers = {}
+            if add_signature:
+                # DAH-6169: every signed call signs method, path?query, body hash and timestamp; the bytes signed are sent
+                if raw_body is None and json_data is not None:
+                    raw_body = json.dumps(json_data, separators=(",", ":"), sort_keys=True).encode()
+                headers = self._get_signed_request_headers(method, "/" + path.lstrip("/"), raw_body or b"")
             if extra_headers:
                 headers.update(extra_headers)
 
@@ -329,27 +346,43 @@ class BackendClient:
         stop=stop_after_attempt(3),
         wait=wait_fixed(30),
         retry=retry_if_result(lambda x: x is None),
+        # without this, tenacity raises RetryError after the last None
+        retry_error_callback=lambda retry_state: None,
     )
-    async def get_all_rented_executors(self) -> RentedExecutorsResponse | None:
+    async def get_all_rented_executors(
+        self, cycle_snapshot_block: int | None = None
+    ) -> RentedExecutorsResponse | None:
         """Fetch all rented executors with their ports from the backend.
 
         Retried three times, 30 s apart: this is the cycle's snapshot, and a cycle without it
-        cannot start. A check that asks mid-cycle uses `get_rented_executors_now` instead.
+        cannot start. None when all three fail. A check that asks mid-cycle uses
+        `get_rented_executors_now` instead. `cycle_snapshot_block`, the cycle's job block, marks the
+        one read per cycle (DAH-6400): only that read counts as a resumed node's list read for its
+        idle-pay hold, and a retry of it (same block) still holds the node.
         """
-        return await self.get_rented_executors_now()
+        return await self.get_rented_executors_now(cycle_snapshot_block=cycle_snapshot_block)
 
-    async def get_rented_executors_now(self) -> RentedExecutorsResponse | None:
+    async def get_rented_executors_now(
+        self, cycle_snapshot_block: int | None = None
+    ) -> RentedExecutorsResponse | None:
         """One un-retried read of the rented executors and fillers as the backend sees them now.
 
         For a check that re-asks after the cycle snapshot (DAH-3480): a backend that does not
         answer within the 30 s timeout returns None, and the caller decides what that means;
         nothing waits 60 s for two more attempts inside a running pipeline.
         """
-        return await self.get(
-            "/internal/executors/rented",
+        read_at = time.time()
+        rented = await self._signed_request(
+            "GET",
+            "/internal/executors/rented"
+            if cycle_snapshot_block is None
+            else f"/internal/executors/rented?snapshot_cycle={cycle_snapshot_block}",
             RentedExecutorsResponse,
             timeout=30,
         )
+        if rented is not None:
+            rented.read_at = read_at
+        return rented
 
     async def get_default_docker_image(
         self, gpu_model: str, driver_version: str
@@ -372,7 +405,8 @@ class BackendClient:
 
     async def get_pod_rental_active(self, pod_id: str) -> PodRentalActiveResponse | None:
         """Fetch whether the backend still considers a pod rental active."""
-        return await self.get(
+        return await self._signed_request(
+            "GET",
             f"/internal/pods/{pod_id}/rental-active",
             PodRentalActiveResponse,
             timeout=10,
@@ -387,7 +421,8 @@ class BackendClient:
         the same downtime reported by a later cycle while keeping a genuine second reboot of the
         same pod a separate event. Older backends 404 and the caller treats that as nothing to do.
         """
-        return await self.post(
+        return await self._signed_request(
+            "POST",
             f"/internal/pods/{pod_id}/host-reboot-recovered",
             PodHostRebootRecoveredResponse,
             json_data={"container_finished_at": container_finished_at},
@@ -410,6 +445,10 @@ class BackendClient:
         pod_gpu_count: int | None,
         rented_gpu_count: int | None,
         nvml_gpu_count: int,
+        gpu_details: list[dict] | None = None,
+        observed_at: str | None = None,
+        cpu_count: int | None = None,
+        ram_total: int | None = None,
     ) -> RentedGpuDropResponse | None:
         """Tell the backend a rented pod's node lost a GPU (``state="fault"``) or has all of them back
         (``state="recovered"``).
@@ -419,8 +458,13 @@ class BackendClient:
         next cycle. ``expected_gpu_count``, ``visible_gpu_count``, ``rented_gpu_count`` (every pod's
         ``gpu_count`` summed, None when one is unknown) and ``nvml_gpu_count`` are executor-wide;
         ``pod_gpu_count`` is this pod's own share, so a split node's renters can be told apart.
+        ``gpu_details``: the scrape's card list, sent when the anchored cards are gone. ``cpu_count`` and
+        ``ram_total`` (KiB): the same scrape's counts, sent with it: the swap can be a move to another host, and the
+        backend recreates the pod with that host's share (DAH-7143).
+        ``observed_at``: when the check saw the fault or the clean result (a retried recovery keeps it).
         """
-        return await self.post(
+        return await self._signed_request(
+            "POST",
             f"/internal/pods/{quote(str(pod_id), safe='')}/gpu-drop",
             RentedGpuDropResponse,
             json_data={
@@ -436,9 +480,74 @@ class BackendClient:
                 "pod_gpu_count": pod_gpu_count,
                 "rented_gpu_count": rented_gpu_count,
                 "nvml_gpu_count": nvml_gpu_count,
+                **({"gpu_details": gpu_details} if gpu_details else {}),
+                **({"cpu_count": cpu_count} if gpu_details and cpu_count else {}),
+                **({"ram_total": ram_total} if gpu_details and ram_total else {}),
+                **({"observed_at": observed_at} if observed_at else {}),
             },
             timeout=10,
             non_200_log_level=logging.WARNING,
+        )
+
+    async def get_rented_pod_targets(self) -> RentedExecutorsResponse | None:
+        """The watch's per-minute read: only pod_id, ip, miner_hotkey, port and status
+        (`?light=true`), shaped as the rented list the probe takes. A 4xx (a backend without the
+        parameter) falls back to the full list."""
+        try:
+            answer = await self._signed_request(
+                "GET", "/internal/executors/rented?light=true", RentedPodTargets, timeout=30, raise_on_4xx=True
+            )
+        except BackendRejected:
+            return await self.get_rented_executors_now()
+        if answer is None or isinstance(answer.root, RentedExecutorsResponse):
+            return answer and answer.root  # None, or the full list from a backend that ignores the parameter
+        return RentedExecutorsResponse(
+            executors={
+                row.pod_id: RentedExecutor(
+                    miner_hotkey=row.miner_hotkey,
+                    executor_ip_address=row.ip,
+                    executor_ip_port="",
+                    pods=[RentedPod(pod_id=row.pod_id, container_name="", ssh_port=row.port, status=row.status)],
+                )
+                for row in answer.root
+            }
+        )
+
+    async def report_pod_ssh_reachability(
+        self,
+        pod_id: str,
+        *,
+        state: str,
+        since: str,
+        result: str | None,
+        errno: int | None,
+        observed_at: str,
+        answered_before: bool | None = None,
+    ) -> PodSshReachabilityResponse | None:
+        """Tell the backend a rented pod's SSH stopped answering (``state="unreachable"``, ``since`` =
+        the first missed probe) or answers again (``state="reachable"``, ``since`` = when it came back).
+
+        Raises ``BackendRejected`` on 404 (an older backend without the route); None on any other
+        failure, which the caller reports again next tick.
+        """
+        return await self.post(
+            f"/internal/pods/{quote(str(pod_id), safe='')}/ssh-reachability",
+            PodSshReachabilityResponse,
+            json_data={
+                "state": state,
+                "since": since,
+                "result": result,
+                "errno": errno,
+                # DAH-5215 review: the backend stores these to order and judge observations
+                "probe_result": result,
+                "answered_before": answered_before,
+                "observed_at": observed_at,
+                "source": "watch",
+            },
+            timeout=10,
+            # once a minute per down pod: the watch logs the counts, not every failed post
+            non_200_log_level=logging.DEBUG,
+            raise_on_4xx=True,
         )
 
     async def get_filler_run_active(
@@ -454,7 +563,17 @@ class BackendClient:
         path = f"/internal/filler-runs/{filler_run_id}/active"
         if container_missing:
             path += "?container_missing=true"
-        return await self.get(path, FillerRunActiveResponse, timeout=10)
+        return await self._signed_request("GET", path, FillerRunActiveResponse, timeout=10)
+
+    async def get_storage_operation_active(
+        self, operation_id: str
+    ) -> StorageOperationActiveResponse | None:
+        """Whether the backend still has this storage operation open; None when it did not say."""
+        return await self.get(
+            f"/internal/storage-operations/{operation_id}/active",
+            StorageOperationActiveResponse,
+            timeout=10,
+        )
 
     async def check_executor_health(
         self,
@@ -462,10 +581,14 @@ class BackendClient:
         miner_port: int,
         miner_hotkey: str,
         container_port: int,
+        host_port: int | None = None,
         executor_id: str | None = None,
         rental_in_progress: bool = False,
         gpu_uuids: list[str] | None = None,
         cpu_count: int | None = None,
+        loopback_plugin: str | None = None,
+        upload_nonce: str | None = None,
+        timeout: int = 300,
     ) -> ExecutorHealthCheckResponse | None:
         """Check executor health via backend API.
 
@@ -473,7 +596,9 @@ class BackendClient:
             miner_address: Miner IP address
             miner_port: Miner SSH port
             miner_hotkey: Miner hotkey (SS58 address)
-            container_port: Container port to check
+            container_port: The outside port the backend connects to over SSH
+            host_port: The host port the router forwards container_port to (the mapping's internal side,
+                DAH-6946); the backend publishes the test container there. None omits it (same number).
             executor_id: Executor ID (optional)
             rental_in_progress: True if this validator already sees an active customer rental for the
                 executor. Lets the backend skip the container-creating check immediately; the backend
@@ -485,9 +610,19 @@ class BackendClient:
                 probe with `--cpus=<cpu_count>`, so a host claiming more cores than it physically has
                 is rejected by its own Docker daemon (CPU_QUOTA_EXCEEDS_HOST) rather than only in a
                 paying customer's rent (DAH-2671). None omits the flag.
+            loopback_plugin: The plugin alias this validator creates rental volumes on. The backend
+                probes that plugin; without it (or on an older backend, which ignores it) only the
+                legacy plugin is probed. None omits the field.
+            upload_nonce: The dated nonce (datura fresh_upload_nonce) the backend signs into its SSH-key upload
+                with the miner binding, as this validator's own uploads do (DAH-6606), so a captured upload
+                signature goes stale. None for a miner that does not relay the field (upload_nonce_for_miner).
+            timeout: Seconds to wait; the backend needs time to SSH and verify the container.
 
         Returns:
             ExecutorHealthCheckResponse if successful, None otherwise
+
+        Raises:
+            HealthCheckTimedOut: no answer within `timeout`, so the caller can tell its own wait from an API error.
         """
         validator_hotkey = self.keypair.ss58_address
         path = f"/validator/{validator_hotkey}/executor-health-check"
@@ -509,16 +644,42 @@ class BackendClient:
         if cpu_count is not None:
             json_data["cpu_count"] = cpu_count
 
+        if loopback_plugin is not None:
+            json_data["loopback_plugin"] = loopback_plugin
+
+        if host_port is not None:
+            json_data["host_port"] = host_port
+
         if executor_id:
             json_data["executor_id"] = executor_id
 
-        return await self.post(
-            path,
-            ExecutorHealthCheckResponse,
-            json_data=json_data,
-            add_signature=True,  # Use standard signature headers
-            timeout=300,  # 5 minutes - backend needs time to SSH and verify container
-        )
+        # DAH-6740: the backend signs its own SSH key for these too, so the executor of a node the listing's owner set
+        # up under another of their accounts takes it (an older backend ignores the field). It signs them only with
+        # the dated upload_nonce (an undated signature would never expire).
+        owner_hotkeys = portal_owner_hotkeys(miner_hotkey)
+        if owner_hotkeys:
+            json_data["owner_hotkeys"] = sorted(owner_hotkeys)
+        if upload_nonce is not None:
+            json_data["upload_nonce"] = upload_nonce
+
+        try:
+            # the whole call, retries included: a connection retry must not restart the wait
+            return await asyncio.wait_for(
+                self._signed_request(
+                    "POST",
+                    path,
+                    ExecutorHealthCheckResponse,
+                    json_data=json_data,
+                    # past the wait below, so a timeout is always this wait's own and never read as a failed request
+                    timeout=timeout + 5,
+                ),
+                timeout,
+            )
+        except TimeoutError:
+            logger.error(
+                _m("Executor health check timeout", extra=get_extra_info({"path": path, "timeout": timeout}))
+            )
+            raise HealthCheckTimedOut(timeout) from None
 
     async def report_verification_started(
         self, *, job_batch_id: str, miner_hotkey: str, executor_uuids: list[str], started_at: datetime
@@ -553,7 +714,8 @@ class BackendClient:
         for start in range(0, len(uuids), VERIFICATION_STARTED_BATCH_MAX):
             chunk = uuids[start : start + VERIFICATION_STARTED_BATCH_MAX]
             try:
-                await self.post(
+                await self._signed_request(
+                    "POST",
                     path,
                     VerificationStartedResponse,
                     json_data={
@@ -562,7 +724,6 @@ class BackendClient:
                         "started_at": started_at.isoformat(),
                         "executor_uuids": chunk,
                     },
-                    add_signature=True,
                     timeout=10,
                     non_200_log_level=logging.WARNING,
                 )
@@ -579,19 +740,19 @@ class BackendClient:
                     )
                 )
 
-    async def report_unknown_driver(self, driver_version: str) -> None:
-        """Ask the backend to verify an unknown NVIDIA driver (DAH-2451).
+    async def report_unknown_driver(self, driver_version: str, arch: str = "x86_64") -> None:
+        """Ask the backend to verify an unknown NVIDIA driver (DAH-2451) for the node's machine_arch (DAH-7574).
 
         Fire-and-forget: the backend enqueues + resolves the driver against NVIDIA's
         official installer, and the verdict reaches this validator later via shared
         config. Never raises — a reporting failure must not disturb the pipeline.
         """
         try:
-            await self.post(
+            await self._signed_request(
+                "POST",
                 "/v1/nvml-driver/report-unknown",
                 NvmlReportAckResponse,
-                json_data={"driver_version": driver_version},
-                add_signature=True,
+                json_data={"driver_version": driver_version, "arch": arch},
                 timeout=10,
             )
         except Exception as exc:

@@ -1,16 +1,43 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import json
 import logging
+import time
+import zlib
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from datetime import datetime
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from core.config import settings
 from core.utils import _m, get_extra_info
-from services.matrix_validation_service import UUID_MISMATCH_ERROR_PREFIX
+from services.const import DEFAULT_JOB_OWNER_LIUM, GPU_WEDGE_SWEEP_MEMORY_MAX_MIB, SECONDS_PER_BLOCK
+from services.gpu_spec_table import normalize_gpu_model
+from services.gpu_wedge import COMPUTE_APPS_QUERY_COMMAND, GPU_QUERY_COMMAND, NVIDIA_SMI_QUERY_TIMEOUT_SECONDS
+from services.matrix_validation_service import ALL_CARDS_FAILED_ERROR_PREFIX, UUID_MISMATCH_ERROR_PREFIX
 
+from ..availability import ReachSource, ReachTarget
 from ..messages import CapabilityMessages as Msg, MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
+from .gpu_model_truth import (
+    FULL_CHECK_FAILED,
+    NOT_MEASURED,
+    WORK_PROOF_FAILED,
+    GpuModelMismatch,
+    full_check_failed,
+    gpu_model_mismatch,
+    gpu_model_mismatches,
+    judged_cards,
+    not_measured,
+    reported_gpu_model,
+    unmeasured_cards,
+    work_proof_failed,
+)
 from .matmul_speed_log import log_matmul_speed
+from .rental_probe import has_standing_failure, revoke_rental_probe_pass_for_card_refusal
+from .rental_owner import uuid_listed_under_another_miner, rental_of_this_node
+from .sshd_bootstrap import remove_lium_fillers
 
 if TYPE_CHECKING:
     from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
@@ -18,9 +45,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Cycles since the last matmul sample on a filler-only node, per (miner hotkey, executor uuid).
-# Per process: a validator restart starts the count again.
-_filler_cycles_since_sample: dict[tuple[str, str], int] = {}
+# DAH-6241: each node's last GPU model verdict, one entry per card below its reported model, so a
+# node that runs a filler (no full matmul) is still judged by the last answer each card gave. Keyed
+# by miner and executor, as the post-rental recheck marker is. A sample that found no room or timed
+# out keeps an empty verdict for a day; after any other sample with no answer, the next cycle stops
+# Lium's filler once and runs the full check (DAH-6332).
+GPU_MODEL_VERDICT_KEY = "gpu_model_verdict:{miner_hotkey}:{executor_uuid}"
+GPU_MODEL_VERDICT_TTL_SECONDS = 7 * 24 * 60 * 60
+GPU_MODEL_NO_VERDICT_TTL_SECONDS = 24 * 60 * 60
+GPU_MODEL_FULL_CHECK_DUE_KEY = "gpu_model_full_check_due:{miner_hotkey}:{executor_uuid}"
+# A full check (with the all-cards proof) owed on a filler-only node, and on how many turns since the last
+# passing full check its cards stayed busy after the filler stopped; at the limit the node fails until that check runs.
+GPU_MODEL_FULL_CHECK_PENDING_KEY = "gpu_model_full_check_pending:{miner_hotkey}:{executor_uuid}"
+GPU_MODEL_PRECONDITION_MISSES_KEY = "gpu_model_precondition_misses:{miner_hotkey}:{executor_uuid}"
+GPU_MODEL_PRECONDITION_MISS_LIMIT = 3
 
 
 class CapabilityCheck:
@@ -34,6 +72,137 @@ class CapabilityCheck:
     check_id = "gpu.validate.capability"
     fatal = True
 
+    async def _filler_sample(
+        self, ctx: Context, specs: dict, filler_container: str, seen: bool, mismatches: list[GpuModelMismatch]
+    ) -> CheckResult:
+        """A node held by a filler is judged by a small matmul sample beside it, not the full check."""
+        what_filler: dict = {"filler_container": filler_container}
+        cycle = _filler_cycle_index(ctx)
+        # a node with no verdict yet is sampled now, not at its turn up to a day later
+        unjudged = not seen and settings.FILLER_MATMUL_SAMPLE_EVERY_N_CYCLES > 0
+        # a card that failed its work-proof is sampled again every cycle, so it clears as soon as it passes
+        failed_cards = [m.card_index for m in mismatches if m.kind == WORK_PROOF_FAILED]
+        on_turn = _filler_matmul_sample_due(ctx, cycle)
+        if failed_cards or unjudged or on_turn:
+            sample, found = await _filler_matmul_sample(
+                ctx,
+                specs,
+                cycle,
+                failed_cards[0] if failed_cards else None,
+                rotate_every_cycle=not (on_turn and seen),
+            )
+            what_filler["matmul_sample"] = sample
+            card = sample.get("card_index", 0)
+            if _filler_sample_failed_card(sample):
+                # stored like a mismatch: the node fails every cycle until a run on this card passes
+                mismatches = await judge_gpu_model(ctx, [work_proof_failed(specs, card)], {card})
+            elif found is not None:
+                mismatches = await judge_gpu_model(ctx, found, {card})
+            elif sample.get("passed") and card in failed_cards:
+                # a right answer from the failed card clears it, numbers or not
+                mismatches = await judge_gpu_model(ctx, [], {card})
+            elif not seen and sample.get("passed"):
+                # a right answer without numbers is still a verdict
+                mismatches = await judge_gpu_model(ctx, [], set())
+            elif not seen and sample.get("error_kind") in ("no_memory", "timeout"):
+                # a card the filler leaves no room on fails every time: retry once a day, not every cycle
+                await _store_gpu_model_verdict(ctx, mismatches, GPU_MODEL_NO_VERDICT_TTL_SECONDS)
+            elif not seen and sample.get("error_kind") in ("no_answer", "wrong_answer"):
+                # a broken card answers the same way every time and an interrupted sample comes back
+                # empty: neither is a verdict, so the full check gets one with Lium's filler stopped; a filler
+                # not ours to stop keeps the once-a-day pace
+                if _lium_owns_the_filler(ctx):
+                    await _mark_full_check_due(ctx, card)
+                else:
+                    await _store_gpu_model_verdict(ctx, mismatches, GPU_MODEL_NO_VERDICT_TTL_SECONDS)
+        if mismatches:
+            # the node earns nothing, so Lium's filler no longer runs on it (as SshdBootstrapCheck)
+            rented_data = ctx.state.rented_data
+            if not settings.DRY_RUN and rented_data.get_default_job_owner(ctx.executor.uuid) == DEFAULT_JOB_OWNER_LIUM:
+                what_filler["removed_fillers"] = await remove_lium_fillers(
+                    ctx, rented_data.get_filler_containers(ctx.executor.uuid)
+                )
+            return gpu_model_mismatch_result(
+                ctx, self.check_id, {**mismatches[0].as_dict(), **what_filler, "transport": "filler"}
+            )
+        event = render_message(
+            Msg.FILLER_SKIPPED,
+            ctx=ctx,
+            check_id=self.check_id,
+            what=what_filler,
+        )
+        return CheckResult(passed=True, event=event)
+
+    async def _lium_workload_result(
+        self, ctx: Context, probe: dict, stopped: tuple[str, ...] = ()
+    ) -> CheckResult | None:
+        """A pass when the backend now lists a workload (a filler or a rental) holding the node's cards,
+        so busy cards are explained rather than failed; None when it lists none."""
+        lium_workload = await lium_workload_live_now(ctx, ignore=stopped)
+        if lium_workload is None:
+            return None
+        event = render_message(
+            Msg.RENTED_SKIPPED,
+            ctx=ctx,
+            check_id=self.check_id,
+            what={"workload": lium_workload.kind, "containers": list(lium_workload.container_names), "probe": probe},
+        )
+        # The fresh snapshot replaces the stale one, so RentalVerificationCheck and
+        # GpuFaultProbeCheck later in the cycle see the same workload this waiver saw.
+        return CheckResult(
+            passed=True, event=event, updates={"state": replace(ctx.state, rented_data=lium_workload.snapshot)}
+        )
+
+    async def _filler_full_check_result(
+        self, ctx: Context, specs: dict, filler_container: str
+    ) -> _FillerFullCheck:
+        """On a filler-only node, stop Lium's filler when a full check is due. Returns this cycle's result when
+        the full check does not run (a filler sample, a pending check, unread or busy cards), else result None."""
+        stop = _FullCheckStop()
+        seen, mismatches = await stored_gpu_model_verdict(ctx)
+        pending = await _full_check_pending(ctx)
+        if not seen:
+            if pending and await _full_check_due_card(ctx) is None:
+                stop = await _stop_filler_for_full_check(ctx)
+            else:
+                stop = await _stop_filler_when_full_check_due(ctx)
+        elif not mismatches:
+            if pending or _filler_matmul_sample_due(ctx, _filler_cycle_index(ctx)):
+                stop = await _stop_filler_for_full_check(ctx)
+        if not stop.fillers:
+            # no stop: an owed full check, or cards still busy after the stop on enough turns since the last passing
+            # full check, fails
+            # the node until the all-cards proof runs; otherwise the small sample beside the filler judges it
+            if not mismatches and allcards_enforced() and (
+                pending or (stop.cards_free is False and await _count_precondition_miss(ctx))
+            ):
+                if not pending:
+                    await _set_full_check_pending(ctx, True)
+                what = {"filler_container": filler_container, "full_check_pending": True}
+                event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
+                return _FillerFullCheck(CheckResult(passed=False, event=event), stop)
+            return _FillerFullCheck(await self._filler_sample(ctx, specs, filler_container, seen, mismatches), stop)
+        if stop.cards_free is None:
+            # the cards could not be read after the stop: no full check on cards the filler may still hold
+            what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_unread": True}
+            event = render_message(Msg.VERIFY_FAILED, ctx=ctx, check_id=self.check_id, what=what)
+            return _FillerFullCheck(CheckResult(passed=False, event=event), stop)
+        if not stop.cards_free:
+            what = {"stopped_fillers_for_full_check": list(stop.fillers), "cards_busy": True}
+            # a scheduled stop (no failed card) whose cards stayed busy counts a turn; at the limit the node
+            # fails unless a workload the backend lists explains the busy cards
+            if stop.due_card is None and (pending or await _count_precondition_miss(ctx)):
+                await _set_full_check_pending(ctx, True)
+                listed_fillers = tuple(ctx.state.rented_data.get_filler_containers(ctx.executor.uuid))
+                waived = await self._lium_workload_result(ctx, what, listed_fillers)
+                if waived is not None:
+                    return _FillerFullCheck(waived, stop)
+                event = render_message(Msg.VERIFY_FAILED_VRAM_UNAVAILABLE, ctx=ctx, check_id=self.check_id, what=what)
+                return _FillerFullCheck(CheckResult(passed=False, event=event), stop)
+            event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=what)
+            return _FillerFullCheck(CheckResult(passed=True, event=event), stop)
+        return _FillerFullCheck(None, stop)
+
     async def run(self, ctx: Context) -> CheckResult:
         specs = ctx.state.specs
         if not specs:
@@ -44,18 +213,13 @@ class CapabilityCheck:
             )
             return CheckResult(passed=False, event=event)
 
-        filler_container = _get_filler_only_container(ctx)
+        filler_container = get_filler_only_container(ctx)
+        stop = _FullCheckStop()
         if filler_container:
-            what_filler: dict = {"filler_container": filler_container}
-            if _filler_matmul_sample_due(ctx):
-                what_filler["matmul_sample"] = await _filler_matmul_sample(ctx, specs)
-            event = render_message(
-                Msg.FILLER_SKIPPED,
-                ctx=ctx,
-                check_id=self.check_id,
-                what=what_filler,
-            )
-            return CheckResult(passed=True, event=event)
+            filler_check = await self._filler_full_check_result(ctx, specs, filler_container)
+            if filler_check.result is not None:
+                return filler_check.result
+            stop = filler_check.stop
 
         validation_service = ctx.services.validation
 
@@ -69,18 +233,25 @@ class CapabilityCheck:
         # liumd phase 1: LocalVerifyCheck already ran this challenge through `POST /verify` and
         # judged it with evaluate_matmul_output — the same function the SSH path ends in. Only a
         # PASSING local result is consumed; anything else runs over SSH exactly as before.
+        allcards_deferred = False
         local = getattr(ctx.state, "local_verify", None)
         transport = "ssh"
         if local is not None and local.matmul is not None:
             result = local.matmul
             transport = "local_verify"
         else:
+            # A standing rental-probe failure: the all-cards run (up to minutes on a large node) would leave the
+            # probe, the only check that clears it, too little cycle time to ever run (review). The single-card
+            # run still proves card 0, and RentalProbeCheck does not pass this cycle, so every card proves
+            # itself before the node relists, as with VerifyX. In shadow the run decides nothing, so it is only skipped.
+            allcards_deferred = settings.MATMUL_ALLCARDS_CHECK_ENABLED and await has_standing_failure(ctx)
             try:
                 result = await validation_service.validate_gpu_model_and_process_job(
                     ssh_client=ctx.ssh,
                     executor_info=ctx.executor,
                     default_extra=ctx.default_extra,
                     machine_spec=specs,
+                    **({"probe_all_cards": False} if allcards_deferred else {}),
                     **sizing,
                 )
             except Exception as exc:
@@ -90,7 +261,40 @@ class CapabilityCheck:
         log_matmul_speed(specs, result, transport=transport, default_extra=ctx.default_extra)
 
         if result and result.success:
-            what: dict = {"metrics": result.metrics, "transport": transport}
+            # DAH-6241: a correct answer from a card that is not the reported model earns nothing
+            card_metrics = getattr(result, "card_metrics", None)
+            measured_cards = judged_cards(result.metrics, card_metrics)
+            # not measured fails on card 0 of the full matmul only (prod-measured); other cards are logged
+            no_numbers = sorted(unmeasured_cards(specs, result.metrics, card_metrics) - measured_cards - {0})
+            mismatches = await judge_gpu_model(
+                ctx,
+                gpu_model_mismatches(specs, result.metrics, card_metrics),
+                measured_cards,
+                unmeasured_cards(specs, result.metrics),
+            )
+            mismatches = await _remeasure_carried_mismatch(ctx, specs, mismatches, measured_cards)
+            logged = {"no_numbers_cards": no_numbers} if no_numbers else {}
+            if stop.fillers:
+                logged["stopped_fillers_for_full_check"] = list(stop.fillers)
+                if stop.due_card is not None and stop.due_card not in measured_cards and not mismatches:
+                    # the full check proved other cards (card 0 with all-cards off): the card whose sample failed
+                    # is judged now, while its filler is stopped
+                    due_sample: dict = {"vram_budget_mb": settings.FILLER_MATMUL_SAMPLE_VRAM_MB, "reason": "full_check_due_card"}
+                    mismatches = await _judge_due_card(ctx, specs, stop.due_card, due_sample, mismatches)
+                    logged["due_card_sample"] = due_sample
+            if mismatches:
+                return gpu_model_mismatch_result(
+                    ctx,
+                    self.check_id,
+                    {**mismatches[0].as_dict(), "sealed": result.sealed, "transport": transport, **logged},
+                )
+            if settings.MATMUL_ALLCARDS_CHECK_ENABLED and not allcards_deferred:
+                # only a run that included the all-cards proof completes the owed full check
+                await _set_full_check_pending(ctx, False)
+            if getattr(result, "all_cards_card_refused", False):
+                # unenforced, the all-cards run does not fail the node; the probe that relists it checks each card
+                await revoke_rental_probe_pass_for_card_refusal(ctx, "a claimed card could not run the all-cards work-proof")
+            what: dict = {"metrics": result.metrics, "transport": transport, **logged}
             if sizing:
                 what["first_pass_vram_budget_mb"] = sizing["vram_budget_mb"]
             event = render_message(
@@ -102,9 +306,12 @@ class CapabilityCheck:
             # Carry FP32 TFLOPS metrics into pipeline state so ResultHandler can nest them
             # in the published specs. Only on success and only when present (fail-safe:
             # None leaves state untouched and no gpu_metrics key is ever published).
-            updates: dict = {}
+            state_changes: dict = {}
             if result.metrics is not None:
-                updates["state"] = replace(ctx.state, gpu_metrics=result.metrics)
+                state_changes["gpu_metrics"] = result.metrics
+            if allcards_deferred and allcards_enforced():
+                state_changes["allcards_skipped_for_standing_probe_failure"] = True
+            updates: dict = {"state": replace(ctx.state, **state_changes)} if state_changes else {}
             return CheckResult(passed=True, event=event, updates=updates)
 
         # Build detailed failure information
@@ -121,27 +328,24 @@ class CapabilityCheck:
             }
         elif failure_reason:
             failure_details = {"error": failure_reason}
+        if stop.fillers:
+            failure_details["stopped_fillers_for_full_check"] = list(stop.fillers)
+            if _probe_gave_wrong_answer(result):
+                # stored like any mismatch: until a full check passes, the node fails and Lium's filler is removed
+                failed = full_check_failed(specs, 0)
+                await judge_gpu_model(ctx, [failed], {0})
+                return gpu_model_mismatch_result(
+                    ctx, self.check_id, {**failed.as_dict(), "transport": transport, **failure_details}
+                )
+            if stop.due_card is not None:
+                # DAH-6332
+                event = render_message(Msg.FULL_CHECK_INCONCLUSIVE, ctx=ctx, check_id=self.check_id, what=failure_details)
+                return CheckResult(passed=True, event=event)
 
         if _probe_gave_no_answer(result):
-            lium_workload = await _lium_workload_live_now(ctx)
-            if lium_workload is not None:
-                event = render_message(
-                    Msg.RENTED_SKIPPED,
-                    ctx=ctx,
-                    check_id=self.check_id,
-                    what={
-                        "workload": lium_workload.kind,
-                        "containers": list(lium_workload.container_names),
-                        "probe": failure_details,
-                    },
-                )
-                # The fresh snapshot replaces the stale one, so RentalVerificationCheck and
-                # GpuFaultProbeCheck later in the cycle see the same workload this waiver saw.
-                return CheckResult(
-                    passed=True,
-                    event=event,
-                    updates={"state": replace(ctx.state, rented_data=lium_workload.snapshot)},
-                )
+            waived = await self._lium_workload_result(ctx, failure_details, stop.fillers)
+            if waived is not None:
+                return waived
 
         template = _failure_template(result)
         event = render_message(
@@ -167,11 +371,21 @@ def _probe_gave_no_answer(result: ValidationResult | None) -> bool:
     """
     if result is None:
         return False
-    if result.timed_out:
+    if result.timed_out or result.all_cards_no_answer:
         return True
     if not (result.error_message or "").startswith(UUID_MISMATCH_ERROR_PREFIX):
         return False
     return (result.returned_uuid or "").strip().lower() in _NO_UUID
+
+
+def _probe_gave_wrong_answer(result: ValidationResult | None) -> bool:
+    """True when a card answered and the answer was wrong. No answer, a timeout, no free memory or an
+    error on the validator's side (SSH, our cipher, our exception) is not."""
+    if result is None or result.validator_error or result.timed_out:
+        return False
+    if (result.error_message or "").startswith(ALL_CARDS_FAILED_ERROR_PREFIX):
+        return result.all_cards_wrong_answer
+    return not _probe_gave_no_answer(result)
 
 
 @dataclass(frozen=True)
@@ -184,7 +398,7 @@ class _LiumWorkload:
     snapshot: RentedExecutorsResponse
 
 
-async def _lium_workload_live_now(ctx: Context) -> _LiumWorkload | None:
+async def lium_workload_live_now(ctx: Context, ignore: tuple[str, ...] = ()) -> _LiumWorkload | None:
     """Ask the backend whether a workload it started holds this node's cards right now.
 
     `rented_data` is read once, at cycle start. A filler the backend starts right after a rental
@@ -209,12 +423,12 @@ async def _lium_workload_live_now(ctx: Context) -> _LiumWorkload | None:
     if fresh is None:
         return None
     executor_uuid = ctx.executor.uuid
-    filler_containers = fresh.get_filler_containers(executor_uuid)
-    if filler_containers:
+    filler_containers = [name for name in fresh.get_filler_containers(executor_uuid) if name not in ignore]
+    if filler_containers and not uuid_listed_under_another_miner(ctx, fresh):
         return _LiumWorkload(
             kind="filler", container_names=tuple(sorted(filler_containers)), snapshot=fresh
         )
-    rented_executor = fresh.executors.get(executor_uuid)
+    rented_executor = rental_of_this_node(ctx, rented_data=fresh)
     if rented_executor and rented_executor.pods:
         return _LiumWorkload(
             kind="pod",
@@ -293,26 +507,68 @@ def _failure_template(result: ValidationResult | None) -> MessageTemplate:
     return Msg.VERIFY_FAILED
 
 
-def _filler_matmul_sample_due(ctx: Context) -> bool:
-    """Every FILLER_MATMUL_SAMPLE_EVERY_N_CYCLES-th filler-only cycle of this node; never when 0."""
+def _filler_cycle_index(ctx: Context) -> int:
+    """The job cycle (BLOCKS_FOR_JOB blocks), from the cycle's job_batch_id (its job block time) so
+    every check of one cycle agrees; the wall clock when the id is unset or does not parse."""
+    try:
+        at = datetime.strptime(ctx.config.job_batch_id, "%Y-%m-%d %H:%M:%S").timestamp()
+    except (TypeError, ValueError):
+        at = time.time()
+    return int(at) // (settings.BLOCKS_FOR_JOB * SECONDS_PER_BLOCK)
+
+
+def _filler_sample_offset(ctx: Context) -> int:
+    return zlib.crc32(ctx.executor.uuid.encode())
+
+
+def _filler_matmul_sample_due(ctx: Context, cycle: int) -> bool:
+    """Once every FILLER_MATMUL_SAMPLE_EVERY_N_CYCLES cycles per node; never when 0. Chosen from
+    the clock and the executor uuid, not a counter, so validator restarts do not reset it."""
     every = settings.FILLER_MATMUL_SAMPLE_EVERY_N_CYCLES
     if every <= 0:
         return False
-    key = (ctx.miner_hotkey, ctx.executor.uuid)
-    cycles = _filler_cycles_since_sample.get(key, 0) + 1
-    if cycles < every:
-        _filler_cycles_since_sample[key] = cycles
-        return False
-    _filler_cycles_since_sample[key] = 0
-    return True
+    return (cycle + _filler_sample_offset(ctx)) % every == 0
 
 
-async def _filler_matmul_sample(ctx: Context, specs: dict) -> dict:
+async def _filler_matmul_sample(
+    ctx: Context, specs: dict, cycle: int, card_index: int | None = None, *, rotate_every_cycle: bool
+) -> tuple[dict, list[GpuModelMismatch] | None]:
     """A filler-only node skips the matmul for as long as the filler runs, so a card that left the
     node after the filler started is never challenged. This runs the same challenge on a small VRAM
     budget beside the filler and records the answer. A record only: the filler holds the cards, so
-    a failed sample proves nothing by itself and the check result never depends on it."""
+    a failed sample proves nothing by itself and the check result never depends on it.
+
+    Each sample is pinned to one claimed card, the next one in rotation, so every card is sampled
+    within the budget, or `card_index` when given (a card whose work-proof failed). One card per
+    sample costs what an unpinned sample did; every card in one sample could run past the job timeout
+    on a wedged node. An out-of-turn sample (a node with no verdict yet) moves to the next card every
+    cycle, so a retry never hits the same card for the whole rotation step."""
     sample: dict = {"vram_budget_mb": settings.FILLER_MATMUL_SAMPLE_VRAM_MB}
+    details = (specs.get("gpu") or {}).get("details") or []
+    if details:
+        every = max(settings.FILLER_MATMUL_SAMPLE_EVERY_N_CYCLES, 1)
+        sample_index = (cycle + _filler_sample_offset(ctx)) // (1 if rotate_every_cycle else every)
+        if card_index is None or not 0 <= card_index < len(details):
+            card_index = sample_index % len(details)
+        found = await _card_matmul_sample(ctx, specs, card_index, sample)
+    else:
+        found = await _card_matmul_sample(ctx, specs, None, sample)
+    logger.warning(_m("FILLER_MATMUL_SAMPLE", extra=get_extra_info({**ctx.default_extra, **sample})))
+    return sample, found
+
+
+async def _card_matmul_sample(
+    ctx: Context, specs: dict, card_index: int | None, sample: dict
+) -> list[GpuModelMismatch] | None:
+    """The sealed challenge on a small VRAM budget, pinned to the reported card at `card_index`
+    (unpinned when the specs list no card). Records the run in `sample`; answers the card's GPU
+    model mismatches, or None when the run gave no verdict."""
+    found: list[GpuModelMismatch] | None = None
+    gpu_uuid = None
+    details = (specs.get("gpu") or {}).get("details") or []
+    if card_index is not None:
+        gpu_uuid = details[card_index].get("uuid") or ""
+        sample.update(card_index=card_index, card_count=len(details), gpu_uuid=gpu_uuid)
     try:
         result = await ctx.services.validation.validate_gpu_model_and_process_job(
             ssh_client=ctx.ssh,
@@ -321,19 +577,378 @@ async def _filler_matmul_sample(ctx: Context, specs: dict) -> dict:
             machine_spec=specs,
             vram_budget_mb=settings.FILLER_MATMUL_SAMPLE_VRAM_MB,
             probe_all_cards=False,
+            gpu_uuid=gpu_uuid,
         )
         sample.update(
             passed=bool(result.success),
             timed_out=bool(result.timed_out),
             error=result.error_message or None,
         )
+        if result.success:
+            # the same sealed cc and SM count as the full matmul, read off the sampled card
+            card_index = sample.get("card_index", 0)
+            if judged_cards(result.metrics):  # the pinned card is device 0 of its run
+                mismatch = gpu_model_mismatch(specs, result.metrics, card_index)
+                found = [mismatch] if mismatch else []
+                sample["gpu_model_mismatch"] = mismatch.as_dict() if mismatch else None
+            elif unmeasured_cards(specs, None, {card_index: result.metrics}):
+                sample["no_numbers"] = True
+        else:
+            sample["error_kind"] = _sample_error_kind(result)
+            sample["wrong_answer"] = _probe_gave_wrong_answer(result)
     except Exception as exc:
-        sample.update(passed=False, timed_out=False, error=str(exc))
-    logger.warning(_m("FILLER_MATMUL_SAMPLE", extra=get_extra_info({**ctx.default_extra, **sample})))
-    return sample
+        sample.update(passed=False, timed_out=False, error=str(exc), error_kind="validator_error")
+    return found
 
 
-def _get_filler_only_container(ctx: Context) -> str | None:
+async def _remeasure_carried_mismatch(
+    ctx: Context, specs: dict, mismatches: list[GpuModelMismatch], measured_cards: set[int]
+) -> list[GpuModelMismatch]:
+    """A stored mismatch on a card this run did not measure (all-cards off: the matmul ran on
+    card 0 only) is measured again on that card, pinned, one card per cycle, so a card that was
+    put right clears and a stored mismatch never stands unmeasured. A run with no verdict keeps
+    it."""
+    carried = [m.card_index for m in mismatches if m.card_index not in measured_cards]
+    if not carried:
+        return mismatches
+    sample: dict = {"vram_budget_mb": settings.FILLER_MATMUL_SAMPLE_VRAM_MB, "reason": "carried_gpu_model_mismatch"}
+    found = await _card_matmul_sample(ctx, specs, carried[0], sample)
+    logger.warning(_m("GPU_MODEL_MISMATCH_REMEASURE", extra=get_extra_info({**ctx.default_extra, **sample})))
+    if found is not None:
+        return await judge_gpu_model(ctx, found, {carried[0]})
+    answer_clears = (WORK_PROOF_FAILED, FULL_CHECK_FAILED)
+    if sample.get("passed") and any(m.card_index == carried[0] and m.kind in answer_clears for m in mismatches):
+        # a right answer from a card whose work-proof failed clears that failure, numbers or not (as the filler
+        # path does); any other verdict on the card stands
+        kept = [m for m in mismatches if m.card_index == carried[0] and m.kind not in answer_clears]
+        return await judge_gpu_model(ctx, kept, {carried[0]})
+    return mismatches  # no_numbers is only logged here: no prod data yet for a pinned sample
+
+
+
+def gpu_model_mismatch_result(ctx: Context, check_id: str, what: dict) -> CheckResult:
+    """DAH-6241 (Rustam, 12 Nov): a card below its reported model fails the node with score 0, clears its verified
+    job info and is an availability entry, so the node is hidden and not relisted once a rental ends. With a renter's
+    pod running it is not fatal: the rental runs on and is still verified."""
+    rental = rental_of_this_node(ctx)
+    event = render_message(
+        {
+            NOT_MEASURED: Msg.GPU_MODEL_NOT_MEASURED,
+            WORK_PROOF_FAILED: Msg.GPU_WORK_PROOF_FAILED,
+            FULL_CHECK_FAILED: Msg.GPU_WORK_PROOF_FAILED,
+        }.get(what.get("kind"), Msg.GPU_MODEL_MISMATCH),
+        ctx=ctx,
+        check_id=check_id,
+        what={**what, "reach_source": str(ReachSource.VALIDATOR), "reach_target": str(ReachTarget.GPU)},
+    )
+    return CheckResult(
+        passed=False,
+        event=event,
+        updates={"gpu_model_passed": False, "clear_verified_job_info": True},
+        fatal=not (rental is not None and rental.pods),
+    )
+
+
+def _gpu_model_verdict_key(ctx: Context) -> str:
+    return GPU_MODEL_VERDICT_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
+
+
+def _full_check_due_key(ctx: Context) -> str:
+    return GPU_MODEL_FULL_CHECK_DUE_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
+
+
+async def _mark_full_check_due(ctx: Context, card_index: int) -> None:
+    if settings.DRY_RUN:
+        return
+    try:
+        await ctx.services.redis.set(_full_check_due_key(ctx), str(card_index), ex=GPU_MODEL_NO_VERDICT_TTL_SECONDS)
+    except Exception as exc:
+        logger.warning(_m("GPU full check mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+
+
+def _full_check_pending_key(ctx: Context) -> str:
+    return GPU_MODEL_FULL_CHECK_PENDING_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
+
+
+async def _full_check_pending(ctx: Context) -> bool:
+    try:
+        return await ctx.services.redis.get(_full_check_pending_key(ctx)) is not None
+    except Exception:
+        return False
+
+
+async def _set_full_check_pending(ctx: Context, pending: bool) -> bool:
+    """Whether the mark was written (or cleared)."""
+    if settings.DRY_RUN:
+        return False
+    try:
+        if pending:
+            await ctx.services.redis.set(_full_check_pending_key(ctx), "1", ex=GPU_MODEL_VERDICT_TTL_SECONDS)
+        else:
+            await ctx.services.redis.delete(_full_check_pending_key(ctx))
+            await ctx.services.redis.delete(_precondition_misses_key(ctx))
+    except Exception as exc:
+        logger.warning(_m("GPU pending mark failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+        return False
+    return True
+
+
+def _precondition_misses_key(ctx: Context) -> str:
+    return GPU_MODEL_PRECONDITION_MISSES_KEY.format(miner_hotkey=ctx.miner_hotkey, executor_uuid=ctx.executor.uuid)
+
+
+async def _count_precondition_miss(ctx: Context) -> bool:
+    """Count one more turn whose cards stayed busy after the stop; True at the limit, so one slow
+    release does not fail a node."""
+    if settings.DRY_RUN:
+        return False
+    try:
+        turns = int(await ctx.services.redis.get(_precondition_misses_key(ctx)) or 0) + 1
+        await ctx.services.redis.set(_precondition_misses_key(ctx), str(turns), ex=GPU_MODEL_VERDICT_TTL_SECONDS)
+    except Exception as exc:
+        logger.warning(_m("GPU precondition count failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+        return False
+    return turns >= GPU_MODEL_PRECONDITION_MISS_LIMIT
+
+
+async def _full_check_due_card(ctx: Context) -> int | None:
+    """The card whose filler sample gave no answer or a wrong one, when the full check is due; else None."""
+    try:
+        raw = await ctx.services.redis.get(_full_check_due_key(ctx))
+        return None if raw is None else int(raw)
+    except Exception:
+        return None
+
+
+async def _judge_due_card(
+    ctx: Context, specs: dict, card: int, sample: dict, mismatches: list[GpuModelMismatch]
+) -> list[GpuModelMismatch]:
+    """Judge the card whose filler sample failed, on idle cards after the stop (DAH-6332 review). A run with no
+    verdict keeps the node on the once-a-day pace instead of the week a verdict earns; a proven wrong answer is
+    stored and fails the node until a full check on the card passes, as on card 0."""
+    if card >= len((specs.get("gpu") or {}).get("details") or []):
+        return mismatches  # the specs no longer list that card: the full check's verdict stands
+    found = await _card_matmul_sample(ctx, specs, card, sample)
+    if found is not None:
+        return await judge_gpu_model(ctx, found, {card})
+    if sample.get("passed"):
+        return await judge_gpu_model(ctx, [], {card})
+    if sample.get("wrong_answer"):
+        return await judge_gpu_model(ctx, [full_check_failed(specs, card)], {card})
+    _, stored, measured_ok, read_ok = await _read_gpu_model_verdict(ctx)
+    if read_ok:
+        await _store_gpu_model_verdict(ctx, stored, GPU_MODEL_NO_VERDICT_TTL_SECONDS, measured_ok)
+    return mismatches
+
+
+def _lium_owns_the_filler(ctx: Context) -> bool:
+    rented_data = ctx.state.rented_data
+    return rented_data is not None and rented_data.get_default_job_owner(ctx.executor.uuid) == DEFAULT_JOB_OWNER_LIUM
+
+
+@dataclass(frozen=True)
+class _FullCheckStop:
+    """Lium's fillers stopped this cycle so the full check runs on idle cards, and the card whose
+    filler sample failed; empty when the filler path runs as before."""
+
+    fillers: tuple[str, ...] = ()
+    due_card: int | None = None
+    cards_free: bool | None = True
+
+
+class _FillerFullCheck(NamedTuple):
+    """This cycle's result when the full check does not run (else None), and the filler stop."""
+
+    result: CheckResult | None
+    stop: _FullCheckStop
+
+
+async def _stop_filler_for_full_check(ctx: Context) -> _FullCheckStop:
+    """On a judged filler-only node's sample turn, or while a full check is owed, stop Lium's filler so the
+    full check, all-cards proof included, runs on idle cards instead of one pinned card beside the filler."""
+    if settings.DRY_RUN or not allcards_enforced() or not _lium_owns_the_filler(ctx):
+        return _FullCheckStop()
+    # a verdict store we cannot read could not keep the owed mark either: leave the filler running
+    _, _, _, read_ok = await _read_gpu_model_verdict(ctx)
+    if not read_ok:
+        return _FullCheckStop()
+    fillers = ctx.state.rented_data.get_filler_containers(ctx.executor.uuid)
+    was_pending = await _full_check_pending(ctx)
+    # set before anything is stopped, so a cycle that ends at any later point keeps it;
+    # only a passing all-cards run clears it. Not saved: nothing is stopped, the next cycle tries again.
+    if not await _set_full_check_pending(ctx, True):
+        return _FullCheckStop()
+    removed = tuple(await remove_lium_fillers(ctx, fillers))
+    cards_free = bool(removed) and set(removed) == set(fillers) and await _cards_free(ctx)
+    if cards_free is False and not was_pending:
+        # busy cards go through the precondition miss count instead
+        with contextlib.suppress(Exception):
+            await ctx.services.redis.delete(_full_check_pending_key(ctx))
+    return _FullCheckStop(removed, cards_free=cards_free)
+
+
+# how long the cards get to release their memory after the filler stops
+_CARDS_FREE_WAIT_SECONDS = 10
+_CARDS_FREE_POLL_SECONDS = 2
+
+
+async def _cards_free(ctx: Context) -> bool | None:
+    """Whether every card is idle after the filler stopped. A failed or empty nvidia-smi read is retried and gives
+    False at the deadline; only an exception while reading gives None."""
+    deadline = time.monotonic() + _CARDS_FREE_WAIT_SECONDS
+    no_process = False
+    while True:
+        try:
+            gpus = await ctx.ssh.run(GPU_QUERY_COMMAND, timeout=NVIDIA_SMI_QUERY_TIMEOUT_SECONDS)
+            rows = [line.split(",") for line in (gpus.stdout or "").splitlines() if line.strip()]
+            no_process = False
+            if gpus.exit_status == 0 and rows:
+                if all(_card_memory_free(row) for row in rows):
+                    return True
+                apps = await ctx.ssh.run(COMPUTE_APPS_QUERY_COMMAND, timeout=NVIDIA_SMI_QUERY_TIMEOUT_SECONDS)
+                no_process = apps.exit_status == 0 and not (apps.stdout or "").strip()
+        except Exception:
+            return None
+        if time.monotonic() >= deadline:
+            return no_process  # memory still held but no process holds it: the release is late, the cards are free
+        await asyncio.sleep(_CARDS_FREE_POLL_SECONDS)
+
+
+def _card_memory_free(row: list[str]) -> bool:
+    return len(row) == 3 and row[2].strip().isdigit() and int(row[2]) <= GPU_WEDGE_SWEEP_MEMORY_MAX_MIB
+
+
+async def _stop_filler_when_full_check_due(ctx: Context) -> _FullCheckStop:
+    """DAH-6332: the cycle after a filler sample with no verdict, stop Lium's filler on the node once so
+    the full GPU check runs on idle cards; the default job places a filler again afterwards. The node
+    then keeps the once-a-day pace unless the full check stores a real verdict, so a node is never
+    stopped every cycle. Another owner's filler is not ours to stop: its node keeps being sampled.
+    """
+    due_card = await _full_check_due_card(ctx)
+    if due_card is None or settings.DRY_RUN or not _lium_owns_the_filler(ctx):
+        return _FullCheckStop()
+    rented_data = ctx.state.rented_data
+    removed = await remove_lium_fillers(ctx, rented_data.get_filler_containers(ctx.executor.uuid))
+    if not removed:
+        return _FullCheckStop()  # the filler still holds the cards: the mark stays and the next cycle tries again
+    with contextlib.suppress(Exception):
+        await ctx.services.redis.delete(_full_check_due_key(ctx))
+    await _store_gpu_model_verdict(ctx, [], GPU_MODEL_NO_VERDICT_TTL_SECONDS)
+    return _FullCheckStop(tuple(removed), due_card)
+
+
+async def _read_gpu_model_verdict(ctx: Context) -> tuple[bool, list[GpuModelMismatch], set[int], bool]:
+    """(a verdict is stored, the stored mismatches, the cards with a measured pass since their last
+    miss, the read worked). A mismatch stored for a model the node no longer reports on that card
+    is no verdict: the node is judged again."""
+    try:
+        raw = await ctx.services.redis.get(_gpu_model_verdict_key(ctx))
+        if raw is None:
+            return False, [], set(), True
+        stored = json.loads(raw)
+        # a work-proof failure stored under enforcement stops failing the node the moment either flag is off
+        mismatches = [
+            m
+            for m in (GpuModelMismatch(**m) for m in stored.get("mismatches") or [])
+            if m.kind != WORK_PROOF_FAILED or allcards_enforced()
+        ]
+        measured_ok = {int(i) for i in stored.get("measured_ok") or []}
+    except Exception as exc:
+        logger.warning(_m("GPU model verdict read failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+        return True, [], set(), False
+    current = [
+        m
+        for m in mismatches
+        if normalize_gpu_model(m.reported_gpu_model)
+        == normalize_gpu_model(reported_gpu_model(ctx.state.specs, m.card_index))
+    ]
+    return len(current) == len(mismatches), current, measured_ok, True
+
+
+async def stored_gpu_model_verdict(ctx: Context) -> tuple[bool, list[GpuModelMismatch]]:
+    """(a verdict is stored, the stored mismatches). A Redis error reads as a stored pass: the
+    node is neither failed nor sampled out of turn for it."""
+    seen, mismatches, _, _ = await _read_gpu_model_verdict(ctx)
+    return seen, mismatches
+
+
+async def judge_gpu_model(
+    ctx: Context,
+    found: list[GpuModelMismatch],
+    measured_cards: set[int],
+    unmeasured: set[int] = frozenset(),
+) -> list[GpuModelMismatch]:
+    """Store and return the node's mismatches after a run that judged `measured_cards`. A stored
+    mismatch of a card this run did not judge stands: a pass on one card never clears another.
+    A judged card in `unmeasured` (its run gave no numbers) passes once after a measured pass and
+    is NOT_MEASURED after that. After a failed read nothing is written, so one failed GET never
+    erases a stored mismatch."""
+    _, stored, measured_ok, read_ok = await _read_gpu_model_verdict(ctx)
+    failed = {m.card_index for m in found}
+    measured_ok = (measured_ok - failed) | (measured_cards - failed)
+    mismatches = [m for m in stored if m.card_index not in measured_cards] + found
+    for card in sorted(unmeasured - measured_cards):
+        if card in measured_ok:
+            measured_ok.discard(card)  # one miss is tolerated; the next one fails
+        elif all(m.card_index != card for m in mismatches):
+            mismatches.append(not_measured(ctx.state.specs, card))
+    if read_ok:
+        await _store_gpu_model_verdict(ctx, mismatches, GPU_MODEL_VERDICT_TTL_SECONDS, measured_ok)
+    return mismatches
+
+
+async def refresh_gpu_model_verdict(ctx: Context) -> None:
+    """Keep a standing mismatch alive while only read (a rented node): it ends with a pass, not the TTL."""
+    if settings.DRY_RUN:
+        return
+    try:
+        await ctx.services.redis.expire(_gpu_model_verdict_key(ctx), GPU_MODEL_VERDICT_TTL_SECONDS)
+    except Exception as exc:
+        logger.warning(_m("GPU model verdict refresh failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+
+
+async def _store_gpu_model_verdict(
+    ctx: Context, mismatches: list[GpuModelMismatch], ttl_seconds: int, measured_ok: set[int] = frozenset()
+) -> None:
+    if settings.DRY_RUN:
+        return
+    payload = json.dumps({"mismatches": [m.as_dict() for m in mismatches], "measured_ok": sorted(measured_ok)})
+    try:
+        await ctx.services.redis.set(_gpu_model_verdict_key(ctx), payload, ex=ttl_seconds)
+    except Exception as exc:
+        logger.warning(_m("GPU model verdict write failed", extra=get_extra_info({**ctx.default_extra, "error": str(exc)})))
+
+
+def _sample_error_kind(result: ValidationResult) -> str:
+    """no_memory: the probe could not allocate VRAM (the filler holds the card), not a wrong
+    answer. Same classification as the scored capability failure. An SSH or cipher failure on our
+    side is validator_error, so it never reads like a spoof."""
+    if result.validator_error:
+        return "validator_error"
+    template = _failure_template(result)
+    if template is Msg.VERIFY_FAILED_VRAM_UNAVAILABLE:
+        return "no_memory"
+    if template is Msg.VERIFY_TIMEOUT:
+        return "timeout"
+    if template is Msg.VERIFY_FAILED:
+        return "wrong_answer"
+    return "no_answer"  # no CUDA device / CUDA not ready
+
+
+def _filler_sample_failed_card(sample: dict) -> bool:
+    """A filler sample whose pinned card gave no answer or a wrong one, under all-cards enforcement.
+
+    `no_memory` and `timeout` stay a record only. Rationale: DAH-6576.
+    """
+    return allcards_enforced() and sample.get("error_kind") in ("no_answer", "wrong_answer")
+
+
+def allcards_enforced() -> bool:
+    """The all-cards work proof runs and fails nodes: enforcement means nothing while the check itself is off."""
+    return settings.MATMUL_ALLCARDS_CHECK_ENABLED and settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED
+
+
+def get_filler_only_container(ctx: Context) -> str | None:
     rented_data = ctx.state.rented_data
     if not rented_data:
         return None

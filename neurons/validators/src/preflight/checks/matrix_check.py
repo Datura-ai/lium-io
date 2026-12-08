@@ -11,6 +11,7 @@ from typing import Optional, Tuple
 from preflight.base import PreflightCheck, CheckResult, CheckStatus
 from preflight.utils import suppress_library_output, get_gpu_info
 from services.gpu_precheck import GpuPrecheckError, precheck_gpu_spec
+from services.gpu_spec_table import matmul_memory_mb
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +138,7 @@ class MatrixValidationCheck(PreflightCheck):
         """Run the matrix multiplication validation in one clear, linear flow."""
         try:
             # 1) Detect GPU
-            gpu_info = get_gpu_info(include_memory=True)
+            gpu_info = get_gpu_info(include_memory=True, raise_errors=True)
             if not gpu_info:
                 raise NoGpuError("No GPUs detected for matrix multiplication test")
 
@@ -145,7 +146,7 @@ class MatrixValidationCheck(PreflightCheck):
             wrapper = self._load_wrapper(self.lib_path)
 
             # 3) Choose dimensions/seed/uuid
-            dim_n, seed, challenge_uuid, dim_k = self._choose_params(gpu_info["gpu_memory_mb"])
+            dim_n, seed, challenge_uuid, dim_k = self._choose_params(matmul_memory_mb(gpu_info["gpu_model"], gpu_info["gpu_memory_mb"]))
 
             # 4) Generate cipher (encrypt side)
             cipher_text = self._generate_cipher_text(

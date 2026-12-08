@@ -77,14 +77,14 @@ if [[ ${#missing[@]} -gt 0 ]]; then
     echo -e "    ${RED}•  ${var}${RESET}" >&2
   done
   echo -e "\n${YELLOW}  Usage example:${RESET}"
-  echo -e "  ${DIM}TAG=latest [VALIDATOR_HOTKEY_SS58=<hotkey> [VALIDATOR_NEXT_HOTKEY_SS58=<hotkey>]] bash docker_build.sh${RESET}\n"
+  echo -e "  ${DIM}TAG=latest [VALIDATOR_HOTKEY_SS58=<hotkey> [VALIDATOR_NEXT_HOTKEY_SS58=<hotkey>] [VALIDATOR_SSH_SOURCES=<ip,ip>]] bash docker_build.sh${RESET}\n"
   exit 1
 fi
 
 log_success "All required environment variables are set"
 log_kv "TAG:" "${TAG}"
 
-# IMAGE_REPO_SUFFIX=-dev (executor_cd_dev from a branch other than main) pushes to
+# IMAGE_REPO_SUFFIX=-dev (every executor_cd_dev dispatch) pushes to
 # daturaai/compute-subnet-executor-dev; unset, the release repository.
 IMAGE_NAME="daturaai/compute-subnet-executor${IMAGE_REPO_SUFFIX:-}:${TAG}"
 
@@ -99,6 +99,10 @@ if [[ -n "${VALIDATOR_NEXT_HOTKEY_SS58:-}" && -z "${VALIDATOR_HOTKEY_SS58:-}" ]]
   log_error "VALIDATOR_NEXT_HOTKEY_SS58 is set but VALIDATOR_HOTKEY_SS58 is not; a rotation build names both hotkeys"
   exit 1
 fi
+if [[ -n "${STAGING_TRUST_OWNER_SS58:-}" && -z "${VALIDATOR_HOTKEY_SS58:-}" ]]; then
+  log_error "STAGING_TRUST_OWNER_SS58 is set but VALIDATOR_HOTKEY_SS58 is not; only a non-prod build names a staging owner"
+  exit 1
+fi
 if [[ -n "${VALIDATOR_HOTKEY_SS58:-}" || -n "${VALIDATOR_NEXT_HOTKEY_SS58:-}" ]]; then
   log_info "VALIDATOR_HOTKEY_SS58 / VALIDATOR_NEXT_HOTKEY_SS58 set — generating config_override.py"
   : > "${CONFIG_OVERRIDE_FILE}"
@@ -110,6 +114,14 @@ if [[ -n "${VALIDATOR_HOTKEY_SS58:-}" || -n "${VALIDATOR_NEXT_HOTKEY_SS58:-}" ]]
     echo "_VALIDATOR_NEXT_HOTKEY_SS58 = \"${VALIDATOR_NEXT_HOTKEY_SS58}\"" >> "${CONFIG_OVERRIDE_FILE}"
     log_kv "Next validator hotkey:" "${VALIDATOR_NEXT_HOTKEY_SS58}"
   fi
+  # I-78: the non-prod validator's egress addresses (comma-separated); unset = no ssh source pin
+  if [[ -n "${VALIDATOR_SSH_SOURCES:-}" ]]; then
+    echo "_VALIDATOR_SSH_SOURCES = \"${VALIDATOR_SSH_SOURCES}\"" >> "${CONFIG_OVERRIDE_FILE}"
+    log_kv "Validator ssh sources:" "${VALIDATOR_SSH_SOURCES}"
+  fi
+  # the staging owner key whose signed messages this non-prod build follows (unset = message trust stays off)
+  source "${SCRIPT_DIR}/../../scripts/staging_trust_override.sh"
+  staging_trust_override "${CONFIG_OVERRIDE_FILE}"
   log_success "Generated: ${CONFIG_OVERRIDE_FILE}"
 else
   log_warn "Neither VALIDATOR_HOTKEY_SS58 nor VALIDATOR_NEXT_HOTKEY_SS58 is set — skipping config_override.py generation"
@@ -129,10 +141,25 @@ log_kv "Dockerfile:"    "Dockerfile"
 log_kv "Build context:" "${SCRIPT_DIR}"
 echo ""
 
-docker build \
-  --build-context datura=../../datura \
-  --tag "${IMAGE_NAME}" \
-  "${SCRIPT_DIR}"
+# PLATFORMS (e.g. linux/amd64,linux/arm64) builds one multi-arch image with buildx, published as an OCI index (the validator
+# digest reader accepts it). CD does not set it yet: ARM nodes still need the blockers listed in lium-io#1838.
+# buildx cannot load a multi-platform image into the local store, so it goes to an OCI archive that
+# docker_publish.sh pushes; unset, a plain single-arch build as before.
+if [[ -n "${PLATFORMS:-}" ]]; then
+  docker buildx build \
+    --platform "${PLATFORMS}" \
+    --provenance=false \
+    --build-context datura=../../datura \
+    --build-context liumd="${SCRIPT_DIR}/liumd" \
+    --output "type=oci,dest=${OCI_ARCHIVE:-/tmp/executor.oci.tar}" \
+    "${SCRIPT_DIR}"
+else
+  docker build \
+    --build-context datura=../../datura \
+    --build-context liumd="${SCRIPT_DIR}/liumd" \
+    --tag "${IMAGE_NAME}" \
+    "${SCRIPT_DIR}"
+fi
 
 # ── Success summary ────────────────────────────────────────────────────────────
 log_header "${SYM_DONE}  Build Complete"

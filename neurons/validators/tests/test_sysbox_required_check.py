@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import time
+
 import pytest
 from neurons.validators.src.services.executor_connectivity.dind_probe import (
+    DIND_SSH_READY_TIMEOUT_SECONDS,
+    DIND_SSHD_NOT_READY_MESSAGE,
     DOCKER_RUN_CAUSES,
     diagnose_docker_run_error,
+    ssh_ready_timeout,
 )
 from neurons.validators.src.services.task.checks.sysbox_required import (
     _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE,
@@ -16,17 +21,18 @@ from protocol.vc_protocol.compute_requests import (
     RentedPod,
 )
 
+from core.config import settings
 from services.executor_connectivity.models import DindLogCause
 from tests.helpers import build_state
 
 
-def _rented_data() -> RentedExecutorsResponse:
+def _rented_data(miner_hotkey: str = "test-miner", port: str = "22") -> RentedExecutorsResponse:
     return RentedExecutorsResponse(
         executors={
             "executor-123": RentedExecutor(
-                miner_hotkey="test-miner",
+                miner_hotkey=miner_hotkey,
                 executor_ip_address="127.0.0.1",
-                executor_ip_port="22",
+                executor_ip_port=port,
                 pods=[RentedPod(pod_id="pod-1", container_name="container_test", rented_ports=[8080, 8081])],
             )
         },
@@ -123,18 +129,28 @@ async def test_inner_dockerd_down_without_dockerd_line_keeps_the_generic_guidanc
 
 @pytest.mark.asyncio
 async def test_no_sysbox_with_unknown_dind_cause_does_not_claim_sysbox_is_irrelevant(context_factory):
-    """DIND_SSHD_NOT_READY means the log showed nothing: the verdict quotes it and says no more."""
-    cause = DindLogCause(
-        "DIND_SSHD_NOT_READY",
-        "sshd inside the DinD container did not answer within 30s and its log shows no dockerd error",
-    )
+    """DIND_SSHD_NOT_READY means the log showed nothing: the verdict quotes it and does not blame sysbox.
+    DAH-5844: it gets its own reason code, so the notice no longer says sysbox is missing; still a failed check."""
+    cause = DindLogCause("DIND_SSHD_NOT_READY", DIND_SSHD_NOT_READY_MESSAGE)
     ctx = context_factory(state=build_state(sysbox_runtime=False, dind_probe_error=cause))
 
     result = await SysboxRequiredCheck().run(ctx)
 
     assert result.passed is False
+    assert result.event.reason_code == Msg.DIND_PROBE_UNREACHABLE.reason == "DIND_PROBE_UNREACHABLE"
     assert cause.text in result.event.remediation
+    assert Msg.DIND_PROBE_UNREACHABLE.remediation in result.event.remediation
     assert "reinstalling sysbox" not in result.event.remediation
+    assert "Install the sysbox runtime" not in result.event.remediation
+
+
+def test_ssh_ready_wait_is_cut_to_the_cycle_deadline_but_never_below_the_old_wait():
+    """DAH-5844: up to 60s, never past the cycle deadline, and never shorter than the 30s it replaced."""
+    now = time.monotonic()
+    assert ssh_ready_timeout(None) == DIND_SSH_READY_TIMEOUT_SECONDS == 60
+    assert ssh_ready_timeout(now + 600) == 60
+    assert 44 < ssh_ready_timeout(now + 45) <= 45
+    assert ssh_ready_timeout(now + 5) == ssh_ready_timeout(now - 5) == 30
 
 
 @pytest.mark.asyncio
@@ -146,6 +162,18 @@ async def test_no_sysbox_without_dind_probe_error_keeps_the_install_advice(conte
     assert result.passed is False
     assert result.event.remediation == Msg.SYSBOX_MISSING.remediation
     assert "dind_probe_error" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_no_sysbox_event_carries_the_nodes_own_sysbox_test_error(context_factory):
+    error = "Sysbox runtime does not support GPU access. docker: Error response from daemon: unknown runtime"
+    ctx = context_factory(state=build_state(sysbox_runtime=False, specs={"sysbox_runtime_scrape_error": error}))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.SYSBOX_MISSING.reason
+    assert result.event.what_we_saw["sysbox_scrape_error"] == error
+    assert error in result.event.remediation and Msg.SYSBOX_MISSING.remediation in result.event.remediation
 
 
 # DAH-3634 — the probe's `docker run` was refused by the NVIDIA container hook.
@@ -212,6 +240,26 @@ async def test_other_nvml_failure_gets_the_generic_hook_code(context_factory):
     assert result.event.reason_code == "NVIDIA_CONTAINER_HOOK_FAILED"
     assert "gpu requires reset" in result.event.remediation
     assert "sysbox check runs again" in result.event.remediation
+    assert "Install the sysbox runtime" not in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_cdi_mode_toolkit_gets_its_own_code_and_the_config_fix(context_factory):
+    stderr = (
+        "docker: Error response from daemon: failed to create task for container: failed to create shim task: "
+        "OCI runtime create failed: container_linux.go:439: starting container process caused: process_linux.go:608: "
+        "container init caused: Running hook #0:: error running hook: exit status 1, stdout: , stderr: Using requested "
+        "mode 'cdi'\ninvoking the NVIDIA Container Runtime Hook directly (e.g. specifying the docker --gpus flag) is "
+        "not supported. Please use the NVIDIA Container Runtime (e.g. specify the --runtime=nvidia flag) instead: unknown"
+    )
+    ctx = context_factory(state=build_state(sysbox_runtime=False, dind_probe_error=_cause(stderr)))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == "NVIDIA_TOOLKIT_CDI_MODE"
+    assert "docker said: invoking the NVIDIA Container Runtime Hook directly" in result.event.remediation
+    assert 'mode = "auto"' in result.event.remediation
     assert "Install the sysbox runtime" not in result.event.remediation
 
 
@@ -287,3 +335,101 @@ async def test_dind_cause_from_the_container_log_keeps_sysbox_required_missing(c
 
     assert result.event.reason_code == Msg.SYSBOX_MISSING.reason
     assert cause.text in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_no_sysbox_under_another_miners_rental_on_a_different_endpoint_fails(context_factory):
+    # DAH-4263: another miner's rental on a different endpoint is not this node's rental.
+    rented_data = _rented_data(miner_hotkey="other-miner-hotkey", port="2222")
+    ctx = context_factory(state=build_state(sysbox_runtime=False, rented_data=rented_data))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.SYSBOX_MISSING.reason
+
+
+def _sysbox_state(version, **overrides):
+    return build_state(sysbox_runtime=True, specs={"sysbox_version": version}, **overrides)
+
+
+@pytest.mark.asyncio
+async def test_unrented_node_below_the_minimum_sysbox_fails_when_enforced(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state("0.7.1"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.SYSBOX_OUTDATED.reason
+    assert settings.SYSBOX_MIN_VERSION in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_rented_node_below_the_minimum_sysbox_passes_when_enforced(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state("0.7.1", rented_data=_rented_data()))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["0.7.2", "0.10.0", "1.0.0"])
+async def test_node_at_or_above_the_minimum_sysbox_passes_when_enforced(context_factory, monkeypatch, version):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state(version))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+    assert "sysbox_below_minimum" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, "", "unknown"])
+async def test_node_with_an_unreadable_sysbox_version_passes_when_enforced(context_factory, monkeypatch, version):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state(version))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+async def test_log_mode_passes_a_node_below_the_minimum_sysbox_and_records_it(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "log")
+    ctx = context_factory(state=_sysbox_state("0.6.6"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.what_we_saw["sysbox_below_minimum"] == "0.6.6"
+
+
+@pytest.mark.asyncio
+async def test_off_mode_ignores_the_sysbox_version(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "off")
+    ctx = context_factory(state=_sysbox_state("0.6.6"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+    assert "sysbox_below_minimum" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_a_version_with_a_prefix_is_still_compared(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state("v0.7.1"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+
+
+def test_a_malformed_minimum_version_is_refused_at_startup():
+    with pytest.raises(ValueError):
+        type(settings)(SYSBOX_MIN_VERSION="0.7.x")

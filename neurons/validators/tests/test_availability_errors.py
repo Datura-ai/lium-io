@@ -38,7 +38,10 @@ def test_ssh_unreachable_is_an_availability_error() -> None:
     assert event.what_we_saw["reach_source"] == "validator"
     assert event.what_we_saw["reach_target"] == "executor_ssh"
     assert event.what_we_saw["ssh_port"] == 2200
-    assert event.remediation
+    assert "relay, tunnel or Docker userland-proxy" in event.remediation  # the source pin is explained
+    assert "EXECUTOR_SSH_SOURCE_PIN=false" in event.remediation  # and the switch that turns it off
+    assert "EXECUTOR_SSH_SOURCE_LIMITS=false" in event.remediation  # and the per-source sshd limits one
+    assert "docker compose up -d --force-recreate" in event.remediation  # .env is bind-mounted into the runner: only a recreate reads it
     assert [e.reason_code for e in availability_errors([event])] == ["EXECUTOR_SSH_UNREACHABLE"]
 
 
@@ -100,6 +103,7 @@ def test_the_class_names_who_could_not_reach_what() -> None:
 def _task_service_that_reaches_the_ssh_connect() -> TaskService:
     """A TaskService whose only live steps are key decryption and the attestation policy."""
     service = TaskService.__new__(TaskService)
+    service.held_resets = {}
     service.ssh_service = MagicMock()
     service.ssh_service.decrypt_payload = MagicMock(return_value="decrypted-key")
     service.attestation_service = MagicMock()
@@ -229,6 +233,8 @@ async def test_a_node_hostname_that_fails_the_preflight_hides_the_node(
     monkeypatch.setattr("socket.getaddrinfo", fake_getaddrinfo)
     dialled = AsyncMock(side_effect=AssertionError("the preflight must stop the dial"))
     monkeypatch.setattr("services.interactive_shell_service.asyncssh.connect", dialled)
+    # the job's key is a placeholder; the shell reads it before the dial helper runs the preflight
+    monkeypatch.setattr("services.interactive_shell_service.asyncssh.import_private_key", MagicMock())
     miner, executor = _a_job_for("node-9")
     executor = executor.model_copy(update={"address": "gpu-node1.example.net"})
 
@@ -304,6 +310,7 @@ async def test_a_failure_after_the_shell_opened_reports_the_node_as_reachable() 
             return False
 
     service = TaskService.__new__(TaskService)
+    service.held_resets = {}
     service.ssh_service = MagicMock()
     service.ssh_service.decrypt_payload = MagicMock(return_value="key")
     service.attestation_service = MagicMock()

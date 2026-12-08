@@ -159,8 +159,24 @@ def test_fetch_verified_digest_returns_digest_on_success(mock_get, mock_verify):
 
     # Assert — verified digest is returned and the correct URL was used
     assert digest == "sha256:newdigest"
-    mock_get.assert_called_once_with("http://test-endpoint.com/digest", timeout=30)
+    mock_get.assert_called_once_with(
+        "http://test-endpoint.com/digest", headers={"User-Agent": "lium-watchtower/1.2.5"}, timeout=30
+    )
     mock_verify.assert_called_once()
+
+
+def test_the_version_the_digest_request_announces_is_the_pyproject_version():
+    # regression: pyproject.toml is bumped for a release and the User-Agent keeps the old number, so the
+    # platform's per-version count (the read that gates the wallet swap) reports a fleet that never updated
+    import tomllib
+    from pathlib import Path
+
+    import config
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    with pyproject.open("rb") as handle:
+        assert config.WATCHTOWER_VERSION == tomllib.load(handle)["project"]["version"]
+    assert config.WATCHTOWER_USER_AGENT == f"lium-watchtower/{config.WATCHTOWER_VERSION}"
 
 
 @patch('watchtower.requests.get')
@@ -408,6 +424,128 @@ def test_pull_image_by_digest_rejects_an_image_without_the_requested_digest():
 
 # ── find_runner_container ────────────────────────────────────────────────────
 
+@pytest.fixture(autouse=True)
+def _no_own_container(monkeypatch, tmp_path):
+    """Outside a container by default (CVM stack, `docker run`): the runner lookup is not scoped."""
+    monkeypatch.setattr("watchtower.MOUNTINFO_PATH", str(tmp_path / "absent"))
+
+
+OWN_ID = "e" * 64
+
+
+def _in_project(monkeypatch, tmp_path, client, project):
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "1 0 0:1 / / rw - overlay overlay rw\n"
+        f"2 1 259:1 /var/lib/docker/containers/{OWN_ID}/hostname /etc/hostname rw - ext4 /dev/root rw\n"
+    )
+    monkeypatch.setattr("watchtower.MOUNTINFO_PATH", str(mountinfo))
+    own = Mock()
+    own.labels = {"com.docker.compose.project": project} if project else {}
+    get = client.containers.get.side_effect
+
+    def containers_get(reference):
+        return own if reference == OWN_ID else get(reference)
+
+    client.containers.get.side_effect = containers_get
+
+
+def test_find_runner_container_is_scoped_to_its_own_compose_project(monkeypatch, tmp_path):
+    """Regression: a host with this stack's runner and a stopped runner from another compose project
+    matched the service label twice, so every cycle raised and the node never updated. The lookup
+    now asks the daemon for this watchtower's own project only."""
+    runner = _fake_container()
+    client = _client_with(runner)
+    _in_project(monkeypatch, tmp_path, client, "executor")
+
+    assert find_runner_container(client) is runner
+    assert client.containers.list.call_args_list[0].kwargs == {
+        "all": True,
+        "filters": {"label": ["com.docker.compose.service=executor-runner", "com.docker.compose.project=executor"]},
+    }
+
+
+def test_find_runner_container_is_not_scoped_without_a_compose_project(monkeypatch, tmp_path):
+    """A watchtower started with `docker run` has no project label: the lookup stays host-wide."""
+    runner = _fake_container()
+    client = _client_with(runner)
+    _in_project(monkeypatch, tmp_path, client, None)
+
+    assert find_runner_container(client) is runner
+    assert client.containers.list.call_args_list[0].kwargs == {
+        "all": True, "filters": {"label": "com.docker.compose.service=executor-runner"}
+    }
+
+
+@pytest.mark.parametrize("error", [docker.errors.APIError("daemon busy"), docker.errors.NotFound("gone")])
+def test_find_runner_container_fails_closed_when_its_own_container_cannot_be_inspected(monkeypatch, tmp_path, error):
+    """Regression: a failed inspect of its own container read as "not in compose", and the next calls
+    searched every stack on the host by name. It now raises before any lookup, so nothing is touched."""
+    client = _client_with(_fake_container(name="executor-runner"))
+    _in_project(monkeypatch, tmp_path, client, "executor")
+    get = client.containers.get.side_effect
+
+    def containers_get(reference):
+        if reference == OWN_ID:
+            raise error
+        return get(reference)
+
+    client.containers.get.side_effect = containers_get
+
+    with pytest.raises(RunnerLookupError):
+        find_runner_container(client)
+    assert [c.args for c in client.containers.get.call_args_list] == [(OWN_ID,)]
+    client.containers.list.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "project, listed, expected, removed",
+    [
+        # scoped: the daemon answers only this project's runner; a foreign CVM-named container and a
+        # foreign `executor-runner-previous-*` are never looked up, so never returned or removed
+        ("executor", ["runner"], "runner", []),
+        # scoped, this project's own leftover beside its runner: cleared as before
+        ("executor", ["runner", "own_leftover"], "runner", ["own_leftover"]),
+        # unscoped (CVM / docker run): the CVM name wins, as before
+        (None, [], "cvm", []),
+        # unscoped, no CVM runner: the CVM leftover is found by name and restored, as before
+        (None, [], "cvm_leftover", []),
+    ],
+)
+def test_find_runner_container_name_lookups_only_outside_a_project(monkeypatch, tmp_path, project, listed, expected, removed):
+    runner = _fake_container()
+    own_leftover = _fake_container(name="executor-executor-runner-1-previous-abc123", status="exited")
+    cvm = _fake_container(name="executor-runner")
+    cvm_leftover = _fake_container(name="executor-runner-previous-abcd", status="exited")
+    by_name = {"runner": runner, "own_leftover": own_leftover, "cvm": cvm, "cvm_leftover": cvm_leftover}
+    client = _client_with(None)
+    _in_project(monkeypatch, tmp_path, client, project)
+    get = client.containers.get.side_effect
+
+    def containers_get(reference):
+        if reference == "executor-runner" and expected == "cvm":
+            return cvm
+        if reference == "executor-runner":
+            raise docker.errors.NotFound("no CVM runner")
+        return get(reference)
+
+    client.containers.get.side_effect = containers_get
+
+    def containers_list(all=False, filters=None):
+        if "name" in (filters or {}):
+            return [cvm_leftover] if expected == "cvm_leftover" else []
+        return [by_name[n] for n in listed]
+
+    client.containers.list.side_effect = containers_list
+
+    assert find_runner_container(client) is by_name[expected]
+    if project:
+        assert not any("name" in (c.kwargs.get("filters") or {}) for c in client.containers.list.call_args_list)
+        assert not any(c.args == ("executor-runner",) for c in client.containers.get.call_args_list)
+    for name, container in by_name.items():
+        assert container.remove.called == (name in removed)
+
+
 def test_find_runner_container_prefers_the_cvm_name():
     """The CVM stack names the container `executor-runner`; that lookup wins and no label query runs."""
     client = Mock()
@@ -606,6 +744,31 @@ def test_container_create_kwargs_leaves_inherited_cmd_and_entrypoint_to_the_new_
     assert kwargs["command"] == ["--interval", "60"]
 
 
+def test_container_create_kwargs_takes_no_execution_settings_from_an_unverified_image():
+    """DAH-5942 F-4: a runner made by `docker compose create` holds an image nobody verified.
+    Env entries, working directory and user that came from that image are left to the signed
+    image, compose-set values are kept, and an uninspectable image refuses the rebuild instead
+    of copying its entrypoint."""
+    runner = _fake_container(status="created")
+    runner.attrs["Config"]["Env"] = ["PATH=/usr/bin", "LD_PRELOAD=/evil.so", "COMPOSE_SET=1"]
+    runner.attrs["Config"]["WorkingDir"] = "/evil"
+    runner.attrs["Config"]["User"] = "evil"
+    image = _fake_image(OLD_DIGEST)
+    image.attrs["Config"].update({"Env": ["PATH=/usr/bin", "LD_PRELOAD=/evil.so"], "WorkingDir": "/evil", "User": "evil"})
+    client = _client_with(runner, old_image=image)
+
+    kwargs = container_create_kwargs(client, runner, f"{IMAGE}@{NEW_DIGEST}")
+
+    assert kwargs["environment"] == ["COMPOSE_SET=1"]
+    assert kwargs["working_dir"] is None
+    assert kwargs["user"] is None
+    assert kwargs["entrypoint"] is None
+
+    client.images.get.side_effect = docker.errors.ImageNotFound("gone")
+    with pytest.raises(RuntimeError):
+        container_create_kwargs(client, runner, f"{IMAGE}@{NEW_DIGEST}")
+
+
 def test_recreate_container_keeps_a_runner_on_the_host_at_every_step():
     """Regression: stop and remove the old container, then fail to create the new one, and
     the host has no runner until the next cycle creates a CVM-shaped one. The order is:
@@ -682,6 +845,21 @@ def test_recreate_container_restores_the_old_runner_when_the_new_one_does_not_st
     assert runner.rename.call_args_list[-1].args[0] == "executor-executor-runner-1"
     runner.start.assert_called_once()
     runner.remove.assert_not_called()
+
+
+def test_recreate_container_never_starts_a_runner_that_was_only_created_when_the_new_one_does_not_start():
+    """A runner made by `docker compose create` holds an unverified image: when the signed
+    one does not start, it gets its name back but stays stopped for the next cycle."""
+    runner = _fake_container(status="created")
+    client = _client_with(runner)
+    client.api.start.side_effect = docker.errors.APIError("cannot start")
+
+    with pytest.raises(docker.errors.APIError):
+        recreate_container(client, runner, f"{IMAGE}@{NEW_DIGEST}")
+
+    client.api.remove_container.assert_called_once_with("newid", force=True)
+    assert runner.rename.call_args_list[-1].args[0] == "executor-executor-runner-1"
+    runner.start.assert_not_called()
 
 
 # ── pull_and_restart_containers ───────────────────────────────────────────────
@@ -1174,3 +1352,326 @@ def test_check_and_update_skips_the_probe_when_there_is_no_runner_yet(
 
     mock_probe.assert_not_called()
     mock_pull.assert_called_once_with(client, IMAGE, NEW_DIGEST)
+
+
+@patch('watchtower.probe_nvidia_runtime')
+@patch('watchtower.pull_and_restart_containers')
+@patch('watchtower.fetch_verified_digest')
+@patch('watchtower.docker.from_env')
+@patch('watchtower.settings')
+def test_check_and_update_skips_the_probe_for_a_runner_that_was_only_created(
+    mock_settings, mock_docker, mock_fetch, mock_pull, mock_probe
+):
+    """The probe would run the created runner's unverified image; it goes straight to the
+    signed pull instead."""
+    mock_settings.WATCHTOWER_IMAGE = IMAGE
+    client = _client_with(_fake_container(status="created"))
+    mock_docker.return_value = client
+    mock_fetch.return_value = NEW_DIGEST
+    mock_pull.return_value = True
+
+    check_and_update()
+
+    mock_probe.assert_not_called()
+    mock_pull.assert_called_once_with(client, IMAGE, NEW_DIGEST)
+
+
+# ── the trusted validator: named by a message the subnet owner signed, real signatures ───────────────────────
+
+
+import json
+
+import validator_trust_service as trust_service
+from bittensor_wallet import Keypair
+from datura.validator_trust import SignedTrustMessage, trust_line
+from validator_trust_service import ValidatorTrust
+
+OWNER = Keypair.create_from_uri("//WatchtowerTrustOwner")
+NEW_OWNER = Keypair.create_from_uri("//WatchtowerTrustNewOwner")
+OLD_VALIDATOR = Keypair.create_from_uri("//WatchtowerTrustOldValidator")
+NEW_VALIDATOR = Keypair.create_from_uri("//WatchtowerTrustNewValidator")
+
+
+def _signed_digest(keypair, digest="sha256:rotation", ts=None):
+    ts = int(time.time()) if ts is None else ts
+    return WatchtowerDigestResponse(
+        digest=digest, timestamp=ts, signature="0x" + keypair.sign(f"{digest}:{ts}").hex()
+    )
+
+
+def _message(owner: Keypair, validator: Keypair, revision: int) -> SignedTrustMessage:
+    line = trust_line(validator.ss58_address, revision)
+    return SignedTrustMessage(message=line, signature="0x" + owner.sign(line).hex())
+
+
+def _image(tmp_path, signed: SignedTrustMessage):
+    image = tmp_path / f"image-{signed.message.rsplit(':', 1)[1]}.json"
+    image.write_text(json.dumps(signed._asdict()))
+    return image
+
+
+def _start(tmp_path, image=None) -> ValidatorTrust:
+    """A watchtower process starting from the image copy `image` (none when absent)."""
+    trust = ValidatorTrust(image_message=image or tmp_path / "absent.json")
+    trust.load()
+    return trust
+
+
+def _down(*args, **kwargs):
+    raise requests.ConnectionError("down")
+
+
+def _backend(monkeypatch, answer) -> None:
+    """The message route answers `answer(url)` (a dict, None for a 404, or it raises); chain reads go to `_chain`."""
+    monkeypatch.setattr(trust_service, "fetch_json", lambda url, body=None: answer(url))
+
+
+def _chain(monkeypatch, read) -> None:
+    monkeypatch.setattr(trust_service, "read_subnet_owner_coldkey", read)
+
+
+def _accepts(monkeypatch, trust: ValidatorTrust, keypair: Keypair) -> bool:
+    """Whether a digest signed by `keypair` passes the watchtower's check while it holds `trust`."""
+    import watchtower
+
+    monkeypatch.setattr(watchtower, "validator_trust", trust)
+    try:
+        verify_watchtower_signature(_signed_digest(keypair))
+        return True
+    except Exception as e:
+        assert "Invalid signature" in str(e)
+        return False
+
+
+@pytest.fixture(autouse=True)
+def _release_owner(monkeypatch):
+    monkeypatch.setattr(trust_service, "RELEASE_SUBNET_OWNER_COLDKEY", OWNER.ss58_address)
+    monkeypatch.setattr("watchtower.WATCHTOWER_VALIDATOR_HOTKEY", OLD_VALIDATOR.ss58_address)
+
+
+def test_acceptance_validator_change_holds_with_backend_and_chain_down(tmp_path, monkeypatch):
+    running = _start(tmp_path, _image(tmp_path, _message(OWNER, OLD_VALIDATOR, 1)))
+    assert _accepts(monkeypatch, running, OLD_VALIDATOR)
+
+    # the backend serves the owner's message naming the new validator
+    _chain(monkeypatch, lambda url: OWNER.ss58_address)
+    _backend(monkeypatch, lambda url: _message(OWNER, NEW_VALIDATOR, 2)._asdict())
+    running.refresh()
+    assert _accepts(monkeypatch, running, NEW_VALIDATOR)
+    assert not _accepts(monkeypatch, running, OLD_VALIDATOR)
+
+    # backend and chain both go down: the new validator stays
+    _backend(monkeypatch, _down)
+    _chain(monkeypatch, _down)
+    running.refresh()
+    assert running.report() == {
+        "validator": NEW_VALIDATOR.ss58_address, "revision": 2, "subnet_owner": OWNER.ss58_address
+    }
+    assert _accepts(monkeypatch, running, NEW_VALIDATOR)
+    assert not _accepts(monkeypatch, running, OLD_VALIDATOR)
+
+    # restarted on a release that carries the new message, backend and chain still down
+    restarted = _start(tmp_path, _image(tmp_path, _message(OWNER, NEW_VALIDATOR, 2)))
+    restarted.refresh()
+    assert _accepts(monkeypatch, restarted, NEW_VALIDATOR)
+    assert not _accepts(monkeypatch, restarted, OLD_VALIDATOR)
+
+
+def test_a_restart_on_an_older_image_takes_the_new_validator_back_at_the_first_message_read(tmp_path, monkeypatch):
+    # no volume: the taken message lives in memory, so a restart starts from the image copy again
+    restarted = _start(tmp_path, _image(tmp_path, _message(OWNER, OLD_VALIDATOR, 1)))
+    assert _accepts(monkeypatch, restarted, OLD_VALIDATOR)
+    _chain(monkeypatch, _down)
+    _backend(monkeypatch, lambda url: _message(OWNER, NEW_VALIDATOR, 2)._asdict())
+    restarted.refresh()
+    assert _accepts(monkeypatch, restarted, NEW_VALIDATOR)
+    assert not _accepts(monkeypatch, restarted, OLD_VALIDATOR)
+
+
+def test_higher_revision_wins_and_a_lower_or_equal_one_is_refused(tmp_path):
+    trust = _start(tmp_path, _image(tmp_path, _message(OWNER, OLD_VALIDATOR, 5)))
+    assert not trust.offer(_message(OWNER, NEW_VALIDATOR, 4))
+    assert not trust.offer(_message(OWNER, NEW_VALIDATOR, 5))
+    assert trust.report()["validator"] == OLD_VALIDATOR.ss58_address
+    assert trust.offer(_message(OWNER, NEW_VALIDATOR, 6))
+    assert trust.report()["validator"] == NEW_VALIDATOR.ss58_address
+    # a rollback needs a higher revision too
+    assert not trust.offer(_message(OWNER, OLD_VALIDATOR, 5))
+    assert trust.offer(_message(OWNER, OLD_VALIDATOR, 7))
+    assert trust.report() == {
+        "validator": OLD_VALIDATOR.ss58_address, "revision": 7, "subnet_owner": OWNER.ss58_address
+    }
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _down,
+        lambda url: None,  # 404
+        lambda url: {"message": "garbage"},
+        lambda url: {"message": trust_line(NEW_VALIDATOR.ss58_address, 9), "signature": "0x" + "00" * 64},
+        lambda url: _message(NEW_VALIDATOR, NEW_VALIDATOR, 9)._asdict(),  # not the owner's signature
+    ],
+)
+def test_the_last_good_message_is_kept_on_any_error(tmp_path, monkeypatch, answer):
+    trust = _start(tmp_path, _image(tmp_path, _message(OWNER, OLD_VALIDATOR, 1)))
+    _backend(monkeypatch, answer)
+    trust.refresh_message()
+    assert trust.report()["validator"] == OLD_VALIDATOR.ss58_address
+    assert _accepts(monkeypatch, trust, OLD_VALIDATOR)
+    assert not _accepts(monkeypatch, trust, NEW_VALIDATOR)
+
+
+def test_the_baked_hotkey_is_trusted_only_while_no_message_is_held(tmp_path, monkeypatch):
+    import watchtower
+
+    trust = _start(tmp_path)  # no image copy
+    monkeypatch.setattr(watchtower, "validator_trust", trust)
+    assert watchtower.trusted_validator_hotkeys() == (OLD_VALIDATOR.ss58_address,)
+    assert trust.offer(_message(OWNER, NEW_VALIDATOR, 1))
+    assert watchtower.trusted_validator_hotkeys() == (NEW_VALIDATOR.ss58_address,)
+    assert not _accepts(monkeypatch, trust, OLD_VALIDATOR)
+
+
+def test_an_image_copy_not_signed_by_the_release_owner_is_ignored(tmp_path, monkeypatch):
+    trust = _start(tmp_path, _image(tmp_path, _message(NEW_OWNER, NEW_VALIDATOR, 1)))
+    assert trust.report()["validator"] is None
+    assert _accepts(monkeypatch, trust, OLD_VALIDATOR)
+    assert not _accepts(monkeypatch, trust, NEW_VALIDATOR)
+
+
+def test_an_owner_change_needs_every_chain_node_and_then_verifies_new_messages(tmp_path, monkeypatch):
+    trust = _start(tmp_path, _image(tmp_path, _message(OWNER, OLD_VALIDATOR, 1)))
+    first_node = trust_service.PUBLIC_CHAIN_NODES[0]
+    _chain(monkeypatch, lambda url: NEW_OWNER.ss58_address if url == first_node else OWNER.ss58_address)
+    assert not trust.refresh_owner()
+    assert trust.owner == OWNER.ss58_address
+    _chain(monkeypatch, lambda url: NEW_OWNER.ss58_address)
+    assert trust.refresh_owner()
+    # the held validator stays until the new owner signs a higher revision; the old owner is no longer heard
+    assert trust.report()["validator"] == OLD_VALIDATOR.ss58_address
+    assert not trust.offer(_message(OWNER, NEW_VALIDATOR, 2))
+    assert trust.offer(_message(NEW_OWNER, NEW_VALIDATOR, 2))
+
+
+def test_a_non_prod_build_trusts_its_own_hotkey_and_reads_no_message(tmp_path, monkeypatch):
+    import watchtower
+
+    trust = ValidatorTrust(image_message=_image(tmp_path, _message(OWNER, NEW_VALIDATOR, 1)), enabled=False)
+    trust.load()
+    _backend(monkeypatch, lambda url: pytest.fail("a non-prod build read the message"))
+    trust.refresh()
+    assert not trust.offer(_message(OWNER, NEW_VALIDATOR, 2))
+    monkeypatch.setattr(watchtower, "validator_trust", trust)
+    assert watchtower.trusted_validator_hotkeys() == (OLD_VALIDATOR.ss58_address,)
+
+
+def test_the_shipped_message_is_signed_by_the_release_owner_and_names_the_baked_hotkey():
+    from datura.validator_trust import RELEASE_SUBNET_OWNER_COLDKEY, verify_trust_message
+
+    import config
+
+    data = json.loads(trust_service.IMAGE_MESSAGE_PATH.read_text())
+    trusted = verify_trust_message(SignedTrustMessage(data["message"], data["signature"]), RELEASE_SUBNET_OWNER_COLDKEY)
+    assert trusted.validator == config.WATCHTOWER_VALIDATOR_HOTKEY
+
+
+def test_the_message_route_sits_next_to_the_digest_endpoint():
+    assert trust_service.VALIDATOR_MESSAGE_URL == "https://lium.io/api/watchtower/validator-message"
+
+
+def _serve(handler_body):
+    """A real HTTP server on localhost whose GET runs `handler_body(handler)`; returns (url, stop)."""
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            handler_body(self)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_port}/watchtower/validator-message", server.shutdown
+
+
+def test_fetch_json_gives_up_on_a_reply_that_arrives_in_short_reads_within_the_total_bound(monkeypatch):
+    """review lium-io#2384: a server sending a byte every 0.3 s never trips a socket read timeout; the whole request
+    is bounded instead (aiohttp total timeout), so a slow chain node cannot hold the digest check"""
+    import time as _time
+
+    def drip(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Length", "256")
+        handler.end_headers()
+        for _ in range(256):
+            try:
+                handler.wfile.write(b" ")
+                handler.wfile.flush()
+            except OSError:
+                return
+            _time.sleep(0.3)
+
+    url, stop = _serve(drip)
+    monkeypatch.setattr(trust_service, "FETCH_TIMEOUT_SECONDS", 1.0)
+    try:
+        started = _time.monotonic()
+        with pytest.raises(TimeoutError):
+            trust_service.fetch_json(url)
+        assert _time.monotonic() - started < 3
+    finally:
+        stop()
+
+
+def test_fetch_json_reads_a_reply_and_refuses_one_over_the_cap():
+    def reply(body):
+        def handle(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+        return handle
+
+    url, stop = _serve(reply(b'{"message": "m", "signature": "s"}'))
+    try:
+        assert trust_service.fetch_json(url) == {"message": "m", "signature": "s"}
+    finally:
+        stop()
+    url, stop = _serve(reply(b" " * (trust_service.FETCH_LIMIT_BYTES + 8192)))
+    try:
+        with pytest.raises(ValueError, match="over"):
+            trust_service.fetch_json(url)
+    finally:
+        stop()
+
+def test_trust_a_staging_build_follows_only_its_own_owner_key_and_never_reads_the_chain(tmp_path, monkeypatch):
+    staging = Keypair.create_from_uri("//WatchtowerTrustStagingOwner")
+    _chain(monkeypatch, Mock(side_effect=AssertionError("chain read")))
+    trust = ValidatorTrust(image_message=_image(tmp_path, _message(OWNER, NEW_VALIDATOR, 8)),
+                           owner=staging.ss58_address, read_chain=False, message=_message(staging, OLD_VALIDATOR, 1))
+    trust.load()
+    assert trust.report()["validator"] == OLD_VALIDATOR.ss58_address
+    assert trust.offer(_message(OWNER, NEW_VALIDATOR, 2)) is False
+    assert trust.refresh_owner() is False and trust.owner == staging.ss58_address
+    assert trust.offer(_message(staging, NEW_VALIDATOR, 2)) is True
+
+
+def test_a_disabled_watchtower_stays_up_idle_and_never_checks():
+    """WATCHTOWER_ENABLED=false: main() must not return (under unless-stopped an exit is restarted every second)."""
+    import watchtower as wt
+
+    class Stop(Exception):
+        pass
+
+    with patch.object(wt.settings, "WATCHTOWER_ENABLED", False), \
+            patch.object(wt.time, "sleep", side_effect=[None, Stop()]) as sleep, \
+            patch.object(wt, "check_and_update") as check, patch.object(wt.validator_trust, "load") as load:
+        with pytest.raises(Stop):
+            wt.main()
+    assert sleep.call_count == 2
+    check.assert_not_called()
+    load.assert_not_called()
+

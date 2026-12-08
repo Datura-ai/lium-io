@@ -14,6 +14,11 @@ context creation, an allocation the card or the container's limits refuse, a wor
 setup) is an error, not a fault: the validator does not penalise what it could not measure.
 
 Prints one line `GPU_FAULT_PROBE_JSON: {...}`. Exit 0 ok, 1 fault, 2 could not run.
+`--heat-seconds` (GpuThermalThrottleCheck, DAH-6469) adds dense FMA work per card after the fault rounds
+(HEAT_PTX), compute-bound so it heats the card; the validator reads the cards with its own scrape meanwhile.
+`--nvml-only` (GpuMemoryHealthCheck) reads NVML once and runs no CUDA: status ok, flagged (see
+`flags`) or error, exit 0. It also lists, per card, the new hardware Xids since `--xid-after` (`xid_faults`),
+which do not set the status.
 """
 
 from __future__ import annotations
@@ -53,6 +58,10 @@ DMESG_TIMEOUT_SECONDS = 5
 # Xid types an application raises on a healthy card (graphics exception, MMU fault, channel reset, preemptive
 # cleanup): a rented pod's own bug, not the hardware. The probe's own kernels report those through CUresult.
 SOFTWARE_XIDS = {13, 31, 43, 45}
+# On a rented card the renter's own work raises many more application Xids (32, 68, 69, 109, ...): there only
+# these, which NVIDIA documents as hardware, are a fault. DBE/uncontained ECC, internal microcontroller, row-remap
+# failure, NVLink, fell off the bus, GSP timeout/error, unrecovered ECC.
+HARDWARE_XIDS = {48, 61, 62, 64, 74, 79, 95, 119, 120, 140}
 
 # fmix32-style mixer whose every step is a bijection on [0, 2**k): (x + seed) mod 2**k, odd multiplier
 # mod 2**k, xorshift within k bits. Mirrored in PTX by k_perm; the host replays it to check the chase.
@@ -341,6 +350,82 @@ L_end:
 }
 """
 
+# DAH-6469: dense compute for the thermal load (--heat-seconds). Eight independent FMA chains per thread, two
+# FMAs each per loop pass, no memory traffic until the one store: compute-bound, so the card draws its full power
+# and heats the way a broken cooler cannot hide, unlike the memory-bound fault rounds above. Its own module, loaded
+# only for a heat run: a JIT problem here never touches the fault probe.
+HEAT_PTX = r"""
+.version 6.0
+.target sm_50
+.address_size 64
+
+.visible .entry k_heat(.param .u64 p_out, .param .u32 p_n, .param .u32 p_iters)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<8>;
+    .reg .f32 %f<16>;
+    .reg .b64 %rd<5>;
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r1, [p_n];
+    ld.param.u32 %r6, [p_iters];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.s32 %r5, %r2, %r3, %r4;
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra L_end;
+    cvt.rn.f32.u32 %f1, %r5;
+    mul.f32 %f1, %f1, 0f2F800000;
+    add.f32 %f2, %f1, 0f3F800000;
+    add.f32 %f3, %f1, 0f40000000;
+    add.f32 %f4, %f1, 0f40400000;
+    add.f32 %f5, %f1, 0f40800000;
+    add.f32 %f6, %f1, 0f40A00000;
+    add.f32 %f7, %f1, 0f40C00000;
+    add.f32 %f8, %f1, 0f40E00000;
+    add.f32 %f9, %f1, 0f41000000;
+    mov.f32 %f10, 0f3F7FFFEF;
+    mov.f32 %f11, 0f3A83126F;
+    mov.u32 %r7, 0;
+L_loop:
+    fma.rn.f32 %f2, %f2, %f10, %f11;
+    fma.rn.f32 %f3, %f3, %f10, %f11;
+    fma.rn.f32 %f4, %f4, %f10, %f11;
+    fma.rn.f32 %f5, %f5, %f10, %f11;
+    fma.rn.f32 %f6, %f6, %f10, %f11;
+    fma.rn.f32 %f7, %f7, %f10, %f11;
+    fma.rn.f32 %f8, %f8, %f10, %f11;
+    fma.rn.f32 %f9, %f9, %f10, %f11;
+    fma.rn.f32 %f2, %f2, %f10, %f11;
+    fma.rn.f32 %f3, %f3, %f10, %f11;
+    fma.rn.f32 %f4, %f4, %f10, %f11;
+    fma.rn.f32 %f5, %f5, %f10, %f11;
+    fma.rn.f32 %f6, %f6, %f10, %f11;
+    fma.rn.f32 %f7, %f7, %f10, %f11;
+    fma.rn.f32 %f8, %f8, %f10, %f11;
+    fma.rn.f32 %f9, %f9, %f10, %f11;
+    add.u32 %r7, %r7, 1;
+    setp.lt.u32 %p2, %r7, %r6;
+    @%p2 bra L_loop;
+    add.f32 %f12, %f2, %f3;
+    add.f32 %f13, %f4, %f5;
+    add.f32 %f14, %f6, %f7;
+    add.f32 %f15, %f8, %f9;
+    add.f32 %f12, %f12, %f13;
+    add.f32 %f14, %f14, %f15;
+    add.f32 %f12, %f12, %f14;
+    mul.wide.u32 %rd2, %r5, 4;
+    cvta.to.global.u64 %rd3, %rd1;
+    add.s64 %rd4, %rd3, %rd2;
+    st.global.f32 [%rd4], %f12;
+L_end:
+    ret;
+}
+"""
+# FMA loop passes per thread per launch: a launch stays well under a second on the slowest card we list, so the
+# heat loop can stop near its deadline
+HEAT_ITERS = 256
+
 KERNELS = (
     "k_perm",
     "k_iota",
@@ -401,6 +486,28 @@ class Cuda:
 
 class DevPtr(int):
     """A CUdeviceptr; distinguishes 64-bit pointer arguments from 32-bit scalars in _launch."""
+
+
+def _load_kernels(cuda: Cuda, ptx: str, kernels: tuple[str, ...]) -> dict:
+    module = ctypes.c_void_p()
+    error_log = ctypes.create_string_buffer(8192)
+    options = (ctypes.c_int * 2)(
+        5, 6
+    )  # CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES
+    option_values = (ctypes.c_void_p * 2)(ctypes.addressof(error_log), 8192)
+    code = cuda.lib.cuModuleLoadDataEx(ctypes.byref(module), ptx.encode(), 2, options, option_values)
+    if code != 0:
+        raise ProbeError(
+            f"PTX JIT failed: {cuda.error_name(code)}: {error_log.value.decode(errors='replace')}"
+        )
+    funcs = {}
+    for kernel in kernels:
+        func = ctypes.c_void_p()
+        cuda.call(
+            "cuModuleGetFunction", ctypes.byref(func), module, kernel.encode(), raise_as_fault=False
+        )
+        funcs[kernel] = func
+    return funcs
 
 
 def _launch(cuda: Cuda, func, stream, n: int, *args) -> None:
@@ -544,24 +651,7 @@ def _setup_device(index: int, vram_mb: int) -> ProbeSetup:
     report["working_set_mb"] = BUFFERS * 4 * n // MB
 
     t_jit = time.perf_counter()
-    module = ctypes.c_void_p()
-    error_log = ctypes.create_string_buffer(8192)
-    options = (ctypes.c_int * 2)(
-        5, 6
-    )  # CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES
-    option_values = (ctypes.c_void_p * 2)(ctypes.addressof(error_log), 8192)
-    code = lib.cuModuleLoadDataEx(ctypes.byref(module), PTX.encode(), 2, options, option_values)
-    if code != 0:
-        raise ProbeError(
-            f"PTX JIT failed: {cuda.error_name(code)}: {error_log.value.decode(errors='replace')}"
-        )
-    funcs = {}
-    for kernel in KERNELS:
-        func = ctypes.c_void_p()
-        cuda.call(
-            "cuModuleGetFunction", ctypes.byref(func), module, kernel.encode(), raise_as_fault=False
-        )
-        funcs[kernel] = func
+    funcs = _load_kernels(cuda, PTX, KERNELS)
     report["jit_ms"] = int((time.perf_counter() - t_jit) * 1000)
 
     stream = ctypes.c_void_p()
@@ -606,7 +696,9 @@ def _setup_device(index: int, vram_mb: int) -> ProbeSetup:
     )
 
 
-def probe_device(index: int, seconds: float, vram_mb: int, on_phase=None) -> dict:
+def probe_device(
+    index: int, seconds: float, vram_mb: int, on_phase=None, heat_seconds: float = 0.0
+) -> dict:
     setup = _setup_device(index, vram_mb)
     report, cuda, context = setup.report, setup.cuda, setup.context
     n, mask, funcs, stream = setup.n, setup.mask, setup.funcs, setup.stream
@@ -620,7 +712,7 @@ def probe_device(index: int, seconds: float, vram_mb: int, on_phase=None) -> dic
     )
     d_in, d_idx, d_out, d_aux = device_buffers
     if on_phase is not None:
-        on_phase("kernels")  # from here on a hang or a crash is the card's
+        on_phase("kernels")  # from here on a crash is the card's
 
     def launch(kernel: str, *args) -> None:
         _launch(cuda, funcs[kernel], stream, n, *args)
@@ -673,6 +765,8 @@ def probe_device(index: int, seconds: float, vram_mb: int, on_phase=None) -> dic
         rounds += 1
     report["rounds"] = rounds
     report["work_s"] = round(time.perf_counter() - t_work, 2)
+    if heat_seconds > 0:
+        report.update(heat(cuda, stream, n, d_out, heat_seconds))
 
     for ptr in device_buffers + [d_ctr]:
         cuda.call("cuMemFree_v2", ptr)
@@ -681,6 +775,21 @@ def probe_device(index: int, seconds: float, vram_mb: int, on_phase=None) -> dic
     cuda.call("cuCtxSynchronize")
     cuda.call("cuCtxDestroy_v2", context)
     return report
+
+
+def heat(cuda: Cuda, stream, n: int, d_out, seconds: float) -> dict:
+    """DAH-6469: dense FMA work on the card for `seconds`, the thermal load (see HEAT_PTX)."""
+    try:
+        k_heat = _load_kernels(cuda, HEAT_PTX, ("k_heat",))["k_heat"]
+    except ProbeError as exc:
+        return {"heat_error": str(exc)}
+    launches = 0
+    t_heat = time.perf_counter()
+    while time.perf_counter() - t_heat < seconds:
+        _launch(cuda, k_heat, stream, n, d_out, n, HEAT_ITERS)
+        cuda.call("cuStreamSynchronize", stream)
+        launches += 1
+    return {"heat_launches": launches, "heat_s": round(time.perf_counter() - t_heat, 2)}
 
 
 def _quiet_child() -> None:
@@ -692,16 +801,16 @@ def _quiet_child() -> None:
     os.close(devnull)
 
 
-def _worker(index: int, seconds: float, vram_mb: int, conn) -> None:
+def _worker(index: int, seconds: float, vram_mb: int, conn, heat_seconds: float = 0.0) -> None:
     _quiet_child()
     started = time.perf_counter()
 
     def on_phase(phase: str) -> None:
-        # the parent classifies a worker that never answers by the phase it reached: setup -> error, kernels -> fault
+        # the parent classifies a worker that dies by the phase it reached: setup -> error, kernels -> fault
         conn.send({"phase": phase})
 
     try:
-        report = probe_device(index, seconds, vram_mb, on_phase)
+        report = probe_device(index, seconds, vram_mb, on_phase, heat_seconds)
         report["status"] = "ok"
     except CudaFault as exc:
         report = {"index": index, "status": "fault", "error": str(exc)}
@@ -752,6 +861,18 @@ def _device_count(mp) -> int:
     return reply["count"]
 
 
+NVML_FI_DEV_GET_GPU_RECOVERY_ACTION = 230
+
+
+def nvml_recovery_action(handle):
+    import pynvml
+
+    field = pynvml.nvmlDeviceGetFieldValues(handle, [NVML_FI_DEV_GET_GPU_RECOVERY_ACTION])[0]
+    if field.nvmlReturn != pynvml.NVML_SUCCESS:
+        raise pynvml.NVMLError(field.nvmlReturn)  # driver older than R570 or card without the field
+    return field.value.uiVal
+
+
 def nvml_snapshot() -> dict:
     """Per-GPU counters that move when hardware faults: uncorrected ECC, remapped rows, recovery action."""
     try:
@@ -777,7 +898,7 @@ def nvml_snapshot() -> dict:
                     ),
                 ),
                 ("remapped_rows", lambda h: list(pynvml.nvmlDeviceGetRemappedRows(h))),
-                ("recovery_action", lambda h: pynvml.nvmlDeviceGetGpuRecoveryAction(h)),
+                ("recovery_action", nvml_recovery_action),
             ):
                 try:
                     value = read(handle)
@@ -827,6 +948,10 @@ def nvml_snapshot_forked(mp) -> dict:
 
 
 def nvml_faults(before: dict, after: dict) -> list[str]:
+    # an after-snapshot that hung or died has no cards in it: that says nothing about them, and reading it
+    # as "every card missing" failed honest nodes (8x H200, 2 Nov); the CUDA workers' verdicts still stand
+    if after.get("available") is False:
+        return []
     faults = []
     before_gpus, after_gpus = before.get("gpus", []), after.get("gpus", [])
     # the UUID names the card; when any read of it failed (an old binding, one card) both snapshots fall
@@ -880,6 +1005,49 @@ def nvml_faults(before: dict, after: dict) -> list[str]:
     return faults
 
 
+# nvmlDeviceGpuRecoveryAction_t (nvml.h); 0 is none
+RECOVERY_ACTIONS = {
+    1: "GPU_RESET",
+    2: "NODE_REBOOT",
+    3: "DRAIN_P2P",
+    4: "DRAIN_AND_RESET",
+    5: "RECOVER_IMEX_DOMAIN",
+    6: "BUS_RESET",
+    7: "SYSTEM_REBOOT",
+}
+
+
+def nvml_health(snapshot: dict) -> tuple[list[str], list[str]]:
+    """The standing memory faults of each card in one snapshot (`--nvml-only`), not changes across
+    a run, as (flags, warnings). Flags: uncorrected ECC since the driver loaded, a failed row remap,
+    and a pending remap or recovery action on a card with uncorrectable remapped rows or uncorrected
+    ECC. A pending remap or recovery action from correctable errors alone is only a warning: that
+    card still works."""
+    flags, warnings = [], []
+    for gpu in snapshot.get("gpus") or []:
+        name = f"gpu {gpu.get('index')} ({gpu.get('uuid')})"
+        if gpu.get("ecc_uncorrected"):
+            flags.append(
+                f"{name}: {gpu['ecc_uncorrected']} uncorrected ECC error(s) since the driver loaded"
+            )
+        rows = gpu.get("remapped_rows")
+        uncorrectable = bool(gpu.get("ecc_uncorrected")) or bool(
+            rows and len(rows) >= 2 and rows[1]
+        )
+        reset_needed_target = flags if uncorrectable else warnings
+        if rows and len(rows) >= 4:
+            _, _, is_pending, has_failed = rows[:4]
+            if is_pending:
+                reset_needed_target.append(f"{name}: row remap pending (needs a GPU reset)")
+            if has_failed:
+                flags.append(f"{name}: row remap failed")
+        action = gpu.get("recovery_action")
+        if action:
+            name_of_action = RECOVERY_ACTIONS.get(action, action)
+            reset_needed_target.append(f"{name}: NVML recovery action {name_of_action} required")
+    return flags, warnings
+
+
 def xid_lines() -> dict:
     """The kernel log's NVRM Xid lines when the container may read it; most cannot, and that is fine."""
     try:
@@ -891,7 +1059,15 @@ def xid_lines() -> dict:
     if out.returncode != 0:
         return {"available": False, "error": (out.stderr or "").strip()[:200]}
     lines = [line.strip() for line in out.stdout.splitlines() if "NVRM: Xid" in line]
-    return {"available": True, "count": len(lines), "last": lines[-5:], "lines": lines}
+    # the next read's baseline: the last line's kernel time, 0 with no Xid yet, None when lines carry no time
+    last_ts = kernel_ts(lines[-1]) if lines else 0.0
+    return {"available": True, "count": len(lines), "last_ts": last_ts, "last": lines[-5:], "lines": lines}
+
+
+def kernel_ts(line: str) -> float | None:
+    """The kernel time of a dmesg line (`[  123.456789] ...`), or None without one."""
+    match = re.match(r"\[\s*(\d+(?:\.\d+)?)\]", line)
+    return float(match.group(1)) if match else None
 
 
 def pci_key(bus_id) -> str | None:
@@ -906,12 +1082,15 @@ def pci_key(bus_id) -> str | None:
     return f"{parts[0][-4:].rjust(4, '0')}:{parts[1]}:{parts[2]}"
 
 
-def xid_faults(before: dict, after: dict, bus_ids: set) -> tuple[list[str], list[str]]:
+def xid_faults(
+    before: dict, after: dict, bus_ids: set, hardware_only: bool = False
+) -> tuple[list[str], list[str]]:
     """New Xid lines split into this executor's hardware faults and evidence about other cards.
 
     dmesg is host-wide: a rented pod's illegal address on another card, or a sibling executor's fault, must
     not be scored against this one. A new line counts as a fault only when its PCI id is one of the probed
-    devices and its Xid type is not an application error (SOFTWARE_XIDS); everything else is kept as evidence.
+    devices and its Xid type is not an application error (SOFTWARE_XIDS), or with hardware_only one of HARDWARE_XIDS;
+    everything else is kept as evidence.
     """
     if not (before.get("available") and after.get("available")):
         return [], []
@@ -926,7 +1105,7 @@ def xid_faults(before: dict, after: dict, bus_ids: set) -> tuple[list[str], list
             pci
             and pci_key(pci.group(1)) in bus_ids
             and xid is not None
-            and xid not in SOFTWARE_XIDS
+            and (xid in HARDWARE_XIDS if hardware_only else xid not in SOFTWARE_XIDS)
         ):
             faults.append(f"new NVRM Xid on a probed GPU: {line[:200]}")
         else:
@@ -934,13 +1113,16 @@ def xid_faults(before: dict, after: dict, bus_ids: set) -> tuple[list[str], list
     return faults, other
 
 
-def drain_workers(workers: list, deadline: float, budget_s: float) -> list[dict]:
+def drain_workers(
+    workers: list, deadline: float, budget_s: float, hang_in_kernels_is_fault: bool = False
+) -> list[dict]:
     """One report per worker, every pipe polled together until the deadline.
 
     Every worker gets the whole budget: a card that hangs does not eat the time of the ones after it, and a
     report a worker has already sent (a fault on GPU 3 while GPU 0 hangs) is read, not discarded. A worker
-    still in setup at the deadline did not get to measure anything: the host, the driver or the container's
-    limits kept it from starting, which is an error; once its kernels run, a hang or a crash is the card's.
+    still running at the deadline, in setup or in its kernels, has no verdict, which is an error (UNKNOWN); a
+    worker that dies once its kernels run is the card's fault. hang_in_kernels_is_fault (the post-rental
+    recheck) makes a hang in the kernels a fault too, so a card that hangs every cycle cannot list again.
     """
     pending = {
         index: {"process": process, "conn": conn, "phase": "setup"}
@@ -948,43 +1130,53 @@ def drain_workers(workers: list, deadline: float, budget_s: float) -> list[dict]
     }
     reports: dict[int, dict] = {}
 
-    def no_verdict(index: int, describe) -> None:
+    def no_verdict(index: int, describe, status_if_in_kernels: str) -> None:
         worker = pending.pop(index)
         reports[index] = {
             "index": index,
-            "status": "fault" if worker["phase"] == "kernels" else "error",
+            "status": status_if_in_kernels if worker["phase"] == "kernels" else "error",
             "error": describe(worker["phase"]),
         }
 
     def died(index: int) -> None:
         code = _exit_code(pending[index]["process"])
-        no_verdict(index, lambda phase: f"worker died in {phase} with exit code {code}")
+        no_verdict(index, lambda phase: f"worker died in {phase} with exit code {code}", "fault")
 
-    def poll_worker_pipes(timeout: float) -> None:
-        by_conn = {worker["conn"]: index for index, worker in pending.items()}
-        for conn in multiprocessing.connection.wait(list(by_conn), timeout=timeout):
-            index = by_conn[conn]
-            try:
-                message = conn.recv()
-            except EOFError:  # the pipe closed without a report: the worker is gone
-                died(index)
-                continue
-            if "phase" in message:
-                pending[index]["phase"] = message["phase"]
-            else:
-                reports[index] = message
-                del pending[index]
+    def read_one_message(index: int) -> None:
+        try:
+            message = pending[index]["conn"].recv()
+        except EOFError:  # the pipe closed without a report: the worker is gone
+            died(index)
+            return
+        if "phase" in message:
+            pending[index]["phase"] = message["phase"]
+        else:
+            reports[index] = message
+            del pending[index]
+
+    def reap_dead() -> None:
         for index, worker in list(pending.items()):
             if not worker["process"].is_alive() and not worker["conn"].poll(0):
                 died(index)
 
     while pending and time.perf_counter() < deadline:
-        poll_worker_pipes(0.2)
-    if pending:
-        poll_worker_pipes(0)  # a message that landed as the deadline passed
+        by_conn = {worker["conn"]: index for index, worker in pending.items()}
+        for conn in multiprocessing.connection.wait(list(by_conn), timeout=0.2):
+            read_one_message(by_conn[conn])
+        reap_dead()
+    # every message that landed as the deadline passed: a phase change and the report behind it
+    for index in list(pending):
+        while index in pending and pending[index]["conn"].poll(0):
+            read_one_message(index)
+    reap_dead()
+    # out of time is no verdict even in the kernels: honest idle nodes ran out of it under GPU contention
+    # (1-4 Nov); a worker that died in its kernels is still the card's fault
+    hang_status = "fault" if hang_in_kernels_is_fault else "error"
     for index in list(pending):
         pending[index]["process"].kill()
-        no_verdict(index, lambda phase: f"hung in {phase}: no result after {int(budget_s)}s")
+        no_verdict(
+            index, lambda phase: f"hung in {phase}: no result after {int(budget_s)}s", hang_status
+        )
     # one reap grace for all of them, not 5 s each: a killed worker the driver still holds must not push
     # the verdict past the validator's SSH cap on an 8-GPU host
     reap_by = time.perf_counter() + WORKER_REAP_AFTER_KILL_SECONDS
@@ -998,6 +1190,63 @@ def _exit_code(process):
     return process.exitcode
 
 
+def card_xid_faults(snapshot: dict, xid: dict, xid_after: float | None) -> list[str]:
+    """The hardware Xids logged on each card since the validator's last read: lines whose kernel time is after
+    `xid_after`, the last judged line's. A wrapped ring buffer drops old lines, so a line count would slice off
+    new ones (review). No baseline yet, or lines without a kernel time, flag nothing."""
+    if not xid.get("available") or xid_after is None:
+        return []
+    # shortcut: a host booted with printk.time=0 logs no kernel time, so no Xid is judged there; parse the
+    # line order if such hosts show up
+    new = [line for line in xid["lines"] if (ts := kernel_ts(line)) is not None and ts > xid_after]
+    before, xid = {"available": True, "lines": []}, {"available": True, "lines": new}
+    faults = []
+    for gpu in snapshot.get("gpus") or []:
+        bus = pci_key(gpu.get("pci_bus_id"))
+        if bus is None:
+            continue
+        for fault in xid_faults(before, xid, {bus}, hardware_only=True)[0]:
+            faults.append(f"gpu {gpu.get('index')} ({gpu.get('uuid')}): {fault}")
+    return faults
+
+
+def boot_id() -> str | None:
+    """The host's boot id (the same inside a container): a new one proves the host rebooted."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def xid_after_for_this_boot(xid_after: float | None, xid_boot: str | None, this_boot: str | None) -> float | None:
+    """A baseline from another boot does not order this boot's lines: none of them is judged yet."""
+    if xid_after is not None and xid_boot is not None and this_boot not in (None, xid_boot):
+        return 0.0
+    return xid_after
+
+
+def print_nvml_health_report(mp, xid_after: float | None = None, xid_boot: str | None = None) -> None:
+    """The `--nvml-only` verdict: one NVML snapshot and its standing memory faults, plus the cards'
+    new hardware Xids."""
+    xid_after = xid_after_for_this_boot(xid_after, xid_boot, boot_id())
+    snapshot = nvml_snapshot_forked(mp)
+    flags, warnings = nvml_health(snapshot)
+    status = "error" if not snapshot.get("available") else "flagged" if flags else "ok"
+    xid = xid_lines()
+    report = {
+        "status": status,
+        "flags": flags,
+        "warnings": warnings,
+        "nvml": snapshot,
+        "xid_faults": card_xid_faults(snapshot, xid, xid_after),
+        # the kernel log is often not readable from the container: then no Xid is judged
+        "xid": {k: v for k, v in xid.items() if k in ("available", "count", "last_ts", "error")},
+        "boot_id": boot_id(),
+    }
+    print(JSON_MARKER, json.dumps(report, sort_keys=True))
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -1009,6 +1258,31 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--device", type=int, action="append", help="probe only this index (repeatable)"
     )
+    parser.add_argument(
+        "--nvml-only",
+        action="store_true",
+        help="read the cards' standing memory health from NVML; no CUDA, safe beside a rental",
+    )
+    parser.add_argument(
+        "--xid-after",
+        type=float,
+        help="with --nvml-only: kernel time of the last Xid line already judged; only later ones are new",
+    )
+    parser.add_argument(
+        "--xid-boot",
+        help="with --xid-after: the boot id that kernel time belongs to; on another boot every line is new",
+    )
+    parser.add_argument(
+        "--heat-seconds",
+        type=float,
+        default=0.0,
+        help="after the fault rounds, dense compute per GPU for this long (the thermal load)",
+    )
+    parser.add_argument(
+        "--hang-in-kernels-is-fault",
+        action="store_true",
+        help="a worker still in its kernels at the deadline is a fault, not an error (post-rental recheck)",
+    )
     args = parser.parse_args(argv)
 
     started = time.perf_counter()
@@ -1016,6 +1290,9 @@ def main(argv: list[str]) -> int:
     # every CUDA call happens in a forked worker (one per GPU, plus one to count them): a crash or hang
     # in the driver takes the worker, not the verdict, and the parent never initialises CUDA itself
     mp = multiprocessing.get_context("fork")
+    if args.nvml_only:
+        print_nvml_health_report(mp, args.xid_after, args.xid_boot)
+        return 0
     try:
         indices = args.device if args.device else list(range(_device_count(mp)))
         if not indices:
@@ -1033,7 +1310,9 @@ def main(argv: list[str]) -> int:
     workers = []
     for index in indices:
         parent_conn, child_conn = mp.Pipe(duplex=False)
-        process = mp.Process(target=_worker, args=(index, args.seconds, args.vram_mb, child_conn))
+        process = mp.Process(
+            target=_worker, args=(index, args.seconds, args.vram_mb, child_conn, args.heat_seconds)
+        )
         process.start()
         child_conn.close()
         workers.append((index, process, parent_conn))
@@ -1041,8 +1320,10 @@ def main(argv: list[str]) -> int:
     # one wall-clock budget for the concurrent workers, with grace that grows with their number: eight
     # interpreters forking, JIT-compiling and allocating at once on a loaded host take longer than one
     grace = WORKER_GRACE_SECONDS + WORKER_GRACE_PER_GPU_SECONDS * (len(workers) - 1)
-    budget = args.seconds + grace
-    result["devices"] = drain_workers(workers, time.perf_counter() + budget, budget)
+    budget = args.seconds + args.heat_seconds + grace
+    result["devices"] = drain_workers(
+        workers, time.perf_counter() + budget, budget, args.hang_in_kernels_is_fault
+    )
 
     result["nvml_after"] = nvml_snapshot_forked(mp)
     xid_after = xid_lines()
@@ -1067,6 +1348,10 @@ def main(argv: list[str]) -> int:
     elif errors:
         result["status"] = "error"
         result["error"] = "; ".join(f"gpu {r['index']}: {r['error']}" for r in errors)
+    elif result["nvml_before"].get("available") and not result["nvml_after"].get("available"):
+        # the post-run counters were never read: no verdict (UNKNOWN), so a pending recheck is not cleared as ok
+        result["status"] = "error"
+        result["error"] = f"NVML after the run: {result['nvml_after'].get('error', 'unavailable')}"
     result["elapsed_s"] = round(time.perf_counter() - started, 2)
     print(JSON_MARKER, json.dumps(result, sort_keys=True))
     return {"ok": 0, "fault": 1, "error": 2}[result["status"]]

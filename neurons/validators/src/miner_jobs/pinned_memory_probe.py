@@ -5,9 +5,11 @@ pin_memory() and cudaHostAlloc hand out) filled with a random pattern, copied to
 with the async copy engines on a stream (what `.to("cuda", non_blocking=True)` does), and the result is
 compared byte for byte on the host. A card that cannot DMA into pinned guest memory, the TDX guest with
 the GPU outside confidential-computing mode a renter hit on 13 Oct (F-1599: "the GPU does not see pinned
-memory buffers"), returns wrong data, a CUDA error or never completes the copy: that is a fault. A probe
-that cannot start (no libcuda, cuInit, a context or allocation the driver or the container's memlock
-limit refuses) is an error, not a fault: the validator does not penalise what it could not measure.
+memory buffers"), returns wrong data, a CUDA error or never completes the copy: that is a fault. So
+is a driver-start call (init, enumeration, device, context) answering with an error that names broken
+hardware or a driver that cannot start (BROKEN_GPU_CODES): nvidia-smi lists such a card, yet no renter can run CUDA on it. Any other probe
+that cannot start (no libcuda, a context or allocation the driver or the container's memlock limit
+refuses) is an error, not a fault: the validator does not penalise what it could not measure.
 
 The report also carries what the executor says about TDX and GPU confidential computing (the cpuinfo
 `tdx_guest` flag, /dev/tdx_guest, `nvidia-smi conf-compute -f`) as evidence; the copy decides the verdict.
@@ -28,12 +30,20 @@ import time
 
 MB = 1024 * 1024
 JSON_MARKER = "PINNED_MEMORY_PROBE_JSON:"
-# A 64 MB copy takes a few milliseconds on PCIe; a card that has not finished it in this budget, setup
-# included, is hung. The check's SSH cap sits above it.
-WORKER_BUDGET_SECONDS = 30.0
+# A 64 MB copy takes a few milliseconds on PCIe; a card that has not finished it within this many seconds
+# of its own copy start is hung. Setup has its own budget: in an 8-GPU TDX guest cuInit and cuCtxCreate run one
+# GPU at a time (~16 s and ~7.5 s for all 8, DAH-6451), so a shared budget failed healthy cards as hung copies.
+# Teardown (~8 s there) runs after the verdict is sent and is never waited for. The check's SSH cap sits above
+# COUNT_BUDGET_SECONDS + SETUP_BUDGET_SECONDS + COPY_BUDGET_SECONDS.
+COPY_BUDGET_SECONDS = 10.0
+SETUP_BUDGET_SECONDS = 60.0
 COUNT_BUDGET_SECONDS = 20.0
 NVIDIA_SMI_TIMEOUT_SECONDS = 10
 MAX_MISMATCH_OFFSETS = 4
+# CUresult codes that mean the GPU or its driver is broken, not that the probe could not measure:
+# ECC and NVLink uncorrectable, hardware stack error, system not ready (fabric manager down), and
+# unknown (a wedged card: cuInit fails while nvidia-smi still lists it).
+BROKEN_GPU_CODES = frozenset({214, 220, 714, 802, 999})
 
 
 class ProbeError(Exception):
@@ -41,7 +51,8 @@ class ProbeError(Exception):
 
 
 class CopyFault(Exception):
-    """A copy call failed once the buffers existed, or the data did not survive the round trip."""
+    """A copy call failed once the buffers existed, the data did not survive the round trip, or a call
+    driver-start call answered with one of BROKEN_GPU_CODES."""
 
 
 class Cuda:
@@ -94,25 +105,40 @@ class Cuda:
             return name.value.decode()
         return f"CUDA_ERROR_{code}"
 
-    def call(self, fn: str, *args, raise_as_fault: bool = True) -> None:
+    def call(
+        self, fn: str, *args, raise_as_fault: bool = True, broken_gpu_is_fault: bool = False
+    ) -> None:
         code = getattr(self.lib, fn)(*args)
         if code != 0:
             message = f"{fn} -> {self.error_name(code)} ({code})"
-            raise CopyFault(message) if raise_as_fault else ProbeError(message)
+            if raise_as_fault or (broken_gpu_is_fault and code in BROKEN_GPU_CODES):
+                raise CopyFault(message)
+            raise ProbeError(message)
 
 
-def probe_device(index: int, size_mb: int, on_phase=None) -> dict:
-    """Round-trip a random pattern through pinned host memory and the device; raise CopyFault if it does not survive."""
+def probe_device(index: int, size_mb: int, on_phase=None, on_verdict=None) -> dict:
+    """Round-trip a random pattern through pinned host memory and the device; raise CopyFault if it does not survive.
+    `on_verdict` gets the report before teardown, which can take seconds per GPU and is not part of the check."""
     size = size_mb * MB
     cuda = Cuda()
-    # setup: anything refused here is an error, never a fault
-    cuda.call("cuInit", 0, raise_as_fault=False)
+    # setup: a refusal is an error, not a fault, unless a driver-start call
+    # (init, device, context) names a broken GPU (BROKEN_GPU_CODES)
+    cuda.call("cuInit", 0, raise_as_fault=False, broken_gpu_is_fault=True)
     device = ctypes.c_int()
-    cuda.call("cuDeviceGet", ctypes.byref(device), index, raise_as_fault=False)
+    cuda.call(
+        "cuDeviceGet", ctypes.byref(device), index, raise_as_fault=False, broken_gpu_is_fault=True
+    )
     name = ctypes.create_string_buffer(128)
     cuda.call("cuDeviceGetName", name, 128, device, raise_as_fault=False)
     context = ctypes.c_void_p()
-    cuda.call("cuCtxCreate_v2", ctypes.byref(context), 0, device, raise_as_fault=False)
+    cuda.call(
+        "cuCtxCreate_v2",
+        ctypes.byref(context),
+        0,
+        device,
+        raise_as_fault=False,
+        broken_gpu_is_fault=True,
+    )
     stream = ctypes.c_void_p()
     cuda.call("cuStreamCreate", ctypes.byref(stream), 0, raise_as_fault=False)
     h_src = ctypes.c_void_p()
@@ -154,6 +180,8 @@ def probe_device(index: int, size_mb: int, on_phase=None) -> dict:
             f"pinned H2D/D2H round trip: {what}; {mismatched} of {size // MB} MB chunks differ, "
             f"first at byte offsets {offsets}"
         )
+    if on_verdict:
+        on_verdict(report)
     cuda.call("cuMemFree_v2", d_buf.value)
     cuda.call("cuMemFreeHost", h_src)
     cuda.call("cuMemFreeHost", h_dst)
@@ -187,20 +215,29 @@ def _quiet_child() -> None:
 def _worker(index: int, size_mb: int, conn) -> None:
     _quiet_child()
 
+    verdict_sent = False
+
     def on_phase(phase: str) -> None:
-        # the parent classifies a worker that never answers by the phase it reached: setup -> error, copy -> fault
-        conn.send({"phase": phase})
+        # the parent classifies a worker that never answers by the phase it reached: setup -> error, copy -> fault.
+        # The copy deadline runs from `at`: CLOCK_MONOTONIC is system-wide, so the parent compares it with its own.
+        conn.send({"phase": phase, "at": time.monotonic()})
+
+    def on_verdict(report: dict) -> None:
+        nonlocal verdict_sent
+        conn.send({**report, "status": "ok"})
+        verdict_sent = True
 
     try:
-        report = probe_device(index, size_mb, on_phase)
-        report["status"] = "ok"
+        report = {**probe_device(index, size_mb, on_phase, on_verdict), "status": "ok"}
     except CopyFault as exc:
         report = {"index": index, "status": "fault", "error": str(exc)}
     except ProbeError as exc:
         report = {"index": index, "status": "error", "error": str(exc)}
     except Exception as exc:  # noqa: BLE001 - the parent must always get a verdict
         report = {"index": index, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
-    conn.send(report)
+    # a teardown failure after the verdict changes nothing: the copy already passed
+    if not verdict_sent:
+        conn.send(report)
     conn.close()
 
 
@@ -208,10 +245,14 @@ def _count_worker(conn) -> None:
     _quiet_child()
     try:
         cuda = Cuda()
-        cuda.call("cuInit", 0, raise_as_fault=False)
+        cuda.call("cuInit", 0, raise_as_fault=False, broken_gpu_is_fault=True)
         count = ctypes.c_int()
-        cuda.call("cuDeviceGetCount", ctypes.byref(count), raise_as_fault=False)
+        cuda.call(
+            "cuDeviceGetCount", ctypes.byref(count), raise_as_fault=False, broken_gpu_is_fault=True
+        )
         conn.send({"count": count.value})
+    except CopyFault as exc:
+        conn.send({"fault": str(exc)})
     except Exception as exc:  # noqa: BLE001
         conn.send({"error": str(exc)})
     conn.close()
@@ -239,20 +280,25 @@ def _device_count(mp) -> int:
     except EOFError:
         reply = {"error": "device enumeration worker died"}
     _reap(process)
+    if "fault" in reply:
+        raise CopyFault(reply["fault"])
     if "error" in reply:
         raise ProbeError(reply["error"])
     return reply["count"]
 
 
-def drain_workers(workers: list, deadline: float) -> list[dict]:
-    """Collect one verdict per worker by the shared deadline. A worker that dies or hangs in the copy is a
-    fault; one that never got past setup is an error."""
+def drain_workers(workers: list, setup_deadline: float) -> list[dict]:
+    """Collect one verdict per worker: setup has until the shared `setup_deadline`, then each copy has
+    COPY_BUDGET_SECONDS from its own start (time.monotonic), or from `setup_deadline` if it started later, so all
+    copies end by setup_deadline + COPY_BUDGET_SECONDS. A worker that dies or hangs in the copy is a fault;
+    one that never got past setup is an error."""
     reports = []
     for index, process, conn in workers:
         phase = "setup"
+        deadline = setup_deadline
         report = None
         while report is None:
-            remaining = deadline - time.perf_counter()
+            remaining = deadline - time.monotonic()
             try:
                 # past the deadline a verdict already in the pipe still counts: poll(0) reads it
                 if not conn.poll(max(remaining, 0)):
@@ -262,6 +308,8 @@ def drain_workers(workers: list, deadline: float) -> list[dict]:
                 break
             if "phase" in message:
                 phase = message["phase"]
+                if phase == "copy":
+                    deadline = min(message["at"], setup_deadline) + COPY_BUDGET_SECONDS
             else:
                 report = message
         if report is None:
@@ -319,6 +367,12 @@ def main(argv: list[str]) -> int:
         )
         print(JSON_MARKER, json.dumps(result, sort_keys=True))
         return 2
+    except CopyFault as exc:
+        result.update(
+            status="fault", faults=[str(exc)], elapsed_s=round(time.perf_counter() - started, 2)
+        )
+        print(JSON_MARKER, json.dumps(result, sort_keys=True))
+        return 1
 
     workers = []
     for index in indices:
@@ -327,7 +381,7 @@ def main(argv: list[str]) -> int:
         process.start()
         child_conn.close()
         workers.append((index, process, parent_conn))
-    result["devices"] = drain_workers(workers, time.perf_counter() + WORKER_BUDGET_SECONDS)
+    result["devices"] = drain_workers(workers, time.monotonic() + SETUP_BUDGET_SECONDS)
 
     for report in result["devices"]:
         if report["status"] == "fault":

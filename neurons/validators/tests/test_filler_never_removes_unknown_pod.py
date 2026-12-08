@@ -3,11 +3,14 @@
 import logging
 import shlex
 from unittest.mock import AsyncMock, MagicMock, Mock
+
+from ssh_channel_double import create_process_answering_through
 from uuid import uuid4
 
 import pytest
 import services.docker_service as ds_module
 from payload_models.payloads import ContainerCreateRequest, FailedContainerErrorCodes, WorkloadKind
+from services.attestation_service import HostPolicyResult
 from services.prerun_host_probe import DOCKER_PS_ALL_NAMES_IDS_CMD, DOCKER_VOLUME_LS_NAME_DRIVER_CMD
 from services.rental_docker_sdk import (
     FILLER_VOLUME_LABELS,
@@ -50,6 +53,7 @@ def _create_over_a_host(svc, monkeypatch, container_names, unmounted_vloopback=(
     }
     ssh_client = AsyncMock()
     ssh_client.run.side_effect = lambda cmd, *args, **kwargs: Mock(exit_status=0, stdout=answers.get(cmd, ""))
+    ssh_client.create_process = create_process_answering_through(ssh_client.run)
     docker_api = Mock(inspect_network=Mock(return_value={"Driver": "bridge", "Options": RENTAL_NETWORK_OPTIONS}))
     docker_api.create_container.return_value = {"Id": "filler-container"}
     docker_api.containers.return_value = []
@@ -72,19 +76,28 @@ def _create_over_a_host(svc, monkeypatch, container_names, unmounted_vloopback=(
 async def _run(svc, payload):
     executor_info = Mock(uuid=payload.executor_id, address="127.0.0.1", port=8080, ssh_username="root", ssh_port=2200)
     executor_info.ssh_host_key = "ssh-ed25519 AAAATESTKEY"
-    return await svc.create_container(payload, executor_info, Mock(ss58_address="validator-hotkey"), "private-key")
+    # production registers every create before create_container (handle_container); the cleanup
+    # removes the failed container by name only while this create is the pod's only one
+    with ds_module.inflight_creates.track(payload.pod_id, ds_module.executor_key(payload)):
+        return await svc.create_container(payload, executor_info, Mock(ss58_address="validator-hotkey"), "private-key")
 
 
 def _removed_names(ssh_client) -> list[str]:
     # the containers and volumes every `docker rm` / `docker volume rm` the create sent targeted, in order
     commands = [c.args[0] for c in ssh_client.run.await_args_list if c.args]
     removals = [cmd for cmd in commands if cmd.startswith(("/usr/bin/docker rm", "/usr/bin/docker volume rm"))]
-    return [word for cmd in removals for word in shlex.split(cmd) if word.startswith(("filler_", "pod_", "volume_"))]
+    # the created container by its ID ("filler-container"), never by a name a successor may hold
+    return [
+        word
+        for cmd in removals
+        for word in shlex.split(cmd)
+        if word.startswith(("filler_", "pod_", "volume_")) or word == "filler-container"
+    ]
 
 
 @pytest.fixture
 def svc() -> ds_module.DockerService:
-    return ds_module.DockerService(ssh_service=Mock(), redis_service=Mock(), attestation_service=Mock())
+    return ds_module.DockerService(ssh_service=Mock(), redis_service=Mock(mget=AsyncMock(side_effect=lambda keys: [None] * len(keys)), set=AsyncMock(), write_atomically=AsyncMock(), get_rented_machine=AsyncMock(return_value=None), rented_machines_synced=AsyncMock(return_value=True)), attestation_service=Mock(prepare_host_policy=AsyncMock(return_value=HostPolicyResult())))
 
 
 @pytest.mark.parametrize(
@@ -116,7 +129,7 @@ async def test_filler_create_beside_an_unlisted_pod_refuses_and_removes_only_the
     assert result.failure_step == "customer_create_in_flight"
     docker_api.start.assert_not_called()
     # once created, the filler's container and volume are removed and its power cap lifted; the customer's pod never
-    assert _removed_names(ssh_client) == ([] if pod_listed_before_the_create else [f"filler_{filler.pod_id}", f"volume_{filler.pod_id}"])
+    assert _removed_names(ssh_client) == ([] if pod_listed_before_the_create else ["filler-container", f"volume_{filler.pod_id}"])
     assert restore_power.await_count == (0 if pod_listed_before_the_create else 1)
     refusals = [r.msg.to_full_string() for r in caplog.records if "filler create refused" in r.getMessage()]
     assert [r.startswith("filler create refused: unlisted pod_* on the node >>> ") and _CUSTOMER_POD in r for r in refusals] == [True]

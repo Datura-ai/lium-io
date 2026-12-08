@@ -1,11 +1,43 @@
+import json
 import os
 import posixpath
 import subprocess
+import sys
 from dataclasses import dataclass
 
 
 WORKSPACE_PATH = "/workspace"
 LIUM_CIPHER_MOUNT = "/lium-cipher"
+
+
+def load_secrets() -> str:
+    """Read the validator's credentials, one JSON line on stdin (shared by backup/restore; never a file on the node).
+
+    The S3 keys stay in this process's environment, for aws_credentials() to hand aws on its stdin;
+    the API auth token is returned.
+    """
+    secrets = json.loads(sys.stdin.readline())
+    os.environ["AWS_ACCESS_KEY_ID"] = secrets["aws_access_key_id"]
+    os.environ["AWS_SECRET_ACCESS_KEY"] = secrets["aws_secret_access_key"]
+    return secrets["auth_token"]
+
+
+# The S3 keys reach aws on its stdin, never `docker run -e`: docker keeps -e values in the container's config on the host.
+# `read` takes one byte at a time from a pipe, so whatever follows the two lines (an upload stream) reaches aws untouched.
+_AWS_WITH_STDIN_KEYS = (
+    'IFS= read -r AWS_ACCESS_KEY_ID && IFS= read -r AWS_SECRET_ACCESS_KEY && '
+    'export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY && exec aws "$@"'
+)
+
+
+def aws_command(*aws_args: str) -> list[str]:
+    """`docker run` of aws-cli that reads the S3 keys from the first two stdin lines (write aws_credentials() first)."""
+    return ["/usr/bin/docker", "run", "--rm", "-i", "--entrypoint", "sh", "-e", "AWS_DEFAULT_REGION=us-east-1",
+            "daturaai/aws-cli", "-c", _AWS_WITH_STDIN_KEYS, "aws", *aws_args]
+
+
+def aws_credentials() -> bytes:
+    return f"{os.environ['AWS_ACCESS_KEY_ID']}\n{os.environ['AWS_SECRET_ACCESS_KEY']}\n".encode()
 
 
 def normalize_workspace_path(requested_path: str | None, volume_path: str | None) -> str:

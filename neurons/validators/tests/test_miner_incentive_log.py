@@ -9,7 +9,7 @@ from datura.requests.miner_requests import ExecutorSSHInfo
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
 from incentive.rental_price import (
     InsufficientDisk,
-    MissingFlagshipCapability,
+    MissingFull8xCapability,
     PortLimitedRemainder,
     PowerCapIncapable,
     RentalPriceIncentive,
@@ -27,6 +27,7 @@ def test_reason_enum_pins_the_stable_code_contract():
         "spot_tier",
         "provider_discord_not_connected",
         "new_rentals_paused",
+        "provider_maintenance",
         "miner_default_job",
         "hotkey_excluded_from_scoring",
         "gpu_model_not_eligible_for_unrented_incentive",
@@ -45,6 +46,10 @@ def test_reason_enum_pins_the_stable_code_contract():
         "spot_no_headroom_at_burn_cap",
         "validation_failed",
         "rented_sysbox_not_confirmed",
+        "disk_limited_remainder",
+        "port_check_deferred_remainder",
+        "insufficient_ram_for_vram",
+        "filler_low_output",
     }
 
 
@@ -96,7 +101,7 @@ def _job(**overrides) -> JobResult:
         (
             lambda job: MinerLogLine.no_payout_because_email_not_confirmed(job),
             "provider_email_not_confirmed",
-            "to remove this hold. Other listing and incentive requirements still apply.",
+            "A listed node stays listed and rented. Other listing and incentive requirements still apply.",
         ),
         (
             lambda job: MinerLogLine.no_payout_because_paused_for_new_rentals(job),
@@ -151,9 +156,9 @@ def _job(**overrides) -> JobResult:
             "rented node",
         ),
         (
-            lambda job: MinerLogLine.no_payout_because_flagship_without_ncu_or_split(
+            lambda job: MinerLogLine.no_payout_because_full_8x_without_ncu_or_split(
                 job,
-                MissingFlagshipCapability(
+                MissingFull8xCapability(
                     ncu_profiling_access="restricted", ncu_profiling_scrape_error=None
                 ),
             ),
@@ -170,10 +175,34 @@ def _job(**overrides) -> JobResult:
         ),
         (
             lambda job: MinerLogLine.no_payout_because_port_limited_remainder(
-                job, PortLimitedRemainder(available_port_count=2, required_port_count=3)
+                job, PortLimitedRemainder(
+                    available_port_count=2, required_port_count=4, free_split_count=4, paid_split_count=0, unpaid_gpu_count=4
+                )
             ),
             "port_limited_remainder",
             "2 free port",
+        ),
+        (
+            # below one whole split: no port remedy (DAH-3698 F15)
+            lambda job: MinerLogLine.no_payout_because_port_limited_remainder(
+                job, PortLimitedRemainder(
+                    available_port_count=3, required_port_count=3, free_split_count=0, paid_split_count=0, unpaid_gpu_count=2
+                )
+            ),
+            "port_limited_remainder",
+            "fewer than its minimum rental",
+        ),
+        (
+            # DAH-5851: a deferred cycle's filler ports are not the node's free ports; the pay after it is not promised,
+            # it follows the next completed check's ports (review 6011537848)
+            lambda job: MinerLogLine.no_payout_because_port_limited_remainder(
+                job, PortLimitedRemainder(
+                    available_port_count=2, required_port_count=3, free_split_count=3, paid_split_count=0,
+                    unpaid_gpu_count=3, port_check_deferred=True,
+                )
+            ),
+            "port_check_deferred_remainder",
+            "depends on the free ports the next completed port check measures",
         ),
     ],
 )
@@ -262,6 +291,7 @@ def test_insufficient_disk_reason_keeps_the_two_numbers_apart():
 
     assert line.fields["total_vram_gb"] == 1128.0
     assert line.fields["total_disk_gb"] == 500.0
+    assert line.fields["disk_unknown"] is False  # measured short: consumers may say "add disk"
     assert "500.0 GB of total disk but 1128.0 GB of GPU VRAM" in line.message
     assert "at least 1692.0 GB" in line.message
 
@@ -288,7 +318,7 @@ def test_to_log_line_renders_message_and_reason_code():
     "line, message_fragment, expected_keys",
     [
         (
-            MinerLogLine.mining_score_calculated(_job(mining_score=1.0), False),
+            MinerLogLine.mining_score_calculated(_job(mining_score=1.0)),
             "Mining score is calculated",
             ["mining_score", "gpu_portion", "driver_multiplier"],
         ),
@@ -317,7 +347,7 @@ def test_report_builder_message_and_keys(line, message_fragment, expected_keys):
 
 def test_report_line_renders_string_and_builds_internal_log():
     job = _job(mining_score=1.0)
-    line = MinerLogLine.mining_score_calculated(job, is_rented_after_cutoff=False)
+    line = MinerLogLine.mining_score_calculated(job)
 
     assert "Mining score is calculated" in line.to_log_line()
 
@@ -354,7 +384,7 @@ def test_record_incentive_log_keeps_zero_reason_as_text_and_data() -> None:
 def test_record_incentive_log_ignores_calculation_reports_for_the_data_path() -> None:
     # A calc report has reason=None: it belongs in the log text but is NOT a zero-incentive reason.
     job = _job(mining_score=1.0)
-    job.record_incentive_log(MinerLogLine.mining_score_calculated(job, is_rented_after_cutoff=False))
+    job.record_incentive_log(MinerLogLine.mining_score_calculated(job))
 
     assert job.incentive_logs                      # still logged as text
     assert job.zero_incentive_reasons == []        # but not surfaced as a structured reason

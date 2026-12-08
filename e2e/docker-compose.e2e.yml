@@ -52,14 +52,22 @@ services:
       context: ../neurons/executor
       additional_contexts:
         datura: ../datura
+        liumd: ../neurons/executor/liumd
     image: lium-e2e/executor
     network_mode: service:dind
+    # Match a provider executor: it can inspect the daemon host's saved plugin manifest
+    # through /proc/1/root. Here that host is dind, not the outer CI runner.
+    pid: service:dind
+    privileged: true
     depends_on:
       dind:
         condition: service_healthy
     env_file: executor/e2e.env
     environment:
       MINER_HOTKEY_SS58_ADDRESS: ${E2E_MINER_HOTKEY}
+      LIUM_POOL_HOTKEY: ${E2E_POOL_HOTKEY}
+      LIUMD_MINER_HOTKEY: ${E2E_MINER_HOTKEY}
+      LIUMD_PORTS_JSON: '{"port_range":"40000-40019","port_mappings":null,"ssh_port":2222}'
       INTERNAL_PORT: ${E2E_EXECUTOR_PORT}
       SSH_PORT: ${E2E_EXECUTOR_SSH_PORT}
       SSH_PUBLIC_PORT: ${E2E_EXECUTOR_SSH_PORT}
@@ -72,6 +80,8 @@ services:
       # the validator hotkey the executor trusts — production bakes it into the image (core/config.py); the :dev
       # images override it the same way, through core/config_override.py
       - ./executor/trust_anchor.py:/root/app/src/core/config_override.py:ro
+      # GPU-less host: the rental-start power read sees no GPUs (executor/nvidia-smi)
+      - ./executor/nvidia-smi:/usr/local/bin/nvidia-smi:ro
       # the host's docker socket, as on a provider's machine (exists once dind is healthy — see depends_on)
       - ./.dind-sock/docker.sock:/var/run/docker.sock
     healthcheck:
@@ -108,12 +118,14 @@ services:
     env_file: miner/e2e.env
     environment:
       BITTENSOR_HOTKEY_MNEMONIC: ${E2E_MINER_MNEMONIC}
-      DEFAULT_VALIDATOR_HOTKEY: ${E2E_VALIDATOR_HOTKEY}
       EXTERNAL_IP_ADDRESS: ${E2E_MINER_IP}
       INTERNAL_PORT: ${E2E_MINER_PORT}
       EXTERNAL_PORT: ${E2E_MINER_PORT}
     volumes:
       - ./miner/healthcheck.py:/healthcheck.py:ro
+      # the validator the miner trusts — production takes it from the message the subnet owner signed; a non-prod
+      # build names its own through core/config_override.py, as the executor does
+      - ./miner/trust_anchor.py:/root/app/src/core/config_override.py:ro
     networks:
       e2e:
         ipv4_address: ${E2E_MINER_IP}
@@ -158,13 +170,14 @@ services:
       context: ../neurons/validators
       additional_contexts:
         datura: ../datura
+        executor_setup: ../neurons/executor
     image: lium-e2e/validator
     profiles: [tools]
     entrypoint: ["true"]
 
   # The validator image plus pytest. The suites import the validator's own services (MinerService, TaskService,
   # DockerService) and run them against the miner and the executor above — the same code path the validator
-  # process takes every cycle, minus the chain (the subtensor client is never constructed).
+  # process takes every cycle, minus the chain (the subtensor client is never connected).
   tester:
     build:
       context: ./tester
@@ -189,6 +202,7 @@ services:
       E2E_MINER_HOTKEY: ${E2E_MINER_HOTKEY}
       E2E_MINER_MNEMONIC: ${E2E_MINER_MNEMONIC}
       E2E_STRANGER_MNEMONIC: ${E2E_STRANGER_MNEMONIC}
+      E2E_POOL_HOTKEY: ${E2E_POOL_HOTKEY}
       E2E_EXECUTOR_IP: ${E2E_EXECUTOR_IP}
       E2E_EXECUTOR_PORT: ${E2E_EXECUTOR_PORT}
       E2E_EXECUTOR_SSH_PORT: ${E2E_EXECUTOR_SSH_PORT}

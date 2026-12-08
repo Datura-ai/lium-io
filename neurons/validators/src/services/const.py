@@ -1,4 +1,14 @@
+import re
+
+# The preflight image copies this file without the datura package: no datura import here.
 MIN_JOB_TAKEN_TIME = 20
+
+# the plugin aliases new rental volumes are created on: v3 with LOOPBACK_PLUGIN_V3_ENABLED, else v2
+# (loopback_plugin_setup.current_loopback_plugin_alias); the backend health check is told the one in use
+LOOPBACK_PLUGIN_ALIAS = "vloopback:v2"
+LOOPBACK_PLUGIN_V3_ALIAS = "vloopback:v3"
+# the old plugin (`vloopback:latest`): a new volume goes there only when the current plugin cannot be used
+LEGACY_LOOPBACK_PLUGIN_ALIAS = "vloopback"
 
 GPU_MODEL_RATES = {
     "NVIDIA B300 SXM6 AC": .05,
@@ -18,6 +28,8 @@ GPU_MODEL_RATES = {
     "NVIDIA GeForce RTX 5060 Ti": 0.0,
     "NVIDIA GeForce RTX 5060": 0.0,
     "NVIDIA GeForce RTX 5090": 0.025,
+    # DAH-3289: the China SKU; supported, but excluded from the unrented pool by default.
+    "NVIDIA GeForce RTX 5090 D": 0.0,
     # Supported operationally, but excluded from the unrented pool by default.
     "NVIDIA GeForce RTX 4080 SUPER": 0.0,
     "NVIDIA GeForce RTX 4080": 0.0,
@@ -29,6 +41,14 @@ GPU_MODEL_RATES = {
     "NVIDIA GeForce RTX 4060": 0.0,
     "NVIDIA GeForce RTX 4090": 0.05,
     "NVIDIA GeForce RTX 4090 D": 0.02,
+    # DAH-5508: memory-modded cards (gpu_spec_table.MODDED_VRAM_MODELS): no rental history yet, so no share, as the
+    # RTX 5090 D and the Quadro RTX 8000 the 48 GB card was paid as before.
+    "NVIDIA GeForce RTX 4090 48GB": 0.0,
+    "NVIDIA GeForce RTX 4080 32GB": 0.0,
+    "NVIDIA GeForce RTX 4080 SUPER 32GB": 0.0,
+    "NVIDIA GeForce RTX 4090 D 48GB": 0.0,
+    "NVIDIA GeForce RTX 3080 20GB": 0.0,
+    "NVIDIA GeForce RTX 2080 Ti 22GB": 0.0,
     # "NVIDIA RTX 4000 Ada Generation": 0.005,
     "NVIDIA RTX PRO 2000 Blackwell": 0.0,
     "NVIDIA RTX PRO 4000 Blackwell": 0.0,
@@ -45,12 +65,15 @@ GPU_MODEL_RATES = {
     # "NVIDIA RTX 2000 Ada Generation": 0.001,
     "NVIDIA A100 80GB PCIe": 0.01,
     "NVIDIA A100-SXM4-80GB": 0.05,
+    "NVIDIA A100-PCIE-40GB": 0.0,  # idle pay only, no mining share (DAH-5088)
+    "NVIDIA A100-SXM4-40GB": 0.0,
     "NVIDIA A800 80GB PCIe": 0.0,
     "NVIDIA CMP 170HX": 0.0,
     "NVIDIA A10 Tensor Core GPU": 0.0,
     "NVIDIA RTX A6000": 0.009,
     "NVIDIA RTX PRO 6000 Blackwell Server Edition": 0.025, # 2.5x 6000 ada
     "NVIDIA RTX PRO 6000 Blackwell Workstation Edition": 0.027, # 2.7x 6000 ada
+    "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition": 0.024, # 2.4x 6000 ada: proposed, Workstation 0.027 scaled to Max-Q 300 W throughput (~88%); DAH-3453, Mikhail to confirm
     "NVIDIA RTX PRO 6000D Blackwell Workstation Edition": 0.0,
     "NVIDIA RTX 6000D": 0.0,
     "NVIDIA RTX A5000": 0.002,
@@ -99,6 +122,10 @@ GPU_MODEL_RATES = {
 GPU_MODEL_RATES["NVIDIA B300 SXM6 PC"] = GPU_MODEL_RATES["NVIDIA B300 SXM6 AC"]
 # `NVIDIA GB300` is priced like B300 for now; revisit when GB300 market data exists.
 GPU_MODEL_RATES["NVIDIA GB300"] = GPU_MODEL_RATES["NVIDIA B300 SXM6 AC"]
+# DAH-5863: `NVIDIA GB10` (DGX Spark), no rental history yet, so no share, as the RTX 4090 48GB.
+GPU_MODEL_RATES["NVIDIA GB10"] = 0.0
+# DAH-6008: `NVIDIA GB200` is priced like B200 for now; revisit when GB200 market data exists.
+GPU_MODEL_RATES["NVIDIA GB200"] = GPU_MODEL_RATES["NVIDIA B200"]
 
 MAX_UPLOAD_SPEED = 1000
 MAX_DOWNLOAD_SPEED = 1000
@@ -108,8 +135,6 @@ UPLOAD_SPEED_WEIGHT = 0.05
 DOWNLOAD_SPEED_WEIGHT = 0.05
 
 MAX_GPU_COUNT = 14
-
-UNRENTED_MULTIPLIER = 1
 
 GPU_UTILIZATION_LIMIT = 5  # percent
 GPU_MEMORY_UTILIZATION_LIMIT = 5  # percent
@@ -129,8 +154,19 @@ GPU_WEDGE_MEMORY_MAX = 1  # percent (periodic check, NVML memory-utilization)
 GPU_WEDGE_SWEEP_MEMORY_MAX_MIB = 16  # teardown sweep, nvidia-smi memory.used
 GPU_WEDGE_SWEEP_SETTLE_SECONDS = 5  # let GPU state settle after a container is removed
 
+# DAH-3698: the listing, rent and idle-pay port floor (PortCountCheck, the split-remainder idle pay). Kept at 3
+# until the platform's one-port-per-split rent path (lium-platform DAH-3698) is live, then dropped to 1.
 MIN_PORT_COUNT = 3
+# DAH-3698: a pod needs only its SSH port (plus one for Jupyter); generate_portMappings creates it from that many.
+MIN_POD_PORT_COUNT = 1
+# DAH-6376: a new pod's ports stay out of port checks this long, until the backend's rental list shows them
+POD_PORTS_PENDING_TTL_SECONDS = 900
+# DAH-4961: the disk floor the renter listing used to apply itself; an idle node past it now fails
+# validation instead of being hidden. The free-space floor is settings.MIN_FREE_DISK_GB (per environment).
+MAX_DISK_UTILIZATION_PERCENT = 90
 BATCH_PORT_VERIFICATION_SIZE = 300
+# DAH-3698: window in which only the first failed port verification is forgiven
+PORT_VERIFY_FIRST_MISS_TTL_SECONDS = 3600
 # Declared ports are tallied per bucket of this width (by external port), so a wide range
 # forwarded only in part shows which part answered; at most 14 tallies over 1-65535
 # per event.
@@ -138,7 +174,6 @@ PORT_RANGE_BUCKET_WIDTH = 5000
 BATCH_PORT_TIMEOUT = 40
 BATCH_PORT_CONCURRENCY = 200
 BATCH_HEALTH_CHECK_TIMEOUT = 10  # seconds to wait for batch verifier to become healthy
-VERIFY_JOB_REQUIRED_COUNT = 6 * 24 * 1
 
 # Emission split between the rented "mining" pool and the unrented + burn pool is
 # sourced from shared config at runtime via core.config.get_total_burn_emission()
@@ -148,10 +183,12 @@ VERIFY_JOB_REQUIRED_COUNT = 6 * 24 * 1
 # Rental Price Incentive Constants
 TEMPO = 360  # blocks per epoch (from subtensor)
 SECONDS_PER_BLOCK = 12  # seconds per block
-FIXED_RATIO = 0.41  # fixed constant for rental emission calculation
+FIXED_RATIO = 0.50  # miners' share of subnet emission; converts USD pay to emission share
 
-IS_NOT_DEPOSITED_SCORE_MULTIPLIER = 0.5
 DOCKER_DIND_IMAGE = "daturaai/dind:0.0.3"
+# DAH-5863: 0.0.3 is amd64 only. 0.0.4 holds the same amd64 image plus an arm64 one; only an aarch64 host takes it,
+# so x86 nodes keep the image they have cached and pull nothing new from Docker Hub
+DOCKER_DIND_IMAGE_AARCH64 = "daturaai/dind:0.0.4"
 
 LIB_NVIDIA_ML_DIGESTS = {
     "535.54.03": "49e63c42aa95bba6b9aa562ee57e496c:15a37892671187547b6dd21a07e8149315e529211dc30ca6ee8d8d089a338d53",
@@ -232,6 +269,53 @@ LIB_NVIDIA_ML_DIGESTS = {
     "610.43.02": "5ad6c02411f730682597558ae8f3a9f8:2dc828b3f5027f98e05c7607c1d8129d11bd28de4c2091c5cd7e32dbc21ec172",
 }
 
+# DAH-5053: libnvidia-ml.so.<driver> from NVIDIA's official NVIDIA-Linux-aarch64-<driver>.run installers
+# (download.nvidia.com XFree86/Linux-aarch64 or tesla), for GB300 (Grace) hosts. Same md5:sha256 form.
+LIB_NVIDIA_ML_DIGESTS_AARCH64 = {
+    "570.86.15": "5220e9f1b8127ed72f2f5d24198bc930:3814e2f857a0c35d73eedefff07db83eb6165f5853fa894327885c1eb5b9d30b",
+    "570.124.06": "94b788b11a3d30e0f791bfd1a98afeda:9eed4f7e81f92bae4d819f9dec49644d739bd51583788f438e6a4226e19ebc6f",
+    "570.86.16": "5997bf64b2f8a967a6d3631e42dc2b80:0cc5f3095830979795e485956b1fc75cfb699b69ca8fa5df4c79ae469f9bbe57",
+    "570.133.20": "50f40649dbc2405ab0809cd9a64d11e3:2226c49fe254cde082ce04e3333718ff45a6a2b2bd478af8d591703b2c214324",
+    "570.144": "1b2a4966a2e325286c85680557cd655e:ffda137c2be9f2c8b315db15105f4e1d65965520ebd9848eb4556f6b2a259f6b",
+    "570.148.08": "5b64e124566395aafe0396d05059304a:5bef45a5ae530c6179e5c0f8789b950a99467f76c48293f38691d657acdfec86",
+    "570.153.02": "2cf92d3ad31f577a39440464d9ffd72c:9ffdafedebc4adeb55fb0a370c7b37d1f29c8ff90ef5cc7a008bd02716df0268",
+    "570.133.07": "926a4764e6607073b45bac57fe6b6da5:4d567eb51cf7063734d1da4c50f0da59b920ab43c01f2a5fd54133312d8e4ee5",
+    "570.158.01": "a207f60980f4c92f28610d7a27ed74cc:83d336dfa9a14a5614a37cdac14fabde43bfde5ba5df51ed2c83b9a13837b697",
+    "570.172.08": "6b4a065b46489079ecd89d11561a1566:2920170dadcd7f0663f4b34859a28ffca11c2486d657c742e9ace10660c4968d",
+    "570.169": "012eae16587c322e3a0d06d616d69ae5:8745cde6d257caf5c59eee70403e31220bc8563d5761d94a331c14433c001903",
+    "570.195.03": "d9c2c621c60d26a964b38c6586484c98:431b9ff3c381b912d955c892367be9b5fece609116aa734386d9555862028dac",
+    "570.211.01": "1742f24aefe801cb80254f23c8ff928c:f628c980ffd3773fe10d9eb1b219a37fb68b1a4674f7c2b7253aee19a1a9ac8f",
+    "575.57.08": "0b3de57a1526987e8628b28945f7a992:438c1bf9cc9f4a868430850fe933f0e399a592c77b732c6e72b3f93bfb56c359",
+    "575.64.03": "cff26db350731265dba7daf876f2e5e2:302eaeb4a79a652169a702f26b322e89f77bee2d1d759e54712152a0a4f21342",
+    "575.64.05": "e2747fce455542688880d4ec73ac1eeb:e75b2269b0b9f4c5494bd9e15a1f12924f89e38b0a49710c6567b41131d8e78f",
+    "580.65.06": "dc63de4db2100356aeadd79ae0129973:99e986f8c35fd6ee7749e04a5076a528c6837788754024800ee7624cd23d1f52",
+    "580.76.05": "98a24657db89fb2d6fa8d4fd2c8ef32e:fdad05e66a77473b44f988e156bbac9faf8302651a1431cb778197af4dfba9d9",
+    "580.82.07": "ee80562c63a6e93bb0253faa559e8246:cca0a11266f67604d6a0dc6ff4c81272f00b4d5e03309914a105606e20d7a274",
+    "580.82.09": "530e5fc1ba456a86daf215de1491407d:0702988d602dce302740786bae46971b8f4f751c5f8b71b8abb812530ccff10b",
+    "580.95.05": "2a216a28f68e552b436a334b4bb26c91:c99a74c7399c6ff8fd0b446d6d08dded76bc858d413f6beedd01212a4b4b2f6c",
+    "580.105.08": "a555972b903db99f9407049f221cd92c:00348d55d4e9e9eeade7bbd90e81dd481411098ecd10600ddac516fcf0a515f4",
+    "580.126.09": "1bea0388649382871b941312debc04de:dbb1d1dea794dd65848e88cd2126a460f2db35f3699a4af4e0686a00a467e2b7",
+    "580.119.02": "bf7fb47b0289abda296916939a9ff4da:2cb74a96115277d35185bddbbfc73480ee9084451a338fbbdc66c1a3c40df017",
+    "580.126.16": "6ffb3dbc1ccf8d3679c6ef1db7c5e48e:ede52f24d1b6bbc86a60c71e7a8428f36ab151ab30c445b098a053c9e4e0493c",
+    "580.126.18": "e4d049a5c80eda82fc39b40b40b86121:1b05bff93c3e67498d50aef3881268126cb3a58b2347f8ebcc7b466b23548b98",
+    "580.126.20": "b7d8e0f239186e1ca0a64496fd6634e5:253e06797b5f6c7896c02824f9b83f583c5bd4ff8a5ce2ab65ead929c6421b62",
+    "580.142": "f2e59d280c8949eede1159ae0adf159d:3fbcb276de20d1f6be8e23f44b5653d84984a3c67e2bd9c94ceec0bd92ae7aaa",
+    "580.159.03": "743e7ffae5e9cb9ce0c36d200be74cbd:66763ad0d2cf14c12eca195de0f8c1065390d0b0bbf66fb495f65762893cbbd3",
+    "580.159.04": "52b269721461d74fad2db612d2f112a6:23084a05aa12268e6e7967056e6926695f6cab8da783d5295cac4606fbf3dc69",
+    "580.167.08": "5082274a58f33b456adc2bc2ce733515:80f12980323491f9ce25ca0833f73dcc5b58c06f0fde9a0edca2ebb583d74f8a",
+    "580.173.02": "30a5e3d7adcee4c927f81d6832b2b2e7:8a1a9abc2c37e9080aa133216692a1616eb059e3ae5531156e4c357167cb19cd",
+    "590.44.01": "eb0b6919501c6894f02a2a0b753fddf2:8465fbce660ba69f7851ff8630c199216c2503025d3c756c66bacf3cc512d9c7",
+    "590.48.01": "20509d316b378be12590c61719eea001:d6f90985f9886521a942cff690aa04d64addf384026b66146ef0651bec90dcec",
+    "595.45.04": "a32c0e088ae28512e54e13a5b6fd7158:3380938dbbcce38067b626fceba38ae541c9cfba037292f7d3458975ed504edb",
+    "595.112.07": "ba3ff459eaf78bc954fb490290198a62:b61671a481f5ee917964699a735ca1a1138280d49c6f4be0aa55124287f7ca7a",  # DAH-5863: NVIDIA-Linux-aarch64-595.112.07.run
+    "595.58.03": "f4e9e83a1dbd00df8baa29befd9b73a8:36fd2889bf8ae3bb402f4415a1c2f6d2921e9c7a135ad2f74e9f2aeeeea6d9a5",
+    "595.71.05": "2f4c1964369bbf03f44a2b1c3476503b:81a588bfd00dd1f1057e223ba31058986a2d6883b0ee17af3cfdfe143c5e817e",
+    "595.84": "8d90210dd076ed602f6138012db1bdb2:e8b24d320ffe8a81f6b3d3d28df65f1bc4784d63846018d6d4eefdd37b5b7add",
+    "595.91.07": "d9203a180539470dfa0ecbc1e5a542e3:010a3e72716ede40e7d9d5d4c1aac6281fb472a8e1dffa4d4e31b6597c7366b2",
+    "610.43.02": "70554053baa7aabad0ed9d1d6cf12ba5:93069270ffa587009eb1535d9b8ae31fa396c22da604f60e0215f310911c4454",
+    "610.57.04": "450a46b8cfd9356560373225f8c317b7:d066e6ccd4c4e4a7716f89bdd105ad040e7ad65f1092bd3f57407b07ca632f58",
+}
+
 # VerifyX Validation Constants
 MEMORY_ALLOCATION_PERCENTAGE = 75
 MEMORY_MIN_TEST_GB = 8
@@ -244,11 +328,29 @@ NETWORK_MIN_DOWNLOAD_SPEED_MBPS = 50.0
 PREFERRED_POD_PORTS = [20000, 20001, 20002, 20003, 20004, 20005, 20006, 20007, 20008, 20009]
 
 POD_CONTAINER_PREFIX = "pod_"
+# DAH-4564: the --cpus a rental container was created with; `docker update` cannot change a label.
+RENTAL_CPU_COUNT_LABEL = "io.lium.cpu_count"
 FILLER_CONTAINER_PREFIX = "filler_"
 # DAH-2740: the name a pod's current container is parked under while an edit builds its replacement.
 # Still a pod_* name, so both sweepers protect it while the pod is rented (they add this suffix to
 # every protected pod name) and reap it once the pod is gone.
 EDIT_PARKED_SUFFIX = "__prev"
+# The name a recovery parks a pod under when it stopped the pod but could not write its STOPPED_BY_RECOVERY mark:
+# the name itself says the validator stopped it. Protected and reaped like EDIT_PARKED_SUFFIX.
+RECOVERY_STOPPED_SUFFIX = "__stopped"
+PARKED_SUFFIXES = (EDIT_PARKED_SUFFIX, RECOVERY_STOPPED_SUFFIX)
+# A parked container with renter files in its own layer under the encrypted volume's plaintext path (written
+# while dockerd ran it without the gocryptfs mount; a later remount only hides them) is kept under this prefix
+# after a successful edit, instead of removed: no sweep removes a name outside pod_/filler_.
+KEPT_UNMOUNTED_PREFIX = "kept_unmounted_"
+
+
+def unparked_name(name: str) -> str:
+    """The pod's own name of a parked container (either suffix); any other name as it is."""
+    for suffix in PARKED_SUFFIXES:
+        if name.endswith(suffix):
+            return name.removesuffix(suffix)
+    return name
 # DAH-2475: prefix of the persistent DPHN model/runtime cache volumes. The backend builds the full
 # name with the model + runtime version baked in; the validator only needs the prefix, to recognise
 # which volumes belong to the cache when sweeping or reclaiming them.
@@ -256,7 +358,20 @@ DPHN_CACHE_VOLUME_PREFIX = "dphn_cache_"
 # DAH-2805: only the download-temporary sweep looks at the ENGY cache — reclaiming a whole ENGY
 # volume is a separate decision nobody has made, so the DPHN-only paths keep using their own prefix.
 ENGY_CACHE_VOLUME_PREFIX = "engy_cache_"
-FILLER_CACHE_VOLUME_PREFIXES = (DPHN_CACHE_VOLUME_PREFIX, ENGY_CACHE_VOLUME_PREFIX)
+# DAH-6406: a provider's Custom Docker job keeps one cache volume across launches (job_cache_<N>gb_<job>).
+# It follows the Engy cache's rules, without the Engy exception to the free-disk share.
+JOB_CACHE_VOLUME_PREFIX = "job_cache_"
+FILLER_CACHE_VOLUME_PREFIXES = (DPHN_CACHE_VOLUME_PREFIX, ENGY_CACHE_VOLUME_PREFIX, JOB_CACHE_VOLUME_PREFIX)
+# the backend names a job cache exactly job_cache_<N>gb_<12 hex>: a provider's own job_cache_backup is never ours
+JOB_CACHE_VOLUME_NAME = re.compile(rf"{JOB_CACHE_VOLUME_PREFIX}\d+gb_[0-9a-f]{{12}}")
+
+
+def is_cache_volume(name: str, prefixes: tuple[str, ...]) -> bool:
+    """Whether `name` is one of our cache volumes in these families; the job family matches whole names only."""
+    return any(
+        JOB_CACHE_VOLUME_NAME.fullmatch(name) if prefix == JOB_CACHE_VOLUME_PREFIX else name.startswith(prefix)
+        for prefix in prefixes
+    )
 # DAH-2475: what one node's DPHN cache costs on disk, and how much room the node must keep free after
 # downloading it. The floor mirrors the backend's EXECUTORS_FILTER_MIN_GB — below it the node drops out
 # of the rental listing, where neither renters nor fillers can reach it — and the margin is headroom
@@ -265,15 +380,35 @@ FILLER_CACHE_VOLUME_PREFIXES = (DPHN_CACHE_VOLUME_PREFIX, ENGY_CACHE_VOLUME_PREF
 DPHN_CACHE_SIZE_GB = 40
 DPHN_CACHE_LISTING_FLOOR_GB = 100
 DPHN_CACHE_FREE_MARGIN_GB = 50
+# DAH-5014: an Engy checkpoint (up to ~1.6 TB) is downloaded into a persistent cache only when it is at
+# most this share of the node's real free disk. The backend puts its size in the name
+# (engy_cache_hf_<N>gb_...): the wire CacheVolume has no size field.
+FILLER_CACHE_MAX_FREE_DISK_SHARE = 0.3
+# DAH-5192: a FILLER's run volume (/root, preallocated) when its Engy checkpoint is in the mounted cache
+# (/root/models): the weights are not in it, so it needs room only for kernels, logs and scratch. The
+# backend's size (1900 GB for kimi-k3) still applies when the cache is refused. Tune here.
+FILLER_RUN_VOLUME_GB_BESIDE_ENGY_CACHE = 100
+# DAH-5192: an Engy checkpoint over FILLER_CACHE_MAX_FREE_DISK_SHARE of free disk is cached only when the node
+# still has this much free beside it. The backend gives kimi-k3 only to a node with 1900 + 100 GB free
+# (strategies.py required_free_disk_gb), and the cache stays used: with less beside it, the node never fits
+# the model again and the cache is dead disk. Below it the run re-downloads into its own volume.
+ENGY_CACHE_MIN_FREE_BESIDE_GB = 2000
+# DAH-5192: an Engy cache volume holding less than this share of its checkpoint (size in its name) is a
+# partial download, e.g. one a rental interrupted. It is kept and remounted, so the next run resumes it file
+# by file, but what is still missing is charged like a download.
+ENGY_CACHE_COMPLETE_SHARE = 0.98
 FILLER_CONTAINER_GRACE_MINUTES = 15
+# DAH-7071: a filler_ container created this long before the cycle's rented list was read, and absent
+# from it, is no live run: the backend writes the run row before it creates the container.
+FILLER_LIST_READ_MARGIN_MINUTES = 2
 # DAH-2757: how long after a rental closes a BROKEN pod's container still counts as ours. The
 # container lives until the sweep above collects it, so the bound follows that grace with one cycle
 # of margin. It must stay SHORT: the pod row itself survives 24 h, and an exemption that long would
 # let a provider reuse the name of their own broken pod for a foreign workload.
 BROKEN_POD_CONTAINER_GRACE_MINUTES = 2 * FILLER_CONTAINER_GRACE_MINUTES
 # How long after a rental closes its pod container still counts as the unrent flow's teardown rather
-# than an orphan: with RENTAL_TEARDOWN_DEFERRAL_ENABLED on, the GPU usage check defers instead of
-# scoring 0 until this long after the close, which covers one run and occasionally two. A run is
+# than an orphan: the GPU usage check counts it as the renter's load, not ORPHANED_RENTAL_CONTAINER,
+# until this long after the close, which covers one run and occasionally two. A run is
 # shorter than this, so a rental that ends while the run is inside it always lands here. It must stay
 # short for the same reason as the grace above: the pod's name must not shield a workload for long.
 RENTAL_TEARDOWN_GRACE_MINUTES = 15
@@ -303,6 +438,19 @@ DEFAULT_JOB_OWNER_LIUM = "lium"
 #   container_*    — validator DinD/port-check probes (hotkey-scoped)
 #   health_check_* — backend executor_health_check probes (hotkey-agnostic, epoch-suffixed)
 RENTAL_CONTAINER_PREFIXES = ("pod_", "filler_", "container_", "health_check_")
+# DAH-5117: set at create on every container Lium creates (pods, fillers, the validator's DinD probe);
+# the value is the pod id (a filler's run id, a probe's own name). The stale cleanup reaps only a
+# labelled container whose pod is no longer live, so a provider's container is never touched.
+LIUM_POD_ID_LABEL = "io.lium.pod_id"
+# DAH-6531: the backend's create command id that made a pod container (ContainerCreateRequest.command_id; every
+# placement gets a new one). The delete for the node a moved pod left removes only what that create made.
+LIUM_CREATE_COMMAND_LABEL = "io.lium.create_command_id"
+# Backend ownership lookups (one sequential request each) the stale cleanup makes per node per cycle;
+# the rest of a host's pod_/filler_ candidates wait for a later cycle, so a host cannot flood the backend.
+LIUM_WORKLOAD_LOOKUPS_PER_CYCLE = 10
+# The backend's own probe, created over SSH and so never labelled: health_check_{uuid4().hex}, or
+# the int(time.time()) suffix it used before (lium-platform orchestrator/executor_health_check.py).
+LIUM_HEALTH_CHECK_CONTAINER_NAME = re.compile(r"^health_check_(?:[0-9a-f]{32}|[0-9]{10})$")
 
 # DAH-2667's RoCE link probe. Here rather than in roce_link_probe.py so a check can name it
 # without importing the probe service: that module reaches services.task.models, which pulls
@@ -313,6 +461,10 @@ PROBE_CONTAINER_NAME = "lium_roce_probe"
 # volumes. Named — and named with a Lium prefix — so the provider-side load gate excuses the seconds
 # of CPU it holds instead of counting our own housekeeping against the miner.
 CACHE_SWEEP_CONTAINER_NAME = "lium_cache_sweep"
+
+# DAH-6004: the scrape's short-lived egress check container (miner_jobs/machine_scrape.py
+# EGRESS_PROBE_NAME_PREFIX), suffixed per run.
+EGRESS_PROBE_CONTAINER_PREFIX = "lium_egress_probe_"
 
 # Short-lived containers LIUM starts on an executor that carry no backend-issued id to confirm
 # them by: validator DinD/port probes, backend health probes, the RoCE link probe. The
@@ -332,6 +484,7 @@ LIUM_INFRA_CONTAINER_PREFIXES = (
     "s3fs-backup",
     PROBE_CONTAINER_NAME,
     CACHE_SWEEP_CONTAINER_NAME,
+    EGRESS_PROBE_CONTAINER_PREFIX,
 )
 
 # For simplicity, store whitelist in code. Can be updated to use DB if needed. 
@@ -369,8 +522,20 @@ TDX_WHITELIST = {
             # DAH-2834, three settings added to init_script.sh; executor-v1.128 to v1.130 and main).
             # Missing here from 2026-09-14 to this entry, so every CVM created from those releases
             # would score zero with the whitelist on. Version 5; DAH-2780's pre_launch_script.sh
-            # rewrite (lium-io#1266) takes 6.
+            # rewrite (lium-io#1266) takes the next free version.
             "87d3430000bb7046a19eeaa6efe074fd8b5f7856bbfe2906addab238174c542d": 5,
+            # DAH-4631 — the same runner digest with EXECUTOR_SSH_SOURCE_PIN added to init_script.sh
+            # (lium-io#1677). Version 6.
+            "ae7ff74c04eb0626f7cd16822693298f2202650eba9e59b9daebe77a4e018c52": 6,
+            # DAH-5243 — runner sha256:f8421a1d… (executor-v1.156, 2026-10-26)
+            # includes /miner-identity for portal registration. Measured files unchanged.
+            "0cc30085543511090db2952809f104dd30ec7d8630abb9fc4cde8590068ec104": 7,
+            # DAH-6549 — the same runner digest with pre_launch_script.sh keeping the guest's own rsync (the
+            # sysbox installer's static rsync crashed in __libc_early_init). Version 8.
+            "24ddd0868ee11bb38981420c157f00013651491002333c7f90d0ffc30d56377e": 8,
+            # The same runner digest with pre_launch_script.sh stopping the boot when the sysbox install or its
+            # sysbox-runc + --gpus test run fails, the installer pulled only when not cached. Version 9.
+            "fa664c7e89ef0dbbf313673b9bb18c642bf404ec0bf6c97d7210d24575f53ebc": 9,
             # Version 3 (ab4d1433…, July runner sha256:f85b948b…) is gone and its number burned:
             # that runner bakes the STAGING validator hotkey via config_override.py and answers every
             # prod validator with 401. Removed, not demoted: TDX_MINIMUM_COMPOSE_VERSION defaults to 0.
