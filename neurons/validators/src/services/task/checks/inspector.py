@@ -11,7 +11,13 @@ from services.inspector_validation_service import InspectorValidationResponse
 
 from core.config import settings
 
-from ..inspector_verdict import InspectorVerdict, build_verdict, host_write_findings
+from ..inspector_verdict import (
+    InspectorVerdict,
+    build_verdict,
+    host_write_findings,
+    lium_pod_uuid,
+    unmatched_pod_names,
+)
 from ..messages import InspectorMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
@@ -28,6 +34,8 @@ BLIND_OUTCOMES = frozenset(
 )
 BLIND_STREAK_KEY_PREFIX = "inspector:blind_streak"
 BLIND_STREAK_TTL_SECONDS = 24 * 60 * 60
+# backend questions per round about pod-named containers that are not rented pods
+_MAX_POD_LOOKUPS = 20
 
 
 class InspectorRentedCheck:
@@ -126,6 +134,9 @@ class InspectorRentedCheck:
             findings,
             rented_pod_ids=[p.pod_id for p in rented_pods],
             sensor_attested=sensor_attested,
+            off_platform_names=await _never_lium_pods(
+                ctx, unmatched_pod_names(findings, [p.pod_id for p in rented_pods])
+            ),
         )
         if verdict.provider_origin:
             # a finding seen while the canary failed or the collector was down or just started
@@ -293,6 +304,22 @@ class InspectorRentedCheck:
                 "state": replace(ctx.state, inspector_event=inspector_event),
             },
         )
+
+
+async def _never_lium_pods(ctx: Context, names: set[str]) -> set[str]:
+    """The pod-named containers that were never a Lium pod: the name holds no pod id, or the backend has no
+    pod and no rental under it. A pod the backend knows, anywhere, and no answer keep the finding a
+    provider finding; past the first few names nothing more is asked, so a flood of names stays one too."""
+    never: set[str] = set()
+    for name in sorted(names)[:_MAX_POD_LOOKUPS]:
+        pod_id = lium_pod_uuid(name)
+        if pod_id is None:
+            never.add(name)
+            continue
+        answer = await ctx.services.backend.get_pod_rental_active(pod_id)
+        if answer is not None and (answer.status, answer.executor_id, answer.rental_closed_at) == (None, None, None):
+            never.add(name)
+    return never
 
 
 async def _record_blind_streak(ctx: Context, outcome: str) -> None:

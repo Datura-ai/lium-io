@@ -35,6 +35,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shlex
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -109,6 +110,10 @@ class VerdictPayload(BaseModel):
     # provider findings that named no container and no rental volume: each one marks every rented
     # pod on the host
     unnamed_findings: int
+    # pod- or volume-named containers that were never a Lium pod (another platform on the host):
+    # recorded, never provider findings
+    off_platform_containers: list[str] = []
+    off_platform_findings: int = 0
     # platform findings by kind, for the daily digest
     platform_kind_counts: dict[str, int]
 
@@ -129,6 +134,8 @@ class InspectorVerdict:
     unmatched_containers_count: int = 0
     # provider findings that named no container and no rental volume (every rented pod is marked)
     unnamed_findings: int = 0
+    off_platform_containers: list[str] = field(default_factory=list)
+    off_platform_findings: int = 0
 
     @property
     def provider_origin(self) -> bool:
@@ -147,6 +154,8 @@ class InspectorVerdict:
             unmatched_containers=self.unmatched_containers,
             unmatched_containers_count=self.unmatched_containers_count,
             unnamed_findings=self.unnamed_findings,
+            off_platform_containers=self.off_platform_containers,
+            off_platform_findings=self.off_platform_findings,
             platform_kind_counts=_kind_counts(self.platform_findings),
         )
 
@@ -298,17 +307,47 @@ def _kind_counts(findings: list[dict[str, Any]]) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
+def lium_pod_uuid(name: str) -> str | None:
+    """The pod id inside a `pod_`/`volume_` name when it is a canonical UUID, the only form a Lium pod has."""
+    pod_id = pod_id_of(name)
+    try:
+        return pod_id if pod_id is not None and str(uuid.UUID(pod_id)) == pod_id else None
+    except ValueError:
+        return None
+
+
+def unmatched_pod_names(findings: list[dict[str, Any]], rented_pod_ids: list[str]) -> set[str]:
+    """The `pod_`/`volume_` names provider findings touch that are not a rented pod of this host."""
+    rented = set(rented_pod_ids)
+    names: set[str] = set()
+    for finding in findings:
+        name = None if is_platform_origin(finding) else _named_resource(finding)
+        pod_id = pod_id_of(name) if name else None
+        if pod_id is not None and pod_id not in rented:
+            names.add(name)
+    return names
+
+
 def build_verdict(
     report: dict[str, Any],
     findings: list[dict[str, Any]],
     *,
     rented_pod_ids: list[str],
     sensor_attested: bool,
+    off_platform_names: set[str] = frozenset(),
 ) -> InspectorVerdict:
+    """`off_platform_names`: pod-named containers the caller showed were never a Lium pod; a finding on
+    one is recorded apart and is not a provider finding."""
     provider: list[dict[str, Any]] = []
     platform: list[dict[str, Any]] = []
+    off_platform: list[dict[str, Any]] = []
     for finding in findings:
-        (platform if is_platform_origin(finding) else provider).append(finding)
+        if is_platform_origin(finding):
+            platform.append(finding)
+        elif _named_resource(finding) in off_platform_names:
+            off_platform.append(finding)
+        else:
+            provider.append(finding)
 
     rented = set(rented_pod_ids)
     affected: set[str] = set()
@@ -340,6 +379,8 @@ def build_verdict(
         unmatched_containers=[name[:_UNMATCHED_NAME_CHARS] for name in names[:_UNMATCHED_MAX]],
         unmatched_containers_count=len(names),
         unnamed_findings=unnamed,
+        off_platform_containers=sorted({_named_resource(f) for f in off_platform})[:_UNMATCHED_MAX],
+        off_platform_findings=len(off_platform),
     )
 
 
