@@ -13780,6 +13780,51 @@ async def test_generate_portMappings_keeps_held_ports_when_no_other_port_is_free
     assert {mapping[2] for mapping in result} == {20000}
 
 
+def _free_ports(count: int) -> list[PayloadPortMapping]:
+    return [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(30000, 30000 + count)]
+
+
+@pytest.mark.asyncio
+async def test_generate_portMappings_keeps_ssh_and_jupyter_when_internal_ports_exceed_the_ceiling(
+    docker_service, test_executor_id, test_miner_hotkey
+):
+    internal_ports = list(range(40000, 40300))
+
+    result, jupyter_map = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), internal_ports, enable_jupyter=True,
+        available_ports_raw=_free_ports(400), pod_mapping_raw=[],
+    )
+
+    assert len(result) == 256
+    assert [mapping[0] for mapping in result[:2]] == [22, 8888]
+    assert jupyter_map is not None
+
+
+@pytest.mark.asyncio
+async def test_generate_portMappings_bounds_a_large_initial_port_count(docker_service, test_executor_id, test_miner_hotkey):
+    result, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), None, 10**6, available_ports_raw=_free_ports(400), pod_mapping_raw=[]
+    )
+
+    assert len(result) == 256
+    assert result[0][0] == 22
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_port_count", [0, -3])
+async def test_generate_portMappings_treats_an_initial_port_count_below_one_as_unset(
+    docker_service, test_executor_id, test_miner_hotkey, initial_port_count, monkeypatch
+):
+    monkeypatch.setattr("services.docker_service.PREFERRED_POD_PORTS", [30000, 30001, 30002, 30003])
+
+    result, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), None, initial_port_count,
+        available_ports_raw=_free_ports(10), pod_mapping_raw=[],
+    )
+
+    assert {mapping[0] for mapping in result} == {22, 30000, 30001, 30002, 30003}
+
+
 @pytest.mark.real_egress_guard
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["create", "start"])

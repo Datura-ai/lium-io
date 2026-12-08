@@ -116,6 +116,7 @@ from services.const import (
     DPHN_CACHE_VOLUME_PREFIX,
     FILLER_CONTAINER_PREFIX,
     GPU_WEDGE_SWEEP_SETTLE_SECONDS,
+    MAX_POD_PORT_MAPPINGS,
     MIN_POD_PORT_COUNT,
     POD_CONTAINER_PREFIX,
     POD_PORTS_PENDING_TTL_SECONDS,
@@ -6028,6 +6029,9 @@ class DockerService:
                 jupyter_port_map: tuple[int, int] | None = None
 
                 user_defined = bool(internal_ports)
+                if initial_port_count is not None:
+                    # below 1 is unset: a negative count would slice PREFERRED_POD_PORTS from its end
+                    initial_port_count = min(initial_port_count, MAX_POD_PORT_MAPPINGS) if initial_port_count >= 1 else None
                 # a copy: the edits below must not reach the caller's list or the shared PREFERRED_POD_PORTS
                 docker_internal_ports = list(internal_ports or self._get_preferred_ports(initial_port_count))
                 if ssh_port in docker_internal_ports:
@@ -6038,6 +6042,14 @@ class DockerService:
                     if jupyter_port in docker_internal_ports:
                         docker_internal_ports.remove(jupyter_port)
                     docker_internal_ports.insert(1, jupyter_port)
+
+                # SSH and Jupyter lead the list, so the cut keeps them
+                if len(docker_internal_ports) > MAX_POD_PORT_MAPPINGS:
+                    logger.warning(
+                        f"Pod {pod_id} asked for {len(docker_internal_ports)} port mappings, "
+                        f"keeping the first {MAX_POD_PORT_MAPPINGS}, executor={executor_id}"
+                    )
+                    docker_internal_ports = docker_internal_ports[:MAX_POD_PORT_MAPPINGS]
 
                 # Pre-strip every external_port that will be reused so the random.choice
                 # / min branch below cannot pick a port still owned by pod_mapping.
