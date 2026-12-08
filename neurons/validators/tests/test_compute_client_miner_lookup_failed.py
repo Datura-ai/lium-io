@@ -1,7 +1,9 @@
 """A backend request whose miner cannot be looked up is answered with its own failure reply, never dropped."""
 
+import asyncio
 import functools
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -30,6 +32,10 @@ from payload_models.payloads import (
     ResetPodGpuRequest,
     RestoreContainerRequest,
 )
+from clients.compute_client import ComputeClient
+from clients.subtensor_client import OptedInMinerSnapshot, SubtensorClient
+from clients.validator_portal_api import OptedInMiner, ValidatorPortalAPI
+from core.config import settings
 from services.miner_service import MinerService
 
 from tests.test_compute_client_command_dedup import client  # noqa: F401  (pytest fixture)
@@ -92,6 +98,81 @@ async def test_reset_failure_is_the_commands_cached_answer(lookup_fails):
     assert [type(reply) for reply in replies] == [PodGpuResetResult, PodGpuResetResult]
     assert all(reply.request_id == "req" and reply.ok is False for reply in replies)
     assert lookup_fails.get_miner_axon_info.await_count == 1
+
+
+def _cold_subtensor() -> SubtensorClient:
+    subtensor = SubtensorClient.__new__(SubtensorClient)
+    subtensor.miners = []
+    subtensor.debug_miner = None
+    subtensor.default_extra = {}
+    subtensor._has_alerted_for_stale_portal_snapshot = False
+    subtensor._chain_reads_in_thread = True
+    subtensor._chain_read_lock = asyncio.Lock()
+    subtensor._miners_fetch_lock = asyncio.Lock()
+    return subtensor
+
+
+@pytest.fixture
+def stuck_chain(client, monkeypatch):  # noqa: F811
+    """The real lookup on a cold miner cache, whose chain read outlasts the answer the test waits for.
+    The read ends by itself: the loop's shutdown joins its thread."""
+    monkeypatch.setattr(settings, "MINER_LOOKUP_CHAIN_READ_TIMEOUT_SECONDS", 0.2)
+    subtensor = _cold_subtensor()
+    subtensor._resolve_opted_in_miners = AsyncMock(return_value=[])
+    subtensor.get_metagraph = functools.partial(time.sleep, 3)
+    client.subtensor_client = subtensor
+    client.get_miner_axon_info = functools.partial(ComputeClient.get_miner_axon_info, client)
+    client.miner_service._handle_container_error = functools.partial(MinerService._handle_container_error, None)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_a_stuck_cold_cache_lookup_still_answers_the_reset(stuck_chain):
+    await asyncio.wait_for(stuck_chain._drive_miner_job(REQUESTS[0][0].model_copy()), 1.5)
+
+    replies = list(stuck_chain.message_queue)
+    assert [type(reply) for reply in replies] == [PodGpuResetResult]
+    assert replies[0].ok is False and replies[0].request_id == "req"
+
+
+@pytest.mark.asyncio
+async def test_a_reset_waiting_behind_a_stuck_chain_read_still_answers(stuck_chain):
+    first = asyncio.create_task(stuck_chain._drive_miner_job(REQUESTS[0][0].model_copy()))
+    await asyncio.sleep(0.05)  # the first lookup now holds the chain read
+    second = REQUESTS[0][0].model_copy(update={"request_id": "req-2"})
+
+    await asyncio.wait_for(asyncio.gather(first, stuck_chain._drive_miner_job(second)), 1.5)
+
+    replies = list(stuck_chain.message_queue)
+    assert sorted(reply.request_id for reply in replies) == ["req", "req-2"]
+    assert all(isinstance(reply, PodGpuResetResult) and reply.ok is False for reply in replies)
+
+
+@pytest.mark.asyncio
+async def test_a_portal_slower_than_the_bound_still_falls_back_to_the_cached_snapshot(client, monkeypatch):  # noqa: F811
+    """A cold cache asks the portal first; when it runs into its own timeout, the cached snapshot still answers."""
+    monkeypatch.setattr(settings, "MINER_LOOKUP_CHAIN_READ_TIMEOUT_SECONDS", 0.2)
+    hotkey = SimpleNamespace(ss58_address="validator", sign=lambda _: b"sig")
+    monkeypatch.setattr(type(settings), "get_bittensor_wallet", lambda _: SimpleNamespace(get_hotkey=lambda: hotkey))
+
+    async def portal_runs_into_its_timeout(url, headers):
+        await asyncio.sleep(0.4)
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(ValidatorPortalAPI, "_request_opted_in_miners", staticmethod(portal_runs_into_its_timeout))
+    snapshot = OptedInMinerSnapshot(
+        cached_at=time.time(),
+        miners=[OptedInMiner(miner_hotkey="miner", central_miner_ip="203.0.113.7", central_miner_port=8091)],
+    )
+    subtensor = _cold_subtensor()
+    subtensor.redis_service = SimpleNamespace(get=AsyncMock(return_value=snapshot.model_dump_json()))
+    neuron = SimpleNamespace(hotkey="miner", uid=7, axon_info=SimpleNamespace(ip="198.51.100.1", port=1, is_serving=True))
+    subtensor.get_metagraph = lambda: SimpleNamespace(neurons=[neuron])
+    client.subtensor_client = subtensor
+
+    axon = await asyncio.wait_for(ComputeClient.get_miner_axon_info(client, "miner"), 1.5)
+
+    assert (axon.ip, axon.port) == ("203.0.113.7", 8091)
 
 
 @pytest.mark.asyncio

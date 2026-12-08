@@ -475,17 +475,19 @@ class SubtensorClient:
         return self.hotkey_to_evm_address.get(hotkey, None)
 
     async def _run_chain_read(
-        self, chain_read: Callable[..., ChainReadResult], *args: object
+        self, chain_read: Callable[..., ChainReadResult], *args: object, timeout: float | None = None
     ) -> ChainReadResult:
         # a blocking chain read: in the connector off the event loop, one at a time
         if not self._chain_reads_in_thread:
             return chain_read(*args)
-        await self._chain_read_lock.acquire()
-        # cancelling the caller does not stop the thread: the lock is released when the thread
-        # ends, so no second read shares the websocket with it
-        read_in_thread = asyncio.ensure_future(asyncio.to_thread(chain_read, *args))
-        read_in_thread.add_done_callback(lambda _: self._chain_read_lock.release())
-        return await asyncio.shield(read_in_thread)
+        # the timeout covers the wait behind an earlier read too, since that read can hang
+        async with asyncio.timeout(timeout):
+            await self._chain_read_lock.acquire()
+            # cancelling the caller does not stop the thread: the lock is released when the thread
+            # ends, so no second read shares the websocket with it
+            read_in_thread = asyncio.ensure_future(asyncio.to_thread(chain_read, *args))
+            read_in_thread.add_done_callback(lambda _: self._chain_read_lock.release())
+            return await asyncio.shield(read_in_thread)
 
     def _pause_chain_reads_in_thread(self) -> contextlib.AbstractAsyncContextManager:
         # the loop-side redial closes or replaces the websocket a chain read thread may be using
@@ -672,7 +674,7 @@ class SubtensorClient:
             if neuron.axon_info.is_serving or neuron.uid in burner_uids
         ]
 
-    async def fetch_miners(self) -> None:
+    async def fetch_miners(self, chain_read_timeout: float | None = None) -> None:
         if self.debug_miner:
             miners = [self.debug_miner]
         else:
@@ -694,7 +696,7 @@ class SubtensorClient:
                 )
                 return
             miners = await self._run_chain_read(
-                self._build_serving_miners_with_opted_in_routing, opted_in_miners
+                self._build_serving_miners_with_opted_in_routing, opted_in_miners, timeout=chain_read_timeout
             )
 
         logger.info(
@@ -706,23 +708,24 @@ class SubtensorClient:
 
         self.miners = miners
 
-    async def get_miner(self, hotkey: str) -> bittensor.NeuronInfo:
-        miners = await self.get_miners()
+    async def get_miner(self, hotkey: str, chain_read_timeout: float | None = None) -> bittensor.NeuronInfo:
+        miners = await self.get_miners(chain_read_timeout)
 
         neurons = [n for n in miners if n.hotkey == hotkey]
         if not neurons:
             raise ValueError(f"Miner with {hotkey=} not present in this subnetwork")
         return neurons[0]
 
-    async def get_miners(self) -> list[bittensor.NeuronInfo]:
+    async def get_miners(self, chain_read_timeout: float | None = None) -> list[bittensor.NeuronInfo]:
+        # chain_read_timeout bounds only the chain read: the portal and its cached-snapshot fallback keep their own
         if not self.miners:
             if not self._chain_reads_in_thread:
-                await self.fetch_miners()
+                await self.fetch_miners(chain_read_timeout)
                 return self.miners
             # a caller arriving during the first load waits for it instead of reading the chain again
             async with self._miners_fetch_lock:
                 if not self.miners:
-                    await self.fetch_miners()
+                    await self.fetch_miners(chain_read_timeout)
         return self.miners
     
     async def send_weights_to_lium(self, payload: dict):
