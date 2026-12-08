@@ -4892,6 +4892,11 @@
           "default": null,
           "title": "Sent At"
         },
+        "stopped_by_reset": {
+          "default": false,
+          "title": "Stopped By Reset",
+          "type": "boolean"
+        },
         "workload_kind": {
           "$ref": "#/$defs/WorkloadKind",
           "default": "CUSTOMER_RENTAL"

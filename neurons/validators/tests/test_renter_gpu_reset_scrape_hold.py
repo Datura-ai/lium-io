@@ -895,7 +895,41 @@ async def test_the_real_reset_reports_the_hosts_code_when_the_egress_guard_refus
         True,
         False,
     )
+    assert result.stopped_by_reset is (not found_stopped)  # a container found stopped was not stopped by this reset
     assert start.await_count == (1 if found_stopped else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["reset", "held_after_stop", "stop_failed"])
+async def test_the_answer_says_whether_this_reset_stopped_the_pod(case):
+    # the whole reset: a normal one, one refused after its own stop and before any GPU reset, and one whose stop failed
+    from services import gpu_reset
+    from test_gpu_reset import NAME, U, FakeHost
+
+    host = {
+        "reset": FakeHost(),
+        "held_after_stop": FakeHost(apps_after_stop=[(901, U[0])], cgroups={901: "0::/system.slice/other.service"}),
+        "stop_failed": FakeHost(stop_exit=1),
+    }[case]
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+
+    async def reset(runner, **kwargs):
+        return await gpu_reset.reset_pod_gpus(
+            host, **{**kwargs, "container_name": NAME, "pod_gpu_uuids": [U[0], U[1]], "settle_seconds": 0}
+        )
+
+    with patch("services.docker_service.reset_pod_gpus", reset), patch.object(
+        DockerService, "start_existing_container", AsyncMock(), create=True
+    ):
+        result = await _run_reset(_redis_service(), return_value=connection)
+
+    assert (result.ok, result.stopped_by_reset) == {
+        "reset": (True, True),
+        "held_after_stop": (False, True),
+        "stop_failed": (False, False),
+    }[case]
+    if case == "held_after_stop":
+        assert result.error_code == GpuResetErrorCode.GpuInUseOutsidePod and result.gpus == []
 
 
 @pytest.mark.asyncio
@@ -916,6 +950,7 @@ async def test_a_reset_whose_session_failed_does_not_say_the_pod_was_not_stopped
     result = await _run_reset(_redis_service(), side_effect=OSError("dropped"))
 
     assert result.error_code == GpuResetErrorCode.ExecutorUnreachable and result.pod_stopped is None
+    assert result.stopped_by_reset is False
 
 
 @pytest.mark.asyncio

@@ -17431,6 +17431,7 @@ class DockerService:
             gpus=report.gpus,
             detail=report.detail,
             pod_stopped=report.stopped_during_reset,
+            stopped_by_reset=report.pod_stopped,
         )
 
     async def lock_pod_gpu_clocks(

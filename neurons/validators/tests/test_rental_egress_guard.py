@@ -1052,25 +1052,9 @@ async def test_a_confirmed_miss_outlives_a_validator_restart_until_a_read_finds_
     # a restarted validator's first cycles that read nothing must not send an empty list: the backend would clear the
     # stored miss and list the node again with its rules still missing
     from helpers import build_services
-    from services.task.availability import AvailabilityErrorCode, availability_errors
 
-    _capable(monkeypatch)
-    monkeypatch.setattr(
-        rental_egress_guard,
-        "rental_of_this_node",
-        lambda ctx: SimpleNamespace(pods=[SimpleNamespace(docker_container_name="pod")]),
-    )
     services = build_services()
-
-    def reported(result):
-        return [e.reason_code for e in availability_errors([result.event])]
-
-    missing = [AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING]
-    before = RentalEgressGuardCheck(rented_only=True)
-    listed = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-other")
-    # read back missing, and the validator's repair after it fails: a confirmed miss
-    confirmed = _ssh(helper_rc=[0, 4], helper_stdout=listed)
-    assert reported(await before.run(context_factory(ssh=confirmed, services=services))) == missing
+    await _seed_held_miss(context_factory, monkeypatch, services)
 
     restarted = RentalEgressGuardCheck(rented_only=True)  # the process's memory is gone, Redis is not
     unread = await restarted.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
@@ -1079,7 +1063,7 @@ async def test_a_confirmed_miss_outlives_a_validator_restart_until_a_read_finds_
     after_clear = RentalEgressGuardCheck(rented_only=True)
     unread_again = await after_clear.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
 
-    assert [reported(r) for r in (unread, recovered, unread_again)] == [missing, [], []]
+    assert [_reported(r) for r in (unread, recovered, unread_again)] == [_missing_codes(), [], []]
 
 
 def _rented(monkeypatch):
