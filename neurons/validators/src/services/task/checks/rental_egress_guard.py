@@ -166,7 +166,8 @@ class RentalEgressGuardCheck:
 
     @staticmethod
     def _redis_timeout(ctx: Context) -> asyncio.Timeout:
-        return asyncio.timeout(max(0, min(_REDIS_TIMEOUT_SECONDS, task_seconds_left(ctx) - BUDGET_MARGIN_SECONDS)))
+        # at least 1 s: a check near the task's deadline still reads the stored miss rather than run without it
+        return asyncio.timeout(max(1, min(_REDIS_TIMEOUT_SECONDS, task_seconds_left(ctx) - BUDGET_MARGIN_SECONDS)))
 
     async def _restore_miss(self, ctx: Context, key: tuple) -> None:
         """A miss this process does not hold but Redis does: one confirmed before a validator restart. An unread Redis
@@ -212,9 +213,6 @@ class RentalEgressGuardCheck:
         if self._rented_only and not (rental and rental.pods):
             return self._skip(ctx, "guarded at the other position")
         if key not in self._missing and key not in self._restored:
-            # too little time to run is a skip before any store read (its timeout would be zero); the next check reads it
-            if task_seconds_left(ctx) < HELPER_TIMEOUT_SECONDS + BUDGET_MARGIN_SECONDS:
-                return self._skip(ctx, "not enough task time left")
             await self._restore_miss(ctx, key)
         result = await self._run(ctx, key)
         held = self._missing.get(key)
