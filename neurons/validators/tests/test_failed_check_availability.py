@@ -11,6 +11,7 @@ from services.task.availability import (
     AvailabilityErrorCode,
     ReachSource,
     ReachTarget,
+    RunningOutageTally,
     availability_errors,
     build_availability_event,
     build_ssh_unreachable_event,
@@ -326,6 +327,7 @@ async def test_a_gpu_loss_hold_whose_load_test_never_ran_is_published_after_an_e
     assert [e["reason_code"] for e in result.availability_errors] == ["GPU_LOST"]
     # fixed provider-facing text, no internal check id
     assert result.availability_errors[0]["what_we_saw"]["load_test"] == "not run: validation stopped before the GPU load test"
+    assert result.reached_the_node is True
 
 
 @pytest.mark.asyncio
@@ -378,6 +380,7 @@ async def test_a_lost_session_that_sends_entries_keeps_the_unproven_hold(monkeyp
 
     assert [e["reason_code"] for e in result.availability_errors] == ["NODE_ACCOUNT_UNVERIFIED", "VERIFICATION_FAILED"]
     assert result.availability_errors[1]["what_we_saw"]["failed_reason"] == "RENTAL_PROBE_NOT_YET_PROVEN"
+    assert result.reached_the_node is False
 
 
 def test_a_reached_node_that_keeps_its_stored_list_counts_in_the_outage_share() -> None:
@@ -389,18 +392,13 @@ def test_a_reached_node_that_keeps_its_stored_list_counts_in_the_outage_share() 
     reached.reached_the_node = True
     results = [_result(list(failed)) for _ in range(4)] + [reached]
 
+    # the early tally leaves the kept result out: four readings are too few to trust, so nothing is published early
+    tally = RunningOutageTally(results[0].job_batch_id)
+    assert tally.add([r.model_copy() for r in results]) == [] and tally.checked_count == 4
+
     assert silence_availability_errors_on_our_own_outage(results) == 5
     assert all(r.availability_errors is None for r in results)
     assert "reached_the_node" not in reached.model_dump()
-
-
-@pytest.mark.asyncio
-async def test_create_task_marks_a_run_that_reached_the_node() -> None:
-    run = (False, [_event("gpu.validate.verifyx", "VERIFYX_FAILED")], _ctx())
-
-    result = await _create_task(_service(pipeline_run=run))
-
-    assert result.availability_errors is None and result.reached_the_node is True
 
 
 @pytest.mark.asyncio
