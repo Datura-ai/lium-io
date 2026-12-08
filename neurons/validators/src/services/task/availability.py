@@ -365,7 +365,8 @@ def _is_the_validators_own_reading(job_result: JobResult) -> bool:
     """
     errors = job_result.availability_errors
     if errors is None:
-        return False
+        # a run that reached the node but keeps the stored list (it stopped before the hold re-reads) still read it
+        return job_result.reached_the_node
     return not errors or any(error.get("reach_source") != ReachSource.MINER for error in errors)
 
 

@@ -31,6 +31,7 @@ from .checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
 from .checks.rental_probe import with_the_unproven_hold
 from .availability import (
     MAX_PEER_TEXT_LENGTH,
+    AvailabilityErrorCode,
     ReachSource,
     ReachTarget,
     availability_errors,
@@ -360,10 +361,11 @@ class TaskService:
                 )
                 if session_lost:
                     result.session_lost_in_port_check = last_event.check_id == PortConnectivityCheck.check_id
-                else:
+                if not session_lost or result.availability_errors:
                     # a run that ended before the rental probe still holds a node no probe has passed on. Decided
-                    # before an early stop keeps the stored list below, which would drop it; a lost session keeps
-                    # the stored list as is
+                    # before an early stop keeps the stored list below, which would drop it. A lost session with
+                    # nothing to send keeps the stored list as is; one that sends entries replaces it, so the hold
+                    # goes with them
                     result.availability_errors = await with_the_unproven_hold(
                         last_context, checks, events, result.availability_errors
                     )
@@ -377,10 +379,15 @@ class TaskService:
                     # alone. A session lost at any check, or any fatal failure before the re-reads (VerifyX, the disk
                     # floor): only a run that re-read a hold may clear it
                     reasons = {event.reason_code for event in events}
-                    # a recheck that already passed cleared the marker: nothing is waiting for a load test
+                    # a recheck that already passed cleared the marker: nothing is waiting for a load test. One that
+                    # failed already reported the GPU loss with its result
                     if (
                         GpuLossHoldMessages.CLEAN_AGAIN.reason in reasons
                         and PostRentalGpuRecheckMessages.PASSED.reason not in reasons
+                        and not any(
+                            error.get("reason_code") == AvailabilityErrorCode.GPU_LOST
+                            for error in result.availability_errors or []
+                        )
                     ):
                         # review 4469609761: this scrape ended a GPU-loss hold but its load test never ran, so the
                         # hold is published from here, not from the last published list a restart has emptied
@@ -394,7 +401,7 @@ class TaskService:
                                 "executor_uuid": executor_info.uuid,
                                 "load_test": "not run: the SSH session closed first"
                                 if session_lost
-                                else f"not run: the run ended at {last_event.check_id}",
+                                else "not run: validation stopped before the GPU load test",
                             },
                         )
                         # a run ended on a REASONS_THAT_KEEP_STORED reason arrives here with None
@@ -403,6 +410,9 @@ class TaskService:
                             *(error.model_dump(mode="json") for error in availability_errors([waiting])),
                         ]
                     result.availability_errors = result.availability_errors or None
+                # the validator reached the node and its run ended on a check of its own: a None here still counts as
+                # a reading in the cycle's outage share. A lost session is left out, as it may be the outage itself
+                result.reached_the_node = not session_lost
                 # DAH-3405: the last event is the one that ended the run — the failed fatal check,
                 # the finalize event of a run that completed without a score, or the rented halt
                 # (success=True, score 0 when the image is OUTDATED).

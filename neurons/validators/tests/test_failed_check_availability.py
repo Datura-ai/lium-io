@@ -324,7 +324,83 @@ async def test_a_gpu_loss_hold_whose_load_test_never_ran_is_published_after_an_e
     result = await _create_task(_service(pipeline_run=(False, events, _ctx())))
 
     assert [e["reason_code"] for e in result.availability_errors] == ["GPU_LOST"]
-    assert result.availability_errors[0]["what_we_saw"]["load_test"] == "not run: the run ended at gpu.validate.verifyx"
+    # fixed provider-facing text, no internal check id
+    assert result.availability_errors[0]["what_we_saw"]["load_test"] == "not run: validation stopped before the GPU load test"
+
+
+@pytest.mark.asyncio
+async def test_a_gpu_loss_recheck_that_failed_is_reported_once() -> None:
+    # the failed recheck already reported the loss; the waiting entry would add a second, contradictory GPU_LOST
+    from services.task.messages import GpuLossHoldMessages
+
+    failed_recheck = build_availability_event(
+        code=AvailabilityErrorCode.GPU_LOST,
+        reach_source=ReachSource.VALIDATOR,
+        reach_target=ReachTarget.GPU,
+        event_text="lost",
+        impact="x",
+        remediation="x",
+        what_we_saw={"load_test": "POST_RENTAL_GPU_RECHECK_FAILED"},
+    )
+    events = [_event("gpu.loss_hold", GpuLossHoldMessages.CLEAN_AGAIN.reason, "info"), failed_recheck]
+
+    result = await _create_task(_service(pipeline_run=(False, events, _ctx())))
+
+    assert [e["what_we_saw"].get("load_test") for e in result.availability_errors] == ["POST_RENTAL_GPU_RECHECK_FAILED"]
+
+
+@pytest.mark.asyncio
+async def test_a_lost_session_that_sends_entries_keeps_the_unproven_hold(monkeypatch) -> None:
+    # the entries replace the stored list, so a node no probe has proven gets its hold with them
+    from services.task.checks import rental_probe
+    from services.task.checks.rental_probe import RentalProbeCheck
+    from services.task.messages import TenantEnforcementMessages
+
+    async def held(ctx):
+        return True
+
+    monkeypatch.setattr(rental_probe, "_held_unproven", held)
+    monkeypatch.setattr(rental_probe, "rental_of_this_node", lambda ctx: None)
+    unverified = build_availability_event(
+        code=AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED,
+        reach_source=ReachSource.VALIDATOR,
+        reach_target=ReachTarget.NODE,
+        event_text="x",
+        impact="x",
+        remediation="x",
+        what_we_saw={},
+    )
+    lost = _event("executor.validate.node_account", TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason)
+    service = _service(pipeline_run=(False, [unverified, lost], _ctx()))
+    service.pipeline_factory.build_checks.return_value = [RentalProbeCheck()]
+
+    result = await _create_task(service)
+
+    assert [e["reason_code"] for e in result.availability_errors] == ["NODE_ACCOUNT_UNVERIFIED", "VERIFICATION_FAILED"]
+    assert result.availability_errors[1]["what_we_saw"]["failed_reason"] == "RENTAL_PROBE_NOT_YET_PROVEN"
+
+
+def test_a_reached_node_that_keeps_its_stored_list_counts_in_the_outage_share() -> None:
+    # four connect failures and one node reached whose run stopped before the re-reads (None): five readings, so the
+    # four are our own outage, not four nodes to hide
+    unreachable = build_ssh_unreachable_event(executor_uuid="n", host="192.0.2.10", port=2200, error="refused")
+    failed = _errors_the_service_sends(False, [unreachable])
+    reached = _result(None)
+    reached.reached_the_node = True
+    results = [_result(list(failed)) for _ in range(4)] + [reached]
+
+    assert silence_availability_errors_on_our_own_outage(results) == 5
+    assert all(r.availability_errors is None for r in results)
+    assert "reached_the_node" not in reached.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_create_task_marks_a_run_that_reached_the_node() -> None:
+    run = (False, [_event("gpu.validate.verifyx", "VERIFYX_FAILED")], _ctx())
+
+    result = await _create_task(_service(pipeline_run=run))
+
+    assert result.availability_errors is None and result.reached_the_node is True
 
 
 @pytest.mark.asyncio
