@@ -525,9 +525,8 @@ async def test_create_container_puts_a_volume_the_image_declares_inside_the_pods
     payload = _base_create_payload()
     if custom_dockerfile:
         payload = payload.model_copy(update={"dockerfile_content": 'FROM ubuntu:24.04\nVOLUME ["/lium-fill"]\n'})
-        monkeypatch.setattr(
-            docker_service, "_custom_build_image", AsyncMock(return_value=CustomBuildOutcome(True, None, None))
-        )
+        build = AsyncMock(return_value=CustomBuildOutcome(True, None, None))
+        monkeypatch.setattr(docker_service, "_custom_build_image", build)
 
     await docker_service.create_container(
         payload=payload,
@@ -547,6 +546,8 @@ async def test_create_container_puts_a_volume_the_image_declares_inside_the_pods
     assert run_spec.refuse_unplanned_volumes is True
     read_image = DockerService._custom_build_image_tag(payload.pod_id) if custom_dockerfile else payload.docker_image
     assert client.image_volume_reads == [read_image]
+    if custom_dockerfile:  # the build container gets the pod's pids cap, clamped to the host's pid_max read
+        assert build.await_args.kwargs["host_pid_max"] == 4_194_304
     assert run_spec.image == client.image_id  # the create runs the image whose volumes were read
     mkdirs = [c for c in ssh_client.commands if "--entrypoint mkdir" in c]
     assert len(mkdirs) == 1 and f"-v {volume}:/v " in mkdirs[0]

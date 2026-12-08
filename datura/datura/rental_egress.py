@@ -68,6 +68,10 @@ HELPER_TIMEOUT_SECONDS = 90
 # RFC1918 is not blocked: multi-node clusters and provider LANs use private addresses.
 # The IPv4 link-local /16 that holds the cloud metadata address.
 LINK_LOCAL_CIDR = str(ipaddress.ip_network("169.254.169.254/16", strict=False))
+# Every cloud metadata address a rental is kept off: link-local, and the two clouds whose metadata sits outside it
+# (Azure's wire server, also its DNS, so DNS stays open as for link-local; Alibaba's metadata). The read-back still
+# requires only the link-local drops, so an executor whose helper predates these does not read as unguarded.
+METADATA_CIDRS = (LINK_LOCAL_CIDR, "168.63.129.16/32", "100.100.100.200/32")
 
 
 # Two chains used in turn: the new set is built in the idle one and swapped in, so there is no unguarded gap.
@@ -293,9 +297,9 @@ _UNREAD = "# unread"
 PROTOCOLS = ("tcp", "udp")
 
 
-def drop_rule(iface: str, proto: str) -> str:
-    """One rule of the set: ``proto`` from bridge ``iface`` to link-local, other than DNS, is dropped."""
-    return f"-i {iface} -d {LINK_LOCAL_CIDR} -p {proto} ! --dport 53 -j DROP"
+def drop_rule(iface: str, proto: str, cidr: str = LINK_LOCAL_CIDR) -> str:
+    """One rule of the set: ``proto`` from bridge ``iface`` to ``cidr``, other than DNS, is dropped."""
+    return f"-i {iface} -d {cidr} -p {proto} ! --dport 53 -j DROP"
 
 
 def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_root: str = HOST_ROOT) -> str:
@@ -332,8 +336,9 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
         ("flush-new", "$IPT -F $NEW || fail"),
     ]
     for match in dict.fromkeys(([bridge] if bridge else []) + legacy_bridges):
-        for proto in PROTOCOLS:
-            steps.append(("rule", f"$IPT -A $NEW {drop_rule(match, proto)} || fail"))
+        for cidr in METADATA_CIDRS:
+            for proto in PROTOCOLS:
+                steps.append(("rule", f"$IPT -A $NEW {drop_rule(match, proto, cidr)} || fail"))
     steps += [
         ("swap", "$IPT -I DOCKER-USER -j $NEW || fail"),
         ("unhook-old", "while $IPT -D DOCKER-USER -j $OLD 2>/dev/null; do :; done"),

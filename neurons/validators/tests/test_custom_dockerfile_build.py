@@ -500,6 +500,46 @@ async def test_A12_sysbox_unavailable_aborts_before_build(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("per_cpu", [512, 0])
+async def test_the_build_container_has_the_pods_pids_and_log_caps(svc, monkeypatch, per_cpu):
+    """The renter's RUN steps run in the build container: a fork bomb or a flood on stdout there meets the pod's
+    own pids cap (clamped below the host's kernel.pid_max) and json-file log bounds. RENTAL_PIDS_LIMIT_PER_CPU=0
+    turns the pids cap off for the build as for the pod."""
+    from core.config import settings
+
+    ssh_client = _make_dind_ssh()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", _make_esl())
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    monkeypatch.setattr(settings, "RENTAL_PIDS_LIMIT_PER_CPU", per_cpu)
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n").model_copy(update={"cpu_count": 2})
+
+    await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}, host_pid_max=5000
+    )
+
+    run_dind = next(c for c in ssh_client.calls if "run -d --runtime=sysbox-runc" in c)
+    want = DockerService._rental_pids_limit(2, 5000)
+    if per_cpu:
+        assert want and want <= 5000 and f"--pids-limit={want} " in run_dind
+    else:
+        assert want is None and "--pids-limit" not in run_dind
+    assert (
+        f"--log-opt max-size={settings.RENTAL_LOG_MAX_SIZE} --log-opt max-file={settings.RENTAL_LOG_MAX_FILE} "
+        in run_dind
+    )
+
+
+@pytest.mark.parametrize("raw", ["", "10.0.0.0/8,not-a-cidr", "169.254.0.0/16,168.63.129.16/32,100.100.100.200/32"])
+def test_the_build_block_list_always_holds_every_cloud_metadata_range(raw):
+    """Azure's wire server and Alibaba's metadata sit outside link-local: a build is kept off them as a rental is,
+    whatever CUSTOM_DOCKERFILE_EGRESS_BLOCK_CIDRS says, and none is listed twice."""
+    cidrs = DockerService._parse_egress_block_cidrs(raw)
+    assert {"169.254.0.0/16", "168.63.129.16/32", "100.100.100.200/32"} <= set(cidrs)
+    assert len(cidrs) == len(set(cidrs))
+    assert ("10.0.0.0/8" in cidrs) == ("10.0.0.0/8" in raw)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pod_cpus, expected", [(1, "--cpus=1 "), (2, "--cpus=2 "), (16, "--cpus=4 "), (None, "--cpus=4 ")])
 async def test_the_build_container_never_asks_for_more_cpus_than_the_pod_has(svc, monkeypatch, pod_cpus, expected):
     """29 Nov 2026, node a168469a (2 CPUs): a fixed --cpus=4 was refused at start ("range of CPUs is from

@@ -42,6 +42,7 @@ from core.docker_utils import (
 )
 from datura.rental_egress import (
     HELPER_TIMEOUT_SECONDS,
+    METADATA_CIDRS,
     NO_BOOT_UNIT,
     RULES_MISSING_STEP_DETAIL,
     verify_rules,
@@ -10709,9 +10710,9 @@ class DockerService:
     def _parse_egress_block_cidrs(raw: str) -> list[str]:
         """Validate the configured egress-block CIDRs into shell-safe strings.
 
-        Invalid entries are dropped with a warning. 169.254.0.0/16 (cloud
-        metadata) is always included so a misconfiguration can never silently
-        re-expose the credential-theft vector.
+        Invalid entries are dropped with a warning. Every cloud metadata range
+        (METADATA_CIDRS, as the rental's own drops) is always included so a
+        misconfiguration can never silently re-expose the credential-theft vector.
         """
         cidrs: list[str] = []
         for part in (raw or "").split(","):
@@ -10727,10 +10728,7 @@ class DockerService:
                         extra=get_extra_info({"entry": part}),
                     )
                 )
-        metadata = "169.254.0.0/16"
-        if metadata not in cidrs:
-            cidrs.insert(0, metadata)
-        return cidrs
+        return [c for c in METADATA_CIDRS if c not in cidrs] + cidrs
 
     @staticmethod
     def _dind_nameservers_inside_blocked_cidrs(resolv_conf: str, cidrs: list[str]) -> list[str]:
@@ -10881,6 +10879,7 @@ class DockerService:
         payload: ContainerCreateRequest,
         log_tag: str,
         default_extra: dict,
+        host_pid_max: int | None = None,
     ) -> CustomBuildOutcome:
         """Build a custom image from `payload.dockerfile_content` on the executor.
 
@@ -11020,12 +11019,19 @@ class DockerService:
                     driver,
                     min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB),
                 )
+            pids_limit = self._rental_pids_limit(payload.cpu_count, host_pid_max)
+            pids_opt = f"--pids-limit={pids_limit} " if pids_limit else ""
             run_dind = (
                 f"timeout -k 5 {setup_timeout_s} "
                 f"/usr/bin/docker run -d --runtime=sysbox-runc "
                 f"--name {shlex.quote(dind_name)} "
                 f"--cpus={shlex.quote(self._dind_build_cpus(payload.cpu_count))} "
                 f"--memory={shlex.quote(str(settings.CUSTOM_DOCKERFILE_DIND_MEMORY))} "
+                # the pod's own pids and log caps: the renter's RUN steps run in here, so a fork bomb or a flood on
+                # stdout meets the same walls as in the pod
+                f"{pids_opt}"
+                f"--log-opt max-size={shlex.quote(settings.RENTAL_LOG_MAX_SIZE)} "
+                f"--log-opt max-file={shlex.quote(str(settings.RENTAL_LOG_MAX_FILE))} "
                 f"{build_storage}"
                 f"{shlex.quote(dind_image)}"
             )
@@ -12655,6 +12661,7 @@ class DockerService:
                             payload=payload,
                             log_tag=log_tag,
                             default_extra=default_extra,
+                            host_pid_max=host_pid_max,
                         )
                     except NoUsableLoopbackPluginError:
                         # the node cannot create the build's volume: a host fault with the plugin's own diagnostic,
