@@ -77,6 +77,24 @@ def test_an_unattended_run_starts_the_executor_and_the_default_job_again_on_exit
     ]
 
 
+def test_an_unattended_run_leaves_one_bounded_ascii_line_saying_how_it_ended(tmp_path):
+    outcome = tmp_path / "sysbox-upgrade.outcome"
+    script = (
+        "docker() { :; }\n"
+        'DOWNLOADED_DEB="" VLOOPBACK_TEST_NAME="" UNATTENDED_UPGRADE=true EXECUTOR_STOPPED_DIR="" DAEMON_JSON_BACKUP=""\n'
+        f'EXECUTOR_STOPPED_IDS="" SYSBOX_VERSION=0.7.2 UPGRADE_OUTCOME_FILE="{outcome}" LAST_STEP=4\n'
+        "LAST_FAIL=$'Docker failed \\xe2\\x9c\\x97 to restart\\n'$(printf 'x%.0s' $(seq 300))\n"
+        + _function("cleanup")
+        + "trap cleanup EXIT\nexit 3\n"
+    )
+
+    subprocess.run(["bash", "-c", script])
+
+    line = outcome.read_text()
+    assert re.fullmatch(r"0\.7\.2 \d+ rc=3 step=4 Docker failed  to restartx+", line)
+    assert len(line) == 200
+
+
 def test_a_docker_that_did_not_come_back_gets_its_old_configuration_before_the_executor_starts(tmp_path):
     log = tmp_path / "calls.log"
     (tmp_path / "etc/docker").mkdir(parents=True)
