@@ -6029,9 +6029,9 @@ class DockerService:
                 jupyter_port_map: tuple[int, int] | None = None
 
                 user_defined = bool(internal_ports)
-                if initial_port_count is not None:
-                    # below 1 is unset: a negative count would slice PREFERRED_POD_PORTS from its end
-                    initial_port_count = min(initial_port_count, MAX_POD_PORT_MAPPINGS) if initial_port_count >= 1 else None
+                if initial_port_count is not None and initial_port_count < 1:
+                    # unset: a negative count would slice PREFERRED_POD_PORTS from its end
+                    initial_port_count = None
                 # a copy: the edits below must not reach the caller's list or the shared PREFERRED_POD_PORTS
                 docker_internal_ports = list(internal_ports or self._get_preferred_ports(initial_port_count))
                 if ssh_port in docker_internal_ports:
@@ -6048,15 +6048,6 @@ class DockerService:
                 for port in docker_internal_ports:
                     if port in pod_mapping:
                         available_ports.pop(pod_mapping[port]["external_port"], None)
-
-                # after the pre-strip, so a cut port's own external port is still kept back; SSH and Jupyter lead
-                # the list, so the cut keeps them
-                if len(docker_internal_ports) > MAX_POD_PORT_MAPPINGS:
-                    logger.warning(
-                        f"Pod {pod_id} asked for {len(docker_internal_ports)} port mappings, "
-                        f"keeping the first {MAX_POD_PORT_MAPPINGS}, executor={executor_id}"
-                    )
-                    docker_internal_ports = docker_internal_ports[:MAX_POD_PORT_MAPPINGS]
 
                 for port in docker_internal_ports:
                     if port in pod_mapping:
@@ -11797,6 +11788,30 @@ class DockerService:
             log_text = _m(
                 f"Volume path {reserved_paths[0]} is reserved: /mnt is where an attached Volume mounts and "
                 "/lium-cipher holds the encrypted data. Use another folder, such as /workspace.",
+                extra=get_extra_info(default_extra),
+            )
+            logger.error(log_text)
+            await self.redis_service.remove_pending_pod(
+                payload.miner_hotkey, payload.executor_id, payload.pod_id, command_id=payload.command_id
+            )
+            return FailedContainerRequest(
+                miner_hotkey=payload.miner_hotkey,
+                executor_id=payload.executor_id,
+                pod_id=payload.pod_id,
+                workload_kind=payload.workload_kind,
+                msg=str(log_text),
+                error_type=FailedContainerErrorTypes.ContainerCreationFailed,
+                error_code=FailedContainerErrorCodes.UnknownError,
+                failure_step=current_step,
+            )
+
+        user_port_count = CustomOptions.user_port_count(payload.custom_options, payload.enable_jupyter)
+        if user_port_count > MAX_POD_PORT_MAPPINGS:
+            # refused before any port is taken or command runs, so nothing is left to clean up
+            current_step = "port_count"
+            log_text = _m(
+                f"The pod asks for {user_port_count} ports besides SSH and Jupyter; a pod can have at most "
+                f"{MAX_POD_PORT_MAPPINGS}. Remove ports from the template and try again.",
                 extra=get_extra_info(default_extra),
             )
             logger.error(log_text)

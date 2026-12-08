@@ -159,7 +159,7 @@ GPU_WEDGE_SWEEP_SETTLE_SECONDS = 5  # let GPU state settle after a container is 
 MIN_PORT_COUNT = 3
 # DAH-3698: a pod needs only its SSH port (plus one for Jupyter); generate_portMappings creates it from that many.
 MIN_POD_PORT_COUNT = 1
-# the most port mappings one pod gets, whatever its request asks for
+# the most port mappings a create may ask for besides SSH and Jupyter; more is refused, not cut
 MAX_POD_PORT_MAPPINGS = 256
 # DAH-6376: a new pod's ports stay out of port checks this long, until the backend's rental list shows them
 POD_PORTS_PENDING_TTL_SECONDS = 900

@@ -58,6 +58,18 @@ class CustomOptions(BaseModel):
         )
 
     @staticmethod
+    def user_port_count(custom_options: 'CustomOptions | None', enable_jupyter: bool | None) -> int:
+        """The port mappings a create asks for besides SSH and Jupyter, which the validator adds itself whatever the
+        list says. An initial_port_count below 1 is unset."""
+        if not custom_options:
+            return 0
+        if custom_options.internal_ports:
+            own_ports = {22, 8888} if enable_jupyter else {22}
+            return len([port for port in custom_options.internal_ports if port not in own_ports])
+        count = custom_options.initial_port_count
+        return count if count is not None and count >= 1 else 0
+
+    @staticmethod
     def reserved_volume_paths(volumes: list[str] | None) -> list[str]:
         """Container paths at or under /mnt or /lium-cipher. A create refuses them: dropping one put the encrypted
         volume at /root while the pod showed encryption on."""

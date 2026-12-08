@@ -13780,80 +13780,115 @@ async def test_generate_portMappings_keeps_held_ports_when_no_other_port_is_free
     assert {mapping[2] for mapping in result} == {20000}
 
 
-def _free_ports(count: int) -> list[PayloadPortMapping]:
-    return [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(30000, 30000 + count)]
-
-
-@pytest.mark.asyncio
-async def test_generate_portMappings_keeps_ssh_and_jupyter_when_internal_ports_exceed_the_ceiling(
-    docker_service, test_executor_id, test_miner_hotkey
-):
-    internal_ports = list(range(40000, 40300))
-
-    result, jupyter_map = await docker_service.generate_portMappings(
-        test_miner_hotkey, test_executor_id, uuid4(), internal_ports, enable_jupyter=True,
-        available_ports_raw=_free_ports(400), pod_mapping_raw=[],
-    )
-
-    assert len(result) == 256
-    assert [mapping[0] for mapping in result[:2]] == [22, 8888]
-    assert jupyter_map is not None
-
-
-@pytest.mark.asyncio
-async def test_generate_portMappings_bounds_a_large_initial_port_count(docker_service, test_executor_id, test_miner_hotkey):
-    result, _ = await docker_service.generate_portMappings(
-        test_miner_hotkey, test_executor_id, uuid4(), None, 10**6, available_ports_raw=_free_ports(400), pod_mapping_raw=[]
-    )
-
-    assert len(result) == 256
-    assert result[0][0] == 22
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initial_port_count", [0, -3])
 async def test_generate_portMappings_treats_an_initial_port_count_below_one_as_unset(
     docker_service, test_executor_id, test_miner_hotkey, initial_port_count, monkeypatch
 ):
     monkeypatch.setattr("services.docker_service.PREFERRED_POD_PORTS", [30000, 30001, 30002, 30003])
+    available_raw = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(30000, 30010)]
 
     result, _ = await docker_service.generate_portMappings(
         test_miner_hotkey, test_executor_id, uuid4(), None, initial_port_count,
-        available_ports_raw=_free_ports(10), pod_mapping_raw=[],
+        available_ports_raw=available_raw, pod_mapping_raw=[],
     )
 
     assert {mapping[0] for mapping in result} == {22, 30000, 30001, 30002, 30003}
 
 
-@pytest.mark.asyncio
-async def test_generate_portMappings_over_the_ceiling_keeps_a_cut_ports_own_external_port_back(
-    docker_service, test_executor_id, test_miner_hotkey
-):
-    # docker port 40299 falls past the cut; the external port it already owns must not go to another docker port
-    pod_mapping_raw = [PayloadPortMapping(internal_port=30005, external_port=30005, docker_port=40299)]
+async def _create_with_ports(docker_service, monkeypatch, custom_options, enable_jupyter=False):
+    ssh_client = _patch_create_container_happy_path(docker_service, monkeypatch)
+    payload = ContainerCreateRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        docker_image="daturaai/dlph:test",
+        user_public_keys=["ssh-ed25519 test-key"],
+        gpu_uuids=["GPU-test"],
+        cpu_count=1,
+        memory_gb=1,
+        volume_limit_gb=2,
+        storage_limit_gb=1,
+        available_ports=[PayloadPortMapping(internal_port=20020, external_port=20020)],
+        pod_mapping=[],
+        active_container_names=[],
+        active_volume_names=[],
+        enable_jupyter=enable_jupyter,
+        custom_options=custom_options,
+    )
+    executor_info = ExecutorSSHInfo(
+        uuid=payload.executor_id,
+        address="127.0.0.1",
+        port=8080,
+        ssh_username="root",
+        ssh_port=2200,
+        python_path="/usr/bin/python",
+        root_dir="/root/app",
+        ssh_host_key=FAKE_SSH_HOST_KEY,
+    )
+    result = await docker_service.create_container(
+        payload=payload, executor_info=executor_info, keypair=Mock(ss58_address="validator-hotkey"), private_key="k"
+    )
+    return result, ssh_client
 
-    result, _ = await docker_service.generate_portMappings(
-        test_miner_hotkey, test_executor_id, uuid4(), list(range(40000, 40300)),
-        available_ports_raw=_free_ports(256), pod_mapping_raw=pod_mapping_raw,
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "custom_options",
+    [CustomOptions(internal_ports=list(range(40000, 40257))), CustomOptions(initial_port_count=257)],
+)
+async def test_create_refuses_more_than_256_ports_and_leaves_nothing_behind(docker_service, monkeypatch, custom_options):
+    result, ssh_client = await _create_with_ports(docker_service, monkeypatch, custom_options)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "port_count"
+    assert "asks for 257 ports besides SSH and Jupyter; a pod can have at most 256" in str(result.msg)
+    # refused before any port is taken or the host is reached: no ports held, no container
+    docker_service.generate_portMappings.assert_not_awaited()
+    docker_service._run_docker_create_with_port_retry.assert_not_awaited()
+    ssh_client.run.assert_not_awaited()
+    docker_service.redis_service.remove_pending_pod.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "custom_options",
+    [CustomOptions(internal_ports=list(range(40000, 40256))), CustomOptions(initial_port_count=256)],
+)
+async def test_create_with_256_ports_goes_on_to_map_them(docker_service, monkeypatch, custom_options):
+    result, _ = await _create_with_ports(docker_service, monkeypatch, custom_options)
+
+    assert getattr(result, "failure_step", None) != "port_count"
+    docker_service.generate_portMappings.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_create_does_not_count_ssh_and_jupyter_against_the_256(docker_service, monkeypatch):
+    internal_ports = [22, 8888, *range(40000, 40256)]
+
+    result, _ = await _create_with_ports(
+        docker_service, monkeypatch, CustomOptions(internal_ports=internal_ports), enable_jupyter=True
     )
 
-    assert result
-    assert 30005 not in {mapping[2] for mapping in result}
+    assert getattr(result, "failure_step", None) != "port_count"
+    docker_service.generate_portMappings.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_generate_portMappings_over_the_ceiling_still_skips_ports_a_port_check_holds(
+async def test_generate_portMappings_maps_all_256_ports_besides_ssh_and_jupyter(
     docker_service, test_executor_id, test_miner_hotkey
 ):
-    docker_service.redis_service.probe_held_ports = AsyncMock(return_value={30001})
+    available_raw = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(30000, 30300)]
 
-    result, _ = await docker_service.generate_portMappings(
-        test_miner_hotkey, test_executor_id, uuid4(), list(range(40000, 40300)),
-        available_ports_raw=_free_ports(400), pod_mapping_raw=[],
+    result, jupyter_map = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), list(range(40000, 40256)), enable_jupyter=True,
+        available_ports_raw=available_raw, pod_mapping_raw=[],
     )
 
-    assert len(result) == 256
-    assert 30001 not in {mapping[2] for mapping in result}
+    assert [mapping[0] for mapping in result[:2]] == [22, 8888]
+    assert {mapping[0] for mapping in result[2:]} == set(range(40000, 40256))
+    assert jupyter_map is not None
 
 
 @pytest.mark.real_egress_guard
