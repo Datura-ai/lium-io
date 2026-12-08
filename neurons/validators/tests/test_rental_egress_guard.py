@@ -1066,6 +1066,36 @@ async def test_a_confirmed_miss_outlives_a_validator_restart_until_a_read_finds_
     assert [_reported(r) for r in (unread, recovered, unread_again)] == [_missing_codes(), [], []]
 
 
+@pytest.mark.asyncio
+async def test_a_restarted_validators_first_check_near_its_deadline_skips_and_reads_the_store_next_time(
+    context_factory, monkeypatch
+):
+    # stand check: with 20 s left the store read got a zero timeout and raised on a fresh connection, where the check
+    # skips for lack of task time. Too little time to run is a skip before any store read; the next check reads it
+    from helpers import FakeRedis, build_services
+
+    class FreshConnection(FakeRedis):
+        gets = 0
+
+        async def get(self, key):
+            self.gets += 1
+            await asyncio.sleep(0.01)  # a new connection's round trip: never inside a zero timeout
+            return await super().get(key)
+
+    redis_ = FreshConnection()
+    services = build_services(redis=redis_)
+    await _seed_held_miss(context_factory, monkeypatch, services)
+    redis_.gets = 0
+
+    restarted = RentalEgressGuardCheck(rented_only=True)
+    monkeypatch.setattr(rental_egress_guard, "task_seconds_left", lambda ctx: 20)
+    near_deadline = await restarted.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+    assert near_deadline.passed and _reported(near_deadline) == [] and redis_.gets == 0
+    monkeypatch.setattr(rental_egress_guard, "task_seconds_left", lambda ctx: 600)
+    next_check = await restarted.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+    assert _reported(next_check) == _missing_codes() and redis_.gets == 1
+
+
 def _rented(monkeypatch):
     monkeypatch.setattr(
         rental_egress_guard,

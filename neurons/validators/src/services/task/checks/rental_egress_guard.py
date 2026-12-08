@@ -212,6 +212,9 @@ class RentalEgressGuardCheck:
         if self._rented_only and not (rental and rental.pods):
             return self._skip(ctx, "guarded at the other position")
         if key not in self._missing and key not in self._restored:
+            # too little time to run is a skip before any store read (its timeout would be zero); the next check reads it
+            if task_seconds_left(ctx) < HELPER_TIMEOUT_SECONDS + BUDGET_MARGIN_SECONDS:
+                return self._skip(ctx, "not enough task time left")
             await self._restore_miss(ctx, key)
         result = await self._run(ctx, key)
         held = self._missing.get(key)
