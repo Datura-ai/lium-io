@@ -255,6 +255,13 @@ unattended_upgrade_gate() {
     echo "$SYSBOX_VERSION $(date +%s)" > "$UPGRADE_ATTEMPT_FILE"
 }
 
+# Engy's Default Job does not start again after a stop (Docker refuses its model mount), and the stop loses the
+# model it serves. .Config.Image: `docker ps` shows an image id once the tag has moved to a newer image
+engy_default_job_runs() {
+    # shellcheck disable=SC2046  # one id per word
+    docker inspect --format '{{.Config.Image}}' $(docker ps -q) 2>/dev/null | grep -q engy-golden-serve
+}
+
 abort_on_active_rentals() {
     # a rental blocks every path below, so check before anything that costs the node time or bandwidth;
     # -a: a renter's stopped pod is still a rental
@@ -2307,6 +2314,7 @@ if [ "$UNATTENDED_UPGRADE" = true ]; then
     late_pods=$(docker ps -a --filter "name=pod_" --format '{{.Names}}') \
         || { fail "Docker did not list its containers. Nothing was changed."; exit 1; }
     [ -z "$late_pods" ] || { fail "A rental started. Nothing was changed."; exit 1; }
+    ! engy_default_job_runs || { fail "A Default Job of Engy runs. Nothing was changed."; exit 1; }
     # from here this run may change Docker's configuration: cleanup puts this copy back if Docker does not return
     DAEMON_JSON_BACKUP="$(dirname "$UPGRADE_ATTEMPT_FILE")/daemon.json.before-upgrade"
     cp "$(host_path /etc/docker/daemon.json)" "$DAEMON_JSON_BACKUP" 2>/dev/null || : > "$DAEMON_JSON_BACKUP"

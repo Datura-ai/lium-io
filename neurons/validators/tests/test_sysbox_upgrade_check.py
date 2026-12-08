@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -117,6 +118,44 @@ async def test_the_last_unattended_runs_outcome_line_reaches_the_event(context_f
     result = await _run(context_factory, monkeypatch, ssh)
 
     assert result.event.what_we_saw["last_outcome"] == "0.7.2 1765000000 rc=1 step=4 Docker failed?[0m"
+
+
+def _launch_on_a_host_running(images: str, tmp_path: Path) -> tuple[str, bool]:
+    """The launch command's answer on a host whose running containers were made from `images`, and whether the
+    upgrade unit started."""
+    stubs = {
+        "nsenter": 'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"',
+        "docker": f"if [ \"$1\" = ps ]; then echo c1 c2; else printf '%s\\n' {images}; fi",
+        "find": "true",
+        "mkdir": "true",
+        "mv": "true",
+        "systemd-run": f"touch {tmp_path}/unit_started",
+    }
+    for name, body in stubs.items():
+        stub = tmp_path / name
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+    answer = subprocess.run(["sh", "-c", PRECHECK_COMMAND], capture_output=True, text=True, env=env).stdout
+    answer = answer.strip().splitlines()[-1]
+    if answer == "upgrade_ready":
+        command = LAUNCH_COMMAND.replace(sysbox_upgrade.HOST_SCRIPT, f"{tmp_path}/sysbox-upgrade.sh")
+        answer = subprocess.run(["sh", "-c", command], input="script", capture_output=True, text=True, env=env)
+        answer = answer.stdout.strip()
+    return answer, (tmp_path / "unit_started").exists()
+
+
+def test_a_host_that_runs_an_engy_container_is_not_upgraded(tmp_path):
+    """The upgrade kills a running Engy container, and that container cannot start again."""
+    answer = _launch_on_a_host_running("ghcr.io/hanlinai/engy-golden-serve:prod daturaai/pytorch:latest", tmp_path)
+
+    assert answer == ("upgrade_skipped engy_container_runs", False)
+
+
+def test_a_host_with_no_engy_container_starts_the_upgrade_unit(tmp_path):
+    answer = _launch_on_a_host_running("daturaai/pytorch:latest", tmp_path)
+
+    assert answer == ("upgrade_launched", True)
 
 
 def test_every_host_has_exactly_one_slot_in_48_hours(monkeypatch):

@@ -1612,6 +1612,14 @@ class MinerService:
             )
         return [state.model_dump(mode="json") for state in bounded]
 
+    async def publish_pod_states(self, result: JobResult, miner_hotkey: str) -> None:
+        """DAH-7816: what a run with no verdict (withheld, or held for the cycle end) observed of its pods still goes
+        out, in the PodStatesReport alone: no spec, so no verdict is published, and the backend still learns a
+        container it is deleting is gone."""
+        await self._publish_pod_states_report(
+            result, miner_hotkey=miner_hotkey, default_extra={"miner_hotkey": miner_hotkey}
+        )
+
     async def _publish_pod_states_report(self, result: JobResult, *, miner_hotkey: str, default_extra: dict) -> None:
         """DAH-3338: every state of the cycle, in chunks of POD_STATES_MAX_ITEMS, right after the spec.
 

@@ -14,14 +14,19 @@ from .sysbox_layer_reset import host_may_be_rented, run_setup_option, setup_scri
 UNIT = "lium-sysbox-upgrade"
 HOST_SCRIPT = "/var/lib/lium/sysbox-upgrade.sh"
 ATTEMPT_FILE = "/var/lib/lium/sysbox-upgrade.attempt"
+ENGY_IMAGE = "engy-golden-serve"
 OUTCOME_FILE = "/var/lib/lium/sysbox-upgrade.outcome"
 # Asked before the script is sent: a host that will not run it never reads its stdin, so sending the script there
 # races the channel close and a skip came back as a failed launch. Also returns the last unattended run's outcome
 # line (the script writes it on exit). The script records its attempt in ATTEMPT_FILE and allows one a day.
+# An Engy container is a default job, not a rental, so host_may_be_rented does not see it; the upgrade kills it and
+# it cannot start again. .Config.Image: `docker ps` shows an image id once the tag has moved to a newer image.
 PRECHECK_COMMAND = (
     "if command -v nsenter >/dev/null 2>&1; then nsenter -t 1 -m -- sh -c '"
     f'echo "last_outcome $(head -c 200 {OUTCOME_FILE} 2>/dev/null)"; '
     f'if [ -n "$(find {ATTEMPT_FILE} -mmin -1440 2>/dev/null)" ]; then echo upgrade_skipped attempted_today; '
+    f'elif docker inspect --format "{{{{.Config.Image}}}}" $(docker ps -q) | grep -q {ENGY_IMAGE}; '
+    "then echo upgrade_skipped engy_container_runs; "
     "else echo upgrade_ready; fi"
     "' 2>/dev/null || echo upgrade_failed precheck; else echo upgrade_skipped no_nsenter; fi"
 )

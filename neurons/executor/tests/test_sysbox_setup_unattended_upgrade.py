@@ -140,3 +140,26 @@ def test_a_run_the_kernel_preflight_refuses_records_why_in_its_outcome_line(tmp_
 
     assert re.fullmatch(r"0\.7\.2 \d+ rc=1 step=1 preflight_refused Kernel 5\.15\.0-91-generic is below 5\.19 .*",
                         outcome.read_text())
+
+
+def _engy_default_job_runs(images: str) -> int:
+    script = (
+        f"docker() {{ if [ \"$1\" = ps ]; then echo c1 c2; else printf '%s\\n' {images}; fi; }}\n"
+        + _function("engy_default_job_runs")
+        + "engy_default_job_runs\n"
+    )
+    return subprocess.run(["bash", "-c", script]).returncode
+
+
+def test_a_running_default_job_of_engy_is_seen_by_the_image_it_was_created_from():
+    assert _engy_default_job_runs("daturaai/dolphin:latest ghcr.io/hanlinai/engy-golden-serve:prod") == 0
+
+
+def test_a_host_with_no_default_job_of_engy_goes_on():
+    assert _engy_default_job_runs("daturaai/dolphin:latest daturaai/pearl-miner:1") != 0
+
+
+def test_the_unattended_run_ends_before_docker_is_touched_when_a_default_job_of_engy_runs():
+    text = open(SCRIPT).read()
+
+    assert text.index("! engy_default_job_runs ||") < text.index('DAEMON_JSON_BACKUP="$(dirname')
