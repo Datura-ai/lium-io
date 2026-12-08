@@ -364,6 +364,11 @@ class Settings(BaseSettings):
     VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(
         env="VALIDATOR_LIUMD_EVIDENCE_MODE", default="shadow"
     )
+    # shadow: a node with no kernel GPU list is only logged; enforce: it fails the cycle. The backend's
+    # KERNEL_GPU_UUID_DUPLICATE_ENFORCE is the other half of the same switch: flip both together.
+    VALIDATOR_KERNEL_GPU_UUID_MODE: Literal["shadow", "enforce"] = Field(
+        env="VALIDATOR_KERNEL_GPU_UUID_MODE", default="shadow"
+    )
     # Prod repair path: fetch the liumd manifest from lium-io main and replace a missing/stale
     # /usr/local/bin/liumd only after the manifest sha256 matches.
     LIUMD_BINARY_REFRESH_ENABLED: bool = Field(env="LIUMD_BINARY_REFRESH_ENABLED", default=False)

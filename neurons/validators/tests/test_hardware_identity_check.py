@@ -584,3 +584,20 @@ async def test_an_unknown_block_minor_is_not_a_mismatch(context_factory, monkeyp
 
     assert result.passed is True
     assert result.event.what_we_saw["identity_findings"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "passes"), [("shadow", True), ("enforce", False)])
+async def test_a_node_with_no_kernel_gpu_list_fails_only_when_enforced(context_factory, monkeypatch, mode, passes):
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_KERNEL_GPU_UUID_MODE", mode)
+    result = await _run(_ctx(context_factory, stdout=_stdout(), kernel=None))
+    assert result.passed is passes
+    if not passes:
+        assert result.event.reason_code == Msg.KERNEL_GPU_UUIDS_MISSING.reason
+
+
+@pytest.mark.asyncio
+async def test_an_honest_node_passes_with_the_kernel_gpu_list_enforced(context_factory, monkeypatch):
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_KERNEL_GPU_UUID_MODE", "enforce")
+    result = await _run(_ctx(context_factory, stdout=_stdout()))
+    assert result.passed is True
