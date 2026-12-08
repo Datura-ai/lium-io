@@ -2448,3 +2448,54 @@ async def test_any_gpu_process_in_a_filler_on_an_image_without_process_names_is_
     result = await GpuUsageCheck().run(ctx)
 
     assert result.passed is False
+
+
+COPIED_FILLER = "filler_ea47779c-5a8a-4d6a-9d3e-6f1c2b7e9a10"
+
+
+@pytest.mark.parametrize("named_by", ["snapshot", "backend"])
+@pytest.mark.asyncio
+async def test_a_copy_of_another_nodes_filler_is_named_as_a_copy_not_as_an_outside_workload(
+    context_factory, named_by
+):
+    """A filler container copied over from the provider's other node is Lium's job of that node, not
+    a workload of the provider's: the advice says so and asks to remove only the copy."""
+    services = build_services()
+    if named_by == "snapshot":
+        rented_data = RentedExecutorsResponse(
+            executors={}, all_filler_containers_by_executor={"another-node": [COPIED_FILLER]}
+        )
+    else:
+        rented_data = RentedExecutorsResponse(executors={}, all_filler_containers_by_executor={})
+        services.backend.get_filler_run_active.return_value = FillerRunActiveResponse(
+            active=True, executor_id="another-node"
+        )
+    state = build_state(
+        gpu_details=[{"gpu_utilization": 100, "memory_utilization": 61}],
+        gpu_processes=[{"pid": 3217038, "container_name": COPIED_FILLER}],
+        rented_data=rented_data,
+    )
+    ctx = context_factory(services=services, config=build_context_config(), state=state)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.USAGE_HIGH.reason
+    remediation = result.event.remediation
+    assert "Stop these processes" not in remediation
+    assert f"{COPIED_FILLER} (pid 3217038)" in remediation
+    assert "copy of Lium's idle job of another of your nodes" in remediation
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_filler_name_keeps_the_outside_workload_advice(context_factory):
+    state = build_state(
+        gpu_details=[{"gpu_utilization": 100, "memory_utilization": 61}],
+        gpu_processes=[{"pid": 3217038, "container_name": COPIED_FILLER}],
+        rented_data=RentedExecutorsResponse(executors={}, all_filler_containers_by_executor={}),
+    )
+    ctx = context_factory(services=build_services(), config=build_context_config(), state=state)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert "Stop these processes" in result.event.remediation
