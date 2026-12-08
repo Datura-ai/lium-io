@@ -268,6 +268,27 @@ class HardwareIdentityCheck:
         kernel_uuids = view.uuids
         kernel = sorted(set(kernel_uuids)) if kernel_uuids is not None else None
         gpus = kernel or reported
+        if kernel is None and reported:
+            enforced = settings.VALIDATOR_KERNEL_GPU_UUID_MODE == "enforce"
+            logger.warning(
+                "kernel GPU list unreadable: mode=%s reported=%s",
+                settings.VALIDATOR_KERNEL_GPU_UUID_MODE,
+                len(reported),
+                extra={**(ctx.default_extra or {}), "outcome": Msg.KERNEL_GPU_UUIDS_MISSING.reason},
+            )
+            if enforced:
+                event = render_message(
+                    Msg.KERNEL_GPU_UUIDS_MISSING,
+                    ctx=ctx,
+                    check_id=self.check_id,
+                    what={"reported_gpu_uuids": reported, "kernel_view_source": source},
+                )
+                return CheckResult(
+                    passed=False,
+                    event=event,
+                    fatal=not has_live_rental(ctx),
+                    updates={"hardware_identity_passed": False},
+                )
 
         mountinfo = file_fs = values = boot_id = ""
         if ctx.ssh is not None:
