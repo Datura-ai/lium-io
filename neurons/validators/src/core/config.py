@@ -389,6 +389,17 @@ class Settings(BaseSettings):
         env="LIUMD_SNAPSHOT_SHADOW_EVERY_N_CYCLES", default=4, ge=1
     )
     LIUMD_SNAPSHOT_TIMEOUT_SECONDS: int = Field(env="LIUMD_SNAPSHOT_TIMEOUT_SECONDS", default=90)
+    # The GPU health sampling read: one `liumd collect gpu-health` on a sampled cycle, compared
+    # with the cycle's NVML-only memory read. Log-only and off by default; it never scores.
+    LIUMD_GPU_HEALTH_SHADOW_ENABLED: bool = Field(
+        env="LIUMD_GPU_HEALTH_SHADOW_ENABLED", default=False
+    )
+    LIUMD_GPU_HEALTH_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_GPU_HEALTH_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    LIUMD_GPU_HEALTH_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_GPU_HEALTH_TIMEOUT_SECONDS", default=90
+    )
     # Host-fact checks read the typed snapshot instead of their own SSH read. Off by default;
     # staging turns it on after the shadow proves parity.
     VALIDATOR_LIUMD_HOST_FACTS: bool = Field(env="VALIDATOR_LIUMD_HOST_FACTS", default=False)

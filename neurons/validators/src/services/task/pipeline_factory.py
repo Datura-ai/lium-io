@@ -63,6 +63,7 @@ from .checks import (
     HostPidMaxCheck,
     IdleDiskWriteCheck,
     InspectorRentedCheck,
+    LiumdGpuHealthShadowCheck,
     LiumdSnapshotShadowCheck,
     LiumdVerifyCheck,
     LoginUserCheck,
@@ -131,6 +132,13 @@ def _snapshot_shadow_checks() -> list[Check]:
     if not settings.LIUMD_SNAPSHOT_SHADOW_ENABLED:
         return []
     return [LiumdSnapshotShadowCheck()]
+
+
+def _gpu_health_shadow_checks() -> list[Check]:
+    """The GPU health collection-parity shadow, only when its flag is on; log-only."""
+    if not settings.LIUMD_GPU_HEALTH_SHADOW_ENABLED:
+        return []
+    return [LiumdGpuHealthShadowCheck()]
 
 
 def _liumd_checks(mode: str) -> list[Check]:
@@ -442,6 +450,8 @@ class PipelineFactory:
                 # The host collection-parity sample reads the facts every check above settled; before
                 # the rented halt, so a rented node is compared too.
                 *_snapshot_shadow_checks(),
+                # the GPU health sample, after the cycle's own NVML read and before the rented halt
+                *_gpu_health_shadow_checks(),
                 DuplicateExecutorCheck(),
                 CollateralStatusCheck(),
                 # DAH-4709: an idle node inside its provider maintenance window fails here, before the
@@ -645,6 +655,7 @@ class PipelineFactory:
                 GpuKernelCountCheck(),
                 # same place as in build_checks(): before the rented halt
                 *_snapshot_shadow_checks(),
+                *_gpu_health_shadow_checks(),
                 DuplicateExecutorCheck(),
                 CollateralStatusCheck(),
                 ProviderMaintenanceCheck(),

@@ -7,7 +7,12 @@ import json
 import bittensor
 import pytest
 from services.executor_api_client import COLLECT_SCHEMA, LiumdUnavailable, build_collect_intent
-from services.liumd_exec_client import LiumdCollectClient, LiumdHostSnapshot, LiumdRefusal
+from services.liumd_exec_client import (
+    LiumdCollectClient,
+    LiumdGpuHealthSnapshot,
+    LiumdHostSnapshot,
+    LiumdRefusal,
+)
 from test_liumd_exec_client import FakeConnection, FakeProcess
 
 
@@ -23,11 +28,11 @@ def collect_intent():
     )
 
 
-def _snapshot(intent, *, nonce=None) -> bytes:
+def _snapshot(intent, *, nonce=None, domain=None) -> bytes:
     return json.dumps(
         {
             "schema": COLLECT_SCHEMA,
-            "domain": "host",
+            "domain": domain or intent["domain"],
             "nonce": nonce or intent["nonce"],
             "executor_uuid": intent["executor_uuid"],
             "collected_at": 1_800_000_000,
@@ -116,4 +121,32 @@ async def test_a_missing_or_non_object_snapshot_is_malformed(keypair, collect_in
     conn = FakeConnection(FakeProcess(json.dumps(doc).encode(), 0))
     with pytest.raises(LiumdUnavailable) as exc:
         await _collect(keypair, collect_intent, conn)
+    assert exc.value.reason == "malformed"
+
+@pytest.mark.asyncio
+async def test_gpu_health_uses_its_own_command_and_domain(keypair):
+    intent = build_collect_intent(
+        executor_uuid="exec-1", miner_hotkey="5Miner", domain="gpu_health", deadline_s=60
+    )
+    process = FakeProcess(_snapshot(intent), 0)
+    conn = FakeConnection(process)
+
+    answer = await LiumdCollectClient(keypair, timeout_s=5).collect_gpu_health(conn, intent)
+
+    assert isinstance(answer, LiumdGpuHealthSnapshot)
+    assert answer.nonce == intent["nonce"]
+    assert answer.snapshot["gpus"][0]["uuid"] == "GPU-1"
+    command = conn.calls[0][0]
+    assert "collect gpu-health" in command
+    assert json.loads(process.stdin.data)["domain"] == "gpu_health"
+
+
+@pytest.mark.asyncio
+async def test_an_answer_for_another_domain_is_refused_as_malformed(keypair):
+    intent = build_collect_intent(
+        executor_uuid="exec-1", miner_hotkey="5Miner", domain="gpu_health", deadline_s=60
+    )
+    conn = FakeConnection(FakeProcess(_snapshot(intent, domain="host"), 0))
+    with pytest.raises(LiumdUnavailable) as exc:
+        await LiumdCollectClient(keypair, timeout_s=5).collect_gpu_health(conn, intent)
     assert exc.value.reason == "malformed"

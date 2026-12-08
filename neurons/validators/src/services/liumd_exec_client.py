@@ -62,8 +62,11 @@ def liumd_command() -> str:
     return liumd_paths_sh() + 'exec "$b" run'
 
 
-def collect_command() -> str:
-    return liumd_paths_sh() + 'exec "$b" collect host'
+def collect_command(domain: str = "host") -> str:
+    """The exec command for one collection domain. The wire spells the GPU health domain with an
+    underscore and the CLI with a hyphen; the domain is a fixed constant, never peer text."""
+    spelling = {"gpu_health": "gpu-health"}.get(domain, domain)
+    return liumd_paths_sh() + f'exec "$b" collect {shlex.quote(spelling)}'
 
 
 # The refusal codes each exit status may carry (lium.local_verify/1's ErrorCode). Anything else in
@@ -96,6 +99,19 @@ class LiumdRefusal:
 @dataclass(frozen=True)
 class LiumdHostSnapshot:
     """`liumd collect host` answered one typed host snapshot."""
+
+    nonce: str
+    executor_uuid: str
+    collected_at: int
+    elapsed_ms: int
+    snapshot: dict[str, Any]
+    build_sha: str
+    round_trip_ms: int
+
+
+@dataclass(frozen=True)
+class LiumdGpuHealthSnapshot:
+    """`liumd collect gpu-health` answered one typed GPU health snapshot."""
 
     nonce: str
     executor_uuid: str
@@ -262,31 +278,59 @@ class LiumdExecClient:
 
 
 class LiumdCollectClient(LiumdExecClient):
-    """One `liumd collect host` per call on the pipeline's SSH connection.
+    """One `liumd collect <domain>` per call on the pipeline's SSH connection.
 
     Same channel and reading bounds as `liumd run`; a host without liumd is `not_supported` and
-    the caller keeps the SSH path. Only a document with this intent's nonce and executor is
-    accepted as an answer.
+    the caller keeps the SSH path. Only a document with this intent's nonce, executor and domain
+    is accepted as an answer.
     """
 
     async def collect_host(
         self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any]
     ) -> LiumdHostSnapshot | LiumdRefusal:
+        doc = await self._collect_doc(ssh, intent, intent["domain"])
+        if isinstance(doc, LiumdRefusal):
+            return doc
+        return LiumdHostSnapshot(**self._snapshot_fields(doc))
+
+    async def collect_gpu_health(
+        self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any]
+    ) -> LiumdGpuHealthSnapshot | LiumdRefusal:
+        doc = await self._collect_doc(ssh, intent, intent["domain"])
+        if isinstance(doc, LiumdRefusal):
+            return doc
+        return LiumdGpuHealthSnapshot(**self._snapshot_fields(doc))
+
+    async def _collect_doc(
+        self, ssh: asyncssh.SSHClientConnection, intent: dict[str, Any], domain: str
+    ) -> dict[str, Any] | LiumdRefusal:
         signed = sign_intent(intent, self.keypair)
         started = time.perf_counter()
         try:
             finished = await asyncio.wait_for(
-                self._exchange(ssh, signed, collect_command()), self.timeout_s
+                self._exchange(ssh, signed, collect_command(domain)), self.timeout_s
             )
         except TimeoutError:
             raise LiumdUnavailable("timeout", f"no exit status within {self.timeout_s}s")
         round_trip_ms = int((time.perf_counter() - started) * 1000)
-        return self._interpret_collect(finished, intent, round_trip_ms)
+        return self._interpret_snapshot(finished, intent, round_trip_ms)
 
     @staticmethod
-    def _interpret_collect(
+    def _snapshot_fields(doc: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "nonce": str(doc.get("nonce")),
+            "executor_uuid": str(doc.get("executor_uuid")),
+            "collected_at": _int(doc.get("collected_at")),
+            "elapsed_ms": _int(doc.get("elapsed_ms")),
+            "snapshot": doc["snapshot"],
+            "build_sha": doc.get("build_sha") if isinstance(doc.get("build_sha"), str) else "",
+            "round_trip_ms": _int(doc.get("round_trip_ms")),
+        }
+
+    @staticmethod
+    def _interpret_snapshot(
         finished: _Finished, intent: dict[str, Any], round_trip_ms: int
-    ) -> LiumdHostSnapshot | LiumdRefusal:
+    ) -> dict[str, Any] | LiumdRefusal:
         if finished.oversized:
             raise LiumdUnavailable("malformed", f"answer longer than {MAX_ANSWER_BYTES} bytes")
         if finished.stderr_flood:
@@ -309,18 +353,12 @@ class LiumdCollectClient(LiumdExecClient):
                 "executor_uuid"
             ):
                 raise LiumdUnavailable("malformed", "answer does not echo this intent")
+            if doc.get("domain") != intent.get("domain"):
+                raise LiumdUnavailable("malformed", "answer is for another collection domain")
             snapshot = doc.get("snapshot")
             if not isinstance(snapshot, dict):
                 raise LiumdUnavailable("malformed", "answer carries no snapshot object")
-            return LiumdHostSnapshot(
-                nonce=str(doc.get("nonce")),
-                executor_uuid=str(doc.get("executor_uuid")),
-                collected_at=_int(doc.get("collected_at")),
-                elapsed_ms=_int(doc.get("elapsed_ms")),
-                snapshot=snapshot,
-                build_sha=doc.get("build_sha") if isinstance(doc.get("build_sha"), str) else "",
-                round_trip_ms=round_trip_ms,
-            )
+            return {**doc, "round_trip_ms": round_trip_ms}
         if status in REFUSAL_ERRORS_BY_EXIT:
             try:
                 doc = json.loads(finished.stdout)
