@@ -27,7 +27,12 @@ from core.docker_utils import DockerCommand
 import services.docker_service as docker_service_module
 from ssh_channel_double import create_process_answering_through
 from services.attestation_service import AttestationError
-from services.image_flatten import FLATTEN_NO_DISK_RENTER_SENTENCE, ImageFlattenNoDisk
+from services.image_flatten import (
+    FLATTEN_NO_DISK_RENTER_SENTENCE,
+    IMAGE_VOLUME_PATH_RENTER_SENTENCE,
+    ImageFlattenNoDisk,
+    ImageFlattenRefused,
+)
 import services.image_flatten as image_flatten_module
 from services.cvm_quote_broker import DSTACK_GUEST_SOCKET_PATH, QUOTE_BROKER_SOCKET_PATH
 from services.prerun_host_probe import IMAGE_CONFIG_MISSING, PrerunHostProbe
@@ -13575,6 +13580,15 @@ async def test_no_disk_for_the_flattened_copy_fails_with_the_renter_sentence(doc
     with pytest.raises(ImageFlattenNoDisk) as exc:
         await _create_with_flatten(docker_service, client, flatten)
     assert exc.value.renter_sentence.startswith("not enough free disk on this node")
+
+
+@pytest.mark.asyncio
+async def test_a_refused_image_volume_path_fails_with_the_renter_sentence(docker_service):
+    client = _SysboxFailingRentalClient({"sglang"})
+    flatten = AsyncMock(side_effect=ImageFlattenRefused(IMAGE_VOLUME_PATH_RENTER_SENTENCE))
+    with pytest.raises(ImageFlattenRefused) as exc:
+        await _create_with_flatten(docker_service, client, flatten)
+    assert exc.value.renter_sentence == IMAGE_VOLUME_PATH_RENTER_SENTENCE
 
 
 @pytest.mark.asyncio
