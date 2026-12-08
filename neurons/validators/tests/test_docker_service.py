@@ -5181,7 +5181,12 @@ async def test_sdk_lifecycle_missing_host_key_returns_typed_failure_without_sdk_
 
     assert isinstance(result, FailedContainerRequest)
     assert result.error_type == error_type
-    assert "Missing executor SSH host key" in result.msg
+    if method_name == "delete_container":
+        assert result.msg == "Error: Executor unreachable"
+        assert result.error_code == FailedContainerErrorCodes.ExecutorUnreachable
+        assert "Missing executor SSH host key" in result.detail
+    else:
+        assert "Missing executor SSH host key" in result.msg
     assert docker_service.rental_docker_client_factory.connect_calls == []
     assert connect_mock.call_count == 0
 
