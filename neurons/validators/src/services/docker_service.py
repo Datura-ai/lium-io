@@ -3221,7 +3221,11 @@ async def require_rental_egress_rules(
 
     async def run(command: str):
         async with asyncio.timeout(bound):
-            return await own_ssh.run(_host_bounded_command(command, HELPER_TIMEOUT_SECONDS))
+            result = await own_ssh.run(_host_bounded_command(command, HELPER_TIMEOUT_SECONDS))
+            # sshd frees a closed session only on its next loop turn, so on a MaxSessions=1 host the next command's
+            # session, opened at once, is refused ("no more sessions"); a request it answers after that turn orders it
+            await own_ssh._make_global_request(b"keepalive@openssh.com")
+            return result
 
     try:
         async with contextlib.AsyncExitStack() as stack:

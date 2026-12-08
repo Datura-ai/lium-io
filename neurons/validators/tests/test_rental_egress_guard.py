@@ -10,6 +10,7 @@ import shlex
 import subprocess
 from types import SimpleNamespace
 
+import asyncssh
 import pytest
 from datura import rental_egress
 from datura.rental_egress import (
@@ -1619,6 +1620,9 @@ def _reads(events, answer):
         def abort(self):
             events.append(("aborted", True))
 
+        async def _make_global_request(self, request):
+            pass
+
     @contextlib.asynccontextmanager
     async def connect():
         if answer == "unopened":
@@ -1696,6 +1700,46 @@ async def test_the_create_reads_every_rental_bridge_back_on_one_ssh_connection(m
 
     assert "read" in [e[0] for e in events]
     assert len(dials) == 1
+
+
+@pytest.mark.asyncio
+async def test_on_a_one_session_host_every_read_on_the_shared_connection_is_answered(monkeypatch, caplog):
+    # sshd (MaxSessions 1) refuses a session opened before its loop has freed the last one; a request it answers
+    # comes after that free
+    from services import docker_service
+
+    events = []
+    monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, True))
+    reads = _reads(events, True)
+
+    @contextlib.asynccontextmanager
+    async def connect():
+        async with reads() as inner:
+
+            class OneSessionHost:
+                last_session_freed = True
+
+                async def run(self, command):
+                    if not self.last_session_freed:
+                        raise asyncssh.ChannelOpenError(asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED, "open failed")
+                    self.last_session_freed = False
+                    return await inner.run(command)
+
+                async def _make_global_request(self, request):
+                    self.last_session_freed = True
+
+                def abort(self):
+                    inner.abort()
+
+            yield OneSessionHost()
+
+    executor_apply = await asyncio.wait_for(
+        docker_service.require_rental_egress_rules(connect, SimpleNamespace(), None, "miner-hk"), 5
+    )
+
+    assert executor_apply is not None
+    assert [e[0] for e in events] == ["apply", "read", "aborted"]
+    assert "did not complete" not in caplog.text
 
 
 @pytest.mark.asyncio
