@@ -403,6 +403,9 @@ class TaskService:
                             *(error.model_dump(mode="json") for error in availability_errors([waiting])),
                         ]
                     result.availability_errors = result.availability_errors or None
+                # the validator reached the node and its run ended on a check of its own: a None here still counts as
+                # a reading in the cycle's outage share. A lost session is left out, as it may be the outage itself
+                result.reached_the_node = not session_lost
                 # DAH-3405: the last event is the one that ended the run — the failed fatal check,
                 # the finalize event of a run that completed without a score, or the rented halt
                 # (success=True, score 0 when the image is OUTDATED).
