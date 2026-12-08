@@ -54,6 +54,7 @@ def _run(
         "USER": "u",
         "SHELL": "/bin/true",
         "HOME": str(tmp_path),
+        "WSL_ROOT": str(tmp_path / "fs"),  # the host's own /run and /proc never decide a test
     }
     if tty:
         return _run_at_a_terminal({**base, **env}), (state / "log").read_text()
@@ -135,9 +136,30 @@ def test_missing_compose_plugin_that_cannot_be_installed_names_the_package(tmp_p
     assert "docker-compose-v2" in proc.stderr
 
 
-@pytest.mark.parametrize("release", ["5.15.167-microsoft-standard-WSL2", "4.4.0-19041-Microsoft"])
-def test_wsl_is_refused_before_any_package_change(tmp_path: Path, release: str) -> None:
+@pytest.mark.parametrize(
+    ("release", "markers"),
+    [
+        pytest.param("5.15.167-microsoft-standard-WSL2", [], id="WSL2 kernel"),
+        pytest.param("4.4.0-19041-Microsoft", [], id="WSL1 kernel"),
+        pytest.param(
+            "6.6.87-custom",
+            ["run/WSL/", "proc/sys/fs/binfmt_misc/WSLInterop-late"],
+            id="custom, late interop",
+        ),
+        pytest.param("6.6.87-custom", ["run/WSL/"], id="custom kernel, no interop registration"),
+    ],
+)
+def test_wsl_is_refused_before_any_package_change(
+    tmp_path: Path, release: str, markers: list[str]
+) -> None:
     # ticket 1576: under WSL2 the base install pulled nvidia-dkms, whose build failed on the WSL kernel
+    for marker in markers:
+        path = tmp_path / "fs" / marker
+        if marker.endswith("/"):
+            path.mkdir(parents=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
     proc, log = _run(tmp_path, KERNEL_RELEASE=release, SUDO_NEEDS_PASSWORD="1")
     assert proc.returncode != 0
     assert "Windows Subsystem for Linux" in proc.stderr and "native Ubuntu 24.04" in proc.stderr
