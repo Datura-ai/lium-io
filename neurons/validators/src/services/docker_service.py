@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple, TypeVar
 from uuid import UUID, uuid4
@@ -4089,6 +4089,25 @@ def _jupyter_root_sed(root: str) -> str:
     if not _PLAINTEXT_PATH_RE.fullmatch(root):
         raise ValueError(f"refusing Jupyter root {root!r}: not a plain absolute path")
     return shlex.quote(f"s#--ServerApp.root_dir=/root #--ServerApp.root_dir={root} #")
+
+
+# DAH-7425: the pod gets the validator's own run_jupyter.sh (the image copy, build context executor_setup, then the
+# repo's), never the node's: an older executor's script runs apt without the lock the pod's SSH bootstrap holds
+# while it installs its tools in the background, so the two collide on dpkg's lock
+_RUN_JUPYTER_PATHS = (
+    Path("/app/executor_setup/run_jupyter.sh"),
+    Path(__file__).resolve().parents[3] / "executor" / "run_jupyter.sh",
+)
+
+
+@cache
+def _run_jupyter_script() -> str:
+    for path in _RUN_JUPYTER_PATHS:
+        try:
+            return path.read_text()
+        except OSError:
+            continue
+    raise FileNotFoundError("run_jupyter.sh is not bundled with this validator")
 
 
 _DIND_STOP_ATTEMPTS = 3
@@ -8951,22 +8970,21 @@ class DockerService:
     ):
         # refused before any command runs on the host, not halfway through the copy
         root_sed = _jupyter_root_sed(local_volume_path if local_volume or encrypted_local_volume else "/root")
+        script = _run_jupyter_script()
         if local_volume and not encrypted_local_volume:
             temp_container_name = f"temp_jupyter_copy_{uuid4()}"
             try:
-                # attached, not -d: a detached copy races the `rm -f` below and a failed cp is
+                # attached, not -d: a detached copy races the `rm -f` below and a failed write is
                 # never seen, so the chmod later fails with "No such file or directory".
-                # --remove-destination: the volume is the renter's, so whatever sits at the target
+                # rm -f first: the volume is the renter's, so whatever sits at the target
                 # (a FIFO would block the open forever) is unlinked, not opened; the timeout is the
                 # backstop, after which the `rm -fv` below kills the container.
                 command = (
-                    f"/usr/bin/docker run --rm -v "
+                    f"/usr/bin/docker run --rm -i -v "
                     f"{_quote_safe_docker_volume_name(local_volume, field_name='local_volume')}:/mnt "
                     f"--name {temp_container_name} --entrypoint sh "
                     f"daturaai/compute-subnet-executor:latest -c "
-                    + shlex.quote(
-                        f"cp --remove-destination /root/app/run_jupyter.sh /mnt/ && sed -i {root_sed} /mnt/run_jupyter.sh"
-                    )
+                    + shlex.quote(f"rm -f /mnt/run_jupyter.sh && sed {root_sed} > /mnt/run_jupyter.sh")
                 )
                 await self.execute_and_stream_logs(
                     ssh_client=ssh_client,
@@ -8976,7 +8994,8 @@ class DockerService:
                     log_extra=log_extra,
                     timeout=_JUPYTER_SCRIPT_COPY_TIMEOUT_SEC,
                     raise_exception=True,
-                    # a killed cp can leave an empty script and no stderr; only the status shows it
+                    stdin_data=script,
+                    # a killed write can leave an empty script and no stderr; only the status shows it
                     check_exit_status=True,
                 )
             finally:
@@ -9042,9 +9061,7 @@ class DockerService:
                 raise_exception=True,
             )
             command = (
-                f"test -s /root/app/run_jupyter.sh || "
-                f"{{ echo 'run_jupyter.sh is missing on the executor host' >&2; exit 1; }}; "
-                f"sed {root_sed} /root/app/run_jupyter.sh | /usr/bin/docker exec -i -u 0 {container_q} "
+                f"sed {root_sed} | /usr/bin/docker exec -i -u 0 {container_q} "
                 f"sh -c {shlex.quote(f'cat > {target_q}/run_jupyter.sh && chmod +x {target_q}/run_jupyter.sh')}"
             )
             await self.execute_and_stream_logs(
@@ -9054,6 +9071,7 @@ class DockerService:
                 log_text="Installing run_jupyter.sh",
                 log_extra=log_extra,
                 raise_exception=True,
+                stdin_data=script,
             )
             command = (
                 f"/usr/bin/docker exec -i -u 0 {container_q} sh -c "
