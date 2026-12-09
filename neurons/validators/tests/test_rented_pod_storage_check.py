@@ -126,6 +126,26 @@ async def test_the_read_measures_each_pod_root_inside_the_pod(context_factory, t
 
 
 @pytest.mark.asyncio
+async def test_a_failed_read_says_why_in_the_unknown_verdict(context_factory, tmp_path):
+    # review 4854979808: the real read script with a docker stand-in whose exec fails; the error stays on the
+    # pod's line, so the UNKNOWN verdict shows it
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = inspect ]; then echo "/pod_1|1g"; exit 0; fi\n'
+        'printf "OCI runtime exec failed\\nstat: not found\\n" >&2; exit 126\n'
+    )
+    docker.chmod(0o755)
+    script = _READ_SCRIPT.format(names="pod_1").replace("/usr/bin/docker", str(docker))
+    out = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, check=False)
+
+    result = await RentedPodStorageCheck().run(_ctx(context_factory, _ssh(out.stdout)))
+
+    assert result.event.reason_code == Msg.UNKNOWN.reason
+    assert result.event.what_we_saw["read_lines"] == ["/pod_1|1g|OCI runtime exec failed stat: not found "]
+
+
+@pytest.mark.asyncio
 async def test_no_running_rental_reads_nothing(context_factory):
     seen = []
     result = await RentedPodStorageCheck().run(
