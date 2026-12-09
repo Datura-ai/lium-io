@@ -187,6 +187,10 @@ class ContainerCreateRequest(ContainerRequest):
     # 1.18.0: False when the backend rents the pod part of its host; the validator then withholds the host-wide
     # devices whatever GPUs the host shows. None from an older backend: the validator's own count decides.
     whole_host: bool | None = None
+    # True on a recreate the platform started itself (not the renter's own reboot or edit): the replacement starts
+    # from a commit of the current container, so what the renter changed outside the volume carries over. None or
+    # False starts it from `docker_image`, as before.
+    keep_container_layer: bool | None = None
 
 
 @BACKEND_MESSAGES.register

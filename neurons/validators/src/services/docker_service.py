@@ -2099,6 +2099,14 @@ _EDIT_PARKED_RECORD_TIMEOUT_SECONDS = 2
 _RESTORE_BRING_UP_TIMEOUT_SECONDS = 300
 # copying the renter files of a parked layer onto the pod's kept copy: a renter may have written gigabytes unmounted
 _KEPT_COPY_TIMEOUT_SECONDS = 900
+# `docker commit` of a parked container writes its writable layer once: ~ layer size / disk write rate. Half the
+# backend's 30-min REBOOT_PENDING window, so the rest of the recreate still fits in it
+_KEEP_LAYER_COMMIT_TIMEOUT_SECONDS = 900
+
+
+def keep_layer_image(pod_id: str) -> str:
+    # one tag per pod: the next platform recreate commits over it, the pod's delete removes it
+    return f"lium-pod-layer-{pod_id}"
 
 
 def _seconds_left(deadline: float) -> int:
@@ -2543,6 +2551,27 @@ class _EditSwap:
             await self._copy_into_kept(parked, ids_by_name.get(kept[-1]) or kept[-1], upper_dir)
         logger.info(_m("Parked current container for edit", extra=get_extra_info({**self.default_extra, "parked": parked})))
         return parked
+
+    async def commit_parked(self, image: str) -> None:
+        """Commit the parked container to `image`, so a platform recreate starts the replacement with everything the
+        renter changed outside the volume (mounts are not committed). A commit that fails or runs out of time (disk
+        full, a huge layer) fails the edit before anything else changes, and the undo brings the parked container
+        back: a replacement is never started without the renter's layer."""
+        try:
+            committed = await self._run(
+                f"/usr/bin/docker commit {shlex.quote(self.parked_id)} {shlex.quote(image)}",
+                _KEEP_LAYER_COMMIT_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            raise Exception(
+                f"[keep_container_layer] the pod's container could not be saved: {exc!r}; the pod was not recreated"
+            ) from exc
+        if committed.exit_status != 0:
+            reason = "it ran out of time" if committed.exit_status == 124 else f"exit {committed.exit_status}"
+            raise Exception(
+                f"[keep_container_layer] the pod's container could not be saved: "
+                f"{(committed.stderr or '').strip() or reason}; the pod was not recreated"
+            )
 
     async def _copy_into_kept(self, parked: str, kept: str, upper_dir: str | None) -> None:
         """Copy the files the parked layer itself added or changed under the plaintext path, outside the validator start
@@ -5381,7 +5410,9 @@ class DockerService:
         image_command_fallback: tuple[str, ...] = (),
         docker_data_volume_driver: str | None = None,
         restart_policy: str | None = "unless-stopped",
+        image: str | None = None,
     ) -> ContainerRunSpec:
+        # `image`: the commit of the parked container (keep_container_layer), else the payload's image
         # A sysbox pod's inner dockerd writes /var/lib/docker; without a mount there it lands in an
         # uncapped host volume (the image's VOLUME, or sysbox's own) that can fill the host disk. It
         # takes half the pod's storage allowance, the writable layer the rest, so the two together
@@ -5446,7 +5477,7 @@ class DockerService:
         devices = tuple(device_mounts)
 
         return ContainerRunSpec(
-            image=payload.docker_image,
+            image=image or payload.docker_image,
             name=container_name,
             command=(
                 build_container_command_argv(custom_options.startup_commands)
@@ -12593,6 +12624,8 @@ class DockerService:
                     protected_volume_names.add(local_volume)
 
                 protected_container_names = list(payload.active_container_names or [])
+                # the commit of the parked container the replacement starts from (keep_container_layer)
+                layer_image: str | None = None
                 if local_volume:
                     # DAH-2740: an edit keeps its current container, parked, until the replacement runs;
                     # the sweep below must not treat the parked name as stale. A failed edit brings
@@ -12636,6 +12669,13 @@ class DockerService:
                         raise
                     if parked_name:
                         protected_container_names.append(parked_name)
+                    if parked_name and payload.keep_container_layer:
+                        # a platform recreate keeps the renter's changes outside the volume (2fbc01e9: a GPU-move
+                        # recreate started the image fresh and the renter's installs were gone)
+                        # shortcut: each such recreate adds one image layer (Docker caps ~125); squash if a pod nears it
+                        current_step = "keep_container_layer"
+                        await edit_swap.commit_parked(keep_layer_image(payload.pod_id))
+                        layer_image = keep_layer_image(payload.pod_id)  # set only once the commit answered 0
                     # the park, and the earlier edit's removals waited for above, changed the container listing
                     docker_listing_probe = None
 
@@ -13213,6 +13253,7 @@ class DockerService:
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
+                    image=layer_image,
                 )
 
                 logger.info(
@@ -16894,6 +16935,14 @@ class DockerService:
                     default_extra=default_extra,
                     unless_create_runs=True,
                 )
+                # the commit a platform recreate started the pod from (keep_container_layer); none for most pods
+                if not inflight_creates.is_running(payload.pod_id):
+                    with _best_effort_delete_step(log, "remove_kept_layer_image"):
+                        await _run_with_host_timeout(
+                            ssh_client,
+                            f"/usr/bin/docker image rm {shlex.quote(keep_layer_image(payload.pod_id))} 2>/dev/null || true",
+                            _PARK_COMMAND_TIMEOUT_SECONDS,
+                        )
 
                 # DAH-2356: restore the pre-cap GPU power limits after a Lium PEARL filler is
                 # removed, so the next rental gets the machine at its original power.
