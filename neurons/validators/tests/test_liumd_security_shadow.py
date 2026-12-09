@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 
 import pytest
 import services.task.checks.liumd_security_shadow as security_shadow
-from services.executor_api_client import LiumdUnavailable
-from services.liumd_exec_client import LiumdCollectSnapshot, LiumdRefusal
 from services.task.checks.liumd_security_shadow import (
     LiumdSecurityShadowCheck,
     compare_security_snapshot,
@@ -221,34 +220,25 @@ class _SSH:
         return _HostKey(self.body) if self.body else None
 
 
-class _Client:
-    def __init__(self, answer):
-        self.answer = answer
-        self.calls = []
-
-    async def collect_security(self, ssh, intent):
-        self.calls.append(intent)
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        return self.answer
-
-
-def _collected(snapshot=None) -> LiumdCollectSnapshot:
-    return LiumdCollectSnapshot(
-        nonce="0123456789abcdef0123456789abcdef",
-        executor_uuid="executor-123",
-        collected_at=1_800_000_000,
-        elapsed_ms=4,
-        snapshot=json.loads(json.dumps(snapshot or SNAPSHOT)),
-        build_sha="abc1234",
-        round_trip_ms=380,
-    )
+def _envelope(snapshot=None) -> dict:
+    return {
+        "snapshot": json.loads(json.dumps(snapshot or SNAPSHOT)),
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "executor_uuid": "executor-123",
+        "collected_at": 1_800_000_000,
+        "elapsed_ms": 4,
+        "build_sha": "abc1234",
+        "round_trip_ms": 380,
+    }
 
 
-def _context(*, redis=None, specs=SPECS, state=None, ssh=None, **extra):
-    base = build_state(specs=specs, gpu_identity=GPU_IDENTITY)
+def _context(*, redis=None, specs=SPECS, state=None, ssh=None, snapshot="default", **extra):
     if state:
         base = build_state(specs=specs, **state)
+    else:
+        base = build_state(specs=specs, gpu_identity=GPU_IDENTITY)
+    if snapshot is not None:
+        base = replace(base, security_snapshot=_envelope() if snapshot == "default" else snapshot)
     return make_context(
         services=build_services(redis=redis or _Redis()),
         config=build_context_config(validator_keypair=object()),
@@ -256,11 +246,6 @@ def _context(*, redis=None, specs=SPECS, state=None, ssh=None, **extra):
         ssh=ssh or _SSH(),
         **extra,
     )
-
-
-def _check(answer) -> tuple[LiumdSecurityShadowCheck, _Client]:
-    client = _Client(answer)
-    return LiumdSecurityShadowCheck(client_factory=lambda ctx, timeout: client), client
 
 
 @pytest.fixture(autouse=True)
@@ -285,11 +270,10 @@ def _fields(caplog) -> dict[str, dict]:
 @pytest.mark.asyncio
 async def test_a_matching_snapshot_logs_one_line_per_field_and_never_fails(caplog):
     caplog.set_level(logging.INFO, logger=security_shadow.__name__)
-    check, client = _check(_collected())
+    check = LiumdSecurityShadowCheck()
     result = await check.run(_context())
     assert result.passed is True
     assert result.updates == {}
-    assert client.calls and client.calls[0]["domain"] == "security"
     fields = _fields(caplog)
     assert fields["dmi.sys_vendor"]["status"] == "match"
     assert fields["ncu.profiling_access"]["status"] == "match"
@@ -310,6 +294,9 @@ async def test_a_matching_snapshot_logs_one_line_per_field_and_never_fails(caplo
     assert fields["dmi_overlay.fstype"]["new"] == "tmpfs"
     assert fields["boot.secure_boot.enabled"]["new"] is True
     summary = [record for record in _records(caplog) if "summary" in record][0]
+    assert summary["nonce"] == "0123456789abcdef0123456789abcdef"
+    assert summary["build_sha"] == "abc1234"
+    assert summary["round_trip_ms"] == 380
     assert summary["summary"]["parity"]["different"] == 0
     assert summary["summary"]["parity"]["missing_new"] == 0
     assert summary["summary"]["new"]["total"] > 0
@@ -320,7 +307,7 @@ async def test_a_matching_snapshot_logs_one_line_per_field_and_never_fails(caplo
 async def test_a_foreign_host_key_is_logged_and_never_fails_the_node(caplog):
     caplog.set_level(logging.INFO, logger=security_shadow.__name__)
     other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOtherKeyOtherKeyOtherKeyOther"
-    check, _ = _check(_collected())
+    check = LiumdSecurityShadowCheck()
     result = await check.run(_context(ssh=_SSH(other)))
     assert result.passed is True
     fields = _fields(caplog)
@@ -334,7 +321,7 @@ async def test_an_overlaid_dmi_value_is_logged_as_different(caplog):
     caplog.set_level(logging.INFO, logger=security_shadow.__name__)
     specs = json.loads(json.dumps(SPECS))
     specs["dmi"]["sys_vendor"] = "QEMU"
-    check, _ = _check(_collected())
+    check = LiumdSecurityShadowCheck()
     await check.run(_context(specs=specs))
     fields = _fields(caplog)
     assert fields["dmi.sys_vendor"]["status"] == "different"
@@ -346,7 +333,7 @@ async def test_an_overlaid_dmi_value_is_logged_as_different(caplog):
 async def test_a_changed_profiling_flag_is_logged_as_different(caplog):
     caplog.set_level(logging.INFO, logger=security_shadow.__name__)
     specs = {**SPECS, "ncu_profiling_access": "restricted"}
-    check, _ = _check(_collected())
+    check = LiumdSecurityShadowCheck()
     await check.run(_context(specs=specs))
     fields = _fields(caplog)
     assert fields["ncu.profiling_access"]["status"] == "different"
@@ -362,8 +349,8 @@ async def test_an_account_missing_from_the_snapshot_is_missing_new(caplog):
         row for row in snapshot["accounts"]["uid0_users"] if row["name"] != "root"
     ]
     snapshot["accounts"]["login_users"] = []
-    check, _ = _check(_collected(snapshot))
-    result = await check.run(_context())
+    check = LiumdSecurityShadowCheck()
+    result = await check.run(_context(snapshot=_envelope(snapshot)))
     assert result.passed is True
     fields = _fields(caplog)
     assert fields["ssh_host_keys.presented"]["status"] == "match"
@@ -373,7 +360,7 @@ async def test_an_account_missing_from_the_snapshot_is_missing_new(caplog):
 @pytest.mark.asyncio
 async def test_the_kernel_gpu_view_and_the_checks_own_state_are_uncollected(caplog):
     caplog.set_level(logging.INFO, logger=security_shadow.__name__)
-    check, _ = _check(_collected())
+    check = LiumdSecurityShadowCheck()
     state = {
         "gpu_identity": GPU_IDENTITY,
         "kernel_gpu_uuids": ["GPU-1111"],
@@ -403,7 +390,7 @@ async def test_the_kernel_gpu_view_and_the_checks_own_state_are_uncollected(capl
 async def test_the_dmi_block_is_new_scope_when_the_scrape_carries_none(caplog):
     caplog.set_level(logging.INFO, logger=security_shadow.__name__)
     specs = {key: value for key, value in SPECS.items() if key != "dmi"}
-    check, _ = _check(_collected())
+    check = LiumdSecurityShadowCheck()
     await check.run(_context(specs=specs))
     fields = _fields(caplog)
     assert fields["dmi.sys_vendor"]["scope"] == "new"
@@ -413,24 +400,16 @@ async def test_the_dmi_block_is_new_scope_when_the_scrape_carries_none(caplog):
 
 @pytest.mark.asyncio
 async def test_no_snapshot_logs_a_skip_and_never_fails():
-    check, _ = _check(LiumdUnavailable("timeout", "no exit status"))
-    result = await check.run(_context())
+    check = LiumdSecurityShadowCheck()
+    result = await check.run(_context(snapshot=None))
     assert result.passed is True
     assert result.updates == {}
 
 
 @pytest.mark.asyncio
-async def test_a_refused_intent_is_a_skip_and_never_fails():
-    check, _ = _check(
-        LiumdRefusal(
-            exit_status=2,
-            error="invalid_intent",
-            detail="unknown domain",
-            echoed=True,
-            round_trip_ms=3,
-        )
-    )
-    result = await check.run(_context())
+async def test_an_envelope_without_a_snapshot_document_is_a_skip():
+    check = LiumdSecurityShadowCheck()
+    result = await check.run(_context(snapshot={"nonce": "n", "snapshot": None}))
     assert result.passed is True
     assert result.updates == {}
 
@@ -439,19 +418,17 @@ async def test_a_refused_intent_is_a_skip_and_never_fails():
 async def test_an_unsampled_cycle_makes_no_record(caplog, monkeypatch):
     caplog.set_level(logging.INFO, logger=security_shadow.__name__)
     monkeypatch.setattr(settings, "LIUMD_SECURITY_SHADOW_EVERY_N_CYCLES", 4)
-    check, client = _check(_collected())
+    check = LiumdSecurityShadowCheck()
     result = await check.run(_context(redis=_Redis(counter=3)))
     assert result.passed is True
     assert _records(caplog) == []
-    assert client.calls == []
 
 
 @pytest.mark.asyncio
 async def test_no_scraped_specs_is_a_skip():
-    check, client = _check(_collected())
+    check = LiumdSecurityShadowCheck()
     result = await check.run(_context(specs={}))
     assert result.passed is True
-    assert client.calls == []
 
 
 def test_the_comparison_is_pure_over_its_arguments():

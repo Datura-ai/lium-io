@@ -21,10 +21,12 @@ fails, times out or closes without an exit status (a relay can stall it) is refu
 
 from __future__ import annotations
 
+from core.config import settings
 from core.utils import _m, get_extra_info, get_logger
 from clients.validator_portal_api import portal_owner_hotkeys
 from services.node_host import host_key_body, is_ip_literal, registered_host_keys
 
+from ..liumd_facts import stored_security_snapshot
 from ..messages import NodeAccountMessages as Msg, render_message
 from ..availability import ReachSource, ReachTarget
 from ..pipeline import CheckResult, Context
@@ -56,6 +58,20 @@ def presented_host_key(ctx: Context) -> str:
     return host_key_body(key.export_public_key("openssh").decode()) if key is not None else ""
 
 
+def host_key_in_snapshot(ctx: Context, presented: str) -> bool:
+    """Whether the snapshot lists the presented key among the host's public key files."""
+    snapshot = stored_security_snapshot(ctx)
+    keys = snapshot.get("ssh_host_keys") if isinstance(snapshot, dict) else None
+    bodies = []
+    for key in keys if isinstance(keys, list) else []:
+        if not isinstance(key, dict):
+            continue
+        key_type, key_base64 = key.get("key_type"), key.get("key_base64")
+        if isinstance(key_type, str) and key_type and isinstance(key_base64, str) and key_base64:
+            bodies.append(f"{key_type} {key_base64}")
+    return bool(presented) and presented in bodies
+
+
 class NodeAccountCheck:
     check_id = CHECK_ID
     replays_after_session_drop = True
@@ -66,9 +82,18 @@ class NodeAccountCheck:
         what = {"executor_uuid": executor.uuid, "address": executor.address}
         # the portal records every host key the node presented, one `<type> <base64>` per line
         expected = registered_host_keys(executor)
+        presented = presented_host_key(ctx)
         # compared first: it needs no read, so a stalled account read cannot hide this direct evidence
-        if expected and presented_host_key(ctx) not in expected:
+        if expected and presented not in expected:
             return _refused(ctx, self.check_id, Msg.MISMATCH, what, HOST_KEY_PART)
+        if settings.VALIDATOR_LIUMD_SECURITY and host_key_in_snapshot(ctx, presented):
+            # evidence only: the verdict stays the handshake's own comparison
+            logger.info(
+                _m(
+                    "Node account host key present in the security snapshot",
+                    extra=get_extra_info({**what, "host_key_in_snapshot": True}),
+                )
+            )
         binding_proven: bool | None = None  # None: the node names no account to bind it to
         if executor.expected_node_hotkeys:
             binding_proven = False

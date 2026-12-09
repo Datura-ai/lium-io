@@ -845,3 +845,27 @@ async def test_an_identity_mismatch_does_not_run_the_loss_handling(monkeypatch):
     assert "duplicate_uuid" in result.event.what_we_saw["reasons"]
     assert calls == []
     assert result.extra_events == []
+
+
+@pytest.mark.asyncio
+async def test_the_security_snapshot_is_collected_once_and_stored(monkeypatch):
+    _liumd_on(monkeypatch)
+    _start_reading(monkeypatch, _answer(LIUMD_SPECS))
+    stored = {"snapshot": {"dmi": {}}, "nonce": "nonce"}
+    calls = []
+
+    async def snapshot():
+        return stored
+
+    def start(ctx):
+        calls.append(ctx)
+        return asyncio.ensure_future(snapshot())
+
+    monkeypatch.setattr(liumd_facts, "start_liumd_security_snapshot", start)
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    assert result.updates["state"].security_snapshot == stored
+    assert len(calls) == 1

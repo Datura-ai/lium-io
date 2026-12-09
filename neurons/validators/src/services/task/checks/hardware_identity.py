@@ -10,6 +10,7 @@ import time
 from core.config import settings
 from services.nvidia_devices import read_kernel_gpu_view
 
+from ..liumd_facts import stored_security_snapshot
 from ..messages import HardwareIdentityMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
 from .banned_provider import (
@@ -58,6 +59,17 @@ HW_ID_CMD = (
     f"echo {HW_ID_BOOT_VALUE_SEPARATOR}; head -c 64 {BOOT_ID_PATH} 2>/dev/null"
 )
 HW_ID_READ_TIMEOUT_SECONDS = 15
+# The two facts the typed snapshot does not carry: the whole mount table (a bind over the real
+# /sys/devices/virtual/dmi/id path is not beside /sys/class/dmi/id) and the proof that procfs
+# serves the boot id. The snapshot path keeps this one read for both.
+HW_ID_UNCARRIED_CMD = (
+    "grep -F '/dmi' /proc/self/mountinfo 2>/dev/null; "
+    f"echo {HW_ID_BOOT_SEPARATOR}; awk '"
+    + "||".join(f'$5=="{m}"' for m in BOOT_ID_COVERING_MOUNTS)
+    + f"' /proc/self/mountinfo 2>/dev/null; echo {HW_ID_BOOT_FS_SEPARATOR}; "
+    f"stat -f -c '%T' {BOOT_ID_PATH} 2>/dev/null; stat -c '%F' {BOOT_ID_PATH} 2>/dev/null; "
+    f"echo {HW_ID_BOOT_VALUE_SEPARATOR}; head -c 64 {BOOT_ID_PATH} 2>/dev/null"
+)
 # sysfs reports a 4096-byte size for its attributes, so `stat -c %F` reads "regular file"
 DMI_FILE_KINDS = ("regular file", "regular empty file")
 FINDINGS_NAMED = 8  # the peer writes mountinfo, so the event names at most this many
@@ -99,6 +111,48 @@ def dmi_overlay_findings(mountinfo: str, file_fs: str) -> list[str]:
             if fstype != "sysfs":
                 found.append(f"{path} {fstype}")
     return found[:FINDINGS_NAMED]
+
+
+# The snapshot's file kinds in the `stat -c %F` words above; only a regular file is accepted
+# (kind "file"), and a missing or unreadable entry is no evidence either way, as before.
+SNAPSHOT_DMI_KINDS = {"symlink": "symbolic link", "directory": "directory", "other": "other"}
+
+
+def snapshot_dmi_file_rows(overlay: dict) -> str:
+    """The snapshot's DMI file rows in the `stat` lines `dmi_overlay_findings` reads."""
+    names = {path.rsplit("/", 1)[-1] for path in DMI_FILES.split()}
+    rows = overlay.get("files")
+    lines: list[str] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        path = row.get("path")
+        if not isinstance(path, str) or not path or path.rsplit("/", 1)[-1] not in names:
+            continue
+        fstype = row.get("fstype")
+        if isinstance(fstype, str) and fstype:
+            lines.append(f"{path} {fstype}")
+        kind = SNAPSHOT_DMI_KINDS.get(row.get("kind"))
+        if kind:
+            lines.append(f"{path}|{kind}")
+    return "\n".join(lines)
+
+
+def dmi_overlay_findings_from_snapshot(overlay: dict, mountinfo: str = "") -> list[str]:
+    """`dmi_overlay_findings` over the snapshot's file rows and the mount lines one path carries."""
+    lines = overlay.get("mountinfo")
+    snapshot_mounts = (
+        "\n".join(line for line in lines if isinstance(line, str))
+        if isinstance(lines, list)
+        else ""
+    )
+    return dmi_overlay_findings(mountinfo or snapshot_mounts, snapshot_dmi_file_rows(overlay))
+
+
+def dmi_identity_text(dmi: dict) -> str:
+    """The identity the old read parses out of `<product_uuid>|<board_serial>|`."""
+    values = "".join(f"{dmi.get(name) or ''}|" for name in DMI_IDENTITY_ATTRIBUTES)
+    return values.strip() if values.strip().strip("|") else ""
 
 
 def gpu_sources_disagree(reported: list[str], kernel: list[str] | None) -> bool:
@@ -199,6 +253,19 @@ def trusted_boot_id(section: str) -> str:
     return value if BOOT_ID_RE.fullmatch(value) else ""
 
 
+async def read_uncarried_host_facts(ctx: Context) -> tuple[str, str]:
+    """The snapshot path's one SSH read: the DMI mount lines and the trusted boot id."""
+    if ctx.ssh is None:
+        return "", ""
+    try:
+        res = await asyncio.wait_for(ctx.ssh.run(HW_ID_UNCARRIED_CMD), timeout=HW_ID_READ_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001 — an unread host decides nothing, as before
+        logger.warning("hardware identity read failed: %s", repr(exc)[:500], extra=ctx.default_extra)
+        return "", ""
+    mountinfo, _, boot_section = (res.stdout or "").partition(HW_ID_BOOT_SEPARATOR)
+    return mountinfo, trusted_boot_id(boot_section)
+
+
 def boot_history(previous: dict | None) -> list[str]:
     """Trusted boot ids this node was seen with; a record from before the history seeds it with its one boot id."""
     if not previous:
@@ -269,19 +336,30 @@ class HardwareIdentityCheck:
         kernel = sorted(set(kernel_uuids)) if kernel_uuids is not None else None
         gpus = kernel or reported
 
-        mountinfo = file_fs = values = boot_id = ""
-        if ctx.ssh is not None:
-            try:
-                res = await asyncio.wait_for(ctx.ssh.run(HW_ID_CMD), timeout=HW_ID_READ_TIMEOUT_SECONDS)
-                mountinfo, _, rest = (res.stdout or "").partition(HW_ID_FS_SEPARATOR)
-                file_fs, _, values = rest.partition(HW_ID_VALUES_SEPARATOR)
-                values, _, boot_section = values.partition(HW_ID_BOOT_SEPARATOR)
-                boot_id = trusted_boot_id(boot_section)
-            except Exception as exc:
-                logger.warning("hardware identity read failed: %s", repr(exc)[:500], extra=ctx.default_extra)
-        overlays = dmi_overlay_findings(mountinfo, file_fs)
-        # "<product_uuid>|<board_serial>|"; both unreadable reads as no identity
-        dmi_identity = values.strip() if values.strip().strip("|") else ""
+        snapshot = stored_security_snapshot(ctx) if settings.VALIDATOR_LIUMD_SECURITY else None
+        from_snapshot = (
+            snapshot is not None
+            and isinstance(snapshot.get("dmi"), dict)
+            and isinstance(snapshot.get("dmi_overlay"), dict)
+        )
+        if from_snapshot:
+            mountinfo, boot_id = await read_uncarried_host_facts(ctx)
+            overlays = dmi_overlay_findings_from_snapshot(snapshot["dmi_overlay"], mountinfo)
+            dmi_identity = dmi_identity_text(snapshot["dmi"])
+        else:
+            mountinfo = file_fs = values = boot_id = ""
+            if ctx.ssh is not None:
+                try:
+                    res = await asyncio.wait_for(ctx.ssh.run(HW_ID_CMD), timeout=HW_ID_READ_TIMEOUT_SECONDS)
+                    mountinfo, _, rest = (res.stdout or "").partition(HW_ID_FS_SEPARATOR)
+                    file_fs, _, values = rest.partition(HW_ID_VALUES_SEPARATOR)
+                    values, _, boot_section = values.partition(HW_ID_BOOT_SEPARATOR)
+                    boot_id = trusted_boot_id(boot_section)
+                except Exception as exc:
+                    logger.warning("hardware identity read failed: %s", repr(exc)[:500], extra=ctx.default_extra)
+            overlays = dmi_overlay_findings(mountinfo, file_fs)
+            # "<product_uuid>|<board_serial>|"; both unreadable reads as no identity
+            dmi_identity = values.strip() if values.strip().strip("|") else ""
 
         previous = hold = None
         drifted = False

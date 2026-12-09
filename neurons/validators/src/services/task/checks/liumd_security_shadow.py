@@ -1,11 +1,11 @@
 """The security collection-parity domain: `liumd collect security` against the cycle's own reads.
 
-Log-only, sampled, off by default (`LIUMD_SECURITY_SHADOW_ENABLED`). The cycle has already read the
-machine's DMI into `specs` when its scrape carries it, judged the account and login checks, and
-run the filler's sshd bootstrap; on a sampled cycle this check calls `liumd collect security` on
-the same SSH channel with a signed intent and records one JSON line per compared field with
-`match`, `different`, `missing_old` or `missing_new`. It never scores, never emits a failure event
-and never changes a verdict.
+Log-only, sampled, off by default (`LIUMD_SECURITY_SHADOW_ENABLED`). The cycle collects the typed
+security snapshot once beside the host snapshot in the scrape when this shadow or the cutover flag
+(`VALIDATOR_LIUMD_SECURITY`) is on, and stores it on `ContextState`; on a sampled cycle this check
+reads that stored copy and records one JSON line per compared field with `match`, `different`,
+`missing_old` or `missing_new`. It never scores, never emits a failure event and never changes a
+verdict.
 
 Only facts both paths carry are parity fields: the DMI identity (`specs.dmi` when the scrape
 started carrying it), the driver's `RmProfilingAdminOnly` classification and its scrape error, the
@@ -15,8 +15,8 @@ the filler's sshd stamp are recorded as `uncollected`: this domain reads the hos
 sshd configuration, not the executor container's GPU view or its filler.
 
 Everything the old path does not carry (the sshd config, the account markers, authorized_keys,
-the module set, the DMI overlay, secure boot) is logged with `scope="new"` and `missing_old`; those
-become parity fields when a check consumes the snapshot.
+the module set, the DMI overlay, secure boot) is logged with `scope="new"` and `missing_old`; the
+security checks consume it under `VALIDATOR_LIUMD_SECURITY`.
 """
 
 from __future__ import annotations
@@ -26,18 +26,9 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from services.executor_api_client import (
-    COLLECT_DOMAIN_SECURITY,
-    DETAIL_MAX_CHARS,
-    LiumdUnavailable,
-    build_collect_intent,
-    executor_deadline_s,
-)
-from services.liumd_exec_client import LiumdCollectClient, LiumdCollectSnapshot, LiumdRefusal
 from services.redis_service import sshd_bootstrap_failed_key
 
 from core.config import settings
-from core.utils import _m, get_extra_info
 
 from ..messages import LiumdSecurityMessages as Msg
 from ..messages import render_message
@@ -452,19 +443,12 @@ def _capped(value: Any) -> Any:
     return str(value)[:VALUE_MAX_CHARS]
 
 
-def default_client(ctx: Context, timeout_s: float) -> LiumdCollectClient:
-    return LiumdCollectClient(ctx.config.validator_keypair, timeout_s=timeout_s)
-
-
 class LiumdSecurityShadowCheck:
-    """One sampled `liumd collect security`, compared field by field, logged only."""
+    """One stored `liumd collect security` snapshot, compared field by field, logged only."""
 
     check_id = "host.observe.liumd_security_shadow"
     replays_after_session_drop = True
     fatal = False
-
-    def __init__(self, client_factory=None):
-        self._client_factory = client_factory or default_client
 
     async def run(self, ctx: Context) -> CheckResult:
         try:
@@ -476,56 +460,28 @@ class LiumdSecurityShadowCheck:
         specs = ctx.state.specs
         if not isinstance(specs, dict) or not specs:
             return self._skipped(ctx, "no scraped specs this cycle")
-        if ctx.config.validator_keypair is None:
-            return self._skipped(ctx, "no validator key to sign the intent")
-        if ctx.ssh is None:
-            return self._skipped(ctx, "no SSH channel")
-
-        budget = float(settings.LIUMD_SECURITY_SHADOW_TIMEOUT_SECONDS)
-        intent = build_collect_intent(
-            executor_uuid=ctx.executor.uuid,
-            miner_hotkey=ctx.miner_hotkey,
-            domain=COLLECT_DOMAIN_SECURITY,
-            deadline_s=executor_deadline_s(int(budget)),
-        )
-        try:
-            answer = await self._client_factory(ctx, budget).collect_security(ctx.ssh, intent)
-        except LiumdUnavailable as exc:
-            logger.warning(
-                _m(
-                    "liumd security snapshot unavailable",
-                    extra=get_extra_info(
-                        {
-                            **ctx.default_extra,
-                            "reason": exc.reason,
-                            "detail": exc.detail[:DETAIL_MAX_CHARS],
-                        }
-                    ),
-                )
-            )
-            return self._skipped(ctx, f"unavailable: {exc.reason}")
-        except Exception as exc:  # noqa: BLE001 — the sample must never fail the node
-            return self._skipped(ctx, f"error: {type(exc).__name__}: {exc}")
-        if isinstance(answer, LiumdRefusal):
-            return self._skipped(ctx, f"refused: {answer.error}")
-        if not isinstance(answer, LiumdCollectSnapshot):
-            return self._skipped(ctx, f"unexpected answer: {type(answer).__name__}")
-        state = ctx.state
+        collected = ctx.state.security_snapshot
+        if not isinstance(collected, dict) or not isinstance(collected.get("snapshot"), dict):
+            return self._skipped(ctx, "no security snapshot this cycle")
+        snapshot = collected["snapshot"]
+        nonce = str(collected.get("nonce") or "")
         comparisons = compare_security_snapshot(
-            answer.snapshot,
+            snapshot,
             specs=specs,
-            gpu_identity=state.gpu_identity,
+            gpu_identity=ctx.state.gpu_identity,
             presented_key=presented_host_key(ctx),
             ssh_username=ctx.executor.ssh_username,
             node_account_passed=ctx.node_account_passed,
             sshd_bootstrap_failed=await self._sshd_bootstrap_failed(ctx),
-            kernel_gpu_uuids=state.kernel_gpu_uuids,
-            kernel_gpu_view_source=state.kernel_gpu_view_source,
-            kernel_gpu_foreign_mounts=state.kernel_gpu_foreign_mounts,
+            kernel_gpu_uuids=ctx.state.kernel_gpu_uuids,
+            kernel_gpu_view_source=ctx.state.kernel_gpu_view_source,
+            kernel_gpu_foreign_mounts=ctx.state.kernel_gpu_foreign_mounts,
         )
         for comparison in comparisons:
-            self._log_comparison(ctx, answer.nonce, comparison)
+            self._log_comparison(ctx, nonce, comparison)
         counts = self._counts(comparisons)
+        build_sha = collected.get("build_sha")
+        round_trip_ms = collected.get("round_trip_ms")
         logger.info(
             json.dumps(
                 {
@@ -533,9 +489,9 @@ class LiumdSecurityShadowCheck:
                     "check_id": self.check_id,
                     "executor_uuid": ctx.executor.uuid,
                     "miner_hotkey": ctx.miner_hotkey,
-                    "nonce": answer.nonce,
-                    "build_sha": answer.build_sha,
-                    "round_trip_ms": answer.round_trip_ms,
+                    "nonce": nonce,
+                    "build_sha": build_sha if isinstance(build_sha, str) else "",
+                    "round_trip_ms": round_trip_ms if isinstance(round_trip_ms, int) else 0,
                     "summary": counts,
                 },
                 separators=(",", ":"),
@@ -549,7 +505,7 @@ class LiumdSecurityShadowCheck:
             check_id=self.check_id,
             what={
                 "delivery": "liumd_collect_security",
-                "round_trip_ms": answer.round_trip_ms,
+                "round_trip_ms": round_trip_ms if isinstance(round_trip_ms, int) else 0,
                 "parity_fields": counts[PARITY]["total"],
                 "parity_mismatches": parity_bad,
                 "new_fields": counts[NEW]["total"],

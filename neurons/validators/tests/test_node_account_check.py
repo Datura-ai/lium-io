@@ -876,3 +876,83 @@ async def test_a_node_set_up_under_another_account_of_the_listing_owner_passes_b
     )
     stale = await NodeAccountCheck().run(ctx("hotkey=5OwnerX\nclaim=\n"))
     assert stale.event.reason_code == "NODE_ACCOUNT_MISMATCH"
+
+
+BODY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB0jVQ0f0hK1mGW8dY2l4i1m3N0vK6f1b2J8wQ9xYzAb"
+
+
+class _Key:
+    def __init__(self, body: str):
+        self.body = body
+
+    def export_public_key(self, fmt: str) -> bytes:
+        return f"{self.body} root@node\n".encode()
+
+
+class _SSH:
+    def __init__(self, body: str = BODY):
+        self.body = body
+
+    def get_server_host_key(self):
+        return _Key(self.body)
+
+
+def _host_key_snapshot() -> dict:
+    key_type, key_base64 = BODY.split()
+    return {
+        "snapshot": {
+            "ssh_host_keys": [
+                {"key_type": key_type, "key_base64": key_base64, "path": "/etc/ssh/ssh_host_ed25519_key.pub"}
+            ]
+        },
+        "nonce": "n",
+    }
+
+
+def _node_ctx(*, expected: str | None, presented: str = BODY, snapshot: dict | None = None):
+    from tests.helpers import build_state
+
+    executor = ExecutorSSHInfo(
+        uuid="node-1", address="node.example.com", port=8001, ssh_username="root", ssh_port=22,
+        python_path="/usr/bin/python3", root_dir="/root", expected_ssh_host_key=expected,
+    )
+    return make_context(executor=executor, ssh=_SSH(presented), state=build_state(security_snapshot=snapshot))
+
+
+async def test_the_snapshot_key_is_extra_evidence_and_the_verdict_stays_the_handshakes(monkeypatch, caplog):
+    from services.task.checks import node_account
+
+    monkeypatch.setattr(node_account.settings, "VALIDATOR_LIUMD_SECURITY", False)
+    old = await NodeAccountCheck().run(_node_ctx(expected=BODY))
+
+    monkeypatch.setattr(node_account.settings, "VALIDATOR_LIUMD_SECURITY", True)
+    with caplog.at_level("INFO", logger=node_account.__name__):
+        result = await NodeAccountCheck().run(_node_ctx(expected=BODY, snapshot=_host_key_snapshot()))
+
+    assert result.passed is old.passed is True
+    assert result.event.model_dump(exclude={"trace_id", "when"}) == old.event.model_dump(exclude={"trace_id", "when"})
+    assert result.event.reason_code == "NODE_ACCOUNT_OK"
+    assert "security snapshot" in caplog.text
+
+
+async def test_a_mismatched_handshake_is_still_refused_when_the_snapshot_lists_the_presented_key(monkeypatch):
+    from services.task.checks import node_account
+
+    monkeypatch.setattr(node_account.settings, "VALIDATOR_LIUMD_SECURITY", True)
+    other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOtherKeyOtherKeyOtherKeyOther"
+    result = await NodeAccountCheck().run(_node_ctx(expected=other, snapshot=_host_key_snapshot()))
+
+    assert result.passed is False
+    assert result.event.reason_code == "NODE_ACCOUNT_MISMATCH"
+    assert result.updates == refused_idle(HOST_KEY_PART)
+
+
+async def test_the_flag_off_path_reports_no_snapshot_evidence(monkeypatch, caplog):
+    from services.task.checks import node_account
+
+    monkeypatch.setattr(node_account.settings, "VALIDATOR_LIUMD_SECURITY", False)
+    with caplog.at_level("INFO", logger=node_account.__name__):
+        result = await NodeAccountCheck().run(_node_ctx(expected=BODY, snapshot=_host_key_snapshot()))
+
+    assert result.passed is True
+    assert "security snapshot" not in caplog.text

@@ -22,6 +22,7 @@ from neurons.validators.src.services.task.checks.hardware_identity import (
     HW_ID_VALUES_SEPARATOR,
     HardwareIdentityCheck,
     dmi_overlay_findings,
+    dmi_overlay_findings_from_snapshot,
     gpu_sources_disagree,
     trusted_boot_id,
 )
@@ -57,6 +58,25 @@ def test_file_on_tmpfs_or_symlink_is_an_overlay():
     ]
 
 
+def test_snapshot_file_rows_are_the_ones_the_old_read_stats():
+    # the old read stats four DMI files; a snapshot row for another one adds no finding it never named
+    overlay = {
+        "mountinfo": [],
+        "files": [{"path": f"{DMI_ID_PATH}/board_vendor", "kind": "file", "fstype": "tmpfs"}],
+    }
+    assert dmi_overlay_findings_from_snapshot(overlay) == []
+
+
+def test_a_snapshot_symlink_is_named_as_the_old_stat_read_names_it():
+    overlay = {
+        "mountinfo": [],
+        "files": [{"path": f"{DMI_ID_PATH}/product_uuid", "kind": "symlink", "fstype": "sysfs"}],
+    }
+    assert dmi_overlay_findings_from_snapshot(overlay) == [
+        f"{DMI_ID_PATH}/product_uuid symbolic link"
+    ]
+
+
 def test_gpu_sources_disagree():
     assert gpu_sources_disagree(["GPU-a"], ["GPU-b"]) is True
     assert gpu_sources_disagree(["GPU-a", "GPU-b"], ["GPU-a"]) is True
@@ -72,6 +92,7 @@ def _ctx(
     context_factory,
     *,
     stdout,
+    ssh=None,
     kernel=("GPU-a",),
     reported="GPU-a",
     redis=None,
@@ -80,6 +101,7 @@ def _ctx(
     gpu_identity=None,
     kernel_minors=None,
     kernel_pcis=None,
+    security_snapshot=None,
 ):
     async def run(cmd, *args, **kwargs):
         return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
@@ -92,10 +114,11 @@ def _ctx(
         kernel_gpu_pcis=kernel_pcis,
         gpu_identity=gpu_identity,
         rented_data=rented_data,
+        security_snapshot=security_snapshot,
     )
     services = build_services(redis=redis) if redis is not None else build_services()
     return context_factory(
-        state=state, ssh=SimpleNamespace(run=run), services=services, executor=executor or default_executor()
+        state=state, ssh=ssh or SimpleNamespace(run=run), services=services, executor=executor or default_executor()
     )
 
 
@@ -584,3 +607,183 @@ async def test_an_unknown_block_minor_is_not_a_mismatch(context_factory, monkeyp
 
     assert result.passed is True
     assert result.event.what_we_saw["identity_findings"] == []
+
+
+class _DispatchSSH:
+    """The snapshot path's one read (the uncarried host facts) and the old path's whole read."""
+
+    def __init__(self, full: str = "", mounts: str = "", boot: str = ""):
+        self.full, self.mounts, self.boot, self.commands = full, mounts, boot, []
+
+    async def run(self, cmd, *args, **kwargs):
+        self.commands.append(cmd)
+        stdout = self.full
+        if cmd == hardware_identity.HW_ID_UNCARRIED_CMD:
+            stdout = f"{self.mounts}{HW_ID_BOOT_SEPARATOR}{self.boot}"
+        return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
+
+
+def _security_snapshot(*, dmi=None, overlay=None) -> dict:
+    snapshot = {
+        "dmi": {
+            "product_uuid": "uuid-1",
+            "board_serial": "serial-1",
+            "sys_vendor": "Supermicro",
+            "product_name": "SYS-420GP-TNR",
+            "bios_version": "2.1",
+        }
+        if dmi is None
+        else dmi,
+        "dmi_overlay": {"mountinfo": [], "files": []} if overlay is None else overlay,
+    }
+    return {"snapshot": snapshot, "nonce": "n", "build_sha": "abc1234", "round_trip_ms": 1}
+
+
+def _healthy_overlay() -> dict:
+    return {
+        "mountinfo": [],
+        "files": [
+            {"path": f"{DMI_ID_PATH}/{name}", "kind": "file", "fstype": "sysfs"}
+            for name in ("product_uuid", "board_serial")
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_path_matches_the_ssh_path_on_a_healthy_host(context_factory, monkeypatch):
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_LIUMD_SECURITY", False)
+    old = await _run(_ctx(context_factory, stdout=_stdout()))
+
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_LIUMD_SECURITY", True)
+    ssh = _DispatchSSH()
+    new = await _run(
+        _ctx(
+            context_factory,
+            stdout="",
+            ssh=ssh,
+            security_snapshot=_security_snapshot(overlay=_healthy_overlay()),
+        )
+    )
+
+    assert new.passed is old.passed
+    assert new.event.model_dump(exclude={"trace_id", "when"}) == old.event.model_dump(exclude={"trace_id", "when"})
+    assert ssh.commands == [hardware_identity.HW_ID_UNCARRIED_CMD]
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_path_matches_the_ssh_path_on_an_overlaid_host(context_factory, monkeypatch):
+    rows = f"{DMI_ID_PATH}/product_uuid tmpfs\n"
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_LIUMD_SECURITY", False)
+    old = await _run(_ctx(context_factory, stdout=_stdout(rows=rows)))
+
+    overlay = {
+        "mountinfo": [],
+        "files": [{"path": f"{DMI_ID_PATH}/product_uuid", "kind": "file", "fstype": "tmpfs"}],
+    }
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_LIUMD_SECURITY", True)
+    new = await _run(
+        _ctx(
+            context_factory,
+            stdout="",
+            ssh=_DispatchSSH(),
+            security_snapshot=_security_snapshot(overlay=overlay),
+        )
+    )
+
+    assert new.passed is old.passed is False
+    assert new.event.model_dump(exclude={"trace_id", "when"}) == old.event.model_dump(exclude={"trace_id", "when"})
+    assert new.event.reason_code == Msg.SPOOFED.reason
+    assert new.event.what_we_saw["findings"] == ["dmi_overlaid"]
+    assert new.event.what_we_saw["dmi_overlays"] == [f"{DMI_ID_PATH}/product_uuid tmpfs"]
+
+
+@pytest.mark.asyncio
+async def test_a_mount_over_the_dmi_directory_is_the_same_overlay_on_both_paths(context_factory, monkeypatch):
+    mount = f"40 25 259:2 /tmp/.uuid {DMI_ID_PATH}/product_uuid ro - ext4 /dev/nvme0n1p2 rw\n"
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_LIUMD_SECURITY", False)
+    old = await _run(_ctx(context_factory, stdout=_stdout(mounts=SYS_MOUNT + mount)))
+
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_LIUMD_SECURITY", True)
+    new = await _run(
+        _ctx(
+            context_factory,
+            stdout="",
+            ssh=_DispatchSSH(),
+            security_snapshot=_security_snapshot(overlay={"mountinfo": [mount.strip()], "files": []}),
+        )
+    )
+
+    assert new.passed is old.passed is False
+    assert new.event.model_dump(exclude={"trace_id", "when"}) == old.event.model_dump(exclude={"trace_id", "when"})
+    assert new.event.what_we_saw["dmi_overlays"] == [f"{DMI_ID_PATH}/product_uuid ext4"]
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_path_keeps_the_real_path_mount_evidence(context_factory, monkeypatch):
+    bind = f"40 25 259:2 /tmp/.uuid /sys/devices/virtual/dmi/id/product_uuid ro - ext4 /dev/nvme0n1p2 rw\n"
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_LIUMD_SECURITY", False)
+    old = await _run(_ctx(context_factory, stdout=_stdout(mounts=SYS_MOUNT + bind)))
+
+    # the snapshot names only the class directory, so this mount is not in its own mount lines
+    overlay = {
+        "mountinfo": [],
+        "files": [{"path": f"{DMI_ID_PATH}/product_uuid", "kind": "file", "fstype": "sysfs"}],
+    }
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_LIUMD_SECURITY", True)
+    new = await _run(
+        _ctx(
+            context_factory,
+            stdout="",
+            ssh=_DispatchSSH(mounts=bind),
+            security_snapshot=_security_snapshot(overlay=overlay),
+        )
+    )
+
+    assert new.passed is old.passed is False
+    assert new.event.model_dump(exclude={"trace_id", "when"}) == old.event.model_dump(exclude={"trace_id", "when"})
+    assert new.event.what_we_saw["dmi_overlays"] == ["/sys/devices/virtual/dmi/id/product_uuid ext4"]
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_path_keeps_the_boot_id_proof(context_factory, monkeypatch):
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_LIUMD_SECURITY", True)
+    ctx = _ctx(
+        context_factory,
+        stdout="",
+        ssh=_DispatchSSH(boot=_boot(B1)),
+        security_snapshot=_security_snapshot(overlay=_healthy_overlay()),
+    )
+
+    result = await _run(ctx)
+
+    assert result.passed is True
+    record = json.loads(await ctx.services.redis.get(f"{HW_ID_KEY_PREFIX}:{default_executor().uuid}"))
+    assert record["boots"] == [B1]
+
+
+@pytest.mark.asyncio
+async def test_the_flag_off_path_reads_the_host_not_the_stored_snapshot(context_factory, monkeypatch):
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_LIUMD_SECURITY", False)
+    ssh = _DispatchSSH(full=_stdout(rows=f"{DMI_ID_PATH}/product_uuid tmpfs\n"))
+    result = await _run(
+        _ctx(
+            context_factory,
+            stdout="",
+            ssh=ssh,
+            security_snapshot=_security_snapshot(overlay=_healthy_overlay()),
+        )
+    )
+
+    assert result.passed is False
+    assert result.event.what_we_saw["findings"] == ["dmi_overlaid"]
+    assert ssh.commands == [hardware_identity.HW_ID_CMD]
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_path_falls_back_to_the_ssh_read_without_a_snapshot(context_factory, monkeypatch):
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_LIUMD_SECURITY", True)
+    ssh = _DispatchSSH(full=_stdout())
+    result = await _run(_ctx(context_factory, stdout="", ssh=ssh))
+
+    assert result.passed is True
+    assert ssh.commands == [hardware_identity.HW_ID_CMD]

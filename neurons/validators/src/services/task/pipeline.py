@@ -231,6 +231,9 @@ class ContextState:
     # the typed host snapshot collected this cycle, with its nonce and timing; None when the
     # collection did not run or failed. The host-fact checks and the shadow read it.
     host_snapshot: dict | None = None
+    # the typed security snapshot collected this cycle, same envelope; None when the collection
+    # did not run or failed. The security checks and the security shadow read it.
+    security_snapshot: dict | None = None
     # the typed rentals snapshot collected this cycle, same envelope; None when the collection
     # did not run or failed. The rented pod checks and the rentals shadow read it.
     rentals_snapshot: dict | None = None

@@ -15,6 +15,7 @@ from typing import Any
 from services.executor_api_client import (
     COLLECT_DOMAIN_HOST,
     COLLECT_DOMAIN_RENTALS,
+    COLLECT_DOMAIN_SECURITY,
     DETAIL_MAX_CHARS,
     LiumdAnswer,
     LiumdUnavailable,
@@ -28,6 +29,7 @@ from services.liumd_exec_client import (
     LiumdExecClient,
     LiumdHostSnapshot,
     LiumdRentalsSnapshot,
+    LiumdSecuritySnapshot,
 )
 
 from core.config import settings
@@ -304,3 +306,92 @@ async def _rentals_snapshot(ctx: Context, client_factory) -> dict[str, Any] | No
 
 def _default_collect_client(ctx: Context, timeout_s: float) -> LiumdCollectClient:
     return LiumdCollectClient(ctx.config.validator_keypair, timeout_s=timeout_s)
+
+
+def stored_security_snapshot(ctx: Context) -> dict[str, Any] | None:
+    """The typed security snapshot stored this cycle, or None when it was not collected."""
+    collected = ctx.state.security_snapshot
+    if not isinstance(collected, dict):
+        return None
+    snapshot = collected.get("snapshot")
+    return snapshot if isinstance(snapshot, dict) else None
+
+
+def start_liumd_security_snapshot(
+    ctx: Context, client_factory: Callable[[Context, float], Any] | None = None
+) -> asyncio.Task | None:
+    """Start the typed security snapshot read beside the host snapshot; None when nothing needs it."""
+    if not (settings.LIUMD_SECURITY_SHADOW_ENABLED or settings.VALIDATOR_LIUMD_SECURITY):
+        return None
+    if ctx.config.validator_keypair is None:
+        return None
+    try:
+        return asyncio.create_task(
+            _security_snapshot(ctx, client_factory or _default_collect_client)
+        )
+    except Exception as exc:  # noqa: BLE001 — a start failure leaves the snapshot absent
+        logger.warning(
+            _m(
+                "liumd security snapshot not started",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "error": f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+
+
+async def _security_snapshot(ctx: Context, client_factory) -> dict[str, Any] | None:
+    budget = float(settings.LIUMD_SECURITY_SHADOW_TIMEOUT_SECONDS)
+    intent = build_collect_intent(
+        executor_uuid=ctx.executor.uuid,
+        miner_hotkey=ctx.miner_hotkey,
+        domain=COLLECT_DOMAIN_SECURITY,
+        deadline_s=executor_deadline_s(int(budget)),
+    )
+    try:
+        answer = await client_factory(ctx, budget).collect_security(ctx.ssh, intent)
+    except LiumdUnavailable as exc:
+        logger.warning(
+            _m(
+                "liumd security snapshot unavailable",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "reason": exc.reason,
+                        "detail": exc.detail[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+    except Exception as exc:  # noqa: BLE001 — the snapshot is optional; never fail the cycle
+        logger.warning(
+            _m(
+                "liumd security snapshot failed",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "error": f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+    if not isinstance(answer, LiumdSecuritySnapshot):
+        logger.warning(
+            _m(
+                "liumd security snapshot refused",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "detail": (answer.detail or answer.error)[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+    return _snapshot_envelope(answer)

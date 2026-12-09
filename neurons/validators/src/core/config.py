@@ -441,6 +441,9 @@ class Settings(BaseSettings):
         env="LIUMD_SECURITY_SHADOW_TIMEOUT_SECONDS", default=60
     )
     VALIDATOR_LIUMD_HOST_FACTS: bool = Field(env="VALIDATOR_LIUMD_HOST_FACTS", default=False)
+    # The security checks read the typed security snapshot instead of their own SSH reads.
+    # Off by default; staging turns it on after the shadow proves parity.
+    VALIDATOR_LIUMD_SECURITY: bool = Field(env="VALIDATOR_LIUMD_SECURITY", default=False)
     # The rented pod checks read the typed rentals snapshot instead of their own `docker inspect`.
     # Off by default; staging turns it on after the shadow proves parity.
     VALIDATOR_LIUMD_RENTALS: bool = Field(env="VALIDATOR_LIUMD_RENTALS", default=False)

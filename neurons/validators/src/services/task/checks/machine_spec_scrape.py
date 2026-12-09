@@ -425,6 +425,7 @@ class MachineSpecScrapeCheck:
         if not raw_gpu_details:
             return await self._fail_without_gpus(ctx, answer, specs)
         host_snapshot = await self._collect_host_snapshot(ctx, budget)
+        security_snapshot = await self._collect_security_snapshot(ctx, budget)
         rentals_snapshot = await self._collect_rentals_snapshot(ctx, budget)
         identity = evaluate_gpu_identity(
             specs.get("gpu_identity"),
@@ -456,6 +457,7 @@ class MachineSpecScrapeCheck:
             specs,
             kernel_views=kernel_views,
             host_snapshot=host_snapshot,
+            security_snapshot=security_snapshot,
             rentals_snapshot=rentals_snapshot,
         )
 
@@ -464,6 +466,19 @@ class MachineSpecScrapeCheck:
         from ..liumd_facts import start_liumd_host_snapshot
 
         task = start_liumd_host_snapshot(ctx)
+        if task is None:
+            return None
+        try:
+            return await asyncio.wait_for(task, timeout=min(30.0, budget))
+        except Exception:  # noqa: BLE001 — the typed snapshot is optional; the scrape already decided
+            task.cancel()
+            return None
+
+    @staticmethod
+    async def _collect_security_snapshot(ctx: Context, budget: float) -> dict | None:
+        from ..liumd_facts import start_liumd_security_snapshot
+
+        task = start_liumd_security_snapshot(ctx)
         if task is None:
             return None
         try:
@@ -546,6 +561,7 @@ class MachineSpecScrapeCheck:
         what: dict[str, Any] | None = None,
         kernel_views: KernelGpuViews | None = None,
         host_snapshot: dict | None = None,
+        security_snapshot: dict | None = None,
         rentals_snapshot: dict | None = None,
     ) -> CheckResult:
         specs.pop("port_verify_first_miss", None)
@@ -609,6 +625,7 @@ class MachineSpecScrapeCheck:
             gpu_uuids=gpu_uuids,
             gpu_identity=gpu_identity if isinstance(gpu_identity, dict) else None,
             host_snapshot=host_snapshot,
+            security_snapshot=security_snapshot,
             rentals_snapshot=rentals_snapshot,
         )
         if kernel_views is not None:
