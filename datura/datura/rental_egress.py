@@ -78,7 +78,8 @@ LINK_LOCAL_CIDR = str(ipaddress.ip_network("169.254.169.254/16", strict=False))
 CHAINS = ("LIUM-EGRESS-HOST-A", "LIUM-EGRESS-HOST-B")
 # The same rules again, reached by FORWARD's own jump ahead of the host's rules that can let traffic through. A pair of
 # its own: a release that knows only CHAINS swaps and flushes those through DOCKER-USER, and must never flush the chain
-# FORWARD jumps to. DOCKER-USER's chain stays as that release keeps it until no writer of that release is left.
+# FORWARD jumps to. DOCKER-USER's chain stays as that release keeps it until no writer of that release is left. After
+# its own drops each one jumps to both CHAINS, so a bridge such a release adds there is dropped from FORWARD as well.
 FORWARD_CHAINS = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
 BRIDGE_NAME_OPTION = "com.docker.network.bridge.name"
 _IFNAME = re.compile(r"[A-Za-z0-9_.-]{1,15}")
@@ -362,6 +363,9 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
         for proto in PROTOCOLS:
             for chain in ("$NEW", "$FNEW"):
                 steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto)} || fail"))
+    # then whatever DOCKER-USER's pair holds, whoever wrote it: a bridge a release that knows only CHAINS added is
+    # dropped from FORWARD too. Both, so the one in force is reached while the other is rebuilt.
+    steps.append(("forward-follows", f"$IPT -A $FNEW -j {a} || fail; $IPT -A $FNEW -j {b} || fail"))
     steps += [
         ("swap", "$IPT -I DOCKER-USER -j $NEW || fail"),
         ("forward-jump", _FORWARD_JUMP),
@@ -491,7 +495,8 @@ def link_local_cleanup_script(host_root: str = HOST_ROOT) -> str:
             f'echo "{NO_IPTABLES}" >&2; exit 3; }}',
         ),
     ]
-    for chain in CHAINS + FORWARD_CHAINS:
+    # FORWARD's pair first: its chains jump to DOCKER-USER's, which cannot be deleted while they do
+    for chain in FORWARD_CHAINS + CHAINS:
         # a chain iptables says does not exist is done; one that exists must lose its jumps, rules and itself
         steps.append((
             f"remove-{chain}",
@@ -815,7 +820,9 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
                 return f"{where} rule ahead lets it through: {' '.join(rule)[:200]}"
         return None
 
-    found = [(ahead, in_forward, _present_drops(listing)) for ahead, in_forward, listing in guards]
+    in_force = next((line.split()[1] for line in chain.splitlines() if line.split()[:1] in (["-N"], ["-A"])), None)
+    followed = {in_force: chain} if in_force in CHAINS else {}
+    found = [(ahead, in_forward, _present_drops(listing, followed)) for ahead, in_forward, listing in guards]
     missing = {}
     for bridge in bridges:
         whys = [reason(bridge, *guard) for guard in found]
@@ -824,11 +831,16 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
     return missing
 
 
-def _present_drops(chain: str) -> set:
-    """The drops of a chain's ``-S`` listing that are in force: none after a rule that can let traffic through."""
+def _present_drops(chain: str, followed: dict[str, str] | None = None) -> set:
+    """The drops of a chain's ``-S`` listing that are in force: none after a rule that can let traffic through. An
+    unconditional jump to one of ``CHAINS`` adds that chain's drops when ``followed`` has its listing; those chains only
+    ever hold drops, so the rules after such a jump still count."""
     present = set()
     for line in chain.splitlines():
         tokens = line.split()
+        if len(tokens) == 4 and tokens[0] == "-A" and tokens[2] == "-j" and tokens[3] in CHAINS:
+            present |= _present_drops((followed or {}).get(tokens[3], ""))
+            continue
         if len(tokens) > 2 and tokens[0] == "-A":
             if _target(tokens) != "DROP":
                 if _target(tokens) in (None, *_NOT_LETTING_THROUGH):

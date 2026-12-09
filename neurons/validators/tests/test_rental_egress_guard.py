@@ -1493,7 +1493,38 @@ def test_an_older_release_flushing_docker_users_chains_leaves_forwards_own_guard
     read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
     assert rental_egress.miss_reasons(read.stdout, bridges) == {}
     ours = (state / "FORWARD").read_text().splitlines()[0]
-    assert ours in rental_egress.FORWARD_CHAINS and len((state / ours).read_text().splitlines()) == 4
+    assert ours in rental_egress.FORWARD_CHAINS
+    assert (state / ours).read_text().splitlines()[-2:] == [f"-j {chain}" for chain in CHAINS]
+
+
+def test_a_bridge_an_older_release_adds_is_kept_by_forwards_own_guard_too(tmp_path):
+    """Review at b1a9294: a release that knows only CHAINS rebuilds DOCKER-USER's pair with a bridge of its own. FORWARD's
+    chain ends with jumps to that pair, so the bridge's drops are met there as well."""
+    env, state = _stub_host(tmp_path)
+    bridges = ["br-0123456789ab", "br-fedcba987654"]
+    (state / "FORWARD").write_text("".join(f"ACCEPT -i {bridge}\n" for bridge in bridges) + "DOCKER-USER\n")
+    subprocess.run(["sh", "-c", link_local_drop_script(bridges[0], [])], env=env, check=True)
+
+    # the older release's swap: both bridges' drops into the other chain of the pair, DOCKER-USER pointed at it
+    active = next(c for c in CHAINS if c in (state / "DOCKER-USER").read_text().split())
+    other = next(c for c in CHAINS if c != active)
+    rules = [rental_egress.drop_rule(b, proto) for b in bridges for proto in rental_egress.PROTOCOLS]
+    (state / other).write_text("".join(f"{rule}\n" for rule in rules))
+    (state / "DOCKER-USER").write_text((state / "DOCKER-USER").read_text().replace(active, other))
+    (state / active).write_text("")
+
+    read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
+    assert rental_egress.miss_reasons(read.stdout, bridges) == {}
+
+
+def test_cleanup_removes_forwards_chains_before_the_ones_they_jump_to(tmp_path):
+    env, state = _stub_host(tmp_path)
+    subprocess.run(["sh", "-c", link_local_drop_script("br-0123456789ab", [])], env=env, check=True)
+
+    done = subprocess.run(["sh", "-c", link_local_cleanup_script()], env=env, capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    assert not {*CHAINS, *rental_egress.FORWARD_CHAINS} & {p.name for p in state.iterdir()}
 
 
 @pytest.mark.parametrize(
@@ -2215,7 +2246,8 @@ def test_forward_always_jumps_to_our_chain_whoever_made_docker_user(tmp_path, do
         assert done.returncode == 0, done.stderr
     [(_, rules)] = _jumps_and_rules(state)
     [ours] = (state / "FORWARD").read_text().split()
-    assert ours in rental_egress.FORWARD_CHAINS and (state / ours).read_text().splitlines() == rules
+    assert ours in rental_egress.FORWARD_CHAINS
+    assert (state / ours).read_text().splitlines() == rules + [f"-j {chain}" for chain in CHAINS]
     assert rules == [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
 
 
@@ -2278,7 +2310,8 @@ def test_the_rules_are_back_before_dockerd_starts_a_container_after_a_reboot(tmp
     assert restored.returncode == 0, restored.stderr
     [(_, rules)] = _jumps_and_rules(state)
     [ours] = (state / "FORWARD").read_text().split()
-    assert ours in rental_egress.FORWARD_CHAINS and (state / ours).read_text().splitlines() == rules
+    assert ours in rental_egress.FORWARD_CHAINS
+    assert (state / ours).read_text().splitlines() == rules + [f"-j {chain}" for chain in CHAINS]
     assert rules == [
         f"-i {i} -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for i in ("br-0123456789ab", "docker0") for p in ("tcp", "udp")
     ]
