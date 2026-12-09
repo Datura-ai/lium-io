@@ -7994,14 +7994,15 @@ class DockerService:
             result = await ssh_client.run(
                 f"{REMOVE_CACHE_SWEEP_CONTAINER}; timeout 60 /usr/bin/docker run --rm --name {CACHE_SWEEP_CONTAINER_NAME} "
                 f"-v {shlex.quote(volume_name)}:/cache:ro {ALPINE_HELPER_IMAGE} du -sk /cache; "
-                f"{REMOVE_CACHE_SWEEP_CONTAINER}"
+                f"du_status=$?; {REMOVE_CACHE_SWEEP_CONTAINER}; exit $du_status"
             )
         except asyncio.CancelledError:
             raise
         except Exception:
             return unmeasured_missing_gb
         used_kb: str = ((result.stdout or "").split() or [""])[0]
-        if not used_kb.isdigit():
+        # du prints a total even for a volume it could not read whole
+        if result.exit_status != 0 or not used_kb.isdigit():
             return unmeasured_missing_gb
         held_gb: float = int(used_kb) * 1024 / 10**9
         if is_dphn_cache:

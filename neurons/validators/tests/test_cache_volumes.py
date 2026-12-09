@@ -1191,6 +1191,9 @@ class DolphinBesideEngyHost(HostSshClient):
         self._docker_refuses_removal = docker_refuses_removal
 
     async def run(self, command: str, *args, **kwargs):
+        # the docker root probe also mentions `volume ls`, so it is answered first
+        if "docker info" in command:
+            return await super().run(command, *args, **kwargs)
         self.commands.append(command)
         if "du -sk" in command:
             return SimpleNamespace(exit_status=0, stdout=self._du_stdout(command), stderr="")
@@ -1202,7 +1205,7 @@ class DolphinBesideEngyHost(HostSshClient):
             return SimpleNamespace(exit_status=0, stdout="", stderr="")
         if "volume ls" in command:
             return SimpleNamespace(exit_status=0, stdout="\n".join(self._volumes), stderr="")
-        if "df -P -B1" in command and not self._df_readable:
+        if "df -P -B1" in command and (not self._df_readable or "-v /var/lib/docker:/hostfs" not in command):
             return SimpleNamespace(exit_status=1, stdout="", stderr="df: I/O error")
         if "df -P -B1" in command:
             free_bytes = int(self._free_gb * 1024**3)
@@ -1371,11 +1374,15 @@ async def test_an_engy_create_keeps_the_dolphin_cache_when_its_cache_volumes_cou
 
 
 class DuErrorHost(DolphinBesideEngyHost):
-    """`du` prints a total for every Dolphin volume but exits non-zero: some files could not be read."""
+    """`du` prints a total for the volumes of one family but exits non-zero: some files could not be read."""
+
+    def __init__(self, *args, failing_volume_prefix: str, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._failing_volume_prefix = failing_volume_prefix
 
     async def run(self, command: str, *args, **kwargs):
         reply = await super().run(command, *args, **kwargs)
-        if "du -sk" in command and "dphn_cache_" in command:
+        if "du -sk" in command and self._failing_volume_prefix in command:
             exit_status = 1 if "exit $du_status" in command else 0
             return SimpleNamespace(exit_status=exit_status, stdout=reply.stdout, stderr="du: cannot read directory")
         return reply
@@ -1383,8 +1390,28 @@ class DuErrorHost(DolphinBesideEngyHost):
 
 @pytest.mark.asyncio
 async def test_an_engy_create_keeps_the_dolphin_cache_when_du_fails_after_printing_totals(docker_service):
-    ssh_client = DuErrorHost([_DPHN_WEIGHTS, _DPHN_RUNTIME, "volume_pod"], free_gb=3300)
+    ssh_client = DuErrorHost(
+        [_DPHN_WEIGHTS, _DPHN_RUNTIME, "volume_pod"], free_gb=3300, failing_volume_prefix="dphn_cache_"
+    )
 
     await docker_service.sweep_and_grant_cache_volumes(ssh_client, _kimi_filler(), {})
 
+    assert not _dolphin_removed(ssh_client)
+
+
+@pytest.mark.asyncio
+async def test_an_engy_create_keeps_the_dolphin_cache_when_the_checkpoint_du_fails_after_a_partial_total(
+    docker_service,
+):
+    # 400 GB read as 1161 GB missing: 2800 GB free refuses that, 2800 + 511 would take it
+    ssh_client = DuErrorHost(
+        [_KIMI, _DPHN_WEIGHTS, _DPHN_RUNTIME],
+        free_gb=2800,
+        engy_du_stdout=_kb(400),
+        failing_volume_prefix="engy_cache_",
+    )
+
+    grant = await docker_service.sweep_and_grant_cache_volumes(ssh_client, _kimi_filler(), {})
+
+    assert grant.granted_volumes == _kimi_filler().cache_volumes
     assert not _dolphin_removed(ssh_client)
