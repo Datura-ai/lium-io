@@ -99,28 +99,30 @@ async def test_unknown_shows_what_the_read_printed(context_factory):
     assert result.event.what_we_saw["exit_status"] == 0
 
 
+def test_the_read_never_reaches_a_pod_root_from_outside_the_pod():
+    """Reading a pod's root through /proc/<pid>/root from the executor container is host access to renter data, and
+    the node's monitoring flags it on every rented node. The pod reads its own root."""
+    assert "/proc/" not in _READ_SCRIPT
+    assert "/usr/bin/docker exec" in _READ_SCRIPT
+
+
 @pytest.mark.asyncio
-async def test_the_read_measures_a_pod_root_that_df_cannot_place(context_factory, tmp_path):
-    # The real read script, run by a shell: docker is a stand-in that reports this process as the pod's init with a
-    # 1g limit, and df answers as it does for a pod's root in another mount namespace (no mount-table entry, getcwd
-    # fails outside the caller's root): no row, exit 1. The pod's root size must still be read.
+async def test_the_read_measures_each_pod_root_inside_the_pod(context_factory, tmp_path):
+    # The real read script, run by a shell, for two pods: docker is a stand-in that answers `inspect` with each
+    # pod's 1g limit and runs an `exec`'s command here, as the pod would; the exec must not eat the loop's input.
     docker = tmp_path / "docker"
-    docker.write_text(f"#!/bin/sh\necho '/pod_1|{os.getpid()}|1g'\n")
-    docker.chmod(0o755)
-    (tmp_path / "df").write_text("#!/bin/sh\necho 'df: no file systems processed' >&2\nexit 1\n")
-    (tmp_path / "df").chmod(0o755)
-    script = _READ_SCRIPT.format(names="pod_1").replace("/usr/bin/docker", str(docker))
-    out = subprocess.run(
-        ["/bin/sh", "-c", script],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
-        check=False,
+    docker.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = inspect ]; then printf "/pod_1|1g\\n/pod_2|1g\\n"; exit 0; fi\n'
+        'shift 2; cat >/dev/null; exec "$@"\n'
     )
-    pod = judge_line(out.stdout.splitlines()[0])
-    assert pod is not None
+    docker.chmod(0o755)
+    script = _READ_SCRIPT.format(names="pod_1 pod_2").replace("/usr/bin/docker", str(docker))
+    out = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, check=False)
+    pods = [judge_line(line) for line in out.stdout.splitlines()]
     st = os.statvfs("/")
-    assert pod["root_bytes"] == st.f_blocks * st.f_frsize
+    assert [p["container"] for p in pods] == ["pod_1", "pod_2"]
+    assert all(p["root_bytes"] == st.f_blocks * st.f_frsize for p in pods)
 
 
 @pytest.mark.asyncio

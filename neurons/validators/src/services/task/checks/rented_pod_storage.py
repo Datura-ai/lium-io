@@ -3,10 +3,11 @@
 The validator creates every capped rental with ``--storage-opt size=<n>``; Docker keeps that size on the container
 (``HostConfig.StorageOpt``), so it survives a validator restart and an edit or reboot that recreates the container.
 Docker recording the size is not proof it applies: the containerd snapshotter accepts the flag and ignores it, and
-the pod's root is then the whole host disk. So this reads the root size from the executor container, with statfs
-(``stat -f``) on ``/proc/<init pid>/root``, and compares it with the recorded size. Not ``df``: df looks the path up in
-the executor's mount table, where the pod's root (another mount namespace) has no entry, and its fallback needs a
-``getcwd`` that fails outside the caller's root, so it prints no row for any pod. A pod with no recorded size is not judged here (a node that cannot cap gets STORAGE_LIMIT_MISSING).
+the pod's root is then the whole host disk. So this reads the root size inside the pod, with statfs (``docker exec
+<pod> stat -f /``), and compares it with the recorded size. Not through ``/proc/<init pid>/root`` from the executor
+container: df there prints no row for any pod (the root is in another mount namespace), and any read of a pod's root
+from outside the pod is host access to renter data. A pod with no recorded size is not judged here
+(a node that cannot cap gets STORAGE_LIMIT_MISSING).
 
 Non-fatal and read-only: a pod whose root is more than twice its recorded size fails the check; the score is not
 changed and nothing touches the rental. Never fails on an inability to measure.
@@ -24,11 +25,14 @@ from ..pipeline import CheckResult, Context
 from .rented_pod_resources import running_rented_container_names
 
 READ_TIMEOUT_SECONDS = 30
-# name|recorded size|blocks and block size of the pod's root; docker inspect exits 1 on a missing name but prints the others
+# name|recorded size|blocks and block size of the pod's root; docker inspect exits 1 on a missing name but prints the
+# others. The root is read by the pod itself (`docker exec`, the executor's own disk-metric route), never through
+# /proc/<pid>/root: reaching into a renter's filesystem from outside the pod is host access to renter data, which
+# the node's monitoring rightly flags. `</dev/null` keeps the exec off the loop's input.
 _READ_SCRIPT = (
-    "/usr/bin/docker inspect --format '{{{{.Name}}}}|{{{{.State.Pid}}}}|{{{{index .HostConfig.StorageOpt \"size\"}}}}' "
-    "{names} 2>/dev/null | while IFS='|' read -r n p s; do "
-    'k=; [ "${{p:-0}}" -gt 0 ] && k=$(stat -f -c "%b %S" "/proc/$p/root/" 2>/dev/null); '
+    "/usr/bin/docker inspect --format '{{{{.Name}}}}|{{{{index .HostConfig.StorageOpt \"size\"}}}}' "
+    "{names} 2>/dev/null | while IFS='|' read -r n s; do "
+    'k=$(/usr/bin/docker exec "${{n#/}}" stat -f -c "%b %S" / 2>/dev/null </dev/null); '
     'echo "$n|$s|$k"; done'
 )
 # the same margin as the executor's own probe: a size=1g container must see 2 GiB or less
