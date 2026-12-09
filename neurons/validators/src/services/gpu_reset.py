@@ -956,7 +956,7 @@ async def reset_pod_gpus(
     report = GpuResetReport(ok=False)
     notes: list[str] = []
     fabric_manager_problem: str | None = None
-    reset_still_running = False
+    reset_still_running = pod_left_to_its_delete = False
     if await _reset_unit_pending(runner):
         # an earlier reset that outlived its SSH timeout still holds the GPUs and the fabric: before the stopped
         # container is started and before the fabric check (Fabric Manager is down until that unit ends)
@@ -1083,9 +1083,13 @@ async def reset_pod_gpus(
                 gone = True
                 if reset is None or reset.exit_code < 0:
                     gone = await _reset_unit_gone(runner)
+                    waited = False
                     while gone is False and keep_waiting():
+                        waited = True
                         await asyncio.sleep(UNIT_POLL_SECONDS)
                         gone = await _reset_unit_gone(runner)
+                    # a delete that began waiting during the last sleep or read gets the pod, never a started one
+                    pod_left_to_its_delete = bool(gone and waited and not keep_waiting())
                 if not gone:
                     reset_still_running = True
                     fabric_manager_problem = "the GPU reset is still running on the host"
@@ -1147,6 +1151,8 @@ async def reset_pod_gpus(
         if reset_still_running:
             # never start the pod on GPUs a reset may still be resetting; the host unit starts the fabric itself
             notes.append("the container was not started again while the GPU reset still runs")
+        elif pod_left_to_its_delete:
+            notes.append("the container was not started again: its delete waits for the pod")
         else:
             # a stop without an exit event leaves the container dying: `docker start` is then a no-op,
             # the remount's exec fails on setns and the pod exits seconds later. Wait for the exit, then start; a

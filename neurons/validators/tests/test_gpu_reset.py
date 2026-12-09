@@ -540,7 +540,7 @@ async def test_a_unit_that_outlives_the_wait_still_gets_the_pod_started_once_it_
     host.reset_hangs = host.reset_unit_stuck = True
     keep_waiting, calls = _unit_ends_after(host, 3, monkeypatch)
     report, start = await _reset(host, backend=U, keep_waiting=keep_waiting)
-    assert len(calls) == 3
+    assert len(calls) == 4  # three while the unit runs, one more once it ended, before the start
     assert "still running on the host" not in (report.detail or "")
     assert host.active[FM] is True and report.container_restarted
     start.assert_awaited_once()
@@ -573,6 +573,37 @@ async def test_a_unit_that_outlives_the_wait_is_left_when_the_host_stops_answeri
     assert len(calls) == 2
     assert "still running on the host" in report.detail and not report.container_restarted
     start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_unit_that_ends_after_a_delete_began_waiting_on_the_pod_does_not_start_it(monkeypatch):
+    monkeypatch.setattr(gpu_reset, "UNIT_POLL_SECONDS", 0)
+    host = FakeHost(device_ids=(), count=-1, fabric_manager=True)
+    host.reset_hangs = host.reset_unit_stuck = True
+    waits = iter([True, False])  # the delete starts waiting while the validator sleeps before its last read
+
+    def keep_waiting() -> bool:
+        host.reset_unit_stuck = False
+        return next(waits)
+
+    report, start = await _reset(host, backend=U, keep_waiting=keep_waiting)
+    start.assert_not_awaited()
+    assert not report.container_restarted and "its delete" in report.detail
+    assert host.active[FM] is True  # the host's own services still come back
+
+
+@pytest.mark.asyncio
+async def test_the_pod_lock_keeps_telling_its_holder_after_a_waiter_gave_up():
+    from services.docker_service import _PodGpuOperationLocks
+
+    locks, node = _PodGpuOperationLocks(), ("hotkey", "node")
+    async with locks.hold("pod", node, 0):
+        async with locks.hold("pod", node, 0.01) as delete:  # the delete's own wait times out
+            assert not delete
+        assert locks.waited_on("pod", node)
+    assert not locks.waited_on("pod", node)
+    async with locks.hold("pod", node, 0):
+        assert not locks.waited_on("pod", node)
 
 
 @pytest.mark.asyncio

@@ -3463,6 +3463,8 @@ class _PodGpuOperationLocks:
     def __init__(self) -> None:
         self._locks: dict[tuple[str, ExecutorKey], asyncio.Lock] = {}
         self._holders: dict[tuple[str, ExecutorKey], int] = {}
+        # pods some caller waited for while the lock was held, until their last holder leaves
+        self._waited: set[tuple[str, ExecutorKey]] = set()
 
     @contextlib.asynccontextmanager
     async def hold(self, pod_id: str, executor: ExecutorKey, wait: float):
@@ -3478,6 +3480,8 @@ class _PodGpuOperationLocks:
             if wait == 0:
                 acquired = not lock.locked() and await lock.acquire()
             else:
+                if lock.locked():
+                    self._waited.add(key)
                 try:
                     acquired = await asyncio.wait_for(lock.acquire(), wait)
                 except TimeoutError:
@@ -3489,10 +3493,12 @@ class _PodGpuOperationLocks:
             self._holders[key] -= 1
             if not self._holders[key]:
                 del self._holders[key], self._locks[key]
+                self._waited.discard(key)
 
     def waited_on(self, pod_id: str, executor: ExecutorKey) -> bool:
-        """True while another caller waits for the pod's lock (a delete, or a create's clock reset)."""
-        return self._holders.get((pod_id, executor), 0) > 1
+        """True once another caller waited for the held lock (a delete, or a create's clock reset), also after its
+        own wait timed out: the holder polls, and a waiter that came and went between two reads still counts."""
+        return (pod_id, executor) in self._waited
 
 
 pod_gpu_operation_locks = _PodGpuOperationLocks()
