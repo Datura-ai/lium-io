@@ -597,7 +597,10 @@ case "$op" in
   -A) shift 2; echo "$*" >> "$STATE/$chain" ;;
   -I) case "$3" in [0-9]*) cat "$STATE/$chain" 2>/dev/null | awk -v n="$3" -v r="$5" 'NR == n { print r } { print } END { if (NR < n) print r }' > "$STATE/t" ;;
       *) { echo "$4"; cat "$STATE/$chain" 2>/dev/null; } > "$STATE/t" ;; esac; mv "$STATE/t" "$STATE/$chain" ;;
-  -X) [ -s "$STATE/$chain" ] && exit 1; rm "$STATE/$chain" ;;
+  -X) [ -s "$STATE/$chain" ] && exit 1
+      # as iptables does ("Too many links"): a chain another chain still jumps to is not deleted
+      for f in "$STATE"/*; do [ "$f" != "$STATE/$chain" ] && grep -qxE "(-j )?$chain" "$f" && exit 1; done
+      rm "$STATE/$chain" ;;
   *) exit 2 ;;
 esac
 rc=$?
