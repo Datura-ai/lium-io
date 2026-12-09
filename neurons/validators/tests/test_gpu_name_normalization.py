@@ -61,6 +61,7 @@ def test_the_preflight_and_reference_lookup_accept_a_p100_board_name():
 
 def test_a_memory_size_inside_the_name_is_its_models_size_variant():
     assert normalize_gpu_model("NVIDIA RTX PRO 5000 72GB Blackwell") == "NVIDIA RTX PRO 5000 Blackwell"
+    assert normalize_gpu_model("NVIDIA H100 80GB PCIe") == "NVIDIA H100 PCIe"
 
 
 @pytest.mark.parametrize(
