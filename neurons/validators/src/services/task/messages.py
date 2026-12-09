@@ -439,16 +439,18 @@ class GpuThermalThrottleMessages:
         "rentals and wait for running ones to end before work that shuts the node down.",
     )
     COLLAPSED = MessageTemplate(
-        event="GPU clock collapsed under load",
+        # the check names the cause when this cycle saw one; a retained hold may be a brake at full clock
+        event="GPU on hold after a slowdown or power brake under load",
         reason="GPU_THERMAL_COLLAPSE",
         severity="error",
         # an availability error: the backend hides the node and refuses new rentals at once
         category=AVAILABILITY_CATEGORY,
         impact="Node hidden, job skipped and score set to 0 until the hold ends (see remediation)",
-        remediation="A busy GPU runs below half its max clock with a slowdown the driver reports (see gpus[], "
-        "held_gpu_uuids: causes, temperature_c, graphics_clock_mhz, max_graphics_clock_mhz, reasons). The hold "
-        "ends when the card runs busy at half its max clock or more with no slowdown (for example under the Lium "
-        "filler or the host's own load), or after 7 days, or when the card is replaced.",
+        remediation="A busy GPU runs below half its max clock with a slowdown the driver reports, or under a "
+        "hardware power brake seen on two busy readings (see gpus[], held_gpu_uuids: causes, temperature_c, "
+        "graphics_clock_mhz, max_graphics_clock_mhz, reasons). The hold ends when the card runs busy at half its "
+        "max clock or more with no thermal slowdown or power brake (for example under the Lium filler or the "
+        "host's own load), or after 7 days, or when the card is replaced.",
     )
     OK = MessageTemplate(
         event="GPU clocks not throttled",
