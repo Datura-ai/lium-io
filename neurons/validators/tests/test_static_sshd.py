@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -204,13 +205,15 @@ def _ctx(context_factory, ssh):
     return context_factory(state=build_state(rented_data=rented), ssh=ssh)
 
 
-def _ssh(stamp, copy_status=0, reload=(0, "reloaded\n")):
+def _ssh(stamp, copy_status=0, reload=(0, "reloaded\n"), lock_status=0):
     commands = []
 
     async def run(cmd, *args, **kwargs):
         commands.append(cmd)
         if static_sshd.PROBE_SCRIPT.split(";")[0] in cmd:
             return SimpleNamespace(exit_status=0, stdout=f"arch=x86_64\nimage_sshd=0\n{stamp}", stderr="")
+        if "mkdir" in cmd and "lium-ssh-lock" in cmd:
+            return SimpleNamespace(exit_status=lock_status, stdout="", stderr="")
         if "kill -HUP" in cmd:
             return SimpleNamespace(exit_status=reload[0], stdout=reload[1], stderr="")
         status = copy_status if "lium-static-sshd" in cmd else 0
@@ -239,8 +242,59 @@ async def test_a_critical_pin_is_pushed_into_a_pod_on_an_older_build_and_sshd_re
     assert result.passed is True
     assert result.event.reason_code == Msg.PUSHED.reason
     assert sum("lium-static-sshd" in c for c in commands) == 6
-    assert "kill -HUP" in commands[-2] and "SHA256SUMS.new" in commands[-1]  # the stamp only after the reload
+    # under the pod's ssh setup lock from the first copy to the stamp, and the stamp only after the reload
+    assert "mkdir" in commands[1] and "lium-static-sshd" in commands[2]
+    assert "kill -HUP" in commands[-3] and "SHA256SUMS.new" in commands[-2]
+    assert commands[-1].endswith(shlex.join(("sh", "-c", static_sshd.UNLOCK_SCRIPT, "lium-ssh-lock", static_sshd.LOCK_DIR)))
     assert all(c.startswith("/usr/bin/docker exec -i -u 0 pod_1 ") for c in commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,ssh_kwargs",
+    [
+        ("the pod is starting sshd under the lock", {"lock_status": 1}),
+        ("copy fails", {"copy_status": 1}),
+        ("reload fails", {"reload": (4, "")}),
+    ],
+)
+async def test_a_push_never_interleaves_with_the_pods_sshd_startup(context_factory, tmp_path, case, ssh_kwargs):
+    # the bootstrap's fallback and watchdog start sshd under the same lock: a push that cannot take it copies
+    # nothing, and one that took it always gives it back
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path))
+    ssh, commands = _ssh("old  sshd\n", **ssh_kwargs)
+
+    result = await _push(_ctx(context_factory, ssh), build)
+
+    assert result.event.reason_code == Msg.PUSH_FAILED.reason
+    assert not any("SHA256SUMS.new" in c for c in commands)
+    if "lock_status" in ssh_kwargs:
+        assert len(commands) == 2 and "mkdir" in commands[-1]  # the probe and the lock attempt, nothing copied
+    else:
+        assert commands[-1].endswith(shlex.join(("sh", "-c", static_sshd.UNLOCK_SCRIPT, "lium-ssh-lock", static_sshd.LOCK_DIR)))
+
+
+def _run_lock(lock_dir, *, wait=0, stale=1800):
+    return subprocess.run(
+        ["sh", "-c", static_sshd.LOCK_SCRIPT, "lium-ssh-lock", str(lock_dir), str(wait), str(stale)],
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize("held", ["free", "held by the bootstrap", "left by a dead push"])
+def test_the_push_lock_is_the_bootstraps_setup_lock(tmp_path, held):
+    lock_dir = tmp_path / "lium-ssh-setup.lock"
+    assert static_sshd.LOCK_DIR.endswith("/" + lock_dir.name)  # sshd_bootstrap.sh: $RUN_DIR/lium-ssh-setup.lock
+    if held != "free":
+        lock_dir.mkdir()
+    if held == "left by a dead push":
+        os.utime(lock_dir, (0, 0))
+
+    res = _run_lock(lock_dir)
+
+    assert (res.returncode == 0) is (held != "held by the bootstrap"), res
+    assert lock_dir.is_dir()
 
 
 @pytest.mark.asyncio

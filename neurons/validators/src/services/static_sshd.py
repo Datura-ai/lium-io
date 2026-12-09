@@ -45,6 +45,20 @@ RELOAD_SCRIPT = (
     f'p=$(cat /run/sshd.pid 2>/dev/null) || exit 3; case "$(readlink /proc/$p/exe 2>/dev/null)" in '
     f'{IN_CONTAINER_DIR}/sshd|"{IN_CONTAINER_DIR}/sshd (deleted)") kill -HUP "$p" && echo reloaded;; *) exit 4;; esac'
 )
+# The pod's ssh setup lock, the one sshd_bootstrap.sh holds while it installs, prepares and starts sshd (the
+# bootstrap's fallback and every watchdog restart). A push holds it from its first copy to its stamp, so the pod never
+# starts sshd from a half-copied build, nor between the reload and the stamp (new files under the old stamp, which the
+# bootstrap's static_sshd_ready refuses). It waits up to $2 seconds for the bootstrap; a lock older than $3 seconds was
+# left by a validator that died mid-push and is taken over.
+LOCK_DIR = "/run/lium-ssh-setup.lock"
+LOCK_WAIT_SECONDS = 60
+LOCK_STALE_SECONDS = 1800
+LOCK_SCRIPT = (
+    'd="$1"; w=0; while ! mkdir "$d" 2>/dev/null; do '
+    'm=$(stat -c %Y "$d" 2>/dev/null) && [ $(( $(date +%s) - m )) -gt "$3" ] && rmdir "$d" 2>/dev/null && continue; '
+    '[ "$w" -ge "$2" ] && exit 1; sleep 1; w=$((w + 1)); done'
+)
+UNLOCK_SCRIPT = 'rmdir "$1" 2>/dev/null || true'
 # The renter's environment lines from stdin. An image's own sshd loads /etc/environment through PAM (pam_env); the
 # static build has no PAM, so on a pod that runs it (stamp present) the same lines also go to root's
 # ~/.ssh/environment, which it reads with PermitUserEnvironment (sshd_bootstrap.sh write_static_sshd_config).

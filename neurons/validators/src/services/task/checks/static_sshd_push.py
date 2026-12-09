@@ -71,6 +71,21 @@ class StaticSshdPushCheck:
             return f"no pinned build for arch {probe.arch}"
         if not static_sshd.needs_push(probe, build):
             return "current"
+        lock_argv = (
+            "sh", "-c", static_sshd.LOCK_SCRIPT, "lium-ssh-lock", static_sshd.LOCK_DIR,
+            str(static_sshd.LOCK_WAIT_SECONDS), str(static_sshd.LOCK_STALE_SECONDS),
+        )
+        lock = await ssh.run(_docker_exec(container, lock_argv), timeout=EXEC_TIMEOUT_SECONDS)
+        if lock.exit_status != 0:
+            return "ssh setup lock busy"  # the pod is starting sshd: nothing copied, the next check pushes
+        try:
+            return await self._push_locked(ssh, container, build)
+        finally:
+            unlock_argv = ("sh", "-c", static_sshd.UNLOCK_SCRIPT, "lium-ssh-lock", static_sshd.LOCK_DIR)
+            await ssh.run(_docker_exec(container, unlock_argv), timeout=EXEC_TIMEOUT_SECONDS)
+
+    async def _push_locked(self, ssh, container: str, build: static_sshd.StaticSshdBuild) -> str:
+        """Copy, reload and stamp, all under the pod's ssh setup lock."""
         *files, stamp = build.copy_steps()
         for argv, data in files:
             res = await ssh.run(
