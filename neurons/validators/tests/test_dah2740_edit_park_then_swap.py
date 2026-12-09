@@ -2065,6 +2065,25 @@ async def test_a_kept_container_left_by_a_crashed_edit_is_the_pod_and_stays_kept
     assert _docker(ssh.commands, "rm -fv id-") == []
 
 
+@pytest.mark.asyncio
+async def test_a_recovered_kept_container_is_never_merged_into_an_older_kept_copy(svc, monkeypatch):
+    # the recovered copy was judged with the validator start windows counted, the merge leaves them out:
+    # merged and removed, the files written in those windows would be lost
+    payload = _edit_payload()
+    ssh = _ssh_recording(container_present=False)
+    older = f"kept_unmounted_{payload.pod_id}_1700000000"
+    newest = f"kept_unmounted_{payload.pod_id}_1700000060"
+    ssh.kept = [older, newest]
+    _report_unmounted(ssh)  # both layers hold renter files
+    _patch_happy(svc, monkeypatch, ssh)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, ContainerCreated)
+    assert _docker(ssh.commands, "cp") == []
+    assert _docker(ssh.commands, "rm -fv id-") == []
+
+
 @pytest.mark.parametrize(
     ("mounts", "diff", "kept"),
     [
