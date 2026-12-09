@@ -8238,7 +8238,8 @@ class DockerService:
         The cache volume name carries the model + runtime version, so a Dolphin model update makes the
         backend ask for a different name. Without this sweep the previous ~37 GB set would sit on the
         host forever (a named volume outside the `volume_` prefix is untouched by every other GC path)
-        and each update would leak another set — the invariant is at most ONE model's cache per host.
+        and each update would leak another set — the invariant is at most ONE version per cache family this
+        create asks for; an Engy and a Dolphin cache can sit side by side.
 
         Returns the volumes it asked docker to remove (empty when nothing was swept).
         """
