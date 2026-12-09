@@ -15,7 +15,8 @@ for the old cards (the host's docker record of it names GPUs the host no longer 
 here with a GPU_LOST entry (POD_GPUS_GONE), so the node is hidden, scores 0 and is not re-anchored, until the pod is
 recreated on the new cards or the rental ends. That cycle also resets the verified job (as a missing card does), so the
 backend marks the node inactive and a rental that ends on it is judged for a penalty. A container that cannot be read (the backend may be recreating it right
-then) gives no verdict on its GPUs: the cycle stops on GPU_LOST_POD_UNREAD, not GPU_LOST, and is checked again. A fault (fewer cards, a card missing, an NVML error) puts the node on a hold; weak
+then) gives no verdict on its GPUs: the cycle stops on GPU_LOST_POD_UNREAD, not GPU_LOST, and is checked again.
+A container docker says is gone holds no GPU: it is reported absent and does not stop the cycle. A fault (fewer cards, a card missing, an NVML error) puts the node on a hold; weak
 evidence (`confirm_first`) starts it only when the cycle before also showed a fault. Every held cycle carries a
 GPU_LOST availability entry: the backend hides the node and refuses new rentals, and (except for POD_GPUS_GONE)
 leaves `active`, billing and a rental already on the node alone.
@@ -223,6 +224,7 @@ class GpuLossHoldCheck:
             nvml_only = drop.faults == [FAULT_NVML_ERROR]
             return self._lost(ctx, mark, what, fatal=nvml_only and not pods)
 
+        pod_states: list[PodContainerState] = []
         if set_changed and pods:
             # the node may take its new cards, but a pod made for the old ones has no GPU: it stays unavailable
             stranded, pod_states = await self._pods_without_their_gpus(ctx, pods, listed)
@@ -268,6 +270,13 @@ class GpuLossHoldCheck:
                     }
                 )
                 return _with_pod_states(lost, ctx, pod_states)
+        # a pod whose container docker no longer has still reports it absent, so the backend acts on the pod
+        return _with_pod_states(await self._settle(ctx, key, mark, replaced_all, pods), ctx, pod_states)
+
+    async def _settle(
+        self, ctx: Context, key: str, mark: DropMark | None, replaced_all: bool, pods: list
+    ) -> CheckResult:
+        """The verdict of a cycle whose scrape shows no fault and no pod left on the old cards."""
         if mark is None:
             return CheckResult(
                 passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id)
@@ -303,7 +312,9 @@ class GpuLossHoldCheck:
 
         The host's own docker record of each container (as the GPU reset reads it), never the inside of a pod.
         A container that cannot be read is not served either way (`pods_unread`, with docker's exit status and stderr):
-        the backend may be recreating it on the new cards right now.
+        the backend may be recreating it on the new cards right now. A container docker says it no longer has is read:
+        it holds no GPU, so it strands nothing and never pins the node (a recreate lands on the cards the host lists);
+        it is reported absent, so the backend retries or ends the pod (9 Dec: a node held at 0 for hours).
         """
         names = [pod.container_name for pod in pods if pod.container_name]
         if not names:
@@ -328,21 +339,26 @@ class GpuLossHoldCheck:
                 status[name] = json.loads(state)
             except (ValueError, AttributeError):
                 continue
-        unread = [name for name in names if name not in read]
+        stderr = str(getattr(res, "stderr", "") or "")
+        unread = [name for name in names if name not in read and not reports_missing_container(stderr, name)]
         # each pod judged on its own container's GPU requests: one pod's lost card is not its neighbour's
         missing = {name: set(container_gpu_uuids(requests, [])) - set(listed) for name, requests in read.items()}
         gone = sorted(set().union(*missing.values()))
+        # the cycle may stop here, before the rented-pod check reads the containers: without these the backend never
+        # learns the pod's container is down, and a REBOOT_FAILED pod is never retried
+        # (DAH-6228 needs a fresh exited or absent reading; DAH-7308)
+        pod_states = GpuLossHoldCheck._observed_states(pods, status, stderr)
         if not gone and not unread:
-            return None, []
+            return None, [state for state in pod_states if state.container_state == ContainerState.ABSENT]
         affected = [pod.pod_id for pod in pods if missing.get(pod.container_name)]
         stranded = {"missing_uuids": gone, "pods_unread": unread, "affected_pod_ids": affected}
-        stderr = str(getattr(res, "stderr", "") or "")
         if unread:
             stranded["inspect_exit_status"] = getattr(res, "exit_status", None)
             stranded["inspect_stderr"] = stderr[:300]
-        # the cycle stops here, before the rented-pod check reads the containers: without these the backend never
-        # learns the pod's container is down, and a REBOOT_FAILED pod is never retried
-        # (DAH-6228 needs a fresh exited or absent reading; DAH-7308)
+        return stranded, pod_states
+
+    @staticmethod
+    def _observed_states(pods: list, status: dict[str, str], stderr: str) -> list[PodContainerState]:
         observed_at = datetime.now(UTC)
         pod_states = []
         for pod in pods:
@@ -356,7 +372,7 @@ class GpuLossHoldCheck:
             else:
                 continue  # not observed: say nothing rather than unknown over an earlier reading
             pod_states.append(PodContainerState(pod_id=pod.pod_id, container_state=seen, observed_at=observed_at))
-        return stranded, pod_states
+        return pod_states
 
     def _lost(self, ctx: Context, mark: DropMark, what: dict, *, fatal: bool, template=Msg.LOST) -> CheckResult:
         event = render_message(
