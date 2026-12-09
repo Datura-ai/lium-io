@@ -478,7 +478,7 @@ class Settings(BaseSettings):
     # DAH-8032: on, the scheduler (src/scheduler/) runs the checks by their own due times and sync() runs no wave
     VALIDATOR_SCHEDULER_ENABLED: bool = Field(env="VALIDATOR_SCHEDULER_ENABLED", default=False)
     SCHEDULER_POD_WATCH_PERIOD_SECONDS: int = Field(env="SCHEDULER_POD_WATCH_PERIOD_SECONDS", default=60, gt=0)
-    SCHEDULER_READS_PERIOD_SECONDS: int = Field(env="SCHEDULER_READS_PERIOD_SECONDS", default=900, gt=0)
+    SCHEDULER_READS_PERIOD_SECONDS: int = Field(env="SCHEDULER_READS_PERIOD_SECONDS", default=300, gt=0)
     SCHEDULER_TELEMETRY_PERIOD_SECONDS: int = Field(env="SCHEDULER_TELEMETRY_PERIOD_SECONDS", default=60, gt=0)
     SCHEDULER_TASK_TIMEOUT_SECONDS: int = Field(env="SCHEDULER_TASK_TIMEOUT_SECONDS", default=600, gt=0)
     SCHEDULER_SOURCE_REFRESH_SECONDS: int = Field(env="SCHEDULER_SOURCE_REFRESH_SECONDS", default=15, gt=0)

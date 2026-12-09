@@ -5,7 +5,12 @@ from clients.subtensor_client import SubtensorClient
 from core.config import settings
 from daos.scheduler_check_state import SchedulerCheckStateDao
 from scheduler.backend_data_source import RefreshedBackendDataSource
+from scheduler.checks.disk_health import DiskHealthCheck
+from scheduler.checks.disk_pressure import DiskPressureCheck
 from scheduler.checks.disk_space import DiskSpaceCheck
+from scheduler.checks.gpu_count import GpuCountCheck
+from scheduler.checks.gpu_vram import GpuVramCheck
+from scheduler.checks.grace_host_arch import GraceHostArchCheck
 from scheduler.checks.node_telemetry import NodeTelemetryCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.checks.rented_pod_ssh import RentedPodSshCheck
@@ -26,7 +31,17 @@ def construct_scheduler(
     subtensor_client: SubtensorClient,
     keypair: bittensor.Keypair,
 ) -> Scheduler:
-    checks: list[Check] = [RentedPodSshCheck(), DiskSpaceCheck(), RegistryPullCheck(), NodeTelemetryCheck()]
+    checks: list[Check] = [
+        RentedPodSshCheck(),
+        DiskSpaceCheck(),
+        DiskPressureCheck(),
+        RegistryPullCheck(),
+        NodeTelemetryCheck(),
+        GpuCountCheck(),
+        GpuVramCheck(),
+        GraceHostArchCheck(),
+        DiskHealthCheck(),
+    ]
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
     )

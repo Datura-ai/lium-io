@@ -107,6 +107,40 @@ def _normalize_gpu_details(gpu_details: list[dict[str, Any]]) -> list[dict[str, 
     return normalized
 
 
+@dataclass(frozen=True)
+class DerivedGpuFacts:
+    gpu_model: str | None
+    gpu_count: int
+    gpu_details: list[dict[str, Any]]
+    gpu_uuids: str    # comma-joined
+    gpu_model_count: str | None    # "<model>:<count>"
+
+
+def derive_gpu_facts(specs: dict[str, Any]) -> DerivedGpuFacts:
+    # the GPU fields the checks read, from normalized specs; drops power_host_limit from the details in place
+    gpu_info = specs.get("gpu", {}) or {}
+    gpu_count = gpu_info.get("count", 0) or 0
+    if not isinstance(gpu_count, int) or isinstance(gpu_count, bool):
+        gpu_count = 0
+    raw_gpu_details = gpu_info.get("details", []) or []
+    for detail in raw_gpu_details:
+        if isinstance(detail, dict):
+            detail.pop("power_host_limit", None)
+    gpu_details = list_sxm_on_pcie_adapter_as_pcie(specs, _normalize_gpu_details(raw_gpu_details))
+    gpu_model = gpu_details[0].get("name") if gpu_count > 0 and gpu_details else None
+    gpu_model_count = f"{gpu_model}:{gpu_count}" if gpu_model is not None else None
+    gpu_uuids = ",".join(
+        detail["uuid"] for detail in gpu_details if isinstance(detail.get("uuid"), str) and detail["uuid"]
+    )
+    return DerivedGpuFacts(
+        gpu_model=gpu_model,
+        gpu_count=gpu_count,
+        gpu_details=gpu_details,
+        gpu_uuids=gpu_uuids,
+        gpu_model_count=gpu_model_count,
+    )
+
+
 def _identity_cards(block: Any) -> list[dict[str, Any]]:
     cards = block.get("cards") if isinstance(block, dict) else None
     return [card for card in cards if isinstance(card, dict)] if isinstance(cards, list) else []
@@ -498,20 +532,12 @@ class MachineSpecScrapeCheck:
         specs.pop("split_disk", None)
         gpu_identity = specs.pop("gpu_identity", None)
         vloopback = specs.pop("vloopback_check", None)
-        gpu_info = specs.get("gpu", {}) or {}
-        gpu_count = gpu_info.get("count", 0) or 0
-        if not isinstance(gpu_count, int) or isinstance(gpu_count, bool):
-            gpu_count = 0
-        raw_gpu_details = gpu_info.get("details", []) or []
-        for detail in raw_gpu_details:
-            if isinstance(detail, dict):
-                detail.pop("power_host_limit", None)
-        gpu_details = list_sxm_on_pcie_adapter_as_pcie(specs, _normalize_gpu_details(raw_gpu_details))
-        gpu_model = gpu_details[0].get("name") if gpu_count > 0 and gpu_details else None
-        gpu_model_count = f"{gpu_model}:{gpu_count}" if gpu_model is not None else None
-        gpu_uuids = ",".join(
-            detail["uuid"] for detail in gpu_details if isinstance(detail.get("uuid"), str) and detail["uuid"]
-        )
+        gpu_facts = derive_gpu_facts(specs)
+        gpu_count = gpu_facts.gpu_count
+        gpu_details = gpu_facts.gpu_details
+        gpu_model = gpu_facts.gpu_model
+        gpu_model_count = gpu_facts.gpu_model_count
+        gpu_uuids = gpu_facts.gpu_uuids
         sysbox_runtime = specs.get("sysbox_runtime", False)
         hardware_supports = specs.get("storage_limit_supported", False)
         gpu_splitting_config = ctx.state.rented_data.gpu_splitting_config if ctx.state.rented_data else {}
