@@ -57,8 +57,8 @@ def liumd_paths_sh() -> str:
     )
 
 
-def liumd_command() -> str:
-    return liumd_paths_sh() + 'exec "$b" run'
+def liumd_command(subcommand: str = "run") -> str:
+    return liumd_paths_sh() + f'exec "$b" {subcommand}'
 
 
 # The refusal codes each exit status may carry (lium.local_verify/1's ErrorCode). Anything else in
@@ -89,7 +89,7 @@ class LiumdRefusal:
 
 
 @dataclass(frozen=True)
-class _Finished:
+class FinishedExchange:
     exit_status: int | None
     stdout: bytes
     oversized: bool
@@ -132,6 +132,51 @@ def _text(data: bytes, limit: int = DETAIL_MAX_CHARS) -> str:
     return data.decode("utf-8", errors="replace")[:limit]
 
 
+async def exchange_signed_document(
+    ssh: asyncssh.SSHClientConnection, command: str, signed: dict[str, Any]
+) -> FinishedExchange:
+    # one exec channel running `command`: the signed document on stdin, the capped answer and exit status back
+    try:
+        # env={} and send_env=[] override whatever the connection's options would send;
+        # () would mean "the connection's defaults".
+        process = await ssh.create_process(
+            command,
+            env={},
+            send_env=[],
+            request_pty=False,
+            encoding=None,
+        )
+    except asyncssh.ChannelOpenError as exc:
+        raise LocalVerifyUnavailable("not_supported", f"exec channel refused: {exc.reason}")
+    except (asyncssh.Error, OSError) as exc:
+        raise LocalVerifyUnavailable("transport", f"{type(exc).__name__}: {exc}")
+    try:
+        try:
+            process.stdin.write(json.dumps(signed).encode())
+            process.stdin.write_eof()
+        except BrokenPipeError:
+            # The command exited before reading the intent (126/127: no liumd); its exit
+            # status and stderr below say why.
+            pass
+        stderr_task = asyncio.ensure_future(_drain_tail(process.stderr, STDERR_TAIL_BYTES, MAX_STDERR_BYTES, process.close)
+        )
+        try:
+            stdout, oversized = await _read_capped(process.stdout, MAX_ANSWER_BYTES)
+            if oversized:
+                return FinishedExchange(None, stdout, True, b"")
+            await process.wait_closed()
+            stderr_tail, flood = await stderr_task
+        finally:
+            stderr_task.cancel()
+        return FinishedExchange(process.exit_status, stdout, False, stderr_tail, flood)
+    except (asyncssh.Error, OSError, BrokenPipeError) as exc:
+        raise LocalVerifyUnavailable("transport", f"{type(exc).__name__}: {exc}")
+    finally:
+        # Closing the channel on every way out: an oversized or timed-out answer must not keep
+        # it (or the remote process's stdout) open.
+        process.close()
+
+
 class LiumdExecClient:
     """One `liumd run` per call on the pipeline's SSH connection."""
 
@@ -145,58 +190,17 @@ class LiumdExecClient:
         signed = sign_intent(intent, self.keypair)
         started = time.perf_counter()
         try:
-            finished = await asyncio.wait_for(self._exchange(ssh, signed), self.timeout_s)
+            finished = await asyncio.wait_for(
+                exchange_signed_document(ssh, liumd_command(), signed), self.timeout_s
+            )
         except TimeoutError:
             raise LocalVerifyUnavailable("timeout", f"no exit status within {self.timeout_s}s")
         round_trip_ms = int((time.perf_counter() - started) * 1000)
         return self._interpret(finished, intent, round_trip_ms)
 
-    async def _exchange(
-        self, ssh: asyncssh.SSHClientConnection, signed: dict[str, Any]
-    ) -> _Finished:
-        try:
-            # env={} and send_env=[] override whatever the connection's options would send;
-            # () would mean "the connection's defaults".
-            process = await ssh.create_process(
-                liumd_command(),
-                env={},
-                send_env=[],
-                request_pty=False,
-                encoding=None,
-            )
-        except asyncssh.ChannelOpenError as exc:
-            raise LocalVerifyUnavailable("not_supported", f"exec channel refused: {exc.reason}")
-        except (asyncssh.Error, OSError) as exc:
-            raise LocalVerifyUnavailable("transport", f"{type(exc).__name__}: {exc}")
-        try:
-            try:
-                process.stdin.write(json.dumps(signed).encode())
-                process.stdin.write_eof()
-            except BrokenPipeError:
-                # The command exited before reading the intent (126/127: no liumd); its exit
-                # status and stderr below say why.
-                pass
-            stderr_task = asyncio.ensure_future(_drain_tail(process.stderr, STDERR_TAIL_BYTES, MAX_STDERR_BYTES, process.close)
-            )
-            try:
-                stdout, oversized = await _read_capped(process.stdout, MAX_ANSWER_BYTES)
-                if oversized:
-                    return _Finished(None, stdout, True, b"")
-                await process.wait_closed()
-                stderr_tail, flood = await stderr_task
-            finally:
-                stderr_task.cancel()
-            return _Finished(process.exit_status, stdout, False, stderr_tail, flood)
-        except (asyncssh.Error, OSError, BrokenPipeError) as exc:
-            raise LocalVerifyUnavailable("transport", f"{type(exc).__name__}: {exc}")
-        finally:
-            # Closing the channel on every way out: an oversized or timed-out answer must not keep
-            # it (or the remote process's stdout) open.
-            process.close()
-
     @staticmethod
     def _interpret(
-        finished: _Finished, intent: dict[str, Any], round_trip_ms: int
+        finished: FinishedExchange, intent: dict[str, Any], round_trip_ms: int
     ) -> LocalVerifyAnswer | LiumdRefusal:
         if finished.oversized:
             raise LocalVerifyUnavailable(

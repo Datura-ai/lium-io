@@ -61,6 +61,7 @@ from services.redis_service import (
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.pod_ssh_probe import attach_pod_ssh, pod_ssh_only_results, probe_rented_pods
 from services.rented_pod_watch import RentedPodWatch
+from scheduler.construct import construct_scheduler
 from services.task.availability import RunningOutageTally, silence_availability_errors_on_our_own_outage
 from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, keep_one_miner_per_executor
 from services.task.checks.verifyx import MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
@@ -248,6 +249,12 @@ class Validator:
         )
         # DAH-5215: re-probes rented pods' SSH between cycles; observe only.
         self.rented_pod_watch = RentedPodWatch(backend_client=self.backend_client)
+        self.scheduler = construct_scheduler(
+            backend_client=self.backend_client,
+            miner_service=self.miner_service,
+            subtensor_client=self.subtensor_client,
+            keypair=keypair,
+        )
 
         # the tempo index already submitted (or read, in shadow, or found empty): should_set_weights stays true for a
         # tick or two after a submission, and a second attempt for the same frozen window would be rejected as too fast
@@ -326,6 +333,11 @@ class Validator:
                 ),
             )
             return False
+
+    @property
+    def is_scheduler_loop_started(self) -> bool:
+        # start() runs no background loop under DRY_RUN, so there the wave stays the only checker
+        return settings.VALIDATOR_SCHEDULER_ENABLED and not settings.DRY_RUN
 
     async def sync(self):
         try:
@@ -431,6 +443,10 @@ class Validator:
                     ),
                 ),
             )
+
+            # DAH-8032: with the scheduler on, sync() keeps the miners, weights and settlement above and runs no wave
+            if self.is_scheduler_loop_started:
+                return
 
             # Kept out of last_job_run_blocks on purpose: that field is the throttle's memory of
             # the previous cycle, and sync() can still return early below. Zeroing it would leave
@@ -1904,6 +1920,10 @@ class Validator:
                 if settings.RENTED_POD_WATCH_INTERVAL_SECONDS > 0:
                     self.rented_pod_watch_task = asyncio.create_task(
                         self.rented_pod_watch.run(lambda: self.should_exit)
+                    )
+                if self.is_scheduler_loop_started:
+                    self.scheduler_task = asyncio.create_task(
+                        self.scheduler.run_scheduler(lambda: self.should_exit)
                     )
                 # which code saturates the loop the lane shares with the wave (core/loop_sampler.py)
                 self.loop_sampler_stop = start_loop_sampler()

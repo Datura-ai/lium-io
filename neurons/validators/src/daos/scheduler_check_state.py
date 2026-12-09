@@ -1,0 +1,84 @@
+import logging
+from datetime import UTC, datetime
+from typing import Any
+
+from pydantic import TypeAdapter, ValidationError
+from scheduler.core import Check, CheckRow, Decision, DueCheck, Verdict
+from sqlmodel import col, select
+
+from daos.base import BaseDao
+from models.scheduler_check_state import SchedulerCheckState
+
+logger = logging.getLogger(__name__)
+
+
+def convert_epoch_seconds_to_datetime(epoch_seconds: float) -> datetime:
+    return datetime.fromtimestamp(epoch_seconds, UTC)
+
+
+def convert_datetime_to_epoch_seconds(moment: datetime) -> float:
+    # sqlite gives the stored UTC value back without a zone; Postgres gives it back in UTC
+    return moment.replace(tzinfo=UTC).timestamp()
+
+
+def dump_to_json_value(value: Any | None) -> Any | None:
+    return None if value is None else TypeAdapter(type(value)).dump_python(value, mode="json")
+
+
+class SchedulerCheckStateDao(BaseDao):
+    """The scheduler's `CheckTable`: one row per check per target in the validator database."""
+
+    def __init__(self, checks: list[Check]) -> None:
+        self.check_by_name: dict[str, Check] = {check.name: check for check in checks}
+
+    async def load_rows(self) -> dict[tuple[str, str], CheckRow]:
+        # rows of the registered checks only; a removed check keeps its rows but is not loaded
+        async with self.get_session() as session:
+            states = (
+                await session.exec(
+                    select(SchedulerCheckState).where(col(SchedulerCheckState.check_name).in_(self.check_by_name))
+                )
+            ).all()
+        return {(state.target_id, state.check_name): self.convert_state_to_row(state) for state in states}
+
+    def convert_state_to_row(self, state: SchedulerCheckState) -> CheckRow:
+        memory_type = self.check_by_name[state.check_name].memory_type
+        memory = None
+        if memory_type is not None and state.memory is not None:
+            try:
+                memory = TypeAdapter(memory_type).validate_python(state.memory)
+            except ValidationError:
+                # one unreadable row must not stop every pass; the check starts over without memory
+                logger.exception("memory not readable: check=%s target=%s", state.check_name, state.target_id)
+        return CheckRow(
+            executor_id=state.executor_id,
+            target_id=state.target_id,
+            check_name=state.check_name,
+            memory=memory,
+            next_due_at=convert_datetime_to_epoch_seconds(state.next_due_at),
+        )
+
+    async def save_finished(self, due_check: DueCheck, decision: Decision | None, next_due_at: float) -> None:
+        # creates the row on the first finish; without a decision only the schedule moves and the previous verdict stands
+        next_due_at_datetime = convert_epoch_seconds_to_datetime(next_due_at)
+        async with self.get_session() as session:
+            state = await session.get(SchedulerCheckState, (due_check.target.target_id, due_check.check.name))
+            if state is None:
+                state = SchedulerCheckState(
+                    target_id=due_check.target.target_id,
+                    check_name=due_check.check.name,
+                    executor_id=due_check.target.executor_id,
+                    family=due_check.check.family,
+                    next_due_at=next_due_at_datetime,
+                )
+            state.next_due_at = next_due_at_datetime
+            if decision is not None:
+                now = datetime.now(UTC)
+                state.checked_at = now
+                state.memory = dump_to_json_value(decision.next_memory)
+                state.evidence = dump_to_json_value(decision.evidence)
+                if decision.verdict is not Verdict.UNKNOWN:
+                    state.verdict = decision.verdict
+                    state.reason = decision.reason
+                    state.verdict_at = now
+            session.add(state)

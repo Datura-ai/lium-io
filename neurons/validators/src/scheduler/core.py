@@ -129,14 +129,22 @@ class CheckRow:
     check_name: str
     memory: Any | None
     next_due_at: float
-    started_at: float | None    # not None while its task runs
 
 
 @dataclass(frozen=True)
 class DueCheck:
     check: Check
     target: Target
+    commands: list[Command]
     memory: Any | None
+
+
+@dataclass(frozen=True)
+class DueFamily:
+    # the unit of work: the due checks of one family on one node, run by one task
+    node: Node
+    family: Family
+    due_checks: list[DueCheck]
 
 
 class NodeSource(Protocol):
@@ -158,9 +166,11 @@ class CheckTable(Protocol):
         # rows of the registered checks, keyed by (target_id, check_name)
         ...
 
-    async def set_started(self, due_checks: list[DueCheck], started_at: float) -> None: ...
-
     async def save_finished(self, due_check: DueCheck, decision: Decision | None, next_due_at: float) -> None: ...
+
+
+class DecisionPublisher(Protocol):
+    async def publish_decision(self, due_check: DueCheck, decision: Decision, decided_at: float) -> None: ...
 
 
 def get_check_targets(node: Node, check: Check) -> list[Target]:
@@ -179,18 +189,20 @@ class Scheduler:
         backend_data_source: BackendDataSource,
         check_table: CheckTable,
         command_runner: CommandRunner,
+        decision_publisher: DecisionPublisher,
         period_seconds_by_family: dict[Family, float],
         task_timeout_seconds: float,
     ) -> None:
         self.checks = checks
-        self.family_by_check_name: dict[str, Family] = {check.name: check.family for check in checks}
         self.node_source = node_source
         self.backend_data_source = backend_data_source
         self.check_table = check_table
         self.command_runner = command_runner
+        self.decision_publisher = decision_publisher
         self.period_seconds_by_family = period_seconds_by_family
         self.task_timeout_seconds = task_timeout_seconds
-        self.running_tasks: set[asyncio.Task] = set()    # asyncio keeps only weak references to tasks
+        # one task per node per family; the task object is held because asyncio keeps only a weak reference
+        self.task_by_running_family: dict[tuple[str, Family], asyncio.Task] = {}
 
     async def run_scheduler(self, should_exit: Callable[[], bool]) -> None:
         while not should_exit():
@@ -201,59 +213,44 @@ class Scheduler:
             await asyncio.sleep(LOOP_PAUSE_SECONDS)
 
     async def start_due_checks(self) -> None:
-        # one task per node per family whose checks are due
+        # one task per node per family whose checks are due and whose previous task is over
         nodes, backend_data, rows = await asyncio.gather(
             self.node_source.get_nodes(),
             self.backend_data_source.get_backend_data(),
             self.check_table.load_rows(),
         )
         now = time.time()
-        families_running = {
-            (row.executor_id, self.family_by_check_name[row.check_name])
-            for row in rows.values()
-            if self.is_running(row, now)
-        }
-        families_to_start = [
-            (node, family, due_checks)
-            for node in nodes
-            for family, due_checks in self.get_due_checks_by_family(node, rows, now).items()
-            if (node.executor_id, family) not in families_running
-        ]
-        # one write per pass, before the tasks start: the next pass must not start these again
-        await self.check_table.set_started(
-            [due_check for _, _, due_checks in families_to_start for due_check in due_checks], now
-        )
-        for node, family, due_checks in families_to_start:
-            task = asyncio.create_task(self.check_node(node, family, due_checks, backend_data))
-            self.running_tasks.add(task)
-            task.add_done_callback(self.running_tasks.discard)
+        for node in nodes:
+            for due_family in self.get_due_families(node, rows, now):
+                running_family = (node.executor_id, due_family.family)
+                if running_family in self.task_by_running_family:
+                    continue
+                task = asyncio.create_task(self.check_node(due_family, backend_data))
+                self.task_by_running_family[running_family] = task
+                task.add_done_callback(lambda finished_task, key=running_family: self.forget_task(key, finished_task))
 
-    def is_running(self, row: CheckRow, now: float) -> bool:
-        # a start older than the task timeout is a task that died with the process
-        return row.started_at is not None and now - row.started_at < self.task_timeout_seconds
+    def forget_task(self, running_family: tuple[str, Family], task: asyncio.Task) -> None:
+        del self.task_by_running_family[running_family]
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("check task failed: %s", running_family, exc_info=task.exception())
 
-    def get_due_checks_by_family(
-        self, node: Node, rows: dict[tuple[str, str], CheckRow], now: float
-    ) -> dict[Family, list[DueCheck]]:
+    def get_due_families(self, node: Node, rows: dict[tuple[str, str], CheckRow], now: float) -> list[DueFamily]:
         # a check with no row yet is due at once
         due_checks_by_family: dict[Family, list[DueCheck]] = defaultdict(list)
         for check in self.checks:
             for target in get_check_targets(node, check):
                 row = rows.get((target.target_id, check.name))
                 if row is None or row.next_due_at <= now:
-                    memory = row.memory if row else None
-                    due_checks_by_family[check.family].append(DueCheck(check, target, memory))
-        return due_checks_by_family
+                    due_checks_by_family[check.family].append(
+                        DueCheck(check, target, check.get_needed_commands(target), row.memory if row else None)
+                    )
+        return [DueFamily(node, family, due_checks) for family, due_checks in due_checks_by_family.items()]
 
-    async def check_node(
-        self, node: Node, family: Family, due_checks: list[DueCheck], backend_data: RentedExecutorsResponse
-    ) -> None:
-        # one node, one family: run the commands the due checks need, then each rule decides
-        commands = list(
-            dict.fromkeys(  # checks share commands; the order each check asked for is kept
-                command for due_check in due_checks for command in due_check.check.get_needed_commands(due_check.target)
-            )
-        )
+    async def check_node(self, due_family: DueFamily, backend_data: RentedExecutorsResponse) -> None:
+        # run the commands the family's due checks need, then each rule decides
+        node, family = due_family.node, due_family.family
+        # checks share commands; the order each check asked for is kept
+        commands = list(dict.fromkeys(command for due_check in due_family.due_checks for command in due_check.commands))
         readings_by_command: dict[Command, Any] = {}
         try:
             readings_by_command = await asyncio.wait_for(
@@ -262,20 +259,39 @@ class Scheduler:
             )
         except Exception:
             logger.exception("commands failed: node=%s family=%s", node.executor_id, family)
-        for due_check in due_checks:
-            needed_commands = due_check.check.get_needed_commands(due_check.target)
-            decision: Decision | None = None
-            if all(command in readings_by_command for command in needed_commands):
-                # a missing reading means no decision: the previous verdict runs out on its own
+        family_period_seconds = self.period_seconds_by_family[family]
+        for due_check in due_family.due_checks:
+            try:
+                await self.decide_and_save(due_check, readings_by_command, backend_data, family_period_seconds)
+            except Exception:
+                # one failed save must not leave the family's other checks unsaved
+                logger.exception("save failed: node=%s check=%s", node.executor_id, due_check.check.name)
+
+    async def decide_and_save(
+        self,
+        due_check: DueCheck,
+        readings_by_command: dict[Command, Any],
+        backend_data: RentedExecutorsResponse,
+        family_period_seconds: float,
+    ) -> None:
+        # a missing reading or a broken rule means no decision: the previous verdict runs out on its own
+        decision: Decision | None = None
+        if all(command in readings_by_command for command in due_check.commands):
+            try:
                 decision = due_check.check.decide_verdict(
                     CheckInput(
                         target=due_check.target,
-                        readings={type(command): readings_by_command[command] for command in needed_commands},
+                        readings={type(command): readings_by_command[command] for command in due_check.commands},
                         backend_data=backend_data,
                         memory=due_check.memory,
                     )
                 )
-            next_due_after_seconds = self.period_seconds_by_family[family]
-            if decision is not None and decision.recheck_after_minutes is not None:
-                next_due_after_seconds = decision.recheck_after_minutes * 60
-            await self.check_table.save_finished(due_check, decision, time.time() + next_due_after_seconds)
+            except Exception:
+                logger.exception("rule failed: target=%s check=%s", due_check.target.target_id, due_check.check.name)
+        next_due_after_seconds = family_period_seconds
+        if decision is not None and decision.recheck_after_minutes is not None:
+            next_due_after_seconds = decision.recheck_after_minutes * 60
+        finished_at = time.time()
+        await self.check_table.save_finished(due_check, decision, finished_at + next_due_after_seconds)
+        if decision is not None:
+            await self.decision_publisher.publish_decision(due_check, decision, finished_at)

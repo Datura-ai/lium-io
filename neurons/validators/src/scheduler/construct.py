@@ -1,0 +1,54 @@
+import bittensor
+
+from clients.backend_client import BackendClient
+from clients.subtensor_client import SubtensorClient
+from core.config import settings
+from daos.scheduler_check_state import SchedulerCheckStateDao
+from scheduler.backend_data_source import RefreshedBackendDataSource
+from scheduler.checks.disk_space import DiskSpaceCheck
+from scheduler.checks.registry_pull import RegistryPullCheck
+from scheduler.checks.rented_pod_ssh import RentedPodSshCheck
+from scheduler.command_runner import CommandRunner
+from scheduler.core import Check, Family, Scheduler
+from scheduler.decision_publisher import BackendDecisionPublisher
+from scheduler.liumd_node_command_client import LiumdNodeCommandClient
+from scheduler.node_source import MinerNodeSource
+from services.miner_service import MinerService
+
+SECONDS_PER_HOUR = 3600
+
+
+def construct_scheduler(
+    *,
+    backend_client: BackendClient,
+    miner_service: MinerService,
+    subtensor_client: SubtensorClient,
+    keypair: bittensor.Keypair,
+) -> Scheduler:
+    checks: list[Check] = [RentedPodSshCheck(), DiskSpaceCheck(), RegistryPullCheck()]
+    backend_data_source = RefreshedBackendDataSource(
+        backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
+    )
+    return Scheduler(
+        checks=checks,
+        node_source=MinerNodeSource(
+            subtensor_client=subtensor_client,
+            miner_service=miner_service,
+            backend_data_source=backend_data_source,
+            refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS,
+        ),
+        backend_data_source=backend_data_source,
+        check_table=SchedulerCheckStateDao(checks),
+        command_runner=CommandRunner(
+            node_command_client=LiumdNodeCommandClient(
+                miner_service=miner_service, subtensor_client=subtensor_client, keypair=keypair
+            )
+        ),
+        decision_publisher=BackendDecisionPublisher(backend_client),
+        period_seconds_by_family={
+            Family.POD_WATCH: settings.SCHEDULER_POD_WATCH_PERIOD_SECONDS,
+            Family.READS: settings.SCHEDULER_READS_PERIOD_SECONDS,
+            Family.NETWORK: settings.REGISTRY_PULL_PROBE_INTERVAL_HOURS * SECONDS_PER_HOUR,
+        },
+        task_timeout_seconds=settings.SCHEDULER_TASK_TIMEOUT_SECONDS,
+    )

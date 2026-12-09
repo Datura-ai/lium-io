@@ -475,6 +475,12 @@ class Settings(BaseSettings):
         env="RENTED_POD_WATCH_NO_BANNER_RETRY_TIMEOUT_SECONDS", default=20.0, gt=0
     )
     RENTED_POD_WATCH_NO_BANNER_MISSES: int = Field(env="RENTED_POD_WATCH_NO_BANNER_MISSES", default=10, ge=1)
+    # DAH-8032: on, the scheduler (src/scheduler/) runs the checks by their own due times and sync() runs no wave
+    VALIDATOR_SCHEDULER_ENABLED: bool = Field(env="VALIDATOR_SCHEDULER_ENABLED", default=False)
+    SCHEDULER_POD_WATCH_PERIOD_SECONDS: int = Field(env="SCHEDULER_POD_WATCH_PERIOD_SECONDS", default=60, gt=0)
+    SCHEDULER_READS_PERIOD_SECONDS: int = Field(env="SCHEDULER_READS_PERIOD_SECONDS", default=900, gt=0)
+    SCHEDULER_TASK_TIMEOUT_SECONDS: int = Field(env="SCHEDULER_TASK_TIMEOUT_SECONDS", default=600, gt=0)
+    SCHEDULER_SOURCE_REFRESH_SECONDS: int = Field(env="SCHEDULER_SOURCE_REFRESH_SECONDS", default=15, gt=0)
     # A rented node whose scrape, run in the already-running executor, finds the GPU runtime
     # dead on the host (NVML: driver not loaded, GPU lost, GPU requires reset, GPU not found; or zero
     # cards) is reset the way POD_NOT_RUNNING and GPU_MISSING are: verified job cleared, so the backend

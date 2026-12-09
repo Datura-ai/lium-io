@@ -1,0 +1,223 @@
+import asyncio
+import dataclasses
+import json
+import logging
+import secrets
+import time
+from collections import defaultdict
+from typing import Any
+
+import bittensor
+
+from clients.subtensor_client import SubtensorClient
+from scheduler.core import Node, NodeCommand
+from services.liumd_exec_client import (
+    REFUSAL_ERRORS_BY_EXIT,
+    FinishedExchange,
+    exchange_signed_document,
+    liumd_command,
+)
+from services.local_verify_client import INTENT_TTL_SECONDS, LocalVerifyUnavailable, sign_intent
+from services.miner_service import MinerService, NodeHeldByLane
+
+logger = logging.getLogger(__name__)
+
+REQUEST_SCHEMA = "lium.commands/1"
+ANSWER_SCHEMA = "lium.commands_result/1"
+LIUMD_SUBCOMMAND = "commands"
+ERROR_TEXT_MAX_CHARS = 300
+
+
+@dataclasses.dataclass(frozen=True)
+class CommandOutcome:
+    # one entry of the node's answer, in request order
+    reading: dict[str, Any] | None
+    error: str | None
+    elapsed_ms: int | None
+
+
+@dataclasses.dataclass(frozen=True)
+class CommandsAnswer:
+    build_sha: str
+    outcomes: list[CommandOutcome]
+    timing_ms_by_stage: dict[str, int]    # admission, commands, total
+
+
+@dataclasses.dataclass
+class CommandsTiming:
+    # filled as the call goes; a stage that did not happen stays None
+    key_exchange_ms: int | None = None
+    ssh_connect_ms: int | None = None
+    exchange_ms: int | None = None
+    answer: CommandsAnswer | None = None
+
+
+def get_command_input(command: NodeCommand) -> dict[str, Any]:
+    # the command's fields as the request carries them; canonical JSON signs integers only
+    command_input = dataclasses.asdict(command)
+    raise_on_float(command_input, command.name)
+    return command_input
+
+
+def raise_on_float(value: Any, command_name: str) -> None:
+    if isinstance(value, float):
+        raise TypeError(f"{command_name}: a float cannot be signed, use an int")
+    if isinstance(value, dict):
+        for nested_value in value.values():
+            raise_on_float(nested_value, command_name)
+    if isinstance(value, list | tuple):
+        for nested_value in value:
+            raise_on_float(nested_value, command_name)
+
+
+def build_commands_request(
+    *, executor_id: str, miner_hotkey: str, commands: list[NodeCommand], one_at_a_time: bool, now: float
+) -> dict[str, Any]:
+    # the envelope `build_intent` gives the `run` intent, with the command list in place of its steps
+    return {
+        "schema": REQUEST_SCHEMA,
+        "nonce": secrets.token_hex(16),
+        "issued_at": int(now),
+        "expires_at": int(now) + INTENT_TTL_SECONDS,
+        "executor_uuid": executor_id,
+        "miner_hotkey": miner_hotkey,
+        "commands": [{"name": command.name, "input": get_command_input(command)} for command in commands],
+        "one_at_a_time": one_at_a_time,
+    }
+
+
+def parse_commands_answer(finished: FinishedExchange, command_count: int) -> CommandsAnswer:
+    # raises LocalVerifyUnavailable for anything but a well-formed answer to a request of `command_count` commands
+    if finished.oversized or finished.stderr_flood:
+        raise LocalVerifyUnavailable("malformed", "answer or stderr over the cap")
+    if finished.exit_status in REFUSAL_ERRORS_BY_EXIT:
+        raise LocalVerifyUnavailable("refused", f"exit {finished.exit_status}: {get_text(finished.stdout)}")
+    if finished.exit_status != 0:
+        raise LocalVerifyUnavailable("unexpected_exit", f"exit {finished.exit_status}: {get_text(finished.stderr_tail)}")
+    try:
+        answer = json.loads(finished.stdout)
+    except ValueError:
+        raise LocalVerifyUnavailable("malformed", "answer is not JSON")
+    if not isinstance(answer, dict) or answer.get("schema") != ANSWER_SCHEMA:
+        raise LocalVerifyUnavailable("schema_mismatch", get_text(finished.stdout))
+    entries = answer.get("readings")
+    if not isinstance(entries, list) or len(entries) != command_count or not all(isinstance(e, dict) for e in entries):
+        raise LocalVerifyUnavailable("malformed", "readings do not match the request")
+    timing_ms = answer.get("timing_ms")
+    return CommandsAnswer(
+        build_sha=str(answer.get("build_sha")),
+        outcomes=[
+            CommandOutcome(reading=entry.get("reading"), error=entry.get("error"), elapsed_ms=entry.get("elapsed_ms"))
+            for entry in entries
+        ],
+        timing_ms_by_stage=timing_ms if isinstance(timing_ms, dict) else {},
+    )
+
+
+def get_text(raw: bytes) -> str:
+    return raw.decode("utf-8", errors="replace")[:ERROR_TEXT_MAX_CHARS]
+
+
+class LiumdNodeCommandClient:
+    """The scheduler's `NodeCommandClient`: one signed `liumd commands` request per call, over a fresh SSH key."""
+
+    def __init__(
+        self, *, miner_service: MinerService, subtensor_client: SubtensorClient, keypair: bittensor.Keypair
+    ) -> None:
+        self.miner_service = miner_service
+        self.subtensor_client = subtensor_client
+        self.keypair = keypair
+        # two families of one node must not overlap: the first connection to close releases the node's lane claim
+        self.lock_by_executor_id: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+    async def do_many(self, node: Node, commands: list[NodeCommand]) -> dict[NodeCommand, Any]:
+        # every command of the list in one request; a command without a reading is logged and left out
+        async with self.lock_by_executor_id[node.executor_id]:
+            timing = CommandsTiming()
+            try:
+                return await self.run_commands_on_node(node, commands, timing)
+            except NodeHeldByLane:
+                logger.info("liumd commands skipped: node=%s is driven by another lane", node.executor_id)
+                return {}
+            finally:
+                log_commands_timing(node, commands, timing)
+
+    async def run_commands_on_node(
+        self, node: Node, commands: list[NodeCommand], timing: CommandsTiming
+    ) -> dict[NodeCommand, Any]:
+        request = build_commands_request(
+            executor_id=node.executor_id,
+            miner_hotkey=node.miner_hotkey,
+            commands=commands,
+            one_at_a_time=False,    # the runner calls once per command when the order matters
+            now=time.time(),
+        )
+        miner = await self.subtensor_client.get_miner(node.miner_hotkey)
+        async with self.miner_service.open_node_ssh_connection(
+            node.miner_hotkey, miner.axon_info.ip, miner.axon_info.port, node.executor_id
+        ) as node_ssh:
+            timing.key_exchange_ms = node_ssh.key_exchange_ms
+            timing.ssh_connect_ms = node_ssh.ssh_connect_ms
+            exchange_started = time.perf_counter()
+            try:
+                finished = await exchange_signed_document(
+                    node_ssh.connection, liumd_command(LIUMD_SUBCOMMAND), sign_intent(request, self.keypair)
+                )
+                timing.exchange_ms = int((time.perf_counter() - exchange_started) * 1000)
+                timing.answer = parse_commands_answer(finished, len(commands))
+            except LocalVerifyUnavailable as exc:
+                logger.warning(
+                    "liumd commands gave no readings: node=%s commands=%s error=%s",
+                    node.executor_id,
+                    ",".join(command.name for command in commands),
+                    exc,
+                )
+                return {}
+        return get_readings_by_command(node, commands, timing.answer)
+
+
+def get_readings_by_command(
+    node: Node, commands: list[NodeCommand], answer: CommandsAnswer
+) -> dict[NodeCommand, Any]:
+    # the commands the node answered with a reading that fits the command's reading type
+    readings_by_command: dict[NodeCommand, Any] = {}
+    for command, outcome in zip(commands, answer.outcomes, strict=True):
+        error = outcome.error
+        if error is None and isinstance(outcome.reading, dict):
+            try:
+                readings_by_command[command] = command.reading_type(**outcome.reading)
+                continue
+            except TypeError as exc:
+                error = f"reading does not fit {command.reading_type.__name__}: {exc}"
+        logger.warning(
+            "liumd command gave no reading: node=%s command=%s error=%s",
+            node.executor_id,
+            command.name,
+            error or "no reading",
+        )
+    return readings_by_command
+
+
+def log_commands_timing(node: Node, commands: list[NodeCommand], timing: CommandsTiming) -> None:
+    # one grep-able key=value line per call; a stage that did not happen is "-"
+    answer = timing.answer
+    node_timing_ms = answer.timing_ms_by_stage if answer else {}
+    elapsed_ms_by_command = (
+        ",".join(f"{command.name}:{outcome.elapsed_ms}" for command, outcome in zip(commands, answer.outcomes))
+        if answer
+        else "-"
+    )
+    logger.info(
+        "liumd_commands_timing node=%s commands=%s key_exchange_ms=%s ssh_connect_ms=%s exchange_ms=%s "
+        "node_admission_ms=%s node_commands_ms=%s node_total_ms=%s command_elapsed_ms=%s build_sha=%s",
+        node.executor_id,
+        ",".join(command.name for command in commands),
+        timing.key_exchange_ms if timing.key_exchange_ms is not None else "-",
+        timing.ssh_connect_ms if timing.ssh_connect_ms is not None else "-",
+        timing.exchange_ms if timing.exchange_ms is not None else "-",
+        node_timing_ms.get("admission", "-"),
+        node_timing_ms.get("commands", "-"),
+        node_timing_ms.get("total", "-"),
+        elapsed_ms_by_command,
+        answer.build_sha if answer else "-",
+    )

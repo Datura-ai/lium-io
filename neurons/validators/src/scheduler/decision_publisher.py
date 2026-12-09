@@ -1,0 +1,36 @@
+import logging
+from datetime import UTC, datetime
+
+from clients.backend_client import BackendClient
+from pydantic import TypeAdapter
+
+from scheduler.core import Decision, DueCheck
+
+logger = logging.getLogger(__name__)
+
+
+class BackendDecisionPublisher:
+    def __init__(self, backend_client: BackendClient) -> None:
+        self.backend_client = backend_client
+
+    async def publish_decision(self, due_check: DueCheck, decision: Decision, decided_at: float) -> None:
+        # a decision the backend missed is only logged: it must not stop the check loop
+        executor_id = due_check.target.executor_id
+        evidence = None
+        if decision.evidence is not None:
+            evidence = TypeAdapter(type(decision.evidence)).dump_python(decision.evidence, mode="json")
+        response = await self.backend_client.report_check_decision(
+            executor_id,
+            target_id=due_check.target.target_id,
+            target_kind=due_check.check.target_kind,
+            check_name=due_check.check.name,
+            family=due_check.check.family,
+            verdict=decision.verdict,
+            reason=decision.reason,
+            evidence=evidence,
+            decided_at=datetime.fromtimestamp(decided_at, UTC).isoformat(),
+        )
+        if response is None:
+            logger.warning(
+                "check decision not recorded by the backend: executor=%s check=%s", executor_id, due_check.check.name
+            )
