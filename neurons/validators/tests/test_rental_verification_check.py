@@ -1729,6 +1729,35 @@ async def test_the_containers_of_pods_the_backend_is_still_deleting_are_read_and
     assert states == {"pod-gone": "absent", "pod-still": "running"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stderr", ["Error: No such object: pod_gone0\n", "error: no such object: pod_gone0\n"])
+async def test_a_missing_object_line_about_another_container_leaves_the_deleting_pod_unread(stderr):
+    """lio#2704 review: "pod_gone0" is missing, not "pod_gone"; a prefix match told the backend a pod it was still
+    deleting is gone."""
+    deleting = [
+        {"pod_id": "pod-gone", "container_name": "pod_gone"},
+        {"pod_id": "pod-still", "container_name": "pod_still"},
+    ]
+    backend_client = DummyBackendClient(
+        response=ExecutorHealthCheckResponse(
+            success=True, error=None, reason_code="skipped_rented", details={"deleting_pods": deleting}
+        )
+    )
+    backend_client.rented_now = RentedExecutorsResponse(executors={})
+    services = build_services(backend=backend_client, container_cleanup=ContainerCleanup())
+    state = build_state(specs={"verified_ports": [8080]})
+
+    from tests.helpers import make_context
+
+    ctx = make_context(services=services, state=state, ssh=_InspectSSH(stderr))
+
+    with patch("neurons.validators.src.services.task.checks.rental_verification.settings"):
+        result = await RentalVerificationCheck().run(ctx)
+
+    states = {s.pod_id: s.container_state.value for s in result.updates["state"].pod_states}
+    assert states == {"pod-still": "running"}
+
+
 class _SlowInspectSSH(_InspectSSH):
     """A host whose `docker inspect` takes longer than the task has left."""
 

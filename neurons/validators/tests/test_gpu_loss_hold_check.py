@@ -771,6 +771,26 @@ async def test_a_pod_whose_container_docker_no_longer_has_reports_it_absent(cont
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stderr", ["Error: No such object: container_pod10\n", "error: no such object: container_pod10\n"]
+)
+async def test_a_missing_object_line_about_another_container_is_no_absent_reading(context_factory, stderr):
+    """lio#2704 review: "container_pod10" is missing, not "container_pod1"; a prefix match reported the wrong pod
+    absent, and an absent reading is what the REBOOT_FAILED retry reboots on."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,))
+
+    async def run(cmd, timeout=None):
+        return SimpleNamespace(stdout="", exit_status=1, stderr=stderr)
+
+    ctx.ssh.run = run
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    states = result.updates["state"].pod_states if "state" in result.updates else []
+    assert ContainerState.ABSENT not in [s.container_state for s in states]
+
+
+@pytest.mark.asyncio
 async def test_a_pod_the_ssh_read_missed_reports_no_container_state(context_factory):
     ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,))
     ctx.ssh.gpus = None
