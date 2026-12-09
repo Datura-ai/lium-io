@@ -384,9 +384,45 @@ async def test_a_replaced_marked_gpu_is_cleared(context_factory):
     await run(context_factory, {**COLLAPSED_ROW, "uuid": "GPU-a"}, rented=True, redis=redis)
 
     result = await run(context_factory, h100(uuid="GPU-new", gpu_utilization=0), redis=redis)
+    still_replaced = await run(context_factory, h100(uuid="GPU-new", gpu_utilization=0), redis=redis)
 
     assert result.passed is True
-    assert await redis.get(_hold_key(context_factory)) is None
+    assert still_replaced.passed is True
+    assert json.loads(redis.store[_hold_key(context_factory)])["gpus"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "absent_cycle",
+    [
+        [h100(uuid="GPU-b", gpu_utilization=0)],  # pulled for one cycle, the other card still listed
+        [h100(uuid="GPU-spare", gpu_utilization=0)],  # swapped for a spare of the same model for one cycle
+    ],
+)
+async def test_a_collapsed_gpu_that_comes_back_after_one_absent_cycle_is_held_again(context_factory, absent_cycle):
+    # kuro round 15: absence is not proof, so the hold must not be lost by pulling the card for one scrape
+    redis = FakeRedis()
+    await run(context_factory, {**COLLAPSED_ROW, "uuid": "GPU-a"}, h100(uuid="GPU-b"), rented=True, redis=redis)
+    await run(context_factory, *absent_cycle, redis=redis)
+
+    result = await run(
+        context_factory, h100(uuid="GPU-a", gpu_utilization=0), h100(uuid="GPU-b", gpu_utilization=0), redis=redis
+    )
+
+    assert result.passed is False
+    assert result.event.what_we_saw["held_gpu_uuids"] == ["GPU-a"]
+
+
+@pytest.mark.asyncio
+async def test_a_returned_gpu_is_cleared_by_a_busy_clean_reading(context_factory):
+    redis = FakeRedis()
+    await run(context_factory, {**COLLAPSED_ROW, "uuid": "GPU-a"}, h100(uuid="GPU-b"), rented=True, redis=redis)
+    await run(context_factory, h100(uuid="GPU-b", gpu_utilization=0), redis=redis)
+
+    cleared = await run(context_factory, h100(uuid="GPU-a"), h100(uuid="GPU-b"), redis=redis)
+
+    assert cleared.passed is True
+    assert redis.store == {}
 
 
 @pytest.mark.asyncio
