@@ -33,3 +33,22 @@ out=$(docker run --rm --runtime=sysbox-runc --gpus all daturaai/compute-subnet-e
 # probes don't burn their timeout budget on multi-GB registry pulls.
 docker pull daturaai/dind:0.0.1 >/dev/null 2>&1 || true
 docker pull daturaai/compute-subnet-executor:latest >/dev/null 2>&1 || true
+# Containers never open connections to the VM host: only the guest itself talks to the host, and not through a
+# container bridge. The host is the guest's default gateway (QEMU user networking puts the host's own services
+# there). Replies to inbound traffic still pass. The rule goes on the iptables backend that holds docker's
+# DOCKER-USER chain; a boot that cannot find the host or add the rule stops here.
+host_egress_failed() {
+    echo "pre-launch: host egress rule failed: $1" >&2
+    exit 1
+}
+VM_HOST=$(ip -4 route show default 2>/dev/null | awk '$2 == "via" {print $3; exit}')
+[ -n "$VM_HOST" ] || host_egress_failed "no IPv4 default gateway"
+IPT=iptables-nft
+$IPT -L DOCKER-USER -n >/dev/null 2>&1 || IPT=iptables-legacy
+out=$($IPT -I DOCKER-USER -d "$VM_HOST/32" -m conntrack --ctstate NEW -j DROP 2>&1) || host_egress_failed "$out"
+# No container network has IPv6, so the guest forwards no IPv6 at all: containers get no IPv6 path to the host.
+# A guest without an IPv6 stack has nothing to turn off.
+if sysctl -n net.ipv6.conf.all.forwarding >/dev/null 2>&1; then
+    out=$(sysctl -w net.ipv6.conf.all.forwarding=0 2>&1) || host_egress_failed "$out"
+    [ "$(sysctl -n net.ipv6.conf.all.forwarding 2>&1)" = 0 ] || host_egress_failed "IPv6 forwarding still on"
+fi
