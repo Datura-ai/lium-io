@@ -73,6 +73,10 @@ class RecordingCheck(Check[str]):
         return self.decision
 
 
+class BlockingStubCheck(RecordingCheck):
+    name = "blocking"
+
+
 class FakeNodeSource:
     def __init__(self, nodes: list[Node]) -> None:
         self.nodes = nodes
@@ -180,8 +184,8 @@ async def run_one_pass(scheduler: Scheduler) -> None:
     await wait_for_started_tasks(scheduler)
 
 
-def build_row(*, next_due_at: float, memory: str | None = None) -> CheckRow:
-    return CheckRow(memory=memory, next_due_at=next_due_at)
+def build_row(*, next_due_at: float, memory: str | None = None, verdict: Verdict | None = None) -> CheckRow:
+    return CheckRow(verdict=verdict, memory=memory, next_due_at=next_due_at)
 
 
 @pytest.mark.asyncio
@@ -447,3 +451,112 @@ async def test_a_raising_rule_is_not_published():
     await run_one_pass(fakes.scheduler)
 
     assert fakes.decision_publisher.published_decisions == []
+
+
+
+def build_check_blocked_by_the_stub() -> RecordingCheck:
+    blocked_check = RecordingCheck("alpha", Family.NETWORK, [ReadAlpha()])
+    blocked_check.blocked_by = (BlockingStubCheck,)
+    return blocked_check
+
+
+@pytest.mark.asyncio
+async def test_a_check_is_not_started_while_a_check_it_is_blocked_by_stands_failed_on_the_node():
+    blocked_check = build_check_blocked_by_the_stub()
+    rows = {(IDLE_NODE.executor_id, "blocking"): build_row(next_due_at=time.time() + 60, verdict=Verdict.FAILED)}
+    fakes = build_scheduler([blocked_check], [IDLE_NODE], rows=rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert blocked_check.check_inputs == []
+    assert fakes.check_table.saved_finishes == []
+
+
+@pytest.mark.asyncio
+async def test_a_check_is_started_when_the_check_it_is_blocked_by_stands_ok_on_the_node():
+    blocked_check = build_check_blocked_by_the_stub()
+    rows = {(IDLE_NODE.executor_id, "blocking"): build_row(next_due_at=time.time() + 60, verdict=Verdict.OK)}
+    fakes = build_scheduler([blocked_check], [IDLE_NODE], rows=rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert len(blocked_check.check_inputs) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_check_is_started_when_the_check_it_is_blocked_by_has_no_row_yet():
+    blocked_check = build_check_blocked_by_the_stub()
+    fakes = build_scheduler([blocked_check], [IDLE_NODE])
+
+    await run_one_pass(fakes.scheduler)
+
+    assert len(blocked_check.check_inputs) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_blocking_check_of_another_node_does_not_block():
+    blocked_check = build_check_blocked_by_the_stub()
+    rows = {("executor-other", "blocking"): build_row(next_due_at=time.time() + 60, verdict=Verdict.FAILED)}
+    fakes = build_scheduler([blocked_check], [IDLE_NODE], rows=rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert len(blocked_check.check_inputs) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_rented_pod_check_is_blocked_by_a_failed_check_of_its_node():
+    blocked_check = RecordingCheck("alpha", Family.POD_WATCH, [ReadAlpha()], target_kind=TargetKind.RENTED_POD)
+    blocked_check.blocked_by = (BlockingStubCheck,)
+    rows = {(RENTED_NODE.executor_id, "blocking"): build_row(next_due_at=time.time() + 60, verdict=Verdict.FAILED)}
+    fakes = build_scheduler([blocked_check], [RENTED_NODE], rows=rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert blocked_check.check_inputs == []
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_equal_to_the_saved_one_is_not_published():
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], decision=Decision(verdict=Verdict.OK))
+    rows = {(IDLE_NODE.executor_id, "alpha"): build_row(next_due_at=time.time() - 1, verdict=Verdict.OK)}
+    fakes = build_scheduler([check], [IDLE_NODE], rows=rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert len(fakes.check_table.saved_finishes) == 1
+    assert fakes.decision_publisher.published_decisions == []
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_that_differs_from_the_saved_one_is_published():
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], decision=Decision(verdict=Verdict.FAILED))
+    rows = {(IDLE_NODE.executor_id, "alpha"): build_row(next_due_at=time.time() - 1, verdict=Verdict.OK)}
+    fakes = build_scheduler([check], [IDLE_NODE], rows=rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert fakes.decision_publisher.published_decisions == [Decision(verdict=Verdict.FAILED)]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_verdict_is_not_published():
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], decision=Decision(verdict=Verdict.UNKNOWN))
+    rows = {(IDLE_NODE.executor_id, "alpha"): build_row(next_due_at=time.time() - 1, verdict=Verdict.OK)}
+    fakes = build_scheduler([check], [IDLE_NODE], rows=rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert fakes.decision_publisher.published_decisions == []
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_publishes_every_decision_publishes_an_unchanged_verdict():
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], decision=Decision(verdict=Verdict.OK))
+    check.is_every_decision_published = True
+    rows = {(IDLE_NODE.executor_id, "alpha"): build_row(next_due_at=time.time() - 1, verdict=Verdict.OK)}
+    fakes = build_scheduler([check], [IDLE_NODE], rows=rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert fakes.decision_publisher.published_decisions == [Decision(verdict=Verdict.OK)]

@@ -7,6 +7,7 @@ class NodeTelemetryCheck(Check[None]):
     name = "node_telemetry"
     family = Family.TELEMETRY
     target_kind = TargetKind.NODE
+    is_every_decision_published = True
 
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadNodeTelemetry()]

@@ -52,7 +52,11 @@ class SchedulerCheckStateDao(BaseDao):
             except ValidationError:
                 # one unreadable row must not stop every pass; the check starts over without memory
                 logger.exception("memory not readable: check=%s target=%s", state.check_name, state.target_id)
-        return CheckRow(memory=memory, next_due_at=convert_datetime_to_epoch_seconds(state.next_due_at))
+        return CheckRow(
+            verdict=Verdict(state.verdict) if state.verdict is not None else None,
+            memory=memory,
+            next_due_at=convert_datetime_to_epoch_seconds(state.next_due_at),
+        )
 
     async def save_finished(self, due_check: DueCheck, decision: Decision | None, next_due_at: float) -> None:
         # creates the row on the first finish; without a decision only the schedule moves and the previous verdict stands

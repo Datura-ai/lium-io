@@ -212,6 +212,32 @@ async def test_load_rows_parses_dataclass_memory_with_datetime(dao):
 
 
 @pytest.mark.asyncio
+async def test_load_rows_returns_the_saved_verdict(dao):
+    # Arrange
+    due_check = DueCheck(FakeCheckWithoutMemory(), NODE, [], None)
+    await dao.save_finished(due_check, Decision(verdict=Verdict.FAILED, reason="some_reason"), NEXT_DUE_AT)
+
+    # Act
+    rows = await dao.load_rows()
+
+    # Assert
+    assert rows[(NODE.target_id, due_check.check.name)].verdict is Verdict.FAILED
+
+
+@pytest.mark.asyncio
+async def test_load_rows_returns_no_verdict_for_a_row_that_never_got_a_decision(dao):
+    # Arrange
+    due_check = DueCheck(FakeCheckWithoutMemory(), NODE, [], None)
+    await dao.save_finished(due_check, None, NEXT_DUE_AT)
+
+    # Act
+    rows = await dao.load_rows()
+
+    # Assert
+    assert rows[(NODE.target_id, due_check.check.name)].verdict is None
+
+
+@pytest.mark.asyncio
 async def test_load_rows_skips_rows_of_unregistered_check(dao, session_maker):
     # Arrange
     await dao.save_finished(DueCheck(FakeCheckWithMemory(), NODE, [], None), None, NEXT_DUE_AT)

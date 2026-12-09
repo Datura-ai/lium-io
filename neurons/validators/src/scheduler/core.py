@@ -114,6 +114,10 @@ class Check(Generic[Memory]):
     family: ClassVar[Family]
     target_kind: ClassVar[TargetKind]
     memory_type: ClassVar[type | None] = None    # how the table reads the saved memory back
+    # checks of the node itself; while one of them stands failed this check is not started
+    blocked_by: ClassVar[tuple[type["Check"], ...]] = ()
+    # False: only a changed verdict is published; True for a check whose evidence is the news each time
+    is_every_decision_published: ClassVar[bool] = False
 
     def get_needed_commands(self, target: Any) -> list[Command]:
         raise NotImplementedError
@@ -125,6 +129,7 @@ class Check(Generic[Memory]):
 @dataclass(frozen=True)
 class CheckRow:
     # the past of one check on one target
+    verdict: Verdict | None    # None until the first decision
     memory: Any | None
     next_due_at: float
 
@@ -135,6 +140,7 @@ class DueCheck:
     target: Target
     commands: list[Command]
     memory: Any | None
+    previous_verdict: Verdict | None = None
 
 
 @dataclass(frozen=True)
@@ -178,6 +184,15 @@ def get_check_targets(node: Node, check: Check) -> list[Target]:
     if check.target_kind is TargetKind.NODE:
         return [node]
     return [] if node.is_rented else [node]
+
+
+def is_check_blocked_on_node(check: Check, node: Node, rows: dict[tuple[str, str], CheckRow]) -> bool:
+    # blocked while a check it names stands failed on this node
+    for blocking_check in check.blocked_by:
+        blocking_row = rows.get((node.executor_id, blocking_check.name))
+        if blocking_row is not None and blocking_row.verdict is Verdict.FAILED:
+            return True
+    return False
 
 
 class Scheduler:
@@ -239,11 +254,19 @@ class Scheduler:
         # a check with no row yet is due at once
         due_checks_by_family: dict[Family, list[DueCheck]] = defaultdict(list)
         for check in self.checks:
+            if is_check_blocked_on_node(check, node, rows):
+                continue
             for target in get_check_targets(node, check):
                 row = rows.get((target.target_id, check.name))
                 if row is None or row.next_due_at <= now:
                     due_checks_by_family[check.family].append(
-                        DueCheck(check, target, check.get_needed_commands(target), row.memory if row else None)
+                        DueCheck(
+                            check,
+                            target,
+                            check.get_needed_commands(target),
+                            row.memory if row else None,
+                            row.verdict if row else None,
+                        )
                     )
         return [DueFamily(node, family, due_checks) for family, due_checks in due_checks_by_family.items()]
 
@@ -294,5 +317,8 @@ class Scheduler:
             next_due_after_seconds = decision.recheck_after_minutes * 60
         finished_at = time.time()
         await self.check_table.save_finished(due_check, decision, finished_at + next_due_after_seconds)
-        if decision is not None:
+        if decision is None:
+            return
+        is_verdict_changed = decision.verdict not in (Verdict.UNKNOWN, due_check.previous_verdict)
+        if is_verdict_changed or due_check.check.is_every_decision_published:
             await self.decision_publisher.publish_decision(due_check, decision, finished_at)
