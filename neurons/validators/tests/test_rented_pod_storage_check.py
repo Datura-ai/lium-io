@@ -3,11 +3,17 @@ root is the host disk) fails non-fatally; an applied limit passes; an inability 
 
 from __future__ import annotations
 
+import os
+import subprocess
 from types import SimpleNamespace
 
 import asyncssh
 import pytest
-from neurons.validators.src.services.task.checks.rented_pod_storage import RentedPodStorageCheck
+from neurons.validators.src.services.task.checks.rented_pod_storage import (
+    _READ_SCRIPT,
+    RentedPodStorageCheck,
+    judge_line,
+)
 from neurons.validators.src.services.task.messages import RentedPodStorageMessages as Msg
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 
@@ -43,7 +49,7 @@ def _ctx(context_factory, ssh, status="RUNNING"):
 async def test_a_pod_whose_root_is_the_host_disk_fails_non_fatally(context_factory):
     # 42g recorded, the pod sees the 247 GiB host disk: the size was taken and not applied
     result = await RentedPodStorageCheck().run(
-        _ctx(context_factory, _ssh("/pod_1|42g|258932720\n"))
+        _ctx(context_factory, _ssh("/pod_1|42g|64733180 4096\n"))
     )
     assert result.passed is False and RentedPodStorageCheck.fatal is False
     assert result.event.reason_code == Msg.NOT_APPLIED.reason
@@ -51,7 +57,7 @@ async def test_a_pod_whose_root_is_the_host_disk_fails_non_fatally(context_facto
         {
             "container": "pod_1",
             "storage_opt_size": "42g",
-            "root_bytes": 258932720 * 1024,
+            "root_bytes": 64733180 * 4096,
             "limit_applied": False,
         }
     ]
@@ -59,7 +65,7 @@ async def test_a_pod_whose_root_is_the_host_disk_fails_non_fatally(context_facto
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("line", ["/pod_1|42g|44040192", "/pod_1|21504m|22020096"])
+@pytest.mark.parametrize("line", ["/pod_1|42g|11010048 4096", "/pod_1|21504m|5505024 4096"])
 async def test_a_pod_that_sees_its_limit_passes(context_factory, line):
     result = await RentedPodStorageCheck().run(_ctx(context_factory, _ssh(line + "\n")))
     assert result.passed is True
@@ -75,7 +81,7 @@ async def test_a_pod_that_sees_its_limit_passes(context_factory, line):
         _ssh(raise_exc=OSError("down")),
         _ssh(""),
         _ssh(
-            "/pod_1||258932720\n"
+            "/pod_1||64733180 4096\n"
         ),  # no recorded size: not judged here (STORAGE_LIMIT_MISSING covers the node)
         _ssh("/pod_1|42g|\n"),  # no root size read
     ],
@@ -84,6 +90,37 @@ async def test_inability_to_measure_passes(context_factory, ssh):
     result = await RentedPodStorageCheck().run(_ctx(context_factory, ssh))
     assert result.passed is True
     assert result.event.reason_code == Msg.UNKNOWN.reason
+
+
+@pytest.mark.asyncio
+async def test_unknown_shows_what_the_read_printed(context_factory):
+    result = await RentedPodStorageCheck().run(_ctx(context_factory, _ssh("/pod_1|42g|\n")))
+    assert result.event.what_we_saw["read_lines"] == ["/pod_1|42g|"]
+    assert result.event.what_we_saw["exit_status"] == 0
+
+
+@pytest.mark.asyncio
+async def test_the_read_measures_a_pod_root_that_df_cannot_place(context_factory, tmp_path):
+    # The real read script, run by a shell: docker is a stand-in that reports this process as the pod's init with a
+    # 1g limit, and df answers as it does for a pod's root in another mount namespace (no mount-table entry, getcwd
+    # fails outside the caller's root): no row, exit 1. The pod's root size must still be read.
+    docker = tmp_path / "docker"
+    docker.write_text(f"#!/bin/sh\necho '/pod_1|{os.getpid()}|1g'\n")
+    docker.chmod(0o755)
+    (tmp_path / "df").write_text("#!/bin/sh\necho 'df: no file systems processed' >&2\nexit 1\n")
+    (tmp_path / "df").chmod(0o755)
+    script = _READ_SCRIPT.format(names="pod_1").replace("/usr/bin/docker", str(docker))
+    out = subprocess.run(
+        ["/bin/sh", "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        check=False,
+    )
+    pod = judge_line(out.stdout.splitlines()[0])
+    assert pod is not None
+    st = os.statvfs("/")
+    assert pod["root_bytes"] == st.f_blocks * st.f_frsize
 
 
 @pytest.mark.asyncio
