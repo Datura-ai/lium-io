@@ -135,3 +135,25 @@ def test_the_memory_reads_back_from_the_check_table():
 
     # Assert
     assert row.memory == memory
+
+
+def test_an_unread_digest_decides_nothing_and_does_not_confirm_a_remembered_mismatch():
+    # Arrange
+    remembered_mismatch = NvmlDigestMemory(mismatching_digest=TAMPERED_DIGEST)
+
+    # Act
+    decision = decide_on_digest("", memory=remembered_mismatch)
+
+    # Assert
+    assert decision.verdict == Verdict.UNKNOWN
+    assert decision.reason == NvmlDigestReason.DIGEST_UNREAD
+    assert decision.next_memory == remembered_mismatch
+
+
+def test_an_unread_digest_is_never_remembered_as_a_mismatch():
+    # Act
+    decision = decide_on_digest("")
+
+    # Assert
+    assert decision.reason == NvmlDigestReason.DIGEST_UNREAD
+    assert decision.next_memory is None

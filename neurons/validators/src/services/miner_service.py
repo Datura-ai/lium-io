@@ -431,6 +431,10 @@ class NodeSshRefused(Exception):
     """The miner did not install the key on the asked node."""
 
 
+class NodeSshKeyNotRemoved(Exception):
+    """The miner did not confirm removing the key the connection was opened with."""
+
+
 @dataclass(frozen=True)
 class NodeSshConnection:
     connection: asyncssh.SSHClientConnection
@@ -3224,6 +3228,7 @@ class MinerService:
         private_key, public_key = self.ssh_service.generate_ssh_key(my_key.ss58_address)
         is_key_sent = False
         connection: asyncssh.SSHClientConnection | None = None
+        is_key_removed = False
         try:
             key_exchange_started = time.perf_counter()
             upload_nonce = upload_nonce_for_miner(miner_hotkey)
@@ -3276,7 +3281,7 @@ class MinerService:
                 # sshd does not re-check an established session against authorized_keys, so the key goes now;
                 # a submit that timed out may still have installed it, a cancelled call still removes it
                 try:
-                    await _cleanup_to_completion(
+                    is_key_removed = await _cleanup_to_completion(
                         self._remove_ssh_key_via_rest(
                             base_url=base_url,
                             my_key=my_key,
@@ -3286,10 +3291,14 @@ class MinerService:
                             log_extra=log_extra,
                         )
                     )
-                except asyncio.CancelledError:
+                except BaseException:
                     if connection is not None:
                         connection.close()
                     raise
+        if not is_key_removed:
+            # a connection is kept only while its key is known to be gone from the node
+            connection.close()
+            raise NodeSshKeyNotRemoved(executor_id)
         return NodeSshConnection(connection=connection, key_exchange_ms=key_exchange_ms, ssh_connect_ms=ssh_connect_ms)
 
 MinerServiceDep = Annotated[MinerService, Depends(MinerService)]

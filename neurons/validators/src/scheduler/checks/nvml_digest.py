@@ -15,6 +15,7 @@ MISMATCH_RECHECK_MINUTES = 2
 class NvmlDigestReason(StrEnum):
     DRIVER_MISSING = "driver_missing"
     DRIVER_UNKNOWN = "driver_unknown"
+    DIGEST_UNREAD = "digest_unread"
     DIGEST_MISMATCH_UNCONFIRMED = "digest_mismatch_unconfirmed"
     DIGEST_MISMATCH = "digest_mismatch"
 
@@ -81,6 +82,11 @@ class NvmlDigestCheck(Check[NvmlDigestMemory]):
                     actual_digest=actual_digest,
                     is_confirmed_spoof=is_confirmed_spoof,
                 ),
+            )
+        if not actual_digest:
+            # the node could not hash its library: neither a mismatch nor a confirmation, the memory stays as it was
+            return Decision(
+                Verdict.UNKNOWN, reason=NvmlDigestReason.DIGEST_UNREAD, next_memory=check_input.memory, evidence=evidence
             )
         if actual_digest == expected_digest:
             return Decision(Verdict.OK, evidence=evidence)

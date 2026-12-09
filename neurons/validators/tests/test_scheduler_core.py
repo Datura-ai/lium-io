@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from scheduler.core import (
+    BLOCKING_VERDICT_MAX_AGE_PERIODS,
     Check,
     CheckInput,
     CheckRow,
@@ -75,6 +76,7 @@ class RecordingCheck(Check[str]):
 
 class BlockingStubCheck(RecordingCheck):
     name = "blocking"
+    family = Family.READS
 
 
 class FakeNodeSource:
@@ -138,9 +140,11 @@ class FakeCommandRunner:
 class FakeDecisionPublisher:
     def __init__(self) -> None:
         self.published_decisions: list[Decision] = []
+        self.is_backend_recording = True
 
-    async def publish_decision(self, due_check: DueCheck, decision: Decision, decided_at: float) -> None:
+    async def publish_decision(self, due_check: DueCheck, decision: Decision, decided_at: float) -> bool:
         self.published_decisions.append(decision)
+        return self.is_backend_recording
 
 
 @dataclass
@@ -184,8 +188,16 @@ async def run_one_pass(scheduler: Scheduler) -> None:
     await wait_for_started_tasks(scheduler)
 
 
-def build_row(*, next_due_at: float, memory: str | None = None, verdict: Verdict | None = None) -> CheckRow:
-    return CheckRow(verdict=verdict, memory=memory, next_due_at=next_due_at)
+def build_row(
+    *,
+    next_due_at: float,
+    memory: str | None = None,
+    verdict: Verdict | None = None,
+    checked_seconds_ago: float = 0,
+) -> CheckRow:
+    # a row with a verdict was decided `checked_seconds_ago`; a row without one was never decided
+    checked_at = time.time() - checked_seconds_ago if verdict is not None else None
+    return CheckRow(verdict=verdict, checked_at=checked_at, memory=memory, next_due_at=next_due_at)
 
 
 @pytest.mark.asyncio
@@ -333,7 +345,8 @@ async def test_a_failed_save_of_one_check_does_not_stop_the_next_check_of_the_fa
     await run_one_pass(fakes.scheduler)
 
     assert [saved.due_check.check.name for saved in fakes.check_table.saved_finishes] == ["beta"]
-    assert fakes.decision_publisher.published_decisions == [Decision(verdict=Verdict.OK)]
+    # published before the save: a decision whose save failed is published again by the next run, never lost
+    assert fakes.decision_publisher.published_decisions == [Decision(verdict=Verdict.FAILED), Decision(verdict=Verdict.OK)]
 
 
 @pytest.mark.asyncio
@@ -517,6 +530,35 @@ async def test_a_rented_pod_check_is_blocked_by_a_failed_check_of_its_node():
     await run_one_pass(fakes.scheduler)
 
     assert blocked_check.check_inputs == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_verdict_nobody_decided_again_for_long_no_longer_blocks():
+    blocked_check = build_check_blocked_by_the_stub()
+    older_than_the_blocking_age = BLOCKING_VERDICT_MAX_AGE_PERIODS * PERIOD_SECONDS_BY_FAMILY[BlockingStubCheck.family] + 1
+    rows = {
+        (IDLE_NODE.executor_id, "blocking"): build_row(
+            next_due_at=time.time() + 60, verdict=Verdict.FAILED, checked_seconds_ago=older_than_the_blocking_age
+        )
+    }
+    fakes = build_scheduler([blocked_check], [IDLE_NODE], rows=rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert len(blocked_check.check_inputs) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_changed_verdict_the_backend_did_not_record_is_saved_as_no_decision():
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], decision=Decision(verdict=Verdict.FAILED))
+    rows = {(IDLE_NODE.executor_id, "alpha"): build_row(next_due_at=time.time() - 1, verdict=Verdict.OK)}
+    fakes = build_scheduler([check], [IDLE_NODE], rows=rows)
+    fakes.decision_publisher.is_backend_recording = False
+
+    await run_one_pass(fakes.scheduler)
+
+    assert fakes.decision_publisher.published_decisions == [Decision(verdict=Verdict.FAILED)]
+    assert [saved.decision for saved in fakes.check_table.saved_finishes] == [None]
 
 
 @pytest.mark.asyncio

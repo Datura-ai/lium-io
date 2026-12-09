@@ -50,11 +50,11 @@ def get_due_check_names(blocking_check_verdict: Verdict, blocking_check_name: st
     scheduler = build_scheduler_with_checks([DiskSpaceCheck(), DiskPressureCheck(), RegistryPullCheck()])
     now = time.time()
     rows = {
-        (NODE.executor_id, check_name): CheckRow(verdict=Verdict.OK, memory=None, next_due_at=now + 60)
+        (NODE.executor_id, check_name): CheckRow(verdict=Verdict.OK, checked_at=now, memory=None, next_due_at=now + 60)
         for check_name in ("disk_space", "disk_pressure")
     }
     rows[(NODE.executor_id, blocking_check_name)] = CheckRow(
-        verdict=blocking_check_verdict, memory=None, next_due_at=now + 60
+        verdict=blocking_check_verdict, checked_at=now, memory=None, next_due_at=now + 60
     )
     due_families = scheduler.get_due_families(NODE, rows, now)
     return [due_check.check.name for due_family in due_families for due_check in due_family.due_checks]

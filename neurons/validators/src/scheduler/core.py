@@ -17,6 +17,8 @@ Memory = TypeVar("Memory")
 Evidence = TypeVar("Evidence")
 
 LOOP_PAUSE_SECONDS: float = 1.0
+# a failed verdict older than this many periods of its family no longer blocks other checks
+BLOCKING_VERDICT_MAX_AGE_PERIODS: int = 3
 
 
 class Family(StrEnum):
@@ -132,6 +134,7 @@ class Check(Generic[Memory]):
 class CheckRow:
     # the past of one check on one target
     verdict: Verdict | None    # None until the first decision
+    checked_at: float | None    # unix time of the last decision
     memory: Any | None
     next_due_at: float
 
@@ -176,7 +179,8 @@ class CheckTable(Protocol):
 
 
 class DecisionPublisher(Protocol):
-    async def publish_decision(self, due_check: DueCheck, decision: Decision, decided_at: float) -> None: ...
+    # True when the backend recorded the decision; never raises
+    async def publish_decision(self, due_check: DueCheck, decision: Decision, decided_at: float) -> bool: ...
 
 
 def get_check_targets(node: Node, check: Check) -> list[Target]:
@@ -188,11 +192,20 @@ def get_check_targets(node: Node, check: Check) -> list[Target]:
     return [] if node.is_rented else [node]
 
 
-def is_check_blocked_on_node(check: Check, node: Node, rows: dict[tuple[str, str], CheckRow]) -> bool:
-    # blocked while a check it names stands failed on this node
+def is_check_blocked_on_node(
+    check: Check,
+    node: Node,
+    rows: dict[tuple[str, str], CheckRow],
+    now: float,
+    period_seconds_by_family: dict[Family, float],
+) -> bool:
+    # blocked while a check it names stands failed on this node; a failure nobody re-decided lately blocks nothing
     for blocking_check in check.blocked_by:
         blocking_row = rows.get((node.executor_id, blocking_check.name))
-        if blocking_row is not None and blocking_row.verdict is Verdict.FAILED:
+        if blocking_row is None or blocking_row.verdict is not Verdict.FAILED or blocking_row.checked_at is None:
+            continue
+        max_age_seconds = BLOCKING_VERDICT_MAX_AGE_PERIODS * period_seconds_by_family[blocking_check.family]
+        if now - blocking_row.checked_at <= max_age_seconds:
             return True
     return False
 
@@ -256,7 +269,7 @@ class Scheduler:
         # a check with no row yet is due at once
         due_checks_by_family: dict[Family, list[DueCheck]] = defaultdict(list)
         for check in self.checks:
-            if is_check_blocked_on_node(check, node, rows):
+            if is_check_blocked_on_node(check, node, rows, now, self.period_seconds_by_family):
                 continue
             for target in get_check_targets(node, check):
                 row = rows.get((target.target_id, check.name))
@@ -319,9 +332,11 @@ class Scheduler:
         next_due_after_seconds = family_period_seconds
         if decision is not None and decision.recheck_after_minutes is not None:
             next_due_after_seconds = decision.recheck_after_minutes * 60
+        if decision is not None:
+            is_verdict_changed = decision.verdict not in (Verdict.UNKNOWN, due_check.previous_verdict)
+            if is_verdict_changed or due_check.check.is_every_decision_published:
+                is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)
+                if not is_recorded:
+                    # saved as no decision: the row keeps the previous verdict, so the next run publishes the change again
+                    decision = None
         await self.check_table.save_finished(due_check, decision, finished_at + next_due_after_seconds)
-        if decision is None:
-            return
-        is_verdict_changed = decision.verdict not in (Verdict.UNKNOWN, due_check.previous_verdict)
-        if is_verdict_changed or due_check.check.is_every_decision_published:
-            await self.decision_publisher.publish_decision(due_check, decision, finished_at)

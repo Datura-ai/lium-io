@@ -11,12 +11,14 @@ import asyncssh
 import bittensor
 import pytest
 from datura.requests.miner_requests import AcceptSSHKeyRequest
+from pydantic import BaseModel, model_validator
 from scheduler import liumd_node_command_client as liumd_node_command_client_module
 from scheduler.commands.disk_usage import DiskUsageReading, ReadDiskUsage
 from scheduler.commands.registry_pull import PullRegistryImage, RegistryPullReading
 from scheduler.core import Node, NodeCommand
 from scheduler.liumd_node_command_client import (
     ANSWER_SCHEMA,
+    KEPT_CONNECTION_MAX_IDLE_SECONDS,
     REQUEST_SCHEMA,
     LiumdNodeCommandClient,
     NodeTiming,
@@ -33,6 +35,7 @@ from services.miner_service import (
     SCHEDULER_LANE,
     MinerService,
     NodeSshConnection,
+    NodeSshKeyNotRemoved,
     NodeSshRefused,
 )
 
@@ -56,6 +59,22 @@ class FloatInputCommand(NodeCommand):
     name: ClassVar[str] = "float_input/1"
     reading_type: ClassVar[type] = dict
     seconds: float
+
+
+class ReadingWithBrokenParser(BaseModel):
+    name: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_name(cls, raw_document: dict) -> dict:
+        # raises AttributeError, not a validation error, on a document without a name
+        return {"name": raw_document.get("name").lower()}
+
+
+@dataclass(frozen=True)
+class ReadWithBrokenParser(NodeCommand):
+    name: ClassVar[str] = "read_with_broken_parser/1"
+    reading_type: ClassVar[type] = ReadingWithBrokenParser
 
 
 @pytest.fixture
@@ -588,3 +607,117 @@ def test_a_stage_the_node_did_not_report_as_an_integer_is_none(timing_ms):
 
     # Assert
     assert node_timing.admission_ms is None and node_timing.commands_ms is None
+
+
+@pytest.mark.asyncio
+async def test_a_key_removal_the_miner_did_not_confirm_closes_the_new_connection_and_raises(keypair, monkeypatch):
+    # Arrange
+    events: list[str] = []
+    connection = KeptFakeConnection(DISK_USAGE_ANSWER)
+    miner_service = build_miner_service_accepting_the_key(keypair, monkeypatch, events)
+    monkeypatch.setattr(miner_service_module, "node_ssh_connect", AsyncMock(return_value=connection))
+    miner_service._remove_ssh_key_via_rest = AsyncMock(return_value=False)
+
+    # Act
+    with pytest.raises(NodeSshKeyNotRemoved):
+        await miner_service.open_node_ssh_connection_with_key_removed("5Miner", "1.2.3.4", 8091, "exec-1")
+
+    # Assert
+    assert connection.is_closed_now
+
+
+@pytest.mark.asyncio
+async def test_a_call_whose_key_removal_was_not_confirmed_keeps_no_connection(keypair):
+    # Arrange
+    new_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
+    miner_service = make_miner_service_opening(new_connection)
+    miner_service.open_node_ssh_connection_with_key_removed.side_effect = [
+        NodeSshKeyNotRemoved("exec-1"),
+        NodeSshConnection(connection=new_connection, key_exchange_ms=40, ssh_connect_ms=30),
+    ]
+    client = make_client_on(keypair, miner_service)
+    with pytest.raises(NodeSshKeyNotRemoved):
+        await client.do_many(NODE, [DISK_USAGE])
+
+    # Act
+    readings_by_command = await client.do_many(NODE, [DISK_USAGE])
+
+    # Assert
+    assert DISK_USAGE in readings_by_command
+    assert miner_service.open_node_ssh_connection_with_key_removed.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_reading_whose_parser_raises_loses_only_its_own_command(keypair):
+    # Arrange
+    broken_command = ReadWithBrokenParser()
+    answer = make_answer(
+        [
+            {"name": broken_command.name, "reading": {"other": 1}, "error": None, "elapsed_ms": 1},
+            {"name": DISK_USAGE.name, "reading": DISK_USAGE_READING, "error": None, "elapsed_ms": 2},
+        ]
+    )
+    client = make_client(keypair, KeptFakeConnection(answer, 0))
+
+    # Act
+    readings_by_command = await client.do_many(NODE, [broken_command, DISK_USAGE])
+
+    # Assert
+    assert readings_by_command == {DISK_USAGE: DiskUsageReading(**DISK_USAGE_READING)}
+
+
+@pytest.mark.asyncio
+async def test_a_call_under_another_miner_hotkey_closes_the_kept_connection_and_connects_anew(keypair):
+    # Arrange
+    first_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
+    second_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
+    miner_service = make_miner_service_opening(first_connection, second_connection)
+    client = make_client_on(keypair, miner_service)
+    await client.do_many(NODE, [DISK_USAGE])
+    node_under_another_miner = Node(executor_id="exec-1", miner_hotkey="5OtherMiner", is_rented=False, rented_pods=())
+
+    # Act
+    readings_by_command = await client.do_many(node_under_another_miner, [DISK_USAGE])
+
+    # Assert
+    assert DISK_USAGE in readings_by_command
+    assert first_connection.is_closed_now
+    assert len(second_connection.calls) == 1
+    assert miner_service.open_node_ssh_connection_with_key_removed.await_args.args[0] == "5OtherMiner"
+
+
+@pytest.mark.asyncio
+async def test_a_connection_idle_for_too_long_is_closed_by_the_next_call_of_any_node(keypair):
+    # Arrange
+    idle_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
+    other_node_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
+    client = make_client_on(keypair, make_miner_service_opening(idle_connection, other_node_connection))
+    await client.do_many(NODE, [DISK_USAGE])
+    client.kept_connection_by_executor_id["exec-1"].last_used_at -= KEPT_CONNECTION_MAX_IDLE_SECONDS + 1
+    other_node = Node(executor_id="exec-2", miner_hotkey="5Miner", is_rented=False, rented_pods=())
+
+    # Act
+    await client.do_many(other_node, [DISK_USAGE])
+
+    # Assert
+    assert idle_connection.is_closed_now
+    assert "exec-1" not in client.kept_connection_by_executor_id
+
+
+@pytest.mark.asyncio
+async def test_an_idle_connection_whose_node_lock_is_held_is_not_closed(keypair):
+    # Arrange
+    held_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
+    other_node_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
+    client = make_client_on(keypair, make_miner_service_opening(held_connection, other_node_connection))
+    await client.do_many(NODE, [DISK_USAGE])
+    client.kept_connection_by_executor_id["exec-1"].last_used_at -= KEPT_CONNECTION_MAX_IDLE_SECONDS + 1
+    other_node = Node(executor_id="exec-2", miner_hotkey="5Miner", is_rented=False, rented_pods=())
+
+    # Act
+    async with client.lock_by_executor_id["exec-1"]:
+        await client.do_many(other_node, [DISK_USAGE])
+
+    # Assert
+    assert not held_connection.is_closed_now
+    assert "exec-1" in client.kept_connection_by_executor_id

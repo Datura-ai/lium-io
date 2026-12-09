@@ -8,7 +8,7 @@ from collections import defaultdict
 from typing import Any
 
 import bittensor
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 from clients.subtensor_client import SubtensorClient
 from scheduler.core import Node, NodeCommand
@@ -29,6 +29,8 @@ LIUMD_SUBCOMMAND = "commands"
 ERROR_TEXT_MAX_CHARS = 300
 # the `LocalVerifyUnavailable` reason of an exchange that failed on the connection, not in the node's answer
 TRANSPORT_FAILURE_REASON = "transport"
+# a kept connection no call used for this long is closed, so a node that left the list does not keep its session
+KEPT_CONNECTION_MAX_IDLE_SECONDS = 300
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,6 +54,13 @@ class CommandsAnswer:
     build_sha: str
     outcomes: list[CommandOutcome]
     node_timing: NodeTiming
+
+
+@dataclasses.dataclass
+class KeptConnection:
+    node_ssh: NodeSshConnection
+    miner_hotkey: str    # the miner the key was installed through; another miner's call connects anew
+    last_used_at: float    # time.monotonic()
 
 
 @dataclasses.dataclass
@@ -156,10 +165,11 @@ class LiumdNodeCommandClient:
         # two families of one node must not overlap: the first call to finish releases the node's lane claim,
         # and only one call at a time opens or drops the node's connection
         self.lock_by_executor_id: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self.connection_by_executor_id: dict[str, NodeSshConnection] = {}
+        self.kept_connection_by_executor_id: dict[str, KeptConnection] = {}
 
     async def do_many(self, node: Node, commands: list[NodeCommand]) -> dict[NodeCommand, Any]:
         # every command of the list in one request; a command without a reading is logged and left out
+        self.close_idle_connections(time.monotonic())
         async with self.lock_by_executor_id[node.executor_id]:
             timing = CommandsTiming()
             try:
@@ -203,28 +213,38 @@ class LiumdNodeCommandClient:
         return get_readings_by_command(node, commands, timing.answer)
 
     async def get_live_connection(self, node: Node, timing: CommandsTiming) -> NodeSshConnection:
-        # the node's kept connection while it is open, else a new one over a fresh key
-        node_ssh = self.connection_by_executor_id.get(node.executor_id)
-        if node_ssh is not None and not node_ssh.connection.is_closed():
+        # the node's kept connection while open and opened through this miner, else a new one over a fresh key
+        kept = self.kept_connection_by_executor_id.get(node.executor_id)
+        if kept is not None and kept.miner_hotkey == node.miner_hotkey and not kept.node_ssh.connection.is_closed():
+            kept.last_used_at = time.monotonic()
             timing.key_exchange_ms = 0
             timing.ssh_connect_ms = 0
             timing.is_connection_reused = True
-            return node_ssh
+            return kept.node_ssh
         self.drop_connection(node.executor_id)
         miner = await self.subtensor_client.get_miner(node.miner_hotkey)
         node_ssh = await self.miner_service.open_node_ssh_connection_with_key_removed(
             node.miner_hotkey, miner.axon_info.ip, miner.axon_info.port, node.executor_id
         )
-        self.connection_by_executor_id[node.executor_id] = node_ssh
+        self.kept_connection_by_executor_id[node.executor_id] = KeptConnection(
+            node_ssh=node_ssh, miner_hotkey=node.miner_hotkey, last_used_at=time.monotonic()
+        )
         timing.key_exchange_ms = node_ssh.key_exchange_ms
         timing.ssh_connect_ms = node_ssh.ssh_connect_ms
         timing.is_connection_reused = False
         return node_ssh
 
     def drop_connection(self, executor_id: str) -> None:
-        node_ssh = self.connection_by_executor_id.pop(executor_id, None)
-        if node_ssh is not None:
-            node_ssh.connection.close()
+        kept = self.kept_connection_by_executor_id.pop(executor_id, None)
+        if kept is not None:
+            kept.node_ssh.connection.close()
+
+    def close_idle_connections(self, now: float) -> None:
+        # kept connections unused for too long; one whose node lock is held belongs to a running call
+        for executor_id, kept in list(self.kept_connection_by_executor_id.items()):
+            is_in_use = self.lock_by_executor_id[executor_id].locked()
+            if not is_in_use and now - kept.last_used_at > KEPT_CONNECTION_MAX_IDLE_SECONDS:
+                self.drop_connection(executor_id)
 
 
 def get_readings_by_command(
@@ -239,8 +259,9 @@ def get_readings_by_command(
                 # nested readings (a list of dataclasses) are built too, not left as dicts
                 readings_by_command[command] = TypeAdapter(command.reading_type).validate_python(outcome.reading)
                 continue
-            except ValidationError as exc:
-                error = f"reading does not fit {command.reading_type.__name__}: {exc}"
+            except Exception as exc:
+                # a reading type's own code may raise on a malformed document; only this command loses its reading
+                error = f"reading does not fit {command.reading_type.__name__}: {type(exc).__name__}: {exc}"
         logger.warning(
             "liumd command gave no reading: node=%s command=%s error=%s",
             node.executor_id,

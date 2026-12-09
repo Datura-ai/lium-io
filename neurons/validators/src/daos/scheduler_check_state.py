@@ -54,6 +54,7 @@ class SchedulerCheckStateDao(BaseDao):
                 logger.exception("memory not readable: check=%s target=%s", state.check_name, state.target_id)
         return CheckRow(
             verdict=Verdict(state.verdict) if state.verdict is not None else None,
+            checked_at=convert_datetime_to_epoch_seconds(state.checked_at) if state.checked_at is not None else None,
             memory=memory,
             next_due_at=convert_datetime_to_epoch_seconds(state.next_due_at),
         )
