@@ -48,7 +48,7 @@ from .messages import (
     render_message,
 )
 from .models import VALIDATOR_REDIS_UNAVAILABLE, JobResult, ValidationEvent, build_msg
-from .pipeline import PodRecoverer
+from .pipeline import TRANSPORT_REASONS, PodRecoverer
 from .pipeline_factory import PipelineFactory
 from .result_handler import ResultHandler
 from .score_calculator import calculate_scores, zero_score_gate_failed
@@ -356,9 +356,8 @@ class TaskService:
                 # event list is read, so a new reachability check needs no change here.
                 # DAH-5395: a run ended by a failure in REASONS_THAT_HIDE_AT_ONCE hides the node too
                 result.availability_errors = run_availability_errors(ok, events)
-                session_lost = (
-                    not ok and last_event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason
-                )
+                # the executor's session or the filler's, under any check: the pipeline's one list of transport losses
+                session_lost = not ok and last_event.reason_code in TRANSPORT_REASONS
                 if session_lost:
                     result.session_lost_in_port_check = last_event.check_id == PortConnectivityCheck.check_id
                 if not session_lost:

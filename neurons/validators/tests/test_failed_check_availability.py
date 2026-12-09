@@ -490,20 +490,27 @@ def test_any_other_run_still_sends_an_empty_list() -> None:
     assert run_availability_errors(True, events[:1]) == []
 
 
+@pytest.mark.parametrize(
+    ("check_id", "reason"),
+    [
+        ("executor.validate.port", "EXECUTOR_TRANSPORT_UNREACHABLE"),
+        # 2677-06: the filler's SSH lost under the rental verification is a lost session too, not a reading
+        ("executor.validate.rental_verification", "FILLER_TRANSPORT_UNREACHABLE"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_a_lost_session_before_the_rental_probe_keeps_the_stored_restrictions(monkeypatch) -> None:
+async def test_a_lost_session_before_the_rental_probe_keeps_the_stored_restrictions(monkeypatch, check_id, reason) -> None:
     """lio#2496 review: the unproven-node hold was added before the DAH-5718 lost-session rule, so a run whose
     session died before the probe sent [hold] (replacing the stored restrictions) instead of None."""
     from services.task.checks import rental_probe
     from services.task.checks.rental_probe import RentalProbeCheck
-    from services.task.messages import TenantEnforcementMessages
 
     async def never_passed(ctx):
         return rental_probe._NEVER_PASSED
 
     monkeypatch.setattr(rental_probe, "_unproven_standing", never_passed)
     monkeypatch.setattr(rental_probe, "rental_of_this_node", lambda ctx: None)
-    lost = _event("executor.validate.port", TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason)
+    lost = _event(check_id, reason)
     node = MagicMock(success=False, pipeline_id="p", default_extra={})
     node.executor.uuid = "node"
     service = _service(pipeline_run=(False, [lost], node))
@@ -512,6 +519,8 @@ async def test_a_lost_session_before_the_rental_probe_keeps_the_stored_restricti
     result = await _create_task(service)
 
     assert result.availability_errors is None
+    # not a reading: the lost session may be the outage itself
+    assert result.reached_the_node is False
     # the same run with an empty list (any other early end) does get the hold
     held = await rental_probe.with_the_unproven_hold(node, [RentalProbeCheck()], [lost], [])
     assert [e["reason_code"] for e in held] == ["VERIFICATION_FAILED"]

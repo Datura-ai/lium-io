@@ -699,7 +699,7 @@ async def _session_dropped(ssh: asyncssh.SSHClientConnection) -> bool:
     return ssh.is_closed() is True
 
 
-_TRANSPORT_REASONS = frozenset(
+TRANSPORT_REASONS = frozenset(
     {
         TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason,
         RentalVerificationMessages.FILLER_TRANSPORT_UNREACHABLE.reason,
@@ -713,7 +713,7 @@ def _ending_decides_publication(passed: bool, events: list[ValidationEvent]) -> 
     return (
         not passed
         and bool(events)
-        and events[-1].reason_code in REASONS_THAT_HIDE_AT_ONCE | REASONS_THAT_KEEP_STORED | _TRANSPORT_REASONS
+        and events[-1].reason_code in REASONS_THAT_HIDE_AT_ONCE | REASONS_THAT_KEEP_STORED | TRANSPORT_REASONS
     )
 
 
@@ -893,7 +893,7 @@ class Pipeline:
             and self.reconnect is not None
             and any(not r.result.passed for r in ran)
             # a check that already names the dead session keeps its own event and check_id
-            and not any(r.result.event.reason_code in _TRANSPORT_REASONS for r in ran)
+            and not any(r.result.event.reason_code in TRANSPORT_REASONS for r in ran)
             and await _session_dropped(ctx.ssh)
         ):
             findings = [r for r in ran if not r.result.passed and _a_finding(r)]
