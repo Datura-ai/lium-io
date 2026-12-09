@@ -2263,6 +2263,30 @@ def _layer_upper_scope(name: str, plaintext_path: str, upper_dir: str | None) ->
     )
 
 
+def _kept_copy_command(parked: str, kept: str, path: str, upper_dir: str | None) -> str:
+    """Bash that copies the files the stopped ``parked`` layer itself added or changed under ``path`` onto ``kept``.
+    From the overlay upper dir when one is readable (it leaves out the validator start windows). Otherwise, as for a
+    stopped container on the containerd store, which no mount names, or a recovered kept copy, which never had a
+    running read: the members ``docker diff`` lists as the layer's own, taken from ``docker cp`` of the stopped
+    container, the same read the keep decision then used. Never the merged path whole: its image files would
+    overwrite older renter files."""
+    parent, base = posixpath.split(path)
+    own = '{s = substr($0, 3)} ($1 == "A" || $1 == "C") && index(s, p "/") == 1 {print b substr(s, length(p) + 1)}'
+    listed = "--no-recursion --verbatim-files-from -T \"$t/list\""
+    return (
+        f"set -o pipefail; if {_layer_upper_scope(shlex.quote(parked), path, upper_dir)}; then "
+        "[ -d \"$x\" ] || exit 0; "
+        "cd \"$x\" && find . -mindepth 1 \\( -type f -o -type l \\) $w -print0 | tar --null -T - -cf - "
+        f"| /usr/bin/docker cp - {shlex.quote(f'{kept}:{path}')}; exit; fi; "
+        "t=$(mktemp -d) || exit 1; trap 'rm -rf \"$t\"' EXIT; mkdir \"$t/x\" || exit 1; "
+        f"/usr/bin/docker diff {shlex.quote(parked)} | awk -v p={shlex.quote(path)} -v b={shlex.quote(base)} "
+        f"{shlex.quote(own)} > \"$t/list\" || {{ echo 'the parked layer could not be read' >&2; exit 1; }}; "
+        "[ -s \"$t/list\" ] || exit 0; "
+        f"/usr/bin/docker cp {shlex.quote(f'{parked}:{path}')} - | tar -x -C \"$t/x\" {listed} || exit 1; "
+        f"tar -C \"$t/x\" {listed} -cf - | /usr/bin/docker cp - {shlex.quote(f'{kept}:{parent}')}"
+    )
+
+
 async def _container_id_to_start(
     docker_client: RentalDockerSdkClient, container_name: str, expected_id: str | None = None
 ) -> str:
@@ -2550,13 +2574,7 @@ class _EditSwap:
         any other failure fails the edit; the pod comes back."""
         if not self.plaintext_path:
             raise Exception("[park_current_container] the pod's volume path is unknown; the pod was restored")
-        path = self.plaintext_path.rstrip("/")
-        copy = (
-            f"set -o pipefail; {_layer_upper_scope(shlex.quote(parked), path, upper_dir)} "
-            "|| { echo 'the parked layer could not be read' >&2; exit 1; }; [ -d \"$x\" ] || exit 0; "
-            "cd \"$x\" && find . -mindepth 1 \\( -type f -o -type l \\) $w -print0 | tar --null -T - -cf - "
-            f"| /usr/bin/docker cp - {shlex.quote(f'{kept}:{path}')}"
-        )
+        copy = _kept_copy_command(parked, kept, self.plaintext_path.rstrip("/"), upper_dir)
         copied = await _run_with_host_timeout(self.ssh_client, f"bash -c {shlex.quote(copy)}", _KEPT_COPY_TIMEOUT_SECONDS)
         if copied.exit_status != 0:
             raise Exception(

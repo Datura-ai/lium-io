@@ -2017,7 +2017,10 @@ async def test_the_kept_copy_takes_only_the_parked_layers_own_files_never_its_im
     await _run(svc, payload)
 
     [copy] = _docker(ssh.commands, "cp")
-    assert f"{_kept(payload)}:" not in copy  # never `docker cp <parked>:<path>`, the merged rootfs
+    # `docker cp <parked>:<path>` (the merged path) only through the members docker diff lists as the layer's own
+    merged = f"/usr/bin/docker cp {shlex.quote(f'{_kept(payload)}:/root')} - | tar -x"
+    assert copy.count(f"{_kept(payload)}:") == 1 and merged in copy
+    assert '--no-recursion --verbatim-files-from -T "$t/list"' in copy.split(merged, 1)[1].split(";", 1)[0]
     assert ".Data.UpperDir" in copy and "find . -mindepth 1" in copy and "$w -print0" in copy
     assert "tar --null -T - -cf - | /usr/bin/docker cp - " in copy
 
@@ -2184,6 +2187,42 @@ def test_the_layer_read_skips_only_files_written_in_a_recorded_validator_start(
     # a readable upper dir decides alone: docker diff walks the whole layer and holds the container (a DinD pod's
     # reboot timed out on it every time, 19 Nov)
     assert (tmp_path / "diffed").exists() is (store in ("none", "kept"))
+
+
+@pytest.mark.parametrize("upper_dir", [None, "/var/lib/containerd/gone/fs"])
+def test_the_kept_copy_reads_a_stopped_layer_through_docker_when_no_upper_dir_is_readable(tmp_path, upper_dir):
+    # a stopped container on the containerd store has no mount naming its upper dir, and a recovered kept copy never
+    # had a running read: the copy failed "the parked layer could not be read" and every reboot of the pod with it
+    import subprocess
+
+    merged = tmp_path / "merged" / "root"
+    merged.mkdir(parents=True)
+    for name, text in (("new.txt", "parked new"), ("edited.txt", "parked edit"), ("image.txt", "image")):
+        (merged / name).write_text(text)
+    kept = tmp_path / "kept"
+    (kept / "root").mkdir(parents=True)
+    (kept / "root" / "image.txt").write_text("older renter file")
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        'case "$3" in *UpperDir*) exit 1;; *State.Pid*) echo "0 cid"; exit;; *StartedAt*) echo "cid 0001-01-01T00:00:00Z"; exit;; esac\n'
+        '[ "$1" = diff ] && { printf "C /root\\nA /root/new.txt\\nC /root/edited.txt\\nD /root/gone\\nA /etc/x\\n"; exit; }\n'
+        f'[ "$1" = cp ] && [ "$2" = parked:/root ] && {{ tar -C {tmp_path / "merged"} -cf - root; exit; }}\n'
+        f'[ "$1" = cp ] && [ "$3" = kept:/ ] && {{ tar -C {kept} -xf -; exit; }}\n'
+        "exit 2\n"
+    )
+    docker.chmod(0o755)
+    command = docker_service._kept_copy_command("parked", "kept", "/root", upper_dir)
+    command = command.replace("/usr/bin/docker", str(docker)).replace("/proc/", f"{tmp_path / 'proc'}/")
+
+    done = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    assert (kept / "root" / "new.txt").read_text() == "parked new"
+    assert (kept / "root" / "edited.txt").read_text() == "parked edit"
+    # only the layer's own files: the image's file never overwrites the older renter file of the same name
+    assert (kept / "root" / "image.txt").read_text() == "older renter file"
+    assert not (kept / "etc").exists()
 
 
 def test_a_readable_upper_dir_without_the_volume_path_drops_without_docker_diff(tmp_path, monkeypatch):
