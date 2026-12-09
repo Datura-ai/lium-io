@@ -2080,6 +2080,7 @@ async def test_a_recovered_kept_container_is_never_merged_into_an_older_kept_cop
     result = await _run(svc, payload)
 
     assert isinstance(result, ContainerCreated)
+    assert _docker(ssh.commands, "stop") == [f"/usr/bin/docker stop -t 10 {newest}"]  # recovered, then left as it is
     assert _docker(ssh.commands, "cp") == []
     assert _docker(ssh.commands, "rm -fv id-") == []
 
