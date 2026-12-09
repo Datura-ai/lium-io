@@ -400,17 +400,20 @@ async def test_the_rule_gets_readings_by_command_class_and_its_own_memory():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha(), ReadBeta()])
     rows = {(IDLE_NODE.target_id, "alpha"): build_row(next_due_at=time.time() - 1, memory="remembered")}
     fakes = build_scheduler([check], [IDLE_NODE], rows)
+    before = time.time()
 
     await run_one_pass(fakes.scheduler)
 
-    assert check.check_inputs == [
-        CheckInput(
-            target=IDLE_NODE,
-            readings={ReadAlpha: "ReadAlpha reading", ReadBeta: "ReadBeta reading"},
-            backend_data=BACKEND_DATA,
-            memory="remembered",
-        )
-    ]
+    after = time.time()
+    [check_input] = check.check_inputs
+    assert before <= check_input.checked_at <= after
+    assert check_input == CheckInput(
+        target=IDLE_NODE,
+        readings={ReadAlpha: "ReadAlpha reading", ReadBeta: "ReadBeta reading"},
+        backend_data=BACKEND_DATA,
+        memory="remembered",
+        checked_at=check_input.checked_at,
+    )
 
 
 class RaisingCheck(RecordingCheck):

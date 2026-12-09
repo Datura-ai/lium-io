@@ -1,0 +1,37 @@
+from dataclasses import dataclass
+from enum import StrEnum
+
+from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
+from scheduler.core import Check, CheckInput, Command, Decision, Family, Node, TargetKind, Verdict
+
+ERROR_TEXT_MAX_CHARS = 300
+
+
+class StorageLimitFailure(StrEnum):
+    NOT_SUPPORTED = "not_supported"
+
+
+@dataclass(frozen=True)
+class StorageLimitEvidence:
+    storage_limit_scrape_error: str | None
+
+
+class StorageLimitCheck(Check[None]):
+    name = "storage_limit"
+    family = Family.HOST_CONFIG
+    target_kind = TargetKind.IDLE_NODE
+
+    def get_needed_commands(self, target: Node) -> list[Command]:
+        return [ProbeHostCapabilities()]
+
+    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, StorageLimitEvidence]:
+        # whether the node's Docker can cap one container's disk
+        host_capabilities: HostCapabilitiesReading = check_input.readings[ProbeHostCapabilities]
+        if host_capabilities.storage_limit_supported:
+            return Decision(Verdict.OK, evidence=StorageLimitEvidence(storage_limit_scrape_error=None))
+        error_text = (host_capabilities.storage_limit_scrape_error or "")[:ERROR_TEXT_MAX_CHARS] or None
+        return Decision(
+            Verdict.FAILED,
+            reason=StorageLimitFailure.NOT_SUPPORTED,
+            evidence=StorageLimitEvidence(storage_limit_scrape_error=error_text),
+        )

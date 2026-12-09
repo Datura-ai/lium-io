@@ -9,6 +9,7 @@ from core.config import settings
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodSshResult
 
+CHECKED_AT = 1_765_000_000.0
 BANNER = PodSshResult.BANNER
 REFUSED = PodSshResult.REFUSED
 NO_BANNER = PodSshResult.NO_BANNER
@@ -30,6 +31,7 @@ def replay_banner_outcomes(banner_outcomes: list[PodSshResult]) -> list[str]:
                 readings={ReadSshBanner: banner_reading},
                 backend_data=RentedExecutorsResponse(executors={}),
                 memory=memory,
+                checked_at=CHECKED_AT,
             )
         )
         memory = decision.next_memory

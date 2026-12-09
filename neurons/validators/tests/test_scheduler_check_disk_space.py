@@ -8,6 +8,7 @@ from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.const import MAX_DISK_UTILIZATION_PERCENT
 from services.task.checks.disk_space import KB_PER_GB
 
+CHECKED_AT = 1_765_000_000.0
 NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 FREE_FLOOR_GB = settings.MIN_FREE_DISK_GB
 
@@ -28,6 +29,7 @@ def decide_disk_verdict(
             readings={ReadDiskUsage: disk_usage},
             backend_data=RentedExecutorsResponse(executors={}, retained_volume_pod_ids=["pod-kept", "pod-gone"]),
             memory=None,
+            checked_at=CHECKED_AT,
         )
     )
     return str(decision.reason or decision.verdict)

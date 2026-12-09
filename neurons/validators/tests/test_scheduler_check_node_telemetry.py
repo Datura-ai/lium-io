@@ -19,6 +19,7 @@ from test_scheduler_liumd_node_command_client import make_answer, make_client
 from daos.scheduler_check_state import dump_to_json_value
 from protocol.vc_protocol.compute_requests import CheckDecisionResponse, RentedExecutorsResponse
 
+CHECKED_AT = 1_765_000_000.0
 RENTED_NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=True, rented_pods=())
 GPU_WIRE = {
     "index": 0,
@@ -81,6 +82,7 @@ def test_a_telemetry_reading_is_ok_with_the_reading_as_evidence():
         readings={ReadNodeTelemetry: TELEMETRY_READING},
         backend_data=RentedExecutorsResponse(executors={}),
         memory=None,
+        checked_at=CHECKED_AT,
     )
 
     # Act

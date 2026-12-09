@@ -28,6 +28,7 @@ class Family(StrEnum):
     GPU = "gpu"
     NETWORK = "network"
     RENTAL_PROBE = "rental_probe"
+    HOST_CONFIG = "host_config"    # probes that start containers; rare
     HOST_UPKEEP = "host_upkeep"
 
 
@@ -107,6 +108,7 @@ class CheckInput(Generic[Memory]):
     readings: dict[type[Command], Any]     # what this check's own commands returned
     backend_data: RentedExecutorsResponse
     memory: Memory | None
+    checked_at: float    # unix time of this decision; a rule never reads the clock itself
 
 
 class Check(Generic[Memory]):
@@ -300,6 +302,7 @@ class Scheduler:
     ) -> None:
         # a missing reading or a broken rule means no decision: the previous verdict runs out on its own
         decision: Decision | None = None
+        finished_at = time.time()
         if all(command in readings_by_command for command in due_check.commands):
             try:
                 decision = due_check.check.decide_verdict(
@@ -308,6 +311,7 @@ class Scheduler:
                         readings={type(command): readings_by_command[command] for command in due_check.commands},
                         backend_data=backend_data,
                         memory=due_check.memory,
+                        checked_at=finished_at,
                     )
                 )
             except Exception:
@@ -315,7 +319,6 @@ class Scheduler:
         next_due_after_seconds = family_period_seconds
         if decision is not None and decision.recheck_after_minutes is not None:
             next_due_after_seconds = decision.recheck_after_minutes * 60
-        finished_at = time.time()
         await self.check_table.save_finished(due_check, decision, finished_at + next_due_after_seconds)
         if decision is None:
             return

@@ -2,18 +2,25 @@ import bittensor
 
 from clients.backend_client import BackendClient
 from clients.subtensor_client import SubtensorClient
-from core.config import settings
+from core.config import settings, shared_client
 from daos.scheduler_check_state import SchedulerCheckStateDao
 from scheduler.backend_data_source import RefreshedBackendDataSource
+from scheduler.checks.cpu_truth import CpuTruthCheck
 from scheduler.checks.disk_health import DiskHealthCheck
 from scheduler.checks.disk_pressure import DiskPressureCheck
 from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.checks.gpu_count import GpuCountCheck
+from scheduler.checks.gpu_model_valid import GpuModelValidCheck
+from scheduler.checks.gpu_thermal_throttle import GpuThermalThrottleCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.grace_host_arch import GraceHostArchCheck
 from scheduler.checks.node_telemetry import NodeTelemetryCheck
+from scheduler.checks.nvml_digest import NvmlDigestCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.checks.rented_pod_ssh import RentedPodSshCheck
+from scheduler.checks.spec_floor import SpecFloorCheck
+from scheduler.checks.storage_limit import StorageLimitCheck
+from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
 from scheduler.command_runner import CommandRunner
 from scheduler.core import Check, Family, Scheduler
 from scheduler.decision_publisher import BackendDecisionPublisher
@@ -41,6 +48,13 @@ def construct_scheduler(
         GpuVramCheck(),
         GraceHostArchCheck(),
         DiskHealthCheck(),
+        SpecFloorCheck(),
+        GpuModelValidCheck(),
+        CpuTruthCheck(),
+        GpuThermalThrottleCheck(),
+        SysboxRuntimeCheck(),
+        StorageLimitCheck(),
+        NvmlDigestCheck(shared_config_client=shared_client),
     ]
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
@@ -64,6 +78,7 @@ def construct_scheduler(
         period_seconds_by_family={
             Family.POD_WATCH: settings.SCHEDULER_POD_WATCH_PERIOD_SECONDS,
             Family.READS: settings.SCHEDULER_READS_PERIOD_SECONDS,
+            Family.HOST_CONFIG: settings.SCHEDULER_HOST_CONFIG_PERIOD_SECONDS,
             Family.TELEMETRY: settings.SCHEDULER_TELEMETRY_PERIOD_SECONDS,
             Family.NETWORK: settings.REGISTRY_PULL_PROBE_INTERVAL_HOURS * SECONDS_PER_HOUR,
         },

@@ -8,6 +8,7 @@ from test_scheduler_machine_specs import build_machine_specs_reading, build_raw_
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.const import MAX_GPU_COUNT
 
+CHECKED_AT = 1_765_000_000.0
 NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 
 
@@ -20,6 +21,7 @@ def decide_on_gpu_count(gpu_count: int) -> Decision:
             readings={ReadMachineSpecs: build_machine_specs_reading(raw_document)},
             backend_data=RentedExecutorsResponse(executors={}),
             memory=None,
+            checked_at=CHECKED_AT,
         )
     )
 

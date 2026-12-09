@@ -15,6 +15,7 @@ from scheduler.core import CheckInput, CheckRow, Decision, Family, Node, Schedul
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.task.host_disk import DISK_PRESSURE_SYNCFS_SECONDS, SYNCFS_POLL_SECONDS
 
+CHECKED_AT = 1_765_000_000.0
 NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 
 
@@ -26,6 +27,7 @@ def decide_disk_pressure(sync_seconds: float | None) -> Decision:
             readings={ReadDiskPressure: disk_pressure},
             backend_data=RentedExecutorsResponse(executors={}),
             memory=None,
+            checked_at=CHECKED_AT,
         )
     )
 

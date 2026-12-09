@@ -98,7 +98,11 @@ class CpuTruthCheck:
 
 def advertised_cpu_count(ctx: Context) -> int | None:
     # the core count the miner reported this cycle, or None when the scrape produced no usable value
-    cpu = (ctx.state.specs or {}).get("cpu") or {}
+    return advertised_cpu_count_in_specs(ctx.state.specs or {})
+
+
+def advertised_cpu_count_in_specs(specs: dict) -> int | None:
+    cpu = specs.get("cpu") or {}
     try:
         count = int(cpu.get("count"))
     except (TypeError, ValueError):

@@ -9,6 +9,7 @@ from scheduler.core import CheckInput, Node
 from core.config import settings
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
+CHECKED_AT = 1_765_000_000.0
 NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 RETRY_MINUTES = settings.REGISTRY_PULL_PROBE_RETRY_MINUTES
 
@@ -50,6 +51,7 @@ def replay_pulls(pull_steps: list[PullStep]) -> list[tuple[str, float | None]]:
                 readings={PullRegistryImage: pull_reading, ReadDockerHubReachability: docker_hub_reading},
                 backend_data=RentedExecutorsResponse(executors={}),
                 memory=memory,
+                checked_at=CHECKED_AT,
             )
         )
         memory = decision.next_memory
