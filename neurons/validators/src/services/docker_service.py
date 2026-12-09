@@ -995,6 +995,7 @@ class RequestedCacheReading(NamedTuple):
     """One reading of a FILLER create's requested cache volumes on the host."""
 
     present: list[CacheVolume]  # complete on the host: mounting them costs no download
+    volumes_listed: bool  # False: a requested volume may be on the host and read as missing
     download_gb: float  # the largest download a missing volume still needs; 0 when every one is present
     free_gb: float | None  # real free disk under the docker root; None when not needed or unreadable
 
@@ -1003,7 +1004,7 @@ class FillerCacheGrant(NamedTuple):
     """The cache volumes a FILLER create mounts, and the volumes it asked docker to remove on the way."""
 
     granted_volumes: list[CacheVolume]
-    removed_volume_names: list[str]
+    volume_names_submitted_for_removal: list[str]
 
 
 class CustomerContainerRemoval(NamedTuple):
@@ -7852,7 +7853,7 @@ class DockerService:
                     extra=get_extra_info({**default_extra, "volumes": requested_names}),
                 ),
             )
-            return RequestedCacheReading(present=[], download_gb=math.inf, free_gb=None)
+            return RequestedCacheReading(present=[], volumes_listed=False, download_gb=math.inf, free_gb=None)
         existing: set[str] = set(listed or [])
         # DAH-5192: a partial checkpoint (an interrupted download) is not "present": what it still lacks is charged.
         missing_gb: dict[str, float] = {
@@ -7863,7 +7864,7 @@ class DockerService:
             volume for volume in payload.cache_volumes if volume.name in existing and not missing_gb.get(volume.name)
         ]
         if len(present) == len(payload.cache_volumes):
-            return RequestedCacheReading(present=present, download_gb=0, free_gb=None)
+            return RequestedCacheReading(present=present, volumes_listed=True, download_gb=0, free_gb=None)
         # One family per launch: DPHN's whole set is DPHN_CACHE_SIZE_GB, an Engy launch asks for one volume.
         download_gb: float = max(
             missing_gb.get(volume.name) or _cache_download_gb(volume.name)
@@ -7885,8 +7886,12 @@ class DockerService:
                     extra=get_extra_info({**default_extra, "error": str(exc)}),
                 ),
             )
-            return RequestedCacheReading(present=present, download_gb=download_gb, free_gb=None)
-        return RequestedCacheReading(present=present, download_gb=download_gb, free_gb=free_gb)
+            return RequestedCacheReading(
+                present=present, volumes_listed=listed is not None, download_gb=download_gb, free_gb=None
+            )
+        return RequestedCacheReading(
+            present=present, volumes_listed=listed is not None, download_gb=download_gb, free_gb=free_gb
+        )
 
     @staticmethod
     def _grant_cache_volumes(
@@ -7923,13 +7928,16 @@ class DockerService:
                 ssh_client.run(
                     f"{REMOVE_CACHE_SWEEP_CONTAINER}; timeout 60 /usr/bin/docker run --rm "
                     f"--name {CACHE_SWEEP_CONTAINER_NAME} {mounts} {ALPINE_HELPER_IMAGE} du -sk {paths}; "
-                    f"{REMOVE_CACHE_SWEEP_CONTAINER}"
+                    f"du_status=$?; {REMOVE_CACHE_SWEEP_CONTAINER}; exit $du_status"
                 ),
                 CACHE_SIZE_READ_TIMEOUT_SECONDS,
             )
         except asyncio.CancelledError:
             raise
         except Exception:
+            return None
+        # du prints a total even for a volume it could not read whole
+        if volumes.exit_status != 0:
             return None
         sizes_kb = [line.split()[0] for line in (volumes.stdout or "").splitlines() if line.strip()]
         if len(sizes_kb) != len(volume_names) or not all(kb.isdigit() for kb in sizes_kb):
@@ -8052,7 +8060,7 @@ class DockerService:
         """The cache prefixes these volume names belong to, e.g. `dphn_cache_` for a DPHN launch.
 
         DAH-2805: a launch may only sweep its OWN family. An Engy create removes the Dolphin cache only when
-        its checkpoint needs that disk (_remove_dphn_cache_when_it_lets_engy_cache_in, DAH-8012).
+        its checkpoint needs that disk (_remove_dphn_cache_when_it_lets_engy_cache_in).
         """
         return tuple(
             prefix
@@ -8107,26 +8115,26 @@ class DockerService:
         host_probe: PrerunHostProbe | None = None,
     ) -> FillerCacheGrant:
         # a create's requested cache volumes: stale ones of their families swept, the rest granted by free disk
-        removed_volume_names: list[str] = await self.sweep_stale_cache_volumes(
+        volume_names_submitted_for_removal: list[str] = await self.sweep_stale_cache_volumes(
             ssh_client=ssh_client, payload=payload, default_extra=default_extra, host_probe=host_probe
         )
         if payload.workload_kind != WorkloadKind.FILLER or not payload.cache_volumes:
-            return FillerCacheGrant(granted_volumes=[], removed_volume_names=removed_volume_names)
-        if removed_volume_names:
+            return FillerCacheGrant(granted_volumes=[], volume_names_submitted_for_removal=volume_names_submitted_for_removal)
+        if volume_names_submitted_for_removal:
             host_probe = None
         reading = await self._read_requested_cache_volumes(ssh_client, payload, default_extra, host_probe)
         granted_volumes: list[CacheVolume] = self._grant_cache_volumes(payload, reading, default_extra)
         if len(granted_volumes) == len(payload.cache_volumes):
-            return FillerCacheGrant(granted_volumes=granted_volumes, removed_volume_names=removed_volume_names)
+            return FillerCacheGrant(granted_volumes=granted_volumes, volume_names_submitted_for_removal=volume_names_submitted_for_removal)
         removed_dolphin_volumes: list[str] = await self._remove_dphn_cache_when_it_lets_engy_cache_in(
             ssh_client, payload, reading, default_extra, host_probe
         )
         if not removed_dolphin_volumes:
-            return FillerCacheGrant(granted_volumes=granted_volumes, removed_volume_names=removed_volume_names)
+            return FillerCacheGrant(granted_volumes=granted_volumes, volume_names_submitted_for_removal=volume_names_submitted_for_removal)
         # judged again on fresh readings: a volume docker kept still holds its disk
         return FillerCacheGrant(
             granted_volumes=await self.select_affordable_cache_volumes(ssh_client, payload, default_extra),
-            removed_volume_names=[*removed_volume_names, *removed_dolphin_volumes],
+            volume_names_submitted_for_removal=[*volume_names_submitted_for_removal, *removed_dolphin_volumes],
         )
 
     async def _remove_dphn_cache_when_it_lets_engy_cache_in(
@@ -8140,12 +8148,17 @@ class DockerService:
         """The Dolphin cache volumes removed for an Engy-only create whose checkpoint download was refused; empty
         unless the same rule, on the same reading plus the disk the Dolphin cache holds, grants that download.
 
-        DAH-8012: nodes switch between Engy and Dolphin several times a day, and the Dolphin set is ~511 GB: removing
+        Nodes switch between Engy and Dolphin several times a day, and the Dolphin set is ~511 GB: removing
         it on every Engy create made almost every next Dolphin start download it again. Where the checkpoint is
         refused with or without it, removing it buys the Engy cache nothing.
         """
         engy_only: bool = all(volume.name.startswith(ENGY_CACHE_VOLUME_PREFIX) for volume in payload.cache_volumes)
-        if not engy_only or reading.free_gb is None or self._live_filler_sibling_holds_cache(payload):
+        if (
+            not engy_only
+            or not reading.volumes_listed
+            or reading.free_gb is None
+            or self._live_filler_sibling_holds_cache(payload)
+        ):
             return []
         dolphin_volumes: list[str] | None = await self._find_cache_volumes_to_sweep(
             ssh_client, set(), default_extra, (DPHN_CACHE_VOLUME_PREFIX,), host_probe=host_probe
@@ -12874,7 +12887,7 @@ class DockerService:
                     default_extra=default_extra,
                     host_probe=docker_listing_probe,
                 )
-                swept_cache_volumes = cache_grant.removed_volume_names
+                swept_cache_volumes = cache_grant.volume_names_submitted_for_removal
                 if swept_cache_volumes:
                     docker_listing_probe = None
                 payload.cache_volumes = cache_grant.granted_volumes

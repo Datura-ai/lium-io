@@ -396,7 +396,7 @@ def _wire(svc, monkeypatch, ssh_client, *, probe_result):
     monkeypatch.setattr(svc, "clean_existing_containers", AsyncMock(return_value=[]))
     monkeypatch.setattr(svc, "clean_stale_vloopback_volumes", AsyncMock(return_value=[]))
     monkeypatch.setattr(
-        svc, "sweep_and_grant_cache_volumes", AsyncMock(return_value=FillerCacheGrant(granted_volumes=[], removed_volume_names=[]))
+        svc, "sweep_and_grant_cache_volumes", AsyncMock(return_value=FillerCacheGrant(granted_volumes=[], volume_names_submitted_for_removal=[]))
     )
     monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", AsyncMock())
     monkeypatch.setattr(svc, "_image_has_encrypted_volume_label", AsyncMock(return_value=False))
@@ -1528,13 +1528,13 @@ def test_the_label_read_names_a_missing_image_config_instead_of_failing_the_temp
 async def test_a_filler_run_volume_is_sized_on_the_final_cache_grant(
     svc_fixture, monkeypatch, engy_cache_granted, run_volume_gb
 ):
-    # DAH-8012: the grant after a Dolphin cache removal decides the run volume; no disk_share, so no host sizing
+    # the grant after a Dolphin cache removal decides the run volume; no disk_share, so no host sizing
     svc = svc_fixture
     _wire(svc, monkeypatch, _deploy_ssh_client(), probe_result=_probe())
     engy_cache = [CacheVolume(name="engy_cache_hf_1561gb_kimi-k3-1a2b3c4d", target="/root/models")]
     svc.sweep_and_grant_cache_volumes = AsyncMock(
         return_value=FillerCacheGrant(
-            granted_volumes=engy_cache if engy_cache_granted else [], removed_volume_names=["dphn_cache_dp_runtime"]
+            granted_volumes=engy_cache if engy_cache_granted else [], volume_names_submitted_for_removal=["dphn_cache_dp_runtime"]
         )
     )
     monkeypatch.delattr(svc, "resolve_volume_sizing")
