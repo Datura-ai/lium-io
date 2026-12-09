@@ -73,9 +73,12 @@ LATE_SKIPS_BEFORE_VERDICT = 3
 # cycle time kept after a Redis save, to finish the cycle
 SAVE_RESERVE_SECONDS = 5
 RETRY_SECONDS = 30 * 60
+# READINGS_BEFORE_VERDICT failing readings of a side among its last WINDOW_READINGS measured ones zero the score: a
+# node that stalls on and off passes its retry and fails the next scheduled reading, which a streak a pass resets
+# never counted
 READINGS_BEFORE_VERDICT = 2
-# a failed reading older than this (its retry never ran, e.g. the node was unrented in between) does not count
-# "in a row" with the next one: RETRY_SECONDS plus LATE_SKIPS_BEFORE_VERDICT late cycles fit well inside it
+WINDOW_READINGS = 3
+# slack in the window's age bound (_window_seconds): a retry plus LATE_SKIPS_BEFORE_VERDICT late cycles fit inside it
 STREAK_GAP_SECONDS = 3 * RETRY_SECONDS
 BUSY_WINDOW_SECONDS = 2
 DISK_MARKER = "lium_disk"
@@ -380,10 +383,26 @@ def _excuse(side: str, renter_io: bool, maybe_renter_io: bool, unsure: bool) -> 
     return "inconclusive" if maybe_renter_io or unsure else "fail"
 
 
-def _step(failures: int, side: str) -> int:
-    """One streak per side: a side that measures and passes ends its own streak whatever the other side says; no
-    verdict and inconclusive keep it."""
-    return failures + 1 if side == "fail" else (0 if side == "pass" else failures)
+def _window_seconds() -> float:
+    # a fail, its passing retry and the next scheduled reading fit inside it, so a pass between two fails erases neither
+    return 2 * settings.RENTED_THROUGHPUT_INTERVAL_HOURS * 3600 + STREAK_GAP_SECONDS
+
+
+def _slide(window: list[list], side: str, now: float) -> list[list]:
+    """One window per side: its last WINDOW_READINGS measured verdicts ([at, "fail" | "pass"]). No verdict and
+    inconclusive add nothing, so they neither strike nor pass. Entries older than _window_seconds() drop out, except
+    while the side's verdict stands; a standing verdict ends with the side's next pass, as it always has."""
+    if _fails(window) >= READINGS_BEFORE_VERDICT and side == "pass":
+        return [[now, side]]
+    if _fails(window) < READINGS_BEFORE_VERDICT:
+        window = [entry for entry in window if now - entry[0] <= _window_seconds()]
+    if side in ("fail", "pass"):
+        window = [*window, [now, side]]
+    return window[-WINDOW_READINGS:]
+
+
+def _fails(window: list[list]) -> int:
+    return sum(verdict == "fail" for _, verdict in window)
 
 
 def slow_detail(state: _State) -> str:
@@ -419,6 +438,9 @@ class _State:
     failures_in_a_row: int = 0
     net_failures: int = 0
     disk_failures: int = 0
+    # each side's window (_slide); the failure counts above are its fails, kept so a revert reads a streak
+    net_window: list[list] = field(default_factory=list)
+    disk_window: list[list] = field(default_factory=list)
     reading: dict[str, Any] = field(default_factory=dict)
     measured: bool = False
     # DAH-5244: readings in a row whose probe container was left out under disk pressure; at
@@ -427,7 +449,9 @@ class _State:
     late_skips: int = 0
 
     def next_due_at(self) -> float:
-        if self.failures_in_a_row > 0 or self.reading.get("inconclusive"):
+        # a side whose last measured verdict failed is retried; an older fail still in its window keeps the usual cadence
+        last_failed = any(window and window[-1][1] == "fail" for window in (self.net_window, self.disk_window))
+        if last_failed or self.failures_in_a_row >= READINGS_BEFORE_VERDICT or self.reading.get("inconclusive"):
             return self.at + RETRY_SECONDS
         return self.at + settings.RENTED_THROUGHPUT_INTERVAL_HOURS * 3600
 
@@ -435,11 +459,17 @@ class _State:
     def from_raw(cls, raw: Any) -> _State | None:
         try:
             data = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
+            at = float(data["at"])
+            net_failures = int(data.get("net_failures", 0))
+            disk_failures = int(data.get(_DISK_STREAK_FIELD, data.get("disk_failures", 0)))
             return cls(
-                at=float(data["at"]),
+                at=at,
                 failures_in_a_row=int(data.get("failures_in_a_row", 0)),
-                net_failures=int(data.get("net_failures", 0)),
-                disk_failures=int(data.get(_DISK_STREAK_FIELD, data.get("disk_failures", 0))),
+                net_failures=net_failures,
+                disk_failures=disk_failures,
+                # a state saved before the windows: its streak's fails, all at its last reading
+                net_window=[[float(a), str(v)] for a, v in data.get("net_window", [[at, "fail"]] * net_failures)],
+                disk_window=[[float(a), str(v)] for a, v in data.get("disk_window", [[at, "fail"]] * disk_failures)],
                 reading=dict(data.get("reading") or {}),
                 measured=bool(data.get("measured")),
                 probe_skips_in_a_row=int(data.get("probe_skips_in_a_row", 0)),
@@ -540,17 +570,16 @@ class RentedThroughputCheck:
             if held > UPLOAD_HTTP_ERROR_READINGS_HELD:
                 net = reading["network_verdict"] = "pass"
         reading["inconclusive"] = "inconclusive" in (net, disk)
-        net_failures, disk_failures = state.net_failures, state.disk_failures
-        if now - state.at > STREAK_GAP_SECONDS:
-            # per side, only a strike short of a verdict expires: a standing SLOW stays until a reading passes
-            net_failures, disk_failures = (n if n >= READINGS_BEFORE_VERDICT else 0 for n in (net_failures, disk_failures))
-        net_failures, disk_failures = _step(net_failures, net), _step(disk_failures, disk)
+        net_window, disk_window = _slide(state.net_window, net, now), _slide(state.disk_window, disk, now)
+        net_failures, disk_failures = _fails(net_window), _fails(disk_window)
         failures = max(net_failures, disk_failures)
         state = _State(
             at=now,
             failures_in_a_row=failures,
             net_failures=net_failures,
             disk_failures=disk_failures,
+            net_window=net_window,
+            disk_window=disk_window,
             reading=reading,
             measured=not {"none", "inconclusive"} & {net, disk},
             probe_skips_in_a_row=state.probe_skips_in_a_row + 1 if "probe_skipped" in reading else 0,
@@ -835,6 +864,8 @@ class RentedThroughputCheck:
             "failures_in_a_row": state.failures_in_a_row,
             "net_failures": state.net_failures,
             _DISK_STREAK_FIELD: state.disk_failures,
+            "net_window": state.net_window,
+            "disk_window": state.disk_window,
             "reading": state.reading,
             "measured": state.measured,
             "probe_skips_in_a_row": state.probe_skips_in_a_row,
