@@ -309,6 +309,47 @@ async def test_a_create_that_keeps_timing_out_names_the_exception_type(mocker, m
     assert "TimeoutError" in result.detail
 
 
+def _delete_payload(executor_id: str):
+    from payload_models.payloads import ContainerDeleteRequest
+
+    return ContainerDeleteRequest(
+        miner_hotkey="5TestMiner", executor_id=executor_id, miner_address="miner.example.net", miner_port=8000,
+        pod_id=str(uuid4()), container_name="pod_x",
+    )
+
+
+def _html_502():
+    request = Mock(real_url="http://miner.example.net:8000/api/validator/ssh-pubkey-submit")
+    return aiohttp.ContentTypeError(request, (), status=502, message="unexpected mimetype: text/html")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [asyncio.TimeoutError(), _html_502()], ids=["miner-timeout", "miner-html-502"])
+async def test_a_delete_whose_miner_request_fails_answers_that_the_miner_did_not_take_it(mocker, miner_service, error):
+    # DAH-7816 (arhangel66, lp#3854 review 6251789182): it never reached the node, so the backend must not read it as
+    # the node's answer
+    executor_id = str(uuid4())
+    _wire_common_mocks(mocker, miner_service, executor_id)
+    miner_service._make_rest_request.side_effect = error
+    mocker.patch("services.miner_service.MINER_RESTART_WAIT_S", 0)
+
+    result = await miner_service._handle_container(_delete_payload(executor_id))
+
+    assert result.error_code == FailedContainerErrorCodes.FailedMsgFromMiner
+    assert type(error).__name__ in result.detail
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_fails_on_the_node_after_the_miner_took_it_stays_an_exception(mocker, miner_service):
+    executor_id = str(uuid4())
+    _wire_common_mocks(mocker, miner_service, executor_id)
+    mocker.patch("services.miner_service.DockerService.delete_container", AsyncMock(side_effect=asyncio.TimeoutError()))
+
+    result = await miner_service._handle_container(_delete_payload(executor_id))
+
+    assert result.error_code == FailedContainerErrorCodes.ExceptionError
+
+
 @pytest.mark.asyncio
 async def test_a_create_re_signs_when_the_restarted_miner_says_the_signature_is_too_old(mocker, miner_service):
     # 27 Oct pod 7a6ae1fc: the submit reached the redeployed miner 17 s after signing and got 401

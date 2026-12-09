@@ -2613,6 +2613,7 @@ class MinerService:
             backend_client=self.task_service.backend_client,
         )
 
+        asking_miner = False
         try:
             base_url = _miner_base_url(payload.miner_address, payload.miner_port)
             # Generate SSH key and send it to miner
@@ -2643,6 +2644,7 @@ class MinerService:
             # failing (a create the renter's pod, a backup its hourly slot); a resubmitted key is harmless, the
             # removal drops every copy.
             deadline = time.monotonic() + MINER_RESTART_WAIT_S
+            asking_miner = True
             while True:
                 # The miner accepts a signed timestamp for 10 s only, so each attempt signs anew.
                 headers = self._generate_auth_headers(my_key, payload.miner_hotkey)
@@ -2670,6 +2672,7 @@ class MinerService:
                     if isinstance(getattr(exc, "os_error", None), NonPublicAddressError) or time.monotonic() >= deadline:
                         raise
                 await asyncio.sleep(MINER_RESTART_RETRY_S)
+            asking_miner = False
 
             if status != 200 or response_data is None:
                 error_msg = "Failed to submit SSH key"
@@ -2909,11 +2912,12 @@ class MinerService:
                 "Resulted in an exception",
                 extra=get_extra_info({**default_extra, "error": _get_error_details(e)}),
             )
-            return self._handle_container_error(
-                payload=payload,
-                msg=log_text,
-                error_code=FailedContainerErrorCodes.ExceptionError,
-            )
+            # DAH-7816: a delete whose miner request failed (a timeout, an HTML 502) never reached the node, like one the
+            # miner refused; the backend reads an ExceptionError as the node's answer. Creates keep theirs.
+            error_code = FailedContainerErrorCodes.ExceptionError
+            if asking_miner and isinstance(payload, ContainerDeleteRequest):
+                error_code = FailedContainerErrorCodes.FailedMsgFromMiner
+            return self._handle_container_error(payload=payload, msg=log_text, error_code=error_code)
 
     async def _get_pod_logs(self, payload: GetPodLogsRequestFromServer) -> PodLogsResponseToServer:
         """REST API version of get_pod_logs."""
