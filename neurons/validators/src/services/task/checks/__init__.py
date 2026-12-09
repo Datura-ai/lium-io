@@ -24,6 +24,7 @@ from .gpu_power_limit import GpuPowerLimitCheck
 from .gpu_thermal_throttle import GpuThermalThrottleCheck
 from .gpu_usage import GpuUsageCheck
 from .gpu_vram_precheck import GpuVramPrecheck
+from .grace_host_arch import GraceHostArchCheck
 from .spec_floor import SpecFloorCheck
 from .gpu_model_verdict import GpuModelVerdictCheck
 from .hardware_identity import HardwareIdentityCheck
@@ -40,6 +41,7 @@ from .post_rental_gpu_recheck import PostRentalGpuRecheckCheck
 from .provider_side_load import ProviderSideLoadCheck
 from .registry_pull import RegistryPullCheck
 from .container_download_speed import ContainerDownloadSpeedCheck
+from .container_outbound import ContainerOutboundCheck
 from .idle_disk_write import IdleDiskWriteCheck
 from .rental_probe import RentalProbeCheck
 from .port_count import PortCountCheck
@@ -47,6 +49,7 @@ from .rental_verification import RentalVerificationCheck
 from .rented_pod_network import RentedPodNetworkCheck
 from .rented_pod_ownership import RentedPodOwnershipCheck
 from .rented_pod_resources import RentedPodResourcesCheck
+from .rented_pod_storage import RentedPodStorageCheck
 from .static_sshd_push import StaticSshdPushCheck
 from .rented_throughput import RentedThroughputCheck
 from .rented_gpu_drop import RentedGpuDropCheck
@@ -63,7 +66,10 @@ from .start_gpu_monitor import StartGPUMonitorCheck
 from .docker_cpu import DockerCpuCheck
 from .needrestart_guard import NeedrestartGuardCheck
 from .sysbox_layer_reset import SysboxLayerResetCheck
+from .sysbox_runtime_wrapper import SysboxRuntimeWrapperCheck
+from .sysbox_upgrade import SysboxUpgradeCheck
 from .host_pid_max import HostPidMaxCheck
+from .rental_network import RentalNetworkCheck
 from .pid_host_required import PidHostRequiredCheck
 from .sysbox_required import SysboxRequiredCheck
 from .tdx_host import TdxHostCheck
@@ -98,6 +104,7 @@ __all__ = [
     "GpuThermalThrottleCheck",
     "GpuUsageCheck",
     "GpuVramPrecheck",
+    "GraceHostArchCheck",
     "SpecFloorCheck",
     "GpuModelVerdictCheck",
     "HardwareIdentityCheck",
@@ -105,6 +112,7 @@ __all__ = [
     "RentedPodNetworkCheck",
     "RentedPodOwnershipCheck",
     "RentedPodResourcesCheck",
+    "RentedPodStorageCheck",
     "StaticSshdPushCheck",
     "RentedThroughputCheck",
     "SshdAuthLogCheck",
@@ -121,6 +129,7 @@ __all__ = [
     "ProviderSideLoadCheck",
     "RegistryPullCheck",
     "ContainerDownloadSpeedCheck",
+    "ContainerOutboundCheck",
     "IdleDiskWriteCheck",
     "RentalProbeCheck",
     "RentalVerificationCheck",
@@ -137,7 +146,10 @@ __all__ = [
     "DockerCpuCheck",
     "NeedrestartGuardCheck",
     "SysboxLayerResetCheck",
+    "SysboxRuntimeWrapperCheck",
+    "SysboxUpgradeCheck",
     "HostPidMaxCheck",
+    "RentalNetworkCheck",
     "PidHostRequiredCheck",
     "SysboxRequiredCheck",
     "SpecChangeCheck",

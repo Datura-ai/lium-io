@@ -75,6 +75,30 @@ _WRITE_HELPER_SPEC = (
     "os.close(fd)\n"
     "os.rename(path + '.part', path)\n"
 )
+# DAH-7914: restic reads a plain volume the pod can change mid-walk (a directory swapped for a symlink), while its own
+# environment holds the repository credentials (/proc/self/environ) and the spec tmpfs held the spec. As rental_exec.py
+# does for encrypted pods, restic gets a private mount namespace where tmpfs covers /proc and the spec directory, so no
+# path in its view reaches a secret; CAP_SYS_ADMIN leaves the bounding set first, so restic cannot unmount them.
+HELPER_HIDDEN_PATHS = ("/proc", HELPER_SPEC_DIR)
+_HIDE_HELPER_SECRETS = r"""
+import ctypes, os, sys
+CLONE_NEWNS, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 0x00020000, 2, 4, 8, 16384, 1 << 18
+PR_CAPBSET_DROP, CAP_SYS_ADMIN = 24, 21
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+def check(result, name):
+    if result != 0:
+        error = ctypes.get_errno()
+        os.write(2, ("hide secrets: %s: %s\n" % (name, os.strerror(error))).encode())
+        os._exit(1)
+paths, command = sys.argv[1].split(":"), sys.argv[2:]
+check(libc.unshare(CLONE_NEWNS), "unshare")
+check(libc.mount(None, b"/", None, MS_REC | MS_PRIVATE, None), "mount /")
+for path in paths:
+    check(libc.mount(b"tmpfs", path.encode(), b"tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, b"size=1m,mode=0700"), path)
+check(libc.prctl(PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0), "drop CAP_SYS_ADMIN")
+os.execvp(command[0], command)
+"""
 # The helper's image has no copy of a runner the validator staged in a temporary directory: the launching runner
 # sends its own files through `docker exec` stdin into the helper's /tmp tmpfs, and the helper's entrypoint waits for
 # them. So the helper always runs the code that launched it, wherever that code lives.
@@ -115,6 +139,27 @@ CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 
 # restic 0.19.1 prints this as the exit_error JSON "message" with --json, else as a plain stderr line
 SNAPSHOT_EMPTY_MESSAGE = "Fatal: unable to save snapshot: snapshot is empty"
+
+def remove_stale_model_cache_links(root: Path) -> int:
+    """Delete symlinks under root that point into a gocryptfs cipherdir a plain restore cannot see."""
+    removed = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in (*dirnames, *filenames):
+            path = Path(dirpath, name)
+            if not path.is_symlink():
+                continue
+            try:
+                target = os.readlink(path)
+            except OSError:
+                continue
+            if target.startswith("/lium-cipher/"):
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+                removed += 1
+    return removed
+
 
 def restic_restore_helper_memory(meminfo_path: str = MEMINFO_PATH) -> str:
     try:
@@ -299,6 +344,12 @@ class ResticStorageRunner:
             result = self._backup()
         else:
             result = self._restore()
+            if isinstance(self._workspace, LocalWorkspace):
+                removed = remove_stale_model_cache_links(self._workspace.path)
+                if removed:
+                    self._events.diagnostic(
+                        f"removed {removed} model-cache symlink(s) that point into /lium-cipher"
+                    )
         self._events.result(result)
         return result
 
@@ -802,8 +853,8 @@ class ResticStorageRunner:
             # restic runs inside the rental's own root, where a renter symlink resolves in the renter's view only
             return self._rental_restic_command(restic_command[1:], working_directory), None
         if working_directory:
-            # enter the path without following any renter symlink (DAH-6447)
-            return self._entered(restic_command, mode), None
+            # enter the path without following any renter symlink (DAH-6447), then hide every secret from restic
+            return self._entered(self._secrets_hidden(restic_command), mode), None
         return restic_command, None
 
     def _restore_execution_command(self, snapshot_id: str) -> tuple[list[str], str | None]:
@@ -830,6 +881,12 @@ class ResticStorageRunner:
             root = PurePosixPath("/proc", str(workspace.pid), "root")  # the rental's root, seen from the host-PID helper
             return safe_enter_command(root, root / workspace.path.relative_to("/"), mode, command)
         return safe_enter_command(PurePosixPath(self._volume_root()), PurePosixPath(str(workspace.path)), mode, command)
+
+    @staticmethod
+    def _secrets_hidden(command: list[str]) -> list[str]:
+        """`command` run where tmpfs covers /proc and the spec directory (DAH-7914): see _HIDE_HELPER_SECRETS."""
+        hidden = ":".join(HELPER_HIDDEN_PATHS)
+        return ["/usr/local/bin/python3", "-I", "-S", "-c", _HIDE_HELPER_SECRETS, hidden, *command]
 
     def _legacy_restore_execution_command(self, object_key: str) -> tuple[list[str], str | None]:
         pipeline_script = (
@@ -893,7 +950,11 @@ class ResticStorageRunner:
             arguments = ["--workspace", str(workspace.path), "--namespace-pid", str(workspace.pid)]
         elif isinstance(workspace, DockerVolumeWorkspace):
             volume_mode = "ro" if workspace.read_only else "rw"
-            access = ["--security-opt", "no-new-privileges", "-v", f"{workspace.volume_name}:/workspace:{volume_mode}"]
+            # mount rights only to cover /proc and the spec for restic (DAH-7914); far less than the encrypted helper's
+            access = [
+                "--security-opt", "no-new-privileges", "--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined",
+                "-v", f"{workspace.volume_name}:/workspace:{volume_mode}",
+            ]
             arguments = ["--workspace", str(workspace.path)]
         else:
             raise ResticOperationError("the storage helper needs a docker volume or encrypted workspace")

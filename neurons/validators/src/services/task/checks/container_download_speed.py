@@ -15,6 +15,7 @@ from core.docker_utils import ALPINE_HELPER_IMAGE
 from core.utils import _m, get_extra_info
 from services.redis_service import get_or_adopt_legacy
 from services.rental_docker_sdk import RENTAL_NETWORK_NAME
+from services.node_host import trusted_session
 
 from ..messages import ContainerDownloadSpeedMessages as Msg
 from ..messages import container_network_remediation, render_message
@@ -198,7 +199,7 @@ async def validator_reaches(url: str) -> bool:
     """The validator's own one-byte GET of the endpoint: if it fails too, the node's miss is not the node's."""
     try:
         timeout = aiohttp.ClientTimeout(total=_CONTROL_TIMEOUT_SECONDS)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with trusted_session(timeout=timeout) as session:
             async with session.get(url, headers={"Range": "bytes=0-0"}) as response:
                 return response.status < 400
     except Exception:  # noqa: BLE001 — any failure is "cannot reach"
@@ -277,11 +278,17 @@ class _State:
     # node with no rental yet) restarts the count, and a state saved without the field starts from 0.
     failing_readings_on_rentals_network: int = 0
     upload_http_errors_in_a_row: int = 0
+    # where the interval runs from when it is not `at`: a probe brought forward by a rented reading (and the streak it
+    # starts) keeps the schedule, so it never delays the next interval measurement
+    interval_from: float | None = None
+
+    def interval_anchor(self) -> float:
+        return self.at if self.interval_from is None else self.interval_from
 
     def next_due_at(self) -> float:
         if self.failures_in_a_row > 0:
             return self.at + RETRY_SECONDS
-        return self.at + settings.CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS * 3600
+        return self.interval_anchor() + settings.CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS * 3600
 
     @classmethod
     def from_raw(cls, raw: Any) -> _State | None:
@@ -294,9 +301,34 @@ class _State:
                 measured=bool(data.get("measured")),
                 failing_readings_on_rentals_network=int(data.get("failing_readings_on_rentals_network", 0)),
                 upload_http_errors_in_a_row=int(data.get("upload_http_errors_in_a_row", 0)),
+                interval_from=None if data.get("interval_from") is None else float(data["interval_from"]),
             )
         except (TypeError, ValueError, KeyError, AttributeError):
             return None
+
+
+async def rented_reading_failed_since(ctx: Context, since: float) -> bool:
+    """Whether the rented throughput check's last reading of this node, taken after `since`, failed its network side
+    by this check's minimums on the rentals network. Read only: that check's state is never written here."""
+    # imported here: rented_throughput imports this module
+    from .rented_throughput import _REDIS_PREFIX as RENTED_PREFIX
+    from .rented_throughput import _State as RentedState
+
+    try:
+        raw = await ctx.services.redis.get(f"{RENTED_PREFIX}:{ctx.executor.uuid}")
+    except Exception:
+        return False
+    rented = RentedState.from_raw(raw) if raw is not None else None
+    if rented is None or rented.at <= since:
+        return False
+    reading, endpoints = rented.reading, rented.reading.get("endpoints") or []
+    return (
+        reading.get("network_verdict") == "fail"
+        and reading.get("min_mbps") == settings.CONTAINER_DOWNLOAD_SPEED_MIN_MBPS
+        and reading.get("min_upload_mbps") == settings.CONTAINER_UPLOAD_SPEED_MIN_MBPS
+        and bool(endpoints)
+        and all(isinstance(e, dict) and e.get("network") == RENTAL_NETWORK_NAME for e in endpoints)
+    )
 
 
 class ContainerDownloadSpeedCheck:
@@ -318,7 +350,9 @@ class ContainerDownloadSpeedCheck:
     RETRY_SECONDS after the first) are the finding: a fail (CONTAINER_DOWNLOAD_SLOW, score 0) that stands
     until a reading passes, or CONTAINER_DOWNLOAD_SLOW_OBSERVED (logged only) when a failing reading in the
     streak was not taken on the rentals network. Idle nodes only (no pod, no filler: both would share the link), once per
-    CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS at a per-node phase.
+    CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS at a per-node phase, and at once when no streak is open and the rented
+    throughput check's last reading of the node failed its network side by these minimums since this check's last
+    reading (that reading only makes the check due; the streak counts this check's own readings).
     """
 
     check_id = "executor.validate.container_download_speed"
@@ -350,8 +384,13 @@ class ContainerDownloadSpeedCheck:
             # first sight: due at the node's phase within the next interval
             state = _State(at=now - phase_offset_seconds(ctx.executor.uuid))
             await self._save(ctx, key, state)
-        if now < state.next_due_at():
+        # a failing rented reading only makes the check due now and never counts toward the streak; an open streak keeps
+        # its own retry spacing
+        due = now >= state.next_due_at()
+        if not due and not (state.failures_in_a_row == 0 and await rented_reading_failed_since(ctx, state.at)):
             return self._verdict(ctx, state, probed=False)
+        anchor = state.interval_anchor()
+        keep_schedule = not due or (state.failures_in_a_row > 0 and anchor < state.at)
 
         readings = await self._measure(ctx)
         judgement = await self._judge(ctx, readings)
@@ -376,6 +415,7 @@ class ContainerDownloadSpeedCheck:
             measured=not no_verdict,
             failing_readings_on_rentals_network=failing_on_rentals,
             upload_http_errors_in_a_row=upload_http_errors,
+            interval_from=anchor if keep_schedule else None,
         )
         logger.info(
             _m(
@@ -481,6 +521,7 @@ class ContainerDownloadSpeedCheck:
             "measured": state.measured,
             "failing_readings_on_rentals_network": state.failing_readings_on_rentals_network,
             "upload_http_errors_in_a_row": state.upload_http_errors_in_a_row,
+            "interval_from": state.interval_from,
         }
         try:
             await ctx.services.redis.set(key, json.dumps(payload), ex=_REDIS_TTL_SECONDS)

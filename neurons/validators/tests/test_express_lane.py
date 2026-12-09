@@ -783,6 +783,34 @@ async def test_a_rental_probe_the_task_had_no_time_for_is_no_failed_first_pass(m
 
 
 @pytest.mark.asyncio
+async def test_a_held_rental_probe_still_delivers_its_pod_states(monkeypatch, wallet):
+    """DAH-7816 review: a run held for a rental since the snapshot read the containers of the pods the backend is
+    deleting; with no verdict those states were dropped. They go out in the PodStatesReport alone, still no spec."""
+    from protocol.vc_protocol.validator_requests import ContainerState, PodContainerState
+    from services.task.messages import RentalVerificationMessages
+
+    new_node = str(uuid4())
+    harness = _Harness(monkeypatch, {"miner-a": [_portal_executor(new_node)]}, [_Neuron("miner-a")])
+    harness.miner_service.redis_service = AsyncMock()
+
+    def held(payload, executor_id):
+        result = _job_result(executor_id, score=0.0)
+        result.failure_reason_code = RentalVerificationMessages.RENTED_SINCE_THE_SNAPSHOT.reason
+        result.pod_states = [
+            PodContainerState(pod_id="pod-gone", container_state=ContainerState.ABSENT, observed_at=datetime.now(UTC))
+        ]
+        return {"miner_hotkey": "miner-a", "miner_coldkey": "c", "results": [result]}
+
+    harness.job_for = held
+    assert await harness.tick_and_settle() == 1
+    harness.miner_service.publish_machine_specs.assert_not_awaited()
+    publish = harness.miner_service.redis_service.publish
+    assert [call.args[0] for call in publish.await_args_list] == ["POD_STATES_CHANNEL"]
+    assert [s["pod_id"] for s in publish.await_args.args[1]["pod_states"]] == ["pod-gone"]
+    assert harness.lane._pending[new_node].failed_runs == 0
+
+
+@pytest.mark.asyncio
 async def test_a_session_lost_after_snapshot_misses_used_max_attempts_keeps_the_node_queued(
     monkeypatch, wallet
 ):

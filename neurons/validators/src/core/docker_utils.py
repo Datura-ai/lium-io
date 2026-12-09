@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import asyncssh
 
-from services.const import DOCKER_DIND_IMAGE, LIUM_POD_ID_LABEL
+from services.const import DOCKER_DIND_IMAGE, DOCKER_DIND_IMAGE_AARCH64, LIUM_POD_ID_LABEL
 
 # Bounded so a crash-looping worker can't flood the log line; keep the tail,
 # not the head — a dying entrypoint prints its fatal error last.
@@ -29,6 +29,12 @@ def bound_host_port(text: str) -> int | None:
         return None
     port = int(match.group(1))
     return port if 0 < port <= 65535 else None
+
+
+# the host's CPU picks the DinD probe image when the command runs there (DAH-5863)
+_DIND_IMAGE_FOR_HOST_CPU = (
+    f'"$([ "$(uname -m)" = aarch64 ] && echo {DOCKER_DIND_IMAGE_AARCH64} || echo {DOCKER_DIND_IMAGE})"'
+)
 
 
 class DockerCommand:
@@ -62,7 +68,7 @@ class DockerCommand:
             f"/usr/bin/docker run -d {runtime} --name {shlex.quote(name)} "
             f"--label {shlex.quote(f'{LIUM_POD_ID_LABEL}={name}')} "
             "--gpus all "
-            f"-p {int(port)}:22 {DOCKER_DIND_IMAGE} sh -c {shlex.quote(inner)}"
+            f"-p {int(port)}:22 {_DIND_IMAGE_FOR_HOST_CPU} sh -c {shlex.quote(inner)}"
         )
 
     @staticmethod
@@ -368,15 +374,20 @@ def parse_df_available_bytes(stdout: str) -> int:
     return int(columns[3])
 
 
-# Docker's two ways of saying the container is not on this host any more. Kept separate from
-# services.docker_service._is_missing_docker_container_error, which reads an exception and matches
-# case-sensitively; this one reads `docker inspect` stderr, which says "No such object".
-_MISSING_CONTAINER_MARKERS = ("no such object", "no such container")
+# Docker's two ways of saying a container is not on this host any more, in either letter case:
+# Docker 29's CLI prints "error: no such object: <name>" where older ones print "Error: No such object: <name>".
 
 
-def _reports_missing_container(message: str) -> bool:
-    lowered = message.lower()
-    return any(marker in lowered for marker in _MISSING_CONTAINER_MARKERS)
+def reports_missing_container(message: str, name: str) -> bool:
+    """True when Docker's message says exactly this container is not on the host.
+
+    The name must end where a Docker name ends, so "pod1" never matches a line about "pod10",
+    and a line about another container never turns this one's error into "absent".
+    """
+    if not name:
+        return False
+    pattern = rf"no such (?:object|container): {re.escape(name)}(?![\w.-])"
+    return re.search(pattern, message, re.IGNORECASE) is not None
 
 
 async def collect_container_death_diagnostics(
@@ -421,7 +432,7 @@ async def collect_container_death_diagnostics(
                 capture_errors.append(f"inspect: non-object state JSON: {parsed_state!r}")
         else:
             stderr = (getattr(inspect_result, "stderr", "") or "").strip()
-            diagnostics.container_missing = _reports_missing_container(stderr)
+            diagnostics.container_missing = reports_missing_container(stderr, container_name)
             capture_errors.append(f"inspect: {stderr or 'empty stdout'}")
     except asyncio.CancelledError:
         raise

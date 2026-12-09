@@ -58,9 +58,11 @@ from services.prerun_host_probe import (
     DOCKER_MOUNTED_VOLUME_NAMES_CMD,
     DOCKER_PS_ALL_NAMES_IDS_CMD,
     DOCKER_VOLUME_LS_NAME_DRIVER_CMD,
+    IMAGE_CONFIG_MISSING,
     PrerunHostProbe,
     PrerunHostProbeParseError,
     ProbedVolume,
+    image_label_command,
     parse_prerun_host_probe,
     port_check_containers_command,
     prerun_host_probe_command,
@@ -270,6 +272,37 @@ def test_probe_through_sh_multiline_label_cannot_forge_another_section(tmp_path)
 # ------------------------------------------------------------------
 # probe_prerun_host is never fatal
 # ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_slow_host_listing_is_ended_on_the_host_and_the_probe_falls_back(svc_fixture):
+    """1-2 Dec 2026 node 66a1903d: the probe ran unbounded on the host, a slow listing kept sshd's only session
+    after the channel close, and the create failed at prerun_host_probe ("channel close not confirmed")."""
+    opened: list[str] = []
+
+    async def create_process(command, *args, **kwargs):
+        opened.append(command)
+        # what the host answers once `timeout` ends the slow listing: exit 124, the sections read so far
+        ended = Mock(exit_status=124, stdout="PS\tpod-a\n", stderr="")
+        return Mock(wait=AsyncMock(return_value=ended), wait_closed=AsyncMock(), close=Mock())
+
+    probe = await svc_fixture.probe_prerun_host(
+        Mock(create_process=create_process),
+        docker_image="img:1",
+        with_power=True,
+        miner_hotkey="hk",
+        log_extra={},
+        with_label=False,
+    )
+
+    assert probe is None
+    timeout_s = ds_module._PRERUN_HOST_PROBE_TIMEOUT_SECONDS
+    assert opened == [
+        ds_module._host_bounded_command(
+            prerun_host_probe_command(docker_image="img:1", image_label=None, with_power=True, miner_hotkey="hk"),
+            timeout_s,
+        )
+    ]
 
 
 # ------------------------------------------------------------------
@@ -753,7 +786,7 @@ async def test_the_filler_removed_at_ssh_connect_goes_first_and_only_once(
     svc.probe_prerun_host = AsyncMock(side_effect=recorded("host probed", svc.probe_prerun_host, probes_seconds))
     svc._restore_gpu_power_for_uncapped_pod = recorded("power restore", AsyncMock())
     svc.reclaim_dphn_cache_for_rental = recorded("cache reclaim", AsyncMock(return_value=False))
-    svc._run_rental_docker_create_with_port_retry = recorded("docker run", AsyncMock())
+    svc._run_rental_docker_create_with_port_retry = recorded("docker run", AsyncMock(return_value="cid"))
 
     result = await _run_create_container(svc, _deploy_payload(active_volume_names=["volume_x"]))
 
@@ -851,7 +884,12 @@ async def test_only_a_customer_create_removes_fillers_at_ssh_connect(
     # the fail-closed pid_max read every rental makes, the host RAM read and the host memory guard come first; only
     # then does the removal run (at SSH connect for a customer create, at the cleanup step for a bootstrap restore)
     assert "pod_ssh_host_key" in _cmds(ssh_client)[-1]
-    assert _cmds(ssh_client)[:-1] == [
+    model_cache_markers = ("Config.User", 'printf "%s\\n" "${HOME-}"', "_plain=")
+    assert [
+        cmd
+        for cmd in _cmds(ssh_client)[:-1]
+        if not any(marker in cmd for marker in model_cache_markers)
+    ] == [
         "cat /proc/sys/kernel/pid_max",
         "cat /proc/meminfo",
         host_memory_guard_script(),
@@ -1470,3 +1508,13 @@ async def test_a_delete_during_a_pulls_fallback_probe_stops_the_create_before_th
 
     assert deleted
     svc.clean_existing_containers.assert_not_awaited()
+
+
+def test_the_label_read_names_a_missing_image_config_instead_of_failing_the_template():
+    # a null Config (a half-finished pull) made `index .Config.Labels` a template error; it must not read as "no label"
+    command = image_label_command("img:1", "lium.volume_encryption.enable")
+    assert (
+        "{{with .Config}}{{index .Labels \"lium.volume_encryption.enable\"}}"
+        f"{{{{else}}}}{IMAGE_CONFIG_MISSING}{{{{end}}}}"
+    ) in command
+    assert ".Config.Labels" not in command

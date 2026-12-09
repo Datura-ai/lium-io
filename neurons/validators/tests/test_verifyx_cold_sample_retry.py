@@ -460,6 +460,83 @@ async def test_a_cleanup_that_lands_before_the_run_recorded_its_pid_still_stops_
             os.kill(int((tmp_path / "started").read_text()), 0)
 
 
+def _stub(bin_dir, name: str, body: str) -> None:
+    stub = bin_dir / name
+    stub.write_text(f"#!/bin/sh\n{body}\n")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+
+
+@pytest.mark.asyncio
+async def test_a_pid_recorded_after_the_cleanup_read_none_still_stops_the_run(tmp_path, monkeypatch):
+    # Follow-up of lio#2546: the cleanup reads no pid, the run then records one, and a cleanup that removed the dir
+    # after its read left that run going untracked until its remote deadline
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    wait = "i=0; while [ ! -e {f} ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done"
+    # the install holds until the cleanup has read the pid file; that read then holds until the run recorded its pid
+    _stub(bin_dir, "base64", f"[ \"$1\" = -d ] && {{ {wait.format(f=tmp_path / 'read')}; }}\nexec {shutil.which('base64')} \"$@\"")
+    _stub(
+        bin_dir,
+        "cat",
+        f"case \"$1\" in */pid) {shutil.which('cat')} \"$@\"; rc=$?; touch {tmp_path}/read; "
+        f"{wait.format(f=tmp_path / 'recorded')}; exit $rc;; esac\nexec {shutil.which('cat')} \"$@\"",
+    )
+    _stub(
+        bin_dir,
+        "mv",
+        f"[ \"$1\" = pid.new ] && {{ {shutil.which('mv')} \"$@\" || exit 1; touch {tmp_path}/recorded; exit 0; }}\n"
+        f"exec {shutil.which('mv')} \"$@\"",
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    executor = _fake_python(tmp_path, f"echo $$ > {tmp_path}/started; exec sleep 60", monkeypatch)
+    service = VerifyXValidationService()
+    shell = _LocalShell(tmp_path)
+    command = service._verifyx_command(executor, SimpleNamespace(seed=1, cipher_text="c"), "lib", ".vx-run")
+    run = asyncio.create_task(service._run_ssh_command(shell, command))
+    while not (tmp_path / ".vx-run").exists():
+        await asyncio.sleep(0.02)
+
+    assert await service.kill_remote_verifyx(shell, ".vx-run", {}) is True
+
+    capture = await asyncio.wait_for(run, 10)
+    assert (tmp_path / "recorded").exists()
+    assert capture.exit_status == 137
+    assert not (tmp_path / ".vx-run").exists()
+    if (tmp_path / "started").exists():
+        with pytest.raises(ProcessLookupError):
+            os.kill(int((tmp_path / "started").read_text()), 0)
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_before_the_run_made_its_dir_keeps_the_run_from_starting(tmp_path, monkeypatch):
+    # Follow-up of lio#2546: a cleanup that lands before the wrapper's mkdir used to remove nothing and report the run
+    # gone, and the run then started with only its remote deadline as a backstop
+    executor = _fake_python(tmp_path, f"touch {tmp_path}/started", monkeypatch)
+    service = VerifyXValidationService()
+    shell = _LocalShell(tmp_path)
+    command = service._verifyx_command(executor, SimpleNamespace(seed=1, cipher_text="c"), "lib", ".vx-run")
+
+    assert await service.kill_remote_verifyx(shell, ".vx-run", {}) is True
+    capture = await service._run_ssh_command(shell, command)
+
+    assert capture.exit_status == 1
+    assert not (tmp_path / "started").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_gone_mark_no_run_took_is_cleared_after_30_minutes(tmp_path):
+    for name, age in ((".verifyx-old", 3600), (".verifyx-new", 60)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "gone").touch()
+        then = time.time() - age
+        os.utime(tmp_path / name / "gone", (then, then))
+
+    assert await VerifyXValidationService().kill_remote_verifyx(_LocalShell(tmp_path), ".verifyx-cut", {}) is True
+
+    assert not (tmp_path / ".verifyx-old").exists()
+    assert (tmp_path / ".verifyx-new" / "gone").exists()
+
+
 @pytest.mark.asyncio
 async def test_a_run_that_cannot_record_its_pid_stops_even_if_its_group_appears_between_the_two_signals(
     tmp_path, monkeypatch
@@ -540,7 +617,7 @@ class _FlakyCleanupShell(_LocalShell):
     stalled = True
 
     async def run(self, command, timeout=None):
-        if self.stalled and command.startswith("p=$(cat"):
+        if self.stalled and command.startswith("find . -maxdepth 2"):
             await asyncio.Event().wait()
         return await super().run(command, timeout)
 
@@ -688,8 +765,12 @@ def test_the_cold_retry_runs_after_every_other_check_right_before_scoring(fast_p
     names = [type(c).__name__ for c in checks]
     assert names.index("VerifyXCheck") < names.index("VerifyXColdRetryCheck") == names.index("ScoreCheck") - 1
     # review 5771536147: the retry check judges the disk of the sample it keeps, so nothing but scoring follows it
-    # (the idle egress guard, DAH-6442, runs after scoring and judges nothing)
-    assert names[names.index("VerifyXColdRetryCheck") + 1 :] == ["ScoreCheck", "RentalEgressGuardCheck", "FinalizeCheck"]
+    # (the idle egress guard, DAH-6442, runs after scoring and judges nothing; DAH-6855: its read or write is in
+    # the run, its fallback write is a completion check)
+    after = checks[names.index("VerifyXColdRetryCheck") + 1 :]
+    in_run = [type(c).__name__ for c in after if not getattr(c, "on_completion", False)]
+    assert in_run == ["ScoreCheck", "RentalEgressGuardCheck", "SysboxUpgradeCheck", "FinalizeCheck"]
+    assert [type(c).__name__ for c in after if getattr(c, "on_completion", False)] == ["RentalEgressGuardCheck"]
     assert not any(isinstance(c, ParallelStage) for c in checks[names.index("VerifyXColdRetryCheck") :])
 
 

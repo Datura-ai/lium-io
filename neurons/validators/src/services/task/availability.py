@@ -79,6 +79,10 @@ class AvailabilityErrorCode(StrEnum):
     NODE_ACCOUNT_UNVERIFIED = "NODE_ACCOUNT_UNVERIFIED"
     # DAH-7041: the host answered a kernel.pid_max the create refuses every rental on (HostPidMaxCheck).
     HOST_PID_MAX_UNUSABLE = "HOST_PID_MAX_UNUSABLE"
+    # DAH-6855: an executor that applies the rental egress rules itself runs a rental network without them.
+    RENTAL_EGRESS_RULES_MISSING = "RENTAL_EGRESS_RULES_MISSING"
+    # the host's lium-rentals network is one the create refuses every rental on (RentalNetworkCheck).
+    RENTAL_NETWORK_UNUSABLE = "RENTAL_NETWORK_UNUSABLE"
 
 
 # Faults the node itself proved: never a sign of our own outage, and never silenced with one.
@@ -95,6 +99,9 @@ NODE_GPU_FAULT_CODES = frozenset(
         AvailabilityErrorCode.NODE_ACCOUNT_MISMATCH,
         # the host's own answer to the read, never a read that got none
         AvailabilityErrorCode.HOST_PID_MAX_UNUSABLE,
+        # read back off the host's own iptables after the executor had to apply them (RentalEgressGuardCheck)
+        AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING,
+        AvailabilityErrorCode.RENTAL_NETWORK_UNUSABLE,
         # only raised for REASONS_THAT_HIDE_AT_ONCE, all read off the node's own report or probe
         AvailabilityErrorCode.VERIFICATION_FAILED,
     }
@@ -403,8 +410,15 @@ class RunningOutageTally:
     our own outage. A result from another job_batch_id is ignored. The cycle starts a fresh one.
     """
 
-    def __init__(self, job_batch_id: str, rented_executor_ids: frozenset[str] = frozenset()):
+    def __init__(
+        self, job_batch_id: str, rented_executor_ids: frozenset[str] = frozenset(), rollout_digest: str | None = None
+    ):
         self.job_batch_id = job_batch_id
+        # DAH-6951: the executor image digest the rollout tracker knew at cycle start; a registry digest other than
+        # it means a push landed in this cycle and its end opens a rollout window. None: no digest to compare with,
+        # or the tracker would open no window on a push this cycle (one opened too recently, or grace off)
+        self.rollout_digest = rollout_digest
+        self.rollout_began = False
         # the backend's rented list at cycle start: a failure is built before the result knows its rentals
         self.rented_executor_ids = rented_executor_ids
         self.checked_count = 0
@@ -454,8 +468,17 @@ class RunningOutageTally:
 
 # DAH-5395: the failure reasons that hide the node at once. Any other failed run keeps the backend's usual rule.
 # RENTAL_PROBE_NOT_YET_PROVEN (DAH-7044): a node is first listed by a rental probe that passed.
+# EXECUTOR_IMAGE_UNOFFICIAL: only a free node fails it (a rented one passes), and it must take no new rental until the
+# image can be confirmed; the backend's own rule takes a free node off only for an outdated image.
 REASONS_THAT_HIDE_AT_ONCE = frozenset(
-    {"GPU_DETAILS_MISMATCH", "GPU_UUID_CHANGED", "LOGIN_USER_NOT_ROOT", "NVLINK_FAULT", "RENTAL_PROBE_NOT_YET_PROVEN"}
+    {
+        "EXECUTOR_IMAGE_UNOFFICIAL",
+        "GPU_DETAILS_MISMATCH",
+        "GPU_UUID_CHANGED",
+        "LOGIN_USER_NOT_ROOT",
+        "NVLINK_FAULT",
+        "RENTAL_PROBE_NOT_YET_PROVEN",
+    }
 )
 
 
@@ -464,8 +487,15 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
 # mismatch not confirmed)
 # (DAH-7044: an unreadable rental-probe record, or a probe the validator cannot run for a reason on its own side,
 # neither lists an unproven node nor hides a proven one)
+# (GPU_FOREIGN_PROCESS: the GPU usage check is fatal and runs before the later checks re-read the stored holds)
 REASONS_THAT_KEEP_STORED = frozenset(
-    {"GPU_LOST_POD_UNREAD", "NVML_DIGEST_UNREAD", "RENTAL_PROBE_PROOF_UNREADABLE", "RENTAL_PROBE_NOT_RUN_ON_VALIDATOR"}
+    {
+        "GPU_FOREIGN_PROCESS",
+        "GPU_LOST_POD_UNREAD",
+        "NVML_DIGEST_UNREAD",
+        "RENTAL_PROBE_PROOF_UNREADABLE",
+        "RENTAL_PROBE_NOT_RUN_ON_VALIDATOR",
+    }
 )
 
 

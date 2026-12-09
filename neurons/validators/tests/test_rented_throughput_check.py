@@ -375,8 +375,20 @@ async def test_stale_strikes_expire_per_side(before, after, counts, reason):
             clock.now += 31 * 60
         clock.now += 5 * 3600
         assert (await check.run(ctx)).event.reason_code == reason
-        assert (stored(ctx)["net_failures"], stored(ctx)["disk_failures"]) == counts
+        assert (stored(ctx)["net_failures"], stored(ctx)["disk_strikes"]) == counts
         assert stored(ctx)["failures_in_a_row"] == max(counts)
+
+
+# a disk streak saved before the field was renamed still counts; the old name is never written again, so code that
+# reads only it (a revert to before the loop/dm root was measured) starts its disk streak over
+async def test_the_disk_streak_reads_the_old_field_and_saves_only_the_new_one():
+    with flags() as clock:
+        ctx, _ = make_ctx(SLOW_DISK)
+        # one disk strike, its retry due (RETRY_SECONDS) and still in a row (STREAK_GAP_SECONDS)
+        old = {"at": clock.now - 31 * 60, "failures_in_a_row": 1, "net_failures": 0, "disk_failures": 1, "reading": {}}
+        ctx.services.redis.store[f"rented_throughput:{ctx.executor.uuid}"] = json.dumps(old)
+        assert (await RentedThroughputCheck().run(ctx)).event.reason_code == Msg.SLOW.reason
+        assert stored(ctx)["disk_strikes"] == 2 and "disk_failures" not in stored(ctx)
 
 
 # the host NICs busy either way (inconclusive), or their counters unreadable (no verdict): no strike, the streak stays
@@ -488,9 +500,9 @@ async def never_strikes(answer: str, readings: int = 5) -> None:
         snaps(during_ios=200)
         + disk(secs=30.0)
         + FAST,  # 20 tiny requests/s charged to the pod cgroup
-        snaps(during_rx=7_000_000) + disk() + SLOW,  # ~5.6 Mbps charged to the pod netns
+        snaps(during_rx=40_000_000) + disk() + SLOW,  # ~32 Mbps charged to the pod netns
         snaps(during_ios=200, prov=":") + disk(secs=30.0) + FAST,  # provenance fields empty
-        snaps(during_rx=7_000_000, prov=":") + disk() + SLOW,
+        snaps(during_rx=40_000_000, prov=":") + disk() + SLOW,
     ],
     ids=["cgroup_io", "netns_io", "cgroup_provenance_unreadable", "netns_provenance_unreadable"],
 )
@@ -683,7 +695,7 @@ async def test_unsure_measurement_wins_over_a_foreign_process(answer, side):
     "answer, side",
     [
         (snaps(during_ios=200, prov="1:1") + disk(secs=30.0) + FAST, "disk"),
-        (snaps(during_rx=7_000_000, prov="1:1") + disk() + SLOW, "net"),
+        (snaps(during_rx=40_000_000, prov="1:1") + disk() + SLOW, "net"),
     ],
     ids=["disk", "network"],
 )
@@ -692,6 +704,35 @@ async def test_a_foreign_process_in_another_pod_does_not_void_renter_load(answer
     with flags():
         _, net, disk_side = await RentedThroughputCheck()._measure_and_judge(make_ctx(answer)[0])
     assert {"net": net, "disk": disk_side}[side] == "none"
+
+
+# Renter traffic excuses a slow probe only when the two together reach the floor: then the link carried the floor and
+# the shortfall is the shared link. A collapsed link with a trickle of renter traffic is judged, whatever the trickle's
+# provenance; a renter moving hundreds of Mbps beside a near-zero probe stays no verdict.
+@pytest.mark.parametrize(
+    "answer, verdict",
+    [
+        (snaps(during_rx=7_000_000, prov="1:1") + disk() + SLOW, "fail"),  # trickle plus probe stays under the floor
+        (snaps(during_rx=7_000_000) + disk() + SLOW, "fail"),  # same trickle, provenance unreadable
+        (snaps(during_rx=430_000_000, prov="1:1") + disk() + SLOW, "none"),  # a busy renter beside the probe
+        (GOOD, "pass"),
+        # every download slow: the best one plus the renter's traffic is what the link carried
+        (
+            snaps(during_rx=7_000_000, prov="1:1")
+            + disk()
+            + RENTALS
+            + line("pypi", 1_800_000, 30.0, 143)
+            + line("hf", 16 * 1024 * 1024, 14.9, 0)
+            + UP,
+            "none",
+        ),
+    ],
+    ids=["trickle_own", "trickle_unattributed", "busy_renter", "healthy", "mixed_downloads"],
+)
+async def test_renter_traffic_excuses_a_slow_probe_only_when_it_explains_the_shortfall(answer, verdict):
+    with flags():
+        _, net, _ = await RentedThroughputCheck()._measure_and_judge(make_ctx(answer)[0])
+    assert net == verdict
 
 
 # A transitional pod's readable counters never stand in for a running pod whose container could not be read.
@@ -822,9 +863,12 @@ def test_pod_counters_come_from_the_pods_netns_and_cgroup(tmp_path):
         module._SNAPSHOT.replace("[ /proc/1/root/ -ef / ] && return; ", "")
         .replace("[ /proc/$p/ns/net -ef /proc/1/ns/net ] || ", "")
         .replace("/proc/$p/net/dev", f"{tmp_path}/net/dev")
+        # the pods' netns is a fixture path too: PIDs 4242/4343 are real on the runner and may sit in a container's netns
+        .replace("[ -e /proc/$p/ns/net ]", f"[ -e {tmp_path}/ns/net ]")
         .replace("/proc/1/root/sys/fs/cgroup", f"{tmp_path}/cg")
         .split("snap() {")[0]
     )
+    assert f"[ -e {tmp_path}/ns/net ]" in script  # the stub took: a renamed check would silently read the runner's /proc again
     out = subprocess.run(
         ["sh", "-c", f"pp='4242/abc 4343/gone'; {script} pods"],
         capture_output=True,
@@ -834,6 +878,29 @@ def test_pod_counters_come_from_the_pods_netns_and_cgroup(tmp_path):
     # the second pod's cgroup is gone: its disk counters and provenance are empty (unreadable), never zero; no netns
     # here, so no network provenance either
     assert out.splitlines()[-1] == "1/4242:1000:60:300:7:1:,2/4343:1000:60::::,", out
+
+
+# F-1998: a docker root on a loop image resolves to the loop device alone (sysfs links no backing disk); the busy
+# snapshot read only sd/nvme/vd/xvd/md names, so it had no counters there and the disk was never measured
+@pytest.mark.parametrize("dv", ["loop4", "dm-0 nvme0n1"])
+def test_busy_snapshot_reads_the_resolved_docker_root_devices(tmp_path, dv):
+    first, second = tmp_path / "ds", tmp_path / "ds2"
+    line = " 7 4 loop4 10 0 {} 0 10 0 {} 0 0 {} 0\n 252 0 dm-0 1 0 {} 0 1 0 {} 0 0 {} 0\n 259 0 nvme0n1 1 0 7 0 1 0 7 0 0 5 0\n"
+    first.write_text(line.format(500, 500, 100, 500, 500, 100))
+    second.write_text(line.format(500, 500 + 2_000_000, 900, 500, 500 + 2_000_000, 900))
+    script = (
+        module._COUNTER_SNAPSHOTS.replace("/proc/diskstats", str(first))
+        .replace("[ /proc/1/root/ -ef / ] ||", "")
+        .replace(f"sleep {module.BUSY_WINDOW_SECONDS}; ", f"cp {second} {first}; ")
+    )
+    out = subprocess.run(["sh", "-c", f'dv="{dv}"; {script}'], capture_output=True, text=True, timeout=30).stdout
+    # exactly the resolved devices are printed, never every diskstats row (parse_busy's own filter would hide that)
+    names = [sorted(e.split(":")[0] for e in ln.split("io=")[1].split()[0].split(",") if e) for ln in out.splitlines() if "io=" in ln]
+    assert names == [sorted(dv.split())] * 2, out
+    devices = "".join(f"lium_tp_device name={d}\n" for d in dv.split())
+    # 2,000,000 sectors in the snapshots' own window: an idle nvme0n1 next to it never stands in for the busy device
+    busy = parse_busy(devices + out)[1]
+    assert busy is not None and busy > 0, out
 
 
 # own(): a process is the container's when it descends from the init; a host process attached to the cgroup is not,

@@ -239,7 +239,7 @@ def _patch_happy(svc, monkeypatch, ssh_client):
         svc, "wait_for_port_check_containers",
         AsyncMock(return_value=(True, "ok")),
     )
-    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock())
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(return_value="cid"))
     monkeypatch.setattr(svc, "check_container_running", AsyncMock(return_value=True))
     monkeypatch.setattr(
         svc,

@@ -135,7 +135,7 @@ async def test_an_unknown_driver_fails_without_a_reset_and_without_a_read(contex
     assert result.passed is False
     assert result.event.reason_code == Msg.DRIVER_UNKNOWN.reason
     assert "clear_verified_job_info" not in result.updates  # DAH-2742: unknown driver is not tampering
-    services.backend.report_unknown_driver.assert_awaited_once_with(driver)
+    services.backend.report_unknown_driver.assert_awaited_once_with(driver, "x86_64")
     ssh.run.assert_not_awaited()
 
 
@@ -203,11 +203,85 @@ async def test_nvml_digest_check_uses_the_host_arch_list(
 
 
 @pytest.mark.asyncio
-async def test_unknown_aarch64_driver_is_not_reported_to_the_x86_resolver(context_factory):
+async def test_gb10_aarch64_driver_610_57_04_passes(context_factory):
+    # NVIDIA-Linux-aarch64-610.57.04.run, as read on a GB10 (DGX Spark) host
+    digest = "450a46b8cfd9356560373225f8c317b7:d066e6ccd4c4e4a7716f89bdd105ad040e7ad65f1092bd3f57407b07ca632f58"
+    ctx = _ctx(context_factory, "610.57.04", _read(digest), scrape=digest, arch="aarch64")
+
+    result = await NvmlDigestCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.DIGEST_OK.reason
+
+
+@pytest.mark.asyncio
+async def test_unknown_aarch64_driver_is_reported_with_its_arch(context_factory):
+    # DAH-7574: the backend resolves arm64 drivers from NVIDIA's aarch64 installers too
     services = build_services()
     ctx = _ctx(context_factory, "999.99", _read(GOOD), scrape="abc", arch="aarch64", services=services)
 
     result = await NvmlDigestCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.DRIVER_UNKNOWN.reason
+    services.backend.report_unknown_driver.assert_awaited_once_with("999.99", "aarch64")
+
+
+# The GB10 node of 2 Dec 2026: NVIDIA's NVIDIA-Linux-aarch64-610.57.04.run carries exactly this library.
+AARCH64_610_57_04 = "450a46b8cfd9356560373225f8c317b7:d066e6ccd4c4e4a7716f89bdd105ad040e7ad65f1092bd3f57407b07ca632f58"
+
+
+@pytest.mark.asyncio
+async def test_an_aarch64_driver_served_under_its_arch_key_passes(context_factory):
+    # 999.99 is in no packaged table, so only the served aarch64 key can pass it
+    served = {KNOWN: GOOD, "aarch64:999.99": AARCH64_610_57_04}
+    ctx = _ctx(
+        context_factory, "999.99", _read(AARCH64_610_57_04), scrape=AARCH64_610_57_04, digest_map=served,
+        arch="aarch64",
+    )
+
+    result = await NvmlDigestCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.DIGEST_OK.reason
+
+
+@pytest.mark.asyncio
+async def test_an_aarch64_key_never_answers_for_an_x86_64_host(context_factory):
+    services = build_services()
+    ctx = _ctx(
+        context_factory, "610.57.04", _read(AARCH64_610_57_04), scrape=AARCH64_610_57_04,
+        digest_map={"aarch64:610.57.04": AARCH64_610_57_04}, arch="x86_64", services=services,
+    )
+
+    result = await NvmlDigestCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.DRIVER_UNKNOWN.reason
+    services.backend.report_unknown_driver.assert_awaited_once_with("610.57.04", "x86_64")
+
+
+@pytest.mark.asyncio
+async def test_a_known_aarch64_spoof_is_not_reported_and_resets(context_factory):
+    services = build_services()
+    ctx = _ctx(
+        context_factory, "611.1", _read(GOOD), scrape="abc", digest_map={}, arch="aarch64", services=services,
+        invalid=["aarch64:611.1"],
+    )
+
+    result = await NvmlDigestCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.DRIVER_UNKNOWN.reason
+    services.backend.report_unknown_driver.assert_not_awaited()
+    assert result.updates["clear_verified_job_info"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_reports_no_unknown_driver_to_the_backend(context_factory):
+    services = build_services()
+    ctx = _ctx(
+        context_factory, "999.99", _read(AARCH64_610_57_04), scrape=AARCH64_610_57_04, digest_map={},
+        arch="aarch64", services=services,
+    )
+
+    result = await NvmlDigestCheck(dry_run=True).run(ctx)
 
     assert result.event.reason_code == Msg.DRIVER_UNKNOWN.reason
     services.backend.report_unknown_driver.assert_not_awaited()

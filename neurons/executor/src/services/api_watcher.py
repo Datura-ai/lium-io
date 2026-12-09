@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
 
+from services.dial import trusted_socket
+
 EXECUTOR_SERVICE_LABEL = "com.docker.compose.service=executor"
 PROJECT_LABEL = "com.docker.compose.project"
 
@@ -54,7 +56,7 @@ def probe_http(url: str, timeout: float = PROBE_TIMEOUT_S) -> str:
     can answer for the executor."""
     parts = urllib.parse.urlsplit(url)
     try:
-        sock = socket.create_connection((parts.hostname, parts.port), timeout=timeout)
+        sock = trusted_socket((parts.hostname, parts.port), timeout)
     except OSError:
         return UNREACHABLE
     with sock:

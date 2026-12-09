@@ -93,6 +93,7 @@ class FakeApiClient:
         self.login_calls = []
         self.inspected_images = []
         self.missing_images = set()
+        self.configless_images = set()
         self.inspect_image_error = None
         self.repo_digests = []
         self.remote_digest = "sha256:remote"
@@ -152,7 +153,8 @@ class FakeApiClient:
             raise self.inspect_image_error
         if image in self.missing_images:
             raise ImageNotFound("missing image")
-        return {"Id": "image-id", "RepoDigests": self.repo_digests, "RepoTags": self.repo_tags}
+        config = None if image in self.configless_images else {"Labels": None}
+        return {"Id": "image-id", "RepoDigests": self.repo_digests, "RepoTags": self.repo_tags, "Config": config}
 
     def inspect_distribution(self, image, auth_config=None):
         self.distribution_calls.append({"image": image, "auth_config": auth_config})
@@ -532,6 +534,17 @@ async def test_local_image_repo_digests_reads_one_inspect_and_none_for_a_missing
 
 
 @pytest.mark.asyncio
+async def test_an_image_record_with_no_config_is_not_present_so_the_create_pulls_it():
+    # DAH-7272: a half-finished pull leaves a record whose Config is null; using it failed the label read
+    api_client = FakeApiClient()
+    api_client.repo_digests = ["daturaai/pytorch@sha256:abc"]
+    api_client.configless_images.add("daturaai/pytorch:prod")
+    client = RentalDockerSdkClient(api_client)
+
+    assert await client.local_image_repo_digests(image="daturaai/pytorch:prod") is None
+
+
+@pytest.mark.asyncio
 async def test_local_image_is_current_when_a_repo_digest_matches_the_registry():
     api_client = FakeApiClient()
     api_client.repo_digests = ["ghcr.io/org/app@sha256:old", "ghcr.io/org/app@sha256:remote"]
@@ -777,13 +790,13 @@ async def test_run_container_refuses_a_same_named_network_that_does_not_isolate(
 async def test_run_container_creates_the_container_with_the_spec_labels_and_the_cpu_label():
     api_client = FakeApiClient()
 
-    await RentalDockerSdkClient(api_client).run_container(
-        ContainerRunSpec(image="img", name="pod_t", labels={"io.lium.pod_id": "t"}, cpu_count=4)
-    )
+    spec = ContainerRunSpec(image="img", name="pod_t", labels={"io.lium.pod_id": "t"}, cpu_count=4)
+    await RentalDockerSdkClient(api_client).run_container(spec)
 
     assert api_client.created_container["labels"] == {
         "io.lium.pod_id": "t",
         "io.lium.cpu_count": "4",
+        rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
     }
 
 
@@ -2038,9 +2051,34 @@ def test_a_retried_create_never_adopts_a_same_name_container_on_another_bridge()
         RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
     assert api.started == []
 
-    api.container_states = [{"Id": "ours", "Config": {"Image": "img"}, "HostConfig": {"NetworkMode": "guarded-id"}}]
+    ours = {"Image": "img", "Labels": {rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token}}
+    api.container_states = [{"Id": "ours", "Config": ours, "HostConfig": {"NetworkMode": "guarded-id"}}]
     assert RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True) == "ours"
     assert api.started == ["ours"]
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [None, {}, {rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: "another-create"}],
+    ids=["no-labels", "label-missing", "label-different"],
+)
+def test_a_retried_create_adopts_only_the_container_this_create_labelled(labels):
+    api, spec = _guarded_pod_api()
+    occupant = {"Image": "img", "Labels": labels}
+    api.container_states = [{"Id": "occupant", "Config": occupant, "HostConfig": {"NetworkMode": "guarded-id"}}]
+
+    # its own type: the create's caller keeps a container another create made, never removes it as its own leftover
+    with pytest.raises(rental_docker_sdk.ContainerNameHeldByOtherCreate, match="did not make it"):
+        RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
+    assert api.started == []
+
+
+def test_a_create_stamps_its_own_label():
+    api, spec = _guarded_pod_api()
+
+    RentalDockerSdkClient(api)._run_container_sync(spec)
+
+    assert api.created_container["labels"][rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL] == spec.create_token
 
 
 @pytest.mark.asyncio

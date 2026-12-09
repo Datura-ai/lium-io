@@ -390,7 +390,7 @@ async def test_delete_wipes_again_before_the_kill_when_the_tenant_ignores_sigter
     still_running = _make_ssh_command_result(exit_status=124)
     order = _wire_delete(docker_service, monkeypatch, _host_answers(wait=still_running))
     dial = AsyncMock(return_value={})
-    monkeypatch.setattr(docker_service_module, "public_host_sock", dial)
+    monkeypatch.setattr("services.node_host.public_host_sock", dial)
     payload = _delete_payload()
 
     result = await _delete(docker_service, payload)
@@ -492,9 +492,12 @@ async def test_delete_proceeds_as_before_when_the_wipe_fails(
     result = await asyncio.wait_for(_delete(docker_service, payload), timeout=5)
 
     assert isinstance(result, ContainerDeleted)
-    assert order[0] == ("ssh", _bounded(WIPE_CMD, 0.05))
-    # at most a wipe, the wait and the second wipe stand before the removal
-    assert ("remove", payload.container_name) in order[:4]
+    # a failed first wipe falls back to the SDK stop with its grace, not the own-connection wait
+    assert order[:3] == [
+        ("ssh", _bounded(WIPE_CMD, 0.05)),
+        ("stop", payload.container_name),
+        ("remove", payload.container_name),
+    ]
 
 
 @pytest.mark.asyncio
@@ -574,7 +577,8 @@ async def test_delete_skips_the_wipe_while_a_backup_dispatch_holds_the_volume(do
 
     assert isinstance(result, ContainerDeleted)
     assert not any(step == ("ssh", _bounded(WIPE_CMD, _VOLUME_WIPE_TIMEOUT_SEC)) for step in order)
-    assert ("remove", payload.container_name) in order
+    # a skipped wipe keeps the SDK stop with its grace, as a failed one does
+    assert order[:2] == [("stop", payload.container_name), ("remove", payload.container_name)]
 
 
 @pytest.mark.parametrize(

@@ -12,6 +12,7 @@ from payload_models.payloads import (
     ContainerCreateRequest,
     ContainerDeleteRequest,
     ContainerCreated,
+    ContainerDeleted,
     FailedContainerErrorCodes,
     FailedContainerErrorTypes,
     FailedContainerRequest,
@@ -307,6 +308,43 @@ async def test_a_delete_failure_cached_before_the_echo_is_replayed_with_its_send
 
     client.miner_service.handle_container.assert_not_awaited()
     assert [json.loads(m.model_dump_json())["command_id"] for m in client.message_queue] == ["delete:A"]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_success_names_the_send_it_answers(client):
+    """DAH-7723: the backend confirms a delete only on the answer to its send, so a repeated or late success of an
+    earlier send cannot confirm a later one."""
+    client.miner_service.handle_container.return_value = ContainerDeleted(
+        miner_hotkey="miner", executor_id="executor", pod_id="pod"
+    )
+    delete = ContainerDeleteRequest(
+        command_id="delete:3", miner_hotkey="miner", executor_id="executor", pod_id="pod", container_name="container"
+    )
+
+    await client.miner_driver(delete)
+
+    assert [json.loads(m.model_dump_json())["command_id"] for m in client.message_queue] == ["delete:3"]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_success_cached_before_the_echo_is_replayed_with_its_send(client):
+    """DAH-7723: a success cached by a validator before the echo has no id; a retry of the same send replays it with
+    that send's id."""
+    service = client.miner_service.redis_service
+    cached = ContainerDeleted(miner_hotkey="miner", executor_id="executor", pod_id="pod").model_dump_json(
+        exclude={"command_id"}
+    )
+    await service.redis.set(
+        BACKEND_COMMAND_PREFIX + "delete:B", json.dumps({"state": "finished", "responses": [cached]}), ex=900
+    )
+    retry = ContainerDeleteRequest(
+        command_id="delete:B", miner_hotkey="miner", executor_id="executor", pod_id="pod", container_name="container"
+    )
+
+    await client.miner_driver(retry)
+
+    client.miner_service.handle_container.assert_not_awaited()
+    assert [json.loads(m.model_dump_json())["command_id"] for m in client.message_queue] == ["delete:B"]
 
 
 @pytest.mark.asyncio

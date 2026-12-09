@@ -82,6 +82,19 @@ DOCKER_PS_COMMAND = (
     f"{DOCKER} inspect --format '{{{{.Id}}}} {{{{.HostConfig.AutoRemove}}}} {{{{.Config.Image}}}}' "
     f"$({DOCKER} ps -q --no-trunc)"
 )
+# The one error that leaves a scan whole: a /proc entry that went away mid-scan. Any other line (a missing stat,
+# "find: 'stat': No such file or directory", included) leaves it not whole
+VANISHED_PROC_ONLY = "! grep -qv \"'/proc/[0-9][0-9]*[^']*': No such file or directory$\" \"$d/e\""
+# reads "<pid> <fd>" lines and prints the pid of each that really opened the device: a descriptor opened O_PATH
+# (octal 010000000 in its fdinfo flags) only names the node, the driver never saw an open. An unreadable fdinfo counts
+# as a holder (fail closed)
+OPENED_NOT_O_PATH = (
+    'while read p f; do fl=$(sed -n "s/^flags:[[:space:]]*//p" /proc/$p/fdinfo/$f 2>/dev/null); '
+    'case "$fl" in ""|*[!0-7]*) echo "$p";; *) [ $((0$fl & 010000000)) != 0 ] || echo "$p";; esac; done'
+)
+# awk: the pid and fd of a "<path>" field naming /proc/<pid>/fd/<fd>, for a character device (%f, the raw mode in
+# hex: 2xxx) only
+_AWK_PID_FD = 'p = n; sub("/fd/.*", "", p); sub(".*/", "", p); f = n; sub(".*/", "", f); print p, f'
 # the host PIDs holding any NVIDIA device open, matched by device number (every major the nvidia drivers registered
 # in /proc/devices), not by path, since any node with those numbers opens the device; exits 3 when the scan is not
 # whole (an open file whose device could not be read). Its stat can block on a stalled filesystem (a descriptor on a
@@ -90,10 +103,10 @@ DOCKER_PS_COMMAND = (
 GPU_HOLDER_PIDS_SCRIPT = (
     "( m=$(awk '$2 ~ /^nvidia/ { printf \" %x \", $1 }' /proc/devices) && [ -n \"$m\" ] || exit 3; "
     "d=$(mktemp -d) || exit 3; trap 'rm -rf \"$d\"' EXIT; "
-    "LC_ALL=C find /proc/[0-9]*/fd -type l -exec stat -L -c '%t %n' {} + >\"$d/o\" 2>\"$d/e\"; r=$?; "
-    "awk -v m=\"$m\" 'index(m, \" \" $1 \" \") { sub(\"/fd/.*\", \"\", $2); sub(\".*/\", \"\", $2); print $2 }' "
-    "\"$d/o\" | sort -u; "
-    "[ \"$r\" = 0 ] || { [ -s \"$d/e\" ] && ! grep -qv 'No such file or directory' \"$d/e\"; } || exit 3 )"
+    "LC_ALL=C find /proc/[0-9]*/fd -type l -exec stat -L -c '%t %f %n' {} + >\"$d/o\" 2>\"$d/e\"; r=$?; "
+    "awk -v m=\"$m\" 'index(m, \" \" $1 \" \") && $2 ~ /^2...$/ { n = $3; "
+    f"{_AWK_PID_FD} }}' \"$d/o\" | {OPENED_NOT_O_PATH} | sort -u; "
+    f"[ \"$r\" = 0 ] || {{ [ -s \"$d/e\" ] && {VANISHED_PROC_ONLY}; }} || exit 3 )"
 )
 # the process names still holding a /dev/nvidia* node (host PID view): what blocked a refused `nvidia-smi -r`. Only
 # readlink on /proc, which never touches the file's filesystem, so it cannot block the unit before its restore; text
@@ -121,14 +134,14 @@ def device_holders_command(bus_ids: list[str]) -> str:
         "d=$(mktemp -d) || exit 3; trap 'rm -rf \"$d\"' EXIT; "
         's=" "; p=$$; while [ -n "$p" ] && [ "$p" -gt 1 ]; do '
         's="$s$p "; p=$(sed -n \'s/^PPid:[[:space:]]*//p\' /proc/$p/status 2>/dev/null); done; '
-        # the device number (hex major, minor) of what every open file of every process is
-        'LC_ALL=C find /proc/[0-9]*/fd -type l -exec stat -L -c "%t %T %n" {} + >"$d/o" 2>"$d/e"; r=$?; '
-        'w=0; if [ "$r" = 0 ] || { [ -s "$d/e" ] && ! grep -qv "No such file or directory" "$d/e"; }; then w=1; fi; '
+        # the device number (hex major, minor) and the raw mode (hex) of what every open file of every process is
+        'LC_ALL=C find /proc/[0-9]*/fd -type l -exec stat -L -c "%t %T %f %n" {} + >"$d/o" 2>"$d/e"; r=$?; '
+        f'w=0; if [ "$r" = 0 ] || {{ [ -s "$d/e" ] && {VANISHED_PROC_ONLY}; }}; then w=1; fi; '
         f"for b in {buses}; do "
         "m=$(sed -n 's/^Device Minor:[[:space:]]*//p' /proc/driver/nvidia/gpus/$b/information 2>/dev/null); "
         'case "$m" in ""|*[!0-9]*) continue;; esac; '
         "awk -v m=\"$(printf %x \"$m\")\" "
-        "'$1 == \"c3\" && $2 == m { sub(\"/fd/.*\", \"\", $3); sub(\".*/\", \"\", $3); print $3 }' \"$d/o\"; "
+        f"'$1 == \"c3\" && $2 == m && $3 ~ /^2...$/ {{ n = $4; {_AWK_PID_FD} }}' \"$d/o\" | {OPENED_NOT_O_PATH}; "
         'if [ "$w" = 1 ]; then echo "gpu $b"; fi; '
         "done | sort -u | while read k v; do "
         'if [ "$k" = gpu ]; then echo "gpu $v"; else case "$s" in *" $k "*) ;; '
@@ -143,11 +156,15 @@ def _proc_bus(bus_id: str) -> str:
 
 # the host services of the processes holding a GPU device, but the reset unit itself (exits 3 when the holder scan is
 # not whole, or a live holder's cgroup cannot be read). The enclosing service of a nested cgroup counts
-# (system.slice/gpu.slice/x.service, system.slice/x.service/worker). Run in the host's mount and cgroup namespaces,
-# so /proc/<pid>/cgroup reads as the host's
+# (system.slice/gpu.slice/x.service, system.slice/x.service/worker). A holder in user.slice is printed as
+# USER_SESSION_HOLDER + its host PID: nothing the reset stops, so it refuses. Run in the host's mount and cgroup
+# namespaces, so /proc/<pid>/cgroup reads as the host's
+USER_SESSION_HOLDER = "user-session:"
 GPU_HOLDER_UNITS_SCRIPT = (
     f"hp=$( {GPU_HOLDER_PIDS_SCRIPT}) || exit 3; hu=$(for p in $hp; do "
     "c=$(cat /proc/$p/cgroup 2>/dev/null) || { [ -e /proc/$p ] && exit 3; continue; }; "
+    # a holder in a user session (a compositor in a user service) is no host service the reset can stop
+    f'case "$c" in *:/user.slice/*) echo "{USER_SESSION_HOLDER}$p";; esac; '
     "printf '%s\\n' \"$c\" | sed -n 's#.*:/system\\.slice/\\([^/]*\\.slice/\\)*\\([^/]*\\.service\\)\\(/.*\\)\\{0,1\\}$#\\2#p'; "
     "done) || exit 3; [ -z \"$hu\" ] || printf '%s\\n' \"$hu\" | grep -vx 'lium-gpu-reset-fabric.service' | sort -u"
 )
@@ -219,6 +236,9 @@ STOP_GRACE_SECONDS = 10
 # stalled dockerd cannot hold the unit forever. Worst case of the unit's docker calls with one holder container:
 # stop 22 + wait 92 + inspect 12 + kill 12 + wait 32 + start 12 = 182s; each further holder container adds 34s
 _DOCKER_CALL_SECONDS = 10
+# the same for each systemctl stop/start of the host unit: past systemd's default 90 s job limit, so only a service with
+# no limit of its own is no longer waited on (its job goes on in systemd; a stop counts as failed: no reset, the starts run)
+_SYSTEMCTL_CALL_SECONDS = 100
 # "<running> <restarting>" of a holder container: only "true false" is up
 CONTAINER_STATE_COMMAND = f"{DOCKER} inspect -f '{{{{.State.Running}}}} {{{{.State.Restarting}}}}'"
 # a `docker stop` that got no exit event leaves the container dying: wait this long for it to exit before the start
@@ -575,8 +595,16 @@ async def plan_host_holders(
             GpuResetErrorCode.ExecutorUnreachable,
             "the scan of which host services hold the GPUs got no answer; nothing was stopped",
         )
+    found = (scan.stdout or "").split()
+    in_session = [u.removeprefix(USER_SESSION_HOLDER) for u in found if u.startswith(USER_SESSION_HOLDER)]
+    if in_session:
+        raise GpuResetRefused(
+            GpuResetErrorCode.GpuInUseOutsidePod,
+            "a process of a user session on the host holds the GPUs (host PIDs): "
+            f"{', '.join(in_session)}; nothing was stopped. The provider has to end it before a reset",
+        )
     listed = {f"{unit}.service" for unit in HOST_GPU_SERVICES}
-    discovered = [unit for unit in (scan.stdout or "").split() if unit.endswith(".service") and unit not in listed]
+    discovered = [unit for unit in found if unit.endswith(".service") and unit not in listed]
     host_services = [*discovered, *host_services]
     holder_containers: list[str] = []
     running = await _run(runner, DOCKER_PS_COMMAND)
@@ -648,10 +676,12 @@ def build_fabric_reset_command(units: list[str], reset_command: str, containers:
 
     The unit outlives the SSH session, and SIGPIPE is ignored so a closed pipe cannot kill it before the start."""
     fail = f'|| {{ echo "could not stop $u" >&2; rc={_FABRIC_STOP_FAILED_EXIT}; break; }}'
+    # every stop and start is bounded, so a service that never finishes its own cannot keep the pod from its start
+    systemctl = f"timeout -k 2 {_SYSTEMCTL_CALL_SECONDS} systemctl"
     # listed before the stop, so the restore check knows it even if this unit never gets to its start
-    stop_one = f'echo "$u" >>{STOPPED_UNITS_FILE} && systemctl stop "$u" {fail}'
+    stop_one = f'echo "$u" >>{STOPPED_UNITS_FILE} && {systemctl} stop "$u" {fail}'
     # a late one is listed with LATE_MARK: the restore starts it after the others, as this unit does
-    stop_late = f'echo "{LATE_MARK}$u" >>{STOPPED_UNITS_FILE} && systemctl stop "$u" {fail}'
+    stop_late = f'echo "{LATE_MARK}$u" >>{STOPPED_UNITS_FILE} && {systemctl} stop "$u" {fail}'
     script = "trap '' PIPE; rc=0; dying=''; late=''; "
     if containers:
         ids = " ".join(shlex.quote(c) for c in containers)
@@ -676,7 +706,11 @@ def build_fabric_reset_command(units: list[str], reset_command: str, containers:
         ">/dev/null 2>&1; then "
         f'i=0; while [ ! -s "$f.rc" ] && [ $i -lt {LATE_SCAN_SECONDS} ]; do sleep 1; i=$((i+1)); done; fi; '
         'if [ -n "$f" ] && [ "$(cat "$f.rc" 2>/dev/null)" = 0 ]; then for u in $(cat "$f"); do '
-        f'case " {planned} " in *" $u "*) ;; *) late="$late $u"; {stop_late};; esac; done; '
+        # a user-session holder cannot be stopped here: no reset. A planned one back on a GPU (socket or dependency
+        # activation) is stopped again, listed and started once
+        f'case "$u" in {USER_SESSION_HOLDER}*) echo "a user session process holds a GPU (host PID): $u" >&2; '
+        f"rc={_FABRIC_STOP_FAILED_EXIT}; break;; esac; "
+        f'case " {planned} " in *" $u "*) {systemctl} stop "$u" {fail};; *) late="$late $u"; {stop_late};; esac; done; '
         'else echo "could not read which host services hold a GPU after the stops" >&2; '
         f'rc={_FABRIC_STOP_FAILED_EXIT}; fi; rm -f "$f" "$f.rc"; }}; '
     )
@@ -688,8 +722,8 @@ def build_fabric_reset_command(units: list[str], reset_command: str, containers:
         # reversed: a found holder (first in the list) may need Fabric Manager or nvidia-persistenced to start; a
         # start that fails here is checked and retried by the validator's restore of every one of them
         start = " ".join(shlex.quote(u) for u in reversed(units))
-        script += f'for u in {start}; do systemctl start "$u"; done; '
-    script += 'for u in $late; do systemctl start "$u"; done; '
+        script += f'for u in {start}; do {systemctl} start "$u"; done; '
+    script += f'for u in $late; do {systemctl} start "$u"; done; '
     if containers:
         # a failed stop may leave the container dying, and `docker start` is a no-op on a running one: wait for
         # the exit (a removed container ends the wait), then kill one still there and wait once more. Bounded, so
@@ -988,11 +1022,14 @@ async def reset_pod_gpus(
             )
             return report
     stop_failed = False
-    report.stopped_during_reset = True
+    # not known until docker answers (a lost channel may never deliver the stop); a stop seen earlier stays
+    report.stopped_during_reset = True if report.stopped_during_reset else None
     try:
         stopped = await _run(
             runner, f"{DOCKER} stop -t {STOP_GRACE_SECONDS} {shlex.quote(container_name)}", timeout=60
         )
+        if stopped.exit_code >= 0:  # docker ran the stop, even one that then failed
+            report.stopped_during_reset = True
         if stopped.exit_code != 0:
             stop_failed = True
             raise GpuResetRefused(GpuResetErrorCode.ResetNotSupported, f"docker stop failed: {_tail(stopped.stderr)}")
