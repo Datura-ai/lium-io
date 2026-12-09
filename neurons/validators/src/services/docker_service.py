@@ -16780,6 +16780,15 @@ class DockerService:
             with inflight_creates.watch_starts(payload.pod_id, executor_key(payload)) as started:
                 async with node_ssh_connect(**await _ssh_connect_kwargs(executor_info, pkey, known_hosts_policy)) as ssh_client:
                     result = await _run_with_host_timeout(ssh_client, command, _PARK_COMMAND_TIMEOUT_SECONDS)
+                    # the commits platform recreates made here (keep_container_layer) hold the renter's files and
+                    # would stay on this host's disk; one a kept container still uses fails its rm and is reported
+                    layer_error: Exception | None = None
+                    if result.exit_status == 0:
+                        try:
+                            if layer_images := await _remove_kept_layer_images(ssh_client, payload.pod_id):
+                                log.info("Removed the pod's layer commits on the node it left", image_ids=layer_images)
+                        except Exception as exc:  # noqa: BLE001 — reported below, after the container's own checks
+                            layer_error = exc
         except (AttestationError, RentalDockerConnectionError) as exc:
             log.error("Delete for the node a moved pod left could not connect", error=str(exc))
             return self._failed_delete(payload, msg=f"Could not connect: {exc}")
@@ -16798,6 +16807,9 @@ class DockerService:
             # registered during the removal, even if already gone: it may have made its container after it
             log.warning("A create of the moved pod started during the removal on the node it left")
             return self._failed_delete(payload, msg="A create of the pod started during the removal; not confirmed deleted")
+        if layer_error is not None:
+            log.warning("The pod's layer commits on the node it left are not removed", error=str(layer_error))
+            return self._failed_delete(payload, msg=f"The pod's layer commits on the node it left are not removed: {layer_error}")
         log.info("Deleted the container on the node a moved pod left")
         return self._container_deleted(payload)
 
