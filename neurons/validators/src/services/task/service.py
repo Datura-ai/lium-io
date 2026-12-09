@@ -361,11 +361,9 @@ class TaskService:
                 )
                 if session_lost:
                     result.session_lost_in_port_check = last_event.check_id == PortConnectivityCheck.check_id
-                if not session_lost or result.availability_errors:
+                if not session_lost:
                     # a run that ended before the rental probe still holds a node no probe has passed on. Decided
-                    # before an early stop keeps the stored list below, which would drop it. A lost session with
-                    # nothing to send keeps the stored list as is; one that sends entries replaces it, so the hold
-                    # goes with them
+                    # before an early stop keeps the stored list below, which would drop it
                     result.availability_errors = await with_the_unproven_hold(
                         last_context, checks, events, result.availability_errors
                     )
@@ -410,6 +408,12 @@ class TaskService:
                             *(error.model_dump(mode="json") for error in availability_errors([waiting])),
                         ]
                     result.availability_errors = result.availability_errors or None
+                if session_lost and result.availability_errors:
+                    # a lost session with nothing to send keeps the stored list as is. One that sends entries, its own
+                    # or the GPU-loss wait above, replaces it, so the hold goes with them
+                    result.availability_errors = await with_the_unproven_hold(
+                        last_context, checks, events, result.availability_errors
+                    )
                 # the validator reached the node and its run ended on a check of its own: a None here still counts as
                 # a reading in the cycle's outage share. A lost session is left out, as it may be the outage itself
                 result.reached_the_node = not session_lost

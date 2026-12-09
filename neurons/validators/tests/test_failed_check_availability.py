@@ -383,6 +383,32 @@ async def test_a_lost_session_that_sends_entries_keeps_the_unproven_hold(monkeyp
     assert result.reached_the_node is False
 
 
+@pytest.mark.asyncio
+async def test_a_lost_session_whose_only_entry_is_the_gpu_loss_wait_keeps_the_unproven_hold(monkeypatch) -> None:
+    # review at fdc0802: SSH lost after the GPU recovery, before the load test and the probe. The wait entry alone
+    # replaces the stored list, so the hold must go with it
+    from services.task.checks import rental_probe
+    from services.task.checks.rental_probe import RentalProbeCheck
+    from services.task.messages import GpuLossHoldMessages, TenantEnforcementMessages
+
+    async def held(ctx):
+        return True
+
+    monkeypatch.setattr(rental_probe, "_held_unproven", held)
+    monkeypatch.setattr(rental_probe, "rental_of_this_node", lambda ctx: None)
+    events = [
+        _event("gpu.loss_hold", GpuLossHoldMessages.CLEAN_AGAIN.reason, "info"),
+        _event("executor.validate.port_connectivity", TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason),
+    ]
+    service = _service(pipeline_run=(False, events, _ctx()))
+    service.pipeline_factory.build_checks.return_value = [RentalProbeCheck()]
+
+    result = await _create_task(service)
+
+    assert [e["reason_code"] for e in result.availability_errors] == ["GPU_LOST", "VERIFICATION_FAILED"]
+    assert result.availability_errors[1]["what_we_saw"]["failed_reason"] == "RENTAL_PROBE_NOT_YET_PROVEN"
+
+
 def test_a_reached_node_that_keeps_its_stored_list_counts_in_the_outage_share() -> None:
     # four connect failures and one node reached whose run stopped before the re-reads (None): five readings, so the
     # four are our own outage, not four nodes to hide
