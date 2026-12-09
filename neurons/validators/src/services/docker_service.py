@@ -12670,8 +12670,8 @@ class DockerService:
                     if parked_name:
                         protected_container_names.append(parked_name)
                     if parked_name and payload.keep_container_layer:
-                        # a platform recreate keeps the renter's changes outside the volume (2fbc01e9: a GPU-move
-                        # recreate started the image fresh and the renter's installs were gone)
+                        # a platform recreate keeps the renter's changes outside the volume (a GPU-move recreate
+                        # started the image fresh and the renter's installs were gone)
                         # shortcut: each such recreate adds one image layer (Docker caps ~125); squash if a pod nears it
                         current_step = "keep_container_layer"
                         await edit_swap.commit_parked(keep_layer_image(payload.pod_id))

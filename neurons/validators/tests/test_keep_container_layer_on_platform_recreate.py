@@ -1,6 +1,6 @@
 """A recreate the platform starts itself keeps the renter's container layer.
 
-Recorded sequence (pod 2fbc01e9, 8-9 Dec; ids and renter data left out): the node came back with its GPU set moved, the
+Recorded sequence (Dec 2026; ids and renter data left out): the node came back with its GPU set moved, the
 backend's automatic reboot sent a create for the pod on the new cards, the validator parked the running container
 (kept_unmounted_<pod>_<time>), started the replacement from the template image and removed the parked one. Everything
 the renter had installed outside /root (the volume) was gone. Now a create with `keep_container_layer` commits the
