@@ -1355,8 +1355,8 @@ class HostIpForwardMessages:
         reason="HOST_IP_FORWARD_DISABLED",
         severity="error",
         category=AVAILABILITY_CATEGORY,
-        impact="Verification failed; node hidden and not rentable until the host enables IPv4 forwarding "
-        "(a running rental is kept)",
+        impact="Verification failed; node hidden and not rentable while the host answers forwarding off, listed "
+        "again on the first cycle that reads it on (a running rental is kept)",
         remediation=(
             "Every rental on this node fails: net.ipv4.ip_forward is 0, so containers cannot reach the network "
             "(Docker warns \"IPv4 forwarding is disabled. Networking will not work.\"). Enable it with "
