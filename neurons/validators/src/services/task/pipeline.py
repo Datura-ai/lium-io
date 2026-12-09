@@ -309,6 +309,9 @@ class CheckResult(BaseModel):
     fatal: bool | None = None
     # Events of checks this one ran inside itself, reported before its own (the scrape's GPU_LOST hold).
     extra_events: list[ValidationEvent] = []
+    # The failure repeats an earlier read's verdict because this cycle's read got no answer: nothing was read off the
+    # node, so a session that dropped under it is reconnected and read again, never ended on it as a finding.
+    held_from_last_read: bool = False
 
 
 class Context(BaseModel):
@@ -732,6 +735,8 @@ def _a_finding(ran: _RanCheck) -> bool:
     # its extra events count too (the GPU recheck's failure carries GPU_LOST there)
     # NODE_ACCOUNT_UNVERIFIED is a read that did not finish, not a fault read off the node: a dropped session is
     # reconnected and the read run again (DAH-6539, Sergej lio#2288 at 72215ea)
+    if ran.result.held_from_last_read:
+        return False
     return any(
         (event.is_availability_error or event.reason_code in REASONS_THAT_HIDE_AT_ONCE)
         and event.reason_code != AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED
