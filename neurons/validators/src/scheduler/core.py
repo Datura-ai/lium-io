@@ -1,0 +1,281 @@
+"""One loop and a due-time table instead of the wave: find the checks that are due, run them, save what they decided."""
+
+import asyncio
+import logging
+import time
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, ClassVar, Generic, Protocol, TypeVar
+
+from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+
+logger = logging.getLogger(__name__)
+
+Memory = TypeVar("Memory")
+Evidence = TypeVar("Evidence")
+
+LOOP_PAUSE_SECONDS: float = 1.0
+
+
+class Family(StrEnum):
+    # one family = one task per node; a StrEnum so the table stores the plain word
+    TELEMETRY = "telemetry"
+    POD_WATCH = "pod_watch"
+    READS = "reads"
+    PORTS = "ports"
+    GPU = "gpu"
+    NETWORK = "network"
+    RENTAL_PROBE = "rental_probe"
+    HOST_UPKEEP = "host_upkeep"
+
+
+class TargetKind(StrEnum):
+    IDLE_NODE = "idle_node"
+    RENTED_POD = "rented_pod"
+
+
+class Verdict(StrEnum):
+    OK = "ok"
+    FAILED = "failed"
+    UNKNOWN = "unknown"    # changes nothing: the previous verdict stands
+
+
+@dataclass(frozen=True)
+class RentedPod:
+    pod_id: str
+    executor_id: str
+    node_ip_address: str
+    ssh_port: int | None
+
+    @property
+    def target_id(self) -> str:
+        return self.pod_id
+
+
+@dataclass(frozen=True)
+class Node:
+    executor_id: str
+    miner_hotkey: str
+    is_rented: bool
+    rented_pods: tuple[RentedPod, ...]    # only the running ones with an SSH port
+
+    @property
+    def target_id(self) -> str:
+        return self.executor_id
+
+
+Target = Node | RentedPod
+
+
+@dataclass(frozen=True)
+class Command:
+    """A whitelisted measurement on the validator or on the node through liumd.
+
+    The fields are the input, so two equal commands are one measurement.
+    """
+
+
+@dataclass(frozen=True)
+class ValidatorCommand(Command):
+    async def run_on_validator(self) -> Any:
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class NodeCommand(Command):
+    name: ClassVar[str]            # the liumd command with its version, "read_disk_usage/1"
+    reading_type: ClassVar[type]   # what the node's answer is parsed into
+
+
+@dataclass(frozen=True)
+class Decision(Generic[Memory, Evidence]):
+    # what every check returns; the scheduler saves it without knowing the check
+    verdict: Verdict
+    reason: str | None = None              # short code of why it failed
+    next_memory: Memory | None = None      # handed back to the same check next time
+    evidence: Evidence | None = None       # the figures behind the verdict, saved and published with it
+    recheck_after_minutes: float | None = None    # sooner than the family period
+
+
+@dataclass(frozen=True)
+class CheckInput(Generic[Memory]):
+    # the one input of every rule
+    target: Target
+    readings: dict[type[Command], Any]     # what this check's own commands returned
+    backend_data: RentedExecutorsResponse
+    memory: Memory | None
+
+
+class Check(Generic[Memory]):
+    name: ClassVar[str]
+    family: ClassVar[Family]
+    target_kind: ClassVar[TargetKind]
+    memory_type: ClassVar[type | None] = None    # how the table reads the saved memory back
+
+    def get_needed_commands(self, target: Any) -> list[Command]:
+        raise NotImplementedError
+
+    def decide_verdict(self, check_input: CheckInput[Memory]) -> Decision[Memory, Any]:
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class CheckRow:
+    # the past of one check on one target
+    executor_id: str
+    target_id: str
+    check_name: str
+    memory: Any | None
+    next_due_at: float
+    started_at: float | None    # not None while its task runs
+
+
+@dataclass(frozen=True)
+class DueCheck:
+    check: Check
+    target: Target
+    memory: Any | None
+
+
+class NodeSource(Protocol):
+    async def get_nodes(self) -> list[Node]: ...
+
+
+class BackendDataSource(Protocol):
+    async def get_backend_data(self) -> RentedExecutorsResponse: ...
+
+
+class CommandRunner(Protocol):
+    async def do_many(self, node: Node, commands: list[Command], *, one_at_a_time: bool) -> dict[Command, Any]:
+        # a command that gave no reading is absent from the answer
+        ...
+
+
+class CheckTable(Protocol):
+    async def load_rows(self) -> dict[tuple[str, str], CheckRow]:
+        # rows of the registered checks, keyed by (target_id, check_name)
+        ...
+
+    async def set_started(self, due_checks: list[DueCheck], started_at: float) -> None: ...
+
+    async def save_finished(self, due_check: DueCheck, decision: Decision | None, next_due_at: float) -> None: ...
+
+
+def get_check_targets(node: Node, check: Check) -> list[Target]:
+    # "only idle nodes" and "every rented pod" are decided here, not in each check
+    if check.target_kind is TargetKind.RENTED_POD:
+        return list(node.rented_pods)
+    return [] if node.is_rented else [node]
+
+
+class Scheduler:
+    def __init__(
+        self,
+        *,
+        checks: list[Check],
+        node_source: NodeSource,
+        backend_data_source: BackendDataSource,
+        check_table: CheckTable,
+        command_runner: CommandRunner,
+        period_seconds_by_family: dict[Family, float],
+        task_timeout_seconds: float,
+    ) -> None:
+        self.checks = checks
+        self.family_by_check_name: dict[str, Family] = {check.name: check.family for check in checks}
+        self.node_source = node_source
+        self.backend_data_source = backend_data_source
+        self.check_table = check_table
+        self.command_runner = command_runner
+        self.period_seconds_by_family = period_seconds_by_family
+        self.task_timeout_seconds = task_timeout_seconds
+        self.running_tasks: set[asyncio.Task] = set()    # asyncio keeps only weak references to tasks
+
+    async def run_scheduler(self, should_exit: Callable[[], bool]) -> None:
+        while not should_exit():
+            try:
+                await self.start_due_checks()
+            except Exception:
+                logger.exception("scheduler pass failed")
+            await asyncio.sleep(LOOP_PAUSE_SECONDS)
+
+    async def start_due_checks(self) -> None:
+        # one task per node per family whose checks are due
+        nodes, backend_data, rows = await asyncio.gather(
+            self.node_source.get_nodes(),
+            self.backend_data_source.get_backend_data(),
+            self.check_table.load_rows(),
+        )
+        now = time.time()
+        families_running = {
+            (row.executor_id, self.family_by_check_name[row.check_name])
+            for row in rows.values()
+            if self.is_running(row, now)
+        }
+        families_to_start = [
+            (node, family, due_checks)
+            for node in nodes
+            for family, due_checks in self.get_due_checks_by_family(node, rows, now).items()
+            if (node.executor_id, family) not in families_running
+        ]
+        # one write per pass, before the tasks start: the next pass must not start these again
+        await self.check_table.set_started(
+            [due_check for _, _, due_checks in families_to_start for due_check in due_checks], now
+        )
+        for node, family, due_checks in families_to_start:
+            task = asyncio.create_task(self.check_node(node, family, due_checks, backend_data))
+            self.running_tasks.add(task)
+            task.add_done_callback(self.running_tasks.discard)
+
+    def is_running(self, row: CheckRow, now: float) -> bool:
+        # a start older than the task timeout is a task that died with the process
+        return row.started_at is not None and now - row.started_at < self.task_timeout_seconds
+
+    def get_due_checks_by_family(
+        self, node: Node, rows: dict[tuple[str, str], CheckRow], now: float
+    ) -> dict[Family, list[DueCheck]]:
+        # a check with no row yet is due at once
+        due_checks_by_family: dict[Family, list[DueCheck]] = defaultdict(list)
+        for check in self.checks:
+            for target in get_check_targets(node, check):
+                row = rows.get((target.target_id, check.name))
+                if row is None or row.next_due_at <= now:
+                    memory = row.memory if row else None
+                    due_checks_by_family[check.family].append(DueCheck(check, target, memory))
+        return due_checks_by_family
+
+    async def check_node(
+        self, node: Node, family: Family, due_checks: list[DueCheck], backend_data: RentedExecutorsResponse
+    ) -> None:
+        # one node, one family: run the commands the due checks need, then each rule decides
+        commands = list(
+            dict.fromkeys(  # checks share commands; the order each check asked for is kept
+                command for due_check in due_checks for command in due_check.check.get_needed_commands(due_check.target)
+            )
+        )
+        readings_by_command: dict[Command, Any] = {}
+        try:
+            readings_by_command = await asyncio.wait_for(
+                self.command_runner.do_many(node, commands, one_at_a_time=family is not Family.READS),
+                timeout=self.task_timeout_seconds,
+            )
+        except Exception:
+            logger.exception("commands failed: node=%s family=%s", node.executor_id, family)
+        for due_check in due_checks:
+            needed_commands = due_check.check.get_needed_commands(due_check.target)
+            decision: Decision | None = None
+            if all(command in readings_by_command for command in needed_commands):
+                # a missing reading means no decision: the previous verdict runs out on its own
+                decision = due_check.check.decide_verdict(
+                    CheckInput(
+                        target=due_check.target,
+                        readings={type(command): readings_by_command[command] for command in needed_commands},
+                        backend_data=backend_data,
+                        memory=due_check.memory,
+                    )
+                )
+            next_due_after_seconds = self.period_seconds_by_family[family]
+            if decision is not None and decision.recheck_after_minutes is not None:
+                next_due_after_seconds = decision.recheck_after_minutes * 60
+            await self.check_table.save_finished(due_check, decision, time.time() + next_due_after_seconds)
