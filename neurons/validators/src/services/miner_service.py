@@ -1796,7 +1796,9 @@ class MinerService:
     async def _report_storage_dispatch_failure(self, payload: ContainerBaseRequest, result: object) -> None:
         """A Restic backup/restore that fails before its runner starts (executor unreachable, old image)
         reports nothing itself, so the backend waited 20 min and logged "stopped reporting progress".
-        Report the failure now. The backend ignores a second report on a log that is already terminal."""
+        Report the failure now. The backend ignores a second report on a log that is already terminal.
+        Never for another engine: its job keeps no record on the executor, so a lost launch answer or a resend beside a
+        running job cannot be told from a job that never started; the backend's progress timeout decides those."""
         if not isinstance(result, FailedContainerRequest) or getattr(payload, "backup_engine", None) != "restic":
             return
         if isinstance(payload, BackupContainerRequest):
