@@ -2243,14 +2243,25 @@ async def test_the_kept_copy_exits_with_its_own_code_when_no_upper_dir_is_readab
     swap.plaintext_path = "/root"
     await swap._copy_into_kept("kept_unmounted_x_2", "kept_unmounted_x_1", None)
     [copy] = [c for c in ssh.commands if "/usr/bin/docker cp" in c]
+    # stopped: PID 0, Docker 29 names no upper dir, and the host mounts no rootfs under its id
+    proc = tmp_path / "proc"
+    (proc / "1").mkdir(parents=True)
+    (proc / "1" / "mountinfo").write_text("3 1 0:3 / /var/lib/docker/rootfs/overlayfs/othercid rw - overlay overlay rw,upperdir=/other/diff\n")
     docker = tmp_path / "docker"
-    docker.write_text("#!/bin/sh\nexit 1\n")
+    docker.write_text(
+        "#!/bin/sh\n"
+        f'[ "$1" = cp ] && {{ touch {tmp_path}/copied; exit 0; }}\n'
+        'case "$3" in *UpperDir*) exit 0;; *State.Pid*) echo "0 cid"; exit 0;; esac\n'
+        "exit 2\n"
+    )
     docker.chmod(0o755)
+    command = copy.replace("/usr/bin/docker", str(docker)).replace("/proc/", f"{proc}/")
 
-    done = subprocess.run(["sh", "-c", copy.replace("/usr/bin/docker", str(docker))], capture_output=True, text=True)
+    done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
 
     assert done.returncode == _PARKED_LAYER_UNREADABLE_EXIT
     assert "the parked layer could not be read" in done.stderr
+    assert not (tmp_path / "copied").exists()
 
 
 @pytest.mark.parametrize(
