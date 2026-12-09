@@ -1,9 +1,9 @@
 """The rentals shadow: `liumd collect rentals` against the cycle's rented-container facts.
 
 Log-only, sampled, off by default (`LIUMD_RENTALS_SHADOW_ENABLED`). The cycle has already scraped
-the docker rows and judged the backend's rented pods; this check runs after the rented pod
-resource, network and ownership checks, calls `liumd collect rentals` on the same SSH channel with
-a signed intent, and records one JSON line per compared field with `match`, `different`,
+the docker rows, collected the typed rentals snapshot beside the host snapshot and judged the
+backend's rented pods; this check runs after the rented pod resource, network and ownership checks,
+reads that stored snapshot and records one JSON line per compared field with `match`, `different`,
 `missing_old` or `missing_new`. It never scores, never emits a failure event and never changes a
 verdict.
 
@@ -21,17 +21,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from services.executor_api_client import (
-    COLLECT_DOMAIN_RENTALS,
-    DETAIL_MAX_CHARS,
-    LiumdUnavailable,
-    build_collect_intent,
-    executor_deadline_s,
-)
-from services.liumd_exec_client import LiumdCollectClient, LiumdCollectSnapshot, LiumdRefusal
-
 from core.config import settings
-from core.utils import _m, get_extra_info
 
 from ..messages import LiumdRentalsMessages as Msg
 from ..messages import render_message
@@ -40,7 +30,7 @@ from .rented_gpu_drop import POD_STATUS_RUNNING
 from .rented_pod_resources import (
     PROC_FUSE_FINDING,
     SCORED_FINDINGS,
-    InspectedPod,
+    inspected_from_snapshot,
     judge_pod,
 )
 
@@ -226,23 +216,6 @@ def _selected_for_pod_checks(pod: Any, container: dict[str, Any] | None) -> tupl
     return old, new
 
 
-def _inspected_from_snapshot(container: dict[str, Any]) -> InspectedPod:
-    """The resources check's own input, built from the snapshot instead of `docker inspect`."""
-    resources = _block(container, "resources")
-    labels = container.get("labels")
-    oom = resources.get("oom_score_adj")
-    return InspectedPod(
-        name=str(container.get("name") or ""),
-        cpuset=str(resources.get("cpuset_cpus") or ""),
-        nano_cpus=_int(resources.get("nano_cpus")),
-        cpu_quota=_int(resources.get("cpu_quota")),
-        cpu_period=_int(resources.get("cpu_period")),
-        oom_score_adj_deployed=oom if isinstance(oom, int) and not isinstance(oom, bool) else None,
-        pid=_int(container.get("host_pid")),
-        labels=labels if isinstance(labels, dict) else {},
-    )
-
-
 def _rented_parity(
     containers: list[dict[str, Any]],
     rented_data: Any,
@@ -339,7 +312,7 @@ def _pod_state_parity(
         # no stored verdict for this pod: the resources check did not judge it this cycle
         return []
     old_codes = list(rented_pod_faults.get(pod_id) or [])
-    verdict = judge_pod(_inspected_from_snapshot(container), host_cpus)
+    verdict = judge_pod(inspected_from_snapshot(container), host_cpus)
     new_codes = sorted(set(verdict.findings) & set(SCORED_FINDINGS))
     prefix = f"rented_pods.{name}"
     comparisons = [
@@ -552,19 +525,12 @@ def _capped(value: Any) -> Any:
     return str(value)[:VALUE_MAX_CHARS]
 
 
-def default_client(ctx: Context, timeout_s: float) -> LiumdCollectClient:
-    return LiumdCollectClient(ctx.config.validator_keypair, timeout_s=timeout_s)
-
-
 class LiumdRentalsShadowCheck:
-    """One sampled `liumd collect rentals`, compared field by field, logged only."""
+    """One stored `liumd collect rentals` snapshot, compared field by field, logged only."""
 
     check_id = "host.observe.liumd_rentals_shadow"
     replays_after_session_drop = True
     fatal = False
-
-    def __init__(self, client_factory=None):
-        self._client_factory = client_factory or default_client
 
     async def run(self, ctx: Context) -> CheckResult:
         try:
@@ -576,42 +542,13 @@ class LiumdRentalsShadowCheck:
         specs = ctx.state.specs
         if not isinstance(specs, dict) or not specs:
             return self._skipped(ctx, "no scraped specs this cycle")
-        if ctx.config.validator_keypair is None:
-            return self._skipped(ctx, "no validator key to sign the intent")
-        if ctx.ssh is None:
-            return self._skipped(ctx, "no SSH channel")
-
-        budget = float(settings.LIUMD_RENTALS_SHADOW_TIMEOUT_SECONDS)
-        intent = build_collect_intent(
-            executor_uuid=ctx.executor.uuid,
-            miner_hotkey=ctx.miner_hotkey,
-            domain=COLLECT_DOMAIN_RENTALS,
-            deadline_s=executor_deadline_s(int(budget)),
-        )
-        try:
-            answer = await self._client_factory(ctx, budget).collect_rentals(ctx.ssh, intent)
-        except LiumdUnavailable as exc:
-            logger.warning(
-                _m(
-                    "liumd rentals snapshot unavailable",
-                    extra=get_extra_info(
-                        {
-                            **ctx.default_extra,
-                            "reason": exc.reason,
-                            "detail": exc.detail[:DETAIL_MAX_CHARS],
-                        }
-                    ),
-                )
-            )
-            return self._skipped(ctx, f"unavailable: {exc.reason}")
-        except Exception as exc:  # noqa: BLE001 — the sample must never fail the node
-            return self._skipped(ctx, f"error: {type(exc).__name__}: {exc}")
-        if isinstance(answer, LiumdRefusal):
-            return self._skipped(ctx, f"refused: {answer.error}")
-        if not isinstance(answer, LiumdCollectSnapshot):
-            return self._skipped(ctx, f"unexpected answer: {type(answer).__name__}")
+        collected = ctx.state.rentals_snapshot
+        if not isinstance(collected, dict) or not isinstance(collected.get("snapshot"), dict):
+            return self._skipped(ctx, "no rentals snapshot this cycle")
+        snapshot = collected["snapshot"]
+        nonce = str(collected.get("nonce") or "")
         comparisons = compare_rentals_snapshot(
-            answer.snapshot,
+            snapshot,
             specs=specs,
             rented_data=ctx.state.rented_data,
             executor_uuid=ctx.executor.uuid,
@@ -619,8 +556,10 @@ class LiumdRentalsShadowCheck:
             rented_pod_faults=ctx.state.rented_pod_faults,
         )
         for comparison in comparisons:
-            self._log_comparison(ctx, answer.nonce, comparison)
+            self._log_comparison(ctx, nonce, comparison)
         counts = self._counts(comparisons)
+        build_sha = collected.get("build_sha")
+        round_trip_ms = collected.get("round_trip_ms")
         logger.info(
             json.dumps(
                 {
@@ -628,9 +567,9 @@ class LiumdRentalsShadowCheck:
                     "check_id": self.check_id,
                     "executor_uuid": ctx.executor.uuid,
                     "miner_hotkey": ctx.miner_hotkey,
-                    "nonce": answer.nonce,
-                    "build_sha": answer.build_sha,
-                    "round_trip_ms": answer.round_trip_ms,
+                    "nonce": nonce,
+                    "build_sha": build_sha if isinstance(build_sha, str) else "",
+                    "round_trip_ms": round_trip_ms if isinstance(round_trip_ms, int) else 0,
                     "summary": counts,
                 },
                 separators=(",", ":"),
@@ -644,7 +583,7 @@ class LiumdRentalsShadowCheck:
             check_id=self.check_id,
             what={
                 "delivery": "liumd_collect_rentals",
-                "round_trip_ms": answer.round_trip_ms,
+                "round_trip_ms": round_trip_ms if isinstance(round_trip_ms, int) else 0,
                 "parity_fields": counts[PARITY]["total"],
                 "parity_mismatches": parity_bad,
                 "new_fields": counts[NEW]["total"],

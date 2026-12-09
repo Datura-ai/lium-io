@@ -142,7 +142,10 @@ def _ssh(
     inspect="/pod_1 4242 172.17.0.2\n",
     raise_exc=None,
 ):
+    commands = []
+
     async def run(cmd, *args, **kwargs):
+        commands.append(cmd)
         if raise_exc is not None:
             raise raise_exc
         if cmd.startswith("/usr/bin/docker inspect"):
@@ -151,10 +154,51 @@ def _ssh(
             return SimpleNamespace(exit_status=sockets_exit, stdout=sockets, stderr="")
         return SimpleNamespace(exit_status=table_exit, stdout=summary, stderr="")
 
-    return SimpleNamespace(run=run)
+    return SimpleNamespace(run=run, commands=commands)
 
 
-def _ctx(context_factory, ssh, pods=True, pid_mode="host", names=("pod_1",)):
+def _rentals_snapshot(address="172.17.0.2", pid=4242):
+    return {
+        "snapshot": {
+            "containers": [
+                {
+                    "id": "a" * 64,
+                    "name": "pod_1",
+                    "state": "running",
+                    "host_pid": pid,
+                    "lium": {"owned": True, "pod_id": "1", "container_type": "pod"},
+                    "labels": {"io.lium.pod_id": "1"},
+                    "resources": {},
+                    "network": {
+                        "mode": f"lium-rentals-{pid}",
+                        "host": False,
+                        "networks": [
+                            {
+                                "name": f"lium-rentals-{pid}",
+                                "network_id": "n",
+                                "ip_address": address,
+                            }
+                        ],
+                        "ports": [
+                            {"container_port": "22/tcp", "host_ip": "0.0.0.0", "host_port": 20022}
+                        ],
+                    },
+                }
+            ],
+            "self_container_id": None,
+            "errors": [],
+            "bounds": {},
+        },
+        "nonce": "nonce",
+        "executor_uuid": "executor-123",
+        "collected_at": 1_800_000_000,
+        "elapsed_ms": 10,
+        "build_sha": "abc1234",
+        "round_trip_ms": 20,
+    }
+
+
+def _ctx(context_factory, ssh, pods=True, pid_mode="host", names=("pod_1",), snapshot=None):
     rented = RentedExecutorsResponse(
         executors={
             "executor-123": RentedExecutor(
@@ -171,12 +215,15 @@ def _ctx(context_factory, ssh, pods=True, pid_mode="host", names=("pod_1",)):
         }
     )
     specs = {"executor_pid_mode": pid_mode} if pid_mode is not None else {}
-    return context_factory(state=build_state(rented_data=rented, specs=specs), ssh=ssh)
+    return context_factory(
+        state=build_state(rented_data=rented, specs=specs, rentals_snapshot=snapshot), ssh=ssh
+    )
 
 
-async def _run(ctx, limit=256):
+async def _run(ctx, limit=256, rentals=False):
     with patch(SETTINGS) as s:
         s.RENTED_POD_OUTBOUND_FANOUT_DESTINATIONS = limit
+        s.VALIDATOR_LIUMD_RENTALS = rentals
         return await RentedPodNetworkCheck().run(ctx)
 
 
@@ -186,6 +233,51 @@ async def test_summary_below_limit(context_factory):
     assert result.passed is True
     assert result.event.reason_code == Msg.SUMMARY.reason
     assert result.event.what_we_saw["pods"][0]["unreplied_destinations"] == 3
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_path_keeps_the_summary(context_factory):
+    summary = "S 172.17.0.2 9 3 5 3\n"
+    old = await _run(_ctx(context_factory, _ssh(summary)))
+    ssh = _ssh(summary)
+    new = await _run(_ctx(context_factory, ssh, snapshot=_rentals_snapshot()), rentals=True)
+    assert new.passed is True
+    assert new.event.reason_code == old.event.reason_code == Msg.SUMMARY.reason
+    assert new.event.what_we_saw["pods"] == old.event.what_we_saw["pods"]
+    assert new.event.what_we_saw["facts_source"] == "liumd_snapshot"
+    assert not any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_path_keeps_the_socket_fallback(context_factory):
+    ssh = _ssh(table_exit=3, sockets="S 4242 900 800 850 800 2\n")
+    result = await _run(
+        _ctx(context_factory, ssh, snapshot=_rentals_snapshot(pid=4242)), rentals=True
+    )
+    assert result.event.reason_code == Msg.FANOUT.reason
+    assert result.event.what_we_saw["source"] == "sockets"
+    assert result.event.what_we_saw["pods"][0]["raw_sockets"] == 2
+    assert not any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+
+
+@pytest.mark.asyncio
+async def test_a_pod_missing_from_the_snapshot_falls_back_to_docker_inspect(context_factory):
+    ssh = _ssh("S 172.17.0.2 9 3 5 3\n")
+    missing = _rentals_snapshot()
+    missing["snapshot"]["containers"] = []
+    result = await _run(_ctx(context_factory, ssh, snapshot=missing), rentals=True)
+    assert result.event.reason_code == Msg.SUMMARY.reason
+    assert any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+    assert "facts_source" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_flag_off_keeps_the_docker_inspect_path(context_factory):
+    ssh = _ssh("S 172.17.0.2 9 3 5 3\n")
+    result = await _run(_ctx(context_factory, ssh, snapshot=_rentals_snapshot()))
+    assert result.event.reason_code == Msg.SUMMARY.reason
+    assert any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+    assert "facts_source" not in result.event.what_we_saw
 
 
 @pytest.mark.asyncio

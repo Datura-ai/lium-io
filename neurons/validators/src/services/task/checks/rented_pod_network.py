@@ -13,7 +13,7 @@ from core.utils import _m, get_extra_info
 from ..messages import RentedPodNetworkMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
-from .rented_pod_resources import running_rented_container_names
+from .rented_pod_resources import running_rented_container_names, snapshot_containers_by_name
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +117,26 @@ def parse_summary(stdout: str, names_by_address: dict[str, str]) -> list[dict]:
     return list(pods.values())
 
 
+def _snapshot_addresses(rows: dict[str, dict]) -> tuple[dict[str, str], dict[str, int]]:
+    """The check's own inputs from the stored rows: addresses by container, and each init pid."""
+    found: dict[str, str] = {}
+    pids: dict[str, int] = {}
+    for name, container in rows.items():
+        pid = container.get("host_pid")
+        pids[name] = pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else 0
+        network = container.get("network") if isinstance(container.get("network"), dict) else {}
+        networks = network.get("networks") if isinstance(network.get("networks"), list) else []
+        for entry in networks:
+            address = entry.get("ip_address") if isinstance(entry, dict) else None
+            if not isinstance(address, str) or not address:
+                continue
+            try:
+                found[str(ipaddress.ip_address(address))] = name
+            except ValueError:  # "<no value>" from an older docker
+                continue
+    return found, pids
+
+
 class RentedPodNetworkCheck:
     """Record a per-pod summary of the rented containers' tracked connections, read on the host;
     where the host exposes no connection table, of the sockets open in each pod's network namespace.
@@ -138,7 +158,15 @@ class RentedPodNetworkCheck:
         if (ctx.state.specs or {}).get("executor_pid_mode") != "host":
             return self._unread(ctx, reason="executor not in the host PID namespace")
         try:
-            names_by_address, pid_by_name = await self._addresses(ctx.ssh, names)
+            rows = (
+                snapshot_containers_by_name(ctx, names)
+                if settings.VALIDATOR_LIUMD_RENTALS
+                else None
+            )
+            if rows is not None:
+                names_by_address, pid_by_name = _snapshot_addresses(rows)
+            else:
+                names_by_address, pid_by_name = await self._addresses(ctx.ssh, names)
             if not names_by_address:
                 return self._unread(
                     ctx, reason="no rented container address", details={"pods": names}
@@ -178,6 +206,8 @@ class RentedPodNetworkCheck:
 
         pods = parse_summary(result.stdout or "", names_by_key)
         what = {"executor_uuid": ctx.executor.uuid, "source": source, "pods": pods}
+        if rows is not None:
+            what["facts_source"] = "liumd_snapshot"
         if "T" in lines:
             what["truncated"] = True
         limit = settings.RENTED_POD_OUTBOUND_FANOUT_DESTINATIONS

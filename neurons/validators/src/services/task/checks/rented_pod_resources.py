@@ -113,6 +113,50 @@ def _rented_pods(ctx: Context) -> list:
     return rented_executor.pods
 
 
+def rentals_snapshot_containers(ctx: Context) -> list[dict] | None:
+    """The cycle's stored rentals snapshot rows, or None when no typed snapshot was collected."""
+    collected = ctx.state.rentals_snapshot
+    if not isinstance(collected, dict):
+        return None
+    snapshot = collected.get("snapshot")
+    if not isinstance(snapshot, dict):
+        return None
+    containers = snapshot.get("containers")
+    if not isinstance(containers, list):
+        return None
+    return [c for c in containers if isinstance(c, dict)]
+
+
+def snapshot_containers_by_name(ctx: Context, names: list[str]) -> dict[str, dict] | None:
+    """The snapshot's rows for `names`, or None when a selected name is not in it."""
+    rows = rentals_snapshot_containers(ctx)
+    if rows is None:
+        return None
+    by_name = {
+        str(row["name"]): row for row in rows if isinstance(row.get("name"), str) and row["name"]
+    }
+    if any(name not in by_name for name in names):
+        return None
+    return {name: by_name[name] for name in names}
+
+
+def inspected_from_snapshot(container: dict) -> InspectedPod:
+    """The resources check's own input from one stored rentals row, instead of `docker inspect`."""
+    resources = container.get("resources") if isinstance(container.get("resources"), dict) else {}
+    labels = container.get("labels") if isinstance(container.get("labels"), dict) else {}
+    period = _int(resources.get("cpu_period")) or 0
+    return InspectedPod(
+        name=str(container.get("name") or "").lstrip("/"),
+        cpuset=resources.get("cpuset_cpus") or "",
+        nano_cpus=_int(resources.get("nano_cpus")) or 0,
+        cpu_quota=_int(resources.get("cpu_quota")) or 0,
+        cpu_period=period if period > 0 else 0,
+        oom_score_adj_deployed=_int(resources.get("oom_score_adj")),
+        pid=_int(container.get("host_pid")) or 0,
+        labels=labels,
+    )
+
+
 def running_rented_container_names(ctx: Context, statuses=(None, POD_STATUS_RUNNING)) -> list[str]:
     """Container names of this executor's rented pods in `statuses` (running), per the backend's rented list."""
     return [pod.docker_container_name for pod in _rented_pods(ctx) if pod.status in statuses]
@@ -162,8 +206,13 @@ class RentedPodResourcesCheck:
             if settings.DRY_RUN
             else await apply_host_memory_guard(ctx.ssh, {"executor_uuid": ctx.executor.uuid})
         )
+        # the snapshot replaces docker inspect only: the init pid's cgroup and /proc/sys reads stay on SSH
+        rows = snapshot_containers_by_name(ctx, names) if settings.VALIDATOR_LIUMD_RENTALS else None
         try:
-            pods = await self._inspect(ctx.ssh, names)
+            if rows is not None:
+                pods = [inspected_from_snapshot(rows[name]) for name in names]
+            else:
+                pods = await self._inspect(ctx.ssh, names)
             init_reads_by_pid = await self._read_init(ctx.ssh, [p.pid for p in pods])
         except (asyncssh.Error, OSError) as exc:
             return self._unknown(ctx, reason="ssh transport error", details={"error": repr(exc)})
@@ -178,11 +227,17 @@ class RentedPodResourcesCheck:
         ]
         # a pod is judged only when its /proc/sys read gave an answer: a failed read says nothing, so it must not send
         # [] and let the backend clear an earlier fault
-        read_names = {pod.name for pod in pods if (r := init_reads_by_pid.get(pod.pid)) and r.proc_sys_answered}
+        read_names = {
+            pod.name
+            for pod in pods
+            if (r := init_reads_by_pid.get(pod.pid)) and r.proc_sys_answered
+        }
         verdicts = pod_verdict_updates(
             ctx,
             {
-                o.container: [Msg.PROC_FUSE_DISCONNECTED.reason] if PROC_FUSE_FINDING in o.findings else []
+                o.container: [Msg.PROC_FUSE_DISCONNECTED.reason]
+                if PROC_FUSE_FINDING in o.findings
+                else []
                 for o in outcomes
                 if o.container in read_names
             },
@@ -192,10 +247,16 @@ class RentedPodResourcesCheck:
             "pods": [asdict(o) for o in outcomes],
             "memory_guard": {"set": len(memory_guard["set"]), "failed": memory_guard["failed"]},
         }
+        if rows is not None:
+            what["facts_source"] = "liumd_snapshot"
         if any(f in SCORED_FINDINGS for o in outcomes for f in o.findings):
-            event = render_message(Msg.RESOURCES_REDUCED, ctx=ctx, check_id=self.check_id, what=what)
+            event = render_message(
+                Msg.RESOURCES_REDUCED, ctx=ctx, check_id=self.check_id, what=what
+            )
             return CheckResult(
-                passed=False, event=event, updates={"rented_pod_resources_passed": False, **verdicts}
+                passed=False,
+                event=event,
+                updates={"rented_pod_resources_passed": False, **verdicts},
             )
         if any(PROC_FUSE_FINDING in o.findings for o in outcomes):
             event = render_message(
@@ -238,7 +299,10 @@ class RentedPodResourcesCheck:
             oom = int(parts[1]) if parts[1].lstrip("-").isdigit() else None
             fuse_dead = len(parts) == 6 and parts[4] == "1" and "not connected" in parts[5]
             reads[int(parts[0])] = InitReading(
-                oom, parts[2].strip(), _cpu_max_cpus(parts[3]), fuse_dead,
+                oom,
+                parts[2].strip(),
+                _cpu_max_cpus(parts[3]),
+                fuse_dead,
                 len(parts) == 6 and (not parts[5].strip() or "not connected" in parts[5]),
             )
         return reads

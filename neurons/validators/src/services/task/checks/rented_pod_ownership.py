@@ -12,7 +12,7 @@ from services.redis_service import RedisWrites
 from ..messages import RentedPodOwnershipMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
-from .rented_pod_resources import running_rented_container_names
+from .rented_pod_resources import running_rented_container_names, snapshot_containers_by_name
 
 READ_TIMEOUT_SECONDS = 30
 # docker starts a restart-policy container within a few minutes of boot; one started later was restarted alone
@@ -89,7 +89,7 @@ def _epoch(stamp: str) -> int | None:
 
 
 def _shift_cause(pod: dict) -> str | None:
-    """"host" when the pod's container was on the host when it stopped (created before the boot) or came back right
+    """ "host" when the pod's container was on the host when it stopped (created before the boot) or came back right
     after the boot; "container" when it was created after the boot, or started long after it with its creation time
     unknown (created or restarted on the running host); None when neither is read."""
     before = pod.get("created_before_boot")
@@ -118,7 +118,12 @@ def judge(line: str) -> dict | None:
     # (an image without /root or sudo) are judged from the rest
     if not shifted and read["/"] is None:
         return None
-    pod = {"pid": pid_num, "uid_map_base": base, "host_owners": owners, "outside_namespace": shifted}
+    pod = {
+        "pid": pid_num,
+        "uid_map_base": base,
+        "host_owners": owners,
+        "outside_namespace": shifted,
+    }
     # the shape a stopping pod's hand-back leaves: the top dirs (and maybe the package dirs) at host root, everything
     # else read in the range. It is only a candidate: run() reports it unread once, and SHIFTED on any later read of the
     # same container before a clean one (a hand-back cut short by a power loss stays like this on a running pod)
@@ -129,6 +134,24 @@ def judge(line: str) -> dict | None:
     ):
         pod.update(outside_namespace=[], being_reverted=shifted)
     return pod
+
+
+def _snapshot_pids(rows: dict[str, dict]) -> dict[str, int]:
+    """Each stored row's init pid, for the rows that name one on the host."""
+    pids: dict[str, int] = {}
+    for name, container in rows.items():
+        pid = container.get("host_pid")
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            pids[name] = pid
+    return pids
+
+
+def _snapshot_created(rows: dict[str, dict]) -> dict[str, int | None]:
+    """Each stored row's creation time, as docker's `.Created` when the snapshot carries one."""
+    return {
+        name: _epoch(stamp) if isinstance(stamp := row.get("created_at"), str) else None
+        for name, row in rows.items()
+    }
 
 
 class RentedPodOwnershipCheck:
@@ -156,23 +179,27 @@ class RentedPodOwnershipCheck:
             return self._event(
                 ctx, Msg.UNREAD, {"reason": "executor not in the host PID namespace"}
             )
+        rows = snapshot_containers_by_name(ctx, names) if settings.VALIDATOR_LIUMD_RENTALS else None
         try:
-            res = await asyncio.wait_for(
-                ctx.ssh.run(
-                    "/usr/bin/docker inspect --format '{{.Name}} {{.State.Pid}}' "
-                    + " ".join(shlex.quote(n) for n in names),
-                    check=False,
-                ),
-                timeout=READ_TIMEOUT_SECONDS,
-            )
-            pid_by_name = {}
-            # docker inspect exits 1 on a missing name but still prints the others; a name not asked for is ignored
-            # (the provider controls the reply, and each pod read can move a Redis mark)
-            for line in (res.stdout or "").splitlines():
-                name, _, pid = line.partition(" ")
-                name = name.lstrip("/")
-                if name in names and (_num(pid) or 0) > 0:
-                    pid_by_name[name] = _num(pid)
+            if rows is not None:
+                pid_by_name = _snapshot_pids(rows)
+            else:
+                res = await asyncio.wait_for(
+                    ctx.ssh.run(
+                        "/usr/bin/docker inspect --format '{{.Name}} {{.State.Pid}}' "
+                        + " ".join(shlex.quote(n) for n in names),
+                        check=False,
+                    ),
+                    timeout=READ_TIMEOUT_SECONDS,
+                )
+                pid_by_name = {}
+                # docker inspect exits 1 on a missing name but still prints the others; a name not asked for is ignored
+                # (the provider controls the reply, and each pod read can move a Redis mark)
+                for line in (res.stdout or "").splitlines():
+                    name, _, pid = line.partition(" ")
+                    name = name.lstrip("/")
+                    if name in names and (_num(pid) or 0) > 0:
+                        pid_by_name[name] = _num(pid)
             if not pid_by_name:
                 return self._event(
                     ctx, Msg.UNREAD, {"reason": "no running rented container", "pods": names}
@@ -193,12 +220,16 @@ class RentedPodOwnershipCheck:
                 # which read came back empty: tells a pod with no user namespace from a /proc root not stat-able here
                 fields = (line.split("|") + ["", "", ""])[1:4]
                 empty_reads[name_by_pid[_num(line.split("|")[0])]] = [
-                    name for name, field in zip(("uid_map", "/", "/root"), fields) if not field.strip()
+                    name
+                    for name, field in zip(("uid_map", "/", "/root"), fields)
+                    if not field.strip()
                 ]
         # a requested pod not read back (missing from inspect, restarted before the read, or a garbled line)
         # is unknown, not healthy
         unread = sorted(set(names) - {p["container"] for p in pods.values()})
         what = {"pods": list(pods.values())}
+        if rows is not None:
+            what["facts_source"] = "liumd_snapshot"
         if pods:
             restarted, started_at = await self._runtime_restarted_under(ctx, list(pods.values()))
             if restarted:
@@ -207,7 +238,13 @@ class RentedPodOwnershipCheck:
                 what["runtime_started_at"] = started_at
         candidates = [p for p in pods.values() if p.get("being_reverted")]
         first_sights = await self._settle_mid_revert_marks(
-            ctx, candidates, [p for p in pods.values() if not p.get("being_reverted") and not p["outside_namespace"]]
+            ctx,
+            candidates,
+            [
+                p
+                for p in pods.values()
+                if not p.get("being_reverted") and not p["outside_namespace"]
+            ],
         )
         for pod in candidates:
             if pod["container"] not in first_sights:
@@ -215,7 +252,9 @@ class RentedPodOwnershipCheck:
         shifted = [p for p in pods.values() if p["outside_namespace"]]
         reverting = sorted(p["container"] for p in pods.values() if p.get("being_reverted"))
         if shifted:
-            template = await self._shift_template(ctx, shifted)
+            template = await self._shift_template(
+                ctx, shifted, _snapshot_created(rows) if rows is not None else None
+            )
         elif unread:
             template = Msg.UNREAD
             what.update(reason="pod not read back", unread=unread, exit_status=res.exit_status)
@@ -225,7 +264,10 @@ class RentedPodOwnershipCheck:
             # first sight of the hand-back shape a stopping pod leaves (the host going down): unknown until the next
             # cycle shows whether the pod stopped or keeps it
             template = Msg.UNREAD
-            what.update(reason="ownership being handed back, as when the pod stops", being_reverted=reverting)
+            what.update(
+                reason="ownership being handed back, as when the pod stops",
+                being_reverted=reverting,
+            )
         elif "runtime_restarted_under_pods" in what:
             # own outcome, not OK: a repeated OK is logged at DEBUG, so the restart would never surface
             template = Msg.RUNTIME_RESTARTED
@@ -235,7 +277,9 @@ class RentedPodOwnershipCheck:
             what["unread"] = unread
         return self._event(ctx, template, what)
 
-    async def _settle_mid_revert_marks(self, ctx: Context, candidates: list[dict], clean: list[dict]) -> set[str]:
+    async def _settle_mid_revert_marks(
+        self, ctx: Context, candidates: list[dict], clean: list[dict]
+    ) -> set[str]:
         """The candidates read in the hand-back shape for the first time since their last clean read (any init pid).
         One MGET and one MULTI/EXEC within MID_REVERT_MARKS_BUDGET_SECONDS: each candidate's mark is set to this run's
         pipeline id (a mark of the same run, left by the check before its session dropped and it ran again, is the same
@@ -274,11 +318,14 @@ class RentedPodOwnershipCheck:
         except (redis.exceptions.RedisError, OSError, TimeoutError):
             return set()
 
-    async def _shift_template(self, ctx: Context, shifted: list[dict]):
+    async def _shift_template(
+        self, ctx: Context, shifted: list[dict], created: dict[str, int | None] | None = None
+    ):
         """A container restarted long after the host booted was not brought back by a host reboot: say so,
         instead of blaming an unclean host shutdown. One created before this boot was already there when the host
         stopped, however late it was started again (the validator's own stale-mount recovery starts it minutes
-        after boot). Sets `started_after_boot_s` and `created_before_boot` on each pod read."""
+        after boot). Sets `started_after_boot_s` and `created_before_boot` on each pod read. `created` from the
+        stored snapshot replaces this read's docker inspect."""
         try:
             res = await asyncio.wait_for(
                 ctx.ssh.run(
@@ -286,8 +333,13 @@ class RentedPodOwnershipCheck:
                     "cut -d' ' -f1 /proc/uptime; ps -o pid=,etimes= -p "
                     + ",".join(str(int(p["pid"])) for p in shifted)
                     # btime: the kernel's boot epoch, taken in one read (not a clock and an uptime sampled apart)
-                    + "; echo --; awk '/^btime /{print $2}' /proc/stat; /usr/bin/docker inspect --format '{{.Name}} {{.Created}}' "
-                    + " ".join(shlex.quote(p["container"]) for p in shifted),
+                    + "; echo --; awk '/^btime /{print $2}' /proc/stat"
+                    + (
+                        ""
+                        if created is not None
+                        else "; /usr/bin/docker inspect --format '{{.Name}} {{.Created}}' "
+                        + " ".join(shlex.quote(p["container"]) for p in shifted)
+                    ),
                     check=False,
                 ),
                 timeout=READ_TIMEOUT_SECONDS,
@@ -303,10 +355,11 @@ class RentedPodOwnershipCheck:
             ages[_num(pid)] = _num(age.strip())
         btime, *created_lines = tail.splitlines() or [""]
         boot_s = _num(btime)
-        created = {}
-        for line in created_lines:
-            name, _, stamp = line.strip().partition(" ")
-            created[name.lstrip("/")] = _epoch(stamp)
+        if created is None:
+            created = {}
+            for line in created_lines:
+                name, _, stamp = line.strip().partition(" ")
+                created[name.lstrip("/")] = _epoch(stamp)
         for pod in shifted:
             age_s = ages.get(int(pod["pid"]))
             if uptime_s is not None and age_s is not None:
@@ -376,13 +429,17 @@ class RentedPodOwnershipCheck:
         restarted, started_at = {}, {}
         for name, ticks in sorted(latest.items()):
             under = sorted(
-                p["container"] for p in pods if pod_start.get(p["pid"]) is not None and pod_start[p["pid"]] < ticks
+                p["container"]
+                for p in pods
+                if pod_start.get(p["pid"]) is not None and pod_start[p["pid"]] < ticks
             )
             if under:
                 restarted[name] = under
                 # stated, not left out: a reader must not take a missing time for "today"
                 started_at[name] = (
-                    datetime.fromtimestamp(boot_s + ticks // ticks_per_s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    datetime.fromtimestamp(boot_s + ticks // ticks_per_s, timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    )
                     if boot_s and ticks_per_s
                     else "unknown"
                 )

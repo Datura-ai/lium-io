@@ -194,6 +194,30 @@ async def test_the_liumd_document_replaces_the_python_scrape(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_the_rentals_snapshot_is_collected_once_and_stored(monkeypatch):
+    _liumd_on(monkeypatch)
+    _start_reading(monkeypatch, _answer(LIUMD_SPECS))
+    stored = {"snapshot": {"containers": []}, "nonce": "nonce"}
+    calls = []
+
+    async def snapshot():
+        return stored
+
+    def start(ctx):
+        calls.append(ctx)
+        return asyncio.ensure_future(snapshot())
+
+    monkeypatch.setattr(liumd_facts, "start_liumd_rentals_snapshot", start)
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    assert result.updates["state"].rentals_snapshot == stored
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_the_raw_a10_name_survives_for_the_native_challenge(monkeypatch):
     _liumd_on(monkeypatch)
     _start_reading(monkeypatch, _answer(LIUMD_SPECS))
@@ -296,8 +320,11 @@ async def test_a_failed_liumd_read_fails_the_scrape(monkeypatch):
 async def test_a_liumd_refusal_keeps_its_error_and_detail(monkeypatch):
     _liumd_on(monkeypatch)
     refusal = LiumdRefusal(
-        exit_status=3, error="docker_unavailable", detail="cannot reach the docker daemon",
-        echoed=True, round_trip_ms=15,
+        exit_status=3,
+        error="docker_unavailable",
+        detail="cannot reach the docker daemon",
+        echoed=True,
+        round_trip_ms=15,
     )
     _start_reading(monkeypatch, refusal)
     runner = DummySSHCommandRunner(result=make_command_result(success=True, stdout=FERNET_TOKEN))
@@ -381,7 +408,9 @@ async def test_a_liumd_document_without_gpus_during_a_renter_reset_is_held(monke
     _start_reading(monkeypatch, _answer({"gpu": {"count": 0, "details": []}}))
     runner = DummySSHCommandRunner(result=make_command_result(success=False))
     loss = AsyncMock(return_value=[])
-    monkeypatch.setattr(machine_spec_scrape, "missing_gpus_under_reset", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        machine_spec_scrape, "missing_gpus_under_reset", AsyncMock(return_value=True)
+    )
     monkeypatch.setattr(machine_spec_scrape, "_report_rented_gpu_loss", loss)
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
@@ -400,7 +429,9 @@ async def test_a_liumd_nvml_error_is_reported_as_a_driver_failure(monkeypatch):
         _answer({"gpu": {"count": 0, "details": []}, "gpu_scrape_error": "NVMLError(16)"}),
     )
     runner = DummySSHCommandRunner(result=make_command_result(success=False))
-    monkeypatch.setattr(machine_spec_scrape, "missing_gpus_under_reset", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        machine_spec_scrape, "missing_gpus_under_reset", AsyncMock(return_value=False)
+    )
     monkeypatch.setattr(machine_spec_scrape, "_report_rented_gpu_loss", AsyncMock(return_value=[]))
 
     result = await MachineSpecScrapeCheck().run(_ctx(runner))
@@ -425,8 +456,16 @@ def test_normalization_maps_the_liumd_contract_without_mutating_the_snapshot():
                 }
             ],
         },
-        "data_processes": [{"processes_pid": 7, "processes_info": "info", "processes_container_name": None}],
-        "data_ram": {"ram_total": 1024.0, "ram_free": 512.0, "ram_used": 512.0, "ram_available": 900.0, "ram_utilization": 12.5},
+        "data_processes": [
+            {"processes_pid": 7, "processes_info": "info", "processes_container_name": None}
+        ],
+        "data_ram": {
+            "ram_total": 1024.0,
+            "ram_free": 512.0,
+            "ram_used": 512.0,
+            "ram_available": 900.0,
+            "ram_utilization": 12.5,
+        },
         "data_os": "Ubuntu 24.04 LTS",
         "data_network": {},
         "data_vloopback_check": {"vc_verdict": "pass"},

@@ -425,6 +425,7 @@ class MachineSpecScrapeCheck:
         if not raw_gpu_details:
             return await self._fail_without_gpus(ctx, answer, specs)
         host_snapshot = await self._collect_host_snapshot(ctx, budget)
+        rentals_snapshot = await self._collect_rentals_snapshot(ctx, budget)
         identity = evaluate_gpu_identity(
             specs.get("gpu_identity"),
             len(raw_gpu_details),
@@ -451,7 +452,11 @@ class MachineSpecScrapeCheck:
                 )
             return self._fail_gpu_identity(ctx, identity, answer, extra_events=lost_events)
         return self._result_from_specs(
-            ctx, specs, kernel_views=kernel_views, host_snapshot=host_snapshot
+            ctx,
+            specs,
+            kernel_views=kernel_views,
+            host_snapshot=host_snapshot,
+            rentals_snapshot=rentals_snapshot,
         )
 
     @staticmethod
@@ -459,6 +464,19 @@ class MachineSpecScrapeCheck:
         from ..liumd_facts import start_liumd_host_snapshot
 
         task = start_liumd_host_snapshot(ctx)
+        if task is None:
+            return None
+        try:
+            return await asyncio.wait_for(task, timeout=min(30.0, budget))
+        except Exception:  # noqa: BLE001 — the typed snapshot is optional; the scrape already decided
+            task.cancel()
+            return None
+
+    @staticmethod
+    async def _collect_rentals_snapshot(ctx: Context, budget: float) -> dict | None:
+        from ..liumd_facts import start_liumd_rentals_snapshot
+
+        task = start_liumd_rentals_snapshot(ctx)
         if task is None:
             return None
         try:
@@ -528,6 +546,7 @@ class MachineSpecScrapeCheck:
         what: dict[str, Any] | None = None,
         kernel_views: KernelGpuViews | None = None,
         host_snapshot: dict | None = None,
+        rentals_snapshot: dict | None = None,
     ) -> CheckResult:
         specs.pop("port_verify_first_miss", None)
         specs.pop("split_disk", None)
@@ -590,6 +609,7 @@ class MachineSpecScrapeCheck:
             gpu_uuids=gpu_uuids,
             gpu_identity=gpu_identity if isinstance(gpu_identity, dict) else None,
             host_snapshot=host_snapshot,
+            rentals_snapshot=rentals_snapshot,
         )
         if kernel_views is not None:
             # the scrape's own read is the cycle's kernel view; BannedProviderCheck reuses it

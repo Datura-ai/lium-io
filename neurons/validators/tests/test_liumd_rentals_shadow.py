@@ -12,8 +12,6 @@ from protocol.vc_protocol.compute_requests import (
     RentedExecutorsResponse,
     RentedPod,
 )
-from services.executor_api_client import LiumdUnavailable
-from services.liumd_exec_client import LiumdCollectSnapshot, LiumdRefusal
 from services.task.checks.liumd_rentals_shadow import (
     LiumdRentalsShadowCheck,
     compare_rentals_snapshot,
@@ -185,35 +183,25 @@ class _Redis:
         return self.counter
 
 
-class _Client:
-    def __init__(self, answer):
-        self.answer = answer
-        self.calls = []
-
-    async def collect_rentals(self, ssh, intent):
-        self.calls.append(intent)
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        return self.answer
-
-
 def _snapshot(payload=None) -> dict:
     return json.loads(json.dumps(payload or SNAPSHOT))
 
 
-def _collected(snapshot=None) -> LiumdCollectSnapshot:
-    return LiumdCollectSnapshot(
-        nonce="0123456789abcdef0123456789abcdef",
-        executor_uuid="executor-123",
-        collected_at=1_800_000_000,
-        elapsed_ms=12,
-        snapshot=_snapshot(snapshot),
-        build_sha="abc1234",
-        round_trip_ms=900,
-    )
+def _collected(snapshot=None) -> dict:
+    return {
+        "snapshot": _snapshot(snapshot),
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "executor_uuid": "executor-123",
+        "collected_at": 1_800_000_000,
+        "elapsed_ms": 12,
+        "build_sha": "abc1234",
+        "round_trip_ms": 900,
+    }
 
 
-def _context(*, redis=None, specs=SPECS, rented_data=RENTED, rented_pod_faults=None):
+def _context(
+    *, redis=None, specs=SPECS, rented_data=RENTED, rented_pod_faults=None, snapshot="default"
+):
     return make_context(
         services=build_services(redis=redis or _Redis()),
         config=build_context_config(validator_keypair=object()),
@@ -221,21 +209,16 @@ def _context(*, redis=None, specs=SPECS, rented_data=RENTED, rented_pod_faults=N
             specs=specs,
             rented_data=rented_data,
             rented_pod_faults=rented_pod_faults,
+            rentals_snapshot=_collected() if snapshot == "default" else snapshot,
         ),
         ssh=object(),
     )
-
-
-def _check(answer) -> tuple[LiumdRentalsShadowCheck, _Client]:
-    client = _Client(answer)
-    return LiumdRentalsShadowCheck(client_factory=lambda ctx, timeout: client), client
 
 
 @pytest.fixture(autouse=True)
 def _flags(monkeypatch):
     monkeypatch.setattr(settings, "LIUMD_RENTALS_SHADOW_ENABLED", True)
     monkeypatch.setattr(settings, "LIUMD_RENTALS_SHADOW_EVERY_N_CYCLES", 1)
-    monkeypatch.setattr(settings, "LIUMD_RENTALS_SHADOW_TIMEOUT_SECONDS", 90)
 
 
 def _records(caplog) -> list[dict]:
@@ -249,11 +232,10 @@ def _records(caplog) -> list[dict]:
 @pytest.mark.asyncio
 async def test_every_parity_field_matches_and_one_line_per_field_is_logged(caplog):
     caplog.set_level(logging.INFO, logger=rentals_shadow.__name__)
-    check, client = _check(_collected())
+    check = LiumdRentalsShadowCheck()
     result = await check.run(_context(rented_pod_faults={"abc": []}))
     assert result.passed is True
     assert result.updates == {}
-    assert client.calls and client.calls[0]["domain"] == "rentals"
     records = _records(caplog)
     fields = {record["field"]: record for record in records if "field" in record}
     assert fields["docker.container_id"]["status"] == "match"
@@ -291,8 +273,8 @@ async def test_a_different_digest_is_logged_and_never_fails_the_node(caplog):
     caplog.set_level(logging.INFO, logger=rentals_shadow.__name__)
     changed = _snapshot()
     changed["containers"][0]["image_digest"] = "sha256:" + "9" * 64
-    check, _ = _check(_collected(changed))
-    result = await check.run(_context(rented_pod_faults={"abc": []}))
+    check = LiumdRentalsShadowCheck()
+    result = await check.run(_context(rented_pod_faults={"abc": []}, snapshot=_collected(changed)))
     assert result.passed is True
     fields = {record["field"]: record for record in _records(caplog) if "field" in record}
     assert fields["docker.containers.pod_abc.digest"]["status"] == "different"
@@ -305,8 +287,8 @@ async def test_a_running_pod_without_an_init_pid_cannot_be_read_by_the_ownership
     caplog.set_level(logging.INFO, logger=rentals_shadow.__name__)
     changed = _snapshot()
     changed["containers"][0]["host_pid"] = 0
-    check, _ = _check(_collected(changed))
-    result = await check.run(_context(rented_pod_faults={"abc": []}))
+    check = LiumdRentalsShadowCheck()
+    result = await check.run(_context(rented_pod_faults={"abc": []}, snapshot=_collected(changed)))
     assert result.passed is True
     fields = {record["field"]: record for record in _records(caplog) if "field" in record}
     assert fields["rented_pods.pod_abc.pid_readable"]["status"] == "different"
@@ -318,8 +300,10 @@ async def test_a_pod_cut_below_its_cpu_share_matches_the_resources_verdict(caplo
     caplog.set_level(logging.INFO, logger=rentals_shadow.__name__)
     cut = _snapshot()
     cut["containers"][0]["resources"]["cpuset_cpus"] = "0-1"
-    check, _ = _check(_collected(cut))
-    result = await check.run(_context(rented_pod_faults={"abc": ["cpuset_pinned"]}))
+    check = LiumdRentalsShadowCheck()
+    result = await check.run(
+        _context(rented_pod_faults={"abc": ["cpuset_pinned"]}, snapshot=_collected(cut))
+    )
     assert result.passed is True
     fields = {record["field"]: record for record in _records(caplog) if "field" in record}
     assert fields["rented_pods.pod_abc.pod_state.cpu_findings"]["status"] == "match"
@@ -331,7 +315,7 @@ async def test_the_snapshot_config_alone_is_compared_with_the_stored_verdict(cap
     # A cgroup-only finding is not in the snapshot; the stored verdict still carries it, so the
     # difference is logged with the note that names the missing read instead of being hidden.
     caplog.set_level(logging.INFO, logger=rentals_shadow.__name__)
-    check, _ = _check(_collected())
+    check = LiumdRentalsShadowCheck()
     result = await check.run(_context(rented_pod_faults={"abc": ["cpuset_pinned"]}))
     assert result.passed is True
     fields = {record["field"]: record for record in _records(caplog) if "field" in record}
@@ -422,24 +406,16 @@ def test_no_stored_pod_verdict_is_not_read_as_a_clean_one():
 
 @pytest.mark.asyncio
 async def test_no_snapshot_logs_a_skip_and_never_fails():
-    check, _ = _check(LiumdUnavailable("timeout", "no exit status"))
-    result = await check.run(_context())
+    check = LiumdRentalsShadowCheck()
+    result = await check.run(_context(snapshot=None))
     assert result.passed is True
     assert result.updates == {}
 
 
 @pytest.mark.asyncio
-async def test_a_refused_intent_is_a_skip_and_never_fails():
-    check, _ = _check(
-        LiumdRefusal(
-            exit_status=5,
-            error="nonce_replayed",
-            detail="already used",
-            echoed=True,
-            round_trip_ms=3,
-        )
-    )
-    result = await check.run(_context())
+async def test_a_stored_copy_without_a_snapshot_object_is_a_skip():
+    check = LiumdRentalsShadowCheck()
+    result = await check.run(_context(snapshot={"nonce": "n"}))
     assert result.passed is True
     assert result.updates == {}
 
@@ -448,19 +424,17 @@ async def test_a_refused_intent_is_a_skip_and_never_fails():
 async def test_an_unsampled_cycle_makes_no_record(caplog, monkeypatch):
     caplog.set_level(logging.INFO, logger=rentals_shadow.__name__)
     monkeypatch.setattr(settings, "LIUMD_RENTALS_SHADOW_EVERY_N_CYCLES", 4)
-    check, client = _check(_collected())
+    check = LiumdRentalsShadowCheck()
     result = await check.run(_context(redis=_Redis(counter=3)))
     assert result.passed is True
     assert _records(caplog) == []
-    assert client.calls == []
 
 
 @pytest.mark.asyncio
 async def test_no_scraped_specs_is_a_skip():
-    check, client = _check(_collected())
+    check = LiumdRentalsShadowCheck()
     result = await check.run(_context(specs={}))
     assert result.passed is True
-    assert client.calls == []
 
 
 def test_the_flag_is_the_only_gate(monkeypatch):

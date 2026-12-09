@@ -38,9 +38,18 @@ def _container(cpuset="", nano=8_000_000_000, oom=500, label="8", quota=0, perio
 
 
 def _ssh(
-    container=None, init_oom=500, raise_exc=None, cgroup_cpuset="", cpu_max="", proc_err="", runtime_fault="1"
+    container=None,
+    init_oom=500,
+    raise_exc=None,
+    cgroup_cpuset="",
+    cpu_max="",
+    proc_err="",
+    runtime_fault="1",
 ):
+    commands = []
+
     async def run(cmd, *args, **kwargs):
+        commands.append(cmd)
         if raise_exc is not None:
             raise raise_exc
         if cmd.startswith("/usr/bin/docker inspect"):
@@ -52,10 +61,47 @@ def _ssh(
             stderr="",
         )
 
-    return SimpleNamespace(run=run)
+    return SimpleNamespace(run=run, commands=commands)
 
 
-def _ctx(context_factory, ssh):
+def _rentals_snapshot(
+    cpuset="", nano=8_000_000_000, oom=500, label="8", quota=0, period=0, pid=4242
+):
+    return {
+        "snapshot": {
+            "containers": [
+                {
+                    "id": "a" * 64,
+                    "name": "pod_1",
+                    "state": "running",
+                    "host_pid": pid,
+                    "pid_mode": "",
+                    "lium": {"owned": True, "pod_id": "1", "container_type": "pod"},
+                    "labels": {RENTAL_CPU_COUNT_LABEL: label} if label else {},
+                    "resources": {
+                        "cpu_quota": quota or None,
+                        "cpu_period": period or None,
+                        "nano_cpus": nano,
+                        "cpuset_cpus": cpuset,
+                        "oom_score_adj": oom,
+                    },
+                    "network": {"mode": "bridge", "host": False, "networks": [], "ports": []},
+                }
+            ],
+            "self_container_id": None,
+            "errors": [],
+            "bounds": {},
+        },
+        "nonce": "nonce",
+        "executor_uuid": "executor-123",
+        "collected_at": 1_800_000_000,
+        "elapsed_ms": 10,
+        "build_sha": "abc1234",
+        "round_trip_ms": 20,
+    }
+
+
+def _ctx(context_factory, ssh, snapshot=None):
     rented = RentedExecutorsResponse(
         executors={
             "executor-123": RentedExecutor(
@@ -66,14 +112,15 @@ def _ctx(context_factory, ssh):
             )
         }
     )
-    state = build_state(specs={"cpu": {"count": 64}}, rented_data=rented)
+    state = build_state(specs={"cpu": {"count": 64}}, rented_data=rented, rentals_snapshot=snapshot)
     return context_factory(state=state, ssh=ssh)
 
 
-async def _run(ctx):
+async def _run(ctx, rentals=False):
     with patch(SETTINGS) as s:
         s.RENTED_POD_RESOURCES_CHECK_ENABLED = True
         s.DRY_RUN = False
+        s.VALIDATOR_LIUMD_RENTALS = rentals
         return await RentedPodResourcesCheck().run(ctx)
 
 
@@ -87,6 +134,51 @@ async def test_clean_pod_passes(context_factory):
     assert result.passed is True
     assert result.event.reason_code == Msg.RESOURCES_OK.reason
     assert _findings(result) == []
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_path_keeps_the_healthy_verdict(context_factory):
+    ssh = _ssh()
+    result = await _run(_ctx(context_factory, ssh, snapshot=_rentals_snapshot()), rentals=True)
+    assert result.passed is True
+    assert result.event.reason_code == Msg.RESOURCES_OK.reason
+    assert _findings(result) == []
+    assert result.event.what_we_saw["facts_source"] == "liumd_snapshot"
+    assert not any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cpuset", "nano"), [("2-7", 8_000_000_000), ("", 4_000_000_000)])
+async def test_the_snapshot_path_keeps_the_failing_verdict(context_factory, cpuset, nano):
+    old = await _run(_ctx(context_factory, _ssh(_container(cpuset=cpuset, nano=nano))))
+    ssh = _ssh()
+    new = await _run(
+        _ctx(context_factory, ssh, snapshot=_rentals_snapshot(cpuset=cpuset, nano=nano)),
+        rentals=True,
+    )
+    assert new.passed == old.passed is False
+    assert new.event.reason_code == old.event.reason_code == Msg.RESOURCES_REDUCED.reason
+    assert _findings(new) == _findings(old)
+    assert new.updates["state"].rented_pod_faults == old.updates["state"].rented_pod_faults
+    assert not any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+
+
+@pytest.mark.asyncio
+async def test_flag_off_keeps_the_docker_inspect_path(context_factory):
+    ssh = _ssh(_container())
+    result = await _run(_ctx(context_factory, ssh, snapshot=_rentals_snapshot()))
+    assert result.event.reason_code == Msg.RESOURCES_OK.reason
+    assert any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+    assert "facts_source" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_flag_on_without_a_snapshot_keeps_the_docker_inspect_path(context_factory):
+    ssh = _ssh(_container())
+    result = await _run(_ctx(context_factory, ssh), rentals=True)
+    assert result.event.reason_code == Msg.RESOURCES_OK.reason
+    assert any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+    assert "facts_source" not in result.event.what_we_saw
 
 
 @pytest.mark.asyncio
@@ -108,9 +200,7 @@ async def test_cpuset_covering_the_entitlement_is_not_pinned(context_factory):
 
 @pytest.mark.asyncio
 async def test_cpuset_without_label_or_quota_is_judged_against_host_cpus(context_factory):
-    result = await _run(
-        _ctx(context_factory, _ssh(_container(cpuset="0-31", nano=0, label=None)))
-    )
+    result = await _run(_ctx(context_factory, _ssh(_container(cpuset="0-31", nano=0, label=None))))
     assert _findings(result) == ["cpuset_pinned"]
 
 
@@ -216,20 +306,28 @@ async def test_memory_guard_coverage_is_counted_in_the_result(context_factory):
 
     async def run(cmd, *args, **kwargs):
         if "MemoryMin" in cmd:
-            return SimpleNamespace(exit_status=0, stdout="memory_min_skipped no_systemd\n", stderr="")
+            return SimpleNamespace(
+                exit_status=0, stdout="memory_min_skipped no_systemd\n", stderr=""
+            )
         return await inner_run(cmd, *args, **kwargs)
 
     result = await _run(_ctx(context_factory, SimpleNamespace(run=run)))
 
-    assert result.event.what_we_saw["memory_guard"] == {"set": 0, "failed": ["memory_min no_systemd"]}
+    assert result.event.what_we_saw["memory_guard"] == {
+        "set": 0,
+        "failed": ["memory_min no_systemd"],
+    }
 
 
 @pytest.mark.asyncio
 async def test_dry_run_validator_writes_no_memory_guard_on_the_host(context_factory):
     ctx = _ctx(context_factory, _ssh(_container()))
-    with patch(SETTINGS) as s, patch(
-        "neurons.validators.src.services.task.checks.rented_pod_resources.apply_host_memory_guard"
-    ) as guard:
+    with (
+        patch(SETTINGS) as s,
+        patch(
+            "neurons.validators.src.services.task.checks.rented_pod_resources.apply_host_memory_guard"
+        ) as guard,
+    ):
         s.RENTED_POD_RESOURCES_CHECK_ENABLED = True
         s.DRY_RUN = True
         result = await RentedPodResourcesCheck().run(ctx)
@@ -284,7 +382,6 @@ def test_the_newest_sysbox_fs_is_timed_against_the_pod():
     assert "command -v sysbox-fs" not in _INIT_READ_SCRIPT
 
 
-
 def _ssh_without_init_line(container):
     inspect = _ssh(container)
 
@@ -300,7 +397,10 @@ def _ssh_without_init_line(container):
 @pytest.mark.parametrize(
     "ssh",
     [
-        _ssh(_container(), proc_err="cat: /proc/4242/root/proc/sys/kernel/hostname: Permission denied"),
+        _ssh(
+            _container(),
+            proc_err="cat: /proc/4242/root/proc/sys/kernel/hostname: Permission denied",
+        ),
         _ssh_without_init_line(_container()),
     ],
 )

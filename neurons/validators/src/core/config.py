@@ -441,6 +441,9 @@ class Settings(BaseSettings):
         env="LIUMD_SECURITY_SHADOW_TIMEOUT_SECONDS", default=60
     )
     VALIDATOR_LIUMD_HOST_FACTS: bool = Field(env="VALIDATOR_LIUMD_HOST_FACTS", default=False)
+    # The rented pod checks read the typed rentals snapshot instead of their own `docker inspect`.
+    # Off by default; staging turns it on after the shadow proves parity.
+    VALIDATOR_LIUMD_RENTALS: bool = Field(env="VALIDATOR_LIUMD_RENTALS", default=False)
     # The GPU health check reads the typed GPU health snapshot instead of its SSH NVML probe.
     # Off by default; staging turns it on after the shadow proves parity.
     VALIDATOR_LIUMD_GPU_HEALTH: bool = Field(env="VALIDATOR_LIUMD_GPU_HEALTH", default=False)

@@ -7,6 +7,7 @@ import os
 import subprocess
 import uuid
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import asyncssh
 import pytest
@@ -30,7 +31,10 @@ def _proc(tmp_path, pid: int, uid_map: str) -> None:
 
 
 def _ssh(proc: str):
+    commands = []
+
     async def run(cmd, check=False):
+        commands.append(cmd)
         if cmd.startswith("/usr/bin/docker inspect"):
             return SimpleNamespace(exit_status=0, stdout="/pod_1 4242\n/pod_2 4343\n", stderr="")
         # the real read, pointed at the fake /proc
@@ -39,10 +43,41 @@ def _ssh(proc: str):
         )
         return SimpleNamespace(exit_status=out.returncode, stdout=out.stdout, stderr=out.stderr)
 
-    return SimpleNamespace(run=run)
+    return SimpleNamespace(run=run, commands=commands)
 
 
-def _ctx(context_factory, ssh, **overrides):
+def _rentals_snapshot(*, created="2026-11-17T19:44:26.034526789Z"):
+    return {
+        "snapshot": {
+            "containers": [
+                {
+                    "id": f"{i}" * 64,
+                    "name": f"pod_{i}",
+                    "state": "running",
+                    "host_pid": 4242 if i == 1 else 4343,
+                    "pid_mode": "",
+                    "created_at": created,
+                    "lium": {"owned": True, "pod_id": str(i), "container_type": "pod"},
+                    "labels": {"io.lium.pod_id": str(i)},
+                    "resources": {},
+                    "network": {"mode": "bridge", "host": False, "networks": [], "ports": []},
+                }
+                for i in (1, 2)
+            ],
+            "self_container_id": None,
+            "errors": [],
+            "bounds": {},
+        },
+        "nonce": "nonce",
+        "executor_uuid": "executor-123",
+        "collected_at": 1_800_000_000,
+        "elapsed_ms": 10,
+        "build_sha": "abc1234",
+        "round_trip_ms": 20,
+    }
+
+
+def _ctx(context_factory, ssh, snapshot=None, **overrides):
     rented = RentedExecutorsResponse(
         executors={
             "executor-123": RentedExecutor(
@@ -59,8 +94,19 @@ def _ctx(context_factory, ssh, **overrides):
     # each context is its own run, as in the validator
     overrides.setdefault("pipeline_id", str(uuid.uuid4()))
     return context_factory(
-        state=build_state(rented_data=rented, specs={"executor_pid_mode": "host"}), ssh=ssh, **overrides
+        state=build_state(
+            rented_data=rented,
+            specs={"executor_pid_mode": "host"},
+            rentals_snapshot=snapshot,
+        ),
+        ssh=ssh,
+        **overrides,
     )
+
+
+async def _run(ctx, rentals=False):
+    with patch.object(rented_pod_ownership.settings, "VALIDATOR_LIUMD_RENTALS", rentals):
+        return await RentedPodOwnershipCheck().run(ctx)
 
 
 @pytest.mark.asyncio
@@ -90,6 +136,80 @@ async def test_runc_pods_and_matching_owners_are_ok(context_factory, tmp_path):
     pods = {p["container"]: p for p in result.event.what_we_saw["pods"]}
     assert pods["pod_1"]["uid_map_base"] == 0 and pods["pod_1"]["outside_namespace"] == []
     assert "unread" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_path_keeps_the_healthy_verdict(context_factory, tmp_path):
+    me = os.getuid()
+    _proc(tmp_path, 4242, f"         0     {me}      65536\n")
+    _proc(tmp_path, 4343, f"         0     {me}      65536\n")
+    ssh = _ssh(str(tmp_path))
+    result = await _run(_ctx(context_factory, ssh, snapshot=_rentals_snapshot()), rentals=True)
+    assert result.event.reason_code == Msg.OK.reason
+    assert result.event.what_we_saw["facts_source"] == "liumd_snapshot"
+    assert not any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_path_keeps_the_shifted_verdict(context_factory, tmp_path):
+    me = os.getuid()
+    _proc(tmp_path, 4242, f"         0     {me + 200000}      65536\n")
+    _proc(tmp_path, 4343, f"         0     {me}      65536\n")
+    boot = 1794946803  # 2026-11-17T20:20:03Z
+    ssh = _ssh_with_uptime(str(tmp_path), f"1400.25\n4242 42\n--\n{boot}\n")
+    result = await _run(
+        _ctx(
+            context_factory,
+            ssh,
+            snapshot=_rentals_snapshot(created="2026-11-17T19:44:26.034526789Z"),
+        ),
+        rentals=True,
+    )
+    assert result.event.reason_code == Msg.SHIFTED.reason
+    pods = {p["container"]: p for p in result.event.what_we_saw["pods"]}
+    assert pods["pod_1"]["started_after_boot_s"] == 1358
+    assert pods["pod_1"]["created_before_boot"] is True
+    assert not any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+
+
+@pytest.mark.asyncio
+async def test_a_pod_missing_from_the_snapshot_falls_back_to_docker_inspect(
+    context_factory, tmp_path
+):
+    me = os.getuid()
+    _proc(tmp_path, 4242, f"         0     {me}      65536\n")
+    _proc(tmp_path, 4343, f"         0     {me}      65536\n")
+    partial = _rentals_snapshot()
+    partial["snapshot"]["containers"] = partial["snapshot"]["containers"][:1]
+    ssh = _ssh(str(tmp_path))
+    result = await _run(_ctx(context_factory, ssh, snapshot=partial), rentals=True)
+    assert result.event.reason_code == Msg.OK.reason
+    assert any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+    assert "facts_source" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_flag_off_keeps_the_docker_inspect_path(context_factory, tmp_path):
+    me = os.getuid()
+    _proc(tmp_path, 4242, f"         0     {me}      65536\n")
+    _proc(tmp_path, 4343, f"         0     {me}      65536\n")
+    ssh = _ssh(str(tmp_path))
+    result = await _run(_ctx(context_factory, ssh, snapshot=_rentals_snapshot()))
+    assert result.event.reason_code == Msg.OK.reason
+    assert any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+    assert "facts_source" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_flag_on_without_a_snapshot_keeps_the_docker_inspect_path(context_factory, tmp_path):
+    me = os.getuid()
+    _proc(tmp_path, 4242, f"         0     {me}      65536\n")
+    _proc(tmp_path, 4343, f"         0     {me}      65536\n")
+    ssh = _ssh(str(tmp_path))
+    result = await _run(_ctx(context_factory, ssh), rentals=True)
+    assert result.event.reason_code == Msg.OK.reason
+    assert any(cmd.startswith("/usr/bin/docker inspect") for cmd in ssh.commands)
+    assert "facts_source" not in result.event.what_we_saw
 
 
 @pytest.mark.asyncio
@@ -172,7 +292,10 @@ def test_read_command_reports_a_missing_pid_without_failing(tmp_path):
 @pytest.mark.parametrize(
     "line, outside",
     [
-        ("4242|0 100000 65536|100000|", []),  # /root unread (no /root in the image): / alone decides
+        (
+            "4242|0 100000 65536|100000|",
+            [],
+        ),  # /root unread (no /root in the image): / alone decides
         ("4242|0 100000 65536|7|", ["/"]),  # / shifted with /root unread
         ("4242|0 100000 65536||100000", None),  # / unread, /root fine: unknown, not healthy
         ("4242|0 100000 65536||7", ["/root"]),  # /root shifted proves it even with / unread
@@ -228,10 +351,11 @@ def _ssh_with_uptime(proc: str, uptime_and_ages: str):
 
     async def run(cmd, check=False):
         if cmd.startswith("cut -d' ' -f1 /proc/uptime"):
+            inner.commands.append(cmd)
             return SimpleNamespace(exit_status=0, stdout=uptime_and_ages, stderr="")
         return await inner.run(cmd, check=check)
 
-    return SimpleNamespace(run=run)
+    return SimpleNamespace(run=run, commands=inner.commands)
 
 
 @pytest.mark.parametrize(
@@ -320,7 +444,9 @@ async def test_shifted_pods_with_different_histories_are_not_all_blamed_on_the_h
 
 
 @pytest.mark.asyncio
-async def test_each_age_stays_with_its_own_pid_when_one_pid_prints_nothing(context_factory, tmp_path):
+async def test_each_age_stays_with_its_own_pid_when_one_pid_prints_nothing(
+    context_factory, tmp_path
+):
     # stand case e: ps prints nothing for pid 4242 (gone since the read) and 30 s for 4343
     me = os.getuid()
     _proc(tmp_path, 4242, f"         0     {me + 200000}      65536\n")
@@ -402,7 +528,9 @@ async def test_a_runtime_process_younger_than_a_pod_is_listed_as_its_own_outcome
     assert result.event.what_we_saw.get("runtime_restarted_under_pods") == restarted
 
 
-@pytest.mark.parametrize("template", [Msg.SHIFTED, Msg.SHIFTED_AFTER_CONTAINER_RESTART, Msg.SHIFTED_MIXED])
+@pytest.mark.parametrize(
+    "template", [Msg.SHIFTED, Msg.SHIFTED_AFTER_CONTAINER_RESTART, Msg.SHIFTED_MIXED]
+)
 def test_shifted_remediation_sends_provider_to_support_not_a_host_ownership_change(template):
     assert "uid_map" not in template.remediation
     assert "Contact support" in template.remediation
@@ -417,7 +545,13 @@ def test_shifted_remediation_sends_provider_to_support_not_a_host_ownership_chan
         # one created 30 s after the boot and started 50 s after it: not there at the stop, so not the host's alone
         ("2026-11-17T20:20:33Z", 1350, "2026-11-17T19:00:00Z", 1390, Msg.SHIFTED_MIXED),
         # both created after the boot, early and late starts: created or restarted on the running host
-        ("2026-11-17T20:20:33Z", 1350, "2026-11-17T20:30:00Z", 42, Msg.SHIFTED_AFTER_CONTAINER_RESTART),
+        (
+            "2026-11-17T20:20:33Z",
+            1350,
+            "2026-11-17T20:30:00Z",
+            42,
+            Msg.SHIFTED_AFTER_CONTAINER_RESTART,
+        ),
         # creation unknown: early start reads as the host stop, late start as a restart
         ("?", 1350, "?", 42, Msg.SHIFTED_MIXED),
         ("?", 1350, "2026-11-17T19:00:00Z", 1390, Msg.SHIFTED),
@@ -432,8 +566,12 @@ async def test_every_shifted_pod_gets_the_cause_its_creation_and_start_show(
     _proc(tmp_path, 4242, f"         0     {me + 200000}      65536\n")
     _proc(tmp_path, 4343, f"         0     {me + 200000}      65536\n")
     boot = 1794946803  # 2026-11-17T20:20:03Z, uptime 1400 s
-    out = f"1400.25\n4242 {age_1}\n4343 {age_2}\n--\n{boot}\n/pod_1 {created_1}\n/pod_2 {created_2}\n"
-    result = await RentedPodOwnershipCheck().run(_ctx(context_factory, _ssh_with_uptime(str(tmp_path), out)))
+    out = (
+        f"1400.25\n4242 {age_1}\n4343 {age_2}\n--\n{boot}\n/pod_1 {created_1}\n/pod_2 {created_2}\n"
+    )
+    result = await RentedPodOwnershipCheck().run(
+        _ctx(context_factory, _ssh_with_uptime(str(tmp_path), out))
+    )
     assert result.event.remediation == template.remediation
 
 
@@ -486,7 +624,8 @@ async def test_the_runtime_read_runs_in_a_real_shell_and_dates_from_the_kernel(m
             return SimpleNamespace(exit_status=out.returncode, stdout=out.stdout, stderr=out.stderr)
 
         restarted, started_at = await RentedPodOwnershipCheck()._runtime_restarted_under(
-            SimpleNamespace(ssh=SimpleNamespace(run=run)), [{"pid": os.getpid(), "container": "pod_1"}]
+            SimpleNamespace(ssh=SimpleNamespace(run=run)),
+            [{"pid": os.getpid(), "container": "pod_1"}],
         )
     finally:
         daemon.kill()
@@ -505,8 +644,13 @@ def test_a_pod_whose_files_are_being_handed_back_to_the_host_is_not_shifted():
     assert pod["being_reverted"] == ["/", "/usr", "/usr/lib"]
     # every path at host root (never shifted into the range) and sudo files alone at host root stay shifted
     assert judge("4242|0 231072 65536|0||0|0|0|0|0|0|0|0")["outside_namespace"]
-    assert judge("4242|0 231072 65536|231072|231072|0|0|0|0|231072|231072|231072|231072")["outside_namespace"] == [
-        "/etc/sudoers", "/etc/sudoers.d", "/etc/sudoers.d/README", "/usr/bin/sudo",
+    assert judge("4242|0 231072 65536|231072|231072|0|0|0|0|231072|231072|231072|231072")[
+        "outside_namespace"
+    ] == [
+        "/etc/sudoers",
+        "/etc/sudoers.d",
+        "/etc/sudoers.d/README",
+        "/usr/bin/sudo",
     ]
 
 
@@ -559,18 +703,26 @@ def _mid_revert_ssh(pid: int = 4242):
             return SimpleNamespace(exit_status=0, stdout=f"/pod_1 {pid}\n/pod_2 4343\n", stderr="")
         if cmd.startswith("for p in"):
             line = _MID_REVERT.replace("4242|", f"{pid}|", 1)
-            return SimpleNamespace(exit_status=0, stdout=f"{line}\n4343|0 231072 65536|231072|231072\n", stderr="")
+            return SimpleNamespace(
+                exit_status=0, stdout=f"{line}\n4343|0 231072 65536|231072|231072\n", stderr=""
+            )
         return SimpleNamespace(exit_status=0, stdout="", stderr="")
 
     return SimpleNamespace(run=run)
 
 
 @pytest.mark.asyncio
-async def test_the_hand_back_shape_still_there_next_cycle_on_the_same_pod_is_shifted(context_factory):
+async def test_the_hand_back_shape_still_there_next_cycle_on_the_same_pod_is_shifted(
+    context_factory,
+):
     # a hand-back cut short (power lost), then the pod running on: the shape lasts, the pod is not stopping
     services = build_services()
-    first = await RentedPodOwnershipCheck().run(_ctx(context_factory, _mid_revert_ssh(), services=services))
-    second = await RentedPodOwnershipCheck().run(_ctx(context_factory, _mid_revert_ssh(), services=services))
+    first = await RentedPodOwnershipCheck().run(
+        _ctx(context_factory, _mid_revert_ssh(), services=services)
+    )
+    second = await RentedPodOwnershipCheck().run(
+        _ctx(context_factory, _mid_revert_ssh(), services=services)
+    )
     assert first.event.reason_code == Msg.UNREAD.reason
     assert second.event.reason_code == Msg.SHIFTED.reason
     pod = next(p for p in second.event.what_we_saw["pods"] if p["container"] == "pod_1")
@@ -591,16 +743,22 @@ def _clean_ssh(pid: int = 4242):
 
 async def _reasons(context_factory, services, ssh_list):
     return [
-        (await RentedPodOwnershipCheck().run(_ctx(context_factory, ssh, services=services))).event.reason_code
+        (
+            await RentedPodOwnershipCheck().run(_ctx(context_factory, ssh, services=services))
+        ).event.reason_code
         for ssh in ssh_list
     ]
 
 
 @pytest.mark.asyncio
-async def test_a_pod_back_on_a_new_init_pid_still_in_the_hand_back_shape_is_shifted(context_factory):
+async def test_a_pod_back_on_a_new_init_pid_still_in_the_hand_back_shape_is_shifted(
+    context_factory,
+):
     # a pod started again into the shape has finished its stop, so the shape lasts (a restart does not
     # repair it); a provider restarting the pod every cycle, or a pod crash-looping on its broken sudo, gets no unread
-    reasons = await _reasons(context_factory, build_services(), [_mid_revert_ssh(4242 + i) for i in range(4)])
+    reasons = await _reasons(
+        context_factory, build_services(), [_mid_revert_ssh(4242 + i) for i in range(4)]
+    )
     assert reasons == [Msg.UNREAD.reason] + [Msg.SHIFTED.reason] * 3
 
 
@@ -620,7 +778,9 @@ async def test_a_dry_run_reads_the_mark_but_never_writes_it(context_factory, mon
     # an honest stop into a second one
     services = build_services()
     monkeypatch.setattr(rented_pod_ownership.settings, "DRY_RUN", True)
-    dry = await _reasons(context_factory, services, [_mid_revert_ssh(), _mid_revert_ssh(), _clean_ssh()])
+    dry = await _reasons(
+        context_factory, services, [_mid_revert_ssh(), _mid_revert_ssh(), _clean_ssh()]
+    )
     assert dry == [Msg.UNREAD.reason, Msg.UNREAD.reason, Msg.OK.reason]
     assert services.redis.store == {}
     monkeypatch.setattr(rented_pod_ownership.settings, "DRY_RUN", False)
@@ -628,14 +788,17 @@ async def test_a_dry_run_reads_the_mark_but_never_writes_it(context_factory, mon
     # a live mark the dry run sees is read, and the dry run leaves it in place
     monkeypatch.setattr(rented_pod_ownership.settings, "DRY_RUN", True)
     assert await _reasons(context_factory, services, [_mid_revert_ssh(), _clean_ssh()]) == [
-        Msg.SHIFTED.reason, Msg.OK.reason
+        Msg.SHIFTED.reason,
+        Msg.OK.reason,
     ]
     assert len(services.redis.store) == 1
 
 
 @pytest.mark.asyncio
 async def test_the_hand_back_shape_is_shifted_when_redis_cannot_say(context_factory):
-    ctx = _ctx(context_factory, _mid_revert_ssh(), services=build_services(redis=FakeRedis(failing=True)))
+    ctx = _ctx(
+        context_factory, _mid_revert_ssh(), services=build_services(redis=FakeRedis(failing=True))
+    )
     result = await RentedPodOwnershipCheck().run(ctx)
     assert result.event.reason_code == Msg.SHIFTED.reason
 
@@ -673,7 +836,9 @@ async def test_a_first_sight_run_again_after_a_dropped_session_stays_unread(cont
         return SimpleNamespace(run=_mid_revert_ssh().run, is_closed=lambda: False)
 
     ctx = _ctx(context_factory, _drops_after_the_ownership_read(), services=services)
-    _, events, _ = await Pipeline([RentedPodOwnershipCheck()], _NullSink(), reconnect=reconnect).run(ctx)
+    _, events, _ = await Pipeline(
+        [RentedPodOwnershipCheck()], _NullSink(), reconnect=reconnect
+    ).run(ctx)
     assert [e.reason_code for e in events] == [Msg.UNREAD.reason] and reconnects == [1]
     # the next run still sees the shape: a lasting state
     assert await _reasons(context_factory, services, [_mid_revert_ssh()]) == [Msg.SHIFTED.reason]
@@ -685,7 +850,9 @@ class _SlowRedis(FakeRedis):
 
 
 @pytest.mark.asyncio
-async def test_a_redis_slower_than_the_budget_leaves_the_hand_back_shifted_in_bounded_time(context_factory, monkeypatch):
+async def test_a_redis_slower_than_the_budget_leaves_the_hand_back_shifted_in_bounded_time(
+    context_factory, monkeypatch
+):
     # a pool wait of a minute per call must not eat the validation deadline
     monkeypatch.setattr(rented_pod_ownership, "MID_REVERT_MARKS_BUDGET_SECONDS", 0.05)
     ctx = _ctx(context_factory, _mid_revert_ssh(), services=build_services(redis=_SlowRedis()))
@@ -717,13 +884,17 @@ async def test_names_the_node_was_not_asked_about_are_ignored(context_factory):
     async def run(cmd, check=False):
         if cmd.startswith("/usr/bin/docker inspect"):
             forged = "".join(f"/forged_{i} {5000 + i}\n" for i in range(1000))
-            return SimpleNamespace(exit_status=0, stdout="/pod_1 4242\n/pod_2 4343\n" + forged, stderr="")
+            return SimpleNamespace(
+                exit_status=0, stdout="/pod_1 4242\n/pod_2 4343\n" + forged, stderr=""
+            )
         if cmd.startswith("for p in"):
             assert "5000" not in cmd
         return await inner.run(cmd, check)
 
     services = build_services()
-    await RentedPodOwnershipCheck().run(_ctx(context_factory, SimpleNamespace(run=run), services=services))
+    await RentedPodOwnershipCheck().run(
+        _ctx(context_factory, SimpleNamespace(run=run), services=services)
+    )
     assert len(services.redis.store) == 1
 
 
@@ -740,6 +911,8 @@ async def test_a_later_sight_run_again_after_a_dropped_session_stays_shifted(con
         return SimpleNamespace(run=_mid_revert_ssh().run, is_closed=lambda: False)
 
     ctx = _ctx(context_factory, _drops_after_the_ownership_read(), services=services)
-    _, events, _ = await Pipeline([RentedPodOwnershipCheck()], _NullSink(), reconnect=reconnect).run(ctx)
+    _, events, _ = await Pipeline(
+        [RentedPodOwnershipCheck()], _NullSink(), reconnect=reconnect
+    ).run(ctx)
     assert [e.reason_code for e in events] == [Msg.SHIFTED.reason]
     assert services.redis.store == earlier
