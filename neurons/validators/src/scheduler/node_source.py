@@ -9,7 +9,7 @@ from services.pod_ssh_probe import POD_STATUS_RUNNING
 
 
 class MinerNodeSource:
-    """The scheduler's `NodeSource`: every node every miner lists, plus the rented ones no miner listed."""
+    """The scheduler's `NodeSource`: every node the miners list or the backend rents, except manual rentals."""
 
     def __init__(
         self,
@@ -45,15 +45,16 @@ class MinerNodeSource:
         nodes: list[Node] = []
         for executor_id, miner_hotkey in miner_hotkey_by_executor_id.items():
             lowercase_id = executor_id.lower()
+            # a manual rental is the renter's machine: the validator does not contact it
+            if lowercase_id in manual_rental_lowercase_ids:
+                continue
             rented_executor = rented_executor_by_lowercase_id.get(lowercase_id)
-            is_manually_rented = lowercase_id in manual_rental_lowercase_ids
             nodes.append(
                 Node(
                     executor_id=executor_id,
                     miner_hotkey=miner_hotkey,
-                    # a manual rental may be absent from `executors`; it must never get the idle-node checks
-                    is_rented=rented_executor is not None or is_manually_rented,
-                    rented_pods=() if is_manually_rented else get_watched_rented_pods(executor_id, rented_executor),
+                    is_rented=rented_executor is not None,
+                    rented_pods=get_watched_rented_pods(executor_id, rented_executor),
                 )
             )
         return nodes

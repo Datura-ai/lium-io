@@ -8,6 +8,7 @@ from collections import defaultdict
 from typing import Any
 
 import bittensor
+from pydantic import TypeAdapter, ValidationError
 
 from clients.subtensor_client import SubtensorClient
 from scheduler.core import Node, NodeCommand
@@ -207,9 +208,10 @@ def get_readings_by_command(
         error = outcome.error
         if error is None and isinstance(outcome.reading, dict):
             try:
-                readings_by_command[command] = command.reading_type(**outcome.reading)
+                # nested readings (a list of dataclasses) are built too, not left as dicts
+                readings_by_command[command] = TypeAdapter(command.reading_type).validate_python(outcome.reading)
                 continue
-            except TypeError as exc:
+            except ValidationError as exc:
                 error = f"reading does not fit {command.reading_type.__name__}: {exc}"
         logger.warning(
             "liumd command gave no reading: node=%s command=%s error=%s",

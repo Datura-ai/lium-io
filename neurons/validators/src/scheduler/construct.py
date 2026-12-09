@@ -6,6 +6,7 @@ from core.config import settings
 from daos.scheduler_check_state import SchedulerCheckStateDao
 from scheduler.backend_data_source import RefreshedBackendDataSource
 from scheduler.checks.disk_space import DiskSpaceCheck
+from scheduler.checks.node_telemetry import NodeTelemetryCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.checks.rented_pod_ssh import RentedPodSshCheck
 from scheduler.command_runner import CommandRunner
@@ -25,7 +26,7 @@ def construct_scheduler(
     subtensor_client: SubtensorClient,
     keypair: bittensor.Keypair,
 ) -> Scheduler:
-    checks: list[Check] = [RentedPodSshCheck(), DiskSpaceCheck(), RegistryPullCheck()]
+    checks: list[Check] = [RentedPodSshCheck(), DiskSpaceCheck(), RegistryPullCheck(), NodeTelemetryCheck()]
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
     )
@@ -48,6 +49,7 @@ def construct_scheduler(
         period_seconds_by_family={
             Family.POD_WATCH: settings.SCHEDULER_POD_WATCH_PERIOD_SECONDS,
             Family.READS: settings.SCHEDULER_READS_PERIOD_SECONDS,
+            Family.TELEMETRY: settings.SCHEDULER_TELEMETRY_PERIOD_SECONDS,
             Family.NETWORK: settings.REGISTRY_PULL_PROBE_INTERVAL_HOURS * SECONDS_PER_HOUR,
         },
         task_timeout_seconds=settings.SCHEDULER_TASK_TIMEOUT_SECONDS,

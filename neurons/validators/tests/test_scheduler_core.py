@@ -367,6 +367,22 @@ def test_an_idle_node_check_skips_a_rented_node():
     assert targets == []
 
 
+def test_a_node_check_targets_an_idle_node():
+    check = RecordingCheck("alpha", Family.TELEMETRY, [ReadAlpha()], target_kind=TargetKind.NODE)
+
+    targets = get_check_targets(IDLE_NODE, check)
+
+    assert targets == [IDLE_NODE]
+
+
+def test_a_node_check_targets_a_rented_node():
+    check = RecordingCheck("alpha", Family.TELEMETRY, [ReadAlpha()], target_kind=TargetKind.NODE)
+
+    targets = get_check_targets(RENTED_NODE, check)
+
+    assert targets == [RENTED_NODE]
+
+
 def test_a_rented_pod_check_targets_every_rented_pod_of_the_node():
     check = RecordingCheck("alpha", Family.POD_WATCH, [ReadAlpha()], target_kind=TargetKind.RENTED_POD)
 

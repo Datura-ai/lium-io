@@ -200,17 +200,17 @@ async def test_a_rented_executor_no_miner_listed_is_still_a_node():
 
 
 @pytest.mark.asyncio
-async def test_a_manually_rented_executor_has_no_watched_pods():
+async def test_a_manually_rented_node_is_not_returned():
     rented_executor = build_rented_executor("miner-a", [build_backend_pod("pod-1", ssh_port=2222, status="RUNNING")])
     backend_data = build_backend_data(
         {"executor-manual": rented_executor},
         manual_rental_executors={"executor-manual": ManualRentalInfo(gpu_model="NVIDIA H100", gpu_count=8)},
     )
-    source = build_node_source({"miner-a": ["executor-manual"]}, backend_data)
+    source = build_node_source({"miner-a": ["executor-manual", "executor-idle"]}, backend_data)
 
     nodes = await source.get_nodes()
 
-    assert nodes == [Node(executor_id="executor-manual", miner_hotkey="miner-a", is_rented=True, rented_pods=())]
+    assert nodes == [Node(executor_id="executor-idle", miner_hotkey="miner-a", is_rented=False, rented_pods=())]
 
 
 @pytest.mark.asyncio
@@ -253,15 +253,29 @@ async def test_a_node_keeps_the_id_the_miner_sent_and_matches_the_backend_rental
 
 
 @pytest.mark.asyncio
-async def test_a_manually_rented_node_absent_from_the_rented_executors_is_rented():
+async def test_a_manually_rented_node_absent_from_the_rented_executors_is_not_returned_in_any_id_case():
     backend_data = build_backend_data(
         manual_rental_executors={"executor-manual": ManualRentalInfo(gpu_model="NVIDIA H100", gpu_count=8)},
     )
-    source = build_node_source({"miner-a": ["executor-manual"]}, backend_data)
+    source = build_node_source({"miner-a": ["EXECUTOR-MANUAL"]}, backend_data)
 
     nodes = await source.get_nodes()
 
-    assert nodes == [Node(executor_id="executor-manual", miner_hotkey="miner-a", is_rented=True, rented_pods=())]
+    assert nodes == []
+
+
+@pytest.mark.asyncio
+async def test_a_manually_rented_node_no_miner_listed_is_not_returned():
+    rented_executor = build_rented_executor("miner-b", [])
+    backend_data = build_backend_data(
+        {"executor-manual": rented_executor},
+        manual_rental_executors={"executor-manual": ManualRentalInfo(gpu_model="NVIDIA H100", gpu_count=8)},
+    )
+    source = build_node_source({"miner-a": []}, backend_data)
+
+    nodes = await source.get_nodes()
+
+    assert nodes == []
 
 
 @pytest.mark.asyncio

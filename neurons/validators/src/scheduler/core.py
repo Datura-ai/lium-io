@@ -32,6 +32,7 @@ class Family(StrEnum):
 
 
 class TargetKind(StrEnum):
+    NODE = "node"    # rented or not
     IDLE_NODE = "idle_node"
     RENTED_POD = "rented_pod"
 
@@ -171,9 +172,11 @@ class DecisionPublisher(Protocol):
 
 
 def get_check_targets(node: Node, check: Check) -> list[Target]:
-    # "only idle nodes" and "every rented pod" are decided here, not in each check
+    # "every node", "only idle nodes" and "every rented pod" are decided here, not in each check
     if check.target_kind is TargetKind.RENTED_POD:
         return list(node.rented_pods)
+    if check.target_kind is TargetKind.NODE:
+        return [node]
     return [] if node.is_rented else [node]
 
 
