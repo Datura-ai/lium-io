@@ -578,6 +578,9 @@ async def _read_kernel_gpu_views(
             ssh.run(HOST_KERNEL_GPU_VIEW_CMD if host_view else KERNEL_GPU_VIEW_CMD),
             timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS,
         )
+        if res.exit_status is None:
+            # the channel closed before the command reported: our read never finished
+            raise ConnectionError("kernel GPU view read ended with no exit status")
         if res.exit_status != 0:
             raise RuntimeError(
                 "NVIDIA /proc GPU view query failed on executor: "
