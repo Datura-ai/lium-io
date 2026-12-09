@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import shlex
 import time
 from types import SimpleNamespace
@@ -34,7 +35,9 @@ from services.docker_service import (
 from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, STOPPED_UNITS_READ_COMMAND
 from services.host_memory_guard import host_memory_guard_script
 from services.hung_gpu_reset import HUNG_GPU_QUERY_COMMAND, HungGpuResult
+from services.nvidia_devices import HOST_PROC_GPU_INFO_CMD
 from services.redis_service import GPU_RESET_PENDING_KIND
+from services.rental_docker_sdk import build_gpu_docker_config
 from services.prerun_host_probe import prerun_host_probe_command
 from helpers import no_host_start_lock, shared_pod_start_stop_lock
 
@@ -678,27 +681,70 @@ async def test_a_vanished_replacement_never_masks_an_undo_guard_refusal_that_lef
     assert result.error_code == getattr(FailedContainerErrorCodes, code)
 
 
+_OLD_CARDS = [f"GPU-old-{i}" for i in range(1, 9)]
+
+
+def _gpu_request(uuids: list[str]) -> list[dict]:
+    return [{"Driver": "", "Count": 0, "DeviceIDs": uuids, "Capabilities": [["gpu"]], "Options": {}}]
+
+
+def _reads_gpu_list(cmd: str) -> bool:
+    # the undo's counted read; the pre-run probe reads the same directory without counting it
+    return "/proc/driver/nvidia/gpus" in cmd and "wc -l" in cmd
+
+
+def _answer_parked_gpus(
+    ssh, device_requests, entries: int = 0, host_rows: list[str] = (), container_rows: list[str] = (), list_exit: int = 0
+):
+    # the undo's reads: the parked container's device request, then the node's kernel GPU list (entry count, host rows)
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if ".HostConfig.DeviceRequests" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(stdout=json.dumps(device_requests) + "\n")
+        if _reads_gpu_list(cmd):
+            ssh.commands.append(cmd)
+            # the container's own view answers only a command that falls back to it
+            rows = list(host_rows) or (list(container_rows) if HOST_PROC_GPU_INFO_CMD in cmd else [])
+            listing = f"{entries}\n" + "".join(f"{uuid}, {minor}\n" for minor, uuid in enumerate(rows))
+            return _ssh_result(exit_status=list_exit, stdout="" if list_exit else listing)
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+
+
 @pytest.mark.parametrize(
-    ("visible", "starts"),
-    [(["GPU-new"], False), (["GPU-old-2", "GPU-new"], True), ([], True)],
-    ids=["card_set_swapped", "one_card_missing", "procfs_unreadable"],
+    ("entries", "host_rows", "container_rows", "fails_at_gpu", "starts"),
+    [
+        (8, [f"GPU-new-{i}" for i in range(1, 9)], [], True, False),
+        (8, [*_OLD_CARDS[:7], "GPU-new-8"], [], True, False),
+        (8, _OLD_CARDS, [], False, True),
+        (0, [], [], False, True),
+        (8, _OLD_CARDS[:7], [], False, True),  # one entry could not be read: it may be the pod's
+        (8, [], [*_OLD_CARDS[:7], "GPU-new-8"], False, True),  # binds stale after a GPU reset name a card set that is gone
+    ],
+    ids=["card_set_swapped", "one_of_eight_missing", "all_present", "list_empty", "list_incomplete", "host_view_empty"],
 )
 @pytest.mark.asyncio
-async def test_a_failed_edit_skips_the_restore_start_only_when_all_pod_gpus_left_the_node(svc, monkeypatch, caplog, visible, starts):
-    # after a VM move swapped the whole card set, the old container's device request names cards the
-    # node no longer has, so it cannot start; it gets its name back, stopped
+async def test_a_failed_edit_skips_the_restore_start_when_any_pod_gpu_left_the_node(
+    svc, monkeypatch, caplog, entries, host_rows, container_rows, fails_at_gpu, starts
+):
+    # Docker refuses the start with `unknown device` when any one card of the device request is gone, so the old
+    # container gets its name back, stopped; a list that is not read completely keeps the start
     from services.nvidia_devices import MissingRentedGpuError
 
     payload = _edit_payload()
     ssh = _ssh_recording()
     _patch_happy(svc, monkeypatch, ssh)
+    _answer_parked_gpus(ssh, _gpu_request(_OLD_CARDS), entries, host_rows, container_rows)
     monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
-    requested = ["GPU-old-1", "GPU-old-2"]
-    missing = [u for u in requested if u not in visible]
-    monkeypatch.setattr(
-        "services.docker_service.build_gpu_docker_config_for_executor",
-        AsyncMock(side_effect=MissingRentedGpuError(requested_uuids=requested, visible_uuids=visible, missing_uuids=missing)),
-    )
+    if fails_at_gpu:
+        missing = [u for u in _OLD_CARDS if u not in host_rows]
+        error = MissingRentedGpuError(requested_uuids=_OLD_CARDS, visible_uuids=host_rows, missing_uuids=missing)
+        monkeypatch.setattr("services.docker_service.build_gpu_docker_config_for_executor", AsyncMock(side_effect=error))
+    else:
+        monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=RuntimeError("sshd install failed")))
     name, parked = _pod_name(payload), _kept(payload)
 
     result = await _run(svc, payload)
@@ -712,6 +758,70 @@ async def test_a_failed_edit_skips_the_restore_start_only_when_all_pod_gpus_left
         svc._bring_up_existing_container.assert_not_awaited()
         assert "restore skipped: pod GPUs no longer on node" in caplog.text
         assert "unknown device" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_edit_failed_at_the_kept_copy_never_starts_a_container_whose_card_left(svc, monkeypatch, caplog):
+    # the edit failed before the GPU step, so no GPU error tells the undo: it reads the node itself
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    ssh.kept = [f"kept_unmounted_{payload.pod_id}_1700000000"]
+    _report_unmounted(ssh)
+    _answer_parked_gpus(ssh, _gpu_request(_OLD_CARDS), 8, [*_OLD_CARDS[:7], "GPU-new-8"])
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/usr/bin/docker cp" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(exit_status=1, stderr="no space left on device")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "park_current_container"
+    svc._bring_up_existing_container.assert_not_awaited()
+    assert _docker(ssh.commands, "start") == []
+    assert "restore skipped: pod GPUs no longer on node" in caplog.text
+    assert "unknown device" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_gpu_list_read_that_times_out_keeps_the_restore_start_and_the_edits_own_failure(svc, monkeypatch):
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    _answer_parked_gpus(ssh, _gpu_request(_OLD_CARDS), list_exit=124)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=RuntimeError("gocryptfs: EPERM")))
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "docker_run"
+    assert any(_reads_gpu_list(c) for c in ssh.commands)
+    svc._bring_up_existing_container.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_container_that_requests_all_gpus_is_started_without_reading_the_gpu_list(svc, monkeypatch):
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    _answer_parked_gpus(ssh, [{"Driver": "", "Count": -1, "DeviceIDs": None, "Capabilities": [["gpu"]]}])
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=RuntimeError("gocryptfs: EPERM")))
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert any(".HostConfig.DeviceRequests" in c for c in ssh.commands)
+    assert not any(_reads_gpu_list(c) for c in ssh.commands)
+    svc._bring_up_existing_container.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -1425,7 +1535,11 @@ async def test_park_renames_back_only_when_a_last_read_says_it_still_runs(svc, m
         assert after_last_read == [f"/usr/bin/docker rename {parked} {name}"]
         svc._bring_up_existing_container.assert_not_awaited()
     else:
-        assert after_last_read == [f"/usr/bin/docker rm -fv {name} 2>/dev/null || true", f"/usr/bin/docker rename {parked} {name}"]
+        assert after_last_read == [
+            f"/usr/bin/docker inspect -f '{{{{json .HostConfig.DeviceRequests}}}}' id-{name}",  # the undo's GPU read
+            f"/usr/bin/docker rm -fv {name} 2>/dev/null || true",
+            f"/usr/bin/docker rename {parked} {name}",
+        ]
         svc._bring_up_existing_container.assert_awaited_once()
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
 
@@ -2048,6 +2162,38 @@ async def test_a_failed_copy_onto_the_kept_copy_fails_the_edit_and_keeps_both(sv
 
 
 @pytest.mark.asyncio
+async def test_an_unreadable_parked_layer_stays_as_another_kept_copy_and_the_reboot_goes_on(svc, monkeypatch):
+    # the host rebooted with a changed card set: the pod's container was already stopped, so on the containerd store
+    # its layer is never readable and its files cannot go onto the earlier kept copy
+    payload = _edit_payload(gpu_uuids=["GPU-new-1", "GPU-new-2"])
+    ssh = _ssh_recording()
+    old = f"kept_unmounted_{payload.pod_id}_1700000000"
+    ssh.kept = [old]
+    _report_unmounted(ssh)
+    _answer_parked_gpus(ssh, _gpu_request(["GPU-old-1", "GPU-old-2"]), 2, ["GPU-new-1", "GPU-new-2"])
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/usr/bin/docker cp" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(exit_status=86, stderr="the parked layer could not be read")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+    _patch_happy(svc, monkeypatch, ssh)
+    gpu_config = AsyncMock(return_value=build_gpu_docker_config(["GPU-new-1", "GPU-new-2"]))
+    monkeypatch.setattr("services.docker_service.build_gpu_docker_config_for_executor", gpu_config)
+    name = _pod_name(payload)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, ContainerCreated)
+    assert gpu_config.await_args.args[1] == ["GPU-new-1", "GPU-new-2"]
+    assert _docker(ssh.commands, "rename") == [f"/usr/bin/docker rename {name} {_kept(payload)}"]
+    assert [c for c in _docker(ssh.commands, "rm -fv") if f"id-{name}" in c or f"id-{old}" in c] == []
+
+
+@pytest.mark.asyncio
 async def test_a_kept_container_left_by_a_crashed_edit_is_the_pod_and_stays_kept(svc, monkeypatch):
     payload = _edit_payload()
     ssh = _ssh_recording(container_present=False)
@@ -2082,6 +2228,28 @@ async def test_a_recovered_kept_container_is_never_merged_into_an_older_kept_cop
     assert isinstance(result, ContainerCreated)
     assert _docker(ssh.commands, "cp") == []
     assert _docker(ssh.commands, "rm -fv id-") == []
+
+
+@pytest.mark.asyncio
+async def test_the_kept_copy_exits_with_its_own_code_when_no_upper_dir_is_readable(tmp_path):
+    # a stopped container on the containerd store: no GraphDriver upper dir, no mounts, none passed in
+    import subprocess
+
+    from services.docker_service import _PARKED_LAYER_UNREADABLE_EXIT, _EditSwap
+
+    ssh = _ssh_recording()
+    swap = _EditSwap(ssh, "pod_x", {})
+    swap.plaintext_path = "/root"
+    await swap._copy_into_kept("kept_unmounted_x_2", "kept_unmounted_x_1", None)
+    [copy] = [c for c in ssh.commands if "/usr/bin/docker cp" in c]
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/sh\nexit 1\n")
+    docker.chmod(0o755)
+
+    done = subprocess.run(["sh", "-c", copy.replace("/usr/bin/docker", str(docker))], capture_output=True, text=True)
+
+    assert done.returncode == _PARKED_LAYER_UNREADABLE_EXIT
+    assert "the parked layer could not be read" in done.stderr
 
 
 @pytest.mark.parametrize(
