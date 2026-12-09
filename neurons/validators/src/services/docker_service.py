@@ -2396,6 +2396,8 @@ class _EditSwap:
         self.undo_guard_refused = False
         # the undo's bridge-lost refusal (the host's), kept to hold the node on it
         self.undo_bridge_lost: BaseException | None = None
+        # why the failed edit's undo did not bring the pod back, None when it did: the failure reason says so, never the park
+        self.undo_error: str | None = None
         # The replacement's own Docker ID, once `docker run` returned it. The undo removes by this ID:
         # a concurrent retry may hold the pod name by then, and removing by name would delete it.
         self.replacement_id: str | None = None
@@ -2571,15 +2573,15 @@ class _EditSwap:
         """Copy the files the parked layer itself added or changed under the plaintext path, outside the validator start
         windows (the ones its layer check counts), onto the earlier kept copy, newer over older. Read from the upper dir:
         the stopped container's merged path would carry image files over older renter files. No readable upper dir or
-        any other failure fails the edit; the pod comes back."""
+        any other failure fails the edit, which the undo then reverses."""
         if not self.plaintext_path:
-            raise Exception("[park_current_container] the pod's volume path is unknown; the pod was restored")
+            raise Exception("[park_current_container] the pod's volume path is unknown")
         copy = _kept_copy_command(parked, kept, self.plaintext_path.rstrip("/"), upper_dir)
         copied = await _run_with_host_timeout(self.ssh_client, f"bash -c {shlex.quote(copy)}", _KEPT_COPY_TIMEOUT_SECONDS)
         if copied.exit_status != 0:
             raise Exception(
                 f"[park_current_container] the renter files could not be copied onto the pod's kept copy ({kept}): "
-                f"{(copied.stderr or '').strip() or f'exit {copied.exit_status}'}; the pod was restored"
+                f"{(copied.stderr or '').strip() or f'exit {copied.exit_status}'}"
             )
         self.copied_to_kept = True
 
@@ -2822,6 +2824,8 @@ class _EditSwap:
         cards, so it cannot start; the container gets its name back, stopped. A kept one (``keep_parked``)
         is brought up the same way, remounted only if it was mounted when parked, and takes the pod name only once it is seen running."""
         q_name, q_parked = shlex.quote(self.container_name), shlex.quote(self.parked_name)
+        # replaced by the outcome below; stays if the undo raises before it
+        self.undo_error = "the undo did not finish"
         if self.replacement_id or not self.name_held_by_other:
             q_replacement = shlex.quote(self.replacement_id) if self.replacement_id else q_name
             await self._run(f"/usr/bin/docker rm -fv {q_replacement} 2>/dev/null || true")
@@ -2858,6 +2862,7 @@ class _EditSwap:
             error = f"docker rename: {(renamed.stderr or '').strip()}"
         elif not start:
             # a kept one stays stopped under its kept name, out of every sweep
+            self.undo_error = "not started: the pod's GPUs are no longer on the node"
             logger.warning(
                 _m(
                     "Edit failed; restore skipped: pod GPUs no longer on node",
@@ -2879,6 +2884,7 @@ class _EditSwap:
             started = await self._run(f"/usr/bin/docker start {q_name}")
             if started.exit_status != 0:
                 error = f"docker start: {(started.stderr or '').strip()}"
+        self.undo_error = error
         extra = get_extra_info({**self.default_extra, "parked": self.parked_name, "restored": error is None})
         if error is None:
             logger.warning(_m("Edit failed; the pod's previous container was restored", extra=extra))
@@ -13988,6 +13994,8 @@ class DockerService:
                     "failure_step": current_step,
                     **({"error_class": error_class} if error_class else {}),
                     **({"container_logs_tail": log_tail} if log_tail else {}),
+                    # a failed edit's undo that did not bring the pod back: the reason never reads as restored
+                    **({"undo_error": edit_swap.undo_error} if edit_swap is not None and edit_swap.undo_error else {}),
                 }),
             )
             # DAH-3593: an expected outcome is one line with a reason and no traceback. The renter

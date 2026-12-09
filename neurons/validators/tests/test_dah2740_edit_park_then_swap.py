@@ -2051,6 +2051,47 @@ async def test_a_failed_copy_onto_the_kept_copy_fails_the_edit_and_keeps_both(sv
 
 
 @pytest.mark.asyncio
+async def test_a_failed_copy_whose_undo_cannot_start_the_pod_never_reads_as_restored(svc, monkeypatch):
+    # 9 Dec: the reason said "the pod was restored" before the undo ran, and the undo's start then failed
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    ssh.kept = [f"kept_unmounted_{payload.pod_id}_1700000000"]
+    _report_unmounted(ssh)
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/usr/bin/docker cp" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(exit_status=1, stderr="the parked layer could not be read")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+    _patch_happy(svc, monkeypatch, ssh)
+    started = AsyncMock(side_effect=RuntimeError("unknown device"))
+    monkeypatch.setattr(docker_service._EditSwap, "restore", _restore_whose_start_fails(started))
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    started.assert_awaited()
+    assert "the pod was restored" not in result.detail
+    assert '"undo_error": "RuntimeError: unknown device"' in result.detail
+
+
+def _restore_whose_start_fails(failing_start):
+    real = docker_service._EditSwap.restore
+
+    async def _restore(self, start: bool = True):
+        async def _bring_up(*_args):
+            await failing_start()
+
+        self.bring_up = _bring_up
+        await real(self, start=start)
+
+    return _restore
+
+
+@pytest.mark.asyncio
 async def test_a_kept_container_left_by_a_crashed_edit_is_the_pod_and_stays_kept(svc, monkeypatch):
     payload = _edit_payload()
     ssh = _ssh_recording(container_present=False)
