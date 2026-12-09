@@ -67,6 +67,7 @@ from .checks import (
     LiumdGpuHealthShadowCheck,
     LiumdNetworkShadowCheck,
     LiumdRentalsShadowCheck,
+    LiumdSecurityShadowCheck,
     LiumdSnapshotShadowCheck,
     LiumdVerifyCheck,
     LoginUserCheck,
@@ -163,6 +164,13 @@ def _rentals_shadow_checks() -> list[Check]:
     if not settings.LIUMD_RENTALS_SHADOW_ENABLED:
         return []
     return [LiumdRentalsShadowCheck()]
+
+
+def _security_shadow_checks() -> list[Check]:
+    """The security collection-parity shadow, only when its flag is on; log-only."""
+    if not settings.LIUMD_SECURITY_SHADOW_ENABLED:
+        return []
+    return [LiumdSecurityShadowCheck()]
 
 
 def _liumd_checks(mode: str) -> list[Check]:
@@ -483,6 +491,9 @@ class PipelineFactory:
                 # TenantEnforcementCheck, which reads its pods first.
                 ProviderMaintenanceCheck(),
                 SshdBootstrapCheck(),
+                # The security sample reads the sshd and account facts the checks above settled, and
+                # the host key the SSH handshake presented, before the rented halt. Log-only.
+                *_security_shadow_checks(),
                 # Reap orphaned (non-rented) rental containers BEFORE the port checks.
                 # A pod container that outlives its rental (e.g. BROKEN_BY_PROVIDER, which the
                 # platform deliberately does not tear down) keeps binding the rental port range.
@@ -692,6 +703,9 @@ class PipelineFactory:
                 CollateralStatusCheck(),
                 ProviderMaintenanceCheck(),
                 SshdBootstrapCheck(),
+                # The security sample reads the sshd and account facts the checks above settled, and
+                # the host key the SSH handshake presented, before the rented halt. Log-only.
+                *_security_shadow_checks(),
                 _STALE_CONTAINER_CLEANUP_SINGLETON,
                 ProviderSideLoadCheck(),
                 _CUSTOM_BUILD_ORPHAN_SWEEP_SINGLETON,

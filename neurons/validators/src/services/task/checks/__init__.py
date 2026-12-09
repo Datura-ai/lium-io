@@ -34,6 +34,7 @@ from .liumd_docker_shadow import LiumdDockerShadowCheck
 from .liumd_gpu_health_shadow import LiumdGpuHealthShadowCheck
 from .liumd_network_shadow import LiumdNetworkShadowCheck
 from .liumd_rentals_shadow import LiumdRentalsShadowCheck
+from .liumd_security_shadow import LiumdSecurityShadowCheck
 from .liumd_snapshot_shadow import LiumdSnapshotShadowCheck
 from .liumd_verify import LiumdVerifyCheck
 from .login_user import LoginUserCheck
@@ -118,6 +119,7 @@ __all__ = [
     "LiumdGpuHealthShadowCheck",
     "LiumdNetworkShadowCheck",
     "LiumdRentalsShadowCheck",
+    "LiumdSecurityShadowCheck",
     "LiumdSnapshotShadowCheck",
     "LiumdVerifyCheck",
     "MachineSpecScrapeCheck",
