@@ -1685,20 +1685,22 @@ async def test_a_pod_the_backend_is_still_removing_is_no_rental_and_the_check_fa
 class _InspectSSH:
     """The host's `docker inspect` of the held pods: one running, one removed (docker's "No such object")."""
 
-    def __init__(self):
+    def __init__(self, stderr="Error: No such object: pod_gone\n"):
         self.commands: list[str] = []
+        self.stderr = stderr
 
     async def run(self, command, **kwargs):
         self.commands.append(command)
         if command.startswith("/usr/bin/docker inspect"):
-            return SimpleNamespace(
-                stdout='"/pod_still" "running"\n', stderr="Error: No such object: pod_gone\n", exit_status=1
-            )
+            return SimpleNamespace(stdout='"/pod_still" "running"\n', stderr=self.stderr, exit_status=1)
         return SimpleNamespace(stdout="", stderr="", exit_status=0)
 
 
 @pytest.mark.asyncio
-async def test_the_containers_of_pods_the_backend_is_still_deleting_are_read_and_reported():
+@pytest.mark.parametrize(
+    "stderr", ["Error: No such object: pod_gone\n", "error: no such object: pod_gone\n"]  # Docker 29 is lowercase
+)
+async def test_the_containers_of_pods_the_backend_is_still_deleting_are_read_and_reported(stderr):
     """DAH-7816: a delete whose docker rm outlived its reply finishes on the host later, and no check read the
     container of a DELETING pod (the rented list leaves it out), so the backend never learned it was gone and penalised
     a live node. The backend's skipped answer names those pods; their containers are read here and reported."""
@@ -1717,7 +1719,7 @@ async def test_the_containers_of_pods_the_backend_is_still_deleting_are_read_and
 
     from tests.helpers import make_context
 
-    ctx = make_context(services=services, state=state, ssh=_InspectSSH())
+    ctx = make_context(services=services, state=state, ssh=_InspectSSH(stderr))
 
     with patch("neurons.validators.src.services.task.checks.rental_verification.settings"):
         result = await RentalVerificationCheck().run(ctx)

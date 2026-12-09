@@ -12,7 +12,7 @@ from functools import partial
 from typing import Any
 
 import asyncssh
-from core.docker_utils import DockerCommand
+from core.docker_utils import DockerCommand, reports_missing_container
 from datura.rental_egress import RULES_MISSING_STEP_DETAIL
 from payload_models.payloads import (
     ContainerCreated,
@@ -1998,7 +1998,7 @@ async def _remove_over_shell(ctx: Context, *, container_name: str, volume_name: 
         )
     # `docker rm -f` of a name that does not exist exits 1 with "No such container": nothing left behind.
     # Any other non-zero exit (dockerd down also exits 1) means the container's state is unknown.
-    if removed.exit_status != 0 and "No such container" not in (removed.stderr or ""):
+    if removed.exit_status != 0 and not reports_missing_container(removed.stderr or ""):
         return f"docker rm exited {removed.exit_status}: {(removed.stderr or '')[-_TAIL_CHARS:]}"
     # the same for the named volume: "no such volume" (either spelling the CLI has used) is nothing
     # left behind, anything else is unknown

@@ -38,6 +38,7 @@ from core.docker_utils import (
     df_available_bytes,
     df_command,
     parse_df_available_bytes,
+    reports_missing_container,
 )
 from datura.rental_egress import (
     HELPER_TIMEOUT_SECONDS,
@@ -678,7 +679,6 @@ class _VolumeEncryptionState(enum.Enum):
     UNKNOWN = "unknown"
 
 
-_DOCKER_NO_SUCH_CONTAINER_PHRASE = "No such container"
 _DOCKER_REMOVAL_IN_PROGRESS_PHRASES = ("409", "removal", "already in progress")
 _DOCKER_READ_TIMEOUT_PHRASE = "read timed out"
 _DOCKER_READ_TIMEOUT_EXCEPTION_NAMES = frozenset({"ReadTimeout", "ReadTimeoutError"})
@@ -3504,7 +3504,7 @@ CANCELLED_CREATE_ABORT_TIMEOUT_SECONDS = 30.0
 
 
 def _is_missing_docker_container_error(exc: Exception) -> bool:
-    return any(_DOCKER_NO_SUCH_CONTAINER_PHRASE in text for text in _exception_texts(exc))
+    return any(reports_missing_container(text) for text in _exception_texts(exc))
 
 
 def _is_docker_container_removal_in_progress_error(exc: Exception) -> bool:

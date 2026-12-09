@@ -752,11 +752,15 @@ async def test_a_pod_left_on_the_old_cards_reports_its_container_state(context_f
 
 
 @pytest.mark.asyncio
-async def test_a_pod_whose_container_docker_no_longer_has_reports_it_absent(context_factory):
+@pytest.mark.parametrize(
+    "stderr",
+    ["Error: No such object: container_pod1\n", "error: no such object: container_pod1\n"],  # Docker 29 is lowercase
+)
+async def test_a_pod_whose_container_docker_no_longer_has_reports_it_absent(context_factory, stderr):
     ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,))
 
     async def run(cmd, timeout=None):
-        return SimpleNamespace(stdout="", exit_status=1, stderr="Error: No such object: container_pod1\n")
+        return SimpleNamespace(stdout="", exit_status=1, stderr=stderr)
 
     ctx.ssh.run = run
 

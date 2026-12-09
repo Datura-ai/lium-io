@@ -51,6 +51,7 @@ from services.gpu_reset import container_gpu_uuids
 from services.redis_service import GPU_ANCHOR_KEY
 
 from core.config import settings
+from core.docker_utils import reports_missing_container
 from core.utils import _m, get_extra_info
 
 from ..availability import ReachSource, ReachTarget
@@ -350,7 +351,7 @@ class GpuLossHoldCheck:
                 seen = ContainerState.RUNNING
             elif status.get(name) in _STOPPED_STATUSES:
                 seen = ContainerState.EXITED
-            elif name and f"No such object: {name}" in stderr:
+            elif name and reports_missing_container(stderr, name):
                 seen = ContainerState.ABSENT
             else:
                 continue  # not observed: say nothing rather than unknown over an earlier reading

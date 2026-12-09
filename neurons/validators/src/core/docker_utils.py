@@ -374,15 +374,16 @@ def parse_df_available_bytes(stdout: str) -> int:
     return int(columns[3])
 
 
-# Docker's two ways of saying the container is not on this host any more. Kept separate from
-# services.docker_service._is_missing_docker_container_error, which reads an exception and matches
-# case-sensitively; this one reads `docker inspect` stderr, which says "No such object".
+# Docker's two ways of saying the container is not on this host any more. Matched case-insensitively:
+# Docker 29's CLI prints "error: no such object: <name>" where older ones print "Error: No such object: <name>".
 _MISSING_CONTAINER_MARKERS = ("no such object", "no such container")
 
 
-def _reports_missing_container(message: str) -> bool:
+def reports_missing_container(message: str, name: str = "") -> bool:
+    """True when Docker's message says the container (the named one, if given) is not on the host."""
     lowered = message.lower()
-    return any(marker in lowered for marker in _MISSING_CONTAINER_MARKERS)
+    suffix = f": {name.lower()}" if name else ""
+    return any(marker + suffix in lowered for marker in _MISSING_CONTAINER_MARKERS)
 
 
 async def collect_container_death_diagnostics(
@@ -427,7 +428,7 @@ async def collect_container_death_diagnostics(
                 capture_errors.append(f"inspect: non-object state JSON: {parsed_state!r}")
         else:
             stderr = (getattr(inspect_result, "stderr", "") or "").strip()
-            diagnostics.container_missing = _reports_missing_container(stderr)
+            diagnostics.container_missing = reports_missing_container(stderr)
             capture_errors.append(f"inspect: {stderr or 'empty stdout'}")
     except asyncio.CancelledError:
         raise
