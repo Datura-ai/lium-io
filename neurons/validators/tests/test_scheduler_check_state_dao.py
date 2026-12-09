@@ -146,6 +146,38 @@ async def test_save_finished_with_unknown_keeps_previous_verdict_and_updates_mem
 
 
 @pytest.mark.asyncio
+async def test_save_finished_with_same_verdict_keeps_verdict_at(dao, session_maker):
+    # Arrange
+    due_check = DueCheck(FakeCheckWithoutMemory(), NODE, [], None)
+    await dao.save_finished(due_check, Decision(verdict=Verdict.FAILED, reason="port_closed"), NEXT_DUE_AT)
+    state_before = await get_state(session_maker, "fake_without_memory")
+
+    # Act
+    await dao.save_finished(due_check, Decision(verdict=Verdict.FAILED, reason="port_closed"), NEXT_DUE_AT)
+
+    # Assert
+    state = await get_state(session_maker, "fake_without_memory")
+    assert state.verdict_at == state_before.verdict_at
+    assert state.checked_at > state_before.checked_at
+
+
+@pytest.mark.asyncio
+async def test_save_finished_with_changed_verdict_moves_verdict_at(dao, session_maker):
+    # Arrange
+    due_check = DueCheck(FakeCheckWithoutMemory(), NODE, [], None)
+    await dao.save_finished(due_check, Decision(verdict=Verdict.FAILED, reason="port_closed"), NEXT_DUE_AT)
+    state_before = await get_state(session_maker, "fake_without_memory")
+
+    # Act
+    await dao.save_finished(due_check, Decision(verdict=Verdict.OK), NEXT_DUE_AT)
+
+    # Assert
+    state = await get_state(session_maker, "fake_without_memory")
+    assert state.verdict == Verdict.OK
+    assert state.verdict_at > state_before.verdict_at
+
+
+@pytest.mark.asyncio
 async def test_save_finished_without_decision_only_moves_schedule(dao, session_maker):
     # Arrange
     due_check = DueCheck(FakeCheckWithMemory(), NODE, [], None)

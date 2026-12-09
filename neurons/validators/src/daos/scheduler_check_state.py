@@ -74,7 +74,8 @@ class SchedulerCheckStateDao(BaseDao):
                 state.memory = dump_to_json_value(decision.next_memory)
                 state.evidence = dump_to_json_value(decision.evidence)
                 if decision.verdict is not Verdict.UNKNOWN:
+                    if state.verdict != decision.verdict:
+                        state.verdict_at = now
                     state.verdict = decision.verdict
                     state.reason = decision.reason
-                    state.verdict_at = now
             session.add(state)
