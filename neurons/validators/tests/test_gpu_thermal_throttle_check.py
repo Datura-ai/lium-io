@@ -400,7 +400,7 @@ async def test_a_replaced_marked_gpu_is_cleared(context_factory):
     ],
 )
 async def test_a_collapsed_gpu_that_comes_back_after_one_absent_cycle_is_held_again(context_factory, absent_cycle):
-    # kuro round 15: absence is not proof, so the hold must not be lost by pulling the card for one scrape
+    # DAH-8005: absence is not proof, so one scrape without the card must not end its hold
     redis = FakeRedis()
     await run(context_factory, {**COLLAPSED_ROW, "uuid": "GPU-a"}, h100(uuid="GPU-b"), rented=True, redis=redis)
     await run(context_factory, *absent_cycle, redis=redis)

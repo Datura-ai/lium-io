@@ -430,7 +430,7 @@ class GpuThermalThrottleCheck:
         # only a busy reading judge_gpu can judge proves a card; one missing a clock or the reasons is not clean
         proven = {detail.get("uuid") for detail in details if _clears_hold(detail)}
         present = [detail.get("uuid") for detail in details]
-        # a marked card that left and came back is still unproven: absence never proves a card (kuro round 15)
+        # a marked card that left and came back is still unproven: absence never proves a card (DAH-8005)
         returned = gone & set(present)
         marked = stored | returned
         # a marked card the scrape no longer lists was replaced (a lost card is GpuLossHoldCheck's), so it
