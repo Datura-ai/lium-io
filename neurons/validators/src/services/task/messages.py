@@ -1035,6 +1035,15 @@ class SysboxRequiredMessages:
         impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
         remediation="Re-run the executor installer (nvidia_docker_sysbox_setup.sh) while the node has no rental.",
     )
+    SYSBOX_OUTDATED_RENTED = MessageTemplate(
+        event="Sysbox older than the minimum on a rented executor",
+        reason="SYSBOX_BELOW_MINIMUM_VERSION",
+        severity="error",
+        # an availability error: the backend hides the node and refuses new rentals, a rental on it runs on
+        category=AVAILABILITY_CATEGORY,
+        impact="Node hidden and not rentable until its Sysbox is at the minimum version (a running rental is kept)",
+        remediation="Re-run the executor installer (nvidia_docker_sysbox_setup.sh) once the current rental ends.",
+    )
     SYSBOX_OK = MessageTemplate(
         event="Sysbox requirement satisfied",
         reason="SYSBOX_REQUIRED_OK",
