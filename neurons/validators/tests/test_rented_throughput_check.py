@@ -328,7 +328,9 @@ async def test_two_failures_in_the_last_three_readings_strike_with_a_pass_betwee
         check = RentedThroughputCheck()
         assert (await check.run(ctx)).event.reason_code == Msg.SLOW_ONCE.reason
         clock.now += 31 * 60
-        assert (await check.run(ctx)).passed
+        passed = await check.run(ctx)
+        # the fail is still in the window, but this reading passed: it says so (review at 0be9e973)
+        assert passed.passed and passed.event.reason_code == Msg.OK.reason
         clock.now += 3 * 3600 + 60
         third = await check.run(ctx)
         assert not third.passed and third.event.reason_code == Msg.SLOW.reason and len(runner.commands) == 3
@@ -428,7 +430,7 @@ async def test_a_busy_renter_is_no_verdict_and_keeps_the_streak(busy):
         await check.run(ctx)
         clock.now += 31 * 60
         busy = await check.run(ctx)
-        assert busy.passed and busy.event.reason_code == Msg.SLOW_ONCE.reason
+        assert busy.passed and busy.event.reason_code == Msg.UNMEASURED.reason  # no verdict, not "slow once"
         clock.now += 31 * 60
         assert (await check.run(ctx)).passed is False
 
@@ -1241,7 +1243,7 @@ async def test_enforced_pressure_is_no_verdict_on_both_sides_and_keeps_the_strea
         await check.run(ctx)
         clock.now += 31 * 60
         under_pressure = await check.run(ctx)
-        assert under_pressure.passed and under_pressure.event.reason_code == Msg.SLOW_ONCE.reason
+        assert under_pressure.passed and under_pressure.event.reason_code == Msg.UNMEASURED.reason
         what = under_pressure.event.what_we_saw
         assert what["probe_skipped"] == "disk pressure" and what["disk_verdict"] == what["network_verdict"] == "none"
         assert what["disk_pressure"]["reason"] == "syncfs" and what["endpoints"] == []

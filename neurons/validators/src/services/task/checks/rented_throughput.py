@@ -501,8 +501,8 @@ class RentedThroughputCheck:
     cannot be read makes it inconclusive; an unsure measurement stays inconclusive. Incomplete pod counters (a pod stopped, restarted or unreadable) make a
     failing side inconclusive too. Inconclusive = no strike and no pass however many in a row (owner decision: IO that
     cannot be attributed never fails a node), re-probed after RETRY_SECONDS.
-    READINGS_BEFORE_VERDICT failing readings of one side in a row (RETRY_SECONDS apart; a side's lone failure older than
-    STREAK_GAP_SECONDS starts no streak) zero the score
+    READINGS_BEFORE_VERDICT failing readings among one side's last WINDOW_READINGS measured ones (a pass between them
+    hides neither; an entry older than _window_seconds() drops out) zero the score
     (RENTED_THROUGHPUT_SLOW) until that side passes a reading; so do LATE_SKIPS_BEFORE_VERDICT due readings in a row
     skipped for too little cycle time (RENTED_THROUGHPUT_NOT_RUN), until a reading completes. Non-fatal: the rental keeps running.
 
@@ -835,7 +835,9 @@ class RentedThroughputCheck:
             return self._skipped(
                 ctx, "not due", last={**what, "read_at": state.at, "next_at": state.next_due_at()}
             )
-        if state.failures_in_a_row:
+        # this reading failed a side (its own entry ends that side's window); an older fail still in a window after a
+        # pass is not news
+        if any(w and w[-1] == [state.at, "fail"] for w in (state.net_window, state.disk_window)):
             template = Msg.SLOW_ONCE
         elif state.measured:
             template = Msg.OK
