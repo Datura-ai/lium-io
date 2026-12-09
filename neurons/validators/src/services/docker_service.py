@@ -8233,7 +8233,7 @@ class DockerService:
         default_extra: dict,
         host_probe: PrerunHostProbe | None = None,
     ) -> list[str]:
-        """Remove every DPHN cache volume on the host except the ones THIS create asks for.
+        """Remove stale volumes only from the cache families this create requests.
 
         The cache volume name carries the model + runtime version, so a Dolphin model update makes the
         backend ask for a different name. Without this sweep the previous ~37 GB set would sit on the
