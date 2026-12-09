@@ -32,7 +32,7 @@ writes the collapsed UUIDs to Redis (``gpu_thermal_hold:<hotkey>:<executor uuid>
 last collapse). An unrented cycle with marked GPUs still unproven fails as a collapse does (held_from_rental). A
 marked GPU is cleared by a busy reading that is not collapsed and carries the clocks and reasons judge_gpu needs, or
 when a scrape whose every row has a UUID no longer lists it (replaced: the mark keeps it as gone, and the same UUID
-listed again is held again, since absence proves nothing about the card); the reading is the scrape's, taken before
+listed again is held again); the reading is the scrape's, taken before
 the matmul, so on an idle node only a filler or the host's own load at scrape time clears it. DAH-6469: an unrented
 node held with no new collapse and no filler gets that load from the validator, every such cycle: the kernel-fault
 probe runs dense FMA work on every card (``--heat-seconds``), and after LOAD_WARMUP_SECONDS, with the load still
@@ -430,11 +430,11 @@ class GpuThermalThrottleCheck:
         # only a busy reading judge_gpu can judge proves a card; one missing a clock or the reasons is not clean
         proven = {detail.get("uuid") for detail in details if _clears_hold(detail)}
         present = [detail.get("uuid") for detail in details]
-        # a marked card that left and came back is still unproven: absence never proves a card (DAH-8005)
+        # a card the mark keeps as gone is marked again when a scrape lists it
         returned = gone & set(present)
         marked = stored | returned
         # a marked card the scrape no longer lists was replaced (a lost card is GpuLossHoldCheck's), so it
-        # no longer holds the node, but it stays remembered as gone in case the same UUID comes back;
+        # no longer holds the node and is kept in the mark as gone;
         # a row without a uuid could be any marked card, so then none counts as replaced
         # the rows under load only clear a card by its own clean reading: replacement is the cycle's scrape's call
         if readings is None and present and all(isinstance(uuid, str) and uuid for uuid in present):

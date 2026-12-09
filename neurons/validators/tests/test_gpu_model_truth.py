@@ -71,8 +71,7 @@ def test_a_card_bigger_than_the_reported_model_passes(model, cc, sm_count):
 
 
 @pytest.mark.parametrize("model", ["NVIDIA RTX 6000D", "NVIDIA RTX PRO 6000D Blackwell Workstation Edition"])
-def test_an_ampere_card_under_either_6000d_spelling_fails(model):
-    # an 80 GB Ampere card (cc 8.0) fits the 6000D VRAM window; only the compute capability tells them apart
+def test_either_6000d_spelling_is_judged_by_its_compute_capability(model):
     assert gpu_model_mismatch(_specs(model), {"cc": "8.0", "sm_count": 108}) is not None
     assert gpu_model_mismatch(_specs(model), {"cc": "12.0", "sm_count": 188}) is None
 
@@ -1106,7 +1105,7 @@ def test_an_nvml_alias_of_a_listed_model_is_judged():
 
 
 def test_every_rated_model_is_judged_by_its_compute_capability():
-    # a rated name the judge skips is a name any card can claim
+    # every rated model has a compute capability to judge
     assert sorted(set(GPU_MODEL_RATES) - set(EXPECTED_CC_AND_SM) - set(EXPECTED_CC_ONLY)) == []
     assert sorted(set(EXPECTED_CC_ONLY) & set(EXPECTED_CC_AND_SM)) == []
 
