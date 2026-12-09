@@ -206,7 +206,10 @@ def _dns_parity(dns: dict[str, Any]) -> list[FieldComparison]:
 
 
 def _egress_parity(egress: dict[str, Any], specs: dict[str, Any]) -> list[FieldComparison]:
-    if egress.get("is_private") is True:
+    public_ip = egress.get("public_ip")
+    if public_ip:
+        comparison = _compare("specs.egress_ip", specs.get("egress_ip"), public_ip)
+    elif egress.get("is_private") is True:
         comparison = _compare(
             "specs.egress_ip",
             specs.get("egress_ip"),
@@ -220,6 +223,7 @@ def _egress_parity(egress: dict[str, Any], specs: dict[str, Any]) -> list[FieldC
         )
     return [
         comparison,
+        _compare("egress.public_ip", None, public_ip, scope=NEW),
         _compare("egress.is_private", None, egress.get("is_private"), scope=NEW),
         _compare("egress.device", None, egress.get("device"), scope=NEW),
         _compare("egress.destination", None, egress.get("destination"), scope=NEW),
