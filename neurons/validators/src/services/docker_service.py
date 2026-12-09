@@ -589,6 +589,29 @@ def _filler_run_volume_gb(volume_limit_gb: int | None, cache_volumes: list[Cache
     return min(volume_limit_gb, FILLER_RUN_VOLUME_GB_BESIDE_ENGY_CACHE)
 
 
+def _cache_download_is_affordable(payload: ContainerCreateRequest, download_gb: float, free_gb: float) -> bool:
+    # a FILLER cache download of `download_gb` on a node with `free_gb` of real free disk
+    floor_gb: int = DPHN_CACHE_LISTING_FLOOR_GB + DPHN_CACHE_FREE_MARGIN_GB
+    # DAH-5014: free_gb is real disk, every cache on it counted as used. The pod's own volume is
+    # created (preallocated) after this check, so the floor must hold with both on disk.
+    # Granted, the cache shrinks the run volume (_filler_run_volume_gb), so the floor is held with that size.
+    free_after_gb: float = free_gb - download_gb - (
+        _filler_run_volume_gb(payload.volume_limit_gb, payload.cache_volumes) or 0
+    )
+    # A download the run's own volume could hold is not refused for its share: refused, it lands in that
+    # volume anyway and is fetched again on every launch (prod 26 Oct: kimi-k3 on an 8xB300).
+    # Granted for that reason only while the node still fits the model beside it (ENGY_CACHE_MIN_FREE_BESIDE_GB).
+    # No volume limit (no --storage-opt): the run writes the weights to the same disk anyway.
+    # Only the Engy checkpoint gets that exception (DAH-6406): any other cache keeps the free-disk share.
+    is_engy: bool = any(volume.name.startswith(ENGY_CACHE_VOLUME_PREFIX) for volume in payload.cache_volumes)
+    over_share: bool = download_gb > free_gb * FILLER_CACHE_MAX_FREE_DISK_SHARE and (
+        not is_engy
+        or (payload.volume_limit_gb is not None and download_gb > payload.volume_limit_gb)
+        or free_gb - download_gb < ENGY_CACHE_MIN_FREE_BESIDE_GB
+    )
+    return not over_share and free_after_gb > floor_gb
+
+
 _VLOOPBACK_MOUNT_ERROR_PHRASES = (
     "VolumeDriver.Mount",
     "cannot create mount point dir",
@@ -966,6 +989,21 @@ class RentalDiskFit(NamedTuple):
     disk_share: float
     fresh_sizing: bool
     needs_free_gb: float
+
+
+class RequestedCacheReading(NamedTuple):
+    """One reading of a FILLER create's requested cache volumes on the host."""
+
+    present: list[CacheVolume]  # complete on the host: mounting them costs no download
+    download_gb: float  # the largest download a missing volume still needs; 0 when every one is present
+    free_gb: float | None  # real free disk under the docker root; None when not needed or unreadable
+
+
+class FillerCacheGrant(NamedTuple):
+    """The cache volumes a FILLER create mounts, and the volumes it asked docker to remove on the way."""
+
+    granted_volumes: list[CacheVolume]
+    removed_volume_names: list[str]
 
 
 class CustomerContainerRemoval(NamedTuple):
@@ -7787,6 +7825,17 @@ class DockerService:
         """
         if payload.workload_kind != WorkloadKind.FILLER or not payload.cache_volumes:
             return []
+        reading = await self._read_requested_cache_volumes(ssh_client, payload, default_extra, host_probe)
+        return self._grant_cache_volumes(payload, reading, default_extra)
+
+    async def _read_requested_cache_volumes(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        payload: ContainerCreateRequest,
+        default_extra: dict,
+        host_probe: PrerunHostProbe | None,
+    ) -> RequestedCacheReading:
+        # a FILLER create's requested cache volumes: which are complete on the host, and free disk for the rest
         requested_names: list[str] = [cache_volume.name for cache_volume in payload.cache_volumes]
         listed: list[str] | None = await self._find_cache_volumes_to_sweep(
             ssh_client,
@@ -7803,7 +7852,7 @@ class DockerService:
                     extra=get_extra_info({**default_extra, "volumes": requested_names}),
                 ),
             )
-            return []
+            return RequestedCacheReading(present=[], download_gb=math.inf, free_gb=None)
         existing: set[str] = set(listed or [])
         # DAH-5192: a partial checkpoint (an interrupted download) is not "present": what it still lacks is charged.
         missing_gb: dict[str, float] = {
@@ -7814,7 +7863,13 @@ class DockerService:
             volume for volume in payload.cache_volumes if volume.name in existing and not missing_gb.get(volume.name)
         ]
         if len(present) == len(payload.cache_volumes):
-            return list(payload.cache_volumes)
+            return RequestedCacheReading(present=present, download_gb=0, free_gb=None)
+        # One family per launch: DPHN's whole set is DPHN_CACHE_SIZE_GB, an Engy launch asks for one volume.
+        download_gb: float = max(
+            missing_gb.get(volume.name) or _cache_download_gb(volume.name)
+            for volume in payload.cache_volumes
+            if volume.name not in {kept.name for kept in present}
+        )
 
         try:
             docker_root_dir: str = await self.get_docker_root_dir(ssh_client)
@@ -7830,64 +7885,45 @@ class DockerService:
                     extra=get_extra_info({**default_extra, "error": str(exc)}),
                 ),
             )
-            return present
+            return RequestedCacheReading(present=present, download_gb=download_gb, free_gb=None)
+        return RequestedCacheReading(present=present, download_gb=download_gb, free_gb=free_gb)
 
-        floor_gb: int = DPHN_CACHE_LISTING_FLOOR_GB + DPHN_CACHE_FREE_MARGIN_GB
-        # One family per launch: DPHN's whole set is DPHN_CACHE_SIZE_GB, an Engy launch asks for one volume.
-        download_gb: float = max(
-            missing_gb.get(volume.name) or _cache_download_gb(volume.name)
-            for volume in payload.cache_volumes
-            if volume.name not in {kept.name for kept in present}
-        )
-        # DAH-5014: free_gb is real disk, every cache on it counted as used. The pod's own volume is
-        # created (preallocated) after this check, so the floor must hold with both on disk.
-        # Granted, the cache shrinks the run volume (_filler_run_volume_gb), so the floor is held with that size.
-        free_after_gb: float = free_gb - download_gb - (
-            _filler_run_volume_gb(payload.volume_limit_gb, payload.cache_volumes) or 0
-        )
-        # A download the run's own volume could hold is not refused for its share: refused, it lands in that
-        # volume anyway and is fetched again on every launch (prod 26 Oct: kimi-k3 on an 8xB300).
-        # Granted for that reason only while the node still fits the model beside it (ENGY_CACHE_MIN_FREE_BESIDE_GB).
-        # No volume limit (no --storage-opt): the run writes the weights to the same disk anyway.
-        # Only the Engy checkpoint gets that exception (DAH-6406): any other cache keeps the free-disk share.
-        is_engy: bool = any(volume.name.startswith(ENGY_CACHE_VOLUME_PREFIX) for volume in payload.cache_volumes)
-        over_share: bool = download_gb > free_gb * FILLER_CACHE_MAX_FREE_DISK_SHARE and (
-            not is_engy
-            or (payload.volume_limit_gb is not None and download_gb > payload.volume_limit_gb)
-            or free_gb - download_gb < ENGY_CACHE_MIN_FREE_BESIDE_GB
-        )
-        if over_share or free_after_gb <= floor_gb:
-            logger.info(
-                _m(
-                    "Node cannot afford the filler cache download; keeping only the volumes it already has",
-                    extra=get_extra_info({
-                        **default_extra,
-                        "free_gb": round(free_gb, 1),
-                        "download_gb": download_gb,
-                        "kept_volumes": [volume.name for volume in present],
-                    }),
-                )
+    @staticmethod
+    def _grant_cache_volumes(
+        payload: ContainerCreateRequest, reading: RequestedCacheReading, default_extra: dict
+    ) -> list[CacheVolume]:
+        if len(reading.present) == len(payload.cache_volumes):
+            return list(payload.cache_volumes)
+        if reading.free_gb is None:
+            return reading.present
+        if _cache_download_is_affordable(payload, reading.download_gb, reading.free_gb):
+            return list(payload.cache_volumes)
+        logger.info(
+            _m(
+                "Node cannot afford the filler cache download; keeping only the volumes it already has",
+                extra=get_extra_info({
+                    **default_extra,
+                    "free_gb": round(reading.free_gb, 1),
+                    "download_gb": reading.download_gb,
+                    "kept_volumes": [volume.name for volume in reading.present],
+                }),
             )
-            return present
-        return list(payload.cache_volumes)
+        )
+        return reading.present
 
-    async def _cache_volumes_held_gb(
-        self, ssh_client: asyncssh.SSHClientConnection, volume_names: list[str], keep_image: str | None = None
+    async def _cache_volumes_du_gb(
+        self, ssh_client: asyncssh.SSHClientConnection, volume_names: list[str]
     ) -> float | None:
-        """GB the cache volumes (one `du` in a helper container) and the idle filler images hold together; None when
-        it cannot be read."""
+        """GB the cache volumes hold (one `du` in a helper container); None when it cannot be read."""
         mounts = " ".join(f"-v {shlex.quote(name)}:/cache/{index}:ro" for index, name in enumerate(volume_names))
         paths = " ".join(f"/cache/{index}" for index in range(len(volume_names)))
         try:
             # only `docker run` has its own timeout: a hung `docker rm -f` must not stall the create either
-            volumes, images = await asyncio.wait_for(
-                asyncio.gather(
-                    ssh_client.run(
-                        f"{REMOVE_CACHE_SWEEP_CONTAINER}; timeout 60 /usr/bin/docker run --rm "
-                        f"--name {CACHE_SWEEP_CONTAINER_NAME} {mounts} {ALPINE_HELPER_IMAGE} du -sk {paths}; "
-                        f"{REMOVE_CACHE_SWEEP_CONTAINER}"
-                    ),
-                    ssh_client.run(idle_filler_images_size_command(keep_image)),
+            volumes = await asyncio.wait_for(
+                ssh_client.run(
+                    f"{REMOVE_CACHE_SWEEP_CONTAINER}; timeout 60 /usr/bin/docker run --rm "
+                    f"--name {CACHE_SWEEP_CONTAINER_NAME} {mounts} {ALPINE_HELPER_IMAGE} du -sk {paths}; "
+                    f"{REMOVE_CACHE_SWEEP_CONTAINER}"
                 ),
                 CACHE_SIZE_READ_TIMEOUT_SECONDS,
             )
@@ -7898,10 +7934,30 @@ class DockerService:
         sizes_kb = [line.split()[0] for line in (volumes.stdout or "").splitlines() if line.strip()]
         if len(sizes_kb) != len(volume_names) or not all(kb.isdigit() for kb in sizes_kb):
             return None
+        return sum(int(kb) for kb in sizes_kb) * 1024 / 1024**3
+
+    async def _cache_volumes_held_gb(
+        self, ssh_client: asyncssh.SSHClientConnection, volume_names: list[str], keep_image: str | None = None
+    ) -> float | None:
+        """GB the cache volumes and the idle filler images hold together; None when it cannot be read."""
+        try:
+            volumes_gb, images = await asyncio.wait_for(
+                asyncio.gather(
+                    self._cache_volumes_du_gb(ssh_client, volume_names),
+                    ssh_client.run(idle_filler_images_size_command(keep_image)),
+                ),
+                CACHE_SIZE_READ_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+        if volumes_gb is None:
+            return None
         image_bytes = [line.strip() for line in (images.stdout or "").splitlines() if line.strip()]
         if images.exit_status != 0 or not all(size.isdigit() for size in image_bytes):
             return None
-        return (sum(int(kb) for kb in sizes_kb) * 1024 + sum(int(size) for size in image_bytes)) / 1024**3
+        return volumes_gb + sum(int(size) for size in image_bytes) / 1024**3
 
     async def _cache_missing_gb(
         self, ssh_client: asyncssh.SSHClientConnection, volume_name: str, default_extra: dict
@@ -7995,8 +8051,8 @@ class DockerService:
     def _cache_volume_families(volume_names: list[str]) -> tuple[str, ...]:
         """The cache prefixes these volume names belong to, e.g. `dphn_cache_` for a DPHN launch.
 
-        DAH-2805: a launch may only sweep its OWN family. sweep_stale_cache_volumes adds the Dolphin
-        family to an Engy launch's sweep (DAH-5192); the fit check above stays on the own family.
+        DAH-2805: a launch may only sweep its OWN family. An Engy create removes the Dolphin cache only when
+        its checkpoint needs that disk (_remove_dphn_cache_when_it_lets_engy_cache_in, DAH-8012).
         """
         return tuple(
             prefix
@@ -8043,6 +8099,119 @@ class DockerService:
             if is_cache_volume(name, name_prefixes) and name not in keep_names and _is_safe_docker_volume_name(name)
         )
 
+    async def sweep_and_grant_cache_volumes(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        payload: ContainerCreateRequest,
+        default_extra: dict,
+        host_probe: PrerunHostProbe | None = None,
+    ) -> FillerCacheGrant:
+        # a create's requested cache volumes: stale ones of their families swept, the rest granted by free disk
+        removed_volume_names: list[str] = await self.sweep_stale_cache_volumes(
+            ssh_client=ssh_client, payload=payload, default_extra=default_extra, host_probe=host_probe
+        )
+        if payload.workload_kind != WorkloadKind.FILLER or not payload.cache_volumes:
+            return FillerCacheGrant(granted_volumes=[], removed_volume_names=removed_volume_names)
+        if removed_volume_names:
+            host_probe = None
+        reading = await self._read_requested_cache_volumes(ssh_client, payload, default_extra, host_probe)
+        granted_volumes: list[CacheVolume] = self._grant_cache_volumes(payload, reading, default_extra)
+        if len(granted_volumes) == len(payload.cache_volumes):
+            return FillerCacheGrant(granted_volumes=granted_volumes, removed_volume_names=removed_volume_names)
+        removed_dolphin_volumes: list[str] = await self._remove_dphn_cache_when_it_lets_engy_cache_in(
+            ssh_client, payload, reading, default_extra, host_probe
+        )
+        if not removed_dolphin_volumes:
+            return FillerCacheGrant(granted_volumes=granted_volumes, removed_volume_names=removed_volume_names)
+        # judged again on fresh readings: a volume docker kept still holds its disk
+        return FillerCacheGrant(
+            granted_volumes=await self.select_affordable_cache_volumes(ssh_client, payload, default_extra),
+            removed_volume_names=[*removed_volume_names, *removed_dolphin_volumes],
+        )
+
+    async def _remove_dphn_cache_when_it_lets_engy_cache_in(
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        payload: ContainerCreateRequest,
+        reading: RequestedCacheReading,
+        default_extra: dict,
+        host_probe: PrerunHostProbe | None,
+    ) -> list[str]:
+        """The Dolphin cache volumes removed for an Engy-only create whose checkpoint download was refused; empty
+        unless the same rule, on the same reading plus the disk the Dolphin cache holds, grants that download.
+
+        DAH-8012: nodes switch between Engy and Dolphin several times a day, and the Dolphin set is ~511 GB: removing
+        it on every Engy create made almost every next Dolphin start download it again. Where the checkpoint is
+        refused with or without it, removing it buys the Engy cache nothing.
+        """
+        engy_only: bool = all(volume.name.startswith(ENGY_CACHE_VOLUME_PREFIX) for volume in payload.cache_volumes)
+        if not engy_only or reading.free_gb is None or self._live_filler_sibling_holds_cache(payload):
+            return []
+        dolphin_volumes: list[str] | None = await self._find_cache_volumes_to_sweep(
+            ssh_client, set(), default_extra, (DPHN_CACHE_VOLUME_PREFIX,), host_probe=host_probe
+        )
+        if not dolphin_volumes:
+            return []
+        dolphin_gb: float | None = await self._cache_volumes_du_gb(ssh_client, dolphin_volumes)
+        decision_extra: dict = {
+            **default_extra,
+            "dolphin_volumes": dolphin_volumes,
+            "dolphin_gb": None if dolphin_gb is None else round(dolphin_gb, 1),
+            "free_gb": round(reading.free_gb, 1),
+            "download_gb": reading.download_gb,
+        }
+        if dolphin_gb is None or not _cache_download_is_affordable(
+            payload, reading.download_gb, reading.free_gb + dolphin_gb
+        ):
+            logger.info(
+                _m(
+                    "Keeping the Dolphin cache: removing it would not let the Engy checkpoint into its cache",
+                    extra=get_extra_info(decision_extra),
+                )
+            )
+            return []
+        logger.info(
+            _m(
+                "Removing the Dolphin cache: the Engy checkpoint fits into its cache only without it",
+                extra=get_extra_info(decision_extra),
+            )
+        )
+        await self._remove_cache_volumes(ssh_client, dolphin_volumes, default_extra)
+        return dolphin_volumes
+
+    @staticmethod
+    def _live_filler_sibling_holds_cache(payload: ContainerCreateRequest) -> bool:
+        # A live filler SIBLING holds this node's cache and docker cannot remove an in-use volume. The run being
+        # created is already STARTING in the backend by the time it builds this request, so its OWN container name
+        # is in the list too — counting it made this guard always true and the sweep never ran (caught on staging).
+        own_container_name: str = f"{FILLER_CONTAINER_PREFIX}{payload.pod_id}"
+        return any(
+            name.startswith(FILLER_CONTAINER_PREFIX) and name != own_container_name
+            for name in payload.active_container_names or []
+        )
+
+    async def _remove_cache_volumes(
+        self, ssh_client: asyncssh.SSHClientConnection, volume_names: list[str], default_extra: dict
+    ) -> None:
+        try:
+            await retry_ssh_command(
+                ssh_client,
+                f"{REMOVE_CACHE_SWEEP_CONTAINER}; {DockerCommand.volume_remove(*volume_names)}",
+                "sweep_stale_cache_volumes",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Sweeping is never worth failing a launch: this runs inside create_container's try, so a
+            # raise here becomes a container-create failure and costs the node a backoff strike for
+            # housekeeping. The stale set survives until the next create or the disk-tight reclaim.
+            logger.warning(
+                _m(
+                    "Stale DPHN cache sweep failed; continuing with the launch",
+                    extra=get_extra_info({**default_extra, "stale_volumes": volume_names, "error": str(exc)}),
+                )
+            )
+
     async def sweep_stale_cache_volumes(
         self,
         ssh_client: asyncssh.SSHClientConnection,
@@ -8068,26 +8237,12 @@ class DockerService:
             # every cycle. Reclaiming a cache the node can no longer afford is the rental/disk-pressure
             # path's job, where the decision is made against real free space.
             return []
-        # A live filler SIBLING holds this node's cache and docker cannot remove an in-use volume, so
-        # the listing round-trip would be a no-op. The run being created is already STARTING in the
-        # backend by the time it builds this request, so its OWN container name is in the list too —
-        # counting it made this guard always true and the sweep never ran (caught on staging).
-        own_container_name: str = f"{FILLER_CONTAINER_PREFIX}{payload.pod_id}"
-        if any(
-            name.startswith(FILLER_CONTAINER_PREFIX) and name != own_container_name
-            for name in payload.active_container_names or []
-        ):
+        # the listing round-trip would be a no-op beside a sibling that holds the cache
+        if self._live_filler_sibling_holds_cache(payload):
             return []
 
         keep_names: set[str] = {cache_volume.name for cache_volume in payload.cache_volumes}
         cache_prefixes_to_sweep: tuple[str, ...] = self._cache_volume_families(sorted(keep_names))
-        if (
-            ENGY_CACHE_VOLUME_PREFIX in cache_prefixes_to_sweep
-            and DPHN_CACHE_VOLUME_PREFIX not in cache_prefixes_to_sweep
-        ):
-            # A node moved to Engy no longer runs Dolphin, so its old Dolphin cache is leftover disk.
-            # Only this way round: the Dolphin cache is tens of GB, an Engy checkpoint terabytes.
-            cache_prefixes_to_sweep += (DPHN_CACHE_VOLUME_PREFIX,)
         stale_volumes: list[str] | None = await self._find_cache_volumes_to_sweep(
             ssh_client,
             keep_names,
@@ -8107,24 +8262,7 @@ class DockerService:
                 }),
             )
         )
-        try:
-            await retry_ssh_command(
-                ssh_client,
-                f"{REMOVE_CACHE_SWEEP_CONTAINER}; {DockerCommand.volume_remove(*stale_volumes)}",
-                "sweep_stale_cache_volumes",
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            # Sweeping is never worth failing a launch: this runs inside create_container's try, so a
-            # raise here becomes a container-create failure and costs the node a backoff strike for
-            # housekeeping. The stale set survives until the next create or the disk-tight reclaim.
-            logger.warning(
-                _m(
-                    "Stale DPHN cache sweep failed; continuing with the launch",
-                    extra=get_extra_info({**default_extra, "stale_volumes": stale_volumes, "error": str(exc)}),
-                )
-            )
+        await self._remove_cache_volumes(ssh_client, stale_volumes, default_extra)
         return stale_volumes
 
     async def capture_failed_container_diagnostics(
@@ -12728,23 +12866,18 @@ class DockerService:
                 # must happen before affordability is judged, or a renamed cache strands the node in a
                 # cold-start loop it can never leave. Sweeping requested-but-not-yet-granted names is
                 # safe: they either do not exist yet or are the current version worth keeping.
-                swept_cache_volumes = await self.sweep_stale_cache_volumes(
-                    ssh_client=ssh_client,
-                    payload=payload,
-                    default_extra=default_extra,
-                    host_probe=docker_listing_probe,
-                )
-                if swept_cache_volumes:
-                    docker_listing_probe = None
-
                 # The backend asks for the cache it wants; only the host knows whether those volumes
                 # already exist, and therefore whether mounting them costs a download at all.
-                payload.cache_volumes = await self.select_affordable_cache_volumes(
+                cache_grant = await self.sweep_and_grant_cache_volumes(
                     ssh_client=ssh_client,
                     payload=payload,
                     default_extra=default_extra,
                     host_probe=docker_listing_probe,
                 )
+                swept_cache_volumes = cache_grant.removed_volume_names
+                if swept_cache_volumes:
+                    docker_listing_probe = None
+                payload.cache_volumes = cache_grant.granted_volumes
                 payload.volume_limit_gb = _filler_run_volume_gb(payload.volume_limit_gb, payload.cache_volumes)
 
                 # DAH-5260: the Engy cache is listed as free disk; the caches go only when the rental does not fit

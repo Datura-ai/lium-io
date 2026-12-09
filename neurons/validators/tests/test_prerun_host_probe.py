@@ -36,10 +36,11 @@ from unittest.mock import AsyncMock, Mock
 
 import asyncssh
 import pytest
-from payload_models.payloads import WorkloadKind
+from payload_models.payloads import CacheVolume, WorkloadKind
 from services.docker_service import (
     DOCKER_FILLER_VOLUME_LS_NAME_DRIVER_CMD,
     DockerService,
+    FillerCacheGrant,
     _ENCRYPTED_VOLUME_IMAGE_LABEL,
     SshSessionMayStillBeTakenError,
     VolumeHostProbe,
@@ -394,8 +395,9 @@ def _wire(svc, monkeypatch, ssh_client, *, probe_result):
     monkeypatch.setattr(svc, "probe_prerun_host", AsyncMock(return_value=probe_result))
     monkeypatch.setattr(svc, "clean_existing_containers", AsyncMock(return_value=[]))
     monkeypatch.setattr(svc, "clean_stale_vloopback_volumes", AsyncMock(return_value=[]))
-    monkeypatch.setattr(svc, "sweep_stale_cache_volumes", AsyncMock(return_value=[]))
-    monkeypatch.setattr(svc, "select_affordable_cache_volumes", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        svc, "sweep_and_grant_cache_volumes", AsyncMock(return_value=FillerCacheGrant(granted_volumes=[], removed_volume_names=[]))
+    )
     monkeypatch.setattr(svc, "reclaim_dphn_cache_for_rental", AsyncMock())
     monkeypatch.setattr(svc, "_image_has_encrypted_volume_label", AsyncMock(return_value=False))
     monkeypatch.setattr(
@@ -436,8 +438,7 @@ async def test_create_container_probes_once_and_hands_it_to_every_consumer(
     for m in (
         svc.clean_existing_containers,
         svc.clean_stale_vloopback_volumes,
-        svc.sweep_stale_cache_volumes,
-        svc.select_affordable_cache_volumes,
+        svc.sweep_and_grant_cache_volumes,
         svc.reclaim_dphn_cache_for_rental,
         svc._image_has_encrypted_volume_label,
     ):
@@ -645,7 +646,7 @@ async def test_customer_create_keeps_the_listings_but_not_the_volume_facts_after
         next((c for c in _cmds(ssh_client) if c.startswith(flatten_wait_command()[:40])), "no flatten wait"),
     ]
     assert _relisting_commands(ssh_client) == []
-    handed_on = _probe_kwarg(svc.select_affordable_cache_volumes)
+    handed_on = _probe_kwarg(svc.sweep_and_grant_cache_volumes)
     assert (handed_on.container_names, handed_on.mounted_volume_names) == (("pod_keep",), ("volume_keep",))
     svc.probe_prerun_host.assert_awaited_once()
     # 0.5 x (free - 20 GB overhead), two thirds of it the volume: the early 100 GB -> 26, the live 140 GB -> 40
@@ -1518,3 +1519,28 @@ def test_the_label_read_names_a_missing_image_config_instead_of_failing_the_temp
         f"{{{{else}}}}{IMAGE_CONFIG_MISSING}{{{{end}}}}"
     ) in command
     assert ".Config.Labels" not in command
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("engy_cache_granted", "run_volume_gb"), [(True, 100), (False, 1900)], ids=["cache_granted", "cache_refused"]
+)
+async def test_a_filler_run_volume_is_sized_on_the_final_cache_grant(
+    svc_fixture, monkeypatch, engy_cache_granted, run_volume_gb
+):
+    # DAH-8012: the grant after a Dolphin cache removal decides the run volume; no disk_share, so no host sizing
+    svc = svc_fixture
+    _wire(svc, monkeypatch, _deploy_ssh_client(), probe_result=_probe())
+    engy_cache = [CacheVolume(name="engy_cache_hf_1561gb_kimi-k3-1a2b3c4d", target="/root/models")]
+    svc.sweep_and_grant_cache_volumes = AsyncMock(
+        return_value=FillerCacheGrant(
+            granted_volumes=engy_cache if engy_cache_granted else [], removed_volume_names=["dphn_cache_dp_runtime"]
+        )
+    )
+    monkeypatch.delattr(svc, "resolve_volume_sizing")
+    payload = _deploy_payload(workload_kind=WorkloadKind.FILLER, volume_limit_gb=1900, cache_volumes=engy_cache)
+
+    result = await _run_create_container(svc, payload)
+
+    assert type(result).__name__ == "ContainerCreated", getattr(result, "msg", "")
+    assert svc.create_local_volume.await_args.kwargs["limit"] == run_volume_gb

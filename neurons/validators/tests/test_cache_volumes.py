@@ -186,13 +186,14 @@ async def test_an_engy_checkpoint_of_unknown_size_is_never_downloaded_into_a_cac
 
 
 @pytest.mark.asyncio
-async def test_an_engy_create_sweeps_the_old_dolphin_cache_but_a_dolphin_create_keeps_the_engy_one(docker_service):
-    # DAH-5192: a node moved to Engy no longer runs Dolphin; the reverse would drop a TB checkpoint
+async def test_a_create_sweeps_only_its_own_cache_family(docker_service):
+    # DAH-8012: nodes switch between Engy and Dolphin; an Engy create drops the Dolphin cache only when its
+    # checkpoint needs that disk (sweep_and_grant_cache_volumes), and a Dolphin create never drops a TB checkpoint
     engy = [CacheVolume(name="engy_cache_hf_new", target="/c")]
-    ssh_client = FakeSshClient(["engy_cache_hf_new", "dphn_cache_hf_old", "volume_pod"])
+    ssh_client = FakeSshClient(["engy_cache_hf_new", "engy_cache_hf_old", "dphn_cache_hf_old", "volume_pod"])
     payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=engy)
 
-    assert await docker_service.sweep_stale_cache_volumes(ssh_client, payload, {}) == ["dphn_cache_hf_old"]
+    assert await docker_service.sweep_stale_cache_volumes(ssh_client, payload, {}) == ["engy_cache_hf_old"]
 
     dolphin = [CacheVolume(name="dphn_cache_hf_new", target="/c")]
     ssh_client = FakeSshClient(["dphn_cache_hf_new", "engy_cache_hf_old"])
@@ -1159,3 +1160,184 @@ async def test_a_rental_evicts_a_job_cache_only_when_it_needs_the_disk(docker_se
 
     assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, _rental(1000), {}) is bool(removed)
     assert _removed_volumes(ssh_client) == removed
+
+
+# ---------------------------------------------------------------- DAH-8012: the Dolphin cache beside an Engy launch
+
+_DPHN_WEIGHTS = "dphn_cache_hf_deepseek-ai-deepseek-v4-1-flash-ea496b4b"
+_DPHN_RUNTIME = "dphn_cache_dp_runtime"
+_DOLPHIN_GB = 511
+
+
+class DolphinBesideEngyHost(HostSshClient):
+    """A host holding the Dolphin cache when an Engy filler is created: `du` reads the Dolphin volumes' size,
+    and a removal docker accepts gives that disk back to df."""
+
+    def __init__(
+        self,
+        listed_volumes: list[str],
+        free_gb: float,
+        engy_du_stdout: str = "",
+        dolphin_du_readable: bool = True,
+        df_readable: bool = True,
+        docker_refuses_removal: bool = False,
+    ):
+        super().__init__(listed_volumes, free_gb)
+        self._volumes = list(listed_volumes)
+        self._free_gb = free_gb
+        self._engy_du_stdout = engy_du_stdout
+        self._dolphin_du_readable = dolphin_du_readable
+        self._df_readable = df_readable
+        self._docker_refuses_removal = docker_refuses_removal
+
+    async def run(self, command: str, *args, **kwargs):
+        self.commands.append(command)
+        if "du -sk" in command:
+            return SimpleNamespace(exit_status=0, stdout=self._du_stdout(command), stderr="")
+        if "volume rm" in command:
+            removed = command.split("volume rm ", 1)[1].split(" 2>/dev/null")[0].split()
+            if not self._docker_refuses_removal:
+                self._free_gb += _DOLPHIN_GB if any(name.startswith("dphn_cache_") for name in removed) else 0
+                self._volumes = [name for name in self._volumes if name not in removed]
+            return SimpleNamespace(exit_status=0, stdout="", stderr="")
+        if "volume ls" in command:
+            return SimpleNamespace(exit_status=0, stdout="\n".join(self._volumes), stderr="")
+        if "df -P -B1" in command and not self._df_readable:
+            return SimpleNamespace(exit_status=1, stdout="", stderr="df: I/O error")
+        if "df -P -B1" in command:
+            free_bytes = int(self._free_gb * 1024**3)
+            body = f"Filesystem 1B-blocks Used Available Capacity\n/dev/sda1 1 1 {free_bytes} 1% /hostfs"
+            return SimpleNamespace(exit_status=0, stdout=body, stderr="")
+        return await super().run(command, *args, **kwargs)
+
+    def _du_stdout(self, command: str) -> str:
+        if "dphn_cache_" not in command:
+            return self._engy_du_stdout
+        if not self._dolphin_du_readable:
+            return "du: /cache/0: I/O error\n"
+        mounted = command.count(":ro")
+        return "".join(f"{_DOLPHIN_GB * 1024**2 // mounted}\t/cache/{index}\n" for index in range(mounted))
+
+
+def _dolphin_removed(ssh_client: FakeSshClient) -> bool:
+    return any("volume rm" in command and "dphn_cache_" in command for command in ssh_client.commands)
+
+
+@pytest.mark.asyncio
+async def test_an_engy_create_keeps_the_dolphin_cache_when_the_checkpoint_download_fits_beside_it(docker_service):
+    # 1561 GB is 29% of 5300 GB free with the Dolphin cache counted as used
+    ssh_client = DolphinBesideEngyHost([_DPHN_WEIGHTS, _DPHN_RUNTIME, "volume_pod"], free_gb=5300)
+
+    grant = await docker_service.sweep_and_grant_cache_volumes(ssh_client, _kimi_filler(), {})
+
+    assert grant.granted_volumes == _kimi_filler().cache_volumes
+    assert grant.removed_volume_names == []
+    assert not _dolphin_removed(ssh_client)
+
+
+@pytest.mark.asyncio
+async def test_an_engy_create_keeps_the_dolphin_cache_beside_a_complete_checkpoint(docker_service):
+    ssh_client = DolphinBesideEngyHost([_KIMI, _DPHN_WEIGHTS, _DPHN_RUNTIME], free_gb=10, engy_du_stdout=_kb(1560))
+
+    grant = await docker_service.sweep_and_grant_cache_volumes(ssh_client, _kimi_filler(), {})
+
+    assert grant.granted_volumes == _kimi_filler().cache_volumes
+    assert not _dolphin_removed(ssh_client)
+
+
+@pytest.mark.asyncio
+async def test_an_engy_create_removes_the_dolphin_cache_when_only_that_lets_the_checkpoint_in(docker_service):
+    # 3300 GB free leaves 1739 GB beside the checkpoint, under 2000; 3300 + 511 leaves 2250
+    ssh_client = DolphinBesideEngyHost([_DPHN_WEIGHTS, _DPHN_RUNTIME, "volume_pod"], free_gb=3300)
+
+    grant = await docker_service.sweep_and_grant_cache_volumes(ssh_client, _kimi_filler(), {})
+
+    assert grant.granted_volumes == _kimi_filler().cache_volumes
+    assert grant.removed_volume_names == [_DPHN_RUNTIME, _DPHN_WEIGHTS]
+    assert _removed_volumes(ssh_client) == [_DPHN_RUNTIME, _DPHN_WEIGHTS]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("volumes", "free_gb", "engy_du_stdout"),
+    [
+        # 2600 + 511 still leaves under 2000 GB beside the checkpoint
+        ([_DPHN_WEIGHTS, _DPHN_RUNTIME], 2600, ""),
+        # a rental cut the download at 400 GB: 2000 + 511 - 1161 still leaves under 2000 GB
+        ([_KIMI, _DPHN_WEIGHTS, _DPHN_RUNTIME], 2000, _kb(400)),
+    ],
+)
+async def test_an_engy_create_keeps_the_dolphin_cache_when_the_checkpoint_is_refused_either_way(
+    docker_service, volumes, free_gb, engy_du_stdout
+):
+    ssh_client = DolphinBesideEngyHost(volumes, free_gb=free_gb, engy_du_stdout=engy_du_stdout)
+
+    grant = await docker_service.sweep_and_grant_cache_volumes(ssh_client, _kimi_filler(), {})
+
+    assert grant.granted_volumes == []
+    assert grant.removed_volume_names == []
+    assert not _dolphin_removed(ssh_client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host",
+    [
+        {"dolphin_du_readable": False},
+        {"df_readable": False},
+    ],
+    ids=["dolphin_size_unreadable", "free_disk_unreadable"],
+)
+async def test_an_engy_create_keeps_the_dolphin_cache_when_a_reading_fails(docker_service, host):
+    ssh_client = DolphinBesideEngyHost([_DPHN_WEIGHTS, _DPHN_RUNTIME, "volume_pod"], free_gb=3300, **host)
+
+    grant = await docker_service.sweep_and_grant_cache_volumes(ssh_client, _kimi_filler(), {})
+
+    assert grant.granted_volumes == []
+    assert not _dolphin_removed(ssh_client)
+
+
+@pytest.mark.asyncio
+async def test_a_dolphin_volume_docker_keeps_leaves_the_checkpoint_refused(docker_service):
+    ssh_client = DolphinBesideEngyHost(
+        [_DPHN_WEIGHTS, _DPHN_RUNTIME, "volume_pod"], free_gb=3300, docker_refuses_removal=True
+    )
+
+    grant = await docker_service.sweep_and_grant_cache_volumes(ssh_client, _kimi_filler(), {})
+
+    assert grant.granted_volumes == []
+    # the attempt is still reported: the create's host listing is stale after it
+    assert grant.removed_volume_names == [_DPHN_RUNTIME, _DPHN_WEIGHTS]
+
+
+@pytest.mark.asyncio
+async def test_an_engy_create_beside_a_live_filler_removes_no_cache(docker_service):
+    payload = _kimi_filler()
+    payload.active_container_names = ["filler_pod", "filler_sibling"]
+    ssh_client = DolphinBesideEngyHost([_DPHN_WEIGHTS, _DPHN_RUNTIME, "volume_pod"], free_gb=3300)
+
+    grant = await docker_service.sweep_and_grant_cache_volumes(ssh_client, payload, {})
+
+    assert grant.granted_volumes == []
+    assert not _dolphin_removed(ssh_client)
+
+
+@pytest.mark.asyncio
+async def test_a_create_asking_for_more_than_the_engy_cache_never_removes_the_dolphin_cache(docker_service):
+    payload = _kimi_filler()
+    payload.cache_volumes = [*payload.cache_volumes, CacheVolume(name=_JOB, target="/job")]
+    ssh_client = DolphinBesideEngyHost([_DPHN_WEIGHTS, _DPHN_RUNTIME, "volume_pod"], free_gb=3300)
+
+    await docker_service.sweep_and_grant_cache_volumes(ssh_client, payload, {})
+
+    assert not _dolphin_removed(ssh_client)
+
+
+@pytest.mark.asyncio
+async def test_a_customer_rental_gets_no_cache_and_removes_none(docker_service):
+    ssh_client = DolphinBesideEngyHost([_DPHN_WEIGHTS, _DPHN_RUNTIME, "volume_pod"], free_gb=3300)
+
+    grant = await docker_service.sweep_and_grant_cache_volumes(ssh_client, _rental(1000), {})
+
+    assert (grant.granted_volumes, grant.removed_volume_names) == ([], [])
+    assert ssh_client.commands == []
