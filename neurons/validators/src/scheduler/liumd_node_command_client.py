@@ -19,7 +19,7 @@ from services.liumd_exec_client import (
     liumd_command,
 )
 from services.local_verify_client import INTENT_TTL_SECONDS, LocalVerifyUnavailable, sign_intent
-from services.miner_service import MinerService, NodeHeldByLane
+from services.miner_service import MinerService, NodeHeldByLane, NodeSshConnection
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,8 @@ REQUEST_SCHEMA = "lium.commands/1"
 ANSWER_SCHEMA = "lium.commands_result/1"
 LIUMD_SUBCOMMAND = "commands"
 ERROR_TEXT_MAX_CHARS = 300
+# the `LocalVerifyUnavailable` reason of an exchange that failed on the connection, not in the node's answer
+TRANSPORT_FAILURE_REASON = "transport"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,6 +59,7 @@ class CommandsTiming:
     # filled as the call goes; a stage that did not happen stays None
     key_exchange_ms: int | None = None
     ssh_connect_ms: int | None = None
+    is_connection_reused: bool | None = None
     exchange_ms: int | None = None
     answer: CommandsAnswer | None = None
 
@@ -141,7 +144,8 @@ def get_text(raw: bytes) -> str:
 
 
 class LiumdNodeCommandClient:
-    """The scheduler's `NodeCommandClient`: one signed `liumd commands` request per call, over a fresh SSH key."""
+    """The scheduler's `NodeCommandClient`: one signed `liumd commands` request per call, each a new exec channel
+    on the node's one kept SSH connection."""
 
     def __init__(
         self, *, miner_service: MinerService, subtensor_client: SubtensorClient, keypair: bittensor.Keypair
@@ -149,8 +153,10 @@ class LiumdNodeCommandClient:
         self.miner_service = miner_service
         self.subtensor_client = subtensor_client
         self.keypair = keypair
-        # two families of one node must not overlap: the first connection to close releases the node's lane claim
+        # two families of one node must not overlap: the first call to finish releases the node's lane claim,
+        # and only one call at a time opens or drops the node's connection
         self.lock_by_executor_id: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.connection_by_executor_id: dict[str, NodeSshConnection] = {}
 
     async def do_many(self, node: Node, commands: list[NodeCommand]) -> dict[NodeCommand, Any]:
         # every command of the list in one request; a command without a reading is logged and left out
@@ -167,12 +173,8 @@ class LiumdNodeCommandClient:
     async def run_commands_on_node(
         self, node: Node, commands: list[NodeCommand], timing: CommandsTiming
     ) -> dict[NodeCommand, Any]:
-        miner = await self.subtensor_client.get_miner(node.miner_hotkey)
-        async with self.miner_service.open_node_ssh_connection(
-            node.miner_hotkey, miner.axon_info.ip, miner.axon_info.port, node.executor_id
-        ) as node_ssh:
-            timing.key_exchange_ms = node_ssh.key_exchange_ms
-            timing.ssh_connect_ms = node_ssh.ssh_connect_ms
+        async with self.miner_service.claim_node_for_scheduler_call(node.executor_id):
+            node_ssh = await self.get_live_connection(node, timing)
             # built and signed only now: the request's lifetime must not be spent on the key exchange
             request = build_commands_request(
                 executor_id=node.executor_id,
@@ -189,6 +191,8 @@ class LiumdNodeCommandClient:
                 timing.exchange_ms = int((time.perf_counter() - exchange_started) * 1000)
                 timing.answer = parse_commands_answer(finished, len(commands))
             except LocalVerifyUnavailable as exc:
+                if exc.reason == TRANSPORT_FAILURE_REASON:
+                    self.drop_connection(node.executor_id)
                 logger.warning(
                     "liumd commands gave no readings: node=%s commands=%s error=%s",
                     node.executor_id,
@@ -197,6 +201,30 @@ class LiumdNodeCommandClient:
                 )
                 return {}
         return get_readings_by_command(node, commands, timing.answer)
+
+    async def get_live_connection(self, node: Node, timing: CommandsTiming) -> NodeSshConnection:
+        # the node's kept connection while it is open, else a new one over a fresh key
+        node_ssh = self.connection_by_executor_id.get(node.executor_id)
+        if node_ssh is not None and not node_ssh.connection.is_closed():
+            timing.key_exchange_ms = 0
+            timing.ssh_connect_ms = 0
+            timing.is_connection_reused = True
+            return node_ssh
+        self.drop_connection(node.executor_id)
+        miner = await self.subtensor_client.get_miner(node.miner_hotkey)
+        node_ssh = await self.miner_service.open_node_ssh_connection_with_key_removed(
+            node.miner_hotkey, miner.axon_info.ip, miner.axon_info.port, node.executor_id
+        )
+        self.connection_by_executor_id[node.executor_id] = node_ssh
+        timing.key_exchange_ms = node_ssh.key_exchange_ms
+        timing.ssh_connect_ms = node_ssh.ssh_connect_ms
+        timing.is_connection_reused = False
+        return node_ssh
+
+    def drop_connection(self, executor_id: str) -> None:
+        node_ssh = self.connection_by_executor_id.pop(executor_id, None)
+        if node_ssh is not None:
+            node_ssh.connection.close()
 
 
 def get_readings_by_command(
@@ -232,12 +260,13 @@ def log_commands_timing(node: Node, commands: list[NodeCommand], timing: Command
         else "-"
     )
     logger.info(
-        "liumd_commands_timing node=%s commands=%s key_exchange_ms=%s ssh_connect_ms=%s exchange_ms=%s "
-        "node_admission_ms=%s node_commands_ms=%s node_total_ms=%s command_elapsed_ms=%s build_sha=%s",
+        "liumd_commands_timing node=%s commands=%s key_exchange_ms=%s ssh_connect_ms=%s connection_reused=%s "
+        "exchange_ms=%s node_admission_ms=%s node_commands_ms=%s node_total_ms=%s command_elapsed_ms=%s build_sha=%s",
         node.executor_id,
         ",".join(command.name for command in commands),
         timing.key_exchange_ms if timing.key_exchange_ms is not None else "-",
         timing.ssh_connect_ms if timing.ssh_connect_ms is not None else "-",
+        str(timing.is_connection_reused).lower() if timing.is_connection_reused is not None else "-",
         timing.exchange_ms if timing.exchange_ms is not None else "-",
         node_timing.admission_ms if node_timing.admission_ms is not None else "-",
         node_timing.commands_ms if node_timing.commands_ms is not None else "-",
