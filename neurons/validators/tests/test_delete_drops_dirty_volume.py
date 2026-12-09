@@ -565,6 +565,74 @@ async def test_delete_answers_in_progress_until_the_kept_edit_containers_are_rem
     assert ("remove_volume", "volume_dirty") in order
 
 
+def _layer_commit_answers(listings: list[str], rm_seen: list[str], create_runs: dict | None = None):
+    # the pod's labelled layer commits: each `docker image ls` returns the next listing
+    listed = iter(listings)
+
+    async def answer(command: str):
+        if "docker ps -a" in command and "kept_unmounted_dirty_" in command and create_runs is not None:
+            create_runs["on"] = True  # a create of the pod starts while the delete tears down
+        if "docker image ls" in command and "label=lium.pod-layer=" in command:
+            return _make_ssh_command_result(stdout=next(listed))
+        if "docker image rm" in command and "sha256:" in command:
+            rm_seen.append(command)
+            return _make_ssh_command_result(exit_status=1, stderr="No such image: sha256:old")
+        return await _host_answers()(command)
+
+    return answer
+
+
+@pytest.mark.asyncio
+async def test_delete_removes_every_layer_commit_of_the_pod_newest_first(docker_service, monkeypatch):
+    # review: a recommit leaves the previous commit untagged and an undo can leave one no container uses, so the
+    # delete removes them by the pod's label, not by tag; removing the newest took its parent too (rm exits 1)
+    rm_seen: list[str] = []
+    _wire_delete(docker_service, monkeypatch, _layer_commit_answers(["sha256:new\nsha256:old\n", ""], rm_seen))
+    payload = _delete_payload()
+
+    result = await _delete(docker_service, payload)
+
+    assert isinstance(result, ContainerDeleted)
+    assert len(rm_seen) == 1 and "docker image rm sha256:new sha256:old" in rm_seen[0]
+
+
+@pytest.mark.asyncio
+async def test_delete_answers_in_progress_while_a_layer_commit_stays(docker_service, monkeypatch):
+    rm_seen: list[str] = []
+    order = _wire_delete(
+        docker_service, monkeypatch, _layer_commit_answers(["sha256:new\n", "sha256:new\n", "sha256:new\n", ""], rm_seen)
+    )
+    payload = _delete_payload()
+
+    first = await _delete(docker_service, payload)
+
+    assert isinstance(first, FailedContainerRequest)
+    assert first.error_code == FailedContainerErrorCodes.DeletionInProgress
+    assert not any(kind == "remove_volume" for kind, _ in order)
+
+    retried = await _delete(docker_service, payload)
+
+    assert isinstance(retried, ContainerDeleted)
+    assert len(rm_seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_delete_answers_in_progress_while_a_create_of_the_pod_runs(docker_service, monkeypatch):
+    # review: the step was skipped while a create ran, so the commit could outlive the pod
+    create_runs = {"on": False}
+    rm_seen: list[str] = []
+    _wire_delete(docker_service, monkeypatch, _layer_commit_answers(["sha256:new\n"], rm_seen, create_runs))
+    monkeypatch.setattr(
+        docker_service_module.inflight_creates, "is_running", lambda pod_id, *args, **kwargs: create_runs["on"]
+    )
+
+    result = await _delete(docker_service, _delete_payload())
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.error_code == FailedContainerErrorCodes.DeletionInProgress
+    assert rm_seen == []
+
+
 # DAH-7077: the volume lock between a storage dispatch and the wipe
 @pytest.mark.asyncio
 async def test_delete_skips_the_wipe_while_a_backup_dispatch_holds_the_volume(docker_service, monkeypatch):

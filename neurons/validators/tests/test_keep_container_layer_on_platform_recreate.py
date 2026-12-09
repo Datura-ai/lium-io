@@ -54,11 +54,10 @@ async def test_a_platform_recreate_starts_the_replacement_from_a_commit_of_the_p
 
     assert isinstance(result, ContainerCreated)
     layer = f"lium-pod-layer-{payload.pod_id}"
-    # committed by the parked container's own ID, after it was stopped, before the replacement
-    assert _docker(ssh.commands, "commit") == [f"/usr/bin/docker commit id-{name} {layer}"]
-    assert ssh.commands.index(f"/usr/bin/docker stop -t 10 {parked}") < ssh.commands.index(
-        f"/usr/bin/docker commit id-{name} {layer}"
-    )
+    commit = f"/usr/bin/docker commit --change 'LABEL lium.pod-layer={payload.pod_id}' id-{name} {layer}"
+    # committed by the parked container's own ID, after it was stopped, before the replacement, labelled with the pod
+    assert _docker(ssh.commands, "commit") == [commit]
+    assert ssh.commands.index(f"/usr/bin/docker stop -t 10 {parked}") < ssh.commands.index(commit)
     assert _started_image(svc) == layer
     # the parked container goes once the replacement runs, as on any edit; its layer lives on in the commit
     assert _docker(ssh.commands, "rm -fv")[-1] == f"/usr/bin/docker rm -fv id-{name}"
@@ -114,3 +113,31 @@ async def test_a_failed_commit_refuses_the_recreate_and_keeps_the_parked_contain
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
     assert _docker(ssh.commands, "rm -fv id-") == []
     assert f"/usr/bin/docker rename {parked} {name}" in ssh.commands
+
+
+@pytest.mark.asyncio
+async def test_a_failed_run_after_the_commit_removes_the_commit_and_keeps_the_parked_container(svc, monkeypatch):
+    # review: the parked container comes back with its own layer, so the commit would be a second copy of it on disk
+    payload = _edit_payload(keep_container_layer=True)
+    ssh = _ssh_recording()
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/usr/bin/docker commit" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(stdout="sha256:fresh\n")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=RuntimeError("no GPU")))
+    name, parked = _pod_name(payload), _kept(payload)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "docker_run"
+    removed = "/usr/bin/docker image rm sha256:fresh 2>/dev/null || true"
+    assert removed in ssh.commands
+    assert ssh.commands.index(removed) < ssh.commands.index(f"/usr/bin/docker rename {parked} {name}")

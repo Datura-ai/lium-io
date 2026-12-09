@@ -2105,8 +2105,12 @@ _KEEP_LAYER_COMMIT_TIMEOUT_SECONDS = 900
 
 
 def keep_layer_image(pod_id: str) -> str:
-    # one tag per pod: the next platform recreate commits over it, the pod's delete removes it
+    # one tag per pod: the next platform recreate commits over it
     return f"lium-pod-layer-{pod_id}"
+
+
+# every commit of the pod carries it: the tag names only the newest, the delete removes them all by this label
+KEEP_LAYER_LABEL = "lium.pod-layer"
 
 
 def _seconds_left(deadline: float) -> int:
@@ -2115,7 +2119,8 @@ def _seconds_left(deadline: float) -> int:
 
 
 class KeptContainersNotRemoved(RuntimeError):
-    """The pod's kept containers were found but `docker rm -fv` failed: they stay until a delete removes them."""
+    """The pod's kept containers or layer commits were found but their removal failed: they stay until a delete
+    removes them."""
 
 
 def _kept_container_prefix(container_name: str) -> str:
@@ -2186,6 +2191,31 @@ async def _remove_kept_containers(ssh_client: asyncssh.SSHClientConnection, cont
             raise KeptContainersNotRemoved(f"docker rm did not answer: {exc!r}") from exc
         if removed.exit_status != 0:
             raise KeptContainersNotRemoved(f"docker rm exited {removed.exit_status}: {(removed.stderr or '').strip()}")
+    return ids
+
+
+async def _remove_kept_layer_images(ssh_client: asyncssh.SSHClientConnection, pod_id: str) -> list[str]:
+    """Remove every commit a platform recreate of the pod made (keep_container_layer), found by its label: a recommit
+    leaves the previous one untagged, and an undo can leave a commit no container uses. They hold renter files."""
+    listing = (
+        f"/usr/bin/docker image ls -a -q --no-trunc --filter {shlex.quote(f'label={KEEP_LAYER_LABEL}={pod_id}')}"
+    )
+    listed = await _run_with_host_timeout(ssh_client, listing, _PARK_COMMAND_TIMEOUT_SECONDS)
+    if listed.exit_status != 0:
+        raise Exception(f"docker image ls exited {listed.exit_status}: {(listed.stderr or '').strip()}")
+    ids = list(dict.fromkeys((listed.stdout or "").split()))
+    if ids:
+        # newest first, as listed: a commit's removal can take its untagged parent with it, so the rm's own exit
+        # status says nothing; a second listing does
+        try:
+            await _run_with_host_timeout(
+                ssh_client, f"/usr/bin/docker image rm {' '.join(map(shlex.quote, ids))}", _PARK_COMMAND_TIMEOUT_SECONDS
+            )
+            left = await _run_with_host_timeout(ssh_client, listing, _PARK_COMMAND_TIMEOUT_SECONDS)
+        except Exception as exc:
+            raise KeptContainersNotRemoved(f"docker image rm did not answer: {exc!r}") from exc
+        if left.exit_status != 0 or (left.stdout or "").strip():
+            raise KeptContainersNotRemoved(f"the pod's layer commits are still on the host: {(left.stdout or '').split()}")
     return ids
 _DROP_MARK = "drop"
 # The image's entrypoint writes under the plaintext path before each gocryptfs mount. Only a start the validator
@@ -2389,6 +2419,8 @@ class _EditSwap:
         self.unkillable = False
         # the pod's plaintext volume path, set with bring_up: the keep check reads the layer under it
         self.plaintext_path: str | None = None
+        # the image ID of this edit's commit of the parked container (keep_container_layer): the undo removes it
+        self.committed_id: str | None = None
         # the parked container's layer holds renter files under the plaintext path: kept, never removed, after a successful edit
         self.keep_parked = False
         # DAH-6226: those files were copied onto the pod's one earlier kept copy, so the parked one goes like a clean one
@@ -2552,14 +2584,17 @@ class _EditSwap:
         logger.info(_m("Parked current container for edit", extra=get_extra_info({**self.default_extra, "parked": parked})))
         return parked
 
-    async def commit_parked(self, image: str) -> None:
-        """Commit the parked container to `image`, so a platform recreate starts the replacement with everything the
-        renter changed outside the volume (mounts are not committed). A commit that fails or runs out of time (disk
-        full, a huge layer) fails the edit before anything else changes, and the undo brings the parked container
-        back: a replacement is never started without the renter's layer."""
+    async def commit_parked(self, pod_id: str) -> str:
+        """Commit the parked container to the pod's layer image and return that tag, so a platform recreate starts
+        the replacement with everything the renter changed outside the volume (mounts are not committed). A commit
+        that fails or runs out of time (disk full, a huge layer) fails the edit before anything else changes, and the
+        undo brings the parked container back: a replacement is never started without the renter's layer."""
+        image = keep_layer_image(pod_id)
+        label = shlex.quote(f"LABEL {KEEP_LAYER_LABEL}={pod_id}")
+        started = time.monotonic()
         try:
             committed = await self._run(
-                f"/usr/bin/docker commit {shlex.quote(self.parked_id)} {shlex.quote(image)}",
+                f"/usr/bin/docker commit --change {label} {shlex.quote(self.parked_id)} {shlex.quote(image)}",
                 _KEEP_LAYER_COMMIT_TIMEOUT_SECONDS,
             )
         except Exception as exc:
@@ -2572,6 +2607,17 @@ class _EditSwap:
                 f"[keep_container_layer] the pod's container could not be saved: "
                 f"{(committed.stderr or '').strip() or reason}; the pod was not recreated"
             )
+        self.committed_id = (committed.stdout or "").strip() or None
+        # the commit's real duration on this host, against _KEEP_LAYER_COMMIT_TIMEOUT_SECONDS
+        logger.info(
+            _m(
+                "Committed the parked container for a platform recreate",
+                extra=get_extra_info(
+                    {**self.default_extra, "image": image, "commit_seconds": round(time.monotonic() - started, 1)}
+                ),
+            )
+        )
+        return image
 
     async def _copy_into_kept(self, parked: str, kept: str, upper_dir: str | None) -> None:
         """Copy the files the parked layer itself added or changed under the plaintext path, outside the validator start
@@ -2837,6 +2883,10 @@ class _EditSwap:
         if self.replacement_id or not self.name_held_by_other:
             q_replacement = shlex.quote(self.replacement_id) if self.replacement_id else q_name
             await self._run(f"/usr/bin/docker rm -fv {q_replacement} 2>/dev/null || true")
+        if self.committed_id:
+            # the parked container comes back with its own layer, so this edit's commit is a second copy of it; one
+            # this misses (the replacement still on it) carries the pod's label, and the pod's delete removes it
+            await self._run(f"/usr/bin/docker image rm {shlex.quote(self.committed_id)} 2>/dev/null || true")
         error: str | None = None
         if self.keep_parked and start:
             # a kept one comes back mounted or not as it was parked, and keeps its kept name until it runs:
@@ -12674,8 +12724,7 @@ class DockerService:
                         # started the image fresh and the renter's installs were gone)
                         # shortcut: each such recreate adds one image layer (Docker caps ~125); squash if a pod nears it
                         current_step = "keep_container_layer"
-                        await edit_swap.commit_parked(keep_layer_image(payload.pod_id))
-                        layer_image = keep_layer_image(payload.pod_id)  # set only once the commit answered 0
+                        layer_image = await edit_swap.commit_parked(payload.pod_id)  # set only once the commit answered 0
                     # the park, and the earlier edit's removals waited for above, changed the container listing
                     docker_listing_probe = None
 
@@ -16935,14 +16984,26 @@ class DockerService:
                     default_extra=default_extra,
                     unless_create_runs=True,
                 )
-                # the commit a platform recreate started the pod from (keep_container_layer); none for most pods
-                if not inflight_creates.is_running(payload.pod_id):
-                    with _best_effort_delete_step(log, "remove_kept_layer_image"):
-                        await _run_with_host_timeout(
-                            ssh_client,
-                            f"/usr/bin/docker image rm {shlex.quote(keep_layer_image(payload.pod_id))} 2>/dev/null || true",
-                            _PARK_COMMAND_TIMEOUT_SECONDS,
-                        )
+                # the commits platform recreates started the pod from (keep_container_layer); none for most pods. They
+                # hold the renter's files and nothing else removes them, so, as for kept containers, a create of the
+                # pod still running (it may be committing or starting from one) or a failed rm answers in progress
+                try:
+                    if inflight_creates.is_running(payload.pod_id):
+                        raise KeptContainersNotRemoved("a create of the pod is running")
+                    if layer_images := await _remove_kept_layer_images(ssh_client, payload.pod_id):
+                        log.info("Removed the pod's layer commits", image_ids=layer_images)
+                except KeptContainersNotRemoved as exc:
+                    log.warning("Could not remove the pod's layer commits; retry deletion", error=str(exc))
+                    pending_deletions.mark(payload.pod_id)
+                    return self._deletion_in_progress(
+                        payload, msg="The pod's layer commits are not removed yet; retry deletion"
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "delete_container post-teardown step failed (non-fatal)",
+                        step="remove_kept_layer_images",
+                        error=str(exc),
+                    )
 
                 # DAH-2356: restore the pre-cap GPU power limits after a Lium PEARL filler is
                 # removed, so the next rental gets the machine at its original power.
