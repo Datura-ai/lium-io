@@ -450,6 +450,9 @@ class Settings(BaseSettings):
     # The GPU health check reads the typed GPU health snapshot instead of its SSH NVML probe.
     # Off by default; staging turns it on after the shadow proves parity.
     VALIDATOR_LIUMD_GPU_HEALTH: bool = Field(env="VALIDATOR_LIUMD_GPU_HEALTH", default=False)
+    # The docker checks read the typed docker snapshot instead of their own docker reads.
+    # Off by default; staging turns it on after the shadow proves parity.
+    VALIDATOR_LIUMD_DOCKER: bool = Field(env="VALIDATOR_LIUMD_DOCKER", default=False)
     # Each GPU step: off = SSH only; shadow = SSH decides, liumd runs beside it and only logs;
     # enforce = liumd decides and the SSH step is not run.
     VALIDATOR_LIUMD_MATMUL: Literal["off", "shadow", "enforce"] = Field(

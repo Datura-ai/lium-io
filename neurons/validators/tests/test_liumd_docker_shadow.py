@@ -12,12 +12,11 @@ from protocol.vc_protocol.compute_requests import (
     RentedExecutorsResponse,
     RentedPod,
 )
-from services.executor_api_client import LiumdUnavailable
-from services.liumd_exec_client import LiumdCollectSnapshot, LiumdRefusal
 from services.task.checks.liumd_docker_shadow import (
     LiumdDockerShadowCheck,
     compare_docker_snapshot,
 )
+from services.task.messages import LiumdDockerMessages as Msg
 
 from core.config import settings
 from tests.helpers import build_context_config, build_services, build_state, make_context
@@ -156,31 +155,21 @@ class _Redis:
         return self.counter
 
 
-class _Client:
-    def __init__(self, answer):
-        self.answer = answer
-        self.calls = []
-
-    async def collect_docker(self, ssh, intent):
-        self.calls.append(intent)
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        return self.answer
-
-
-def _collected(snapshot=None) -> LiumdCollectSnapshot:
-    return LiumdCollectSnapshot(
-        nonce="0123456789abcdef0123456789abcdef",
-        executor_uuid="executor-123",
-        collected_at=1_800_000_000,
-        elapsed_ms=12,
-        snapshot=json.loads(json.dumps(snapshot or SNAPSHOT)),
-        build_sha="abc1234",
-        round_trip_ms=900,
-    )
+def _collected(snapshot=None) -> dict:
+    return {
+        "snapshot": json.loads(json.dumps(snapshot or SNAPSHOT)),
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "executor_uuid": "executor-123",
+        "collected_at": 1_800_000_000,
+        "elapsed_ms": 12,
+        "build_sha": "abc1234",
+        "round_trip_ms": 900,
+    }
 
 
-def _context(*, redis=None, specs=SPECS, gpu_processes=None, rented_data=RENTED):
+def _context(
+    *, redis=None, specs=SPECS, gpu_processes=None, rented_data=RENTED, docker_snapshot="default"
+):
     return make_context(
         services=build_services(redis=redis or _Redis()),
         config=build_context_config(validator_keypair=object()),
@@ -190,14 +179,10 @@ def _context(*, redis=None, specs=SPECS, gpu_processes=None, rented_data=RENTED)
             if gpu_processes is not None
             else SPECS["gpu_processes"],
             rented_data=rented_data,
+            docker_snapshot=_collected() if docker_snapshot == "default" else docker_snapshot,
         ),
         ssh=object(),
     )
-
-
-def _check(answer, **kwargs) -> tuple[LiumdDockerShadowCheck, _Client]:
-    client = _Client(answer)
-    return LiumdDockerShadowCheck(client_factory=lambda ctx, timeout: client), client
 
 
 @pytest.fixture(autouse=True)
@@ -218,11 +203,9 @@ def _records(caplog) -> list[dict]:
 @pytest.mark.asyncio
 async def test_every_parity_field_matches_and_one_line_per_field_is_logged(caplog):
     caplog.set_level(logging.INFO, logger=docker_shadow.__name__)
-    check, client = _check(_collected())
-    result = await check.run(_context())
+    result = await LiumdDockerShadowCheck().run(_context())
     assert result.passed is True
     assert result.updates == {}
-    assert client.calls and client.calls[0]["domain"] == "docker"
     records = _records(caplog)
     fields = {record["field"]: record for record in records if "field" in record}
     assert fields["docker.version"]["status"] == "match"
@@ -251,8 +234,7 @@ async def test_a_different_digest_is_logged_and_never_fails_the_node(caplog):
     caplog.set_level(logging.INFO, logger=docker_shadow.__name__)
     changed = json.loads(json.dumps(SNAPSHOT))
     changed["containers"][0]["image_digest"] = "sha256:" + "9" * 64
-    check, _ = _check(_collected(changed))
-    result = await check.run(_context())
+    result = await LiumdDockerShadowCheck().run(_context(docker_snapshot=_collected(changed)))
     assert result.passed is True
     fields = {record["field"]: record for record in _records(caplog) if "field" in record}
     assert fields["docker.containers.pod_abc.digest"]["status"] == "different"
@@ -311,45 +293,49 @@ def test_an_empty_pid_mode_is_a_value_not_a_missing_fact():
 
 @pytest.mark.asyncio
 async def test_no_snapshot_logs_a_skip_and_never_fails():
-    check, _ = _check(LiumdUnavailable("timeout", "no exit status"))
-    result = await check.run(_context())
+    result = await LiumdDockerShadowCheck().run(_context(docker_snapshot=None))
     assert result.passed is True
+    assert result.event.reason_code == Msg.SKIPPED.reason
     assert result.updates == {}
 
 
 @pytest.mark.asyncio
-async def test_a_refused_intent_is_a_skip_and_never_fails():
-    check, _ = _check(
-        LiumdRefusal(
-            exit_status=5,
-            error="nonce_replayed",
-            detail="already used",
-            echoed=True,
-            round_trip_ms=3,
-        )
-    )
-    result = await check.run(_context())
+async def test_the_stored_copy_is_what_is_compared(caplog):
+    # MachineSpecScrapeCheck collected it; the shadow reads the envelope's nonce and timings, never
+    # a second collection.
+    caplog.set_level(logging.INFO, logger=docker_shadow.__name__)
+    result = await LiumdDockerShadowCheck().run(_context())
     assert result.passed is True
-    assert result.updates == {}
+    summary = [record for record in _records(caplog) if "summary" in record][0]
+    assert summary["nonce"] == "0123456789abcdef0123456789abcdef"
+    assert summary["build_sha"] == "abc1234"
+    assert summary["round_trip_ms"] == 900
+    assert result.event.what_we_saw["round_trip_ms"] == 900
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_without_its_snapshot_object_is_a_skip():
+    result = await LiumdDockerShadowCheck().run(
+        _context(docker_snapshot={"nonce": "x", "round_trip_ms": 1})
+    )
+    assert result.passed is True
+    assert result.event.reason_code == Msg.SKIPPED.reason
 
 
 @pytest.mark.asyncio
 async def test_an_unsampled_cycle_makes_no_record(caplog, monkeypatch):
     caplog.set_level(logging.INFO, logger=docker_shadow.__name__)
     monkeypatch.setattr(settings, "LIUMD_DOCKER_SHADOW_EVERY_N_CYCLES", 4)
-    check, client = _check(_collected())
-    result = await check.run(_context(redis=_Redis(counter=3)))
+    result = await LiumdDockerShadowCheck().run(_context(redis=_Redis(counter=3)))
     assert result.passed is True
     assert _records(caplog) == []
-    assert client.calls == []
 
 
 @pytest.mark.asyncio
 async def test_no_scraped_specs_is_a_skip():
-    check, client = _check(_collected())
-    result = await check.run(_context(specs={}))
+    result = await LiumdDockerShadowCheck().run(_context(specs={}))
     assert result.passed is True
-    assert client.calls == []
+    assert result.event.reason_code == Msg.SKIPPED.reason
 
 
 def test_the_flag_is_the_only_gate(monkeypatch):

@@ -1,13 +1,14 @@
 """The docker collection-parity domain: `liumd collect docker` against the cycle's own scrape.
 
-Log-only, sampled, off by default (`LIUMD_DOCKER_SHADOW_ENABLED`). The scraped docker facts in
-`ctx.state.specs` have already been judged; this check runs after `DockerCpuCheck`, calls
-`liumd collect docker` on the same SSH channel with a signed intent, and records one JSON line per
+Log-only, sampled, off by default (`LIUMD_DOCKER_SHADOW_ENABLED`). `MachineSpecScrapeCheck` collects
+`liumd collect docker` once per cycle beside the facts read, and stores it on
+`ContextState.docker_snapshot`; this check reads that stored copy (never a second collection). The
+scraped docker facts in `ctx.state.specs` have already been judged; it records one JSON line per
 compared field with `match`, `different`, `missing_old` or `missing_new`. It never scores, never
 emits a failure event and never changes a verdict.
 
 Only static facts are in the parity set. The old scrape's `docker_host_cpu_percent`,
-`each_cpu_percent` and `each_net_*` readings are live and cannot match a second read minutes later,
+`each_cpu_percent` and `each_net_*` readings are live and cannot match another read taken apart,
 so they are not compared: the new snapshot does not take the old one-second stats window at all.
 The process rows are `live`: a pid that exited between the two reads is not a collector difference.
 `specs.sysbox_version` is `uncollected`: the daemon exposes the runtime name, not the version, and
@@ -21,21 +22,12 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from services.executor_api_client import (
-    COLLECT_DOMAIN_DOCKER,
-    DETAIL_MAX_CHARS,
-    LiumdUnavailable,
-    build_collect_intent,
-    executor_deadline_s,
-)
-from services.liumd_exec_client import LiumdCollectClient, LiumdCollectSnapshot, LiumdRefusal
-
 from core.config import settings
-from core.utils import _m, get_extra_info
 
 from ..messages import LiumdDockerMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
+from .docker_snapshot_read import containers, self_container
 
 logger = logging.getLogger(__name__)
 
@@ -106,36 +98,23 @@ def _docker_block(specs: dict[str, Any]) -> dict[str, Any]:
     return docker if isinstance(docker, dict) else {}
 
 
-def _snapshot_containers(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
-    containers = snapshot.get("containers")
-    return [c for c in containers if isinstance(c, dict)] if isinstance(containers, list) else []
-
-
-def _by_name(containers: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {str(c["name"]): c for c in containers if isinstance(c.get("name"), str) and c["name"]}
+def _by_name(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {str(c["name"]): c for c in rows if isinstance(c.get("name"), str) and c["name"]}
 
 
 def _old_containers(docker: dict[str, Any]) -> list[dict[str, Any]]:
-    containers = docker.get("containers")
-    return [c for c in containers if isinstance(c, dict)] if isinstance(containers, list) else []
-
-
-def _self_container(snapshot: dict[str, Any], containers: list[dict[str, Any]]) -> dict[str, Any]:
-    wanted = snapshot.get("self_container_id")
-    for container in containers:
-        if isinstance(wanted, str) and wanted and container.get("id") == wanted:
-            return container
-    return {}
+    rows = docker.get("containers")
+    return [c for c in rows if isinstance(c, dict)] if isinstance(rows, list) else []
 
 
 def _container_parity(
-    docker: dict[str, Any], containers: list[dict[str, Any]]
+    docker: dict[str, Any], rows: list[dict[str, Any]]
 ) -> list[FieldComparison]:
     comparisons: list[FieldComparison] = []
     old_by_name = {
         str(c["name"]): c for c in _old_containers(docker) if isinstance(c.get("name"), str)
     }
-    new_by_name = _by_name(containers)
+    new_by_name = _by_name(rows)
     for name in sorted(old_by_name):
         old = old_by_name[name]
         new = new_by_name.get(name)
@@ -176,10 +155,10 @@ def _container_parity(
 
 
 def _process_parity(
-    gpu_processes: list[dict[str, Any]], containers: list[dict[str, Any]]
+    gpu_processes: list[dict[str, Any]], rows: list[dict[str, Any]]
 ) -> list[FieldComparison]:
     by_pid: dict[int, tuple[str | None, str | None]] = {}
-    for container in containers:
+    for container in rows:
         processes = container.get("processes")
         if not isinstance(processes, list):
             continue
@@ -216,7 +195,7 @@ def _process_parity(
 
 
 def _rented_parity(
-    containers: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
     rented_data: Any,
     executor_uuid: str,
     miner_hotkey: str,
@@ -228,7 +207,7 @@ def _rented_parity(
     if executor is None or executor.miner_hotkey != miner_hotkey:
         return []
     comparisons: list[FieldComparison] = []
-    new_by_name = _by_name(containers)
+    new_by_name = _by_name(rows)
     for pod in executor.pods:
         name = pod.docker_container_name
         new = new_by_name.get(name)
@@ -276,8 +255,8 @@ def compare_docker_snapshot(
     """Every compared field, in a stable order: parity first, then new, live and uncollected."""
     docker = _docker_block(specs)
     daemon = snapshot.get("daemon") if isinstance(snapshot.get("daemon"), dict) else {}
-    containers = _snapshot_containers(snapshot)
-    self_container = _self_container(snapshot, containers)
+    rows = containers(snapshot)
+    own = self_container(snapshot)
 
     comparisons: list[FieldComparison] = [
         _compare("docker.version", docker.get("version"), daemon.get("version")),
@@ -285,7 +264,7 @@ def compare_docker_snapshot(
         _compare(
             "executor_pid_mode",
             specs.get("executor_pid_mode"),
-            self_container.get("pid_mode"),
+            own.get("pid_mode"),
             allow_empty=True,
         ),
         _compare("specs.sysbox_runtime", specs.get("sysbox_runtime"), daemon.get("sysbox_runtime")),
@@ -297,11 +276,9 @@ def compare_docker_snapshot(
             note="the daemon names the runtime, not its version; reading it runs the host binary",
         ),
     ]
-    comparisons.extend(_container_parity(docker, containers))
-    comparisons.extend(_process_parity(gpu_processes, containers))
-    comparisons.extend(
-        _rented_parity(containers, rented_data, executor_uuid, miner_hotkey)
-    )
+    comparisons.extend(_container_parity(docker, rows))
+    comparisons.extend(_process_parity(gpu_processes, rows))
+    comparisons.extend(_rented_parity(rows, rented_data, executor_uuid, miner_hotkey))
 
     for field in NEW_DAEMON_FIELDS:
         comparisons.append(
@@ -337,19 +314,12 @@ def _capped(value: Any) -> Any:
     return str(value)[:VALUE_MAX_CHARS]
 
 
-def default_client(ctx: Context, timeout_s: float) -> LiumdCollectClient:
-    return LiumdCollectClient(ctx.config.validator_keypair, timeout_s=timeout_s)
-
-
 class LiumdDockerShadowCheck:
-    """One sampled `liumd collect docker`, compared field by field, logged only."""
+    """The stored `liumd collect docker` snapshot, compared field by field, logged only."""
 
     check_id = "host.observe.liumd_docker_shadow"
     replays_after_session_drop = True
     fatal = False
-
-    def __init__(self, client_factory=None):
-        self._client_factory = client_factory or default_client
 
     async def run(self, ctx: Context) -> CheckResult:
         try:
@@ -361,41 +331,13 @@ class LiumdDockerShadowCheck:
         specs = ctx.state.specs
         if not isinstance(specs, dict) or not specs:
             return self._skipped(ctx, "no scraped specs this cycle")
-        if ctx.config.validator_keypair is None:
-            return self._skipped(ctx, "no validator key to sign the intent")
-        if ctx.ssh is None:
-            return self._skipped(ctx, "no SSH channel")
-
-        budget = float(settings.LIUMD_DOCKER_SHADOW_TIMEOUT_SECONDS)
-        intent = build_collect_intent(
-            executor_uuid=ctx.executor.uuid,
-            miner_hotkey=ctx.miner_hotkey,
-            domain=COLLECT_DOMAIN_DOCKER,
-            deadline_s=executor_deadline_s(int(budget)),
-        )
-        try:
-            answer = await self._client_factory(ctx, budget).collect_docker(ctx.ssh, intent)
-        except LiumdUnavailable as exc:
-            logger.warning(
-                _m(
-                    "liumd docker snapshot unavailable",
-                    extra=get_extra_info(
-                        {
-                            **ctx.default_extra,
-                            "reason": exc.reason,
-                            "detail": exc.detail[:DETAIL_MAX_CHARS],
-                        }
-                    ),
-                )
-            )
-            return self._skipped(ctx, f"unavailable: {exc.reason}")
-        except Exception as exc:  # noqa: BLE001 — the sample must never fail the node
-            return self._skipped(ctx, f"error: {type(exc).__name__}: {exc}")
-        if isinstance(answer, LiumdRefusal):
-            return self._skipped(ctx, f"refused: {answer.error}")
-        if not isinstance(answer, LiumdCollectSnapshot):
-            return self._skipped(ctx, f"unexpected answer: {type(answer).__name__}")
-        snapshot = answer.snapshot
+        collected = ctx.state.docker_snapshot
+        if not isinstance(collected, dict) or not isinstance(collected.get("snapshot"), dict):
+            return self._skipped(ctx, "no docker snapshot this cycle")
+        snapshot = collected["snapshot"]
+        nonce = str(collected.get("nonce") or "")
+        build_sha = collected.get("build_sha")
+        round_trip_ms = collected.get("round_trip_ms")
         comparisons = compare_docker_snapshot(
             snapshot,
             specs=specs,
@@ -405,7 +347,7 @@ class LiumdDockerShadowCheck:
             miner_hotkey=ctx.miner_hotkey,
         )
         for comparison in comparisons:
-            self._log_comparison(ctx, answer.nonce, comparison)
+            self._log_comparison(ctx, nonce, comparison)
         counts = self._counts(comparisons)
         logger.info(
             json.dumps(
@@ -414,9 +356,9 @@ class LiumdDockerShadowCheck:
                     "check_id": self.check_id,
                     "executor_uuid": ctx.executor.uuid,
                     "miner_hotkey": ctx.miner_hotkey,
-                    "nonce": answer.nonce,
-                    "build_sha": answer.build_sha,
-                    "round_trip_ms": answer.round_trip_ms,
+                    "nonce": nonce,
+                    "build_sha": build_sha if isinstance(build_sha, str) else "",
+                    "round_trip_ms": round_trip_ms if isinstance(round_trip_ms, int) else 0,
                     "summary": counts,
                 },
                 separators=(",", ":"),
@@ -430,7 +372,7 @@ class LiumdDockerShadowCheck:
             check_id=self.check_id,
             what={
                 "delivery": "liumd_collect_docker",
-                "round_trip_ms": answer.round_trip_ms,
+                "round_trip_ms": round_trip_ms if isinstance(round_trip_ms, int) else 0,
                 "parity_fields": counts[PARITY]["total"],
                 "parity_mismatches": parity_bad,
                 "new_fields": counts[NEW]["total"],

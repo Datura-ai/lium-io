@@ -2,7 +2,9 @@
 
 `MachineSpecScrapeCheck` starts this right after machine_scrape so liumd's docker and ports read
 happen once, against the same containers, and the scrape awaits the answer. liumd is the only
-source of the machine-scrape document: a refused or failed read fails the check.
+source of the machine-scrape document: a refused or failed read fails the check. The host, rentals
+and docker snapshots are optional typed reads beside it; a failed one leaves the state field None
+and its consumers keep their SSH path.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from collections.abc import Callable
 from typing import Any
 
 from services.executor_api_client import (
+    COLLECT_DOMAIN_DOCKER,
     COLLECT_DOMAIN_HOST,
     COLLECT_DOMAIN_RENTALS,
     COLLECT_DOMAIN_SECURITY,
@@ -26,6 +29,7 @@ from services.executor_api_client import (
 from services.liumd_binary_refresh import ensure_liumd_binary, refresh_liumd_from_answer
 from services.liumd_exec_client import (
     LiumdCollectClient,
+    LiumdCollectSnapshot,
     LiumdExecClient,
     LiumdHostSnapshot,
     LiumdRentalsSnapshot,
@@ -292,6 +296,84 @@ async def _rentals_snapshot(ctx: Context, client_factory) -> dict[str, Any] | No
         logger.warning(
             _m(
                 "liumd rentals snapshot refused",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "detail": (answer.detail or answer.error)[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+    return _snapshot_envelope(answer)
+
+
+def start_liumd_docker_snapshot(
+    ctx: Context, client_factory: Callable[[Context, float], Any] | None = None
+) -> asyncio.Task | None:
+    """Start the typed docker snapshot read beside the facts read; None when nothing needs it."""
+    if not (settings.LIUMD_DOCKER_SHADOW_ENABLED or settings.VALIDATOR_LIUMD_DOCKER):
+        return None
+    if ctx.config.validator_keypair is None:
+        return None
+    try:
+        return asyncio.create_task(_docker_snapshot(ctx, client_factory or _default_collect_client))
+    except Exception as exc:  # noqa: BLE001 — a start failure leaves the snapshot absent
+        logger.warning(
+            _m(
+                "liumd docker snapshot not started",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "error": f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+
+
+async def _docker_snapshot(ctx: Context, client_factory) -> dict[str, Any] | None:
+    budget = float(settings.LIUMD_DOCKER_SHADOW_TIMEOUT_SECONDS)
+    intent = build_collect_intent(
+        executor_uuid=ctx.executor.uuid,
+        miner_hotkey=ctx.miner_hotkey,
+        domain=COLLECT_DOMAIN_DOCKER,
+        deadline_s=executor_deadline_s(int(budget)),
+    )
+    try:
+        answer = await client_factory(ctx, budget).collect_docker(ctx.ssh, intent)
+    except LiumdUnavailable as exc:
+        logger.warning(
+            _m(
+                "liumd docker snapshot unavailable",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "reason": exc.reason,
+                        "detail": exc.detail[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+    except Exception as exc:  # noqa: BLE001 — the snapshot is optional; never fail the cycle
+        logger.warning(
+            _m(
+                "liumd docker snapshot failed",
+                extra=get_extra_info(
+                    {
+                        **ctx.default_extra,
+                        "error": f"{type(exc).__name__}: {exc}"[:DETAIL_MAX_CHARS],
+                    }
+                ),
+            )
+        )
+        return None
+    if not isinstance(answer, LiumdCollectSnapshot):
+        logger.warning(
+            _m(
+                "liumd docker snapshot refused",
                 extra=get_extra_info(
                     {
                         **ctx.default_extra,

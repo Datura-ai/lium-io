@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncssh
 
+from core.config import settings
+
 from ..messages import DockerCpuMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
 from .cpu_truth import advertised_cpu_count
+from .docker_snapshot_read import docker_snapshot
 from .rental_owner import rental_of_this_node
 
 # `docker info` is instant on a live daemon; a wedged one lands in the unknown path, never a failure.
@@ -17,7 +20,8 @@ class DockerCpuCheck:
 
     A daemon limited to fewer CPUs (CPU affinity or a cgroup on the Docker service) cannot start a
     container with the CPUs the node is listed with, so its rentals fail. Compares the scraped
-    CPU(s) count with `docker info` NCPU. Rented nodes are warned and keep their score. An unreadable
+    CPU(s) count with the daemon's NCPU, from the cycle's docker snapshot when `VALIDATOR_LIUMD_DOCKER`
+    is on and `docker info` otherwise. Rented nodes are warned and keep their score. An unreadable
     count passes.
     """
 
@@ -27,10 +31,14 @@ class DockerCpuCheck:
 
     async def run(self, ctx: Context) -> CheckResult:
         host = advertised_cpu_count(ctx)
-        try:
-            docker = await self._read_docker_ncpu(ctx.ssh)
-        except (asyncssh.Error, OSError):
-            docker = None
+        snapshot = docker_snapshot(ctx) if settings.VALIDATOR_LIUMD_DOCKER else None
+        if snapshot is not None:
+            docker = _snapshot_ncpu(snapshot)
+        else:
+            try:
+                docker = await self._read_docker_ncpu(ctx.ssh)
+            except (asyncssh.Error, OSError):
+                docker = None
         rented = rental_of_this_node(ctx)
         is_rented = rented is not None and len(rented.pods) > 0
         what = {"host_cpus": host, "docker_cpus": docker, "is_rented": is_rented}
@@ -54,3 +62,10 @@ class DockerCpuCheck:
         except ValueError:
             return None
         return count if count > 0 else None
+
+
+def _snapshot_ncpu(snapshot: dict) -> int | None:
+    """The daemon's NCPU from the typed snapshot; None reads like an unreadable `docker info`."""
+    daemon = snapshot.get("daemon") if isinstance(snapshot.get("daemon"), dict) else {}
+    count = daemon.get("ncpu") if isinstance(daemon, dict) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else None

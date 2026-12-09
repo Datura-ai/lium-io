@@ -427,6 +427,7 @@ class MachineSpecScrapeCheck:
         host_snapshot = await self._collect_host_snapshot(ctx, budget)
         security_snapshot = await self._collect_security_snapshot(ctx, budget)
         rentals_snapshot = await self._collect_rentals_snapshot(ctx, budget)
+        docker_snapshot = await self._collect_docker_snapshot(ctx, budget)
         identity = evaluate_gpu_identity(
             specs.get("gpu_identity"),
             len(raw_gpu_details),
@@ -459,6 +460,7 @@ class MachineSpecScrapeCheck:
             host_snapshot=host_snapshot,
             security_snapshot=security_snapshot,
             rentals_snapshot=rentals_snapshot,
+            docker_snapshot=docker_snapshot,
         )
 
     @staticmethod
@@ -492,6 +494,19 @@ class MachineSpecScrapeCheck:
         from ..liumd_facts import start_liumd_rentals_snapshot
 
         task = start_liumd_rentals_snapshot(ctx)
+        if task is None:
+            return None
+        try:
+            return await asyncio.wait_for(task, timeout=min(30.0, budget))
+        except Exception:  # noqa: BLE001 — the typed snapshot is optional; the scrape already decided
+            task.cancel()
+            return None
+
+    @staticmethod
+    async def _collect_docker_snapshot(ctx: Context, budget: float) -> dict | None:
+        from ..liumd_facts import start_liumd_docker_snapshot
+
+        task = start_liumd_docker_snapshot(ctx)
         if task is None:
             return None
         try:
@@ -563,6 +578,7 @@ class MachineSpecScrapeCheck:
         host_snapshot: dict | None = None,
         security_snapshot: dict | None = None,
         rentals_snapshot: dict | None = None,
+        docker_snapshot: dict | None = None,
     ) -> CheckResult:
         specs.pop("port_verify_first_miss", None)
         specs.pop("split_disk", None)
@@ -627,6 +643,7 @@ class MachineSpecScrapeCheck:
             host_snapshot=host_snapshot,
             security_snapshot=security_snapshot,
             rentals_snapshot=rentals_snapshot,
+            docker_snapshot=docker_snapshot,
         )
         if kernel_views is not None:
             # the scrape's own read is the cycle's kernel view; BannedProviderCheck reuses it

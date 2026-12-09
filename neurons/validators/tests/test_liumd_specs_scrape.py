@@ -218,6 +218,38 @@ async def test_the_rentals_snapshot_is_collected_once_and_stored(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_the_scrape_stores_the_docker_snapshot_beside_the_host_snapshot(monkeypatch):
+    _liumd_on(monkeypatch)
+    _start_reading(monkeypatch, _answer(LIUMD_SPECS))
+    envelope = {
+        "snapshot": {"daemon": {"ncpu": 32}, "containers": []},
+        "nonce": "collect-nonce",
+        "executor_uuid": "executor-123",
+        "collected_at": 1_800_000_000,
+        "elapsed_ms": 12,
+        "build_sha": "abc1234",
+        "round_trip_ms": 900,
+    }
+    started = []
+
+    async def done():
+        return envelope
+
+    def start(ctx):
+        started.append(ctx)
+        return asyncio.ensure_future(done())
+
+    monkeypatch.setattr(liumd_facts, "start_liumd_docker_snapshot", start)
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    assert len(started) == 1
+    assert result.updates["state"].docker_snapshot == envelope
+
+
+@pytest.mark.asyncio
 async def test_the_raw_a10_name_survives_for_the_native_challenge(monkeypatch):
     _liumd_on(monkeypatch)
     _start_reading(monkeypatch, _answer(LIUMD_SPECS))
