@@ -31,6 +31,8 @@ ERROR_TEXT_MAX_CHARS = 300
 TRANSPORT_FAILURE_REASON = "transport"
 # a kept connection no call used for this long is closed, so a node that left the list does not keep its session
 KEPT_CONNECTION_MAX_IDLE_SECONDS = 300
+# a kept connection older than this is replaced, so the miner is asked again where the node is
+KEPT_CONNECTION_MAX_AGE_SECONDS = 600
 
 
 @dataclasses.dataclass(frozen=True)
@@ -60,6 +62,7 @@ class CommandsAnswer:
 class KeptConnection:
     node_ssh: NodeSshConnection
     miner_hotkey: str    # the miner the key was installed through; another miner's call connects anew
+    opened_at: float    # time.monotonic()
     last_used_at: float    # time.monotonic()
 
 
@@ -213,10 +216,16 @@ class LiumdNodeCommandClient:
         return get_readings_by_command(node, commands, timing.answer)
 
     async def get_live_connection(self, node: Node, timing: CommandsTiming) -> NodeSshConnection:
-        # the node's kept connection while open and opened through this miner, else a new one over a fresh key
+        # the node's kept connection while open, young and opened through this miner, else a new one over a fresh key
         kept = self.kept_connection_by_executor_id.get(node.executor_id)
-        if kept is not None and kept.miner_hotkey == node.miner_hotkey and not kept.node_ssh.connection.is_closed():
-            kept.last_used_at = time.monotonic()
+        now = time.monotonic()
+        if (
+            kept is not None
+            and kept.miner_hotkey == node.miner_hotkey
+            and now - kept.opened_at <= KEPT_CONNECTION_MAX_AGE_SECONDS
+            and not kept.node_ssh.connection.is_closed()
+        ):
+            kept.last_used_at = now
             timing.key_exchange_ms = 0
             timing.ssh_connect_ms = 0
             timing.is_connection_reused = True
@@ -226,8 +235,9 @@ class LiumdNodeCommandClient:
         node_ssh = await self.miner_service.open_node_ssh_connection_with_key_removed(
             node.miner_hotkey, miner.axon_info.ip, miner.axon_info.port, node.executor_id
         )
+        opened_at = time.monotonic()
         self.kept_connection_by_executor_id[node.executor_id] = KeptConnection(
-            node_ssh=node_ssh, miner_hotkey=node.miner_hotkey, last_used_at=time.monotonic()
+            node_ssh=node_ssh, miner_hotkey=node.miner_hotkey, opened_at=opened_at, last_used_at=opened_at
         )
         timing.key_exchange_ms = node_ssh.key_exchange_ms
         timing.ssh_connect_ms = node_ssh.ssh_connect_ms

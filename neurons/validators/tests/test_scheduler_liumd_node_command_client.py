@@ -18,6 +18,7 @@ from scheduler.commands.registry_pull import PullRegistryImage, RegistryPullRead
 from scheduler.core import Node, NodeCommand
 from scheduler.liumd_node_command_client import (
     ANSWER_SCHEMA,
+    KEPT_CONNECTION_MAX_AGE_SECONDS,
     KEPT_CONNECTION_MAX_IDLE_SECONDS,
     REQUEST_SCHEMA,
     LiumdNodeCommandClient,
@@ -684,6 +685,25 @@ async def test_a_call_under_another_miner_hotkey_closes_the_kept_connection_and_
     assert first_connection.is_closed_now
     assert len(second_connection.calls) == 1
     assert miner_service.open_node_ssh_connection_with_key_removed.await_args.args[0] == "5OtherMiner"
+
+
+@pytest.mark.asyncio
+async def test_a_kept_connection_older_than_the_max_age_is_replaced_by_a_new_one(keypair):
+    # Arrange
+    old_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
+    new_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
+    miner_service = make_miner_service_opening(old_connection, new_connection)
+    client = make_client_on(keypair, miner_service)
+    await client.do_many(NODE, [DISK_USAGE])
+    client.kept_connection_by_executor_id["exec-1"].opened_at -= KEPT_CONNECTION_MAX_AGE_SECONDS + 1
+
+    # Act
+    readings_by_command = await client.do_many(NODE, [DISK_USAGE])
+
+    # Assert
+    assert DISK_USAGE in readings_by_command
+    assert old_connection.is_closed_now
+    assert miner_service.open_node_ssh_connection_with_key_removed.await_count == 2
 
 
 @pytest.mark.asyncio

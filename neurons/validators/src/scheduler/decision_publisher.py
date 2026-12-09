@@ -34,7 +34,7 @@ class BackendDecisionPublisher:
         except Exception:
             logger.exception("check decision not sent: executor=%s check=%s", executor_id, due_check.check.name)
             return False
-        if response is None:
+        if response is None or not response.recorded:
             logger.warning(
                 "check decision not recorded by the backend: executor=%s check=%s", executor_id, due_check.check.name
             )
