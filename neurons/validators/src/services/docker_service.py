@@ -2537,8 +2537,9 @@ class _EditSwap:
             # a write between the running read and the stop (or by its shutdown) shows only on the stopped layer:
             # decided here, before the replacement exists; a failed edit brings it back unmounted
             self.keep_parked = True
-        if self.keep_parked and kept:
-            # one rolling kept copy per pod: an earlier one takes these files too, so the count never grows
+        if self.keep_parked and kept and not recover_kept:
+            # one rolling kept copy per pod: an earlier one takes these files too, so the count never grows. A recovered
+            # one stays as it is: it was judged with the start windows counted, and the copy leaves their files out
             await self._copy_into_kept(parked, ids_by_name.get(kept[-1]) or kept[-1], upper_dir)
         logger.info(_m("Parked current container for edit", extra=get_extra_info({**self.default_extra, "parked": parked})))
         return parked
