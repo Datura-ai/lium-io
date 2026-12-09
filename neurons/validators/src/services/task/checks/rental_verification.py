@@ -15,6 +15,7 @@ from core.docker_utils import (
     ContainerDeathDiagnostics,
     DockerCommand,
     collect_container_death_diagnostics,
+    reports_missing_container,
 )
 from protocol.vc_protocol.compute_requests import (
     CPU_QUOTA_EXCEEDS_HOST_REASON,
@@ -96,7 +97,7 @@ async def _deleting_pod_states(ctx: Context, deleting_pods: list[dict]) -> list[
             seen = ContainerState.RUNNING
         elif status.get(name) in _STOPPED_STATUSES:
             seen = ContainerState.EXITED
-        elif f"No such object: {name}" in stderr:
+        elif name and reports_missing_container(stderr, name):
             seen = ContainerState.ABSENT
         else:
             continue
