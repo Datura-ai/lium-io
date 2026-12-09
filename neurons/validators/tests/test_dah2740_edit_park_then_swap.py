@@ -1044,6 +1044,20 @@ def test_the_direct_kill_kills_the_containers_whole_cgroup(tmp_path):
     assert "others=killed " in out and out.strip().endswith("init=gone"), out
 
 
+def test_the_direct_kill_kills_the_cgroupfs_drivers_cgroup(tmp_path):
+    out, kills = _cgroup_kill(tmp_path, CID, {f"docker/{CID}": True})
+    assert kills == {f"docker/{CID}": "1\n"} and "others=killed " in out, out
+
+
+@pytest.mark.parametrize("name", [
+    f"evil-{CID}.scope", f"docker-{CID}.scope.bak", f"x{CID}", f"{CID}x", f"docker-{CID}-x.scope", f"cri-{CID}.scope",
+])
+def test_the_direct_kill_spares_a_cgroup_whose_name_only_contains_the_id(tmp_path, name):
+    # another workload's cgroup carrying the id inside its name is never the container's: its processes must live
+    out, kills = _cgroup_kill(tmp_path, CID, {f"system.slice/{name}": True, f"system.slice/docker-{CID}.scope": True})
+    assert kills == {f"system.slice/{name}": "", f"system.slice/docker-{CID}.scope": "1\n"}, out
+
+
 def test_a_cgroup_without_cgroup_kill_reads_as_failed(tmp_path):
     out, _ = _cgroup_kill(tmp_path, CID, {f"docker/{CID}": False})   # cgroup v1, or a kernel before 5.14
     assert "others=failed " in out, out

@@ -302,8 +302,13 @@ class HardwareIdentityCheck:
                 dmis = dmi_history(previous)
                 identity = digest([dmi_identity])
                 if drifted and identity in dmis and hold is None:
-                    hold = {"since": int(time.time()), "dmi_identity_hashes": [dmis[-1], identity]}
-                    await ctx.services.redis.set(hold_key, json.dumps(hold), ex=HW_ID_TTL_SECONDS)
+                    fresh = {"since": int(time.time()), "dmi_identity_hashes": [dmis[-1], identity]}
+                    # NX: a hold another cycle set meanwhile keeps its own start; this one never restarts it
+                    if await ctx.services.redis.set(hold_key, json.dumps(fresh), ex=HW_ID_TTL_SECONDS, nx=True):
+                        hold = fresh
+                    else:
+                        raw_hold = await ctx.services.redis.get(hold_key)
+                        hold = json.loads(raw_hold) if raw_hold else fresh
                 if identity not in dmis:
                     dmis = [*dmis, identity][-DMI_HISTORY_MAX:]
                 await ctx.services.redis.set(

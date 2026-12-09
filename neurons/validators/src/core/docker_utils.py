@@ -36,10 +36,11 @@ _DIND_IMAGE_FOR_HOST_CPU = (
     f'"$([ "$(uname -m)" = aarch64 ] && echo {DOCKER_DIND_IMAGE_AARCH64} || echo {DOCKER_DIND_IMAGE})"'
 )
 
-# $1: a container's full id (64 hex, checked by the caller). Writes 1 to cgroup.kill of each topmost cgroup named by
-# it; prints killed, none (no such cgroup: nothing left) or failed (a cgroup without a writable cgroup.kill)
+# $1: a container's full id (64 hex, checked by the caller). Writes 1 to cgroup.kill of each topmost cgroup whose
+# name is exactly docker's for that container: docker-<id>.scope (systemd driver) or <id> (cgroupfs driver), never
+# one that merely contains the id. Prints killed, none (no such cgroup: nothing left) or failed (no writable cgroup.kill)
 _CGROUP_KILL_SCRIPT = (
-    'k=0; f=0; for d in $(find /sys/fs/cgroup -type d -name "*$1*" -prune 2>/dev/null); do '
+    'k=0; f=0; for d in $(find /sys/fs/cgroup -type d \\( -name "$1" -o -name "docker-$1.scope" \\) -prune 2>/dev/null); do '
     'if [ -e "$d/cgroup.kill" ] && echo 1 > "$d/cgroup.kill"; then k=$((k+1)); else f=$((f+1)); fi; done; '
     'if [ $f -gt 0 ]; then echo failed; elif [ $k -gt 0 ]; then echo killed; else echo none; fi'
 )
