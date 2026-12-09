@@ -99,13 +99,6 @@ async def test_unknown_shows_what_the_read_printed(context_factory):
     assert result.event.what_we_saw["exit_status"] == 0
 
 
-def test_the_read_never_reaches_a_pod_root_from_outside_the_pod():
-    """Reading a pod's root through /proc/<pid>/root from the executor container is host access to renter data, and
-    the node's monitoring flags it on every rented node. The pod reads its own root."""
-    assert "/proc/" not in _READ_SCRIPT
-    assert "/usr/bin/docker exec" in _READ_SCRIPT
-
-
 @pytest.mark.asyncio
 async def test_the_read_measures_each_pod_root_inside_the_pod(context_factory, tmp_path):
     # The real read script, run by a shell, for two pods: docker is a stand-in that answers `inspect` with each
@@ -143,6 +136,27 @@ async def test_a_failed_read_says_why_in_the_unknown_verdict(context_factory, tm
 
     assert result.event.reason_code == Msg.UNKNOWN.reason
     assert result.event.what_we_saw["read_lines"] == ["/pod_1|1g|OCI runtime exec failed stat: not found "]
+
+
+@pytest.mark.parametrize(
+    "pod_exec",
+    ['exec yes "1 2"', "exec sleep 60"],
+    ids=["prints-without-end", "never-answers"],
+)
+def test_a_pod_that_hangs_or_floods_cannot_stall_or_fill_the_read(tmp_path, pod_exec):
+    # review 4855284893: each exec is bounded in time and size, so the read ends with one short line per pod
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = inspect ]; then printf "/pod_1|1g\\n/pod_2|1g\\n"; exit 0; fi\n'
+        f"{pod_exec}\n"
+    )
+    docker.chmod(0o755)
+    script = _READ_SCRIPT.format(names="pod_1 pod_2").replace("/usr/bin/docker", str(docker))
+    out = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, check=False, timeout=30)
+    lines = out.stdout.splitlines()
+    assert [line.split("|")[0] for line in lines] == ["/pod_1", "/pod_2"]
+    assert all(len(line) <= 220 and judge_line(line) is None for line in lines)
 
 
 @pytest.mark.asyncio

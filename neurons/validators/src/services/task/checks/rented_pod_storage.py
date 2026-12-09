@@ -29,11 +29,12 @@ READ_TIMEOUT_SECONDS = 30
 # others. The root is read by the pod itself (`docker exec`, the executor's own disk-metric route), never through
 # /proc/<pid>/root: reaching into a renter's filesystem from outside the pod is host access to renter data, which
 # the node's monitoring rightly flags. `</dev/null` keeps the exec off the loop's input. A failed read keeps its error
-# on the pod's line (newlines folded), which judge_line rejects and an UNKNOWN verdict then shows.
+# on the pod's line (newlines folded), which judge_line rejects and an UNKNOWN verdict then shows. Each exec is
+# bounded (5 s, then killed; 200 bytes), so a pod that hangs or prints without end cannot stall or fill the read.
 _READ_SCRIPT = (
     "/usr/bin/docker inspect --format '{{{{.Name}}}}|{{{{index .HostConfig.StorageOpt \"size\"}}}}' "
     "{names} 2>/dev/null | while IFS='|' read -r n s; do "
-    'k=$(/usr/bin/docker exec "${{n#/}}" stat -f -c "%b %S" / 2>&1 </dev/null | tr "\\n" " "); '
+    'k=$(timeout -k 5 5 /usr/bin/docker exec "${{n#/}}" stat -f -c "%b %S" / 2>&1 </dev/null | head -c 200 | tr "\\n" " "); '
     'echo "$n|$s|$k"; done'
 )
 # the same margin as the executor's own probe: a size=1g container must see 2 GiB or less
