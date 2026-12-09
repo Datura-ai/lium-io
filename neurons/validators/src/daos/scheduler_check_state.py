@@ -17,8 +17,10 @@ def convert_epoch_seconds_to_datetime(epoch_seconds: float) -> datetime:
 
 
 def convert_datetime_to_epoch_seconds(moment: datetime) -> float:
-    # sqlite gives the stored UTC value back without a zone; Postgres gives it back in UTC
-    return moment.replace(tzinfo=UTC).timestamp()
+    # sqlite gives the stored UTC value back without a zone; Postgres gives it back with one, not always UTC
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC).timestamp()
+    return moment.timestamp()
 
 
 def dump_to_json_value(value: Any | None) -> Any | None:
@@ -50,13 +52,7 @@ class SchedulerCheckStateDao(BaseDao):
             except ValidationError:
                 # one unreadable row must not stop every pass; the check starts over without memory
                 logger.exception("memory not readable: check=%s target=%s", state.check_name, state.target_id)
-        return CheckRow(
-            executor_id=state.executor_id,
-            target_id=state.target_id,
-            check_name=state.check_name,
-            memory=memory,
-            next_due_at=convert_datetime_to_epoch_seconds(state.next_due_at),
-        )
+        return CheckRow(memory=memory, next_due_at=convert_datetime_to_epoch_seconds(state.next_due_at))
 
     async def save_finished(self, due_check: DueCheck, decision: Decision | None, next_due_at: float) -> None:
         # creates the row on the first finish; without a decision only the schedule moves and the previous verdict stands

@@ -54,7 +54,7 @@ class CommandRunner:
         if not commands:
             return {}
         try:
-            return dict(await self.node_command_client.do_many(node, commands))
+            return await self.node_command_client.do_many(node, commands)
         except Exception:
             logger.exception("commands failed: node=%s commands=%s", node.executor_id, commands)
             return {}

@@ -37,10 +37,18 @@ class CommandOutcome:
 
 
 @dataclasses.dataclass(frozen=True)
+class NodeTiming:
+    # the node's own stages; a stage the node did not report is None
+    admission_ms: int | None
+    commands_ms: int | None
+    total_ms: int | None
+
+
+@dataclasses.dataclass(frozen=True)
 class CommandsAnswer:
     build_sha: str
     outcomes: list[CommandOutcome]
-    timing_ms_by_stage: dict[str, int]    # admission, commands, total
+    node_timing: NodeTiming
 
 
 @dataclasses.dataclass
@@ -103,15 +111,28 @@ def parse_commands_answer(finished: FinishedExchange, command_count: int) -> Com
     entries = answer.get("readings")
     if not isinstance(entries, list) or len(entries) != command_count or not all(isinstance(e, dict) for e in entries):
         raise LocalVerifyUnavailable("malformed", "readings do not match the request")
-    timing_ms = answer.get("timing_ms")
     return CommandsAnswer(
         build_sha=str(answer.get("build_sha")),
         outcomes=[
             CommandOutcome(reading=entry.get("reading"), error=entry.get("error"), elapsed_ms=entry.get("elapsed_ms"))
             for entry in entries
         ],
-        timing_ms_by_stage=timing_ms if isinstance(timing_ms, dict) else {},
+        node_timing=parse_node_timing(answer.get("timing_ms")),
     )
+
+
+def parse_node_timing(timing_ms: Any) -> NodeTiming:
+    timing_ms_by_stage = timing_ms if isinstance(timing_ms, dict) else {}
+    return NodeTiming(
+        admission_ms=get_stage_ms(timing_ms_by_stage, "admission"),
+        commands_ms=get_stage_ms(timing_ms_by_stage, "commands"),
+        total_ms=get_stage_ms(timing_ms_by_stage, "total"),
+    )
+
+
+def get_stage_ms(timing_ms_by_stage: dict[str, Any], stage: str) -> int | None:
+    stage_ms = timing_ms_by_stage.get(stage)
+    return stage_ms if isinstance(stage_ms, int) else None
 
 
 def get_text(raw: bytes) -> str:
@@ -145,19 +166,20 @@ class LiumdNodeCommandClient:
     async def run_commands_on_node(
         self, node: Node, commands: list[NodeCommand], timing: CommandsTiming
     ) -> dict[NodeCommand, Any]:
-        request = build_commands_request(
-            executor_id=node.executor_id,
-            miner_hotkey=node.miner_hotkey,
-            commands=commands,
-            one_at_a_time=False,    # the runner calls once per command when the order matters
-            now=time.time(),
-        )
         miner = await self.subtensor_client.get_miner(node.miner_hotkey)
         async with self.miner_service.open_node_ssh_connection(
             node.miner_hotkey, miner.axon_info.ip, miner.axon_info.port, node.executor_id
         ) as node_ssh:
             timing.key_exchange_ms = node_ssh.key_exchange_ms
             timing.ssh_connect_ms = node_ssh.ssh_connect_ms
+            # built and signed only now: the request's lifetime must not be spent on the key exchange
+            request = build_commands_request(
+                executor_id=node.executor_id,
+                miner_hotkey=node.miner_hotkey,
+                commands=commands,
+                one_at_a_time=False,    # the runner calls once per command when the order matters
+                now=time.time(),
+            )
             exchange_started = time.perf_counter()
             try:
                 finished = await exchange_signed_document(
@@ -201,7 +223,7 @@ def get_readings_by_command(
 def log_commands_timing(node: Node, commands: list[NodeCommand], timing: CommandsTiming) -> None:
     # one grep-able key=value line per call; a stage that did not happen is "-"
     answer = timing.answer
-    node_timing_ms = answer.timing_ms_by_stage if answer else {}
+    node_timing = answer.node_timing if answer else NodeTiming(admission_ms=None, commands_ms=None, total_ms=None)
     elapsed_ms_by_command = (
         ",".join(f"{command.name}:{outcome.elapsed_ms}" for command, outcome in zip(commands, answer.outcomes))
         if answer
@@ -215,9 +237,9 @@ def log_commands_timing(node: Node, commands: list[NodeCommand], timing: Command
         timing.key_exchange_ms if timing.key_exchange_ms is not None else "-",
         timing.ssh_connect_ms if timing.ssh_connect_ms is not None else "-",
         timing.exchange_ms if timing.exchange_ms is not None else "-",
-        node_timing_ms.get("admission", "-"),
-        node_timing_ms.get("commands", "-"),
-        node_timing_ms.get("total", "-"),
+        node_timing.admission_ms if node_timing.admission_ms is not None else "-",
+        node_timing.commands_ms if node_timing.commands_ms is not None else "-",
+        node_timing.total_ms if node_timing.total_ms is not None else "-",
         elapsed_ms_by_command,
         answer.build_sha if answer else "-",
     )

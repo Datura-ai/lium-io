@@ -250,3 +250,49 @@ async def test_a_node_keeps_the_id_the_miner_sent_and_matches_the_backend_rental
             ),
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_manually_rented_node_absent_from_the_rented_executors_is_rented():
+    backend_data = build_backend_data(
+        manual_rental_executors={"executor-manual": ManualRentalInfo(gpu_model="NVIDIA H100", gpu_count=8)},
+    )
+    source = build_node_source({"miner-a": ["executor-manual"]}, backend_data)
+
+    nodes = await source.get_nodes()
+
+    assert nodes == [Node(executor_id="executor-manual", miner_hotkey="miner-a", is_rented=True, rented_pods=())]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_callers_share_one_node_discovery():
+    source = build_node_source({"miner-a": ["executor-a"]}, build_backend_data())
+    finish_listing = asyncio.Event()
+
+    async def list_executor_ids_slowly(miner) -> list[str]:
+        await finish_listing.wait()
+        return ["executor-a"]
+
+    source.miner_service.list_executor_ids = AsyncMock(side_effect=list_executor_ids_slowly)
+    callers = asyncio.gather(source.get_nodes(), source.get_nodes())
+    await asyncio.sleep(0.01)
+
+    finish_listing.set()
+    first_nodes, second_nodes = await callers
+
+    assert source.miner_service.list_executor_ids.await_count == 1
+    assert first_nodes == second_nodes == [
+        Node(executor_id="executor-a", miner_hotkey="miner-a", is_rented=False, rented_pods=())
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_call_after_a_failed_node_discovery_discovers_again():
+    source = build_node_source({"miner-a": ["executor-a"]}, build_backend_data())
+    source.subtensor_client.get_miners.side_effect = [RuntimeError("chain down"), [SimpleNamespace(hotkey="miner-a")]]
+    with pytest.raises(RuntimeError):
+        await source.get_nodes()
+
+    nodes = await source.get_nodes()
+
+    assert [node.executor_id for node in nodes] == ["executor-a"]

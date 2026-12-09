@@ -3207,71 +3207,75 @@ class MinerService:
         is_claimed_here = executor_id not in self.in_flight
         if is_claimed_here:
             self.in_flight[executor_id] = SCHEDULER_LANE
-        my_key: bittensor.Keypair = settings.get_bittensor_wallet().get_hotkey()
-        log_extra = {"miner_hotkey": miner_hotkey, "executor_id": executor_id}
-        base_url = _miner_base_url(miner_address, miner_port)
-        private_key, public_key = self.ssh_service.generate_ssh_key(my_key.ss58_address)
-        is_key_sent = False
         try:
-            key_exchange_started = time.perf_counter()
-            upload_nonce = upload_nonce_for_miner(miner_hotkey)
-            await first_owner_hotkeys_read()  # DAH-6740: never sign against the empty map of a restart
-            ssh_request = SSHPubKeySubmitRequest(
-                public_key=public_key,
-                validator_signature=self._sign_validator_pubkey(my_key, public_key, nonce=upload_nonce),
-                validator_miner_signature=self._sign_validator_pubkey(
-                    my_key, public_key, nonce=upload_nonce, miner_hotkey=miner_hotkey
-                ),
-                owner_hotkey_signatures=self._owner_hotkey_signatures(my_key, public_key, upload_nonce, miner_hotkey),
-                executor_id=executor_id,
-                is_rental_request=False,
-                miner_hotkey=miner_hotkey,
-                nonce=upload_nonce,
-            )
-            is_key_sent = True
-            status, response_data = await self._make_rest_request(
-                method="POST",
-                url=f"{base_url}/api/validator/ssh-pubkey-submit",
-                json_data=self._serialize_request(ssh_request),
-                headers={**self._generate_auth_headers(my_key, miner_hotkey), "Content-Type": "application/json"},
-                timeout=REST_SSH_SUBMIT_TIMEOUT,
-                log_extra=log_extra,
-                operation_name="SSH key submit (scheduler)",
-            )
-            msg = _parse_miner_response(response_data) if status == 200 and response_data is not None else None
-            executor = msg.executors[0] if isinstance(msg, AcceptSSHKeyRequest) and msg.executors else None
-            if executor is None or executor.uuid.lower() != executor_id.lower():
-                raise NodeSshRefused(f"status={status} answer={str(msg or response_data)[:200]}")
-            known_hosts = (await self.attestation_service.prepare_host_policy(executor)).known_hosts
-            key_exchange_ms = int((time.perf_counter() - key_exchange_started) * 1000)
-            ssh_connect_started = time.perf_counter()
-            async with node_ssh_connect(
-                host=executor.address,
-                port=executor.ssh_port,
-                username=executor.ssh_username,
-                client_keys=[
-                    asyncssh.import_private_key(
-                        self.ssh_service.decrypt_payload(my_key.ss58_address, private_key.decode("utf-8"))
-                    )
-                ],
-                known_hosts=known_hosts,
-            ) as connection:
-                yield NodeSshConnection(
-                    connection=connection,
-                    key_exchange_ms=key_exchange_ms,
-                    ssh_connect_ms=int((time.perf_counter() - ssh_connect_started) * 1000),
-                )
-        finally:
-            if is_key_sent:
-                # a submit that timed out may still have installed the key
-                await self._remove_ssh_key_via_rest(
-                    base_url=base_url,
-                    my_key=my_key,
+            my_key: bittensor.Keypair = settings.get_bittensor_wallet().get_hotkey()
+            log_extra = {"miner_hotkey": miner_hotkey, "executor_id": executor_id}
+            base_url = _miner_base_url(miner_address, miner_port)
+            private_key, public_key = self.ssh_service.generate_ssh_key(my_key.ss58_address)
+            is_key_sent = False
+            try:
+                key_exchange_started = time.perf_counter()
+                upload_nonce = upload_nonce_for_miner(miner_hotkey)
+                await first_owner_hotkeys_read()  # DAH-6740: never sign against the empty map of a restart
+                ssh_request = SSHPubKeySubmitRequest(
                     public_key=public_key,
-                    miner_hotkey=miner_hotkey,
+                    validator_signature=self._sign_validator_pubkey(my_key, public_key, nonce=upload_nonce),
+                    validator_miner_signature=self._sign_validator_pubkey(
+                        my_key, public_key, nonce=upload_nonce, miner_hotkey=miner_hotkey
+                    ),
+                    owner_hotkey_signatures=self._owner_hotkey_signatures(my_key, public_key, upload_nonce, miner_hotkey),
                     executor_id=executor_id,
-                    log_extra=log_extra,
+                    is_rental_request=False,
+                    miner_hotkey=miner_hotkey,
+                    nonce=upload_nonce,
                 )
+                is_key_sent = True
+                status, response_data = await self._make_rest_request(
+                    method="POST",
+                    url=f"{base_url}/api/validator/ssh-pubkey-submit",
+                    json_data=self._serialize_request(ssh_request),
+                    headers={**self._generate_auth_headers(my_key, miner_hotkey), "Content-Type": "application/json"},
+                    timeout=REST_SSH_SUBMIT_TIMEOUT,
+                    log_extra=log_extra,
+                    operation_name="SSH key submit (scheduler)",
+                )
+                msg = _parse_miner_response(response_data) if status == 200 and response_data is not None else None
+                executor = msg.executors[0] if isinstance(msg, AcceptSSHKeyRequest) and msg.executors else None
+                if executor is None or executor.uuid.lower() != executor_id.lower():
+                    raise NodeSshRefused(f"status={status} answer={str(msg or response_data)[:200]}")
+                known_hosts = (await self.attestation_service.prepare_host_policy(executor)).known_hosts
+                key_exchange_ms = int((time.perf_counter() - key_exchange_started) * 1000)
+                ssh_connect_started = time.perf_counter()
+                async with node_ssh_connect(
+                    host=executor.address,
+                    port=executor.ssh_port,
+                    username=executor.ssh_username,
+                    client_keys=[
+                        asyncssh.import_private_key(
+                            self.ssh_service.decrypt_payload(my_key.ss58_address, private_key.decode("utf-8"))
+                        )
+                    ],
+                    known_hosts=known_hosts,
+                ) as connection:
+                    yield NodeSshConnection(
+                        connection=connection,
+                        key_exchange_ms=key_exchange_ms,
+                        ssh_connect_ms=int((time.perf_counter() - ssh_connect_started) * 1000),
+                    )
+            finally:
+                if is_key_sent:
+                    # a submit that timed out may still have installed the key; a cancelled call still removes it
+                    await _cleanup_to_completion(
+                        self._remove_ssh_key_via_rest(
+                            base_url=base_url,
+                            my_key=my_key,
+                            public_key=public_key,
+                            miner_hotkey=miner_hotkey,
+                            executor_id=executor_id,
+                            log_extra=log_extra,
+                        )
+                    )
+        finally:
             if is_claimed_here and self.in_flight.get(executor_id) == SCHEDULER_LANE:
                 del self.in_flight[executor_id]
 

@@ -124,9 +124,6 @@ class Check(Generic[Memory]):
 @dataclass(frozen=True)
 class CheckRow:
     # the past of one check on one target
-    executor_id: str
-    target_id: str
-    check_name: str
     memory: Any | None
     next_due_at: float
 
@@ -214,16 +211,17 @@ class Scheduler:
 
     async def start_due_checks(self) -> None:
         # one task per node per family whose checks are due and whose previous task is over
-        nodes, backend_data, rows = await asyncio.gather(
-            self.node_source.get_nodes(),
-            self.backend_data_source.get_backend_data(),
-            self.check_table.load_rows(),
+        nodes, backend_data = await asyncio.gather(
+            self.node_source.get_nodes(), self.backend_data_source.get_backend_data()
         )
+        # taken before the rows are read: a task that ends while they load has saved a row this pass may not see
+        families_running_before_load = set(self.task_by_running_family)
+        rows = await self.check_table.load_rows()
         now = time.time()
         for node in nodes:
             for due_family in self.get_due_families(node, rows, now):
                 running_family = (node.executor_id, due_family.family)
-                if running_family in self.task_by_running_family:
+                if running_family in families_running_before_load:
                     continue
                 task = asyncio.create_task(self.check_node(due_family, backend_data))
                 self.task_by_running_family[running_family] = task

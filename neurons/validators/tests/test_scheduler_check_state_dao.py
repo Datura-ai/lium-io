@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from daos.scheduler_check_state import SchedulerCheckStateDao
+from daos.scheduler_check_state import SchedulerCheckStateDao, convert_datetime_to_epoch_seconds
 from models.scheduler_check_state import SchedulerCheckState
 
 NEXT_DUE_AT = 1_800_000_600.0
@@ -75,7 +75,7 @@ async def test_load_rows_returns_nothing_for_empty_table(dao):
 
 
 @pytest.mark.asyncio
-async def test_save_finished_creates_the_row_on_the_first_finish(dao):
+async def test_save_finished_creates_the_row_on_the_first_finish(dao, session_maker):
     # Arrange
     due_check = DueCheck(FakeCheckWithoutMemory(), NODE, [], None)
 
@@ -84,8 +84,8 @@ async def test_save_finished_creates_the_row_on_the_first_finish(dao):
     rows = await dao.load_rows()
 
     # Assert
+    assert (await get_state(session_maker, "fake_without_memory")).executor_id == NODE.executor_id
     row = rows[(NODE.target_id, "fake_without_memory")]
-    assert row.executor_id == NODE.executor_id
     assert row.next_due_at == NEXT_DUE_AT
     assert row.memory is None
 
@@ -209,3 +209,25 @@ async def test_load_rows_loads_a_row_with_unreadable_memory_without_memory(dao, 
     row = rows[(NODE.target_id, "fake_with_memory")]
     assert row.memory is None
     assert row.next_due_at == NEXT_DUE_AT
+
+
+def test_an_aware_datetime_in_another_zone_converts_to_its_own_moment():
+    # Arrange
+    moment = datetime(2026, 12, 9, 23, 0, tzinfo=timezone(timedelta(hours=4)))
+
+    # Act
+    epoch_seconds = convert_datetime_to_epoch_seconds(moment)
+
+    # Assert
+    assert epoch_seconds == datetime(2026, 12, 9, 19, 0, tzinfo=UTC).timestamp()
+
+
+def test_a_naive_datetime_is_read_as_utc():
+    # Arrange
+    moment = datetime(2026, 12, 9, 19, 0)
+
+    # Act
+    epoch_seconds = convert_datetime_to_epoch_seconds(moment)
+
+    # Assert
+    assert epoch_seconds == datetime(2026, 12, 9, 19, 0, tzinfo=UTC).timestamp()

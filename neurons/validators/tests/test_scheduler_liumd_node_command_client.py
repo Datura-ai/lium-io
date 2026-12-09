@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import bittensor
 import pytest
+from scheduler import liumd_node_command_client as liumd_node_command_client_module
 from scheduler.commands.disk_usage import DiskUsageReading, ReadDiskUsage
 from scheduler.commands.registry_pull import PullRegistryImage, RegistryPullReading
 from scheduler.core import Node, NodeCommand
@@ -17,7 +18,9 @@ from scheduler.liumd_node_command_client import (
     ANSWER_SCHEMA,
     REQUEST_SCHEMA,
     LiumdNodeCommandClient,
+    NodeTiming,
     build_commands_request,
+    parse_node_timing,
 )
 from test_liumd_exec_client import FakeConnection, FakeProcess
 
@@ -301,3 +304,114 @@ async def test_two_calls_for_one_node_never_hold_its_connection_at_the_same_time
     # Assert
     assert most_open_connections == 1
     assert all(DISK_USAGE in readings_by_command for readings_by_command in readings)
+
+
+def build_miner_service_with_wallet(keypair, monkeypatch, ssh_service: Mock) -> MinerService:
+    miner_service = MinerService(ssh_service, Mock(), Mock(), Mock())
+    monkeypatch.setattr(miner_service_module, "first_owner_hotkeys_read", AsyncMock())
+    monkeypatch.setattr(
+        type(miner_service_module.settings),
+        "get_bittensor_wallet",
+        lambda self: Mock(get_hotkey=Mock(return_value=keypair)),
+    )
+    return miner_service
+
+
+@pytest.mark.asyncio
+async def test_a_key_generation_that_fails_after_the_claim_releases_the_node(keypair, monkeypatch):
+    # Arrange
+    ssh_service = Mock(generate_ssh_key=Mock(side_effect=RuntimeError("no key")))
+    miner_service = build_miner_service_with_wallet(keypair, monkeypatch, ssh_service)
+
+    # Act
+    with pytest.raises(RuntimeError):
+        async with miner_service.open_node_ssh_connection("5Miner", "1.2.3.4", 8091, "exec-1"):
+            pass
+
+    # Assert
+    assert miner_service.in_flight == {}
+
+
+@pytest.mark.asyncio
+async def test_a_call_cancelled_during_key_removal_still_removes_the_key_and_releases_the_node(keypair, monkeypatch):
+    # Arrange
+    ssh_service = Mock(generate_ssh_key=Mock(return_value=(b"encrypted", b"ssh-ed25519 AAAA")))
+    miner_service = build_miner_service_with_wallet(keypair, monkeypatch, ssh_service)
+    miner_service._make_rest_request = AsyncMock(return_value=(500, None))
+    removal_started = asyncio.Event()
+    finish_removal = asyncio.Event()
+    removed_keys: list[bytes] = []
+
+    async def remove_ssh_key_via_rest(**kwargs) -> bool:
+        removal_started.set()
+        await finish_removal.wait()
+        removed_keys.append(kwargs["public_key"])
+        return True
+
+    miner_service._remove_ssh_key_via_rest = remove_ssh_key_via_rest
+
+    async def open_and_close() -> None:
+        async with miner_service.open_node_ssh_connection("5Miner", "1.2.3.4", 8091, "exec-1"):
+            pass
+
+    call = asyncio.create_task(open_and_close())
+    await removal_started.wait()
+
+    # Act
+    call.cancel()
+    await asyncio.sleep(0)
+    finish_removal.set()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+    # Assert
+    assert removed_keys == [b"ssh-ed25519 AAAA"]
+    assert miner_service.in_flight == {}
+
+
+@pytest.mark.asyncio
+async def test_the_request_is_built_only_after_the_connection_is_open(keypair, monkeypatch):
+    # Arrange
+    events: list[str] = []
+    process = FakeProcess(make_answer([{"name": DISK_USAGE.name, "reading": DISK_USAGE_READING, "error": None}]), 0)
+
+    @asynccontextmanager
+    async def open_node_ssh_connection(miner_hotkey, miner_address, miner_port, executor_id):
+        events.append("connection open")
+        yield NodeSshConnection(connection=FakeConnection(process), key_exchange_ms=1, ssh_connect_ms=1)
+
+    def record_build_commands_request(**kwargs):
+        events.append("request built")
+        return build_commands_request(**kwargs)
+
+    monkeypatch.setattr(liumd_node_command_client_module, "build_commands_request", record_build_commands_request)
+    client = LiumdNodeCommandClient(
+        miner_service=SimpleNamespace(open_node_ssh_connection=open_node_ssh_connection),
+        subtensor_client=Mock(
+            get_miner=AsyncMock(return_value=SimpleNamespace(axon_info=SimpleNamespace(ip="1.2.3.4", port=8091)))
+        ),
+        keypair=keypair,
+    )
+
+    # Act
+    await client.do_many(NODE, [DISK_USAGE])
+
+    # Assert
+    assert events == ["connection open", "request built"]
+
+
+def test_the_node_timing_is_parsed_into_its_stages():
+    # Arrange / Act
+    node_timing = parse_node_timing({"admission": 3, "commands": 15, "total": 19})
+
+    # Assert
+    assert node_timing == NodeTiming(admission_ms=3, commands_ms=15, total_ms=19)
+
+
+@pytest.mark.parametrize("timing_ms", [None, "fast", {"admission": "3", "total": 19}])
+def test_a_stage_the_node_did_not_report_as_an_integer_is_none(timing_ms):
+    # Arrange / Act
+    node_timing = parse_node_timing(timing_ms)
+
+    # Assert
+    assert node_timing.admission_ms is None and node_timing.commands_ms is None

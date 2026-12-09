@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -97,8 +98,12 @@ class FakeCheckTable:
         self.rows = rows
         self.failing_check_names = failing_check_names
         self.saved_finishes: list[SavedFinish] = []
+        # awaited inside load_rows, so a test can let running tasks end while the rows load
+        self.while_rows_load: Callable[[], Awaitable[None]] | None = None
 
     async def load_rows(self) -> dict[tuple[str, str], CheckRow]:
+        if self.while_rows_load is not None:
+            await self.while_rows_load()
         return self.rows
 
     async def save_finished(self, due_check: DueCheck, decision: Decision | None, next_due_at: float) -> None:
@@ -175,14 +180,8 @@ async def run_one_pass(scheduler: Scheduler) -> None:
     await wait_for_started_tasks(scheduler)
 
 
-def build_row(check_name: str, *, next_due_at: float, memory: str | None = None) -> CheckRow:
-    return CheckRow(
-        executor_id=IDLE_NODE.executor_id,
-        target_id=IDLE_NODE.target_id,
-        check_name=check_name,
-        memory=memory,
-        next_due_at=next_due_at,
-    )
+def build_row(*, next_due_at: float, memory: str | None = None) -> CheckRow:
+    return CheckRow(memory=memory, next_due_at=next_due_at)
 
 
 @pytest.mark.asyncio
@@ -201,7 +200,7 @@ async def test_a_check_with_no_row_is_due_at_once():
 @pytest.mark.asyncio
 async def test_a_row_due_in_the_future_is_not_started():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
-    rows = {(IDLE_NODE.target_id, "alpha"): build_row("alpha", next_due_at=time.time() + 60)}
+    rows = {(IDLE_NODE.target_id, "alpha"): build_row(next_due_at=time.time() + 60)}
     fakes = build_scheduler([check], [IDLE_NODE], rows)
 
     await run_one_pass(fakes.scheduler)
@@ -236,6 +235,26 @@ async def test_a_family_is_started_again_after_its_task_is_over():
     await run_one_pass(fakes.scheduler)
 
     assert fakes.command_runner.asked_commands == [[ReadAlpha()], [ReadAlpha()]]
+    assert fakes.scheduler.task_by_running_family == {}
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_ends_while_the_rows_load_is_not_started_again_in_the_same_pass():
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
+    fakes = build_scheduler([check], [IDLE_NODE], held_commands=(ReadAlpha(),))
+    await fakes.scheduler.start_due_checks()
+    running_task = fakes.scheduler.task_by_running_family[(IDLE_NODE.executor_id, Family.READS)]
+
+    async def finish_the_running_task() -> None:
+        fakes.command_runner.release_held_calls.set()
+        await running_task
+        await asyncio.sleep(0)
+
+    fakes.check_table.while_rows_load = finish_the_running_task
+
+    await fakes.scheduler.start_due_checks()
+
+    assert fakes.command_runner.asked_commands == [[ReadAlpha()]]
     assert fakes.scheduler.task_by_running_family == {}
 
 
@@ -359,7 +378,7 @@ def test_a_rented_pod_check_targets_every_rented_pod_of_the_node():
 @pytest.mark.asyncio
 async def test_the_rule_gets_readings_by_command_class_and_its_own_memory():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha(), ReadBeta()])
-    rows = {(IDLE_NODE.target_id, "alpha"): build_row("alpha", next_due_at=time.time() - 1, memory="remembered")}
+    rows = {(IDLE_NODE.target_id, "alpha"): build_row(next_due_at=time.time() - 1, memory="remembered")}
     fakes = build_scheduler([check], [IDLE_NODE], rows)
 
     await run_one_pass(fakes.scheduler)
