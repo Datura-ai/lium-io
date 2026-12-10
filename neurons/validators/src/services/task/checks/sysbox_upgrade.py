@@ -51,6 +51,11 @@ def _version(text: object) -> tuple[int, ...] | None:
     return tuple(int(part) for part in match.groups()) if match else None
 
 
+def pinned_sysbox_version(shipped: tuple[str, int] | None) -> tuple[int, ...] | None:
+    match = _PINNED.search(shipped[0]) if shipped else None
+    return _version(match.group(1)) if match else None
+
+
 class SysboxUpgradeCheck:
     """Start the bundled setup script's unattended Sysbox upgrade on a host with no rental whose Sysbox is older than
     that script pins. After the score: the script waits for this cycle's containers to go, then stops the
@@ -62,7 +67,7 @@ class SysboxUpgradeCheck:
 
     async def run(self, ctx: Context) -> CheckResult:
         shipped = setup_script()
-        pinned = _version(_PINNED.search(shipped[0]).group(1)) if shipped and _PINNED.search(shipped[0]) else None
+        pinned = pinned_sysbox_version(shipped)
         installed = _version((ctx.state.specs or {}).get("sysbox_version"))
         mode = settings.SYSBOX_UPGRADE
         what: dict = {"installed": installed, "pinned": pinned, "mode": mode}

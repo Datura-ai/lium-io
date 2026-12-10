@@ -3,8 +3,8 @@ from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKin
 from scheduler.commands.base import Command
 from scheduler.commands.sysbox_installation import ReadSysboxInstallation
 from scheduler.targets import Node
-from services.task.checks import sysbox_layer_reset, sysbox_runtime_wrapper
-from services.task.messages import SysboxLayerResetMessages, SysboxRuntimeWrapperMessages
+from services.task.checks import sysbox_layer_reset, sysbox_runtime_wrapper, sysbox_upgrade
+from services.task.messages import SysboxLayerResetMessages, SysboxRuntimeWrapperMessages, SysboxUpgradeMessages
 
 
 class SysboxLayerResetCheck(Check):
@@ -53,3 +53,20 @@ class SysboxRuntimeWrapperCheck(Check):
         else:
             reason = SysboxRuntimeWrapperMessages.OK if installed >= shipped[1] else SysboxRuntimeWrapperMessages.OUTDATED
         return Decision(Verdict.OK, reason=reason.reason, evidence={"installed": installed})
+
+
+class SysboxUpgradeCheck(Check):
+    name = "sysbox_upgrade"
+    family = Family.READS
+    target_kind = TargetKind.NODE
+
+    def get_needed_commands(self, target: Node) -> list[Command]:
+        return [ReadSysboxInstallation()]
+
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
+        raw = check_input.readings[ReadSysboxInstallation].sysbox_version
+        installed, pinned = sysbox_upgrade._version(raw), sysbox_upgrade.pinned_sysbox_version(sysbox_upgrade.setup_script())
+        if installed is None or pinned is None:
+            return Decision(Verdict.UNKNOWN, reason="version_unavailable")
+        reason = SysboxUpgradeMessages.OK if installed >= pinned else SysboxUpgradeMessages.OUTDATED
+        return Decision(Verdict.OK, reason=reason.reason, spec_values={"sysbox_version": raw})

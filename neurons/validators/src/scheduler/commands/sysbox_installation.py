@@ -7,6 +7,7 @@ from scheduler.commands.base import NodeCommand
 
 
 class SysboxInstallationReading(BaseModel):
+    sysbox_version: str | None = None
     layer_reset_version: int | None = Field(ge=0, strict=True)
     layer_reset_sha256: str | None = Field(pattern=r"^[0-9a-f]{64}$")
     runtime_wrapper_version: int | None = Field(ge=0, strict=True)

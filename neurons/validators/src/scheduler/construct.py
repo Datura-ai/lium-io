@@ -33,6 +33,8 @@ from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.gpu_work_proof import GpuWorkProofCheck
 from scheduler.checks.grace_host_arch import GraceHostArchCheck
 from scheduler.checks.hardware_identity import HardwareIdentityCheck
+from scheduler.checks.custom_build_orphans import CustomBuildOrphanSweepCheck
+from scheduler.checks.half_started_stops import HalfStartedStopRetryCheck
 from scheduler.checks.host_pid_max import HostPidMaxCheck
 from scheduler.checks.idle_disk_write import IdleDiskWriteCheck
 from scheduler.checks.login_user import LoginUserCheck
@@ -60,7 +62,10 @@ from scheduler.checks.spec_floor import SpecFloorCheck
 from scheduler.checks.split_disk import SplitDiskCheck
 from scheduler.checks.storage_limit import StorageLimitCheck
 from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
-from scheduler.checks.sysbox_installation import SysboxLayerResetCheck, SysboxRuntimeWrapperCheck
+from scheduler.checks.sshd_auth_log import SshdAuthLogCheck
+from scheduler.checks.sshd_bootstrap import SshdBootstrapCheck
+from scheduler.checks.sysbox_installation import SysboxLayerResetCheck, SysboxRuntimeWrapperCheck, SysboxUpgradeCheck
+from scheduler.checks.tenant_enforcement import TenantEnforcementCheck
 from scheduler.checks.tdx_host import TdxHostCheck
 from scheduler.checks.template_cache import CachedTemplateVerificationCheck
 from scheduler.checks.verifyx import VerifyXCheck
@@ -137,7 +142,9 @@ def construct_scheduler(
                        GpuClockLockCheck(miner_service.redis_service), GpuPowerLimitCheck(), RentedPodNetworkCheck(),
                        PostRentalGpuRecheckCheck(miner_service.redis_service), GpuUsageCheck(miner_service.redis_service),
                        MachineLoadCheck(), SysboxLayerResetCheck(), SysboxRuntimeWrapperCheck(), GpuLossHoldCheck(miner_service.redis_service),
-                       CachedTemplateVerificationCheck(backend_client), RentalVerificationCheck()))
+                       CachedTemplateVerificationCheck(backend_client), RentalVerificationCheck(), SysboxUpgradeCheck(),
+                       HalfStartedStopRetryCheck(miner_service.redis_service), SshdAuthLogCheck(), TenantEnforcementCheck(),
+                       CustomBuildOrphanSweepCheck(miner_service.redis_service), SshdBootstrapCheck(miner_service.redis_service)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
             if settings.IDLE_DISK_WRITE_CHECK_ENABLED:
