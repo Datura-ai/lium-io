@@ -23,6 +23,7 @@ class Node:
     public_address: str    # where the miner says the node is; the backend's record for a node only the backend lists
     is_rented: bool
     rented_pods: tuple[RentedPod, ...]    # only the running ones with an SSH port
+    miner_coldkey: str | None = None    # None for a node only the backend lists
 
     @property
     def target_id(self) -> str:

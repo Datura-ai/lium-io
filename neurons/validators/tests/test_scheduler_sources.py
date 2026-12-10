@@ -54,7 +54,7 @@ def build_node_source(
     backend_data: RentedExecutorsResponse,
     refresh_seconds: float = 60,
 ) -> MinerNodeSource:
-    miners = [SimpleNamespace(hotkey=hotkey) for hotkey in executor_ids_by_miner_hotkey]
+    miners = [SimpleNamespace(hotkey=hotkey, coldkey=None) for hotkey in executor_ids_by_miner_hotkey]
     async def list_executors(miner) -> list[ExecutorInfo] | None:
         return build_listed_executors(executor_ids_by_miner_hotkey[miner.hotkey])
 
@@ -227,6 +227,20 @@ async def test_a_rented_executor_no_miner_listed_is_still_a_node():
 
 
 @pytest.mark.asyncio
+async def test_a_listed_node_carries_its_miner_coldkey_and_a_node_only_the_backend_lists_carries_none():
+    rented_executor = build_rented_executor("miner-b", [])
+    source = build_node_source({"miner-a": ["executor-a"]}, build_backend_data({"executor-unlisted": rented_executor}))
+    source.subtensor_client.get_miners.return_value[0].coldkey = "miner-a-coldkey"
+
+    nodes = await source.get_nodes()
+
+    assert {node.executor_id: node.miner_coldkey for node in nodes} == {
+        "executor-a": "miner-a-coldkey",
+        "executor-unlisted": None,
+    }
+
+
+@pytest.mark.asyncio
 async def test_a_manually_rented_node_is_not_returned():
     rented_executor = build_rented_executor("miner-a", [build_backend_pod("pod-1", ssh_port=2222, status="RUNNING")])
     backend_data = build_backend_data(
@@ -349,7 +363,8 @@ async def test_concurrent_callers_share_one_node_discovery():
 @pytest.mark.asyncio
 async def test_the_call_after_a_failed_node_discovery_discovers_again():
     source = build_node_source({"miner-a": ["executor-a"]}, build_backend_data())
-    source.subtensor_client.get_miners.side_effect = [RuntimeError("chain down"), [SimpleNamespace(hotkey="miner-a")]]
+    answering_miners = [SimpleNamespace(hotkey="miner-a", coldkey=None)]
+    source.subtensor_client.get_miners.side_effect = [RuntimeError("chain down"), answering_miners]
     with pytest.raises(RuntimeError):
         await source.get_nodes()
 

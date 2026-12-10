@@ -5,6 +5,8 @@ from clients.subtensor_client import SubtensorClient
 from core.config import settings, shared_client
 from daos.scheduler_check_state import SchedulerCheckStateDao
 from scheduler.backend_data_source import RefreshedBackendDataSource
+from scheduler.checks.banned_gpu import BannedGpuCheck
+from scheduler.checks.banned_provider import BannedProviderCheck
 from scheduler.checks.base import Check, Family
 from scheduler.checks.collateral_status import CollateralStatusCheck
 from scheduler.checks.cpu_truth import CpuTruthCheck
@@ -14,10 +16,12 @@ from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.checks.docker_cpu import DockerCpuCheck
 from scheduler.checks.executor_image import ExecutorImageCheck
 from scheduler.checks.gpu_count import GpuCountCheck
+from scheduler.checks.gpu_kernel_count import GpuKernelCountCheck
 from scheduler.checks.gpu_model_valid import GpuModelValidCheck
 from scheduler.checks.gpu_thermal_throttle import GpuThermalThrottleCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.grace_host_arch import GraceHostArchCheck
+from scheduler.checks.hardware_identity import HardwareIdentityCheck
 from scheduler.checks.host_pid_max import HostPidMaxCheck
 from scheduler.checks.login_user import LoginUserCheck
 from scheduler.checks.needrestart_guard import NeedrestartGuardCheck
@@ -86,6 +90,10 @@ def construct_scheduler(
         CollateralStatusCheck(),
         PortsCheck(),
         NeedrestartGuardCheck(),
+        GpuKernelCountCheck(),
+        BannedGpuCheck(),
+        BannedProviderCheck(),
+        HardwareIdentityCheck(),
     ]
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
