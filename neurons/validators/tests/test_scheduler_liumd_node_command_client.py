@@ -808,3 +808,24 @@ async def test_an_idle_connection_whose_node_lock_is_held_is_not_closed(keypair)
     # Assert
     assert not held_connection.is_closed_now
     assert "exec-1" in client.kept_connection_by_executor_id
+
+
+@pytest.mark.asyncio
+async def test_failed_connection_records_the_error_type_without_its_text(keypair, monkeypatch):
+    miner_service = make_miner_service_opening(KeptFakeConnection(DISK_USAGE_ANSWER))
+    miner_service.open_node_ssh_connection_with_key_removed.side_effect = ConnectionError("private connection detail")
+    client = make_client_on(keypair, miner_service)
+    saved = Mock()
+    monkeypatch.setattr("scheduler.liumd_node_command_client.queue_observation", saved)
+    token = scheduler_pass_id.set("test-pass")
+    try:
+        with pytest.raises(ConnectionError):
+            await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
+    finally:
+        scheduler_pass_id.reset(token)
+
+    source, record = saved.call_args.args
+    assert source == "scheduler_exchange"
+    assert not record["answered"]
+    assert record["failure_reason"] == "ConnectionError"
+    assert "private connection detail" not in str(record)

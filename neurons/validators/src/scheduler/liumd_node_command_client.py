@@ -77,6 +77,7 @@ class CommandsTiming:
     is_connection_reused: bool | None = None
     exchange_ms: int | None = None
     answer: CommandsAnswer | None = None
+    failure_reason: str | None = None
 
 
 def get_command_input(command: NodeCommand) -> dict[str, Any]:
@@ -188,12 +189,16 @@ class LiumdNodeCommandClient:
                 blocked_by_lane = True
                 logger.info("liumd commands skipped: node=%s is driven by another lane", node.executor_id)
                 return {}
+            except (Exception, asyncio.CancelledError) as exc:
+                timing.failure_reason = type(exc).__name__
+                raise
             finally:
                 if scheduler_pass_id.get() is not None:
                     queue_observation("scheduler_exchange", {
                         "pass_id": scheduler_pass_id.get(), "executor_uuid": node.executor_id, "miner_hotkey": node.miner_hotkey,
                         "started_at": started_at, "finished_at": time.time(), "blocked_by_lane": blocked_by_lane,
-                        "answered": timing.answer is not None, "commands": [command.name for command in commands],
+                        "answered": timing.answer is not None, "failure_reason": timing.failure_reason,
+                        "commands": [command.name for command in commands],
                     })
                 log_commands_timing(node, commands, timing)
 
@@ -227,6 +232,7 @@ class LiumdNodeCommandClient:
                                      for command, outcome in zip(commands, timing.answer.outcomes, strict=True)],
                     })
             except LocalVerifyUnavailable as exc:
+                timing.failure_reason = exc.reason
                 if exc.reason == TRANSPORT_FAILURE_REASON:
                     self.drop_connection(node.executor_id)
                 logger.warning(
