@@ -167,7 +167,7 @@ class FakeHost:
         if cmd.startswith("nsenter -t 1 -m -- systemd-run "):
             # the host unit: stop, reset, start again, whatever happens to the SSH session
             script = shlex.split(cmd)[-1]
-            found = re.search(r"\|\| for u in ([^;$]*); do echo \"\$u\" >>\S+ && systemctl stop", script)
+            found = re.search(r"\|\| for u in ([^;$]*); do echo \"\$u\" >>\S+ && timeout -k 2 \d+ systemctl stop", script)
             units = found.group(1).split() if found else []
             containers = re.search(r"for u in ([^;]*); do timeout -k 2 \d+ docker stop", script)
             containers = containers.group(1).split() if containers else []
@@ -646,15 +646,16 @@ def _unit_script(cmd: str, tmp_path) -> str:
 
 def _run_fabric_script(
     tmp_path, *, stop_fails="", start_fails="", reset_exit=0, units=(FM, NVLSM), containers=(), procs=None, needs="",
-    scan_busy=False, scan_launch_hangs=False,
+    scan_busy=False, scan_launch_hangs=False, hangs="",
 ):
     """Runs the host unit's script under /bin/sh with logging stand-ins for systemctl, docker and nvidia-smi. The
     host's /dev holds nvidia0 (195:0), gpu0 (another name for it, 195:0) and dri-card0 (226:0); procs is the host's
     /proc: {pid: (comm, cgroup)} holding /dev/nvidia0 open, or {pid: (comm, cgroup, node)} holding that /dev node
     (or that absolute path) open. Its stat answers for the /dev nodes but never returns when told to follow an open
     file (-L): a descriptor on a stalled filesystem. stop_fails and start_fails name the one unit whose systemctl stop
-    or start exits 1; a start of any unit fails while the unit needs has not been started yet. The unit's list of
-    stopped services is tmp_path/stopped."""
+    or start exits 1; a start of any unit fails while the unit needs has not been started yet; hangs ("stop <unit>" or
+    "start <unit>") is the one systemctl call that never returns. The unit's list of stopped services is
+    tmp_path/stopped."""
     log = tmp_path / "log"
     proc, dev = tmp_path / "proc", tmp_path / "dev"
     proc.mkdir()
@@ -672,7 +673,8 @@ def _run_fabric_script(
     for name, body in (
         (
             "systemctl",
-            f'echo "$1 $2" >> {log}; [ "$1" = stop ] && [ "$2" = "$STOP_FAILS" ] && exit 1; '
+            f'echo "$1 $2" >> {log}; [ "$1 $2" = "$HANGS" ] && exec sleep 30; '
+            '[ "$1" = stop ] && [ "$2" = "$STOP_FAILS" ] && exit 1; '
             '[ "$1" = start ] && [ "$2" = "$START_FAILS" ] && exit 1; '
             f'[ "$1" = start ] && [ -n "$NEEDS" ] && [ "$2" != "$NEEDS" ] && ! grep -qx "start $NEEDS" {log} && exit 1; '
             "exit 0",
@@ -698,9 +700,32 @@ def _run_fabric_script(
     # what systemd does to the command line before the shell runs: unknown ${...} becomes "", $$ becomes $
     script = re.sub(r"\$\{[^}]*\}", "", script).replace("$$", "$")
     env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "STOP_FAILS": stop_fails, "START_FAILS": start_fails, "NEEDS": needs,
-           "SCAN_BUSY": "1" if scan_busy else "", "SCAN_LAUNCH_HANGS": "1" if scan_launch_hangs else ""}
+           "SCAN_BUSY": "1" if scan_busy else "", "SCAN_LAUNCH_HANGS": "1" if scan_launch_hangs else "", "HANGS": hangs}
     done = subprocess.run(["/bin/sh", "-c", script], env=env, capture_output=True, text=True, timeout=60)
     return done, log.read_text().splitlines()
+
+
+def test_a_service_stop_that_never_returns_skips_the_reset_and_still_starts_the_pod(tmp_path, monkeypatch):
+    # a host service with no stop limit of its own: its stop is no longer waited on, so the unit reaches its starts
+    monkeypatch.setattr(gpu_reset, "_SYSTEMCTL_CALL_SECONDS", 1)
+    began = time.monotonic()
+    done, log = _run_fabric_script(tmp_path, containers=("e1",), hangs=f"stop {FM}")
+    assert time.monotonic() - began < 15
+    assert done.returncode == gpu_reset._FABRIC_STOP_FAILED_EXIT
+    assert f"could not stop {FM}" in done.stderr
+    assert log == ["docker stop -t 10 e1", f"stop {FM}", f"start {NVLSM}", f"start {FM}", "docker start e1"]
+
+
+def test_a_service_start_that_never_returns_still_starts_the_pod(tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_reset, "_SYSTEMCTL_CALL_SECONDS", 1)
+    began = time.monotonic()
+    done, log = _run_fabric_script(tmp_path, containers=("e1",), hangs=f"start {NVLSM}")
+    assert time.monotonic() - began < 15
+    assert done.returncode == 0
+    assert log == [
+        "docker stop -t 10 e1", f"stop {FM}", f"stop {NVLSM}", f"reset -r -i {U[0]}", f"start {NVLSM}", f"start {FM}",
+        "docker start e1",
+    ]
 
 
 def test_the_host_unit_starts_the_fabric_again_after_a_failed_reset(tmp_path):

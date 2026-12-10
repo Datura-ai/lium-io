@@ -170,6 +170,11 @@ class Settings(BaseSettings):
     BACKEND_COMMAND_CLAIM_TTL_SECONDS: int = Field(default=60, gt=0)
     BACKEND_COMMAND_HEARTBEAT_SECONDS: float = Field(default=20, gt=0)
     BACKEND_COMMAND_ANSWER_TTL_SECONDS: int = Field(default=900, gt=0)
+    # the chain read in one backend request's miner address lookup on a cold cache, which can hang, and separately
+    # the wait behind another caller's first load; the portal read and its cached-snapshot fallback keep their own
+    # bounds (the portal's is 60 s), so 60 + 60 + 60 s leaves the request its failure answer inside the backend's
+    # own wait (300 s for a GPU reset)
+    MINER_LOOKUP_CHAIN_READ_TIMEOUT_SECONDS: float = Field(default=60, gt=0)
     # DAH-5592: how long a host-fault create failure is sent again on each new backend socket (redis_service)
     HOST_FAULT_FAILURE_RESEND_SECONDS: int = Field(default=2 * 3600, gt=0)
     COMPUTE_APP_URI: str = Field(env="COMPUTE_APP_URI", default="wss://lium.io/api")
@@ -220,6 +225,16 @@ class Settings(BaseSettings):
     # ships CUDA 13.0. Non-compliant unrented executors are fully gated (multiplier 0).
     # Currently-rented executors are always exempt.
     MIN_NVIDIA_DRIVER_VERSION: str = Field(env="MIN_NVIDIA_DRIVER_VERSION", default="580.65.06")
+    # A second floor per driver branch (the major version): a driver is compared with the floor of the highest listed
+    # branch at or below its own; one older than the lowest listed branch is below. off = not checked; log (default) =
+    # the NVML check event records the floor a driver is below, nothing else changes; on = below it counts as below
+    # MIN_NVIDIA_DRIVER_VERSION (the incentive gate and the rental probe). Set on only with the security owner.
+    NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE: Literal["off", "log", "on"] = Field(
+        env="NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", default="log"
+    )
+    NVIDIA_DRIVER_BRANCH_FLOORS: str = Field(
+        env="NVIDIA_DRIVER_BRANCH_FLOORS", default="580.159.03,595.71.05", pattern=r"^\d+(\.\d+)+(,\d+(\.\d+)+)*$"
+    )
 
     TIME_DELTA_FOR_EMISSION: float = 0.01
 
@@ -364,6 +379,11 @@ class Settings(BaseSettings):
     VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(
         env="VALIDATOR_LIUMD_EVIDENCE_MODE", default="shadow"
     )
+    # shadow: a node with no kernel GPU list is only logged; enforce: it fails the cycle. The backend's
+    # KERNEL_GPU_UUID_DUPLICATE_ENFORCE is the other half of the same switch: flip both together.
+    VALIDATOR_KERNEL_GPU_UUID_MODE: Literal["shadow", "enforce"] = Field(
+        env="VALIDATOR_KERNEL_GPU_UUID_MODE", default="shadow"
+    )
     # Prod repair path: fetch the liumd manifest from lium-io main and replace a missing/stale
     # /usr/local/bin/liumd only after the manifest sha256 matches.
     LIUMD_BINARY_REFRESH_ENABLED: bool = Field(env="LIUMD_BINARY_REFRESH_ENABLED", default=False)
@@ -384,7 +404,8 @@ class Settings(BaseSettings):
     )
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default="")
     # An unrented node whose Sysbox is older than SYSBOX_MIN_VERSION is not listed (SysboxRequiredCheck). off = not
-    # checked; log (default) = passes, the event records the old version; on = fails. Not on yet: providers get 48
+    # checked; log (default) = passes, the event records the old version; on = fails, and a rented node below it takes
+    # no new rentals while its running rental is kept. Not on yet: providers get 48
     # hours' notice to re-run the installer first. The security owner sets on when the notice ends.
     SYSBOX_MIN_VERSION_ENFORCE: Literal["off", "log", "on"] = Field(env="SYSBOX_MIN_VERSION_ENFORCE", default="log")
     SYSBOX_MIN_VERSION: str = Field(env="SYSBOX_MIN_VERSION", default="0.7.2", pattern=r"^\d+\.\d+\.\d+$")
@@ -544,6 +565,8 @@ class Settings(BaseSettings):
     # A node whose containers cannot reach the internet passed every check. CHECK runs the rental probe's
     # `egress` step, which resolves and fetches pypi.org inside its renter container, and fails the
     # probe on it with NO_OUTBOUND_INTERNET (score 0). Slow still passes. Decider: taiberium; backup jam6099.
+    # The same flag gates ContainerOutboundCheck, which runs that probe every cycle on the node's container networks
+    # in shadow only (logged and reported, never scored; no setting turns it live).
     NO_OUTBOUND_INTERNET_CHECK_ENABLED: bool = Field(env="NO_OUTBOUND_INTERNET_CHECK_ENABLED", default=True)
     # ticket-0361: a node failed 16 rents in 24 h, every one a template it did not have cached; its
     # dockerd pulls through the mirror docker.m.daocloud.io, whose DNS lookup times out, while cached

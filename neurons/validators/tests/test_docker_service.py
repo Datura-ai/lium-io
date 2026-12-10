@@ -27,7 +27,12 @@ from core.docker_utils import DockerCommand
 import services.docker_service as docker_service_module
 from ssh_channel_double import create_process_answering_through
 from services.attestation_service import AttestationError
-from services.image_flatten import FLATTEN_NO_DISK_RENTER_SENTENCE, ImageFlattenNoDisk
+from services.image_flatten import (
+    FLATTEN_NO_DISK_RENTER_SENTENCE,
+    IMAGE_VOLUME_PATH_RENTER_SENTENCE,
+    ImageFlattenNoDisk,
+    ImageFlattenRefused,
+)
 import services.image_flatten as image_flatten_module
 from services.cvm_quote_broker import DSTACK_GUEST_SOCKET_PATH, QUOTE_BROKER_SOCKET_PATH
 from services.prerun_host_probe import IMAGE_CONFIG_MISSING, PrerunHostProbe
@@ -215,10 +220,10 @@ class _FakeRentalDockerClient:
         return image in self.existing_images
 
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
-        return () if await self.image_exists(image=image) else None
+        return (f"{image}@sha256:current",) if await self.image_exists(image=image) else None
 
-    async def local_image_is_current(self, *, image: str, auth_config: dict[str, str] | None = None) -> bool:
-        return True
+    async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
+        return "sha256:current"
 
     async def pull(self, *, image: str) -> None:
         self.pulled_images.append(image)
@@ -1277,6 +1282,63 @@ async def test_delete_customer_rental_treats_missing_container_as_deleted(
         executor_info,
         payload.container_name,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Error response from daemon: internal error\nerror: no such object: qa_other",
+        "Error response from daemon: No such container: qa_target0",
+    ],
+)
+async def test_delete_keeps_the_removal_error_when_docker_names_another_container_missing(
+    docker_service, monkeypatch, error
+):
+    """lio#2704 review: a daemon error plus a missing-object line about another container was read as "already
+    absent", so a failed removal reported the pod deleted. Only a line naming this exact container means gone."""
+    ssh_client = AsyncMock()
+    ssh_client.run = AsyncMock(return_value=_make_ssh_command_result())
+    monkeypatch.setattr(
+        "services.docker_service.asyncssh.connect",
+        Mock(return_value=DummySSHConnectionManager(ssh_client)),
+    )
+    monkeypatch.setattr("services.docker_service.asyncssh.import_private_key", Mock())
+    monkeypatch.setattr(docker_service, "_prepare_known_hosts_policy", AsyncMock(return_value=None))
+
+    docker_service.ssh_service.decrypt_payload = Mock(return_value="private-key")
+    docker_service.redis_service.remove_rented_machine = AsyncMock()
+    docker_service.redis_service.get_rented_machine = AsyncMock(return_value=None)
+    docker_service.rental_docker_client_factory.client.remove_error = RuntimeError(error)
+
+    payload = ContainerDeleteRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        container_name="qa_target",
+        local_volume="volume_qa_target",
+    )
+    executor_info = ExecutorSSHInfo(
+        uuid=payload.executor_id,
+        address="127.0.0.1",
+        port=8080,
+        ssh_username="root",
+        ssh_port=2200,
+        python_path="/usr/bin/python",
+        root_dir="/root/app",
+        ssh_host_key=FAKE_SSH_HOST_KEY,
+    )
+
+    result = await docker_service.delete_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert not isinstance(result, ContainerDeleted)
+    docker_service.redis_service.remove_rented_machine.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2777,6 +2839,118 @@ async def test_an_unanswered_rental_egress_read_never_holds_up_the_create(docker
     assert not [c for c in ssh_client.run.await_args_list if "$IPT -S" in str(c)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.real_egress_guard
+async def test_a_create_outliving_its_ssh_key_still_guards_its_pod_bridge(docker_service, monkeypatch):
+    # 8 Dec (5e0e8399): the executor purges the validator's key 15 min after its upload. A create whose image step ran
+    # 17 min dialled a new connection for the pod bridge's guard after that: "Permission denied", the create failed
+    # and the healthy node was held as the host's fault. The create's own connections were all still up.
+    ssh_client = _patch_create_container_happy_path(docker_service, monkeypatch)
+    monkeypatch.setattr(docker_service, "_run_inspector_collector_lifecycle", AsyncMock())
+    monkeypatch.setattr(
+        "services.docker_service.apply_host_memory_guard", AsyncMock(return_value={"set": [], "failed": []})
+    )
+    ssh_client.is_closed = Mock(return_value=False)
+    key = {"purged": False}
+    dials = []
+
+    @contextlib.asynccontextmanager
+    async def own_connection(*args, **kwargs):
+        dials.append(key["purged"])
+        if key["purged"]:
+            raise asyncssh.PermissionDenied("Permission denied for user root on host")
+        yield ssh_client
+
+    async def long_image_step(*args, **kwargs):
+        # the step right before the pod's start: by now the key is gone, only open connections still work
+        key["purged"] = True
+
+    monkeypatch.setattr(docker_service_module, "_connect_own_ssh", own_connection)
+    monkeypatch.setattr(docker_service, "_reset_leftover_clock_locks_before_create", long_image_step)
+    held = AsyncMock()
+    monkeypatch.setattr(docker_service, "hold_node_until_probe_passes", held)
+    # the host's iptables apply itself is test_rental_egress_guard.py's; here only which connection it runs on counts
+    monkeypatch.setattr(
+        "services.task.checks.rental_egress_guard.apply_rental_egress_guard", AsyncMock(return_value=(None, None))
+    )
+    docker_service.rental_docker_client_factory.client.ensure_network = AsyncMock(return_value="bridge-id")
+
+    payload = ContainerCreateRequest(
+        miner_hotkey="miner",
+        executor_id=str(uuid4()),
+        pod_id=str(uuid4()),
+        workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        docker_image="daturaai/dlph:test",
+        user_public_keys=["ssh-ed25519 test-key"],
+        gpu_uuids=["GPU-test"],
+        cpu_count=1,
+        memory_gb=1,
+        volume_limit_gb=2,
+        storage_limit_gb=1,
+        available_ports=[PayloadPortMapping(internal_port=20020, external_port=20020)],
+        pod_mapping=[],
+        active_container_names=[],
+        active_volume_names=[],
+    )
+    executor_info = ExecutorSSHInfo(
+        uuid=payload.executor_id,
+        address="127.0.0.1",
+        port=8080,
+        ssh_username="root",
+        ssh_port=2200,
+        python_path="/usr/bin/python",
+        root_dir="/root/app",
+        ssh_host_key=FAKE_SSH_HOST_KEY,
+    )
+
+    result = await asyncio.wait_for(
+        docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=Mock(ss58_address="validator-hotkey"),
+            private_key="encrypted",
+        ),
+        10,
+    )
+    await _drain_create_steps_after_reply(payload)
+
+    assert key["purged"]  # the create got past the long step
+    assert getattr(result, "error_type", None) is None and result.pod_id == payload.pod_id, result
+    held.assert_not_awaited()
+    assert True not in dials  # nothing authenticated after the purge
+
+
+@pytest.mark.asyncio
+async def test_a_create_own_connection_lent_one_user_at_a_time_and_redialled_only_once_aborted():
+    # MaxSessions=1: users take turns on the one connection; one a stalled user aborted is not lent again
+    dials = []
+    connection = Mock(closed=False)
+    connection.is_closed = lambda: connection.closed
+    connection.abort = lambda: setattr(connection, "closed", True)
+
+    @contextlib.asynccontextmanager
+    async def dial(**options):
+        dials.append(options)
+        yield connection if len(dials) == 1 else Mock(name="fresh")
+
+    own = docker_service_module._CreateOwnSsh(dial)
+    inside = []
+
+    async def use(tag):
+        async with own() as ssh:
+            inside.append(tag)
+            await asyncio.sleep(0.01)
+            assert inside == [tag]
+            inside.remove(tag)
+            return ssh
+
+    assert await asyncio.gather(use("a"), use("b")) == [connection, connection]
+    assert len(dials) == 1 and "keepalive_interval" in dials[0]
+    connection.abort()
+    async with own() as ssh:
+        assert ssh is not connection
+    await own.aclose()
+    assert len(dials) == 2 and own._holder.done()
+
+
 class RecordingSSHConnectionManager(DummySSHConnectionManager):
     closed = False
 
@@ -4084,6 +4258,27 @@ async def test_a_start_is_refused_before_docker_when_the_host_start_lock_is_unav
     assert client.started_containers == []
 
 
+@pytest.mark.asyncio
+async def test_the_pod_start_lock_on_a_lent_connection_dials_nothing_and_ends_its_holder(docker_service, monkeypatch):
+    # the connection an edit opened at its start outlives the hold: the holder is ended with the hold, never left to
+    # keep the lock until the connection closes
+    process = Mock(stdout=Mock(readline=AsyncMock(return_value="held\n")))
+    lent = Mock(create_process=AsyncMock(return_value=process))
+
+    @contextlib.asynccontextmanager
+    async def connect():
+        yield lent
+
+    monkeypatch.setattr(docker_service_module, "_connect_own_ssh", Mock(side_effect=AssertionError("dialled")))
+    docker_service._prepare_known_hosts_policy = AsyncMock(side_effect=AssertionError("dialled"))
+    hold = DockerService._hold_pod_start_host_lock.__get__(docker_service)
+
+    async with hold(Mock(uuid="exec-1"), "private-key", "pod-id", connect):
+        process.close.assert_not_called()
+    process.close.assert_called_once()
+    lent.create_process.assert_awaited_once_with(docker_service_module._pod_start_fence_hold_command("pod-id"))
+
+
 @contextlib.asynccontextmanager
 async def _host_lock_not_taken(*args):
     raise RentalDockerOperationError("the pod's host start lock could not be taken")
@@ -5185,7 +5380,12 @@ async def test_sdk_lifecycle_missing_host_key_returns_typed_failure_without_sdk_
 
     assert isinstance(result, FailedContainerRequest)
     assert result.error_type == error_type
-    assert "Missing executor SSH host key" in result.msg
+    if method_name == "delete_container":
+        assert result.msg == "Error: Executor unreachable"
+        assert result.error_code == FailedContainerErrorCodes.ExecutorUnreachable
+        assert "Missing executor SSH host key" in result.detail
+    else:
+        assert "Missing executor SSH host key" in result.msg
     assert docker_service.rental_docker_client_factory.connect_calls == []
     assert connect_mock.call_count == 0
 
@@ -13574,6 +13774,15 @@ async def test_no_disk_for_the_flattened_copy_fails_with_the_renter_sentence(doc
     with pytest.raises(ImageFlattenNoDisk) as exc:
         await _create_with_flatten(docker_service, client, flatten)
     assert exc.value.renter_sentence.startswith("not enough free disk on this node")
+
+
+@pytest.mark.asyncio
+async def test_a_refused_image_volume_path_fails_with_the_renter_sentence(docker_service):
+    client = _SysboxFailingRentalClient({"sglang"})
+    flatten = AsyncMock(side_effect=ImageFlattenRefused(IMAGE_VOLUME_PATH_RENTER_SENTENCE))
+    with pytest.raises(ImageFlattenRefused) as exc:
+        await _create_with_flatten(docker_service, client, flatten)
+    assert exc.value.renter_sentence == IMAGE_VOLUME_PATH_RENTER_SENTENCE
 
 
 @pytest.mark.asyncio

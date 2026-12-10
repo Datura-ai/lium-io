@@ -18,6 +18,7 @@ STUBS = {
     '[[ -n "$SUDO_NEEDS_PASSWORD" && ! -f "$STATE/sudo_ok" ]] && { echo "sudo: a password is required" >&2; exit 1; }; '
     '[[ "$1" == true ]] && exit 0; exec "$@"',
     "systemctl": 'echo "systemctl $*" >> "$STATE/log"; exit 0',
+    "uname": 'echo "${KERNEL_RELEASE:-6.8.0-90-generic}"',
     "groupadd": "exit 0",
     "usermod": 'echo "usermod $*" >> "$STATE/log"; touch "$STATE/in_group"',
     # `id -nG user` reads the group database; `id -nG` alone is this process's groups (only sg adds docker)
@@ -53,6 +54,7 @@ def _run(
         "USER": "u",
         "SHELL": "/bin/true",
         "HOME": str(tmp_path),
+        "WSL_ROOT": str(tmp_path / "fs"),  # the host's own /run and /proc never decide a test
     }
     if tty:
         return _run_at_a_terminal({**base, **env}), (state / "log").read_text()
@@ -132,6 +134,37 @@ def test_missing_compose_plugin_that_cannot_be_installed_names_the_package(tmp_p
     proc, _ = _run(tmp_path, compose=False)
     assert proc.returncode != 0
     assert "docker-compose-v2" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("release", "markers"),
+    [
+        pytest.param("5.15.167-microsoft-standard-WSL2", [], id="WSL2 kernel"),
+        pytest.param("4.4.0-19041-Microsoft", [], id="WSL1 kernel"),
+        pytest.param(
+            "6.6.87-custom",
+            ["run/WSL/", "proc/sys/fs/binfmt_misc/WSLInterop-late"],
+            id="custom, late interop",
+        ),
+        pytest.param("6.6.87-custom", ["run/WSL/"], id="custom kernel, no interop registration"),
+    ],
+)
+def test_wsl_is_refused_before_any_package_change(
+    tmp_path: Path, release: str, markers: list[str]
+) -> None:
+    # ticket 1576: under WSL2 the base install pulled nvidia-dkms, whose build failed on the WSL kernel
+    for marker in markers:
+        path = tmp_path / "fs" / marker
+        if marker.endswith("/"):
+            path.mkdir(parents=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+    proc, log = _run(tmp_path, KERNEL_RELEASE=release, SUDO_NEEDS_PASSWORD="1")
+    assert proc.returncode != 0
+    assert "Windows Subsystem for Linux" in proc.stderr and "native Ubuntu 24.04" in proc.stderr
+    assert log == ""  # no apt-get, systemctl or usermod ran
+    assert not (tmp_path / "state" / "sudo_ok").exists()  # nor was a password asked
 
 
 def test_an_expired_sudo_password_without_a_terminal_says_run_sudo_v(tmp_path: Path) -> None:

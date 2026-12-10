@@ -203,6 +203,8 @@ class ContextState:
     # attempted once per cycle. Bans match against these too.
     kernel_gpu_uuids: list[str] | None = None
     kernel_gpu_uuids_read_attempted: bool = False
+    # the list above is None because the validator's own read failed (SSH, timeout), not the node's
+    kernel_gpu_read_failed: bool = False
     # mounts that are not procfs at or under /proc/driver/nvidia/gpus ("<mount point> <fstype>");
     # non-empty = the kernel list above was withheld because it was read through them
     kernel_gpu_foreign_mounts: list[str] = field(default_factory=list)
@@ -310,6 +312,9 @@ class CheckResult(BaseModel):
     fatal: bool | None = None
     # Events of checks this one ran inside itself, reported before its own (the scrape's GPU_LOST hold).
     extra_events: list[ValidationEvent] = []
+    # The failure repeats an earlier read's verdict because this cycle's read got no answer: nothing was read off the
+    # node, so a session that dropped under it is reconnected and read again, never ended on it as a finding.
+    held_from_last_read: bool = False
 
 
 class Context(BaseModel):
@@ -408,6 +413,8 @@ class Context(BaseModel):
     # False once HardwareIdentityCheck has a finding; non-fatal on a live rental, so the score
     # gate lives in calculate_scores.
     hardware_identity_passed: bool = True
+    # with hardware_identity_passed False: the cause is the unreadable kernel GPU list, not an identity finding
+    kernel_gpu_uuids_missing: bool = False
     # False only once BannedProviderCheck finds the kernel GPU view overlaid; the check is
     # non-fatal on a live rental, so the score gate lives in calculate_scores.
     kernel_gpu_view_passed: bool = True
@@ -448,6 +455,7 @@ PROVIDER_STATE_REASON_CODES: frozenset[str] = frozenset(
     {
         "EXECUTOR_IMAGE_OUTDATED",
         "EXECUTOR_IMAGE_UNOFFICIAL",
+        "GRACE_HOST_ARCH_REJECTED_WHILE_RENTED",
         "PROVIDER_BANNED",
         "PROVIDER_SIDE_LOAD_ABOVE_LIMIT",
     }
@@ -732,6 +740,8 @@ def _a_finding(ran: _RanCheck) -> bool:
     # its extra events count too (the GPU recheck's failure carries GPU_LOST there)
     # NODE_ACCOUNT_UNVERIFIED is a read that did not finish, not a fault read off the node: a dropped session is
     # reconnected and the read run again (DAH-6539, Sergej lio#2288 at 72215ea)
+    if ran.result.held_from_last_read:
+        return False
     return any(
         (event.is_availability_error or event.reason_code in REASONS_THAT_HIDE_AT_ONCE)
         and event.reason_code != AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED
