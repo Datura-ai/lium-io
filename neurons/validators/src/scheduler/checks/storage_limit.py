@@ -10,6 +10,7 @@ ERROR_TEXT_MAX_CHARS = 300
 
 
 class StorageLimitFailure(StrEnum):
+    NOT_REPORTED = "not_reported"
     NOT_SUPPORTED = "not_supported"
 
 
@@ -32,6 +33,8 @@ class StorageLimitCheck(Check):
     def decide_verdict(self, check_input: CheckInput) -> Decision:
         # whether the node's Docker can cap one container's disk
         host_capabilities: HostCapabilitiesReading = check_input.readings[ProbeHostCapabilities]
+        if host_capabilities.storage_limit_supported is None:
+            return Decision(Verdict.UNKNOWN, reason=StorageLimitFailure.NOT_REPORTED)
         if host_capabilities.storage_limit_supported:
             return Decision(Verdict.OK, evidence=StorageLimitEvidence(storage_limit_scrape_error=None))
         error_text = (host_capabilities.storage_limit_scrape_error or "")[:ERROR_TEXT_MAX_CHARS] or None

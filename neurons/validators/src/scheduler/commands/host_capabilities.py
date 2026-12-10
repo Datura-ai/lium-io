@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, StrictBool, model_validator
 
 from scheduler.commands.base import NodeCommand
 from services.task.checks.machine_spec_scrape import _normalize_liumd_document
@@ -13,10 +13,10 @@ class HostCapabilitiesReading(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     specs: dict[str, Any]    # every probe key, the ones below included
-    sysbox_runtime: bool
+    sysbox_runtime: StrictBool | None
     sysbox_runtime_scrape_error: str | None
     sysbox_version: str | None
-    storage_limit_supported: bool
+    storage_limit_supported: StrictBool | None
     storage_limit_scrape_error: str | None
 
     @model_validator(mode="before")
@@ -26,6 +26,8 @@ class HostCapabilitiesReading(BaseModel):
         if not isinstance(raw_document, dict):
             return raw_document
         specs = _normalize_liumd_document(raw_document)
+        if specs.get("sysbox_runtime") is None and specs.get("storage_limit_supported") is None:
+            raise ValueError("No host capability verdict was reported")
         return {
             "specs": specs,
             "sysbox_runtime": specs.get("sysbox_runtime"),

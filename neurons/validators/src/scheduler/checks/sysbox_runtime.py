@@ -11,6 +11,7 @@ from services.task.checks.sysbox_required import sysbox_version_below_minimum
 
 
 class SysboxRuntimeReason(StrEnum):
+    NOT_REPORTED = "not_reported"
     NOT_WORKING = "not_working"
     OUTDATED = "outdated"
     TEST_TIMED_OUT = "test_timed_out"
@@ -40,6 +41,8 @@ class SysboxRuntimeCheck(Check):
             sysbox_runtime_scrape_error=host_capabilities.sysbox_runtime_scrape_error,
             sysbox_version=host_capabilities.sysbox_version,
         )
+        if host_capabilities.sysbox_runtime is None:
+            return Decision(Verdict.UNKNOWN, reason=SysboxRuntimeReason.NOT_REPORTED)
         if host_capabilities.sysbox_runtime:
             if settings.SYSBOX_MIN_VERSION_ENFORCE == "on" and sysbox_version_below_minimum(host_capabilities.sysbox_version):
                 return Decision(Verdict.FAILED, reason=SysboxRuntimeReason.OUTDATED, evidence=evidence)

@@ -58,7 +58,19 @@ def test_an_answer_without_a_probe_verdict_is_not_a_reading():
     # Arrange
     raw_document = build_raw_host_capabilities()
     del raw_document["data_storage_limit_supported"]
+    del raw_document["data_sysbox_runtime"]
 
     # Act / Assert
     with pytest.raises(ValidationError):
         build_host_capabilities_reading(raw_document)
+
+
+@pytest.mark.parametrize("missing", ["data_storage_limit_supported", "data_sysbox_runtime"])
+def test_only_the_missing_capability_is_unknown(missing):
+    raw_document = build_raw_host_capabilities()
+    del raw_document[missing]
+
+    reading = build_host_capabilities_reading(raw_document)
+
+    assert reading.sysbox_runtime is (None if missing == "data_sysbox_runtime" else True)
+    assert reading.storage_limit_supported is (None if missing == "data_storage_limit_supported" else True)
