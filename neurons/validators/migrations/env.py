@@ -12,6 +12,7 @@ from models.task import *  # noqa
 from models.port_mapping import *  # noqa
 from models.recovery_stop import *  # noqa
 from models.scheduler_check_state import *  # noqa
+from models.validation_observation import *  # noqa
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

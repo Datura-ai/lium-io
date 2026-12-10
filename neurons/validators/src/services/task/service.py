@@ -412,6 +412,7 @@ class TaskService:
                 if result.failure_reason_code == ZEROED_BEFORE_THE_BUDGET_STOP:
                     # the rollout reads the reason; the provider reads the event, which names the zeroing check
                     result.validation_event = budget_stop_event(events, last_context)
+                result._wave_checks = last_context.wave_checks
                 return result
 
         except Exception as e:

@@ -44,3 +44,15 @@ async def test_sync_under_dry_run_runs_the_wave_although_the_scheduler_flag_is_o
     await validator.sync()
 
     validator.an_operator_asked_for_a_cycle_now.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_comparison_mode_runs_wave_alongside_scheduler(monkeypatch):
+    monkeypatch.setattr("core.config.settings.VALIDATOR_SCHEDULER_ENABLED", True)
+    monkeypatch.setattr("core.config.settings.VALIDATION_COMPARISON_ENABLED", True)
+    monkeypatch.setattr("core.config.settings.DRY_RUN", False)
+    validator = build_validator_up_to_the_wave_gate()
+
+    await validator.sync()
+
+    validator.an_operator_asked_for_a_cycle_now.assert_awaited_once()

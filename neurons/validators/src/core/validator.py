@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 import asyncio
 import contextlib
 import dataclasses
@@ -61,6 +63,7 @@ from services.redis_service import (
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.pod_ssh_probe import attach_pod_ssh, pod_ssh_only_results, probe_rented_pods
 from services.rented_pod_watch import RentedPodWatch
+from services.validation_observations import snapshot_wave_attempt, wave_attempt_id
 from scheduler.construct import construct_scheduler
 from services.task.availability import RunningOutageTally, silence_availability_errors_on_our_own_outage
 from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, keep_one_miner_per_executor
@@ -340,6 +343,7 @@ class Validator:
         return settings.VALIDATOR_SCHEDULER_ENABLED and not settings.DRY_RUN
 
     async def sync(self):
+        attempt_token = None
         try:
             logger.info(
                 _m(
@@ -445,7 +449,7 @@ class Validator:
             )
 
             # DAH-8032: with the scheduler on, sync() keeps the miners, weights and settlement above and runs no wave
-            if self.is_scheduler_loop_started:
+            if self.is_scheduler_loop_started and not settings.VALIDATION_COMPARISON_ENABLED:
                 return
 
             # Kept out of last_job_run_blocks on purpose: that field is the throttle's memory of
@@ -457,6 +461,8 @@ class Validator:
                 cycle_asked_for_now
                 or current_block - self.last_job_run_blocks >= settings.BLOCKS_FOR_JOB
             ):
+                if settings.VALIDATION_COMPARISON_ENABLED:
+                    attempt_token = wave_attempt_id.set(str(uuid4()))
                 job_block = (current_block // settings.BLOCKS_FOR_JOB) * settings.BLOCKS_FOR_JOB
                 job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
 
@@ -703,6 +709,9 @@ class Validator:
                             task.cancel()
                     # DAH-6951: the cycle end publishes every node itself; an early publish still running would land after it
                     await self.stop_early_publishes()
+
+                    if settings.VALIDATION_COMPARISON_ENABLED:
+                        snapshot_wave_attempt(miners, miner_coldkeys, job_block, job_batch_id, all_job_results)
 
                     # DAH-4658: before the duplicate pass and the GPU count, so a carried result counts in both
                     # DAH-6564: one cycle-end read of the rented list, shared by the carry and the rental-change rule
@@ -1053,6 +1062,8 @@ class Validator:
                 exc_info=True,
             )
         finally:
+            if attempt_token is not None:
+                wave_attempt_id.reset(attempt_token)
             # Persist the current accumulator on every cycle so an unclean
             # restart (SIGKILL / OOM / liveness preempt) does not lose the
             # in-memory state — graceful stop() alone is not enough.

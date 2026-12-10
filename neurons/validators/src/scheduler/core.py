@@ -8,6 +8,9 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from core.config import settings
+from services.validation_observations import queue_observation
+from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler.checks.base import Check, Decision, Family
 from scheduler.commands.base import Command
 from scheduler.commands.node_telemetry import NodeTelemetryReading
@@ -97,11 +100,15 @@ class Scheduler:
             readings_by_command = {}
         node_backend_data = await self.storage.get_node_backend_data(node.executor_id)
 
+        comparison_checks = []
         verdict_by_check_name: dict[str, str] = {}
         for due_check in startable_checks:
             try:
                 # 1. the rule decides
                 decision = get_decision(due_check, readings_by_command, node_backend_data, finished_at)
+                if settings.VALIDATION_COMPARISON_ENABLED:
+                    comparison_checks.append({"check": due_check.check.name, "target": due_check.target.target_id,
+                                              "decision": decision})
                 # 2. news goes to the backend
                 if decision is not None and should_publish_decision(due_check, decision):
                     is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)
@@ -116,6 +123,15 @@ class Scheduler:
             except Exception:
                 # one failed check must not leave the node's other checks unsaved
                 logger.exception("save failed: node=%s check=%s", node.executor_id, due_check.check.name)
+        if settings.VALIDATION_COMPARISON_ENABLED:
+            reading = readings_by_command.get(ReadMachineSpecs())
+            queue_observation("scheduler", {
+                "executor_uuid": node.executor_id, "miner_hotkey": node.miner_hotkey,
+                "miner_coldkey": node.miner_coldkey, "executor_ip": node.public_address,
+                **({"executor_port": node.executor_port} if node.executor_port is not None else {}),
+                "started_at": pass_started_at, "finished_at": finished_at,
+                "specs": reading.specs if reading is not None else None, "checks": comparison_checks,
+            })
         logger.info(
             "node done: node=%s seconds=%.1f verdicts=%s",
             node.executor_id,

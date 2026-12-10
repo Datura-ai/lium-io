@@ -106,7 +106,11 @@ def construct_scheduler(
         HardwareIdentityCheck(),
         GpuMemoryHealthCheck(),
     ]
-    if settings.SCHEDULER_GPU_CHECKS_ENABLED:
+    if settings.VALIDATION_COMPARISON_ENABLED:
+        checks = [check for check in checks if isinstance(check, (
+            TdxHostCheck, SplitDiskCheck, GpuCountCheck, ExecutorImageCheck, CollateralStatusCheck,
+        ))]
+    elif settings.SCHEDULER_GPU_CHECKS_ENABLED:
         # the services load the validator's native libraries, so they are built only when the checks run
         validation_service = ValidationService()
         checks.append(GpuWorkProofCheck(validation_service=validation_service))

@@ -170,6 +170,7 @@ async def test_nodes_are_every_listed_node_merged_with_its_rental_state():
             executor_id="executor-idle",
             miner_hotkey="miner-a",
             public_address="203.0.113.7",
+            executor_port=8001,
             is_rented=False,
             rented_pods=(),
         ),
@@ -177,6 +178,7 @@ async def test_nodes_are_every_listed_node_merged_with_its_rental_state():
             executor_id="executor-rented",
             miner_hotkey="miner-a",
             public_address="203.0.113.7",
+            executor_port=8001,
             is_rented=True,
             rented_pods=(
                 RentedPod(
@@ -255,6 +257,7 @@ async def test_a_manually_rented_node_is_not_returned():
         executor_id="executor-idle",
         miner_hotkey="miner-a",
         public_address="203.0.113.7",
+        executor_port=8001,
         is_rented=False,
         rented_pods=(),
     )]
@@ -292,6 +295,7 @@ async def test_a_node_keeps_the_id_the_miner_sent_and_matches_the_backend_rental
             executor_id="EXECUTOR-A",
             miner_hotkey="miner-a",
             public_address="203.0.113.7",
+            executor_port=8001,
             is_rented=True,
             rented_pods=(
                 RentedPod(
@@ -354,6 +358,7 @@ async def test_concurrent_callers_share_one_node_discovery():
             executor_id="executor-a",
             miner_hotkey="miner-a",
             public_address="203.0.113.7",
+            executor_port=8001,
             is_rented=False,
             rented_pods=(),
         )

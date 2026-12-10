@@ -24,6 +24,7 @@ class Node:
     is_rented: bool
     rented_pods: tuple[RentedPod, ...]    # only the running ones with an SSH port
     miner_coldkey: str | None = None    # None for a node only the backend lists
+    executor_port: int | None = None
 
     @property
     def target_id(self) -> str:

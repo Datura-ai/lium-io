@@ -476,6 +476,7 @@ class Settings(BaseSettings):
     )
     RENTED_POD_WATCH_NO_BANNER_MISSES: int = Field(env="RENTED_POD_WATCH_NO_BANNER_MISSES", default=10, ge=1)
     # DAH-8032: on, the scheduler (src/scheduler/) runs the checks by their own due times and sync() runs no wave
+    VALIDATION_COMPARISON_ENABLED: bool = False
     VALIDATOR_SCHEDULER_ENABLED: bool = Field(env="VALIDATOR_SCHEDULER_ENABLED", default=False)
     SCHEDULER_POD_WATCH_PERIOD_SECONDS: int = Field(env="SCHEDULER_POD_WATCH_PERIOD_SECONDS", default=60, gt=0)
     SCHEDULER_READS_PERIOD_SECONDS: int = Field(env="SCHEDULER_READS_PERIOD_SECONDS", default=300, gt=0)

@@ -8,9 +8,11 @@ from typing import Any, Awaitable, Callable, List, Optional, Protocol, Tuple, ru
 
 import asyncssh
 from pydantic import BaseModel, Field
+from pydantic_core import to_jsonable_python
 
 from datura.requests.miner_requests import ExecutorSSHInfo
 
+from core.config import settings
 from core.utils import _m
 from clients.backend_client import BackendClient
 from services.ssh_service import SSHService
@@ -316,6 +318,7 @@ class CheckResult(BaseModel):
 
 class Context(BaseModel):
     model_config = {"frozen": True, "arbitrary_types_allowed": True}
+    wave_checks: list[dict] | None = Field(default=None, exclude=True)
     pipeline_id: str
     # time.monotonic() at the executor task's start; a best-effort step budgets against
     # the executor task's timeout from here.
@@ -427,6 +430,44 @@ class Context(BaseModel):
     # G1 — NVIDIA CC GPU attestation outcome: True/False when verified, None when
     # not performed (non-CVM node, no evidence supplied, or NRAS undeterminable).
     gpu_attestation_passed: bool | None = None
+
+
+def record_accepted_check(
+    ctx: Context, check: "Check", check_result: CheckResult, previous_ctx: Context,
+) -> None:
+    if ctx.wave_checks is None:
+        return
+    try:
+        applied = {
+            name: getattr(ctx, name) for name in type(ctx).model_fields
+            if name != "state" and getattr(previous_ctx, name) is not getattr(ctx, name)
+        }
+        removed_specs = []
+        for state_field in fields(ContextState):
+            name = state_field.name
+            before, after = getattr(previous_ctx.state, name), getattr(ctx.state, name)
+            if before is after or before == after:
+                continue
+            if name == "specs" and isinstance(before, dict) and isinstance(after, dict):
+                applied.update({"state.specs." + key: value for key, value in after.items()
+                                if key not in before or before[key] != value})
+                removed_specs = sorted(before.keys() - after.keys())
+            else:
+                applied["state." + name] = after
+        accepted = {
+            "check": check.check_id, "outcome": "passed" if check_result.passed else "failed",
+            "events": [event.model_dump(mode="json") for event in [*check_result.extra_events, check_result.event]],
+            "applied_fields": to_jsonable_python(applied), "removed_specs": removed_specs,
+            "halt": check_result.halt, "fatal": check_result.fatal if check_result.fatal is not None else check.fatal,
+            "held_from_last_read": check_result.held_from_last_read,
+        }
+        for index, planned in enumerate(ctx.wave_checks):
+            if planned["check"] == check.check_id and planned["outcome"] == "not_run":
+                ctx.wave_checks[index] = accepted
+                return
+        ctx.wave_checks.append(accepted)
+    except Exception:
+        logger.exception("Could not record accepted wave check")
 
 
 class Check(Protocol):
@@ -927,6 +968,11 @@ class Pipeline:
         return current_ctx.model_copy(update=updates)
 
     async def run(self, ctx: Context) -> Tuple[bool, list[ValidationEvent], Context]:
+        if settings.VALIDATION_COMPARISON_ENABLED:
+            checks = [check for step in self.checks for check in (step.checks if isinstance(step, ParallelStage) else [step])]
+            ctx = ctx.model_copy(update={"wave_checks": [
+                {"check": check.check_id, "outcome": "not_run"} for check in [*checks, *self.on_completion]
+            ]})
         passed, events, end_ctx = await self._run_checks(ctx)
         # another account's machine answered, or the machine could not be confirmed as the account's (a read that
         # still failed after the reconnect, which a relay can cause): no completion step touches it (DAH-6539)
@@ -940,6 +986,7 @@ class Pipeline:
                 logger.warning(_m("Completion check failed", extra={**end_ctx.default_extra, "error": repr(exc)[:300]}))
                 continue
             # reported, but not one of the run's events: the verdict and its publication read the last of those
+            record_accepted_check(end_ctx, chk, res, end_ctx)
             await self.sink.emit(res.event)
             # except an availability error it holds (a confirmed miss a run that ended early never re-read): the run
             # sends it too, ahead of the last event, so the node stays hidden and the verdict is unchanged. A run whose
@@ -1015,7 +1062,10 @@ class Pipeline:
                 await self.sink.emit(res.event)
                 events.append(res.event)
 
+                previous_ctx = current_ctx
                 current_ctx = self._apply(current_ctx, ran, parallel)
+                if current_ctx.wave_checks is not None:
+                    record_accepted_check(current_ctx, chk, res, previous_ctx)
                 if not ran.relabelled and _held_by_live_rental(chk, res, current_ctx):
                     current_ctx = current_ctx.model_copy(
                         update={

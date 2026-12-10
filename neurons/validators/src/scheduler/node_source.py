@@ -15,6 +15,7 @@ class NodeLocation:
     # which miner a node belongs to and where that miner says it is
     miner_hotkey: str
     public_address: str
+    executor_port: int | None = None
     miner_coldkey: str | None = None    # the backend's rented list names no coldkey
 
 
@@ -68,6 +69,7 @@ class MinerNodeSource:
                     is_rented=rented_executor is not None,
                     rented_pods=get_watched_rented_pods(executor_id, rented_executor),
                     miner_coldkey=node_location.miner_coldkey,
+                    executor_port=node_location.executor_port,
                 )
             )
         return nodes
@@ -93,7 +95,7 @@ class MinerNodeSource:
         node_location_by_listed_executor_id: dict[str, NodeLocation] = {}
         for miner, executors in zip(miners, executors_by_miner, strict=True):
             for executor in executors or []:
-                node_location = NodeLocation(miner.hotkey, executor.address, miner.coldkey)
+                node_location = NodeLocation(miner.hotkey, executor.address, executor.port, miner.coldkey)
                 node_location_by_listed_executor_id[executor.uuid] = node_location
         return node_location_by_listed_executor_id
 
