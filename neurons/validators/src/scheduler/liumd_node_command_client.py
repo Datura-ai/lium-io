@@ -171,13 +171,15 @@ class LiumdNodeCommandClient:
         self.lock_by_executor_id: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.kept_connection_by_executor_id: dict[str, KeptConnection] = {}
 
-    async def do_many(self, node: Node, commands: list[NodeCommand]) -> dict[NodeCommand, Any]:
+    async def do_many(
+        self, node: Node, commands: list[NodeCommand], *, one_at_a_time: bool
+    ) -> dict[NodeCommand, Any]:
         # every command of the list in one request; a command without a reading is logged and left out
         self.close_idle_connections(time.monotonic())
         async with self.lock_by_executor_id[node.executor_id]:
             timing = CommandsTiming()
             try:
-                return await self.run_commands_on_node(node, commands, timing)
+                return await self.run_commands_on_node(node, commands, one_at_a_time, timing)
             except NodeHeldByLane:
                 logger.info("liumd commands skipped: node=%s is driven by another lane", node.executor_id)
                 return {}
@@ -185,7 +187,7 @@ class LiumdNodeCommandClient:
                 log_commands_timing(node, commands, timing)
 
     async def run_commands_on_node(
-        self, node: Node, commands: list[NodeCommand], timing: CommandsTiming
+        self, node: Node, commands: list[NodeCommand], one_at_a_time: bool, timing: CommandsTiming
     ) -> dict[NodeCommand, Any]:
         async with self.miner_service.claim_node_for_scheduler_call(node.executor_id):
             node_ssh = await self.get_live_connection(node, timing)
@@ -194,7 +196,7 @@ class LiumdNodeCommandClient:
                 executor_id=node.executor_id,
                 miner_hotkey=node.miner_hotkey,
                 commands=commands,
-                one_at_a_time=False,    # the runner calls once per command when the order matters
+                one_at_a_time=one_at_a_time,
                 now=time.time(),
             )
             exchange_started = time.perf_counter()

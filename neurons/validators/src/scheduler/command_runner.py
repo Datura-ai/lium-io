@@ -9,7 +9,9 @@ logger = logging.getLogger(__name__)
 
 
 class NodeCommandClient(Protocol):
-    async def do_many(self, node: Node, commands: list[NodeCommand]) -> dict[NodeCommand, Any]:
+    async def do_many(
+        self, node: Node, commands: list[NodeCommand], *, one_at_a_time: bool
+    ) -> dict[NodeCommand, Any]:
         # one signed liumd request for the whole list; a command without an answer is absent
         ...
 
@@ -21,24 +23,18 @@ class CommandRunner:
         self.node_command_client = node_command_client
 
     async def do_many(self, node: Node, commands: list[Command], *, one_at_a_time: bool) -> dict[Command, Any]:
-        # a command that raised is logged and left out; the others still answer
+        # the node gets its commands as one list and runs them in order when `one_at_a_time`;
+        # a command that raised is logged and left out, the others still answer
         node_commands = [command for command in commands if isinstance(command, NodeCommand)]
         validator_commands = [command for command in commands if isinstance(command, ValidatorCommand)]
         follow_up_commands = [command for command in commands if isinstance(command, FollowUpCommand)]
         readings_by_command: dict[Command, Any] = {}
-        if one_at_a_time:
-            for command in commands:
-                if isinstance(command, NodeCommand):
-                    readings_by_command |= await self.run_node_commands(node, [command])
-                elif isinstance(command, ValidatorCommand):
-                    readings_by_command |= await self.run_validator_command(node, command)
-        else:
-            readings_of_each_run = await asyncio.gather(
-                self.run_node_commands(node, node_commands),
-                *(self.run_validator_command(node, command) for command in validator_commands),
-            )
-            for readings_of_one_run in readings_of_each_run:
-                readings_by_command |= readings_of_one_run
+        readings_of_each_run = await asyncio.gather(
+            self.run_node_commands(node, node_commands, one_at_a_time),
+            *(self.run_validator_command(node, command) for command in validator_commands),
+        )
+        for readings_of_one_run in readings_of_each_run:
+            readings_by_command |= readings_of_one_run
         # after the node answered: these ask the validator's side about what the node said
         readings_of_each_follow_up = await asyncio.gather(
             *(self.run_follow_up_command(node, command, readings_by_command) for command in follow_up_commands)
@@ -67,11 +63,13 @@ class CommandRunner:
             logger.exception("command failed: node=%s command=%s", node.executor_id, command)
             return {}
 
-    async def run_node_commands(self, node: Node, commands: list[NodeCommand]) -> dict[Command, Any]:
+    async def run_node_commands(
+        self, node: Node, commands: list[NodeCommand], one_at_a_time: bool
+    ) -> dict[Command, Any]:
         if not commands:
             return {}
         try:
-            return await self.node_command_client.do_many(node, commands)
+            return await self.node_command_client.do_many(node, commands, one_at_a_time=one_at_a_time)
         except Exception:
             logger.exception("commands failed: node=%s commands=%s", node.executor_id, commands)
             return {}

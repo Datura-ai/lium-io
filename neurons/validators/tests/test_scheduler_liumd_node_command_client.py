@@ -146,7 +146,7 @@ async def test_request_is_one_signed_commands_document_on_the_commands_subcomman
     connection = KeptFakeConnection(DISK_USAGE_ANSWER)
 
     # Act
-    await make_client(keypair, connection).do_many(NODE, [DISK_USAGE, REGISTRY_PULL])
+    await make_client(keypair, connection).do_many(NODE, [DISK_USAGE, REGISTRY_PULL], one_at_a_time=False)
 
     # Assert
     command, _ = connection.calls[0]
@@ -175,7 +175,7 @@ async def test_readings_are_parsed_into_the_reading_types(keypair):
     client = make_client(keypair, KeptFakeConnection(answer, 0))
 
     # Act
-    readings_by_command = await client.do_many(NODE, [DISK_USAGE, REGISTRY_PULL])
+    readings_by_command = await client.do_many(NODE, [DISK_USAGE, REGISTRY_PULL], one_at_a_time=False)
 
     # Assert
     assert readings_by_command == {
@@ -196,7 +196,7 @@ async def test_an_error_entry_is_left_out_and_the_other_command_still_returned(k
     client = make_client(keypair, KeptFakeConnection(answer, 0))
 
     # Act
-    readings_by_command = await client.do_many(NODE, [DISK_USAGE, REGISTRY_PULL])
+    readings_by_command = await client.do_many(NODE, [DISK_USAGE, REGISTRY_PULL], one_at_a_time=False)
 
     # Assert
     assert readings_by_command == {REGISTRY_PULL: RegistryPullReading(**REGISTRY_PULL_READING)}
@@ -209,7 +209,7 @@ async def test_a_reading_that_does_not_fit_its_type_is_left_out(keypair):
     client = make_client(keypair, KeptFakeConnection(answer, 0))
 
     # Act
-    readings_by_command = await client.do_many(NODE, [DISK_USAGE])
+    readings_by_command = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert readings_by_command == {}
@@ -233,7 +233,7 @@ async def test_an_unusable_answer_gives_no_readings_without_raising(keypair, std
     client = make_client(keypair, KeptFakeConnection(stdout, exit_status))
 
     # Act
-    readings_by_command = await client.do_many(NODE, [DISK_USAGE])
+    readings_by_command = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert readings_by_command == {}
@@ -245,7 +245,7 @@ async def test_a_channel_that_does_not_open_gives_no_readings_without_raising(ke
     client = make_client(keypair, KeptFakeConnection(raises=OSError("connection reset")))
 
     # Act
-    readings_by_command = await client.do_many(NODE, [DISK_USAGE])
+    readings_by_command = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert readings_by_command == {}
@@ -259,7 +259,7 @@ async def test_one_timing_line_carries_every_stage(keypair, caplog):
     caplog.set_level("INFO", logger="scheduler.liumd_node_command_client")
 
     # Act
-    await client.do_many(NODE, [DISK_USAGE])
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     [timing_line] = [record.getMessage() for record in caplog.records if "liumd_commands_timing" in record.getMessage()]
@@ -294,7 +294,7 @@ async def test_a_node_a_lane_is_driving_gets_no_readings_and_opens_nothing(keypa
     client = make_client_on(keypair, miner_service)
 
     # Act
-    readings_by_command = await client.do_many(NODE, [DISK_USAGE])
+    readings_by_command = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert readings_by_command == {}
@@ -310,8 +310,8 @@ async def test_a_second_call_runs_on_the_same_connection_without_a_new_key(keypa
     client = make_client_on(keypair, miner_service)
 
     # Act
-    first_readings = await client.do_many(NODE, [DISK_USAGE])
-    second_readings = await client.do_many(NODE, [DISK_USAGE])
+    first_readings = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
+    second_readings = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert DISK_USAGE in first_readings and DISK_USAGE in second_readings
@@ -324,10 +324,10 @@ async def test_a_reused_connection_logs_no_key_or_connect_time(keypair, caplog):
     # Arrange
     client = make_client(keypair, KeptFakeConnection(DISK_USAGE_ANSWER))
     caplog.set_level("INFO", logger="scheduler.liumd_node_command_client")
-    await client.do_many(NODE, [DISK_USAGE])
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Act
-    await client.do_many(NODE, [DISK_USAGE])
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     timing_lines = [record.getMessage() for record in caplog.records if "liumd_commands_timing" in record.getMessage()]
@@ -344,8 +344,8 @@ async def test_a_transport_failure_drops_the_connection_and_the_next_call_reconn
     client = make_client_on(keypair, miner_service)
 
     # Act
-    failed_readings = await client.do_many(NODE, [DISK_USAGE])
-    next_readings = await client.do_many(NODE, [DISK_USAGE])
+    failed_readings = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
+    next_readings = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert failed_readings == {}
@@ -361,11 +361,11 @@ async def test_a_connection_closed_between_calls_is_replaced_by_a_new_one(keypai
     new_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
     miner_service = make_miner_service_opening(closed_connection, new_connection)
     client = make_client_on(keypair, miner_service)
-    await client.do_many(NODE, [DISK_USAGE])
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
     closed_connection.close()
 
     # Act
-    readings_by_command = await client.do_many(NODE, [DISK_USAGE])
+    readings_by_command = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert DISK_USAGE in readings_by_command
@@ -380,8 +380,8 @@ async def test_a_command_the_node_refused_keeps_the_connection(keypair):
     client = make_client_on(keypair, miner_service)
 
     # Act
-    await client.do_many(NODE, [DISK_USAGE])
-    await client.do_many(NODE, [DISK_USAGE])
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert not connection.is_closed_now
@@ -404,7 +404,7 @@ async def test_the_node_is_held_by_the_scheduler_only_while_a_call_runs(keypair)
     connection.create_process = record_lane_and_create_process
 
     # Act
-    await client.do_many(NODE, [DISK_USAGE])
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert lane_during_exec == [SCHEDULER_LANE]
@@ -419,7 +419,7 @@ async def test_two_calls_for_one_node_open_one_connection(keypair):
     client = make_client_on(keypair, miner_service)
 
     # Act
-    readings = await asyncio.gather(client.do_many(NODE, [DISK_USAGE]), client.do_many(NODE, [DISK_USAGE]))
+    readings = await asyncio.gather(client.do_many(NODE, [DISK_USAGE], one_at_a_time=False), client.do_many(NODE, [DISK_USAGE], one_at_a_time=False))
 
     # Assert
     miner_service.open_node_ssh_connection_with_key_removed.assert_awaited_once()
@@ -445,7 +445,7 @@ async def test_the_request_is_built_only_after_the_connection_is_open(keypair, m
     client = make_client_on(keypair, miner_service)
 
     # Act
-    await client.do_many(NODE, [DISK_USAGE])
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert events == ["connection open", "request built"]
@@ -552,7 +552,7 @@ async def test_a_call_whose_connect_fails_releases_the_node(keypair):
 
     # Act
     with pytest.raises(RuntimeError):
-        await client.do_many(NODE, [DISK_USAGE])
+        await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert miner_service.in_flight == {}
@@ -639,10 +639,10 @@ async def test_a_call_whose_key_removal_was_not_confirmed_keeps_no_connection(ke
     ]
     client = make_client_on(keypair, miner_service)
     with pytest.raises(NodeSshKeyNotRemoved):
-        await client.do_many(NODE, [DISK_USAGE])
+        await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Act
-    readings_by_command = await client.do_many(NODE, [DISK_USAGE])
+    readings_by_command = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert DISK_USAGE in readings_by_command
@@ -662,7 +662,7 @@ async def test_a_reading_whose_parser_raises_loses_only_its_own_command(keypair)
     client = make_client(keypair, KeptFakeConnection(answer, 0))
 
     # Act
-    readings_by_command = await client.do_many(NODE, [broken_command, DISK_USAGE])
+    readings_by_command = await client.do_many(NODE, [broken_command, DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert readings_by_command == {DISK_USAGE: DiskUsageReading(**DISK_USAGE_READING)}
@@ -675,11 +675,11 @@ async def test_a_call_under_another_miner_hotkey_closes_the_kept_connection_and_
     second_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
     miner_service = make_miner_service_opening(first_connection, second_connection)
     client = make_client_on(keypair, miner_service)
-    await client.do_many(NODE, [DISK_USAGE])
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
     node_under_another_miner = Node(executor_id="exec-1", miner_hotkey="5OtherMiner", is_rented=False, rented_pods=())
 
     # Act
-    readings_by_command = await client.do_many(node_under_another_miner, [DISK_USAGE])
+    readings_by_command = await client.do_many(node_under_another_miner, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert DISK_USAGE in readings_by_command
@@ -695,11 +695,11 @@ async def test_a_kept_connection_older_than_the_max_age_is_replaced_by_a_new_one
     new_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
     miner_service = make_miner_service_opening(old_connection, new_connection)
     client = make_client_on(keypair, miner_service)
-    await client.do_many(NODE, [DISK_USAGE])
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
     client.kept_connection_by_executor_id["exec-1"].opened_at -= KEPT_CONNECTION_MAX_AGE_SECONDS + 1
 
     # Act
-    readings_by_command = await client.do_many(NODE, [DISK_USAGE])
+    readings_by_command = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert DISK_USAGE in readings_by_command
@@ -713,12 +713,12 @@ async def test_a_connection_idle_for_too_long_is_closed_by_the_next_call_of_any_
     idle_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
     other_node_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
     client = make_client_on(keypair, make_miner_service_opening(idle_connection, other_node_connection))
-    await client.do_many(NODE, [DISK_USAGE])
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
     client.kept_connection_by_executor_id["exec-1"].last_used_at -= KEPT_CONNECTION_MAX_IDLE_SECONDS + 1
     other_node = Node(executor_id="exec-2", miner_hotkey="5Miner", is_rented=False, rented_pods=())
 
     # Act
-    await client.do_many(other_node, [DISK_USAGE])
+    await client.do_many(other_node, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert idle_connection.is_closed_now
@@ -731,13 +731,13 @@ async def test_an_idle_connection_whose_node_lock_is_held_is_not_closed(keypair)
     held_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
     other_node_connection = KeptFakeConnection(DISK_USAGE_ANSWER)
     client = make_client_on(keypair, make_miner_service_opening(held_connection, other_node_connection))
-    await client.do_many(NODE, [DISK_USAGE])
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
     client.kept_connection_by_executor_id["exec-1"].last_used_at -= KEPT_CONNECTION_MAX_IDLE_SECONDS + 1
     other_node = Node(executor_id="exec-2", miner_hotkey="5Miner", is_rented=False, rented_pods=())
 
     # Act
     async with client.lock_by_executor_id["exec-1"]:
-        await client.do_many(other_node, [DISK_USAGE])
+        await client.do_many(other_node, [DISK_USAGE], one_at_a_time=False)
 
     # Assert
     assert not held_connection.is_closed_now

@@ -41,8 +41,12 @@ class FakeNodeCommandClient:
         self.events = events
         self.raises = raises
         self.asked_commands: list[list[NodeCommand]] = []
+        self.one_at_a_time_flags: list[bool] = []
 
-    async def do_many(self, node: Node, commands: list[NodeCommand]) -> dict[NodeCommand, Any]:
+    async def do_many(
+        self, node: Node, commands: list[NodeCommand], *, one_at_a_time: bool
+    ) -> dict[NodeCommand, Any]:
+        self.one_at_a_time_flags.append(one_at_a_time)
         self.events.append("+".join(command.name for command in commands))
         self.asked_commands.append(commands)
         if self.raises:
@@ -51,17 +55,18 @@ class FakeNodeCommandClient:
 
 
 @pytest.mark.asyncio
-async def test_one_at_a_time_runs_each_command_alone_in_the_given_order():
-    events: list[str] = []
-    node_command_client = FakeNodeCommandClient(events)
+async def test_one_at_a_time_sends_every_node_command_in_one_request_that_the_node_runs_in_order():
+    # Arrange
+    node_command_client = FakeNodeCommandClient([])
     runner = CommandRunner(node_command_client=node_command_client)
-    commands = [ReadOnNodeAlpha(), RecordedValidatorCommand("validator", events), ReadOnNodeBeta()]
 
-    readings_by_command = await runner.do_many(NODE, commands, one_at_a_time=True)
+    # Act
+    readings_by_command = await runner.do_many(NODE, [ReadOnNodeAlpha(), ReadOnNodeBeta()], one_at_a_time=True)
 
-    assert events == ["read_alpha/1", "validator", "read_beta/1"]
-    assert node_command_client.asked_commands == [[ReadOnNodeAlpha()], [ReadOnNodeBeta()]]
-    assert list(readings_by_command.values()) == ["read_alpha/1 reading", "validator reading", "read_beta/1 reading"]
+    # Assert
+    assert node_command_client.asked_commands == [[ReadOnNodeAlpha(), ReadOnNodeBeta()]]
+    assert node_command_client.one_at_a_time_flags == [True]
+    assert list(readings_by_command.values()) == ["read_alpha/1 reading", "read_beta/1 reading"]
 
 
 @pytest.mark.asyncio

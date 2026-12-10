@@ -32,7 +32,7 @@ GPU_WIRE_WITHOUT_FIGURES = {
 async def read_telemetry_through_liumd(keypair, telemetry_wire: dict) -> dict:
     answer = make_answer([{"name": ReadNodeTelemetry.name, "reading": telemetry_wire, "error": None}])
     client = make_client(keypair, FakeConnection(FakeProcess(answer, 0)))
-    return await client.do_many(NODE, [ReadNodeTelemetry()])
+    return await client.do_many(NODE, [ReadNodeTelemetry()], one_at_a_time=False)
 
 
 @pytest.fixture
