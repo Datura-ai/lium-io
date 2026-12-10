@@ -153,8 +153,10 @@ def get_decision(
         return None
 
 
-def should_publish_decision(due_check: DueCheck, decision: Decision) -> bool:
+def should_publish_decision(due_check: DueCheck, decision: Decision | None) -> bool:
     # only a changed verdict is news, unless the check publishes every decision
+    if decision is None:
+        return False
     if due_check.check.is_every_decision_published:
         return True
     return decision.verdict not in (Verdict.UNKNOWN, due_check.previous_verdict)
@@ -259,7 +261,13 @@ class Scheduler:
         finished_at = time.time()
         for due_check in due_family.due_checks:
             try:
-                await self.decide_and_save(due_check, readings_by_command, backend_data, finished_at)
+                decision = get_decision(due_check, readings_by_command, backend_data, finished_at)
+                next_due_at = finished_at + self.get_seconds_until_next_run(due_check, decision)
+                is_recorded = True
+                if should_publish_decision(due_check, decision):
+                    is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)
+                # not recorded is saved as no decision: the row keeps the previous verdict, the next run publishes again
+                await self.check_table.save_finished(due_check, decision if is_recorded else None, next_due_at)
             except Exception:
                 # one failed save must not leave the family's other checks unsaved
                 logger.exception("save failed: node=%s check=%s", node.executor_id, due_check.check.name)
@@ -274,22 +282,6 @@ class Scheduler:
         except Exception:
             logger.exception("commands failed: node=%s family=%s", node.executor_id, family)
             return {}
-
-    async def decide_and_save(
-        self,
-        due_check: DueCheck,
-        readings_by_command: dict[Command, Any],
-        backend_data: RentedExecutorsResponse,
-        finished_at: float,
-    ) -> None:
-        decision = get_decision(due_check, readings_by_command, backend_data, finished_at)
-        next_due_at = finished_at + self.get_seconds_until_next_run(due_check, decision)
-        if decision is not None and should_publish_decision(due_check, decision):
-            is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)
-            if not is_recorded:
-                # saved as no decision: the row keeps the previous verdict, so the next run publishes the change again
-                decision = None
-        await self.check_table.save_finished(due_check, decision, next_due_at)
 
     def get_seconds_until_next_run(self, due_check: DueCheck, decision: Decision | None) -> float:
         # a decision may ask to come back sooner than the family period
