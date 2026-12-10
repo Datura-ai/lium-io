@@ -27,7 +27,6 @@ from services.redis_service import (
     GPU_ANCHOR_HOLDERS_BUILT_KEY,
     GPU_ANCHOR_KEY,
     GPU_HOLDER_RELEASE_SECONDS,
-    GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS,
     VERIFIED_JOB_COUNT_KEY,
     RedisWrites,
     anchor_holder,
@@ -36,8 +35,7 @@ from services.redis_service import (
     gpu_identity_pass_key,
     gpu_uuid_key,
     holder_executor,
-    holder_hotkey,
-    same_node,
+    holder_still_held,
 )
 
 from ..messages import GpuAttestationIdentityMessages as Msg, render_message
@@ -299,8 +297,11 @@ def cc_vbios_findings(hw_by_uuid: dict[str, dict], rows: list[dict], minimums: d
 # check refuses them, or could not judge them (its record unreadable, or no time left in the cycle)
 FAULT_CARDS_WITHHELD = "cards_withheld"
 FAULT_IDENTITY_UNREAD = "identity_unread"
-# cycle time kept after the judgement, to report the result
-JUDGE_RESERVE_SECONDS = 30
+# cycle time kept after the judgement: the pod move's own kernel GPU read (with its reserve) and the report
+JUDGE_RESERVE_SECONDS = 60
+# a finding only this check's recording run clears (the host's stored UUIDs), never reached on a withheld cycle, so
+# withholding on it alone would hold the cards for the key's whole lifetime; it never refuses an anchor either
+CLEARED_ONLY_BY_RECORDING = {"uuids_changed_same_slots"}
 
 
 async def new_cards_withheld(ctx: Context) -> str | None:
@@ -319,8 +320,16 @@ async def new_cards_withheld(ctx: Context) -> str | None:
             raise TimeoutError
         async with asyncio.timeout(budget):
             judged = await GpuAttestationIdentityCheck(record=False).run(ctx.model_copy(update={"gpu_reanchor": True}))
-        if not (judged.event.what_we_saw or {}).get("identity_unread"):
-            fault = None if judged.passed else FAULT_CARDS_WITHHELD  # any failed verdict, not only a refusal
+        what = judged.event.what_we_saw or {}
+        if not what.get("identity_unread"):
+            # any failed verdict, not only a refusal, except one failed only on a finding a withheld cycle cannot clear
+            failed_on = set(what.get("findings") or []) - CLEARED_ONLY_BY_RECORDING
+            cleared_only = (
+                judged.event.reason_code != Msg.REANCHOR_REFUSED.reason
+                and judged.updates.get("cc_vbios_passed") is not False
+                and not failed_on
+            )
+            fault = None if judged.passed or cleared_only else FAULT_CARDS_WITHHELD
     except Exception:  # noqa: BLE001 — no verdict is no clearance
         logger.warning(
             "identity judgement of the new GPU set failed", exc_info=True, extra={**ctx.default_extra, "budget": budget}
@@ -332,17 +341,6 @@ async def new_cards_withheld(ctx: Context) -> str | None:
 def _claims_cards(ctx: Context) -> bool:
     """This cycle's set is about to become the node's anchor: a re-anchor, or a node with no anchor yet."""
     return ctx.gpu_reanchor or not (ctx.verified or {}).get(GPU_ANCHOR_KEY)
-
-
-def _still_held(holder: str, last_pass: str | None, claimant_hotkey: str, now: float) -> bool:
-    """Whether another node's anchor still holds a card against this claimant: released once the holder has not
-    passed this check for GPU_HOLDER_RELEASE_SECONDS (its pass mark expired), or for an hour when the claimant is
-    under the holder's own hotkey (a provider moving its own cards to another of its nodes)."""
-    if last_pass is None:
-        return False
-    return not (
-        holder_hotkey(holder) == claimant_hotkey and now - float(last_pass) > GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS
-    )
 
 
 def _reanchor_refused(
@@ -496,7 +494,7 @@ class GpuAttestationIdentityCheck:
             holders_seen = {gpu_uuid_key(u): stored[gpu_anchor_holder_key(u)] for u in reported}
             anchored = set(anchor_uuids(ctx.verified))
             anchored_since = float((ctx.verified or {}).get("anchored_at") or 0)
-            foreign = {u: h for u in reported if (h := holders_seen[gpu_uuid_key(u)]) and not same_node(h, own)}
+            foreign = {u: h for u in reported if (h := holders_seen[gpu_uuid_key(u)]) and h != own}
             if foreign:
                 others = sorted(set(foreign.values()))
                 passes = dict(
@@ -513,7 +511,7 @@ class GpuAttestationIdentityCheck:
                         gpu_uuid_key(gpu_uuid) not in anchored
                         or float(records[holder].get("anchored_at") or 0) > anchored_since
                     )
-                    if holds and _still_held(holder, passes[holder], ctx.miner_hotkey, now):
+                    if holds and holder_still_held(holder, passes[holder], ctx.miner_hotkey, now):
                         elsewhere[gpu_uuid] = holder_executor(holder)
             for gpu_uuid in reported:
                 pinned = stored[f"{KEY_UUID}:{gpu_uuid}"]

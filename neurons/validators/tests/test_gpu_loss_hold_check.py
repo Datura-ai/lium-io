@@ -1032,12 +1032,14 @@ async def test_a_node_whose_anchor_another_record_is_indexed_for_still_reports_p
     # the index build gave this node's anchored cards to another record that anchors them too
     redis = FakeRedis()
     redis.store["gpu_anchor:holders_built"] = "1"
-    for gpu_uuid in UUIDS:
-        await redis.set(f"gpu_anchor:holder:{gpu_uuid.lower()}", "other-hotkey:executor-999")
+    for key in {*UUIDS, *(u.lower() for u in UUIDS)}:  # the listed and the lower-case spelling
+        await redis.set(f"gpu_anchor:holder:{key}", "other-hotkey:executor-999")
     await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": ",".join(UUIDS)}))
     await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
+    # the new set keeps one of the node's own anchored cards
+    listed = [*NEW_CARDS[:3], UUIDS[0]]
     result = await GpuLossHoldCheck().run(
-        _swapped(context_factory, redis, NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+        _swapped(context_factory, redis, listed, [f"165000000030{i}" for i in range(4)])
     )
     assert result.event.event == Msg.POD_GPUS_GONE.event and result.event.what_we_saw["faults"] == ["pod_gpus_gone"]
 
@@ -1088,3 +1090,24 @@ async def test_a_set_not_judged_before_the_task_deadline_is_withheld_not_cancell
     # the cycle is about to reach the task's deadline: no time left to judge the new cards
     ctx = ctx.model_copy(update={"deadline_monotonic": time.monotonic() + 5})
     assert _withheld(await GpuLossHoldCheck().run(ctx), "identity_unread")
+
+
+@pytest.mark.asyncio
+async def test_a_judgement_that_would_eat_the_pod_moves_own_kernel_read_reserve_is_withheld(context_factory):
+    import asyncio
+    import time
+
+    ctx = _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    run = ctx.ssh.run
+
+    async def hangs(cmd, timeout=None):
+        if "--gpu-attest--" in cmd:
+            await asyncio.sleep(3600)
+        return await run(cmd, timeout=timeout)
+
+    ctx.ssh.run = hangs
+    # just past the reserve kept for the pod move's own kernel read and the report
+    ctx = ctx.model_copy(update={"deadline_monotonic": time.monotonic() + 61})
+    started = time.monotonic()
+    assert _withheld(await GpuLossHoldCheck().run(ctx), "identity_unread")
+    assert time.monotonic() - started < 5

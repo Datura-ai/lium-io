@@ -221,7 +221,8 @@ async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_fac
     redis = FakeRedis()
     added = ADDED if held_elsewhere else "GPU-11111111-1111-1111-1111-111111111111"
     if held_elsewhere:
-        await redis.set(f"gpu_anchor:holder:{ADDED.lower()}", "other-hotkey:executor-999")
+        for key in {ADDED, ADDED.lower()}:  # the listed and the lower-case spelling
+            await redis.set(f"gpu_anchor:holder:{key}", "other-hotkey:executor-999")
         await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": ADDED}))
         await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
     result = await _partial_swap(context_factory, added, redis)
@@ -241,7 +242,8 @@ async def test_a_partial_swap_names_its_added_cards_while_another_record_is_inde
     # the index build gave the node's kept card to another record that anchors it too: that is no claim
     redis = FakeRedis()
     redis.store["gpu_anchor:holders_built"] = "1"
-    await redis.set(f"gpu_anchor:holder:{KEPT.lower()}", "other-hotkey:executor-999")
+    for key in {KEPT, KEPT.lower()}:  # the listed and the lower-case spelling
+        await redis.set(f"gpu_anchor:holder:{key}", "other-hotkey:executor-999")
     await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": KEPT}))
     await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
     seen = (await _partial_swap(context_factory, ADDED, redis)).event.what_we_saw

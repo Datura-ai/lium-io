@@ -5,6 +5,8 @@ Through the real RedisService methods on a fakeredis server, in the order the Re
 
 import asyncio
 import json
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -20,7 +22,7 @@ from neurons.validators.src.services.task.pipeline_factory import PipelineFactor
 from neurons.validators.src.services.task.result_handler import ResultHandler
 from services.redis_service import VERIFIED_JOB_COUNT_KEY, RedisService
 
-from tests.helpers import build_state
+from tests.helpers import build_state, default_executor
 
 EXECUTOR = "11111111-1111-1111-1111-111111111111"
 
@@ -337,38 +339,69 @@ async def test_an_anchor_names_its_node_for_each_card_and_releases_the_cards_it_
     assert [await _holder(service, u) for u in ("gpu-003", "gpu-004")] == [f"hk:{EXECUTOR}"] * 2
 
 
+async def _reanchor_result(service, context_factory, hotkey, executor_id, uuids, record):
+    """The ResultHandler's result for a cycle whose identity checks cleared a re-anchor onto `uuids`, each seen free."""
+    ctx = context_factory(
+        executor=default_executor().model_copy(update={"uuid": executor_id}),
+        miner_hotkey=hotkey,
+        state=build_state(gpu_uuids=uuids, gpu_model_count=f"A100:{len(uuids.split(','))}"),
+        verified=record,
+        score=5.0,
+        job_score=3.0,
+        gpu_reanchor=True,
+        gpu_reanchor_identity_cleared=True,
+        gpu_reanchor_hardware_cleared=True,
+        gpu_anchor_holders_seen={u: None for u in uuids.split(",")},
+    )
+    return await ResultHandler(redis_service=service, dry_run=False).handle_result(
+        context=ctx,
+        miner_info=SimpleNamespace(miner_hotkey=hotkey, job_batch_id="batch-1"),
+        executor_info=ctx.executor,
+        verified_job_info=record,
+        log_text="x",
+        success=True,
+    )
+
+
 @pytest.mark.asyncio
-async def test_a_card_another_node_took_after_the_identity_check_read_it_keeps_the_old_anchor():
+async def test_the_node_losing_a_card_taken_in_the_same_cycle_keeps_its_old_anchor_and_scores_zero(context_factory):
     """Two nodes taking one fresh card in the same cycle: both checks saw it free; the second write finds another
-    holder and keeps its old anchor (the next cycle's check refuses it)."""
+    holder, keeps its old anchor (the next cycle's check refuses it) and its result scores 0."""
     service = _redis_service()
+    service.publish = AsyncMock()
     await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={"gpu-001": None})
     await service.set_verified_job_info("hk2", OTHER, uuids="gpu-009", holders_seen={"gpu-009": None})
+    first = await service.get_verified_job_info("hk", EXECUTOR)
+    second = await service.get_verified_job_info("hk2", OTHER)
 
-    record = await service.get_verified_job_info("hk", EXECUTOR)
-    await service.set_verified_job_info(
-        "hk", EXECUTOR, prev_info={**record, "uuids": ""}, uuids="gpu-005", holders_seen={"gpu-005": None}
-    )
-    record = await service.get_verified_job_info("hk2", OTHER)
-    await service.set_verified_job_info(
-        "hk2", OTHER, prev_info={**record, "uuids": ""}, uuids="gpu-005", holders_seen={"gpu-005": None}
-    )
+    winning = await _reanchor_result(service, context_factory, "hk", EXECUTOR, "gpu-005", first)
+    losing = await _reanchor_result(service, context_factory, "hk2", OTHER, "gpu-005", second)
+    assert (winning.score, winning.job_score) == (5.0, 3.0)
+    assert losing.score == 0 and losing.job_score == 0 and losing.log_status == "warning"
     assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == "gpu-009"
     assert await _holder(service, "gpu-005") == f"hk:{EXECUTOR}"
     assert await _holder(service, "gpu-009") == f"hk2:{OTHER}"
 
 
 @pytest.mark.asyncio
-async def test_a_released_holder_seen_by_the_identity_check_is_taken_over():
+@pytest.mark.parametrize("holder_passes_again", [False, True])
+async def test_a_released_holder_seen_by_the_identity_check_is_taken_over_unless_it_passed_again_before_the_write(
+    holder_passes_again,
+):
     service = _redis_service()
     await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={})
     await service.set_verified_job_info("hk2", OTHER, uuids="gpu-009", holders_seen={})
     record = await service.get_verified_job_info("hk2", OTHER)
-    await service.set_verified_job_info(
+    # the claimant's identity check read the holder's pass mark as expired; the holder passes before the write
+    if holder_passes_again:
+        await service.redis.set(f"gpu_identity:pass:hk:{EXECUTOR}", str(time.time()))
+    lost = await service.set_verified_job_info(
         "hk2", OTHER, prev_info={**record, "uuids": ""}, uuids="gpu-001", holders_seen={"gpu-001": f"hk:{EXECUTOR}"}
     )
-    assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == "gpu-001"
-    assert await _holder(service, "gpu-001") == f"hk2:{OTHER}"
+    assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if holder_passes_again else f"hk2:{OTHER}")
+    assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == ("gpu-009" if holder_passes_again else "gpu-001")
+    assert (await service.get_verified_job_info("hk", EXECUTOR))["uuids"] == "gpu-001"
+    assert bool(lost) is holder_passes_again  # a lost claim is reported to the result
 
 
 @pytest.mark.asyncio
@@ -493,7 +526,8 @@ async def test_another_index_write_between_watch_and_exec_aborts_and_the_retry_k
         await service.set_verified_job_info(
             "hk", EXECUTOR, prev_info={**record, "uuids": ""}, uuids="gpu-005", holders_seen={"gpu-005": None}
         )
-    assert len(calls) == 2  # EXEC aborted once, then the transaction read again
+    holder_reads = [keys for keys in calls if keys[0].startswith("gpu_anchor:holder:")]
+    assert len(holder_reads) == 2  # EXEC aborted once, then the transaction read again
     assert (await service.get_verified_job_info("hk", EXECUTOR))["uuids"] == "gpu-001"
     assert await _holder(service, "gpu-005") == f"hk2:{OTHER}"
     assert await _holder(service, "gpu-001") == f"hk:{EXECUTOR}"
