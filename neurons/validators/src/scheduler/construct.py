@@ -17,6 +17,8 @@ from scheduler.checks.docker_cpu import DockerCpuCheck
 from scheduler.checks.executor_image import ExecutorImageCheck
 from scheduler.checks.gpu_count import GpuCountCheck
 from scheduler.checks.gpu_kernel_count import GpuKernelCountCheck
+from scheduler.checks.gpu_memory_health import GpuMemoryHealthCheck
+from scheduler.checks.gpu_model_measured import GpuModelMeasuredCheck
 from scheduler.checks.gpu_model_valid import GpuModelValidCheck
 from scheduler.checks.gpu_thermal_throttle import GpuThermalThrottleCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
@@ -98,10 +100,13 @@ def construct_scheduler(
         BannedGpuCheck(),
         BannedProviderCheck(),
         HardwareIdentityCheck(),
+        GpuMemoryHealthCheck(),
     ]
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:
         # the services load the validator's native libraries, so they are built only when the checks run
-        checks.append(GpuWorkProofCheck(validation_service=ValidationService()))
+        validation_service = ValidationService()
+        checks.append(GpuWorkProofCheck(validation_service=validation_service))
+        checks.append(GpuModelMeasuredCheck(validation_service=validation_service))
         checks.append(VerifyXCheck(verifyx_validation_service=VerifyXValidationService()))
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS

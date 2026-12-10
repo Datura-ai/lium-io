@@ -1,0 +1,182 @@
+{
+  "nvml": {
+    "available": true,
+    "version": "12.4.550.90.07",
+    "driver": "550.90.07",
+    "error": null
+  },
+  "gpus": [
+    {
+      "index": 0,
+      "uuid": "GPU-11111111-1111-1111-1111-111111111111",
+      "model": "NVIDIA H100 80GB HBM3",
+      "pci_bus": "0000:18:00.0",
+      "ecc": {
+        "mode_current": "enabled",
+        "mode_pending": "enabled",
+        "corrected_volatile": 0,
+        "corrected_aggregate": 12,
+        "uncorrected_volatile": 0,
+        "uncorrected_aggregate": 0
+      },
+      "remapped_rows": {
+        "corrected": 0,
+        "uncorrected": 0,
+        "pending": false,
+        "failure": false
+      },
+      "recovery_action": 0,
+      "temperature_c": 41,
+      "clocks_event_reasons": 0,
+      "power_draw_w": 70.5,
+      "power_limit_w": 700.0,
+      "utilization": {
+        "gpu_percent": 0,
+        "memory_percent": 0
+      },
+      "pcie": {
+        "link_width": 16,
+        "link_speed": 26250
+      },
+      "nvlink_active_links": 18
+    },
+    {
+      "index": 1,
+      "uuid": "GPU-22222222-2222-2222-2222-222222222222",
+      "model": "NVIDIA A10",
+      "pci_bus": "0000:3B:00.0",
+      "ecc": {
+        "mode_current": "disabled",
+        "mode_pending": "disabled",
+        "corrected_volatile": 3,
+        "corrected_aggregate": 3,
+        "uncorrected_volatile": 0,
+        "uncorrected_aggregate": 0
+      },
+      "remapped_rows": null,
+      "recovery_action": null,
+      "temperature_c": 55,
+      "clocks_event_reasons": 16,
+      "power_draw_w": null,
+      "power_limit_w": null,
+      "utilization": {
+        "gpu_percent": 12,
+        "memory_percent": 3
+      },
+      "pcie": {
+        "link_width": 8,
+        "link_speed": 16000
+      },
+      "nvlink_active_links": null
+    }
+  ],
+  "kernel": {
+    "boot_id": "11111111-2222-3333-4444-555555555555",
+    "xid_lines": [
+      {
+        "timestamp_s": 123.456789,
+        "code": 79,
+        "pci_bus": "0000:18:00",
+        "text": "NVRM: Xid (PCI:0000:18:00): 79, pid=4242, name=python3"
+      },
+      {
+        "timestamp_s": 900.5,
+        "code": 48,
+        "pci_bus": "0000:3B:00",
+        "text": "NVRM: Xid (PCI:0000:3B:00): 48, pid=4243, name=python3"
+      }
+    ],
+    "error": null
+  },
+  "raw": {
+    "gpus": [
+      {
+        "clocks_event_reasons": 0,
+        "ecc": {
+          "corrected_aggregate": 12,
+          "corrected_volatile": 0,
+          "mode_current": "enabled",
+          "mode_pending": "enabled",
+          "uncorrected_aggregate": 0,
+          "uncorrected_volatile": 0
+        },
+        "index": 0,
+        "model": "NVIDIA H100 80GB HBM3",
+        "nvlink_active_links": 18,
+        "pci_bus": "0000:18:00.0",
+        "pcie": {
+          "link_speed": 26250,
+          "link_width": 16
+        },
+        "power_draw_w": 70.5,
+        "power_limit_w": 700.0,
+        "recovery_action": 0,
+        "remapped_rows": {
+          "corrected": 0,
+          "failure": false,
+          "pending": false,
+          "uncorrected": 0
+        },
+        "temperature_c": 41,
+        "utilization": {
+          "gpu_percent": 0,
+          "memory_percent": 0
+        },
+        "uuid": "GPU-11111111-1111-1111-1111-111111111111"
+      },
+      {
+        "clocks_event_reasons": 16,
+        "ecc": {
+          "corrected_aggregate": 3,
+          "corrected_volatile": 3,
+          "mode_current": "disabled",
+          "mode_pending": "disabled",
+          "uncorrected_aggregate": 0,
+          "uncorrected_volatile": 0
+        },
+        "index": 1,
+        "model": "NVIDIA A10",
+        "nvlink_active_links": null,
+        "pci_bus": "0000:3B:00.0",
+        "pcie": {
+          "link_speed": 16000,
+          "link_width": 8
+        },
+        "power_draw_w": null,
+        "power_limit_w": null,
+        "recovery_action": null,
+        "remapped_rows": null,
+        "temperature_c": 55,
+        "utilization": {
+          "gpu_percent": 12,
+          "memory_percent": 3
+        },
+        "uuid": "GPU-22222222-2222-2222-2222-222222222222"
+      }
+    ],
+    "kernel": {
+      "boot_id": "11111111-2222-3333-4444-555555555555",
+      "error": null,
+      "xid_lines": [
+        {
+          "code": 79,
+          "pci_bus": "0000:18:00",
+          "text": "NVRM: Xid (PCI:0000:18:00): 79, pid=4242, name=python3",
+          "timestamp_s": 123.456789
+        },
+        {
+          "code": 48,
+          "pci_bus": "0000:3B:00",
+          "text": "NVRM: Xid (PCI:0000:3B:00): 48, pid=4243, name=python3",
+          "timestamp_s": 900.5
+        }
+      ]
+    },
+    "nvml": {
+      "available": true,
+      "driver": "550.90.07",
+      "error": null,
+      "version": "12.4.550.90.07"
+    }
+  }
+}
