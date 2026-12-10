@@ -17,6 +17,7 @@ from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.checks.duplicate_executor import DuplicateExecutorCheck
 from scheduler.checks.docker_cpu import DockerCpuCheck
 from scheduler.checks.executor_image import ExecutorImageCheck
+from scheduler.checks.gpu_attestation_identity import GpuAttestationIdentityCheck
 from scheduler.checks.gpu_clock_lock import GpuClockLockCheck
 from scheduler.checks.gpu_count import GpuCountCheck
 from scheduler.checks.gpu_fingerprint import GpuFingerprintCheck
@@ -147,7 +148,7 @@ def construct_scheduler(
                        HalfStartedStopRetryCheck(miner_service.redis_service), SshdAuthLogCheck(), TenantEnforcementCheck(), StaleContainerCleanupCheck(),
                        CustomBuildOrphanSweepCheck(miner_service.redis_service), SshdBootstrapCheck(miner_service.redis_service)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
-            checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
+            checks.extend((GpuAttestationIdentityCheck(), IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
             if settings.IDLE_DISK_WRITE_CHECK_ENABLED:
                 checks.append(IdleDiskWriteCheck())
             if settings.NO_OUTBOUND_INTERNET_CHECK_ENABLED:
