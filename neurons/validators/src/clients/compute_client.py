@@ -335,10 +335,11 @@ class ComputeClient:
         self.subtensor_client = await SubtensorClient.initialize(chain_reads_in_thread=True)
         await self.take_connector_lead()
 
-        try:
-            await self.miner_service.redis_service.clear_running_backend_commands()
-        except Exception:
-            logger.exception("Failed to clear running backend commands on connector start")
+        # before any command is accepted: a running claim no sweep handled would hold its command for good
+        await self._until_stored(
+            "clear running backend commands on connector start",
+            self.miner_service.redis_service.clear_running_backend_commands,
+        )
         await self.fail_creates_cut_off_by_restart_until_done()
         asyncio.create_task(self.handle_send_messages())
         asyncio.create_task(self.subscribe_mesages_from_redis())
@@ -1168,8 +1169,10 @@ class ComputeClient:
             try:
                 await redis_service.index_kept_reset_answer(job_request.pod_id, command_id)
             except Exception as exc:
-                with suppress(Exception):  # unreleased, the next connector start clears the claim
-                    await redis_service.update_backend_command(command_id, claim, "", 0)
+                await self._until_stored(
+                    f"release backend command {command_id}",
+                    lambda: redis_service.update_backend_command(command_id, claim, "", 0),
+                )
                 return await self._reply_reset_not_kept(job_request, exc)
 
         responses: list[str] = []
@@ -1191,16 +1194,27 @@ class ComputeClient:
                 if succeeded or responses
                 else ""
             )
-            try:
-                await redis_service.update_backend_command(
+            # a claim left running holds its command for good, so the end is stored before the command counts as done
+            await self._until_stored(
+                f"finish backend command {command_id}",
+                lambda: redis_service.update_backend_command(
                     command_id, claim, value, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
-                )
-            except Exception:
-                logger.exception("Failed to finish backend command: %s", command_id)
+                ),
+            )
             if held:
                 async with self.lock:
                     for message in held:
                         self.message_queue.append(message)
+
+    async def _until_stored(self, what: str, store: Callable[[], Awaitable[None]]) -> None:
+        """Retries an owner-checked Redis write until it lands; a repeat after a lost reply changes nothing."""
+        while True:
+            try:
+                await store()
+                return
+            except Exception:
+                logger.exception("Failed to %s; retrying", what)
+                await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
 
     async def _reply_reset_not_kept(self, job_request: ResetPodGpuRequest, exc: Exception) -> None:
         """A reset whose answer cannot be kept until the receipt is never run: a resend after a lost answer would

@@ -190,9 +190,46 @@ async def test_restart_clears_only_running_claims_and_retry_answers(client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "operation", ["claim_backend_command", "update_backend_command", "invalid_reply", "retried_set"]
-)
+async def test_a_failed_write_ending_a_command_is_retried_so_its_resend_replays_and_never_hangs(client, monkeypatch):
+    service = client.miner_service.redis_service
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    original = service.update_backend_command
+    failures = [ConnectionError("redis down")] * 2
+
+    async def update(*args):
+        if failures:
+            raise failures.pop()
+        await original(*args)
+
+    monkeypatch.setattr(service, "update_backend_command", update)
+    await client.miner_driver(request())
+    assert json.loads(await service.redis.get(BACKEND_COMMAND_PREFIX + "command"))["state"] == "finished"
+    await client.miner_driver(request())
+    assert client.miner_service.handle_container.await_count == 1
+    assert len(client.message_queue) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_sweep_is_retried_before_any_command_is_taken(client, monkeypatch):
+    service = client.miner_service.redis_service
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    await service.claim_backend_command("interrupted", json.dumps({"state": "running"}))
+    original = service.clear_running_backend_commands
+    failures = [ConnectionError("redis down")]
+
+    async def clear():
+        if failures:
+            raise failures.pop()
+        await original()
+
+    monkeypatch.setattr(service, "clear_running_backend_commands", clear)
+    await client._until_stored("clear", service.clear_running_backend_commands)
+    await client.miner_driver(request("interrupted"))
+    assert client.miner_service.handle_container.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["claim_backend_command", "invalid_reply", "retried_set"])
 async def test_redis_failure_fails_open(client, monkeypatch, operation):
     service = client.miner_service.redis_service
     if operation == "invalid_reply":
