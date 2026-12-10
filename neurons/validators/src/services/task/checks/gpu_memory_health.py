@@ -4,19 +4,29 @@ import json
 import logging
 import re
 import shlex
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any
 
 import redis.exceptions
+from miner_jobs.gpu_fault_probe import card_xid_faults, nvml_health, xid_after_for_this_boot
+from services.executor_api_client import (
+    COLLECT_DOMAIN_GPU_HEALTH,
+    LiumdUnavailable,
+    build_collect_intent,
+    executor_deadline_s,
+)
+from services.liumd_exec_client import LiumdCollectClient, LiumdGpuHealthSnapshot
 
-from services import executor_payload
 from core.config import settings
 from core.utils import _m, get_extra_info
+from services import executor_payload
 
 from ..availability import ReachSource, ReachTarget
 from ..messages import GpuMemoryHealthMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context, MemoryHealthRead
+from ..runner import SSHCommandResult
 from .banned_provider import has_live_rental
 from .gpu_fault_probe import OUTPUT_TAIL_CHARS, _cap, _parse_report, probe_source
 from .post_rental_gpu_recheck import RecheckMarker, record_marker
@@ -50,7 +60,7 @@ CARD_HEALTH_TTL_SECONDS = 86400
 _REDIS_ERRORS: tuple[type[BaseException], ...] = (redis.exceptions.RedisError, OSError)
 # a state Redis failed to store: the next read judges against it, so a confirmed fault is not lost
 # shortcut: kept in this process only, so a validator restart during a Redis outage drops it; persist if it bites
-_unsaved_card_health: dict[str, "CardHealthState"] = {}
+_unsaved_card_health: dict[str, CardHealthState] = {}
 
 
 @dataclass
@@ -104,9 +114,14 @@ async def _save_reset_runs(ctx: Context) -> None:
     if settings.DRY_RUN:
         return
     key = (ctx.miner_hotkey, ctx.executor.uuid)
-    state = {"streak": _reset_required_streak.get(key, {}), "runs": _card_recovery_runs.get(key, {})}
+    state = {
+        "streak": _reset_required_streak.get(key, {}),
+        "runs": _card_recovery_runs.get(key, {}),
+    }
     try:
-        await ctx.services.redis.set(_reset_runs_key(ctx), json.dumps(state), ex=CARD_HEALTH_TTL_SECONDS)
+        await ctx.services.redis.set(
+            _reset_runs_key(ctx), json.dumps(state), ex=CARD_HEALTH_TTL_SECONDS
+        )
     except _REDIS_ERRORS:
         # shortcut: a run Redis did not store is lost only if the validator also restarts before the next write
         pass
@@ -156,7 +171,8 @@ def _reset_marks(gpu: dict[str, Any], kept: list[str], conclusive: bool) -> list
     return [
         c
         for c in RESET_CLEARED_COUNTERS
-        if (type(gpu.get(c)) is int and gpu[c] != 0) or ((gpu.get(c) is None or not conclusive) and c in kept)
+        if (type(gpu.get(c)) is int and gpu[c] != 0)
+        or ((gpu.get(c) is None or not conclusive) and c in kept)
     ]
 
 
@@ -167,7 +183,11 @@ _HELD_XID = re.compile(r"Xid \([^)]*\): (\d+)")
 
 
 def _card_was_reset(
-    fault: str, uuid: str, gpus: dict[str, dict[str, Any]], every_card_named: bool, before: CardHealthState
+    fault: str,
+    uuid: str,
+    gpus: dict[str, dict[str, Any]],
+    every_card_named: bool,
+    before: CardHealthState,
 ) -> bool:
     """Every reset-only counter the last read saw set on the card now reads 0: the card was reset since. A held card
     with no marks (a hold stored before the marks existed, or an Xid logged after the last read whose counters the
@@ -182,7 +202,9 @@ def _card_was_reset(
         every_card_named
         and xid is not None
         and int(xid.group(1)) in RESET_PROVEN_XIDS
-        and all(type(gpus[uuid].get(c)) is int and gpus[uuid][c] == 0 for c in RESET_CLEARED_COUNTERS)
+        and all(
+            type(gpus[uuid].get(c)) is int and gpus[uuid][c] == 0 for c in RESET_CLEARED_COUNTERS
+        )
     )
 
 
@@ -236,7 +258,9 @@ async def _judge_card_faults(ctx: Context, report: dict[str, Any], before: CardH
     every_card_named = bool(listed) and len(gpus) == len(listed)
     # a card read without its UUID or bus id had its new Xid lines skipped: keep them for the next read;
     # with no baseline yet no line was judged, so the last line's time is the baseline
-    every_card_tied = every_card_named and all(isinstance(gpu.get("pci_bus_id"), str) for gpu in listed)
+    every_card_tied = every_card_named and all(
+        isinstance(gpu.get("pci_bus_id"), str) for gpu in listed
+    )
     # after a reboot the kernel clock starts over, so the old baseline no longer orders the lines
     last_ts = xid.get("last_ts") if type(xid.get("last_ts")) in (int, float) else None
     uses_this_read_as_xid_baseline = xid.get("available") and (
@@ -248,7 +272,10 @@ async def _judge_card_faults(ctx: Context, report: dict[str, Any], before: CardH
         # an old boot's time would skip this boot's early lines: start the new boot from its first line
         xid_after = 0.0 if rebooted else before.xid_after
     log_seen = bool(xid.get("available"))
-    proofs = {f: _held_fault_proof(f, gpus, every_card_named, rebooted, before, log_seen) for f in before.held}
+    proofs = {
+        f: _held_fault_proof(f, gpus, every_card_named, rebooted, before, log_seen)
+        for f in before.held
+    }
     held = [f for f, proof in proofs.items() if proof is None]
     # one fault per card, this read's first: a card repeating an Xid must not grow the stored state
     fault_by_card: dict[str, str] = {}
@@ -278,11 +305,18 @@ async def _judge_card_faults(ctx: Context, report: dict[str, Any], before: CardH
         return
     key = _card_health_key(ctx)
     # a card this read did not name keeps its marks: its next read still proves a reset
-    reset_marks = {u: m for u, m in (before.reset_marks or {}).items() if u not in gpus and not rebooted}
+    reset_marks = {
+        u: m for u, m in (before.reset_marks or {}).items() if u not in gpus and not rebooted
+    }
     kept = {} if rebooted else before.reset_marks or {}
-    reset_marks.update({u: m for u, gpu in gpus.items() if (m := _reset_marks(gpu, kept.get(u, []), log_seen))})
+    reset_marks.update(
+        {u: m for u, gpu in gpus.items() if (m := _reset_marks(gpu, kept.get(u, []), log_seen))}
+    )
     state = CardHealthState(
-        xid_after=xid_after, boot_id=boot_id or before.boot_id, held=report["card_faults"], reset_marks=reset_marks
+        xid_after=xid_after,
+        boot_id=boot_id or before.boot_id,
+        held=report["card_faults"],
+        reset_marks=reset_marks,
     )
     try:
         await ctx.services.redis.set(key, json.dumps(asdict(state)), ex=CARD_HEALTH_TTL_SECONDS)
@@ -313,6 +347,131 @@ async def read_memory_health(ctx: Context) -> MemoryHealthRead:
     return MemoryHealthRead(run=run, report=report)
 
 
+async def collect_gpu_health(ctx: Context) -> dict[str, Any] | None:
+    """One typed GPU health collection, or None when the flag is off, the host has no key, or it failed."""
+    if not settings.VALIDATOR_LIUMD_GPU_HEALTH:
+        return None
+    if ctx.config.validator_keypair is None:
+        return None
+    timeout_s = float(settings.LIUMD_GPU_HEALTH_TIMEOUT_SECONDS)
+    intent = build_collect_intent(
+        executor_uuid=ctx.executor.uuid,
+        miner_hotkey=ctx.miner_hotkey,
+        domain=COLLECT_DOMAIN_GPU_HEALTH,
+        deadline_s=executor_deadline_s(int(timeout_s)),
+    )
+    try:
+        answer = await LiumdCollectClient(
+            ctx.config.validator_keypair, timeout_s=timeout_s
+        ).collect_gpu_health(ctx.ssh, intent)
+    except LiumdUnavailable:
+        return None
+    except Exception:  # noqa: BLE001 — the caller falls back to the SSH probe
+        return None
+    if not isinstance(answer, LiumdGpuHealthSnapshot):
+        return None
+    return {
+        "snapshot": answer.snapshot,
+        "nonce": answer.nonce,
+        "executor_uuid": answer.executor_uuid,
+        "collected_at": answer.collected_at,
+        "elapsed_ms": answer.elapsed_ms,
+        "build_sha": answer.build_sha,
+        "round_trip_ms": answer.round_trip_ms,
+    }
+
+
+def _snapshot_nvml(snapshot: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The typed GPU health snapshot in the NVML-only report's shape, for the existing judges."""
+    nvml = snapshot.get("nvml") if isinstance(snapshot.get("nvml"), dict) else {}
+    gpus: list[dict[str, Any]] = []
+    for gpu in snapshot.get("gpus") or []:
+        if not isinstance(gpu, dict):
+            continue
+        ecc = gpu.get("ecc") if isinstance(gpu.get("ecc"), dict) else {}
+        rows = gpu.get("remapped_rows") if isinstance(gpu.get("remapped_rows"), dict) else {}
+        gpus.append(
+            {
+                "index": gpu.get("index"),
+                "uuid": gpu.get("uuid"),
+                "pci_bus_id": gpu.get("pci_bus"),
+                "ecc_uncorrected": ecc.get("uncorrected_volatile"),
+                "remapped_rows": [
+                    rows.get("corrected") or 0,
+                    rows.get("uncorrected") or 0,
+                    int(bool(rows.get("pending"))),
+                    int(bool(rows.get("failure"))),
+                ],
+                "recovery_action": gpu.get("recovery_action"),
+            }
+        )
+    nvml_doc: dict[str, Any] = {"available": bool(nvml.get("available")), "gpus": gpus}
+    if not nvml_doc["available"] and nvml.get("error"):
+        nvml_doc["error"] = nvml["error"]
+    kernel = snapshot.get("kernel") if isinstance(snapshot.get("kernel"), dict) else {}
+    lines: list[str] = []
+    last_ts = 0.0
+    for line in kernel.get("xid_lines") or []:
+        if not isinstance(line, dict):
+            continue
+        ts, text = line.get("timestamp_s"), line.get("text") or ""
+        if isinstance(ts, (int, float)):
+            lines.append(f"[{float(ts):.6f}] {text}")
+            last_ts = max(last_ts, float(ts))
+        else:
+            lines.append(text)
+    xid: dict[str, Any] = {
+        "available": kernel.get("error") is None,
+        "lines": lines,
+        "count": len(lines),
+        "last_ts": last_ts,
+    }
+    if kernel.get("error"):
+        xid["error"] = kernel["error"]
+    return nvml_doc, xid
+
+
+async def read_memory_health_from_snapshot(
+    ctx: Context, collected: dict[str, Any]
+) -> MemoryHealthRead:
+    """The NVML-only read rebuilt from the typed snapshot, judged by the probe's own functions."""
+    snapshot = collected.get("snapshot") if isinstance(collected.get("snapshot"), dict) else {}
+    nvml, xid = _snapshot_nvml(snapshot)
+    before = await _load_card_health(ctx)
+    boot_id = (snapshot.get("kernel") or {}).get("boot_id")
+    xid_after = xid_after_for_this_boot(
+        before.xid_after if before is not None else None,
+        before.boot_id if before is not None else None,
+        boot_id,
+    )
+    flags, warnings = nvml_health(nvml)
+    faults = card_xid_faults(nvml, xid, xid_after) if nvml["available"] else []
+    report: dict[str, Any] = {
+        "status": "error" if not nvml["available"] else "flagged" if flags else "ok",
+        "flags": flags,
+        "warnings": warnings,
+        "nvml": nvml,
+        "xid": {k: v for k, v in xid.items() if k in ("available", "count", "last_ts", "error")},
+        "xid_faults": faults,
+        "boot_id": boot_id,
+    }
+    if before is not None:
+        await _judge_card_faults(ctx, report, before)
+    now = datetime.now(UTC)
+    run = SSHCommandResult(
+        command="collect gpu-health",
+        command_id="",
+        exit_code=0,
+        stdout="",
+        stderr="",
+        duration_ms=int(collected.get("elapsed_ms") or 0),
+        started_at=now,
+        finished_at=now,
+        success=True,
+    )
+    return MemoryHealthRead(run=run, report=report)
+
+
 def flagged_uuids(report: dict[str, Any]) -> list[str]:
     """The UUIDs of the cards a flagged report names broken."""
     if report.get("status") != "flagged" or not isinstance(report.get("flags"), list):
@@ -332,17 +491,28 @@ def card_fault_uuids(report: dict[str, Any]) -> list[str] | None:
 def reset_required_warnings(report: dict[str, Any]) -> list[Any]:
     # a flagged read still carries the other cards' warnings: a reset-required card keeps its run beside a flagged one
     warnings = _cap(report.get("warnings")) if report.get("status") in ("ok", "flagged") else None
-    return [w for w in warnings if " NVML recovery action " in str(w)] if isinstance(warnings, list) else []
+    return (
+        [w for w in warnings if " NVML recovery action " in str(w)]
+        if isinstance(warnings, list)
+        else []
+    )
 
 
 def asks_card_recovery(warning: Any) -> bool:
     """A warning naming one of CARD_RECOVERY_ACTIONS: the only recovery actions reported on a rented card."""
-    return any(f" NVML recovery action {action} required" in str(warning) for action in CARD_RECOVERY_ACTIONS)
+    return any(
+        f" NVML recovery action {action} required" in str(warning)
+        for action in CARD_RECOVERY_ACTIONS
+    )
 
 
 def card_recovery_asking_uuids(report: dict[str, Any]) -> set[str]:
     """The cards this read names asking card recovery ("None" for a warning that names no card)."""
-    return {card for card, warnings in _reset_required_by_card(report).items() if any(map(asks_card_recovery, warnings))}
+    return {
+        card
+        for card, warnings in _reset_required_by_card(report).items()
+        if any(map(asks_card_recovery, warnings))
+    }
 
 
 def reset_required_uuids(ctx: Context, report: dict[str, Any]) -> list[str]:
@@ -350,7 +520,9 @@ def reset_required_uuids(ctx: Context, report: dict[str, Any]) -> list[str]:
     NVML has asked for their reset RESET_REQUIRED_STREAK_LIMIT reads in a row. For RentedGpuDropCheck, which reads
     the cycle's report before GpuMemoryHealthCheck counts it."""
     runs = _counted_recovery_runs(ctx, _reset_required_by_card(report))
-    return sorted(card for card, n in runs.items() if n >= RESET_REQUIRED_STREAK_LIMIT and card != "None")
+    return sorted(
+        card for card, n in runs.items() if n >= RESET_REQUIRED_STREAK_LIMIT and card != "None"
+    )
 
 
 def reset_cleared_uuids(report: dict[str, Any]) -> set[str]:
@@ -363,7 +535,10 @@ def reset_cleared_uuids(report: dict[str, Any]) -> set[str]:
     return {
         g["uuid"]
         for g in gpus
-        if isinstance(g, dict) and isinstance(g.get("uuid"), str) and g.get("recovery_action") == 0 and g["uuid"] not in named
+        if isinstance(g, dict)
+        and isinstance(g.get("uuid"), str)
+        and g.get("recovery_action") == 0
+        and g["uuid"] not in named
     }
 
 
@@ -384,20 +559,32 @@ def _counted_streaks(ctx: Context, cards: dict[str, list[Any]]) -> dict[str, int
 def _counted_recovery_runs(ctx: Context, cards: dict[str, list[Any]]) -> dict[str, int]:
     """Each card's card-recovery run once this read is counted: only a read asking card recovery counts."""
     before = _card_recovery_runs.get((ctx.miner_hotkey, ctx.executor.uuid), {})
-    return {card: before.get(card, 0) + 1 for card, warnings in cards.items() if any(map(asks_card_recovery, warnings))}
+    return {
+        card: before.get(card, 0) + 1
+        for card, warnings in cards.items()
+        if any(map(asks_card_recovery, warnings))
+    }
 
 
-def reset_unread_streaks(ctx: Context, report: dict[str, Any], card_recovery_only: bool = False) -> dict[str, int]:
+def reset_unread_streaks(
+    ctx: Context, report: dict[str, Any], card_recovery_only: bool = False
+) -> dict[str, int]:
     """The stored reset runs of listed cards whose recovery action this read could not read: no proof either way, so
     the run stands and an incident it opened stays open. A card no longer listed (a re-anchored GPU set) ends its run.
     card_recovery_only: only the cards with a card-recovery run, the runs reset_required_uuids reports."""
     gpus = (report.get("nvml") or {}).get("gpus") or []
-    unread = {g.get("uuid") for g in gpus if isinstance(g, dict) and g.get("recovery_action") is None}
+    unread = {
+        g.get("uuid") for g in gpus if isinstance(g, dict) and g.get("recovery_action") is None
+    }
     named = _reset_required_by_card(report)
     key = (ctx.miner_hotkey, ctx.executor.uuid)
     before = _reset_required_streak.get(key, {})
     asked = _card_recovery_runs.get(key, {}) if card_recovery_only else before
-    return {card: n for card, n in before.items() if card in unread and card not in named and card in asked}
+    return {
+        card: n
+        for card, n in before.items()
+        if card in unread and card not in named and card in asked
+    }
 
 
 class GpuMemoryHealthCheck:
@@ -428,9 +615,18 @@ class GpuMemoryHealthCheck:
     fatal = True
 
     async def run(self, ctx: Context) -> CheckResult:
-        read = await read_memory_health(ctx)
+        collected = await collect_gpu_health(ctx)
+        read = (
+            await read_memory_health_from_snapshot(ctx, collected)
+            if collected is not None
+            else await read_memory_health(ctx)
+        )
+        state = replace(ctx.state, memory_health=read, gpu_health_snapshot=collected)
         run, report = read.run, read.report
-        what: dict[str, Any] = {"executor_uuid": ctx.executor.uuid}
+        what: dict[str, Any] = {
+            "executor_uuid": ctx.executor.uuid,
+            "source": "liumd_snapshot" if collected is not None else "ssh",
+        }
         status = report.get("status")
         warnings = _cap(report.get("warnings")) if status == "ok" else None
         warnings = warnings if isinstance(warnings, list) else []
@@ -457,10 +653,14 @@ class GpuMemoryHealthCheck:
             # an executor with no run, before or after, writes nothing
             if had_runs or kept:
                 await _save_reset_runs(ctx)
-        failing =[card for card, n in streaks.items() if n >= RESET_REQUIRED_STREAK_LIMIT]
+        failing = [card for card, n in streaks.items() if n >= RESET_REQUIRED_STREAK_LIMIT]
         streak = max((streaks[card] for card in failing), default=0)
         if status == "flagged" or failing:
-            flags = _cap(report.get("flags")) if status == "flagged" else [w for card in failing for w in cards[card]]
+            flags = (
+                _cap(report.get("flags"))
+                if status == "flagged"
+                else [w for card in failing for w in cards[card]]
+            )
             if status != "flagged":
                 what["reset_required_streak"] = streak
             what["flags"] = flags if isinstance(flags, list) else []
@@ -477,7 +677,10 @@ class GpuMemoryHealthCheck:
                 return CheckResult(
                     passed=False,
                     event=event,
-                    updates={"clear_verified_job_info": True},
+                    updates={
+                        "clear_verified_job_info": True,
+                        "state": state,
+                    },
                     fatal=not has_live_rental(ctx),
                 )
             message = Msg.FLAGGED
@@ -495,4 +698,8 @@ class GpuMemoryHealthCheck:
             what["stderr_tail"] = run.stderr[-OUTPUT_TAIL_CHARS:]
             message = Msg.UNKNOWN
         event = render_message(message, ctx=ctx, check_id=self.check_id, what=what)
-        return CheckResult(passed=True, event=event)
+        return CheckResult(
+            passed=True,
+            event=event,
+            updates={"state": replace(ctx.state, memory_health=read)},
+        )

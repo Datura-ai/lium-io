@@ -3,75 +3,81 @@ from .banned_provider import BannedProviderCheck
 from .cached_template_verification import CachedTemplateVerificationCheck
 from .capability import CapabilityCheck
 from .collateral_status import CollateralStatusCheck
+from .container_download_speed import ContainerDownloadSpeedCheck
+from .container_outbound import ContainerOutboundCheck
 from .cpu_truth import CpuTruthCheck
+from .custom_build_orphan_sweep import CustomBuildOrphanSweepCheck
 from .disk_health import DiskHealthCheck
 from .disk_space import DiskSpaceCheck, SplitDiskCheck
-from .custom_build_orphan_sweep import CustomBuildOrphanSweepCheck
-from .rental_egress_guard import RentalEgressGuardCheck
+from .docker_cpu import DockerCpuCheck
 from .duplicate_executor import DuplicateExecutorCheck
 from .executor_image import ExecutorImageCheck
 from .finalize import FinalizeCheck
-from .gpu_count import GpuCountCheck
 from .gpu_attestation_identity import GpuAttestationIdentityCheck
+from .gpu_clock_lock import GpuClockLockCheck
+from .gpu_count import GpuCountCheck
 from .gpu_fault_probe import GpuFaultProbeCheck
-from .gpu_memory_health import GpuMemoryHealthCheck
 from .gpu_fingerprint import GpuFingerprintCheck
 from .gpu_kernel_count import GpuKernelCountCheck
 from .gpu_loss_hold import GpuLossHoldCheck
+from .gpu_memory_health import GpuMemoryHealthCheck
 from .gpu_model_valid import GpuModelValidCheck
-from .gpu_clock_lock import GpuClockLockCheck
+from .gpu_model_verdict import GpuModelVerdictCheck
 from .gpu_power_limit import GpuPowerLimitCheck
 from .gpu_thermal_throttle import GpuThermalThrottleCheck
 from .gpu_usage import GpuUsageCheck
 from .gpu_vram_precheck import GpuVramPrecheck
 from .grace_host_arch import GraceHostArchCheck
-from .spec_floor import SpecFloorCheck
-from .gpu_model_verdict import GpuModelVerdictCheck
 from .hardware_identity import HardwareIdentityCheck
+from .host_pid_max import HostPidMaxCheck
+from .idle_disk_write import IdleDiskWriteCheck
 from .inspector import InspectorRentedCheck
+from .liumd_docker_shadow import LiumdDockerShadowCheck
+from .liumd_gpu_health_shadow import LiumdGpuHealthShadowCheck
+from .liumd_network_shadow import LiumdNetworkShadowCheck
+from .liumd_rentals_shadow import LiumdRentalsShadowCheck
+from .liumd_security_shadow import LiumdSecurityShadowCheck
+from .liumd_snapshot_shadow import LiumdSnapshotShadowCheck
 from .liumd_verify import LiumdVerifyCheck
-from .machine_spec_scrape import MachineSpecScrapeCheck
 from .login_user import LoginUserCheck
+from .machine_spec_scrape import MachineSpecScrapeCheck
+from .needrestart_guard import NeedrestartGuardCheck
 from .node_account import NodeAccountCheck
 from .nvlink_fault import NvlinkFaultCheck
 from .nvml_digest import NvmlDigestCheck
+from .pid_host_required import PidHostRequiredCheck
 from .pinned_memory_probe import PinnedMemoryProbeCheck
 from .port_connectivity import PortConnectivityCheck
+from .port_count import PortCountCheck
 from .post_rental_gpu_recheck import PostRentalGpuRecheckCheck
+from .provider_maintenance import ProviderMaintenanceCheck
 from .provider_side_load import ProviderSideLoadCheck
 from .registry_pull import RegistryPullCheck
-from .container_download_speed import ContainerDownloadSpeedCheck
-from .container_outbound import ContainerOutboundCheck
-from .idle_disk_write import IdleDiskWriteCheck
+from .rental_egress_guard import RentalEgressGuardCheck
+from .rental_network import RentalNetworkCheck
 from .rental_probe import RentalProbeCheck
-from .port_count import PortCountCheck
 from .rental_verification import RentalVerificationCheck
+from .rented_gpu_drop import RentedGpuDropCheck
+from .rented_machine import HalfStartedStopRetryCheck, RentedSinceStartCheck, TenantEnforcementCheck
+from .rented_mid_cycle import RentedMidCycleCheck
 from .rented_pod_network import RentedPodNetworkCheck
 from .rented_pod_ownership import RentedPodOwnershipCheck
 from .rented_pod_resources import RentedPodResourcesCheck
 from .rented_pod_storage import RentedPodStorageCheck
-from .static_sshd_push import StaticSshdPushCheck
 from .rented_throughput import RentedThroughputCheck
-from .rented_gpu_drop import RentedGpuDropCheck
-from .provider_maintenance import ProviderMaintenanceCheck
-from .rented_machine import HalfStartedStopRetryCheck, RentedSinceStartCheck, TenantEnforcementCheck
-from .rented_mid_cycle import RentedMidCycleCheck
 from .score import ScoreCheck
 from .spec_change import SpecChangeCheck
-from .storage_limit import StorageLimitCheck
-from .sshd_bootstrap import SshdBootstrapCheck
+from .spec_floor import SpecFloorCheck
 from .sshd_auth_log import SshdAuthLogCheck
+from .sshd_bootstrap import SshdBootstrapCheck
 from .stale_container_cleanup import StaleContainerCleanupCheck
 from .start_gpu_monitor import StartGPUMonitorCheck
-from .docker_cpu import DockerCpuCheck
-from .needrestart_guard import NeedrestartGuardCheck
+from .static_sshd_push import StaticSshdPushCheck
+from .storage_limit import StorageLimitCheck
 from .sysbox_layer_reset import SysboxLayerResetCheck
+from .sysbox_required import SysboxRequiredCheck
 from .sysbox_runtime_wrapper import SysboxRuntimeWrapperCheck
 from .sysbox_upgrade import SysboxUpgradeCheck
-from .host_pid_max import HostPidMaxCheck
-from .rental_network import RentalNetworkCheck
-from .pid_host_required import PidHostRequiredCheck
-from .sysbox_required import SysboxRequiredCheck
 from .tdx_host import TdxHostCheck
 from .upload_files import UploadFilesCheck
 from .verifyx import VerifyXCheck, VerifyXColdRetryCheck
@@ -116,6 +122,12 @@ __all__ = [
     "StaticSshdPushCheck",
     "RentedThroughputCheck",
     "SshdAuthLogCheck",
+    "LiumdDockerShadowCheck",
+    "LiumdGpuHealthShadowCheck",
+    "LiumdNetworkShadowCheck",
+    "LiumdRentalsShadowCheck",
+    "LiumdSecurityShadowCheck",
+    "LiumdSnapshotShadowCheck",
     "LiumdVerifyCheck",
     "MachineSpecScrapeCheck",
     "LoginUserCheck",

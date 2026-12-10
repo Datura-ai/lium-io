@@ -12,11 +12,9 @@ from typing import cast
 
 import asyncssh
 import bittensor
+from clients.backend_client import BackendClient
 from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import MinerJobEnryptedFiles, MinerJobRequestPayload
-
-from clients.backend_client import BackendClient
-from core.config import settings, shared_client
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.const import GPU_MODEL_RATES, LIB_NVIDIA_ML_DIGESTS, MAX_GPU_COUNT
 from services.container_cleanup import ContainerCleanup
@@ -26,8 +24,10 @@ from services.inspector_validation_service import InspectorValidationService
 from services.interactive_shell_service import InteractiveShellService
 from services.matrix_validation_service import ValidationService
 from services.redis_service import RENTAL_SUCCEED_MACHINE_SET, RedisService
-from services.ssh_service import SSHService
 from services.verifyx_validation_service import VerifyXValidationService
+
+from core.config import settings, shared_client
+from services.ssh_service import SSHService
 
 from .checks import (
     BannedGpuCheck,
@@ -39,38 +39,46 @@ from .checks import (
     ContainerOutboundCheck,
     CpuTruthCheck,
     CustomBuildOrphanSweepCheck,
-    RentalEgressGuardCheck,
     DiskHealthCheck,
     DiskSpaceCheck,
-    SplitDiskCheck,
+    DockerCpuCheck,
     DuplicateExecutorCheck,
     ExecutorImageCheck,
     FinalizeCheck,
-    GpuCountCheck,
     GpuAttestationIdentityCheck,
+    GpuClockLockCheck,
+    GpuCountCheck,
     GpuFaultProbeCheck,
-    GpuMemoryHealthCheck,
     GpuFingerprintCheck,
     GpuKernelCountCheck,
     GpuLossHoldCheck,
+    GpuMemoryHealthCheck,
     GpuModelValidCheck,
-    GpuClockLockCheck,
+    GpuModelVerdictCheck,
     GpuPowerLimitCheck,
     GpuThermalThrottleCheck,
     GpuUsageCheck,
     GpuVramPrecheck,
     GraceHostArchCheck,
-    SpecFloorCheck,
-    GpuModelVerdictCheck,
+    HalfStartedStopRetryCheck,
     HardwareIdentityCheck,
+    HostPidMaxCheck,
     IdleDiskWriteCheck,
     InspectorRentedCheck,
+    LiumdDockerShadowCheck,
+    LiumdGpuHealthShadowCheck,
+    LiumdNetworkShadowCheck,
+    LiumdRentalsShadowCheck,
+    LiumdSecurityShadowCheck,
+    LiumdSnapshotShadowCheck,
     LiumdVerifyCheck,
     LoginUserCheck,
     MachineSpecScrapeCheck,
+    NeedrestartGuardCheck,
     NodeAccountCheck,
     NvlinkFaultCheck,
     NvmlDigestCheck,
+    PidHostRequiredCheck,
     PinnedMemoryProbeCheck,
     PortConnectivityCheck,
     PortCountCheck,
@@ -78,35 +86,33 @@ from .checks import (
     ProviderMaintenanceCheck,
     ProviderSideLoadCheck,
     RegistryPullCheck,
+    RentalEgressGuardCheck,
+    RentalNetworkCheck,
     RentalProbeCheck,
-    RentedSinceStartCheck,
     RentalVerificationCheck,
     RentedGpuDropCheck,
+    RentedMidCycleCheck,
     RentedPodNetworkCheck,
     RentedPodOwnershipCheck,
     RentedPodResourcesCheck,
     RentedPodStorageCheck,
-    StaticSshdPushCheck,
+    RentedSinceStartCheck,
     RentedThroughputCheck,
     ScoreCheck,
     SpecChangeCheck,
+    SpecFloorCheck,
+    SplitDiskCheck,
     SshdAuthLogCheck,
-    StorageLimitCheck,
+    SshdBootstrapCheck,
     StaleContainerCleanupCheck,
     StartGPUMonitorCheck,
-    SshdBootstrapCheck,
-    DockerCpuCheck,
-    NeedrestartGuardCheck,
+    StaticSshdPushCheck,
+    StorageLimitCheck,
     SysboxLayerResetCheck,
+    SysboxRequiredCheck,
     SysboxRuntimeWrapperCheck,
     SysboxUpgradeCheck,
-    HostPidMaxCheck,
-    PidHostRequiredCheck,
-    RentalNetworkCheck,
-    SysboxRequiredCheck,
     TdxHostCheck,
-    RentedMidCycleCheck,
-    HalfStartedStopRetryCheck,
     TenantEnforcementCheck,
     UploadFilesCheck,
     VerifyXCheck,
@@ -129,7 +135,46 @@ from .score_calculator import calculate_scores
 logger = logging.getLogger(__name__)
 
 
+def _snapshot_shadow_checks() -> list[Check]:
+    """The host collection-parity shadow, only when its flag is on; log-only."""
+    if not settings.LIUMD_SNAPSHOT_SHADOW_ENABLED:
+        return []
+    return [LiumdSnapshotShadowCheck()]
 
+
+def _gpu_health_shadow_checks() -> list[Check]:
+    """The GPU health collection-parity shadow, only when its flag is on; log-only."""
+    if not settings.LIUMD_GPU_HEALTH_SHADOW_ENABLED:
+        return []
+    return [LiumdGpuHealthShadowCheck()]
+
+
+def _docker_shadow_checks() -> list[Check]:
+    """The docker collection-parity shadow, only when its flag is on; log-only."""
+    if not settings.LIUMD_DOCKER_SHADOW_ENABLED:
+        return []
+    return [LiumdDockerShadowCheck()]
+
+
+def _network_shadow_checks() -> list[Check]:
+    """The network collection-parity shadow, only when its flag is on; log-only."""
+    if not settings.LIUMD_NETWORK_SHADOW_ENABLED:
+        return []
+    return [LiumdNetworkShadowCheck()]
+
+
+def _rentals_shadow_checks() -> list[Check]:
+    """The rentals collection-parity shadow, only when its flag is on; log-only."""
+    if not settings.LIUMD_RENTALS_SHADOW_ENABLED:
+        return []
+    return [LiumdRentalsShadowCheck()]
+
+
+def _security_shadow_checks() -> list[Check]:
+    """The security collection-parity shadow, only when its flag is on; log-only."""
+    if not settings.LIUMD_SECURITY_SHADOW_ENABLED:
+        return []
+    return [LiumdSecurityShadowCheck()]
 
 
 def _liumd_checks(mode: str) -> list[Check]:
@@ -164,7 +209,9 @@ _RENTAL_EGRESS_GUARD_RENTED = RentalEgressGuardCheck(rented_only=True, **_RENTAL
 _RENTAL_EGRESS_GUARD_IDLE = RentalEgressGuardCheck(**_RENTAL_EGRESS_GUARD_STATE)
 # DAH-6855: the idle read (an executor that applies the rules itself) or write (an older one), in the run so a
 # missing drop is its event
-_RENTAL_EGRESS_GUARD_IDLE_READ = RentalEgressGuardCheck(on_completion=False, **_RENTAL_EGRESS_GUARD_STATE)
+_RENTAL_EGRESS_GUARD_IDLE_READ = RentalEgressGuardCheck(
+    on_completion=False, **_RENTAL_EGRESS_GUARD_STATE
+)
 
 # DAH-2805: same reason — the download-temporary sweep inside this check carries its own per-executor
 # cadence, and a fresh instance every cycle would sweep every cycle.
@@ -254,7 +301,9 @@ class PipelineFactory:
         verified_job_info = await self.redis_service.get_verified_job_info(
             miner_info.miner_hotkey,
             executor_info.uuid,
-            rented_data.executor_owner_hotkeys.get(str(executor_info.uuid)) if rented_data else None,
+            rented_data.executor_owner_hotkeys.get(str(executor_info.uuid))
+            if rented_data
+            else None,
         )
 
         default_extra = {
@@ -436,6 +485,11 @@ class PipelineFactory:
                 # kernel list. Before the rented short-circuit, so rented and idle nodes are
                 # judged alike.
                 GpuKernelCountCheck(),
+                # The host collection-parity sample reads the facts every check above settled; before
+                # the rented halt, so a rented node is compared too.
+                *_snapshot_shadow_checks(),
+                # the GPU health sample, after the cycle's own NVML read and before the rented halt
+                *_gpu_health_shadow_checks(),
                 DuplicateExecutorCheck(),
                 CollateralStatusCheck(),
                 # DAH-4709: an idle node inside its provider maintenance window fails here, before the
@@ -443,6 +497,9 @@ class PipelineFactory:
                 # TenantEnforcementCheck, which reads its pods first.
                 ProviderMaintenanceCheck(),
                 SshdBootstrapCheck(),
+                # The security sample reads the sshd and account facts the checks above settled, and
+                # the host key the SSH handshake presented, before the rented halt. Log-only.
+                *_security_shadow_checks(),
                 # Reap orphaned (non-rented) rental containers BEFORE the port checks.
                 # A pod container that outlives its rental (e.g. BROKEN_BY_PROVIDER, which the
                 # platform deliberately does not tear down) keeps binding the rental port range.
@@ -482,6 +539,10 @@ class PipelineFactory:
                 SysboxRequiredCheck(),
                 PidHostRequiredCheck(),
                 DockerCpuCheck(),
+                # The docker collection-parity sample reads the facts the checks above settled, right
+                # after the docker CPU read and before the rented halt, so a rented node is compared
+                # too. Log-only.
+                *_docker_shadow_checks(),
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
@@ -490,6 +551,10 @@ class PipelineFactory:
                 StaticSshdPushCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
+                # The network and rentals samples read the facts the checks above settled, before
+                # the rented halt and before the throughput check starts a container beside the pod.
+                *_network_shadow_checks(),
+                *_rentals_shadow_checks(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
                 # F-2121: every cycle, rented and idle; starts a container too, so never in the dry run either
@@ -643,10 +708,16 @@ class PipelineFactory:
                 HardwareIdentityCheck(),
                 BannedGpuCheck(),
                 GpuKernelCountCheck(),
+                # same place as in build_checks(): before the rented halt
+                *_snapshot_shadow_checks(),
+                *_gpu_health_shadow_checks(),
                 DuplicateExecutorCheck(),
                 CollateralStatusCheck(),
                 ProviderMaintenanceCheck(),
                 SshdBootstrapCheck(),
+                # The security sample reads the sshd and account facts the checks above settled, and
+                # the host key the SSH handshake presented, before the rented halt. Log-only.
+                *_security_shadow_checks(),
                 _STALE_CONTAINER_CLEANUP_SINGLETON,
                 ProviderSideLoadCheck(),
                 _CUSTOM_BUILD_ORPHAN_SWEEP_SINGLETON,
@@ -661,6 +732,9 @@ class PipelineFactory:
                 StaticSshdPushCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
+                # same place as in build_checks(): after the pod checks, before the rented halt
+                *_network_shadow_checks(),
+                *_rentals_shadow_checks(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
                 # F-2121: every cycle, rented and idle; starts a container too, so never in the dry run either
@@ -676,12 +750,16 @@ class PipelineFactory:
                 PortConnectivityCheck(),
                 PortCountCheck(),
                 # a customer pod PortCountCheck's rental re-read found is handled before the executor's POST /verify
-                RentedSinceStartCheck(TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED)),
+                RentedSinceStartCheck(
+                    TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED)
+                ),
                 RegistryPullCheck(),
                 ContainerDownloadSpeedCheck(),
                 SysboxRequiredCheck(),
                 PidHostRequiredCheck(),
                 DockerCpuCheck(),
+                # same place as in build_checks(): before the rented halt
+                *_docker_shadow_checks(),
                 RentalVerificationCheck(),
                 # A renter's create since the cycle started halts the run before each GPU workload.
                 RentedMidCycleCheck(),
@@ -691,12 +769,16 @@ class PipelineFactory:
                 CapabilityCheck(),
                 # a customer pod CapabilityCheck found started during the run is handled right here, before the next
                 # GPU workload (fault, pinned-memory and NVLink probes, VerifyX) runs beside it (stand check at c795850)
-                RentedSinceStartCheck(TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED)),
+                RentedSinceStartCheck(
+                    TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED)
+                ),
                 GpuFaultProbeCheck(),
                 PinnedMemoryProbeCheck(),
                 # the pinned-memory probe's hung copy re-reads the rentals too, and puts a customer pod it finds in the
                 # snapshot: halted here, before the NVLink probe or VerifyX loads the GPUs beside it
-                RentedSinceStartCheck(TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED)),
+                RentedSinceStartCheck(
+                    TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED)
+                ),
                 PostRentalGpuRecheckCheck(),
                 NvlinkFaultCheck(),
                 CachedTemplateVerificationCheck(),
@@ -832,7 +914,9 @@ class PipelineFactory:
         )
 
     def build_pipeline(
-        self, checks: list[Check], reconnect: Callable[[], Awaitable[asyncssh.SSHClientConnection]] | None = None
+        self,
+        checks: list[Check],
+        reconnect: Callable[[], Awaitable[asyncssh.SSHClientConnection]] | None = None,
     ) -> Pipeline:
         """Build a pipeline with the given checks.
 
@@ -843,4 +927,6 @@ class PipelineFactory:
         Returns:
             Configured Pipeline ready to run
         """
-        return Pipeline(checks, sink=LoggerSink(logger, tracker=self.status_tracker), reconnect=reconnect)
+        return Pipeline(
+            checks, sink=LoggerSink(logger, tracker=self.status_tracker), reconnect=reconnect
+        )

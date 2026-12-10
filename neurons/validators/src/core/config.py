@@ -55,6 +55,7 @@ def _parse_miner_origins(value: str) -> frozenset[tuple[str, int]]:
 
 class FeatureFlag(str, Enum):
     """Feature flag names for type-safe access."""
+
     VERIFYX_NETWORK_VALIDATION = "verifyx_network_validation"
 
 
@@ -64,36 +65,29 @@ class VerifyXSettings(BaseSettings):
     Set via environment variables prefixed with VERIFYX_ (e.g., VERIFYX_MEMORY_MIN_TEST_GB=16).
     Use .env for local development (git-ignored).
     """
-    model_config = SettingsConfigDict(env_prefix="VERIFYX_", env_file=".env", extra="ignore", hide_input_in_errors=True)
+
+    model_config = SettingsConfigDict(
+        env_prefix="VERIFYX_", env_file=".env", extra="ignore", hide_input_in_errors=True
+    )
 
     # Memory configuration
     MEMORY_ALLOCATION_PERCENTAGE: int = Field(
-        default=75,
-        description="Percentage of RAM to allocate for testing"
+        default=75, description="Percentage of RAM to allocate for testing"
     )
-    MEMORY_MIN_TEST_GB: int = Field(
-        default=8,
-        description="Minimum RAM required in GB"
-    )
-    MEMORY_MAX_TEST_GB: int = Field(
-        default=128,
-        description="Maximum RAM to test in GB"
-    )
+    MEMORY_MIN_TEST_GB: int = Field(default=8, description="Minimum RAM required in GB")
+    MEMORY_MAX_TEST_GB: int = Field(default=128, description="Maximum RAM to test in GB")
 
     # Storage configuration
     STORAGE_MIN_AVAILABLE_GB: int = Field(
-        default=100,
-        description="Minimum storage space required in GB"
+        default=100, description="Minimum storage space required in GB"
     )
     STORAGE_THROUGHPUT_TEST_GB: int = Field(
-        default=5,
-        description="Size of data to test storage throughput in GB"
+        default=5, description="Size of data to test storage throughput in GB"
     )
 
     # Network configuration
     NETWORK_TIMEOUT_SECONDS: int = Field(
-        default=120,
-        description="Timeout for network tests in seconds"
+        default=120, description="Timeout for network tests in seconds"
     )
     NETWORK_MIN_DOWNLOAD_SPEED_MBPS: float = Field(
         default=50.0,
@@ -123,7 +117,10 @@ class DebugSettings(BaseSettings):
     Set via environment variables prefixed with DEBUG_ (e.g., DEBUG_SKIP_STAKE_CHECKS=true).
     Use .env for local development (git-ignored).
     """
-    model_config = SettingsConfigDict(env_prefix="DEBUG_", env_file=".env", extra="ignore", hide_input_in_errors=True)
+
+    model_config = SettingsConfigDict(
+        env_prefix="DEBUG_", env_file=".env", extra="ignore", hide_input_in_errors=True
+    )
 
     ENABLED: bool = Field(default=False, description="Enable debug mode")
     USE_LOCAL_MINER: bool = Field(default=False, description="Use local miner")
@@ -152,7 +149,8 @@ class Settings(BaseSettings):
     BITTENSOR_CHAIN_ENDPOINTS: str | None = Field(env="BITTENSOR_CHAIN_ENDPOINTS", default=None)
     # A failed endpoint is not dialled again for this long; the next ones in the list serve meanwhile.
     BITTENSOR_CHAIN_ENDPOINT_RETRY_AFTER_SECONDS: int = Field(
-        env="BITTENSOR_CHAIN_ENDPOINT_RETRY_AFTER_SECONDS", default=DEFAULT_ENDPOINT_RETRY_AFTER_SECONDS
+        env="BITTENSOR_CHAIN_ENDPOINT_RETRY_AFTER_SECONDS",
+        default=DEFAULT_ENDPOINT_RETRY_AFTER_SECONDS,
     )
     BITTENSOR_NETWORK: str = Field(env="BITTENSOR_NETWORK", default="finney")
 
@@ -192,11 +190,13 @@ class Settings(BaseSettings):
     MINER_PORTAL_REST_API_URL: str = Field(
         env="MINER_PORTAL_REST_API_URL", default="https://provider-api.lium.io/"
     )
-    TAO_PRICE_API_URL: str = Field(env="TAO_PRICE_API_URL", default="https://api.coingecko.com/api/v3/coins/bittensor")
+    TAO_PRICE_API_URL: str = Field(
+        env="TAO_PRICE_API_URL", default="https://api.coingecko.com/api/v3/coins/bittensor"
+    )
     ENV: str = Field(env="ENV", default="dev")
 
     PORTION_FOR_UPTIME: float = 1
-    UPTIME_REQUIRED_MINUTES: int = 60 * 24 * 14 # 14 days
+    UPTIME_REQUIRED_MINUTES: int = 60 * 24 * 14  # 14 days
 
     # DAH-3597: first-miss grace for a DinD probe that never reached its container; the rule is
     # in PortConnectivityCheck, the TTL bounds the window between two misses.
@@ -206,7 +206,9 @@ class Settings(BaseSettings):
     )
     # ticket-0494: how long a DinD probe's sysbox pass is remembered for a rented executor whose later
     # probes cannot reach the host (PortConnectivityCheck). Refreshed by every passing probe.
-    SYSBOX_VERIFIED_TTL_SECONDS: int = Field(env="SYSBOX_VERIFIED_TTL_SECONDS", default=24 * 3600, gt=0)
+    SYSBOX_VERIFIED_TTL_SECONDS: int = Field(
+        env="SYSBOX_VERIFIED_TTL_SECONDS", default=24 * 3600, gt=0
+    )
 
     # DAH-2265: cached-template requirement. An unrented executor that has not pre-pulled the
     # recommended default image, or holds stale content under the same tag, fails
@@ -300,7 +302,9 @@ class Settings(BaseSettings):
     # independent of VERIFYX_LIBRARY_REFRESH_ENABLED (which covers only unrented executors).
     # Off stops later replacements and undoes none; restoring the replaced file (its hash is
     # previous_sha256 in INSPECTOR_LIBRARY_REPLACED) is in .env.template.
-    INSPECTOR_LIBRARY_REFRESH_ENABLED: bool = Field(env="INSPECTOR_LIBRARY_REFRESH_ENABLED", default=False)
+    INSPECTOR_LIBRARY_REFRESH_ENABLED: bool = Field(
+        env="INSPECTOR_LIBRARY_REFRESH_ENABLED", default=False
+    )
     # Tracks main, like verifyx.LIBRARY_FETCH_URL, so executors on older images still get the current build.
     INSPECTOR_LIBRARY_FETCH_URL: str = Field(
         default="https://raw.githubusercontent.com/Datura-ai/lium-io/main/neurons/executor/libinspector.so",
@@ -315,12 +319,16 @@ class Settings(BaseSettings):
     LOOPBACK_PLUGIN_V3_ENABLED: bool = Field(env="LOOPBACK_PLUGIN_V3_ENABLED", default=True)
     # DAH-5101: unlink the pod's volume files before the stop so a delete does not wait for the disk
     # to absorb unwritten data. Off = delete exactly as before; turned on per environment.
-    POD_VOLUME_WIPE_BEFORE_STOP_ENABLED: bool = Field(env="POD_VOLUME_WIPE_BEFORE_STOP_ENABLED", default=False)
+    POD_VOLUME_WIPE_BEFORE_STOP_ENABLED: bool = Field(
+        env="POD_VOLUME_WIPE_BEFORE_STOP_ENABLED", default=False
+    )
     # A rental container with a memory limit runs with swap off (--memory-swap = --memory) and
     # RENTAL_CONTAINER_OOM_SCORE_ADJ, so a host-wide OOM picks its processes before the executor. The
     # memory limit stays the backend's memory_gb. 0 or below would protect the renter over host services, and Docker
     # refuses anything past 1000, which would fail every rental create.
-    RENTAL_CONTAINER_OOM_SCORE_ADJ: int = Field(env="RENTAL_CONTAINER_OOM_SCORE_ADJ", default=500, ge=1, le=1000)
+    RENTAL_CONTAINER_OOM_SCORE_ADJ: int = Field(
+        env="RENTAL_CONTAINER_OOM_SCORE_ADJ", default=500, ge=1, le=1000
+    )
     # DAH-4537: the outside port prober (an AWS Lambda function URL) and its bearer token. Each batch
     # port check first fetches a few listening ports through it; when none answers it while the
     # validator reaches them, the node gets no verified ports. Unset URL: no outside probe.
@@ -339,7 +347,9 @@ class Settings(BaseSettings):
     # A node whose Docker cannot cap a container's disk (specs.storage_limit_supported) lets one renter fill the
     # host's Docker storage and take every pod down. Off: a STORAGE_LIMIT_MISSING warning only, so providers get
     # notice first. On: an unrented node without the limit scores 0 (StorageLimitCheck).
-    REQUIRE_STORAGE_LIMIT_SUPPORTED: bool = Field(env="REQUIRE_STORAGE_LIMIT_SUPPORTED", default=False)
+    REQUIRE_STORAGE_LIMIT_SUPPORTED: bool = Field(
+        env="REQUIRE_STORAGE_LIMIT_SUPPORTED", default=False
+    )
     # The matmul is sized from min(card VRAM, this) instead of the whole card: same challenge,
     # seal and UUID check, 5–17x less data to generate and copy.
     FIRST_PASS_MATMUL_VRAM_MB: int = Field(env="FIRST_PASS_MATMUL_VRAM_MB", default=8192)
@@ -351,19 +361,29 @@ class Settings(BaseSettings):
         env="FILLER_MATMUL_SAMPLE_EVERY_N_CYCLES", default=96, ge=0
     )
     # Above the 2048 MB the matmul keeps in reserve, or no matrix fits.
-    FILLER_MATMUL_SAMPLE_VRAM_MB: int = Field(env="FILLER_MATMUL_SAMPLE_VRAM_MB", default=4096, ge=4096)
+    FILLER_MATMUL_SAMPLE_VRAM_MB: int = Field(
+        env="FILLER_MATMUL_SAMPLE_VRAM_MB", default=4096, ge=4096
+    )
     # VerifyX challenge config for the first pass (defaults 128 GB / 5 GB in VerifyXSettings). The
     # measurements are still taken and published; only the amount of RAM/disk written shrinks.
-    FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB: int = Field(env="FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB", default=16)
-    FIRST_PASS_VERIFYX_STORAGE_TEST_GB: int = Field(env="FIRST_PASS_VERIFYX_STORAGE_TEST_GB", default=1)
+    FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB: int = Field(
+        env="FIRST_PASS_VERIFYX_MEMORY_MAX_TEST_GB", default=16
+    )
+    FIRST_PASS_VERIFYX_STORAGE_TEST_GB: int = Field(
+        env="FIRST_PASS_VERIFYX_STORAGE_TEST_GB", default=1
+    )
     # The shortest VerifyX speed-test wait (each direction), sent in every challenge, first pass and cycle
     # alike. The library sizes each speed-test direction from its transfer at the acceptance floor plus a
     # margin, between this and VERIFYX NETWORK_TIMEOUT_SECONDS. Package download tries are not sized: they
     # keep the full NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
     # (DAH-7126). A library without sizing ignores the keys and waits the full time.
-    VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45)
+    VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(
+        env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45
+    )
     # `GET /version` connect timeout; twice this is its whole budget.
-    LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS: int = Field(env="LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS", default=5)
+    LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS: int = Field(
+        env="LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS", default=5
+    )
     VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(
         env="VALIDATOR_LIUMD_EVIDENCE_MODE", default="shadow"
     )
@@ -382,6 +402,77 @@ class Settings(BaseSettings):
     LIUMD_BINARY_PATH: str = Field(env="LIUMD_BINARY_PATH", default="/usr/local/bin/liumd")
     # The liumd facts read's whole-call budget (seconds); the intent's `deadline_s` is this - 30.
     LIUMD_SHADOW_TIMEOUT_SECONDS: int = Field(env="LIUMD_SHADOW_TIMEOUT_SECONDS", default=330)
+    # LiumdSnapshotShadowCheck: a sampled, log-only comparison of `liumd collect host` with the
+    # cycle's specs. Off by default; it never changes a score, an event or a verdict.
+    LIUMD_SNAPSHOT_SHADOW_ENABLED: bool = Field(env="LIUMD_SNAPSHOT_SHADOW_ENABLED", default=False)
+    LIUMD_SNAPSHOT_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_SNAPSHOT_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    LIUMD_SNAPSHOT_TIMEOUT_SECONDS: int = Field(env="LIUMD_SNAPSHOT_TIMEOUT_SECONDS", default=90)
+    # The GPU health sampling read: one `liumd collect gpu-health` on a sampled cycle, compared
+    # with the cycle's NVML-only memory read. Log-only and off by default; it never scores.
+    LIUMD_GPU_HEALTH_SHADOW_ENABLED: bool = Field(
+        env="LIUMD_GPU_HEALTH_SHADOW_ENABLED", default=False
+    )
+    LIUMD_GPU_HEALTH_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_GPU_HEALTH_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    LIUMD_GPU_HEALTH_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_GPU_HEALTH_TIMEOUT_SECONDS", default=90
+    )
+    # LiumdDockerShadowCheck: a sampled, log-only comparison of `liumd collect docker` with the
+    # cycle's docker facts. Off by default; it never changes a score, an event or a verdict.
+    LIUMD_DOCKER_SHADOW_ENABLED: bool = Field(env="LIUMD_DOCKER_SHADOW_ENABLED", default=False)
+    LIUMD_DOCKER_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_DOCKER_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    LIUMD_DOCKER_SHADOW_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_DOCKER_SHADOW_TIMEOUT_SECONDS", default=90
+    )
+    # LiumdNetworkShadowCheck: a sampled, log-only comparison of `liumd collect network` with the
+    # cycle's network facts. Off by default; it never changes a score, an event or a verdict.
+    LIUMD_NETWORK_SHADOW_ENABLED: bool = Field(env="LIUMD_NETWORK_SHADOW_ENABLED", default=False)
+    LIUMD_NETWORK_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_NETWORK_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    # The read touches procfs, sysfs and resolv.conf only, so its budget is one SSH round trip.
+    LIUMD_NETWORK_SHADOW_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_NETWORK_SHADOW_TIMEOUT_SECONDS", default=60
+    )
+    # LiumdRentalsShadowCheck: a sampled, log-only comparison of `liumd collect rentals` with the
+    # cycle's docker rows, the backend's rented pods and fillers, and the rented pod checks' state.
+    # Off by default; it never changes a score, an event or a verdict.
+    LIUMD_RENTALS_SHADOW_ENABLED: bool = Field(env="LIUMD_RENTALS_SHADOW_ENABLED", default=False)
+    LIUMD_RENTALS_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_RENTALS_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    LIUMD_RENTALS_SHADOW_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_RENTALS_SHADOW_TIMEOUT_SECONDS", default=90
+    )
+    # LiumdSecurityShadowCheck: a sampled, log-only comparison of `liumd collect security` with the
+    # cycle's DMI, nvidia driver flag, boot id, account and login checks, and presented host key.
+    # Off by default; it never changes a score, an event or a verdict.
+    LIUMD_SECURITY_SHADOW_ENABLED: bool = Field(env="LIUMD_SECURITY_SHADOW_ENABLED", default=False)
+    LIUMD_SECURITY_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_SECURITY_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    # The read touches /etc, procfs and sysfs only, so its budget is one SSH round trip.
+    LIUMD_SECURITY_SHADOW_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_SECURITY_SHADOW_TIMEOUT_SECONDS", default=60
+    )
+    VALIDATOR_LIUMD_HOST_FACTS: bool = Field(env="VALIDATOR_LIUMD_HOST_FACTS", default=False)
+    # The security checks read the typed security snapshot instead of their own SSH reads.
+    # Off by default; staging turns it on after the shadow proves parity.
+    VALIDATOR_LIUMD_SECURITY: bool = Field(env="VALIDATOR_LIUMD_SECURITY", default=False)
+    # The rented pod checks read the typed rentals snapshot instead of their own `docker inspect`.
+    # Off by default; staging turns it on after the shadow proves parity.
+    VALIDATOR_LIUMD_RENTALS: bool = Field(env="VALIDATOR_LIUMD_RENTALS", default=False)
+    # The GPU health check reads the typed GPU health snapshot instead of its SSH NVML probe.
+    # Off by default; staging turns it on after the shadow proves parity.
+    VALIDATOR_LIUMD_GPU_HEALTH: bool = Field(env="VALIDATOR_LIUMD_GPU_HEALTH", default=False)
+    # The docker checks read the typed docker snapshot instead of their own docker reads.
+    # Off by default; staging turns it on after the shadow proves parity.
+    VALIDATOR_LIUMD_DOCKER: bool = Field(env="VALIDATOR_LIUMD_DOCKER", default=False)
     # Each GPU step: off = SSH only; shadow = SSH decides, liumd runs beside it and only logs;
     # enforce = liumd decides and the SSH step is not run.
     VALIDATOR_LIUMD_MATMUL: Literal["off", "shadow", "enforce"] = Field(
@@ -392,9 +483,7 @@ class Settings(BaseSettings):
     )
     # Shadow sampling cadence: one sampled cycle in N, the same rule for every node. Staging 1,
     # prod 4.
-    LIUMD_SHADOW_EVERY_N_CYCLES: int = Field(
-        env="LIUMD_SHADOW_EVERY_N_CYCLES", default=4, ge=1
-    )
+    LIUMD_SHADOW_EVERY_N_CYCLES: int = Field(env="LIUMD_SHADOW_EVERY_N_CYCLES", default=4, ge=1)
     # The VerifyX cap around the liumd call; matmul is sized from the card count and the SSH
     # check's own per-card timeout, so it needs no setting.
     LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS: int = Field(
@@ -412,13 +501,19 @@ class Settings(BaseSettings):
     SYSBOX_LAYER_RESET_INSTALL: Literal["off", "allowlist", "all", "remove"] = Field(
         env="SYSBOX_LAYER_RESET_INSTALL", default="off"
     )
-    SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default="")
+    SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(
+        env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default=""
+    )
     # An unrented node whose Sysbox is older than SYSBOX_MIN_VERSION is not listed (SysboxRequiredCheck). off = not
     # checked; log (default) = passes, the event records the old version; on = fails, and a rented node below it takes
     # no new rentals while its running rental is kept. Not on yet: providers get 48
     # hours' notice to re-run the installer first. The security owner sets on when the notice ends.
-    SYSBOX_MIN_VERSION_ENFORCE: Literal["off", "log", "on"] = Field(env="SYSBOX_MIN_VERSION_ENFORCE", default="log")
-    SYSBOX_MIN_VERSION: str = Field(env="SYSBOX_MIN_VERSION", default="0.7.2", pattern=r"^\d+\.\d+\.\d+$")
+    SYSBOX_MIN_VERSION_ENFORCE: Literal["off", "log", "on"] = Field(
+        env="SYSBOX_MIN_VERSION_ENFORCE", default="log"
+    )
+    SYSBOX_MIN_VERSION: str = Field(
+        env="SYSBOX_MIN_VERSION", default="0.7.2", pattern=r"^\d+\.\d+\.\d+$"
+    )
     # Sysbox itself on hosts with no rental whose version is older than the bundled setup script pins: the validator
     # starts that script's --upgrade-sysbox as a host unit (SysboxUpgradeCheck). It stops the executor, restarts Docker
     # and starts the executor again, so all (default) reaches each host in its own six-hour slot within 48 hours, not
@@ -435,7 +530,9 @@ class Settings(BaseSettings):
     SYSBOX_RUNTIME_WRAPPER_INSTALL: Literal["off", "allowlist", "all", "remove"] = Field(
         env="SYSBOX_RUNTIME_WRAPPER_INSTALL", default="off"
     )
-    SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS: str = Field(env="SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS", default="")
+    SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS: str = Field(
+        env="SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS", default=""
+    )
     # DAH-2671 spec-truth checks. Each pair follows the shadow-first pattern:
     # CHECK_ENABLED is the master switch — shadow mode computes the signal and emits the event/log
     # but returns passed=True and never changes score; ENFORCEMENT (only effective while
@@ -466,7 +563,9 @@ class Settings(BaseSettings):
     # Off by default until enforcement is on in prod: a validator on the public image pulls each release at once,
     # so a true default would enforce there before the shadow step. It never runs beside a renter. Details: DAH-6576.
     MATMUL_ALLCARDS_CHECK_ENABLED: bool = Field(env="MATMUL_ALLCARDS_CHECK_ENABLED", default=False)
-    MATMUL_ALLCARDS_ENFORCEMENT_ENABLED: bool = Field(env="MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", default=False)
+    MATMUL_ALLCARDS_ENFORCEMENT_ENABLED: bool = Field(
+        env="MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", default=False
+    )
     # Item 2b — send the advertised CPU-core count in the rental-verification health check so the
     # host's Docker daemon creates the probe with `--cpus=<advertised>` and rejects a count that
     # exceeds the machine's physical cores (a signal the lscpu wrapper cannot forge, since dockerd
@@ -478,19 +577,27 @@ class Settings(BaseSettings):
     # score is not changed by it. TIMEOUT bounds one probe (connect and read); CONCURRENCY bounds how
     # many run at once, so a fleet of N pods takes at most ceil(N / CONCURRENCY) * TIMEOUT.
     RENTED_POD_SSH_PROBE_ENABLED: bool = Field(env="RENTED_POD_SSH_PROBE_ENABLED", default=True)
-    RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS: float = Field(env="RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS", default=5.0, gt=0)
-    RENTED_POD_SSH_PROBE_CONCURRENCY: int = Field(env="RENTED_POD_SSH_PROBE_CONCURRENCY", default=64, ge=1)
+    RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS: float = Field(
+        env="RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS", default=5.0, gt=0
+    )
+    RENTED_POD_SSH_PROBE_CONCURRENCY: int = Field(
+        env="RENTED_POD_SSH_PROBE_CONCURRENCY", default=64, ge=1
+    )
     # DAH-5215: the per-cycle probe sees a dead pod up to 15 min late. The watch
     # (services/rented_pod_watch.py) re-probes the rented RUNNING pods every INTERVAL seconds (0 = off)
     # with the same TIMEOUT and CONCURRENCY and reports a pod unreachable after MISSES missed probes in a row.
-    RENTED_POD_WATCH_INTERVAL_SECONDS: int = Field(env="RENTED_POD_WATCH_INTERVAL_SECONDS", default=60, ge=0)
+    RENTED_POD_WATCH_INTERVAL_SECONDS: int = Field(
+        env="RENTED_POD_WATCH_INTERVAL_SECONDS", default=60, ge=0
+    )
     RENTED_POD_WATCH_MISSES: int = Field(env="RENTED_POD_WATCH_MISSES", default=2, ge=1)
     # no_banner (TCP accepted, sshd silent) mostly recovers by itself: one retry with this timeout first,
     # then this many misses in a row (~10 min at the default interval)
     RENTED_POD_WATCH_NO_BANNER_RETRY_TIMEOUT_SECONDS: float = Field(
         env="RENTED_POD_WATCH_NO_BANNER_RETRY_TIMEOUT_SECONDS", default=20.0, gt=0
     )
-    RENTED_POD_WATCH_NO_BANNER_MISSES: int = Field(env="RENTED_POD_WATCH_NO_BANNER_MISSES", default=10, ge=1)
+    RENTED_POD_WATCH_NO_BANNER_MISSES: int = Field(
+        env="RENTED_POD_WATCH_NO_BANNER_MISSES", default=10, ge=1
+    )
     # A rented node whose scrape, run in the already-running executor, finds the GPU runtime
     # dead on the host (NVML: driver not loaded, GPU lost, GPU requires reset, GPU not found; or zero
     # cards) is reset the way POD_NOT_RUNNING and GPU_MISSING are: verified job cleared, so the backend
@@ -501,13 +608,17 @@ class Settings(BaseSettings):
     # proposed, relisted only after a full GPU re-verification). Turning it off stops
     # future resets only: an executor already reset stays inactive until its next clean scrape, and
     # cycles already skipped are not billed or paid afterwards.
-    RENTED_HOST_GPU_FAULT_RESET_ENABLED: bool = Field(env="RENTED_HOST_GPU_FAULT_RESET_ENABLED", default=False)
+    RENTED_HOST_GPU_FAULT_RESET_ENABLED: bool = Field(
+        env="RENTED_HOST_GPU_FAULT_RESET_ENABLED", default=False
+    )
     # A rented pod whose reboot failed (backend status REBOOT_FAILED) and whose container is not running:
     # the validator asks the host to start a throwaway GPU container (the executor's own image,
     # `nvidia-smi -L`). If the Docker daemon or the NVIDIA runtime refuses, the host is at fault and the
     # verified job is cleared, so the backend marks the executor inactive and billing stops. A transport
     # error or timeout decides nothing. Off by default: the pod keeps the plain POD_NOT_RUNNING verdict.
-    REBOOT_FAILED_HOST_CHECK_ENABLED: bool = Field(env="REBOOT_FAILED_HOST_CHECK_ENABLED", default=False)
+    REBOOT_FAILED_HOST_CHECK_ENABLED: bool = Field(
+        env="REBOOT_FAILED_HOST_CHECK_ENABLED", default=False
+    )
     # DAH-4564 — read a rented pod's cpuset, CPU quota and init oom_score_adj and flag a host that
     # pinned or throttled the renter below 95% of its advertised cores, and zero its score. A raised
     # oom_score_adj is recorded only, never scored.
@@ -521,7 +632,9 @@ class Settings(BaseSettings):
         env="RENTED_POD_OUTBOUND_FANOUT_DESTINATIONS", default=256, gt=0
     )
     # The per-pod incident mark expires this long after the last cycle that saw the fault.
-    RENTED_GPU_DROP_STATE_TTL_SECONDS: int = Field(env="RENTED_GPU_DROP_STATE_TTL_SECONDS", default=86400, gt=0)
+    RENTED_GPU_DROP_STATE_TTL_SECONDS: int = Field(
+        env="RENTED_GPU_DROP_STATE_TTL_SECONDS", default=86400, gt=0
+    )
     # DAH-2735 — judge an idle node's GPU by WHO holds it, not by utilization: a competitor's
     # rental idling on the card (Nodexo/SN106) passes every percentage gate. CHECK_ENABLED
     # observes and logs the verdict; ENFORCEMENT additionally zeroes the score. Enforcement
@@ -560,7 +673,9 @@ class Settings(BaseSettings):
     # 13 Oct). CHECK runs it; wrong data, a copy error or a hung copy fails the node (enforced since the shadow
     # review of prod logs). CHECK is on (milliseconds of copy per card; a probe that cannot start is UNKNOWN,
     # never a fault).
-    PINNED_MEMORY_PROBE_CHECK_ENABLED: bool = Field(env="PINNED_MEMORY_PROBE_CHECK_ENABLED", default=True)
+    PINNED_MEMORY_PROBE_CHECK_ENABLED: bool = Field(
+        env="PINNED_MEMORY_PROBE_CHECK_ENABLED", default=True
+    )
     # DAH-3436: the synthetic rental probe. On an idle node (no renter pod, no filler) the validator
     # rents the node from itself once per RENTAL_PROBE_INTERVAL_HOURS: it starts the default renter
     # image through the same create_container path a renter's pod takes, with a probe-owned SSH key
@@ -575,7 +690,9 @@ class Settings(BaseSettings):
     # "error connection"), the exact path this probe walks. It rents a container on every idle node every
     # 6 h. Always on and enforcing.
     RENTAL_PROBE_INTERVAL_HOURS: float = Field(env="RENTAL_PROBE_INTERVAL_HOURS", default=6.0, gt=0)
-    RENTAL_PROBE_SSH_DEADLINE_SECONDS: int = Field(env="RENTAL_PROBE_SSH_DEADLINE_SECONDS", default=90, gt=0)
+    RENTAL_PROBE_SSH_DEADLINE_SECONDS: int = Field(
+        env="RENTAL_PROBE_SSH_DEADLINE_SECONDS", default=90, gt=0
+    )
     # A node whose containers cannot reach the internet passed every check. CHECK runs the rental probe's
     # `egress` step, which resolves and fetches pypi.org inside its renter container, and fails the
     # probe on it with NO_OUTBOUND_INTERNET (score 0). Slow still passes. Decider: taiberium; backup jam6099.
@@ -598,12 +715,20 @@ class Settings(BaseSettings):
     # are the finding and fail the node (CONTAINER_DOWNLOAD_SLOW, score 0) when both were read on the rentals network.
     # MIN_MBPS is a fifth of NETWORK_MIN_PACKAGE_DOWNLOAD_SPEED_MBPS (50): one cold single-stream CDN object
     # read 32-88 Mbps on healthy nodes (DAH-2959), so 50 would flag them; the defect is two orders of magnitude lower.
-    CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED: bool = Field(env="CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED", default=True)
-    CONTAINER_DOWNLOAD_SPEED_MIN_MBPS: float = Field(env="CONTAINER_DOWNLOAD_SPEED_MIN_MBPS", default=10.0, gt=0)
+    CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED: bool = Field(
+        env="CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED", default=True
+    )
+    CONTAINER_DOWNLOAD_SPEED_MIN_MBPS: float = Field(
+        env="CONTAINER_DOWNLOAD_SPEED_MIN_MBPS", default=10.0, gt=0
+    )
     # the same container's upload of 16 MiB to Cloudflare's speed-test sink (what a pod sends: checkpoints, results)
-    CONTAINER_UPLOAD_SPEED_MIN_MBPS: float = Field(env="CONTAINER_UPLOAD_SPEED_MIN_MBPS", default=10.0, gt=0)
+    CONTAINER_UPLOAD_SPEED_MIN_MBPS: float = Field(
+        env="CONTAINER_UPLOAD_SPEED_MIN_MBPS", default=10.0, gt=0
+    )
     # DAH-6887 rollout switch: on (30 Nov 2026); set false in the validator env to turn it off
-    CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=True)
+    CONTAINER_SPEED_FLEET_RULE_ENFORCED: bool = Field(
+        env="CONTAINER_SPEED_FLEET_RULE_ENFORCED", default=True
+    )
     CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS: float = Field(
         env="CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS", default=6.0, gt=0
     )
@@ -616,11 +741,21 @@ class Settings(BaseSettings):
     # DISK_MIN_MB_PER_S) zero the score (RENTED_THROUGHPUT_SLOW). A side whose last 2 s before the probe already
     # moved BUSY_MBPS (host NICs) or DISK_BUSY_MB_PER_S (docker root disk) is no verdict: the renter is using it, and it is not slow.
     # So is a failing side the rented pods' own counters show they used while the probe measured it (rented_throughput.DURING_*).
-    RENTED_THROUGHPUT_CHECK_ENABLED: bool = Field(env="RENTED_THROUGHPUT_CHECK_ENABLED", default=True)
-    RENTED_THROUGHPUT_INTERVAL_HOURS: float = Field(env="RENTED_THROUGHPUT_INTERVAL_HOURS", default=3.0, gt=0)
-    RENTED_THROUGHPUT_DISK_MIN_MB_PER_S: float = Field(env="RENTED_THROUGHPUT_DISK_MIN_MB_PER_S", default=50.0, gt=0)
-    RENTED_THROUGHPUT_BUSY_MBPS: float = Field(env="RENTED_THROUGHPUT_BUSY_MBPS", default=200.0, gt=0)
-    RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S: float = Field(env="RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S", default=200.0, gt=0)
+    RENTED_THROUGHPUT_CHECK_ENABLED: bool = Field(
+        env="RENTED_THROUGHPUT_CHECK_ENABLED", default=True
+    )
+    RENTED_THROUGHPUT_INTERVAL_HOURS: float = Field(
+        env="RENTED_THROUGHPUT_INTERVAL_HOURS", default=3.0, gt=0
+    )
+    RENTED_THROUGHPUT_DISK_MIN_MB_PER_S: float = Field(
+        env="RENTED_THROUGHPUT_DISK_MIN_MB_PER_S", default=50.0, gt=0
+    )
+    RENTED_THROUGHPUT_BUSY_MBPS: float = Field(
+        env="RENTED_THROUGHPUT_BUSY_MBPS", default=200.0, gt=0
+    )
+    RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S: float = Field(
+        env="RENTED_THROUGHPUT_DISK_BUSY_MB_PER_S", default=200.0, gt=0
+    )
     # DAH-5244: before its port-check container (and the rented-throughput probe) the validator times `sync -f` on
     # the host's Docker root - the wait every `docker run` pays while a tenant's dirty pages sit on that filesystem
     # - and reads the Docker-root disk and host Dirty around it (services/task/host_disk.py). CHECK_ENABLED takes
@@ -630,14 +765,18 @@ class Settings(BaseSettings):
     # such a cycle), and leaves out the rented-throughput probe container under pressure (a probe that runs under
     # it judges no disk side). Shadow by default: a week of readings decides the flip.
     DISK_PRESSURE_CHECK_ENABLED: bool = Field(env="DISK_PRESSURE_CHECK_ENABLED", default=True)
-    DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED: bool = Field(env="DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", default=False)
+    DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED: bool = Field(
+        env="DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", default=False
+    )
 
     # DAH-5320: IdleDiskWriteCheck, last in the pipeline, writes the same 256 MiB with fsync on idle and filler nodes
     # once a day per node (skipped while the docker root disk already moves DISK_BUSY_MB_PER_S) and logs
     # IDLE_DISK_WRITE with a shadow verdict against DISK_MIN_MB_PER_S. Logged only; ENFORCE_ENABLED is read by nothing
     # yet (the follow-up zeroes the score on a slow disk).
     IDLE_DISK_WRITE_CHECK_ENABLED: bool = Field(env="IDLE_DISK_WRITE_CHECK_ENABLED", default=True)
-    IDLE_DISK_WRITE_ENFORCE_ENABLED: bool = Field(env="IDLE_DISK_WRITE_ENFORCE_ENABLED", default=False)
+    IDLE_DISK_WRITE_ENFORCE_ENABLED: bool = Field(
+        env="IDLE_DISK_WRITE_ENFORCE_ENABLED", default=False
+    )
     # a node running a filler is busy from this rate of sectors read plus written on the docker root disks: a filler
     # moving less than DISK_BUSY_MB_PER_S would otherwise share the disk with the probe and lower the reading
     IDLE_DISK_WRITE_FILLER_BUSY_MB_PER_S: float = Field(
@@ -649,7 +788,9 @@ class Settings(BaseSettings):
     # SshdBootstrapCheck fails the unrented node (SSHD_BOOTSTRAP_FAILED, score 0) until a filler create
     # verifies sshd again. Enforcing by default: a listed node renters cannot reach. Off = logged as
     # SSHD_BOOTSTRAP_FAILED_OBSERVED, score unchanged.
-    SSHD_BOOTSTRAP_ENFORCEMENT_ENABLED: bool = Field(env="SSHD_BOOTSTRAP_ENFORCEMENT_ENABLED", default=True)
+    SSHD_BOOTSTRAP_ENFORCEMENT_ENABLED: bool = Field(
+        env="SSHD_BOOTSTRAP_ENFORCEMENT_ENABLED", default=True
+    )
     REGISTRY_PULL_CHECK_ENABLED: bool = Field(env="REGISTRY_PULL_CHECK_ENABLED", default=True)
     REGISTRY_PULL_PROBE_INTERVAL_HOURS: float = Field(
         env="REGISTRY_PULL_PROBE_INTERVAL_HOURS", default=6.0, gt=0
@@ -666,13 +807,17 @@ class Settings(BaseSettings):
         env="UNREACHABLE_EXECUTOR_REPORT_ENABLED", default=False
     )
     SKIP_COLLATERAL_PENALTY: bool = Field(env="SKIP_COLLATERAL_PENALTY", default=True)
-    DRY_RUN: bool = Field(env="DRY_RUN", default=False, description="Run validation without publishing scores/weights")
+    DRY_RUN: bool = Field(
+        env="DRY_RUN", default=False, description="Run validation without publishing scores/weights"
+    )
     # DAH-4001 — delayed idle settlement. off: today's behaviour, nothing reported. shadow: post every cycle's
     # vector and per-node rows to the backend and read its settled vector every tempo for comparison only; live
     # weights unchanged. enforce: submit the backend's settled vector (the cycles scored a day earlier, inactive
     # nodes' idle shares moved to the verified burner); with none to serve, submit this tempo's vector with its
     # idle moved to the burner, never an older vector.
-    SETTLEMENT_MODE: Literal["off", "shadow", "enforce"] = Field(env="SETTLEMENT_MODE", default="off")
+    SETTLEMENT_MODE: Literal["off", "shadow", "enforce"] = Field(
+        env="SETTLEMENT_MODE", default="off"
+    )
     # Docker Hub `namespace/name:tag`: the registry digest is read for exactly that tag, so a ref
     # without one (or with a registry host or digest) has no digest to read and must stop startup
     EXECUTOR_IMAGE_REF: str = Field(
@@ -700,11 +845,17 @@ class Settings(BaseSettings):
     # for a future investigation. Lives on the main settings (not DebugSettings,
     # which is local-dev only) so it is configurable in staging/prod where the
     # real slow connects happen.
-    SSH_DEBUG_LOGGING: bool = Field(env="SSH_DEBUG_LOGGING", default=False, description="Enable verbose asyncssh SSH handshake debug logging and per-connect phase timing")
+    SSH_DEBUG_LOGGING: bool = Field(
+        env="SSH_DEBUG_LOGGING",
+        default=False,
+        description="Enable verbose asyncssh SSH handshake debug logging and per-connect phase timing",
+    )
 
     # Root log level. DEBUG brings back the per-cycle check outcomes that repeat the previous cycle
     # and the per-executor job-result dump after scoring; asyncssh and sqlalchemy keep their own levels.
-    LOG_LEVEL: str = Field(env="LOG_LEVEL", default="INFO", description="Root log level (DEBUG, INFO, WARNING, ...)")
+    LOG_LEVEL: str = Field(
+        env="LOG_LEVEL", default="INFO", description="Root log level (DEBUG, INFO, WARNING, ...)"
+    )
 
     # Spot rental incentive. True: a rented spot node the backend
     # lists in provider_spot_executor_ids earns rental incentive at 0.5 x what the same node would
@@ -737,8 +888,12 @@ class Settings(BaseSettings):
     )
     COLLATERAL_CONTRACT_VERSION: str = "1.0.2"
     COLLATERAL_DAYS: int = 7
-    COLLATERAL_STATUS_TIMEOUT_SECONDS: float = Field(env="COLLATERAL_STATUS_TIMEOUT_SECONDS", default=5.0, gt=0)
-    COLLATERAL_STATUS_CACHE_SECONDS: int = Field(env="COLLATERAL_STATUS_CACHE_SECONDS", default=1800, ge=0)
+    COLLATERAL_STATUS_TIMEOUT_SECONDS: float = Field(
+        env="COLLATERAL_STATUS_TIMEOUT_SECONDS", default=5.0, gt=0
+    )
+    COLLATERAL_STATUS_CACHE_SECONDS: int = Field(
+        env="COLLATERAL_STATUS_CACHE_SECONDS", default=1800, ge=0
+    )
 
     FEATURE_FLAGS: dict[str, bool] = {
         FeatureFlag.VERIFYX_NETWORK_VALIDATION: False,  # If it's True - then bad internet connection will raise error on synthetic job
@@ -774,7 +929,9 @@ class Settings(BaseSettings):
         env="CC_VBIOS_MINIMUMS", default={"B200": "97.00.E4.00.XX", "B300": "97.10.64.00.XX"}
     )
     # On (default) = a CC multi-GPU node below the minimum fails like an identity finding. Off = shadow: only logged.
-    CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED: bool = Field(env="CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED", default=True)
+    CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED: bool = Field(
+        env="CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED", default=True
+    )
     # Hosted NRAS endpoint (interim verification locus; a local nv-verifier removes
     # this outbound SPOF before fleet enforcement — see remediation plan CD4).
     NVIDIA_NRAS_URL: str = Field(
@@ -782,7 +939,9 @@ class Settings(BaseSettings):
     )
     # Optional comma-separated allowlist of NRAS `hwmodel` claims (e.g. "GH100 A01 GSP BROM").
     # Empty = no hwmodel constraint. Substring-prefix match per entry.
-    GPU_ATTESTATION_ALLOWED_HWMODELS: str = Field(env="GPU_ATTESTATION_ALLOWED_HWMODELS", default="")
+    GPU_ATTESTATION_ALLOWED_HWMODELS: str = Field(
+        env="GPU_ATTESTATION_ALLOWED_HWMODELS", default=""
+    )
 
     # G2 — monotonic version floor for the measured compose (runner) releases.
     # Whitelisted compose hashes carry a version; hashes below the floor are rejected
@@ -838,7 +997,9 @@ class Settings(BaseSettings):
     #   (the central miner refreshes that snapshot every 30 s); the 120-s retry stays for every other reason.
     # Scored cycles never take this path: the wave passes first_pass=False. Off by default.
     VALIDATION_FAST_PATH_ENABLED: bool = Field(env="VALIDATION_FAST_PATH_ENABLED", default=False)
-    EXPRESS_LANE_FAST_TICK_SECONDS: int = Field(env="EXPRESS_LANE_FAST_TICK_SECONDS", default=15, gt=0)
+    EXPRESS_LANE_FAST_TICK_SECONDS: int = Field(
+        env="EXPRESS_LANE_FAST_TICK_SECONDS", default=15, gt=0
+    )
     EXPRESS_LANE_MINER_SNAPSHOT_RETRY_SECONDS: int = Field(
         env="EXPRESS_LANE_MINER_SNAPSHOT_RETRY_SECONDS", default=35, gt=0
     )
@@ -865,40 +1026,51 @@ class Settings(BaseSettings):
     # is authoritative for the size cap but the validator double-checks it as
     # defense-in-depth.
     CUSTOM_DOCKERFILE_BUILD_TIMEOUT_SECONDS: int = Field(
-        env="CUSTOM_DOCKERFILE_BUILD_TIMEOUT_SECONDS", default=1200,
+        env="CUSTOM_DOCKERFILE_BUILD_TIMEOUT_SECONDS",
+        default=1200,
         description="Hard timeout for `docker build` of a custom-dockerfile pod (seconds).",
     )
     CUSTOM_DOCKERFILE_EXPORT_MIN_BYTES_PER_SECOND: int = Field(
-        env="CUSTOM_DOCKERFILE_EXPORT_MIN_BYTES_PER_SECOND", default=10 * 1024 * 1024, gt=0,
+        env="CUSTOM_DOCKERFILE_EXPORT_MIN_BYTES_PER_SECOND",
+        default=10 * 1024 * 1024,
+        gt=0,
         description=(
             "Slowest image export (DinD `docker save | docker load` onto the host) the export timeout allows "
             "for: the timeout is the built image's size at this rate, never below the build timeout."
         ),
     )
     CUSTOM_DOCKERFILE_TOTAL_BUDGET_SECONDS: int = Field(
-        env="CUSTOM_DOCKERFILE_TOTAL_BUDGET_SECONDS", default=3300, gt=0,
+        env="CUSTOM_DOCKERFILE_TOTAL_BUDGET_SECONDS",
+        default=3300,
+        gt=0,
         description=(
             "Ceiling for setup + build + export of one custom-dockerfile pod. The backend fails a pod "
             "still PENDING after 1 h, so a size-scaled export never runs past this."
         ),
     )
     CUSTOM_DOCKERFILE_MAX_BYTES: int = Field(
-        env="CUSTOM_DOCKERFILE_MAX_BYTES", default=65_536,
+        env="CUSTOM_DOCKERFILE_MAX_BYTES",
+        default=65_536,
         description="Defense-in-depth cap on dockerfile_content size; route is authoritative.",
     )
     CUSTOM_DOCKERFILE_BUILD_CONTEXT_HOSTS: str = Field(
-        env="CUSTOM_DOCKERFILE_BUILD_CONTEXT_HOSTS", default="",
+        env="CUSTOM_DOCKERFILE_BUILD_CONTEXT_HOSTS",
+        default="",
         description=(
             "Comma-separated hosts a build_context_url may name (https only). Empty: a request that "
             "names a build context fails at build_context instead of building without the files."
         ),
     )
     CUSTOM_DOCKERFILE_BUILD_CONTEXT_MAX_BYTES: int = Field(
-        env="CUSTOM_DOCKERFILE_BUILD_CONTEXT_MAX_BYTES", default=100 * 1024 * 1024, gt=0,
+        env="CUSTOM_DOCKERFILE_BUILD_CONTEXT_MAX_BYTES",
+        default=100 * 1024 * 1024,
+        gt=0,
         description="Largest build-context archive the validator downloads (compressed bytes).",
     )
     CUSTOM_DOCKERFILE_BUILD_CONTEXT_MAX_UNPACKED_BYTES: int = Field(
-        env="CUSTOM_DOCKERFILE_BUILD_CONTEXT_MAX_UNPACKED_BYTES", default=1024 * 1024 * 1024, gt=0,
+        env="CUSTOM_DOCKERFILE_BUILD_CONTEXT_MAX_UNPACKED_BYTES",
+        default=1024 * 1024 * 1024,
+        gt=0,
         description="Largest total size of the files in a build-context archive.",
     )
     # DAH-2211 — internet-enabled custom builds run inside a throwaway sysbox
@@ -907,19 +1079,24 @@ class Settings(BaseSettings):
     # unprivileged-on-host (user-namespaced) container. Egress is firewalled
     # host-side to block cloud metadata + RFC1918. See the DAH-2211 build flow.
     CUSTOM_DOCKERFILE_DIND_IMAGE: str = Field(
-        env="CUSTOM_DOCKERFILE_DIND_IMAGE", default="daturaai/dind:0.0.3",
+        env="CUSTOM_DOCKERFILE_DIND_IMAGE",
+        default="daturaai/dind:0.0.3",
         description="Sysbox DinD image used to build custom-dockerfile pods in isolation.",
     )
     CUSTOM_DOCKERFILE_DIND_CPUS: str = Field(
-        env="CUSTOM_DOCKERFILE_DIND_CPUS", default="4",
+        env="CUSTOM_DOCKERFILE_DIND_CPUS",
+        default="4",
         description="--cpus limit for the throwaway DinD build container.",
     )
     CUSTOM_DOCKERFILE_DIND_MEMORY: str = Field(
-        env="CUSTOM_DOCKERFILE_DIND_MEMORY", default="8g",
+        env="CUSTOM_DOCKERFILE_DIND_MEMORY",
+        default="8g",
         description="--memory limit for the throwaway DinD build container.",
     )
     RENTAL_PIDS_LIMIT_PER_CPU: int = Field(
-        env="RENTAL_PIDS_LIMIT_PER_CPU", default=4096, ge=0,
+        env="RENTAL_PIDS_LIMIT_PER_CPU",
+        default=4096,
+        ge=0,
         description=(
             "cgroup pids.max granted to a rental container per allocated CPU. 0 disables the limit "
             "(rollback switch). The product is clamped to RENTAL_PIDS_LIMIT_CAP; a rental with no "
@@ -928,7 +1105,9 @@ class Settings(BaseSettings):
         ),
     )
     RENTAL_PIDS_LIMIT_CAP: int = Field(
-        env="RENTAL_PIDS_LIMIT_CAP", default=1_048_576, gt=0,
+        env="RENTAL_PIDS_LIMIT_CAP",
+        default=1_048_576,
+        gt=0,
         description=(
             "Absolute ceiling for a rental container's pids.max, and the value used when the rental "
             "has no per-pod CPU cap. Kept well below a host's kernel.pid_max so a fork bomb still hits "
@@ -936,7 +1115,9 @@ class Settings(BaseSettings):
         ),
     )
     RENTAL_PIDS_LIMIT_HOST_MARGIN: int = Field(
-        env="RENTAL_PIDS_LIMIT_HOST_MARGIN", default=4096, ge=0,
+        env="RENTAL_PIDS_LIMIT_HOST_MARGIN",
+        default=4096,
+        ge=0,
         description=(
             "PIDs reserved for the host's own tasks (sshd, dockerd, the executor) when a rental "
             "container's pids.max is clamped to the executor's actual kernel.pid_max. The container "
@@ -945,7 +1126,9 @@ class Settings(BaseSettings):
         ),
     )
     RENTAL_HOST_RAM_RESERVE_GB: int = Field(
-        env="RENTAL_HOST_RAM_RESERVE_GB", default=8, ge=0,
+        env="RENTAL_HOST_RAM_RESERVE_GB",
+        default=8,
+        ge=0,
         description=(
             "RAM kept back for the host's own use outside the rental's cgroup (sshd, dockerd, the "
             "executor, NVIDIA driver memory): the container's limit is at most (host MemTotal minus "
@@ -954,22 +1137,30 @@ class Settings(BaseSettings):
         ),
     )
     RENTAL_HOST_RAM_RESERVE_PERCENT: float = Field(
-        env="RENTAL_HOST_RAM_RESERVE_PERCENT", default=10.0, ge=0, lt=100,
+        env="RENTAL_HOST_RAM_RESERVE_PERCENT",
+        default=10.0,
+        ge=0,
+        lt=100,
         description=(
             "Percent of host RAM kept back, see RENTAL_HOST_RAM_RESERVE_GB (10 %, as the backend: an idle "
             "376 GiB host used 14 GiB outside the rental's cgroup, more than the former 3 %)."
         ),
     )
     RENTAL_LOG_MAX_SIZE: str = Field(
-        env="RENTAL_LOG_MAX_SIZE", default="100m",
+        env="RENTAL_LOG_MAX_SIZE",
+        default="100m",
         description="json-file max-size of a rental container's log, so its stdout cannot fill the host disk.",
     )
     RENTAL_LOG_MAX_FILE: int = Field(
-        env="RENTAL_LOG_MAX_FILE", default=3, gt=0,
+        env="RENTAL_LOG_MAX_FILE",
+        default=3,
+        gt=0,
         description="json-file max-file of a rental container's log (see RENTAL_LOG_MAX_SIZE).",
     )
     CUSTOM_DOCKERFILE_DIND_READY_TIMEOUT_SECONDS: int = Field(
-        env="CUSTOM_DOCKERFILE_DIND_READY_TIMEOUT_SECONDS", default=60, gt=0,
+        env="CUSTOM_DOCKERFILE_DIND_READY_TIMEOUT_SECONDS",
+        default=60,
+        gt=0,
         description=(
             "Readiness budget for the inner DinD dockerd: this many one-second probes; each probe is "
             "bounded by min(this value, 10) s (a `docker info` that hangs counts as one not-ready "
@@ -978,7 +1169,9 @@ class Settings(BaseSettings):
         ),
     )
     CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS: int = Field(
-        env="CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS", default=180, gt=0,
+        env="CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS",
+        default=180,
+        gt=0,
         description=(
             "Max seconds for each setup command before a custom build (sysbox preflight, DinD "
             "start including its image pull, IP and resolver reads, the egress firewall helper, "
@@ -995,7 +1188,7 @@ class Settings(BaseSettings):
             "container IP. Build still has full public-internet egress."
         ),
     )
-    
+
     VOLUME_MASTER_SECRET: str | None = Field(env="VOLUME_MASTER_SECRET", default=None)
     ENABLE_MODEL_CACHE_PASSTHROUGH: bool = Field(
         env="ENABLE_MODEL_CACHE_PASSTHROUGH",
@@ -1023,7 +1216,9 @@ class Settings(BaseSettings):
         # remedy, a new secret, leaves every volume encrypted under the old one unreadable
         encoded = secret.encode()
         if any(encoded[period:] == encoded[:-period] for period in range(1, 9)):
-            logger.warning("VOLUME_MASTER_SECRET repeats a unit of at most 8 bytes, so it holds at most 64 bits")
+            logger.warning(
+                "VOLUME_MASTER_SECRET repeats a unit of at most 8 bytes, so it holds at most 64 bits"
+            )
         return self
 
     def get_bittensor_wallet(self) -> "Wallet":
@@ -1094,20 +1289,18 @@ class Settings(BaseSettings):
             raise RuntimeError("Debug miner not configured")
 
         miner = type("Miner", (object,), {})()
-        miner.hotkey            = self.debug.MINER_HOTKEY
-        miner.coldkey           = self.debug.MINER_COLDKEY
-        miner.uid               = self.debug.MINER_UID
-        miner.axon_info         = type("AxonInfo", (object,), {})()
-        miner.axon_info.ip      = self.debug.MINER_ADDRESS
-        miner.axon_info.port    = self.debug.MINER_PORT
+        miner.hotkey = self.debug.MINER_HOTKEY
+        miner.coldkey = self.debug.MINER_COLDKEY
+        miner.uid = self.debug.MINER_UID
+        miner.axon_info = type("AxonInfo", (object,), {})()
+        miner.axon_info.ip = self.debug.MINER_ADDRESS
+        miner.axon_info.port = self.debug.MINER_PORT
         miner.axon_info.is_serving = True
         return miner
 
 
 settings = Settings()
-shared_client = SharedConfigClient(
-    api_url=f"{settings.COMPUTE_REST_API_URL}/v1/shared-config"
-)
+shared_client = SharedConfigClient(api_url=f"{settings.COMPUTE_REST_API_URL}/v1/shared-config")
 
 
 def get_total_burn_emission() -> float:

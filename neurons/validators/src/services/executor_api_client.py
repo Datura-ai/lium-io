@@ -28,13 +28,21 @@ from datura.requests.validator_requests import (
     VerifyXStep,
     local_verify_signing_blob,
 )
-
 from services.node_host import node_session
 
 # One definition for both sides (datura, #1339): the executor's payloads/verify.py and
 # local_verify_service.py import the same names, so the two ends cannot drift apart.
 SCHEMA = LOCAL_VERIFY_SCHEMA
 CAPABILITY = LOCAL_VERIFY_CAPABILITY
+# `liumd collect`: one signed collection intent, one typed snapshot. Separate from the verify
+# schema so an older liumd refuses it with a typed code instead of reading it as a verify intent.
+COLLECT_SCHEMA = "lium.collect/1"
+COLLECT_DOMAIN_HOST = "host"
+COLLECT_DOMAIN_GPU_HEALTH = "gpu_health"
+COLLECT_DOMAIN_DOCKER = "docker"
+COLLECT_DOMAIN_NETWORK = "network"
+COLLECT_DOMAIN_RENTALS = "rentals"
+COLLECT_DOMAIN_SECURITY = "security"
 # The executor refuses an intent whose issued_at is more than its window (120 s default) from its
 # clock and whose expiry is further than about two windows out; stay inside both.
 INTENT_TTL_SECONDS = 120
@@ -73,6 +81,8 @@ MAX_ANSWER_BYTES = 2 * 1024 * 1024
 MAX_CAPABILITIES = 32
 MAX_CAPABILITY_CHARS = 64
 DETAIL_MAX_CHARS = 300
+
+
 async def _read_bounded(response, limit: int) -> bytes:
     """The body up to `limit` bytes; one byte more marks it oversized (the caller checks the
     length). `StreamReader.read(n)` may return short, so this collects until the cap or EOF."""
@@ -133,6 +143,28 @@ def build_intent(
             "ports": True,
             "inspector": True,
         },
+    }
+
+
+def build_collect_intent(
+    *,
+    executor_uuid: str,
+    miner_hotkey: str,
+    domain: str = COLLECT_DOMAIN_HOST,
+    deadline_s: int = 60,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """The collection intent as signed and sent. Same envelope as `build_intent`, one domain."""
+    now = time.time() if now is None else now
+    return {
+        "schema": COLLECT_SCHEMA,
+        "nonce": secrets.token_hex(16),
+        "issued_at": int(now),
+        "expires_at": int(now) + INTENT_TTL_SECONDS,
+        "executor_uuid": executor_uuid,
+        "miner_hotkey": miner_hotkey,
+        "domain": domain,
+        "deadline_s": deadline_s,
     }
 
 
@@ -237,7 +269,7 @@ class Advertised:
 _APPLIES_RENTAL_EGRESS: set[tuple] = set()
 
 
-async def applies_rental_egress(client: "ExecutorApiClient", executor_info) -> bool:
+async def applies_rental_egress(client: ExecutorApiClient, executor_info) -> bool:
     """Whether this executor writes the rental egress rules itself, from its /version or, while that cannot be read,
     from its last answer."""
     advertised = await client.advertised(executor_info)
@@ -274,11 +306,15 @@ class ExecutorApiClient:
         }
         # the executor runs one apply at a time: at worst the one in progress, then this one, each bounded by the
         # helper's own timeout
-        timeout = aiohttp.ClientTimeout(total=2 * HELPER_TIMEOUT_SECONDS, connect=self.connect_timeout_s)
+        timeout = aiohttp.ClientTimeout(
+            total=2 * HELPER_TIMEOUT_SECONDS, connect=self.connect_timeout_s
+        )
         try:
             async with self._session_factory(timeout=timeout) as session:
                 async with session.post(
-                    f"{self.base_url(executor_info)}{RENTAL_EGRESS_APPLY_PATH}", json=body, allow_redirects=False
+                    f"{self.base_url(executor_info)}{RENTAL_EGRESS_APPLY_PATH}",
+                    json=body,
+                    allow_redirects=False,
                 ) as response:
                     if response.status != 200:
                         return False

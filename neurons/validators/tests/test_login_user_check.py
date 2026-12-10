@@ -151,3 +151,103 @@ async def test_a_session_that_drops_while_the_uid_is_read_ends_the_run_on_the_tr
     )
     assert not ok and events[-1].reason_code == "EXECUTOR_TRANSPORT_UNREACHABLE"
     assert "LOGIN_USER_UNREAD" not in [e.reason_code for e in events]
+
+
+def _security_snapshot(*, uid0=(), login=()) -> dict:
+    return {
+        "snapshot": {
+            "accounts": {"uid0_users": list(uid0), "login_users": list(login)},
+        },
+        "nonce": "n",
+    }
+
+
+def _account(name: str, uid: int) -> dict:
+    return {"name": name, "uid": uid, "shell": "/bin/bash", "login_shell": True, "password": "locked"}
+
+
+async def test_the_login_uid_comes_from_the_stored_snapshot_when_enabled(monkeypatch):
+    from services.task.checks import login_user
+    from tests.helpers import build_state
+
+    monkeypatch.setattr(login_user.settings, "VALIDATOR_LIUMD_SECURITY", False)
+    old = await LoginUserCheck().run(make_context(runner=_Runner("0\n")))
+
+    monkeypatch.setattr(login_user.settings, "VALIDATOR_LIUMD_SECURITY", True)
+    runner = _Runner("")
+    ctx = make_context(
+        runner=runner,
+        state=build_state(security_snapshot=_security_snapshot(uid0=[_account("root", 0)])),
+    )
+
+    result = await LoginUserCheck().run(ctx)
+
+    assert result.passed is old.passed is True
+    assert result.event.model_dump(exclude={"trace_id", "when"}) == old.event.model_dump(exclude={"trace_id", "when"})
+    assert result.event.reason_code == "LOGIN_USER_ROOT"
+    assert result.event.what_we_saw["login_uid"] == "0"
+    assert runner.commands == []
+
+
+async def test_a_non_root_snapshot_row_is_refused(monkeypatch):
+    from datura.requests.miner_requests import ExecutorSSHInfo
+    from services.task.checks import login_user
+    from tests.helpers import build_state
+
+    executor = ExecutorSSHInfo(
+        uuid="executor-123", address="127.0.0.1", port=22, ssh_username="lium", ssh_port=22,
+        python_path="/usr/bin/python", root_dir="/root/app", price_per_gpu=0.5,
+    )
+    monkeypatch.setattr(login_user.settings, "VALIDATOR_LIUMD_SECURITY", False)
+    old = await LoginUserCheck().run(make_context(executor=executor, runner=_Runner("1000\n")))
+
+    monkeypatch.setattr(login_user.settings, "VALIDATOR_LIUMD_SECURITY", True)
+    runner = _Runner("")
+    ctx = make_context(
+        executor=executor,
+        runner=runner,
+        state=build_state(security_snapshot=_security_snapshot(login=[_account("lium", 1000)])),
+    )
+
+    result = await LoginUserCheck().run(ctx)
+
+    assert result.passed is old.passed is False
+    assert result.event.model_dump(exclude={"trace_id", "when"}) == old.event.model_dump(exclude={"trace_id", "when"})
+    assert result.event.reason_code == "LOGIN_USER_NOT_ROOT"
+    assert result.event.what_we_saw["login_uid"] == "1000"
+    assert runner.commands == []
+
+
+async def test_a_login_the_snapshot_does_not_list_falls_back_to_the_read(monkeypatch):
+    from services.task.checks import login_user
+    from tests.helpers import build_state
+
+    monkeypatch.setattr(login_user.settings, "VALIDATOR_LIUMD_SECURITY", True)
+    runner = _Runner("0\n")
+    ctx = make_context(
+        runner=runner,
+        state=build_state(security_snapshot=_security_snapshot(uid0=[_account("backup", 0)])),
+    )
+
+    result = await LoginUserCheck().run(ctx)
+
+    assert result.passed is True
+    assert runner.commands == ["id -u"]
+
+
+async def test_the_flag_off_path_ignores_the_snapshot(monkeypatch):
+    from services.task.checks import login_user
+    from tests.helpers import build_state
+
+    monkeypatch.setattr(login_user.settings, "VALIDATOR_LIUMD_SECURITY", False)
+    runner = _Runner("0\n")
+    ctx = make_context(
+        runner=runner,
+        state=build_state(security_snapshot=_security_snapshot(login=[_account("root", 1000)])),
+    )
+
+    result = await LoginUserCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == "LOGIN_USER_ROOT"
+    assert runner.commands == ["id -u"]
