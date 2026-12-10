@@ -4,6 +4,7 @@ from enum import StrEnum
 from core.config import settings
 from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
 from scheduler.commands.base import Command
+from scheduler.commands.cycle_preparation import ReadCyclePreparation
 from scheduler.commands.executor_image import (
     AskRegistryAboutExecutorImage,
     BuildPublication,
@@ -84,8 +85,14 @@ class ExecutorImageCheck(Check):
     target_kind = TargetKind.NODE
     memory_type = ExecutorImageMemory
 
+    def __init__(self, preparation: ReadCyclePreparation | None = None) -> None:
+        self.preparation = preparation
+
     def get_needed_commands(self, target: Node) -> list[Command]:
-        return [ReadMachineSpecs(), AskRegistryAboutExecutorImage()]
+        commands: list[Command] = [ReadMachineSpecs(), AskRegistryAboutExecutorImage()]
+        if self.preparation is not None:
+            commands.append(self.preparation)
+        return commands
 
     def decide_verdict(self, check_input: CheckInput) -> Decision:
         # the image the executor runs against the release the registry serves and the ones it just replaced
@@ -94,10 +101,22 @@ class ExecutorImageCheck(Check):
             return Decision(
                 Verdict.UNKNOWN, reason=ExecutorImageReason.EXPECTED_DIGEST_UNREAD, next_memory=check_input.memory
             )
-        next_memory = get_memory_after_reading_expected_digest(
-            check_input.memory, reading.expected_digest, check_input.checked_at
-        )
-        image_status = get_image_status_or_none(reading, next_memory)
+        if self.preparation is not None:
+            preparation = check_input.readings[ReadCyclePreparation]
+            policy = preparation.image_policy if preparation is not None else None
+            if policy is None or policy.executor is None or policy.executor.digest != reading.expected_digest:
+                return Decision(Verdict.UNKNOWN, reason="cycle_image_policy_unavailable")
+            image_status = policy.report(reading.observed_digest).status
+            if image_status is ImageVerdict.OUTDATED and (
+                reading.observed_digest is None or reading.build_publication is BuildPublication.NOT_PUBLISHED
+            ):
+                image_status = ImageVerdict.UNOFFICIAL
+            next_memory = None
+        else:
+            next_memory = get_memory_after_reading_expected_digest(
+                check_input.memory, reading.expected_digest, check_input.checked_at
+            )
+            image_status = get_image_status_or_none(reading, next_memory)
         if image_status is None:
             return Decision(
                 Verdict.UNKNOWN, reason=ExecutorImageReason.BUILD_PUBLICATION_UNREAD, next_memory=next_memory

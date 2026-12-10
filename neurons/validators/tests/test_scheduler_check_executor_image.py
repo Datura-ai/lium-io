@@ -11,6 +11,7 @@ from scheduler.checks.executor_image import (
     ReplacedRelease,
 )
 from scheduler.commands import executor_image as executor_image_commands
+from scheduler.commands.cycle_preparation import CyclePreparation, ReadCyclePreparation
 from scheduler.commands.executor_image import (
     AskRegistryAboutExecutorImage,
     BuildPublication,
@@ -20,7 +21,7 @@ from scheduler.commands.executor_image import (
 from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler.targets import Node
 from scheduler_factories import CHECKED_AT, NODE, build_check_input
-from services.executor_image_policy import ExecutorImageReport, ImageVerdict
+from services.executor_image_policy import ExecutorImageReport, ImageVerdict, build_expected_image_snapshot
 from test_scheduler_machine_specs import build_machine_specs_reading, build_raw_machine_specs
 
 EXPECTED_DIGEST = "sha256:" + "a" * 64
@@ -352,3 +353,31 @@ async def test_the_expected_digest_is_read_once_for_the_nodes_that_ask_within_th
 
     # Assert
     assert registry.expected_digest_read_count == 1
+
+
+@pytest.mark.parametrize("target,expected_verdict", [(NODE, Verdict.FAILED), (RENTED_NODE, Verdict.OK)])
+def test_the_current_cycle_policy_decides_a_previous_image_even_when_node_memory_keeps_it(target, expected_verdict):
+    snapshot = build_expected_image_snapshot(EXPECTED_DIGEST)
+    preparation = CyclePreparation(100, snapshot, True, True)
+    reading = ExecutorImageRegistryReading(PREVIOUS_DIGEST, EXPECTED_DIGEST, BuildPublication.PUBLISHED)
+    memory = ExecutorImageMemory(EXPECTED_DIGEST, (ReplacedRelease(PREVIOUS_DIGEST, CHECKED_AT),))
+    inputs = build_check_input({ReadCyclePreparation: preparation, AskRegistryAboutExecutorImage: reading},
+                               target=target, memory=memory)
+
+    decision = ExecutorImageCheck(ReadCyclePreparation(lambda: None)).decide_verdict(inputs)
+
+    assert decision.verdict == expected_verdict
+    assert decision.evidence.status == ImageVerdict.OUTDATED
+    assert decision.evidence.rented_when_read == target.is_rented
+
+
+@pytest.mark.parametrize("policy_digest", [None, OTHER_DIGEST])
+def test_an_unobserved_or_changed_cycle_policy_leaves_the_image_unresolved(policy_digest):
+    preparation = CyclePreparation(100, build_expected_image_snapshot(policy_digest), True, True)
+    reading = ExecutorImageRegistryReading(PREVIOUS_DIGEST, EXPECTED_DIGEST, BuildPublication.PUBLISHED)
+    inputs = build_check_input({ReadCyclePreparation: preparation, AskRegistryAboutExecutorImage: reading})
+
+    decision = ExecutorImageCheck(ReadCyclePreparation(lambda: None)).decide_verdict(inputs)
+
+    assert decision.verdict == Verdict.UNKNOWN
+    assert decision.spec_values is None

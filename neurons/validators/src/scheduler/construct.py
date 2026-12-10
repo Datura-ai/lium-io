@@ -1,3 +1,8 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
 import bittensor
 
 from clients.backend_client import BackendClient
@@ -5,6 +10,8 @@ from clients.subtensor_client import SubtensorClient
 from core.config import settings, shared_client
 from daos.scheduler_check_state import SchedulerCheckStateDao
 from scheduler.backend_data_source import RefreshedBackendDataSource
+from scheduler.checks.upload_files import UploadFilesCheck
+from scheduler.commands.cycle_preparation import ReadCyclePreparation
 from scheduler.checks.banned_gpu import BannedGpuCheck
 from scheduler.checks.banned_provider import BannedProviderCheck
 from scheduler.checks.base import Check, Family
@@ -89,13 +96,19 @@ from services.verifyx_validation_service import VerifyXValidationService
 SECONDS_PER_HOUR = 3600
 
 
+if TYPE_CHECKING:
+    from core.express_lane import CycleInputs
+
+
 def construct_scheduler(
     *,
     backend_client: BackendClient,
     miner_service: MinerService,
     subtensor_client: SubtensorClient,
     keypair: bittensor.Keypair,
+    cycle_inputs: Callable[[], CycleInputs | None] = lambda: None,
 ) -> Scheduler:
+    preparation = ReadCyclePreparation(cycle_inputs) if settings.VALIDATION_COMPARISON_ENABLED else None
     checks: list[Check] = [
         RentedPodSshCheck(),
         DiskSpaceCheck(),
@@ -124,7 +137,7 @@ def construct_scheduler(
         RentedPodOwnershipCheck(),
         TdxHostCheck(),
         SplitDiskCheck(),
-        ExecutorImageCheck(),
+        ExecutorImageCheck(preparation),
         CollateralStatusCheck(),
         PortsCheck(),
         NeedrestartGuardCheck(),
@@ -134,7 +147,7 @@ def construct_scheduler(
         HardwareIdentityCheck(),
         GpuMemoryHealthCheck(),
     ]
-    if settings.VALIDATION_COMPARISON_ENABLED:
+    if preparation is not None:
         checks = [check for check in checks if isinstance(check, (
             TdxHostCheck, SplitDiskCheck, GpuCountCheck, ExecutorImageCheck, CollateralStatusCheck,
             GpuVramCheck, GraceHostArchCheck, DiskHealthCheck, SpecFloorCheck, GpuModelValidCheck,
@@ -144,7 +157,7 @@ def construct_scheduler(
             LoginUserCheck, HostPidMaxCheck, RentalNetworkCheck, DockerCpuCheck, RentedPodSshCheck,
             RentedPodProcFilesystemCheck, RentedPodStorageCheck, RentedPodOwnershipCheck,
         ))]
-        checks.extend((DuplicateExecutorCheck(miner_service.redis_service), GpuFingerprintCheck(miner_service.redis_service),
+        checks.extend((UploadFilesCheck(preparation), DuplicateExecutorCheck(miner_service.redis_service), GpuFingerprintCheck(miner_service.redis_service),
                        SpecChangeCheck(miner_service.redis_service), RentedGpuInventoryCheck(miner_service.redis_service),
                        GpuClockLockCheck(miner_service.redis_service), GpuPowerLimitCheck(), RentedPodNetworkCheck(),
                        PostRentalGpuRecheckCheck(miner_service.redis_service), GpuUsageCheck(miner_service.redis_service),

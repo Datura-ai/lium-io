@@ -256,6 +256,7 @@ class Validator:
             miner_service=self.miner_service,
             subtensor_client=self.subtensor_client,
             keypair=keypair,
+            cycle_inputs=self.express_lane_cycle_inputs,
         )
 
         # the tempo index already submitted (or read, in shadow, or found empty): should_set_weights stays true for a
