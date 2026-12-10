@@ -17,23 +17,37 @@ ASSETS_DIR = Path(__file__).resolve().parent / "assets" / "static_sshd"
 IN_CONTAINER_DIR = "/opt/lium/ssh"
 FILES = ("sshd", "sshd-session", "sshd-auth", "sftp-server", "ssh-keygen")
 _ARCHES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
+# in IN_CONTAINER_DIR while a pushed build is installed but its sshd is not yet reloaded onto it (INSTALL_SCRIPT)
+RELOAD_PENDING = "reload-pending"
 
 # arch, whether the image brings its own sshd (the bootstrap's get_sshd_binary), then the stamp of the build it runs
 PROBE_SCRIPT = (
     'echo "arch=$(uname -m 2>/dev/null)"; '
     "if [ -x /usr/sbin/sshd ] || command -v sshd >/dev/null 2>&1; then echo image_sshd=1; else echo image_sshd=0; fi; "
-    f"cat {IN_CONTAINER_DIR}/SHA256SUMS 2>/dev/null || true"
+    f"if [ -e {IN_CONTAINER_DIR}/{RELOAD_PENDING} ]; then echo {RELOAD_PENDING}; "
+    f"else cat {IN_CONTAINER_DIR}/SHA256SUMS 2>/dev/null || true; fi"
 )
-# one file from stdin: checked, then moved into place (a running sshd keeps its old inode). Only a matching sha256
-# installs it: an image with no sha256sum (coreutils, busybox) is refused, never trusted on a weaker check.
+# one file from stdin, staged next to the live one as <name>.new: the live build is never touched here. Only a
+# matching sha256 stages it: an image with no sha256sum (coreutils, busybox) is refused, never trusted on a weaker check.
 COPY_SCRIPT = (
     'set -eu; d="$1"; n="$2"; h="$3"; mkdir -p "$d"; cat > "$d/$n.new"; '
     'set -- $(sha256sum "$d/$n.new" 2>/dev/null) ""; '
     'if [ "$1" != "$h" ]; then rm -f "$d/$n.new"; exit 1; fi; '
-    'chmod 755 "$d/$n.new"; mv -f "$d/$n.new" "$d/$n"'
+    'chmod 755 "$d/$n.new"'
 )
-# written last: a pod's stamp only names a build whose every file is in place
-STAMP_SCRIPT = 'set -eu; cat > "$1/SHA256SUMS.new"; mv -f "$1/SHA256SUMS.new" "$1/SHA256SUMS"'
+# the last step, run only once every file is staged: renames all of them and their SHA256SUMS (stdin) into place
+# together, so the live files always match the live SHA256SUMS that the bootstrap checks (a running sshd keeps its old
+# inode). Renames in one dir need no space, so a failed copy leaves the previous build whole. With "pending" ($2) it
+# first marks the pod as not yet reloaded: the probe then reads RELOAD_PENDING instead of the new stamp, so a push
+# whose reload fails is retried; the push clears the mark after the reload (CLEAR_PENDING_SCRIPT).
+INSTALL_SCRIPT = (
+    'set -eu; d="$1"; cat > "$d/SHA256SUMS.new"; '
+    f'if [ "${{2:-}}" = pending ]; then : > "$d/{RELOAD_PENDING}"; fi; '
+    f'for n in {" ".join(FILES)}; do [ -x "$d/$n.new" ] || exit 1; done; '
+    f'for n in {" ".join(FILES)}; do mv -f "$d/$n.new" "$d/$n"; done; '
+    'mv -f "$d/SHA256SUMS.new" "$d/SHA256SUMS"'
+)
+CLEAR_PENDING_SCRIPT = f'rm -f "$1/{RELOAD_PENDING}"'
 # SIGHUP makes the listener re-exec itself from the new file; open sessions keep the old one until they end.
 # /proc/PID/exe reads "<path> (deleted)" once the file was replaced, hence the prefix match. Prints "reloaded" and
 # exits 0 only when the signal reached our sshd; any other case exits non-zero so the push is retried.
@@ -46,9 +60,8 @@ RELOAD_SCRIPT = (
     f'{IN_CONTAINER_DIR}/sshd|"{IN_CONTAINER_DIR}/sshd (deleted)") kill -HUP "$p" && echo reloaded;; *) exit 4;; esac'
 )
 # The pod's ssh setup lock, the one sshd_bootstrap.sh holds while it installs, prepares and starts sshd (the
-# bootstrap's fallback and every watchdog restart). A push holds it from its first copy to its stamp, so the pod never
-# starts sshd from a half-copied build, nor between the reload and the stamp (new files under the old stamp, which the
-# bootstrap's static_sshd_ready refuses). It waits up to $2 seconds for the bootstrap; a lock older than $3 seconds was
+# bootstrap's fallback and every watchdog restart). A push holds it from its first copy to the reload, so the pod's
+# own sshd start never interleaves with it. It waits up to $2 seconds for the bootstrap; a lock older than $3 seconds was
 # left by a validator that died mid-push and is taken over.
 LOCK_DIR = "/run/lium-ssh-setup.lock"
 LOCK_WAIT_SECONDS = 60
@@ -79,8 +92,9 @@ class StaticSshdBuild:
     files: dict[str, bytes]
     sums: str
 
-    def copy_steps(self) -> list[tuple[tuple[str, ...], bytes]]:
-        """(argv, stdin) for each in-container exec that installs this build; the stamp goes last."""
+    def copy_steps(self, *, reload_pending: bool = False) -> list[tuple[tuple[str, ...], bytes]]:
+        """(argv, stdin) for each in-container exec that installs this build: one staging step per file, then the step
+        that puts them and their SHA256SUMS in place together. ``reload_pending``: a push onto a running sshd."""
         steps = [
             (
                 ("sh", "-c", COPY_SCRIPT, "lium-static-sshd", IN_CONTAINER_DIR, name, hashlib.sha256(data).hexdigest()),
@@ -88,7 +102,8 @@ class StaticSshdBuild:
             )
             for name, data in self.files.items()
         ]
-        steps.append((("sh", "-c", STAMP_SCRIPT, "lium-static-sshd", IN_CONTAINER_DIR), self.sums.encode()))
+        install = ("sh", "-c", INSTALL_SCRIPT, "lium-static-sshd", IN_CONTAINER_DIR)
+        steps.append(((*install, "pending") if reload_pending else install, self.sums.encode()))
         return steps
 
 

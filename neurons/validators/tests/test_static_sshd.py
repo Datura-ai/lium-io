@@ -60,7 +60,7 @@ def test_probe_and_push_decision(tmp_path):
     assert not static_sshd.needs_push(current, build)
 
 
-def test_copy_script_installs_a_checked_file_and_refuses_a_bad_one(tmp_path):
+def test_copy_script_stages_a_checked_file_and_refuses_a_bad_one(tmp_path):
     data = b"\x7fELF static"
     dest = tmp_path / "opt"
 
@@ -71,11 +71,66 @@ def test_copy_script_installs_a_checked_file_and_refuses_a_bad_one(tmp_path):
     assert copy("0" * 64).returncode != 0
     assert not (dest / "sshd").exists() and not (dest / "sshd.new").exists()
     assert copy(hashlib.sha256(data).hexdigest()).returncode == 0
-    assert (dest / "sshd").read_bytes() == data
-    assert os.access(dest / "sshd", os.X_OK)
+    assert (dest / "sshd.new").read_bytes() == data and not (dest / "sshd").exists()  # staged, the live file untouched
+    assert os.access(dest / "sshd.new", os.X_OK)
 
-    stamp = subprocess.run(["sh", "-c", static_sshd.STAMP_SCRIPT, "x", str(dest)], input=b"sums\n", timeout=30)
-    assert stamp.returncode == 0 and (dest / "SHA256SUMS").read_text() == "sums\n"
+
+def _old_build_in(dest):
+    # a pod on an older pinned build: every file matches the live SHA256SUMS, as the bootstrap requires
+    dest.mkdir()
+    sums = []
+    for name in static_sshd.FILES:
+        (dest / name).write_bytes(f"old {name}".encode())
+        sums.append(f"{hashlib.sha256(f'old {name}'.encode()).hexdigest()}  {name}")
+    (dest / "SHA256SUMS").write_text("\n".join(sums) + "\n")
+
+
+def _run_step(argv, data, dest):
+    # one copy step as the pod runs it, its fixed in-pod dir moved under tmp_path
+    argv = [str(dest) if a == static_sshd.IN_CONTAINER_DIR else a for a in argv]
+    return subprocess.run(argv, input=data, capture_output=True, timeout=30)
+
+
+def _live_build_is_whole(dest):
+    return subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=dest, capture_output=True).returncode == 0
+
+
+def test_a_copy_that_fails_part_way_leaves_the_pods_previous_build_whole(tmp_path):
+    # stand 2564-07: the push failed at ssh-keygen after sftp-server was replaced, and the pod's restart refused the
+    # mixed set (the bootstrap's sha256sum -c), so the renter lost SSH
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    dest = tmp_path / "opt"
+    _old_build_in(dest)
+    before = {name: (dest / name).read_bytes() for name in (*static_sshd.FILES, "SHA256SUMS")}
+
+    for argv, data in build.copy_steps():
+        if argv[5:6] == ("ssh-keygen",):
+            data = b"cut short"
+        if _run_step(argv, data, dest).returncode != 0:
+            break
+
+    assert {name: (dest / name).read_bytes() for name in before} == before
+    assert _live_build_is_whole(dest)
+
+
+def test_a_pushed_build_goes_in_whole_and_reads_as_pending_until_its_reload(tmp_path):
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    dest = tmp_path / "opt"
+    _old_build_in(dest)
+    probe_script = static_sshd.PROBE_SCRIPT.replace(static_sshd.IN_CONTAINER_DIR, str(dest))
+
+    def probe():
+        out = subprocess.run(["sh", "-c", probe_script], capture_output=True, text=True, timeout=30).stdout
+        return static_sshd.parse_probe(out)
+
+    for argv, data in build.copy_steps(reload_pending=True):
+        assert _run_step(argv, data, dest).returncode == 0
+
+    assert (dest / "SHA256SUMS").read_text() == build.sums and _live_build_is_whole(dest)
+    assert static_sshd.needs_push(probe(), build)  # not reloaded yet: a failed reload is pushed again
+    clear = ["sh", "-c", static_sshd.CLEAR_PENDING_SCRIPT, "x", str(dest)]
+    assert subprocess.run(clear, timeout=30).returncode == 0
+    assert not static_sshd.needs_push(probe(), build)
 
 
 @pytest.mark.parametrize("payload", [b"\x7fELF static", b"B" * 11])
@@ -151,8 +206,8 @@ async def test_an_image_without_sshd_gets_the_pinned_build_before_the_bootstrap(
     assert ops == ["exec_probe_static_sshd", *["exec_copy_static_sshd"] * 6,
                    "exec_create_ssh_bootstrap_script", "exec_run_ssh_bootstrap_script"]
     assert calls[-1][1].argv[-2:] == ("--static-dir", static_sshd.IN_CONTAINER_DIR)
-    # the stamp is written last
-    assert calls[6][1].stdin == build.sums.encode()
+    # the files and their SHA256SUMS go in together, last; a fresh pod has no sshd to reload, so nothing is pending
+    assert calls[6][1].stdin == build.sums.encode() and calls[6][1].argv[-1] == static_sshd.IN_CONTAINER_DIR
 
 
 @pytest.mark.asyncio
@@ -241,10 +296,12 @@ async def test_a_critical_pin_is_pushed_into_a_pod_on_an_older_build_and_sshd_re
 
     assert result.passed is True
     assert result.event.reason_code == Msg.PUSHED.reason
-    assert sum("lium-static-sshd" in c for c in commands) == 6
-    # under the pod's ssh setup lock from the first copy to the stamp, and the stamp only after the reload
+    assert sum("lium-static-sshd" in c for c in commands) == 7  # 5 files staged, the install, the cleared mark
+    # under the pod's ssh setup lock from the first copy to the reload; the build goes in whole, marked pending, and
+    # the mark is cleared only after the reload
     assert "mkdir" in commands[1] and "lium-static-sshd" in commands[2]
-    assert "kill -HUP" in commands[-3] and "SHA256SUMS.new" in commands[-2]
+    assert "SHA256SUMS.new" in commands[-4] and commands[-4].endswith(" pending")
+    assert "kill -HUP" in commands[-3] and static_sshd.CLEAR_PENDING_SCRIPT in commands[-2]
     assert commands[-1].endswith(shlex.join(("sh", "-c", static_sshd.UNLOCK_SCRIPT, "lium-ssh-lock", static_sshd.LOCK_DIR)))
     assert all(c.startswith("/usr/bin/docker exec -i -u 0 pod_1 ") for c in commands)
 
@@ -267,7 +324,9 @@ async def test_a_push_never_interleaves_with_the_pods_sshd_startup(context_facto
     result = await _push(_ctx(context_factory, ssh), build)
 
     assert result.event.reason_code == Msg.PUSH_FAILED.reason
-    assert not any("SHA256SUMS.new" in c for c in commands)
+    assert not any(static_sshd.CLEAR_PENDING_SCRIPT in c for c in commands)
+    if "copy_status" in ssh_kwargs:
+        assert not any("SHA256SUMS.new" in c for c in commands)  # nothing installed: the previous build stays whole
     if "lock_status" in ssh_kwargs:
         assert len(commands) == 2 and "mkdir" in commands[-1]  # the probe and the lock attempt, nothing copied
     else:
@@ -308,7 +367,9 @@ async def test_a_reload_that_did_not_happen_is_a_failed_push_and_leaves_the_old_
     result = await _push(_ctx(context_factory, ssh), build)
 
     assert result.event.reason_code == Msg.PUSH_FAILED.reason
-    assert not any("SHA256SUMS.new" in c for c in commands)  # still reads as older, so the next check retries
+    # installed marked pending and never cleared: the probe still reads it as older, so the next check retries
+    assert any("SHA256SUMS.new" in c and c.endswith(" pending") for c in commands)
+    assert not any(static_sshd.CLEAR_PENDING_SCRIPT in c for c in commands)
 
 
 LISTEN_22 = "  0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n"

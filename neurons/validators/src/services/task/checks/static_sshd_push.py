@@ -85,20 +85,25 @@ class StaticSshdPushCheck:
             await ssh.run(_docker_exec(container, unlock_argv), timeout=EXEC_TIMEOUT_SECONDS)
 
     async def _push_locked(self, ssh, container: str, build: static_sshd.StaticSshdBuild) -> str:
-        """Copy, reload and stamp, all under the pod's ssh setup lock."""
-        *files, stamp = build.copy_steps()
+        """Stage, install, reload and clear the pending mark, all under the pod's ssh setup lock. A failed staging step
+        leaves the previous build whole and its stamp, so the pod restarts as before and the next check pushes again."""
+        *files, install = build.copy_steps(reload_pending=True)
         for argv, data in files:
             res = await ssh.run(
                 _docker_exec(container, argv), input=data, encoding=None, timeout=EXEC_TIMEOUT_SECONDS
             )
             if res.exit_status != 0:
                 return f"copy failed: {argv[5]}"
+        argv, data = install
+        res = await ssh.run(_docker_exec(container, argv), input=data, encoding=None, timeout=EXEC_TIMEOUT_SECONDS)
+        if res.exit_status != 0:
+            return "install failed"
         reload = await ssh.run(
             _docker_exec(container, ("sh", "-c", static_sshd.RELOAD_SCRIPT)), timeout=EXEC_TIMEOUT_SECONDS
         )
         if reload.exit_status != 0 or (reload.stdout or "").strip() != "reloaded":
-            # no stamp: the pod still reads as on the older build, so the next check pushes again
+            # the pending mark stays: the probe reads it as an older build, so the next check pushes again
             return f"reload failed: exit {reload.exit_status}"
-        argv, data = stamp
-        res = await ssh.run(_docker_exec(container, argv), input=data, encoding=None, timeout=EXEC_TIMEOUT_SECONDS)
+        clear = ("sh", "-c", static_sshd.CLEAR_PENDING_SCRIPT, "lium-static-sshd", static_sshd.IN_CONTAINER_DIR)
+        res = await ssh.run(_docker_exec(container, clear), timeout=EXEC_TIMEOUT_SECONDS)
         return "pushed" if res.exit_status == 0 else "stamp failed"

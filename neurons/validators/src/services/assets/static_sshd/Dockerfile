@@ -21,6 +21,9 @@ RUN umask 022 && tar xzf "openssl-${OPENSSL_VERSION}.tar.gz" && cd "openssl-${OP
     && make -j"$(nproc)" build_libs && make install_dev
 # key-only server: no PAM, Kerberos or SELinux. Paths are the ones the bootstrap uses: binaries in /opt/lium/ssh,
 # host keys in /etc/ssh (pod_ssh_host_key.sh writes there), pid file in /run
+# Without PAM, sshd refuses every login, keys too, for an account whose shadow field starts with "!" (a locked
+# root, `passwd -l`). An image's own sshd (UsePAM yes) admits a key there, so this build does too: it has no
+# password login to lock. The grep fails the build if a new OpenSSH drops or renames the define.
 RUN umask 022 && tar xzf "openssh-${OPENSSH_VERSION}.tar.gz" && cd "openssh-${OPENSSH_VERSION}" \
     && ./configure --prefix=/opt/lium/ssh --sysconfdir=/etc/ssh --libexecdir=/opt/lium/ssh \
         --with-privsep-path=/var/empty --with-pid-dir=/run --with-ssl-dir=/opt/ossl \
@@ -28,6 +31,7 @@ RUN umask 022 && tar xzf "openssh-${OPENSSH_VERSION}.tar.gz" && cd "openssh-${OP
         --with-default-path=/usr/local/bin:/usr/bin:/bin:/opt/lium/ssh/bin \
         --with-superuser-path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         --with-ldflags=-static --with-cflags="-ffile-prefix-map=/src=." \
+    && grep -q '^#define LOCKED_PASSWD_PREFIX ' config.h && sed -i '/^#define LOCKED_PASSWD_PREFIX /d' config.h \
     && make -j"$(nproc)" sshd sshd-session sshd-auth ssh-keygen sftp-server \
     && mkdir /out \
     && for f in sshd sshd-session sshd-auth ssh-keygen sftp-server; do strip -o "/out/$f" "$f"; done \

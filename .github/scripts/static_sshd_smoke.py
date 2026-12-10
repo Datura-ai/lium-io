@@ -3,9 +3,9 @@
 Usage: static_sshd_smoke.py ASSETS_DIR ARCH IMAGE  (ASSETS_DIR/ARCH holds a build and its SHA256SUMS)
 
 Copies the build in with the validator's own exec steps (services/static_sshd.py), runs sshd_bootstrap.sh with
---static-dir, then checks: key login works, password login is refused, sftp works, the renter's environment reaches
-a session. Then it plays a CRITICAL push onto
-the running pod (older stamp, copy again, reload) and checks that login still works.
+--static-dir, then checks: key login works (also for a locked root), password login is refused, sftp works, the
+renter's environment reaches a session. Then it plays a CRITICAL push onto the running pod (older stamp, copy again
+marked pending, reload, clear) and checks that login still works.
 """
 
 import subprocess
@@ -33,8 +33,8 @@ def in_pod(*argv, input=None, check=True):
     return sh("docker", "exec", "-i", "-u", "0", NAME, *argv, input=input, check=check)
 
 
-def copy(build):
-    for argv, data in build.copy_steps():
+def copy(build, **kwargs):
+    for argv, data in build.copy_steps(**kwargs):
         in_pod(*argv, input=data)
 
 
@@ -75,6 +75,9 @@ def main(assets_dir, arch, image):
         port = sh("docker", "port", NAME, "22").stdout.decode().splitlines()[0].rsplit(":", 1)[1]
 
         key_login(key, port)
+        # a locked root (`passwd -l`, shadow field "!") still logs in with its key, as under an image's own sshd
+        in_pod("sh", "-c", "sed -i 's/^root:[^:]*:/root:!:/' /etc/shadow && grep -q '^root:!:' /etc/shadow")
+        key_login(key, port)
         # a command sent with no login shell finds the image's own tools (python, pip, node in /usr/local)
         path = sh(*ssh_args(key, port, "-i", key, "-o", "IdentitiesOnly=yes"), "echo $PATH").stdout.decode()
         path = path.strip().split(":")
@@ -94,14 +97,15 @@ def main(assets_dir, arch, image):
         in_pod("sh", "-c", f"echo old > {static_sshd.IN_CONTAINER_DIR}/SHA256SUMS")
         probe = static_sshd.parse_probe(in_pod("sh", "-c", static_sshd.PROBE_SCRIPT).stdout.decode())
         assert static_sshd.needs_push(probe, build), probe
-        copy(build)
+        copy(build, reload_pending=True)
         reload = in_pod("sh", "-c", static_sshd.RELOAD_SCRIPT)
         assert reload.stdout.strip() == b"reloaded", reload.stdout
+        in_pod("sh", "-c", static_sshd.CLEAR_PENDING_SCRIPT, "lium-static-sshd", static_sshd.IN_CONTAINER_DIR)
         time.sleep(2)
         key_login(key, port)
         probe = static_sshd.parse_probe(in_pod("sh", "-c", static_sshd.PROBE_SCRIPT).stdout.decode())
         assert not static_sshd.needs_push(probe, build), probe
-        print(f"{image} {arch}: key login, no password, sftp, renter environment, critical push and reload: ok")
+        print(f"{image} {arch}: key login (also locked root), no password, sftp, renter environment, critical push: ok")
     finally:
         sh("docker", "logs", NAME, check=False)
         sh("docker", "rm", "-f", NAME, check=False)
