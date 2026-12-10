@@ -163,6 +163,15 @@ IN_CONTAINER_SSH_BOOTSTRAP_PATH = "/tmp/lium-ssh-bootstrap.sh"
 VERIFIED_JOB_COUNT_KEY = "verified_job_counts"
 # The anchor: the GPU UUID set of the executor's first successful verification, kept by every later write.
 GPU_ANCHOR_KEY = "uuids"
+# GPU UUID -> the verified record ("hotkey:executor") whose anchor holds the card; written with the anchor itself, so
+# a card stays bound to its node for as long as that node keeps it anchored
+GPU_ANCHOR_HOLDER_PREFIX = "gpu_anchor:holder"
+GPU_ANCHOR_HOLDERS_BUILT_KEY = "gpu_anchor:holders_built"  # the anchors recorded before the index are indexed
+# "hotkey:executor" -> when its GPU identity check last passed; a holder with none for this long is released
+GPU_IDENTITY_PASS_PREFIX = "gpu_identity:pass"
+GPU_HOLDER_RELEASE_SECONDS = 14 * 24 * 3600
+# the holder's own hotkey may move its cards to another of its nodes once the holder has not passed for this long
+GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS = 3600
 
 EXECUTORS_UPTIME_PREFIX = "executors_uptime"
 NORMALIZED_SCORE_CHANNEL = "normalized_score_channel"
@@ -431,6 +440,35 @@ def _verified_job_field(miner_hotkey: str, executor_id: str) -> str:
     """The verified record is per (miner hotkey, executor id): an executor id is unique only per hotkey, so a
     hotkey that lists another's executor id writes, resets and marks only its own record."""
     return f"{miner_hotkey}:{executor_id}"
+
+
+def anchor_holder(miner_hotkey: str, executor_id: str) -> str:
+    """The name the GPU anchor index gives a node: its verified record's field."""
+    return _verified_job_field(miner_hotkey, executor_id)
+
+
+def holder_executor(holder: str) -> str:
+    return holder.rpartition(":")[2]
+
+
+def holder_hotkey(holder: str) -> str:
+    return holder.rpartition(":")[0]
+
+
+def gpu_anchor_holder_key(gpu_uuid: str) -> str:
+    return f"{GPU_ANCHOR_HOLDER_PREFIX}:{gpu_uuid}"
+
+
+def gpu_identity_pass_key(holder: str) -> str:
+    return f"{GPU_IDENTITY_PASS_PREFIX}:{holder}"
+
+
+def anchor_uuids(record: dict) -> list[str]:
+    return [u for u in (u.strip() for u in (record.get(GPU_ANCHOR_KEY) or "").split(",")) if u]
+
+
+def _decoded(raw) -> str | None:
+    return raw.decode() if isinstance(raw, bytes) else raw
 
 
 class VerifiedPortsMemory(NamedTuple):
@@ -1622,6 +1660,7 @@ class RedisService:
         success: bool = True,
         spec: str = '',
         uuids: str = '',
+        holders_seen: dict | None = None,
     ):
         count = prev_info.get('count', 0)
         failed = prev_info.get('failed', 0)
@@ -1650,19 +1689,84 @@ class RedisService:
         # DAH-6645: the retired "anchor_broken" mark of older records is dropped here, not carried.
 
         field = _verified_job_field(miner_hotkey, executor_id)
-        # read and written in one watched transaction, so a reset committed after `prev_info` was read is kept
+        # applied to the record as it is now, so a reset committed after `prev_info` was read is kept
+        await self._write_record(field, lambda current: _after_pass(data, prev_info, current), holders_seen)
+
+    async def _write_record(self, field: str, after: Callable[[dict], dict], holders_seen: dict | None) -> None:
+        """Writes the verified record as `after(current)` in one watched transaction, together with the GPU anchor
+        index: each card of the anchor names this record, a card the anchor leaves is released. An anchor moving onto
+        a card whose holder is not the one the identity check read this cycle (`holders_seen`) keeps the old anchor,
+        so two nodes never take one card in the same cycle; the next cycle's check refuses the late one."""
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
                 try:
                     await pipe.watch(VERIFIED_JOB_COUNT_KEY)
                     raw = await pipe.hget(VERIFIED_JOB_COUNT_KEY, field)
                     current = json.loads(raw) if raw else {}
+                    data = after(current)
+                    old, new = anchor_uuids(current), anchor_uuids(data)
+                    cards = sorted({*old, *new})
+                    holders: dict[str, str | None] = {}
+                    if cards:
+                        keys = [gpu_anchor_holder_key(u) for u in cards]
+                        await pipe.watch(VERIFIED_JOB_COUNT_KEY, *keys)
+                        holders = dict(zip(cards, (_decoded(v) for v in await pipe.mget(keys))))
+                    moved = set(new) != set(old)
+                    seen = holders_seen or {}
+                    if moved and any(holders[u] not in (None, field, seen.get(u)) for u in new):
+                        logger.warning(
+                            _m(
+                                "GPU anchor not moved: a card of the new set got another holder this cycle",
+                                extra={"executor_uuid": holder_executor(field)},
+                            )
+                        )
+                        data = {**data, GPU_ANCHOR_KEY: current.get(GPU_ANCHOR_KEY, "")}
+                        new, moved = old, False
                     pipe.multi()
-                    pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(_after_pass(data, prev_info, current)))
+                    pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
+                    for u in set(old) - set(new):
+                        if holders[u] == field:
+                            pipe.delete(gpu_anchor_holder_key(u))
+                    for u in new:
+                        # an unchanged anchor only fills a missing entry: it never takes a card another node holds
+                        pipe.set(gpu_anchor_holder_key(u), field, nx=not moved)
                     await pipe.execute()
                     return
                 except redis.exceptions.WatchError:
                     continue
+
+    async def backfill_gpu_anchor_holders(self) -> None:
+        """Indexes the anchors recorded before the GPU anchor index, once (GPU_ANCHOR_HOLDERS_BUILT_KEY). A card two
+        records anchor is held by the one verified longest (the higher count; records carry no anchor date), each such
+        pair is logged, and an entry a live anchor write made since is kept. Each holder starts its release clock now,
+        so a node offline at the build keeps its cards for the full release time."""
+        if not await self.redis.set(GPU_ANCHOR_HOLDERS_BUILT_KEY, "building", ex=600, nx=True):
+            return
+        candidates: dict[str, list[tuple[int, str]]] = {}
+        for raw_field, raw in (await self.redis.hgetall(VERIFIED_JOB_COUNT_KEY)).items():
+            try:
+                record = json.loads(raw)
+            except ValueError:
+                continue
+            for gpu_uuid in anchor_uuids(record):
+                candidates.setdefault(gpu_uuid, []).append((int(record.get("count") or 0), _decoded(raw_field)))
+        now = str(time.time())
+        async with self.redis.pipeline(transaction=False) as pipe:
+            for gpu_uuid, held in candidates.items():
+                held.sort(key=lambda c: (-c[0], c[1]))
+                for _, other in held[1:]:
+                    if holder_executor(other) != holder_executor(held[0][1]):
+                        logger.warning(
+                            _m(
+                                "GPU anchored by two nodes",
+                                extra={"executor_uuids": [holder_executor(held[0][1]), holder_executor(other)]},
+                            )
+                        )
+                pipe.set(gpu_anchor_holder_key(gpu_uuid), held[0][1], nx=True)
+            for holder in {f for held in candidates.values() for _, f in held}:
+                pipe.set(gpu_identity_pass_key(holder), now, ex=GPU_HOLDER_RELEASE_SECONDS, nx=True)
+            pipe.set(GPU_ANCHOR_HOLDERS_BUILT_KEY, "1")
+            await pipe.execute()
 
     async def clear_verified_job_info(
         self,
@@ -1675,6 +1779,7 @@ class RedisService:
         respec: str = '',
         held: bool = False,
         unrented_only: bool = False,
+        holders_seen: dict | None = None,
     ):
         # a changed model:count is reset once, then verified from scratch as it is now
         spec = respec or prev_info.get('spec', '')
@@ -1689,9 +1794,9 @@ class RedisService:
         }
         field = _verified_job_field(miner_hotkey, executor_id)
         if held:
-            await self._write_held_reset(field, data, prev_info)
+            await self._write_held_reset(field, data, prev_info, holders_seen)
         else:
-            await self.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
+            await self._write_record(field, lambda current: data, holders_seen)
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the
         # penalty row (lium-platform DAH-3385). Optional on the wire: an older backend ignores the keys.
@@ -1712,23 +1817,17 @@ class RedisService:
             },
         )
 
-    async def _write_held_reset(self, field: str, cleared: dict, prev_info: dict) -> None:
+    async def _write_held_reset(
+        self, field: str, cleared: dict, prev_info: dict, holders_seen: dict | None = None
+    ) -> None:
         """DAH-6951: a held reset reconciled with the record as it is now, read and written in one watched
         transaction: a pass that writes the record (an express pass's new GPU anchor) between the read and the write
         aborts it, and it is redone on that write, so the pass's write is never lost."""
-        async with self.redis.pipeline(transaction=True) as pipe:
-            while True:
-                try:
-                    await pipe.watch(VERIFIED_JOB_COUNT_KEY)
-                    raw = await pipe.hget(VERIFIED_JOB_COUNT_KEY, field)
-                    current = json.loads(raw) if raw else {}
-                    data = _after_held_reset(cleared, prev_info, current) if current != prev_info else cleared
-                    pipe.multi()
-                    pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
-                    await pipe.execute()
-                    return
-                except redis.exceptions.WatchError:
-                    continue
+        await self._write_record(
+            field,
+            lambda current: _after_held_reset(cleared, prev_info, current) if current != prev_info else cleared,
+            holders_seen,
+        )
 
     async def get_verified_job_info(self, miner_hotkey: str, executor_id: str, listed_owner_hotkey: str | None = None):
         field = _verified_job_field(miner_hotkey, executor_id)

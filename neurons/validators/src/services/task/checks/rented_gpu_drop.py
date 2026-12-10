@@ -15,7 +15,9 @@ fails the cycle. For a rented executor it compares what the scrape listed with:
 - the driver's own count (`gpu.count`),
 - the anchored UUID set of the verified-job record (`missing_uuids` is the anchor minus the listed set),
   so a rented node that came back with a full set of other cards posts `anchored_gpu_missing` on that cycle:
-  the renter's incident for the swap, while the node itself is re-anchored and stays listed (GpuFingerprintCheck),
+  the renter's incident for the swap. The new cards ride along (`gpu_details`) only when the GPU identity check would
+  accept them as the node's anchor (gpu_attestation_identity.new_cards_withheld); otherwise the post names the fault
+  and carries no cards (`cards_withheld`),
 
 and reads the NVML error code out of `gpu_scrape_error`. A GPU-loss code (NVML_GPU_LOSS_CODES) is a fault
 on its own; any other NVML code only rides along with a count fault, and a scrape error with no NVML code
@@ -56,8 +58,8 @@ for is deleted without a post. A backend that is down or older (404) is no answe
 again. A dry run judges and logs only: it
 posts nothing and reads and writes no mark. Every mark is also kept in this process and preferred to
 the Redis copy while Redis is unreadable or missed this process's write (a failed write or delete), so an
-incident that spans a Redis outage is still posted once and recovered; the check's verdict never depends
-on Redis.
+incident that spans a Redis outage is still posted once and recovered; the fault itself never depends on
+Redis, but the new cards are withheld while the identity check cannot read its record.
 """
 
 from __future__ import annotations

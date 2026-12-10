@@ -181,3 +181,59 @@ async def test_a_full_set_is_re_anchored_only_onto_the_records_model(
 
     assert result.passed is True
     assert result.updates.get("gpu_reanchor", False) is reanchored
+
+
+# --- a partial swap names its added cards to the backend (which moves a rented pod onto them) only once vetted ------
+
+KEPT = "GPU-0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+GONE = "GPU-5d6e7f80-9a1b-4c2d-8e3f-4a5b6c7d8e9f"
+ADDED = "GPU-7e8f9a0b-1c2d-4e3f-8a4b-5c6d7e8f9a0b"
+SECOND = "GPU-8f9a0b1c-2d3e-4f4a-8b5c-6d7e8f9a0b1c"
+
+
+async def _partial_swap(context_factory, added, redis=None):
+    # one anchored card kept, one gone, and one more card than anchored: not a full set change
+    current = f"{KEPT},{added},{SECOND}"
+    ctx = _ctx(context_factory, prev_uuids=f"{KEPT},{GONE}", current_uuids=current, rented=_live_rental())
+    if redis is not None:
+        ctx = ctx.model_copy(update={"services": build_services(redis=redis)})
+    return await GpuFingerprintCheck().run(ctx)
+
+
+@pytest.mark.asyncio
+async def test_a_clean_partial_swap_under_a_rental_names_the_added_card(context_factory):
+    result = await _partial_swap(context_factory, ADDED)
+    assert result.event.reason_code == Msg.UUID_CHANGED.reason
+    assert result.event.what_we_saw["unexpected"] == sorted([ADDED, SECOND])
+    assert result.event.what_we_saw["current"] == f"{KEPT},{ADDED},{SECOND}"
+    assert "faults" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_elsewhere", [False, True], ids=["filler", "another-nodes-card"])
+async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_factory, held_elsewhere):
+    import time
+
+    from tests.helpers import FakeRedis
+
+    redis = FakeRedis()
+    added = ADDED if held_elsewhere else "GPU-11111111-1111-1111-1111-111111111111"
+    if held_elsewhere:
+        await redis.set(f"gpu_anchor:holder:{ADDED}", "other-hotkey:executor-999")
+        await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
+    result = await _partial_swap(context_factory, added, redis)
+    seen = result.event.what_we_saw
+    assert result.event.reason_code == Msg.UUID_CHANGED.reason and result.passed is False
+    assert seen["unexpected"] == [] and seen["faults"] == ["cards_withheld"]
+    # the whole added set is withheld: the backend gets no card of it to move the pod onto
+    assert seen["current"] == KEPT and seen["missing"] == [GONE]
+
+
+@pytest.mark.asyncio
+async def test_a_partial_swap_is_withheld_only_while_the_record_is_unreadable(context_factory):
+    from tests.helpers import FakeRedis
+
+    redis = FakeRedis(failing=True)
+    assert (await _partial_swap(context_factory, ADDED, redis)).event.what_we_saw["unexpected"] == []
+    redis.failing = False
+    assert (await _partial_swap(context_factory, ADDED, redis)).event.what_we_saw["unexpected"] == sorted([ADDED, SECOND])

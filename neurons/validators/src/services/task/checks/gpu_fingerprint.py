@@ -8,6 +8,7 @@ from services.redis_service import GPU_ANCHOR_KEY
 from ..messages import GpuFingerprintMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
 from .banned_provider import has_live_rental
+from .gpu_attestation_identity import FAULT_CARDS_WITHHELD, new_cards_withheld
 from .rental_probe import revoke_rental_probe_pass
 
 logger = logging.getLogger(__name__)
@@ -142,11 +143,22 @@ class GpuFingerprintCheck:
             missing = sorted(set(anchor) - set(current))
             unexpected = sorted(set(current) - set(anchor))
             decision = DECISION_GPU_MISSING if not unexpected else DECISION_ANCHOR_BROKEN
+            withheld = {}
+            if unexpected and await new_cards_withheld(ctx):
+                # the backend moves a rented pod onto the cards this event names: never onto ones the identity check
+                # would refuse (judged afresh every cycle)
+                logger.warning(
+                    "%s: new GPUs not named, pod not moved onto them", FAULT_CARDS_WITHHELD, extra=ctx.default_extra
+                )
+                listed = [u for u in listed if u not in unexpected]
+                withheld = {"faults": [FAULT_CARDS_WITHHELD]}
+                unexpected = []
             what = {
                 "previous": prev_uuids,
-                "current": current_uuids,
+                "current": ",".join(listed) if withheld else current_uuids,
                 "missing": missing,
                 "unexpected": unexpected,
+                **withheld,
                 **seen,
             }
             if decision == DECISION_GPU_MISSING:

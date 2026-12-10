@@ -361,8 +361,15 @@ class Context(BaseModel):
     # path only; the backend lifts a hold such a check left on a rented node only when that check is listed here.
     idle_checks_passed: tuple[str, ...] = ()
     # Set by GpuFingerprintCheck when the node lists a full set of other GPUs (full_set_changed): ResultHandler
-    # makes this cycle's set the anchor.
+    # makes this cycle's set the anchor, only once both identity checks below cleared it.
     gpu_reanchor: bool = False
+    # Set on their pass by GpuAttestationIdentityCheck and HardwareIdentityCheck when this cycle re-anchors: a cycle
+    # that stops before either, or fails either, keeps the old anchor.
+    gpu_reanchor_identity_cleared: bool = False
+    gpu_reanchor_hardware_cleared: bool = False
+    # GPU UUID -> the record whose anchor held it when GpuAttestationIdentityCheck read it (None: no holder); an anchor
+    # write keeps the old anchor when a holder changed since (another node took the card in the same cycle)
+    gpu_anchor_holders_seen: dict[str, str | None] = {}
     # Set by SpecChangeCheck: the reset records this cycle's model:count, so the next cycle audits the node as it is now
     gpu_respec: bool = False
     collateral_deposited: bool = False

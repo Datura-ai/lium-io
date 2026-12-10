@@ -52,6 +52,18 @@ class _AttestationFails:
         return CheckResult(passed=False, event=event, fatal=True)
 
 
+class _IdentityChecksPass:
+    """GpuAttestationIdentityCheck and HardwareIdentityCheck both passing: each clears this cycle's re-anchor."""
+
+    check_id = GpuAttestationIdentityCheck.check_id
+    fatal = True
+
+    async def run(self, ctx):
+        event = render_message(GpuAttestationIdentityMessages.OK, ctx=ctx, check_id=self.check_id, what={})
+        cleared = {"gpu_reanchor_identity_cleared": True, "gpu_reanchor_hardware_cleared": True}
+        return CheckResult(passed=True, event=event, updates=cleared if ctx.gpu_reanchor else {})
+
+
 async def _cycle(
     service,
     handler,
@@ -70,7 +82,7 @@ async def _cycle(
     ctx = context_factory(
         state=build_state(gpu_uuids=uuids, gpu_model_count=f"{model}:{len(uuids.split(','))}"), verified=verified
     )
-    checks = [GpuFingerprintCheck(), SpecChangeCheck()]
+    checks = [GpuFingerprintCheck(), SpecChangeCheck(), _IdentityChecksPass()]
     if attestation_fails:
         order = [type(c) for c in PipelineFactory.build_checks()]
         checks.insert(
@@ -219,3 +231,183 @@ async def test_other_cards_of_another_model_stay_unverified_when_the_run_ends_be
     for _ in range(2):
         ok, _, record = await _cycle(service, handler, context_factory, uuids="gpu-003,gpu-004", model="B300")
         assert ok is False and record["spec"] == "H100:2" and record["uuids"] == "gpu-001,gpu-002"
+
+
+# --- a re-anchor is saved only on a cycle whose two identity checks passed it
+
+
+class _AttestationPasses:
+    """GpuAttestationIdentityCheck passing a re-anchor: it clears the re-anchor on its side only."""
+
+    check_id = GpuAttestationIdentityCheck.check_id
+    fatal = True
+
+    async def run(self, ctx):
+        event = render_message(GpuAttestationIdentityMessages.OK, ctx=ctx, check_id=self.check_id, what={})
+        return CheckResult(passed=True, event=event, updates={"gpu_reanchor_identity_cleared": ctx.gpu_reanchor})
+
+
+@pytest.mark.asyncio
+async def test_a_reanchor_is_not_saved_when_the_spec_change_check_halts_the_cycle_first(context_factory):
+    """One card listed twice: as many distinct cards as anchored (a re-anchor) but another model:count, so
+    SpecChangeCheck halts the run before either identity check."""
+    service = _redis_service()
+    service.publish = AsyncMock()
+    handler = ResultHandler(redis_service=service, dry_run=False)
+    await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002")
+
+    ok, ctx, record = await _cycle(service, handler, context_factory, uuids="gpu-003,gpu-004,gpu-004")
+    assert ok is False and ctx.gpu_reanchor is True
+    assert record["uuids"] == "gpu-001,gpu-002"
+
+
+@pytest.mark.asyncio
+async def test_a_reanchor_is_not_saved_when_the_attestation_check_ends_the_cycle(context_factory):
+    service = _redis_service()
+    service.publish = AsyncMock()
+    handler = ResultHandler(redis_service=service, dry_run=False)
+    await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002")
+
+    ok, ctx, record = await _cycle(service, handler, context_factory, uuids="gpu-003,gpu-004", attestation_fails=True)
+    assert ok is False and ctx.gpu_reanchor is True
+    assert record["uuids"] == "gpu-001,gpu-002"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kernel_agrees", [True, False])
+async def test_a_reanchor_is_saved_only_when_the_hardware_identity_check_passes_it_too(context_factory, kernel_agrees):
+    from types import SimpleNamespace
+
+    from neurons.validators.src.services.task.checks.hardware_identity import HardwareIdentityCheck
+
+    from tests.test_hardware_identity_check import _stdout
+
+    service = _redis_service()
+    service.publish = AsyncMock()
+    handler = ResultHandler(redis_service=service, dry_run=False)
+    await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002")
+
+    async def run(cmd, *args, **kwargs):
+        return SimpleNamespace(exit_status=0, stdout=_stdout(), stderr="")
+
+    verified = await service.get_verified_job_info("hk", EXECUTOR)
+    ctx = context_factory(
+        state=build_state(
+            gpu_uuids="gpu-003,gpu-004",
+            gpu_model_count="A100:2",
+            # the kernel's own list: the new cards, or the old ones (NVML reports cards the kernel does not have)
+            kernel_gpu_uuids=["gpu-003", "gpu-004"] if kernel_agrees else ["gpu-001", "gpu-002"],
+            kernel_gpu_uuids_read_attempted=True,
+        ),
+        verified=verified,
+        ssh=SimpleNamespace(run=run),
+    )
+    checks = [GpuFingerprintCheck(), SpecChangeCheck(), _AttestationPasses(), HardwareIdentityCheck()]
+    ok, events, ctx = await Pipeline(checks, _Sink()).run(ctx)
+    await handler._persist_verification_data(
+        miner_hotkey="hk", executor_id=EXECUTOR, verified_job_info=verified, context=ctx, success=ok
+    )
+    assert ok is kernel_agrees and ctx.gpu_reanchor is True
+    if not kernel_agrees:
+        assert events[-1].what_we_saw["findings"] == ["gpu_sources_disagree"]
+    assert (await _record(service))["uuids"] == ("gpu-003,gpu-004" if kernel_agrees else "gpu-001,gpu-002")
+
+
+# --- the GPU anchor index: each anchored card names its node's record, kept with the anchor itself
+
+OTHER = "22222222-2222-2222-2222-222222222222"
+
+
+async def _holder(service, gpu_uuid):
+    raw = await service.redis.get(f"gpu_anchor:holder:{gpu_uuid}")
+    return raw.decode() if raw else None
+
+
+@pytest.mark.asyncio
+async def test_an_anchor_names_its_node_for_each_card_and_releases_the_cards_it_leaves(context_factory):
+    service = _redis_service()
+    service.publish = AsyncMock()
+    handler = ResultHandler(redis_service=service, dry_run=False)
+    await _cycle(service, handler, context_factory, uuids="gpu-001,gpu-002")
+    assert [await _holder(service, u) for u in ("gpu-001", "gpu-002")] == [f"hk:{EXECUTOR}"] * 2
+
+    # an honest node moving off its old cards: they are free for whoever gets them next
+    await _cycle(service, handler, context_factory, uuids="gpu-003,gpu-004")
+    assert [await _holder(service, u) for u in ("gpu-001", "gpu-002")] == [None, None]
+    assert [await _holder(service, u) for u in ("gpu-003", "gpu-004")] == [f"hk:{EXECUTOR}"] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_card_another_node_took_after_the_identity_check_read_it_keeps_the_old_anchor():
+    """Two nodes taking one fresh card in the same cycle: both checks saw it free; the second write finds another
+    holder and keeps its old anchor (the next cycle's check refuses it)."""
+    service = _redis_service()
+    await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={"gpu-001": None})
+    await service.set_verified_job_info("hk2", OTHER, uuids="gpu-009", holders_seen={"gpu-009": None})
+
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    await service.set_verified_job_info(
+        "hk", EXECUTOR, prev_info={**record, "uuids": ""}, uuids="gpu-005", holders_seen={"gpu-005": None}
+    )
+    record = await service.get_verified_job_info("hk2", OTHER)
+    await service.set_verified_job_info(
+        "hk2", OTHER, prev_info={**record, "uuids": ""}, uuids="gpu-005", holders_seen={"gpu-005": None}
+    )
+    assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == "gpu-009"
+    assert await _holder(service, "gpu-005") == f"hk:{EXECUTOR}"
+    assert await _holder(service, "gpu-009") == f"hk2:{OTHER}"
+
+
+@pytest.mark.asyncio
+async def test_a_released_holder_seen_by_the_identity_check_is_taken_over():
+    service = _redis_service()
+    await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={})
+    await service.set_verified_job_info("hk2", OTHER, uuids="gpu-009", holders_seen={})
+    record = await service.get_verified_job_info("hk2", OTHER)
+    await service.set_verified_job_info(
+        "hk2", OTHER, prev_info={**record, "uuids": ""}, uuids="gpu-001", holders_seen={"gpu-001": f"hk:{EXECUTOR}"}
+    )
+    assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == "gpu-001"
+    assert await _holder(service, "gpu-001") == f"hk2:{OTHER}"
+
+
+@pytest.mark.asyncio
+async def test_a_node_keeping_its_anchor_never_takes_a_card_another_node_holds():
+    service = _redis_service()
+    await service.redis.set("gpu_anchor:holder:gpu-001", f"hk2:{OTHER}")
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 3, "uuids": "gpu-001"}))
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    await service.set_verified_job_info("hk", EXECUTOR, prev_info=record, uuids="gpu-001")
+    assert await _holder(service, "gpu-001") == f"hk2:{OTHER}"
+    assert (await service.get_verified_job_info("hk", EXECUTOR))["count"] == 4
+
+
+@pytest.mark.asyncio
+async def test_the_index_build_indexes_existing_anchors_once_and_logs_each_card_two_nodes_anchor(caplog):
+    service = _redis_service()
+    third = "33333333-3333-3333-3333-333333333333"
+    records = {
+        f"hk:{EXECUTOR}": {"count": 9, "uuids": "gpu-001,gpu-002"},
+        f"hk2:{OTHER}": {"count": 2, "uuids": "gpu-002,gpu-003"},
+        f"hk3:{third}": {"count": 1, "uuids": "gpu-004"},
+    }
+    for field, record in records.items():
+        await service.redis.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(record))
+    await service.redis.set("gpu_anchor:holder:gpu-004", f"hk:{EXECUTOR}")  # written by a live anchor write since
+
+    with caplog.at_level("WARNING"):
+        await service.backfill_gpu_anchor_holders()
+        await service.backfill_gpu_anchor_holders()  # built: does nothing
+    assert [await _holder(service, u) for u in ("gpu-001", "gpu-002", "gpu-003", "gpu-004")] == [
+        f"hk:{EXECUTOR}",
+        f"hk:{EXECUTOR}",  # the record verified longest holds a card two anchor
+        f"hk2:{OTHER}",
+        f"hk:{EXECUTOR}",
+    ]
+    conflicts = [r for r in caplog.records if "GPU anchored by two nodes" in r.getMessage()]
+    assert len(conflicts) == 1
+    # executor ids only, for review as spoof candidates
+    assert conflicts[0].msg.extra == {"executor_uuids": [EXECUTOR, OTHER]}
+    for field in records:
+        assert await service.redis.get(f"gpu_identity:pass:{field}")
+    assert await service.redis.get("gpu_anchor:holders_built") == b"1"

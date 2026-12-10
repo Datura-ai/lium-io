@@ -201,6 +201,7 @@ async def test_an_eight_gpu_node_reads_and_pins_in_two_redis_round_trips(context
     gpus = tuple(f"GPU-{i}" for i in range(8))
     cards = {g: ca.card() for g in gpus}
     ctx = _ctx(context_factory, ca, lambda n: [_row(g, cards[g], n) for g in gpus], gpus=gpus)
+    ctx.services.redis.store["gpu_anchor:holders_built"] = "1"  # the one-time index build is past
     result = await _run(ctx, ca, enforce=True)
     assert result.event.reason_code == Msg.OK.reason
     assert ctx.services.redis.calls == 2
@@ -220,7 +221,9 @@ async def test_uuid_moved_to_another_card_fails_only_when_enforced(context_facto
     assert result.passed is (not enforce)
     assert result.event.reason_code == Msg.MISMATCH.reason
     assert result.event.what_we_saw["moved"] == {"GPU-a": "uuid_changed_identity"}
-    assert result.updates == ({"gpu_attestation_identity_passed": False} if enforce else {})
+    assert result.updates == (
+        {"gpu_attestation_identity_passed": False} if enforce else {"gpu_anchor_holders_seen": {"GPU-a": None}}
+    )
 
 
 @pytest.mark.asyncio
@@ -655,7 +658,7 @@ async def test_cc_vbios_below_minimum_fails_only_under_its_flag(
 async def test_cc_vbios_at_minimum_passes_under_its_flag(context_factory):
     ca = FakeCa()
     ok = await _run(_cc_b200_ctx(context_factory, ca, "97.00.E4.00.2D"), ca, enforce=False, enforce_cc_vbios=True)
-    assert ok.passed is True and ok.updates == {} and "cc_vbios" not in ok.event.what_we_saw
+    assert ok.passed is True and set(ok.updates) <= {"gpu_anchor_holders_seen"} and "cc_vbios" not in ok.event.what_we_saw
 
 # --- a new GPU set is anchored only on an identity that can be real, in shadow too
 
@@ -703,19 +706,166 @@ async def test_a_reanchor_onto_a_card_known_under_another_uuid_is_refused_in_sha
     assert "serial_moved" in result.event.what_we_saw["findings"]
 
 
+HOUR, DAY = 3600, 24 * 3600
+
+
+async def _anchored(redis, gpu_uuid, executor="executor-123", hotkey="miner-hotkey", passed_ago=0.0):
+    """`gpu_uuid` held by that node's anchor (the GPU anchor index), its identity check last passed `passed_ago`
+    seconds ago (None: no pass mark left, i.e. none within the release time)."""
+    import time
+
+    redis.store["gpu_anchor:holders_built"] = "1"
+    await redis.set(f"gpu_anchor:holder:{gpu_uuid}", f"{hotkey}:{executor}")
+    if passed_ago is None:
+        await redis.delete(f"gpu_identity:pass:{hotkey}:{executor}")
+    else:
+        await redis.set(f"gpu_identity:pass:{hotkey}:{executor}", str(time.time() - passed_ago))
+
+
+def _node_b(ctx):
+    return ctx.executor.model_copy(update={"uuid": "executor-456", "address": "node-b.test"})
+
+
+async def _claim(context_factory, ca, gpu_uuid, redis, *, reanchor=True, hotkey="miner-hotkey", enforce=False):
+    """Node B (executor-456, under `hotkey`) lists `gpu_uuid`: a re-anchor, or a first anchor (no anchor yet)."""
+    ctx = _ctx(context_factory, ca, lambda n: [_hw(gpu_uuid, serial="1650000000002")], gpus=(gpu_uuid,), redis=redis)
+    ctx = ctx.model_copy(update={"executor": _node_b(ctx), "miner_hotkey": hotkey, "gpu_reanchor": reanchor})
+    return await _run(ctx, ca, enforce=enforce)
+
+
 @pytest.mark.asyncio
-async def test_a_reanchor_onto_a_gpu_another_node_lists_is_refused_but_its_holder_is_not(context_factory):
+async def test_a_reanchor_onto_a_gpu_another_nodes_anchor_holds_is_refused_but_its_holder_is_not(context_factory):
     ca = FakeCa()
     holder, first = await _shadow_cycle(context_factory, ca, NEW, "1650000000002", reanchor=False)
     assert first.passed is True
-    other = holder.executor.model_copy(update={"uuid": "executor-456", "address": "node-b.test"})
-    _, copied = await _shadow_cycle(context_factory, ca, NEW, "1650000000002", holder.services.redis, executor=other)
+    await _anchored(holder.services.redis, NEW)
+    copied = await _claim(context_factory, ca, NEW, holder.services.redis)
     assert _refused(copied)
     assert copied.event.what_we_saw["refused"]["listed_by_another_node"] == [NEW]
     assert "executor-123" not in json.dumps(copied.event.what_we_saw)  # the other node's id stays in the log
-    # a node copying the GPU never knocks out the node that listed it: its own cycles go on as before
+    # a node copying the GPU never knocks out the node that holds it: its own cycles go on as before
     _, again = await _shadow_cycle(context_factory, ca, NEW, "1650000000002", holder.services.redis, reanchor=False)
     assert again.passed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize("reanchor", [True, False], ids=["reanchor", "first-anchor"])
+async def test_a_card_held_by_an_offline_node_stays_held_past_an_hour(context_factory, enforce, reanchor):
+    redis = build_services().redis
+    await _anchored(redis, NEW, hotkey="other-hotkey", passed_ago=2 * HOUR)
+    assert _refused(await _claim(context_factory, FakeCa(), NEW, redis, reanchor=reanchor, enforce=enforce))
+
+
+@pytest.mark.asyncio
+async def test_another_hotkey_waits_until_the_holder_has_not_passed_for_the_release_time(context_factory):
+    redis = build_services().redis
+    await _anchored(redis, NEW, hotkey="other-hotkey", passed_ago=13 * DAY)
+    assert _refused(await _claim(context_factory, FakeCa(), NEW, redis))
+    await _anchored(redis, NEW, hotkey="other-hotkey", passed_ago=None)  # the 14-day pass mark expired
+    released = await _claim(context_factory, FakeCa(), NEW, redis)
+    assert released.passed is True and released.updates["gpu_reanchor_identity_cleared"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_holders_own_hotkey_moves_its_cards_once_the_holder_has_not_passed_for_an_hour(context_factory):
+    redis = build_services().redis
+    await _anchored(redis, NEW, passed_ago=2 * HOUR)
+    moved = await _claim(context_factory, FakeCa(), NEW, redis)
+    assert moved.passed is True and moved.updates["gpu_reanchor_identity_cleared"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_same_hotkey_cannot_claim_a_card_its_holder_still_passes_on(context_factory):
+    redis = build_services().redis
+    await _anchored(redis, NEW, passed_ago=10 * 60)
+    assert _refused(await _claim(context_factory, FakeCa(), NEW, redis))
+
+
+@pytest.mark.asyncio
+async def test_two_nodes_swapping_cards_are_both_refused_and_stay_refused(context_factory):
+    ca = FakeCa()
+    redis = build_services().redis
+    await _anchored(redis, OLD, hotkey="hotkey-a", passed_ago=0)
+    await _anchored(redis, NEW, executor="executor-456", hotkey="hotkey-b", passed_ago=0)
+    for _ in range(2):
+        a = _ctx(context_factory, ca, lambda n: [_hw(NEW, serial="1650000000002")], gpus=(NEW,), redis=redis)
+        ra = await _run(_reanchoring(a, miner_hotkey="hotkey-a"), ca, enforce=False)
+        b = _ctx(context_factory, ca, lambda n: [_hw(OLD, serial="1650000000001")], gpus=(OLD,), redis=redis)
+        rb = await _run(_reanchoring(b, executor=_node_b(b), miner_hotkey="hotkey-b"), ca, enforce=False)
+        assert _refused(ra) and _refused(rb)
+        # refused nodes refresh no pass, but each stays the holder of its own anchored card for the release time
+        await _anchored(redis, OLD, hotkey="hotkey-a", passed_ago=2 * HOUR)
+        await _anchored(redis, NEW, executor="executor-456", hotkey="hotkey-b", passed_ago=2 * HOUR)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize("reanchor", [True, False], ids=["reanchor", "first-anchor"])
+async def test_an_unreadable_record_refuses_the_claim_and_the_next_read_clears_it(context_factory, enforce, reanchor):
+    redis = build_services().redis
+    await _anchored(redis, NEW, hotkey="other-hotkey")
+    mget = redis.mget
+
+    async def down(keys):
+        raise ConnectionError("redis down")
+
+    redis.mget = down
+    refused = await _claim(context_factory, FakeCa(), OLD, redis, reanchor=reanchor, enforce=enforce)
+    assert _refused(refused) and refused.event.what_we_saw["identity_unread"] is True
+    redis.mget = mget
+    again = await _claim(context_factory, FakeCa(), OLD, redis, reanchor=reanchor, enforce=enforce)
+    assert again.passed is True
+
+
+@pytest.mark.asyncio
+async def test_a_node_already_anchored_keeps_passing_while_its_record_is_unreadable(context_factory):
+    ca = FakeCa()
+    ctx = _ctx(context_factory, ca, lambda n: [_hw(OLD, serial="1650000000001")], gpus=(OLD,), redis=None)
+    ctx.services.redis.failing = True
+    result = await _run(ctx.model_copy(update={"verified": {"uuids": OLD}}), ca, enforce=True)
+    assert result.passed is True and "gpu_reanchor_identity_cleared" not in result.updates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finding_hw", [{"serial": "1650000000003"}, {"capacity": 40960}], ids=["serial", "memory"])
+async def test_a_reanchor_onto_a_uuid_seen_before_as_other_hardware_is_refused(context_factory, finding_hw):
+    ca = FakeCa()
+    ctx, first = await _shadow_cycle(context_factory, ca, NEW, "1650000000002", reanchor=False)
+    assert first.passed is True
+    hw = {**_hw(NEW, serial="1650000000002"), **finding_hw}
+    details = [{"uuid": NEW, "name": "H100", "capacity": finding_hw.get("capacity", 81559)}]
+    again = _ctx(context_factory, ca, lambda n: [hw], gpus=(NEW,), redis=ctx.services.redis, details=details)
+    result = await _run(_reanchoring(again), ca, enforce=False)
+    assert _refused(result) and "hardware_changed_under_uuid" in result.event.what_we_saw["findings"]
+
+
+@pytest.mark.asyncio
+async def test_a_reanchor_onto_a_uuid_that_attests_as_another_card_is_refused(context_factory):
+    ca = FakeCa()
+    first, second = ca.card(), ca.card()
+    ctx = _ctx(context_factory, ca, lambda n: [_row(NEW, first, n)], gpus=(NEW,))
+    assert (await _run(ctx, ca, enforce=False)).passed is True
+    ctx = _ctx(context_factory, ca, lambda n: [_row(NEW, second, n)], gpus=(NEW,), redis=ctx.services.redis)
+    result = await _run(_reanchoring(ctx), ca, enforce=False)
+    assert _refused(result) and "identity_changed" in result.event.what_we_saw["findings"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gpu_uuid",
+    [
+        "11111111-1111-1111-1111-111111111111",
+        " GPU-11111111-1111-1111-1111-111111111111",
+        "GPU-11111111-1111-1111-1111-111111111111 ",
+        "GPU-11111111111111111111111111111111",
+        "MIG-11111111-1111-1111-1111-111111111111",
+        "MIG-GPU-ffffffff-ffff-ffff-ffff-ffffffffffff/1/0",
+    ],
+)
+async def test_a_filler_uuid_in_any_form_is_refused(context_factory, gpu_uuid):
+    _, result = await _shadow_cycle(context_factory, FakeCa(), gpu_uuid, "1650000000001", reanchor=False)
+    assert _refused(result)
 
 
 @pytest.mark.asyncio
@@ -723,15 +873,19 @@ async def test_a_vm_restart_onto_other_real_cards_still_reanchors(context_factor
     ca = FakeCa()
     ctx, first = await _shadow_cycle(context_factory, ca, OLD, "1650000000001", reanchor=False)
     assert first.passed is True
+    await _anchored(ctx.services.redis, OLD)
     ctx, result = await _shadow_cycle(context_factory, ca, NEW, "1650000000009", ctx.services.redis)
     assert result.passed is True
-    assert "gpu_reanchor" not in result.updates
-    assert await ctx.services.redis.get(f"gpu_identity:node:{NEW}") in ("executor-123", b"executor-123")
+    assert "gpu_reanchor" not in result.updates and result.updates["gpu_reanchor_identity_cleared"] is True
+    assert result.updates["gpu_anchor_holders_seen"] == {NEW: None}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enforce", [False, True])
-@pytest.mark.parametrize("blank", ["", " [N/A] ", "n/a", " [n/a]", "not supported"])
+@pytest.mark.parametrize(
+    "blank",
+    ["", " [N/A] ", "n/a", " [n/a]", "not supported", "0000000000000", "00000000", "none", "Unknown", "N / A"],
+)
 async def test_blank_serials_on_two_nodes_never_match(context_factory, enforce, blank):
     ca = FakeCa()
     first = _ctx(context_factory, ca, lambda n: [_hw(OLD, serial=blank)], gpus=(OLD,))
@@ -741,3 +895,12 @@ async def test_blank_serials_on_two_nodes_never_match(context_factory, enforce, 
     result = await _run(_reanchoring(ctx, executor=other), ca, enforce=enforce)
     assert result.passed is True
     assert result.event.what_we_saw["moved"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rented", [False, True])
+async def test_a_refused_reanchor_scores_zero_and_keeps_a_rental_running(context_factory, rented):
+    ctx = _ctx(context_factory, FakeCa(), lambda n: [_hw(FILLER)], gpus=(FILLER,), rented=rented)
+    result = await _run(_reanchoring(ctx), FakeCa(), enforce=False)
+    assert _refused(result) and result.fatal is (not rented)
+    assert calculate_scores(_scorable(ctx.model_copy(update=result.updates)), rented=rented)[0] == 0.0

@@ -9,6 +9,7 @@ import logging
 import re
 import secrets
 import shlex
+import time
 from functools import cache
 from pathlib import Path
 
@@ -21,7 +22,18 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from core.config import settings
 from core.utils import _m
 from services.gpu_spec_table import H100_PCIE, H100_SXM, is_sxm_on_pcie_adapter, normalize_gpu_model
-from services.redis_service import RedisWrites
+from services.redis_service import (
+    GPU_ANCHOR_HOLDERS_BUILT_KEY,
+    GPU_ANCHOR_KEY,
+    GPU_HOLDER_RELEASE_SECONDS,
+    GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS,
+    RedisWrites,
+    anchor_holder,
+    gpu_anchor_holder_key,
+    gpu_identity_pass_key,
+    holder_executor,
+    holder_hotkey,
+)
 
 from ..messages import GpuAttestationIdentityMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
@@ -91,25 +103,27 @@ KEY_TTL_SECONDS = 180 * 24 * 3600
 KEY_HW = "gpu_identity:hw"  # GPU UUID -> {name, capacity, serial, vbios, pci, board_part}
 KEY_SERIAL = "gpu_identity:serial"  # board serial -> GPU UUID, across executors and hotkeys
 KEY_HOST = "gpu_identity:host"  # executor address:port -> {uuids, slots}
-# GPU UUID -> the executor that listed it lately; a few cycles long, so a card a VM host handed to another node is
-# free again soon after the node that had it stops listing it
-KEY_NODE = "gpu_identity:node"
-KEY_NODE_TTL_SECONDS = 3600
 # A new set of cards becomes the node's anchor (GpuFingerprintCheck) only without these (a card known under another
-# UUID) and with no card another node lists. Refused in every mode: shadow must not move the anchor onto them.
-REANCHOR_REFUSING_FINDINGS = {"serial_moved", "identity_moved"}
-_CANONICAL_UUID = re.compile(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+# UUID, or a UUID seen before as other hardware) and with no card another node's anchor holds (the GPU anchor index in
+# redis_service). Refused in every mode: shadow must not move the anchor onto them.
+REANCHOR_REFUSING_FINDINGS = {"serial_moved", "identity_moved", "hardware_changed_under_uuid", "identity_changed"}
+_HEX32 = re.compile(r"[0-9a-f]{32}")
 
 
 def placeholder_uuid(gpu_uuid: str) -> bool:
-    """A UUID in NVIDIA's form whose digits are all one: a filler value, never a card's."""
-    return bool(_CANONICAL_UUID.fullmatch(gpu_uuid)) and len(set(gpu_uuid[4:].replace("-", "").lower())) == 1
+    """A UUID whose 32 hex digits are all one, in any case and spacing, with or without the GPU- or MIG- prefix and
+    the dashes: a filler value, never a card's."""
+    digits = gpu_uuid.strip().lower()
+    for prefix in ("mig-", "gpu-"):
+        digits = digits.removeprefix(prefix)
+    digits = digits.split("/")[0].replace("-", "")
+    return bool(_HEX32.fullmatch(digits)) and len(set(digits)) == 1
 
 
 # ECC on/off moves the reported total by ~6%; a different model moves it far more.
 CAPACITY_TOLERANCE = 0.10
-# compared lowercased: a filler serial in any case never names a card
-NO_SERIAL = {"", "0", "n/a", "[n/a]", "not supported"}
+# compared lowercased and without spaces; a serial of one repeated character is filler too
+NO_SERIAL = {"", "n/a", "[n/a]", "notsupported", "none", "unknown"}
 # These fields a real swap or a model spoof would have to keep; VBIOS and driver change on legit updates.
 PINNED_HW_FIELDS = ("name", "capacity", "serial")
 SWAP_FINDINGS = {"identity_moved", "serial_moved", "uuids_changed_same_slots"}
@@ -190,7 +204,8 @@ def _text(raw) -> str | None:
 
 def _serial(hw: dict) -> str | None:
     serial = (hw.get("serial") or "").strip()
-    return None if serial.lower() in NO_SERIAL else serial
+    compact = "".join(serial.split()).lower()
+    return None if compact in NO_SERIAL or len(set(compact)) == 1 else serial
 
 
 def hw_changes(previous: dict, current: dict, sxm_on_pcie_adapter: bool = False) -> list[str]:
@@ -274,6 +289,10 @@ def cc_vbios_findings(hw_by_uuid: dict[str, dict], rows: list[dict], minimums: d
     return found
 
 
+# the fault a check names when it keeps new cards from the backend because new_cards_withheld says so
+FAULT_CARDS_WITHHELD = "cards_withheld"
+
+
 async def new_cards_withheld(ctx: Context) -> bool:
     """Whether the cards this cycle lists must not be handed to the backend as a rented pod's new ones: this check,
     run as a re-anchor that records nothing, refuses them or could not read its pins. For the checks that run before
@@ -288,11 +307,32 @@ async def new_cards_withheld(ctx: Context) -> bool:
     )
 
 
-def _reanchor_refused(ctx: Context, placeholders: list[str], elsewhere: dict[str, str], findings: list[str]) -> bool:
-    """A filler UUID is refused on any cycle; a new set (ctx.gpu_reanchor) also when a card of it is known under
-    another UUID or another node lists it."""
-    return bool(placeholders) or (
-        ctx.gpu_reanchor and bool(elsewhere or REANCHOR_REFUSING_FINDINGS & set(findings))
+def _claims_cards(ctx: Context) -> bool:
+    """This cycle's set is about to become the node's anchor: a re-anchor, or a node with no anchor yet."""
+    return ctx.gpu_reanchor or not (ctx.verified or {}).get(GPU_ANCHOR_KEY)
+
+
+def _still_held(holder: str, last_pass: str | None, claimant_hotkey: str, now: float) -> bool:
+    """Whether another node's anchor still holds a card against this claimant: released once the holder has not
+    passed this check for GPU_HOLDER_RELEASE_SECONDS (its pass mark expired), or for an hour when the claimant is
+    under the holder's own hotkey (a provider moving its own cards to another of its nodes)."""
+    if last_pass is None:
+        return False
+    return not (
+        holder_hotkey(holder) == claimant_hotkey and now - float(last_pass) > GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS
+    )
+
+
+def _reanchor_refused(
+    ctx: Context, placeholders: list[str], elsewhere: dict[str, str], findings: list[str], unread: bool
+) -> bool:
+    """A filler UUID is refused on any cycle. A set about to be anchored is also refused when another node's anchor
+    holds a card of it, or the record could not be read; a new set (ctx.gpu_reanchor) also on a finding that a card
+    of it was seen before under another UUID or as other hardware."""
+    return (
+        bool(placeholders)
+        or (_claims_cards(ctx) and bool(elsewhere or unread))
+        or (ctx.gpu_reanchor and bool(REANCHOR_REFUSING_FINDINGS & set(findings)))
     )
 
 
@@ -318,9 +358,11 @@ class GpuAttestationIdentityCheck:
     (bus id + model) are the same, is a finding. VBIOS changes are recorded only (legit updates). A root
     provider can fake all of these consistently: this catches inconsistent fakes, it is not proof.
 
-    In every mode, a set GpuFingerprintCheck is about to re-anchor fails with GPU_REANCHOR_REFUSED and keeps the old
-    anchor when a card of it is known under another UUID or another node listed it lately; so does any set with a
-    filler UUID. Shadow observes a node's own cards; it never moves the anchor onto cards that fail these.
+    In every mode, a set about to become the node's anchor (a re-anchor by GpuFingerprintCheck, or a first anchor) fails
+    with GPU_REANCHOR_REFUSED and keeps the old anchor when another node's anchor holds a card of it or the record
+    cannot be read; a re-anchor also when a card of it was seen before under another UUID or as other hardware; any
+    set with a filler UUID always. Only this check's pass (with HardwareIdentityCheck's) lets ResultHandler save a
+    re-anchor. Shadow observes a node's own cards; it never moves the anchor onto cards that fail these.
 
     On a multi-GPU node in CC mode, a B200/B300 whose VBIOS is below NVIDIA's minimum VBIOS for CC in R595
     (CC_VBIOS_MINIMUMS) is logged, and fails the node under CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED (on by default).
@@ -393,19 +435,21 @@ class GpuAttestationIdentityCheck:
 
         moved: dict[str, str] = {}
         changed: dict[str, list[str]] = {}
-        elsewhere: dict[str, str] = {}  # GPU UUID -> the other executor that listed it lately
-        unread = False  # the pins could not be read: nothing above says the cards are known elsewhere
+        elsewhere: dict[str, str] = {}  # GPU UUID -> the other executor whose anchor holds it
+        holders_seen: dict[str, str | None] = {}  # GPU UUID -> the anchor index's holder as read here
+        unread = False  # the record could not be read: nothing above says whether the cards are held elsewhere
         placeholders = [u for u in reported if placeholder_uuid(u)]
         slots = host_slots(hw_by_uuid)
         host_key = f"{KEY_HOST}:{ctx.executor.address}:{ctx.executor.port}"
+        own = anchor_holder(ctx.miner_hotkey, str(ctx.executor.uuid))
         try:
             redis = ctx.services.redis
             # Every read in one MGET: each call holds the validator-wide Redis lock, and one call per key
             # left a multi-GPU node waiting minutes behind the other jobs (p90 186 s, 20 Oct).
-            keys = [host_key]
+            keys = [host_key, GPU_ANCHOR_HOLDERS_BUILT_KEY]
             for gpu_uuid in reported:
                 keys.append(f"{KEY_UUID}:{gpu_uuid}")
-                keys.append(f"{KEY_NODE}:{gpu_uuid}")
+                keys.append(gpu_anchor_holder_key(gpu_uuid))
                 if identity := verified.get(gpu_uuid, {}).get("identity"):
                     keys.append(f"{KEY_IDENTITY}:{identity}")
                 if hw := hw_by_uuid.get(gpu_uuid):
@@ -413,10 +457,24 @@ class GpuAttestationIdentityCheck:
                     if serial := _serial(hw):
                         keys.append(f"{KEY_SERIAL}:{serial}")
             stored = dict(zip(keys, (_text(v) for v in await redis.mget(keys))))
+            if self.record and not stored[GPU_ANCHOR_HOLDERS_BUILT_KEY]:
+                await redis.backfill_gpu_anchor_holders()
+                held_keys = [gpu_anchor_holder_key(u) for u in reported]
+                stored.update(zip(held_keys, (_text(v) for v in await redis.mget(held_keys))))
+            holders_seen = {u: stored[gpu_anchor_holder_key(u)] for u in reported}
+            foreign = {
+                u: h for u, h in holders_seen.items() if h and holder_executor(h) != str(ctx.executor.uuid)
+            }
+            if foreign:
+                others = sorted(set(foreign.values()))
+                passes = dict(
+                    zip(others, (_text(v) for v in await redis.mget([gpu_identity_pass_key(h) for h in others])))
+                )
+                now = time.time()
+                for gpu_uuid, holder in foreign.items():
+                    if _still_held(holder, passes[holder], ctx.miner_hotkey, now):
+                        elsewhere[gpu_uuid] = holder_executor(holder)
             for gpu_uuid in reported:
-                node = stored[f"{KEY_NODE}:{gpu_uuid}"]
-                if node and node != str(ctx.executor.uuid):
-                    elsewhere[gpu_uuid] = node
                 pinned = stored[f"{KEY_UUID}:{gpu_uuid}"]
                 identity = verified.get(gpu_uuid, {}).get("identity")
                 if pinned and identity and pinned != identity:
@@ -457,9 +515,9 @@ class GpuAttestationIdentityCheck:
             if changed:
                 findings.append("hardware_changed_under_uuid")
             writes = RedisWrites()
-            if not _reanchor_refused(ctx, placeholders, elsewhere, findings):
-                for gpu_uuid in reported:
-                    writes.set(f"{KEY_NODE}:{gpu_uuid}", str(ctx.executor.uuid), ex=KEY_NODE_TTL_SECONDS)
+            if not _reanchor_refused(ctx, placeholders, elsewhere, findings, unread=False):
+                # the node keeps holding its anchored cards while this stays fresh
+                writes.set(gpu_identity_pass_key(own), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS)
             if not findings:  # a node under a finding cannot rewrite its per-card pins
                 for gpu_uuid, v in verified.items():
                     writes.set(f"{KEY_UUID}:{gpu_uuid}", v["identity"], ex=KEY_TTL_SECONDS)
@@ -504,9 +562,9 @@ class GpuAttestationIdentityCheck:
         }
         # non-fatal on a live rental, so calculate_scores reads this flag to zero the score
         cc_updates = {"cc_vbios_passed": False} if cc_vbios_fails else {}
-        if _reanchor_refused(ctx, placeholders, elsewhere, findings):
+        if _reanchor_refused(ctx, placeholders, elsewhere, findings, unread):
             if elsewhere:
-                logger.warning("re-anchor refused: GPUs listed by another node %s", elsewhere, extra=ctx.default_extra)
+                logger.warning("re-anchor refused: GPUs anchored by another node %s", elsewhere, extra=ctx.default_extra)
             # the other node's id stays in the log: the event reaches the provider
             what["refused"] = {"placeholder_uuids": placeholders, "listed_by_another_node": sorted(elsewhere)}
             event = render_message(Msg.REANCHOR_REFUSED, ctx=ctx, check_id=self.check_id, what=what)
@@ -517,6 +575,12 @@ class GpuAttestationIdentityCheck:
                 fatal=not has_live_rental(ctx),
                 updates={"gpu_reanchor": False, "gpu_attestation_identity_passed": False, **cc_updates},
             )
+        # this cycle's set may become the anchor (with HardwareIdentityCheck's pass too), unless its cards changed
+        # holder before the write
+        cleared = {
+            "gpu_anchor_holders_seen": holders_seen,
+            **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor else {}),
+        }
         if findings:
             if cc_vbios_fails and not enforce:  # identity is shadow-only here: lead with the enforced VBIOS finding
                 template = Msg.CC_VBIOS_BELOW_MINIMUM
@@ -533,12 +597,17 @@ class GpuAttestationIdentityCheck:
                 impact=None if enforce or cc_vbios_fails else "Shadow observation only: score was NOT changed",
                 what=what,
             )
-            updates = {**({"gpu_attestation_identity_passed": False} if enforce else {}), **cc_updates}
-            return CheckResult(
-                passed=not (enforce or cc_vbios_fails), event=event, fatal=not has_live_rental(ctx), updates=updates
-            )
+            passed = not (enforce or cc_vbios_fails)
+            updates = {
+                **({"gpu_attestation_identity_passed": False} if enforce else {}),
+                **cc_updates,
+                **(cleared if passed else {}),
+            }
+            return CheckResult(passed=passed, event=event, fatal=not has_live_rental(ctx), updates=updates)
         if cc_vbios_fails:
             event = render_message(Msg.CC_VBIOS_BELOW_MINIMUM, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(passed=False, event=event, fatal=not has_live_rental(ctx), updates=cc_updates)
         template = Msg.OK if verified and not unavailable else Msg.UNAVAILABLE
-        return CheckResult(passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))
+        return CheckResult(
+            passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what), updates=cleared
+        )

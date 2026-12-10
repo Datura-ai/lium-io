@@ -417,6 +417,13 @@ class ResultHandler:
             success: Whether validation succeeded
             hold_reset: see handle_result
         """
+        # a full set of other cards becomes the anchor only once both identity checks passed it this cycle
+        reanchor = (
+            context.gpu_reanchor
+            and context.gpu_reanchor_identity_cleared
+            and context.gpu_reanchor_hardware_cleared
+        )
+        holders_seen = context.gpu_anchor_holders_seen
         if success:
             # On success, update verification data if we have GPU info
             gpu_model_count = context.state.gpu_model_count or ""
@@ -427,10 +434,11 @@ class ResultHandler:
                     miner_hotkey=miner_hotkey,
                     executor_id=executor_id,
                     # a full set of other cards: this cycle's set becomes the anchor
-                    prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if context.gpu_reanchor else verified_job_info,
+                    prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if reanchor else verified_job_info,
                     success=True,
                     spec=gpu_model_count,
                     uuids=gpu_uuids,
+                    holders_seen=holders_seen,
                 )
         else:
             # On failure, either clear or mark as failed
@@ -451,15 +459,16 @@ class ResultHandler:
                     reason=reason,
                     evidence=evidence,
                     unrented_only=context.clear_verified_job_unrented_only,
-                    reanchor_uuids=(context.state.gpu_uuids or '') if context.gpu_reanchor else '',
+                    reanchor_uuids=(context.state.gpu_uuids or '') if reanchor else '',
                     respec=(context.state.gpu_model_count or '') if context.gpu_respec else '',
+                    holders_seen=holders_seen,
                 )
                 if hold_reset is not None and hold_reset(reset):
                     return
                 await self.redis_service.clear_verified_job_info(**reset)
             else:
                 # a full set of other cards stays anchored when a later check failed, or it re-anchors every cycle
-                reanchor_uuids = (context.state.gpu_uuids or '') if context.gpu_reanchor else ''
+                reanchor_uuids = (context.state.gpu_uuids or '') if reanchor else ''
                 await self.redis_service.set_verified_job_info(
                     miner_hotkey=miner_hotkey,
                     executor_id=executor_id,
@@ -467,6 +476,7 @@ class ResultHandler:
                     prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if reanchor_uuids else verified_job_info,
                     success=False,
                     uuids=reanchor_uuids,
+                    holders_seen=holders_seen,
                 )
 
     @staticmethod

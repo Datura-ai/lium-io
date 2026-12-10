@@ -377,7 +377,12 @@ class HardwareIdentityCheck:
                 updates={"hardware_identity_passed": False, "kernel_gpu_uuids_missing": True},
             )
         if not findings:
-            return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
+            return CheckResult(
+                passed=True,
+                event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what),
+                # with GpuAttestationIdentityCheck's, lets ResultHandler save this cycle's re-anchor
+                updates={"gpu_reanchor_hardware_cleared": True} if ctx.gpu_reanchor else {},
+            )
 
         event = render_message(Msg.SPOOFED, ctx=ctx, check_id=self.check_id, what=what)
         # like the ban checks: a node with a live pod keeps being verified (TenantEnforcementCheck still runs);

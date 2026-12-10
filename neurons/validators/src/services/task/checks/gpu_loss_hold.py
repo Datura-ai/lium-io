@@ -59,7 +59,7 @@ from ..availability import ReachSource, ReachTarget
 from ..messages import GpuLossHoldMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
-from .gpu_attestation_identity import new_cards_withheld
+from .gpu_attestation_identity import FAULT_CARDS_WITHHELD, new_cards_withheld
 from .gpu_fingerprint import full_set_changed, split_uuids
 from .post_rental_gpu_recheck import SOURCE_GPU_LOSS_HOLD, RecheckMarker, record_marker
 from .rented_gpu_drop import (
@@ -86,8 +86,6 @@ def _with_pod_states(result: CheckResult, ctx: Context, pod_states: list[PodCont
 _STOPPED_STATUSES = frozenset({"exited", "dead", "created"})
 
 GPU_LOSS_HOLD_KEY_PREFIX = "gpu_loss_hold"
-# a rented pod's GPUs are gone but the node's new cards fail the identity check: the move onto them is held
-FAULT_CARDS_WITHHELD = "cards_withheld"
 # A weak first sighting waits this long for the next cycle (15 min apart) to confirm it.
 GPU_LOSS_CONFIRM_SECONDS = 45 * 60
 # DAH-6355: a held mark has no TTL (None), like the load-test marker: the hold ends only on a clean read, also for a

@@ -1127,26 +1127,30 @@ async def test_a_new_set_with_a_filler_uuid_is_reported_without_its_cards(contex
 
 
 @pytest.mark.asyncio
-async def test_a_new_set_another_node_lists_is_withheld_until_that_node_lets_it_go(context_factory):
+async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_lets_it_go(context_factory):
+    import time
+
     redis = FakeRedis()
     services = _services(redis=redis)
-    await redis.set(f"gpu_identity:node:{NEW_SET[3]}", "executor-999")
+    redis.store["gpu_anchor:holders_built"] = "1"
+    await redis.set(f"gpu_anchor:holder:{NEW_SET[3]}", "other-hotkey:executor-999")
+    await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
     withheld = await _post_new_set(context_factory, services, NEW_SET)
     assert FAULT_ANCHORED_MISSING in withheld.kwargs["faults"]
     assert withheld.kwargs["gpu_details"] is None
-    # the other node stopped listing it (its pin lapsed): the next cycle posts the cards, the move goes ahead
-    await redis.delete(f"gpu_identity:node:{NEW_SET[3]}")
+    # the other node's hold is released (no identity pass within the release time): the next cycle posts the cards
+    await redis.delete("gpu_identity:pass:other-hotkey:executor-999")
     posted = await _post_new_set(context_factory, services, NEW_SET)
     assert services.backend.report_rented_gpu_drop.await_count == 2
     assert posted.kwargs["gpu_details"] == _details(NEW_SET)
 
 
 @pytest.mark.asyncio
-async def test_a_new_set_on_this_nodes_own_pins_is_posted_with_its_cards(context_factory):
+async def test_a_new_set_this_nodes_own_anchor_holds_is_posted_with_its_cards(context_factory):
     redis = FakeRedis()
     services = _services(redis=redis)
     for gpu_uuid in NEW_SET:
-        await redis.set(f"gpu_identity:node:{gpu_uuid}", default_executor().uuid)
+        await redis.set(f"gpu_anchor:holder:{gpu_uuid}", f"miner-hotkey:{default_executor().uuid}")
     call = await _post_new_set(context_factory, services, NEW_SET)
     assert call.kwargs["gpu_details"] == _details(NEW_SET)
 
