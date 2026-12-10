@@ -1,6 +1,7 @@
 """RENTED_GPU_DROP: a rented node that lost a GPU is reported the cycle it is seen, once per incident."""
 
 import asyncio
+import json
 from unittest.mock import patch
 
 import pytest
@@ -1161,3 +1162,48 @@ async def test_a_new_set_whose_pins_cannot_be_read_is_reported_without_its_cards
     call = await _post_new_set(context_factory, services, NEW_SET)
     assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
     assert call.kwargs["gpu_details"] is None
+
+
+def _attest_ssh(rows: list[dict]):
+    from types import SimpleNamespace
+
+    from neurons.validators.src.services.task.checks.gpu_attestation_identity import ATTEST_MARKER
+
+    async def run(cmd, *args, **kwargs):
+        return SimpleNamespace(exit_status=0, stdout=ATTEST_MARKER + json.dumps(rows) + "\n", stderr="")
+
+    return SimpleNamespace(run=run)
+
+
+def _serial_rows(serials: list[str]) -> list[dict]:
+    return [{"uuid": u, "cert_rc": 3, "serial": s, "pci": None} for u, s in zip(NEW_SET, serials)]
+
+
+async def _post_new_set_read(context_factory, services, serials):
+    ctx = _ctx(context_factory, services, listed=NEW_SET).model_copy(
+        update={"runner": FakeRunner(_report("ok")), "ssh": _attest_ssh(_serial_rows(serials))}
+    )
+    await RentedGpuDropCheck().run(ctx)
+    return services.backend.report_rented_gpu_drop.await_args
+
+
+@pytest.mark.asyncio
+async def test_a_new_set_with_a_card_known_under_another_uuid_is_reported_without_its_cards(context_factory):
+    redis = FakeRedis()
+    services = _services(redis=redis)
+    await redis.set("gpu_identity:serial:1650000000042", UUIDS[0])
+    call = await _post_new_set_read(context_factory, services, [f"165000000010{i}" for i in range(7)] + ["1650000000042"])
+    assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
+    assert call.kwargs["gpu_details"] is None
+    # judged only: the drop check writes no identity pin of its own
+    assert await redis.get(f"gpu_identity:node:{NEW_SET[0]}") is None
+
+
+@pytest.mark.asyncio
+async def test_a_clean_swap_with_blank_serials_is_posted_on_its_first_cycle(context_factory):
+    redis = FakeRedis()
+    services = _services(redis=redis)
+    await redis.set("gpu_identity:serial:[N/A]", UUIDS[0])  # a pin no blank serial may ever match
+    call = await _post_new_set_read(context_factory, services, ["[N/A]", "n/a", "", " N/A "] + [f"16500000002{i}" for i in range(4)])
+    assert services.backend.report_rented_gpu_drop.await_count == 1
+    assert call.kwargs["gpu_details"] == _details(NEW_SET)

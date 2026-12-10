@@ -274,17 +274,6 @@ def cc_vbios_findings(hw_by_uuid: dict[str, dict], rows: list[dict], minimums: d
     return found
 
 
-async def new_set_blockers(ctx: Context, uuids: list[str]) -> list[str]:
-    """The UUIDs of a new set that this check would refuse without its own read: filler UUIDs and UUIDs another node
-    listed lately. For RentedGpuDropCheck, which runs before this check and must not hand the set to the backend's pod
-    move first. A Redis error propagates: the caller treats an unread set as not cleared."""
-    blocked = {u for u in uuids if placeholder_uuid(u)}
-    if uuids:
-        nodes = await ctx.services.redis.mget([f"{KEY_NODE}:{u}" for u in uuids])
-        blocked |= {u for u, node in zip(uuids, nodes) if node and _text(node) != str(ctx.executor.uuid)}
-    return sorted(blocked)
-
-
 def _reanchor_refused(ctx: Context, placeholders: list[str], elsewhere: dict[str, str], findings: list[str]) -> bool:
     """A filler UUID is refused on any cycle; a new set (ctx.gpu_reanchor) also when a card of it is known under
     another UUID or another node lists it."""
@@ -327,6 +316,10 @@ class GpuAttestationIdentityCheck:
     # a replay would read the baseline the first run wrote and pass over the swap it found
     replays_after_session_drop = False
     fatal = True
+
+    def __init__(self, record: bool = True):
+        # record=False judges only (RentedGpuDropCheck, before this check's turn): no pin is written
+        self.record = record
 
     async def run(self, ctx: Context) -> CheckResult:
         reported = sorted(set(reported_gpu_uuids(ctx)))
@@ -387,6 +380,7 @@ class GpuAttestationIdentityCheck:
         moved: dict[str, str] = {}
         changed: dict[str, list[str]] = {}
         elsewhere: dict[str, str] = {}  # GPU UUID -> the other executor that listed it lately
+        unread = False  # the pins could not be read: nothing above says the cards are known elsewhere
         placeholders = [u for u in reported if placeholder_uuid(u)]
         slots = host_slots(hw_by_uuid)
         host_key = f"{KEY_HOST}:{ctx.executor.address}:{ctx.executor.port}"
@@ -462,8 +456,10 @@ class GpuAttestationIdentityCheck:
                         writes.set(f"{KEY_SERIAL}:{serial}", gpu_uuid, ex=KEY_TTL_SECONDS)
             if slots:  # always: a whole-set change is reported once, not on every cycle for the TTL
                 writes.set(host_key, json.dumps({"uuids": reported, "slots": slots}), ex=KEY_TTL_SECONDS)
-            await redis.write_atomically(writes)
+            if self.record:
+                await redis.write_atomically(writes)
         except Exception:
+            unread = True
             logger.warning("gpu identity record unavailable", exc_info=True, extra=ctx.default_extra)
 
         cc_vbios = cc_vbios_findings(hw_by_uuid, rows, settings.CC_VBIOS_MINIMUMS)
@@ -489,6 +485,7 @@ class GpuAttestationIdentityCheck:
             "hardware": hw_by_uuid,
             "findings": findings,
             "enforced": enforce,
+            **({"identity_unread": True} if unread else {}),
             **({"cc_vbios": cc_vbios} if cc_vbios else {}),
         }
         # non-fatal on a live rental, so calculate_scores reads this flag to zero the score

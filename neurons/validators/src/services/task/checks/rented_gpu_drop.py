@@ -93,7 +93,8 @@ from core.utils import _m, get_extra_info
 from ..messages import RentedGpuDropMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context, ContextState
-from .gpu_attestation_identity import new_set_blockers
+from ..messages import GpuAttestationIdentityMessages
+from .gpu_attestation_identity import GpuAttestationIdentityCheck
 from .gpu_fingerprint import split_uuids
 from .gpu_memory_health import (
     card_fault_uuids,
@@ -593,13 +594,19 @@ class RentedGpuDropCheck:
         reset_uuids = memory.reset_uuids
         anchor_uuids = split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or "")
         listed = sorted(set(_listed_uuids(gpu_details)))
-        # the post below hands the listed cards to the backend's pod move before GpuAttestationIdentityCheck has read
-        # them: cards it would refuse are not handed over, and an unread pin counts as refused
+        # the post below hands the listed cards to the backend's pod move before GpuAttestationIdentityCheck's turn:
+        # that check judges them now, as a re-anchor, and cards it would refuse or could not read are not handed over
         withheld = False
         if set(anchor_uuids) - set(listed):
             try:
-                withheld = bool(await new_set_blockers(ctx, listed))
-            except GPU_DROP_REDIS_ERRORS:
+                judged = await GpuAttestationIdentityCheck(record=False).run(
+                    ctx.model_copy(update={"gpu_reanchor": True})
+                )
+                withheld = judged.event.reason_code == GpuAttestationIdentityMessages.REANCHOR_REFUSED.reason or bool(
+                    (judged.event.what_we_saw or {}).get("identity_unread")
+                )
+            except Exception:  # noqa: BLE001 — no verdict is no clearance; the fault itself is still reported
+                logger.warning("identity judgement of the new GPU set failed", exc_info=True, extra=ctx.default_extra)
                 withheld = True
 
         def judge(reset: list[str], held_ecc: list[str] | None = None, held_hw: list[str] | None = None) -> GpuDrop | None:
