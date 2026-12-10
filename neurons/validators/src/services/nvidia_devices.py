@@ -248,10 +248,8 @@ async def build_gpu_docker_config_for_executor(
         is_partial_rental = is_partial_rental or whole_host is False
 
         # On partial rentals (some-but-not-all GPUs on the host), withhold every host-wide node:
-        # /dev/nvidia-caps/* are per-GPU/per-MIG control nodes that would let a tenant peek at or
-        # manipulate another tenant's GPU, and the RDMA verbs devices belong to cards the other
-        # tenant may be renting (DAH-2571). We don't sell MIG slices today, but stripping both
-        # under partial rental closes the leak before either ever ships.
+        # /dev/nvidia-caps/* are never forwarded (shared_device_nodes_command); the IMEX channel nodes and the RDMA
+        # verbs devices belong to the host as a whole, to cards the other tenant may be renting (DAH-2571).
         shared = await _query_shared_nodes(
             ssh_client, is_whole_host_rental=not is_partial_rental, host_probe=host_probe
         )
@@ -693,7 +691,7 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
     """The `sh` command listing the shared device nodes a rental of this shape gets.
 
     ``whole_host_only`` prints just the nodes a whole-host rental gets ON TOP of a partial one (the
-    RDMA verbs devices and the caps/IMEX directories), in the order the full command prints them
+    RDMA verbs devices and the IMEX channel nodes), in the order the full command prints them
     after the common nodes — the pre-run probe (DAH-3257) lists both parts once and picks later.
     """
     # DAH-6184: $nvswitch_globs is set by the prefix below. This SSH runs inside the executor
@@ -722,10 +720,9 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
         "done"
     )
     if is_whole_host_rental:
-        cmd += (
-            "; find /dev/nvidia-caps /dev/nvidia-caps-imex-channels "
-            "-mindepth 1 -maxdepth 1 -print 2>/dev/null || true"
-        )
+        # Never /dev/nvidia-caps/*: nvidia-modprobe makes those nodes on demand, so after a host reboot they
+        # can be absent, and a --device naming one makes dockerd refuse to restart the container at all.
+        cmd += "; find /dev/nvidia-caps-imex-channels -mindepth 1 -maxdepth 1 -print 2>/dev/null || true"
     return cmd
 
 
@@ -737,8 +734,8 @@ async def _query_shared_nodes(
 ) -> tuple[str, ...]:
     """Enumerate shared NVIDIA control nodes, and the RDMA verbs nodes, that exist on the host.
 
-    On a partial-host rental this skips /dev/nvidia-caps/*, the IMEX channel nodes and every RDMA
-    device — all three belong to the host as a whole, and forwarding them would hand a tenant
+    No rental gets /dev/nvidia-caps/* (see shared_device_nodes_command). On a partial-host rental
+    this also skips the IMEX channel nodes and every RDMA device — both belong to the host as a whole, and forwarding them would hand a tenant
     control nodes of a GPU or a card another tenant is renting on the same box.
 
     A whole-host rental gets the verbs devices unconditionally. It rode a separate

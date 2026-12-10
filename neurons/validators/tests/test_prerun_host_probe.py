@@ -183,10 +183,10 @@ def test_shared_device_nodes_command_whole_host_only_is_the_tail_of_the_whole_ho
     assert "/dev/infiniband" not in partial and "nvidia-caps" not in partial
     assert (
         "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm" in whole
-        and "find /dev/nvidia-caps" in whole
+        and "find /dev/nvidia-caps-imex-channels" in whole
     )
     assert tail.startswith("for p in /dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm; do")
-    assert "find /dev/nvidia-caps" in tail
+    assert "find /dev/nvidia-caps-imex-channels" in tail
     assert "/dev/nvidiactl" not in tail
 
 
