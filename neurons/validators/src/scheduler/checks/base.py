@@ -33,7 +33,8 @@ class StartBlocker(StrEnum):
     DISK_NOT_HEALTHY = "disk_not_healthy"    # the disk checks do not stand ok
     DOCKER_NOT_ANSWERING = "docker_not_answering"            # the daemon gave no container list in time
     CONTAINER_JUST_STARTED = "container_just_started"        # a rental or another probe is coming up
-    LEFTOVER_PROBE_CONTAINER = "leftover_probe_container"    # a container of an earlier probe is still there
+    PROBE_CONTAINER_RUNNING = "probe_container_running"      # an earlier probe is still at work
+    RENTAL_CONTAINER_PRESENT = "rental_container_present"    # a rental is starting or ending on a node listed idle
 
 
 # for a check that runs containers on the node
@@ -42,7 +43,8 @@ CONTAINER_PROBE_START_BLOCKERS: tuple[StartBlocker, ...] = (
     StartBlocker.DISK_NOT_HEALTHY,
     StartBlocker.DOCKER_NOT_ANSWERING,
     StartBlocker.CONTAINER_JUST_STARTED,
-    StartBlocker.LEFTOVER_PROBE_CONTAINER,
+    StartBlocker.PROBE_CONTAINER_RUNNING,
+    StartBlocker.RENTAL_CONTAINER_PRESENT,
 )
 
 

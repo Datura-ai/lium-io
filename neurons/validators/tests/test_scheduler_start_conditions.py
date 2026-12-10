@@ -62,11 +62,18 @@ class CheckNeedingSettledContainers(Check):
     start_blockers = (StartBlocker.CONTAINER_JUST_STARTED,)
 
 
-class CheckNeedingNoLeftoverProbeContainer(Check):
-    name = "needing_no_leftover_probe_container"
+class CheckNeedingNoRunningProbeContainer(Check):
+    name = "needing_no_running_probe_container"
     family = Family.HOST_CONFIG
     target_kind = TargetKind.IDLE_NODE
-    start_blockers = (StartBlocker.LEFTOVER_PROBE_CONTAINER,)
+    start_blockers = (StartBlocker.PROBE_CONTAINER_RUNNING,)
+
+
+class CheckNeedingNoRentalContainer(Check):
+    name = "needing_no_rental_container"
+    family = Family.HOST_CONFIG
+    target_kind = TargetKind.IDLE_NODE
+    start_blockers = (StartBlocker.RENTAL_CONTAINER_PRESENT,)
 
 
 def build_container(
@@ -275,37 +282,89 @@ def test_a_check_needing_settled_containers_is_not_blocked_on_a_node_without_con
     assert start_blocker is None
 
 
-@pytest.mark.parametrize(
-    "container_name",
-    ["lium_capability_check_4242_a1b2c3", "lium_storage_check_4242_a1b2c3", "lium_egress_probe_4242_1765000000"],
-)
-@pytest.mark.parametrize("state", ["running", "exited", "created"])
-def test_a_check_needing_no_leftover_probe_container_is_blocked_by_a_probe_container_in_any_state(
+PROBE_CONTAINER_NAMES = [
+    "lium_capability_check_4242_a1b2c3",
+    "lium_storage_check_4242_a1b2c3",
+    "lium_egress_probe_4242_1765000000",
+]
+
+
+@pytest.mark.parametrize("container_name", PROBE_CONTAINER_NAMES)
+def test_a_check_needing_no_running_probe_container_is_blocked_by_a_running_probe_container(container_name: str):
+    # Arrange
+    telemetry = build_telemetry_with_containers((build_container(), build_container(container_name, "running")))
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingNoRunningProbeContainer(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is StartBlocker.PROBE_CONTAINER_RUNNING
+
+
+@pytest.mark.parametrize("container_name", PROBE_CONTAINER_NAMES)
+@pytest.mark.parametrize("state", ["exited", "created", "dead"])
+def test_a_check_needing_no_running_probe_container_is_not_blocked_by_a_probe_container_left_behind(
     container_name: str, state: str
 ):
     # Arrange
-    telemetry = build_telemetry_with_containers((build_container(), build_container(container_name, state)))
+    telemetry = build_telemetry_with_containers((build_container(container_name, state),))
 
     # Act
-    start_blocker = get_start_blocker(CheckNeedingNoLeftoverProbeContainer(), NODE, telemetry, {}, NOW)
-
-    # Assert
-    assert start_blocker is StartBlocker.LEFTOVER_PROBE_CONTAINER
-
-
-@pytest.mark.parametrize("container_name", ["pod-1", "filler_engy_1", "lium_cache_sweep", "my_lium_capability_check_1"])
-def test_a_check_needing_no_leftover_probe_container_is_not_blocked_by_other_containers(container_name: str):
-    # Arrange
-    telemetry = build_telemetry_with_containers((build_container(container_name),))
-
-    # Act
-    start_blocker = get_start_blocker(CheckNeedingNoLeftoverProbeContainer(), NODE, telemetry, {}, NOW)
+    start_blocker = get_start_blocker(CheckNeedingNoRunningProbeContainer(), NODE, telemetry, {}, NOW)
 
     # Assert
     assert start_blocker is None
 
 
-@pytest.mark.parametrize("check_type", [CheckNeedingSettledContainers, CheckNeedingNoLeftoverProbeContainer])
+@pytest.mark.parametrize("container_name", ["pod-1", "filler_engy_1", "lium_cache_sweep", "my_lium_capability_check_1"])
+def test_a_check_needing_no_running_probe_container_is_not_blocked_by_other_containers(container_name: str):
+    # Arrange
+    telemetry = build_telemetry_with_containers((build_container(container_name),))
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingNoRunningProbeContainer(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+@pytest.mark.parametrize("state", ["running", "exited", "created"])
+def test_a_check_needing_no_rental_container_is_blocked_by_a_pod_container_on_a_node_listed_idle(state: str):
+    # Arrange
+    telemetry = build_telemetry_with_containers((build_container("pod_4242", state),))
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingNoRentalContainer(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is StartBlocker.RENTAL_CONTAINER_PRESENT
+
+
+def test_a_check_needing_no_rental_container_is_not_blocked_by_a_pod_container_on_a_rented_node():
+    # Arrange
+    rented_node = dataclasses.replace(NODE, is_rented=True)
+    telemetry = build_telemetry_with_containers((build_container("pod_4242"),))
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingNoRentalContainer(), rented_node, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+@pytest.mark.parametrize("container_name", ["filler_engy_1", "lium_cache_sweep", "my_pod_1"])
+def test_a_check_needing_no_rental_container_is_not_blocked_by_other_containers(container_name: str):
+    # Arrange
+    telemetry = build_telemetry_with_containers((build_container(container_name),))
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingNoRentalContainer(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+@pytest.mark.parametrize("check_type", [CheckNeedingSettledContainers, CheckNeedingNoRunningProbeContainer, CheckNeedingNoRentalContainer])
 def test_an_unknown_container_list_does_not_block(check_type: type[Check]):
     # Arrange: an old daemon, or a docker that did not answer
     telemetry = build_telemetry_with_containers(None)
@@ -317,7 +376,7 @@ def test_an_unknown_container_list_does_not_block(check_type: type[Check]):
     assert start_blocker is None
 
 
-@pytest.mark.parametrize("check_type", [CheckNeedingSettledContainers, CheckNeedingNoLeftoverProbeContainer])
+@pytest.mark.parametrize("check_type", [CheckNeedingSettledContainers, CheckNeedingNoRunningProbeContainer, CheckNeedingNoRentalContainer])
 def test_the_container_blockers_alone_do_not_block_a_silent_node(check_type: type[Check]):
     # Act
     start_blocker = get_start_blocker(check_type(), NODE, None, {}, NOW)
@@ -336,11 +395,12 @@ def test_the_registry_pull_declares_its_start_blockers_in_the_order_they_are_jud
         StartBlocker.DISK_NOT_HEALTHY,
         StartBlocker.DOCKER_NOT_ANSWERING,
         StartBlocker.CONTAINER_JUST_STARTED,
-        StartBlocker.LEFTOVER_PROBE_CONTAINER,
+        StartBlocker.PROBE_CONTAINER_RUNNING,
+        StartBlocker.RENTAL_CONTAINER_PRESENT,
     )
 
 
-def test_a_container_probe_on_a_healthy_disk_is_blocked_by_a_just_started_container_before_a_leftover_one():
+def test_a_container_probe_on_a_healthy_disk_is_blocked_by_a_just_started_container_before_a_running_probe():
     # Arrange
     telemetry = build_telemetry_with_containers(
         (build_container("lium_capability_check_4242_a1b2c3", started_seconds_ago=5.0),)

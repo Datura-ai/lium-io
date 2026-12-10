@@ -6,12 +6,13 @@ from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.commands.node_telemetry import NodeTelemetryReading
 from scheduler.due_checks import CheckRow
 from scheduler.targets import Node
-from services.const import EGRESS_PROBE_CONTAINER_PREFIX
+from services.const import EGRESS_PROBE_CONTAINER_PREFIX, POD_CONTAINER_PREFIX
 
 # an ok older than this says nothing about the disk now
 DISK_VERDICT_MAX_AGE_SECONDS: float = 900.0
 # a container that started within this long before the pass is still coming up
 CONTAINER_JUST_STARTED_SECONDS: float = 120.0
+RUNNING_CONTAINER_STATE = "running"
 # the names `probe_host_capabilities/1` gives its containers, each suffixed per run
 PROBE_CONTAINER_NAME_PREFIXES: tuple[str, ...] = (
     "lium_capability_check_",
@@ -37,7 +38,11 @@ def get_start_blocker(
             return start_blocker
         if start_blocker is StartBlocker.CONTAINER_JUST_STARTED and has_container_just_started(telemetry, now):
             return start_blocker
-        if start_blocker is StartBlocker.LEFTOVER_PROBE_CONTAINER and has_leftover_probe_container(telemetry):
+        if start_blocker is StartBlocker.PROBE_CONTAINER_RUNNING and has_running_probe_container(telemetry):
+            return start_blocker
+        if start_blocker is StartBlocker.RENTAL_CONTAINER_PRESENT and has_rental_container_on_idle_node(
+            node, telemetry
+        ):
             return start_blocker
     return None
 
@@ -59,12 +64,22 @@ def has_container_just_started(telemetry: NodeTelemetryReading | None, now: floa
     return False
 
 
-def has_leftover_probe_container(telemetry: NodeTelemetryReading | None) -> bool:
-    # a probe container in any state; an unknown container list does not block
+def has_running_probe_container(telemetry: NodeTelemetryReading | None) -> bool:
+    # a probe container that never ran or has exited is litter and does not block
     if telemetry is None or telemetry.containers is None:
         return False
     for container in telemetry.containers:
-        if container.name.startswith(PROBE_CONTAINER_NAME_PREFIXES):
+        if container.state == RUNNING_CONTAINER_STATE and container.name.startswith(PROBE_CONTAINER_NAME_PREFIXES):
+            return True
+    return False
+
+
+def has_rental_container_on_idle_node(node: Node, telemetry: NodeTelemetryReading | None) -> bool:
+    # the backend's rental list changes before the pod's container appears or is gone
+    if node.is_rented or telemetry is None or telemetry.containers is None:
+        return False
+    for container in telemetry.containers:
+        if container.name.startswith(POD_CONTAINER_PREFIX):
             return True
     return False
 
