@@ -38,6 +38,7 @@ from scheduler.checks.nvml_digest import NvmlDigestCheck
 from scheduler.checks.pid_host_required import PidHostRequiredCheck
 from scheduler.checks.pinned_memory import PinnedMemoryCheck
 from scheduler.checks.ports import PortsCheck
+from scheduler.checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
 from scheduler.checks.provider_maintenance import ProviderMaintenanceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.checks.rental_network import RentalNetworkCheck
@@ -125,7 +126,8 @@ def construct_scheduler(
         ))]
         checks.extend((DuplicateExecutorCheck(miner_service.redis_service), GpuFingerprintCheck(miner_service.redis_service),
                        SpecChangeCheck(miner_service.redis_service), RentedGpuInventoryCheck(miner_service.redis_service),
-                       GpuClockLockCheck(miner_service.redis_service), GpuPowerLimitCheck(), RentedPodNetworkCheck()))
+                       GpuClockLockCheck(miner_service.redis_service), GpuPowerLimitCheck(), RentedPodNetworkCheck(),
+                       PostRentalGpuRecheckCheck(miner_service.redis_service)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:
