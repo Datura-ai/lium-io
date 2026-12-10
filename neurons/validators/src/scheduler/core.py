@@ -1,5 +1,5 @@
-"""One pass a minute over a due-time table instead of the wave. Two levels: `run_pass` walks the nodes,
-`process_node` takes one node from its telemetry to its saved decisions."""
+"""One pass a minute over a due-time table instead of the wave. Two levels: `run_pass` reads the telemetry of
+every node, `process_node` takes one node from that telemetry to its saved decisions."""
 
 import asyncio
 import logging
@@ -70,24 +70,35 @@ class Scheduler:
             await asyncio.sleep(max(0.0, PASS_PERIOD_SECONDS - (time.monotonic() - pass_started_at)))
 
     async def run_pass(self) -> None:
-        # every node gets its own task; a node whose previous task still runs waits for the next pass
+        # the telemetry of every free node first, then each of them gets its own task;
+        # a node whose previous task still runs waits for the next pass
         pass_started_at = time.time()
         nodes = await self.node_source.get_nodes()
         # taken before the rows are read: a task that ends while they load has saved rows this pass does not see
         busy_executor_ids = set(self.task_by_executor_id)
         rows = await self.check_table.load_rows()
-        for node in nodes:
-            if node.executor_id in busy_executor_ids:
-                continue
-            task = asyncio.create_task(self.process_node(node, rows, pass_started_at))
+        free_nodes = [node for node in nodes if node.executor_id not in busy_executor_ids]
+        telemetry_of_each_node = await asyncio.gather(*[self.read_telemetry(node) for node in free_nodes])
+        for node, telemetry in zip(free_nodes, telemetry_of_each_node):
+            task = asyncio.create_task(self.process_node(node, telemetry, rows, pass_started_at))
             self.task_by_executor_id[node.executor_id] = task
             task.add_done_callback(self.forget_task)
-        logger.info("scheduler pass: nodes=%d still_busy=%d", len(nodes), len(busy_executor_ids))
+        logger.info(
+            "scheduler pass: nodes=%d still_busy=%d silent=%d seconds=%.1f",
+            len(nodes),
+            len(busy_executor_ids),
+            sum(telemetry is None for telemetry in telemetry_of_each_node),
+            time.time() - pass_started_at,
+        )
 
-    async def process_node(self, node: Node, rows: dict[tuple[str, str], CheckRow], pass_started_at: float) -> None:
-        # one node, top to bottom: telemetry, the due checks nothing blocks, their commands, each rule's decision
-        async with self.node_slots:
-            telemetry = await self.read_telemetry(node)
+    async def process_node(
+        self,
+        node: Node,
+        telemetry: NodeTelemetryReading | None,
+        rows: dict[tuple[str, str], CheckRow],
+        pass_started_at: float,
+    ) -> None:
+        # one node, top to bottom: the due checks its telemetry does not block, their commands, each rule's decision
         await self.publish_telemetry(node, telemetry, pass_started_at)
 
         due_checks = get_due_checks(self.checks, node, rows, due_before=pass_started_at + DUE_SOON_SECONDS)
@@ -127,10 +138,12 @@ class Scheduler:
         # None when the node did not answer in time
         read_telemetry = ReadNodeTelemetry()
         try:
-            readings_by_command = await asyncio.wait_for(
-                self.command_runner.do_many(node, [read_telemetry], one_at_a_time=False),
-                timeout=TELEMETRY_TIMEOUT_SECONDS,
-            )
+            # the wait for a slot is not the node's fault: the timeout starts after it
+            async with self.node_slots:
+                readings_by_command = await asyncio.wait_for(
+                    self.command_runner.do_many(node, [read_telemetry], one_at_a_time=False),
+                    timeout=TELEMETRY_TIMEOUT_SECONDS,
+                )
         except Exception:
             logger.exception("telemetry failed: node=%s", node.executor_id)
             return None
@@ -141,7 +154,6 @@ class Scheduler:
     ) -> None:
         # a failed publish must not stop the node's checks
         if telemetry is None:
-            logger.info("node gave no telemetry: node=%s", node.executor_id)
             return
         try:
             await self.decision_publisher.publish_telemetry(node, telemetry, pass_started_at)
