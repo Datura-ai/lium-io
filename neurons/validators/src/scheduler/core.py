@@ -177,6 +177,10 @@ class Scheduler:
                 "netuid": settings.BITTENSOR_NETUID, "is_rented": node.is_rented,
                 "rental_pod_ids": sorted(node.rental_pod_ids), "new_renter_pod": new_renter_pod,
                 "rental_containers": {pod.pod_id: pod.container_name for pod in node.rented_pods},
+                "fleet_ssh_target_count": (
+                    node.fleet_ssh_target_count if node_now and node_now.fleet_ssh_target_count == node.fleet_ssh_target_count
+                    else None
+                ),
                 **({"executor_port": node.executor_port} if node.executor_port is not None else {}),
                 "started_at": commands_started_at, "finished_at": finished_at,
                 "is_spot": node_backend_data.is_spot,

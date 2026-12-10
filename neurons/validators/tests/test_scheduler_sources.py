@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from datura.requests.validator_requests import ExecutorInfo
+from core.config import settings
 from scheduler.backend_data_source import BackendDataUnavailable, RefreshedBackendDataSource
 from scheduler.node_source import MinerNodeSource
 from scheduler.targets import Node, RentedPod
@@ -323,6 +324,24 @@ async def test_a_manually_rented_node_absent_from_the_rented_executors_is_not_re
     nodes = await source.get_nodes()
 
     assert nodes == []
+
+
+@pytest.mark.asyncio
+async def test_comparison_counts_all_fleet_ssh_targets_from_the_backend_snapshot(monkeypatch):
+    monkeypatch.setattr(settings, "VALIDATION_COMPARISON_ENABLED", True)
+    rented = build_rented_executor("miner", [
+        build_backend_pod("first", ssh_port=22, status="RUNNING"),
+        build_backend_pod("second", ssh_port=23, status="REBOOT_PENDING"),
+        build_backend_pod("third", ssh_port=None, status="RUNNING"),
+    ])
+    backend = build_backend_data({"node": rented, "manual": rented}, manual_rental_executors={
+        "manual": ManualRentalInfo(gpu_model="NVIDIA H100", gpu_count=8),
+    })
+
+    node, = await build_node_source({}, backend).get_nodes()
+
+    assert node.fleet_ssh_target_count == 2
+    assert [pod.pod_id for pod in node.rented_pods] == ["first"]
 
 
 @pytest.mark.asyncio

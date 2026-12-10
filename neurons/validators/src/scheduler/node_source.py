@@ -3,11 +3,12 @@ import time
 from dataclasses import dataclass
 
 from clients.subtensor_client import SubtensorClient
+from core.config import settings
 from protocol.vc_protocol.compute_requests import RentedExecutor
 from scheduler.interfaces import BackendDataSource
 from scheduler.targets import Node, RentedPod
 from services.miner_service import MinerService
-from services.pod_ssh_probe import POD_STATUS_RUNNING
+from services.pod_ssh_probe import POD_STATUS_RUNNING, pod_ssh_targets
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class MinerNodeSource:
             if executor_id.lower() not in listed_lowercase_ids
         }
         nodes: list[Node] = []
+        fleet_ssh_target_count = len(pod_ssh_targets(backend_data)) if settings.VALIDATION_COMPARISON_ENABLED else None
         for executor_id, node_location in node_location_by_executor_id.items():
             lowercase_id = executor_id.lower()
             # a manual rental is the renter's machine: the validator does not contact it
@@ -68,6 +70,7 @@ class MinerNodeSource:
                     public_address=node_location.public_address,
                     is_rented=rented_executor is not None,
                     rental_snapshot_at=backend_data.read_at,
+                    fleet_ssh_target_count=fleet_ssh_target_count,
                     rental_pod_ids=frozenset(pod.pod_id for pod in rented_executor.pods) if rented_executor else frozenset(),
                     rented_pods=get_watched_rented_pods(executor_id, rented_executor),
                     miner_coldkey=node_location.miner_coldkey,

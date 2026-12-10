@@ -27,6 +27,7 @@ class Node:
     executor_port: int | None = None
     rental_snapshot_at: float | None = None
     rental_pod_ids: frozenset[str] = frozenset()    # includes stopped pods and pods without SSH
+    fleet_ssh_target_count: int | None = None
 
     @property
     def target_id(self) -> str:
