@@ -20,6 +20,7 @@ from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.grace_host_arch import GraceHostArchCheck
 from scheduler.checks.host_pid_max import HostPidMaxCheck
 from scheduler.checks.login_user import LoginUserCheck
+from scheduler.checks.needrestart_guard import NeedrestartGuardCheck
 from scheduler.checks.nvml_digest import NvmlDigestCheck
 from scheduler.checks.pid_host_required import PidHostRequiredCheck
 from scheduler.checks.ports import PortsCheck
@@ -84,6 +85,7 @@ def construct_scheduler(
         ExecutorImageCheck(),
         CollateralStatusCheck(),
         PortsCheck(),
+        NeedrestartGuardCheck(),
     ]
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
@@ -109,6 +111,7 @@ def construct_scheduler(
             Family.READS: settings.SCHEDULER_READS_PERIOD_SECONDS,
             Family.HOST_CONFIG: settings.SCHEDULER_HOST_CONFIG_PERIOD_SECONDS,
             Family.PORTS: settings.SCHEDULER_PORTS_PERIOD_SECONDS,
+            Family.HOST_UPKEEP: settings.SCHEDULER_HOST_UPKEEP_PERIOD_SECONDS,
             Family.NETWORK: settings.REGISTRY_PULL_PROBE_INTERVAL_HOURS * SECONDS_PER_HOUR,
         },
         task_timeout_seconds=settings.SCHEDULER_TASK_TIMEOUT_SECONDS,
