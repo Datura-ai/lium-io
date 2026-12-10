@@ -596,7 +596,8 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
     "case",
     [
         "owner_passes",
-        "own_bare_record",
+        "own_bare_record_listed",
+        "bare_record_on_a_cycle_without_its_listing",
         "holder_under_another_hotkey",
         "build_holder_passed_since",
         "card_not_in_the_old_anchor",
@@ -607,7 +608,8 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
 async def test_a_card_the_index_build_gave_to_a_record_nobody_runs_is_taken_back_only_by_its_passing_owner(case):
     service = _redis_service()
     # the node's record under an executor id it no longer runs (or from before per-hotkey keys), verified longer
-    dead = {"own_bare_record": EXECUTOR, "holder_under_another_hotkey": f"hk-other:{OTHER}"}.get(case, f"hk:{OTHER}")
+    bare = case in ("own_bare_record_listed", "bare_record_on_a_cycle_without_its_listing")
+    dead = EXECUTOR if bare else {"holder_under_another_hotkey": f"hk-other:{OTHER}"}.get(case, f"hk:{OTHER}")
     await service.redis.hset(VERIFIED_JOB_COUNT_KEY, dead, json.dumps({"count": 50, "uuids": "gpu-001"}))
     owned = "gpu-009" if case == "card_not_in_the_old_anchor" else "gpu-001"
     await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 2, "uuids": owned}))
@@ -615,7 +617,9 @@ async def test_a_card_the_index_build_gave_to_a_record_nobody_runs_is_taken_back
     assert await _holder(service, "gpu-001") == dead
     if case == "build_holder_passed_since":
         await service.redis.set(f"gpu_identity:pass:{dead}", str(time.time()))
-    record = await service.get_verified_job_info("hk", EXECUTOR)
+    # a bare record reaches its owner only by the move on a cycle the backend lists that hotkey, never by a take-back
+    listed = "hk" if case == "own_bare_record_listed" else None
+    record = await service.get_verified_job_info("hk", EXECUTOR, listed_owner_hotkey=listed)
     prev = {**record, "uuids": ""} if case in ("card_not_in_the_old_anchor", "claim_lost") else record
     uuids, seen = "gpu-001", {"gpu-001": dead}
     if case == "check_did_not_read_the_card":
@@ -626,7 +630,7 @@ async def test_a_card_the_index_build_gave_to_a_record_nobody_runs_is_taken_back
         uuids, seen = "gpu-001,gpu-007", {"gpu-001": dead, "gpu-007": "hk4:e4"}
     lost = await service.set_verified_job_info("hk", EXECUTOR, prev_info=prev, uuids=uuids, holders_seen=seen)
     assert lost is (case in ("claim_lost", "card_not_in_the_old_anchor"))
-    taken = case in ("owner_passes", "own_bare_record")
+    taken = case in ("owner_passes", "own_bare_record_listed")
     assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if taken else dead)
     if case == "owner_passes":
         # the build's mark on the record nobody runs expires; the owner keeps passing, and a claim on the card loses

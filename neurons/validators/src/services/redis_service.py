@@ -1740,8 +1740,9 @@ class RedisService:
         anchoring the card and passing again by now. A lost claim adds nothing to the record's count. The holder's
         record and pass mark are watched with the card, so a holder renewed before the commit aborts it and the retry
         sees the renewal. A pass (`passed`) that is not lost, for cards the identity check read this cycle, takes back
-        the entry of a card the anchor already had from the node's own other record (same hotkey, or the bare record
-        of its executor id) whose identity check has not passed since the index build. A set
+        the entry of a card the anchor already had from the node's own other record (same hotkey) whose identity check
+        has not passed since the index build. A bare record's cards reach its owner only through the move in
+        get_verified_job_info on a cycle the backend lists that hotkey. A set
         anchor carries `anchored_at`, the time it was set, kept until the anchor moves again."""
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
@@ -1795,13 +1796,14 @@ class RedisService:
                         new, taken, moved, lost = old, [], False, True
                     else:
                         lost = False
-                    # only the node's own records: a record under another hotkey keeps the build's pick until released
+                    # only the node's own records (same hotkey): any other record, a bare one included, keeps the
+                    # build's pick until released; a bare record reaches its listed owner by get_verified_job_info's move
                     taken_back = set() if lost else {
                         u
                         for u in kept
                         if (h := holders[u]) not in (None, field)
                         and seen.get(u) == h
-                        and (holder_hotkey(h) == holder_hotkey(field) or h == holder_executor(field))
+                        and holder_hotkey(h) == holder_hotkey(field)
                         and holds_only_the_build_mark(passes[h])
                     }
                     anchored_at = int(time.time()) if moved and new else current.get("anchored_at") if new else None
@@ -1984,7 +1986,8 @@ class RedisService:
                             moved = True
                         else:
                             pipe.delete(key)
-                    if moved and bare_mark and not own_mark:
+                    # PTTL -2 or 0: the mark expired after its value was read, so there is nothing left to carry
+                    if moved and bare_mark and not own_mark and (bare_ttl > 0 or bare_ttl == -1):
                         pipe.set(own_pass, bare_mark, px=bare_ttl if bare_ttl > 0 else None)
                     pipe.delete(bare_pass)
                     await pipe.execute()

@@ -617,7 +617,8 @@ class GpuAttestationIdentityCheck:
         # this cycle's set may become the anchor (with HardwareIdentityCheck's pass too), unless its cards changed
         # holder before the write
         cleared = {
-            "gpu_anchor_holders_seen": holders_seen,
+            # a check that could not finish its reads hands on no holders, so its write takes no card back
+            **({} if unread else {"gpu_anchor_holders_seen": holders_seen}),
             **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor else {}),
         }
         if findings:
