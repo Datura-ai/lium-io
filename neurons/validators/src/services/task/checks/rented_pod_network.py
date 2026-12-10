@@ -117,6 +117,11 @@ def parse_summary(stdout: str, names_by_address: dict[str, str]) -> list[dict]:
     return list(pods.values())
 
 
+def summary_message(pods: list[dict]):
+    limit = settings.RENTED_POD_OUTBOUND_FANOUT_DESTINATIONS
+    return Msg.FANOUT if any(p["unreplied_destinations"] >= limit for p in pods) else Msg.SUMMARY
+
+
 class RentedPodNetworkCheck:
     """Record a per-pod summary of the rented containers' tracked connections, read on the host;
     where the host exposes no connection table, of the sockets open in each pod's network namespace.
@@ -180,10 +185,7 @@ class RentedPodNetworkCheck:
         what = {"executor_uuid": ctx.executor.uuid, "source": source, "pods": pods}
         if "T" in lines:
             what["truncated"] = True
-        limit = settings.RENTED_POD_OUTBOUND_FANOUT_DESTINATIONS
-        template = (
-            Msg.FANOUT if any(p["unreplied_destinations"] >= limit for p in pods) else Msg.SUMMARY
-        )
+        template = summary_message(pods)
         if template is Msg.SUMMARY:
             # the check event of an unchanged outcome drops to DEBUG; the summary is wanted every cycle
             logger.info(_m(Msg.SUMMARY.event, extra=get_extra_info({**ctx.default_extra, **what})))
