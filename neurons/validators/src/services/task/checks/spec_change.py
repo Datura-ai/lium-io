@@ -8,6 +8,10 @@ from .gpu_fingerprint import as_listed, full_set_changed, listed_model, split_uu
 from .rental_probe import revoke_rental_probe_pass
 
 
+def gpu_inventory_changed(previous: str | None, current: str | None) -> bool:
+    return bool(previous and current and as_listed(previous) != as_listed(current))
+
+
 class SpecChangeCheck:
     """Reset verification when the GPU model:count tuple changes between runs.
 
@@ -23,7 +27,7 @@ class SpecChangeCheck:
         prev_spec = (ctx.verified or {}).get("spec") or ""
         current_spec = ctx.state.gpu_model_count or ""
 
-        if prev_spec and current_spec and as_listed(prev_spec) != as_listed(current_spec):
+        if gpu_inventory_changed(prev_spec, current_spec):
             # a full set of other cards of another model is another machine, not this node: the record keeps the
             # node's model and cards (the fingerprint check never re-anchors them), so it fails every cycle until
             # they are back. Only the same cards under a new name are verified as they are now (DAH-6295).

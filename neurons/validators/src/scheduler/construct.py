@@ -43,6 +43,7 @@ from scheduler.checks.rented_pod_proc_filesystem import RentedPodProcFilesystemC
 from scheduler.checks.rented_pod_resources import RentedPodResourcesCheck
 from scheduler.checks.rented_pod_ssh import RentedPodSshCheck
 from scheduler.checks.rented_pod_storage import RentedPodStorageCheck
+from scheduler.checks.spec_change import SpecChangeCheck
 from scheduler.checks.spec_floor import SpecFloorCheck
 from scheduler.checks.split_disk import SplitDiskCheck
 from scheduler.checks.storage_limit import StorageLimitCheck
@@ -117,7 +118,7 @@ def construct_scheduler(
             LoginUserCheck, HostPidMaxCheck, RentalNetworkCheck, DockerCpuCheck, RentedPodSshCheck,
             RentedPodProcFilesystemCheck, RentedPodStorageCheck, RentedPodOwnershipCheck,
         ))]
-        checks.append(DuplicateExecutorCheck(miner_service.redis_service))
+        checks.extend((DuplicateExecutorCheck(miner_service.redis_service), SpecChangeCheck(miner_service.redis_service)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), PortsCheck(), RegistryPullCheck()))
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:

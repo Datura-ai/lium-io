@@ -79,6 +79,9 @@ class MinerNodeSource:
                     is_rented=rented_executor is not None,
                     rental_snapshot_at=backend_data.read_at,
                     fleet_ssh_target_count=fleet_ssh_target_count,
+                    listed_owner_hotkey=(
+                        backend_data.executor_owner_hotkeys.get(executor_id) if settings.VALIDATION_COMPARISON_ENABLED else None
+                    ),
                     owned_rental_gpu_count=rental_gpu_count(owned_rental),
                     rental_registration_conflict=bool(
                         settings.VALIDATION_COMPARISON_ENABLED and rented_executor and not owned_rental

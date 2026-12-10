@@ -141,6 +141,7 @@ class Scheduler:
             and node_now.executor_port == node.executor_port
             and node_now.is_rented == node.is_rented
             and node_now.rental_pod_ids == node.rental_pod_ids
+            and node_now.listed_owner_hotkey == node.listed_owner_hotkey
             and not node_now.rental_registration_conflict
             and node_now.owned_rental_gpu_count == node.owned_rental_gpu_count
             and set(node_now.rented_pods) == set(node.rented_pods)

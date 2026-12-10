@@ -1730,14 +1730,16 @@ class RedisService:
                 except redis.exceptions.WatchError:
                     continue
 
-    async def get_verified_job_info(self, miner_hotkey: str, executor_id: str, listed_owner_hotkey: str | None = None):
+    async def get_verified_job_info(
+        self, miner_hotkey: str, executor_id: str, listed_owner_hotkey: str | None = None, *, migrate_legacy: bool = True
+    ):
         field = _verified_job_field(miner_hotkey, executor_id)
         data = await self.hget(VERIFIED_JOB_COUNT_KEY, field)
         if not data and listed_owner_hotkey == miner_hotkey:
             # shortcut: a record from before the per-hotkey key moves to the hotkey the backend lists, and only
             # to it, so no other hotkey with this id inherits its GPU anchor; drop once no bare-id field is left.
             data = await self.hget(VERIFIED_JOB_COUNT_KEY, executor_id)
-            if data:
+            if data and migrate_legacy:
                 await self.hset(VERIFIED_JOB_COUNT_KEY, field, data)
                 await self.hdel(VERIFIED_JOB_COUNT_KEY, executor_id)
         if not data:
