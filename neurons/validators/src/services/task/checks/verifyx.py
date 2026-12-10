@@ -480,11 +480,7 @@ class VerifyXCheck:
             verifyx_network = sanitized.get("network", {})
             speedtest_network = base_specs.get("network", {}) or {}
             updated_specs = dict(base_specs)
-            updated_specs.update(
-                {
-                    "ram": sanitized.get("ram", updated_specs.get("ram")),
-                }
-            )
+            updated_specs.update(verifyx_resource_specs(sanitized, base_specs))
 
             # Each direction keeps its previous EMA when Cloudflare, not the host, failed it (see
             # _fallback_upload_reading); a download fallback feeds the package reading, never 0.
@@ -523,20 +519,6 @@ class VerifyXCheck:
                 unavailable_readings,
                 keep_previous_on_none=upload_blocked or prev_upload is None,
             )
-
-            # Update storage specs if storage is present. Merged rather than replaced: VerifyX
-            # measures only its own df-derived fields, so overwriting the dict wholesale would drop
-            # the scrape's docker usage breakdown on every node where VerifyX runs.
-            # The scrape's own total/used/free win: they count the filler's preallocated run volume
-            # as free (a rental removes it), and VerifyX's raw df put it back as used, so an idle
-            # node listed terabytes less free disk until the next cycle without VerifyX.
-            if "hard_disk" in sanitized:
-                verifyx_hard_disk = sanitized.get("hard_disk")
-                scraped_hard_disk = updated_specs.get("hard_disk")
-                if isinstance(verifyx_hard_disk, dict) and isinstance(scraped_hard_disk, dict):
-                    updated_specs["hard_disk"] = {**verifyx_hard_disk, **scraped_hard_disk}
-                else:
-                    updated_specs["hard_disk"] = verifyx_hard_disk
 
             event = render_message(
                 Msg.VERIFY_SUCCESS,
@@ -1149,6 +1131,20 @@ def specs_with_last_known_verifyx_ema(ctx: Context, network_ema: NetworkEMA | No
         network.setdefault("ema_verifyx_upload_speed", network_ema.ema_verifyx_upload_speed)
     specs["network"] = network
     return specs
+
+
+def verifyx_resource_specs(judged_figures: dict, scraped_specs: dict) -> dict:
+    # Scraped disk usage treats removable filler storage as free.
+    resource_specs = {"ram": judged_figures.get("ram", scraped_specs.get("ram"))}
+    if "hard_disk" in judged_figures:
+        measured_disk = judged_figures["hard_disk"]
+        scraped_disk = scraped_specs.get("hard_disk")
+        resource_specs["hard_disk"] = (
+            {**measured_disk, **scraped_disk}
+            if isinstance(measured_disk, dict) and isinstance(scraped_disk, dict)
+            else measured_disk
+        )
+    return resource_specs
 
 
 def _to_iso(value: Any) -> Any:

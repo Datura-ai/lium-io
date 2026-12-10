@@ -23,6 +23,7 @@ from services.task.checks.verifyx import (
     MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS,
     gated_download_ema,
     gated_upload_ema,
+    verifyx_resource_specs,
     verifyx_verdict,
 )
 from services.verifyx_validation_service import VerifyXFailureClass, VerifyXValidationService, _is_speed_reading
@@ -152,10 +153,12 @@ class VerifyXCheck(Check):
                 next_memory=replace(memory, is_cold_sample_taken=True),
                 evidence=evidence,
             )
+        resource_specs = verifyx_resource_specs(judged_figures, check_input.readings[ReadMachineSpecs].specs)
         if not verifyx_verdict(judged_figures, previous_ema, first_pass=False):
             # the wave's backend keeps a node's averages only from a cycle that passed
             return Decision(
-                Verdict.FAILED, reason=VerifyXReason.NETWORK_SPEED_TOO_SLOW, next_memory=memory, evidence=evidence
+                Verdict.FAILED, reason=VerifyXReason.NETWORK_SPEED_TOO_SLOW, next_memory=memory, evidence=evidence,
+                spec_values=resource_specs,
             )
         return Decision(
             Verdict.OK,
@@ -165,4 +168,5 @@ class VerifyXCheck(Check):
                 is_cold_sample_taken=memory.is_cold_sample_taken,
             ),
             evidence=evidence,
+            spec_values=resource_specs,
         )

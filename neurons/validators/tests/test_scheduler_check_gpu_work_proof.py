@@ -116,6 +116,7 @@ def test_a_correct_answer_is_ok_with_the_figures_as_evidence():
     # Assert
     assert decision == Decision(
         Verdict.OK,
+        spec_values={"gpu_metrics": {"tflops": 42.0}},
         evidence=GpuWorkProofEvidence(
             step_status=StepStatus.OK,
             answer=GpuWorkAnswer.CORRECT,
@@ -126,6 +127,13 @@ def test_a_correct_answer_is_ok_with_the_figures_as_evidence():
             every_card=ONE_CARD_NODE_NEEDS_NO_CARD_CHALLENGE,
         ),
     )
+
+
+def test_correct_work_without_metrics_leaves_the_field_absent():
+    decision = decide_on_gpu_work_proof(metrics=None)
+
+    assert decision.verdict is Verdict.OK
+    assert decision.spec_values is None
 
 
 def test_every_card_correct_and_the_challenge_on_no_card_correct_is_ok():

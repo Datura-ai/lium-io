@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 from scheduler.checks.base import CONTAINER_PROBE_START_BLOCKERS, Decision, Family, StartBlocker, TargetKind, Verdict
 from scheduler.checks.verifyx import VerifyXCheck, VerifyXMemory, VerifyXReason
-from scheduler.commands.machine_specs import ReadMachineSpecs
+from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
 from scheduler.commands.step_result import StepStatus
 from scheduler.commands.verifyx import ProveHostResources, VerifyXProof
 from scheduler_factories import NODE, build_check_input
@@ -37,7 +37,8 @@ def decide_on_verifyx_proof(memory: VerifyXMemory | None = None, **changed_field
         }
     )
     check = VerifyXCheck(verifyx_validation_service=MagicMock())
-    return check.decide_verdict(build_check_input({ProveHostResources: verifyx_proof}, memory=memory))
+    reading = MachineSpecsReading.model_validate({"data_hard_disk": {"free": 20}})
+    return check.decide_verdict(build_check_input({ProveHostResources: verifyx_proof, ReadMachineSpecs: reading}, memory=memory))
 
 
 def test_the_needed_commands_are_the_specs_and_the_challenge_built_from_them():
@@ -223,3 +224,12 @@ def test_a_response_the_validator_waited_too_long_for_is_unknown_as_timed_out():
     assert decision.verdict is Verdict.UNKNOWN
     assert decision.reason == VerifyXReason.TIMED_OUT
     assert decision.next_memory == MEASURED_MEMORY
+
+
+def test_resource_fields_preserve_scraped_disk_usage():
+    figures = build_judged_figures(FAST_DOWNLOAD_MBPS, FAST_UPLOAD_MBPS)
+    figures.update(ram={"total": 400}, hard_disk={"free": 3, "device": "disk0"})
+
+    decision = decide_on_verifyx_proof(judged_figures=figures)
+
+    assert decision.spec_values == {"ram": {"total": 400}, "hard_disk": {"free": 20, "device": "disk0"}}

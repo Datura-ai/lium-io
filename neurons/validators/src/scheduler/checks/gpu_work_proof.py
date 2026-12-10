@@ -120,7 +120,8 @@ class GpuWorkProofCheck(Check):
                 return Decision(Verdict.UNKNOWN, reason=GpuWorkProofReason.CARD_NOT_JUDGED, evidence=evidence)
             return Decision(Verdict.FAILED, reason=GpuWorkProofReason.CARDS_OVER_WALL_CLOCK, evidence=evidence)
         if gpu_work_proof.answer is GpuWorkAnswer.CORRECT:
-            return Decision(Verdict.OK, evidence=evidence)
+            spec_values = {"gpu_metrics": gpu_work_proof.metrics} if gpu_work_proof.metrics is not None else None
+            return Decision(Verdict.OK, evidence=evidence, spec_values=spec_values)
         if gpu_work_proof.is_timed_out:
             return Decision(Verdict.UNKNOWN, reason=GpuWorkProofReason.TIMED_OUT, evidence=evidence)
         if gpu_work_proof.answer is GpuWorkAnswer.NOT_JUDGED:
