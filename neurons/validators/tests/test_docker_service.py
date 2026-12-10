@@ -14165,7 +14165,7 @@ async def test_a_restart_learns_whether_the_executor_writes_its_rules(docker_ser
     monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", validator_apply)
     monkeypatch.setattr("services.task.checks.rental_egress_guard.read_back_rental_egress", read_back)
     monkeypatch.setattr(docker_service_module, "applies_rental_egress", advertised)
-    monkeypatch.setattr(docker_service_module.LocalVerifyClient, "apply_rental_egress", executor_apply)
+    monkeypatch.setattr(docker_service_module.ExecutorApiClient, "apply_rental_egress", executor_apply)
     monkeypatch.setattr(type(docker_service_module.settings), "get_bittensor_wallet", lambda self: Mock())
     client = Mock(ensure_network=AsyncMock(return_value="guarded-id"))
 

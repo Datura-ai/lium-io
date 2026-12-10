@@ -3235,12 +3235,11 @@ async def executor_rental_egress_apply(
     a parked pod's recovery, a stale mount's recovery and a GPU reset (signed with this validator's hotkey, as every
     other request to it)."""
     timeouts = dict(
-        timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
-    if not await applies_rental_egress(LocalVerifyClient(None, **timeouts), executor_info):
+    if not await applies_rental_egress(ExecutorApiClient(None, **timeouts), executor_info):
         return None
-    client = LocalVerifyClient(settings.get_bittensor_wallet().get_hotkey(), **timeouts)
+    client = ExecutorApiClient(settings.get_bittensor_wallet().get_hotkey(), **timeouts)
     return partial(client.apply_rental_egress, executor_info, miner_hotkey)
 
 

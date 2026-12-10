@@ -1919,7 +1919,7 @@ async def test_the_create_reads_every_rental_bridge_back_on_one_ssh_connection(m
     from services import docker_service
 
     events = []
-    monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, True))
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", _executor(events, True))
     reads = _reads(events, True)
     dials = []
 
@@ -1942,7 +1942,7 @@ async def test_on_a_one_session_host_every_read_on_the_shared_connection_is_answ
     from services import docker_service
 
     events = []
-    monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, True))
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", _executor(events, True))
     reads = _reads(events, True)
 
     @contextlib.asynccontextmanager
