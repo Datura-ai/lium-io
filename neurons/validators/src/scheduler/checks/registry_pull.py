@@ -42,10 +42,8 @@ class RegistryPullCheck(Check):
 
     def get_needed_commands(self, target: Node) -> list[Command]:
         # in this order: Docker Hub is read after the pull, so it cannot go down under the pull unseen
-        return [
-            PullRegistryImage(image=REGISTRY_PULL_IMAGE, pull_timeout_seconds=REGISTRY_PULL_TIMEOUT_SECONDS),
-            ReadDockerHubReachability(),
-        ]
+        pull = PullRegistryImage(image=REGISTRY_PULL_IMAGE, pull_timeout_seconds=REGISTRY_PULL_TIMEOUT_SECONDS)
+        return [pull, ReadDockerHubReachability(pull)]
 
     def decide_verdict(self, check_input: CheckInput) -> Decision:
         # an idle node's pull of a tiny pinned image through its own registry path

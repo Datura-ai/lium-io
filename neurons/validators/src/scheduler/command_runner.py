@@ -37,15 +37,15 @@ class CommandRunner:
         )
         for readings_of_one_run in readings_of_each_run:
             readings_by_command |= readings_of_one_run
-        # one after another: each challenge has the node to itself, so the wait measured here is its own
-        for challenge_command in challenge_commands:
-            readings_by_command |= await self.run_challenge_command(node, challenge_command, readings_by_command)
         # after the node answered: these ask the validator's side about what the node said
         readings_of_each_follow_up = await asyncio.gather(
             *(self.run_follow_up_command(node, command, readings_by_command) for command in follow_up_commands)
         )
         for readings_of_one_follow_up in readings_of_each_follow_up:
             readings_by_command |= readings_of_one_follow_up
+        # one after another: each challenge has the node to itself, so the wait measured here is its own
+        for challenge_command in challenge_commands:
+            readings_by_command |= await self.run_challenge_command(node, challenge_command, readings_by_command)
         return readings_by_command
 
     async def run_validator_command(self, node: Node, command: ValidatorCommand) -> dict[Command, Any]:

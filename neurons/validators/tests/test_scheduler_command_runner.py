@@ -13,6 +13,8 @@ from scheduler.commands.base import (
     OpenChallenge,
     ValidatorCommand,
 )
+from scheduler.checks.registry_pull import RegistryPullCheck
+from services.task.checks.registry_pull import DockerHubAnswer
 from scheduler.targets import Node
 
 NODE = Node(
@@ -313,3 +315,20 @@ async def test_a_challenge_with_nothing_to_send_is_judged_without_a_second_reque
     assert node_command_client.asked_commands == [[ReadOnNodeAlpha()]]
     assert readings_by_command[challenge_command] == "judged without the node: answer=None seconds_waited=0.0"
     assert events == ["read_alpha/1", "closed"]
+
+
+@pytest.mark.asyncio
+async def test_registry_control_runs_after_the_node_pull_and_before_gpu_challenges(monkeypatch):
+    events = []
+    runner = CommandRunner(node_command_client=FakeNodeCommandClient(events))
+    pull, control = RegistryPullCheck().get_needed_commands(NODE)
+
+    async def read_registry():
+        events.append("registry control")
+        return DockerHubAnswer(True, "reachable")
+
+    monkeypatch.setattr("scheduler.commands.docker_hub.probe_docker_hub", read_registry)
+    await runner.do_many(NODE, [pull, control, ReadOnNodeAlpha(), ChallengeFromAlpha(events)], one_at_a_time=True)
+
+    assert events == [pull.name + "+read_alpha/1", "registry control", "answer_to_alpha/1", "closed"]
+    assert control.get_needed_node_commands() == [pull]
