@@ -1739,8 +1739,9 @@ class RedisService:
         a holder other than the one the identity check read this cycle (`holders_seen`), or that holder still
         anchoring the card and passing again by now. A lost claim adds nothing to the record's count. The holder's
         record and pass mark are watched with the card, so a holder renewed before the commit aborts it and the retry
-        sees the renewal. On a pass (`passed`), a card the anchor already had takes its entry back from a holder whose
-        identity check has not passed since the index build (the build gave the card to a record nobody runs). A set
+        sees the renewal. A pass (`passed`) that is not lost, for cards the identity check read this cycle, takes back
+        the entry of a card the anchor already had from the node's own other record (same hotkey, or the bare record
+        of its executor id) whose identity check has not passed since the index build. A set
         anchor carries `anchored_at`, the time it was set, kept until the anchor moves again."""
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
@@ -1794,8 +1795,14 @@ class RedisService:
                         new, taken, moved, lost = old, [], False, True
                     else:
                         lost = False
-                    taken_back = {
-                        u for u in kept if holders[u] not in (None, field) and holds_only_the_build_mark(passes[holders[u]])
+                    # only the node's own records: a record under another hotkey keeps the build's pick until released
+                    taken_back = set() if lost else {
+                        u
+                        for u in kept
+                        if (h := holders[u]) not in (None, field)
+                        and seen.get(u) == h
+                        and (holder_hotkey(h) == holder_hotkey(field) or h == holder_executor(field))
+                        and holds_only_the_build_mark(passes[h])
                     }
                     anchored_at = int(time.time()) if moved and new else current.get("anchored_at") if new else None
                     data = {k: v for k, v in data.items() if k != "anchored_at"}
@@ -1932,9 +1939,12 @@ class RedisService:
 
     async def _move_bare_record(self, executor_id: str, field: str):
         """`field`'s record, after moving the bare-id record into it in one watched transaction with the GPU anchor
-        index entries and the pass mark that name the bare id, so its cards stay held by the node. A record `field`
-        already has (a cycle that ran before the backend listed this hotkey) is merged with it: the counts add up,
-        and its own anchor stands unless it has none. The moved holder's release clock starts if it had none."""
+        index entries and the pass mark that name the bare id. A record `field` already has (a cycle that ran before
+        the backend listed this hotkey) is merged with it: the counts add up, and its own anchor stands unless it has
+        none; a copy identical to it (a move that wrote but never deleted) is dropped, not added. Only the entries of
+        cards the merged anchor holds move to `field`; the others are released. The moved cards keep the bare
+        record's pass mark as it was (value and remaining time) unless `field` has its own."""
+        bare_pass, own_pass = gpu_identity_pass_key(executor_id), gpu_identity_pass_key(field)
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
                 try:
@@ -1943,7 +1953,9 @@ class RedisService:
                     if not bare:
                         return own
                     data = bare
-                    if own:
+                    if own and json.loads(own) == json.loads(bare):
+                        data = own
+                    elif own:
                         moved_in, kept = json.loads(bare), json.loads(own)
                         merged = {**moved_in, **kept}
                         for key in ("count", "failed"):
@@ -1953,20 +1965,28 @@ class RedisService:
                             merged.pop("anchored_at", None)
                             merged.update({k: moved_in[k] for k in (GPU_ANCHOR_KEY, "anchored_at") if k in moved_in})
                         data = json.dumps(merged)
-                    keys = [gpu_anchor_holder_key(u) for u in anchor_uuids(json.loads(bare))]
-                    holders = []
-                    if keys:
-                        await pipe.watch(VERIFIED_JOB_COUNT_KEY, *keys)
-                        holders = [_decoded(v) for v in await pipe.mget(keys)]
+                    cards = anchor_uuids(json.loads(bare))
+                    keys = [gpu_anchor_holder_key(u) for u in cards]
+                    await pipe.watch(VERIFIED_JOB_COUNT_KEY, bare_pass, own_pass, *keys)
+                    holders = [_decoded(v) for v in await pipe.mget(keys)] if keys else []
+                    bare_mark, own_mark = (_decoded(v) for v in await pipe.mget([bare_pass, own_pass]))
+                    bare_ttl = await pipe.pttl(bare_pass)
+                    anchored = set(anchor_uuids(json.loads(data)))
                     pipe.multi()
                     pipe.hset(VERIFIED_JOB_COUNT_KEY, field, data)
                     pipe.hdel(VERIFIED_JOB_COUNT_KEY, executor_id)
-                    moved = [key for key, holder in zip(keys, holders) if holder == executor_id]
-                    for key in moved:
-                        pipe.set(key, field)
-                    if moved:
-                        pipe.set(gpu_identity_pass_key(field), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS, nx=True)
-                    pipe.delete(gpu_identity_pass_key(executor_id))
+                    moved = False
+                    for u, key, holder in zip(cards, keys, holders):
+                        if holder != executor_id:
+                            continue
+                        if u in anchored:
+                            pipe.set(key, field)
+                            moved = True
+                        else:
+                            pipe.delete(key)
+                    if moved and bare_mark and not own_mark:
+                        pipe.set(own_pass, bare_mark, px=bare_ttl if bare_ttl > 0 else None)
+                    pipe.delete(bare_pass)
                     await pipe.execute()
                     return data
                 except redis.exceptions.WatchError:

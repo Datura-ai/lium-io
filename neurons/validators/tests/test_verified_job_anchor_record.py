@@ -592,10 +592,22 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["owner_passes", "build_holder_passed_since", "card_not_in_the_old_anchor"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "owner_passes",
+        "own_bare_record",
+        "holder_under_another_hotkey",
+        "build_holder_passed_since",
+        "card_not_in_the_old_anchor",
+        "check_did_not_read_the_card",
+        "claim_lost",
+    ],
+)
 async def test_a_card_the_index_build_gave_to_a_record_nobody_runs_is_taken_back_only_by_its_passing_owner(case):
     service = _redis_service()
-    dead = f"hk:{OTHER}"  # the node's record under an executor id it no longer runs, verified longer
+    # the node's record under an executor id it no longer runs (or from before per-hotkey keys), verified longer
+    dead = {"own_bare_record": EXECUTOR, "holder_under_another_hotkey": f"hk-other:{OTHER}"}.get(case, f"hk:{OTHER}")
     await service.redis.hset(VERIFIED_JOB_COUNT_KEY, dead, json.dumps({"count": 50, "uuids": "gpu-001"}))
     owned = "gpu-009" if case == "card_not_in_the_old_anchor" else "gpu-001"
     await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 2, "uuids": owned}))
@@ -604,9 +616,18 @@ async def test_a_card_the_index_build_gave_to_a_record_nobody_runs_is_taken_back
     if case == "build_holder_passed_since":
         await service.redis.set(f"gpu_identity:pass:{dead}", str(time.time()))
     record = await service.get_verified_job_info("hk", EXECUTOR)
-    prev = {**record, "uuids": ""} if case == "card_not_in_the_old_anchor" else record
-    await service.set_verified_job_info("hk", EXECUTOR, prev_info=prev, uuids="gpu-001", holders_seen={"gpu-001": dead})
-    assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if case == "owner_passes" else dead)
+    prev = {**record, "uuids": ""} if case in ("card_not_in_the_old_anchor", "claim_lost") else record
+    uuids, seen = "gpu-001", {"gpu-001": dead}
+    if case == "check_did_not_read_the_card":
+        seen = {}
+    if case == "claim_lost":  # the same pass also claims a card another live node holds
+        await service.set_verified_job_info("hk4", "e4", uuids="gpu-007", holders_seen={"gpu-007": None})
+        await service.redis.set("gpu_identity:pass:hk4:e4", str(time.time()))
+        uuids, seen = "gpu-001,gpu-007", {"gpu-001": dead, "gpu-007": "hk4:e4"}
+    lost = await service.set_verified_job_info("hk", EXECUTOR, prev_info=prev, uuids=uuids, holders_seen=seen)
+    assert lost is (case in ("claim_lost", "card_not_in_the_old_anchor"))
+    taken = case in ("owner_passes", "own_bare_record")
+    assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if taken else dead)
     if case == "owner_passes":
         # the build's mark on the record nobody runs expires; the owner keeps passing, and a claim on the card loses
         await service.redis.delete(f"gpu_identity:pass:{dead}")
