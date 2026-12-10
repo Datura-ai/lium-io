@@ -3,7 +3,7 @@ import os
 import signal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import redis.asyncio as aioredis
@@ -233,28 +233,31 @@ async def test_the_new_pod_leads_only_once_the_old_pods_drain_ends(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_a_command_received_during_the_drain_is_run_and_waited_for() -> None:
-    """The backend's only socket is this pod's until the new leader connects after the drain, so a command dropped
-    here would stay unanswered (a create's rent PENDING for 30 min). It runs, and the drain waits for it."""
+async def test_a_running_driver_finishes_and_a_command_received_during_the_drain_is_not_started() -> None:
+    """Started mid-drain, a command may outlast the drain and be cut with no reply (a delete's pod left DELETING); it
+    is handed to the new leader instead (answered, never dropped), while the drivers already running finish."""
     client = _client(FakeServer())
     client.miner_drivers = asyncio.Queue()
     client.resumed_creates_report = None
     client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: SimpleNamespace())
+    client.miner_driver = MagicMock()
+    client._hand_back_during_drain = AsyncMock()
     ran = []
 
-    async def driver() -> None:
+    async def running() -> None:
         await asyncio.sleep(0.3)
         ran.append(1)
 
-    client.miner_driver = lambda job_request: driver()
-    first = asyncio.create_task(asyncio.sleep(0.1))
-    client.track_in_flight_driver(first)  # seen at SIGTERM
+    client.track_in_flight_driver(asyncio.create_task(running()))  # seen at SIGTERM
+    client.draining = True
     draining = asyncio.create_task(client._finish_in_flight_work(asyncio.get_running_loop().time() + 3))
     await asyncio.sleep(0.05)
     await client.handle_message('{"command": 1}')  # arrives mid-drain
     await draining
-    assert client.miner_drivers.qsize() == 1
-    assert ran == [1]  # the drain did not end before the later command finished
+    assert ran == [1]  # the drain waited for the driver running at SIGTERM
+    client.miner_driver.assert_not_called()
+    client._hand_back_during_drain.assert_awaited_once()
+    assert client.miner_drivers.empty()
 
 
 @pytest.mark.asyncio

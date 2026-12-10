@@ -1033,6 +1033,10 @@ class ComputeClient:
                     )
                 )
                 return
+            if self.draining and not isinstance(job_request, _NO_MINER_CALL_REQUESTS):
+                # started now, it may outlast the drain and be cut with no reply; the new leader runs it instead
+                await self._hand_back_during_drain(job_request)
+                return
             if isinstance(job_request, ContainerCreateRequest) and self.resumed_creates_report is not None:
                 self.create_accepted_while_report_pending = True
             driver = self.miner_driver(job_request)
@@ -1607,8 +1611,8 @@ class ComputeClient:
         queued, until the deadline; what is left then is cut as the SIGKILL would cut it, and the new leader's restart
         sweep resends a cut create (DAH-5437)."""
         loop = asyncio.get_running_loop()
-        # one loop over all of them: commands keep arriving on the socket during the drain, and a driver or after-reply
-        # step started by any of them, or a reply it queues, is waited for too
+        # one loop over all of them: commands keep arriving on the socket during the drain, and a reply queued for one
+        # (handed back, see _hand_back_during_drain) or a Redis-only receipt's driver is waited for too
         while loop.time() < deadline:
             work = self.in_flight_drivers | create_steps_after_reply.pending() | _KEY_REMOVALS_AFTER_STOP_RETRY
             if work:
@@ -1748,6 +1752,42 @@ class ComputeClient:
         # DAH-5437: only a sweep that read the records reports; an empty list is the point (Redis lost them)
         self.resumed_creates_report = ResumedCreatesReport(pod_ids=resumed)
 
+    async def _hand_back_during_drain(self, job_request: BaseServerRequest) -> None:
+        """A command received after the rollout SIGTERM is never started here. No backend command claim is taken, so
+        the backend's resend runs on the new leader. A create goes to the in-flight create record, which the new
+        leader's restart sweep asks the backend to send again; anything else is answered as not started (a delete
+        with DeletionInProgress, which keeps the pod DELETING for the backend's delete retry)."""
+        logger.info(
+            _m(
+                "SIGTERM drain: command left for the new leader",
+                extra=get_extra_info({**self.logging_extra, "request": type(job_request).__name__}),
+            )
+        )
+        if isinstance(job_request, ContainerCreateRequest):
+            pod_id = job_request.pod_id
+            # a resent resumed create keeps its count, so restarts never resume it forever
+            resumes, create_id = self.resume_by_pod_id.pop(pod_id, (0, uuid4().hex))
+            try:
+                await self.miner_service.redis_service.add_inflight_backend_create(
+                    pod_id,
+                    job_request.miner_hotkey,
+                    job_request.executor_id,
+                    job_request.workload_kind,
+                    create_id,
+                    resumes=resumes,
+                )
+                return
+            except Exception as exc:
+                self._log_backend_create_tracking_error(pod_id, exc)  # unrecorded: answered as not started below
+        error_code = (
+            FailedContainerErrorCodes.DeletionInProgress
+            if isinstance(job_request, ContainerDeleteRequest)
+            else FailedContainerErrorCodes.ExceptionError
+        )
+        await self._reply_not_started(
+            job_request, "The validator is restarting; nothing was changed. Please try again.", error_code
+        )
+
     async def _reply_miner_lookup_failed(self, job_request: BaseServerRequest, exc: Exception) -> None:
         """The request's own failure reply: unanswered, the backend kept waiting on it (a GPU reset held its pod's
         lock) until something else ended the wait."""
@@ -1763,7 +1803,14 @@ class ComputeClient:
                 }),
             )
         )
-        msg = "The provider could not be reached"
+        await self._reply_not_started(
+            job_request, "The provider could not be reached", FailedContainerErrorCodes.ExceptionError
+        )
+
+    async def _reply_not_started(
+        self, job_request: BaseServerRequest, msg: str, error_code: FailedContainerErrorCodes
+    ) -> None:
+        """The request's failure reply when nothing reached the executor."""
         if isinstance(job_request, GetPodLogsRequestFromServer):
             reply = FailedGetPodLogs(
                 miner_hotkey=job_request.miner_hotkey,
@@ -1779,7 +1826,7 @@ class ComputeClient:
             )
         else:
             # not a host fault: nothing reached the executor
-            reply = self.miner_service._handle_container_error(job_request, msg, FailedContainerErrorCodes.ExceptionError)
+            reply = self.miner_service._handle_container_error(job_request, msg, error_code)
             if isinstance(job_request, _STORAGE_REQUESTS):
                 # a storage outcome goes to its own report, never the reply queue, as a miner-side failure does
                 await self.miner_service._report_storage_dispatch_failure(job_request, reply)

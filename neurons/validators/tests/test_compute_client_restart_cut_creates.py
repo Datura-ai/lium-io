@@ -1668,3 +1668,67 @@ async def test_a_cut_off_create_lock_release_that_redis_fails_is_logged_not_rais
     redis_service.redis.pipeline = lambda **_: _PipelineOnADownRedis()
 
     await redis_service.release_cut_off_create_lock("exec-1", "pod-1")
+
+
+def _draining_client(redis_service: RedisService) -> ComputeClient:
+    from services.miner_service import MinerService
+
+    client = _client(redis_service)
+    client.lock = asyncio.Lock()
+    client.draining = True  # past the rollout's SIGTERM
+    client.miner_driver = MagicMock()
+    client.miner_service._handle_container_error = lambda *args: MinerService._handle_container_error(None, *args)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_a_create_received_during_the_drain_is_not_run_and_the_new_leader_resumes_it() -> None:
+    """Started mid-drain, a create may outlast the drain and be cut. It goes to the in-flight create record instead,
+    with no backend command claim, so the new leader's restart sweep asks the backend to send it again and that runs."""
+    redis_service = _redis_service()
+    client = _draining_client(redis_service)
+
+    await client.handle_message(_create_request().model_dump_json())
+
+    client.miner_driver.assert_not_called()
+    assert client.miner_drivers.empty() and client.message_queue == []
+    assert not await redis_service.redis.keys("*cmd-1*")  # no backend command claim: the resend runs
+    new_leader = _client(redis_service)
+    await new_leader.fail_creates_cut_off_by_restart()
+    assert new_leader.resumed_creates_report.pod_ids == ["pod-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_received_during_the_drain_is_answered_deletion_in_progress() -> None:
+    """The backend keeps a pod DELETING on DeletionInProgress and its delete retry sends the delete again, to the new
+    leader; cut mid-run instead, the delete had no reply."""
+    from payload_models.payloads import FailedContainerErrorCodes, FailedContainerErrorTypes
+
+    client = _draining_client(_redis_service())
+    delete = ContainerDeleteRequest(
+        miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1", command_id="cmd-d"
+    )
+
+    await client.handle_message(delete.model_dump_json())
+
+    client.miner_driver.assert_not_called()
+    [reply] = client.message_queue
+    assert isinstance(reply, FailedContainerRequest)
+    assert reply.error_type == FailedContainerErrorTypes.ContainerDeletionFailed
+    assert reply.error_code == FailedContainerErrorCodes.DeletionInProgress
+    assert reply.command_id == "cmd-d"
+
+
+@pytest.mark.asyncio
+async def test_another_command_received_during_the_drain_is_answered_not_started() -> None:
+    from payload_models.payloads import ContainerStopRequest, FailedContainerErrorCodes
+
+    client = _draining_client(_redis_service())
+    stop = ContainerStopRequest(miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1")
+
+    await client.handle_message(stop.model_dump_json())
+
+    client.miner_driver.assert_not_called()
+    [reply] = client.message_queue
+    assert reply.error_code == FailedContainerErrorCodes.ExceptionError
+    assert "nothing was changed" in reply.msg
