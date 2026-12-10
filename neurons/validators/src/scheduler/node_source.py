@@ -80,11 +80,11 @@ class MinerNodeSource:
         executor_ids_by_miner = await asyncio.gather(
             *(self.miner_service.list_executor_ids(miner) for miner in miners)
         )
-        return {
-            executor_id: miner.hotkey
-            for miner, executor_ids in zip(miners, executor_ids_by_miner, strict=True)
-            for executor_id in executor_ids or []
-        }
+        miner_hotkey_by_executor_id: dict[str, str] = {}
+        for miner, executor_ids in zip(miners, executor_ids_by_miner, strict=True):
+            for executor_id in executor_ids or []:
+                miner_hotkey_by_executor_id[executor_id] = miner.hotkey
+        return miner_hotkey_by_executor_id
 
 
 def get_watched_rented_pods(executor_id: str, rented_executor: RentedExecutor | None) -> tuple[RentedPod, ...]:

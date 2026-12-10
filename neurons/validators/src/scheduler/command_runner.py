@@ -22,27 +22,23 @@ class CommandRunner:
 
     async def do_many(self, node: Node, commands: list[Command], *, one_at_a_time: bool) -> dict[Command, Any]:
         # a command that raised is logged and left out; the others still answer
+        readings_by_command: dict[Command, Any] = {}
         if one_at_a_time:
-            readings_by_command: dict[Command, Any] = {}
             for command in commands:
                 if isinstance(command, NodeCommand):
                     readings_by_command |= await self.run_node_commands(node, [command])
                 else:
                     readings_by_command |= await self.run_validator_command(node, command)
             return readings_by_command
-        readings_by_command_groups = await asyncio.gather(
-            self.run_node_commands(node, [command for command in commands if isinstance(command, NodeCommand)]),
-            *(
-                self.run_validator_command(node, command)
-                for command in commands
-                if isinstance(command, ValidatorCommand)
-            ),
+        node_commands = [command for command in commands if isinstance(command, NodeCommand)]
+        validator_commands = [command for command in commands if isinstance(command, ValidatorCommand)]
+        readings_of_each_run = await asyncio.gather(
+            self.run_node_commands(node, node_commands),
+            *(self.run_validator_command(node, command) for command in validator_commands),
         )
-        return {
-            command: reading
-            for readings_by_command in readings_by_command_groups
-            for command, reading in readings_by_command.items()
-        }
+        for readings_of_one_run in readings_of_each_run:
+            readings_by_command |= readings_of_one_run
+        return readings_by_command
 
     async def run_validator_command(self, node: Node, command: ValidatorCommand) -> dict[Command, Any]:
         try:

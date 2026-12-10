@@ -13,6 +13,7 @@ from scheduler.core import (
     BLOCKING_VERDICT_MAX_AGE_PERIODS,
     CheckRow,
     DueCheck,
+    RunningFamily,
     Scheduler,
     get_check_targets,
 )
@@ -288,7 +289,7 @@ async def test_a_task_that_ends_while_the_rows_load_is_not_started_again_in_the_
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE], held_commands=(ReadAlpha(),))
     await fakes.scheduler.start_due_checks()
-    running_task = fakes.scheduler.task_by_running_family[(IDLE_NODE.executor_id, Family.READS)]
+    running_task = fakes.scheduler.task_by_running_family[RunningFamily(IDLE_NODE.executor_id, Family.READS)]
 
     async def finish_the_running_task() -> None:
         fakes.command_runner.release_held_calls.set()
@@ -309,11 +310,11 @@ async def test_a_running_family_does_not_hold_back_another_family_of_the_node():
     network_check = RecordingCheck("beta", Family.NETWORK, [ReadBeta()])
     fakes = build_scheduler([held_check, network_check], [IDLE_NODE], held_commands=(ReadAlpha(),))
     await fakes.scheduler.start_due_checks()
-    await fakes.scheduler.task_by_running_family[(IDLE_NODE.executor_id, Family.NETWORK)]
+    await fakes.scheduler.task_by_running_family[RunningFamily(IDLE_NODE.executor_id, Family.NETWORK)]
     await asyncio.sleep(0)
 
     await fakes.scheduler.start_due_checks()
-    await fakes.scheduler.task_by_running_family[(IDLE_NODE.executor_id, Family.NETWORK)]
+    await fakes.scheduler.task_by_running_family[RunningFamily(IDLE_NODE.executor_id, Family.NETWORK)]
 
     assert fakes.command_runner.asked_commands.count([ReadAlpha()]) == 1
     assert fakes.command_runner.asked_commands.count([ReadBeta()]) == 2
