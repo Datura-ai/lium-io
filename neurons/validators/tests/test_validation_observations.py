@@ -178,3 +178,15 @@ def test_provider_disk_measurement_uses_only_the_captured_disk_breakdown(disk, e
     specs = build_specs_from_observations(record, [exchange])
 
     assert specs.get("provider_side_load") == expected
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_rebuilt_ports_preserve_optional_marker_presence(marked):
+    stored_fields = {"available_port_count": 2, "port_verify_first_miss": marked}
+    check = {"check": "ports", "target": "node", "decision": {"verdict": "ok", "spec_values": stored_fields}}
+    record = {"executor_uuid": "node", "rental_unchanged": True, "checks": [check], "specs": None}
+
+    rebuilt = build_specs_from_observations(record, [])
+
+    assert rebuilt == (stored_fields if marked else {"available_port_count": 2})
+    assert stored_fields["port_verify_first_miss"] is marked

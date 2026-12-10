@@ -44,6 +44,8 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
             continue
         if decision["spec_values"]:
             specs = {**(specs or {}), **decision["spec_values"]}
+            if check["check"] == "ports" and specs.get("port_verify_first_miss") is False:
+                specs.pop("port_verify_first_miss")
         if check["check"] == "disk_pressure":
             documents = raw_by_command.get(ReadDiskPressure.name, [])
             if len(documents) != 1:
