@@ -24,6 +24,7 @@ from datura.requests.miner_requests import (
     SSHKeyRemoved,
 )
 from datura.requests.validator_requests import (
+    ExecutorInfo,
     ExecutorListResponse,
     SimpleValidatorRequest,
     SSHPubKeyRemoveRequest,
@@ -2091,7 +2092,14 @@ class MinerService:
         }
 
     async def list_executor_ids(self, miner: bittensor.NeuronInfo) -> list[str] | None:
-        """The executor uuids a miner lists for this validator, or None when it does not answer.
+        """The executor uuids a miner lists for this validator, or None when it does not answer."""
+        executors = await self.list_executors(miner)
+        if executors is None:
+            return None
+        return [executor.uuid for executor in executors]
+
+    async def list_executors(self, miner: bittensor.NeuronInfo) -> list[ExecutorInfo] | None:
+        """The executors a miner lists for this validator, each with its address, or None when it does not answer.
 
         The miner's POST /executors (verify_simple_validator_signature: the signed headers, plus the
         legacy signature over our own hotkey for miners that predate DAH-6430) is
@@ -2117,7 +2125,7 @@ class MinerService:
             )
             if status != 200 or data is None:
                 raise ValueError(f"status {status}")
-            return [executor.uuid for executor in ExecutorListResponse.model_validate(data).executors]
+            return ExecutorListResponse.model_validate(data).executors
         except Exception as exc:
             logger.info(
                 _m(

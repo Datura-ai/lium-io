@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from datura.requests.validator_requests import ExecutorInfo
 from scheduler.backend_data_source import BackendDataUnavailable, RefreshedBackendDataSource
 from scheduler.node_source import MinerNodeSource
 from scheduler.targets import Node, RentedPod
@@ -33,6 +34,13 @@ def build_backend_pod(pod_id: str, *, ssh_port: int | None, status: str | None) 
     return BackendRentedPod(pod_id=pod_id, container_name=f"container_{pod_id}", ssh_port=ssh_port, status=status)
 
 
+def build_listed_executors(executor_ids: list[str] | None) -> list[ExecutorInfo] | None:
+    # the miner's answer: None when it did not answer
+    if executor_ids is None:
+        return None
+    return [ExecutorInfo(uuid=executor_id, address="203.0.113.7", port=8001) for executor_id in executor_ids]
+
+
 class FixedBackendDataSource:
     def __init__(self, backend_data: RentedExecutorsResponse) -> None:
         self.backend_data = backend_data
@@ -47,9 +55,10 @@ def build_node_source(
     refresh_seconds: float = 60,
 ) -> MinerNodeSource:
     miners = [SimpleNamespace(hotkey=hotkey) for hotkey in executor_ids_by_miner_hotkey]
-    miner_service = MagicMock(
-        list_executor_ids=AsyncMock(side_effect=lambda miner: executor_ids_by_miner_hotkey[miner.hotkey])
-    )
+    async def list_executors(miner) -> list[ExecutorInfo] | None:
+        return build_listed_executors(executor_ids_by_miner_hotkey[miner.hotkey])
+
+    miner_service = MagicMock(list_executors=AsyncMock(side_effect=list_executors))
     return MinerNodeSource(
         subtensor_client=MagicMock(get_miners=AsyncMock(return_value=miners)),
         miner_service=miner_service,
@@ -157,10 +166,17 @@ async def test_nodes_are_every_listed_node_merged_with_its_rental_state():
     nodes = await source.get_nodes()
 
     assert nodes == [
-        Node(executor_id="executor-idle", miner_hotkey="miner-a", is_rented=False, rented_pods=()),
+        Node(
+            executor_id="executor-idle",
+            miner_hotkey="miner-a",
+            public_address="203.0.113.7",
+            is_rented=False,
+            rented_pods=(),
+        ),
         Node(
             executor_id="executor-rented",
             miner_hotkey="miner-a",
+            public_address="203.0.113.7",
             is_rented=True,
             rented_pods=(
                 RentedPod(
@@ -195,6 +211,7 @@ async def test_a_rented_executor_no_miner_listed_is_still_a_node():
         Node(
             executor_id="executor-unlisted",
             miner_hotkey="miner-b",
+            public_address="10.0.0.1",
             is_rented=True,
             rented_pods=(
                 RentedPod(
@@ -220,7 +237,13 @@ async def test_a_manually_rented_node_is_not_returned():
 
     nodes = await source.get_nodes()
 
-    assert nodes == [Node(executor_id="executor-idle", miner_hotkey="miner-a", is_rented=False, rented_pods=())]
+    assert nodes == [Node(
+        executor_id="executor-idle",
+        miner_hotkey="miner-a",
+        public_address="203.0.113.7",
+        is_rented=False,
+        rented_pods=(),
+    )]
 
 
 @pytest.mark.asyncio
@@ -230,7 +253,7 @@ async def test_the_node_list_is_asked_once_within_the_refresh_period():
     await source.get_nodes()
     await source.get_nodes()
 
-    assert source.miner_service.list_executor_ids.await_count == 1
+    assert source.miner_service.list_executors.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -240,7 +263,7 @@ async def test_the_node_list_is_asked_again_after_the_refresh_period():
     await source.get_nodes()
     await source.get_nodes()
 
-    assert source.miner_service.list_executor_ids.await_count == 2
+    assert source.miner_service.list_executors.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -254,6 +277,7 @@ async def test_a_node_keeps_the_id_the_miner_sent_and_matches_the_backend_rental
         Node(
             executor_id="EXECUTOR-A",
             miner_hotkey="miner-a",
+            public_address="203.0.113.7",
             is_rented=True,
             rented_pods=(
                 RentedPod(
@@ -299,20 +323,26 @@ async def test_concurrent_callers_share_one_node_discovery():
     source = build_node_source({"miner-a": ["executor-a"]}, build_backend_data())
     finish_listing = asyncio.Event()
 
-    async def list_executor_ids_slowly(miner) -> list[str]:
+    async def list_executors_slowly(miner) -> list[ExecutorInfo] | None:
         await finish_listing.wait()
-        return ["executor-a"]
+        return build_listed_executors(["executor-a"])
 
-    source.miner_service.list_executor_ids = AsyncMock(side_effect=list_executor_ids_slowly)
+    source.miner_service.list_executors = AsyncMock(side_effect=list_executors_slowly)
     callers = asyncio.gather(source.get_nodes(), source.get_nodes())
     await asyncio.sleep(0.01)
 
     finish_listing.set()
     first_nodes, second_nodes = await callers
 
-    assert source.miner_service.list_executor_ids.await_count == 1
+    assert source.miner_service.list_executors.await_count == 1
     assert first_nodes == second_nodes == [
-        Node(executor_id="executor-a", miner_hotkey="miner-a", is_rented=False, rented_pods=())
+        Node(
+            executor_id="executor-a",
+            miner_hotkey="miner-a",
+            public_address="203.0.113.7",
+            is_rented=False,
+            rented_pods=(),
+        )
     ]
 
 

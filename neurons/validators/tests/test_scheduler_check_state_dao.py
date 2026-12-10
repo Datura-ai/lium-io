@@ -43,7 +43,13 @@ class FakeCheckWithoutMemory(Check):
     target_kind = TargetKind.IDLE_NODE
 
 
-NODE = Node(executor_id="executor-1", miner_hotkey="miner-1", is_rented=False, rented_pods=())
+NODE = Node(
+    executor_id="executor-1",
+    miner_hotkey="miner-1",
+    public_address="203.0.113.7",
+    is_rented=False,
+    rented_pods=(),
+)
 MEMORY = FakeMemory(seen_at=datetime(2026, 12, 9, 20, 0, tzinfo=UTC), count=3)
 
 

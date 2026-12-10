@@ -26,7 +26,13 @@ from test_scheduler_machine_specs import build_machine_specs_reading, build_raw_
 EXPECTED_DIGEST = "sha256:" + "a" * 64
 PREVIOUS_DIGEST = "sha256:" + "b" * 64
 OTHER_DIGEST = "sha256:" + "c" * 64
-RENTED_NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=True, rented_pods=())
+RENTED_NODE = Node(
+    executor_id="executor-1",
+    miner_hotkey="miner-hotkey",
+    public_address="203.0.113.7",
+    is_rented=True,
+    rented_pods=(),
+)
 MEMORY_OF_EXPECTED = ExecutorImageMemory(expected_digest=EXPECTED_DIGEST, replaced_releases=())
 
 

@@ -20,6 +20,7 @@ class RentedPod:
 class Node:
     executor_id: str
     miner_hotkey: str
+    public_address: str    # where the miner says the node is; the backend's record for a node only the backend lists
     is_rented: bool
     rented_pods: tuple[RentedPod, ...]    # only the running ones with an SSH port
 

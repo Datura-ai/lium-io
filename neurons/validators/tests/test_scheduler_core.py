@@ -26,8 +26,20 @@ PERIOD_SECONDS_BY_FAMILY = {
 }
 PASS_STARTED_AT = CHECKED_AT
 BACKEND_DATA = RentedExecutorsResponse(executors={})
-IDLE_NODE = Node(executor_id="executor-idle", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
-OTHER_IDLE_NODE = Node(executor_id="executor-other", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
+IDLE_NODE = Node(
+    executor_id="executor-idle",
+    miner_hotkey="miner-hotkey",
+    public_address="203.0.113.7",
+    is_rented=False,
+    rented_pods=(),
+)
+OTHER_IDLE_NODE = Node(
+    executor_id="executor-other",
+    miner_hotkey="miner-hotkey",
+    public_address="203.0.113.7",
+    is_rented=False,
+    rented_pods=(),
+)
 RENTED_POD = RentedPod(
     pod_id="pod-1",
     executor_id="executor-rented",
@@ -35,7 +47,13 @@ RENTED_POD = RentedPod(
     ssh_port=2222,
     container_name="container_pod-1",
 )
-RENTED_NODE = Node(executor_id="executor-rented", miner_hotkey="miner-hotkey", is_rented=True, rented_pods=(RENTED_POD,))
+RENTED_NODE = Node(
+    executor_id="executor-rented",
+    miner_hotkey="miner-hotkey",
+    public_address="203.0.113.7",
+    is_rented=True,
+    rented_pods=(RENTED_POD,),
+)
 
 
 @dataclass(frozen=True)

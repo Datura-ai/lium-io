@@ -286,6 +286,7 @@ PROBE_CONTAINER_NAMES = [
     "lium_capability_check_4242_a1b2c3",
     "lium_storage_check_4242_a1b2c3",
     "lium_egress_probe_4242_1765000000",
+    "port_test_liumd_0a1b2c3d",
 ]
 
 

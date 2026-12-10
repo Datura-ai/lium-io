@@ -8,7 +8,13 @@ from scheduler.command_runner import CommandRunner
 from scheduler.commands.base import Command, FollowUpCommand, NodeCommand, ValidatorCommand
 from scheduler.targets import Node
 
-NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
+NODE = Node(
+    executor_id="executor-1",
+    miner_hotkey="miner-hotkey",
+    public_address="203.0.113.7",
+    is_rented=False,
+    rented_pods=(),
+)
 
 
 @dataclass(frozen=True)

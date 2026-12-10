@@ -7,7 +7,13 @@ from scheduler.targets import Node
 from scheduler_factories import build_check_input
 from test_scheduler_machine_specs import build_machine_specs_reading, build_raw_machine_specs
 
-NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=True, rented_pods=())
+NODE = Node(
+    executor_id="executor-1",
+    miner_hotkey="miner-hotkey",
+    public_address="203.0.113.7",
+    is_rented=True,
+    rented_pods=(),
+)
 
 
 def decide_on_model_and_arch(gpu_name: str, capacity_mb: int, machine_arch: str) -> Decision:

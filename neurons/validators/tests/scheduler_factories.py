@@ -17,7 +17,13 @@ from scheduler.targets import Node, Target
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
 CHECKED_AT = 1_765_000_000.0
-NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
+NODE = Node(
+    executor_id="executor-1",
+    miner_hotkey="miner-hotkey",
+    public_address="203.0.113.7",
+    is_rented=False,
+    rented_pods=(),
+)
 GPU_WIRE = {
     "index": 0,
     "uuid": "GPU-5f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f",

@@ -1,5 +1,6 @@
 import asyncio
 import time
+from dataclasses import dataclass
 
 from clients.subtensor_client import SubtensorClient
 from protocol.vc_protocol.compute_requests import RentedExecutor
@@ -7,6 +8,13 @@ from scheduler.interfaces import BackendDataSource
 from scheduler.targets import Node, RentedPod
 from services.miner_service import MinerService
 from services.pod_ssh_probe import POD_STATUS_RUNNING
+
+
+@dataclass(frozen=True)
+class NodeLocation:
+    # which miner a node belongs to and where that miner says it is
+    miner_hotkey: str
+    public_address: str
 
 
 class MinerNodeSource:
@@ -24,27 +32,27 @@ class MinerNodeSource:
         self.miner_service = miner_service
         self.backend_data_source = backend_data_source
         self.refresh_seconds = refresh_seconds
-        self.discovery_task: asyncio.Task[dict[str, str]] | None = None
+        self.discovery_task: asyncio.Task[dict[str, NodeLocation]] | None = None
         self.discovery_started_at = 0.0
 
     async def get_nodes(self) -> list[Node]:
         # the miners' node list as last read, each node merged with the current rental state
         backend_data = await self.backend_data_source.get_backend_data()
-        miner_hotkey_by_listed_executor_id = await self.get_miner_hotkey_by_listed_executor_id()
+        node_location_by_listed_executor_id = await self.get_node_location_by_listed_executor_id()
         # ids stay as the miner sent them, the key the wave and the express lane hold the node by in
         # `MinerService.in_flight`; the backend's ids are matched case-insensitively, as the wave does
         rented_executor_by_lowercase_id = {
             executor_id.lower(): rented_executor for executor_id, rented_executor in backend_data.executors.items()
         }
         manual_rental_lowercase_ids = {executor_id.lower() for executor_id in backend_data.manual_rental_executors}
-        listed_lowercase_ids = {executor_id.lower() for executor_id in miner_hotkey_by_listed_executor_id}
-        miner_hotkey_by_executor_id = miner_hotkey_by_listed_executor_id | {
-            executor_id: rented_executor.miner_hotkey
+        listed_lowercase_ids = {executor_id.lower() for executor_id in node_location_by_listed_executor_id}
+        node_location_by_executor_id = node_location_by_listed_executor_id | {
+            executor_id: NodeLocation(rented_executor.miner_hotkey, rented_executor.executor_ip_address)
             for executor_id, rented_executor in backend_data.executors.items()
             if executor_id.lower() not in listed_lowercase_ids
         }
         nodes: list[Node] = []
-        for executor_id, miner_hotkey in miner_hotkey_by_executor_id.items():
+        for executor_id, node_location in node_location_by_executor_id.items():
             lowercase_id = executor_id.lower()
             # a manual rental is the renter's machine: the validator does not contact it
             if lowercase_id in manual_rental_lowercase_ids:
@@ -53,38 +61,37 @@ class MinerNodeSource:
             nodes.append(
                 Node(
                     executor_id=executor_id,
-                    miner_hotkey=miner_hotkey,
+                    miner_hotkey=node_location.miner_hotkey,
+                    public_address=node_location.public_address,
                     is_rented=rented_executor is not None,
                     rented_pods=get_watched_rented_pods(executor_id, rented_executor),
                 )
             )
         return nodes
 
-    async def get_miner_hotkey_by_listed_executor_id(self) -> dict[str, str]:
+    async def get_node_location_by_listed_executor_id(self) -> dict[str, NodeLocation]:
         # concurrent callers await the same discovery; a failed one is not kept, the next call discovers again
         if self.discovery_task is None or self.is_discovery_stale_or_failed(self.discovery_task):
             self.discovery_started_at = time.monotonic()
-            self.discovery_task = asyncio.create_task(self.discover_miner_hotkey_by_listed_executor_id())
+            self.discovery_task = asyncio.create_task(self.discover_node_location_by_listed_executor_id())
         return await self.discovery_task
 
-    def is_discovery_stale_or_failed(self, discovery_task: asyncio.Task[dict[str, str]]) -> bool:
+    def is_discovery_stale_or_failed(self, discovery_task: asyncio.Task[dict[str, NodeLocation]]) -> bool:
         if not discovery_task.done():
             return False
         if discovery_task.cancelled() or discovery_task.exception() is not None:
             return True
         return time.monotonic() - self.discovery_started_at >= self.refresh_seconds
 
-    async def discover_miner_hotkey_by_listed_executor_id(self) -> dict[str, str]:
+    async def discover_node_location_by_listed_executor_id(self) -> dict[str, NodeLocation]:
         # a miner that does not answer lists no nodes this time
         miners = await self.subtensor_client.get_miners()
-        executor_ids_by_miner = await asyncio.gather(
-            *(self.miner_service.list_executor_ids(miner) for miner in miners)
-        )
-        miner_hotkey_by_executor_id: dict[str, str] = {}
-        for miner, executor_ids in zip(miners, executor_ids_by_miner, strict=True):
-            for executor_id in executor_ids or []:
-                miner_hotkey_by_executor_id[executor_id] = miner.hotkey
-        return miner_hotkey_by_executor_id
+        executors_by_miner = await asyncio.gather(*(self.miner_service.list_executors(miner) for miner in miners))
+        node_location_by_listed_executor_id: dict[str, NodeLocation] = {}
+        for miner, executors in zip(miners, executors_by_miner, strict=True):
+            for executor in executors or []:
+                node_location_by_listed_executor_id[executor.uuid] = NodeLocation(miner.hotkey, executor.address)
+        return node_location_by_listed_executor_id
 
 
 def get_watched_rented_pods(executor_id: str, rented_executor: RentedExecutor | None) -> tuple[RentedPod, ...]:

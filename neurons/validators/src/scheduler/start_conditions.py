@@ -18,6 +18,7 @@ PROBE_CONTAINER_NAME_PREFIXES: tuple[str, ...] = (
     "lium_capability_check_",
     "lium_storage_check_",
     EGRESS_PROBE_CONTAINER_PREFIX,
+    "port_test_liumd_",    # of `start_port_probe/1`
 )
 
 

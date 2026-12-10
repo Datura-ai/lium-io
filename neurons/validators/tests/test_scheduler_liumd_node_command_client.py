@@ -41,7 +41,7 @@ from services.miner_service import (
     NodeSshRefused,
 )
 
-NODE = Node(executor_id="exec-1", miner_hotkey="5Miner", is_rented=False, rented_pods=())
+NODE = Node(executor_id="exec-1", miner_hotkey="5Miner", public_address="203.0.113.7", is_rented=False, rented_pods=())
 DISK_USAGE = ReadDiskUsage()
 REGISTRY_PULL = PullRegistryImage(image="lium/probe:1", pull_timeout_seconds=60)
 DISK_USAGE_READING = {"total_kb": 1000, "free_kb": 400, "used_percent": 60.0, "kb_by_volume_name": {"v1": 10}}
@@ -676,7 +676,13 @@ async def test_a_call_under_another_miner_hotkey_closes_the_kept_connection_and_
     miner_service = make_miner_service_opening(first_connection, second_connection)
     client = make_client_on(keypair, miner_service)
     await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
-    node_under_another_miner = Node(executor_id="exec-1", miner_hotkey="5OtherMiner", is_rented=False, rented_pods=())
+    node_under_another_miner = Node(
+        executor_id="exec-1",
+        miner_hotkey="5OtherMiner",
+        public_address="203.0.113.7",
+        is_rented=False,
+        rented_pods=(),
+    )
 
     # Act
     readings_by_command = await client.do_many(node_under_another_miner, [DISK_USAGE], one_at_a_time=False)
@@ -715,7 +721,13 @@ async def test_a_connection_idle_for_too_long_is_closed_by_the_next_call_of_any_
     client = make_client_on(keypair, make_miner_service_opening(idle_connection, other_node_connection))
     await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
     client.kept_connection_by_executor_id["exec-1"].last_used_at -= KEPT_CONNECTION_MAX_IDLE_SECONDS + 1
-    other_node = Node(executor_id="exec-2", miner_hotkey="5Miner", is_rented=False, rented_pods=())
+    other_node = Node(
+        executor_id="exec-2",
+        miner_hotkey="5Miner",
+        public_address="203.0.113.7",
+        is_rented=False,
+        rented_pods=(),
+    )
 
     # Act
     await client.do_many(other_node, [DISK_USAGE], one_at_a_time=False)
@@ -733,7 +745,13 @@ async def test_an_idle_connection_whose_node_lock_is_held_is_not_closed(keypair)
     client = make_client_on(keypair, make_miner_service_opening(held_connection, other_node_connection))
     await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
     client.kept_connection_by_executor_id["exec-1"].last_used_at -= KEPT_CONNECTION_MAX_IDLE_SECONDS + 1
-    other_node = Node(executor_id="exec-2", miner_hotkey="5Miner", is_rented=False, rented_pods=())
+    other_node = Node(
+        executor_id="exec-2",
+        miner_hotkey="5Miner",
+        public_address="203.0.113.7",
+        is_rented=False,
+        rented_pods=(),
+    )
 
     # Act
     async with client.lock_by_executor_id["exec-1"]:

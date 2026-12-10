@@ -77,7 +77,13 @@ async def test_rented_pod_decision_is_sent_with_the_pod_as_target():
 @pytest.mark.asyncio
 async def test_idle_node_decision_sends_dataclass_evidence_as_json():
     backend_client = _backend_client(CheckDecisionResponse(recorded=True))
-    node = Node(executor_id=EXECUTOR_ID, miner_hotkey="5HotkeyStub", is_rented=False, rented_pods=())
+    node = Node(
+        executor_id=EXECUTOR_ID,
+        miner_hotkey="5HotkeyStub",
+        public_address="203.0.113.7",
+        is_rented=False,
+        rented_pods=(),
+    )
     due_check = DueCheck(check=IdleNodeStubCheck(), target=node, commands=[], memory=None)
     evidence = DiskEvidence(free_gb=12.5, measured_at=DECIDED_AT)
     decision = Decision(verdict=Verdict.OK, evidence=evidence)
@@ -100,7 +106,13 @@ async def test_idle_node_decision_sends_dataclass_evidence_as_json():
 @pytest.mark.asyncio
 async def test_a_decision_the_backend_answered_as_not_recorded_is_reported_as_not_recorded():
     backend_client = _backend_client(CheckDecisionResponse(recorded=False))
-    node = Node(executor_id=EXECUTOR_ID, miner_hotkey="5HotkeyStub", is_rented=False, rented_pods=())
+    node = Node(
+        executor_id=EXECUTOR_ID,
+        miner_hotkey="5HotkeyStub",
+        public_address="203.0.113.7",
+        is_rented=False,
+        rented_pods=(),
+    )
     due_check = DueCheck(check=IdleNodeStubCheck(), target=node, commands=[], memory=None)
 
     is_recorded = await BackendDecisionPublisher(backend_client).publish_decision(
@@ -113,7 +125,13 @@ async def test_a_decision_the_backend_answered_as_not_recorded_is_reported_as_no
 @pytest.mark.asyncio
 async def test_failed_send_is_logged_and_reported_as_not_recorded(caplog):
     backend_client = _backend_client(None)
-    node = Node(executor_id=EXECUTOR_ID, miner_hotkey="5HotkeyStub", is_rented=False, rented_pods=())
+    node = Node(
+        executor_id=EXECUTOR_ID,
+        miner_hotkey="5HotkeyStub",
+        public_address="203.0.113.7",
+        is_rented=False,
+        rented_pods=(),
+    )
     due_check = DueCheck(check=IdleNodeStubCheck(), target=node, commands=[], memory=None)
 
     is_recorded = await BackendDecisionPublisher(backend_client).publish_decision(
@@ -124,7 +142,13 @@ async def test_failed_send_is_logged_and_reported_as_not_recorded(caplog):
     assert EXECUTOR_ID in caplog.text and "idle_node_stub" in caplog.text
 
 
-RENTED_NODE = Node(executor_id=EXECUTOR_ID, miner_hotkey="5HotkeyStub", is_rented=True, rented_pods=())
+RENTED_NODE = Node(
+    executor_id=EXECUTOR_ID,
+    miner_hotkey="5HotkeyStub",
+    public_address="203.0.113.7",
+    is_rented=True,
+    rented_pods=(),
+)
 
 
 @pytest.mark.asyncio
