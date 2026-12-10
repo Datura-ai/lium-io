@@ -9,10 +9,8 @@ from services.task.checks.provider_side_load import compute_provider_side_load
 from services.task.result_handler import _canonicalize_published_gpu_names
 
 
-def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) -> dict[str, Any] | None:
-    # Only this registration's accepted readings and node decisions from the selected pass contribute.
-    if not pass_record["rental_unchanged"]:
-        return None
+def raw_readings_by_command(pass_record: dict, raw_exchanges: list[dict]) -> dict[str, list]:
+    # Keep failed commands out and fail closed on a different registration or pass.
     raw_by_command = {}
     for exchange in raw_exchanges:
         if any(exchange[key] != pass_record[key] for key in ("pass_id", "executor_uuid", "miner_hotkey")):
@@ -20,6 +18,14 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
         for command in exchange["commands"]:
             if command["outcome"]["error"] is None:
                 raw_by_command.setdefault(command["name"], []).append(command["outcome"]["reading"])
+    return raw_by_command
+
+
+def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) -> dict[str, Any] | None:
+    # Only this registration's accepted readings and node decisions from the selected pass contribute.
+    if not pass_record["rental_unchanged"]:
+        return None
+    raw_by_command = raw_readings_by_command(pass_record, raw_exchanges)
     specs = None
     if pass_record["specs"] is not None:
         documents = raw_by_command.get(ReadMachineSpecs.name, [])

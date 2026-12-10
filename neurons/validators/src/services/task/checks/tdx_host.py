@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
-from ..messages import TdxHostMessages as Msg, render_message
+from ..messages import MessageTemplate, TdxHostMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
 
 # CPU model name patterns for TDX-capable Intel processors.
@@ -63,23 +63,16 @@ class TdxHostCheck:
             return True
         return any(p.search(cpu_model) for p in _TDX_CAPABLE_PATTERNS)
 
+    @classmethod
+    def capability_message(cls, specs: dict) -> tuple[MessageTemplate, dict]:
+        cpu_model = (specs.get("cpu") or {}).get("model") or ""
+        supported = cls.is_tdx_capable(cpu_model)
+        return Msg.TDX_SUPPORTED if supported else Msg.TDX_NOT_SUPPORTED, {
+            "cpu_model": cpu_model, "tdx_host_supported": supported,
+        }
+
     async def run(self, ctx: Context) -> CheckResult:
-        cpu_info = ctx.state.specs.get("cpu") or {}
-        cpu_model = cpu_info.get("model") or ""
-
-        tdx_supported = self.is_tdx_capable(cpu_model)
-
-        updated_specs = {**ctx.state.specs, "tdx_host_supported": tdx_supported}
-        updated_state = replace(ctx.state, specs=updated_specs)
-
-        msg_template = Msg.TDX_SUPPORTED if tdx_supported else Msg.TDX_NOT_SUPPORTED
-        event = render_message(
-            msg_template,
-            ctx=ctx,
-            check_id=self.check_id,
-            what={
-                "cpu_model": cpu_model,
-                "tdx_host_supported": tdx_supported,
-            },
-        )
-        return CheckResult(passed=True, event=event, updates={"state": updated_state})
+        template, what = self.capability_message(ctx.state.specs)
+        updated_specs = {**ctx.state.specs, "tdx_host_supported": what["tdx_host_supported"]}
+        event = render_message(template, ctx=ctx, check_id=self.check_id, what=what)
+        return CheckResult(passed=True, event=event, updates={"state": replace(ctx.state, specs=updated_specs)})

@@ -1,8 +1,24 @@
 from __future__ import annotations
 
 from ..messages import DiskHealthMessages as Msg
-from ..messages import render_message
+from ..messages import MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
+
+
+def disk_health_message(specs: dict) -> tuple[MessageTemplate, dict]:
+    # A missing reading, an unwritable disk and a healthy disk have distinct events.
+    health = specs.get("disk_health")
+    if not isinstance(health, dict):
+        return Msg.UNKNOWN, {"scrape_error": specs.get("disk_health_scrape_error")}
+    read_only_mounts = health.get("read_only_mounts") or []
+    if read_only_mounts or health.get("write_probe") == "failed":
+        return Msg.NOT_WRITABLE, {
+            "docker_root_dir": health.get("docker_root_dir"),
+            "read_only_mounts": read_only_mounts,
+            "write_probe": health.get("write_probe"),
+            "write_probe_error": health.get("write_probe_error"),
+        }
+    return Msg.OK, {"docker_root_dir": health.get("docker_root_dir"), "write_probe": health.get("write_probe")}
 
 
 class DiskHealthCheck:
@@ -21,41 +37,5 @@ class DiskHealthCheck:
     fatal = False
 
     async def run(self, ctx: Context) -> CheckResult:
-        specs = ctx.state.specs or {}
-        health = specs.get("disk_health")
-        if not isinstance(health, dict):
-            # a validator scrape that predates the probe, or the probe itself failed: unknown, not bad
-            event = render_message(
-                Msg.UNKNOWN,
-                ctx=ctx,
-                check_id=self.check_id,
-                what={"scrape_error": specs.get("disk_health_scrape_error")},
-            )
-            return CheckResult(passed=True, event=event)
-
-        read_only_mounts = health.get("read_only_mounts") or []
-        if read_only_mounts or health.get("write_probe") == "failed":
-            event = render_message(
-                Msg.NOT_WRITABLE,
-                ctx=ctx,
-                check_id=self.check_id,
-                what={
-                    "docker_root_dir": health.get("docker_root_dir"),
-                    "read_only_mounts": read_only_mounts,
-                    "write_probe": health.get("write_probe"),
-                    "write_probe_error": health.get("write_probe_error"),
-                },
-            )
-            # Non-fatal and passed: the event is the warning; nothing downstream reads a verdict.
-            return CheckResult(passed=True, event=event)
-
-        event = render_message(
-            Msg.OK,
-            ctx=ctx,
-            check_id=self.check_id,
-            what={
-                "docker_root_dir": health.get("docker_root_dir"),
-                "write_probe": health.get("write_probe"),
-            },
-        )
-        return CheckResult(passed=True, event=event)
+        template, what = disk_health_message(ctx.state.specs or {})
+        return CheckResult(passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))

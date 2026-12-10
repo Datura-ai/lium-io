@@ -1,0 +1,45 @@
+"""Check effects that can be rebuilt from one accepted machine document, conditional on reaching the check."""
+from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
+from scheduler.report_specs import raw_readings_by_command
+from services.task.checks.disk_health import DiskHealthCheck, disk_health_message
+from services.task.checks.pid_host_required import PidHostRequiredCheck, pid_host_message
+from services.task.checks.tdx_host import TdxHostCheck
+from services.task.messages import MessageTemplate, render_message
+
+RUN_FIELDS = {"pipeline_id", "trace_id", "when", "context"}
+
+
+def check_effect(check_id: str, fatal: bool, passed: bool, template: MessageTemplate, what: dict,
+                 applied_fields: dict) -> dict:
+    event = render_message(template, ctx=None, check_id=check_id, what=what)
+    return {"outcome": "passed" if passed else "failed", "events": [event.model_dump(mode="json", exclude=RUN_FIELDS)],
+            "applied_fields": applied_fields, "removed_specs": [], "halt": False, "fatal": fatal, "held_from_last_read": False}
+
+
+def machine_steps_from_observations(record: dict, exchanges: list[dict]) -> dict[str, dict]:
+    # These checks have no external effects. A new rental or an unanswered command supplies no current-machine result.
+    if record.get("rental_unchanged") is not True or record.get("specs") is None:
+        return {}
+    documents = raw_readings_by_command(record, exchanges).get(ReadMachineSpecs.name, [])
+    if len(documents) != 1:
+        raise ValueError("Expected one raw document for the accepted machine reading")
+    specs = MachineSpecsReading.model_validate(documents[0]).specs
+    template, what = disk_health_message(specs)
+    effects = {DiskHealthCheck.check_id: check_effect(DiskHealthCheck.check_id, DiskHealthCheck.fatal, True,
+                                                       template, what, {})}
+    cpu = specs.get("cpu") or {}
+    if isinstance(cpu, dict) and isinstance(cpu.get("model") or "", str):
+        template, what = TdxHostCheck.capability_message(specs)
+        supported = what["tdx_host_supported"]
+        applied = {"state.specs.tdx_host_supported": supported} if specs.get("tdx_host_supported") != supported else {}
+        effects[TdxHostCheck.check_id] = check_effect(TdxHostCheck.check_id, TdxHostCheck.fatal, True, template, what, applied)
+    pods = record.get("rental_pod_ids")
+    if type(record.get("is_rented")) is bool and isinstance(pods, list) and (record["is_rented"] or not pods):
+        is_rented = record["is_rented"] and bool(pods)
+        pid_mode = specs.get("executor_pid_mode")
+        template, passed = pid_host_message(pid_mode, is_rented)
+        effects[PidHostRequiredCheck.check_id] = check_effect(
+            PidHostRequiredCheck.check_id, PidHostRequiredCheck.fatal, passed, template,
+            {"executor_pid_mode": pid_mode, "is_rented": is_rented}, {},
+        )
+    return effects

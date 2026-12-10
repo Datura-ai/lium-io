@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 from ..messages import PidHostRequiredMessages as Msg
-from ..messages import render_message
+from ..messages import MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
 from .rental_owner import rental_of_this_node
+
+
+def pid_host_message(pid_mode: object, is_rented: bool) -> tuple[MessageTemplate, bool]:
+    if isinstance(pid_mode, str) and pid_mode != "host":
+        return (Msg.RENTED_WARNING, True) if is_rented else (Msg.MISSING, False)
+    return Msg.OK, True
 
 
 class PidHostRequiredCheck:
@@ -24,13 +30,5 @@ class PidHostRequiredCheck:
         rented = rental_of_this_node(ctx)
         is_rented = rented is not None and len(rented.pods) > 0
         what = {"executor_pid_mode": pid_mode, "is_rented": is_rented}
-        if isinstance(pid_mode, str) and pid_mode != "host":
-            if is_rented:
-                # warn only, in the validator log (not shown to the provider); the score is unchanged so
-                # the live rental is not disrupted. The loop notifies rented hosts directly.
-                event = render_message(Msg.RENTED_WARNING, ctx=ctx, check_id=self.check_id, what=what)
-                return CheckResult(passed=True, event=event)
-            return CheckResult(
-                passed=False, event=render_message(Msg.MISSING, ctx=ctx, check_id=self.check_id, what=what)
-            )
-        return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
+        template, passed = pid_host_message(pid_mode, is_rented)
+        return CheckResult(passed=passed, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what))
