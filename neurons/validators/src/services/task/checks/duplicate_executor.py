@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from core.utils import _m, get_extra_info, get_logger
-from services.redis_service import DUPLICATED_MACHINE_SET
+from services.redis_service import DUPLICATED_MACHINE_SET, RedisService
 
 from ..messages import DuplicateExecutorMessages as Msg, render_message
 from ..models import JobResult
@@ -25,6 +25,10 @@ MATCH_GPU_UUID = "gpu_uuid"
 MATCH_SSH_HOST_KEY = "ssh_host_key"
 
 
+async def registration_is_duplicate(redis_service: RedisService, miner_hotkey: str, executor_id: str) -> bool:
+    return bool(await redis_service.is_elem_exists_in_set(DUPLICATED_MACHINE_SET, f"{miner_hotkey}:{executor_id}"))
+
+
 class DuplicateExecutorCheck:
     """Ensure a miner is not registering the same executor UUID multiple times.
 
@@ -41,13 +45,7 @@ class DuplicateExecutorCheck:
     fatal = True
 
     async def run(self, ctx: Context) -> CheckResult:
-        redis_service = ctx.services.redis
-        is_duplicate = await redis_service.is_elem_exists_in_set(
-            DUPLICATED_MACHINE_SET,
-            f"{ctx.miner_hotkey}:{ctx.executor.uuid}",
-        )
-
-        if is_duplicate:
+        if await registration_is_duplicate(ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid):
             what: dict[str, str] = {
                 "executor_uuid": ctx.executor.uuid,
                 "miner_hotkey": ctx.miner_hotkey,

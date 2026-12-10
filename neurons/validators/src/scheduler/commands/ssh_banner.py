@@ -11,6 +11,7 @@ from services.task.checks.rented_pod_ssh import ConnectOutcome, tcp_connect_faul
 class SshBannerReading:
     banner_outcome: PodSshResult
     measured_at: datetime
+    errno: int | None = None
 
 
 @dataclass(frozen=True)
@@ -23,4 +24,4 @@ class ReadSshBanner(ValidatorCommand):
         connect_outcome: ConnectOutcome = await tcp_connect_fault(
             self.node_ip_address, self.ssh_port, settings.RENTED_POD_SSH_PROBE_TIMEOUT_SECONDS
         )
-        return SshBannerReading(banner_outcome=connect_outcome.result, measured_at=measured_at)
+        return SshBannerReading(banner_outcome=connect_outcome.result, measured_at=measured_at, errno=connect_outcome.errno)

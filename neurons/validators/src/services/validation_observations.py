@@ -32,23 +32,39 @@ def queue_observation(source: str, payload: dict) -> None:
         logger.exception("Could not snapshot validation observation")
 
 
+def snapshot_node_results(results_by_miner) -> dict:
+    # Preserve check outcomes and the fields excluded from JobResult serialization.
+    batches = {}
+    for hotkey, results in results_by_miner.items():
+        batches[hotkey] = []
+        for result in results:
+            snapshot = result.model_dump(mode="json")
+            for name in (
+                "duplicate_kept_by", "duplicate_shares_kept_row", "observed_at",
+                "carried_for_renter_gpu_reset", "carried_for_rental_change", "session_lost_in_port_check",
+                "incentive_logs", "zero_incentive_reasons", "_mixed_formula_inputs",
+            ):
+                snapshot[name] = getattr(result, name)
+            batches[hotkey].append({"result": snapshot, "checks": result._wave_checks})
+    return batches
+
+
 def snapshot_wave_attempt(miners, miner_coldkeys, job_block, job_batch_id, all_job_results) -> None:
     try:
-        batches = {}
-        for hotkey, results in all_job_results.items():
-            batches[hotkey] = []
-            for result in results:
-                snapshot = result.model_dump(mode="json")
-                for name in (
-                    "duplicate_kept_by", "duplicate_shares_kept_row", "observed_at",
-                    "carried_for_renter_gpu_reset", "carried_for_rental_change", "session_lost_in_port_check",
-                    "incentive_logs", "zero_incentive_reasons", "_mixed_formula_inputs",
-                ):
-                    snapshot[name] = getattr(result, name)
-                batches[hotkey].append({"result": snapshot, "checks": result._wave_checks})
         queue_observation("wave_attempt", {
             "attempt_id": wave_attempt_id.get(), "miners": [miner.hotkey for miner in miners], "miner_coldkeys": miner_coldkeys,
-            "job_block": job_block, "job_batch_id": job_batch_id, "batches": batches,
+            "job_block": job_block, "job_batch_id": job_batch_id, "batches": snapshot_node_results(all_job_results),
         })
     except Exception:
         logger.exception("Could not snapshot wave attempt")
+
+
+def snapshot_missing_node_results(result_missing, job_batch_id: str) -> None:
+    # The wave produced these pod observations after scoring, for rentals absent from the job results.
+    try:
+        queue_observation("wave_missing_results", {
+            "attempt_id": wave_attempt_id.get(), "job_batch_id": job_batch_id,
+            "batches": snapshot_node_results(result_missing),
+        })
+    except Exception:
+        logger.exception("Could not snapshot missing node results")

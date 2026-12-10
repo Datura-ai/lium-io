@@ -776,26 +776,35 @@ async def test_shadow_discards_readings_if_a_renter_create_finished_between_back
     async def new_renter_pod(node, pass_started_at):
         return "test-pod"
     fakes.storage.get_new_renter_pod = new_renter_pod
-    monkeypatch.setattr("scheduler.core.queue_observation", lambda *_: None)
+    captured = []
+    monkeypatch.setattr("scheduler.core.queue_observation", lambda source, payload: captured.append((source, payload)))
 
     await run_one_pass(fakes.scheduler)
 
+    assert captured[0][1]["checks"][0]["validator_readings"] == {"ReadAlpha": "ReadAlpha reading"}
+    assert captured[0][1]["rental_unchanged"] is False
     assert not check.check_inputs
     assert fakes.check_table.saved_finishes[0].decision is None
 
 
 @pytest.mark.asyncio
-async def test_shadow_does_not_start_active_commands_after_a_renter_create(monkeypatch):
+@pytest.mark.parametrize("family", [Family.GPU, Family.READS])
+async def test_shadow_does_not_start_idle_commands_after_a_renter_create(monkeypatch, family):
     monkeypatch.setattr("core.config.settings.VALIDATION_COMPARISON_ENABLED", True)
     monkeypatch.setattr("core.config.settings.SCHEDULER_GPU_CHECKS_ENABLED", True)
-    check = RecordingCheck("active", Family.GPU, [ReadAlpha()])
+    check = RecordingCheck("active", family, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE])
     async def new_renter_pod(node, pass_started_at):
         return "test-pod"
     fakes.storage.get_new_renter_pod = new_renter_pod
 
+    captured = []
+    monkeypatch.setattr("scheduler.core.queue_observation", lambda source, payload: captured.append((source, payload)))
+
     await run_one_pass(fakes.scheduler)
 
+    assert captured[0][0] == "scheduler_no_checks"
+    assert captured[0][1]["due_checks"] == ["active"]
     assert not fakes.command_runner.asked_commands
     assert not fakes.check_table.saved_finishes
 

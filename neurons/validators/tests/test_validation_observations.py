@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from core.config import settings
+from core.validator import Validator
 from scheduler.report_specs import build_specs_from_observations
 from services import validation_observations
 from services.task.models import JobResult
@@ -97,3 +99,46 @@ def test_rebuild_uses_only_the_accepted_capability_document():
     assert build_specs_from_observations({**record, "host_capabilities_read": False}, [exchange]) is None
     with pytest.raises(ValueError, match="one raw document"):
         build_specs_from_observations(record, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("comparison", [False, True])
+async def test_rental_report_without_a_job_is_published_and_captured_separately(comparison, monkeypatch, sample_executor_info):
+    monkeypatch.setattr(settings, "VALIDATION_COMPARISON_ENABLED", comparison)
+    save = AsyncMock()
+    monkeypatch.setattr(validation_observations, "save_observation", save)
+    publish = AsyncMock()
+    validator = SimpleNamespace(miner_service=SimpleNamespace(publish_machine_specs=publish), default_extra={})
+    result = JobResult(executor_info=sample_executor_info, score=0, job_score=0, log_status="warning",
+                       log_text="", job_batch_id="batch", is_rented=True)
+    token = validation_observations.wave_attempt_id.set("test-attempt")
+    try:
+        await Validator.publish_result_missing(validator, {"miner": [result]}, [], {"miner": "owner"}, "batch")
+        await asyncio.gather(*validation_observations.pending_writes)
+    finally:
+        validation_observations.wave_attempt_id.reset(token)
+
+    publish.assert_awaited_once_with([result], "miner", "owner", is_whole_miner_batch=False)
+    if comparison:
+        save.assert_awaited_once()
+        observation = save.await_args.args[0]
+        assert observation.source == "wave_missing_results"
+        assert observation.payload["attempt_id"] == "test-attempt"
+        node, = observation.payload["batches"]["miner"]
+        assert node["checks"] is None
+        assert node["result"]["is_rented"] and node["result"]["executor_info"]["uuid"] == sample_executor_info.uuid
+    else:
+        save.assert_not_awaited()
+
+
+def test_rebuild_records_declared_ports_without_claiming_any_verified_ports():
+    record = {"pass_id": "pass", "executor_uuid": "node", "miner_hotkey": "miner", "rental_unchanged": True,
+              "checks": [], "specs": {}}
+    registration = {"observed_at": 1, "tdx_attestation_passed": False, "gpu_attestation_passed": None,
+                    "declared_ports": {"port_range": "40000-40099", "port_mappings": None}}
+    exchange = {**record, "registration": registration, "commands": [
+        {"name": "read_machine_specs/1", "outcome": {"error": None, "reading": {}}}]}
+
+    assert build_specs_from_observations(record, [exchange]) == {
+        "port_range": "40000-40099", "port_mappings": None, "tdx_attestation_passed": False,
+    }

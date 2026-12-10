@@ -62,7 +62,7 @@ from services.redis_service import (
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.pod_ssh_probe import attach_pod_ssh, pod_ssh_only_results, probe_rented_pods
 from services.rented_pod_watch import RentedPodWatch
-from services.validation_observations import snapshot_wave_attempt, wave_attempt_id
+from services.validation_observations import snapshot_missing_node_results, snapshot_wave_attempt, wave_attempt_id
 from scheduler.construct import construct_scheduler
 from services.task.availability import RunningOutageTally, silence_availability_errors_on_our_own_outage
 from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, keep_one_miner_per_executor
@@ -1639,6 +1639,8 @@ class Validator:
         """
         if not result_missing:
             return
+        if settings.VALIDATION_COMPARISON_ENABLED:
+            snapshot_missing_node_results(result_missing, job_batch_id)
         metagraph_coldkeys = {miner.hotkey: miner.coldkey for miner in miners}
         skipped = []
         for miner_hotkey, results in result_missing.items():

@@ -11,8 +11,9 @@ from scheduler.checks.base import Check, Family
 from scheduler.checks.collateral_status import CollateralStatusCheck
 from scheduler.checks.cpu_truth import CpuTruthCheck
 from scheduler.checks.disk_health import DiskHealthCheck
-from scheduler.checks.disk_pressure import DiskPressureCheck
+from scheduler.checks.disk_pressure import DiskPressureCheck, IdleDiskPressureCheck
 from scheduler.checks.disk_space import DiskSpaceCheck
+from scheduler.checks.duplicate_executor import DuplicateExecutorCheck
 from scheduler.checks.docker_cpu import DockerCpuCheck
 from scheduler.checks.executor_image import ExecutorImageCheck
 from scheduler.checks.gpu_count import GpuCountCheck
@@ -113,10 +114,12 @@ def construct_scheduler(
             CpuTruthCheck, GpuThermalThrottleCheck, NvmlDigestCheck, PidHostRequiredCheck,
             ProviderMaintenanceCheck, DiskSpaceCheck, GpuKernelCountCheck, BannedGpuCheck,
             BannedProviderCheck, HardwareIdentityCheck, GpuMemoryHealthCheck, RentedPodResourcesCheck,
+            LoginUserCheck, HostPidMaxCheck, RentalNetworkCheck, DockerCpuCheck, RentedPodSshCheck,
             RentedPodProcFilesystemCheck, RentedPodStorageCheck, RentedPodOwnershipCheck,
         ))]
+        checks.append(DuplicateExecutorCheck(miner_service.redis_service))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
-            checks.extend((SysboxRuntimeCheck(), StorageLimitCheck()))
+            checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), PortsCheck()))
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:
         # the services load the validator's native libraries, so they are built only when the checks run
         validation_service = ValidationService()

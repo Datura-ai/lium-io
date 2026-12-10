@@ -43,6 +43,8 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
     registrations = [exchange["registration"] for exchange in raw_exchanges if exchange.get("registration")]
     if specs is not None and registrations:
         registration = max(registrations, key=lambda observed: observed["observed_at"])
+        if "declared_ports" in registration:
+            specs.update(registration["declared_ports"])
         specs["tdx_attestation_passed"] = registration["tdx_attestation_passed"]
         if registration["gpu_attestation_passed"] is not None:
             specs["gpu_attestation_passed"] = registration["gpu_attestation_passed"]

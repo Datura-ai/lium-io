@@ -13,8 +13,8 @@ from core.config import settings
 from services.validation_observations import queue_observation, scheduler_pass_id
 from scheduler.commands.host_capabilities import ProbeHostCapabilities
 from scheduler.commands.machine_specs import ReadMachineSpecs
-from scheduler.checks.base import Check, Decision, Family
-from scheduler.commands.base import Command
+from scheduler.checks.base import Check, Decision, Family, TargetKind
+from scheduler.commands.base import Command, NodeCommand
 from scheduler.commands.node_telemetry import NodeTelemetryReading
 from scheduler.due_checks import (
     CheckRow,
@@ -101,15 +101,23 @@ class Scheduler:
         due_checks = get_due_checks(self.checks, node, rows, due_before=pass_started_at + DUE_SOON_SECONDS)
         startable_checks = await self.keep_startable_checks(due_checks, node, telemetry, rows, pass_started_at)
         if settings.VALIDATION_COMPARISON_ENABLED and settings.SCHEDULER_GPU_CHECKS_ENABLED:
-            active_families = (Family.GPU, Family.HOST_CONFIG)
-            if any(due.check.family in active_families for due in startable_checks):
+            if any(due.check.target_kind is TargetKind.IDLE_NODE for due in startable_checks):
                 if await self.storage.get_new_renter_pod(node, pass_started_at) is not None:
-                    startable_checks = [due for due in startable_checks if due.check.family not in active_families]
+                    startable_checks = [due for due in startable_checks if due.check.target_kind is not TargetKind.IDLE_NODE]
         if not startable_checks:
+            if settings.VALIDATION_COMPARISON_ENABLED:
+                queue_observation("scheduler_no_checks", {
+                    "pass_id": scheduler_pass_id.get(), "executor_uuid": node.executor_id,
+                    "miner_hotkey": node.miner_hotkey, "is_rented": node.is_rented,
+                    "rental_pod_ids": sorted(node.rental_pod_ids),
+                    "due_checks": [due.check.name for due in due_checks],
+                    "started_at": pass_started_at, "finished_at": time.time(),
+                })
             return
 
         commands_started_at = time.time()
         readings_by_command = await self.run_commands(node, startable_checks)
+        returned_readings = readings_by_command
         finished_at = time.time()
         # a rental that began or ended during the checks, or a node that is gone, makes their readings worthless
         node_now = await self.storage.get_node(node.executor_id)
@@ -138,8 +146,14 @@ class Scheduler:
                 # 1. the rule decides
                 decision = get_decision(due_check, readings_by_command, node_backend_data, finished_at) if rental_unchanged else None
                 if settings.VALIDATION_COMPARISON_ENABLED:
-                    comparison_checks.append({"check": due_check.check.name, "target": due_check.target.target_id,
-                                              "decision": decision})
+                    comparison_checks.append({
+                        "check": due_check.check.name, "target": due_check.target.target_id, "decision": decision,
+                        "validator_readings": {
+                            type(command).__name__: returned_readings[command]
+                            for command in due_check.commands
+                            if not isinstance(command, NodeCommand) and command in returned_readings
+                        },
+                    })
                 # 2. news goes to the backend
                 if not settings.VALIDATION_COMPARISON_ENABLED and decision is not None and should_publish_decision(due_check, decision):
                     is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)
@@ -162,6 +176,7 @@ class Scheduler:
                 "miner_coldkey": node.miner_coldkey, "executor_ip": node.public_address,
                 "netuid": settings.BITTENSOR_NETUID, "is_rented": node.is_rented,
                 "rental_pod_ids": sorted(node.rental_pod_ids), "new_renter_pod": new_renter_pod,
+                "rental_containers": {pod.pod_id: pod.container_name for pod in node.rented_pods},
                 **({"executor_port": node.executor_port} if node.executor_port is not None else {}),
                 "started_at": commands_started_at, "finished_at": finished_at,
                 "is_spot": node_backend_data.is_spot,

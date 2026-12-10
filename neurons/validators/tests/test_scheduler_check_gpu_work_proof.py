@@ -342,6 +342,8 @@ def test_the_constructed_scheduler_runs_the_gpu_checks_at_the_gpu_period_with_th
     # Assert
     gpu_checks = [check for check in scheduler.checks if check.family is Family.GPU]
     assert all(check.target_kind is TargetKind.IDLE_NODE for check in gpu_checks)
+    disk_pressure, = [check for check in scheduler.checks if check.name == "disk_pressure"]
+    assert disk_pressure.target_kind is (TargetKind.IDLE_NODE if comparison else TargetKind.NODE)
     gpu_work_proof_check, gpu_model_measured_check, verifyx_check = gpu_checks[:3]
     assert isinstance(gpu_work_proof_check, GpuWorkProofCheck)
     assert gpu_work_proof_check.validation_service is validation_service

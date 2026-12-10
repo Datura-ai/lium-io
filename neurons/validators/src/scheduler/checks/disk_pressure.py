@@ -41,3 +41,8 @@ class DiskPressureCheck(Check):
         if disk_pressure.sync_seconds >= DISK_PRESSURE_SYNCFS_SECONDS:
             return Decision(Verdict.FAILED, reason=DiskPressureFailure.SYNC_TOO_SLOW, evidence=evidence)
         return Decision(Verdict.OK, evidence=evidence)
+
+
+class IdleDiskPressureCheck(DiskPressureCheck):
+    # The comparison uses the sync measurement only as a prerequisite for idle host probes.
+    target_kind = TargetKind.IDLE_NODE

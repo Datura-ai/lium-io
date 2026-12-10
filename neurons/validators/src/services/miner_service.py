@@ -3315,6 +3315,7 @@ class MinerService:
             registration = {
                 "observed_at": time.time(), "executor_ip": executor.address, "executor_port": executor.port,
                 "executor_ssh_port": executor.ssh_port,
+                "declared_ports": {"port_range": executor.port_range, "port_mappings": executor.port_mappings},
                 "price_per_gpu": executor.price_per_gpu,
                 "ssh_host_key": executor.ssh_host_key if known_hosts is not None else None,
                 "attestation_digest": host_policy.attestation_digest, "tee_type": host_policy.tee_type,

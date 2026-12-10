@@ -516,7 +516,7 @@ async def test_comparison_records_the_registration_observed_on_ssh_connect(keypa
     service = build_miner_service_accepting_the_key(keypair, monkeypatch, events)
     monkeypatch.setattr(miner_service_module.settings, "VALIDATION_COMPARISON_ENABLED", True)
     executor = SimpleNamespace(uuid="exec-1", address="192.0.2.1", port=8091, ssh_port=2200, ssh_username="root",
-                               price_per_gpu=None, ssh_host_key="reported key")
+                               price_per_gpu=None, ssh_host_key="reported key", port_range="40000-40099", port_mappings=None)
     monkeypatch.setattr(miner_service_module, "_parse_miner_response",
                         lambda _: Mock(spec=AcceptSSHKeyRequest, executors=[executor]))
     service.attestation_service.prepare_host_policy.return_value = SimpleNamespace(
@@ -529,6 +529,7 @@ async def test_comparison_records_the_registration_observed_on_ssh_connect(keypa
     assert session.observed_registration["executor_ssh_port"] == 2200
     assert session.observed_registration["ssh_host_key"] is None
     assert session.observed_registration["price_per_gpu"] is None
+    assert session.observed_registration["declared_ports"] == {"port_range": "40000-40099", "port_mappings": None}
     assert session.observed_registration["tdx_attestation_passed"] is False
     assert events == ["key removed"]
 
