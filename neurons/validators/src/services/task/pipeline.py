@@ -1066,8 +1066,6 @@ class Pipeline:
 
                 previous_ctx = current_ctx
                 current_ctx = self._apply(current_ctx, ran, parallel)
-                if current_ctx.wave_checks is not None:
-                    record_accepted_check(current_ctx, chk, res, previous_ctx, ran.started, ran.finished)
                 if not ran.relabelled and _held_by_live_rental(chk, res, current_ctx):
                     current_ctx = current_ctx.model_copy(
                         update={
@@ -1077,6 +1075,8 @@ class Pipeline:
                             )
                         }
                     )
+                if current_ctx.wave_checks is not None:
+                    record_accepted_check(current_ctx, chk, res, previous_ctx, ran.started, ran.finished)
 
                 if failed:
                     return False, events, current_ctx

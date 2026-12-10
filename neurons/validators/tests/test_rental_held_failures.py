@@ -35,11 +35,12 @@ def _broken(context_factory, rented: bool):
 @pytest.mark.asyncio
 async def test_a_rented_nodes_check_failure_is_reported(context_factory):
     _, events, end = await Pipeline(checks=[GpuMemoryHealthCheck()], sink=AsyncMock()).run(
-        _broken(context_factory, rented=True)
+        _broken(context_factory, rented=True).model_copy(update={"wave_checks": []})
     )
 
     assert [e.reason_code for e in end.state.rental_held_failures] == [Msg.FAILED.reason]
     assert end.state.rental_held_failures[0] is events[0]
+    assert end.wave_checks[0]["applied_fields"]["state.rental_held_failures"] == [events[0].model_dump(mode="json")]
 
 
 @pytest.mark.asyncio
