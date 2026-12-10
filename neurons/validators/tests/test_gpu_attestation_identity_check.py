@@ -969,6 +969,33 @@ async def test_a_holder_from_before_the_per_hotkey_key_holds_its_cards_until_its
     assert (await _run(owner, ca, enforce=True)).passed is True
 
 
+@pytest.mark.asyncio
+async def test_a_record_from_before_the_per_hotkey_key_is_merged_into_one_a_cycle_without_the_listing_wrote(
+    context_factory,
+):
+    from services.redis_service import VERIFIED_JOB_COUNT_KEY
+
+    from tests.test_verified_job_anchor_record import _redis_service
+
+    ca = FakeCa()
+    service = _redis_service()
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, "executor-456", json.dumps({"count": 5, "uuids": NEW}))
+    await service.backfill_gpu_anchor_holders()
+    # a cycle the backend's owner list does not cover: no move, so the node's own set is a claim, refused
+    assert await service.get_verified_job_info("owner-hotkey", "executor-456") == {}
+    assert _refused(await _claim(context_factory, ca, NEW, service, reanchor=False, hotkey="owner-hotkey"))
+    await service.set_verified_job_info("owner-hotkey", "executor-456", success=False, holders_seen={})  # its failure
+    # the next listed cycle moves the old record into the one that failure wrote, with its index entry and pass mark
+    record = await service.get_verified_job_info("owner-hotkey", "executor-456", listed_owner_hotkey="owner-hotkey")
+    assert (record["uuids"], record["count"], record["failed"]) == (NEW, 5, 1)
+    assert await service.redis.get(f"gpu_anchor:holder:{NEW.lower()}") == b"owner-hotkey:executor-456"
+    assert await service.redis.get("gpu_identity:pass:executor-456") is None
+    assert await service.redis.hget(VERIFIED_JOB_COUNT_KEY, "executor-456") is None
+    owner = _ctx(context_factory, ca, lambda n: [_hw(NEW, serial="1650000000002")], gpus=(NEW,), redis=service)
+    owner = owner.model_copy(update={"executor": _node_b(owner), "miner_hotkey": "owner-hotkey", "verified": record})
+    assert (await _run(owner, ca, enforce=True)).passed is True
+
+
 # --- the node's own current anchor is never a claim, whoever the index names for its cards
 
 

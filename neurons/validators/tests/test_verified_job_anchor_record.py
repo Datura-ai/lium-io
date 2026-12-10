@@ -378,7 +378,9 @@ async def test_the_node_losing_a_card_taken_in_the_same_cycle_keeps_its_old_anch
     losing = await _reanchor_result(service, context_factory, "hk2", OTHER, "gpu-005", second)
     assert (winning.score, winning.job_score) == (5.0, 3.0)
     assert losing.score == 0 and losing.job_score == 0 and losing.log_status == "warning"
-    assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == "gpu-009"
+    # the lost write keeps the old anchor and adds nothing to the count the index build ranks records by
+    after = await service.get_verified_job_info("hk2", OTHER)
+    assert (after["uuids"], after["count"]) == (second["uuids"], second["count"])
     assert await _holder(service, "gpu-005") == f"hk:{EXECUTOR}"
     assert await _holder(service, "gpu-009") == f"hk2:{OTHER}"
 
@@ -531,6 +533,87 @@ async def test_another_index_write_between_watch_and_exec_aborts_and_the_retry_k
     assert (await service.get_verified_job_info("hk", EXECUTOR))["uuids"] == "gpu-001"
     assert await _holder(service, "gpu-005") == f"hk2:{OTHER}"
     assert await _holder(service, "gpu-001") == f"hk:{EXECUTOR}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("between", ["second_holder_passes", "first_holder_moves_off", "first_holder_mark_expires"])
+async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_and_the_retry_decides_the_whole_set(
+    between,
+):
+    from unittest.mock import patch
+
+    from redis.asyncio.client import Pipeline as AioPipeline
+
+    server = FakeServer()
+    service = _redis_service()
+    service.redis = FakeRedis(server=server)
+    other = FakeRedis(server=server)
+    h1, h2 = "hk-1:e1", "hk-2:e2"
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, h1, json.dumps({"uuids": "gpu-a"}))
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, h2, json.dumps({"uuids": "gpu-b"}))
+    await service.redis.set("gpu_anchor:holder:gpu-a", h1)
+    await service.redis.set("gpu_anchor:holder:gpu-b", h2)
+    if between == "first_holder_mark_expires":
+        await service.redis.set(f"gpu_identity:pass:{h1}", str(time.time()))
+    await service.set_verified_job_info("hk-3", "e3", uuids="gpu-c", holders_seen={"gpu-c": None})
+    record = await service.get_verified_job_info("hk-3", "e3")
+    original = AioPipeline.mget
+    pass_reads = []
+
+    async def interleaving_mget(self, keys, *args):
+        result = await original(self, keys, *args)
+        if keys[0].startswith("gpu_identity:pass:"):
+            pass_reads.append(list(keys))
+            if len(pass_reads) == 1:  # another client commits between this transaction's pass read and its EXEC
+                if between == "second_holder_passes":
+                    await other.set(f"gpu_identity:pass:{h2}", str(time.time()))
+                elif between == "first_holder_moves_off":
+                    await other.hset(VERIFIED_JOB_COUNT_KEY, h1, json.dumps({"uuids": "gpu-z"}))
+                else:
+                    await other.delete(f"gpu_identity:pass:{h1}")
+        return result
+
+    with patch.object(AioPipeline, "mget", interleaving_mget):
+        lost = await service.set_verified_job_info(
+            "hk-3", "e3", prev_info={**record, "uuids": ""}, uuids="gpu-a,gpu-b",
+            holders_seen={"gpu-a": h1, "gpu-b": h2},
+        )
+    assert len(pass_reads) == 2  # EXEC aborted once, the retry read again
+    after = await service.get_verified_job_info("hk-3", "e3")
+    if between == "second_holder_passes":  # one card still held: none of the set moves
+        assert lost is True and after["uuids"] == "gpu-c"
+        assert [await _holder(service, u) for u in ("gpu-a", "gpu-b", "gpu-c")] == [h1, h2, "hk-3:e3"]
+    else:  # both released by the retry's read: the whole set moves
+        assert lost is False and set(after["uuids"].split(",")) == {"gpu-a", "gpu-b"}
+        assert [await _holder(service, u) for u in ("gpu-a", "gpu-b", "gpu-c")] == ["hk-3:e3", "hk-3:e3", None]
+
+
+# --- a card the index build gave to a record nobody runs goes back to the node that still anchors and passes on it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["owner_passes", "build_holder_passed_since", "card_not_in_the_old_anchor"])
+async def test_a_card_the_index_build_gave_to_a_record_nobody_runs_is_taken_back_only_by_its_passing_owner(case):
+    service = _redis_service()
+    dead = f"hk:{OTHER}"  # the node's record under an executor id it no longer runs, verified longer
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, dead, json.dumps({"count": 50, "uuids": "gpu-001"}))
+    owned = "gpu-009" if case == "card_not_in_the_old_anchor" else "gpu-001"
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 2, "uuids": owned}))
+    await service.backfill_gpu_anchor_holders()
+    assert await _holder(service, "gpu-001") == dead
+    if case == "build_holder_passed_since":
+        await service.redis.set(f"gpu_identity:pass:{dead}", str(time.time()))
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    prev = {**record, "uuids": ""} if case == "card_not_in_the_old_anchor" else record
+    await service.set_verified_job_info("hk", EXECUTOR, prev_info=prev, uuids="gpu-001", holders_seen={"gpu-001": dead})
+    assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if case == "owner_passes" else dead)
+    if case == "owner_passes":
+        # the build's mark on the record nobody runs expires; the owner keeps passing, and a claim on the card loses
+        await service.redis.delete(f"gpu_identity:pass:{dead}")
+        await service.redis.set(f"gpu_identity:pass:hk:{EXECUTOR}", str(time.time()))
+        third = "33333333-3333-3333-3333-333333333333"
+        assert await service.set_verified_job_info("hk3", third, uuids="gpu-001", holders_seen={"gpu-001": None})
+        assert await _holder(service, "gpu-001") == f"hk:{EXECUTOR}"
 
 
 # --- an index entry written from a snapshot older than its record's move holds nothing
