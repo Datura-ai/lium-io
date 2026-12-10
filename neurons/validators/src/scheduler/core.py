@@ -73,14 +73,11 @@ class Scheduler:
         # the telemetry of every free node first, then each of them gets its own task;
         # a node whose previous task still runs waits for the next pass
         pass_started_at = time.time()
-        nodes = await self.node_source.get_nodes()
         # taken before the rows are read: a task that ends while they load has saved rows this pass does not see
         busy_executor_ids = set(self.task_by_executor_id)
+        nodes, rows = await asyncio.gather(self.node_source.get_nodes(), self.check_table.load_rows())
         free_nodes = [node for node in nodes if node.executor_id not in busy_executor_ids]
-        rows, telemetry_of_each_node = await asyncio.gather(
-            self.check_table.load_rows(),
-            asyncio.gather(*[self.read_telemetry(node) for node in free_nodes]),
-        )
+        telemetry_of_each_node = await asyncio.gather(*[self.read_telemetry(node) for node in free_nodes])
         for node, telemetry in zip(free_nodes, telemetry_of_each_node):
             task = asyncio.create_task(self.process_node(node, telemetry, rows, pass_started_at))
             self.task_by_executor_id[node.executor_id] = task

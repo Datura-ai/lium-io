@@ -38,8 +38,9 @@ class MinerNodeSource:
 
     async def get_nodes(self) -> list[Node]:
         # the miners' node list as last read, each node merged with the current rental state
-        backend_data = await self.backend_data_source.get_backend_data()
-        node_location_by_listed_executor_id = await self.get_node_location_by_listed_executor_id()
+        backend_data, node_location_by_listed_executor_id = await asyncio.gather(
+            self.backend_data_source.get_backend_data(), self.get_node_location_by_listed_executor_id()
+        )
         # ids stay as the miner sent them, the key the wave and the express lane hold the node by in
         # `MinerService.in_flight`; the backend's ids are matched case-insensitively, as the wave does
         rented_executor_by_lowercase_id = {
