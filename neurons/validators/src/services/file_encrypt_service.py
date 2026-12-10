@@ -134,6 +134,8 @@ ORIGINAL_KEYS = {
     'hard_disk_engy_cache_used_gb': "engy_cache_used_gb",
     # the part of that cache counted as free disk (a non-filler container's mount stays used)
     'hard_disk_engy_cache_released_gb': "engy_cache_released_gb",
+    # the part of the dphn_cache_* volumes counted as free disk, in GB
+    'hard_disk_dphn_cache_released_gb': "dphn_cache_released_gb",
     # data-root's own used kB: the docker breakdown is measured there, whatever disk the reading above folds in
     'hard_disk_data_root_used': "data_root_used",
     # the part of the docker breakdown on data-root's filesystem: all of it, or volumes only when the store is apart
@@ -384,6 +386,7 @@ class FileEncryptService:
             'hard_disk_disk_type': "",
             'hard_disk_engy_cache_used_gb': "",
             'hard_disk_engy_cache_released_gb': "",
+            'hard_disk_dphn_cache_released_gb': "",
             'hard_disk_data_root_used': "",
             'hard_disk_data_root_docker_used': "",
             'hard_disk_data_root_free': "",

@@ -112,7 +112,7 @@ from services.const import (
     FILLER_CACHE_MAX_FREE_DISK_SHARE,
     FILLER_RUN_VOLUME_GB_BESIDE_ENGY_CACHE,
     ENGY_CACHE_COMPLETE_SHARE,
-    ENGY_CACHE_MIN_FREE_BESIDE_GB,
+    FILLER_CACHE_MIN_FREE_BESIDE_GB,
     CACHE_SWEEP_CONTAINER_NAME,
     DPHN_CACHE_VOLUME_PREFIX,
     FILLER_CONTAINER_PREFIX,
@@ -7845,16 +7845,10 @@ class DockerService:
         free_after_gb: float = free_gb - download_gb - (
             _filler_run_volume_gb(payload.volume_limit_gb, payload.cache_volumes) or 0
         )
-        # A download the run's own volume could hold is not refused for its share: refused, it lands in that
-        # volume anyway and is fetched again on every launch (prod 26 Oct: kimi-k3 on an 8xB300).
-        # Granted for that reason only while the node still fits the model beside it (ENGY_CACHE_MIN_FREE_BESIDE_GB).
-        # No volume limit (no --storage-opt): the run writes the weights to the same disk anyway.
-        # Only the Engy checkpoint gets that exception (DAH-6406): any other cache keeps the free-disk share.
-        is_engy: bool = any(volume.name.startswith(ENGY_CACHE_VOLUME_PREFIX) for volume in payload.cache_volumes)
-        over_share: bool = download_gb > free_gb * FILLER_CACHE_MAX_FREE_DISK_SHARE and (
-            not is_engy
-            or (payload.volume_limit_gb is not None and download_gb > payload.volume_limit_gb)
-            or free_gb - download_gb < ENGY_CACHE_MIN_FREE_BESIDE_GB
+        # One rule for every cache family (CACHE_RULES.md): at most the share of free disk, or the room beside it.
+        over_share: bool = (
+            download_gb > free_gb * FILLER_CACHE_MAX_FREE_DISK_SHARE
+            and free_gb - download_gb < FILLER_CACHE_MIN_FREE_BESIDE_GB
         )
         if over_share or free_after_gb <= floor_gb:
             logger.info(

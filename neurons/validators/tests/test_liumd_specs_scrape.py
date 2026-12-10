@@ -452,6 +452,15 @@ def test_normalization_maps_the_liumd_contract_without_mutating_the_snapshot():
     assert raw == snapshot
 
 
+def test_normalization_keeps_the_cache_bytes_liumd_counted_as_free():
+    # the backend takes them back off a fit check; a key that is not mapped never reaches it
+    raw = {"data_hard_disk": {"hard_disk_engy_cache_released_gb": 1561, "hard_disk_dphn_cache_released_gb": 590}}
+
+    normalized = normalize_liumd_specs(raw)
+
+    assert normalized["hard_disk"] == {"engy_cache_released_gb": 1561, "dphn_cache_released_gb": 590}
+
+
 def _with_identity(mutation=None):
     specs = copy.deepcopy(LIUMD_SPECS)
     if mutation is not None:
