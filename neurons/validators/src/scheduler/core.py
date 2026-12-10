@@ -99,10 +99,23 @@ class Scheduler:
 
         verdict_by_check_name: dict[str, str] = {}
         for due_check in startable_checks:
-            decision = await self.decide_and_save(
-                due_check, readings_by_command, backend_data, pass_started_at, finished_at
-            )
-            verdict_by_check_name[due_check.check.name] = "none" if decision is None else decision.verdict
+            try:
+                # 1. the rule decides
+                decision = get_decision(due_check, readings_by_command, backend_data, finished_at)
+                # 2. news goes to the backend
+                if decision is not None and should_publish_decision(due_check, decision):
+                    is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)
+                    if not is_recorded:
+                        # saved as no decision: the row keeps the previous verdict, the next run publishes again
+                        decision = None
+                # 3. the row is saved with the next due time, counted from the pass, not from the end of the
+                # task: the check keeps its place in the passes
+                next_due_at = pass_started_at + self.get_seconds_until_next_run(due_check, decision)
+                await self.check_table.save_finished(due_check, decision, next_due_at)
+                verdict_by_check_name[due_check.check.name] = "none" if decision is None else decision.verdict
+            except Exception:
+                # one failed check must not leave the node's other checks unsaved
+                logger.exception("save failed: node=%s check=%s", node.executor_id, due_check.check.name)
         logger.info(
             "node done: node=%s seconds=%.1f verdicts=%s",
             node.executor_id,
@@ -149,31 +162,6 @@ class Scheduler:
         except Exception:
             logger.exception("commands failed: node=%s", node.executor_id)
             return {}
-
-    async def decide_and_save(
-        self,
-        due_check: DueCheck,
-        readings_by_command: dict[Command, Any],
-        backend_data: Any,
-        pass_started_at: float,
-        finished_at: float,
-    ) -> Decision | None:
-        # None when the rule decided nothing, the backend did not record the decision, or the save failed
-        try:
-            decision = get_decision(due_check, readings_by_command, backend_data, finished_at)
-            if decision is not None and should_publish_decision(due_check, decision):
-                is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)
-                if not is_recorded:
-                    # saved as no decision: the row keeps the previous verdict, the next run publishes again
-                    decision = None
-            # counted from the pass, not from the end of the task: the check keeps its place in the passes
-            next_due_at = pass_started_at + self.get_seconds_until_next_run(due_check, decision)
-            await self.check_table.save_finished(due_check, decision, next_due_at)
-            return decision
-        except Exception:
-            # one failed save must not leave the node's other checks unsaved
-            logger.exception("save failed: node=%s check=%s", due_check.target.target_id, due_check.check.name)
-            return None
 
     def get_seconds_until_next_run(self, due_check: DueCheck, decision: Decision | None) -> float:
         # a decision may ask to come back sooner than the period; no decision comes back soon by itself
