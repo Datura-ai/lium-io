@@ -1,14 +1,25 @@
-"""A card is held against a node under another hotkey only when the holder's own identity check proved it by
-attestation. A UUID the host reports without that proof is no ownership across hotkeys: two hotkeys can list it, as
-before the anchor index. Same-hotkey rules are unchanged."""
+"""A card is held against a node under another hotkey only by a holder with the proof: its own anchor write recorded it
+for a card whose index entry it held and that its passing cycle attested with no finding. The attestation binds a card,
+not the UUID string the host pairs it with, so the proof only defends an entry: a claim under another hotkey never
+takes the entry of a live holder, attested or not, and coexists with it as before the anchor index. Same-hotkey rules
+are unchanged."""
 from __future__ import annotations
+
+import json
+import time
 
 import pytest
 
+from services.redis_service import VERIFIED_JOB_COUNT_KEY
+
 from tests.helpers import make_context
-from tests.test_gpu_attestation_identity_check import NEW, FakeCa, _ctx, _hw, _refused, _row, _run
+from tests.test_gpu_attestation_identity_check import NEW, OLD, FakeCa, _ctx, _hw, _refused, _row, _run
 from tests.test_gpu_anchor_take_back_same_hotkey_only import _holder
 from tests.test_verified_job_anchor_record import _redis_service
+
+DAY = 24 * 3600
+VARIANT = NEW.lower()  # the same card key (gpu_uuid_key) in another spelling
+RTX = [{"uuid": NEW, "name": "NVIDIA GeForce RTX 4090", "capacity": 24564}]
 
 
 @pytest.fixture
@@ -19,8 +30,47 @@ def context_factory():
     return _factory
 
 
+async def _get(service, key):
+    raw = await service.redis.get(key)
+    return raw.decode() if isinstance(raw, bytes) else raw
+
+
+async def _proof(service, gpu_uuid):
+    return await _get(service, f"gpu_anchor:attested:{gpu_uuid.lower()}")
+
+
+async def _backdate(service, field, seconds):
+    record = json.loads(await service.redis.hget(VERIFIED_JOB_COUNT_KEY, field))
+    record["anchored_at"] = int(time.time()) - seconds
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(record))
+
+
+async def _cycle(context_factory, ca, service, hotkey, executor, rows_for, gpus, *, enforce=True, details=None,
+                 write=True, verified=None, reanchor=False):
+    """One cycle as the pipeline runs it: the record read (listed owner = this hotkey), the identity check, and on a
+    pass the record write with the holders read and the cards attested (a re-anchor clears the old anchor first)."""
+    record = await service.get_verified_job_info(hotkey, executor, hotkey) if verified is None else verified
+    ctx = _ctx(context_factory, ca, rows_for, gpus=tuple(gpus), redis=service, details=details)
+    ctx = ctx.model_copy(
+        update={
+            "executor": ctx.executor.model_copy(update={"uuid": executor, "address": f"{executor}.test"}),
+            "miner_hotkey": hotkey,
+            "verified": record or {},
+            "gpu_reanchor": reanchor,
+        }
+    )
+    result = await _run(ctx, ca, enforce)
+    if result.passed and write:
+        await service.set_verified_job_info(
+            hotkey, executor, prev_info={**record, "uuids": ""} if reanchor else record, uuids=",".join(gpus),
+            holders_seen=result.updates.get("gpu_anchor_holders_seen"),
+            attested=result.updates.get("gpu_attested_cards"),
+        )
+    return result
+
+
 class _Fleet:
-    """One validator's Redis and one card per UUID; `attest` says which nodes' hosts can attest the card."""
+    """One validator's Redis and one card per UUID; `attest` says whether the node's host attests its cards."""
 
     def __init__(self):
         self.ca = FakeCa()
@@ -36,36 +86,24 @@ class _Fleet:
 
         return rows_for
 
-    async def cycle(self, context_factory, hotkey, executor, *, attest, gpus=(NEW,), enforce=True, write=True):
-        """One cycle as the pipeline runs it: the record read, the check, the record write on a pass (`write`)."""
-        record = await self.service.get_verified_job_info(hotkey, executor, hotkey)
-        ctx = _ctx(context_factory, self.ca, self.rows(gpus, attest), gpus=tuple(gpus), redis=self.service)
-        ctx = ctx.model_copy(
-            update={
-                "executor": ctx.executor.model_copy(update={"uuid": executor, "address": f"{executor}.test"}),
-                "miner_hotkey": hotkey,
-                "verified": record or {},
-            }
-        )
-        result = await _run(ctx, self.ca, enforce)
-        if result.passed and write:
-            await self.service.set_verified_job_info(
-                hotkey, executor, prev_info=record, uuids=",".join(gpus),
-                holders_seen=result.updates.get("gpu_anchor_holders_seen"),
-            )
-        return result
+    async def cycle(self, context_factory, hotkey, executor, *, attest, gpus=(NEW,), enforce=True, write=True,
+                    reanchor=False):
+        return await _cycle(context_factory, self.ca, self.service, hotkey, executor, self.rows(gpus, attest), gpus,
+                            enforce=enforce, write=write, reanchor=reanchor)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("genuine_attests", [True, False])
-async def test_an_unattested_first_anchor_never_refuses_the_node_under_another_hotkey(context_factory, genuine_attests):
+@pytest.mark.parametrize("claimant_attests", [True, False])
+async def test_an_unattested_first_anchor_never_refuses_the_node_under_another_hotkey(context_factory, claimant_attests):
     fleet = _Fleet()
     assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=False)).passed
     assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
 
-    result = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=genuine_attests)
+    result = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=claimant_attests)
     assert result.passed and not _refused(result)
-    assert await _holder(fleet.service, NEW) == "hk-b:exec-b"
+    # the two coexist: the live holder keeps its entry, and the claimant gets no proof for an entry it does not hold
+    assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
+    assert await _proof(fleet.service, NEW) is None
 
 
 @pytest.mark.asyncio
@@ -99,13 +137,15 @@ async def test_attestation_that_starts_later_holds_across_hotkeys_from_the_first
 
     assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=True)).passed
     assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
+    assert await _proof(fleet.service, NEW) == "hk-a:exec-a"
     assert _refused(await fleet.cycle(context_factory, "hk-b", "exec-b", attest=False))
 
 
 @pytest.mark.asyncio
 async def test_attestation_that_goes_dark_keeps_the_proof_until_it_runs_out_and_is_never_renewed(context_factory):
     """Attested to unavailable between cycles: the dark cycle is the identity_changed finding and renews no proof, so
-    the card stays held across hotkeys only until the last proof runs out (as long as a pass mark), then is released."""
+    the card stays held across hotkeys only until the last proof runs out (as long as a pass mark); then the claim
+    coexists with the still-passing holder."""
     fleet = _Fleet()
     assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=True)).passed
     key = f"gpu_anchor:attested:{NEW.lower()}"
@@ -121,4 +161,115 @@ async def test_attestation_that_goes_dark_keeps_the_proof_until_it_runs_out_and_
     # shadow: the card's own UUID pin still reports the missing attestation, which is a finding, not ownership
     result = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=False, enforce=False)
     assert result.passed and not _refused(result)
-    assert await _holder(fleet.service, NEW) == "hk-b:exec-b"
+    assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
+
+
+# --- the proof defends an entry its record holds; it never takes one
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", [False, True], ids=["shadow", "enforced"])
+async def test_an_attesting_claim_under_a_live_unattested_holders_uuid_coexists_and_never_evicts_it(
+    context_factory, enforce
+):
+    fleet = _Fleet()
+    # the holder, bare metal (no attestation), anchors NEW a day earlier
+    assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=False, enforce=enforce)).passed
+    await _backdate(fleet.service, "hk-a:exec-a", DAY)
+    claim = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True, enforce=enforce)
+    assert claim.passed and not _refused(claim)
+    assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
+    assert await _proof(fleet.service, NEW) is None
+    # the holder's next cycle on its unchanged anchor passes
+    back = await fleet.cycle(context_factory, "hk-a", "exec-a", attest=False, enforce=enforce)
+    assert back.passed and not _refused(back)
+    assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listed", "details"),
+    [(VARIANT, None), (NEW, RTX), (NEW, None)],
+    ids=["variant_spelling", "same_spelling_copied_model", "same_spelling_own_model"],
+)
+async def test_an_attesting_claim_on_a_live_unattested_holders_uuid_never_becomes_its_proof_or_holder(
+    context_factory, listed, details
+):
+    ca = FakeCa()
+    service = _redis_service()
+    # the holder: a node that cannot attest, anchored on NEW and passing, enforcement on
+    for _ in range(2):
+        assert (await _cycle(context_factory, ca, service, "hk-v", "exec-v", lambda n: [_hw(NEW, serial=None)],
+                             (NEW,), details=RTX)).passed
+    await _backdate(service, "hk-v:exec-v", 600)
+    fresh = ca.card()
+    await _cycle(context_factory, ca, service, "hk-a", "exec-a", lambda n: [_row(listed, fresh, n)], (listed,),
+                 details=[{**d, "uuid": listed} for d in details] if details else None)
+    assert await _proof(service, NEW) is None
+    assert await _get(service, f"gpu_anchor:holder:{NEW.lower()}") == "hk-v:exec-v"
+    victim = await _cycle(context_factory, ca, service, "hk-v", "exec-v", lambda n: [_hw(NEW, serial=None)], (NEW,),
+                          details=RTX, write=False)
+    assert victim.passed is True and not _refused(victim)
+
+
+@pytest.mark.asyncio
+async def test_a_cycle_that_claims_nothing_never_overwrites_an_attested_holders_proof(context_factory):
+    ca = FakeCa()
+    service = _redis_service()
+    real, own, fresh = ca.card(), ca.card(), ca.card()
+    assert (await _cycle(context_factory, ca, service, "hk-h", "exec-h", lambda n: [_row(NEW, real, n)], (NEW,))).passed
+    assert await _proof(service, NEW) == "hk-h:exec-h"
+    await _backdate(service, "hk-h:exec-h", 600)
+    assert (await _cycle(context_factory, ca, service, "hk-a", "exec-a", lambda n: [_row(OLD, own, n)], (OLD,))).passed
+    record = json.loads(await service.redis.hget(VERIFIED_JOB_COUNT_KEY, "hk-a:exec-a"))
+    # a cycle of that node listing one more card (not a re-anchor): the held card in another spelling, other evidence
+    await _cycle(context_factory, ca, service, "hk-a", "exec-a", lambda n: [_row(OLD, own, n), _row(VARIANT, fresh, n)],
+                 (OLD, VARIANT), write=False, verified=record)
+    assert await _proof(service, NEW) == "hk-h:exec-h"
+    # a second node of that hotkey claiming the card is refused, and the holder keeps passing
+    claim = await _cycle(context_factory, ca, service, "hk-a", "exec-b", lambda n: [_row(VARIANT, fresh, n)], (VARIANT,))
+    assert _refused(claim) and await _get(service, f"gpu_anchor:holder:{NEW.lower()}") == "hk-h:exec-h"
+    back = await _cycle(context_factory, ca, service, "hk-h", "exec-h", lambda n: [_row(NEW, real, n)], (NEW,),
+                        write=False)
+    assert back.passed is True and not _refused(back)
+
+
+@pytest.mark.asyncio
+async def test_a_record_moving_its_anchor_off_a_card_drops_the_proof_that_names_it(context_factory):
+    fleet = _Fleet()
+    assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=True)).passed
+    assert await _proof(fleet.service, NEW) == "hk-a:exec-a"
+    moved = await fleet.cycle(context_factory, "hk-a", "exec-a", attest=False, gpus=(OLD,), enforce=False, reanchor=True)
+    assert moved.passed
+    assert await _holder(fleet.service, NEW) is None
+    assert await _proof(fleet.service, NEW) is None
+
+
+# --- identity pins are read in the card key's spelling
+
+
+@pytest.mark.asyncio
+async def test_a_pin_written_under_one_spelling_is_read_under_another(context_factory):
+    ca = FakeCa()
+    service = _redis_service()
+    hw = _hw(NEW, serial=None)
+    assert (await _cycle(context_factory, ca, service, "hk-v", "exec-v", lambda n: [hw], (NEW,), details=RTX)).passed
+    assert await _get(service, f"gpu_identity:hw:{NEW.lower()}") is not None
+    other = await _cycle(context_factory, ca, service, "hk-a", "exec-a", lambda n: [{**hw, "uuid": VARIANT}],
+                         (VARIANT,), enforce=False, write=False)
+    assert "hardware_changed_under_uuid" in other.event.what_we_saw["findings"]
+
+
+@pytest.mark.asyncio
+async def test_a_pin_left_under_the_listed_spelling_from_before_is_still_read(context_factory):
+    ca = FakeCa()
+    service = _redis_service()
+    card, other = ca.card(), ca.card()
+    assert (await _cycle(context_factory, ca, service, "hk-v", "exec-v", lambda n: [_row(NEW, card, n)], (NEW,))).passed
+    # as a pin written before the card key: under the listed spelling only
+    identity = await _get(service, f"gpu_identity:uuid:{NEW.lower()}")
+    await service.redis.delete(f"gpu_identity:uuid:{NEW.lower()}")
+    await service.redis.set(f"gpu_identity:uuid:{NEW}", identity)
+    result = await _cycle(context_factory, ca, service, "hk-v", "exec-v", lambda n: [_row(NEW, other, n)], (NEW,),
+                          enforce=False, write=False)
+    assert "identity_changed" in result.event.what_we_saw["findings"]

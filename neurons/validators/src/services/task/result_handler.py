@@ -454,6 +454,7 @@ class ResultHandler:
                     spec=gpu_model_count,
                     uuids=gpu_uuids,
                     holders_seen=holders_seen,
+                    attested=context.gpu_attested_cards,
                 )
         else:
             # On failure, either clear or mark as failed

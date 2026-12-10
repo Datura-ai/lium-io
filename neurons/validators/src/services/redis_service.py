@@ -170,8 +170,9 @@ GPU_ANCHOR_HOLDERS_BUILT_KEY = "gpu_anchor:holders_built"  # the anchors recorde
 GPU_ANCHOR_HOLDERS_BUILT = "1"  # the marker's value once the build is complete ("building" while it runs)
 # "hotkey:executor" -> when its GPU identity check last passed; a holder with none for this long is released
 GPU_IDENTITY_PASS_PREFIX = "gpu_identity:pass"
-# GPU UUID -> the verified record whose own identity check last proved the card by attestation (a passing cycle with no
-# finding); only such a holder holds the card against a node under another hotkey. Kept as long as a pass mark.
+# GPU UUID -> the record that held the card's index entry when its own passing cycle, with no finding, attested the card
+# listed under that UUID (written by the anchor write, never for a card the record does not hold). The attestation binds
+# a card, not the UUID string, so the proof only defends a held entry: it never takes one. Kept as long as a pass mark.
 GPU_ATTESTED_PREFIX = "gpu_anchor:attested"
 GPU_HOLDER_RELEASE_SECONDS = 14 * 24 * 3600
 # the holder's own hotkey may move its cards to another of its nodes once the holder has not passed for this long
@@ -469,9 +470,9 @@ def holder_still_held(
     """Whether another record's anchor still holds a card against a claimant under `claimant_hotkey`: released once
     the holder has not passed its identity check for GPU_HOLDER_RELEASE_SECONDS (its pass mark expired), or for
     GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS when the claimant is under the holder's own hotkey. The holder is compared
-    as the whole record field. Against another hotkey the card is held only when the holder's own identity check
-    proved it by attestation (`attested_by`, gpu_attested_key): a UUID the host reports without that proof is no
-    ownership across hotkeys. A bare executor id (a record from before the per-hotkey key) is no hotkey's and never
+    as the whole record field. Against another hotkey the card is held only when the holder has the proof
+    (`attested_by`, gpu_attested_key): a UUID the host reports without it is no ownership across hotkeys. A bare
+    executor id (a record from before the per-hotkey key) is no hotkey's and never
     proved a card this way, so it holds none against any claimant; get_verified_job_info moves it to its listed owner."""
     if last_pass is None:
         return False
@@ -1709,6 +1710,7 @@ class RedisService:
         spec: str = '',
         uuids: str = '',
         holders_seen: dict | None = None,
+        attested: list[str] | None = None,
     ):
         count = prev_info.get('count', 0)
         failed = prev_info.get('failed', 0)
@@ -1740,11 +1742,20 @@ class RedisService:
         # applied to the record as it is now, so a reset committed after `prev_info` was read is kept
         # True when the anchor stayed put because another record holds a card it claimed (the claim was lost)
         return await self._write_record(
-            field, lambda current: _after_pass(data, prev_info, current), holders_seen, passed=success
+            field,
+            lambda current: _after_pass(data, prev_info, current),
+            holders_seen,
+            passed=success,
+            attested=attested if success else None,
         )
 
     async def _write_record(
-        self, field: str, after: Callable[[dict], dict], holders_seen: dict | None, passed: bool = False
+        self,
+        field: str,
+        after: Callable[[dict], dict],
+        holders_seen: dict | None,
+        passed: bool = False,
+        attested: list[str] | None = None,
     ) -> bool:
         """Writes the verified record as `after(current)` in one watched transaction, together with the GPU anchor
         index: each card of the anchor names this record, a card the anchor leaves is released. An anchor moving onto
@@ -1755,7 +1766,11 @@ class RedisService:
         sees the renewal. A pass (`passed`) that is not lost, for cards the identity check read this cycle, takes back
         the entry of a card the anchor already had from the node's own other record (same hotkey) whose identity check
         has not passed since the index build. A bare record's cards reach its owner only through the move in
-        get_verified_job_info on a cycle the backend lists that hotkey. A set
+        get_verified_job_info on a cycle the backend lists that hotkey. A claim under another hotkey that is not lost
+        never takes the entry of a holder whose pass mark is still there and whose record still anchors the card: the
+        two coexist, and the claim fills the entry only once it is free. The cards this pass attested (`attested`) get
+        the proof (gpu_attested_key) only where the entry names this record after the write, and a card the anchor
+        leaves loses the proof that names this record. A set
         anchor carries `anchored_at`, the time it was set, kept until the anchor moves again."""
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
@@ -1779,7 +1794,7 @@ class RedisService:
                     others = sorted({holders[u] for u in taken + kept if holders[u] and holders[u] != field})
                     passes: dict[str, str | None] = {}
                     records: dict[str, list[str]] = {}
-                    attested: dict[str, str | None] = {}
+                    proofs: dict[str, str | None] = {}
                     if others:
                         pass_keys = [gpu_identity_pass_key(h) for h in others]
                         claimed = [u for u in taken if holders[u] and holders[u] != field]
@@ -1787,7 +1802,7 @@ class RedisService:
                         await pipe.watch(*pass_keys, *attested_keys)
                         passes = dict(zip(others, (_decoded(v) for v in await pipe.mget(pass_keys))))
                         if claimed:
-                            attested = dict(zip(claimed, (_decoded(v) for v in await pipe.mget(attested_keys))))
+                            proofs = dict(zip(claimed, (_decoded(v) for v in await pipe.mget(attested_keys))))
                         raw_records = await pipe.hmget(VERIFIED_JOB_COUNT_KEY, others)
                         records = {h: anchor_uuids(json.loads(r) if r else {}) for h, r in zip(others, raw_records)}
                     now = time.time()
@@ -1799,7 +1814,7 @@ class RedisService:
                             or (
                                 u in records[holders[u]]
                                 and holder_still_held(
-                                    holders[u], passes[holders[u]], holder_hotkey(field), now, attested.get(u)
+                                    holders[u], passes[holders[u]], holder_hotkey(field), now, proofs.get(u)
                                 )
                             )
                         )
@@ -1826,18 +1841,45 @@ class RedisService:
                         and holder_hotkey(h) == holder_hotkey(field)
                         and holds_only_the_build_mark(passes[h])
                     }
+                    # a live holder under another hotkey keeps its entry, proved or not: the claim only coexists
+                    coexist = {
+                        u
+                        for u in taken
+                        if (h := holders[u]) not in (None, field)
+                        and holder_hotkey(h) != holder_hotkey(field)
+                        and u in records[h]
+                        and passes[h] is not None
+                    }
+                    proven = {gpu_uuid_key(u) for u in attested or ()}
+                    ours = [
+                        u
+                        for u in new
+                        if holders[u] in (None, field) or (u in taken and u not in coexist) or u in taken_back
+                    ]
+                    left = sorted(set(old) - set(new))
+                    stale: list[str] = []
+                    if left:
+                        left_keys = [gpu_attested_key(u) for u in left]
+                        await pipe.watch(*left_keys)
+                        stale = [u for u, v in zip(left, await pipe.mget(left_keys)) if _decoded(v) == field]
                     anchored_at = int(time.time()) if moved and new else current.get("anchored_at") if new else None
                     data = {k: v for k, v in data.items() if k != "anchored_at"}
                     if anchored_at:
                         data["anchored_at"] = anchored_at
                     pipe.multi()
                     pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
-                    for u in set(old) - set(new):
+                    for u in left:
                         if holders[u] == field:
                             pipe.delete(gpu_anchor_holder_key(u))
+                    for u in stale:
+                        pipe.delete(gpu_attested_key(u))
                     for u in new:
                         # a card new to the anchor takes its entry, as does one taken back; any other only fills a gap
-                        pipe.set(gpu_anchor_holder_key(u), field, nx=u not in taken and u not in taken_back)
+                        take = (u in taken and u not in coexist) or u in taken_back
+                        pipe.set(gpu_anchor_holder_key(u), field, nx=not take)
+                    for u in ours:
+                        if u in proven:
+                            pipe.set(gpu_attested_key(u), field, ex=GPU_HOLDER_RELEASE_SECONDS)
                     await pipe.execute()
                     return lost
                 except redis.exceptions.WatchError:
