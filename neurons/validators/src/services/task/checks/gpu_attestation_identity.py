@@ -340,8 +340,11 @@ async def new_cards_withheld(ctx: Context) -> str | None:
 
 
 def _pin_keys(prefix: str, gpu_uuid: str) -> list[str]:
-    """A per-UUID pin's key (gpu_uuid_key), and the listed spelling a pin written before that is under."""
-    return list(dict.fromkeys([f"{prefix}:{gpu_uuid_key(gpu_uuid)}", f"{prefix}:{gpu_uuid}"]))
+    """A per-UUID pin's key (gpu_uuid_key), and the spellings a pin written before that may be under: the listed one
+    and NVML's own (`GPU-` and lower-case hex), whatever spelling this node lists."""
+    key = gpu_uuid_key(gpu_uuid)
+    nvml = f"GPU-{key[4:]}" if key.startswith("gpu-") else key
+    return list(dict.fromkeys([f"{prefix}:{key}", f"{prefix}:{gpu_uuid}", f"{prefix}:{nvml}"]))
 
 
 def _pin(stored: dict, prefix: str, gpu_uuid: str) -> str | None:
@@ -583,7 +586,9 @@ class GpuAttestationIdentityCheck:
                 writes.set(gpu_identity_pass_key(own), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS)
             if not findings:  # a node under a finding cannot rewrite its per-card pins
                 # a card whose index entry another record holds is not this node's to pin: the pins bind a UUID to a
-                # card for every node, and the host chooses which UUID it pairs with a card
+                # card for every node, and the host chooses which UUID it pairs with a card. So a coexisting node's
+                # attested card gets no identity pin either: "an identity may not change UUID" holds for pinned
+                # cards only
                 for gpu_uuid, v in verified.items():
                     if gpu_uuid in foreign:
                         continue

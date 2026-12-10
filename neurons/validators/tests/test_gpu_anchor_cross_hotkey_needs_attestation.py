@@ -273,3 +273,90 @@ async def test_a_pin_left_under_the_listed_spelling_from_before_is_still_read(co
     result = await _cycle(context_factory, ca, service, "hk-v", "exec-v", lambda n: [_row(NEW, other, n)], (NEW,),
                           enforce=False, write=False)
     assert "identity_changed" in result.event.what_we_saw["findings"]
+
+
+@pytest.mark.asyncio
+async def test_a_live_node_coexisting_over_a_lapsed_holder_takes_the_entry_and_a_later_claim_only_coexists(
+    context_factory,
+):
+    ca = FakeCa()
+    service = _redis_service()
+    fresh = ca.card()
+    # the entry's holder: an older record of the card (anchored first), later gone
+    assert (await _cycle(context_factory, ca, service, "hk-o", "exec-o", lambda n: [_hw(NEW, serial=None)],
+                         (NEW,))).passed
+    await _backdate(service, "hk-o:exec-o", 2 * DAY)
+    # a live node under another hotkey lists the card while the old record still passes: it coexists
+    assert (await _cycle(context_factory, ca, service, "hk-g", "exec-g", lambda n: [_hw(NEW, serial=None)],
+                         (NEW,))).passed
+    await _backdate(service, "hk-g:exec-g", DAY)
+    assert await _holder(service, NEW) == "hk-o:exec-o"
+    await service.redis.delete("gpu_identity:pass:hk-o:exec-o")  # the old record's 14 days are up
+    assert (await _cycle(context_factory, ca, service, "hk-g", "exec-g", lambda n: [_hw(NEW, serial=None)],
+                         (NEW,))).passed
+    # the live node holds its card from its first pass after the lapse
+    assert await _holder(service, NEW) == "hk-g:exec-g"
+    # a third hotkey's node with a fresh attesting card lists the UUID: it only coexists and gets no proof
+    await _cycle(context_factory, ca, service, "hk-a", "exec-a", lambda n: [_row(NEW, fresh, n)], (NEW,))
+    assert await _holder(service, NEW) == "hk-g:exec-g"
+    assert await _proof(service, NEW) is None
+    # the live node's next cycle on its unchanged anchor passes
+    back = await _cycle(context_factory, ca, service, "hk-g", "exec-g", lambda n: [_hw(NEW, serial=None)], (NEW,),
+                        write=False)
+    assert back.passed and not _refused(back)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_attests", [True, False], ids=["owner_attests", "owner_bare"])
+async def test_a_live_owner_coexisting_with_a_lapsed_holder_takes_the_entry_and_a_later_attesting_claim_never_evicts_it(
+    context_factory, owner_attests
+):
+    ca = FakeCa()
+    service = _redis_service()
+    real, fresh = ca.card(), ca.card()
+    owner_rows = (lambda n: [_row(NEW, real, n)]) if owner_attests else (lambda n: [_hw(NEW, serial=None)])
+    # the old holder (e.g. the card's previous hotkey), bare metal, anchors NEW first
+    assert (await _cycle(context_factory, ca, service, "hk-d", "exec-d", lambda n: [_hw(NEW, serial=None)],
+                         (NEW,))).passed
+    await _backdate(service, "hk-d:exec-d", 2 * DAY)
+    # the card's live owner under another hotkey coexists with it (the rule)
+    first = await _cycle(context_factory, ca, service, "hk-o", "exec-o", owner_rows, (NEW,))
+    assert first.passed and not _refused(first)
+    assert await _holder(service, NEW) == "hk-d:exec-d"
+    await _backdate(service, "hk-o:exec-o", DAY)
+    # the old holder stops passing for 14 days; the owner keeps passing every cycle
+    await service.redis.delete("gpu_identity:pass:hk-d:exec-d")
+    for _ in range(2):
+        assert (await _cycle(context_factory, ca, service, "hk-o", "exec-o", owner_rows, (NEW,))).passed
+    # the owner takes the entry on its first pass after the lapse, its pins on the next and, attested, the proof
+    assert await _holder(service, NEW) == "hk-o:exec-o"
+    owner_proof = "hk-o:exec-o" if owner_attests else None
+    assert await _proof(service, NEW) == owner_proof
+    if owner_attests:
+        assert await _get(service, f"gpu_identity:uuid:{NEW.lower()}") is not None
+    # a third hotkey's node lists NEW with a fresh attesting card: it coexists, takes nothing and gets no proof
+    await _cycle(context_factory, ca, service, "hk-c", "exec-c", lambda n: [_row(NEW, fresh, n)], (NEW,))
+    assert await _holder(service, NEW) == "hk-o:exec-o"
+    assert await _proof(service, NEW) == owner_proof
+    # the live owner's next cycle on its unchanged anchor passes
+    back = await _cycle(context_factory, ca, service, "hk-o", "exec-o", owner_rows, (NEW,), write=False)
+    assert back.passed and not _refused(back)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listed", [NEW, NEW.lower()], ids=["pin_spelling", "other_spelling"])
+async def test_an_old_pin_under_the_nvml_spelling_is_read_whatever_spelling_the_node_lists(context_factory, listed):
+    ca = FakeCa()
+    service = _redis_service()
+    old_card, other = ca.card(), ca.card()
+    assert (await _cycle(context_factory, ca, service, "hk-v", "exec-v", lambda n: [_row(NEW, old_card, n)],
+                         (NEW,))).passed
+    identity = await _get(service, f"gpu_identity:uuid:{NEW.lower()}")
+    # as before the card key: the pin under NVML's spelling only; the old node's entry since released
+    await service.redis.delete(f"gpu_identity:uuid:{NEW.lower()}", f"gpu_anchor:holder:{NEW.lower()}",
+                               f"gpu_anchor:attested:{NEW.lower()}")
+    await service.redis.set(f"gpu_identity:uuid:{NEW}", identity)
+    result = await _cycle(context_factory, ca, service, "hk-a", "exec-a", lambda n: [_row(listed, other, n)],
+                          (listed,), enforce=False)
+    assert "identity_changed" in result.event.what_we_saw["findings"]
+    assert await _proof(service, NEW) is None

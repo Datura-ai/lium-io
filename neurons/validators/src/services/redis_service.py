@@ -1768,7 +1768,9 @@ class RedisService:
         has not passed since the index build. A bare record's cards reach its owner only through the move in
         get_verified_job_info on a cycle the backend lists that hotkey. A claim under another hotkey that is not lost
         never takes the entry of a holder whose pass mark is still there and whose record still anchors the card: the
-        two coexist, and the claim fills the entry only once it is free. The cards this pass attested (`attested`) get
+        two coexist. Once that holder is no longer live (its pass mark gone, or its record off the card), a pass that
+        is not lost takes the entry of a card its anchor already had, as a claim takes a released one, so a node that
+        coexisted holds its card from its first pass after the lapse. The cards this pass attested (`attested`) get
         the proof (gpu_attested_key) only where the entry names this record after the write, and a card the anchor
         leaves loses the proof that names this record. A set
         anchor carries `anchored_at`, the time it was set, kept until the anchor moves again."""
@@ -1841,6 +1843,16 @@ class RedisService:
                         and holder_hotkey(h) == holder_hotkey(field)
                         and holds_only_the_build_mark(passes[h])
                     }
+                    # a card the anchor already had whose holder under another hotkey is no longer live (no pass mark,
+                    # or its record left the card): the live node takes the entry, as a claim of that card would
+                    reclaimed = set() if lost else {
+                        u
+                        for u in kept
+                        if (h := holders[u]) not in (None, field)
+                        and seen.get(u) == h
+                        and holder_hotkey(h) != holder_hotkey(field)
+                        and not (u in records[h] and passes[h] is not None)
+                    }
                     # a live holder under another hotkey keeps its entry, proved or not: the claim only coexists
                     coexist = {
                         u
@@ -1854,7 +1866,10 @@ class RedisService:
                     ours = [
                         u
                         for u in new
-                        if holders[u] in (None, field) or (u in taken and u not in coexist) or u in taken_back
+                        if holders[u] in (None, field)
+                        or (u in taken and u not in coexist)
+                        or u in taken_back
+                        or u in reclaimed
                     ]
                     left = sorted(set(old) - set(new))
                     stale: list[str] = []
@@ -1874,8 +1889,9 @@ class RedisService:
                     for u in stale:
                         pipe.delete(gpu_attested_key(u))
                     for u in new:
-                        # a card new to the anchor takes its entry, as does one taken back; any other only fills a gap
-                        take = (u in taken and u not in coexist) or u in taken_back
+                        # a card new to the anchor takes its entry, as does one taken back or reclaimed; any other only
+                        # fills a gap
+                        take = (u in taken and u not in coexist) or u in taken_back or u in reclaimed
                         pipe.set(gpu_anchor_holder_key(u), field, nx=not take)
                     for u in ours:
                         if u in proven:
