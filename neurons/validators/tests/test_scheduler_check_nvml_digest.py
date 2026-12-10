@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from scheduler.checks.base import CheckInput, Decision, Verdict
+from scheduler.checks.base import Decision, Verdict
 from scheduler.checks.nvml_digest import (
     MISMATCH_RECHECK_MINUTES,
     NvmlDigestCheck,
@@ -11,15 +11,12 @@ from scheduler.checks.nvml_digest import (
     NvmlDigestReason,
 )
 from scheduler.commands.machine_specs import ReadMachineSpecs
-from scheduler.targets import Node
+from scheduler_factories import CHECKED_AT, NODE, build_check_input
 from test_scheduler_machine_specs import build_machine_specs_reading, build_raw_machine_specs
 
 from daos.scheduler_check_state import SchedulerCheckStateDao, dump_to_json_value
 from models.scheduler_check_state import SchedulerCheckState
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
-CHECKED_AT = 1_765_000_000.0
-NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 DRIVER = "570.124.06"
 GOOD_DIGEST = "a" * 32 + ":" + "b" * 64
 TAMPERED_DIGEST = "c" * 32 + ":" + "d" * 64
@@ -40,15 +37,8 @@ def decide_on_digest(
     raw_document = build_raw_machine_specs()
     raw_document["data_gpu"]["gpu_driver"] = driver
     raw_document["data_md5_checksums"] = {"md5_checksums_libnvidia_ml": digest}
-    return build_check().decide_verdict(
-        CheckInput(
-            target=NODE,
-            readings={ReadMachineSpecs: build_machine_specs_reading(raw_document)},
-            backend_data=RentedExecutorsResponse(executors={}),
-            memory=memory,
-            checked_at=CHECKED_AT,
-        )
-    )
+    readings = {ReadMachineSpecs: build_machine_specs_reading(raw_document)}
+    return build_check().decide_verdict(build_check_input(readings, memory=memory))
 
 
 def test_a_digest_that_matches_its_driver_is_ok_and_clears_the_memory():

@@ -2,7 +2,7 @@ import time
 from unittest.mock import Mock
 
 import pytest
-from scheduler.checks.base import CheckInput, Decision, Family, Verdict
+from scheduler.checks.base import Decision, Family, Verdict
 from scheduler.checks.disk_pressure import (
     DiskPressureCheck,
     DiskPressureEvidence,
@@ -12,26 +12,14 @@ from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.commands.disk_pressure import DiskPressureReading, ReadDiskPressure
 from scheduler.core import CheckRow, Scheduler
-from scheduler.targets import Node
+from scheduler_factories import NODE, build_check_input
 
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.task.host_disk import DISK_PRESSURE_SYNCFS_SECONDS, SYNCFS_POLL_SECONDS
-
-CHECKED_AT = 1_765_000_000.0
-NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 
 
 def decide_disk_pressure(sync_seconds: float | None) -> Decision:
     disk_pressure = DiskPressureReading(sync_seconds=sync_seconds, dirty_kb=2048, writeback_kb=64)
-    return DiskPressureCheck().decide_verdict(
-        CheckInput(
-            target=NODE,
-            readings={ReadDiskPressure: disk_pressure},
-            backend_data=RentedExecutorsResponse(executors={}),
-            memory=None,
-            checked_at=CHECKED_AT,
-        )
-    )
+    return DiskPressureCheck().decide_verdict(build_check_input({ReadDiskPressure: disk_pressure}))
 
 
 def build_scheduler_with_checks(checks: list) -> Scheduler:

@@ -1,16 +1,14 @@
 from datetime import UTC, datetime, timedelta
 
 from pydantic import TypeAdapter
-from scheduler.checks.base import CheckInput
 from scheduler.checks.rented_pod_ssh import PodSshMemory, RentedPodSshCheck
 from scheduler.commands.ssh_banner import ReadSshBanner, SshBannerReading
 from scheduler.targets import RentedPod
+from scheduler_factories import build_check_input
 
 from core.config import settings
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from protocol.vc_protocol.validator_requests import PodSshResult
 
-CHECKED_AT = 1_765_000_000.0
 BANNER = PodSshResult.BANNER
 REFUSED = PodSshResult.REFUSED
 NO_BANNER = PodSshResult.NO_BANNER
@@ -26,15 +24,8 @@ def replay_banner_outcomes(banner_outcomes: list[PodSshResult]) -> list[str]:
     verdicts: list[str] = []
     for minute, banner_outcome in enumerate(banner_outcomes):
         banner_reading = SshBannerReading(banner_outcome=banner_outcome, measured_at=STARTED_AT + timedelta(minutes=minute))
-        decision = check.decide_verdict(
-            CheckInput(
-                target=POD,
-                readings={ReadSshBanner: banner_reading},
-                backend_data=RentedExecutorsResponse(executors={}),
-                memory=memory,
-                checked_at=CHECKED_AT,
-            )
-        )
+        check_input = build_check_input({ReadSshBanner: banner_reading}, target=POD, memory=memory)
+        decision = check.decide_verdict(check_input)
         memory = decision.next_memory
         verdicts.append(decision.verdict.value)
     return verdicts

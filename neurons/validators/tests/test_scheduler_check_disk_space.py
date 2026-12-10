@@ -1,16 +1,14 @@
 import pytest
-from scheduler.checks.base import CheckInput, Verdict
+from scheduler.checks.base import Verdict
 from scheduler.checks.disk_space import DiskSpaceCheck, DiskSpaceFailure
 from scheduler.commands.disk_usage import DiskUsageReading, ReadDiskUsage
-from scheduler.targets import Node
+from scheduler_factories import build_check_input
 
 from core.config import settings
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.const import MAX_DISK_UTILIZATION_PERCENT
 from services.task.checks.disk_space import KB_PER_GB
 
-CHECKED_AT = 1_765_000_000.0
-NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 FREE_FLOOR_GB = settings.MIN_FREE_DISK_GB
 
 
@@ -24,15 +22,9 @@ def decide_disk_verdict(
         used_percent=used_percent,
         kb_by_volume_name={"volume_pod-kept": kept_volume_gb * KB_PER_GB, "volume_pod-live": 100 * KB_PER_GB},
     )
-    decision = DiskSpaceCheck().decide_verdict(
-        CheckInput(
-            target=NODE,
-            readings={ReadDiskUsage: disk_usage},
-            backend_data=RentedExecutorsResponse(executors={}, retained_volume_pod_ids=["pod-kept", "pod-gone"]),
-            memory=None,
-            checked_at=CHECKED_AT,
-        )
-    )
+    backend_data = RentedExecutorsResponse(executors={}, retained_volume_pod_ids=["pod-kept", "pod-gone"])
+    check_input = build_check_input({ReadDiskUsage: disk_usage}, backend_data=backend_data)
+    decision = DiskSpaceCheck().decide_verdict(check_input)
     return str(decision.reason or decision.verdict)
 
 

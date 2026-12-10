@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime
 
-from scheduler.checks.base import CheckInput, Decision, Verdict
+from scheduler.checks.base import Decision, Verdict
 from scheduler.checks.gpu_thermal_throttle import (
     BrakeSighting,
     GpuThermalThrottleCheck,
@@ -11,7 +11,7 @@ from scheduler.checks.gpu_thermal_throttle import (
     GpuThermalThrottleUnknown,
 )
 from scheduler.commands.machine_specs import ReadMachineSpecs
-from scheduler.targets import Node
+from scheduler_factories import CHECKED_AT, NODE, build_check_input
 from test_scheduler_machine_specs import (
     H100_UUIDS,
     build_machine_specs_reading,
@@ -20,7 +20,6 @@ from test_scheduler_machine_specs import (
 
 from daos.scheduler_check_state import SchedulerCheckStateDao, dump_to_json_value
 from models.scheduler_check_state import SchedulerCheckState
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.task.checks.gpu_thermal_throttle import (
     CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN,
     CLOCKS_EVENT_REASON_HW_SLOWDOWN,
@@ -28,9 +27,7 @@ from services.task.checks.gpu_thermal_throttle import (
     THERMAL_HOLD_SECONDS,
 )
 
-CHECKED_AT = 1_765_000_000.0
 SECONDS_PER_HOUR = 3600
-NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 MAX_CLOCK_MHZ = 1980
 IDLE = {"gpu.utilization": 0, "gpu.graphics_speed": 345, "gpu.clocks_event_reasons": 0}
 BUSY_CLEAN = {"gpu.utilization": 100, "gpu.graphics_speed": MAX_CLOCK_MHZ, "gpu.clocks_event_reasons": 0}
@@ -53,15 +50,8 @@ def decide_on_cards(
     raw_document = build_raw_machine_specs()
     for gpu_detail, card_reading in zip(raw_document["data_gpu"]["gpu_details"], (first_card, second_card)):
         gpu_detail.update({"gpu.max_graphics_speed": MAX_CLOCK_MHZ, **card_reading})
-    return GpuThermalThrottleCheck().decide_verdict(
-        CheckInput(
-            target=NODE,
-            readings={ReadMachineSpecs: build_machine_specs_reading(raw_document)},
-            backend_data=RentedExecutorsResponse(executors={}),
-            memory=memory,
-            checked_at=CHECKED_AT,
-        )
-    )
+    readings = {ReadMachineSpecs: build_machine_specs_reading(raw_document)}
+    return GpuThermalThrottleCheck().decide_verdict(build_check_input(readings, memory=memory))
 
 
 def hold_on_first_card(renewed_seconds_ago: float = SECONDS_PER_HOUR) -> GpuThermalThrottleMemory:

@@ -1,17 +1,13 @@
 from dataclasses import dataclass
 
 from pydantic import TypeAdapter
-from scheduler.checks.base import CheckInput
 from scheduler.checks.registry_pull import RegistryPullCheck, RegistryPullMemory
 from scheduler.commands.docker_hub import DockerHubReading, ReadDockerHubReachability
 from scheduler.commands.registry_pull import PullRegistryImage, RegistryPullReading
-from scheduler.targets import Node
+from scheduler_factories import build_check_input
 
 from core.config import settings
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
-CHECKED_AT = 1_765_000_000.0
-NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 RETRY_MINUTES = settings.REGISTRY_PULL_PROBE_RETRY_MINUTES
 
 
@@ -46,15 +42,8 @@ def replay_pulls(pull_steps: list[PullStep]) -> list[tuple[str, float | None]]:
             storage_driver="overlayfs",
         )
         docker_hub_reading = DockerHubReading(is_reachable=pull_step.is_docker_hub_reachable)
-        decision = check.decide_verdict(
-            CheckInput(
-                target=NODE,
-                readings={PullRegistryImage: pull_reading, ReadDockerHubReachability: docker_hub_reading},
-                backend_data=RentedExecutorsResponse(executors={}),
-                memory=memory,
-                checked_at=CHECKED_AT,
-            )
-        )
+        readings = {PullRegistryImage: pull_reading, ReadDockerHubReachability: docker_hub_reading}
+        decision = check.decide_verdict(build_check_input(readings, memory=memory))
         memory = decision.next_memory
         verdicts.append((decision.verdict.value, decision.recheck_after_minutes))
     return verdicts

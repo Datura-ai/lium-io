@@ -1,32 +1,21 @@
 """DAH-8032: the gpu_model_valid rule on the machine specs reading."""
 
-from scheduler.checks.base import CheckInput, Decision, Verdict
+from scheduler.checks.base import Decision, Verdict
 from scheduler.checks.gpu_model_valid import (
     GpuModelValidCheck,
     GpuModelValidEvidence,
     GpuModelValidFailure,
 )
 from scheduler.commands.machine_specs import ReadMachineSpecs
-from scheduler.targets import Node
+from scheduler_factories import build_check_input
 from test_scheduler_machine_specs import build_machine_specs_reading, build_raw_machine_specs
 
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-
-CHECKED_AT = 1_765_000_000.0
-NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 H100 = "NVIDIA H100 80GB HBM3"
 
 
 def decide_on_document(raw_document: dict) -> Decision:
-    return GpuModelValidCheck().decide_verdict(
-        CheckInput(
-            target=NODE,
-            readings={ReadMachineSpecs: build_machine_specs_reading(raw_document)},
-            backend_data=RentedExecutorsResponse(executors={}),
-            memory=None,
-            checked_at=CHECKED_AT,
-        )
-    )
+    readings = {ReadMachineSpecs: build_machine_specs_reading(raw_document)}
+    return GpuModelValidCheck().decide_verdict(build_check_input(readings))
 
 
 def test_cards_of_one_supported_model_are_ok():

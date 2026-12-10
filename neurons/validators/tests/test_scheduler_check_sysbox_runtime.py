@@ -1,35 +1,24 @@
 """DAH-8032: the sysbox_runtime rule on the host capabilities reading."""
 
-from scheduler.checks.base import CheckInput, Decision, Verdict
+from scheduler.checks.base import Decision, Verdict
 from scheduler.checks.sysbox_runtime import (
     SysboxRuntimeCheck,
     SysboxRuntimeEvidence,
     SysboxRuntimeReason,
 )
 from scheduler.commands.host_capabilities import ProbeHostCapabilities
-from scheduler.targets import Node
+from scheduler_factories import build_check_input
 from test_scheduler_host_capabilities import (
     build_host_capabilities_reading,
     build_raw_host_capabilities,
 )
 
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.task.checks.port_connectivity import SYSBOX_TEST_TIMED_OUT
-
-CHECKED_AT = 1_765_000_000.0
-NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 
 
 def decide_on_sysbox(raw_document: dict) -> Decision:
-    return SysboxRuntimeCheck().decide_verdict(
-        CheckInput(
-            target=NODE,
-            readings={ProbeHostCapabilities: build_host_capabilities_reading(raw_document)},
-            backend_data=RentedExecutorsResponse(executors={}),
-            memory=None,
-            checked_at=CHECKED_AT,
-        )
-    )
+    readings = {ProbeHostCapabilities: build_host_capabilities_reading(raw_document)}
+    return SysboxRuntimeCheck().decide_verdict(build_check_input(readings))
 
 
 def test_a_working_sysbox_runtime_is_ok():

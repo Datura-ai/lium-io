@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import bittensor
 import pytest
-from scheduler.checks.base import CheckInput, Decision, Verdict
+from scheduler.checks.base import Decision, Verdict
 from scheduler.checks.node_telemetry import NodeTelemetryCheck
 from scheduler.commands.node_telemetry import (
     GpuTelemetryReading,
@@ -15,13 +15,13 @@ from scheduler.commands.node_telemetry import (
 from scheduler.core import DueCheck, get_check_targets
 from scheduler.decision_publisher import BackendDecisionPublisher
 from scheduler.targets import Node
+from scheduler_factories import build_check_input
 from test_liumd_exec_client import FakeConnection, FakeProcess
 from test_scheduler_liumd_node_command_client import make_answer, make_client
 
 from daos.scheduler_check_state import dump_to_json_value
-from protocol.vc_protocol.compute_requests import CheckDecisionResponse, RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import CheckDecisionResponse
 
-CHECKED_AT = 1_765_000_000.0
 RENTED_NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=True, rented_pods=())
 GPU_WIRE = {
     "index": 0,
@@ -79,13 +79,7 @@ def keypair():
 
 def test_a_telemetry_reading_is_ok_with_the_reading_as_evidence():
     # Arrange
-    check_input = CheckInput(
-        target=RENTED_NODE,
-        readings={ReadNodeTelemetry: TELEMETRY_READING},
-        backend_data=RentedExecutorsResponse(executors={}),
-        memory=None,
-        checked_at=CHECKED_AT,
-    )
+    check_input = build_check_input({ReadNodeTelemetry: TELEMETRY_READING}, target=RENTED_NODE)
 
     # Act
     decision = NodeTelemetryCheck().decide_verdict(check_input)
