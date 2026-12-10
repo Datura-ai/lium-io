@@ -3207,3 +3207,45 @@ def test_a_sysbox_refused_registration_is_flagged_from_the_whole_error():
     assert "redundant container registration" not in flagged["container_error"]
     assert flagged["container_sysbox_registration_refused"] is True
     assert "container_sysbox_registration_refused" not in plain
+
+
+class _DeletingSiblingSSH(DummySSHClient):
+    """A node whose rented pod runs while its sibling's container is already removed."""
+
+    async def run(self, command: str, **kwargs):
+        if command.startswith("/usr/bin/docker inspect --format '{{json .Name}}"):
+            self.commands_called.append(command)
+            return SimpleNamespace(stdout="", stderr="Error: No such object: pod_gone\n", exit_status=1)
+        return await super().run(command)
+
+
+@pytest.mark.asyncio
+async def test_the_rented_halt_reports_the_container_of_a_sibling_pod_being_deleted(context_factory):
+    """A node with one rented pod and one pod being deleted: the rented halt ended the cycle before the rental check
+    that reads deleting pods, so the deleted pod got no observation and its rental closed as a failed delete. The halt
+    now reads it from the rented list's deleting_pods_by_executor and reports it absent beside the running sibling."""
+    ctx = _tenant_ctx(
+        context_factory,
+        _DeletingSiblingSSH(pod_running=True, ssh_keys=["ssh-rsa AAA"]),
+        {"containers": [{"name": "tenant-123", "pod_id": "pod-1"}]},
+    )
+    ctx.state.rented_data.deleting_pods_by_executor = {
+        "executor-123": [{"pod_id": "pod-gone", "container_name": "pod_gone"}]
+    }
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.ALREADY_RENTED.reason
+    assert result.halt is True
+    assert _pod_states(result) == {"pod-1": "running", "pod-gone": "absent"}
+
+
+@pytest.mark.asyncio
+async def test_the_rented_halt_reads_no_container_when_no_pod_is_being_deleted(context_factory):
+    ssh = _DeletingSiblingSSH(pod_running=True, ssh_keys=["ssh-rsa AAA"])
+    ctx = _tenant_ctx(context_factory, ssh, {"containers": [{"name": "tenant-123", "pod_id": "pod-1"}]})
+
+    result = await TenantEnforcementCheck().run(ctx)
+
+    assert _pod_states(result) == {"pod-1": "running"}
+    assert not any("{{json .Name}}" in c for c in ssh.commands_called)
