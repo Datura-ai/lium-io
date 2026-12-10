@@ -578,6 +578,16 @@ class GpuLossHoldMessages:
         "`docker inspect <container>` on the host for the pods in pods_unread (see inspect_exit_status and "
         "inspect_stderr).",
     )
+    # not GPU_LOST: no pod is moved onto cards the GPU identity check refuses; judged again every cycle
+    CARDS_WITHHELD = MessageTemplate(
+        event="A rented pod's GPUs are gone and the node's new GPUs did not pass the identity check; the pod is not "
+        "moved onto them",
+        reason="GPU_LOST_CARDS_WITHHELD",
+        severity="warning",
+        category="env",
+        impact="This check scores 0 and nothing is re-anchored until the new GPUs pass the identity check",
+        remediation="Report the GPUs the host really has under their real UUIDs (see the GPU identity check's event).",
+    )
     CLEAN_AGAIN = MessageTemplate(
         event="Every GPU is listed again; each card is load-tested before the node is listed",
         reason="GPU_LOST_CLEAN_AGAIN",

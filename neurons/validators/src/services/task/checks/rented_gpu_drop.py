@@ -93,8 +93,7 @@ from core.utils import _m, get_extra_info
 from ..messages import RentedGpuDropMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context, ContextState
-from ..messages import GpuAttestationIdentityMessages
-from .gpu_attestation_identity import GpuAttestationIdentityCheck
+from .gpu_attestation_identity import new_cards_withheld
 from .gpu_fingerprint import split_uuids
 from .gpu_memory_health import (
     card_fault_uuids,
@@ -596,18 +595,7 @@ class RentedGpuDropCheck:
         listed = sorted(set(_listed_uuids(gpu_details)))
         # the post below hands the listed cards to the backend's pod move before GpuAttestationIdentityCheck's turn:
         # that check judges them now, as a re-anchor, and cards it would refuse or could not read are not handed over
-        withheld = False
-        if set(anchor_uuids) - set(listed):
-            try:
-                judged = await GpuAttestationIdentityCheck(record=False).run(
-                    ctx.model_copy(update={"gpu_reanchor": True})
-                )
-                withheld = judged.event.reason_code == GpuAttestationIdentityMessages.REANCHOR_REFUSED.reason or bool(
-                    (judged.event.what_we_saw or {}).get("identity_unread")
-                )
-            except Exception:  # noqa: BLE001 — no verdict is no clearance; the fault itself is still reported
-                logger.warning("identity judgement of the new GPU set failed", exc_info=True, extra=ctx.default_extra)
-                withheld = True
+        withheld = bool(set(anchor_uuids) - set(listed)) and await new_cards_withheld(ctx)
 
         def judge(reset: list[str], held_ecc: list[str] | None = None, held_hw: list[str] | None = None) -> GpuDrop | None:
             found = judge_rented_gpus(

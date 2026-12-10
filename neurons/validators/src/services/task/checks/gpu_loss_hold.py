@@ -59,6 +59,7 @@ from ..availability import ReachSource, ReachTarget
 from ..messages import GpuLossHoldMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
+from .gpu_attestation_identity import new_cards_withheld
 from .gpu_fingerprint import full_set_changed, split_uuids
 from .post_rental_gpu_recheck import SOURCE_GPU_LOSS_HOLD, RecheckMarker, record_marker
 from .rented_gpu_drop import (
@@ -85,6 +86,8 @@ def _with_pod_states(result: CheckResult, ctx: Context, pod_states: list[PodCont
 _STOPPED_STATUSES = frozenset({"exited", "dead", "created"})
 
 GPU_LOSS_HOLD_KEY_PREFIX = "gpu_loss_hold"
+# a rented pod's GPUs are gone but the node's new cards fail the identity check: the move onto them is held
+FAULT_CARDS_WITHHELD = "cards_withheld"
 # A weak first sighting waits this long for the next cycle (15 min apart) to confirm it.
 GPU_LOSS_CONFIRM_SECONDS = 45 * 60
 # DAH-6355: a held mark has no TTL (None), like the load-test marker: the hold ends only on a clean read, also for a
@@ -239,6 +242,19 @@ class GpuLossHoldCheck:
                     # so nothing re-anchors past a pod that may still be on the old cards; the rerun looks again.
                     event = render_message(
                         Msg.POD_UNREAD, ctx=ctx, check_id=self.check_id, what={"faults": ["pod_unread"], **stranded}
+                    )
+                    return _with_pod_states(CheckResult(passed=False, event=event, fatal=True), ctx, pod_states)
+                if await new_cards_withheld(ctx):
+                    # the backend moves a pod onto the scraped cards on pod_gpus_gone: not onto cards the identity
+                    # check refuses or could not judge. Fatal, nothing re-anchors; judged again next cycle, nothing kept.
+                    logger.warning(
+                        "%s: new GPUs not accepted, pod not moved onto them", FAULT_CARDS_WITHHELD, extra=ctx.default_extra
+                    )
+                    event = render_message(
+                        Msg.CARDS_WITHHELD,
+                        ctx=ctx,
+                        check_id=self.check_id,
+                        what={"faults": [FAULT_CARDS_WITHHELD], **stranded},
                     )
                     return _with_pod_states(CheckResult(passed=False, event=event, fatal=True), ctx, pod_states)
                 stamp = now.isoformat()

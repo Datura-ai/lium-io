@@ -274,6 +274,20 @@ def cc_vbios_findings(hw_by_uuid: dict[str, dict], rows: list[dict], minimums: d
     return found
 
 
+async def new_cards_withheld(ctx: Context) -> bool:
+    """Whether the cards this cycle lists must not be handed to the backend as a rented pod's new ones: this check,
+    run as a re-anchor that records nothing, refuses them or could not read its pins. For the checks that run before
+    this one (RentedGpuDropCheck, GpuLossHoldCheck); judged afresh every cycle, nothing is kept."""
+    try:
+        judged = await GpuAttestationIdentityCheck(record=False).run(ctx.model_copy(update={"gpu_reanchor": True}))
+    except Exception:  # noqa: BLE001 — no verdict is no clearance
+        logger.warning("identity judgement of the new GPU set failed", exc_info=True, extra=ctx.default_extra)
+        return True
+    return judged.event.reason_code == Msg.REANCHOR_REFUSED.reason or bool(
+        (judged.event.what_we_saw or {}).get("identity_unread")
+    )
+
+
 def _reanchor_refused(ctx: Context, placeholders: list[str], elsewhere: dict[str, str], findings: list[str]) -> bool:
     """A filler UUID is refused on any cycle; a new set (ctx.gpu_reanchor) also when a card of it is known under
     another UUID or another node lists it."""
