@@ -3,6 +3,8 @@
 import sys
 import types
 
+import pytest
+
 from miner_jobs.gpu_fault_probe import nvml_recovery_action
 
 
@@ -12,26 +14,38 @@ class _Field:
         self.value = types.SimpleNamespace(uiVal=0)
 
 
-def test_a_card_answering_reset_required_asks_for_a_gpu_reset(monkeypatch) -> None:
+class _Error(RuntimeError):
+    def __init__(self, value: int) -> None:
+        super().__init__(value)
+        self.value = value
+
+
+def _fake_nvml(monkeypatch, read) -> None:
     fake = types.ModuleType("pynvml")
     fake.NVML_SUCCESS = 0
-    fake.NVMLError = RuntimeError
-    fake.nvmlDeviceGetFieldValues = lambda handle, fields: [_Field(16)]
+    fake.NVMLError = _Error
+    fake.nvmlDeviceGetFieldValues = read
     monkeypatch.setitem(sys.modules, "pynvml", fake)
+
+
+def test_a_card_answering_reset_required_asks_for_a_gpu_reset(monkeypatch) -> None:
+    _fake_nvml(monkeypatch, lambda handle, fields: [_Field(16)])
+
+    assert nvml_recovery_action(object()) == 1
+
+
+def test_a_call_answering_reset_required_asks_for_a_gpu_reset(monkeypatch) -> None:
+    def read(handle, fields):
+        raise _Error(16)
+
+    _fake_nvml(monkeypatch, read)
 
     assert nvml_recovery_action(object()) == 1
 
 
 def test_an_unsupported_field_stays_unread(monkeypatch) -> None:
-    fake = types.ModuleType("pynvml")
-    fake.NVML_SUCCESS = 0
-    fake.NVMLError = RuntimeError
-    fake.nvmlDeviceGetFieldValues = lambda handle, fields: [_Field(3)]
-    monkeypatch.setitem(sys.modules, "pynvml", fake)
+    _fake_nvml(monkeypatch, lambda handle, fields: [_Field(3)])
 
-    try:
+    with pytest.raises(_Error) as raised:
         nvml_recovery_action(object())
-    except RuntimeError as exc:
-        assert exc.args == (3,)
-    else:
-        raise AssertionError("an unsupported field must raise")
+    assert raised.value.value == 3
