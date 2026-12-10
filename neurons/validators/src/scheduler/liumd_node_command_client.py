@@ -19,6 +19,7 @@ from services.liumd_exec_client import (
     exchange_signed_document,
     liumd_command,
 )
+from services.validation_observations import queue_observation, scheduler_pass_id
 from services.local_verify_client import INTENT_TTL_SECONDS, LocalVerifyUnavailable, sign_intent
 from services.miner_service import MinerService, NodeHeldByLane, NodeSshConnection
 
@@ -206,6 +207,14 @@ class LiumdNodeCommandClient:
                 )
                 timing.exchange_ms = int((time.perf_counter() - exchange_started) * 1000)
                 timing.answer = parse_commands_answer(finished, len(commands))
+                if scheduler_pass_id.get() is not None:
+                    queue_observation("scheduler_readings", {
+                        "pass_id": scheduler_pass_id.get(), "executor_uuid": node.executor_id,
+                        "miner_hotkey": node.miner_hotkey, "build_sha": timing.answer.build_sha,
+                        "commands": [{"name": command.name, "container_name": getattr(command, "container_name", None),
+                                      "outcome": outcome}
+                                     for command, outcome in zip(commands, timing.answer.outcomes, strict=True)],
+                    })
             except LocalVerifyUnavailable as exc:
                 if exc.reason == TRANSPORT_FAILURE_REASON:
                     self.drop_connection(node.executor_id)

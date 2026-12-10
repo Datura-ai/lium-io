@@ -9,6 +9,7 @@ from models.validation_observation import ValidationObservation
 
 logger = logging.getLogger(__name__)
 wave_attempt_id: ContextVar[str | None] = ContextVar("wave_attempt_id", default=None)
+scheduler_pass_id: ContextVar[str | None] = ContextVar("scheduler_pass_id", default=None)
 pending_writes: set[asyncio.Task] = set()
 
 

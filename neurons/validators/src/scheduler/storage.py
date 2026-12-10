@@ -32,6 +32,7 @@ class NodeBackendData:
     banned_gpu_uuids: list[str]
     banned_provider_gpu_uuids: list[str]
     retained_volume_pod_ids: list[str]
+    is_spot: bool | None = None
 
 
 class Storage(Protocol):

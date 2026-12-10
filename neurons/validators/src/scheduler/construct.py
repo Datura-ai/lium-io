@@ -109,6 +109,11 @@ def construct_scheduler(
     if settings.VALIDATION_COMPARISON_ENABLED:
         checks = [check for check in checks if isinstance(check, (
             TdxHostCheck, SplitDiskCheck, GpuCountCheck, ExecutorImageCheck, CollateralStatusCheck,
+            GpuVramCheck, GraceHostArchCheck, DiskHealthCheck, SpecFloorCheck, GpuModelValidCheck,
+            CpuTruthCheck, GpuThermalThrottleCheck, NvmlDigestCheck, PidHostRequiredCheck,
+            ProviderMaintenanceCheck, DiskSpaceCheck, GpuKernelCountCheck, BannedGpuCheck,
+            BannedProviderCheck, HardwareIdentityCheck, GpuMemoryHealthCheck, RentedPodResourcesCheck,
+            RentedPodProcFilesystemCheck, RentedPodStorageCheck, RentedPodOwnershipCheck,
         ))]
     elif settings.SCHEDULER_GPU_CHECKS_ENABLED:
         # the services load the validator's native libraries, so they are built only when the checks run

@@ -210,6 +210,7 @@ class TaskService:
         `hold_rollout_resets` (DAH-6951): the cycle's wave asks for it (Validator.request_wave_job); a verified-job
         reset the rollout window may explain is kept in `held_resets` for the cycle end, not sent now.
         """
+        wave_checks = [] if settings.VALIDATION_COMPARISON_ENABLED else None
         task_started_at = time.monotonic()
         attestation_digest = None
         tee_type = None
@@ -304,6 +305,8 @@ class TaskService:
                     return shell.ssh_client
 
                 pipeline = self.pipeline_factory.build_pipeline(checks, reconnect=reconnect)
+                if wave_checks is not None:
+                    base_ctx = base_ctx.model_copy(update={"wave_checks": wave_checks})
                 ok, events, last_context = await pipeline.run(base_ctx)
 
                 # Determine log_text and success based on ok status
@@ -487,6 +490,7 @@ class TaskService:
             # every held entry, also one handle_result already attached its (now discarded) result to
             for entry in held:
                 entry.result = error_result
+            error_result._wave_checks = wave_checks
             return error_result
 
 

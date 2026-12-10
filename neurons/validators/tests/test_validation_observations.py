@@ -1,10 +1,14 @@
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from scheduler.report_specs import build_specs_from_observations
 from services import validation_observations
 from services.task.models import JobResult
+from services.task.checks.tdx_host import TdxHostCheck
+from services.task.pipeline import CheckResult, Pipeline
 
 
 @pytest.mark.asyncio
@@ -38,3 +42,43 @@ async def test_attempt_freezes_excluded_fields_and_empty_batches(monkeypatch, sa
 async def test_unserializable_observation_does_not_escape_to_wave():
     validation_observations.queue_observation("wave_message", {"invalid": object()})
     assert not validation_observations.pending_writes
+
+
+@pytest.mark.asyncio
+async def test_pipeline_records_only_accepted_updates_and_marks_unreached_checks(context_factory):
+    context = context_factory(wave_checks=[])
+    check = TdxHostCheck()
+    stopping = SimpleNamespace(check_id="stop", fatal=True)
+    event = (await check.run(context)).event
+    stopping.run = AsyncMock(return_value=CheckResult(passed=False, event=event))
+    unreached = SimpleNamespace(check_id="later", fatal=False, run=AsyncMock())
+    pipeline = Pipeline([check, stopping, unreached], AsyncMock())
+
+    _, _, finished = await pipeline.run(context)
+
+    accepted, failed, absent = finished.wave_checks
+    assert accepted["applied_fields"] == {"state.specs.tdx_host_supported": False}
+    assert accepted["outcome"] == "passed" and len(accepted["events"]) == 1
+    assert failed["outcome"] == "failed" and failed["fatal"]
+    assert absent == {"check": "later", "outcome": "not_run"}
+    unreached.run.assert_not_awaited()
+
+
+@pytest.mark.parametrize("raw,expected", [({}, {}), ({"data_cpu": {"model": "sample"}}, {"cpu": {"model": "sample"}})])
+def test_pure_specs_builder_handles_first_and_partial_readings(raw, expected):
+    pass_record = {"pass_id": "pass", "executor_uuid": "node", "miner_hotkey": "miner", "rental_unchanged": True,
+                   "checks": [], "specs": expected}
+    command = {"name": "read_machine_specs/1", "outcome": {"error": None, "reading": raw}}
+    exchange = {**pass_record, "commands": [command]}
+
+    assert build_specs_from_observations(pass_record, [exchange]) == expected
+    with pytest.raises(ValueError, match="another scheduler pass"):
+        build_specs_from_observations(pass_record, [{**exchange, "pass_id": "previous"}])
+    with pytest.raises(ValueError, match="one raw document"):
+        build_specs_from_observations(pass_record, [])
+
+
+def test_silent_node_and_changed_rental_do_not_reuse_previous_specs():
+    pass_record = {"executor_uuid": "node", "rental_unchanged": True, "checks": [], "specs": None}
+    assert build_specs_from_observations(pass_record, []) is None
+    assert build_specs_from_observations({**pass_record, "rental_unchanged": False, "specs": {"old": True}}, []) is None

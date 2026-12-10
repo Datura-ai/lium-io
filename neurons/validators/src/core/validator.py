@@ -1,5 +1,3 @@
-from uuid import uuid4
-
 import asyncio
 import contextlib
 import dataclasses
@@ -7,6 +5,7 @@ import json
 import os
 import time
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from clients.backend_client import BackendClient, BackendRejected
 from clients.subtensor_client import ProviderPortalDataUnavailable, SubtensorClient

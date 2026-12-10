@@ -12,7 +12,6 @@ from pydantic_core import to_jsonable_python
 
 from datura.requests.miner_requests import ExecutorSSHInfo
 
-from core.config import settings
 from core.utils import _m
 from clients.backend_client import BackendClient
 from services.ssh_service import SSHService
@@ -433,7 +432,7 @@ class Context(BaseModel):
 
 
 def record_accepted_check(
-    ctx: Context, check: "Check", check_result: CheckResult, previous_ctx: Context,
+    ctx: Context, check: "Check", check_result: CheckResult, previous_ctx: Context, started: float, finished: float,
 ) -> None:
     if ctx.wave_checks is None:
         return
@@ -454,7 +453,9 @@ def record_accepted_check(
                 removed_specs = sorted(before.keys() - after.keys())
             else:
                 applied["state." + name] = after
+        wall_clock_offset = time.time() - time.perf_counter()
         accepted = {
+            "started_at": started + wall_clock_offset, "finished_at": finished + wall_clock_offset,
             "check": check.check_id, "outcome": "passed" if check_result.passed else "failed",
             "events": [event.model_dump(mode="json") for event in [*check_result.extra_events, check_result.event]],
             "applied_fields": to_jsonable_python(applied), "removed_specs": removed_specs,
@@ -968,11 +969,11 @@ class Pipeline:
         return current_ctx.model_copy(update=updates)
 
     async def run(self, ctx: Context) -> Tuple[bool, list[ValidationEvent], Context]:
-        if settings.VALIDATION_COMPARISON_ENABLED:
+        if ctx.wave_checks is not None:
             checks = [check for step in self.checks for check in (step.checks if isinstance(step, ParallelStage) else [step])]
-            ctx = ctx.model_copy(update={"wave_checks": [
+            ctx.wave_checks.extend(
                 {"check": check.check_id, "outcome": "not_run"} for check in [*checks, *self.on_completion]
-            ]})
+            )
         passed, events, end_ctx = await self._run_checks(ctx)
         # another account's machine answered, or the machine could not be confirmed as the account's (a read that
         # still failed after the reconnect, which a relay can cause): no completion step touches it (DAH-6539)
@@ -980,13 +981,14 @@ class Pipeline:
         if any(event.reason_code in _NOT_THE_ACCOUNTS_MACHINE or event.reason_code == LoginUserMessages.NOT_ROOT.reason for event in events):
             return passed, events, end_ctx
         for chk in self.on_completion:
+            started = time.perf_counter()
             try:
                 res = await chk.run(end_ctx)
             except Exception as exc:  # noqa: BLE001 — a completion step never changes the run's verdict
                 logger.warning(_m("Completion check failed", extra={**end_ctx.default_extra, "error": repr(exc)[:300]}))
                 continue
             # reported, but not one of the run's events: the verdict and its publication read the last of those
-            record_accepted_check(end_ctx, chk, res, end_ctx)
+            record_accepted_check(end_ctx, chk, res, end_ctx, started, time.perf_counter())
             await self.sink.emit(res.event)
             # except an availability error it holds (a confirmed miss a run that ended early never re-read): the run
             # sends it too, ahead of the last event, so the node stays hidden and the verdict is unchanged. A run whose
@@ -1065,7 +1067,7 @@ class Pipeline:
                 previous_ctx = current_ctx
                 current_ctx = self._apply(current_ctx, ran, parallel)
                 if current_ctx.wave_checks is not None:
-                    record_accepted_check(current_ctx, chk, res, previous_ctx)
+                    record_accepted_check(current_ctx, chk, res, previous_ctx, ran.started, ran.finished)
                 if not ran.relabelled and _held_by_live_rental(chk, res, current_ctx):
                     current_ctx = current_ctx.model_copy(
                         update={

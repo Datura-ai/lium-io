@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 
+from core.config import settings
 from scheduler.commands.node_telemetry import NodeTelemetryReading, ReadNodeTelemetry
 from scheduler.interfaces import BackendDataSource, CommandRunner, DecisionPublisher, NodeSource
 from scheduler.node_backend_data import build_node_backend_data
@@ -83,7 +84,8 @@ class RefreshedStorage:
             return None
         stored_telemetry = StoredTelemetry(reading=reading, read_at=time.time())
         self.stored_telemetry_by_executor_id[node.executor_id] = stored_telemetry
-        await self.publish_telemetry(node, stored_telemetry)
+        if not settings.VALIDATION_COMPARISON_ENABLED:
+            await self.publish_telemetry(node, stored_telemetry)
         return stored_telemetry
 
     async def read_telemetry(self, node: Node) -> NodeTelemetryReading | None:

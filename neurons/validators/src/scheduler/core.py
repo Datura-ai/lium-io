@@ -7,9 +7,10 @@ import logging
 import time
 from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
 from core.config import settings
-from services.validation_observations import queue_observation
+from services.validation_observations import queue_observation, scheduler_pass_id
 from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler.checks.base import Check, Decision, Family
 from scheduler.commands.base import Command
@@ -82,6 +83,16 @@ class Scheduler:
         logger.info("scheduler pass: nodes=%d still_busy=%d", len(nodes), len(busy_executor_ids))
 
     async def process_node(self, node: Node, rows: dict[tuple[str, str], CheckRow], pass_started_at: float) -> None:
+        if not settings.VALIDATION_COMPARISON_ENABLED:
+            await self.run_node_checks(node, rows, pass_started_at)
+            return
+        token = scheduler_pass_id.set(str(uuid4()))
+        try:
+            await self.run_node_checks(node, rows, pass_started_at)
+        finally:
+            scheduler_pass_id.reset(token)
+
+    async def run_node_checks(self, node: Node, rows: dict[tuple[str, str], CheckRow], pass_started_at: float) -> None:
         # one node, top to bottom: its telemetry, the due checks nothing blocks, their commands, each rule's decision
         stored_telemetry = await self.storage.get_telemetry(node.executor_id)
         telemetry = None if stored_telemetry is None else stored_telemetry.reading
@@ -91,11 +102,16 @@ class Scheduler:
         if not startable_checks:
             return
 
+        commands_started_at = time.time()
         readings_by_command = await self.run_commands(node, startable_checks)
         finished_at = time.time()
         # a rental that began or ended during the checks, or a node that is gone, makes their readings worthless
         node_now = await self.storage.get_node(node.executor_id)
-        if node_now is None or node_now.is_rented != node.is_rented:
+        registration_unchanged = node_now is not None and node_now.miner_hotkey == node.miner_hotkey
+        rental_unchanged = registration_unchanged and node_now.is_rented == node.is_rented and {
+            pod.pod_id for pod in node_now.rented_pods
+        } == {pod.pod_id for pod in node.rented_pods}
+        if not rental_unchanged:
             logger.info("node changed hands during its checks: node=%s", node.executor_id)
             readings_by_command = {}
         node_backend_data = await self.storage.get_node_backend_data(node.executor_id)
@@ -105,12 +121,12 @@ class Scheduler:
         for due_check in startable_checks:
             try:
                 # 1. the rule decides
-                decision = get_decision(due_check, readings_by_command, node_backend_data, finished_at)
+                decision = get_decision(due_check, readings_by_command, node_backend_data, finished_at) if rental_unchanged else None
                 if settings.VALIDATION_COMPARISON_ENABLED:
                     comparison_checks.append({"check": due_check.check.name, "target": due_check.target.target_id,
                                               "decision": decision})
                 # 2. news goes to the backend
-                if decision is not None and should_publish_decision(due_check, decision):
+                if not settings.VALIDATION_COMPARISON_ENABLED and decision is not None and should_publish_decision(due_check, decision):
                     is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)
                     if not is_recorded:
                         # saved as no decision: the row keeps the previous verdict, the next run publishes again
@@ -126,10 +142,12 @@ class Scheduler:
         if settings.VALIDATION_COMPARISON_ENABLED:
             reading = readings_by_command.get(ReadMachineSpecs())
             queue_observation("scheduler", {
+                "pass_id": scheduler_pass_id.get(), "rental_unchanged": rental_unchanged,
                 "executor_uuid": node.executor_id, "miner_hotkey": node.miner_hotkey,
                 "miner_coldkey": node.miner_coldkey, "executor_ip": node.public_address,
                 **({"executor_port": node.executor_port} if node.executor_port is not None else {}),
-                "started_at": pass_started_at, "finished_at": finished_at,
+                "started_at": commands_started_at, "finished_at": finished_at,
+                "is_spot": node_backend_data.is_spot,
                 "specs": reading.specs if reading is not None else None, "checks": comparison_checks,
             })
         logger.info(
