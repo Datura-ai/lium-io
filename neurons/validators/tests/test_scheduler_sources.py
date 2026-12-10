@@ -154,7 +154,7 @@ async def test_nodes_are_every_listed_node_merged_with_its_rental_state():
     rented_executor = build_rented_executor(
         "miner-a",
         [
-            build_backend_pod("pod-running", ssh_port=2222, status="RUNNING"),
+            build_backend_pod("pod-running", ssh_port=2222, status="RUNNING").model_copy(update={"container_id": "created"}),
             build_backend_pod("pod-without-ssh", ssh_port=None, status="RUNNING"),
             build_backend_pod("pod-rebooting", ssh_port=2223, status="REBOOT_PENDING"),
         ],
@@ -189,6 +189,7 @@ async def test_nodes_are_every_listed_node_merged_with_its_rental_state():
                     node_ip_address="10.0.0.1",
                     ssh_port=2222,
                     container_name="container_pod-running",
+                    container_id="created",
                 ),
             ),
         ),

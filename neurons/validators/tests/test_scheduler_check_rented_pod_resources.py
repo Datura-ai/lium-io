@@ -1,5 +1,10 @@
 """DAH-8032: the rented_pod_resources rule on the rented pod reading."""
 
+from dataclasses import replace
+
+import pytest
+from scheduler.due_checks import build_due_check, get_decision
+from scheduler_factories import CHECKED_AT, EMPTY_NODE_BACKEND_DATA, NODE
 from scheduler.checks.base import Decision, Family, TargetKind, Verdict
 from scheduler.checks.rented_pod_init_process import RentedPodUnread
 from scheduler.checks.rented_pod_resources import RentedPodResourcesCheck, RentedPodResourcesReason
@@ -115,3 +120,14 @@ def test_a_container_docker_does_not_have_is_unknown():
 
     # Assert
     assert decision == Decision(Verdict.UNKNOWN, reason=RentedPodUnread.CONTAINER_NOT_RUNNING)
+
+
+@pytest.mark.parametrize(("recorded_id", "accepted"), [(None, True), ("created", True), ("replaced", False)])
+def test_pod_resource_reading_belongs_to_the_recorded_container(recorded_id, accepted):
+    pod = replace(POD, container_id=recorded_id)
+    check = build_due_check(RentedPodResourcesCheck(), pod, NODE, {})
+    readings = build_rented_pod_check_input(build_rented_pod_wire(container_changes={"container_id": "created"})).readings
+
+    decision = get_decision(check, {cmd: readings[type(cmd)] for cmd in check.commands}, EMPTY_NODE_BACKEND_DATA, CHECKED_AT)
+
+    assert (decision is not None) is accepted

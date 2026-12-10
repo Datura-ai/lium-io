@@ -14,8 +14,9 @@ from scheduler.checks.base import (
     Verdict,
 )
 from scheduler.commands.base import Command
+from scheduler.commands.rented_pod import ReadRentedPod
 from scheduler.storage import NodeBackendData
-from scheduler.targets import Node, Target
+from scheduler.targets import Node, RentedPod, Target
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +105,12 @@ def get_decision(
     has_every_reading = all(command in readings_by_command for command in due_check.commands)
     if not has_every_reading:
         return None
+    if isinstance(due_check.target, RentedPod) and due_check.target.container_id:
+        pod_command = ReadRentedPod(due_check.target.container_name)
+        if pod_command in due_check.commands:
+            container = readings_by_command[pod_command].container
+            if container is not None and container.container_id != due_check.target.container_id:
+                return None
     check_input = CheckInput(
         target=due_check.target,
         readings={type(command): readings_by_command[command] for command in due_check.commands},
