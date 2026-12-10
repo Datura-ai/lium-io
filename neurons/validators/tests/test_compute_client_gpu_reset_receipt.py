@@ -10,6 +10,7 @@ from payload_models.payloads import (
     AwaitedGpuResets,
     ContainerDeleteOnNodeLeftRequest,
     ContainerDeleteRequest,
+    GpuResetErrorCode,
     GpuResetResultReceipt,
     PodGpuResetResult,
     ResetPodGpuRequest,
@@ -288,6 +289,34 @@ async def test_a_validator_frozen_past_any_claim_window_runs_the_reset_once_and_
 
     assert client.miner_service.handle_container.await_count == 1
     assert client.message_queue == [first, first]
+
+
+@pytest.mark.asyncio
+async def test_a_connector_taking_the_lead_from_a_frozen_one_never_runs_its_reset_again(client):
+    # DAH-7508: a standby took the lead while the leader was frozen mid-reset; its start-up clear let the backend's
+    # resend start a second reset of the same command
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def handle_container(job):
+        started.set()
+        await finish.wait()
+        return PodGpuResetResult(**POD, request_id="reset", ok=True, container_restarted=True)
+
+    client.miner_service.handle_container.side_effect = handle_container
+    task = asyncio.create_task(client.miner_driver(reset()))
+    await asyncio.wait_for(started.wait(), 1)
+    await client.miner_service.redis_service.clear_running_backend_commands()  # the new leader's start
+    resend = asyncio.create_task(client.miner_driver(reset()))  # the backend's resend to the new leader
+    await asyncio.sleep(0.01)
+    finish.set()  # the frozen leader's run ends; its answer has no claim left to store into
+    await asyncio.gather(task, resend)
+    client.message_queue.clear()
+    await client.miner_driver(reset())  # a later resend replays the one answer
+
+    assert client.miner_service.handle_container.await_count == 1
+    [unknown] = client.message_queue
+    assert (unknown.ok, unknown.error_code, unknown.pod_stopped) == (False, GpuResetErrorCode.ExecutorUnreachable, None)
+    assert "result is unknown" in unknown.detail
 
 
 @pytest.mark.asyncio

@@ -337,9 +337,11 @@ class _CommandLock:
 
 
 class BackendCommand(BaseModel):
-    state: Literal["running", "finished"]
+    # cut_off: a kept reset's run a connector start found running; its result is unknown, so it never runs again
+    state: Literal["running", "finished", "cut_off"]
     owner: str = ""
     responses: list[str] = []
+    kept: bool = False  # a reset whose answer is kept until the backend's receipt
 
 
 class InflightBackendCreate(BaseModel):
@@ -1463,10 +1465,18 @@ class RedisService:
                     await self._drop_finished_reset_answer(key, command_id)
 
     async def clear_running_backend_commands(self) -> None:
+        """A connector start: a running claim lets its command run again, except a kept reset's. That run may still be
+        going in a frozen process the lead passed from, so it is marked cut off and its resend is answered, not rerun."""
         async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):
             value = await self.redis.get(key)
-            if value is not None and BackendCommand.model_validate_json(value).state == "running":
-                await self.redis.delete(key)
+            if value is None:
+                continue
+            command = BackendCommand.model_validate_json(value)
+            if command.state != "running":
+                continue
+            command_id = (key.decode() if isinstance(key, bytes) else key).removeprefix(BACKEND_COMMAND_PREFIX)
+            cut_off = BackendCommand(state="cut_off", kept=True).model_dump_json() if command.kept else ""
+            await self.update_backend_command(command_id, value, cut_off, 0)
 
     async def add_inflight_backend_create(
         self,

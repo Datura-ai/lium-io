@@ -56,6 +56,7 @@ from payload_models.payloads import (
     DebugSshKeyAdded,
     FailedAddDebugSshKey,
     InstallJupyterServerRequest,
+    GpuResetErrorCode,
     LockPodGpuClocksRequest,
     PodGpuClocksResult,
     PodGpuResetResult,
@@ -1149,7 +1150,7 @@ class ComputeClient:
         redis_service = self.miner_service.redis_service
         # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs
         kept = isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
-        claim = BackendCommand(state="running", owner=uuid4().hex).model_dump_json()
+        claim = BackendCommand(state="running", owner=uuid4().hex, kept=kept).model_dump_json()
         try:
             existing = await redis_service.claim_backend_command(command_id, claim)
         except Exception as exc:
@@ -1216,10 +1217,36 @@ class ComputeClient:
         async with self.lock:
             self.message_queue.append(reply)
 
+    async def _answer_cut_off_reset(self, job_request: ResetPodGpuRequest, existing: BackendCommand) -> None:
+        """Its run may have reset the GPUs before the connector start cut it off: answered as unknown and kept as that
+        answer, so every resend replays it and none runs the reset again."""
+        reply = PodGpuResetResult(
+            miner_hotkey=job_request.miner_hotkey,
+            executor_id=job_request.executor_id,
+            pod_id=job_request.pod_id,
+            workload_kind=job_request.workload_kind,
+            request_id=job_request.request_id,
+            ok=False,
+            error_code=GpuResetErrorCode.ExecutorUnreachable,
+            detail="a validator restart cut the GPU reset off, so its result is unknown: the GPUs may have been reset",
+            pod_stopped=None,
+        )
+        answer = BackendCommand(state="finished", responses=[reply.model_dump_json()], kept=True).model_dump_json()
+        try:
+            await self.miner_service.redis_service.update_backend_command(
+                job_request.command_id, existing.model_dump_json(), answer, 0
+            )
+        except Exception:
+            logger.exception("Failed to keep the answer of a cut-off GPU reset: %s", job_request.command_id)
+        async with self.lock:
+            self.message_queue.append(reply)
+
     async def _handle_backend_command_duplicate(
         self, job_request: BaseServerRequest, existing: BackendCommand
     ) -> None:
         command_id = job_request.command_id
+        if existing.state == "cut_off":
+            return await self._answer_cut_off_reset(job_request, existing)
         if existing.state == "finished":
             try:
                 replies = [BaseValidatorResponse.parse(raw) for raw in existing.responses]
