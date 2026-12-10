@@ -10,6 +10,7 @@ import shlex
 import subprocess
 from types import SimpleNamespace
 
+import asyncssh
 import pytest
 from datura import rental_egress
 from datura.rental_egress import (
@@ -1056,6 +1057,239 @@ async def test_rules_missing_on_a_capable_executor_are_an_availability_error_rea
 
 
 @pytest.mark.asyncio
+async def test_a_confirmed_miss_outlives_a_validator_restart_until_a_read_finds_the_rules(context_factory, monkeypatch):
+    # a restarted validator's first cycles that read nothing must not send an empty list: the backend would clear the
+    # stored miss and list the node again with its rules still missing
+    from helpers import build_services
+
+    services = build_services()
+    await _seed_held_miss(context_factory, monkeypatch, services)
+
+    restarted = RentalEgressGuardCheck(rented_only=True)  # the process's memory is gone, Redis is not
+    unread = await restarted.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+    present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
+    recovered = await restarted.run(context_factory(ssh=_ssh(helper_stdout=present), services=services))
+    after_clear = RentalEgressGuardCheck(rented_only=True)
+    unread_again = await after_clear.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+
+    assert [_reported(r) for r in (unread, recovered, unread_again)] == [_missing_codes(), [], []]
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_validators_first_check_near_its_deadline_still_reports_the_stored_miss(
+    context_factory, monkeypatch
+):
+    # stand check: with 20 s left the store read got a zero timeout and raised on a fresh connection. The read gets at
+    # least 1 s, so the first check reports the stored miss rather than a list without it the backend would clear
+    from helpers import FakeRedis, build_services
+
+    class FreshConnection(FakeRedis):
+        gets = 0
+
+        async def get(self, key):
+            self.gets += 1
+            await asyncio.sleep(0.01)  # a new connection's round trip: never inside a zero timeout
+            return await super().get(key)
+
+    redis_ = FreshConnection()
+    services = build_services(redis=redis_)
+    await _seed_held_miss(context_factory, monkeypatch, services)
+    redis_.gets = 0
+
+    restarted = RentalEgressGuardCheck(rented_only=True)
+    monkeypatch.setattr(rental_egress_guard, "task_seconds_left", lambda ctx: 20)
+    near_deadline = await restarted.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+    assert _reported(near_deadline) == _missing_codes() and redis_.gets == 1
+
+def _rented(monkeypatch):
+    monkeypatch.setattr(
+        rental_egress_guard,
+        "rental_of_this_node",
+        lambda ctx: SimpleNamespace(pods=[SimpleNamespace(docker_container_name="pod")]),
+    )
+
+
+def _reported(result):
+    from services.task.availability import availability_errors
+
+    return [e.reason_code for e in availability_errors([result.event])]
+
+
+def _missing_codes():
+    from services.task.availability import AvailabilityErrorCode
+
+    return [AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING]
+
+
+async def _seed_held_miss(context_factory, monkeypatch, services):
+    # a confirmed miss stored in Redis: the read finds our rules missing and the validator's repair after it fails
+    _capable(monkeypatch)
+    _rented(monkeypatch)
+    listed = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-other")
+    check = RentalEgressGuardCheck(rented_only=True)
+    result = await check.run(context_factory(ssh=_ssh(helper_rc=[0, 4], helper_stdout=listed), services=services))
+    assert _reported(result) == _missing_codes()
+    return check
+
+
+@pytest.mark.asyncio
+async def test_a_held_miss_checked_for_weeks_of_unread_and_unwritten_checks_outlives_a_restart(context_factory, monkeypatch):
+    # gateway review: a confirmed miss, then weeks of checks that read nothing and whose writes fail, then a restart:
+    # still held, as the stored miss has no expiry for those checks to keep renewing
+    import redis.exceptions
+
+    from helpers import FakeRedis, build_services
+
+    class ExpiringRedis(FakeRedis):
+        now = 0.0
+        writes_fail = False
+
+        async def set(self, key, value, ex=None):
+            if self.writes_fail:
+                raise redis.exceptions.ConnectionError("pool timeout")
+            await super().set(key, value, ex=ex)
+            if ex is not None:
+                self.ttl[key] = self.now + ex
+
+        async def get(self, key):
+            if self.ttl.get(key) is not None and self.now >= self.ttl[key]:
+                self.store.pop(key, None)
+            return await super().get(key)
+
+    redis_ = ExpiringRedis()
+    services = build_services(redis=redis_)
+    check = await _seed_held_miss(context_factory, monkeypatch, services)
+    redis_.writes_fail = True
+    for day in range(1, 31):
+        redis_.now = day * 24 * 3600
+        unread = await check.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+        assert _reported(unread) == _missing_codes()
+
+    restarted = RentalEgressGuardCheck(rented_only=True)
+    after = await restarted.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+
+    assert _reported(after) == _missing_codes()
+
+
+@pytest.mark.asyncio
+async def test_an_apply_that_leaves_the_boot_copy_not_installed_never_clears_a_held_miss(context_factory, monkeypatch):
+    # a restarted validator that cannot read /version takes the apply path; its apply writes the live rules but not
+    # the boot copy, which every create's read-back refuses: the stored miss stands
+    from helpers import build_services
+
+    services = build_services()
+    await _seed_held_miss(context_factory, monkeypatch, services)
+    [stored] = list(services.redis.store)
+
+    _capable(monkeypatch, capabilities=())
+    restarted = RentalEgressGuardCheck(rented_only=True)
+    not_installed = "boot restore not installed: drop-in not written\n"
+    result = await restarted.run(context_factory(ssh=_ssh(helper_stdout=not_installed), services=services))
+
+    assert _reported(result) == _missing_codes()
+    assert stored in services.redis.store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repair", ["fails", "raises"])
+async def test_a_read_miss_whose_validator_repair_fails_is_held(context_factory, monkeypatch, repair):
+    _capable(monkeypatch)
+    check = RentalEgressGuardCheck(on_completion=False)
+    if repair == "raises":
+
+        async def apply_raises(run, *args, **kwargs):
+            raise OSError("ssh dropped")
+
+        monkeypatch.setattr(rental_egress_guard, "apply_rules", apply_raises)
+    # the read finds no rules (exit 0, empty listing); the validator's apply after it fails
+    ssh = _ssh(helper_rc=[0, 4], helper_stdout="")
+
+    result = await check.run(context_factory(ssh=ssh))
+
+    assert _reported(result) == _missing_codes() and check._missing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["error", "stall"])
+@pytest.mark.parametrize("position", ["in_run", "completion"])
+async def test_an_unread_held_miss_store_never_sends_a_list_without_it(context_factory, monkeypatch, failure, position):
+    # after a restart the stored miss may be there: a Redis read that fails or stalls ends the run as the
+    # validator's own Redis failure (the cycle is withheld), inside the guard's budget; at completion too, for a run
+    # that ended before the in-run read
+    from unittest.mock import AsyncMock
+
+    import redis.exceptions
+
+    from helpers import FakeRedis, build_services
+    from services.task.messages import GpuCountMessages
+    from services.task.pipeline import CheckResult, Pipeline
+
+    class Unread(FakeRedis):
+        async def get(self, key):
+            if failure == "stall":
+                await asyncio.Event().wait()
+            raise redis.exceptions.ConnectionError("pool timeout")
+
+    class _Fatal:
+        check_id = "gpu.count"
+        fatal = True
+
+        async def run(self, ctx):
+            return CheckResult(
+                passed=False,
+                event=rental_egress_guard.render_message(
+                    GpuCountMessages.COUNT_EXCEEDS, ctx=ctx, check_id=self.check_id, what={}
+                ),
+            )
+
+    _capable(monkeypatch)
+    _rented(monkeypatch)
+    monkeypatch.setattr(rental_egress_guard, "_REDIS_TIMEOUT_SECONDS", 0.05)
+    ctx = context_factory(ssh=_ssh(helper_rc=4), services=build_services(redis=Unread()))
+    if position == "in_run":
+        run = RentalEgressGuardCheck(rented_only=True).run(ctx)
+    else:
+        run = Pipeline([_RootLogin(), _Fatal(), RentalEgressGuardCheck()], AsyncMock()).run(ctx)
+
+    with pytest.raises((redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):
+        await asyncio.wait_for(run, timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_the_store_is_read_once_per_node_per_process_after_a_read_that_answers(context_factory, monkeypatch):
+    import redis.exceptions
+
+    from helpers import FakeRedis, build_services
+
+    class Counted(FakeRedis):
+        gets = 0
+        fail_next = True
+
+        async def get(self, key):
+            self.gets += 1
+            if self.fail_next:
+                self.fail_next = False
+                raise redis.exceptions.ConnectionError("pool timeout")
+            return await super().get(key)
+
+    _capable(monkeypatch)
+    _rented(monkeypatch)
+    redis_ = Counted()
+    services = build_services(redis=redis_)
+    check = RentalEgressGuardCheck(rented_only=True)
+
+    with pytest.raises(redis.exceptions.ConnectionError):
+        await check.run(context_factory(ssh=_ssh(helper_rc=4), services=services))
+    for _ in range(3):
+        assert _reported(await check.run(context_factory(ssh=_ssh(helper_rc=4), services=services))) == []
+
+    # the failed read is retried by the next check; once one answers, memory is the store's copy
+    assert redis_.gets == 2
+
+
+
+
+@pytest.mark.asyncio
 async def test_a_failed_read_is_fail_open_and_never_hides_the_node(context_factory, monkeypatch):
     from services.task.availability import availability_errors
 
@@ -1631,6 +1865,9 @@ def _reads(events, answer):
         def abort(self):
             events.append(("aborted", True))
 
+        async def _make_global_request(self, request):
+            pass
+
     @contextlib.asynccontextmanager
     async def connect():
         if answer == "unopened":
@@ -1644,15 +1881,16 @@ def _reads(events, answer):
 @pytest.mark.parametrize(
     ("capable", "answer", "falls_back", "expected"),
     [
-        (True, True, False, ["apply", "read"]),
-        (True, False, True, ["apply", "read"]),  # missing after the write: the validator's guard writes them
-        (True, None, False, ["apply", "read"]),  # unreadable: fail-open, as the guard
+        # the read's own connection is aborted once it is done: nothing more runs on it
+        (True, True, False, ["apply", "read", "aborted"]),
+        (True, False, True, ["apply", "read", "aborted"]),  # missing after the write: the validator's guard writes them
+        (True, None, False, ["apply", "read", "aborted"]),  # unreadable: fail-open, as the guard
         (True, "stalled", False, ["apply", "read", "aborted"]),  # bounded, its connection aborted
         (True, "unopened", False, ["apply"]),  # a dial that never answers: bounded, proceeds
         (False, False, False, []),  # an older executor: the guard writes them, as before, with no wait
-        (True, "no-boot", True, ["apply", "read"]),  # live rules, boot copy not in place: the guard writes it
+        (True, "no-boot", True, ["apply", "read", "aborted"]),  # live rules, boot copy not in place: the guard writes it
         # PR review on lio#2544: another create's new bridge, whose apply has not run yet, is that create's to read
-        (True, "fresh", False, ["apply", "read"]),
+        (True, "fresh", False, ["apply", "read", "aborted"]),
     ],
     ids=[
         "written-then-present",
@@ -1685,6 +1923,68 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
         assert events[0] == ("apply", "miner-hk")
     if "read" in [e[0] for e in events]:
         assert events[1] == ("read", True)  # read under the host lock
+
+
+@pytest.mark.asyncio
+async def test_the_create_reads_every_rental_bridge_back_on_one_ssh_connection(monkeypatch):
+    # 8 Dec 2026: one connection per read command made the step about 9 s of every create's time to running
+    from services import docker_service
+
+    events = []
+    monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, True))
+    reads = _reads(events, True)
+    dials = []
+
+    def connect():
+        dials.append(1)
+        return reads()
+
+    await asyncio.wait_for(
+        docker_service.require_rental_egress_rules(connect, SimpleNamespace(), None, "miner-hk"), 5
+    )
+
+    assert "read" in [e[0] for e in events]
+    assert len(dials) == 1
+
+
+@pytest.mark.asyncio
+async def test_on_a_one_session_host_every_read_on_the_shared_connection_is_answered(monkeypatch, caplog):
+    # sshd (MaxSessions 1) refuses a session opened before its loop has freed the last one; a request it answers
+    # comes after that free
+    from services import docker_service
+
+    events = []
+    monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, True))
+    reads = _reads(events, True)
+
+    @contextlib.asynccontextmanager
+    async def connect():
+        async with reads() as inner:
+
+            class OneSessionHost:
+                last_session_freed = True
+
+                async def run(self, command):
+                    if not self.last_session_freed:
+                        raise asyncssh.ChannelOpenError(asyncssh.OPEN_ADMINISTRATIVELY_PROHIBITED, "open failed")
+                    self.last_session_freed = False
+                    return await inner.run(command)
+
+                async def _make_global_request(self, request):
+                    self.last_session_freed = True
+
+                def abort(self):
+                    inner.abort()
+
+            yield OneSessionHost()
+
+    executor_apply = await asyncio.wait_for(
+        docker_service.require_rental_egress_rules(connect, SimpleNamespace(), None, "miner-hk"), 5
+    )
+
+    assert executor_apply is not None
+    assert [e[0] for e in events] == ["apply", "read", "aborted"]
+    assert "did not complete" not in caplog.text
 
 
 @pytest.mark.asyncio

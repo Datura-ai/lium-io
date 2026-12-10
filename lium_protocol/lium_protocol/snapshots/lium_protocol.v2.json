@@ -204,6 +204,27 @@
       "title": "AuthenticationPayload",
       "type": "object"
     },
+    "AwaitedGpuResets": {
+      "description": "Sent once on every connect, before any resend: the `command_id`s of the resets sent with `answer_until_receipt`\nthat the backend still awaits from this validator. The validator drops every other answer it keeps until a receipt\n(a reset still running is left to finish), so an answer for a pod now served elsewhere does not stay forever. An\nanswer the backend no longer awaits is never resent, so dropping it never runs a reset twice. A backend that\nsends no list changes nothing; an older validator ignores the message.",
+      "properties": {
+        "message_type": {
+          "$ref": "#/$defs/BackendMessageType",
+          "default": "AwaitedGpuResets"
+        },
+        "reset_command_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Reset Command Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "reset_command_ids"
+      ],
+      "title": "AwaitedGpuResets",
+      "type": "object"
+    },
     "BackendMessageType": {
       "enum": [
         "ContainerCreateRequest",
@@ -225,7 +246,9 @@
         "ResetPodGpuRequest",
         "LockPodGpuClocksRequest",
         "RecheckExecutorRequest",
-        "ContainerDeleteOnNodeLeftRequest"
+        "ContainerDeleteOnNodeLeftRequest",
+        "GpuResetResultReceipt",
+        "AwaitedGpuResets"
       ],
       "title": "BackendMessageType",
       "type": "string"
@@ -3784,6 +3807,72 @@
       "title": "GpuResetOutcome",
       "type": "object"
     },
+    "GpuResetResultReceipt": {
+      "description": "The backend handled the `PodGpuResetResult` of the reset sent with `command_id` = `reset_command_id`. Sent for\nevery result it reads, a replay or a late one included; the validator drops that reset's kept answer.",
+      "properties": {
+        "command_id": {
+          "default": "",
+          "title": "Command Id",
+          "type": "string"
+        },
+        "executor_id": {
+          "title": "Executor Id",
+          "type": "string"
+        },
+        "message_type": {
+          "$ref": "#/$defs/BackendMessageType",
+          "default": "GpuResetResultReceipt"
+        },
+        "miner_address": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Miner Address"
+        },
+        "miner_hotkey": {
+          "title": "Miner Hotkey",
+          "type": "string"
+        },
+        "miner_port": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Miner Port"
+        },
+        "pod_id": {
+          "title": "Pod Id",
+          "type": "string"
+        },
+        "reset_command_id": {
+          "title": "Reset Command Id",
+          "type": "string"
+        },
+        "workload_kind": {
+          "$ref": "#/$defs/WorkloadKind",
+          "default": "CUSTOMER_RENTAL"
+        }
+      },
+      "required": [
+        "miner_hotkey",
+        "executor_id",
+        "pod_id",
+        "reset_command_id"
+      ],
+      "title": "GpuResetResultReceipt",
+      "type": "object"
+    },
     "IncentiveReason": {
       "description": "One structured zero-incentive reason (DAH-2340). `reason` is an append-only machine-readable code\nthe backend keys off; `message_for_miner` is free text; `context` grows by key, never renames.",
       "properties": {
@@ -4892,6 +4981,11 @@
           "default": null,
           "title": "Sent At"
         },
+        "stopped_by_reset": {
+          "default": false,
+          "title": "Stopped By Reset",
+          "type": "boolean"
+        },
         "workload_kind": {
           "$ref": "#/$defs/WorkloadKind",
           "default": "CUSTOMER_RENTAL"
@@ -5581,6 +5675,17 @@
           "title": "Filler Create Kill Executor Ids",
           "type": "array"
         },
+        "filler_gpu_uuids_by_executor": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "title": "Filler Gpu Uuids By Executor",
+          "type": "object"
+        },
         "filler_ports_by_executor": {
           "additionalProperties": {
             "items": {
@@ -5897,6 +6002,21 @@
           "default": null,
           "title": "Gpu Count"
         },
+        "gpu_uuids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gpu Uuids"
+        },
         "pod_id": {
           "title": "Pod Id",
           "type": "string"
@@ -5944,6 +6064,11 @@
     "ResetPodGpuRequest": {
       "description": "1.16.0: the renter asked to reset the GPUs of their running pod. `gpu_uuids` is every GPU\nthe backend holds for the pod; `gpu_indices` picks some of them by pod index (the pod's GPUs sorted by\nhost PCI bus id, the 0..n-1 order `nvidia-smi` shows inside the pod), None for all of them. Answered by\n`validator_to_backend.PodGpuResetResult` with the same `request_id`.",
       "properties": {
+        "answer_until_receipt": {
+          "default": false,
+          "title": "Answer Until Receipt",
+          "type": "boolean"
+        },
         "command_id": {
           "default": "",
           "title": "Command Id",
@@ -6843,6 +6968,9 @@
     "AddSshPublicKey": {
       "$ref": "#/$defs/AddSshPublicKeyRequest"
     },
+    "AwaitedGpuResets": {
+      "$ref": "#/$defs/AwaitedGpuResets"
+    },
     "BackupContainerRequest": {
       "$ref": "#/$defs/BackupContainerRequest"
     },
@@ -6878,6 +7006,9 @@
     },
     "GetPodLogsRequestFromServer": {
       "$ref": "#/$defs/GetPodLogsRequestFromServer"
+    },
+    "GpuResetResultReceipt": {
+      "$ref": "#/$defs/GpuResetResultReceipt"
     },
     "InstallJupyterServer": {
       "$ref": "#/$defs/InstallJupyterServerRequest"
@@ -6930,7 +7061,7 @@
       "$ref": "#/$defs/RentedExecutorsResponse"
     }
   },
-  "protocol_version": "2.18.0",
+  "protocol_version": "2.20.0",
   "socket_replies": {
     "RentedMachineResponse": {
       "$ref": "#/$defs/RentedMachineResponse"

@@ -26,6 +26,7 @@ from datura.rental_egress import POD_NETWORK_LABEL, RENTAL_NETWORK_NAME, is_rent
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.const import RENTAL_CPU_COUNT_LABEL
 from services.node_host import NodeHostError, dial_validated, reports_registered_host_key, resolve_node_host
+from services.static_sshd import ENVIRONMENT_SCRIPT
 
 
 # 1 h: no rental pull that succeeded in 30 days took more than 44 min (DAH-3720).
@@ -690,29 +691,30 @@ class RentalDockerSdkClient:
         except (AttributeError, ValueError):
             return False
 
-    async def local_image_is_current(
-        self, *, image: str, auth_config: dict[str, str] | None = None
-    ) -> bool:
-        """True when the local image has the digest that the registry has now for this tag."""
-        if "@sha256:" in image:
-            return True  # a digest reference cannot move
+    async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
+        """The digest the registry gives this rent for the image; raises when the registry does not answer it.
+
+        Asked with the rent's credentials, then anonymously (a public image whose attached credential expired), inside
+        one deadline. Never with credentials this client holds from elsewhere: docker-py reads `auth_config=None` as
+        "use the client's own config", so the anonymous ask sends an explicit `{}`.
+        """
+
+        async def digest(auth: dict[str, str]) -> str:
+            distribution = await _in_docker_thread(self._api_client.inspect_distribution, image, auth_config=auth)
+            return distribution["Descriptor"]["digest"]
+
+        async def ask() -> str:
+            if auth_config:
+                with suppress(Exception):
+                    return await digest(auth_config)
+            return await digest({})
+
         try:
-            local_image = await _in_docker_thread(self._api_client.inspect_image, image)
-            distribution = await asyncio.wait_for(
-                _in_docker_thread(
-                    self._api_client.inspect_distribution, image, auth_config=auth_config
-                ),
-                timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS,
-            )
+            return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK registry digest check failed", exc)
             ) from exc
-        remote_digest = distribution["Descriptor"]["digest"]
-        return any(
-            repo_digest.endswith(f"@{remote_digest}")
-            for repo_digest in local_image.get("RepoDigests") or ()
-        )
 
     async def run_container(self, spec: ContainerRunSpec) -> str | None:
         """Creates and starts the container; returns its ID (None if Docker gave none).
@@ -1970,7 +1972,7 @@ def build_environment_exec_spec(
         return None
     return ContainerExecSpec(
         container_name=container_name,
-        argv=("sh", "-c", "cat >> /etc/environment"),
+        argv=("sh", "-c", ENVIRONMENT_SCRIPT),
         stdin="".join(f"{line}\n" for line in env_lines),
     )
 

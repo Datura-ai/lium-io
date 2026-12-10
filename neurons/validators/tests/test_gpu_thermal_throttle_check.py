@@ -439,6 +439,10 @@ async def test_a_collapse_fail_hides_the_node_at_once(context_factory, held):
     assert entry.reason_code == AvailabilityErrorCode.GPU_THERMAL_COLLAPSE
     assert (entry.reach_source, entry.reach_target) == ("validator", "gpu")
     assert entry.what_we_saw.get("held_from_rental", False) is held
+    if held:
+        # a retained hold may be a power brake at full clock: no cycle reading names a collapse (QA 6225328924)
+        assert result.event.event == entry.message == Msg.COLLAPSED.event
+        assert "collapsed" not in entry.message
 
 
 @pytest.mark.asyncio
@@ -546,6 +550,8 @@ async def test_a_collapsed_gpu_under_another_miners_rental_on_a_different_endpoi
 # --- the event names the cause the driver reports, never heat for a slowdown it does not call thermal ---------
 
 HW_POWER_BRAKE = 0x80
+# the brake as the incident and the prod log replay show it: always with HW_SLOWDOWN (review 6223273500)
+LOGGED_BRAKE = HW_SLOWDOWN | HW_POWER_BRAKE
 
 
 @pytest.mark.asyncio
@@ -608,6 +614,185 @@ async def test_a_warning_names_the_cause_from_the_reason_bits(context_factory, r
 
 
 # --------------------------------------------------------------------------------------------------
+# DAH-7770: a hardware power brake at full reported clock
+# --------------------------------------------------------------------------------------------------
+def _brake_key(context_factory) -> str:
+    ctx = context_factory()
+    return f"{gpu_thermal_throttle.BRAKE_SEEN_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bits", [LOGGED_BRAKE, LOGGED_BRAKE | SW_POWER_CAP], ids=["0x88", "0x8c"])
+async def test_a_power_brake_at_full_clock_warns_then_collapses_on_the_next_busy_reading(context_factory, bits):
+    # Arrange: the incident's reading, all at the max clock
+    redis = FakeRedis()
+    braked = h100(clocks_event_reasons=bits)
+
+    # Act
+    first = await run(context_factory, braked, redis=redis)
+    second = await run(context_factory, braked, redis=redis)
+
+    # Assert
+    assert first.passed is True
+    assert first.event.reason_code == Msg.THROTTLED.reason
+    assert first.event.what_we_saw["gpus"][0]["causes"] == ["power_brake"]
+    assert second.passed is False
+    assert second.event.reason_code == Msg.COLLAPSED.reason
+    # the clock never dropped, so the title does not say it collapsed (review 6205112533)
+    assert second.event.event == "GPU held back by a power brake"
+    assert json.loads(redis.store[_hold_key(context_factory)])["gpus"] == ["GPU-aaaa"]
+
+
+@pytest.mark.asyncio
+async def test_a_bare_power_brake_bit_only_warns_however_often_it_is_seen(context_factory):
+    # 0x80 without HW_SLOWDOWN is never logged on main, so its prod count is unknown: it warns, never holds
+    redis = FakeRedis()
+    braked = h100(clocks_event_reasons=HW_POWER_BRAKE)
+
+    first = await run(context_factory, braked, redis=redis)
+    second = await run(context_factory, braked, redis=redis)
+
+    assert first.event.reason_code == Msg.THROTTLED.reason
+    assert first.event.what_we_saw["gpus"][0]["causes"] == ["power_brake"]
+    assert second.passed is True
+    assert second.event.reason_code == Msg.THROTTLED.reason
+    assert _hold_key(context_factory) not in redis.store
+    assert _brake_key(context_factory) not in redis.store
+
+
+@pytest.mark.asyncio
+async def test_an_isolated_power_brake_followed_by_a_clean_reading_is_never_held(context_factory):
+    redis = FakeRedis()
+
+    await run(context_factory, h100(clocks_event_reasons=LOGGED_BRAKE), redis=redis)
+    clean = await run(context_factory, h100(), redis=redis)
+    braked_again = await run(context_factory, h100(clocks_event_reasons=LOGGED_BRAKE), redis=redis)
+
+    assert clean.event.reason_code == Msg.OK.reason
+    assert braked_again.passed is True
+    assert braked_again.event.reason_code == Msg.THROTTLED.reason
+    assert _hold_key(context_factory) not in redis.store
+
+
+@pytest.mark.asyncio
+async def test_an_idle_reading_between_two_braked_ones_keeps_the_first_sighting(context_factory):
+    redis = FakeRedis()
+
+    await run(context_factory, h100(clocks_event_reasons=LOGGED_BRAKE), redis=redis)
+    idle = await run(context_factory, IDLE_ROW, redis=redis)
+    second = await run(context_factory, h100(clocks_event_reasons=LOGGED_BRAKE), redis=redis)
+
+    assert idle.event.reason_code == Msg.OK.reason
+    assert second.event.reason_code == Msg.COLLAPSED.reason
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_brake_on_a_rented_node_only_warns_and_holds_it_for_when_it_is_free(context_factory):
+    redis = FakeRedis()
+    braked = h100(clocks_event_reasons=LOGGED_BRAKE)
+
+    await run(context_factory, braked, rented=True, redis=redis)
+    rented = await run(context_factory, braked, rented=True, redis=redis)
+    free = await run(context_factory, IDLE_ROW, redis=redis)
+
+    assert rented.passed is True
+    assert rented.event.reason_code == Msg.THROTTLED.reason
+    assert free.passed is False
+    assert free.event.what_we_saw["held_gpu_uuids"] == ["GPU-aaaa"]
+
+
+@pytest.mark.asyncio
+async def test_a_held_card_still_braking_at_full_clock_does_not_clear_the_hold(context_factory):
+    redis = FakeRedis()
+    await run(context_factory, COLLAPSED_ROW, rented=True, redis=redis)
+
+    result = await run(context_factory, h100(clocks_event_reasons=HW_POWER_BRAKE), redis=redis)
+
+    assert result.passed is False
+    assert result.event.what_we_saw["held_gpu_uuids"] == ["GPU-aaaa"]
+
+
+@pytest.mark.asyncio
+async def test_a_held_card_braking_under_the_validators_load_stays_collapsed(context_factory):
+    redis = FakeRedis()
+    braked = h100(clocks_event_reasons=LOGGED_BRAKE)
+    await run(context_factory, braked, redis=redis)
+    await run(context_factory, braked, redis=redis)
+
+    result = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(braked))
+
+    assert result.passed is False
+    assert result.event.what_we_saw["collapsed_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_clean_reading_under_the_validators_load_forgets_the_brake_sightings(context_factory):
+    # review 6226933548: the load's clean reading clears the hold as the cycle's own does, so the next brake only warns
+    redis = FakeRedis()
+    braked = h100(clocks_event_reasons=LOGGED_BRAKE)
+    await run(context_factory, braked, redis=redis)
+    await run(context_factory, braked, redis=redis)
+
+    recovered = await run(context_factory, IDLE_ROW, redis=redis, runner=LoadRunner(h100()))
+    forgotten = _brake_key(context_factory) not in redis.store
+    first = await run(context_factory, braked, redis=redis)
+    second = await run(context_factory, braked, redis=redis)
+
+    assert recovered.passed is True
+    assert forgotten
+    assert first.passed is True
+    assert first.event.reason_code == Msg.THROTTLED.reason
+    assert second.passed is False
+    assert second.event.reason_code == Msg.COLLAPSED.reason
+
+
+@pytest.mark.asyncio
+async def test_a_sighting_older_than_a_day_does_not_confirm_even_when_another_gpu_renews_the_key(
+    context_factory, monkeypatch
+):
+    # review 6227962266: A braked at 0 h, B at 20 h, A at 40 h is two separate brakes of A, not one confirmed
+    redis = FakeRedis()
+    braked_a = h100(clocks_event_reasons=LOGGED_BRAKE)
+    braked_b = h100(uuid="GPU-bbbb", clocks_event_reasons=LOGGED_BRAKE)
+    idle_a = dict(IDLE_ROW)
+    idle_b = h100(uuid="GPU-bbbb", gpu_utilization=0, graphics_speed=345, clocks_event_reasons=GPU_IDLE)
+    clock = {"now": 1_000_000.0}
+    monkeypatch.setattr(gpu_thermal_throttle, "_now", lambda: clock["now"])
+
+    await run(context_factory, braked_a, idle_b, redis=redis)
+    clock["now"] += 20 * 3600
+    await run(context_factory, idle_a, braked_b, redis=redis)
+    clock["now"] += 20 * 3600
+    result = await run(context_factory, braked_a, idle_b, redis=redis)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.THROTTLED.reason
+
+
+@pytest.mark.asyncio
+async def test_the_power_cap_bit_alone_at_full_clock_is_no_brake(context_factory):
+    # a capped card (the PEARL filler's lowered limit) reports SW_POWER_CAP, never the brake
+    redis = FakeRedis()
+    capped = h100(clocks_event_reasons=SW_POWER_CAP, power_limit=490, power_default_limit=700)
+
+    await run(context_factory, capped, redis=redis)
+    second = await run(context_factory, capped, redis=redis)
+
+    assert second.event.reason_code == Msg.OK.reason
+    assert redis.store == {}
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_writes_no_brake_sighting(context_factory, monkeypatch):
+    monkeypatch.setattr(gpu_thermal_throttle.settings, "DRY_RUN", True)
+    redis = FakeRedis()
+
+    await run(context_factory, h100(clocks_event_reasons=LOGGED_BRAKE), redis=redis)
+
+    assert _brake_key(context_factory) not in redis.store
+
+
+# --------------------------------------------------------------------------------------------------
 # DAH-6469: the validator loads a held node's cards itself
 # --------------------------------------------------------------------------------------------------
 @pytest.mark.asyncio
@@ -639,6 +824,35 @@ async def test_a_collapse_under_the_load_keeps_the_node_out(context_factory):
     assert result.event.what_we_saw["collapsed_count"] == 1
     assert result.event.what_we_saw["load_probe"]["still_held"] == ["GPU-aaaa"]
     assert json.loads(redis.store[_hold_key(context_factory)])["gpus"] == ["GPU-aaaa"]
+
+
+@pytest.mark.asyncio
+async def test_a_card_seen_braked_before_that_brakes_again_under_the_load_collapses(context_factory):
+    # review 6227927339: a card outside the hold, braked in an earlier cycle and again under the load, is confirmed
+    redis = FakeRedis()
+    braked_b = h100(uuid="GPU-bbbb", clocks_event_reasons=LOGGED_BRAKE)
+    await run(context_factory, COLLAPSED_ROW, braked_b, redis=redis)
+
+    idle_b = h100(uuid="GPU-bbbb", gpu_utilization=0, graphics_speed=345, clocks_event_reasons=GPU_IDLE)
+    result = await run(context_factory, IDLE_ROW, idle_b, redis=redis, runner=LoadRunner(h100(), braked_b))
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.COLLAPSED.reason
+    assert result.event.what_we_saw["collapsed_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_card_first_seen_braked_in_this_cycle_only_warns_under_the_load(context_factory):
+    # the cycle's own scrape and the load reading are one sighting, not two cycles
+    redis = FakeRedis()
+    await run(context_factory, COLLAPSED_ROW, redis=redis)
+    braked_b = h100(uuid="GPU-bbbb", clocks_event_reasons=LOGGED_BRAKE)
+
+    result = await run(context_factory, IDLE_ROW, braked_b, redis=redis, runner=LoadRunner(h100(), braked_b))
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.THROTTLED.reason
+    assert "GPU-bbbb" in json.loads(redis.store[_brake_key(context_factory)])
 
 
 @pytest.mark.asyncio

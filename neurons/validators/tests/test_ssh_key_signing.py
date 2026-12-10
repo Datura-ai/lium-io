@@ -479,3 +479,31 @@ async def test_removal_signature_is_over_the_removal_blob_only(rest_miner_servic
     assert removed is True
     assert validator_keypair.verify(ssh_pubkey_removal_blob(_SSH_KEY), signature)
     assert not validator_keypair.verify(ssh_pubkey_signing_blob(_SSH_KEY), signature)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"message_type": "FailedRequest", "details": "executors did not confirm the key removal: exec-1"},
+        {},
+        None,
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_removal_counts_only_when_the_miner_answers_sshkeyremoved(rest_miner_service, validator_keypair, answer):
+    """The miner answers a refused removal as 200 + FailedRequest: a 200 alone is no proof the key is gone."""
+
+    async def _make_rest_request(method, url, json_data, headers, timeout, log_extra, operation_name):
+        return 200, answer
+
+    rest_miner_service._make_rest_request = _make_rest_request
+    removed = await rest_miner_service._remove_ssh_key_via_rest(
+        base_url="http://192.0.2.10:8091",
+        my_key=validator_keypair,
+        public_key=_SSH_KEY.encode(),
+        miner_hotkey="miner-a",
+        executor_id=None,
+        log_extra={},
+    )
+
+    assert removed is False

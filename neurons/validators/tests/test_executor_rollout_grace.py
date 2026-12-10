@@ -349,6 +349,35 @@ async def test_a_session_lost_with_only_a_reaped_pod_state_still_publishes_it():
 
 
 @pytest.mark.asyncio
+async def test_a_withheld_verdict_still_delivers_its_pod_states_and_no_spec():
+    """DAH-7816 review: a rental probe held for the cycle-end read (a rental since the snapshot) read the containers of
+    the pods the backend is deleting, and the withheld result took those states with it, so the backend never learnt
+    a container was gone. They go out in the PodStatesReport alone; no spec, so the verdict stays withheld."""
+    validator_process = _validator_process(_tracker(_FakeRedis()))
+    validator_process.miner_service = _miner_service({})
+    validator_process.miner_service.redis_service = AsyncMock()
+    held = _scored("node-1")
+    observed_at = datetime.now(UTC)
+    held.pod_states = [
+        PodContainerState(pod_id="pod-gone", container_state=ContainerState.ABSENT, observed_at=observed_at),
+        PodContainerState(pod_id="pod-still", container_state=ContainerState.RUNNING, observed_at=observed_at),
+    ]
+    quiet = _scored("node-2")
+
+    await validator_process.publish_withheld_pod_states(
+        [WithheldVerdict(miner_hotkey="5Miner", result=held), WithheldVerdict(miner_hotkey="5Miner", result=quiet)]
+    )
+
+    publish = validator_process.miner_service.redis_service.publish
+    assert [call.args[0] for call in publish.await_args_list] == ["POD_STATES_CHANNEL"]
+    sent = publish.await_args.args[1]
+    assert sent["miner_hotkey"] == "5Miner" and sent["executor_uuid"] == held.executor_info.uuid
+    states = {s["pod_id"]: s["container_state"] for s in sent["pod_states"]}
+    assert states == {"pod-gone": "absent", "pod-still": "running"}
+    validator_process.miner_service.publish_machine_specs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("findings", [None, []])
 async def test_pod_ssh_only_with_an_unknown_earlier_list_erases_nothing(findings):
     """Review 4472994399: with no finding and only pod SSH observations, availability_errors goes out None, so the

@@ -182,6 +182,7 @@ class ConnectivityOrchestrator:
                 declared_port_count=declared_port_count,
                 port_ranges=port_ranges,
                 dind_skipped=True,
+                batch_start_hung=probe_result.start_hung,
             )
         sysbox_requested = sysbox_runtime
         started_at = datetime.now(UTC).isoformat()
@@ -227,6 +228,7 @@ class ConnectivityOrchestrator:
             declared_port_count=declared_port_count,
             port_ranges=port_ranges,
             host_runtime_fault=dind_result.sshd_never_answered,
+            batch_start_hung=probe_result.start_hung,
             sysbox_measured=dind_result.sysbox_runtime
             if dind_result.success and sysbox_requested and not dind_result.sysbox_timed_out
             else None,

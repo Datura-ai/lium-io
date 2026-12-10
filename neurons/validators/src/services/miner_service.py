@@ -382,7 +382,11 @@ async def _gocryptfs_mount_is_live(ssh_client, container_name: str, plaintext_pa
             continue
         separator = fields.index("-")
         if fields[4] == plaintext_path and fields[separator + 1] == "fuse.gocryptfs":
-            return True
+            # a dead gocryptfs daemon keeps its mountinfo entry; the path's own ENOTCONN tells it
+            stat = await ssh_client.run(
+                f"docker exec {container_q} stat -c %i {shlex.quote(plaintext_path)}", timeout=30
+            )
+            return "Transport endpoint is not connected" not in f"{stat.stdout or ''}{stat.stderr or ''}"
     return False
 
 
@@ -1608,6 +1612,14 @@ class MinerService:
             )
         return [state.model_dump(mode="json") for state in bounded]
 
+    async def publish_pod_states(self, result: JobResult, miner_hotkey: str) -> None:
+        """DAH-7816: what a run with no verdict (withheld, or held for the cycle end) observed of its pods still goes
+        out, in the PodStatesReport alone: no spec, so no verdict is published, and the backend still learns a
+        container it is deleting is gone."""
+        await self._publish_pod_states_report(
+            result, miner_hotkey=miner_hotkey, default_extra={"miner_hotkey": miner_hotkey}
+        )
+
     async def _publish_pod_states_report(self, result: JobResult, *, miner_hotkey: str, default_extra: dict) -> None:
         """DAH-3338: every state of the cycle, in chunks of POD_STATES_MAX_ITEMS, right after the spec.
 
@@ -1784,7 +1796,9 @@ class MinerService:
     async def _report_storage_dispatch_failure(self, payload: ContainerBaseRequest, result: object) -> None:
         """A Restic backup/restore that fails before its runner starts (executor unreachable, old image)
         reports nothing itself, so the backend waited 20 min and logged "stopped reporting progress".
-        Report the failure now. The backend ignores a second report on a log that is already terminal."""
+        Report the failure now. The backend ignores a second report on a log that is already terminal.
+        Never for another engine: its job keeps no record on the executor, so a lost launch answer or a resend beside a
+        running job cannot be told from a job that never started; the backend's progress timeout decides those."""
         if not isinstance(result, FailedContainerRequest) or getattr(payload, "backup_engine", None) != "restic":
             return
         if isinstance(payload, BackupContainerRequest):
@@ -2211,7 +2225,7 @@ class MinerService:
                 miner_hotkey=miner_hotkey,
             )
 
-            status, _ = await self._make_rest_request(
+            status, data = await self._make_rest_request(
                 method="POST",
                 url=f"{base_url}/api/validator/ssh-pubkey-remove",
                 json_data=self._serialize_request(remove_request),
@@ -2221,13 +2235,17 @@ class MinerService:
                 operation_name="SSH key removal",
             )
 
-            if status != 200:
+            # the miner answers a refusal as 200 + FailedRequest: only SSHKeyRemoved means every executor removed it
+            message_type = data.get("message_type") if isinstance(data, dict) else None
+            if status != 200 or message_type != RequestType.SSHKeyRemoved.value:
                 logger.warning(
                     _m(
                         "Failed to remove SSH key via REST API. Validator key may still be present on miner",
                         extra=get_extra_info({
                             **log_extra,
                             "status": status,
+                            "message_type": message_type,
+                            "details": data.get("details") if isinstance(data, dict) else None,
                             "miner_hotkey": miner_hotkey,
                             "executor_id": executor_id,
                         }),

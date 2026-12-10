@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, Field
 
 from core.config import get_total_burn_emission, settings, shared_client
+from core.nvidia_driver import compliant_driver_version
 from core.utils import _m, get_logger
 from incentive.config import BASE_GPU_MAP
 from incentive.eligibility import earns_spot_rental_incentive, is_missing_discord_after_cutoff
@@ -148,6 +149,8 @@ class PortLimitedRemainder(BaseModel):
     unpaid_gpu_count: int
     # the count is this deferred cycle's filler ports (DAH-5851), not a measure of the node's free ports
     port_check_deferred: bool = False
+    # why it was deferred (ContextState.port_check_deferred_cause): the provider is told this cause
+    port_check_deferred_cause: str = "disk_pressure"
 
 
 class DiskLimitedRemainder(BaseModel):
@@ -683,6 +686,7 @@ class RentalPriceIncentive(DefaultIncentive):
         # free GPUs below one whole split can't be listed or rented, so they get no idle pay either
         if free_split_count > 0 and available >= MIN_PORT_COUNT and paid_split_count >= free_split_count:
             return None
+        cause: Any = result.spec.get("port_check_deferred_cause")
         return PortLimitedRemainder(
             available_port_count=available,
             required_port_count=max(free_split_count, MIN_PORT_COUNT),
@@ -693,6 +697,8 @@ class RentalPriceIncentive(DefaultIncentive):
             if paid_split_count == 0
             else (free_split_count - paid_split_count) * result.gpu_splitting_min_count,
             port_check_deferred=port_check_deferred,
+            # an older validator's spec carries no cause: its deferrals were all disk pressure
+            port_check_deferred_cause=cause if isinstance(cause, str) else "disk_pressure",
         )
 
     @staticmethod
@@ -1809,7 +1815,7 @@ class RentalPriceIncentive(DefaultIncentive):
             collateral_deposited=params.collateral_deposited,
             sysbox_runtime=params.sysbox_runtime,
             # Price estimates assume a compliant driver (no requirement penalty).
-            nvidia_driver_version=settings.MIN_NVIDIA_DRIVER_VERSION,
+            nvidia_driver_version=compliant_driver_version(),
         )
 
         await self.score_added_result("estimate", fake_result)
@@ -1878,13 +1884,15 @@ class RentalPriceIncentive(DefaultIncentive):
         if self._seed_snapshot is not None:
             epoch_subnet_emission = self.epoch_subnet_emission
         else:
-            tao_price = await self.price_provider.get_tao_price()
+            tao_price = await self.price_provider.get_tao_price(self.redis_service)
             alpha_rate = await self.price_provider.get_alpha_rate()
 
             if tao_price is None or alpha_rate is None:
+                # the validator loop keeps the previous weights for this cycle (price_missing)
+                self.price_missing = True
                 logger.warning(
                     _m(
-                        "Failed to fetch TAO price or alpha rate - falling back to 0 rental share",
+                        "Failed to fetch TAO price or alpha rate - this cycle changes no weights",
                         extra={
                             "tao_price": tao_price,
                             "alpha_rate": alpha_rate,
