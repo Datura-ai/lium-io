@@ -848,7 +848,7 @@ async def test_a_kill_without_an_exit_event_falls_back_to_killing_the_processes(
         if cmd.startswith("/usr/bin/docker kill"):
             ssh.commands.append(cmd)
             return _ssh_result(exit_status=1, stderr="cannot kill container: tried to kill container, but did not receive an exit event")
-        if "{{.State.Pid}}" in cmd and "mountinfo" not in cmd:  # not the layer or mount read
+        if "kill -9 $pid" in cmd:  # the direct kill, not the layer or mount read
             killed_directly.append(cmd)
         if "docker inspect -f '{{.State.Running}}'" in cmd and killed_directly:
             return _ssh_result(stdout="false\n" if direct_kill_stops else "true\n")
@@ -1079,6 +1079,48 @@ def test_the_direct_kill_reads_a_killed_init_as_gone():
     child.wait()
     assert ran.stdout.strip().endswith("init=gone"), ran.stdout
     assert f"pid={child.pid}" in ran.stdout
+
+
+def test_the_direct_kill_aborts_only_the_pods_own_fuse_connections_before_the_kill(tmp_path):
+    # A process blocked on a FUSE mount whose daemon no longer answers outlives SIGKILL; aborting the
+    # connection ends the wait. Fake /proc and fusectl files: only the script's own reading runs here.
+    import subprocess
+
+    pod_info = tmp_path / "pod_mountinfo"
+    pod_info.write_text(
+        "1 0 0:40 / / rw - overlay overlay rw\n"
+        "36 1 0:52 / /cipher rw,nosuid - fuse.gocryptfs gocryptfs rw,user_id=0\n"
+        "37 1 0:61 / /shared rw - fuse.s3fs s3fs rw\n"
+        "38 1 0:22 / /sys/fs/fuse/connections rw - fusectl fusectl rw\n"
+    )
+    host_info = tmp_path / "host_mountinfo"
+    host_info.write_text("50 1 0:61 / /mnt/shared rw - fuse.s3fs s3fs rw\n")
+    conns = tmp_path / "connections"
+    for conn in ("52", "61", "77", "22"):  # 77: another pod's mount
+        (conns / conn).mkdir(parents=True)
+        (conns / conn / "abort").write_text("")
+
+    script = DockerCommand.kill_container_processes("pod_x")
+    assert script.index("/abort") < script.index("kill -9 $pid")
+    lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
+    child = subprocess.Popen(["sleep", "60"])
+    try:
+        fake = (
+            script.replace(lookup, str(child.pid))
+            .replace("/proc/$pid/mountinfo", str(pod_info))
+            .replace("/proc/1/mountinfo /proc/self/mountinfo", str(host_info))
+            .replace("/proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections", str(conns))
+        )
+        ran = subprocess.run(["sh", "-c", fake], capture_output=True, text=True, timeout=20)
+    finally:
+        child.kill()
+    child.wait()
+
+    assert (conns / "52" / "abort").read_text() == "1\n", ran.stdout
+    for untouched in ("61", "77", "22"):
+        assert (conns / untouched / "abort").read_text() == "", untouched
+    assert "fuse_aborted=52," in ran.stdout
+    assert ran.stdout.strip().endswith("init=gone"), ran.stdout
 
 
 def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone():

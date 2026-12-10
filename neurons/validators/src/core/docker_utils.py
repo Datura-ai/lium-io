@@ -116,18 +116,33 @@ class DockerCommand:
         event": the process is wedged, typically in uninterruptible I/O on a dead mount), `docker rm -f`
         fails forever and the container keeps its published ports. The executor runs `pid: host` and
         privileged, so the host pids are visible: killing the shim makes containerd report the task
-        as exited and dockerd then lets `docker rm -f` through. Prints what was killed and
+        as exited and dockerd then lets `docker rm -f` through. A process blocked on a FUSE mount whose
+        daemon no longer answers sleeps uninterruptibly and outlives any SIGKILL, so first the FUSE
+        connections mounted in the container's own mount namespace are aborted (fusectl ``abort``);
+        one the host or the executor also has mounted is never touched. Prints what was killed and
         ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
         zombie: the wedge), ``init=unknown`` when its start time could not be read from a /proc entry that is still there, else ``init=gone``; exit 0 always.
         """
         quoted = shlex.quote(name)
         # /proc/<pid>/stat after the comm's closing paren: field 1 is the state, field 20 the start time
         stat = "sed 's/.*) //' /proc/$pid/stat 2>/dev/null"
+        # FUSE connection ids (the fusectl dir name: the mount's dev_t, major<<20|minor) from mountinfo lines.
+        # shortcut: reads the init's mount namespace only, not ones its children unshared; widen if that is seen.
+        fuse_ids = (
+            "awk -v ORS=' ' '{for(i=7;i<=NF;i++) if($i==\"-\"){t=$(i+1); "
+            "if(t==\"fuse\"||t==\"fuseblk\"||t~/^fuse[.]/){split($3,d,\":\"); print d[1]*1048576+d[2]} break}}'"
+        )
         return (
             f"pid=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {quoted} 2>/dev/null); "
             "if [ -n \"$pid\" ] && [ \"$pid\" != 0 ]; then "
             f"started=$({stat} | cut -d' ' -f20); "
             "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
+            f"own=$({fuse_ids} /proc/$pid/mountinfo 2>/dev/null); "
+            f"shared=\" $({fuse_ids} /proc/1/mountinfo /proc/self/mountinfo 2>/dev/null) \"; fuse=; "
+            "for c in $own; do case \"$shared\" in *\" $c \"*) continue;; esac; "
+            "for d in /proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections; do "
+            "[ -e \"$d/$c/abort\" ] || continue; { echo 1 > \"$d/$c/abort\"; } 2>/dev/null && fuse=\"$fuse$c,\"; break; "
+            "done; done; "
             "kill -9 $pid 2>/dev/null; "
             "if [ -n \"$shim\" ] && grep -qa containerd-shim /proc/$shim/cmdline 2>/dev/null; "
             "then kill -9 $shim 2>/dev/null; else shim=; fi; "
@@ -135,7 +150,7 @@ class DockerCommand:
             # no /proc entry at all: init exited and was reaped before the lookup, Docker just has not caught up
             "if [ -z \"$started\" ]; then [ -e /proc/$pid ] && init=unknown; "
             "elif [ \"${now#* }\" = \"$started\" ] && [ \"${now%% *}\" != Z ]; then init=alive; fi; "
-            "echo \"killed pid=$pid started=$started shim=${shim:-none} init=$init\"; fi; true"
+            "echo \"killed pid=$pid started=$started shim=${shim:-none} fuse_aborted=${fuse:-none} init=$init\"; fi; true"
         )
 
     @staticmethod
