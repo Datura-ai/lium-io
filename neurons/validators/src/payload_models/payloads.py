@@ -65,7 +65,8 @@ class CustomOptions(BaseModel):
             return 0
         if custom_options.internal_ports:
             own_ports = {22, 8888} if enable_jupyter else {22}
-            return len([port for port in custom_options.internal_ports if port not in own_ports])
+            # distinct ports: generate_portMappings maps each container port once
+            return len(set(custom_options.internal_ports) - own_ports)
         count = custom_options.initial_port_count
         return count if count is not None and count >= 1 else 0
 

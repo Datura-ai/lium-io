@@ -651,6 +651,7 @@ def test_get_preferred_ports(
 
     # Assert
     assert len(result) == expected_length
+    assert len(set(result)) == len(result)  # each container port once
     assert result[0] == expected_first_port
 
     # Verify all ports are from PREFERRED_POD_PORTS or are extra sequential ports
@@ -661,7 +662,7 @@ def test_get_preferred_ports(
         max_preferred = max(mock_preferred_ports)
         extra_ports = result[11:]
         for i, port in enumerate(extra_ports):
-            assert port == max_preferred + i
+            assert port == max_preferred + 1 + i
     else:
         # All ports should be from PREFERRED_POD_PORTS
         for port in result:
@@ -13899,6 +13900,20 @@ async def test_a_reboot_of_a_pod_already_holding_300_ports_keeps_them_all(docker
 
 
 @pytest.mark.asyncio
+async def test_a_reboot_keeps_a_pods_mappings_when_one_was_moved_to_jupyter(docker_service, monkeypatch):
+    # lium-platform's prepare_ports_data gives Jupyter one of the pod's own user mappings when no fresh port is left
+    internal_ports = list(range(40000, 40300))
+
+    result, _ = await _create_with_ports(
+        docker_service, monkeypatch, CustomOptions(internal_ports=internal_ports), enable_jupyter=True,
+        pod_mapping=_held_mappings([22, 8888, *internal_ports[:-1]]),
+    )
+
+    assert getattr(result, "failure_step", None) != "port_count"
+    docker_service.generate_portMappings.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_a_reboot_cannot_grow_past_the_ports_its_pod_already_holds(docker_service, monkeypatch):
     result, _ = await _create_with_ports(
         docker_service, monkeypatch, CustomOptions(internal_ports=list(range(40000, 40301))),
@@ -13924,6 +13939,20 @@ async def test_generate_portMappings_maps_all_256_ports_besides_ssh_and_jupyter(
     assert [mapping[0] for mapping in result[:2]] == [22, 8888]
     assert {mapping[0] for mapping in result[2:]} == set(range(40000, 40256))
     assert jupyter_map is not None
+
+
+@pytest.mark.asyncio
+async def test_generate_portMappings_maps_a_repeated_container_port_once(docker_service, test_executor_id, test_miner_hotkey):
+    # repeated entries count toward the mapping limit once, so they are mapped once
+    available_raw = [PayloadPortMapping(internal_port=p, external_port=p, docker_port=None) for p in range(30000, 30010)]
+
+    result, _ = await docker_service.generate_portMappings(
+        test_miner_hotkey, test_executor_id, uuid4(), [22, 22, 8888, 8888, 40000, 40000], enable_jupyter=True,
+        available_ports_raw=available_raw, pod_mapping_raw=[],
+    )
+
+    assert [mapping[0] for mapping in result] == [22, 8888, 40000]
+    assert CustomOptions.user_port_count(CustomOptions(internal_ports=[22, 22, 8888, 8888, 40000, 40000]), True) == 1
 
 
 @pytest.mark.real_egress_guard

@@ -6033,7 +6033,8 @@ class DockerService:
                     # unset: a negative count would slice PREFERRED_POD_PORTS from its end; 0 stays SSH only
                     initial_port_count = None
                 # a copy: the edits below must not reach the caller's list or the shared PREFERRED_POD_PORTS
-                docker_internal_ports = list(internal_ports or self._get_preferred_ports(initial_port_count))
+                # one mapping per container port: a port listed twice is mapped once (CustomOptions.user_port_count counts the same way)
+                docker_internal_ports = list(dict.fromkeys(internal_ports or self._get_preferred_ports(initial_port_count)))
                 if ssh_port in docker_internal_ports:
                     docker_internal_ports.remove(ssh_port)
                 docker_internal_ports.insert(0, ssh_port)
@@ -11806,9 +11807,9 @@ class DockerService:
             )
 
         user_port_count = CustomOptions.user_port_count(payload.custom_options, payload.enable_jupyter)
-        # a reboot or edit sends the pod's own mappings and keeps them whole, however many it already holds
-        own_ports = {22, 8888} if payload.enable_jupyter else {22}
-        held_port_count = len({port.docker_port for port in payload.pod_mapping or []} - own_ports)
+        # a reboot or edit sends the pod's own mappings and keeps them whole, however many it already holds; the 8888 one
+        # counts too, since the backend may have moved one of the pod's own user mappings onto Jupyter's slot
+        held_port_count = len({port.docker_port for port in payload.pod_mapping or []} - {22})
         # a stopped-pod restart sends no pod_mapping; no template exceeds 202 ports (prod 8 Dec) and lium-platform caps new ones at 200
         port_limit = max(MAX_POD_PORT_MAPPINGS, held_port_count)
         if user_port_count > port_limit:
@@ -17751,7 +17752,7 @@ class DockerService:
         # Need more ports than available in PREFERRED_POD_PORTS
         max_port = max(PREFERRED_POD_PORTS)
         extra_count = initial_port_count - len(PREFERRED_POD_PORTS)
-        extra_ports = [max_port + i for i in range(extra_count)]
+        extra_ports = [max_port + 1 + i for i in range(extra_count)]
 
         return list(PREFERRED_POD_PORTS) + extra_ports
 
