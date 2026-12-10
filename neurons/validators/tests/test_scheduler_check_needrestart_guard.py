@@ -41,7 +41,7 @@ def test_the_constructed_scheduler_runs_the_check_at_the_host_upkeep_period():
     )
 
     # Assert
-    host_upkeep_check_types = [type(check) for check in scheduler.checks_by_family[Family.HOST_UPKEEP]]
+    host_upkeep_check_types = [type(check) for check in scheduler.checks if check.family is Family.HOST_UPKEEP]
     assert host_upkeep_check_types == [NeedrestartGuardCheck]
     assert scheduler.period_seconds_by_family[Family.HOST_UPKEEP] == settings.SCHEDULER_HOST_UPKEEP_PERIOD_SECONDS
     assert settings.SCHEDULER_HOST_UPKEEP_PERIOD_SECONDS == 900

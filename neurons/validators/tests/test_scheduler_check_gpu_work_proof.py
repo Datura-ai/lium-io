@@ -315,7 +315,7 @@ def test_the_constructed_scheduler_has_no_gpu_family_checks_by_default():
 
     # Assert
     assert settings.SCHEDULER_GPU_CHECKS_ENABLED is False
-    assert Family.GPU not in scheduler.checks_by_family
+    assert Family.GPU not in {check.family for check in scheduler.checks}
 
 
 def test_the_constructed_scheduler_runs_the_gpu_checks_at_the_gpu_period_with_the_setting_on(monkeypatch):
@@ -330,7 +330,8 @@ def test_the_constructed_scheduler_runs_the_gpu_checks_at_the_gpu_period_with_th
     scheduler = construct_scheduler_over_mocks()
 
     # Assert
-    gpu_work_proof_check, gpu_model_measured_check, verifyx_check = scheduler.checks_by_family[Family.GPU][:3]
+    gpu_checks = [check for check in scheduler.checks if check.family is Family.GPU]
+    gpu_work_proof_check, gpu_model_measured_check, verifyx_check = gpu_checks[:3]
     assert isinstance(gpu_work_proof_check, GpuWorkProofCheck)
     assert gpu_work_proof_check.validation_service is validation_service
     assert isinstance(gpu_model_measured_check, GpuModelMeasuredCheck)

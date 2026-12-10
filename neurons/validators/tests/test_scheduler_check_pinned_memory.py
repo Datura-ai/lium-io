@@ -172,6 +172,6 @@ def test_the_constructed_scheduler_runs_both_gpu_probes_only_with_the_gpu_checks
     scheduler = construct_scheduler(**mocks)
 
     # Assert
-    assert Family.GPU not in scheduler_without_gpu_checks.checks_by_family
-    gpu_check_types = [type(check) for check in scheduler.checks_by_family[Family.GPU]]
+    assert Family.GPU not in {check.family for check in scheduler_without_gpu_checks.checks}
+    gpu_check_types = [type(check) for check in scheduler.checks if check.family is Family.GPU]
     assert gpu_check_types[-2:] == [NvlinkFaultCheck, PinnedMemoryCheck]

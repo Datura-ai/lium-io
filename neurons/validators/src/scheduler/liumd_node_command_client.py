@@ -166,7 +166,7 @@ class LiumdNodeCommandClient:
         self.miner_service = miner_service
         self.subtensor_client = subtensor_client
         self.keypair = keypair
-        # two families of one node must not overlap: the first call to finish releases the node's lane claim,
+        # two calls for one node must not overlap: the first call to finish releases the node's lane claim,
         # and only one call at a time opens or drops the node's connection
         self.lock_by_executor_id: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.kept_connection_by_executor_id: dict[str, KeptConnection] = {}
