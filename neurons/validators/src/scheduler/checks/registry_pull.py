@@ -1,11 +1,13 @@
 from dataclasses import dataclass
 
 from core.config import settings
+from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
 from scheduler.checks.disk_pressure import DiskPressureCheck
 from scheduler.checks.disk_space import DiskSpaceCheck
+from scheduler.commands.base import Command
 from scheduler.commands.docker_hub import DockerHubReading, ReadDockerHubReachability
 from scheduler.commands.registry_pull import PullRegistryImage, RegistryPullReading
-from scheduler.core import Check, CheckInput, Command, Decision, Family, Node, TargetKind, Verdict
+from scheduler.targets import Node
 from services.task.checks.registry_pull import (
     FAILING_OUTCOMES,
     REGISTRY_PULL_FAILURES_BEFORE_VERDICT,

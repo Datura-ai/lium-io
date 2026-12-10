@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+from scheduler.checks.base import CheckInput, Decision, Verdict
 from scheduler.checks.nvml_digest import (
     MISMATCH_RECHECK_MINUTES,
     NvmlDigestCheck,
@@ -10,7 +11,7 @@ from scheduler.checks.nvml_digest import (
     NvmlDigestReason,
 )
 from scheduler.commands.machine_specs import ReadMachineSpecs
-from scheduler.core import CheckInput, Decision, Node, Verdict
+from scheduler.targets import Node
 from test_scheduler_machine_specs import build_machine_specs_reading, build_raw_machine_specs
 
 from daos.scheduler_check_state import SchedulerCheckStateDao, dump_to_json_value

@@ -2,7 +2,8 @@ import asyncio
 import logging
 from typing import Any, Protocol
 
-from scheduler.core import Command, Node, NodeCommand, ValidatorCommand
+from scheduler.commands.base import Command, NodeCommand, ValidatorCommand
+from scheduler.targets import Node
 
 logger = logging.getLogger(__name__)
 

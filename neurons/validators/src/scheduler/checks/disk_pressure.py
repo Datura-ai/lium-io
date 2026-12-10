@@ -1,8 +1,10 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
+from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
+from scheduler.commands.base import Command
 from scheduler.commands.disk_pressure import DiskPressureReading, ReadDiskPressure
-from scheduler.core import Check, CheckInput, Command, Decision, Family, Node, TargetKind, Verdict
+from scheduler.targets import Node
 from services.task.host_disk import DISK_PRESSURE_SYNCFS_SECONDS, SYNCFS_POLL_SECONDS
 
 

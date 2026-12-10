@@ -3,17 +3,10 @@ from datetime import datetime
 
 from core.config import settings
 from protocol.vc_protocol.validator_requests import PodSshResult
+from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
+from scheduler.commands.base import Command
 from scheduler.commands.ssh_banner import ReadSshBanner, SshBannerReading
-from scheduler.core import (
-    Check,
-    CheckInput,
-    Command,
-    Decision,
-    Family,
-    RentedPod,
-    TargetKind,
-    Verdict,
-)
+from scheduler.targets import RentedPod
 
 
 @dataclass(frozen=True)

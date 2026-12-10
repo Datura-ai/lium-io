@@ -2,6 +2,7 @@ import time
 from unittest.mock import Mock
 
 import pytest
+from scheduler.checks.base import CheckInput, Decision, Family, Verdict
 from scheduler.checks.disk_pressure import (
     DiskPressureCheck,
     DiskPressureEvidence,
@@ -10,7 +11,8 @@ from scheduler.checks.disk_pressure import (
 from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.commands.disk_pressure import DiskPressureReading, ReadDiskPressure
-from scheduler.core import CheckInput, CheckRow, Decision, Family, Node, Scheduler, Verdict
+from scheduler.core import CheckRow, Scheduler
+from scheduler.targets import Node
 
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.task.host_disk import DISK_PRESSURE_SYNCFS_SECONDS, SYNCFS_POLL_SECONDS

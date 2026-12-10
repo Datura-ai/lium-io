@@ -1,0 +1,30 @@
+"""What a check is run on: a node or a rented pod on it."""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RentedPod:
+    pod_id: str
+    executor_id: str
+    node_ip_address: str
+    ssh_port: int | None
+
+    @property
+    def target_id(self) -> str:
+        return self.pod_id
+
+
+@dataclass(frozen=True)
+class Node:
+    executor_id: str
+    miner_hotkey: str
+    is_rented: bool
+    rented_pods: tuple[RentedPod, ...]    # only the running ones with an SSH port
+
+    @property
+    def target_id(self) -> str:
+        return self.executor_id
+
+
+Target = Node | RentedPod

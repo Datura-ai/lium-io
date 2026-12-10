@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 
 from core.config import settings
 from protocol.vc_protocol.validator_requests import PodSshResult
-from scheduler.core import ValidatorCommand
+from scheduler.commands.base import ValidatorCommand
 from services.task.checks.rented_pod_ssh import ConnectOutcome, tcp_connect_fault
 
 

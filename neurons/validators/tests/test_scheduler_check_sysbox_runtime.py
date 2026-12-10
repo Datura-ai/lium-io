@@ -1,12 +1,13 @@
 """DAH-8032: the sysbox_runtime rule on the host capabilities reading."""
 
+from scheduler.checks.base import CheckInput, Decision, Verdict
 from scheduler.checks.sysbox_runtime import (
     SysboxRuntimeCheck,
     SysboxRuntimeEvidence,
     SysboxRuntimeReason,
 )
 from scheduler.commands.host_capabilities import ProbeHostCapabilities
-from scheduler.core import CheckInput, Decision, Node, Verdict
+from scheduler.targets import Node
 from test_scheduler_host_capabilities import (
     build_host_capabilities_reading,
     build_raw_host_capabilities,

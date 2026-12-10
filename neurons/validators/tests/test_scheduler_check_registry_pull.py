@@ -1,10 +1,11 @@
 from dataclasses import dataclass
 
 from pydantic import TypeAdapter
+from scheduler.checks.base import CheckInput
 from scheduler.checks.registry_pull import RegistryPullCheck, RegistryPullMemory
 from scheduler.commands.docker_hub import DockerHubReading, ReadDockerHubReachability
 from scheduler.commands.registry_pull import PullRegistryImage, RegistryPullReading
-from scheduler.core import CheckInput, Node
+from scheduler.targets import Node
 
 from core.config import settings
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse

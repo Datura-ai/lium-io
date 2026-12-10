@@ -5,6 +5,7 @@ from clients.subtensor_client import SubtensorClient
 from core.config import settings, shared_client
 from daos.scheduler_check_state import SchedulerCheckStateDao
 from scheduler.backend_data_source import RefreshedBackendDataSource
+from scheduler.checks.base import Check, Family
 from scheduler.checks.cpu_truth import CpuTruthCheck
 from scheduler.checks.disk_health import DiskHealthCheck
 from scheduler.checks.disk_pressure import DiskPressureCheck
@@ -22,7 +23,7 @@ from scheduler.checks.spec_floor import SpecFloorCheck
 from scheduler.checks.storage_limit import StorageLimitCheck
 from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
 from scheduler.command_runner import CommandRunner
-from scheduler.core import Check, Family, Scheduler
+from scheduler.core import Scheduler
 from scheduler.decision_publisher import BackendDecisionPublisher
 from scheduler.liumd_node_command_client import LiumdNodeCommandClient
 from scheduler.node_source import MinerNodeSource

@@ -5,7 +5,9 @@ from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
-from scheduler.core import Check, Decision, DueCheck, Family, Node, TargetKind, Verdict
+from scheduler.checks.base import Check, Decision, Family, TargetKind, Verdict
+from scheduler.core import DueCheck
+from scheduler.targets import Node
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession

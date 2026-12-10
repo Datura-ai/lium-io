@@ -3,7 +3,8 @@ import time
 
 from clients.subtensor_client import SubtensorClient
 from protocol.vc_protocol.compute_requests import RentedExecutor
-from scheduler.core import BackendDataSource, Node, RentedPod
+from scheduler.core import BackendDataSource
+from scheduler.targets import Node, RentedPod
 from services.miner_service import MinerService
 from services.pod_ssh_probe import POD_STATUS_RUNNING
 

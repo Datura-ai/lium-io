@@ -1,8 +1,9 @@
 """DAH-8032: the grace_host_arch rule on the machine specs reading."""
 
+from scheduler.checks.base import CheckInput, Decision, Verdict
 from scheduler.checks.grace_host_arch import GraceHostArchCheck, GraceHostArchFailure
 from scheduler.commands.machine_specs import ReadMachineSpecs
-from scheduler.core import CheckInput, Decision, Node, Verdict
+from scheduler.targets import Node
 from test_scheduler_machine_specs import build_machine_specs_reading, build_raw_machine_specs
 
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse

@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 
+from scheduler.checks.base import CheckInput, Decision, Verdict
 from scheduler.checks.gpu_thermal_throttle import (
     BrakeSighting,
     GpuThermalThrottleCheck,
@@ -10,7 +11,7 @@ from scheduler.checks.gpu_thermal_throttle import (
     GpuThermalThrottleUnknown,
 )
 from scheduler.commands.machine_specs import ReadMachineSpecs
-from scheduler.core import CheckInput, Decision, Node, Verdict
+from scheduler.targets import Node
 from test_scheduler_machine_specs import (
     H100_UUIDS,
     build_machine_specs_reading,

@@ -1,8 +1,10 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
+from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
+from scheduler.commands.base import Command
 from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
-from scheduler.core import Check, CheckInput, Command, Decision, Family, Node, TargetKind, Verdict
+from scheduler.targets import Node
 
 ERROR_TEXT_MAX_CHARS = 300
 

@@ -1,7 +1,8 @@
 import pytest
+from scheduler.checks.base import CheckInput, Verdict
 from scheduler.checks.disk_space import DiskSpaceCheck, DiskSpaceFailure
 from scheduler.commands.disk_usage import DiskUsageReading, ReadDiskUsage
-from scheduler.core import CheckInput, Node, Verdict
+from scheduler.targets import Node
 
 from core.config import settings
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse

@@ -11,7 +11,8 @@ import bittensor
 from pydantic import TypeAdapter
 
 from clients.subtensor_client import SubtensorClient
-from scheduler.core import Node, NodeCommand
+from scheduler.commands.base import NodeCommand
+from scheduler.targets import Node
 from services.liumd_exec_client import (
     REFUSAL_ERRORS_BY_EXIT,
     FinishedExchange,

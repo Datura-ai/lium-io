@@ -5,14 +5,16 @@ from unittest.mock import AsyncMock
 
 import bittensor
 import pytest
+from scheduler.checks.base import CheckInput, Decision, Verdict
 from scheduler.checks.node_telemetry import NodeTelemetryCheck
 from scheduler.commands.node_telemetry import (
     GpuTelemetryReading,
     NodeTelemetryReading,
     ReadNodeTelemetry,
 )
-from scheduler.core import CheckInput, Decision, DueCheck, Node, Verdict, get_check_targets
+from scheduler.core import DueCheck, get_check_targets
 from scheduler.decision_publisher import BackendDecisionPublisher
+from scheduler.targets import Node
 from test_liumd_exec_client import FakeConnection, FakeProcess
 from test_scheduler_liumd_node_command_client import make_answer, make_client
 

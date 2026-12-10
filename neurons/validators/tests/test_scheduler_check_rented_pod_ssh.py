@@ -1,9 +1,10 @@
 from datetime import UTC, datetime, timedelta
 
 from pydantic import TypeAdapter
+from scheduler.checks.base import CheckInput
 from scheduler.checks.rented_pod_ssh import PodSshMemory, RentedPodSshCheck
 from scheduler.commands.ssh_banner import ReadSshBanner, SshBannerReading
-from scheduler.core import CheckInput, RentedPod
+from scheduler.targets import RentedPod
 
 from core.config import settings
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse

@@ -4,7 +4,8 @@ from datetime import UTC, datetime
 from clients.backend_client import BackendClient
 from pydantic import TypeAdapter
 
-from scheduler.core import Decision, DueCheck
+from scheduler.checks.base import Decision
+from scheduler.core import DueCheck
 
 logger = logging.getLogger(__name__)
 

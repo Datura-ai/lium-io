@@ -35,7 +35,7 @@ from tenacity import retry, retry_if_result, stop_after_attempt, wait_fixed
 
 from clients.validator_portal_api import portal_owner_hotkeys
 from core.utils import _m, get_extra_info
-from scheduler.core import Family, TargetKind, Verdict
+from scheduler.checks.base import Family, TargetKind, Verdict
 from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)

@@ -2,8 +2,10 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from core.config import settings
+from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
+from scheduler.commands.base import Command
 from scheduler.commands.disk_usage import DiskUsageReading, ReadDiskUsage
-from scheduler.core import Check, CheckInput, Command, Decision, Family, Node, TargetKind, Verdict
+from scheduler.targets import Node
 from services.const import MAX_DISK_UTILIZATION_PERCENT
 from services.task.checks.disk_space import KB_PER_GB
 

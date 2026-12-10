@@ -1,12 +1,13 @@
 """DAH-8032: the storage_limit rule on the host capabilities reading."""
 
+from scheduler.checks.base import CheckInput, Decision, Verdict
 from scheduler.checks.storage_limit import (
     StorageLimitCheck,
     StorageLimitEvidence,
     StorageLimitFailure,
 )
 from scheduler.commands.host_capabilities import ProbeHostCapabilities
-from scheduler.core import CheckInput, Decision, Node, Verdict
+from scheduler.targets import Node
 from test_scheduler_host_capabilities import (
     build_host_capabilities_reading,
     build_raw_host_capabilities,

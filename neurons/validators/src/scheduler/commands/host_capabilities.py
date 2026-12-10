@@ -3,7 +3,7 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from scheduler.core import NodeCommand
+from scheduler.commands.base import NodeCommand
 from services.task.checks.machine_spec_scrape import _normalize_liumd_document
 
 

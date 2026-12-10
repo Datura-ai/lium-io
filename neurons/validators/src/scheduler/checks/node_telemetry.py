@@ -1,5 +1,7 @@
+from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
+from scheduler.commands.base import Command
 from scheduler.commands.node_telemetry import NodeTelemetryReading, ReadNodeTelemetry
-from scheduler.core import Check, CheckInput, Command, Decision, Family, Node, TargetKind, Verdict
+from scheduler.targets import Node
 
 
 class NodeTelemetryCheck(Check[None]):

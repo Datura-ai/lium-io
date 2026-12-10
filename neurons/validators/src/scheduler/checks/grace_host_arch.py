@@ -3,8 +3,10 @@ from enum import StrEnum
 
 from incentive.config import BASE_GPU_MAP
 
+from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
+from scheduler.commands.base import Command
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
-from scheduler.core import Check, CheckInput, Command, Decision, Family, Node, TargetKind, Verdict
+from scheduler.targets import Node
 from services.task.checks.grace_host_arch import GRACE_MODULE_GPU_FAMILIES
 
 GRACE_HOST_ARCH = "aarch64"

@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import ClassVar
 
-from scheduler.core import NodeCommand
+from scheduler.commands.base import NodeCommand
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from scheduler.core import ValidatorCommand
+from scheduler.commands.base import ValidatorCommand
 from services.task.checks.registry_pull import DockerHubAnswer, probe_docker_hub
 
 

@@ -3,7 +3,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
-from scheduler.core import Check, CheckRow, Decision, DueCheck, Verdict
+from scheduler.checks.base import Check, Decision, Verdict
+from scheduler.core import CheckRow, DueCheck
 from sqlmodel import col, select
 
 from daos.base import BaseDao

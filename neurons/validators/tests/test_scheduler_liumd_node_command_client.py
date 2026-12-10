@@ -13,9 +13,9 @@ import pytest
 from datura.requests.miner_requests import AcceptSSHKeyRequest
 from pydantic import BaseModel, model_validator
 from scheduler import liumd_node_command_client as liumd_node_command_client_module
+from scheduler.commands.base import NodeCommand
 from scheduler.commands.disk_usage import DiskUsageReading, ReadDiskUsage
 from scheduler.commands.registry_pull import PullRegistryImage, RegistryPullReading
-from scheduler.core import Node, NodeCommand
 from scheduler.liumd_node_command_client import (
     ANSWER_SCHEMA,
     KEPT_CONNECTION_MAX_AGE_SECONDS,
@@ -26,6 +26,7 @@ from scheduler.liumd_node_command_client import (
     build_commands_request,
     parse_node_timing,
 )
+from scheduler.targets import Node
 from test_liumd_exec_client import FakeConnection, FakeProcess
 
 from services import miner_service as miner_service_module

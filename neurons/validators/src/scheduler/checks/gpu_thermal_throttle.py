@@ -2,8 +2,10 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
+from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
+from scheduler.commands.base import Command
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
-from scheduler.core import Check, CheckInput, Command, Decision, Family, Node, TargetKind, Verdict
+from scheduler.targets import Node
 from services.task.checks.gpu_thermal_throttle import (
     BRAKE_SEEN_SECONDS,
     THERMAL_HOLD_SECONDS,

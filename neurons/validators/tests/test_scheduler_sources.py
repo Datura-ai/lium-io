@@ -6,8 +6,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from scheduler.backend_data_source import BackendDataUnavailable, RefreshedBackendDataSource
-from scheduler.core import Node, RentedPod
 from scheduler.node_source import MinerNodeSource
+from scheduler.targets import Node, RentedPod
 
 from protocol.vc_protocol.compute_requests import (
     ManualRentalInfo,

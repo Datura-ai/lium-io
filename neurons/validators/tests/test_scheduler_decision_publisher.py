@@ -4,8 +4,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 from protocol.vc_protocol.compute_requests import CheckDecisionResponse
-from scheduler.core import Check, Decision, DueCheck, Family, Node, RentedPod, TargetKind, Verdict
+from scheduler.checks.base import Check, Decision, Family, TargetKind, Verdict
+from scheduler.core import DueCheck
 from scheduler.decision_publisher import BackendDecisionPublisher
+from scheduler.targets import Node, RentedPod
 
 DECIDED_AT = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
 EXECUTOR_ID = "7b0b8a3e-3f5c-4c1e-9d0a-2f6f1b9c8e11"

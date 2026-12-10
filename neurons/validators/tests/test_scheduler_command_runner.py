@@ -5,7 +5,8 @@ from typing import Any, ClassVar
 
 import pytest
 from scheduler.command_runner import CommandRunner
-from scheduler.core import Node, NodeCommand, ValidatorCommand
+from scheduler.commands.base import NodeCommand, ValidatorCommand
+from scheduler.targets import Node
 
 NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 
