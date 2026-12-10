@@ -4292,6 +4292,19 @@ def _gocryptfs_mount_check(plaintext_path: str, mounts_file: str = "/proc/mounts
     )
 
 
+def _image_volume_dirs_in_decrypted_tree(plaintext_path: str, mounts_file: str = "/proc/mounts") -> str:
+    # An image VOLUME inside the workspace is a tmpfs mount on an encrypted pod (_build_rental_container_run_spec); the
+    # gocryptfs mount now covers it, so the path is made a directory of the decrypted tree, owned like the workspace.
+    # /proc/mounts escapes a space as \040; printf %b turns it back.
+    plain = shlex.quote(posixpath.normpath(plaintext_path).rstrip("/") + "/")
+    return (
+        f"_o=$(stat -c %u:%g {shlex.quote(plaintext_path)} 2>/dev/null || true)\n"
+        f"awk -v p={plain} '$3 == \"tmpfs\" && index($2, p) == 1 {{print $2}}' {mounts_file} | while IFS= read -r _v; do\n"
+        '  _v=$(printf \'%b\' "$_v"); mkdir -p "$_v" && { [ -z "$_o" ] || chown "$_o" "$_v" || true; }\n'
+        "done"
+    )
+
+
 def _build_gocryptfs_setup_and_mount_script(
     plaintext_path: str,
     *,
@@ -4343,6 +4356,7 @@ fi
 if ! {mount_check}; then
   gocryptfs {_LIUM_CIPHER_MOUNT} {plaintext} -passfile "$_pf" -kernel_cache -o allow_other -nonempty
 fi
+{_image_volume_dirs_in_decrypted_tree(plaintext_path)}
 """ + (f"mkdir -p {cache_root} 2>/dev/null || true\n" if create_model_cache else "")
 
 
@@ -5543,20 +5557,26 @@ class DockerService:
         if docker_data_volume_gb:
             taken.add(_DEFAULT_DOCKER_ROOT_DIR)
         image_targets = sorted({posixpath.normpath(target) for target in image_volume_targets} - taken)
-        if image_targets and not volume_subpath:
-            # fixed text: the paths are the image's, and the backend classifies host faults on this detail
-            raise RequestedCapabilityUnavailable(IMAGE_VOLUME_UNSUPPORTED_SENTENCE)
         workspace = posixpath.normpath(local_volume_path)
-        if encrypted_local_volume and any(
-            target != workspace and not target.startswith(workspace.rstrip("/") + "/") for target in image_targets
-        ):
-            # the decrypted view exists only at the workspace path: a path outside it would hold the renter's data
-            # unencrypted (and outside the backup); one inside it is covered by the encrypted mount
-            raise RequestedCapabilityUnavailable(IMAGE_VOLUME_ENCRYPTED_SENTENCE)
-        volumes.extend(
-            VolumeMount(source=local_volume, target=target, subpath=image_volume_subpath(target))
-            for target in image_targets
-        )
+        tmpfs_targets: tuple[str, ...] = ()
+        if encrypted_local_volume and image_targets:
+            inside = workspace.rstrip("/") + "/"
+            if any(target != workspace and not target.startswith(inside) for target in image_targets):
+                # the decrypted view exists only at the workspace path: a path outside it would hold the renter's data
+                # unencrypted (and outside the backup); one inside it is covered by the encrypted mount
+                raise RequestedCapabilityUnavailable(IMAGE_VOLUME_ENCRYPTED_SENTENCE)
+            # Not a directory of the cipher volume: what the entrypoint writes before the gocryptfs mount would sit
+            # there unencrypted. A tmpfs keeps Docker from making an anonymous volume and puts nothing on disk; the
+            # mount covers it, and the mount script makes the path a directory of the decrypted tree.
+            tmpfs_targets = tuple(image_targets)
+        elif image_targets:
+            if not volume_subpath:
+                # fixed text: the paths are the image's, and the backend classifies host faults on this detail
+                raise RequestedCapabilityUnavailable(IMAGE_VOLUME_UNSUPPORTED_SENTENCE)
+            volumes.extend(
+                VolumeMount(source=local_volume, target=target, subpath=image_volume_subpath(target))
+                for target in image_targets
+            )
 
         device_mounts = [DeviceMount(path_on_host="/dev/net/tun", path_in_container="/dev/net/tun")]
         if encrypted_local_volume:
@@ -5574,6 +5594,7 @@ class DockerService:
             environment=environment,
             ports=_published_ports(port_maps, cluster_udp_ports),
             volumes=tuple(volumes),
+            tmpfs=tmpfs_targets,
             driver_volumes=(
                 (
                     DriverVolumeMount(

@@ -108,10 +108,38 @@ def test_an_encrypted_pod_refuses_an_image_volume_outside_its_encrypted_tree(svc
 
 
 def test_an_encrypted_pod_keeps_image_volumes_inside_its_encrypted_tree(svc):  # noqa: F811
-    # the decrypted mount at the workspace path covers these, so what the renter writes there is encrypted
-    kwargs = _build_host_config_kwargs(_spec(svc, ["/root", "/root/cache"], encrypted=True))
-    assert set(_subpath_mounts(kwargs)) == {"/root", "/root/cache"}
+    # no mount from the cipher volume: what the entrypoint wrote there before the gocryptfs mount would sit unencrypted
+    # under /lium-cipher. A tmpfs (no disk, no anonymous volume) holds the path until the decrypted mount covers it.
+    spec = _spec(svc, ["/root", "/root/cache"], encrypted=True, subpath=False)
+    kwargs = _build_host_config_kwargs(spec)
+    assert _subpath_mounts(kwargs) == {}
     assert kwargs["binds"] == ["volume_pod:/lium-cipher:rw"]
+    assert kwargs["tmpfs"] == {"/root": "exec", "/root/cache": "exec"}
+    tmpfs = [{"Type": "tmpfs", "Destination": target} for target in ("/root", "/root/cache")]
+    assert unplanned_volume_targets(spec, {"Mounts": tmpfs}) == []
+
+
+def test_the_mount_script_makes_the_image_volumes_directories_of_the_decrypted_tree(tmp_path):
+    plain = tmp_path / "root"
+    plain.mkdir()
+    mounts = tmp_path / "mounts"
+    mounts.write_text(
+        f"tmpfs {plain}/cache tmpfs rw 0 0\n"
+        f"tmpfs {plain}/a\\040b/c tmpfs rw 0 0\n"
+        f"tmpfs {plain} tmpfs rw 0 0\n"  # the workspace itself
+        f"tmpfs {plain}x/y tmpfs rw 0 0\n"  # a sibling sharing the prefix
+        f"/dev/sda1 {plain}/disk ext4 rw 0 0\n"
+        "tmpfs /dev/shm tmpfs rw 0 0\n"
+    )
+    script = docker_service_module._image_volume_dirs_in_decrypted_tree(str(plain), str(mounts))
+    subprocess.run(["sh", "-ec", script], check=True)
+    made = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_dir())
+    assert made == ["root", "root/a b", "root/a b/c", "root/cache"]
+    mount_script = docker_service_module._build_gocryptfs_setup_and_mount_script(
+        "/root", pad_hex="00", wrapped_hex="00", pad_var="a", wrapped_var="b", passfile_path="/p"
+    )
+    gocryptfs_mount = mount_script.index("gocryptfs /lium-cipher /root")
+    assert mount_script.index(docker_service_module._image_volume_dirs_in_decrypted_tree("/root")) > gocryptfs_mount
 
 
 def test_only_a_capped_pod_checks_its_created_container(svc):  # noqa: F811

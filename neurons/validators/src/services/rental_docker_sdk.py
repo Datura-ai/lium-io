@@ -436,6 +436,8 @@ class ContainerRunSpec:
     ports: tuple[PortBinding, ...] = ()
     volumes: tuple[VolumeMount, ...] = ()
     driver_volumes: tuple[DriverVolumeMount, ...] = ()
+    # tmpfs mount targets: on the pod's memory cgroup, never on disk
+    tmpfs: tuple[str, ...] = ()
     restart_policy: str | None = "unless-stopped"
     runtime: str | None = None
     cap_add: tuple[str, ...] = ()
@@ -2221,6 +2223,8 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
         "port_bindings": _port_bindings(spec.ports),
         "binds": _binds(spec.volumes),
         "mounts": _mounts(spec.volumes, spec.driver_volumes),
+        # exec: Docker's --tmpfs default is noexec, which an entrypoint's own files there may need
+        "tmpfs": {target: "exec" for target in spec.tmpfs} or None,
         "restart_policy": _restart_policy(spec.restart_policy),
         "runtime": spec.runtime,
         "cap_add": list(spec.cap_add) or None,
