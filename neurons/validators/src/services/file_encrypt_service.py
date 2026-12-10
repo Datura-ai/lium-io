@@ -176,6 +176,9 @@ ORIGINAL_KEYS = {
     'each_cpu_percent': "cpu_percent",
     'each_net_rx_bytes': "net_rx_bytes",
     'each_net_tx_bytes': "net_tx_bytes",
+    # liumd only: the pod bridge's SSH bytes, from the executor's LIUM-SSH-COUNT chain
+    'each_ssh_rx_bytes': "ssh_rx_bytes",
+    'each_ssh_tx_bytes': "ssh_tx_bytes",
     'data_sysbox_runtime': "sysbox_runtime",
     'data_sysbox_runtime_scrape_error': "sysbox_runtime_scrape_error",
     'data_sysbox_version': "sysbox_version",
@@ -438,6 +441,8 @@ class FileEncryptService:
             'each_cpu_percent': "",
             'each_net_rx_bytes': "",
             'each_net_tx_bytes': "",
+            'each_ssh_rx_bytes': "",
+            'each_ssh_tx_bytes': "",
             'machine_specs': "",
             'data_sysbox_runtime_scrape_error': "",
             'data_sysbox_runtime': "",
