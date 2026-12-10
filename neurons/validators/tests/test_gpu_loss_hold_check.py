@@ -716,19 +716,30 @@ async def test_a_pod_that_cannot_be_read_after_a_set_change_gives_no_verdict_not
 
 
 @pytest.mark.asyncio
-async def test_a_container_docker_no_longer_has_is_no_verdict_and_keeps_dockers_answer(context_factory):
-    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,))
+@pytest.mark.parametrize(
+    "stderr",
+    ["Error: No such object: container_pod1\n", "error: no such object: container_pod1\n"],  # Docker 29 is lowercase
+)
+async def test_a_container_docker_no_longer_has_does_not_pin_the_node_at_zero(context_factory, stderr):
+    """9 Dec: a REBOOT_FAILED pod whose container is gone failed every cycle on GPU_LOST_POD_UNREAD, and its node
+    scored 0 for hours. A gone container holds no GPU: the node re-anchors, and the pod is reported absent."""
+    redis = FakeRedis()
+    ctx = _ctx(context_factory, redis, listed=OTHER_CARDS, pods=(4,))
 
     async def run(cmd, timeout=None):
-        return SimpleNamespace(stdout="", exit_status=1, stderr="Error: No such object: container_pod1\n")
+        return SimpleNamespace(stdout="", exit_status=1, stderr=stderr)
 
     ctx.ssh.run = run
 
-    unread = await GpuLossHoldCheck().run(ctx)
+    with patch.object(gpu_loss_hold.settings, "DRY_RUN", False):
+        result = await GpuLossHoldCheck().run(ctx)
 
-    assert unread.event.reason_code == Msg.POD_UNREAD.reason and not _hidden(unread)
-    assert unread.event.what_we_saw["inspect_exit_status"] == 1
-    assert "No such object" in unread.event.what_we_saw["inspect_stderr"]
+    assert result.passed and result.event.event == Msg.OK.event
+    assert [(s.pod_id, s.container_state) for s in result.updates["state"].pod_states] == [
+        (_pod(1, 4).pod_id, ContainerState.ABSENT)
+    ]
+    assert redis.recheck_requests == []
+    assert (await GpuFingerprintCheck().run(ctx)).updates == {"gpu_reanchor": True}
 
 
 @pytest.mark.asyncio
@@ -752,18 +763,42 @@ async def test_a_pod_left_on_the_old_cards_reports_its_container_state(context_f
 
 
 @pytest.mark.asyncio
-async def test_a_pod_whose_container_docker_no_longer_has_reports_it_absent(context_factory):
+@pytest.mark.parametrize(
+    "stderr",
+    ["Error: No such object: container_pod1\n", "error: no such object: container_pod1\n"],  # Docker 29 is lowercase
+)
+async def test_a_pod_whose_container_docker_no_longer_has_reports_it_absent(context_factory, stderr):
     ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,))
 
     async def run(cmd, timeout=None):
-        return SimpleNamespace(stdout="", exit_status=1, stderr="Error: No such object: container_pod1\n")
+        return SimpleNamespace(stdout="", exit_status=1, stderr=stderr)
 
     ctx.ssh.run = run
 
     result = await GpuLossHoldCheck().run(ctx)
 
-    assert result.event.reason_code == Msg.POD_UNREAD.reason
+    assert result.passed
     assert [s.container_state for s in result.updates["state"].pod_states] == [ContainerState.ABSENT]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stderr", ["Error: No such object: container_pod10\n", "error: no such object: container_pod10\n"]
+)
+async def test_a_missing_object_line_about_another_container_is_no_absent_reading(context_factory, stderr):
+    """lio#2704 review: "container_pod10" is missing, not "container_pod1"; a prefix match reported the wrong pod
+    absent, and an absent reading is what the REBOOT_FAILED retry reboots on."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,))
+
+    async def run(cmd, timeout=None):
+        return SimpleNamespace(stdout="", exit_status=1, stderr=stderr)
+
+    ctx.ssh.run = run
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    states = result.updates["state"].pod_states if "state" in result.updates else []
+    assert ContainerState.ABSENT not in [s.container_state for s in states]
 
 
 @pytest.mark.asyncio

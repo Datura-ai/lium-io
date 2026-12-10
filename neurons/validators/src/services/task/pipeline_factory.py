@@ -36,6 +36,7 @@ from .checks import (
     CapabilityCheck,
     CollateralStatusCheck,
     ContainerDownloadSpeedCheck,
+    ContainerOutboundCheck,
     CpuTruthCheck,
     CustomBuildOrphanSweepCheck,
     RentalEgressGuardCheck,
@@ -58,6 +59,7 @@ from .checks import (
     GpuThermalThrottleCheck,
     GpuUsageCheck,
     GpuVramPrecheck,
+    GraceHostArchCheck,
     SpecFloorCheck,
     GpuModelVerdictCheck,
     HardwareIdentityCheck,
@@ -83,6 +85,7 @@ from .checks import (
     RentedPodNetworkCheck,
     RentedPodOwnershipCheck,
     RentedPodResourcesCheck,
+    RentedPodStorageCheck,
     RentedThroughputCheck,
     ScoreCheck,
     SpecChangeCheck,
@@ -95,6 +98,7 @@ from .checks import (
     NeedrestartGuardCheck,
     SysboxLayerResetCheck,
     SysboxRuntimeWrapperCheck,
+    SysboxUpgradeCheck,
     HostPidMaxCheck,
     HostIpForwardCheck,
     PidHostRequiredCheck,
@@ -134,8 +138,15 @@ _CUSTOM_BUILD_ORPHAN_SWEEP_SINGLETON = CustomBuildOrphanSweepCheck()
 # Same reason: per-executor cadence state, shared by the two positions. Never before a scored step:
 # a rented node is guarded inside TenantEnforcementCheck's rented halt, an idle node after ScoreCheck.
 _RENTAL_EGRESS_GUARD_LAST_RUN: dict[tuple, float] = {}
-_RENTAL_EGRESS_GUARD_RENTED = RentalEgressGuardCheck(rented_only=True, last_run=_RENTAL_EGRESS_GUARD_LAST_RUN)
-_RENTAL_EGRESS_GUARD_IDLE = RentalEgressGuardCheck(last_run=_RENTAL_EGRESS_GUARD_LAST_RUN)
+# DAH-6855: and the confirmed misses, so the error stands whichever position reads the node next
+_RENTAL_EGRESS_GUARD_MISSING: dict[tuple, dict] = {}
+_RENTAL_EGRESS_GUARD_STATE = {"last_run": _RENTAL_EGRESS_GUARD_LAST_RUN, "missing": _RENTAL_EGRESS_GUARD_MISSING}
+_RENTAL_EGRESS_GUARD_RENTED = RentalEgressGuardCheck(rented_only=True, **_RENTAL_EGRESS_GUARD_STATE)
+# the fallback write when the pipeline ends before the in-run one
+_RENTAL_EGRESS_GUARD_IDLE = RentalEgressGuardCheck(**_RENTAL_EGRESS_GUARD_STATE)
+# DAH-6855: the idle read (an executor that applies the rules itself) or write (an older one), in the run so a
+# missing drop is its event
+_RENTAL_EGRESS_GUARD_IDLE_READ = RentalEgressGuardCheck(on_completion=False, **_RENTAL_EGRESS_GUARD_STATE)
 
 # DAH-2805: same reason — the download-temporary sweep inside this check carries its own per-executor
 # cadence, and a fresh instance every cycle would sweep every cycle.
@@ -371,6 +382,7 @@ class PipelineFactory:
                 # here — before the rented short-circuit (TenantEnforcementCheck)
                 # — to gate rented and idle executors alike.
                 GpuVramPrecheck(),
+                GraceHostArchCheck(),
                 # pure-data hard floors on the scraped specs, before the rented short-circuit like the VRAM gate
                 SpecFloorCheck(),
                 # DAH-2928: pure-data, non-fatal report on specs.disk_health from the scrape. A
@@ -457,10 +469,13 @@ class PipelineFactory:
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
+                RentedPodStorageCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
+                # F-2121: every cycle, rented and idle; starts a container too, so never in the dry run either
+                ContainerOutboundCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it
                 GpuModelVerdictCheck(),
                 TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED),
@@ -512,7 +527,9 @@ class PipelineFactory:
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
                 ScoreCheck(),
+                _RENTAL_EGRESS_GUARD_IDLE_READ,
                 _RENTAL_EGRESS_GUARD_IDLE,
+                SysboxUpgradeCheck(),
                 FinalizeCheck(),
             ],
         )
@@ -588,6 +605,7 @@ class PipelineFactory:
                 GpuCountCheck(),
                 GpuModelValidCheck(),
                 GpuVramPrecheck(),
+                GraceHostArchCheck(),
                 SpecFloorCheck(),
                 DiskHealthCheck(),
                 GpuMemoryHealthCheck(),
@@ -619,10 +637,13 @@ class PipelineFactory:
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
+                RentedPodStorageCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
                 # RentedThroughputCheck starts a container beside the renter's pod, so never in the dry run.
                 RentedThroughputCheck(),
+                # F-2121: every cycle, rented and idle; starts a container too, so never in the dry run either
+                ContainerOutboundCheck(),
                 # DAH-6241: a rented node never reaches the matmul; its stored GPU model verdict judges it
                 GpuModelVerdictCheck(),
                 TenantEnforcementCheck(egress_guard=_RENTAL_EGRESS_GUARD_RENTED),
@@ -667,7 +688,9 @@ class PipelineFactory:
                 # DAH-5462: VerifyX's second sample of a cold never-measured node, in whatever time the checks above left
                 VerifyXColdRetryCheck(),
                 ScoreCheck(),
+                _RENTAL_EGRESS_GUARD_IDLE_READ,
                 _RENTAL_EGRESS_GUARD_IDLE,
+                SysboxUpgradeCheck(),
                 FinalizeCheck(),
             ],
         )
@@ -719,6 +742,7 @@ class PipelineFactory:
                 GpuCountCheck(),
                 GpuModelValidCheck(),
                 GpuVramPrecheck(),
+                GraceHostArchCheck(),
                 SpecFloorCheck(),
                 # DAH-2928: pure-data report on specs.disk_health, same place as in build_checks.
                 DiskHealthCheck(),
@@ -730,6 +754,7 @@ class PipelineFactory:
                 ProviderSideLoadCheck(),
                 # DAH-4564: read-only docker inspect + /proc read — safe in dry run.
                 RentedPodResourcesCheck(),
+                RentedPodStorageCheck(),
                 RentedPodNetworkCheck(),
                 RentedPodOwnershipCheck(),
                 # restore_stale_caps=False: dry run must not run nvidia-smi -pl on the executor or

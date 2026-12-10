@@ -1,5 +1,6 @@
 import re
 
+# The preflight image copies this file without the datura package: no datura import here.
 MIN_JOB_TAKEN_TIME = 20
 
 # the plugin aliases new rental volumes are created on: v3 with LOOPBACK_PLUGIN_V3_ENABLED, else v2
@@ -441,14 +442,12 @@ RENTAL_CONTAINER_PREFIXES = ("pod_", "filler_", "container_", "health_check_")
 # the value is the pod id (a filler's run id, a probe's own name). The stale cleanup reaps only a
 # labelled container whose pod is no longer live, so a provider's container is never touched.
 LIUM_POD_ID_LABEL = "io.lium.pod_id"
+# DAH-6531: the backend's create command id that made a pod container (ContainerCreateRequest.command_id; every
+# placement gets a new one). The delete for the node a moved pod left removes only what that create made.
+LIUM_CREATE_COMMAND_LABEL = "io.lium.create_command_id"
 # Backend ownership lookups (one sequential request each) the stale cleanup makes per node per cycle;
 # the rest of a host's pod_/filler_ candidates wait for a later cycle, so a host cannot flood the backend.
 LIUM_WORKLOAD_LOOKUPS_PER_CYCLE = 10
-# A pod or filler container created before the label: reaped only when the backend's record of
-# that pod or filler run confirms it ended.
-LEGACY_LIUM_CONTAINER_NAME = re.compile(
-    r"^(?:pod|filler)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:__prev|__stopped)?$"
-)
 # The backend's own probe, created over SSH and so never labelled: health_check_{uuid4().hex}, or
 # the int(time.time()) suffix it used before (lium-platform orchestrator/executor_health_check.py).
 LIUM_HEALTH_CHECK_CONTAINER_NAME = re.compile(r"^health_check_(?:[0-9a-f]{32}|[0-9]{10})$")
@@ -537,6 +536,10 @@ TDX_WHITELIST = {
             # The same runner digest with pre_launch_script.sh stopping the boot when the sysbox install or its
             # sysbox-runc + --gpus test run fails, the installer pulled only when not cached. Version 9.
             "fa664c7e89ef0dbbf313673b9bb18c642bf404ec0bf6c97d7210d24575f53ebc": 9,
+            # The same runner digest with init_script.sh keeping containers off the VM host before docker starts (no
+            # new connections to the default gateway, no IPv6 forwarding) and pre_launch_script.sh checking it after
+            # its docker restart. Version 10.
+            "bb68bd3ef2965bc425a4611987dd16753c97203622992575f0eb068ccc0c9672": 10,
             # Version 3 (ab4d1433…, July runner sha256:f85b948b…) is gone and its number burned:
             # that runner bakes the STAGING validator hotkey via config_override.py and answers every
             # prod validator with 401. Removed, not demoted: TDX_MINIMUM_COMPOSE_VERSION defaults to 0.
