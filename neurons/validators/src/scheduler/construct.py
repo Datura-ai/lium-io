@@ -33,6 +33,7 @@ from scheduler.checks.grace_host_arch import GraceHostArchCheck
 from scheduler.checks.hardware_identity import HardwareIdentityCheck
 from scheduler.checks.host_pid_max import HostPidMaxCheck
 from scheduler.checks.login_user import LoginUserCheck
+from scheduler.checks.machine_load import MachineLoadCheck
 from scheduler.checks.needrestart_guard import NeedrestartGuardCheck
 from scheduler.checks.nvlink_fault import NvlinkFaultCheck
 from scheduler.checks.nvml_digest import NvmlDigestCheck
@@ -128,7 +129,8 @@ def construct_scheduler(
         checks.extend((DuplicateExecutorCheck(miner_service.redis_service), GpuFingerprintCheck(miner_service.redis_service),
                        SpecChangeCheck(miner_service.redis_service), RentedGpuInventoryCheck(miner_service.redis_service),
                        GpuClockLockCheck(miner_service.redis_service), GpuPowerLimitCheck(), RentedPodNetworkCheck(),
-                       PostRentalGpuRecheckCheck(miner_service.redis_service), GpuUsageCheck(miner_service.redis_service)))
+                       PostRentalGpuRecheckCheck(miner_service.redis_service), GpuUsageCheck(miner_service.redis_service),
+                       MachineLoadCheck()))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:

@@ -1,5 +1,7 @@
 from typing import Any
 
+from scheduler.checks.machine_load import sampled_machine_fields
+from scheduler.commands.machine_load import MachineLoadReading, ReadMachineLoad
 from scheduler.commands.disk_pressure import ReadDiskPressure
 from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
@@ -42,6 +44,14 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
         decision = check["decision"]
         if check["target"] != pass_record["executor_uuid"] or not decision or decision["verdict"] == "unknown":
             continue
+        if check["check"] == "machine_load":
+            documents = raw_by_command.get(ReadMachineLoad.name, [])
+            if len(documents) != 1 or specs is None:
+                raise ValueError("Expected one raw sample for the accepted machine load")
+            fields = sampled_machine_fields(specs, MachineLoadReading.model_validate(documents[0]))
+            if fields is None:
+                raise ValueError("Accepted load does not match the machine inventory")
+            specs = {**specs, **fields}
         if decision["spec_values"]:
             specs = {**(specs or {}), **decision["spec_values"]}
             if check["check"] == "ports" and specs.get("port_verify_first_miss") is False:
