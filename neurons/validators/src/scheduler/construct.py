@@ -6,11 +6,13 @@ from core.config import settings, shared_client
 from daos.scheduler_check_state import SchedulerCheckStateDao
 from scheduler.backend_data_source import RefreshedBackendDataSource
 from scheduler.checks.base import Check, Family
+from scheduler.checks.collateral_status import CollateralStatusCheck
 from scheduler.checks.cpu_truth import CpuTruthCheck
 from scheduler.checks.disk_health import DiskHealthCheck
 from scheduler.checks.disk_pressure import DiskPressureCheck
 from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.checks.docker_cpu import DockerCpuCheck
+from scheduler.checks.executor_image import ExecutorImageCheck
 from scheduler.checks.gpu_count import GpuCountCheck
 from scheduler.checks.gpu_model_valid import GpuModelValidCheck
 from scheduler.checks.gpu_thermal_throttle import GpuThermalThrottleCheck
@@ -31,6 +33,7 @@ from scheduler.checks.rented_pod_storage import RentedPodStorageCheck
 from scheduler.checks.spec_floor import SpecFloorCheck
 from scheduler.checks.storage_limit import StorageLimitCheck
 from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
+from scheduler.checks.tdx_host import TdxHostCheck
 from scheduler.command_runner import CommandRunner
 from scheduler.core import Scheduler
 from scheduler.decision_publisher import BackendDecisionPublisher
@@ -74,6 +77,9 @@ def construct_scheduler(
         RentedPodProcFilesystemCheck(),
         RentedPodStorageCheck(),
         RentedPodOwnershipCheck(),
+        TdxHostCheck(),
+        ExecutorImageCheck(),
+        CollateralStatusCheck(),
     ]
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS

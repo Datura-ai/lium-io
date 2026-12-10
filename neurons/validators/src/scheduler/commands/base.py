@@ -24,7 +24,7 @@ class NodeCommand(Command):
 
 @dataclass(frozen=True)
 class FollowUpCommand(Command):
-    """A validator-side request built from the node's answers. It never contacts the node: a family asks the node once."""
+    """A validator-side request built from the node's answers; it never contacts the node."""
 
     def get_needed_node_commands(self) -> list[NodeCommand]:
         raise NotImplementedError
