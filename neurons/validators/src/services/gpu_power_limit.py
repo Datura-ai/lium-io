@@ -985,16 +985,23 @@ async def restore_tracked_gpu_power_limits(
     host_probe: PrerunHostProbe | None = None,
     concurrency: int = POWER_LIMIT_SET_CONCURRENCY,
     require_complete: bool = False,
+    own_pod_id: str | None = None,
 ) -> int:
     """Restore the frozen pre-cap limit of every tracked GPU among ``gpu_uuids``.
 
     Best-effort by default; returns the number of records restored and cleared.
     ``require_complete`` raises on unreadable records or any restore not confirmed and cleared, and
     on a GPU without a record that the host does not show at 80 % of its default limit or more.
+    ``own_pod_id`` restores only records that name that pod, judged on the same read that is restored.
     """
     read_result = await read_gpu_power_restore_records(
         redis, gpu_uuids, log_extra, require_complete=require_complete
     )
+    if own_pod_id is not None:
+        # one read decides both whose record it is and what is restored: a cap written in between is never taken for ours
+        read_result = read_result.model_copy(
+            update={"records": [record for record in read_result.records if record.pod_id == own_pod_id]}
+        )
     # A GPU of the index whose record is gone was restored already, e.g. by the customer create's own
     # restore before its `docker run`; strict callers confirm that on the GPU itself.
     check_missing = require_complete and bool(read_result.missing)
@@ -1287,11 +1294,9 @@ async def restore_filler_pod_gpu_power_limits(
         _log(logging.ERROR, f"gpu power restore: dropping corrupt pod index {raw_index!r} for {pod_id}", {}, log_extra)
         await _delete_pod_index(redis, pod_id, log_extra)
         return 0
-    if own_records_only:
-        read_result = await read_gpu_power_restore_records(redis, capped_uuids, log_extra)
-        capped_uuids = [record.gpu_uuid for record in read_result.records if record.pod_id == pod_id]
     restored = await restore_tracked_gpu_power_limits(
-        ssh, redis, capped_uuids, log_extra, require_complete=require_complete
+        ssh, redis, capped_uuids, log_extra, require_complete=require_complete,
+        own_pod_id=pod_id if own_records_only else None,
     )
     await _delete_pod_index(redis, pod_id, log_extra, require_complete=require_complete)
     return restored

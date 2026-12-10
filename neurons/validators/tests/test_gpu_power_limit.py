@@ -204,6 +204,32 @@ async def test_own_records_only_leaves_a_gpu_whose_frozen_record_names_another_p
     assert redis.store[_restore_key("GPU-a")] == other_pod_record
 
 
+@pytest.mark.asyncio
+async def test_own_records_only_restores_the_record_it_judged_not_a_later_one() -> None:
+    # A replacement filler writes its own record for GPU-a after the first read: the restore must use
+    # the record that was judged ours, never a second read that now belongs to the other pod.
+    other_pod_record = GpuPowerRestoreRecord(
+        gpu_uuid="GPU-a", watts=250, pod_id="pod-2", executor_id="executor-1", capped_at=time.time()
+    ).model_dump_json()
+    redis = FakeRedis({_pod_index_key(POD_ID): '["GPU-a"]', _restore_key("GPU-a"): _record("GPU-a", 400)})
+    first_get = redis.get
+
+    async def get(key):
+        value = await first_get(key)
+        if key == _restore_key("GPU-a"):
+            redis.store[key] = other_pod_record
+        return value
+
+    redis.get = get
+    ssh = fake_ssh(FakeRun(stdout=STATE_CSV), *_set_ok(400))
+
+    await restore_filler_pod_gpu_power_limits(ssh, redis, POD_ID, own_records_only=True)
+
+    commands = [call.args[0] for call in ssh.run.await_args_list]
+    assert not any(" -pl 250" in command for command in commands)
+    assert any(" -pl 400" in command and "GPU-a" in command for command in commands)
+
+
 def _power(*watts: int) -> dict[str, gpl.GpuPowerState]:
     return {
         f"GPU-{index}": gpl.GpuPowerState(current_watts=w, min_watts=100, max_watts=450, default_watts=350)
