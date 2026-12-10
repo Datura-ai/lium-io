@@ -33,6 +33,7 @@ from scheduler.checks.gpu_work_proof import GpuWorkProofCheck
 from scheduler.checks.grace_host_arch import GraceHostArchCheck
 from scheduler.checks.hardware_identity import HardwareIdentityCheck
 from scheduler.checks.host_pid_max import HostPidMaxCheck
+from scheduler.checks.idle_disk_write import IdleDiskWriteCheck
 from scheduler.checks.login_user import LoginUserCheck
 from scheduler.checks.machine_load import MachineLoadCheck
 from scheduler.checks.needrestart_guard import NeedrestartGuardCheck
@@ -137,6 +138,8 @@ def construct_scheduler(
                        CachedTemplateVerificationCheck(backend_client)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
+            if settings.IDLE_DISK_WRITE_CHECK_ENABLED:
+                checks.append(IdleDiskWriteCheck())
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:
         # the services load the validator's native libraries, so they are built only when the checks run
         validation_service = ValidationService()
