@@ -785,6 +785,22 @@ async def test_shadow_discards_readings_if_a_renter_create_finished_between_back
 
 
 @pytest.mark.asyncio
+async def test_shadow_does_not_start_active_commands_after_a_renter_create(monkeypatch):
+    monkeypatch.setattr("core.config.settings.VALIDATION_COMPARISON_ENABLED", True)
+    monkeypatch.setattr("core.config.settings.SCHEDULER_GPU_CHECKS_ENABLED", True)
+    check = RecordingCheck("active", Family.GPU, [ReadAlpha()])
+    fakes = build_scheduler([check], [IDLE_NODE])
+    async def new_renter_pod(node, pass_started_at):
+        return "test-pod"
+    fakes.storage.get_new_renter_pod = new_renter_pod
+
+    await run_one_pass(fakes.scheduler)
+
+    assert not fakes.command_runner.asked_commands
+    assert not fakes.check_table.saved_finishes
+
+
+@pytest.mark.asyncio
 async def test_a_node_gone_during_the_task_gets_no_decision_and_comes_back_soon():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE])

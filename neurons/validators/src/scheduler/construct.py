@@ -115,7 +115,9 @@ def construct_scheduler(
             BannedProviderCheck, HardwareIdentityCheck, GpuMemoryHealthCheck, RentedPodResourcesCheck,
             RentedPodProcFilesystemCheck, RentedPodStorageCheck, RentedPodOwnershipCheck,
         ))]
-    elif settings.SCHEDULER_GPU_CHECKS_ENABLED:
+        if settings.SCHEDULER_GPU_CHECKS_ENABLED:
+            checks.extend((SysboxRuntimeCheck(), StorageLimitCheck()))
+    if settings.SCHEDULER_GPU_CHECKS_ENABLED:
         # the services load the validator's native libraries, so they are built only when the checks run
         validation_service = ValidationService()
         checks.append(GpuWorkProofCheck(validation_service=validation_service))

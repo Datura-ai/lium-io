@@ -326,9 +326,11 @@ def test_the_constructed_scheduler_has_no_gpu_family_checks_by_default():
     assert Family.GPU not in {check.family for check in scheduler.checks}
 
 
-def test_the_constructed_scheduler_runs_the_gpu_checks_at_the_gpu_period_with_the_setting_on(monkeypatch):
+@pytest.mark.parametrize("comparison", [False, True])
+def test_the_constructed_scheduler_runs_the_gpu_checks_at_the_gpu_period_with_the_setting_on(monkeypatch, comparison):
     # Arrange
     monkeypatch.setattr(settings, "SCHEDULER_GPU_CHECKS_ENABLED", True)
+    monkeypatch.setattr(settings, "VALIDATION_COMPARISON_ENABLED", comparison)
     validation_service = MagicMock()
     verifyx_validation_service = MagicMock()
     monkeypatch.setattr(scheduler_construct, "ValidationService", lambda: validation_service)
@@ -339,6 +341,7 @@ def test_the_constructed_scheduler_runs_the_gpu_checks_at_the_gpu_period_with_th
 
     # Assert
     gpu_checks = [check for check in scheduler.checks if check.family is Family.GPU]
+    assert all(check.target_kind is TargetKind.IDLE_NODE for check in gpu_checks)
     gpu_work_proof_check, gpu_model_measured_check, verifyx_check = gpu_checks[:3]
     assert isinstance(gpu_work_proof_check, GpuWorkProofCheck)
     assert gpu_work_proof_check.validation_service is validation_service

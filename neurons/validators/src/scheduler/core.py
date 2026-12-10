@@ -100,6 +100,11 @@ class Scheduler:
 
         due_checks = get_due_checks(self.checks, node, rows, due_before=pass_started_at + DUE_SOON_SECONDS)
         startable_checks = await self.keep_startable_checks(due_checks, node, telemetry, rows, pass_started_at)
+        if settings.VALIDATION_COMPARISON_ENABLED and settings.SCHEDULER_GPU_CHECKS_ENABLED:
+            active_families = (Family.GPU, Family.HOST_CONFIG)
+            if any(due.check.family in active_families for due in startable_checks):
+                if await self.storage.get_new_renter_pod(node, pass_started_at) is not None:
+                    startable_checks = [due for due in startable_checks if due.check.family not in active_families]
         if not startable_checks:
             return
 
