@@ -40,6 +40,7 @@ being up.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shlex
@@ -70,18 +71,33 @@ from .rented_gpu_drop import (
     judge_rented_gpus,
     missing_gpus_under_reset,
 )
+from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
+
+# cycle time kept after the kernel read, to record the hold, reset the node and report the result
+KERNEL_READ_RESERVE_SECONDS = 30
 
 
 async def _with_kernel_gpu_uuids(ctx: Context) -> Context:
     """The cycle's kernel GPU view (/proc/driver/nvidia, read once per cycle), in the specs this report sends.
 
     A POD_GPUS_GONE cycle ends here, before BannedProviderCheck puts the list in the specs, so its report would
-    carry none."""
+    carry none. The read only gets the time left after the reserve: a slow read must not let the task deadline
+    cancel the cycle before the hold is reported, so without that time the report goes out without the list."""
     from .banned_provider import kernel_gpu_view_with_source
 
-    views = await kernel_gpu_view_with_source(ctx)
+    budget = task_seconds_left(ctx) - KERNEL_READ_RESERVE_SECONDS
+    if budget <= 0:
+        return ctx
+    try:
+        async with asyncio.timeout(budget):
+            views = await kernel_gpu_view_with_source(ctx)
+    except TimeoutError:
+        logger.warning(
+            _m("GPU_LOSS_HOLD_KERNEL_READ_CUT", extra=get_extra_info({**ctx.default_extra, "budget": budget}))
+        )
+        return ctx
     specs = ctx.state.specs
     if views.view.uuids is not None:
         specs = {**specs, "kernel_gpu_uuids": views.view.uuids}

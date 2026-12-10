@@ -1,5 +1,6 @@
 """GPU_LOST: a node whose GPU dropped out is hidden and takes no new rentals until its cards stay back (DAH-4457)."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -630,6 +631,30 @@ async def test_other_cards_under_a_live_rental_report_the_kernels_card_list(cont
     state = result.updates["state"]
     assert state.specs.get("kernel_gpu_uuids") == kernel
     assert state.kernel_gpu_uuids_read_attempted is True  # the banned-provider step will not read it again
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds_left", [0.05, 0.0], ids=["read_outruns_the_budget", "no_time_left"])
+async def test_a_kernel_read_that_would_outrun_the_deadline_is_cut_and_the_hold_is_still_reported(
+    context_factory, seconds_left
+):
+    """A slow kernel read near the task deadline must not let the cycle be cancelled before the hold and reset are
+    reported: the read gets only the time left after the reserve, and the report goes out without the list."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,), pod_gpus=UUIDS)
+
+    async def hangs(_ctx):
+        await asyncio.sleep(60)
+
+    left = gpu_loss_hold.KERNEL_READ_RESERVE_SECONDS + seconds_left
+    with (
+        patch.object(banned_provider, "kernel_gpu_view_with_source", hangs),
+        patch.object(gpu_loss_hold, "task_seconds_left", lambda _ctx: left),
+    ):
+        result = await asyncio.wait_for(GpuLossHoldCheck().run(ctx), timeout=5)
+
+    assert result.event.event == Msg.POD_GPUS_GONE.event and _fatal(result)
+    assert result.updates["clear_verified_job_info"] is True  # the reset is still reported
+    assert "kernel_gpu_uuids" not in result.updates["state"].specs
 
 
 @pytest.mark.asyncio
