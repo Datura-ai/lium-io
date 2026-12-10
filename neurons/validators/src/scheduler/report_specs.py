@@ -1,5 +1,6 @@
 from typing import Any
 
+from scheduler.commands.disk_pressure import ReadDiskPressure
 from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
 from services.task.result_handler import _canonicalize_published_gpu_names
@@ -38,6 +39,22 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
             continue
         if decision["spec_values"]:
             specs = {**(specs or {}), **decision["spec_values"]}
+        if check["check"] == "disk_pressure":
+            documents = raw_by_command.get(ReadDiskPressure.name, [])
+            if len(documents) != 1:
+                raise ValueError("Expected one raw document for the accepted disk pressure reading")
+            pressure = documents[0]
+            seconds = pressure["sync_seconds"]
+            measured = {
+                "dirty_mb": pressure["dirty_kb"] // 1024,
+                "writeback_mb": pressure["writeback_kb"] // 1024,
+                "syncfs_timed_out": seconds is None,
+                "pressure": decision["verdict"] == "failed",
+                "reason": "syncfs" if decision["verdict"] == "failed" else None,
+            }
+            if seconds is not None:
+                measured["syncfs_seconds"] = round(seconds, 2)
+            specs = {**(specs or {}), "disk_pressure": measured}
     if specs is not None and pass_record.get("is_spot") is not None:
         specs["is_spot"] = pass_record["is_spot"]
     registrations = [exchange["registration"] for exchange in raw_exchanges if exchange.get("registration")]

@@ -142,3 +142,22 @@ def test_rebuild_records_declared_ports_without_claiming_any_verified_ports():
     assert build_specs_from_observations(record, [exchange]) == {
         "port_range": "40000-40099", "port_mappings": None, "tdx_attestation_passed": False,
     }
+
+
+@pytest.mark.parametrize("seconds,verdict", [(0.143, "ok"), (None, "failed")])
+def test_rebuild_keeps_measured_disk_pressure_fields_only(seconds, verdict):
+    record = {"pass_id": "pass", "executor_uuid": "node", "miner_hotkey": "miner", "rental_unchanged": True,
+              "checks": [{"check": "disk_pressure", "target": "node", "decision": {"verdict": verdict, "spec_values": None}}],
+              "specs": None}
+    raw = {"dirty_kb": 2049, "writeback_kb": 1023, "sync_seconds": seconds}
+    exchange = {**record, "commands": [{"name": "read_disk_pressure/1", "outcome": {"error": None, "reading": raw}}]}
+
+    pressure = build_specs_from_observations(record, [exchange])["disk_pressure"]
+
+    expected = {"dirty_mb": 2, "writeback_mb": 0, "syncfs_timed_out": seconds is None,
+                "pressure": seconds is None, "reason": "syncfs" if seconds is None else None}
+    if seconds is not None:
+        expected["syncfs_seconds"] = 0.14
+    assert pressure == expected
+    with pytest.raises(ValueError, match="one raw document"):
+        build_specs_from_observations(record, [])

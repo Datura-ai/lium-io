@@ -25,6 +25,17 @@ _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE: dict[str, MessageTemplate] = {
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
+def sysbox_version_below_minimum(version: str | None) -> str | None:
+    # An unreadable version is not evidence of an old installation.
+    if settings.SYSBOX_MIN_VERSION_ENFORCE == "off":
+        return None
+    installed = _VERSION.search(version or "")
+    if not installed:
+        return None
+    minimum = tuple(int(part) for part in settings.SYSBOX_MIN_VERSION.split("."))
+    return version if tuple(int(part) for part in installed.groups()) < minimum else None
+
+
 class SysboxRequiredCheck:
     """Ban unrented executors that lack the sysbox runtime from appearing on the network.
 
@@ -49,7 +60,7 @@ class SysboxRequiredCheck:
             return CheckResult(passed=False, event=self._render_missing_sysbox_event(ctx, is_rented))
 
         what: dict[str, bool | str] = {"sysbox_runtime": ctx.state.sysbox_runtime, "is_rented": is_rented}
-        outdated = self._version_below_minimum(ctx)
+        outdated = sysbox_version_below_minimum((ctx.state.specs or {}).get("sysbox_version"))
         if outdated and not is_rented:
             what["sysbox_below_minimum"] = outdated
             if settings.SYSBOX_MIN_VERSION_ENFORCE == "on":
@@ -67,19 +78,6 @@ class SysboxRequiredCheck:
 
         event = render_message(Msg.SYSBOX_OK, ctx=ctx, check_id=self.check_id, what=what)
         return CheckResult(passed=True, event=event)
-
-    @staticmethod
-    def _version_below_minimum(ctx: Context) -> str | None:
-        """The node's Sysbox version when it reads as x.y.z below the minimum; None when unchecked or unreadable
-        (an unread version is the scrape's failure, not proof of an old Sysbox)."""
-        if settings.SYSBOX_MIN_VERSION_ENFORCE == "off":
-            return None
-        version = (ctx.state.specs or {}).get("sysbox_version")
-        installed = _VERSION.search(version or "")
-        if not installed:
-            return None
-        minimum = tuple(int(part) for part in settings.SYSBOX_MIN_VERSION.split("."))
-        return version if tuple(int(part) for part in installed.groups()) < minimum else None
 
     def _render_missing_sysbox_event(self, ctx: Context, is_rented: bool) -> ValidationEvent:
         """The failure event for an unrented node with no sysbox verdict: the plain SYSBOX_MISSING

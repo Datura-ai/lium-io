@@ -1,15 +1,18 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
+from core.config import settings
 from scheduler.checks.base import CONTAINER_PROBE_START_BLOCKERS, Check, CheckInput, Decision, Family, TargetKind, Verdict
 from scheduler.commands.base import Command
 from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
 from scheduler.targets import Node
 from services.task.checks.port_connectivity import SYSBOX_TEST_TIMED_OUT
+from services.task.checks.sysbox_required import sysbox_version_below_minimum
 
 
 class SysboxRuntimeReason(StrEnum):
     NOT_WORKING = "not_working"
+    OUTDATED = "outdated"
     TEST_TIMED_OUT = "test_timed_out"
 
 
@@ -38,6 +41,8 @@ class SysboxRuntimeCheck(Check):
             sysbox_version=host_capabilities.sysbox_version,
         )
         if host_capabilities.sysbox_runtime:
+            if settings.SYSBOX_MIN_VERSION_ENFORCE == "on" and sysbox_version_below_minimum(host_capabilities.sysbox_version):
+                return Decision(Verdict.FAILED, reason=SysboxRuntimeReason.OUTDATED, evidence=evidence)
             return Decision(Verdict.OK, evidence=evidence)
         # a test that timed out measured nothing, as in the wave
         if host_capabilities.sysbox_runtime_scrape_error == SYSBOX_TEST_TIMED_OUT:
