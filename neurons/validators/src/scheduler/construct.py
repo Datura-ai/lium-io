@@ -26,6 +26,7 @@ from scheduler.checks.gpu_model_measured import GpuModelMeasuredCheck
 from scheduler.checks.gpu_model_valid import GpuModelValidCheck
 from scheduler.checks.gpu_power_limit import GpuPowerLimitCheck
 from scheduler.checks.gpu_thermal_throttle import GpuThermalThrottleCheck
+from scheduler.checks.gpu_usage import GpuUsageCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.gpu_work_proof import GpuWorkProofCheck
 from scheduler.checks.grace_host_arch import GraceHostArchCheck
@@ -127,7 +128,7 @@ def construct_scheduler(
         checks.extend((DuplicateExecutorCheck(miner_service.redis_service), GpuFingerprintCheck(miner_service.redis_service),
                        SpecChangeCheck(miner_service.redis_service), RentedGpuInventoryCheck(miner_service.redis_service),
                        GpuClockLockCheck(miner_service.redis_service), GpuPowerLimitCheck(), RentedPodNetworkCheck(),
-                       PostRentalGpuRecheckCheck(miner_service.redis_service)))
+                       PostRentalGpuRecheckCheck(miner_service.redis_service), GpuUsageCheck(miner_service.redis_service)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:
