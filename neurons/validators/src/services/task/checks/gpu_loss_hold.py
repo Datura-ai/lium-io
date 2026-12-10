@@ -40,6 +40,7 @@ being up.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shlex
@@ -71,8 +72,54 @@ from .rented_gpu_drop import (
     judge_rented_gpus,
     missing_gpus_under_reset,
 )
+from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
+
+# cycle time kept after the kernel read, to record the hold, reset the node and report the result
+KERNEL_READ_RESERVE_SECONDS = 30
+
+
+async def _with_kernel_gpu_uuids(ctx: Context) -> Context:
+    """The cycle's kernel GPU view (/proc/driver/nvidia, read once per cycle), in the specs this report sends.
+
+    A POD_GPUS_GONE cycle ends here, before BannedProviderCheck puts the list in the specs, so its report would
+    carry none. The read only gets the time left after the reserve: a slow read must not let the task deadline
+    cancel the cycle before the hold is reported, so without that time the report goes out without the list."""
+    from .banned_provider import kernel_gpu_view_with_source
+
+    budget = task_seconds_left(ctx) - KERNEL_READ_RESERVE_SECONDS
+    if budget <= 0:
+        return ctx
+    try:
+        async with asyncio.timeout(budget):
+            views = await kernel_gpu_view_with_source(ctx)
+    except TimeoutError:
+        logger.warning(
+            _m("GPU_LOSS_HOLD_KERNEL_READ_CUT", extra=get_extra_info({**ctx.default_extra, "budget": budget}))
+        )
+        return ctx
+    specs = ctx.state.specs
+    if views.view.uuids is not None:
+        specs = {**specs, "kernel_gpu_uuids": views.view.uuids}
+    state = replace(
+        ctx.state,
+        kernel_gpu_uuids=views.view.uuids,
+        kernel_gpu_uuids_read_attempted=True,
+        kernel_gpu_foreign_mounts=views.view.foreign_mounts,
+        kernel_gpu_view_source=views.source,
+        container_kernel_gpu_uuids=views.container.uuids,
+        container_kernel_gpu_foreign_mounts=views.container.foreign_mounts,
+        host_all_kernel_gpu_uuids=views.host_all_uuids,
+        kernel_gpu_minors=views.view.minors,
+        kernel_gpu_pcis=views.view.pcis,
+        specs=specs,
+    )
+    return ctx.model_copy(update={"state": state})
+
+
+def _with_state(result: CheckResult, ctx: Context) -> CheckResult:
+    return result.model_copy(update={"updates": {**result.updates, "state": ctx.state}})
 
 
 def _with_pod_states(result: CheckResult, ctx: Context, pod_states: list[PodContainerState]) -> CheckResult:
@@ -256,6 +303,7 @@ class GpuLossHoldCheck:
                     )
                     return _with_pod_states(CheckResult(passed=False, event=event, fatal=True), ctx, pod_states)
                 stamp = now.isoformat()
+                ctx = await _with_kernel_gpu_uuids(ctx)
                 # fatal: the cycle scores 0 (no passing report for a pod with no GPU) and nothing re-anchors yet
                 lost = self._lost(
                     ctx,
@@ -267,7 +315,7 @@ class GpuLossHoldCheck:
                 if set(affected) != {pod.pod_id for pod in pods}:
                     # a mixed node: a healthy rental shares it, so no node-wide reset (it would stop the healthy
                     # pod's billing); the GPU_LOST hold above still stands for the affected pod
-                    return _with_pod_states(lost, ctx, pod_states)
+                    return _with_pod_states(_with_state(lost, ctx), ctx, pod_states)
                 # every rental on the node lost the GPUs it was made for: a reset, as GPU_MISSING, so the backend
                 # marks the node inactive and the rental ending on it is judged for a penalty (a pod recreated on
                 # the new cards is excused there)
@@ -283,7 +331,7 @@ class GpuLossHoldCheck:
                         }
                     }
                 )
-                return _with_pod_states(lost, ctx, pod_states)
+                return _with_pod_states(_with_state(lost, ctx), ctx, pod_states)
         # a pod whose container docker no longer has still reports it absent, so the backend acts on the pod
         return _with_pod_states(await self._settle(ctx, key, mark, replaced_all, pods), ctx, pod_states)
 

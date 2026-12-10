@@ -3957,6 +3957,40 @@ class SshdAuthLogMessages:
     )
 
 
+class StaticSshdPushMessages:
+    """A pin marked CRITICAL (a critical OpenSSH/OpenSSL CVE) is pushed into running rented pods that run
+    an older pinned static sshd. Never scored: the validator's own update, not the node's fault."""
+
+    SKIPPED = MessageTemplate(
+        event="Pinned sshd push not needed",
+        reason="STATIC_SSHD_PUSH_SKIPPED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    UP_TO_DATE = MessageTemplate(
+        event="Rented pods run the current pinned sshd",
+        reason="STATIC_SSHD_UP_TO_DATE",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    PUSHED = MessageTemplate(
+        event="Pushed the critical pinned sshd into running rented pods",
+        reason="STATIC_SSHD_PUSHED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    PUSH_FAILED = MessageTemplate(
+        event="Could not push the critical pinned sshd into a running rented pod",
+        reason="STATIC_SSHD_PUSH_FAILED",
+        severity="warning",
+        category="runtime",
+        impact="Proceed without penalty; retried on the next check",
+    )
+
+
 # DAH-5933: the run left the backend's rental probe, or VerifyX, too little time; the validator's budget, not the
 # node, decides that, so it is no failed check: an idle node carries its last scored result too
 NO_TASK_TIME_REASONS = (RentalVerificationMessages.NO_TASK_TIME.reason, VerifyXMessages.NO_TASK_TIME.reason)
