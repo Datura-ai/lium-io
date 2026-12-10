@@ -699,17 +699,20 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
     """The `sh` command listing the shared device nodes a rental of this shape gets.
 
     ``whole_host_only`` prints just the nodes a whole-host rental gets ON TOP of a partial one (the
-    RDMA verbs devices and the caps/IMEX directories), in the order the full command prints them
-    after the common nodes — the pre-run probe (DAH-3257) lists both parts once and picks later.
+    NVSwitch and NVLink nodes, the RDMA verbs devices and the caps/IMEX directories), in the order the
+    full command prints them after the common nodes — the pre-run probe (DAH-3257) lists both parts
+    once and picks later.
     """
+    # A partial rental gets the set NVIDIA's container runtime injects (control, modeset, uvm); CUDA,
+    # NVLS included, needs nothing more. The NVSwitch and NVLink nodes drive the fabric every GPU of the
+    # host shares, so only a rental of the whole host gets them.
+    common_globs = "/dev/nvidiactl /dev/nvidia-modeset /dev/nvidia-uvm /dev/nvidia-uvm-tools"
     # DAH-6184: $nvswitch_globs is set by the prefix below. This SSH runs inside the executor
     # container, where nvidia-modprobe creates /dev/nvidia-nvswitchctl on every host with the
     # driver loaded; the host dockerd has no such node without a switch and fails the create.
-    common_globs = (
-        "/dev/nvidiactl /dev/nvidia-modeset /dev/nvidia-uvm "
-        "/dev/nvidia-uvm-tools $nvswitch_globs /dev/nvidia-nvlink[0-9]*"
+    whole_host_globs = (
+        "$nvswitch_globs /dev/nvidia-nvlink[0-9]* /dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm"
     )
-    whole_host_globs = "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm"
     if whole_host_only:
         globs = whole_host_globs
     elif is_whole_host_rental:
@@ -723,7 +726,7 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
         'nvswitch_globs="/dev/nvidia-nvswitchctl /dev/nvidia-nvswitch[0-9]*"; '
     )
     cmd = (
-        f"{'' if whole_host_only else nvswitch_prefix}for p in {globs}; do "
+        f"{nvswitch_prefix if is_whole_host_rental else ''}for p in {globs}; do "
         '[ -e "$p" ] && printf "%s\\n" "$p"; '
         "done"
     )
@@ -743,8 +746,8 @@ async def _query_shared_nodes(
 ) -> tuple[str, ...]:
     """Enumerate shared NVIDIA control nodes, and the RDMA verbs nodes, that exist on the host.
 
-    On a partial-host rental this skips /dev/nvidia-caps/*, the IMEX channel nodes and every RDMA
-    device — all three belong to the host as a whole, and forwarding them would hand a tenant
+    On a partial-host rental this skips /dev/nvidia-caps/*, the IMEX channel nodes, the NVSwitch and
+    NVLink nodes and every RDMA device — all of them belong to the host as a whole, and forwarding them would hand a tenant
     control nodes of a GPU or a card another tenant is renting on the same box.
 
     A whole-host rental gets the verbs devices unconditionally. It rode a separate

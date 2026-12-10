@@ -82,6 +82,7 @@ async def test_query_shared_nodes_skips_host_wide_nodes_on_a_partial_rental():
     assert "/dev/nvidia-caps-imex-channels" not in cmd
     # RDMA cards belong to the host too — see DAH-2571
     assert "/dev/infiniband" not in cmd
+    assert "nvswitch" not in cmd and "/dev/nvidia-nvlink" not in cmd
 
 
 @pytest.mark.asyncio
@@ -119,20 +120,22 @@ async def test_build_gpu_flags_partial_rental():
 
 
 
-def _shared_nodes_on_fake_host(tmp_path, *, switch_pci_addresses: list[str]) -> list[str]:
+def _shared_nodes_on_fake_host(
+    tmp_path, *, switch_pci_addresses: list[str], is_whole_host_rental: bool = True
+) -> list[str]:
     # Runs the real shell command against a fake /dev and /proc under tmp_path.
     import subprocess
 
     from neurons.validators.src.services.nvidia_devices import shared_device_nodes_command
 
-    for node in ("nvidiactl", "nvidia-uvm", "nvidia-nvswitchctl", "nvidia-nvswitch0"):
+    for node in ("nvidiactl", "nvidia-uvm", "nvidia-nvswitchctl", "nvidia-nvswitch0", "nvidia-nvlink0"):
         (tmp_path / "dev").mkdir(exist_ok=True)
         (tmp_path / "dev" / node).touch()
     switches = tmp_path / "proc" / "driver" / "nvidia-nvswitch" / "devices"
     switches.mkdir(parents=True)
     for pci_address in switch_pci_addresses:
         (switches / pci_address).mkdir()
-    command = shared_device_nodes_command(is_whole_host_rental=False)
+    command = shared_device_nodes_command(is_whole_host_rental=is_whole_host_rental)
     command = command.replace("/dev/", f"{tmp_path}/dev/").replace("/proc/", f"{tmp_path}/proc/")
     output = subprocess.run(["sh", "-c", command], capture_output=True, text=True).stdout
     return [line.removeprefix(str(tmp_path)) for line in output.splitlines()]
@@ -143,13 +146,29 @@ def test_shared_nodes_skip_nvswitch_nodes_on_a_host_without_nvswitch(tmp_path):
     # every host; forwarding it where the host has no switch fails the create in dockerd.
     nodes = _shared_nodes_on_fake_host(tmp_path, switch_pci_addresses=[])
 
-    assert nodes == ["/dev/nvidiactl", "/dev/nvidia-uvm"]
+    assert nodes == ["/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-nvlink0"]
 
 
 def test_shared_nodes_keep_nvswitch_nodes_on_a_host_with_nvswitch(tmp_path):
     nodes = _shared_nodes_on_fake_host(tmp_path, switch_pci_addresses=["0000:05:00.0"])
 
-    assert nodes == ["/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-nvswitchctl", "/dev/nvidia-nvswitch0"]
+    assert nodes == [
+        "/dev/nvidiactl",
+        "/dev/nvidia-uvm",
+        "/dev/nvidia-nvswitchctl",
+        "/dev/nvidia-nvswitch0",
+        "/dev/nvidia-nvlink0",
+    ]
+
+
+def test_a_partial_rental_on_a_switch_host_gets_no_switch_or_nvlink_nodes(tmp_path):
+    # the fabric belongs to the whole host: CUDA (NVLS included) needs only the control, uvm and modeset
+    # nodes plus its own cards, the set NVIDIA's container runtime injects; Fabric Manager drives the switches
+    nodes = _shared_nodes_on_fake_host(
+        tmp_path, switch_pci_addresses=["0000:05:00.0"], is_whole_host_rental=False
+    )
+
+    assert nodes == ["/dev/nvidiactl", "/dev/nvidia-uvm"]
 
 
 def test_the_minor_lookup_reads_this_executors_cards_through_pid_1_and_the_container_path_only_when_that_lists_nothing(
