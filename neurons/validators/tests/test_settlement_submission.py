@@ -16,7 +16,14 @@ from clients.backend_client import (
 )
 from clients.subtensor_client import fold_unregistered_into_burner, scored_registered_neurons
 from core.settlement import cycle_node_shares, share_moved, tempo_index
-from core.validator import PENDING_INCLUSION_KEY, UNACKED_CYCLE_REPORTS_MAX, UNACKED_LIVE_WEIGHTS_KEY, Validator
+from core.validator import (
+    PENDING_INCLUSION_KEY,
+    UNACKED_CYCLE_REPORTS_MAX,
+    UNACKED_LIVE_WEIGHTS_KEY,
+    UNLANDED_SETTLE_BLOCKS,
+    UNLANDED_WINDOWS_KEY,
+    Validator,
+)
 from incentive.burn_service import verified_burner_hotkey
 
 WINDOW = SettledWeights(
@@ -31,6 +38,10 @@ WINDOW = SettledWeights(
 )
 
 
+def _redis_get(values: dict[str, str]) -> AsyncMock:
+    return AsyncMock(side_effect=lambda key: values.get(key))
+
+
 def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
     validator = Validator.__new__(Validator)
     validator.default_extra = {}
@@ -38,9 +49,11 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
     validator.miner_scores = {"hk": 0.5, "burn": 0.5}
     validator.live_cycle_ids = ["c1"]
     validator._unacknowledged_inclusions = {}
+    validator._unlanded = {}
     validator.backend_client = MagicMock(
         get_settled_weights=AsyncMock(return_value=window),
         report_settled_weights_result=AsyncMock(return_value=None),
+        report_settled_weights_refused=AsyncMock(return_value=MagicMock(refused=True)),
         report_cycle_scores=AsyncMock(return_value=None),
     )
     validator.backend_client.keypair = MagicMock(ss58_address="validator-hotkey")
@@ -533,7 +546,7 @@ async def test_an_unacknowledged_inclusion_is_kept_and_retried_next_cycle():
 
     validator.redis_service.set.assert_any_await(PENDING_INCLUSION_KEY, json.dumps({"342": 123456}))
 
-    validator.redis_service.get = AsyncMock(return_value=json.dumps({"342": 123456}))
+    validator.redis_service.get = _redis_get({PENDING_INCLUSION_KEY: json.dumps({"342": 123456})})
     validator.backend_client.report_settled_weights_result = AsyncMock(
         return_value=MagicMock(inclusion_block=123456)
     )
@@ -553,7 +566,7 @@ async def test_an_unacknowledged_inclusion_is_kept_and_retried_next_cycle():
 @pytest.mark.asyncio
 async def test_a_later_confirmation_does_not_clear_an_earlier_pending_one():
     validator = _validator(window=WINDOW, accepted=True)
-    validator.redis_service.get = AsyncMock(return_value=json.dumps({"342": 123456}))
+    validator.redis_service.get = _redis_get({PENDING_INCLUSION_KEY: json.dumps({"342": 123456})})
 
     async def answer(index, block):
         return MagicMock(inclusion_block=block) if index == 343 else None
@@ -585,7 +598,7 @@ async def test_the_inclusion_is_kept_before_it_is_reported():
 @pytest.mark.asyncio
 async def test_a_pending_inclusion_is_reported_before_the_next_window_is_read():
     validator = _validator(window=WINDOW, accepted=True)
-    validator.redis_service.get = AsyncMock(return_value=json.dumps({"341": 123000}))
+    validator.redis_service.get = _redis_get({PENDING_INCLUSION_KEY: json.dumps({"341": 123000})})
     calls = []
     validator.backend_client.report_settled_weights_result = AsyncMock(
         side_effect=lambda index, block: calls.append(("report", index)) or MagicMock(inclusion_block=block)
@@ -622,7 +635,7 @@ async def test_a_redis_read_failure_never_overwrites_the_pending_inclusions():
 @pytest.mark.asyncio
 async def test_the_next_window_waits_while_an_accepted_one_is_not_reported():
     validator = _validator(window=WINDOW, accepted=True)
-    validator.redis_service.get = AsyncMock(return_value=json.dumps({"341": 123000, "340": 122600}))
+    validator.redis_service.get = _redis_get({PENDING_INCLUSION_KEY: json.dumps({"341": 123000, "340": 122600})})
 
     settled = await validator.submit_settled_window()
 
@@ -657,6 +670,73 @@ async def test_an_inclusion_redis_never_kept_still_holds_the_next_window_back():
     assert settled is False
     validator.backend_client.get_settled_weights.assert_awaited_once_with(342, 360)
     validator.redis_service.set.assert_any_await(PENDING_INCLUSION_KEY, json.dumps({"342": 123456}))
+
+
+@pytest.mark.asyncio
+async def test_a_window_never_accepted_is_kept_from_its_first_attempt():
+    validator = _validator(window=WINDOW, accepted=False)
+
+    await validator.submit_settled_window()
+    validator.subtensor_client.get_current_block.return_value = 123470  # still tempo 342
+    await validator.submit_settled_window()
+
+    assert validator._unlanded == {"342": [123456, 123470]}
+    validator.redis_service.set.assert_any_await(UNLANDED_WINDOWS_KEY, json.dumps({"342": [123456, 123470]}))
+
+
+def _next_tempo_after_a_refused_window(landed_at: int, last_attempt: int = 123300) -> Validator:
+    validator = _validator(window=WINDOW.model_copy(update={"tempo_index": 343}), accepted=True)
+    validator.redis_service.get = _redis_get({UNLANDED_WINDOWS_KEY: json.dumps({"342": [123000, last_attempt]})})
+    validator.subtensor_client.get_current_block.return_value = 123456 + 360  # tempo 343
+    validator.subtensor_client.get_last_update_block = MagicMock(return_value=landed_at)
+    return validator
+
+
+@pytest.mark.asyncio
+async def test_a_window_that_never_landed_is_reported_refused_before_the_next_is_read():
+    validator = _next_tempo_after_a_refused_window(landed_at=122640)
+
+    await validator.submit_settled_window()
+
+    validator.backend_client.report_settled_weights_refused.assert_awaited_once_with(342)
+    validator.backend_client.get_settled_weights.assert_awaited_once_with(343, 360)
+    validator.redis_service.set.assert_any_await(UNLANDED_WINDOWS_KEY, json.dumps({}))
+
+
+@pytest.mark.asyncio
+async def test_a_failed_attempt_that_landed_after_all_is_reported_as_included():
+    validator = _next_tempo_after_a_refused_window(landed_at=123305)
+
+    await validator.submit_settled_window()
+
+    validator.backend_client.report_settled_weights_refused.assert_not_awaited()
+    validator.backend_client.report_settled_weights_result.assert_any_await(342, 123305)
+
+
+@pytest.mark.asyncio
+async def test_a_window_whose_attempt_can_still_land_holds_the_next_one_back():
+    validator = _next_tempo_after_a_refused_window(landed_at=122640, last_attempt=123456 + 360 - UNLANDED_SETTLE_BLOCKS + 1)
+
+    settled = await validator.submit_settled_window()
+
+    assert settled is False
+    validator.backend_client.report_settled_weights_refused.assert_not_awaited()
+    validator.backend_client.get_settled_weights.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["chain", "backend"])
+async def test_a_refusal_not_read_or_not_answered_holds_the_next_window_back(failure):
+    validator = _next_tempo_after_a_refused_window(landed_at=122640)
+    if failure == "chain":
+        validator.subtensor_client.get_last_update_block = MagicMock(side_effect=RuntimeError("rpc down"))
+    else:
+        validator.backend_client.report_settled_weights_refused = AsyncMock(return_value=None)
+
+    settled = await validator.submit_settled_window()
+
+    assert settled is False
+    validator.backend_client.get_settled_weights.assert_not_awaited()
 
 
 def test_only_a_wrong_request_is_dropped_a_bad_moment_is_retried():

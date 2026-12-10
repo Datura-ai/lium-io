@@ -76,6 +76,7 @@ class SettledWeights(BaseModel):
 class SettledWeightsResult(BaseModel):
     tempo_index: int
     inclusion_block: int | None = None
+    refused: bool = False
 
 
 class LiveWeightsReceipt(BaseModel):
@@ -792,3 +793,9 @@ class BackendClient:
         return await self._signed_request(
             "POST", path, SettledWeightsResult, json_data={"inclusion_block": inclusion_block}
         )
+
+    async def report_settled_weights_refused(self, tempo_index: int) -> SettledWeightsResult | None:
+        """A chain read after the tempo showed its settled vector never landed: the backend serves its cycles in a
+        later window."""
+        path = f"/validator/{self.keypair.ss58_address}/settled-weights/{tempo_index}/result"
+        return await self._signed_request("POST", path, SettledWeightsResult, json_data={"refused": True})
