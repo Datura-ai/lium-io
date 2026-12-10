@@ -1,4 +1,5 @@
 from dataclasses import fields
+from math import isfinite
 
 from scheduler.commands.machine_specs import MachineSpecsReading
 from services.executor_image_policy import ExecutorImageReport, ImageVerdict
@@ -48,8 +49,21 @@ def observed_score_inputs(record: dict, reading: MachineSpecsReading | None, reg
 
 def score_with_missing_inputs(observed: dict, *, reached_scoring: bool) -> tuple[tuple[float, float, str] | None, list[str]]:
     required = [field.name for field in fields(ScoreInputs)]
-    missing = [name for name in required if name not in observed]
-    if not reached_scoring:
+    missing = []
+    for name in required:
+        if name not in observed:
+            missing.append(name)
+            continue
+        value = observed[name]
+        if name in {"price_per_gpu", "price_limit"}:
+            valid = value is None or type(value) in (float, int) and isfinite(value)
+        elif name == "rented_throughput_slow_detail":
+            valid = value is None or isinstance(value, str)
+        else:
+            valid = type(value) is bool
+        if not valid:
+            missing.append(name)
+    if reached_scoring is not True:
         missing.append("ordered_run_reached_scoring")
     if missing:
         return None, missing
@@ -82,7 +96,22 @@ def observed_finalization_inputs(record: dict, reading: MachineSpecsReading | No
 def terminal_message_with_missing_inputs(observed: dict, *, reached_finalize: bool) -> tuple[dict | None, list[str]]:
     required = [field.name for field in fields(FinalizeInputs)]
     missing = [name for name in required if name not in observed]
-    if not reached_finalize:
+    for name in ("score", "job_score"):
+        if name in observed and (type(observed[name]) not in (int, float) or not isfinite(observed[name])):
+            missing.append(name)
+    for name in ("gpu_model", "score_warning", "contract_version"):
+        if name in observed and observed[name] is not None and not isinstance(observed[name], str):
+            missing.append(name)
+    if "sysbox_runtime" in observed and type(observed["sysbox_runtime"]) is not bool:
+        missing.append("sysbox_runtime")
+    if "gpu_count" in observed and observed["gpu_count"] is not None and type(observed["gpu_count"]) is not int:
+        missing.append("gpu_count")
+    floor = observed.get("port_floor")
+    if floor is not None and (not isinstance(floor, dict) or type(floor.get("available_port_count")) is not int
+                              or not {"required", "listing_hidden", "listing_check", "port_range",
+                                      "probed_port_count", "declared_port_count"} <= floor.keys()):
+        missing.append("port_floor")
+    if reached_finalize is not True:
         missing.append("ordered_run_reached_finalize")
     if missing:
         return None, missing
