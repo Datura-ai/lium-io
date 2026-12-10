@@ -87,7 +87,8 @@ def test_silent_node_and_changed_rental_do_not_reuse_previous_specs():
 def test_rebuild_uses_only_the_accepted_capability_document():
     record = {"pass_id": "pass", "executor_uuid": "node", "miner_hotkey": "miner", "rental_unchanged": True,
               "checks": [], "specs": None, "host_capabilities_read": True}
-    raw = {"data_sysbox_runtime": True, "data_storage_limit_supported": False, "data_egress_ip": "192.0.2.1"}
+    raw = {"data_sysbox_runtime": True, "data_storage_limit_supported": False, "data_egress_ip": "192.0.2.1",
+           "data_vloopback_check": {"ok": True}, "split_disk": {"listable_gpu_count": 7}}
     exchange = {**record, "commands": [{"name": "probe_host_capabilities/1", "outcome": {"error": None, "reading": raw}}]}
 
     assert build_specs_from_observations(record, [exchange]) == {

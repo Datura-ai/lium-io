@@ -28,6 +28,10 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
             raise ValueError("Expected one raw document for the accepted capability reading")
         capabilities = HostCapabilitiesReading.model_validate(documents[0])
         specs = {**(specs or {}), **capabilities.specs}
+    if specs is not None:
+        # The wave keeps these readings in its event or context, or derives them in later checks.
+        for field in ("port_verify_first_miss", "split_disk", "gpu_identity", "vloopback_check"):
+            specs.pop(field, None)
     for check in pass_record["checks"]:
         decision = check["decision"]
         if check["target"] != pass_record["executor_uuid"] or not decision or decision["verdict"] == "unknown":
