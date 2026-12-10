@@ -120,7 +120,7 @@ def construct_scheduler(
         ))]
         checks.extend((DuplicateExecutorCheck(miner_service.redis_service), SpecChangeCheck(miner_service.redis_service)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
-            checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), PortsCheck(), RegistryPullCheck()))
+            checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:
         # the services load the validator's native libraries, so they are built only when the checks run
         validation_service = ValidationService()
@@ -130,6 +130,9 @@ def construct_scheduler(
         checks.append(GpuFaultCheck())
         checks.append(NvlinkFaultCheck())
         checks.append(PinnedMemoryCheck())
+        if settings.VALIDATION_COMPARISON_ENABLED:
+            # Start the listeners after other node commands so their lifetime covers the external read.
+            checks.append(PortsCheck())
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
     )

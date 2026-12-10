@@ -9,6 +9,9 @@ from scheduler.checks.base import Decision, Family, StartBlocker, TargetKind, Ve
 from scheduler.checks.gpu_model_measured import GpuModelMeasuredCheck
 from scheduler.checks.gpu_work_proof import GpuWorkProofCheck, GpuWorkProofEvidence, GpuWorkProofReason
 from scheduler.checks.verifyx import VerifyXCheck
+from scheduler.commands.base import NodeCommand
+from scheduler.commands.port_probe import StartPortProbe
+from scheduler.due_checks import get_commands_from_checks, get_due_checks
 from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler.commands.matmul import (
     CardGpuWorkAnswer,
@@ -355,3 +358,16 @@ def test_the_constructed_scheduler_runs_the_gpu_checks_at_the_gpu_period_with_th
     assert verifyx_check.verifyx_validation_service is verifyx_validation_service
     assert scheduler.period_seconds_by_family[Family.GPU] == settings.SCHEDULER_GPU_PERIOD_SECONDS
     assert settings.SCHEDULER_GPU_PERIOD_SECONDS == 900
+
+
+def test_shadow_pass_starts_short_lived_listeners_last_in_the_node_batch(monkeypatch):
+    monkeypatch.setattr(settings, "VALIDATION_COMPARISON_ENABLED", True)
+    monkeypatch.setattr(settings, "SCHEDULER_GPU_CHECKS_ENABLED", True)
+    monkeypatch.setattr(scheduler_construct, "ValidationService", MagicMock())
+    monkeypatch.setattr(scheduler_construct, "VerifyXValidationService", MagicMock())
+    scheduler = construct_scheduler_over_mocks()
+
+    due = get_due_checks(scheduler.checks, NODE, {}, due_before=100)
+    node_commands = [command for command in get_commands_from_checks(due) if isinstance(command, NodeCommand)]
+
+    assert isinstance(node_commands[-1], StartPortProbe)
