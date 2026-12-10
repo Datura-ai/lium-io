@@ -56,6 +56,10 @@ class Storage(Protocol):
         """
         ...
 
+    async def get_new_renter_pod(self, node: Node, pass_started_at: float) -> str | None:
+        """A renter create that the node's initial rental snapshot did not account for."""
+        ...
+
     async def get_node_backend_data(self, executor_id: str) -> NodeBackendData:
         """What the backend last said about one node.
 

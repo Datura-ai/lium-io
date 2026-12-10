@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from scheduler.commands.base import Command
@@ -112,6 +113,7 @@ async def build_storage(nodes: list[Node]) -> StorageWithFakes:
     decision_publisher = FakeTelemetryPublisher()
     storage = RefreshedStorage(
         node_source=node_source,
+        redis_service=AsyncMock(),
         backend_data_source=FakeBackendDataSource(),
         command_runner=command_runner,
         decision_publisher=decision_publisher,

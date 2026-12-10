@@ -134,6 +134,7 @@ def construct_scheduler(
     )
     decision_publisher = BackendDecisionPublisher(backend_client)
     storage = RefreshedStorage(
+        redis_service=miner_service.redis_service,
         node_source=MinerNodeSource(
             subtensor_client=subtensor_client,
             miner_service=miner_service,

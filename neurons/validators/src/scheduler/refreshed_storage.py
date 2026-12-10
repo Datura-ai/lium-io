@@ -8,6 +8,8 @@ from scheduler.interfaces import BackendDataSource, CommandRunner, DecisionPubli
 from scheduler.node_backend_data import build_node_backend_data
 from scheduler.storage import NodeBackendData, StoredTelemetry
 from scheduler.targets import Node
+from services.redis_service import RedisService
+from services.task.checks.rented_mid_cycle import renter_pod_created_after_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +28,13 @@ class RefreshedStorage:
         self,
         *,
         node_source: NodeSource,
+        redis_service: RedisService,
         backend_data_source: BackendDataSource,
         command_runner: CommandRunner,
         decision_publisher: DecisionPublisher,
     ) -> None:
         self.node_source = node_source
+        self.redis_service = redis_service
         self.backend_data_source = backend_data_source
         self.command_runner = command_runner
         self.decision_publisher = decision_publisher
@@ -56,6 +60,12 @@ class RefreshedStorage:
         # through `get_nodes`, so the rental state is as fresh as the sources allow
         await self.get_nodes()
         return self.listed_node_by_executor_id.get(executor_id)
+
+    async def get_new_renter_pod(self, node: Node, pass_started_at: float) -> str | None:
+        listed_at = node.rental_snapshot_at if node.rental_snapshot_at is not None else pass_started_at
+        return await renter_pod_created_after_snapshot(
+            self.redis_service, node.miner_hotkey, node.executor_id, node.rental_pod_ids, listed_at,
+        )
 
     async def get_node_backend_data(self, executor_id: str) -> NodeBackendData:
         backend_data = await self.backend_data_source.get_backend_data()

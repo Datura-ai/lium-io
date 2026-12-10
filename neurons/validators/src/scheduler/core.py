@@ -117,6 +117,10 @@ class Scheduler:
             and node_now.rental_pod_ids == node.rental_pod_ids
             and set(node_now.rented_pods) == set(node.rented_pods)
         )
+        new_renter_pod = None
+        if settings.VALIDATION_COMPARISON_ENABLED and rental_unchanged:
+            new_renter_pod = await self.storage.get_new_renter_pod(node, pass_started_at)
+            rental_unchanged = new_renter_pod is None
         if not rental_unchanged:
             logger.info("node changed hands during its checks: node=%s", node.executor_id)
             readings_by_command = {}
@@ -152,7 +156,7 @@ class Scheduler:
                 "executor_uuid": node.executor_id, "miner_hotkey": node.miner_hotkey,
                 "miner_coldkey": node.miner_coldkey, "executor_ip": node.public_address,
                 "netuid": settings.BITTENSOR_NETUID, "is_rented": node.is_rented,
-                "rental_pod_ids": sorted(node.rental_pod_ids),
+                "rental_pod_ids": sorted(node.rental_pod_ids), "new_renter_pod": new_renter_pod,
                 **({"executor_port": node.executor_port} if node.executor_port is not None else {}),
                 "started_at": commands_started_at, "finished_at": finished_at,
                 "is_spot": node_backend_data.is_spot,

@@ -769,6 +769,22 @@ async def test_replacing_a_rented_pod_without_ssh_discards_the_checks():
 
 
 @pytest.mark.asyncio
+async def test_shadow_discards_readings_if_a_renter_create_finished_between_backend_snapshots(monkeypatch):
+    monkeypatch.setattr("core.config.settings.VALIDATION_COMPARISON_ENABLED", True)
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
+    fakes = build_scheduler([check], [IDLE_NODE])
+    async def new_renter_pod(node, pass_started_at):
+        return "test-pod"
+    fakes.storage.get_new_renter_pod = new_renter_pod
+    monkeypatch.setattr("scheduler.core.queue_observation", lambda *_: None)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert not check.check_inputs
+    assert fakes.check_table.saved_finishes[0].decision is None
+
+
+@pytest.mark.asyncio
 async def test_a_node_gone_during_the_task_gets_no_decision_and_comes_back_soon():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE])
