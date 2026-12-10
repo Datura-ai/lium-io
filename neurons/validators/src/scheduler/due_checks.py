@@ -4,8 +4,6 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-
 from scheduler.checks.base import (
     Check,
     CheckInput,
@@ -16,6 +14,7 @@ from scheduler.checks.base import (
     Verdict,
 )
 from scheduler.commands.base import Command
+from scheduler.storage import NodeBackendData
 from scheduler.targets import Node, Target
 
 logger = logging.getLogger(__name__)
@@ -98,7 +97,7 @@ def get_commands_from_checks(due_checks: list[DueCheck]) -> list[Command]:
 def get_decision(
     due_check: DueCheck,
     readings_by_command: dict[Command, Any],
-    backend_data: RentedExecutorsResponse,
+    backend_data: NodeBackendData,
     checked_at: float,
 ) -> Decision | None:
     # None when a reading is missing or the rule broke: the previous verdict stands

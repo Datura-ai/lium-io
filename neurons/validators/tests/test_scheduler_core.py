@@ -11,11 +11,9 @@ from scheduler.checks.base import Check, CheckInput, Decision, Family, KnownVerd
 from scheduler.commands.base import Command, ValidatorCommand
 from scheduler.core import DUE_SOON_SECONDS, RETRY_AFTER_NO_DECISION_SECONDS, Scheduler
 from scheduler.due_checks import CheckRow, DueCheck, get_check_targets
-from scheduler.storage import StoredTelemetry
+from scheduler.storage import NodeBackendData, StoredTelemetry
 from scheduler.targets import Node, RentedPod
-from scheduler_factories import CHECKED_AT, TELEMETRY_READING
-
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from scheduler_factories import CHECKED_AT, EMPTY_NODE_BACKEND_DATA, TELEMETRY_READING
 
 # short: a failing test that leaves a command held ends after this long instead of hanging
 TASK_TIMEOUT_SECONDS = 5.0
@@ -26,7 +24,6 @@ PERIOD_SECONDS_BY_FAMILY = {
     Family.HOST_CONFIG: 86400.0,
 }
 PASS_STARTED_AT = CHECKED_AT
-BACKEND_DATA = RentedExecutorsResponse(executors={})
 IDLE_NODE = Node(
     executor_id="executor-idle",
     miner_hotkey="miner-hotkey",
@@ -125,7 +122,6 @@ class FakeStorage:
         self.nodes = nodes
         # what get_node answers after the node's commands; a test changes or removes a node here
         self.current_node_by_executor_id: dict[str, Node] = {node.executor_id: node for node in nodes}
-        self.backend_data = BACKEND_DATA
         # nodes the storage has no telemetry for
         self.silent_executor_ids: tuple[str, ...] = ()
         self.telemetry_asked_executor_ids: list[str] = []
@@ -136,8 +132,8 @@ class FakeStorage:
     async def get_node(self, executor_id: str) -> Node | None:
         return self.current_node_by_executor_id.get(executor_id)
 
-    async def get_backend_data(self) -> RentedExecutorsResponse:
-        return self.backend_data
+    async def get_node_backend_data(self, executor_id: str) -> NodeBackendData:
+        return EMPTY_NODE_BACKEND_DATA
 
     async def get_telemetry(self, executor_id: str) -> StoredTelemetry | None:
         self.telemetry_asked_executor_ids.append(executor_id)
@@ -551,7 +547,7 @@ async def test_the_rule_gets_readings_by_command_class_and_its_own_memory():
         CheckInput(
             target=IDLE_NODE,
             readings={ReadAlpha: "ReadAlpha reading", ReadBeta: "ReadBeta reading"},
-            backend_data=BACKEND_DATA,
+            backend_data=EMPTY_NODE_BACKEND_DATA,
             memory="remembered",
             checked_at=PASS_STARTED_AT,
         )

@@ -107,11 +107,10 @@ class PortsCheck(Check):
         if not is_unreachable_for_renters:
             answered_ports = [port.external for port in verification.answered_ports]
             # a rental removes the filler and frees its ports, so they count without a fetch
-            backend_filler_ports = check_input.backend_data.get_filler_ports(check_input.target.executor_id)
-            filler_ports = sorted(set(backend_filler_ports) - set(answered_ports))
+            filler_ports = sorted(set(check_input.backend_data.filler_ports) - set(answered_ports))
         verified_ports: list[int] = answered_ports + filler_ports
         required_port_count: int = get_required_port_count(
-            machine_specs.gpu_count, check_input.backend_data.gpu_splitting_config.get(check_input.target.executor_id)
+            machine_specs.gpu_count, check_input.backend_data.gpu_splitting_min_count
         )
 
         # the first miss inside the window is marked for the scoring, as in the wave; a pass never clears the record

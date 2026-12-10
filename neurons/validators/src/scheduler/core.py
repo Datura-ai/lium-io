@@ -95,13 +95,13 @@ class Scheduler:
         if node_now is None or node_now.is_rented != node.is_rented:
             logger.info("node changed hands during its checks: node=%s", node.executor_id)
             readings_by_command = {}
-        backend_data = await self.storage.get_backend_data()
+        node_backend_data = await self.storage.get_node_backend_data(node.executor_id)
 
         verdict_by_check_name: dict[str, str] = {}
         for due_check in startable_checks:
             try:
                 # 1. the rule decides
-                decision = get_decision(due_check, readings_by_command, backend_data, finished_at)
+                decision = get_decision(due_check, readings_by_command, node_backend_data, finished_at)
                 # 2. news goes to the backend
                 if decision is not None and should_publish_decision(due_check, decision):
                     is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)

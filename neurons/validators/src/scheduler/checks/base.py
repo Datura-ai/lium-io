@@ -4,9 +4,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, ClassVar
 
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-
 from scheduler.commands.base import Command
+from scheduler.storage import NodeBackendData
 from scheduler.targets import Target
 
 class Family(StrEnum):
@@ -78,7 +77,7 @@ class CheckInput:
     # the one input of every rule
     target: Target
     readings: dict[type[Command], Any]     # what this check's own commands returned
-    backend_data: RentedExecutorsResponse
+    backend_data: NodeBackendData
     memory: Any | None                     # what the rule returned as next_memory last time
     checked_at: float    # unix time of this decision; a rule never reads the clock itself
     # of the checks named in `needed_checks`; a check never decided on this node is absent

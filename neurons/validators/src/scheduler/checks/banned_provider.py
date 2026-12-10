@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import cast
 
 from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
 from scheduler.commands.base import Command
@@ -36,7 +35,6 @@ class BannedProviderCheck(Check):
         # the node's hotkey, coldkey, id and GPU UUIDs against the backend's provider ban lists
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         reading: HardwareIdentityReading = check_input.readings[ReadHardwareIdentity]
-        node = cast(Node, check_input.target)
         backend_data = check_input.backend_data
         reported_uuids = get_reported_gpu_uuids(machine_specs)
         views = get_kernel_gpu_views(reading)
@@ -46,15 +44,13 @@ class BannedProviderCheck(Check):
             kernel_gpu_foreign_mounts=tuple(views.view.foreign_mounts),
             reported_uuids_differ_from_kernel=bool(kernel_uuids) and set(reported_uuids) != set(kernel_uuids),
             kernel_view_would_ban=any(
-                gpu_uuid in backend_data.banned_provider_guids for gpu_uuid in kernel_uuids or []
+                gpu_uuid in backend_data.banned_provider_gpu_uuids for gpu_uuid in kernel_uuids or []
             ),
         )
         spec_values = {"kernel_gpu_uuids": kernel_uuids} if kernel_uuids is not None else None
-        is_banned: bool = backend_data.is_provider_banned(
-            miner_hotkey=node.miner_hotkey,
-            miner_coldkey=node.miner_coldkey,
-            gpu_uuids=uuids_to_match_bans_against(reported_uuids, kernel_uuids),
-            executor_uuid=node.executor_id,
+        is_banned: bool = bool(backend_data.is_provider_banned_by_keys_or_executor_id) or any(
+            gpu_uuid in backend_data.banned_provider_gpu_uuids
+            for gpu_uuid in uuids_to_match_bans_against(reported_uuids, kernel_uuids)
         )
         if is_banned:
             return Decision(

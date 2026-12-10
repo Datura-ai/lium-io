@@ -15,7 +15,7 @@ from scheduler_factories import CHECKED_AT, TELEMETRY_READING
 
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
-BACKEND_DATA = RentedExecutorsResponse(executors={})
+BACKEND_DATA = RentedExecutorsResponse(executors={}, banned_hotkeys=["miner-hotkey"], banned_guids=["gpu-banned"])
 IDLE_NODE = Node(
     executor_id="executor-idle",
     miner_hotkey="miner-hotkey",
@@ -151,12 +151,23 @@ async def test_get_node_gives_none_for_a_node_no_longer_listed():
 
 
 @pytest.mark.asyncio
-async def test_get_backend_data_returns_the_backend_data_source_value():
+async def test_get_node_backend_data_looks_the_listed_node_up_in_the_backend_data_source_value():
     fakes = await build_storage([IDLE_NODE])
 
-    backend_data = await fakes.storage.get_backend_data()
+    node_backend_data = await fakes.storage.get_node_backend_data(IDLE_NODE.executor_id)
 
-    assert backend_data is BACKEND_DATA
+    assert node_backend_data.is_provider_banned_by_keys_or_executor_id is True
+    assert node_backend_data.banned_gpu_uuids == ["gpu-banned"]
+
+
+@pytest.mark.asyncio
+async def test_get_node_backend_data_of_a_node_not_listed_knows_no_keys_and_keeps_the_fleet_lists():
+    fakes = await build_storage([IDLE_NODE])
+
+    node_backend_data = await fakes.storage.get_node_backend_data("executor-gone")
+
+    assert node_backend_data.is_provider_banned_by_keys_or_executor_id is None
+    assert node_backend_data.banned_gpu_uuids == ["gpu-banned"]
 
 
 @pytest.mark.asyncio

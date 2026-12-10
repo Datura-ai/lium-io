@@ -2,11 +2,10 @@ import asyncio
 import logging
 import time
 
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-
 from scheduler.commands.node_telemetry import NodeTelemetryReading, ReadNodeTelemetry
 from scheduler.interfaces import BackendDataSource, CommandRunner, DecisionPublisher, NodeSource
-from scheduler.storage import StoredTelemetry
+from scheduler.node_backend_data import build_node_backend_data
+from scheduler.storage import NodeBackendData, StoredTelemetry
 from scheduler.targets import Node
 
 logger = logging.getLogger(__name__)
@@ -57,8 +56,9 @@ class RefreshedStorage:
         await self.get_nodes()
         return self.listed_node_by_executor_id.get(executor_id)
 
-    async def get_backend_data(self) -> RentedExecutorsResponse:
-        return await self.backend_data_source.get_backend_data()
+    async def get_node_backend_data(self, executor_id: str) -> NodeBackendData:
+        backend_data = await self.backend_data_source.get_backend_data()
+        return build_node_backend_data(executor_id, self.listed_node_by_executor_id.get(executor_id), backend_data)
 
     async def get_telemetry(self, executor_id: str) -> StoredTelemetry | None:
         # an executor the last node list does not name is not read; concurrent callers for one node share a read

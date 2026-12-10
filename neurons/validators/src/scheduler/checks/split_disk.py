@@ -1,7 +1,6 @@
 from dataclasses import dataclass
 
 from core.config import settings
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
 from scheduler.checks.storage_limit import StorageLimitCheck
 from scheduler.commands.base import Command
@@ -19,23 +18,6 @@ class SplitDiskEvidence:
     gpu_splitting_min_count: int
 
 
-def get_rented_gpu_count_when_every_pod_reports_it(
-    executor_id: str, backend_data: RentedExecutorsResponse
-) -> int | None:
-    # None for a node without a pod, and when a pod does not say how many GPUs it holds
-    for listed_executor_id, rented_executor in backend_data.executors.items():
-        # the backend's ids are matched case-insensitively, as the node source does
-        if listed_executor_id.lower() != executor_id.lower():
-            continue
-        rented_gpu_count = 0
-        for pod in rented_executor.pods:
-            if pod.gpu_count is None or pod.gpu_count <= 0:
-                return None
-            rented_gpu_count += pod.gpu_count
-        return rented_gpu_count or None
-    return None
-
-
 class SplitDiskCheck(Check):
     name = "split_disk"
     family = Family.READS
@@ -49,9 +31,8 @@ class SplitDiskCheck(Check):
         # the free splits of a partly rented split node; never fails a node, its answer is a value of the published specs
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         disk_usage: DiskUsageReading = check_input.readings[ReadDiskUsage]
-        executor_id: str = check_input.target.executor_id
-        gpu_splitting_min_count = check_input.backend_data.gpu_splitting_config.get(executor_id)
-        rented_gpu_count = get_rented_gpu_count_when_every_pod_reports_it(executor_id, check_input.backend_data)
+        gpu_splitting_min_count = check_input.backend_data.gpu_splitting_min_count
+        rented_gpu_count = check_input.backend_data.rented_gpu_count
         if not gpu_splitting_min_count or rented_gpu_count is None:
             return Decision(Verdict.OK)
         free_gpu_count: int = machine_specs.gpu_count - rented_gpu_count

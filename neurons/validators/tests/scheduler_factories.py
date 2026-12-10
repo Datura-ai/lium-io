@@ -12,9 +12,8 @@ from scheduler.commands.node_telemetry import (
     GpuTelemetryReading,
     NodeTelemetryReading,
 )
+from scheduler.storage import NodeBackendData
 from scheduler.targets import Node, Target
-
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
 CHECKED_AT = 1_765_000_000.0
 NODE = Node(
@@ -107,18 +106,29 @@ def build_telemetry_with_containers(containers: tuple[ContainerReading, ...] | N
     return dataclasses.replace(NEW_DAEMON_TELEMETRY_READING, containers=containers)
 
 
+# a node the backend says nothing about
+EMPTY_NODE_BACKEND_DATA = NodeBackendData(
+    running_maintenance_window=None,
+    gpu_splitting_min_count=None,
+    rented_gpu_count=None,
+    filler_ports=[],
+    is_provider_banned_by_keys_or_executor_id=False,
+    banned_gpu_uuids=[],
+    banned_provider_gpu_uuids=[],
+    retained_volume_pod_ids=[],
+)
+
+
 def build_check_input(
     readings: dict[type[Command], Any],
     *,
     target: Target = NODE,
     memory: Any = None,
-    backend_data: RentedExecutorsResponse | None = None,
+    backend_data: NodeBackendData = EMPTY_NODE_BACKEND_DATA,
     checked_at: float = CHECKED_AT,
     known_verdicts: dict[type[Check], KnownVerdict] | None = None,
 ) -> CheckInput:
     # the one input of a rule, with a free node and an empty backend answer unless the test says otherwise
-    if backend_data is None:
-        backend_data = RentedExecutorsResponse(executors={})
     return CheckInput(
         target=target,
         readings=readings,

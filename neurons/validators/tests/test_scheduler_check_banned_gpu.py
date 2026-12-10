@@ -1,10 +1,12 @@
 """DAH-8032: the banned_gpu rule on the machine specs and the hardware identity readings."""
 
+import dataclasses
+
 from scheduler.checks.banned_gpu import BannedGpuCheck, BannedGpuEvidence, BannedGpuFailure
 from scheduler.checks.base import Decision, Verdict
 from scheduler.commands.hardware_identity import HardwareIdentityReading, ReadHardwareIdentity
 from scheduler.commands.machine_specs import ReadMachineSpecs
-from scheduler_factories import NODE, build_check_input
+from scheduler_factories import EMPTY_NODE_BACKEND_DATA, NODE, build_check_input
 from test_scheduler_hardware_identity import (
     BUS_IDS,
     OTHER_NODE_GPU_UUID,
@@ -13,8 +15,6 @@ from test_scheduler_hardware_identity import (
 )
 from test_scheduler_machine_specs import H100_UUIDS, build_machine_specs_reading, build_raw_machine_specs
 
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-
 
 def decide_on_banned_guids(banned_guids: list[str], reading: HardwareIdentityReading | None = None) -> Decision:
     # the machine specs report both H100 cards; the kernel lists the same two unless the test says otherwise
@@ -22,8 +22,8 @@ def decide_on_banned_guids(banned_guids: list[str], reading: HardwareIdentityRea
         ReadMachineSpecs: build_machine_specs_reading(build_raw_machine_specs()),
         ReadHardwareIdentity: reading or build_hardware_identity_reading(),
     }
-    backend_data = RentedExecutorsResponse(executors={}, banned_guids=banned_guids)
-    return BannedGpuCheck().decide_verdict(build_check_input(readings, backend_data=backend_data))
+    node_backend_data = dataclasses.replace(EMPTY_NODE_BACKEND_DATA, banned_gpu_uuids=banned_guids)
+    return BannedGpuCheck().decide_verdict(build_check_input(readings, backend_data=node_backend_data))
 
 
 def test_the_needed_commands_are_the_machine_specs_and_the_hardware_identity():

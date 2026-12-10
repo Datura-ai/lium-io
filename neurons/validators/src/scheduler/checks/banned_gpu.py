@@ -31,7 +31,7 @@ class BannedGpuCheck(Check):
         # the reported and the kernel's GPU UUIDs against the backend's GPU ban list
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         reading: HardwareIdentityReading = check_input.readings[ReadHardwareIdentity]
-        banned_guids = check_input.backend_data.banned_guids
+        banned_guids = check_input.backend_data.banned_gpu_uuids
         kernel_uuids = get_kernel_gpu_views(reading).view.uuids
         matched_uuids = uuids_to_match_bans_against(get_reported_gpu_uuids(machine_specs), kernel_uuids)
         evidence = BannedGpuEvidence(

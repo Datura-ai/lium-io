@@ -7,7 +7,7 @@ enough; later a loop of its own fills it; later still a stream from the node doe
 from dataclasses import dataclass
 from typing import Protocol
 
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import MaintenanceWindow
 
 from scheduler.commands.node_telemetry import NodeTelemetryReading
 from scheduler.targets import Node
@@ -17,6 +17,21 @@ from scheduler.targets import Node
 class StoredTelemetry:
     reading: NodeTelemetryReading
     read_at: float    # unix time the node answered; a rule that needs young figures compares it with now
+
+
+@dataclass(frozen=True)
+class NodeBackendData:
+    # what the backend last said that concerns one node, already looked up; empty or None where it said nothing
+    running_maintenance_window: MaintenanceWindow | None
+    gpu_splitting_min_count: int | None
+    rented_gpu_count: int | None    # None for a node without a pod, and when a pod does not say how many GPUs it holds
+    filler_ports: list[int]
+    # None when the storage lists no such node, so it knows none of its keys
+    is_provider_banned_by_keys_or_executor_id: bool | None
+    # the fleet-wide lists a rule matches against what the node itself reports
+    banned_gpu_uuids: list[str]
+    banned_provider_gpu_uuids: list[str]
+    retained_volume_pod_ids: list[str]
 
 
 class Storage(Protocol):
@@ -40,12 +55,14 @@ class Storage(Protocol):
         """
         ...
 
-    async def get_backend_data(self) -> RentedExecutorsResponse:
-        """What the backend last said about rentals.
+    async def get_node_backend_data(self, executor_id: str) -> NodeBackendData:
+        """What the backend last said about one node.
 
-        In: nothing.
-        Out: the backend's rented list as it is, the same one `get_nodes` merged in or a newer one.
-        Given to the rules that read it.
+        In: an executor id.
+        Out: the node's facts from the backend's rented list, the same one `get_nodes` merged in or a newer one,
+        with the fleet-wide lists a rule matches the node's readings against. An executor the backend says
+        nothing about gets empty per-node facts, never None.
+        Given to the rules after a node's commands.
         """
         ...
 

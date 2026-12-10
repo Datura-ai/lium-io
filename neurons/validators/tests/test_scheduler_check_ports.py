@@ -1,5 +1,7 @@
 """DAH-8032: the ports rule on the port probe, its verification from the validator and the backend's filler ports."""
 
+import dataclasses
+
 import pytest
 from scheduler.checks.base import CONTAINER_PROBE_START_BLOCKERS, Decision, Family, TargetKind, Verdict
 from scheduler.checks.ports import (
@@ -12,12 +14,11 @@ from scheduler.checks.ports import (
 )
 from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler.commands.port_probe import OutsideReading, PortProbeVerification, StartPortProbe, VerifyPortProbe
-from scheduler_factories import CHECKED_AT, NODE, build_check_input
+from scheduler_factories import CHECKED_AT, EMPTY_NODE_BACKEND_DATA, NODE, build_check_input
 from test_scheduler_machine_specs import build_machine_specs_reading, build_raw_machine_specs
 from test_scheduler_port_probe import build_port_probe_reading
 
 from core.config import settings
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.const import BATCH_PORT_VERIFICATION_SIZE, MIN_PORT_COUNT, PORT_VERIFY_FIRST_MISS_TTL_SECONDS
 from services.executor_connectivity.models import PortPair
 
@@ -49,17 +50,15 @@ def decide_on_ports(
         is_probe_expired=is_probe_expired,
         outside_reading=outside_reading,
     )
-    backend_data = RentedExecutorsResponse(
-        executors={},
-        filler_ports_by_executor={NODE.executor_id: filler_ports or []},
-        gpu_splitting_config={} if gpu_splitting_min_count is None else {NODE.executor_id: gpu_splitting_min_count},
+    node_backend_data = dataclasses.replace(
+        EMPTY_NODE_BACKEND_DATA, filler_ports=filler_ports or [], gpu_splitting_min_count=gpu_splitting_min_count
     )
     readings = {
         ReadMachineSpecs: build_machine_specs_reading(raw_machine_specs),
         StartPortProbe: build_port_probe_reading(published_ports, docker_error=docker_error),
         VerifyPortProbe: verification,
     }
-    check_input = build_check_input(readings, backend_data=backend_data, memory=memory, checked_at=checked_at)
+    check_input = build_check_input(readings, backend_data=node_backend_data, memory=memory, checked_at=checked_at)
     return PortsCheck().decide_verdict(check_input)
 
 
