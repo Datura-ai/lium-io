@@ -17,6 +17,7 @@ from scheduler.checks.duplicate_executor import DuplicateExecutorCheck
 from scheduler.checks.docker_cpu import DockerCpuCheck
 from scheduler.checks.executor_image import ExecutorImageCheck
 from scheduler.checks.gpu_count import GpuCountCheck
+from scheduler.checks.gpu_fingerprint import GpuFingerprintCheck
 from scheduler.checks.gpu_fault import GpuFaultCheck
 from scheduler.checks.gpu_kernel_count import GpuKernelCountCheck
 from scheduler.checks.gpu_memory_health import GpuMemoryHealthCheck
@@ -118,7 +119,8 @@ def construct_scheduler(
             LoginUserCheck, HostPidMaxCheck, RentalNetworkCheck, DockerCpuCheck, RentedPodSshCheck,
             RentedPodProcFilesystemCheck, RentedPodStorageCheck, RentedPodOwnershipCheck,
         ))]
-        checks.extend((DuplicateExecutorCheck(miner_service.redis_service), SpecChangeCheck(miner_service.redis_service)))
+        checks.extend((DuplicateExecutorCheck(miner_service.redis_service), GpuFingerprintCheck(miner_service.redis_service),
+                       SpecChangeCheck(miner_service.redis_service)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:
