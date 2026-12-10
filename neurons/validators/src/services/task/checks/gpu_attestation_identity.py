@@ -23,6 +23,7 @@ from core.config import settings
 from core.utils import _m
 from services.gpu_spec_table import H100_PCIE, H100_SXM, is_sxm_on_pcie_adapter, normalize_gpu_model
 from services.redis_service import (
+    GPU_ANCHOR_HOLDERS_BUILT,
     GPU_ANCHOR_HOLDERS_BUILT_KEY,
     GPU_ANCHOR_KEY,
     GPU_HOLDER_RELEASE_SECONDS,
@@ -304,7 +305,7 @@ JUDGE_RESERVE_SECONDS = 30
 
 async def new_cards_withheld(ctx: Context) -> str | None:
     """The fault that keeps the cards this cycle lists from the backend as a rented pod's new ones, or None: this
-    check, run as a re-anchor that records nothing, refuses them (FAULT_CARDS_WITHHELD) or could not judge them
+    check, run as a re-anchor that records nothing, fails them (FAULT_CARDS_WITHHELD) or could not judge them
     (FAULT_IDENTITY_UNREAD). For the checks that run before this one (RentedGpuDropCheck, GpuLossHoldCheck,
     GpuFingerprintCheck): judged once per cycle (the verdict is kept on ctx for the others) and only within the
     task's time left, so a slow read withholds the cards instead of the deadline cancelling the cycle."""
@@ -319,8 +320,7 @@ async def new_cards_withheld(ctx: Context) -> str | None:
         async with asyncio.timeout(budget):
             judged = await GpuAttestationIdentityCheck(record=False).run(ctx.model_copy(update={"gpu_reanchor": True}))
         if not (judged.event.what_we_saw or {}).get("identity_unread"):
-            refused = judged.event.reason_code == Msg.REANCHOR_REFUSED.reason
-            fault = FAULT_CARDS_WITHHELD if refused else None
+            fault = None if judged.passed else FAULT_CARDS_WITHHELD  # any failed verdict, not only a refusal
     except Exception:  # noqa: BLE001 — no verdict is no clearance
         logger.warning(
             "identity judgement of the new GPU set failed", exc_info=True, extra={**ctx.default_extra, "budget": budget}
@@ -348,11 +348,14 @@ def _still_held(holder: str, last_pass: str | None, claimant_hotkey: str, now: f
 def _reanchor_refused(
     ctx: Context, placeholders: list[str], elsewhere: dict[str, str], findings: list[str], unread: bool
 ) -> bool:
-    """A filler UUID is refused on any cycle. A set about to be anchored is also refused when another node's anchor
-    holds a card of it, or the record could not be read; a new set (ctx.gpu_reanchor) also on a finding that a card
-    of it was seen before under another UUID or as other hardware."""
+    """A filler UUID is refused on any cycle, and so is a card of the node's own anchor that another node's later anchor
+    now holds. A set about to be anchored is also refused when another node's anchor holds a card of it, or the record
+    could not be read; a new set (ctx.gpu_reanchor) also on a finding that a card of it was seen before under another
+    UUID or as other hardware."""
+    anchored = set(anchor_uuids(ctx.verified))
     return (
         bool(placeholders)
+        or any(gpu_uuid_key(u) in anchored for u in elsewhere)
         or (_claims_cards(ctx) and bool(elsewhere or unread))
         or (ctx.gpu_reanchor and bool(REANCHOR_REFUSING_FINDINGS & set(findings)))
     )
@@ -455,6 +458,11 @@ class GpuAttestationIdentityCheck:
         if len(set(serials)) != len(serials):
             findings.append("one_serial_under_several_uuids")
 
+        cc_vbios = cc_vbios_findings(hw_by_uuid, rows, settings.CC_VBIOS_MINIMUMS)
+        cc_vbios_fails = settings.CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED and any(
+            v["status"] == "below" for v in cc_vbios.values()
+        )
+
         moved: dict[str, str] = {}
         changed: dict[str, list[str]] = {}
         elsewhere: dict[str, str] = {}  # GPU UUID -> the other executor whose anchor holds it
@@ -479,30 +487,32 @@ class GpuAttestationIdentityCheck:
                     if serial := _serial(hw):
                         keys.append(f"{KEY_SERIAL}:{serial}")
             stored = dict(zip(keys, (_text(v) for v in await redis.mget(keys))))
-            if not stored[GPU_ANCHOR_HOLDERS_BUILT_KEY]:
-                await redis.backfill_gpu_anchor_holders()
+            if stored[GPU_ANCHOR_HOLDERS_BUILT_KEY] != GPU_ANCHOR_HOLDERS_BUILT:
+                # an index still being built may miss a card's holder: no claim is cleared on it
+                if not await redis.backfill_gpu_anchor_holders():
+                    raise RuntimeError("GPU anchor index is being built")
                 held_keys = [gpu_anchor_holder_key(u) for u in reported]
                 stored.update(zip(held_keys, (_text(v) for v in await redis.mget(held_keys))))
             holders_seen = {gpu_uuid_key(u): stored[gpu_anchor_holder_key(u)] for u in reported}
-            # the node's own anchored cards are never a claim, whoever the index names for them
             anchored = set(anchor_uuids(ctx.verified))
-            foreign = {
-                u: h
-                for u in reported
-                if gpu_uuid_key(u) not in anchored
-                and (h := holders_seen[gpu_uuid_key(u)])
-                and not same_node(h, own)
-            }
+            anchored_since = float((ctx.verified or {}).get("anchored_at") or 0)
+            foreign = {u: h for u in reported if (h := holders_seen[gpu_uuid_key(u)]) and not same_node(h, own)}
             if foreign:
                 others = sorted(set(foreign.values()))
                 passes = dict(
                     zip(others, (_text(v) for v in await redis.mget([gpu_identity_pass_key(h) for h in others])))
                 )
-                records = dict(zip(others, await redis.hmget(VERIFIED_JOB_COUNT_KEY, others)))
+                raw_records = await redis.hmget(VERIFIED_JOB_COUNT_KEY, others)
+                records = {h: json.loads(r or "{}") for h, r in zip(others, raw_records)}
                 now = time.time()
                 for gpu_uuid, holder in foreign.items():
-                    # an entry whose record no longer anchors the card holds nothing
-                    holds = gpu_uuid_key(gpu_uuid) in anchor_uuids(json.loads(records[holder] or "{}"))
+                    # an entry whose record no longer anchors the card holds nothing; a card of this node's own anchor
+                    # is held against it only by an anchor set on the card after its own (the card was released and
+                    # taken), never by one the index build preferred
+                    holds = gpu_uuid_key(gpu_uuid) in anchor_uuids(records[holder]) and (
+                        gpu_uuid_key(gpu_uuid) not in anchored
+                        or float(records[holder].get("anchored_at") or 0) > anchored_since
+                    )
                     if holds and _still_held(holder, passes[holder], ctx.miner_hotkey, now):
                         elsewhere[gpu_uuid] = holder_executor(holder)
             for gpu_uuid in reported:
@@ -546,8 +556,12 @@ class GpuAttestationIdentityCheck:
             if changed:
                 findings.append("hardware_changed_under_uuid")
             writes = RedisWrites()
-            if not _reanchor_refused(ctx, placeholders, elsewhere, findings, unread=False):
-                # the node keeps holding its anchored cards while this stays fresh
+            if not (
+                _reanchor_refused(ctx, placeholders, elsewhere, findings, unread=False)
+                or cc_vbios_fails
+                or (findings and settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED)
+            ):
+                # the node keeps holding its anchored cards while this stays fresh, so only a passing verdict renews it
                 writes.set(gpu_identity_pass_key(own), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS)
             if not findings:  # a node under a finding cannot rewrite its per-card pins
                 for gpu_uuid, v in verified.items():
@@ -565,10 +579,6 @@ class GpuAttestationIdentityCheck:
             unread = True
             logger.warning("gpu identity record unavailable", exc_info=True, extra=ctx.default_extra)
 
-        cc_vbios = cc_vbios_findings(hw_by_uuid, rows, settings.CC_VBIOS_MINIMUMS)
-        cc_vbios_fails = settings.CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED and any(
-            v["status"] == "below" for v in cc_vbios.values()
-        )
         if cc_vbios:
             logger.warning(
                 _m(

@@ -167,6 +167,7 @@ GPU_ANCHOR_KEY = "uuids"
 # a card stays bound to its node for as long as that node keeps it anchored
 GPU_ANCHOR_HOLDER_PREFIX = "gpu_anchor:holder"
 GPU_ANCHOR_HOLDERS_BUILT_KEY = "gpu_anchor:holders_built"  # the anchors recorded before the index are indexed
+GPU_ANCHOR_HOLDERS_BUILT = "1"  # the marker's value once the build is complete ("building" while it runs)
 # "hotkey:executor" -> when its GPU identity check last passed; a holder with none for this long is released
 GPU_IDENTITY_PASS_PREFIX = "gpu_identity:pass"
 GPU_HOLDER_RELEASE_SECONDS = 14 * 24 * 3600
@@ -1762,21 +1763,23 @@ class RedisService:
                 except redis.exceptions.WatchError:
                     continue
 
-    async def backfill_gpu_anchor_holders(self) -> None:
-        """Indexes the anchors recorded before the GPU anchor index, once (GPU_ANCHOR_HOLDERS_BUILT_KEY). A card two
-        records anchor is held by the one anchored first (`anchored_at`), else the one verified longest (the higher
-        count), and each such pair of records is logged once with the cards they share; an entry a live anchor write
-        made since is kept. Each holder starts its release clock now, so a node offline at the build keeps its cards
-        for the full release time. An entry whose record moved off the card meanwhile is released when it is read."""
+    async def backfill_gpu_anchor_holders(self) -> bool:
+        """Indexes the anchors recorded before the GPU anchor index, once (GPU_ANCHOR_HOLDERS_BUILT_KEY); whether the
+        index is complete (False while another call is building it). A card two records anchor is held by the one
+        anchored first (`anchored_at`, an anchor without one being older than any with one), else the one verified
+        longest (the higher count), and each such pair of records is logged once with the cards they share; an entry a
+        live anchor write made since is kept. Each holder starts its release clock now, so a node offline at the build
+        keeps its cards for the full release time. An entry whose record moved off the card meanwhile is released when
+        it is read."""
         if not await self.redis.set(GPU_ANCHOR_HOLDERS_BUILT_KEY, "building", ex=600, nx=True):
-            return
+            return _decoded(await self.redis.get(GPU_ANCHOR_HOLDERS_BUILT_KEY) or b"") == GPU_ANCHOR_HOLDERS_BUILT
         candidates: dict[str, list[tuple[float, int, str]]] = {}
         for raw_field, raw in (await self.redis.hgetall(VERIFIED_JOB_COUNT_KEY)).items():
             try:
                 record = json.loads(raw)
             except ValueError:
                 continue
-            rank = (float(record.get("anchored_at") or math.inf), -int(record.get("count") or 0), _decoded(raw_field))
+            rank = (float(record.get("anchored_at") or 0), -int(record.get("count") or 0), _decoded(raw_field))
             for gpu_uuid in anchor_uuids(record):
                 candidates.setdefault(gpu_uuid, []).append(rank)
         shared: dict[tuple[str, str], list[str]] = {}
@@ -1790,7 +1793,7 @@ class RedisService:
                 pipe.set(gpu_anchor_holder_key(gpu_uuid), holder, nx=True)
             for holder in {f for held in candidates.values() for *_, f in held}:
                 pipe.set(gpu_identity_pass_key(holder), now, ex=GPU_HOLDER_RELEASE_SECONDS, nx=True)
-            pipe.set(GPU_ANCHOR_HOLDERS_BUILT_KEY, "1")
+            pipe.set(GPU_ANCHOR_HOLDERS_BUILT_KEY, GPU_ANCHOR_HOLDERS_BUILT)
             await pipe.execute()
         for (holder, other), cards in shared.items():
             logger.warning(
@@ -1799,6 +1802,7 @@ class RedisService:
                     extra={"executor_uuids": [holder_executor(holder), holder_executor(other)], "gpu_uuids": cards},
                 )
             )
+        return True
 
     async def clear_verified_job_info(
         self,

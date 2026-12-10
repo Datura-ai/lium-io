@@ -1110,20 +1110,65 @@ async def test_one_cycle_advances_consecutive_cycles_at_most_once(
 
 
 NEW_SET = [f"GPU-c0c{i}e5a1-4b2c-4d3e-8f4a-5b6c7d8e9f0{i}" for i in range(8)]
+SERIALS = [f"165000000010{i}" for i in range(8)]
+IDENTITY = "neurons.validators.src.services.task.checks.gpu_attestation_identity"
 
 
-async def _post_new_set(context_factory, services, listed):
-    ctx = _ctx(context_factory, services, listed=listed).model_copy(update={"runner": FakeRunner(_report("ok"))})
-    await RentedGpuDropCheck().run(ctx)
+def _attest_ssh(rows: list[dict]):
+    from types import SimpleNamespace
+
+    from neurons.validators.src.services.task.checks.gpu_attestation_identity import ATTEST_MARKER
+
+    async def run(cmd, *args, **kwargs):
+        return SimpleNamespace(exit_status=0, stdout=ATTEST_MARKER + json.dumps(rows) + "\n", stderr="")
+
+    return SimpleNamespace(run=run)
+
+
+async def _post_new_set(context_factory, services, listed=NEW_SET, serials=None, enforce=False):
+    """One cycle listing `listed` (NVML reading `serials` for NEW_SET, else nothing) on a host with CPU and RAM counts."""
+    update = {"runner": FakeRunner(_report("ok"))}
+    if serials:
+        update["ssh"] = _attest_ssh([{"uuid": u, "cert_rc": 3, "serial": s, "pci": None} for u, s in zip(NEW_SET, serials)])
+    host = {"cpu": {"count": 64}, "ram": {"total": 528_000_000.0}}
+    ctx = _ctx(context_factory, services, listed=listed, host=host).model_copy(update=update)
+    with patch(f"{IDENTITY}.settings") as s:
+        s.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED = enforce
+        s.CC_VBIOS_MINIMUMS = {}
+        s.CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED = False
+        await RentedGpuDropCheck().run(ctx)
     return services.backend.report_rented_gpu_drop.await_args
 
 
+async def _unreadable(keys):
+    raise ConnectionError("redis down")
+
+
 @pytest.mark.asyncio
-async def test_a_new_set_with_a_filler_uuid_is_reported_without_its_cards(context_factory):
-    services = _services()
-    call = await _post_new_set(context_factory, services, [*NEW_SET[:7], "GPU-11111111-1111-1111-1111-111111111111"])
+@pytest.mark.parametrize(
+    ("listed", "serials", "pinned", "enforce"),
+    [
+        ([*NEW_SET[:7], "GPU-11111111-1111-1111-1111-111111111111"], None, None, False),
+        (NEW_SET, None, _unreadable, False),
+        (NEW_SET, [*SERIALS[:7], "1650000000042"], "1650000000042", False),
+        (NEW_SET, [SERIALS[0], *SERIALS[:7]], None, True),  # one serial under two UUIDs, enforced: no refusal, a fail
+    ],
+    ids=["filler-uuid", "unreadable-record", "card-known-under-another-uuid", "failed-enforced-verdict"],
+)
+async def test_a_new_set_the_identity_judgment_does_not_pass_is_reported_without_its_cards(
+    context_factory, listed, serials, pinned, enforce
+):
+    redis = FakeRedis()
+    services = _services(redis=redis)
+    if pinned is _unreadable:
+        redis.mget = _unreadable
+    elif pinned:  # a card's serial pinned under another UUID
+        await redis.set(f"gpu_identity:serial:{pinned}", UUIDS[0])
+    call = await _post_new_set(context_factory, services, listed, serials, enforce)
     assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
     assert (call.kwargs["gpu_details"], call.kwargs["cpu_count"], call.kwargs["ram_total"]) == (None, None, None)
+    # judged only: the drop check writes no identity pass mark of its own
+    assert not [key for key in redis.store if key.startswith("gpu_identity:pass:")]
 
 
 async def _held_by(redis, holder, *gpu_uuids):
@@ -1174,59 +1219,11 @@ async def test_a_card_of_the_nodes_own_anchor_another_record_is_indexed_for_stil
 
 
 @pytest.mark.asyncio
-async def test_a_new_set_whose_pins_cannot_be_read_is_reported_without_its_cards(context_factory):
-    services = _services()
-
-    async def unreadable(keys):
-        raise ConnectionError("redis down")
-
-    services.redis.mget = unreadable
-    call = await _post_new_set(context_factory, services, NEW_SET)
-    assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
-    assert call.kwargs["gpu_details"] is None
-
-
-def _attest_ssh(rows: list[dict]):
-    from types import SimpleNamespace
-
-    from neurons.validators.src.services.task.checks.gpu_attestation_identity import ATTEST_MARKER
-
-    async def run(cmd, *args, **kwargs):
-        return SimpleNamespace(exit_status=0, stdout=ATTEST_MARKER + json.dumps(rows) + "\n", stderr="")
-
-    return SimpleNamespace(run=run)
-
-
-def _serial_rows(serials: list[str]) -> list[dict]:
-    return [{"uuid": u, "cert_rc": 3, "serial": s, "pci": None} for u, s in zip(NEW_SET, serials)]
-
-
-async def _post_new_set_read(context_factory, services, serials):
-    ctx = _ctx(context_factory, services, listed=NEW_SET).model_copy(
-        update={"runner": FakeRunner(_report("ok")), "ssh": _attest_ssh(_serial_rows(serials))}
-    )
-    await RentedGpuDropCheck().run(ctx)
-    return services.backend.report_rented_gpu_drop.await_args
-
-
-@pytest.mark.asyncio
-async def test_a_new_set_with_a_card_known_under_another_uuid_is_reported_without_its_cards(context_factory):
-    redis = FakeRedis()
-    services = _services(redis=redis)
-    await redis.set("gpu_identity:serial:1650000000042", UUIDS[0])
-    call = await _post_new_set_read(context_factory, services, [f"165000000010{i}" for i in range(7)] + ["1650000000042"])
-    assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
-    assert call.kwargs["gpu_details"] is None
-    # judged only: the drop check writes no identity pass mark of its own
-    assert not [key for key in redis.store if key.startswith("gpu_identity:pass:")]
-
-
-@pytest.mark.asyncio
 async def test_a_clean_swap_with_blank_serials_is_posted_on_its_first_cycle(context_factory):
     redis = FakeRedis()
     services = _services(redis=redis)
     await redis.set("gpu_identity:serial:[N/A]", UUIDS[0])  # a pin no blank serial may ever match
-    call = await _post_new_set_read(context_factory, services, ["[N/A]", "n/a", "", " N/A "] + [f"16500000002{i}" for i in range(4)])
+    call = await _post_new_set(context_factory, services, serials=["[N/A]", "n/a", "", " N/A ", *SERIALS[4:]])
     assert services.backend.report_rented_gpu_drop.await_count == 1
     assert call.kwargs["gpu_details"] == _details(NEW_SET)
     # a clean judgement records nothing either: no pass mark, so the node holds no card before its own check passes

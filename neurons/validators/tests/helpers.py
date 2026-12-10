@@ -228,7 +228,9 @@ class FakeRedis:
     async def backfill_gpu_anchor_holders(self):
         """`RedisService.backfill_gpu_anchor_holders` with no records to index (the real one is tested on fakeredis)."""
         self._touch()
-        self.store["gpu_anchor:holders_built"] = "1"
+        if self.store.setdefault("gpu_anchor:holders_built", "1") != "1":  # another call is still building it
+            return False
+        return True
 
     async def hset(self, key: str, field: str, value: str):
         self._touch()
