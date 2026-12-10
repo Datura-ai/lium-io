@@ -225,4 +225,5 @@ def construct_scheduler(
             Family.NETWORK: settings.REGISTRY_PULL_PROBE_INTERVAL_HOURS * SECONDS_PER_HOUR,
         },
         task_timeout_seconds=settings.SCHEDULER_TASK_TIMEOUT_SECONDS,
+        cycle_identity=preparation.cycle_identity if preparation is not None else None,
     )

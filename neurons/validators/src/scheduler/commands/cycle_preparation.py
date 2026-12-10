@@ -23,6 +23,13 @@ class CyclePreparation:
 class ReadCyclePreparation(ValidatorCommand):
     cycle_inputs: Callable[[], CycleInputs | None]
 
+    def cycle_identity(self) -> dict | None:
+        # A forced cycle may prepare new inputs on the same chain block.
+        cycle = self.cycle_inputs()
+        if cycle is None or cycle.job_block is None:
+            return None
+        return {"job_block": cycle.job_block, "job_batch_id": cycle.job_batch_id, "started_at": cycle.started_at}
+
     async def run_on_validator(self) -> CyclePreparation | None:
         # Only policy and asset presence leave the validator's cycle inputs.
         cycle = self.cycle_inputs()

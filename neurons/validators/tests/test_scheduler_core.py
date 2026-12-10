@@ -132,6 +132,9 @@ class FakeStorage:
     async def get_node(self, executor_id: str) -> Node | None:
         return self.current_node_by_executor_id.get(executor_id)
 
+    async def get_new_renter_pod(self, node: Node, pass_started_at: float) -> str | None:
+        return None
+
     async def get_node_backend_data(self, executor_id: str) -> NodeBackendData:
         return EMPTY_NODE_BACKEND_DATA
 
@@ -917,3 +920,28 @@ async def test_shadow_skips_a_registration_with_another_nodes_rental(monkeypatch
     assert [source for source, _ in captured] == ["scheduler_registration_conflict"]
     assert not fakes.command_runner.asked_commands
     assert not fakes.check_table.saved_finishes
+
+
+@pytest.mark.asyncio
+async def test_shadow_records_the_prepared_cycle_on_both_sides_of_node_checks(monkeypatch):
+    monkeypatch.setattr("core.config.settings.VALIDATION_COMPARISON_ENABLED", True)
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
+    fakes = build_scheduler([check], [IDLE_NODE], held_commands=(ReadAlpha(),))
+    first = {"job_block": 75, "job_batch_id": "2026-12-10 12:00:00", "started_at": 100.0}
+    second = {**first, "started_at": 110.0}
+    current = first
+    fakes.scheduler.cycle_identity = lambda: current
+    captured = []
+    monkeypatch.setattr("scheduler.core.queue_observation", lambda source, payload: captured.append((source, payload)))
+
+    await fakes.scheduler.run_pass()
+    await fakes.command_runner.held_call_started.wait()
+    current = second
+    fakes.command_runner.release_held_calls.set()
+    await wait_for_started_tasks(fakes.scheduler)
+
+    (source, record), = captured
+    assert source == "scheduler"
+    assert record["cycle_at_start"] == first
+    assert record["cycle_at_finish"] == second
+    assert record["checks"][0]["decision"].verdict is Verdict.OK

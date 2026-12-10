@@ -50,6 +50,7 @@ class Scheduler:
         decision_publisher: DecisionPublisher,
         period_seconds_by_family: dict[Family, float],
         task_timeout_seconds: float,
+        cycle_identity: Callable[[], dict | None] | None = None,
     ) -> None:
         self.checks = checks
         self.storage = storage
@@ -58,6 +59,7 @@ class Scheduler:
         self.decision_publisher = decision_publisher
         self.period_seconds_by_family = period_seconds_by_family
         self.task_timeout_seconds = task_timeout_seconds
+        self.cycle_identity = cycle_identity
         # one task at a time per node; the task object is held because asyncio keeps only a weak reference
         self.task_by_executor_id: dict[str, asyncio.Task] = {}
 
@@ -128,6 +130,7 @@ class Scheduler:
                 })
             return
 
+        cycle_at_start = self.cycle_identity() if self.cycle_identity else None
         commands_started_at = time.time()
         readings_by_command = await self.run_commands(node, startable_checks)
         returned_readings = readings_by_command
@@ -174,6 +177,7 @@ class Scheduler:
                 # one failed check must not leave the node's other checks unsaved
                 logger.exception("save failed: node=%s check=%s", node.executor_id, due_check.check.name)
         if settings.VALIDATION_COMPARISON_ENABLED:
+            cycle_at_finish = self.cycle_identity() if self.cycle_identity else None
             reading = readings_by_command.get(ReadMachineSpecs())
             queue_observation("scheduler", {
                 "pass_id": scheduler_pass_id.get(), "rental_unchanged": rental_unchanged,
@@ -191,6 +195,7 @@ class Scheduler:
                 **({"executor_port": node.executor_port} if node.executor_port is not None else {}),
                 "started_at": commands_started_at, "finished_at": finished_at,
                 "is_spot": node_backend_data.is_spot,
+                "cycle_at_start": cycle_at_start, "cycle_at_finish": cycle_at_finish,
                 "score_policy": {
                     "base_price": shared_client.config.machine_prices.get(reading.gpu_model or "", 0) if reading else None,
                     "max_price_rate": shared_client.config.machine_max_price_rate,
