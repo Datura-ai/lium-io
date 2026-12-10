@@ -26,5 +26,6 @@ class HostConfigReading:
 @dataclass(frozen=True)
 class ReadHostConfig(NodeCommand):
     # runs on the node through liumd; raw values only, each check judges its own
+    active_worker_seconds = 0
     name: ClassVar[str] = "read_host_config/1"
     reading_type: ClassVar[type] = HostConfigReading

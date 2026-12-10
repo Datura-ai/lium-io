@@ -58,5 +58,6 @@ class NodeTelemetryReading:
 @dataclass(frozen=True)
 class ReadNodeTelemetry(NodeCommand):
     # runs on the node through liumd; raw figures only
+    active_worker_seconds = 0
     name: ClassVar[str] = "read_node_telemetry/1"
     reading_type: ClassVar[type] = NodeTelemetryReading

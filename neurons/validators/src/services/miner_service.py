@@ -471,6 +471,9 @@ class MinerService:
         # this one process, so a plain dict is the whole coordination: each lane skips what the
         # other holds.
         self.in_flight: dict[str, str] = {}
+        self.wave_block_sample: tuple[int, float] | None = None
+        self.fastest_observed_block_seconds: float | None = None
+        self.next_wave_estimate: float | None = None
         # miner hotkey -> job_batch_id of the wave that has not received that miner's executor
         # list yet. The express lane publishes under the cycle's job_batch_id; it waits for the
         # wave's list of the node's miner, or the wave could verify and publish the node again
@@ -498,6 +501,22 @@ class MinerService:
         # DAH-5635: (miner hotkey, executor uuid) -> the availability errors this process's last cycle publish sent for
         # it; two miners can report one uuid, and the backend tells their nodes apart by hotkey (review 4491025362)
         self.cycle_published_availability: dict[tuple[str, str], list[dict]] = {}
+
+    def observe_next_wave_block(self, current_block: int, due_block: int, observed_at: float) -> None:
+        # Use the copy's own block clock; its block rate differs from the production chain.
+        self.next_wave_estimate = None
+        previous = self.wave_block_sample
+        if previous and current_block == previous[0]:
+            return
+        self.wave_block_sample = (current_block, observed_at)
+        if previous is None or current_block < previous[0] or observed_at <= previous[1]:
+            self.fastest_observed_block_seconds = None
+            return
+        seconds_per_block = (observed_at - previous[1]) / (current_block - previous[0])
+        if self.fastest_observed_block_seconds is None or seconds_per_block < self.fastest_observed_block_seconds:
+            self.fastest_observed_block_seconds = seconds_per_block
+        if due_block > current_block:
+            self.next_wave_estimate = observed_at + (due_block - current_block) * self.fastest_observed_block_seconds
 
     def start_awaiting_wave_lists(self, job_batch_id: str, miner_hotkeys: list[str]) -> None:
         """Validator.sync(), in the same step that publishes the cycle's inputs to the lane."""
@@ -529,18 +548,23 @@ class MinerService:
         claimed: list[ExecutorSSHInfo] = []
         for executor in executors:
             if (
-                self.in_flight.get(executor.uuid) == EXPRESS_LANE
+                self.in_flight.get(executor.uuid) in (EXPRESS_LANE, SCHEDULER_LANE)
                 or executor.uuid in self.express_queued
             ):
                 logger.info(
                     _m(
-                        "Executor left to the express lane this cycle",
+                        "Executor already owned by another lane this cycle",
                         extra=get_extra_info({**default_extra, "executor_uuid": executor.uuid}),
                     ),
                 )
                 continue
             self.in_flight[executor.uuid] = CYCLE_LANE
             claimed.append(executor)
+        if settings.VALIDATION_COMPARISON_ENABLED and wave_attempt_id.get() is not None:
+            queue_observation("wave_due_registrations", {
+                "attempt_id": wave_attempt_id.get(), "miner_hotkey": payload.miner_hotkey,
+                "listed": [executor.uuid for executor in executors], "claimed": [executor.uuid for executor in claimed],
+            })
         return claimed
 
     @staticmethod
@@ -3221,16 +3245,15 @@ class MinerService:
     async def claim_node_for_scheduler_call(self, executor_id: str) -> AsyncIterator[None]:
         # one scheduler call on one node; raises NodeHeldByLane while the wave or the express lane drives it
         lane = self.in_flight.get(executor_id)
-        if lane in (CYCLE_LANE, EXPRESS_LANE):
+        if lane is not None:
             raise NodeHeldByLane(executor_id, lane)
-        # a CYCLE_DONE entry is not a lane driving the node, and it keeps the express lane away by itself
-        is_claimed_here = executor_id not in self.in_flight
-        if is_claimed_here:
-            self.in_flight[executor_id] = SCHEDULER_LANE
+        if executor_id in self.express_queued:
+            raise NodeHeldByLane(executor_id, EXPRESS_LANE)
+        self.in_flight[executor_id] = SCHEDULER_LANE
         try:
             yield
         finally:
-            if is_claimed_here and self.in_flight.get(executor_id) == SCHEDULER_LANE:
+            if self.in_flight.get(executor_id) == SCHEDULER_LANE:
                 del self.in_flight[executor_id]
 
     async def open_node_ssh_connection_with_key_removed(

@@ -65,6 +65,7 @@ class RentedPodReading:
 @dataclass(frozen=True)
 class ReadRentedPod(NodeCommand):
     # runs on the node through liumd: the daemon's inspect and the init process's /proc files, nothing in the pod
+    active_worker_seconds = 0
     name: ClassVar[str] = "read_rented_pod/1"
     reading_type: ClassVar[type] = RentedPodReading
     container_name: str

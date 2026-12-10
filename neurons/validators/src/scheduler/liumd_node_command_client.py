@@ -11,6 +11,7 @@ import bittensor
 from pydantic import TypeAdapter
 
 from clients.subtensor_client import SubtensorClient
+from core.config import settings
 from scheduler.commands.base import NodeCommand
 from scheduler.targets import Node
 from services.liumd_exec_client import (
@@ -20,7 +21,7 @@ from services.liumd_exec_client import (
     liumd_command,
 )
 from services.validation_observations import queue_observation, scheduler_pass_id
-from services.local_verify_client import INTENT_TTL_SECONDS, LocalVerifyUnavailable, sign_intent
+from services.local_verify_client import EXECUTOR_DEADLINE_MARGIN_SECONDS, INTENT_TTL_SECONDS, LocalVerifyUnavailable, sign_intent
 from services.miner_service import MinerService, NodeHeldByLane, NodeSshConnection
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,7 @@ class KeptConnection:
 @dataclasses.dataclass
 class CommandsTiming:
     # filled as the call goes; a stage that did not happen stays None
+    sent_commands: tuple[str, ...] = ()
     key_exchange_ms: int | None = None
     ssh_connect_ms: int | None = None
     is_connection_reused: bool | None = None
@@ -197,17 +199,41 @@ class LiumdNodeCommandClient:
                     queue_observation("scheduler_exchange", {
                         "pass_id": scheduler_pass_id.get(), "executor_uuid": node.executor_id, "miner_hotkey": node.miner_hotkey,
                         "started_at": started_at, "finished_at": time.time(), "blocked_by_lane": holding_lane is not None,
-                        "holding_lane": holding_lane,
+                        "holding_lane": holding_lane, "sent_commands": timing.sent_commands,
                         "answered": timing.answer is not None, "failure_reason": timing.failure_reason,
                         "commands": [command.name for command in commands],
                     })
                 log_commands_timing(node, commands, timing)
 
+    def commands_admitted_before_wave(self, commands: list[NodeCommand]) -> list[NodeCommand]:
+        # Budget each active worker, admission lifetime and cleanup before the observed next wave.
+        if not settings.VALIDATION_COMPARISON_ENABLED:
+            return commands
+        next_wave = self.miner_service.next_wave_estimate
+        available = (next_wave or 0) - time.monotonic() - INTENT_TTL_SECONDS - EXECUTOR_DEADLINE_MARGIN_SECONDS
+        admitted = []
+        for command in commands:
+            seconds = command.active_worker_seconds
+            if seconds == 0:
+                admitted.append(command)
+            elif seconds is not None and seconds < available:
+                admitted.append(command)
+                available -= seconds
+        return admitted
+
     async def run_commands_on_node(
         self, node: Node, commands: list[NodeCommand], one_at_a_time: bool, timing: CommandsTiming
     ) -> dict[NodeCommand, Any]:
+        commands = self.commands_admitted_before_wave(commands)
+        if not commands:
+            timing.failure_reason = "no_wave_window"
+            return {}
         async with self.miner_service.claim_node_for_scheduler_call(node.executor_id):
             node_ssh = await self.get_live_connection(node, timing)
+            commands = self.commands_admitted_before_wave(commands)
+            if not commands:
+                timing.failure_reason = "no_wave_window"
+                return {}
             # built and signed only now: the request's lifetime must not be spent on the key exchange
             request = build_commands_request(
                 executor_id=node.executor_id,
@@ -218,6 +244,7 @@ class LiumdNodeCommandClient:
             )
             exchange_started = time.perf_counter()
             try:
+                timing.sent_commands = tuple(command.name for command in commands)
                 finished = await exchange_signed_document(
                     node_ssh.connection, liumd_command(LIUMD_SUBCOMMAND), sign_intent(request, self.keypair)
                 )

@@ -46,6 +46,10 @@ class RunMatmul(NodeCommand):
     devices: tuple[MatmulCardChallenge, ...] | None = None
     primary: bool = True    # False runs only the challenges of `devices`
 
+    @property
+    def active_worker_seconds(self) -> int:
+        return MATRIX_VERIFY_TIMEOUT_SECONDS * (int(self.primary) + len(self.devices or ()))
+
 
 class GpuWorkAnswer(StrEnum):
     # how the wave's own functions class the node's answer to the challenge

@@ -40,5 +40,6 @@ class MachineSpecsReading(BaseModel):
 @dataclass(frozen=True)
 class ReadMachineSpecs(NodeCommand):
     # runs on the node through liumd; the same document `liumd specs` prints
+    active_worker_seconds = 0
     name: ClassVar[str] = "read_machine_specs/1"
     reading_type: ClassVar[type] = MachineSpecsReading

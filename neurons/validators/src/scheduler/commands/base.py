@@ -18,6 +18,11 @@ class ValidatorCommand(Command):
 
 @dataclass(frozen=True)
 class NodeCommand(Command):
+    # None means this command has no reviewed execution bound for the shadow wave window.
+    @property
+    def active_worker_seconds(self) -> int | None:
+        return None
+
     name: ClassVar[str]            # the liumd command with its version, "read_disk_usage/1"
     reading_type: ClassVar[type]   # what the node's answer is parsed into
 

@@ -435,6 +435,7 @@ class Validator:
                 )
 
             current_block = self.subtensor_client.get_current_block()
+            block_observed_at = time.monotonic()
             logger.info(
                 _m(
                     "[sync] Current block",
@@ -455,6 +456,11 @@ class Validator:
             # the previous cycle, and sync() can still return early below. Zeroing it would leave
             # the gate open on every following tick instead of running one cycle.
             cycle_asked_for_now = await self.an_operator_asked_for_a_cycle_now()
+            if settings.VALIDATION_COMPARISON_ENABLED:
+                self.miner_service.observe_next_wave_block(
+                    current_block, current_block if cycle_asked_for_now else self.last_job_run_blocks + settings.BLOCKS_FOR_JOB,
+                    block_observed_at,
+                )
 
             if (
                 cycle_asked_for_now

@@ -88,5 +88,6 @@ class GpuHealthReading:
 @dataclass(frozen=True)
 class ReadGpuHealth(NodeCommand):
     # runs on the node through liumd: one NVML read and the kernel log, no CUDA
+    active_worker_seconds = 0
     name: ClassVar[str] = "read_gpu_health/1"
     reading_type: ClassVar[type] = GpuHealthReading

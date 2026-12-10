@@ -16,6 +16,7 @@ from services.verifyx_validation_service import (
 @dataclass(frozen=True)
 class RunVerifyX(NodeCommand):
     # runs on the node through liumd: the VerifyX step of `liumd run`
+    active_worker_seconds = VERIFYX_COMMAND_TIMEOUT_SECONDS
     name: ClassVar[str] = "run_verifyx/1"
     reading_type: ClassVar[type] = StepResultReading
     seed: int

@@ -16,5 +16,6 @@ class DiskUsageReading:
 @dataclass(frozen=True)
 class ReadDiskUsage(NodeCommand):
     # runs on the node through liumd; raw figures only, the thresholds stay in the validator
+    active_worker_seconds = 0
     name: ClassVar[str] = "read_disk_usage/1"
     reading_type: ClassVar[type] = DiskUsageReading

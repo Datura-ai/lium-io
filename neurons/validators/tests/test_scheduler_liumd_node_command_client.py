@@ -16,6 +16,7 @@ from scheduler import liumd_node_command_client as liumd_node_command_client_mod
 from scheduler.commands.base import NodeCommand
 from scheduler.commands.disk_usage import DiskUsageReading, ReadDiskUsage
 from scheduler.commands.registry_pull import PullRegistryImage, RegistryPullReading
+from scheduler.commands.verifyx import RunVerifyX
 from scheduler.liumd_node_command_client import (
     ANSWER_SCHEMA,
     KEPT_CONNECTION_MAX_AGE_SECONDS,
@@ -830,3 +831,70 @@ async def test_failed_connection_records_the_error_type_without_its_text(keypair
     assert not record["answered"]
     assert record["failure_reason"] == "ConnectionError"
     assert "private connection detail" not in str(record)
+
+
+def test_wave_observations_leave_unknown_and_short_windows_closed():
+    service = make_miner_service_opening()
+    service.observe_next_wave_block(100, 175, 1000.0)
+    assert service.next_wave_estimate is None
+    service.observe_next_wave_block(140, 175, 1012.0)
+    assert service.next_wave_estimate == pytest.approx(1022.5)
+    service.observe_next_wave_block(180, 175, 1024.0)
+    assert service.next_wave_estimate is None
+
+
+@pytest.mark.asyncio
+async def test_an_active_request_without_a_wave_window_opens_no_connection(keypair, monkeypatch):
+    service = make_miner_service_opening()
+    monkeypatch.setattr(liumd_node_command_client_module.settings, "VALIDATION_COMPARISON_ENABLED", True)
+    readings = await make_client_on(keypair, service).do_many(NODE, [REGISTRY_PULL], one_at_a_time=True)
+    assert readings == {}
+    service.open_node_ssh_connection_with_key_removed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wave_leaves_a_scheduler_owner_and_claims_it_after_release():
+    service = make_miner_service_opening()
+    payload = SimpleNamespace(miner_hotkey="miner-a", job_batch_id="batch")
+    listed = [SimpleNamespace(uuid="exec-a")]
+    async with service.claim_node_for_scheduler_call("exec-a"):
+        assert service._claim_for_cycle(payload, listed, {}) == []
+        assert service.in_flight["exec-a"] == SCHEDULER_LANE
+    assert service._claim_for_cycle(payload, listed, {}) == listed
+    assert service.in_flight["exec-a"] == CYCLE_LANE
+
+
+@pytest.mark.asyncio
+async def test_a_measured_window_is_checked_again_after_connect(keypair, monkeypatch):
+    service = make_miner_service_opening(KeptFakeConnection(DISK_USAGE_ANSWER))
+    monkeypatch.setattr(liumd_node_command_client_module.settings, "VALIDATION_COMPARISON_ENABLED", True)
+    client = make_client_on(keypair, service)
+    service.next_wave_estimate = float("inf")
+    command = RunVerifyX(seed=1, cipher_text="fixture")
+    assert client.commands_admitted_before_wave([REGISTRY_PULL, command, DISK_USAGE]) == [command, DISK_USAGE]
+    connect = client.get_live_connection
+
+    async def connect_as_wave_comes_due(node, timing):
+        connection = await connect(node, timing)
+        service.next_wave_estimate = None
+        return connection
+
+    monkeypatch.setattr(client, "get_live_connection", connect_as_wave_comes_due)
+    readings = await client.do_many(NODE, [command], one_at_a_time=True)
+    assert readings == {}
+    assert not client.kept_connection_by_executor_id[NODE.executor_id].node_ssh.connection.calls
+
+
+@pytest.mark.asyncio
+async def test_single_active_challenge_sent_only_with_a_full_worker_window(keypair, monkeypatch):
+    command = RunVerifyX(seed=1, cipher_text="fixture")
+    connection = KeptFakeConnection(make_answer([{"name": command.name, "error": "fixture", "reading": None}]))
+    service = make_miner_service_opening(connection)
+    client = make_client_on(keypair, service)
+    monkeypatch.setattr(liumd_node_command_client_module.settings, "VALIDATION_COMPARISON_ENABLED", True)
+    now = liumd_node_command_client_module.time.monotonic()
+    service.next_wave_estimate = now + command.active_worker_seconds
+    assert client.commands_admitted_before_wave([command]) == []
+    service.next_wave_estimate = now + 900
+    await client.do_many(NODE, [command], one_at_a_time=True)
+    assert [c["name"] for c in json.loads(connection.process.stdin.data)["commands"]] == [command.name]
