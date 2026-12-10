@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from clients.compute_client import ComputeClient, OutgoingMessages
-from core.config import settings
 from payload_models.payloads import (
     AwaitedGpuResets,
     ContainerDeleteOnNodeLeftRequest,
@@ -24,8 +23,8 @@ POD = dict(miner_hotkey="miner", executor_id="executor", pod_id="pod")
 class KeepingRedis(FakeRedis):
     """FakeRedis plus sets, and a Lua SET with ttl 0 that keeps the value until deleted."""
 
-    async def set(self, key, value, *, nx=False, ex):
-        return await super().set(key, value, nx=nx, ex=float("inf") if ex == 0 else ex)
+    async def set(self, key, value, *, nx=False, ex=None):
+        return await super().set(key, value, nx=nx, ex=None if ex == 0 else ex)
 
     async def sadd(self, key, member):
         self.values.setdefault(key, (set(), float("inf")))[0].add(member)
@@ -38,9 +37,7 @@ class KeepingRedis(FakeRedis):
 
 
 @pytest.fixture
-def client(monkeypatch):
-    monkeypatch.setattr(settings, "BACKEND_COMMAND_CLAIM_TTL_SECONDS", 3)
-    monkeypatch.setattr(settings, "BACKEND_COMMAND_HEARTBEAT_SECONDS", 0.001)
+def client():
     service = RedisService.__new__(RedisService)
     service.redis = KeepingRedis()
     service.lock = asyncio.Lock()
@@ -264,6 +261,33 @@ async def test_a_reset_still_running_keeps_its_claim_through_the_list(client):
     await task
 
     assert client.miner_service.handle_container.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_validator_frozen_past_any_claim_window_runs_the_reset_once_and_replays_that_run(client):
+    # DAH-7508 stand: `docker pause` froze the run and its claim refresh, the claim expired, and the backend's resend
+    # on the reconnect started a second reset whose answer was then dropped
+    started, finish = asyncio.Event(), asyncio.Event()
+    first = PodGpuResetResult(**POD, request_id="reset", ok=False, error_code="ExecutorUnreachable")
+
+    async def handle_container(job):
+        started.set()
+        await finish.wait()
+        return first
+
+    client.miner_service.handle_container.side_effect = handle_container
+    redis = client.miner_service.redis_service.redis
+    task = asyncio.create_task(client.miner_driver(reset()))
+    await asyncio.wait_for(started.wait(), 1)
+    redis.now += 10 * 3600  # frozen: no refresh ran in all that time
+    resend = asyncio.create_task(client.miner_driver(reset()))
+    await asyncio.sleep(0.01)
+    finish.set()
+    await asyncio.gather(task, resend)
+    await client.miner_driver(reset())  # the next resend replays the one run's answer
+
+    assert client.miner_service.handle_container.await_count == 1
+    assert client.message_queue == [first, first]
 
 
 @pytest.mark.asyncio

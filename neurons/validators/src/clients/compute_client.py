@@ -1167,7 +1167,7 @@ class ComputeClient:
             try:
                 await redis_service.index_kept_reset_answer(job_request.pod_id, command_id)
             except Exception as exc:
-                with suppress(Exception):  # unreleased, the claim lapses after BACKEND_COMMAND_CLAIM_TTL_SECONDS
+                with suppress(Exception):  # unreleased, the next connector start clears the claim
                     await redis_service.update_backend_command(command_id, claim, "", 0)
                 return await self._reply_reset_not_kept(job_request, exc)
 
@@ -1176,7 +1176,6 @@ class ComputeClient:
         # a kept answer is published only once stored: a receipt for it must never find the claim still running
         held: list | None = [] if kept else None
         held_token = _held_kept_answers.set(held)
-        heartbeat = asyncio.create_task(self._refresh_backend_command(command_id, claim))
         succeeded = False
         try:
             result = await self._run_miner_job(job_request)
@@ -1185,9 +1184,6 @@ class ComputeClient:
         finally:
             _held_kept_answers.reset(held_token)
             command_responses.reset(token)
-            heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat
             # A failure without any answer releases the claim so a retry can run.
             value = (
                 BackendCommand(state="finished", responses=responses).model_dump_json()
@@ -1252,18 +1248,6 @@ class ComputeClient:
                     }),
                 )
             )
-
-    async def _refresh_backend_command(self, command_id: str, claim: str) -> None:
-        ttl = settings.BACKEND_COMMAND_CLAIM_TTL_SECONDS
-        interval = min(settings.BACKEND_COMMAND_HEARTBEAT_SECONDS, ttl / 3)
-        while True:
-            await asyncio.sleep(interval)
-            try:
-                await self.miner_service.redis_service.update_backend_command(
-                    command_id, claim, claim, ttl
-                )
-            except Exception:
-                logger.exception("Failed to refresh backend command claim: %s", command_id)
 
     async def _run_miner_job(
         self,

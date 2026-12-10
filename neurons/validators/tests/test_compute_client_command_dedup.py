@@ -27,35 +27,26 @@ class FakeRedis:
     def __init__(self):
         self.now = 0
         self.values = {}
-        self.refreshed = asyncio.Event()
-        self.updates = 0
-        self.fail_refresh = False
 
     async def get(self, key):
         value, expires = self.values.get(key, (None, 0))
         return value if expires > self.now else None
 
-    async def set(self, key, value, *, nx=False, ex):
+    async def set(self, key, value, *, nx=False, ex=None):
         if nx and await self.get(key) is not None:
             return False
-        self.values[key] = (value, self.now + ex)
+        self.values[key] = (value, float("inf") if ex is None else self.now + ex)
         return True
 
     async def delete(self, key):
         self.values.pop(key, None)
 
     async def eval(self, script, numkeys, key, claim, value, ttl):
-        self.updates += 1
-        if value == claim and self.fail_refresh:
-            self.fail_refresh = False
-            raise ConnectionError("heartbeat unavailable")
         if await self.get(key) == claim:
             if value:
                 await self.set(key, value, ex=ttl)
             else:
                 await self.delete(key)
-            if value == claim:
-                self.refreshed.set()
 
     async def hset(self, key, field, value):
         self.values.setdefault(key, ({}, float("inf")))[0][field] = value
@@ -74,9 +65,7 @@ class FakeRedis:
 
 
 @pytest.fixture
-def client(monkeypatch):
-    monkeypatch.setattr(settings, "BACKEND_COMMAND_CLAIM_TTL_SECONDS", 3)
-    monkeypatch.setattr(settings, "BACKEND_COMMAND_HEARTBEAT_SECONDS", 0.001)
+def client():
     service = RedisService.__new__(RedisService)
     service.redis = FakeRedis()
     service.lock = asyncio.Lock()
@@ -115,9 +104,7 @@ def request(command_id="command"):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("heartbeat_error", [False, True])
-async def test_create_duplicates_during_and_after_long_job(client, caplog, heartbeat_error):
-    client.miner_service.redis_service.redis.fail_refresh = heartbeat_error
+async def test_create_duplicates_during_and_after_long_job(client, caplog):
     started, finish = asyncio.Event(), asyncio.Event()
     response = client.miner_service.handle_container.return_value
 
@@ -135,18 +122,12 @@ async def test_create_duplicates_during_and_after_long_job(client, caplog, heart
             await client.miner_driver(request())
         assert "Ignoring running backend command duplicate" in caplog.text
         assert client.message_queue == []
-        for _ in range(5):
-            redis.now += 1
-            await asyncio.wait_for(redis.refreshed.wait(), 1)
-            redis.refreshed.clear()
+        redis.now += 10 * 3600  # a job running for hours still holds its claim
         await client.miner_driver(request())
         assert client.message_queue == []
     finally:
         finish.set()
         await task
-    updates = redis.updates
-    await asyncio.sleep(0.01)
-    assert redis.updates == updates
     await client.miner_driver(request())
     assert client.miner_service.handle_container.await_count == 1
     assert client.message_queue == [response, response]

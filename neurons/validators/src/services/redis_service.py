@@ -1393,9 +1393,9 @@ class RedisService:
     async def claim_backend_command(self, command_id: str, claim: str) -> BackendCommand | None:
         key = f"{BACKEND_COMMAND_PREFIX}{command_id}"
         while True:
-            if await self.redis.set(
-                key, claim, nx=True, ex=settings.BACKEND_COMMAND_CLAIM_TTL_SECONDS
-            ):
+            # no expiry: a run outlasting any TTL (a frozen process) must never let a resend start a second run; a
+            # dead process's claim is cleared on the next connector start
+            if await self.redis.set(key, claim, nx=True):
                 return None
             existing = await self.redis.get(key)
             if existing is not None:
