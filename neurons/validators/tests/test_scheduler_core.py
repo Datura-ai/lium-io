@@ -1,4 +1,4 @@
-"""DAH-8032: the scheduler core (src/scheduler/core.py) driven by fake sources, table, runner and checks."""
+"""DAH-8032: the scheduler core (src/scheduler/core.py) driven by a fake storage, table, runner and checks."""
 
 import asyncio
 import dataclasses
@@ -9,13 +9,13 @@ from typing import Any
 import pytest
 from scheduler.checks.base import Check, CheckInput, Decision, Family, KnownVerdict, StartBlocker, TargetKind, Verdict
 from scheduler.commands.base import Command, ValidatorCommand
-from scheduler.commands.node_telemetry import NodeTelemetryReading, ReadNodeTelemetry
 from scheduler.core import DUE_SOON_SECONDS, RETRY_AFTER_NO_DECISION_SECONDS, Scheduler
 from scheduler.due_checks import CheckRow, DueCheck, get_check_targets
+from scheduler.storage import StoredTelemetry
 from scheduler.targets import Node, RentedPod
 from scheduler_factories import CHECKED_AT, TELEMETRY_READING
 
-from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
 # short: a failing test that leaves a command held ends after this long instead of hanging
 TASK_TIMEOUT_SECONDS = 5.0
@@ -120,20 +120,30 @@ def clock(monkeypatch) -> FakeClock:
     return fake_clock
 
 
-class FakeNodeSource:
+class FakeStorage:
     def __init__(self, nodes: list[Node]) -> None:
         self.nodes = nodes
+        # what get_node answers after the node's commands; a test changes or removes a node here
+        self.current_node_by_executor_id: dict[str, Node] = {node.executor_id: node for node in nodes}
+        self.backend_data = BACKEND_DATA
+        # nodes the storage has no telemetry for
+        self.silent_executor_ids: tuple[str, ...] = ()
+        self.telemetry_asked_executor_ids: list[str] = []
 
     async def get_nodes(self) -> list[Node]:
         return self.nodes
 
-
-class FakeBackendDataSource:
-    def __init__(self) -> None:
-        self.backend_data = BACKEND_DATA
+    async def get_node(self, executor_id: str) -> Node | None:
+        return self.current_node_by_executor_id.get(executor_id)
 
     async def get_backend_data(self) -> RentedExecutorsResponse:
         return self.backend_data
+
+    async def get_telemetry(self, executor_id: str) -> StoredTelemetry | None:
+        self.telemetry_asked_executor_ids.append(executor_id)
+        if executor_id in self.silent_executor_ids:
+            return None
+        return StoredTelemetry(reading=TELEMETRY_READING, read_at=PASS_STARTED_AT)
 
 
 @dataclass(frozen=True)
@@ -187,22 +197,13 @@ class FakeCommandRunner:
     def __init__(self, missing_commands: tuple[Command, ...], held_commands: tuple[Command, ...]) -> None:
         self.missing_commands = missing_commands
         self.held_commands = held_commands
-        # nodes that give no telemetry
-        self.silent_executor_ids: tuple[str, ...] = ()
         # a call asking for a held command waits until the test releases it
         self.release_held_calls = asyncio.Event()
         self.held_call_started = asyncio.Event()
-        # what the checks asked for; the telemetry read of every pass is counted apart
         self.asked_commands: list[list[Command]] = []
         self.one_at_a_time_flags: list[bool] = []
-        self.telemetry_read_executor_ids: list[str] = []
 
     async def do_many(self, node: Node, commands: list[Command], *, one_at_a_time: bool) -> dict[Command, Any]:
-        if commands == [ReadNodeTelemetry()]:
-            self.telemetry_read_executor_ids.append(node.executor_id)
-            if node.executor_id in self.silent_executor_ids:
-                return {}
-            return {ReadNodeTelemetry(): TELEMETRY_READING}
         self.asked_commands.append(commands)
         self.one_at_a_time_flags.append(one_at_a_time)
         if any(command in self.held_commands for command in commands):
@@ -215,34 +216,20 @@ class FakeCommandRunner:
         }
 
 
-@dataclass(frozen=True)
-class PublishedTelemetry:
-    node: Node
-    telemetry: NodeTelemetryReading
-    read_at: float
-
-
 class FakeDecisionPublisher:
     def __init__(self) -> None:
         self.published_decisions: list[Decision] = []
-        self.published_telemetries: list[PublishedTelemetry] = []
         self.is_backend_recording = True
-        self.is_telemetry_publish_raising = False
 
     async def publish_decision(self, due_check: DueCheck, decision: Decision, decided_at: float) -> bool:
         self.published_decisions.append(decision)
         return self.is_backend_recording
 
-    async def publish_telemetry(self, node: Node, telemetry: NodeTelemetryReading, read_at: float) -> None:
-        if self.is_telemetry_publish_raising:
-            raise RuntimeError("publish failed")
-        self.published_telemetries.append(PublishedTelemetry(node, telemetry, read_at))
-
 
 @dataclass
 class SchedulerWithFakes:
     scheduler: Scheduler
-    backend_data_source: FakeBackendDataSource
+    storage: FakeStorage
     check_table: FakeCheckTable
     command_runner: FakeCommandRunner
     decision_publisher: FakeDecisionPublisher
@@ -256,21 +243,20 @@ def build_scheduler(
     held_commands: tuple[Command, ...] = (),
     failing_check_names: tuple[str, ...] = (),
 ) -> SchedulerWithFakes:
-    backend_data_source = FakeBackendDataSource()
+    storage = FakeStorage(nodes)
     check_table = FakeCheckTable(rows or {}, failing_check_names)
     command_runner = FakeCommandRunner(missing_commands, held_commands)
     decision_publisher = FakeDecisionPublisher()
     scheduler = Scheduler(
         checks=checks,
-        node_source=FakeNodeSource(nodes),
-        backend_data_source=backend_data_source,
+        storage=storage,
         check_table=check_table,
         command_runner=command_runner,
         decision_publisher=decision_publisher,
         period_seconds_by_family=PERIOD_SECONDS_BY_FAMILY,
         task_timeout_seconds=TASK_TIMEOUT_SECONDS,
     )
-    return SchedulerWithFakes(scheduler, backend_data_source, check_table, command_runner, decision_publisher)
+    return SchedulerWithFakes(scheduler, storage, check_table, command_runner, decision_publisher)
 
 
 async def wait_for_started_tasks(scheduler: Scheduler) -> None:
@@ -363,7 +349,7 @@ async def test_a_node_whose_task_still_runs_is_not_started_again():
     await let_started_tasks_advance()
 
     assert fakes.command_runner.asked_commands == [[ReadAlpha()]]
-    assert fakes.command_runner.telemetry_read_executor_ids == [IDLE_NODE.executor_id]
+    assert fakes.storage.telemetry_asked_executor_ids == [IDLE_NODE.executor_id]
     fakes.command_runner.release_held_calls.set()
     await wait_for_started_tasks(fakes.scheduler)
 
@@ -456,19 +442,6 @@ async def test_a_request_with_a_check_that_is_not_reads_makes_the_node_run_its_c
     await run_one_pass(fakes.scheduler)
 
     assert fakes.command_runner.one_at_a_time_flags == [True]
-
-
-@pytest.mark.asyncio
-async def test_a_pass_reads_the_telemetry_of_every_node_before_it_starts_their_checks():
-    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
-    fakes = build_scheduler([check], [IDLE_NODE, OTHER_IDLE_NODE])
-
-    await fakes.scheduler.run_pass()
-
-    assert fakes.command_runner.telemetry_read_executor_ids == [IDLE_NODE.executor_id, OTHER_IDLE_NODE.executor_id]
-    assert fakes.command_runner.asked_commands == []
-    assert list(fakes.scheduler.task_by_executor_id) == [IDLE_NODE.executor_id, OTHER_IDLE_NODE.executor_id]
-    await wait_for_started_tasks(fakes.scheduler)
 
 
 @pytest.mark.asyncio
@@ -677,7 +650,7 @@ async def test_an_unknown_verdict_is_not_published():
 async def test_a_due_check_without_start_blockers_starts_on_a_node_that_gave_no_telemetry():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE])
-    fakes.command_runner.silent_executor_ids = (IDLE_NODE.executor_id,)
+    fakes.storage.silent_executor_ids = (IDLE_NODE.executor_id,)
 
     await run_one_pass(fakes.scheduler)
 
@@ -688,7 +661,7 @@ async def test_a_due_check_without_start_blockers_starts_on_a_node_that_gave_no_
 async def test_a_check_that_needs_telemetry_is_not_started_on_a_silent_node():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], start_blockers=(StartBlocker.NO_TELEMETRY,))
     fakes = build_scheduler([check], [IDLE_NODE])
-    fakes.command_runner.silent_executor_ids = (IDLE_NODE.executor_id,)
+    fakes.storage.silent_executor_ids = (IDLE_NODE.executor_id,)
 
     await run_one_pass(fakes.scheduler)
 
@@ -700,7 +673,7 @@ async def test_a_check_that_needs_telemetry_is_not_started_on_a_silent_node():
 async def test_a_check_held_back_by_a_start_blocker_is_saved_as_blocked():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], start_blockers=(StartBlocker.NO_TELEMETRY,))
     fakes = build_scheduler([check], [IDLE_NODE])
-    fakes.command_runner.silent_executor_ids = (IDLE_NODE.executor_id,)
+    fakes.storage.silent_executor_ids = (IDLE_NODE.executor_id,)
 
     await run_one_pass(fakes.scheduler)
 
@@ -713,7 +686,7 @@ async def test_a_check_held_back_by_a_start_blocker_is_saved_as_blocked():
 async def test_a_check_held_back_by_the_same_blocker_in_the_next_pass_is_not_saved_as_blocked_again(clock: FakeClock):
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], start_blockers=(StartBlocker.NO_TELEMETRY,))
     fakes = build_scheduler([check], [IDLE_NODE])
-    fakes.command_runner.silent_executor_ids = (IDLE_NODE.executor_id,)
+    fakes.storage.silent_executor_ids = (IDLE_NODE.executor_id,)
     await run_one_pass(fakes.scheduler)
     clock.now += 60
 
@@ -727,9 +700,9 @@ async def test_a_check_held_back_by_the_same_blocker_in_the_next_pass_is_not_sav
 async def test_a_blocked_check_starts_in_the_pass_where_its_blocker_no_longer_holds(clock: FakeClock):
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], start_blockers=(StartBlocker.NO_TELEMETRY,))
     fakes = build_scheduler([check], [IDLE_NODE])
-    fakes.command_runner.silent_executor_ids = (IDLE_NODE.executor_id,)
+    fakes.storage.silent_executor_ids = (IDLE_NODE.executor_id,)
     await run_one_pass(fakes.scheduler)
-    fakes.command_runner.silent_executor_ids = ()
+    fakes.storage.silent_executor_ids = ()
     clock.now += 60
 
     await run_one_pass(fakes.scheduler)
@@ -742,7 +715,7 @@ async def test_a_blocked_check_does_not_hold_back_the_other_check_of_its_family(
     blocked_check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], start_blockers=(StartBlocker.NO_TELEMETRY,))
     free_check = RecordingCheck("beta", Family.READS, [ReadBeta()])
     fakes = build_scheduler([blocked_check, free_check], [IDLE_NODE])
-    fakes.command_runner.silent_executor_ids = (IDLE_NODE.executor_id,)
+    fakes.storage.silent_executor_ids = (IDLE_NODE.executor_id,)
 
     await run_one_pass(fakes.scheduler)
 
@@ -772,12 +745,23 @@ async def test_a_check_with_a_60_second_period_is_due_in_the_next_pass_although_
 async def test_a_node_whose_rented_state_changed_during_the_task_gets_no_decision_and_comes_back_soon():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE])
-    rental_begun_meanwhile = RentedExecutor(
-        miner_hotkey=IDLE_NODE.miner_hotkey, executor_ip_address="10.0.0.2", executor_ip_port="8001", pods=[]
-    )
-    fakes.backend_data_source.backend_data = RentedExecutorsResponse(
-        executors={IDLE_NODE.executor_id: rental_begun_meanwhile}
-    )
+    fakes.storage.current_node_by_executor_id[IDLE_NODE.executor_id] = dataclasses.replace(IDLE_NODE, is_rented=True)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert check.check_inputs == []
+    assert fakes.check_table.saved_finishes == [
+        SavedFinish(
+            DueCheck(check, IDLE_NODE, [ReadAlpha()], None), None, PASS_STARTED_AT + RETRY_AFTER_NO_DECISION_SECONDS
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_node_gone_during_the_task_gets_no_decision_and_comes_back_soon():
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
+    fakes = build_scheduler([check], [IDLE_NODE])
+    del fakes.storage.current_node_by_executor_id[IDLE_NODE.executor_id]
 
     await run_one_pass(fakes.scheduler)
 
@@ -847,48 +831,6 @@ async def test_a_check_of_a_60_second_family_that_decided_nothing_comes_back_aft
 
     [saved_finish] = fakes.check_table.saved_finishes
     assert saved_finish.next_due_at == PASS_STARTED_AT + PERIOD_SECONDS_BY_FAMILY[Family.POD_WATCH]
-
-
-@pytest.mark.asyncio
-async def test_the_telemetry_of_an_answering_node_is_published_once_per_pass():
-    fakes = build_scheduler([], [IDLE_NODE])
-
-    await run_one_pass(fakes.scheduler)
-
-    assert fakes.command_runner.telemetry_read_executor_ids == [IDLE_NODE.executor_id]
-    assert fakes.decision_publisher.published_telemetries == [
-        PublishedTelemetry(IDLE_NODE, TELEMETRY_READING, PASS_STARTED_AT)
-    ]
-
-
-@pytest.mark.asyncio
-async def test_the_telemetry_of_a_rented_node_is_published():
-    fakes = build_scheduler([], [RENTED_NODE])
-
-    await run_one_pass(fakes.scheduler)
-
-    assert [published.node for published in fakes.decision_publisher.published_telemetries] == [RENTED_NODE]
-
-
-@pytest.mark.asyncio
-async def test_a_silent_node_publishes_no_telemetry():
-    fakes = build_scheduler([], [IDLE_NODE])
-    fakes.command_runner.silent_executor_ids = (IDLE_NODE.executor_id,)
-
-    await run_one_pass(fakes.scheduler)
-
-    assert fakes.decision_publisher.published_telemetries == []
-
-
-@pytest.mark.asyncio
-async def test_a_failed_telemetry_publish_does_not_stop_the_checks_of_the_node():
-    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
-    fakes = build_scheduler([check], [IDLE_NODE])
-    fakes.decision_publisher.is_telemetry_publish_raising = True
-
-    await run_one_pass(fakes.scheduler)
-
-    assert [saved.decision for saved in fakes.check_table.saved_finishes] == [Decision(verdict=Verdict.OK)]
 
 
 class CheckRaisingOnTheIdleNode(RecordingCheck):
