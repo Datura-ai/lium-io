@@ -122,10 +122,6 @@ class FakeHost:
         # processes of an earlier reset's unit, still there when this reset begins
         self.prior_unit_procs = 0
         self.hung_units: list[str] = []
-        # what the host unit wrote as it ended ("<reset id> <exit>"); a unit killed before its end writes nothing
-        self.unit_result: str | None = None
-        self.pending_result: str | None = None
-        self.unit_result_lost = False
         self.active_during_cure: dict[str, bool] | None = None
         self.fm_log: list[tuple[str, str]] = []
 
@@ -186,10 +182,7 @@ class FakeHost:
             self.stopped_file += units + [gpu_reset.LATE_MARK + u for u in self.late_units]
             self.commands.append(re.search(r"\{ (nvidia-smi -r\b[^;]*);", script).group(1))
             self.active_during_reset = dict(self.active)
-            writes = re.search(r'echo "(\S*) \$rc" >\S+; exit \$rc$', script)
-            ends_with = None if self.unit_result_lost or not writes else f"{writes.group(1)} {self.reset_exit}\n"
             if self.reset_hangs:
-                self.pending_result = ends_with if ends_with is not None else self.unit_result
                 # the SSH timeout fires while the host unit still holds the fabric down
                 self.hung_units = units + self.late_units
                 return make_command_result(False, stderr="timed out", exit_code=-1)
@@ -199,7 +192,6 @@ class FakeHost:
             for cid in reversed(containers):
                 self.active[cid] = True
                 self.fm_log.append(("docker start", cid))
-            self.unit_result = ends_with if ends_with is not None else self.unit_result
             if self.reset_raises:
                 raise RuntimeError("ssh dropped")
             return make_command_result(self.reset_exit == 0, "refused", exit_code=self.reset_exit)
@@ -237,7 +229,6 @@ class FakeHost:
                         self.active[u] = u != "nvidia-fabricmanager" or self.fm_start_ok
                         self.fm_log.append(("unit start", u))
                     self.hung_units = []
-                    self.unit_result = self.pending_result
                 if verb == "is-active":
                     state = "deactivating" if self.reset_unit_stuck else self.reset_unit_state
                     return make_command_result(False, state, exit_code=0 if self.reset_unit_stuck else 3)
@@ -252,11 +243,6 @@ class FakeHost:
             )
             self.active[unit] = verb == "start" and ok
             return make_command_result(ok, exit_code=0 if ok else 1)
-        if cmd == gpu_reset.RESET_UNIT_RESULT_READ_COMMAND:
-            if self.unit_read_drops:
-                return make_command_result(False, stderr="connection lost", exit_code=-1)
-            found = self.unit_result is not None
-            return make_command_result(found, self.unit_result or "", exit_code=0 if found else 1)
         if cmd.startswith("nvidia-smi -r"):
             self.active_during_reset = dict(self.active)
             if self.reset_raises:
@@ -489,15 +475,15 @@ async def test_fabric_manager_is_started_again_when_the_reset_fails():
 
 
 @pytest.mark.asyncio
-async def test_a_hung_reset_waits_for_its_unit_to_restore_the_fabric_before_the_fallback_and_the_container():
-    # the unit ends with the driver's refusal, so the fallback (latch cure) runs
-    host = FakeHost(device_ids=(), count=-1, fabric_manager=True, nvlsm=True, reset_exit=3)
+async def test_a_hung_reset_waits_for_its_unit_to_restore_the_fabric_before_the_container():
+    host = FakeHost(device_ids=(), count=-1, fabric_manager=True, nvlsm=True)
     host.reset_hangs = True
     active_at_start = {}
     start = AsyncMock(side_effect=lambda: active_at_start.update(host.active))
     report, _ = await _reset(host, backend=U, start=start)
-    up = {FM: True, NVLSM: True}
-    assert host.active_during_cure == up and active_at_start == up
+    assert active_at_start == {FM: True, NVLSM: True}
+    # its result is unknown, so no latch cure runs on GPUs the unit may have reset
+    assert host.active_during_cure is None and report.error_code == GpuResetErrorCode.ExecutorUnreachable
     # never stopped: the unit started the fabric itself, so the validator only checks it
     i = host.fm_log.index(("is-active", gpu_reset.FABRIC_RESET_UNIT))
     assert host.fm_log[i:] == [
@@ -557,59 +543,13 @@ async def test_a_unit_that_outlives_the_wait_still_gets_the_pod_started_once_it_
     report, start = await _reset(host, backend=U, keep_waiting=keep_waiting)
     assert len(calls) == 4  # three while the unit runs, one more once it ended, before the start
     assert "still running on the host" not in (report.detail or "")
+    # the reset may have succeeded on the host: the SSH timeout is never reported as the driver's refusal
+    assert report.error_code == GpuResetErrorCode.ExecutorUnreachable and "refused" not in report.detail
+    assert host.active_during_cure is None
     assert host.active[FM] is True and report.container_restarted
     start.assert_awaited_once()
     # never stopped: the validator only waits for the unit
     assert ("stop", gpu_reset.FABRIC_RESET_UNIT) not in host.fm_log
-
-
-@pytest.mark.asyncio
-async def test_a_long_reset_that_succeeds_on_the_host_is_reported_as_reset(monkeypatch):
-    host = FakeHost(device_ids=(), count=-1, fabric_manager=True, nvlsm=True)
-    host.reset_hangs = host.reset_unit_stuck = True
-    keep_waiting, _ = _unit_ends_after(host, 3, monkeypatch)
-    report, start = await _reset(host, backend=U, keep_waiting=keep_waiting)
-    assert report.ok and report.error_code is None and report.container_restarted
-    assert [gpu.result for gpu in report.gpus] == ["reset"] * len(U)
-    assert "refused" not in (report.detail or "") and host.active_during_cure is None
-    start.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_a_long_reset_the_driver_refused_reports_the_refusal_and_clears_the_latch(monkeypatch):
-    host = FakeHost(device_ids=(), count=-1, fabric_manager=True, nvlsm=True, reset_exit=3)
-    host.reset_hangs = host.reset_unit_stuck = True
-    keep_waiting, _ = _unit_ends_after(host, 3, monkeypatch)
-    report, start = await _reset(host, backend=U, keep_waiting=keep_waiting)
-    assert not report.ok and report.error_code == GpuResetErrorCode.ResetNotSupported
-    assert "nvidia-smi -r refused" in report.detail and "timed out" not in report.detail
-    assert {gpu.result for gpu in report.gpus} == {"latch_cleared"}
-    start.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_a_long_reset_whose_result_is_unknown_never_claims_a_refusal(monkeypatch):
-    # the unit was killed before its end (it writes its result last): whether the GPUs were reset is unknown
-    host = FakeHost(device_ids=(), count=-1, fabric_manager=True, nvlsm=True)
-    host.reset_hangs = host.reset_unit_stuck = True
-    host.unit_result_lost = True
-    keep_waiting, _ = _unit_ends_after(host, 3, monkeypatch)
-    report, start = await _reset(host, backend=U, keep_waiting=keep_waiting)
-    assert not report.ok and report.error_code == GpuResetErrorCode.ExecutorUnreachable
-    assert "refused" not in report.detail and "could not be read" in report.detail
-    assert host.active_during_cure is None and report.container_restarted
-    start.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_a_long_reset_never_takes_an_earlier_resets_result(monkeypatch):
-    host = FakeHost(device_ids=(), count=-1, fabric_manager=True, nvlsm=True)
-    host.reset_hangs = host.reset_unit_stuck = True
-    host.unit_result_lost = True
-    host.unit_result = "0123abcd 0\n"  # left by an earlier reset; this one is killed before it writes its own
-    keep_waiting, _ = _unit_ends_after(host, 3, monkeypatch)
-    report, _ = await _reset(host, backend=U, keep_waiting=keep_waiting)
-    assert not report.ok and report.error_code == GpuResetErrorCode.ExecutorUnreachable
 
 
 @pytest.mark.asyncio
@@ -821,7 +761,6 @@ def _fake_fd(proc, pid: int, device: str, flags: str | None = None) -> None:
 def _unit_script(cmd: str, tmp_path) -> str:
     """The host unit's shell script, with its stopped-services file under tmp_path (stopped), not the host's /run."""
     script = shlex.split(cmd)[-1].replace(gpu_reset.STOPPED_UNITS_FILE, str(tmp_path / "stopped"))
-    script = script.replace(gpu_reset.RESET_UNIT_RESULT_FILE, str(tmp_path / "result"))
     return script.replace(gpu_reset.LATE_SCAN_FILE, str(tmp_path / "late"))  # the scan unit's fresh files
 
 
@@ -874,7 +813,7 @@ def _run_fabric_script(
     ):
         (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
         (tmp_path / name).chmod(0o755)
-    cmd = build_fabric_reset_command(list(units), f"nvidia-smi -r -i {U[0]}", list(containers), "r1")
+    cmd = build_fabric_reset_command(list(units), f"nvidia-smi -r -i {U[0]}", list(containers))
     assert cmd.startswith("nsenter -t 1 -m -- systemd-run ")
     script = _unit_script(cmd, tmp_path).replace("/proc/", f"{proc}/")
     script = script.replace("-lname '/dev/nvidia*'", f"-lname '{dev}/nvidia*'")
@@ -912,8 +851,6 @@ def test_a_service_start_that_never_returns_still_starts_the_pod(tmp_path, monke
 def test_the_host_unit_starts_the_fabric_again_after_a_failed_reset(tmp_path):
     done, log = _run_fabric_script(tmp_path, reset_exit=3)
     assert done.returncode == 3
-    # read back by a validator whose SSH session ended first
-    assert (tmp_path / "result").read_text() == "r1 3\n"
     assert log == [f"stop {FM}", f"stop {NVLSM}", f"reset -r -i {U[0]}", f"start {NVLSM}", f"start {FM}"]
 
 
