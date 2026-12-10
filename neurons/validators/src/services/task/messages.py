@@ -923,6 +923,15 @@ class HardwareIdentityMessages:
         remediation="Remove any mount or script over /sys/class/dmi/id on the host and in the executor "
         "container, and make sure every GPU NVML reports is listed in /proc/driver/nvidia/gpus.",
     )
+    KERNEL_GPU_UUIDS_MISSING = MessageTemplate(
+        event="The kernel's GPU list could not be read",
+        reason="KERNEL_GPU_UUIDS_MISSING",
+        severity="warning",
+        category="policy",
+        impact="Score set to 0 until the list is readable",
+        remediation="Make /proc/driver/nvidia/gpus readable in the executor container (the NVIDIA driver "
+        "must be loaded and the directory must not be hidden or replaced).",
+    )
     OK = MessageTemplate(
         event="Host hardware identity ok",
         reason="HARDWARE_IDENTITY_OK",
