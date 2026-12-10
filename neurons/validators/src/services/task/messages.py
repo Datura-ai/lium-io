@@ -2379,7 +2379,10 @@ class RentedThroughputMessages:
         ),
     )
     SLOW_ONCE = MessageTemplate(
-        event="A rented pod's network or disk throughput was slow once; the next reading decides",
+        event=(
+            "A rented pod's network or disk throughput was slow on this reading; a second slow reading among the "
+            "last three sets the score to 0"
+        ),
         reason="RENTED_THROUGHPUT_SLOW_ONCE",
         severity="info",
         category="runtime",
