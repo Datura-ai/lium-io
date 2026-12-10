@@ -56,6 +56,7 @@ from scheduler.checks.spec_floor import SpecFloorCheck
 from scheduler.checks.split_disk import SplitDiskCheck
 from scheduler.checks.storage_limit import StorageLimitCheck
 from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
+from scheduler.checks.sysbox_installation import SysboxLayerResetCheck, SysboxRuntimeWrapperCheck
 from scheduler.checks.tdx_host import TdxHostCheck
 from scheduler.checks.verifyx import VerifyXCheck
 from scheduler.command_runner import CommandRunner
@@ -130,7 +131,7 @@ def construct_scheduler(
                        SpecChangeCheck(miner_service.redis_service), RentedGpuInventoryCheck(miner_service.redis_service),
                        GpuClockLockCheck(miner_service.redis_service), GpuPowerLimitCheck(), RentedPodNetworkCheck(),
                        PostRentalGpuRecheckCheck(miner_service.redis_service), GpuUsageCheck(miner_service.redis_service),
-                       MachineLoadCheck()))
+                       MachineLoadCheck(), SysboxLayerResetCheck(), SysboxRuntimeWrapperCheck()))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:
