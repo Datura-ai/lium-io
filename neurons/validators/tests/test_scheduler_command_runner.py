@@ -5,7 +5,7 @@ from typing import Any, ClassVar
 
 import pytest
 from scheduler.command_runner import CommandRunner
-from scheduler.commands.base import ChainCommand, NodeCommand, NodeCommandClient, ValidatorCommand
+from scheduler.commands.base import Command, FollowUpCommand, NodeCommand, ValidatorCommand
 from scheduler.targets import Node
 
 NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
@@ -121,40 +121,53 @@ async def test_no_node_request_is_sent_without_node_commands():
 
 
 @dataclass(frozen=True)
-class ReadAlphaThenBeta(ChainCommand):
+class AskAboutAlpha(FollowUpCommand):
     raises: bool = field(default=False, compare=False)
 
-    async def run_chain(self, node: Node, node_command_client: NodeCommandClient) -> str:
+    def get_needed_node_commands(self) -> list[NodeCommand]:
+        return [ReadOnNodeAlpha()]
+
+    async def run_after_node_readings(self, readings_by_command: dict[Command, Any]) -> str:
         if self.raises:
-            raise RuntimeError("chain failed")
-        alpha_readings = await node_command_client.do_many(node, [ReadOnNodeAlpha()])
-        beta_readings = await node_command_client.do_many(node, [ReadOnNodeBeta()])
-        return f"{alpha_readings[ReadOnNodeAlpha()]} then {beta_readings[ReadOnNodeBeta()]}"
+            raise RuntimeError("follow-up failed")
+        return f"asked about {readings_by_command[ReadOnNodeAlpha()]}"
 
 
 @pytest.mark.asyncio
-async def test_a_chain_command_asks_the_node_itself_after_the_request_of_the_family():
+async def test_a_follow_up_command_gets_the_answers_of_the_one_request_to_the_node():
     # Arrange
-    events: list[str] = []
-    runner = CommandRunner(node_command_client=FakeNodeCommandClient(events))
+    node_command_client = FakeNodeCommandClient([])
+    runner = CommandRunner(node_command_client=node_command_client)
 
     # Act
-    readings_by_command = await runner.do_many(NODE, [ReadAlphaThenBeta(), ReadOnNodeBeta()], one_at_a_time=False)
+    readings_by_command = await runner.do_many(NODE, [AskAboutAlpha(), ReadOnNodeAlpha()], one_at_a_time=False)
 
     # Assert
-    assert events == ["read_beta/1", "read_alpha/1", "read_beta/1"]
-    assert readings_by_command[ReadAlphaThenBeta()] == "read_alpha/1 reading then read_beta/1 reading"
+    assert node_command_client.asked_commands == [[ReadOnNodeAlpha()]]
+    assert readings_by_command[AskAboutAlpha()] == "asked about read_alpha/1 reading"
 
 
 @pytest.mark.asyncio
-async def test_a_chain_command_that_raises_is_left_out_and_the_other_commands_still_answer():
+async def test_a_follow_up_command_is_left_out_when_the_node_did_not_answer():
+    # Arrange
+    runner = CommandRunner(node_command_client=FakeNodeCommandClient([], raises=True))
+
+    # Act
+    readings_by_command = await runner.do_many(NODE, [AskAboutAlpha(), ReadOnNodeAlpha()], one_at_a_time=False)
+
+    # Assert
+    assert readings_by_command == {}
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_command_that_raises_is_left_out_and_the_node_answers_stay():
     # Arrange
     runner = CommandRunner(node_command_client=FakeNodeCommandClient([]))
 
     # Act
     readings_by_command = await runner.do_many(
-        NODE, [ReadAlphaThenBeta(raises=True), ReadOnNodeBeta()], one_at_a_time=True
+        NODE, [AskAboutAlpha(raises=True), ReadOnNodeAlpha()], one_at_a_time=True
     )
 
     # Assert
-    assert readings_by_command == {ReadOnNodeBeta(): "read_beta/1 reading"}
+    assert readings_by_command == {ReadOnNodeAlpha(): "read_alpha/1 reading"}

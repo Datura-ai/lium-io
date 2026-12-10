@@ -1,7 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, ClassVar, Protocol
-
-from scheduler.targets import Node
+from typing import Any, ClassVar
 
 
 @dataclass(frozen=True)
@@ -24,15 +22,12 @@ class NodeCommand(Command):
     reading_type: ClassVar[type]   # what the node's answer is parsed into
 
 
-class NodeCommandClient(Protocol):
-    async def do_many(self, node: Node, commands: list[NodeCommand]) -> dict[NodeCommand, Any]:
-        # one signed liumd request for the whole list; a command without an answer is absent
-        ...
-
-
 @dataclass(frozen=True)
-class ChainCommand(Command):
-    """Several steps whose later ones are built from an earlier answer; the rule sees one reading of the whole."""
+class FollowUpCommand(Command):
+    """A validator-side request built from the node's answers. It never contacts the node: a family asks the node once."""
 
-    async def run_chain(self, node: Node, node_command_client: NodeCommandClient) -> Any:
+    def get_needed_node_commands(self) -> list[NodeCommand]:
+        raise NotImplementedError
+
+    async def run_after_node_readings(self, readings_by_command: dict[Command, Any]) -> Any:
         raise NotImplementedError
