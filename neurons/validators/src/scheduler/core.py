@@ -87,15 +87,11 @@ class Scheduler:
         for node in nodes:
             for due_family in self.get_due_families(node, rows, now):
                 running_family = RunningFamily(node.executor_id, due_family.family)
-                if running_family not in families_running_before_load:
-                    self.start_family_task(running_family, due_family, backend_data)
-
-    def start_family_task(
-        self, running_family: RunningFamily, due_family: DueFamily, backend_data: RentedExecutorsResponse
-    ) -> None:
-        task = asyncio.create_task(self.check_node(due_family, backend_data))
-        self.task_by_running_family[running_family] = task
-        task.add_done_callback(functools.partial(self.forget_task, running_family))
+                if running_family in families_running_before_load:
+                    continue
+                task = asyncio.create_task(self.check_node(due_family, backend_data))
+                self.task_by_running_family[running_family] = task
+                task.add_done_callback(functools.partial(self.forget_task, running_family))
 
     def forget_task(self, running_family: RunningFamily, task: asyncio.Task) -> None:
         del self.task_by_running_family[running_family]
