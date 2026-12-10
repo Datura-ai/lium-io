@@ -620,17 +620,39 @@ async def test_delete_answers_in_progress_while_a_layer_commit_stays(docker_serv
 async def test_delete_answers_in_progress_while_a_create_of_the_pod_runs(docker_service, monkeypatch):
     # review: the step was skipped while a create ran, so the commit could outlive the pod
     create_runs = {"on": False}
+    asked: list[tuple] = []
     rm_seen: list[str] = []
     _wire_delete(docker_service, monkeypatch, _layer_commit_answers(["sha256:new\n"], rm_seen, create_runs))
+
+    def _is_running(pod_id, *args, **kwargs):
+        asked.append((pod_id, *args))
+        return create_runs["on"]
+
+    monkeypatch.setattr(docker_service_module.inflight_creates, "is_running", _is_running)
+    payload = _delete_payload()
+
+    result = await _delete(docker_service, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.error_code == FailedContainerErrorCodes.DeletionInProgress
+    assert rm_seen == []
+    # review: only a create on this node counts
+    assert (payload.pod_id, (payload.miner_hotkey, payload.executor_id)) in asked
+
+
+@pytest.mark.asyncio
+async def test_a_create_of_a_pod_without_layer_commits_never_holds_its_delete(docker_service, monkeypatch):
+    # review: the in-progress answer fired for every pod, fillers too, and skipped the clock and volume steps
+    create_runs = {"on": False}
+    rm_seen: list[str] = []
+    _wire_delete(docker_service, monkeypatch, _layer_commit_answers([""], rm_seen, create_runs))
     monkeypatch.setattr(
         docker_service_module.inflight_creates, "is_running", lambda pod_id, *args, **kwargs: create_runs["on"]
     )
 
     result = await _delete(docker_service, _delete_payload())
 
-    assert isinstance(result, FailedContainerRequest)
-    assert result.error_code == FailedContainerErrorCodes.DeletionInProgress
-    assert rm_seen == []
+    assert isinstance(result, ContainerDeleted)
 
 
 # DAH-7077: the volume lock between a storage dispatch and the wipe

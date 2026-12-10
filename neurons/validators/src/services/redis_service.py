@@ -265,6 +265,35 @@ def _executor_create_lock_key(executor_id: str) -> str:
 
 # the connector's id of the create execution being run (InflightBackendCreate.create_id), set around the create
 renter_create_id: ContextVar[str] = ContextVar("renter_create_id", default="")
+# the create lock the renter's create being run holds (executor_create_exclusion), None when it holds none
+held_create_lock: ContextVar[aioredis.lock.Lock | None] = ContextVar("held_create_lock", default=None)
+
+
+@asynccontextmanager
+async def create_lock_kept_alive():
+    """Renew the running create's lock while a step longer than its TTL runs (a keep_container_layer commit may take
+    up to 15 min against the 6 min TTL), and once more at the end, so the steps after it keep a full TTL too."""
+    lock = held_create_lock.get()
+    renewer = asyncio.create_task(_renew_lock(lock, "create", EXECUTOR_CREATE_LOCK_TIMEOUT / 3)) if lock else None
+    try:
+        yield
+    finally:
+        if renewer is not None:
+            renewer.cancel()
+            with suppress(redis.exceptions.RedisError, OSError):  # lapsed: _renew_lock logged it
+                await lock.reacquire()
+
+
+async def _renew_lock(lock: aioredis.lock.Lock, name: str, every: float) -> None:
+    while True:
+        await asyncio.sleep(every)
+        try:
+            await lock.reacquire()
+        except redis.exceptions.LockNotOwnedError:
+            logger.error(_m(f"Lock {name} lapsed while held"))
+            return
+        except (redis.exceptions.RedisError, OSError) as e:
+            logger.warning(_m(f"Lock {name} renewal failed", extra={"error": str(e)}))
 # DAH-6992: the create being run is the backend's re-send of one a connector restart cut off (it never replied), so a
 # container under the pod's name is that cut-off attempt's, started or not, and nobody was handed it
 resumed_create: ContextVar[bool] = ContextVar("resumed_create", default=False)
@@ -598,9 +627,11 @@ class RedisService:
                     extra={"error": str(e)},
                 )
             )
+        held_token = held_create_lock.set(lock if held else None)
         try:
             yield held
         finally:
+            held_create_lock.reset(held_token)
             if held:
                 try:
                     await lock.release()
@@ -625,7 +656,11 @@ class RedisService:
         except (redis.exceptions.RedisError, OSError) as e:
             logger.warning(_m(f"Pod start/stop lock {slot} could not be taken", extra={"error": str(e)}))
             held = False
-        renewer = asyncio.create_task(self._renew_pod_start_stop_lock(lock, slot)) if held else None
+        renewer = (
+            asyncio.create_task(_renew_lock(lock, f"pod start/stop {slot}", POD_START_STOP_LOCK_TTL / 3))
+            if held
+            else None
+        )
         try:
             yield held
         finally:
@@ -634,17 +669,6 @@ class RedisService:
             if held:
                 with suppress(redis.exceptions.RedisError, OSError):  # lapsed: no longer ours to release
                     await lock.release()
-
-    async def _renew_pod_start_stop_lock(self, lock: aioredis.lock.Lock, slot: str) -> None:
-        while True:
-            await asyncio.sleep(POD_START_STOP_LOCK_TTL / 3)
-            try:
-                await lock.reacquire()
-            except redis.exceptions.LockNotOwnedError:
-                logger.error(_m(f"Pod start/stop lock {slot} lapsed while held"))
-                return
-            except (redis.exceptions.RedisError, OSError) as e:
-                logger.warning(_m(f"Pod start/stop lock {slot} renewal failed", extra={"error": str(e)}))
 
     @asynccontextmanager
     async def rented_gpu_drop_lock(self, pod_id: str):

@@ -99,6 +99,7 @@ from services.const import (
     KEPT_UNMOUNTED_PREFIX,
     LIUM_POD_ID_LABEL,
     LIUM_CREATE_COMMAND_LABEL,
+    LIUM_REQUEST_IMAGE_LABEL,
     LEGACY_LOOPBACK_PLUGIN_ALIAS,
     LOOPBACK_PLUGIN_ALIAS,
     FILLER_CACHE_VOLUME_PREFIXES,
@@ -197,6 +198,7 @@ from services.loopback_plugin_setup import (
 from services.nvidia_devices import MissingRentedGpuError, build_gpu_docker_config_for_executor
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT, cluster_pod_networking
 from services.redis_service import (
+    create_lock_kept_alive,
     GPU_CLOCKS_PENDING_KIND,
     GPU_RESET_PENDING_KIND,
     HALF_STARTED_STOP_INDEX_PREFIX,
@@ -2111,6 +2113,8 @@ def keep_layer_image(pod_id: str) -> str:
 
 # every commit of the pod carries it: the tag names only the newest, the delete removes them all by this label
 KEEP_LAYER_LABEL = "lium.pod-layer"
+# each commit's history entry carries it, so the bytes all the pod's commits hold can be summed from the newest one
+_KEEP_LAYER_COMMIT_MESSAGE = "lium-pod-layer"
 
 
 def _seconds_left(deadline: float) -> int:
@@ -2194,9 +2198,13 @@ async def _remove_kept_containers(ssh_client: asyncssh.SSHClientConnection, cont
     return ids
 
 
-async def _remove_kept_layer_images(ssh_client: asyncssh.SSHClientConnection, pod_id: str) -> list[str]:
+async def _remove_kept_layer_images(
+    ssh_client: asyncssh.SSHClientConnection, pod_id: str, create_runs: Callable[[], bool] = lambda: False
+) -> list[str]:
     """Remove every commit a platform recreate of the pod made (keep_container_layer), found by its label: a recommit
-    leaves the previous one untagged, and an undo can leave a commit no container uses. They hold renter files."""
+    leaves the previous one untagged, and an undo can leave a commit no container uses. They hold renter files.
+    When the pod has some and `create_runs()` (a create of the pod on this node, which may be starting from one),
+    nothing is removed and the caller answers in progress; a pod with none is never held up by a create."""
     listing = (
         f"/usr/bin/docker image ls -a -q --no-trunc --filter {shlex.quote(f'label={KEEP_LAYER_LABEL}={pod_id}')}"
     )
@@ -2204,6 +2212,8 @@ async def _remove_kept_layer_images(ssh_client: asyncssh.SSHClientConnection, po
     if listed.exit_status != 0:
         raise Exception(f"docker image ls exited {listed.exit_status}: {(listed.stderr or '').strip()}")
     ids = list(dict.fromkeys((listed.stdout or "").split()))
+    if ids and create_runs():
+        raise KeptContainersNotRemoved("a create of the pod is running")
     if ids:
         # newest first, as listed: a commit's removal can take its untagged parent with it, so the rm's own exit
         # status says nothing; a second listing does
@@ -2584,40 +2594,83 @@ class _EditSwap:
         logger.info(_m("Parked current container for edit", extra=get_extra_info({**self.default_extra, "parked": parked})))
         return parked
 
-    async def commit_parked(self, pod_id: str) -> str:
-        """Commit the parked container to the pod's layer image and return that tag, so a platform recreate starts
-        the replacement with everything the renter changed outside the volume (mounts are not committed). A commit
-        that fails or runs out of time (disk full, a huge layer) fails the edit before anything else changes, and the
-        undo brings the parked container back: a replacement is never started without the renter's layer."""
+    async def commit_parked(self, pod_id: str, request_image: str, docker_root_dir: str) -> tuple[str, int]:
+        """Commit the parked container to the pod's layer image and return that tag and the bytes all the pod's
+        commits hold, so a platform recreate starts the replacement with everything the renter changed outside the
+        volume (mounts are not committed) and a layer quota cut by what the commits already hold. Refused first when
+        the parked container came from another requested image, or when the node has no room for the commit beside
+        its neighbours' unwritten grants. Any refusal or failure (a commit that runs out of time included) fails the
+        edit before anything else changes, and the undo brings the parked container back: a replacement is never
+        started without the renter's layer, nor from another image's."""
+
+        def refused(reason: str) -> Exception:
+            return Exception(f"[keep_container_layer] {reason}; the pod was not recreated")
+
+        parked = shlex.quote(self.parked_id)
+        fmt = shlex.quote(f'{{{{index .Config.Labels "{LIUM_REQUEST_IMAGE_LABEL}"}}}}|{{{{.Config.Image}}}}|{{{{.SizeRw}}}}')
+        try:
+            read = await self._run(f"/usr/bin/docker inspect --size -f {fmt} {parked}")
+            if read.exit_status != 0:
+                raise Exception((read.stderr or "").strip() or f"exit {read.exit_status}")
+            labelled, run_image, written = (read.stdout or "").strip().split("|")
+            layers = await self._run(_WRITABLE_LAYERS_COMMAND)
+            if layers.exit_status != 0:
+                raise Exception((layers.stderr or "").strip() or f"exit {layers.exit_status}")
+            try:
+                neighbours = _neighbours_unwritten_bytes(str(layers.stdout or ""), self.container_name)
+            except ValueError:
+                neighbours = 0  # a node without layer caps grants nothing to keep free: the commit's own bytes decide
+            needed = int(written or 0) + neighbours
+            free = await df_available_bytes(self.ssh_client, docker_root_dir)
+        except Exception as exc:
+            raise refused(f"the pod's container could not be checked: {exc!r}") from exc
+        # a container from before the label ran from the requested tag itself; a flattened or committed one never does
+        started_from = labelled or run_image
+        if started_from != request_image:
+            raise refused(f"the pod's container was started from another image than the one requested ({started_from!r})")
+        if free < needed:
+            raise refused(f"the node has {free} bytes free, the commit and the neighbours' grants need {needed}")
         image = keep_layer_image(pod_id)
         label = shlex.quote(f"LABEL {KEEP_LAYER_LABEL}={pod_id}")
         started = time.monotonic()
         try:
-            committed = await self._run(
-                f"/usr/bin/docker commit --change {label} {shlex.quote(self.parked_id)} {shlex.quote(image)}",
-                _KEEP_LAYER_COMMIT_TIMEOUT_SECONDS,
-            )
+            async with create_lock_kept_alive():  # the commit may outlast the create lock's TTL
+                committed = await self._run(
+                    f"/usr/bin/docker commit -m {_KEEP_LAYER_COMMIT_MESSAGE} --change {label} {parked} {shlex.quote(image)}",
+                    _KEEP_LAYER_COMMIT_TIMEOUT_SECONDS,
+                )
         except Exception as exc:
-            raise Exception(
-                f"[keep_container_layer] the pod's container could not be saved: {exc!r}; the pod was not recreated"
-            ) from exc
+            raise refused(f"the pod's container could not be saved: {exc!r}") from exc
         if committed.exit_status != 0:
             reason = "it ran out of time" if committed.exit_status == 124 else f"exit {committed.exit_status}"
-            raise Exception(
-                f"[keep_container_layer] the pod's container could not be saved: "
-                f"{(committed.stderr or '').strip() or reason}; the pod was not recreated"
-            )
+            raise refused(f"the pod's container could not be saved: {(committed.stderr or '').strip() or reason}")
         self.committed_id = (committed.stdout or "").strip() or None
+        # every commit of the pod (this one and those it builds on) is a history entry with the commit message
+        history = await self._run(
+            f"/usr/bin/docker history --no-trunc --human=false --format '{{{{.Comment}}}}|{{{{.Size}}}}' {shlex.quote(image)}"
+        )
+        if history.exit_status != 0:
+            raise refused(f"the pod's commit could not be measured: {(history.stderr or '').strip() or history.exit_status}")
+        layer_bytes = sum(
+            int(size)
+            for comment, _, size in (line.rpartition("|") for line in (history.stdout or "").splitlines())
+            if comment == _KEEP_LAYER_COMMIT_MESSAGE
+        )
         # the commit's real duration on this host, against _KEEP_LAYER_COMMIT_TIMEOUT_SECONDS
         logger.info(
             _m(
                 "Committed the parked container for a platform recreate",
                 extra=get_extra_info(
-                    {**self.default_extra, "image": image, "commit_seconds": round(time.monotonic() - started, 1)}
+                    {
+                        **self.default_extra,
+                        "image": image,
+                        "layer_bytes": layer_bytes,
+                        "commit_seconds": round(time.monotonic() - started, 1),
+                    }
                 ),
             )
         )
-        return image
+        return image, layer_bytes
 
     async def _copy_into_kept(self, parked: str, kept: str, upper_dir: str | None) -> None:
         """Copy the files the parked layer itself added or changed under the plaintext path, outside the validator start
@@ -5461,8 +5514,11 @@ class DockerService:
         docker_data_volume_driver: str | None = None,
         restart_policy: str | None = "unless-stopped",
         image: str | None = None,
+        committed_layer_bytes: int = 0,
     ) -> ContainerRunSpec:
         # `image`: the commit of the parked container (keep_container_layer), else the payload's image
+        # `committed_layer_bytes`: what that commit holds of the renter's earlier layers. It sits in the image, outside
+        # --storage-opt, so the replacement's layer quota is cut by it and the pod stays inside its allowance
         # A sysbox pod's inner dockerd writes /var/lib/docker; without a mount there it lands in an
         # uncapped host volume (the image's VOLUME, or sysbox's own) that can fill the host disk. It
         # takes half the pod's storage allowance, the writable layer the rest, so the two together
@@ -5562,7 +5618,13 @@ class DockerService:
             memory_swap_gb=memory_gb if swap_off else None,
             oom_score_adj=settings.RENTAL_CONTAINER_OOM_SCORE_ADJ if swap_off else None,
             storage_limit_gb=(
-                effective_storage_limit_gb - docker_data_volume_gb
+                # one MiB at least: Docker reads a zero size as no quota at all
+                max(
+                    (effective_storage_limit_gb - docker_data_volume_gb) - committed_layer_bytes / 1024**3,
+                    1 / 1024,
+                )
+                if effective_storage_limit_gb and committed_layer_bytes
+                else effective_storage_limit_gb - docker_data_volume_gb
                 if docker_data_volume_gb
                 else effective_storage_limit_gb
             ),
@@ -5573,7 +5635,11 @@ class DockerService:
             log_opts={"max-size": settings.RENTAL_LOG_MAX_SIZE, "max-file": str(settings.RENTAL_LOG_MAX_FILE)},
             entrypoint=custom_options.entrypoint,
             network=rental_network_for(container_name),
-            labels={LIUM_POD_ID_LABEL: payload.pod_id, LIUM_CREATE_COMMAND_LABEL: payload.command_id},
+            labels={
+                LIUM_POD_ID_LABEL: payload.pod_id,
+                LIUM_CREATE_COMMAND_LABEL: payload.command_id,
+                LIUM_REQUEST_IMAGE_LABEL: payload.docker_image,
+            },
             before_create=lambda: _refuse_filler_during_customer_create(payload),
             # a customer pod created since the cleanup's listing is seen here, before the filler starts
             before_start=(
@@ -12674,8 +12740,10 @@ class DockerService:
                     protected_volume_names.add(local_volume)
 
                 protected_container_names = list(payload.active_container_names or [])
-                # the commit of the parked container the replacement starts from (keep_container_layer)
+                # the commit of the parked container the replacement starts from (keep_container_layer), and the
+                # bytes the pod's commits hold, which the replacement's layer quota leaves out
                 layer_image: str | None = None
+                layer_bytes = 0
                 if local_volume:
                     # DAH-2740: an edit keeps its current container, parked, until the replacement runs;
                     # the sweep below must not treat the parked name as stale. A failed edit brings
@@ -12724,7 +12792,13 @@ class DockerService:
                         # started the image fresh and the renter's installs were gone)
                         # shortcut: each such recreate adds one image layer (Docker caps ~125); squash if a pod nears it
                         current_step = "keep_container_layer"
-                        layer_image = await edit_swap.commit_parked(payload.pod_id)  # set only once the commit answered 0
+                        # set only once the checks passed and the commit answered 0
+                        layer_image, layer_bytes = await edit_swap.commit_parked(
+                            payload.pod_id,
+                            payload.docker_image,
+                            (host_probe.docker_root_dir if host_probe is not None else "")
+                            or await self.get_docker_root_dir(ssh_client),
+                        )
                     # the park, and the earlier edit's removals waited for above, changed the container listing
                     docker_listing_probe = None
 
@@ -13303,6 +13377,7 @@ class DockerService:
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
                     image=layer_image,
+                    committed_layer_bytes=layer_bytes,
                 )
 
                 logger.info(
@@ -16998,11 +17073,14 @@ class DockerService:
                 )
                 # the commits platform recreates started the pod from (keep_container_layer); none for most pods. They
                 # hold the renter's files and nothing else removes them, so, as for kept containers, a create of the
-                # pod still running (it may be committing or starting from one) or a failed rm answers in progress
+                # pod on this node still running (it may be starting from one) or a failed rm answers in progress; a
+                # pod with none goes on to the steps below
                 try:
-                    if inflight_creates.is_running(payload.pod_id):
-                        raise KeptContainersNotRemoved("a create of the pod is running")
-                    if layer_images := await _remove_kept_layer_images(ssh_client, payload.pod_id):
+                    if layer_images := await _remove_kept_layer_images(
+                        ssh_client,
+                        payload.pod_id,
+                        lambda: inflight_creates.is_running(payload.pod_id, executor_key(payload)),
+                    ):
                         log.info("Removed the pod's layer commits", image_ids=layer_images)
                 except KeptContainersNotRemoved as exc:
                     log.warning("Could not remove the pod's layer commits; retry deletion", error=str(exc))
