@@ -16,6 +16,7 @@ from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.checks.docker_cpu import DockerCpuCheck
 from scheduler.checks.executor_image import ExecutorImageCheck
 from scheduler.checks.gpu_count import GpuCountCheck
+from scheduler.checks.gpu_fault import GpuFaultCheck
 from scheduler.checks.gpu_kernel_count import GpuKernelCountCheck
 from scheduler.checks.gpu_memory_health import GpuMemoryHealthCheck
 from scheduler.checks.gpu_model_measured import GpuModelMeasuredCheck
@@ -52,6 +53,7 @@ from scheduler.core import Scheduler
 from scheduler.decision_publisher import BackendDecisionPublisher
 from scheduler.liumd_node_command_client import LiumdNodeCommandClient
 from scheduler.node_source import MinerNodeSource
+from scheduler.refreshed_storage import RefreshedStorage
 from services.matrix_validation_service import ValidationService
 from services.miner_service import MinerService
 from services.verifyx_validation_service import VerifyXValidationService
@@ -110,13 +112,19 @@ def construct_scheduler(
         checks.append(GpuWorkProofCheck(validation_service=validation_service))
         checks.append(GpuModelMeasuredCheck(validation_service=validation_service))
         checks.append(VerifyXCheck(verifyx_validation_service=VerifyXValidationService()))
+        checks.append(GpuFaultCheck())
         checks.append(NvlinkFaultCheck())
         checks.append(PinnedMemoryCheck())
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
     )
-    return Scheduler(
-        checks=checks,
+    command_runner = CommandRunner(
+        node_command_client=LiumdNodeCommandClient(
+            miner_service=miner_service, subtensor_client=subtensor_client, keypair=keypair
+        )
+    )
+    decision_publisher = BackendDecisionPublisher(backend_client)
+    storage = RefreshedStorage(
         node_source=MinerNodeSource(
             subtensor_client=subtensor_client,
             miner_service=miner_service,
@@ -124,13 +132,15 @@ def construct_scheduler(
             refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS,
         ),
         backend_data_source=backend_data_source,
+        command_runner=command_runner,
+        decision_publisher=decision_publisher,
+    )
+    return Scheduler(
+        checks=checks,
+        storage=storage,
         check_table=SchedulerCheckStateDao(checks),
-        command_runner=CommandRunner(
-            node_command_client=LiumdNodeCommandClient(
-                miner_service=miner_service, subtensor_client=subtensor_client, keypair=keypair
-            )
-        ),
-        decision_publisher=BackendDecisionPublisher(backend_client),
+        command_runner=command_runner,
+        decision_publisher=decision_publisher,
         period_seconds_by_family={
             Family.POD_WATCH: settings.SCHEDULER_POD_WATCH_PERIOD_SECONDS,
             Family.READS: settings.SCHEDULER_READS_PERIOD_SECONDS,
