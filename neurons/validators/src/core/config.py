@@ -479,7 +479,7 @@ class Settings(BaseSettings):
     VALIDATOR_SCHEDULER_ENABLED: bool = Field(env="VALIDATOR_SCHEDULER_ENABLED", default=False)
     SCHEDULER_POD_WATCH_PERIOD_SECONDS: int = Field(env="SCHEDULER_POD_WATCH_PERIOD_SECONDS", default=60, gt=0)
     SCHEDULER_READS_PERIOD_SECONDS: int = Field(env="SCHEDULER_READS_PERIOD_SECONDS", default=300, gt=0)
-    SCHEDULER_HOST_CONFIG_PERIOD_SECONDS: int = Field(env="SCHEDULER_HOST_CONFIG_PERIOD_SECONDS", default=86400, gt=0)
+    SCHEDULER_HOST_CONFIG_PERIOD_SECONDS: int = Field(env="SCHEDULER_HOST_CONFIG_PERIOD_SECONDS", default=3600, gt=0)
     SCHEDULER_TASK_TIMEOUT_SECONDS: int = Field(env="SCHEDULER_TASK_TIMEOUT_SECONDS", default=600, gt=0)
     SCHEDULER_SOURCE_REFRESH_SECONDS: int = Field(env="SCHEDULER_SOURCE_REFRESH_SECONDS", default=15, gt=0)
     # A rented node whose scrape, run in the already-running executor, finds the GPU runtime

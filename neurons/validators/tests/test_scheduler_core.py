@@ -746,6 +746,18 @@ async def test_a_decision_of_a_24_hour_family_the_backend_did_not_record_comes_b
 
 
 @pytest.mark.asyncio
+async def test_a_check_with_its_own_period_comes_back_after_it_and_not_after_the_family_period():
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], decision=Decision(verdict=Verdict.OK))
+    check.period_seconds = 7200
+    fakes = build_scheduler([check], [IDLE_NODE])
+
+    await run_one_pass(fakes.scheduler)
+
+    [saved_finish] = fakes.check_table.saved_finishes
+    assert saved_finish.next_due_at == PASS_STARTED_AT + 7200
+
+
+@pytest.mark.asyncio
 async def test_a_check_of_a_60_second_family_that_decided_nothing_comes_back_after_its_period():
     check = RecordingCheck("alpha", Family.POD_WATCH, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE], missing_commands=(ReadAlpha(),))

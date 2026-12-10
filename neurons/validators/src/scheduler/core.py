@@ -244,10 +244,10 @@ class Scheduler:
             return {}
 
     def get_seconds_until_next_run(self, due_check: DueCheck, decision: Decision | None) -> float:
-        # a decision may ask to come back sooner than the family period; no decision comes back soon by itself
-        family_period_seconds = self.period_seconds_by_family[due_check.check.family]
+        # a decision may ask to come back sooner than the period; no decision comes back soon by itself
+        period_seconds = due_check.check.period_seconds or self.period_seconds_by_family[due_check.check.family]
         if decision is None:
-            return min(family_period_seconds, RETRY_AFTER_NO_DECISION_SECONDS)
+            return min(period_seconds, RETRY_AFTER_NO_DECISION_SECONDS)
         if decision.recheck_after_minutes is not None:
             return decision.recheck_after_minutes * 60
-        return family_period_seconds
+        return period_seconds

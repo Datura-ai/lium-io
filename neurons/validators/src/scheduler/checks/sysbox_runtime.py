@@ -22,6 +22,7 @@ class SysboxRuntimeEvidence:
 class SysboxRuntimeCheck(Check):
     name = "sysbox_runtime"
     family = Family.HOST_CONFIG
+    period_seconds = 24 * 60 * 60    # a probe that runs containers: far rarer than the family's reads
     target_kind = TargetKind.IDLE_NODE
     # the probe starts containers: not on a host whose disk is full or stalled
     start_blockers = CONTAINER_PROBE_START_BLOCKERS

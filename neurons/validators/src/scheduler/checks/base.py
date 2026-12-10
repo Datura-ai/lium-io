@@ -77,6 +77,7 @@ class Check:
     family: ClassVar[Family]
     target_kind: ClassVar[TargetKind]
     memory_type: ClassVar[type | None] = None    # how the table reads the saved memory back
+    period_seconds: ClassVar[float | None] = None    # the check's own period; None runs at the family's period
     # what must not hold on the node when this check starts; judged in `start_conditions.py` before every start
     start_blockers: ClassVar[tuple[StartBlocker, ...]] = ()
 
