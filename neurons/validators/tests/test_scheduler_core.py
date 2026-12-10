@@ -226,6 +226,42 @@ async def test_a_row_due_in_the_future_is_not_started():
 
 
 @pytest.mark.asyncio
+async def test_a_check_due_soon_runs_together_with_its_due_family():
+    due_check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
+    check_due_soon = RecordingCheck("beta", Family.READS, [ReadBeta()])
+    rows = {(IDLE_NODE.target_id, "beta"): build_row(next_due_at=time.time() + 400)}
+    fakes = build_scheduler([due_check, check_due_soon], [IDLE_NODE], rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert fakes.command_runner.asked_commands == [[ReadAlpha(), ReadBeta()]]
+    assert [saved.due_check.check.name for saved in fakes.check_table.saved_finishes] == ["alpha", "beta"]
+
+
+@pytest.mark.asyncio
+async def test_a_check_due_later_than_half_a_period_does_not_run_with_its_due_family():
+    due_check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
+    check_due_late = RecordingCheck("beta", Family.READS, [ReadBeta()])
+    rows = {(IDLE_NODE.target_id, "beta"): build_row(next_due_at=time.time() + 500)}
+    fakes = build_scheduler([due_check, check_due_late], [IDLE_NODE], rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    assert [saved.due_check.check.name for saved in fakes.check_table.saved_finishes] == ["alpha"]
+
+
+@pytest.mark.asyncio
+async def test_the_checks_of_one_family_pass_come_due_at_the_same_time():
+    checks = [RecordingCheck("alpha", Family.READS, [ReadAlpha()]), RecordingCheck("beta", Family.READS, [ReadBeta()])]
+    fakes = build_scheduler(checks, [IDLE_NODE])
+
+    await run_one_pass(fakes.scheduler)
+
+    first_saved, second_saved = fakes.check_table.saved_finishes
+    assert first_saved.next_due_at == second_saved.next_due_at
+
+
+@pytest.mark.asyncio
 async def test_a_family_whose_task_still_runs_is_not_started_again():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE], held_commands=(ReadAlpha(),))

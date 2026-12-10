@@ -19,6 +19,8 @@ Evidence = TypeVar("Evidence")
 LOOP_PAUSE_SECONDS: float = 1.0
 # a failed verdict older than this many periods of its family no longer blocks other checks
 BLOCKING_VERDICT_MAX_AGE_PERIODS: int = 3
+# a check due within this share of its family's period runs with the family now: one request per node, not two
+JOINING_PERIOD_SHARE: float = 0.5
 
 
 class Family(StrEnum):
@@ -266,24 +268,33 @@ class Scheduler:
             logger.error("check task failed: %s", running_family, exc_info=task.exception())
 
     def get_due_families(self, node: Node, rows: dict[tuple[str, str], CheckRow], now: float) -> list[DueFamily]:
-        # a check with no row yet is due at once
-        due_checks_by_family: dict[Family, list[DueCheck]] = defaultdict(list)
+        # a family is due when one of its checks is; its checks due soon join it; a check with no row is due at once
+        joining_checks_by_family: dict[Family, list[DueCheck]] = defaultdict(list)
+        due_families: set[Family] = set()
         for check in self.checks:
             if is_check_blocked_on_node(check, node, rows, now, self.period_seconds_by_family):
                 continue
+            joins_when_due_before = now + JOINING_PERIOD_SHARE * self.period_seconds_by_family[check.family]
             for target in get_check_targets(node, check):
                 row = rows.get((target.target_id, check.name))
+                if row is not None and row.next_due_at > joins_when_due_before:
+                    continue
                 if row is None or row.next_due_at <= now:
-                    due_checks_by_family[check.family].append(
-                        DueCheck(
-                            check,
-                            target,
-                            check.get_needed_commands(target),
-                            row.memory if row else None,
-                            row.verdict if row else None,
-                        )
+                    due_families.add(check.family)
+                joining_checks_by_family[check.family].append(
+                    DueCheck(
+                        check,
+                        target,
+                        check.get_needed_commands(target),
+                        row.memory if row else None,
+                        row.verdict if row else None,
                     )
-        return [DueFamily(node, family, due_checks) for family, due_checks in due_checks_by_family.items()]
+                )
+        return [
+            DueFamily(node, family, joining_checks)
+            for family, joining_checks in joining_checks_by_family.items()
+            if family in due_families
+        ]
 
     async def check_node(self, due_family: DueFamily, backend_data: RentedExecutorsResponse) -> None:
         # run the commands the family's due checks need, then each rule decides
@@ -299,9 +310,13 @@ class Scheduler:
         except Exception:
             logger.exception("commands failed: node=%s family=%s", node.executor_id, family)
         family_period_seconds = self.period_seconds_by_family[family]
+        # one time for the whole family: its checks come due together again
+        finished_at = time.time()
         for due_check in due_family.due_checks:
             try:
-                await self.decide_and_save(due_check, readings_by_command, backend_data, family_period_seconds)
+                await self.decide_and_save(
+                    due_check, readings_by_command, backend_data, family_period_seconds, finished_at
+                )
             except Exception:
                 # one failed save must not leave the family's other checks unsaved
                 logger.exception("save failed: node=%s check=%s", node.executor_id, due_check.check.name)
@@ -312,10 +327,10 @@ class Scheduler:
         readings_by_command: dict[Command, Any],
         backend_data: RentedExecutorsResponse,
         family_period_seconds: float,
+        finished_at: float,
     ) -> None:
         # a missing reading or a broken rule means no decision: the previous verdict runs out on its own
         decision: Decision | None = None
-        finished_at = time.time()
         if all(command in readings_by_command for command in due_check.commands):
             try:
                 decision = due_check.check.decide_verdict(
