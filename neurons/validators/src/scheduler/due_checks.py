@@ -111,10 +111,8 @@ def get_decision(
         return None
 
 
-def should_publish_decision(due_check: DueCheck, decision: Decision | None) -> bool:
+def should_publish_decision(due_check: DueCheck, decision: Decision) -> bool:
     # only a changed verdict is news, unless the check publishes every decision
-    if decision is None:
-        return False
     if due_check.check.is_every_decision_published:
         return True
     return decision.verdict not in (Verdict.UNKNOWN, due_check.previous_verdict)

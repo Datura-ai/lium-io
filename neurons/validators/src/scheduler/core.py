@@ -143,7 +143,7 @@ class Scheduler:
                 decision = get_decision(due_check, readings_by_command, backend_data, finished_at)
                 next_due_at = finished_at + self.get_seconds_until_next_run(due_check, decision)
                 is_recorded = True
-                if should_publish_decision(due_check, decision):
+                if decision is not None and should_publish_decision(due_check, decision):
                     is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)
                 # not recorded is saved as no decision: the row keeps the previous verdict, the next run publishes again
                 await self.check_table.save_finished(due_check, decision if is_recorded else None, next_due_at)
