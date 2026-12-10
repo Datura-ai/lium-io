@@ -138,6 +138,7 @@ async def test_no_stamp_or_a_rented_node_passes(context_factory, stamped, rented
 def _service(redis) -> DockerService:
     service = DockerService(ssh_service=Mock(), redis_service=redis, attestation_service=Mock())
     service.stream_log = AsyncMock()
+    service._copy_static_sshd = AsyncMock(return_value=None)  # the static copy is covered in test_static_sshd
     return service
 
 

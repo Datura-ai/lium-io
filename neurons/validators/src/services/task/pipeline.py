@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, fields, replace
 from typing import Any, Awaitable, Callable, List, Optional, Protocol, Tuple, runtime_checkable
 
 import asyncssh
+import redis.exceptions
 from pydantic import BaseModel, Field
 
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -16,12 +17,11 @@ from clients.backend_client import BackendClient
 from services.ssh_service import SSHService
 from services.file_encrypt_service import ScrapeBinaryBuild
 from services.redis_service import RedisService
-from services.matrix_validation_service import ValidationService
-from services.verifyx_validation_service import VerifyXValidationService
+from services.matrix_validation_service import ValidationResult, ValidationService
+from services.verifyx_validation_service import VerifyXResponse, VerifyXValidationService
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_connectivity.models import DindLogCause
 from services.executor_image_policy import ExecutorImageReport, ExpectedImageSnapshot
-from services.local_verify_client import LocalVerifyOutcome
 from services.interactive_shell_service import InteractiveShellService
 from services.inspector_validation_service import InspectorValidationService
 from services.container_cleanup import ContainerCleanup
@@ -293,10 +293,10 @@ class ContextState:
     # new recommended image (UPDATE_PENDING): RentalProbeCheck skips, as its probe needs the current image
     recommended_image_update_pending: bool = False
     executor_image_report: ExecutorImageReport | None = None
-    # liumd phase 1 (DAH-2834): what `POST /verify` answered this cycle, already judged. None =
-    # not attempted or fell back entirely; the capability and VerifyX checks consume a judged
-    # step when present and run over SSH otherwise.
-    local_verify: LocalVerifyOutcome | None = None
+    # The liumd transport's judged results for this cycle. None = not attempted; the capability
+    # and VerifyX checks consume a result when present and run over SSH otherwise.
+    liumd_matmul: ValidationResult | None = None
+    liumd_verifyx: VerifyXResponse | None = None
     # DAH-5462: VerifyX's cold first sample, re-measured by VerifyXColdRetryCheck just before scoring
     verifyx_cold_retry: Any = None
 
@@ -707,7 +707,7 @@ async def _session_dropped(ssh: asyncssh.SSHClientConnection) -> bool:
     return ssh.is_closed() is True
 
 
-_TRANSPORT_REASONS = frozenset(
+TRANSPORT_REASONS = frozenset(
     {
         TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason,
         RentalVerificationMessages.FILLER_TRANSPORT_UNREACHABLE.reason,
@@ -721,7 +721,7 @@ def _ending_decides_publication(passed: bool, events: list[ValidationEvent]) -> 
     return (
         not passed
         and bool(events)
-        and events[-1].reason_code in REASONS_THAT_HIDE_AT_ONCE | REASONS_THAT_KEEP_STORED | _TRANSPORT_REASONS
+        and events[-1].reason_code in REASONS_THAT_HIDE_AT_ONCE | REASONS_THAT_KEEP_STORED | TRANSPORT_REASONS
     )
 
 
@@ -903,7 +903,7 @@ class Pipeline:
             and self.reconnect is not None
             and any(not r.result.passed for r in ran)
             # a check that already names the dead session keeps its own event and check_id
-            and not any(r.result.event.reason_code in _TRANSPORT_REASONS for r in ran)
+            and not any(r.result.event.reason_code in TRANSPORT_REASONS for r in ran)
             and await _session_dropped(ctx.ssh)
         ):
             findings = [r for r in ran if not r.result.passed and _a_finding(r)]
@@ -940,6 +940,9 @@ class Pipeline:
         for chk in self.on_completion:
             try:
                 res = await chk.run(end_ctx)
+            except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError):
+                # the validator's own Redis: what it holds is unknown, so the cycle is withheld, never sent without it
+                raise
             except Exception as exc:  # noqa: BLE001 — a completion step never changes the run's verdict
                 logger.warning(_m("Completion check failed", extra={**end_ctx.default_extra, "error": repr(exc)[:300]}))
                 continue

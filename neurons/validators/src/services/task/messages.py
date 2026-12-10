@@ -3593,8 +3593,8 @@ class CachedTemplateMessages:
     )
 
 
-class LocalVerifyMessages:
-    """liumd phase 1: one signed `POST /verify` in place of the SSH-driven matmul and VerifyX."""
+class LiumdVerifyMessages:
+    """The liumd transport's events."""
 
     SKIPPED = MessageTemplate(
         event="Local verification skipped",
@@ -3602,14 +3602,6 @@ class LocalVerifyMessages:
         severity="info",
         category="transport",
         impact="None — nothing for the local path to run this cycle",
-    )
-    NOT_ADVERTISED = MessageTemplate(
-        event="Executor does not advertise local verification",
-        reason="LOCAL_VERIFY_NOT_ADVERTISED",
-        severity="info",
-        category="transport",
-        impact="None — the matmul and VerifyX run over SSH as before",
-        remediation="Update the executor image to take the one-call path.",
     )
     FALLBACK = MessageTemplate(
         event="Local verification not used, SSH path taken",
@@ -3624,6 +3616,21 @@ class LocalVerifyMessages:
         severity="info",
         category="transport",
         impact="The matmul and VerifyX verdicts below come from the executor's local run, judged by the validator",
+    )
+    ENFORCE_FAILED = MessageTemplate(
+        event="Local verification failed in enforce mode",
+        reason="LOCAL_VERIFY_FAILED",
+        severity="error",
+        category="transport",
+        impact="The GPU step could not be proven this cycle; the SSH path is not run in enforce mode",
+        remediation="Check liumd, the host's GPU state and the chain fields in the answer.",
+    )
+    SHADOW = MessageTemplate(
+        event="Local verification shadow comparison",
+        reason="LOCAL_VERIFY_SHADOW",
+        severity="info",
+        category="transport",
+        impact="None — the SSH verdict stands; this line only records the comparison",
     )
 
 
@@ -3934,6 +3941,40 @@ class SshdAuthLogMessages:
         severity="info",
         category="runtime",
         impact="Proceed; observation only",
+    )
+
+
+class StaticSshdPushMessages:
+    """A pin marked CRITICAL (a critical OpenSSH/OpenSSL CVE) is pushed into running rented pods that run
+    an older pinned static sshd. Never scored: the validator's own update, not the node's fault."""
+
+    SKIPPED = MessageTemplate(
+        event="Pinned sshd push not needed",
+        reason="STATIC_SSHD_PUSH_SKIPPED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    UP_TO_DATE = MessageTemplate(
+        event="Rented pods run the current pinned sshd",
+        reason="STATIC_SSHD_UP_TO_DATE",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    PUSHED = MessageTemplate(
+        event="Pushed the critical pinned sshd into running rented pods",
+        reason="STATIC_SSHD_PUSHED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    PUSH_FAILED = MessageTemplate(
+        event="Could not push the critical pinned sshd into a running rented pod",
+        reason="STATIC_SSHD_PUSH_FAILED",
+        severity="warning",
+        category="runtime",
+        impact="Proceed without penalty; retried on the next check",
     )
 
 

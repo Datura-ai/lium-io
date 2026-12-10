@@ -1440,6 +1440,25 @@ async def test_a_failed_start_after_a_refused_reset_keeps_the_refusal_code():
     assert report.error_code == GpuResetErrorCode.ResetNotSupported and not report.container_restarted
 
 
+def _start_refused():
+    refused = gpu_reset.GpuResetRefused(GpuResetErrorCode.ExecutorUnreachable, "egress refused")
+    return AsyncMock(side_effect=refused)
+
+
+@pytest.mark.asyncio
+async def test_a_start_refused_with_a_code_after_the_reset_reports_that_code():
+    report, start = await _reset(FakeHost(), start=_start_refused())
+    assert not report.ok and not report.container_restarted and start.await_count == 2
+    assert report.error_code == GpuResetErrorCode.ExecutorUnreachable
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_container_whose_recovery_start_is_refused_with_a_code_reports_that_code():
+    report, _ = await _reset(FakeHost(main_pid=0), start=_start_refused())
+    assert not report.ok and report.stopped_during_reset is True
+    assert report.error_code == GpuResetErrorCode.ExecutorUnreachable
+
+
 def test_reset_command_always_names_its_gpus_and_only_the_pods():
     with pytest.raises(ValueError):
         build_reset_command([], container_uuids=U, pod_gpu_uuids=U)

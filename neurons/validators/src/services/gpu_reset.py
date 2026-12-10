@@ -974,7 +974,8 @@ async def reset_pod_gpus(
         except Exception as exc:
             return GpuResetReport(
                 ok=False,
-                error_code=refused.code,
+                # a start refused with a code of its own (the pod's egress guard) reports it, not the precheck's
+                error_code=exc.code if isinstance(exc, GpuResetRefused) else refused.code,
                 detail=f"{refused.detail}; it did not start: {exc}",
                 stopped_during_reset=True,
             )
@@ -1144,7 +1145,10 @@ async def reset_pod_gpus(
                     if attempt:
                         # the flag reports the last start: an earlier recovery start does not count (review 4447075986)
                         report.ok, report.container_restarted = False, False
-                        # no error_code: the backend reads ok false with every GPU reset as the container not restarting
+                        # a plain failed start has no error_code: the backend reads ok false with every GPU reset as
+                        # the container not restarting; a start refused with a code (the pod's egress guard) reports it
+                        if isinstance(exc, GpuResetRefused):
+                            report.error_code = exc.code
                         notes.append(f"the container did not start again: {exc}")
     if fabric_manager_problem:
         report.ok = False
