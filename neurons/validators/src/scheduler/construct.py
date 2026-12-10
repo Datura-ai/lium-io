@@ -15,7 +15,6 @@ from scheduler.checks.gpu_model_valid import GpuModelValidCheck
 from scheduler.checks.gpu_thermal_throttle import GpuThermalThrottleCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.grace_host_arch import GraceHostArchCheck
-from scheduler.checks.node_telemetry import NodeTelemetryCheck
 from scheduler.checks.nvml_digest import NvmlDigestCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.checks.rented_pod_ssh import RentedPodSshCheck
@@ -44,7 +43,6 @@ def construct_scheduler(
         DiskSpaceCheck(),
         DiskPressureCheck(),
         RegistryPullCheck(),
-        NodeTelemetryCheck(),
         GpuCountCheck(),
         GpuVramCheck(),
         GraceHostArchCheck(),
@@ -80,7 +78,6 @@ def construct_scheduler(
             Family.POD_WATCH: settings.SCHEDULER_POD_WATCH_PERIOD_SECONDS,
             Family.READS: settings.SCHEDULER_READS_PERIOD_SECONDS,
             Family.HOST_CONFIG: settings.SCHEDULER_HOST_CONFIG_PERIOD_SECONDS,
-            Family.TELEMETRY: settings.SCHEDULER_TELEMETRY_PERIOD_SECONDS,
             Family.NETWORK: settings.REGISTRY_PULL_PROBE_INTERVAL_HOURS * SECONDS_PER_HOUR,
         },
         task_timeout_seconds=settings.SCHEDULER_TASK_TIMEOUT_SECONDS,

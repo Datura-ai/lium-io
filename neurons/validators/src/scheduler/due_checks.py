@@ -6,23 +6,20 @@ from typing import Any
 
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
-from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
+from scheduler.checks.base import Check, CheckInput, Decision, Family, StartBlocker, TargetKind, Verdict
 from scheduler.commands.base import Command
 from scheduler.targets import Node, Target
 
 logger = logging.getLogger(__name__)
 
-# a failed verdict older than this many periods of its family no longer blocks other checks
-BLOCKING_VERDICT_MAX_AGE_PERIODS: int = 3
-
-
 @dataclass(frozen=True)
 class CheckRow:
     # the past of one check on one target
     verdict: Verdict | None    # None until the first decision
-    checked_at: float | None    # unix time of the last decision
+    verdict_at: float | None    # unix time the verdict was last decided, ok or failed
     memory: Any | None
     next_due_at: float
+    start_blocker: StartBlocker | None = None    # why the check, though due, was not started last time
 
 
 @dataclass(frozen=True)
@@ -32,6 +29,7 @@ class DueCheck:
     commands: list[Command]
     memory: Any | None
     previous_verdict: Verdict | None = None
+    previous_start_blocker: StartBlocker | None = None
 
 
 @dataclass(frozen=True)
@@ -51,30 +49,20 @@ def get_check_targets(node: Node, check: Check) -> list[Target]:
     return [] if node.is_rented else [node]
 
 
-def is_check_blocked_on_node(
-    check: Check,
-    node: Node,
-    rows: dict[tuple[str, str], CheckRow],
-    now: float,
-    period_seconds_by_family: dict[Family, float],
-) -> bool:
-    # blocked while a check it names stands failed on this node; a failure nobody re-decided lately blocks nothing
-    for blocking_check in check.blocked_by:
-        blocking_row = rows.get((node.executor_id, blocking_check.name))
-        if blocking_row is None or blocking_row.verdict is not Verdict.FAILED or blocking_row.checked_at is None:
-            continue
-        max_age_seconds = BLOCKING_VERDICT_MAX_AGE_PERIODS * period_seconds_by_family[blocking_check.family]
-        if now - blocking_row.checked_at <= max_age_seconds:
-            return True
-    return False
-
-
 def build_due_check(check: Check, target: Target, row: CheckRow | None) -> DueCheck:
     # a check with no row yet starts with no memory and no previous verdict
     commands = check.get_needed_commands(target)
     if row is None:
-        return DueCheck(check, target, commands, memory=None, previous_verdict=None)
-    return DueCheck(check, target, commands, memory=row.memory, previous_verdict=row.verdict)
+        return DueCheck(check, target, commands, memory=None)
+    return DueCheck(check, target, commands, row.memory, row.verdict, row.start_blocker)
+
+
+def is_node_rented(node: Node, backend_data: RentedExecutorsResponse) -> bool:
+    # the backend's ids are matched case-insensitively, as the node source does
+    for executor_id in backend_data.executors:
+        if executor_id.lower() == node.executor_id.lower():
+            return True
+    return False
 
 
 def get_commands_from_checks(due_checks: list[DueCheck]) -> list[Command]:
@@ -112,7 +100,5 @@ def get_decision(
 
 
 def should_publish_decision(due_check: DueCheck, decision: Decision) -> bool:
-    # only a changed verdict is news, unless the check publishes every decision
-    if due_check.check.is_every_decision_published:
-        return True
+    # only a changed verdict is news
     return decision.verdict not in (Verdict.UNKNOWN, due_check.previous_verdict)

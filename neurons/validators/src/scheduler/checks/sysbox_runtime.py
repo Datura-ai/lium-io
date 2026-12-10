@@ -1,9 +1,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
-from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
-from scheduler.checks.disk_pressure import DiskPressureCheck
-from scheduler.checks.disk_space import DiskSpaceCheck
+from scheduler.checks.base import Check, CheckInput, Decision, Family, StartBlocker, TargetKind, Verdict
 from scheduler.commands.base import Command
 from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
 from scheduler.targets import Node
@@ -26,7 +24,7 @@ class SysboxRuntimeCheck(Check):
     family = Family.HOST_CONFIG
     target_kind = TargetKind.IDLE_NODE
     # the probe starts containers: not on a host whose disk is full or stalled
-    blocked_by = (DiskSpaceCheck, DiskPressureCheck)
+    start_blockers = (StartBlocker.NO_TELEMETRY, StartBlocker.DISK_NOT_HEALTHY)
 
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ProbeHostCapabilities()]

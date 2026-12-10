@@ -4,10 +4,18 @@ from datetime import UTC, datetime
 from clients.backend_client import BackendClient
 from pydantic import TypeAdapter
 
-from scheduler.checks.base import Decision
+from scheduler.checks.base import Decision, TargetKind, Verdict
+from scheduler.commands.node_telemetry import NodeTelemetryReading
 from scheduler.due_checks import DueCheck
+from scheduler.targets import Node
 
 logger = logging.getLogger(__name__)
+
+# telemetry is not a check, but the backend stores it under the names it had as one
+TELEMETRY_CHECK_NAME = "node_telemetry"
+TELEMETRY_FAMILY = "telemetry"
+TELEMETRY_TARGET_KIND = TargetKind.NODE
+TELEMETRY_VERDICT = Verdict.OK
 
 
 class BackendDecisionPublisher:
@@ -41,3 +49,23 @@ class BackendDecisionPublisher:
             )
             return False
         return True
+
+    async def publish_telemetry(self, node: Node, telemetry: NodeTelemetryReading, read_at: float) -> None:
+        # a reading the backend did not take is lost: the next pass sends a newer one
+        try:
+            response = await self.backend_client.report_check_decision(
+                node.executor_id,
+                target_id=node.target_id,
+                target_kind=TELEMETRY_TARGET_KIND,
+                check_name=TELEMETRY_CHECK_NAME,
+                family=TELEMETRY_FAMILY,
+                verdict=TELEMETRY_VERDICT,
+                reason=None,
+                evidence=TypeAdapter(NodeTelemetryReading).dump_python(telemetry, mode="json"),
+                decided_at=datetime.fromtimestamp(read_at, UTC).isoformat(),
+            )
+        except Exception:
+            logger.exception("telemetry not sent: executor=%s", node.executor_id)
+            return
+        if response is None or not response.recorded:
+            logger.warning("telemetry not recorded by the backend: executor=%s", node.executor_id)

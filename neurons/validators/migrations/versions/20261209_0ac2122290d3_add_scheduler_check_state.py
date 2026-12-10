@@ -34,6 +34,8 @@ def upgrade() -> None:
     sa.Column('checked_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('verdict_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('next_due_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('start_blocker', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+    sa.Column('blocked_since', sa.DateTime(timezone=True), nullable=True),
     sa.PrimaryKeyConstraint('target_id', 'check_name')
     )
     op.create_index(op.f('ix_scheduler_check_state_executor_id'), 'scheduler_check_state', ['executor_id'], unique=False)

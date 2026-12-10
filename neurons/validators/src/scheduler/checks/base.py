@@ -11,7 +11,6 @@ from scheduler.targets import Target
 
 class Family(StrEnum):
     # one family = one task per node; a StrEnum so the table stores the plain word
-    TELEMETRY = "telemetry"
     POD_WATCH = "pod_watch"
     READS = "reads"
     PORTS = "ports"
@@ -26,6 +25,12 @@ class TargetKind(StrEnum):
     NODE = "node"    # rented or not
     IDLE_NODE = "idle_node"
     RENTED_POD = "rented_pod"
+
+
+class StartBlocker(StrEnum):
+    # why a due check is not started now; the next pass asks again
+    NO_TELEMETRY = "no_telemetry"            # the node did not answer the cheap read of this pass
+    DISK_NOT_HEALTHY = "disk_not_healthy"    # the disk checks do not stand ok
 
 
 class Verdict(StrEnum):
@@ -59,10 +64,8 @@ class Check:
     family: ClassVar[Family]
     target_kind: ClassVar[TargetKind]
     memory_type: ClassVar[type | None] = None    # how the table reads the saved memory back
-    # checks of the node itself; while one of them stands failed this check is not started
-    blocked_by: ClassVar[tuple[type["Check"], ...]] = ()
-    # False: only a changed verdict is published; True for a check whose evidence is the news each time
-    is_every_decision_published: ClassVar[bool] = False
+    # what must not hold on the node when this check starts; judged in `start_conditions.py` before every start
+    start_blockers: ClassVar[tuple[StartBlocker, ...]] = ()
 
     def get_needed_commands(self, target: Any) -> list[Command]:
         raise NotImplementedError

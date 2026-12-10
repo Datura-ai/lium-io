@@ -1,8 +1,6 @@
 """DAH-8032: the sysbox_runtime rule on the host capabilities reading."""
 
-from scheduler.checks.base import Decision, Verdict
-from scheduler.checks.disk_pressure import DiskPressureCheck
-from scheduler.checks.disk_space import DiskSpaceCheck
+from scheduler.checks.base import Decision, StartBlocker, Verdict
 from scheduler.checks.sysbox_runtime import (
     SysboxRuntimeCheck,
     SysboxRuntimeEvidence,
@@ -64,6 +62,6 @@ def test_a_sysbox_test_that_timed_out_decides_nothing():
     assert decision.reason == SysboxRuntimeReason.TEST_TIMED_OUT
 
 
-def test_the_probe_is_not_started_while_the_disk_checks_stand_failed():
+def test_the_probe_needs_telemetry_and_a_healthy_disk_to_start():
     # Assert
-    assert SysboxRuntimeCheck.blocked_by == (DiskSpaceCheck, DiskPressureCheck)
+    assert SysboxRuntimeCheck.start_blockers == (StartBlocker.NO_TELEMETRY, StartBlocker.DISK_NOT_HEALTHY)

@@ -1,8 +1,5 @@
-import time
-from unittest.mock import Mock
-
 import pytest
-from scheduler.checks.base import Decision, Family, Verdict
+from scheduler.checks.base import Decision, StartBlocker, Verdict
 from scheduler.checks.disk_pressure import (
     DiskPressureCheck,
     DiskPressureEvidence,
@@ -11,9 +8,9 @@ from scheduler.checks.disk_pressure import (
 from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.commands.disk_pressure import DiskPressureReading, ReadDiskPressure
-from scheduler.core import Scheduler
 from scheduler.due_checks import CheckRow
-from scheduler_factories import NODE, build_check_input
+from scheduler.start_conditions import get_start_blocker
+from scheduler_factories import CHECKED_AT, NODE, TELEMETRY_READING, build_check_input
 
 from services.task.host_disk import DISK_PRESSURE_SYNCFS_SECONDS, SYNCFS_POLL_SECONDS
 
@@ -23,32 +20,18 @@ def decide_disk_pressure(sync_seconds: float | None) -> Decision:
     return DiskPressureCheck().decide_verdict(build_check_input({ReadDiskPressure: disk_pressure}))
 
 
-def build_scheduler_with_checks(checks: list) -> Scheduler:
-    return Scheduler(
-        checks=checks,
-        node_source=Mock(),
-        backend_data_source=Mock(),
-        check_table=Mock(),
-        command_runner=Mock(),
-        decision_publisher=Mock(),
-        period_seconds_by_family={family: 60 for family in Family},
-        task_timeout_seconds=60,
-    )
-
-
-def get_due_check_names(blocking_check_verdict: Verdict, blocking_check_name: str) -> list[str]:
-    # the registry pull and both disk checks; the named disk check stands with the given verdict on the node
-    scheduler = build_scheduler_with_checks([DiskSpaceCheck(), DiskPressureCheck(), RegistryPullCheck()])
-    now = time.time()
+def get_registry_pull_start_blocker(disk_check_verdict: Verdict, disk_check_name: str) -> StartBlocker | None:
+    # both disk checks stand freshly ok on the answering node, except the named one, which has the given verdict
     rows = {
-        (NODE.executor_id, check_name): CheckRow(verdict=Verdict.OK, checked_at=now, memory=None, next_due_at=now + 60)
-        for check_name in ("disk_space", "disk_pressure")
+        (NODE.executor_id, check_name): CheckRow(
+            verdict=Verdict.OK, verdict_at=CHECKED_AT, memory=None, next_due_at=CHECKED_AT + 60
+        )
+        for check_name in (DiskSpaceCheck.name, DiskPressureCheck.name)
     }
-    rows[(NODE.executor_id, blocking_check_name)] = CheckRow(
-        verdict=blocking_check_verdict, checked_at=now, memory=None, next_due_at=now + 60
+    rows[(NODE.executor_id, disk_check_name)] = CheckRow(
+        verdict=disk_check_verdict, verdict_at=CHECKED_AT, memory=None, next_due_at=CHECKED_AT + 60
     )
-    due_families = scheduler.get_due_families(NODE, rows, now)
-    return [due_check.check.name for due_family in due_families for due_check in due_family.due_checks]
+    return get_start_blocker(RegistryPullCheck(), NODE, TELEMETRY_READING, rows, CHECKED_AT)
 
 
 def test_a_sync_within_the_threshold_is_ok():
@@ -92,15 +75,15 @@ def test_the_node_is_asked_to_wait_as_long_as_the_wave_waits():
 @pytest.mark.parametrize("blocking_check_name", ["disk_space", "disk_pressure"])
 def test_the_registry_pull_is_not_started_while_a_disk_check_stands_failed_on_the_node(blocking_check_name: str):
     # Act
-    due_check_names = get_due_check_names(Verdict.FAILED, blocking_check_name)
+    start_blocker = get_registry_pull_start_blocker(Verdict.FAILED, blocking_check_name)
 
     # Assert
-    assert "registry_pull" not in due_check_names
+    assert start_blocker is StartBlocker.DISK_NOT_HEALTHY
 
 
 def test_the_registry_pull_is_started_while_both_disk_checks_stand_ok():
     # Act
-    due_check_names = get_due_check_names(Verdict.OK, "disk_pressure")
+    start_blocker = get_registry_pull_start_blocker(Verdict.OK, "disk_pressure")
 
     # Assert
-    assert due_check_names == ["registry_pull"]
+    assert start_blocker is None

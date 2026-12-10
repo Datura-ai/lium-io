@@ -8,6 +8,7 @@ from scheduler.checks.base import Check, Decision, Family, TargetKind, Verdict
 from scheduler.due_checks import DueCheck
 from scheduler.decision_publisher import BackendDecisionPublisher
 from scheduler.targets import Node, RentedPod
+from scheduler_factories import GPU_WIRE, TELEMETRY_READING, build_telemetry_wire
 
 DECIDED_AT = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
 EXECUTOR_ID = "7b0b8a3e-3f5c-4c1e-9d0a-2f6f1b9c8e11"
@@ -108,3 +109,50 @@ async def test_failed_send_is_logged_and_reported_as_not_recorded(caplog):
 
     assert is_recorded is False
     assert EXECUTOR_ID in caplog.text and "idle_node_stub" in caplog.text
+
+
+RENTED_NODE = Node(executor_id=EXECUTOR_ID, miner_hotkey="5HotkeyStub", is_rented=True, rented_pods=())
+
+
+@pytest.mark.asyncio
+async def test_telemetry_is_sent_under_the_names_it_had_as_a_check_with_the_reading_as_json_evidence():
+    backend_client = _backend_client(CheckDecisionResponse(recorded=True))
+
+    await BackendDecisionPublisher(backend_client).publish_telemetry(
+        RENTED_NODE, TELEMETRY_READING, DECIDED_AT.timestamp()
+    )
+
+    backend_client.report_check_decision.assert_awaited_once_with(
+        EXECUTOR_ID,
+        target_id=EXECUTOR_ID,
+        target_kind="node",
+        check_name="node_telemetry",
+        family="telemetry",
+        verdict="ok",
+        reason=None,
+        evidence=build_telemetry_wire([GPU_WIRE]),
+        decided_at="2026-12-09T10:00:00+00:00",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_raising_telemetry_send_is_logged_and_not_raised(caplog):
+    backend_client = AsyncMock()
+    backend_client.report_check_decision = AsyncMock(side_effect=RuntimeError("backend down"))
+
+    await BackendDecisionPublisher(backend_client).publish_telemetry(
+        RENTED_NODE, TELEMETRY_READING, DECIDED_AT.timestamp()
+    )
+
+    assert "telemetry not sent" in caplog.text and EXECUTOR_ID in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_telemetry_the_backend_did_not_record_is_logged(caplog):
+    backend_client = _backend_client(None)
+
+    await BackendDecisionPublisher(backend_client).publish_telemetry(
+        RENTED_NODE, TELEMETRY_READING, DECIDED_AT.timestamp()
+    )
+
+    assert "telemetry not recorded" in caplog.text and EXECUTOR_ID in caplog.text

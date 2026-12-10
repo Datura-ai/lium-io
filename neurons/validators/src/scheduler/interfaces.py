@@ -4,8 +4,9 @@ from typing import Any, Protocol
 
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
-from scheduler.checks.base import Decision
+from scheduler.checks.base import Decision, StartBlocker
 from scheduler.commands.base import Command
+from scheduler.commands.node_telemetry import NodeTelemetryReading
 from scheduler.due_checks import CheckRow, DueCheck
 from scheduler.targets import Node
 
@@ -29,9 +30,18 @@ class CheckTable(Protocol):
         # rows of the registered checks, keyed by (target_id, check_name)
         ...
 
-    async def save_finished(self, due_check: DueCheck, decision: Decision | None, next_due_at: float) -> None: ...
+    async def save_finished(self, due_check: DueCheck, decision: Decision | None, next_due_at: float) -> None:
+        # a finished check is no longer blocked
+        ...
+
+    async def save_blocked(self, due_check: DueCheck, start_blocker: StartBlocker, blocked_at: float) -> None:
+        # keeps the verdict, the memory and the due time; the time of the first block in a row is kept too
+        ...
 
 
 class DecisionPublisher(Protocol):
     # True when the backend recorded the decision; never raises
     async def publish_decision(self, due_check: DueCheck, decision: Decision, decided_at: float) -> bool: ...
+
+    # never raises
+    async def publish_telemetry(self, node: Node, telemetry: NodeTelemetryReading, read_at: float) -> None: ...

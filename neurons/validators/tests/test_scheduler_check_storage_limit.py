@@ -1,8 +1,6 @@
 """DAH-8032: the storage_limit rule on the host capabilities reading."""
 
-from scheduler.checks.base import Decision, Verdict
-from scheduler.checks.disk_pressure import DiskPressureCheck
-from scheduler.checks.disk_space import DiskSpaceCheck
+from scheduler.checks.base import Decision, StartBlocker, Verdict
 from scheduler.checks.storage_limit import (
     StorageLimitCheck,
     StorageLimitEvidence,
@@ -44,6 +42,6 @@ def test_an_unsupported_storage_limit_fails_with_the_probe_error():
     assert decision.evidence == StorageLimitEvidence(storage_limit_scrape_error="x" * 300)
 
 
-def test_the_probe_is_not_started_while_the_disk_checks_stand_failed():
+def test_the_probe_needs_telemetry_and_a_healthy_disk_to_start():
     # Assert
-    assert StorageLimitCheck.blocked_by == (DiskSpaceCheck, DiskPressureCheck)
+    assert StorageLimitCheck.start_blockers == (StartBlocker.NO_TELEMETRY, StartBlocker.DISK_NOT_HEALTHY)
