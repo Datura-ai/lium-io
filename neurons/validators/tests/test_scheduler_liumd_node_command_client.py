@@ -306,6 +306,7 @@ async def test_a_node_a_lane_is_driving_gets_no_readings_and_opens_nothing(keypa
     source, record = saved.call_args.args
     assert source == "scheduler_exchange"
     assert record["blocked_by_lane"] and not record["answered"]
+    assert record["holding_lane"] == CYCLE_LANE
     assert record["commands"] == [DISK_USAGE.name]
     assert readings_by_command == {}
     miner_service.open_node_ssh_connection_with_key_removed.assert_not_awaited()

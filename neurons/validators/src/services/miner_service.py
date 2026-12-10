@@ -428,6 +428,10 @@ async def _remount_dropped_gocryptfs(ssh_client, payload: BackupContainerRequest
 class NodeHeldByLane(Exception):
     """The wave or the express lane is driving this node right now."""
 
+    def __init__(self, executor_id: str, lane: str):
+        super().__init__(executor_id)
+        self.lane = lane
+
 
 class NodeSshRefused(Exception):
     """The miner did not install the key on the asked node."""
@@ -3216,8 +3220,9 @@ class MinerService:
     @asynccontextmanager
     async def claim_node_for_scheduler_call(self, executor_id: str) -> AsyncIterator[None]:
         # one scheduler call on one node; raises NodeHeldByLane while the wave or the express lane drives it
-        if self.in_flight.get(executor_id) in (CYCLE_LANE, EXPRESS_LANE):
-            raise NodeHeldByLane(executor_id)
+        lane = self.in_flight.get(executor_id)
+        if lane in (CYCLE_LANE, EXPRESS_LANE):
+            raise NodeHeldByLane(executor_id, lane)
         # a CYCLE_DONE entry is not a lane driving the node, and it keeps the express lane away by itself
         is_claimed_here = executor_id not in self.in_flight
         if is_claimed_here:
