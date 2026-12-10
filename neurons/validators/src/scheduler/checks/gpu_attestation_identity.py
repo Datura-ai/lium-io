@@ -1,6 +1,7 @@
 from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
 from scheduler.commands.base import Command
 from scheduler.commands.gpu_identity import ProveGpuIdentity
+from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler.targets import Node
 
 
@@ -10,7 +11,7 @@ class GpuAttestationIdentityCheck(Check):
     target_kind = TargetKind.IDLE_NODE
 
     def get_needed_commands(self, target: Node) -> list[Command]:
-        return [ProveGpuIdentity()]
+        return [ReadMachineSpecs(), ProveGpuIdentity()]
 
     def decide_verdict(self, check_input: CheckInput) -> Decision:
         # A signed observation establishes the presented identity. Continuity needs independent history.

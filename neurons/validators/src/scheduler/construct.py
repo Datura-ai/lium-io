@@ -19,6 +19,7 @@ from scheduler.checks.docker_cpu import DockerCpuCheck
 from scheduler.checks.executor_image import ExecutorImageCheck
 from scheduler.checks.gpu_attestation_identity import GpuAttestationIdentityCheck
 from scheduler.checks.gpu_clock_lock import GpuClockLockCheck
+from scheduler.checks.gpu_monitor import StartGPUMonitorCheck
 from scheduler.checks.gpu_count import GpuCountCheck
 from scheduler.checks.gpu_fingerprint import GpuFingerprintCheck
 from scheduler.checks.gpu_fault import GpuFaultCheck
@@ -38,6 +39,7 @@ from scheduler.checks.custom_build_orphans import CustomBuildOrphanSweepCheck
 from scheduler.checks.half_started_stops import HalfStartedStopRetryCheck
 from scheduler.checks.host_pid_max import HostPidMaxCheck
 from scheduler.checks.idle_disk_write import IdleDiskWriteCheck
+from scheduler.checks.local_verify import LocalVerifyCheck
 from scheduler.checks.login_user import LoginUserCheck
 from scheduler.checks.machine_load import MachineLoadCheck
 from scheduler.checks.needrestart_guard import NeedrestartGuardCheck
@@ -51,6 +53,7 @@ from scheduler.checks.provider_maintenance import ProviderMaintenanceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.checks.rental_egress import RentalEgressGuardCheck
 from scheduler.checks.rental_network import RentalNetworkCheck
+from scheduler.checks.rental_probe import RentalProbeCheck
 from scheduler.checks.rental_verification import RentalVerificationCheck
 from scheduler.checks.rented_gpu_inventory import RentedGpuInventoryCheck
 from scheduler.checks.rented_pod_network import RentedPodNetworkCheck
@@ -79,6 +82,7 @@ from scheduler.liumd_node_command_client import LiumdNodeCommandClient
 from scheduler.node_source import MinerNodeSource
 from scheduler.refreshed_storage import RefreshedStorage
 from services.matrix_validation_service import ValidationService
+from services.local_verify_client import LocalVerifyClient
 from services.miner_service import MinerService
 from services.verifyx_validation_service import VerifyXValidationService
 
@@ -146,8 +150,10 @@ def construct_scheduler(
                        PostRentalGpuRecheckCheck(miner_service.redis_service), GpuUsageCheck(miner_service.redis_service),
                        MachineLoadCheck(), SysboxLayerResetCheck(), SysboxRuntimeWrapperCheck(), GpuLossHoldCheck(miner_service.redis_service),
                        CachedTemplateVerificationCheck(backend_client), RentalVerificationCheck(), SysboxUpgradeCheck(),
-                       HalfStartedStopRetryCheck(miner_service.redis_service), SshdAuthLogCheck(), TenantEnforcementCheck(), StaleContainerCleanupCheck(), RentalEgressGuardCheck(),
+                       HalfStartedStopRetryCheck(miner_service.redis_service), SshdAuthLogCheck(), TenantEnforcementCheck(), StaleContainerCleanupCheck(), RentalEgressGuardCheck(), StartGPUMonitorCheck(), RentalProbeCheck(),
                        CustomBuildOrphanSweepCheck(miner_service.redis_service), SshdBootstrapCheck(miner_service.redis_service)))
+        checks.append(LocalVerifyCheck(LocalVerifyClient(keypair, timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
+                                                       connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
             if settings.IDLE_DISK_WRITE_CHECK_ENABLED:
