@@ -1169,14 +1169,19 @@ def test_the_direct_kill_aborts_fuse_mounts_a_child_made_in_its_own_mount_namesp
 
 
 def _fake_proc_kill(tmp_path, rows, conns_ids, edit=lambda s, proc: s):
-    """run the direct kill against a fake /proc (pid 100 = the pod's init) and fake fusectl dirs; returns (stdout, conns)"""
+    """run the direct kill against a fake /proc (pid 100 = the pod's init) and fake fusectl dirs; returns (stdout, conns).
+    rows: pid -> (cgroup, mountinfo or None when unreadable[, {tid: thread mountinfo}])"""
     import subprocess
 
     proc = tmp_path / "proc"
-    for pid, (cgroup, mountinfo) in rows.items():
+    for pid, (cgroup, mountinfo, *threads) in rows.items():
         (proc / pid).mkdir(parents=True)
         (proc / pid / "cgroup").write_text(cgroup)
-        (proc / pid / "mountinfo").write_text(mountinfo)
+        if mountinfo is not None:
+            (proc / pid / "mountinfo").write_text(mountinfo)
+        for tid, info in (threads[0] if threads else {}).items():
+            (proc / pid / "task" / tid).mkdir(parents=True)
+            (proc / pid / "task" / tid / "mountinfo").write_text(info)
     host_info = tmp_path / "host_mountinfo"
     host_info.write_text("")
     conns = tmp_path / "connections"
@@ -1191,6 +1196,7 @@ def _fake_proc_kill(tmp_path, rows, conns_ids, edit=lambda s, proc: s):
             script.replace(lookup, str(child.pid))
             .replace("/proc/$pid/cgroup", str(proc / "100" / "cgroup"))
             .replace("/proc/$pid/mountinfo", str(proc / "100" / "mountinfo"))
+            .replace("/proc/$pid/task", str(proc / "100" / "task"))
             .replace("/proc/[0-9]*", f"{proc}/[0-9]*")
             .replace("/proc/1/mountinfo /proc/self/mountinfo", str(host_info))
             .replace("/proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections", str(conns)),
@@ -1225,6 +1231,19 @@ def test_a_pid_that_leaves_the_pods_cgroup_while_its_mounts_are_read_is_dropped(
     }, ("77",), edit=reuse_before_mount_read)
     assert (conns / "77" / "abort").read_text() == "", out
     assert "fuse_aborted=none" in out
+
+
+def test_a_mount_seen_only_by_a_live_thread_of_an_exited_leader_is_still_aborted(tmp_path):
+    # a zombie leader has no mount namespace (its mountinfo fails); the thread still blocked on the mount lists it
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/abc\n", None, {"107": "70 1 0:63 / /a rw - fuse fuse rw\n"}),
+        "101": ("0::/docker/abc\n", None, {"101": "", "108": "71 1 0:64 / /tmp/w rw - fuse fuse rw\n"}),
+        "200": ("0::/docker/def\n", None, {"201": "72 1 0:77 / /other rw - fuse.s3fs s3fs rw\n"}),
+    }, ("63", "64", "77"))
+    assert (conns / "63" / "abort").read_text() == "1\n", out
+    assert (conns / "64" / "abort").read_text() == "1\n", out
+    assert (conns / "77" / "abort").read_text() == "", out
+    assert "fuse_aborted=63,64," in out
 
 
 def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone():

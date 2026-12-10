@@ -118,7 +118,7 @@ class DockerCommand:
         privileged, so the host pids are visible: killing the shim makes containerd report the task
         as exited and dockerd then lets `docker rm -f` through. A process blocked on a FUSE mount whose
         daemon no longer answers sleeps uninterruptibly and outlives any SIGKILL, so first the FUSE
-        connections mounted in any mount namespace of the container's processes (its cgroup) are aborted (fusectl ``abort``);
+        connections mounted in any mount namespace of the container's processes or their threads (its cgroup) are aborted (fusectl ``abort``);
         one the host or the executor also has mounted is never touched. Prints what was killed and
         ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
         zombie: the wedge), ``init=unknown`` when its start time could not be read from a /proc entry that is still there, else ``init=gone``; exit 0 always.
@@ -138,16 +138,22 @@ class DockerCommand:
             "awk -v ORS=' ' '{for(i=7;i<=NF;i++) if($i==\"-\"){t=$(i+1); "
             "if(t==\"fuse\"||t==\"fuseblk\"||t~/^fuse[.]/){split($3,d,\":\"); print d[1]*1048576+d[2]} break}}'"
         )
+
+        # A process whose leader thread exited (a zombie) has no mount namespace of its own, so its /proc/<pid>/mountinfo
+        # fails while a live worker thread still blocks on the mount: read every thread's mountinfo too, one file per awk.
+        def mounts(proc_dir: str) -> str:
+            return f"$(for f in {proc_dir}/mountinfo {proc_dir}/task/*/mountinfo; do {fuse_ids} \"$f\" 2>/dev/null; done)"
+
         return (
             f"pid=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {quoted} 2>/dev/null); "
             "if [ -n \"$pid\" ] && [ \"$pid\" != 0 ]; then "
             f"started=$({stat} | cut -d' ' -f20); "
             "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
-            f"own=$({fuse_ids} /proc/$pid/mountinfo 2>/dev/null); cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); "
+            f"own={mounts('/proc/$pid')}; cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); "
             "if [ -n \"$cg\" ] && [ \"$cg\" != / ]; then for p in /proc/[0-9]*; do "
             f"c=$({cgroup} $p/cgroup 2>/dev/null); case \"$c\" in \"$cg\"|\"$cg\"/*) "
             # read the mounts at once, then keep them only if the pid still sits in the same cgroup (not reused meanwhile)
-            f"ids=$({fuse_ids} $p/mountinfo 2>/dev/null); "
+            f"ids={mounts('$p')}; "
             f"[ \"$({cgroup} $p/cgroup 2>/dev/null)\" = \"$c\" ] && own=\"$own $ids\";; esac; "
             "done; fi; "
             f"shared=\" $({fuse_ids} /proc/1/mountinfo /proc/self/mountinfo 2>/dev/null) \"; fuse=; "
