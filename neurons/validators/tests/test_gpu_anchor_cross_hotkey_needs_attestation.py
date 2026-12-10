@@ -1,8 +1,9 @@
-"""A card is held against a node under another hotkey only by a holder with the proof: its own anchor write recorded it
-for a card whose index entry it held and that its passing cycle attested with no finding. The attestation binds a card,
-not the UUID string the host pairs it with, so the proof only defends an entry: a claim under another hotkey never
-takes the entry of a live holder, attested or not, and coexists with it as before the anchor index. Same-hotkey rules
-are unchanged."""
+"""A card is held against a node under another hotkey only by a holder with the proof: its own anchor write recorded it,
+with the card's attested identity, for a card whose index entry it held and that its passing cycle attested with no
+finding. The attestation binds a card, not the UUID string the host pairs it with, so the proof holds the entry only
+against a claim attesting that same card; a claim on another card or none is no UUID ownership either way, and the
+card pins report it. The proof only defends an entry: a claim under another hotkey never takes the entry of a live
+holder, attested or not, and coexists with it as before the anchor index. Same-hotkey rules are unchanged."""
 from __future__ import annotations
 
 import json
@@ -36,7 +37,9 @@ async def _get(service, key):
 
 
 async def _proof(service, gpu_uuid):
-    return await _get(service, f"gpu_anchor:attested:{gpu_uuid.lower()}")
+    """The record a card's proof names (the proof is "<record> <attested identity>")."""
+    raw = await _get(service, f"gpu_anchor:attested:{gpu_uuid.lower()}")
+    return raw.split(" ")[0] if raw else None
 
 
 async def _backdate(service, field, seconds):
@@ -118,27 +121,30 @@ async def test_an_attested_anchor_still_refuses_an_attested_claim_under_another_
 
 
 @pytest.mark.asyncio
-async def test_an_unattested_claim_against_an_attested_holder_is_refused(context_factory):
+async def test_an_unattested_claim_against_an_attested_holder_is_not_held_and_the_card_pin_reports_it(context_factory):
     fleet = _Fleet()
     assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=True)).passed
 
-    result = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=False)
-    assert _refused(result)
+    # no attested card, so the holder's proof holds nothing against it; the card's pin still sees the attestation gone
+    result = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=False, enforce=False)
+    assert result.passed and not _refused(result)
+    assert "identity_changed" in result.event.what_we_saw["findings"]
     assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
 
 
 @pytest.mark.asyncio
 async def test_attestation_that_starts_later_holds_across_hotkeys_from_the_first_attested_pass(context_factory):
     """Unattested to attested between cycles: nothing is held against another hotkey before the holder's first
-    attested passing cycle, and the card is held from that cycle on (the claim before it is not written)."""
+    attested passing cycle, and the card is held from that cycle on against a claim attesting that card (the claim
+    before it is not written)."""
     fleet = _Fleet()
     assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=False)).passed
-    assert (await fleet.cycle(context_factory, "hk-b", "exec-b", attest=False, write=False)).passed
+    assert (await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True, write=False)).passed
 
     assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=True)).passed
     assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
     assert await _proof(fleet.service, NEW) == "hk-a:exec-a"
-    assert _refused(await fleet.cycle(context_factory, "hk-b", "exec-b", attest=False))
+    assert _refused(await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True))
 
 
 @pytest.mark.asyncio
@@ -155,11 +161,10 @@ async def test_attestation_that_goes_dark_keeps_the_proof_until_it_runs_out_and_
     dark = await fleet.cycle(context_factory, "hk-a", "exec-a", attest=False, enforce=False)
     assert "identity_changed" in dark.event.what_we_saw["findings"]
     assert 0 < await fleet.service.redis.pttl(key) <= ttl
-    assert _refused(await fleet.cycle(context_factory, "hk-b", "exec-b", attest=False))
+    assert _refused(await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True))
 
     await fleet.service.redis.delete(key)  # the proof's 14 days are up
-    # shadow: the card's own UUID pin still reports the missing attestation, which is a finding, not ownership
-    result = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=False, enforce=False)
+    result = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True, enforce=False)
     assert result.passed and not _refused(result)
     assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
 
@@ -226,9 +231,11 @@ async def test_a_cycle_that_claims_nothing_never_overwrites_an_attested_holders_
     await _cycle(context_factory, ca, service, "hk-a", "exec-a", lambda n: [_row(OLD, own, n), _row(VARIANT, fresh, n)],
                  (OLD, VARIANT), write=False, verified=record)
     assert await _proof(service, NEW) == "hk-h:exec-h"
-    # a second node of that hotkey claiming the card is refused, and the holder keeps passing
+    # a second node of that hotkey claiming the card on other evidence: the proof holds nothing against another card,
+    # the card's pin fails it, and the holder keeps its entry and keeps passing
     claim = await _cycle(context_factory, ca, service, "hk-a", "exec-b", lambda n: [_row(VARIANT, fresh, n)], (VARIANT,))
-    assert _refused(claim) and await _get(service, f"gpu_anchor:holder:{NEW.lower()}") == "hk-h:exec-h"
+    assert not claim.passed and not _refused(claim) and "identity_changed" in claim.event.what_we_saw["findings"]
+    assert await _get(service, f"gpu_anchor:holder:{NEW.lower()}") == "hk-h:exec-h"
     back = await _cycle(context_factory, ca, service, "hk-h", "exec-h", lambda n: [_row(NEW, real, n)], (NEW,),
                         write=False)
     assert back.passed is True and not _refused(back)

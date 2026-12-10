@@ -360,7 +360,7 @@ def _reanchor_refused(
     ctx: Context, placeholders: list[str], elsewhere: dict[str, str], findings: list[str], unread: bool
 ) -> bool:
     """A filler UUID is refused on any cycle, and so is a card of the node's own anchor that another node's later anchor
-    now holds (`elsewhere`: across hotkeys, only an attested holder holds). A set about to be anchored is also refused
+    now holds (`elsewhere`: across hotkeys, only a holder whose proof names the card this node attests holds). A set about to be anchored is also refused
     when another node's anchor holds a card of it, or the record
     could not be read; a new set (ctx.gpu_reanchor) also on a finding that a card of it was seen before under another
     UUID or as other hardware."""
@@ -533,7 +533,8 @@ class GpuAttestationIdentityCheck:
                         or float(records[holder].get("anchored_at") or 0) > anchored_since
                     )
                     if holds and holder_still_held(
-                        holder, passes[holder], ctx.miner_hotkey, now, attested[gpu_uuid]
+                        holder, passes[holder], ctx.miner_hotkey, now, attested[gpu_uuid],
+                        verified.get(gpu_uuid, {}).get("identity"),
                     ):
                         elsewhere[gpu_uuid] = holder_executor(holder)
             for gpu_uuid in reported:
@@ -650,8 +651,9 @@ class GpuAttestationIdentityCheck:
         cleared = {
             # a check that could not finish its reads hands on no holders, so its write takes no card back
             **({} if unread else {"gpu_anchor_holders_seen": holders_seen}),
-            # the cards attested this cycle with no finding: the anchor write proves those whose entry it holds
-            **({} if unread or findings else {"gpu_attested_cards": sorted(verified)}),
+            # the cards attested this cycle with no finding, by attested identity: the anchor write proves those whose
+            # entry it holds
+            **({} if unread or findings else {"gpu_attested_cards": {u: v["identity"] for u, v in verified.items()}}),
             **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor else {}),
         }
         if findings:

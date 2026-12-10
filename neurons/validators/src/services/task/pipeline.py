@@ -371,9 +371,9 @@ class Context(BaseModel):
     # GPU UUID -> the record whose anchor held it when GpuAttestationIdentityCheck read it (None: no holder); an anchor
     # write keeps the old anchor when a holder changed since (another node took the card in the same cycle)
     gpu_anchor_holders_seen: dict[str, str | None] = {}
-    # the GPU UUIDs GpuAttestationIdentityCheck attested this cycle with no finding; a passing anchor write records the
-    # proof (gpu_attested_key) for those whose index entry it holds
-    gpu_attested_cards: list[str] = []
+    # GPU UUID -> attested identity, for the cards GpuAttestationIdentityCheck attested this cycle with no finding; a
+    # passing anchor write records the proof (gpu_attested_key) for those whose index entry it holds
+    gpu_attested_cards: dict[str, str] = {}
     # gpu_attestation_identity.new_cards_withheld's verdict per listed GPU set, judged once per cycle: filled in place,
     # so every copy of this cycle's context (they share the dict) reads it
     gpu_cards_judged: dict[str, str | None] = Field(default_factory=dict)
