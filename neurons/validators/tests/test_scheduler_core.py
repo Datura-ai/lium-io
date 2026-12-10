@@ -10,7 +10,7 @@ import pytest
 from scheduler.checks.base import Check, CheckInput, Decision, Family, KnownVerdict, StartBlocker, TargetKind, Verdict
 from scheduler.commands.base import Command, ValidatorCommand
 from scheduler.commands.node_telemetry import NodeTelemetryReading, ReadNodeTelemetry
-from scheduler.core import DUE_SOON_SECONDS, RETRY_AFTER_NO_DECISION_SECONDS, RunningFamily, Scheduler
+from scheduler.core import DUE_SOON_SECONDS, RETRY_AFTER_NO_DECISION_SECONDS, Scheduler
 from scheduler.due_checks import CheckRow, DueCheck, get_check_targets
 from scheduler.targets import Node, RentedPod
 from scheduler_factories import CHECKED_AT, TELEMETRY_READING
@@ -269,7 +269,7 @@ def build_scheduler(
 
 
 async def wait_for_started_tasks(scheduler: Scheduler) -> None:
-    await asyncio.gather(*scheduler.task_by_running_family.values())
+    await asyncio.gather(*scheduler.task_by_executor_id.values())
 
 
 async def run_one_pass(scheduler: Scheduler) -> None:
@@ -342,7 +342,7 @@ async def test_the_checks_of_one_family_pass_come_due_at_the_same_time():
 
 
 @pytest.mark.asyncio
-async def test_a_family_whose_task_still_runs_is_not_started_again():
+async def test_a_node_whose_task_still_runs_is_not_started_again():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE], held_commands=(ReadAlpha(),))
     await fakes.scheduler.run_pass()
@@ -357,7 +357,7 @@ async def test_a_family_whose_task_still_runs_is_not_started_again():
 
 
 @pytest.mark.asyncio
-async def test_a_family_is_started_again_after_its_task_is_over(clock: FakeClock):
+async def test_a_node_is_started_again_after_its_task_is_over(clock: FakeClock):
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE], held_commands=(ReadAlpha(),))
     await fakes.scheduler.run_pass()
@@ -368,15 +368,15 @@ async def test_a_family_is_started_again_after_its_task_is_over(clock: FakeClock
     await run_one_pass(fakes.scheduler)
 
     assert fakes.command_runner.asked_commands == [[ReadAlpha()], [ReadAlpha()]]
-    assert fakes.scheduler.task_by_running_family == {}
+    assert fakes.scheduler.task_by_executor_id == {}
 
 
 @pytest.mark.asyncio
-async def test_a_family_whose_task_was_running_before_the_rows_were_read_is_not_started_again_in_that_pass():
+async def test_a_node_whose_task_was_running_before_the_rows_were_read_is_not_started_again_in_that_pass():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE], held_commands=(ReadAlpha(),))
     await fakes.scheduler.run_pass()
-    running_task = fakes.scheduler.task_by_running_family[RunningFamily(IDLE_NODE.executor_id, Family.READS)]
+    running_task = fakes.scheduler.task_by_executor_id[IDLE_NODE.executor_id]
 
     async def finish_the_running_task() -> None:
         fakes.command_runner.release_held_calls.set()
@@ -388,37 +388,35 @@ async def test_a_family_whose_task_was_running_before_the_rows_were_read_is_not_
     await fakes.scheduler.run_pass()
 
     assert fakes.command_runner.asked_commands == [[ReadAlpha()]]
-    assert fakes.scheduler.task_by_running_family == {}
+    assert fakes.scheduler.task_by_executor_id == {}
 
 
 @pytest.mark.asyncio
-async def test_a_running_family_does_not_hold_back_another_family_of_the_node(clock: FakeClock):
+async def test_a_node_busy_with_one_check_starts_no_other_check_until_it_is_done(clock: FakeClock):
     held_check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     network_check = RecordingCheck("beta", Family.NETWORK, [ReadBeta()])
     fakes = build_scheduler([held_check, network_check], [IDLE_NODE], held_commands=(ReadAlpha(),))
     await fakes.scheduler.run_pass()
-    await fakes.scheduler.task_by_running_family[RunningFamily(IDLE_NODE.executor_id, Family.NETWORK)]
     await asyncio.sleep(0)
     clock.now += PERIOD_SECONDS_BY_FAMILY[Family.NETWORK]
 
     await fakes.scheduler.run_pass()
-    await fakes.scheduler.task_by_running_family[RunningFamily(IDLE_NODE.executor_id, Family.NETWORK)]
+    await asyncio.sleep(0)
 
-    assert fakes.command_runner.asked_commands.count([ReadAlpha()]) == 1
-    assert fakes.command_runner.asked_commands.count([ReadBeta()]) == 2
+    assert fakes.command_runner.asked_commands == [[ReadAlpha(), ReadBeta()]]
     fakes.command_runner.release_held_calls.set()
     await wait_for_started_tasks(fakes.scheduler)
 
 
 @pytest.mark.asyncio
-async def test_every_due_family_of_every_node_gets_its_own_task():
+async def test_every_due_check_of_a_node_goes_to_it_in_one_request():
     reads_check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     network_check = RecordingCheck("beta", Family.NETWORK, [ReadBeta()])
     fakes = build_scheduler([reads_check, network_check], [IDLE_NODE, OTHER_IDLE_NODE])
 
     await run_one_pass(fakes.scheduler)
 
-    assert len(fakes.command_runner.asked_commands) == 4
+    assert fakes.command_runner.asked_commands == [[ReadAlpha(), ReadBeta()], [ReadAlpha(), ReadBeta()]]
     assert {(saved.due_check.check.name, saved.due_check.target.target_id) for saved in fakes.check_table.saved_finishes} == {
         ("alpha", "executor-idle"),
         ("beta", "executor-idle"),

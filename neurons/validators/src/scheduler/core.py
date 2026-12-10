@@ -1,26 +1,21 @@
-"""One pass a minute over a due-time table instead of the wave: read each node's telemetry, start the checks that
-are due and not blocked, save what they decided."""
+"""One pass a minute over a due-time table instead of the wave. Two levels: `run_pass` walks the nodes,
+`process_node` takes one node from its telemetry to its saved decisions."""
 
 import asyncio
-import functools
 import logging
 import time
-from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any
 
-from scheduler.checks.base import Check, Decision, Family, StartBlocker
+from scheduler.checks.base import Check, Decision, Family
 from scheduler.commands.base import Command
 from scheduler.commands.node_telemetry import NodeTelemetryReading, ReadNodeTelemetry
 from scheduler.due_checks import (
     CheckRow,
     DueCheck,
-    DueFamily,
-    build_due_check,
-    get_check_targets,
     get_commands_from_checks,
     get_decision,
+    get_due_checks,
     is_node_rented,
     should_publish_decision,
 )
@@ -40,25 +35,6 @@ NODES_AT_ONCE: int = 50
 RETRY_AFTER_NO_DECISION_SECONDS: float = 300.0
 
 
-@dataclass(frozen=True)
-class RunningFamily:
-    # one task at a time per node per family
-    executor_id: str
-    family: Family
-
-
-@dataclass
-class SchedulerPass:
-    # what one pass read once for every node, and what it counted for its log line
-    started_at: float
-    rows: dict[tuple[str, str], CheckRow]
-    # taken before the rows were read: a task that ended while they loaded has saved a row this pass does not see
-    families_running_before_load: set[RunningFamily]
-    silent_node_count: int = 0
-    started_family_count: int = 0
-    blocked_count_by_start_blocker: dict[StartBlocker, int] = field(default_factory=lambda: defaultdict(int))
-
-
 class Scheduler:
     def __init__(
         self,
@@ -72,6 +48,7 @@ class Scheduler:
         period_seconds_by_family: dict[Family, float],
         task_timeout_seconds: float,
     ) -> None:
+        self.checks = checks
         self.node_source = node_source
         self.backend_data_source = backend_data_source
         self.check_table = check_table
@@ -79,11 +56,8 @@ class Scheduler:
         self.decision_publisher = decision_publisher
         self.period_seconds_by_family = period_seconds_by_family
         self.task_timeout_seconds = task_timeout_seconds
-        self.checks_by_family: dict[Family, list[Check]] = defaultdict(list)
-        for check in checks:
-            self.checks_by_family[check.family].append(check)
-        # the task object is held because asyncio keeps only a weak reference
-        self.task_by_running_family: dict[RunningFamily, asyncio.Task] = {}
+        # one task at a time per node; the task object is held because asyncio keeps only a weak reference
+        self.task_by_executor_id: dict[str, asyncio.Task] = {}
         self.node_slots = asyncio.Semaphore(NODES_AT_ONCE)
 
     async def run_scheduler(self, should_exit: Callable[[], bool]) -> None:
@@ -96,33 +70,58 @@ class Scheduler:
             await asyncio.sleep(max(0.0, PASS_PERIOD_SECONDS - (time.monotonic() - pass_started_at)))
 
     async def run_pass(self) -> None:
-        # every node: read its telemetry, then start what is due and not blocked
+        # every node gets its own task; a node whose previous task still runs waits for the next pass
+        pass_started_at = time.time()
         nodes = await self.node_source.get_nodes()
-        families_running_before_load = set(self.task_by_running_family)
+        # taken before the rows are read: a task that ends while they load has saved rows this pass does not see
+        busy_executor_ids = set(self.task_by_executor_id)
         rows = await self.check_table.load_rows()
-        scheduler_pass = SchedulerPass(time.time(), rows, families_running_before_load)
-        await asyncio.gather(*[self.start_node_checks(node, scheduler_pass) for node in nodes])
+        for node in nodes:
+            if node.executor_id in busy_executor_ids:
+                continue
+            task = asyncio.create_task(self.process_node(node, rows, pass_started_at))
+            self.task_by_executor_id[node.executor_id] = task
+            task.add_done_callback(self.forget_task)
+        logger.info("scheduler pass: nodes=%d still_busy=%d", len(nodes), len(busy_executor_ids))
+
+    async def process_node(self, node: Node, rows: dict[tuple[str, str], CheckRow], pass_started_at: float) -> None:
+        # one node, top to bottom: telemetry, the due checks nothing blocks, their commands, each rule's decision
+        async with self.node_slots:
+            telemetry = await self.read_telemetry(node)
+        await self.publish_telemetry(node, telemetry, pass_started_at)
+
+        due_checks = get_due_checks(self.checks, node, rows, due_before=pass_started_at + DUE_SOON_SECONDS)
+        startable_checks = await self.keep_startable_checks(due_checks, node, telemetry, rows, pass_started_at)
+        if not startable_checks:
+            return
+
+        readings_by_command = await self.run_commands(node, startable_checks)
+        finished_at = time.time()
+        # read again: a rental that began or ended during the check makes its readings worthless
+        backend_data = await self.backend_data_source.get_backend_data()
+        if is_node_rented(node, backend_data) != node.is_rented:
+            logger.info("node changed hands during its checks: node=%s", node.executor_id)
+            readings_by_command = {}
+
+        verdict_by_check_name: dict[str, str] = {}
+        for due_check in startable_checks:
+            decision = await self.decide_and_save(
+                due_check, readings_by_command, backend_data, pass_started_at, finished_at
+            )
+            verdict_by_check_name[due_check.check.name] = "none" if decision is None else decision.verdict
         logger.info(
-            "scheduler pass: nodes=%d silent=%d families_started=%d blocked=%s seconds=%.1f",
-            len(nodes),
-            scheduler_pass.silent_node_count,
-            scheduler_pass.started_family_count,
-            dict(scheduler_pass.blocked_count_by_start_blocker),
-            time.time() - scheduler_pass.started_at,
+            "node done: node=%s seconds=%.1f verdicts=%s",
+            node.executor_id,
+            finished_at - pass_started_at,
+            verdict_by_check_name,
         )
 
-    async def start_node_checks(self, node: Node, scheduler_pass: SchedulerPass) -> None:
-        # one failed node must not stop the pass for the others
-        async with self.node_slots:
-            try:
-                telemetry = await self.read_telemetry(node)
-                await self.start_due_families(node, telemetry, scheduler_pass)
-                if telemetry is None:
-                    scheduler_pass.silent_node_count += 1
-                else:
-                    await self.decision_publisher.publish_telemetry(node, telemetry, scheduler_pass.started_at)
-            except Exception:
-                logger.exception("node pass failed: node=%s", node.executor_id)
+    def forget_task(self, task: asyncio.Task) -> None:
+        # one failed node must not stop the others: its failure is only logged
+        executor_id = next(key for key, held_task in self.task_by_executor_id.items() if held_task is task)
+        del self.task_by_executor_id[executor_id]
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("node task failed: node=%s", executor_id, exc_info=task.exception())
 
     async def read_telemetry(self, node: Node) -> NodeTelemetryReading | None:
         # None when the node did not answer in time
@@ -137,111 +136,75 @@ class Scheduler:
             return None
         return readings_by_command.get(read_telemetry)
 
-    async def start_due_families(
-        self, node: Node, telemetry: NodeTelemetryReading | None, scheduler_pass: SchedulerPass
+    async def publish_telemetry(
+        self, node: Node, telemetry: NodeTelemetryReading | None, pass_started_at: float
     ) -> None:
-        # one task per family whose previous task is over and that has a due check nothing blocks
-        for due_family in self.get_due_families(node, scheduler_pass):
-            running_family = RunningFamily(node.executor_id, due_family.family)
-            if running_family in scheduler_pass.families_running_before_load:
-                continue
-            startable_checks = await self.keep_startable_checks(due_family.due_checks, node, telemetry, scheduler_pass)
-            if not startable_checks:
-                continue
-            startable_family = DueFamily(node, due_family.family, startable_checks)
-            task = asyncio.create_task(self.check_node(startable_family, scheduler_pass.started_at))
-            self.task_by_running_family[running_family] = task
-            task.add_done_callback(functools.partial(self.forget_task, running_family))
-            scheduler_pass.started_family_count += 1
+        # a failed publish must not stop the node's checks
+        if telemetry is None:
+            logger.info("node gave no telemetry: node=%s", node.executor_id)
+            return
+        try:
+            await self.decision_publisher.publish_telemetry(node, telemetry, pass_started_at)
+        except Exception:
+            logger.exception("telemetry publish failed: node=%s", node.executor_id)
 
     async def keep_startable_checks(
         self,
         due_checks: list[DueCheck],
         node: Node,
         telemetry: NodeTelemetryReading | None,
-        scheduler_pass: SchedulerPass,
+        rows: dict[tuple[str, str], CheckRow],
+        pass_started_at: float,
     ) -> list[DueCheck]:
         # a blocked check is not started and keeps its due time: the next pass asks again
         startable_checks: list[DueCheck] = []
         for due_check in due_checks:
-            start_blocker = get_start_blocker(
-                due_check.check, node, telemetry, scheduler_pass.rows, scheduler_pass.started_at
-            )
+            start_blocker = get_start_blocker(due_check.check, node, telemetry, rows, pass_started_at)
             if start_blocker is None:
                 startable_checks.append(due_check)
-                continue
-            scheduler_pass.blocked_count_by_start_blocker[start_blocker] += 1
-            if start_blocker is not due_check.previous_start_blocker:
+            elif start_blocker is not due_check.previous_start_blocker:
                 # written only when the reason changes, so the table shows since when the check is held back
-                await self.check_table.save_blocked(due_check, start_blocker, scheduler_pass.started_at)
+                await self.check_table.save_blocked(due_check, start_blocker, pass_started_at)
         return startable_checks
 
-    def forget_task(self, running_family: RunningFamily, task: asyncio.Task) -> None:
-        del self.task_by_running_family[running_family]
-        if not task.cancelled() and task.exception() is not None:
-            logger.error("check task failed: %s", running_family, exc_info=task.exception())
-
-    def get_due_families(self, node: Node, scheduler_pass: SchedulerPass) -> list[DueFamily]:
-        # the checks whose time has come by this pass, grouped by family
-        due_before = scheduler_pass.started_at + DUE_SOON_SECONDS
-        due_families: list[DueFamily] = []
-        for family, checks in self.checks_by_family.items():
-            due_checks: list[DueCheck] = []
-            for check in checks:
-                for target in get_check_targets(node, check):
-                    row = scheduler_pass.rows.get((target.target_id, check.name))
-                    # a check with no row yet is due at once
-                    if row is None or row.next_due_at <= due_before:
-                        due_checks.append(build_due_check(check, target, node, scheduler_pass.rows))
-            if due_checks:
-                due_families.append(DueFamily(node, family, due_checks))
-        return due_families
-
-    async def check_node(self, due_family: DueFamily, pass_started_at: float) -> None:
-        # run the commands the family's due checks need, then each rule decides
-        node, family = due_family.node, due_family.family
-        commands = get_commands_from_checks(due_family.due_checks)
-        readings_by_command = await self.run_commands(node, family, commands)
-        finished_at = time.time()
-        # read again: a rental that began or ended during the check makes its readings worthless
-        backend_data = await self.backend_data_source.get_backend_data()
-        if is_node_rented(node, backend_data) != node.is_rented:
-            logger.info("node changed hands during the check: node=%s family=%s", node.executor_id, family)
-            readings_by_command = {}
-        verdict_by_check_name: dict[str, str] = {}
-        for due_check in due_family.due_checks:
-            try:
-                decision = get_decision(due_check, readings_by_command, backend_data, finished_at)
-                if decision is not None and should_publish_decision(due_check, decision):
-                    is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)
-                    if not is_recorded:
-                        # saved as no decision: the row keeps the previous verdict, the next run publishes again
-                        decision = None
-                # counted from the pass, not from the end of the task: the check keeps its place in the passes
-                next_due_at = pass_started_at + self.get_seconds_until_next_run(due_check, decision)
-                await self.check_table.save_finished(due_check, decision, next_due_at)
-                verdict_by_check_name[due_check.check.name] = "none" if decision is None else decision.verdict
-            except Exception:
-                # one failed save must not leave the family's other checks unsaved
-                logger.exception("save failed: node=%s check=%s", node.executor_id, due_check.check.name)
-        logger.info(
-            "family done: node=%s family=%s seconds=%.1f verdicts=%s",
-            node.executor_id,
-            family,
-            finished_at - pass_started_at,
-            verdict_by_check_name,
-        )
-
-    async def run_commands(self, node: Node, family: Family, commands: list[Command]) -> dict[Command, Any]:
-        # no readings when the commands failed or ran past the task timeout
+    async def run_commands(self, node: Node, due_checks: list[DueCheck]) -> dict[Command, Any]:
+        # one request for everything the checks need; no readings when it failed or ran past the task timeout
+        commands = get_commands_from_checks(due_checks)
+        # reads alone may run side by side; anything heavier in the list makes the node run it in order
+        one_at_a_time = any(due_check.check.family is not Family.READS for due_check in due_checks)
         try:
             return await asyncio.wait_for(
-                self.command_runner.do_many(node, commands, one_at_a_time=family is not Family.READS),
+                self.command_runner.do_many(node, commands, one_at_a_time=one_at_a_time),
                 timeout=self.task_timeout_seconds,
             )
         except Exception:
-            logger.exception("commands failed: node=%s family=%s", node.executor_id, family)
+            logger.exception("commands failed: node=%s", node.executor_id)
             return {}
+
+    async def decide_and_save(
+        self,
+        due_check: DueCheck,
+        readings_by_command: dict[Command, Any],
+        backend_data: Any,
+        pass_started_at: float,
+        finished_at: float,
+    ) -> Decision | None:
+        # None when the rule decided nothing, the backend did not record the decision, or the save failed
+        try:
+            decision = get_decision(due_check, readings_by_command, backend_data, finished_at)
+            if decision is not None and should_publish_decision(due_check, decision):
+                is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)
+                if not is_recorded:
+                    # saved as no decision: the row keeps the previous verdict, the next run publishes again
+                    decision = None
+            # counted from the pass, not from the end of the task: the check keeps its place in the passes
+            next_due_at = pass_started_at + self.get_seconds_until_next_run(due_check, decision)
+            await self.check_table.save_finished(due_check, decision, next_due_at)
+            return decision
+        except Exception:
+            # one failed save must not leave the node's other checks unsaved
+            logger.exception("save failed: node=%s check=%s", due_check.target.target_id, due_check.check.name)
+            return None
 
     def get_seconds_until_next_run(self, due_check: DueCheck, decision: Decision | None) -> float:
         # a decision may ask to come back sooner than the period; no decision comes back soon by itself

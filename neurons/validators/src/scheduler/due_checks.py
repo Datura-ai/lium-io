@@ -10,7 +10,6 @@ from scheduler.checks.base import (
     Check,
     CheckInput,
     Decision,
-    Family,
     KnownVerdict,
     StartBlocker,
     TargetKind,
@@ -42,14 +41,6 @@ class DueCheck:
     known_verdicts: dict[type[Check], KnownVerdict] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
-class DueFamily:
-    # the unit of work: the due checks of one family on one node, run by one task
-    node: Node
-    family: Family
-    due_checks: list[DueCheck]
-
-
 def get_check_targets(node: Node, check: Check) -> list[Target]:
     # "every node", "only idle nodes" and "every rented pod" are decided here, not in each check
     if check.target_kind is TargetKind.RENTED_POD:
@@ -67,6 +58,19 @@ def build_due_check(check: Check, target: Target, node: Node, rows: dict[tuple[s
     if row is None:
         return DueCheck(check, target, commands, memory=None, known_verdicts=known_verdicts)
     return DueCheck(check, target, commands, row.memory, row.verdict, row.start_blocker, known_verdicts)
+
+
+def get_due_checks(
+    checks: list[Check], node: Node, rows: dict[tuple[str, str], CheckRow], *, due_before: float
+) -> list[DueCheck]:
+    # the checks of this node whose time has come; a check with no row yet is due at once
+    due_checks: list[DueCheck] = []
+    for check in checks:
+        for target in get_check_targets(node, check):
+            row = rows.get((target.target_id, check.name))
+            if row is None or row.next_due_at <= due_before:
+                due_checks.append(build_due_check(check, target, node, rows))
+    return due_checks
 
 
 def get_known_verdicts(
