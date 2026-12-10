@@ -14,6 +14,7 @@ from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler.targets import Node
 from services.executor_image_policy import ExecutorImageReport, ImageVerdict
 from services.executor_rollout import PREVIOUS_RELEASE_CURRENT_CYCLES
+from services.task.messages import ExecutorImageMessages
 
 SECONDS_PER_BLOCK = 12
 # the wave counts this span in its cycles; here it is the same span on the clock
@@ -97,6 +98,10 @@ class ExecutorImageCheck(Check):
     def decide_verdict(self, check_input: CheckInput) -> Decision:
         # the image the executor runs against the release the registry serves and the ones it just replaced
         reading: ExecutorImageRegistryReading = check_input.readings[AskRegistryAboutExecutorImage]
+        if reading.session_tdx_attestation_passed is True:
+            return Decision(Verdict.OK, reason=ExecutorImageMessages.SKIPPED.reason)
+        if self.preparation is not None and reading.session_tdx_attestation_passed is None:
+            return Decision(Verdict.UNKNOWN, reason="session_attestation_unavailable")
         if reading.expected_digest is None:
             return Decision(
                 Verdict.UNKNOWN, reason=ExecutorImageReason.EXPECTED_DIGEST_UNREAD, next_memory=check_input.memory
@@ -121,7 +126,7 @@ class ExecutorImageCheck(Check):
             return Decision(
                 Verdict.UNKNOWN, reason=ExecutorImageReason.BUILD_PUBLICATION_UNREAD, next_memory=next_memory
             )
-        is_rented = check_input.target.is_rented
+        is_rented = check_input.target.is_rented and bool(check_input.target.rental_pod_ids)
         report = ExecutorImageReport(
             status=image_status,
             observed_digest=reading.observed_digest,

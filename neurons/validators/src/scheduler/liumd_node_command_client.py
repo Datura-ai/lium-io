@@ -13,6 +13,7 @@ from pydantic import TypeAdapter
 from clients.subtensor_client import SubtensorClient
 from core.config import settings
 from scheduler.commands.base import NodeCommand
+from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler.targets import Node
 from services.liumd_exec_client import (
     REFUSAL_ERRORS_BY_EXIT,
@@ -270,7 +271,13 @@ class LiumdNodeCommandClient:
                     exc,
                 )
                 return {}
-        return get_readings_by_command(node, commands, timing.answer)
+        readings = get_readings_by_command(node, commands, timing.answer)
+        machine = ReadMachineSpecs()
+        if machine in readings and node_ssh.observed_registration is not None:
+            passed = node_ssh.observed_registration.get("tdx_attestation_passed")
+            if type(passed) is bool:
+                readings[machine] = readings[machine].model_copy(update={"session_tdx_attestation_passed": passed})
+        return readings
 
     async def get_live_connection(self, node: Node, timing: CommandsTiming) -> NodeSshConnection:
         # the node's kept connection while open, young and opened through this miner, else a new one over a fresh key

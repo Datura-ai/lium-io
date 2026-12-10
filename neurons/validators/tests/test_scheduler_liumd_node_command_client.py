@@ -15,6 +15,7 @@ from pydantic import BaseModel, model_validator
 from scheduler import liumd_node_command_client as liumd_node_command_client_module
 from scheduler.commands.base import NodeCommand
 from scheduler.commands.disk_usage import DiskUsageReading, ReadDiskUsage
+from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler.commands.registry_pull import PullRegistryImage, RegistryPullReading
 from scheduler.commands.verifyx import RunVerifyX
 from scheduler.liumd_node_command_client import (
@@ -901,3 +902,18 @@ async def test_single_active_challenge_sent_only_with_a_full_worker_window(keypa
     service.next_wave_estimate = now + 900
     await client.do_many(NODE, [command], one_at_a_time=True)
     assert [c["name"] for c in json.loads(connection.process.stdin.data)["commands"]] == [command.name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verified", [True, False, None])
+async def test_machine_read_preserves_the_session_attestation(keypair, verified):
+    command = ReadMachineSpecs()
+    connection = KeptFakeConnection(make_answer([{"name": command.name, "reading": {}, "error": None, "elapsed_ms": 5}]))
+    miner = make_miner_service_opening(connection)
+    registration = {"tdx_attestation_passed": verified} if verified is not None else None
+    miner.open_node_ssh_connection_with_key_removed = AsyncMock(return_value=NodeSshConnection(
+        connection=connection, key_exchange_ms=40, ssh_connect_ms=30, observed_registration=registration))
+
+    readings = await make_client_on(keypair, miner).do_many(NODE, [command], one_at_a_time=False)
+
+    assert readings[command].session_tdx_attestation_passed is verified

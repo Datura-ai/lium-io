@@ -1,5 +1,7 @@
 """DAH-8032: the executor_image rule on the registry reading, and the follow-up command that builds that reading."""
 
+from dataclasses import replace
+
 import pytest
 from core.config import settings
 from scheduler.checks.base import Decision, TargetKind, Verdict
@@ -32,6 +34,7 @@ RENTED_NODE = Node(
     miner_hotkey="miner-hotkey",
     public_address="203.0.113.7",
     is_rented=True,
+    rental_pod_ids=frozenset({"pod-1"}),
     rented_pods=(),
 )
 MEMORY_OF_EXPECTED = ExecutorImageMemory(expected_digest=EXPECTED_DIGEST, replaced_releases=())
@@ -355,11 +358,14 @@ async def test_the_expected_digest_is_read_once_for_the_nodes_that_ask_within_th
     assert registry.expected_digest_read_count == 1
 
 
-@pytest.mark.parametrize("target,expected_verdict", [(NODE, Verdict.FAILED), (RENTED_NODE, Verdict.OK)])
+@pytest.mark.parametrize("target,expected_verdict", [
+    (NODE, Verdict.FAILED), (RENTED_NODE, Verdict.OK),
+    (replace(RENTED_NODE, rental_pod_ids=frozenset()), Verdict.FAILED),
+])
 def test_the_current_cycle_policy_decides_a_previous_image_even_when_node_memory_keeps_it(target, expected_verdict):
     snapshot = build_expected_image_snapshot(EXPECTED_DIGEST)
     preparation = CyclePreparation(100, snapshot, True, True)
-    reading = ExecutorImageRegistryReading(PREVIOUS_DIGEST, EXPECTED_DIGEST, BuildPublication.PUBLISHED)
+    reading = ExecutorImageRegistryReading(PREVIOUS_DIGEST, EXPECTED_DIGEST, BuildPublication.PUBLISHED, False)
     memory = ExecutorImageMemory(EXPECTED_DIGEST, (ReplacedRelease(PREVIOUS_DIGEST, CHECKED_AT),))
     inputs = build_check_input({ReadCyclePreparation: preparation, AskRegistryAboutExecutorImage: reading},
                                target=target, memory=memory)
@@ -368,16 +374,32 @@ def test_the_current_cycle_policy_decides_a_previous_image_even_when_node_memory
 
     assert decision.verdict == expected_verdict
     assert decision.evidence.status == ImageVerdict.OUTDATED
-    assert decision.evidence.rented_when_read == target.is_rented
+    assert decision.evidence.rented_when_read == bool(target.rental_pod_ids)
 
 
 @pytest.mark.parametrize("policy_digest", [None, OTHER_DIGEST])
 def test_an_unobserved_or_changed_cycle_policy_leaves_the_image_unresolved(policy_digest):
     preparation = CyclePreparation(100, build_expected_image_snapshot(policy_digest), True, True)
-    reading = ExecutorImageRegistryReading(PREVIOUS_DIGEST, EXPECTED_DIGEST, BuildPublication.PUBLISHED)
+    reading = ExecutorImageRegistryReading(PREVIOUS_DIGEST, EXPECTED_DIGEST, BuildPublication.PUBLISHED, False)
     inputs = build_check_input({ReadCyclePreparation: preparation, AskRegistryAboutExecutorImage: reading})
 
     decision = ExecutorImageCheck(ReadCyclePreparation(lambda: None)).decide_verdict(inputs)
 
     assert decision.verdict == Verdict.UNKNOWN
     assert decision.spec_values is None
+
+
+@pytest.mark.asyncio
+async def test_image_observation_uses_the_session_outcome_before_registry_access(monkeypatch):
+    readings = build_node_readings(OTHER_DIGEST)
+    registry = FakeRegistry(None, None)
+    patch_registry(monkeypatch, registry)
+    machine = ReadMachineSpecs()
+    readings[machine] = readings[machine].model_copy(update={"session_tdx_attestation_passed": True})
+
+    image_reading = await AskRegistryAboutExecutorImage().run_after_node_readings(readings)
+    decision = ExecutorImageCheck(ReadCyclePreparation(lambda: None)).decide_verdict(
+        build_check_input({AskRegistryAboutExecutorImage: image_reading, ReadCyclePreparation: None}))
+
+    assert registry.expected_digest_read_count == 0 and not registry.asked_builds
+    assert decision.verdict is Verdict.OK and decision.spec_values is None

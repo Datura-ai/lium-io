@@ -18,6 +18,7 @@ class MachineSpecsReading(BaseModel):
     gpu_details: list[dict[str, Any]]
     gpu_uuids: str
     gpu_model_count: str | None
+    session_tdx_attestation_passed: bool | None = None
 
     @model_validator(mode="before")
     @classmethod

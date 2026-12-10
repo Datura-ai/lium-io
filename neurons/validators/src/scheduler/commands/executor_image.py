@@ -36,6 +36,7 @@ class ExecutorImageRegistryReading:
     observed_digest: str | None    # None when the scrape does not say which container the executor runs in
     expected_digest: str | None    # None when the registry did not answer
     build_publication: BuildPublication
+    session_tdx_attestation_passed: bool | None = None
 
 
 async def read_expected_executor_digest_or_none() -> str | None:
@@ -79,6 +80,8 @@ class AskRegistryAboutExecutorImage(FollowUpCommand):
     async def run_after_node_readings(self, readings_by_command: dict[Command, Any]) -> ExecutorImageRegistryReading:
         # the digest of the executor's own container from the scrape, against the registry of the executor release
         machine_specs: MachineSpecsReading = readings_by_command[ReadMachineSpecs()]
+        if machine_specs.session_tdx_attestation_passed is True:
+            return ExecutorImageRegistryReading(None, None, BuildPublication.NOT_ASKED, True)
         observed_digest = observed_executor_digest(machine_specs.specs)
         expected_digest = await expected_executor_digest.get_expected_digest()
         build_publication = BuildPublication.NOT_ASKED
@@ -88,4 +91,5 @@ class AskRegistryAboutExecutorImage(FollowUpCommand):
             observed_digest=observed_digest,
             expected_digest=expected_digest,
             build_publication=build_publication,
+            session_tdx_attestation_passed=machine_specs.session_tdx_attestation_passed,
         )
