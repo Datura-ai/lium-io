@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 import redis.exceptions
 from pydantic import BaseModel, ValidationError
 from protocol.vc_protocol.compute_requests import FabricPort, RentedFabricPortResponse, RentedPod
-from services.roce_link_probe import _is_active
+from services.roce_link_probe import is_active
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -37,7 +37,7 @@ from core.utils import _m, get_extra_info
 from ..messages import RentedFabricPortMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
-from .rented_gpu_drop import _RENTED_POD_STATUSES
+from .rented_gpu_drop import RENTED_POD_STATUSES
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +104,7 @@ def down_ports(baseline: list[str], ports: list[dict], was_down: frozenset[str] 
             down.append(FabricPort(device=device, port=number, state="gone"))
         elif _state_unread(port) and key in was_down:
             down.append(FabricPort(device=device, port=number, state="unread"))
-        elif not _is_active(port) and not _state_unread(port):
+        elif not is_active(port) and not _state_unread(port):
             text = {
                 name: str(port.get(name) or "")[:MAX_PORT_TEXT_LENGTH] or None
                 for name in ("link_layer", "phys_state", "driver")
@@ -122,13 +122,15 @@ class RentedFabricPortCheck:
     async def run(self, ctx: Context) -> CheckResult:
         rented_data = ctx.state.rented_data
         rented_executor = rented_data.executors.get(ctx.executor.uuid) if rented_data else None
-        # The executor UUID is miner-reported: a rental held under another miner's hotkey is not this node's.
-        if rented_executor is not None and rented_executor.miner_hotkey != ctx.miner_hotkey:
+        # The executor UUID is miner-reported: a rental held under another miner's hotkey is not this node's, and the
+        # mark under that UUID is the rented node's, so it is left alone.
+        held_by_other_hotkey = rented_executor is not None and rented_executor.miner_hotkey != ctx.miner_hotkey
+        if held_by_other_hotkey:
             rented_executor = None
-        pods = [pod for pod in (rented_executor.pods if rented_executor else []) if pod.status in _RENTED_POD_STATUSES]
+        pods = [pod for pod in (rented_executor.pods if rented_executor else []) if pod.status in RENTED_POD_STATUSES]
         key = f"{RENTED_FABRIC_PORT_KEY_PREFIX}:{ctx.executor.uuid}"
         if not pods:
-            if not settings.DRY_RUN:
+            if not settings.DRY_RUN and not held_by_other_hotkey:
                 await self._delete_mark(ctx, key)
             return CheckResult(passed=True, event=render_message(Msg.NOT_RENTED, ctx=ctx, check_id=self.check_id))
 
@@ -182,7 +184,7 @@ class RentedFabricPortCheck:
         elif error or not isinstance(ports, list):
             return None
         rows = [port for port in ports if isinstance(port, dict)]
-        baseline = sorted(set(mark.active_port_keys) | {port_key(port) for port in rows if _is_active(port)})[:MAX_PORTS]
+        baseline = sorted(set(mark.active_port_keys) | {port_key(port) for port in rows if is_active(port)})[:MAX_PORTS]
         was_down = frozenset(key for keys in mark.notified_down_ports_by_pod.values() for key in keys)
         down = down_ports(baseline, rows, was_down)
         # with no read port down, an unread one could be down or back: no fault and no recovery this cycle
@@ -210,6 +212,10 @@ class RentedFabricPortCheck:
             if down:
                 # owed a recovery from the first try on: the backend may have recorded the fault without an answer
                 notified.setdefault(pod.pod_id, [])
+            else:
+                # the backend may close the fault without its answer reaching us: drop the old down ports, so the
+                # same ports failing again before the retry are posted down, not taken as already told
+                notified[pod.pod_id] = []
             answer = await self._post(ctx, pod.pod_id, "down" if down else "recovered", down, baseline, since, now)
             answered = answer is not None and answer.delivery != _RETRY_DELIVERY
             outcomes.append(PodNotice(pod.pod_id, answered))

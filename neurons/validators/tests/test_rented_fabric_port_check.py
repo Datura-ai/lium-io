@@ -26,7 +26,7 @@ def _port(device: str, state: str = "4: ACTIVE") -> dict:
     return {"device": device, "port": "1", "link_layer": "InfiniBand", "state": state, "phys_state": "5: LinkUp"}
 
 
-def _ctx(context_factory, services, ports, *, rented=True, scrape_error=None, pods=POD_IDS):
+def _ctx(context_factory, services, ports, *, rented=True, scrape_error=None, pods=POD_IDS, miner_hotkey="miner-hotkey"):
     executor = default_executor()
     specs: dict = {"infiniband_ports": ports}
     if scrape_error:
@@ -41,7 +41,8 @@ def _ctx(context_factory, services, ports, *, rented=True, scrape_error=None, po
             )
         }
     ) if rented else RentedExecutorsResponse(executors={})
-    return context_factory(services=services, state=build_state(specs=specs, rented_data=rented_data), executor=executor)
+    state = build_state(specs=specs, rented_data=rented_data)
+    return context_factory(services=services, state=state, executor=executor, miner_hotkey=miner_hotkey)
 
 
 def _services(answer=RECORDED):
@@ -131,6 +132,35 @@ async def test_a_port_back_before_the_retry_is_still_posted_its_recovery(context
     assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_0"]), (POD_IDS[0], "recovered", [])]
     await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
     assert len(_posts(services)) == 2  # the answered recovery is not posted again
+
+
+@pytest.mark.asyncio
+async def test_the_same_ports_failing_again_after_a_lost_recovery_answer_are_posted_down(context_factory):
+    # review on 2c215b48: a lost `recovered` answer must not leave the old down ports, or the repeat fault is skipped
+    services = _services()
+    up, down = [_port("mlx5_0")], [_port("mlx5_0", "1: DOWN")]
+    await _run(context_factory, services, up, pods=POD_IDS[:1])
+    await _run(context_factory, services, down, pods=POD_IDS[:1])
+    services.backend.report_rented_fabric_port.return_value = None
+    await _run(context_factory, services, up, pods=POD_IDS[:1])
+    services.backend.report_rented_fabric_port.return_value = RECORDED
+    await _run(context_factory, services, down, pods=POD_IDS[:1])
+    assert _posts(services) == [
+        (POD_IDS[0], "down", ["mlx5_0"]),
+        (POD_IDS[0], "recovered", []),
+        (POD_IDS[0], "down", ["mlx5_0"]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_second_miner_reporting_the_same_executor_keeps_the_rented_nodes_mark(context_factory):
+    # review on 2c215b48: that miner has no pods here; deleting the mark would lose the rented node's baseline
+    services = _services()
+    await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1])
+    result = await _run(context_factory, services, [_port("mlx5_0")], pods=POD_IDS[:1], miner_hotkey="other-hotkey")
+    assert result.event.reason_code == Msg.NOT_RENTED.reason
+    await _run(context_factory, services, [], pods=POD_IDS[:1])
+    assert _posts(services) == [(POD_IDS[0], "down", ["mlx5_0"])]
 
 
 @pytest.mark.asyncio
