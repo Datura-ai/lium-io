@@ -254,11 +254,7 @@ class Scheduler:
         # run the commands the family's due checks need, then each rule decides
         node, family = due_family.node, due_family.family
         commands = get_commands_from_checks(due_family.due_checks)
-        readings_by_command: dict[Command, Any] = {}
-        try:
-            readings_by_command = await self.run_commands(node, family, commands)
-        except Exception:
-            logger.exception("commands failed: node=%s family=%s", node.executor_id, family)
+        readings_by_command = await self.run_commands(node, family, commands)
         # one time for the whole family: its checks come due together again
         finished_at = time.time()
         for due_check in due_family.due_checks:
@@ -269,11 +265,15 @@ class Scheduler:
                 logger.exception("save failed: node=%s check=%s", node.executor_id, due_check.check.name)
 
     async def run_commands(self, node: Node, family: Family, commands: list[Command]) -> dict[Command, Any]:
-        # raises when the commands ran past the task timeout
-        return await asyncio.wait_for(
-            self.command_runner.do_many(node, commands, one_at_a_time=family is not Family.READS),
-            timeout=self.task_timeout_seconds,
-        )
+        # no readings when the commands failed or ran past the task timeout
+        try:
+            return await asyncio.wait_for(
+                self.command_runner.do_many(node, commands, one_at_a_time=family is not Family.READS),
+                timeout=self.task_timeout_seconds,
+            )
+        except Exception:
+            logger.exception("commands failed: node=%s family=%s", node.executor_id, family)
+            return {}
 
     async def decide_and_save(
         self,
