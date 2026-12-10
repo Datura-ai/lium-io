@@ -16,6 +16,7 @@ from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.checks.duplicate_executor import DuplicateExecutorCheck
 from scheduler.checks.docker_cpu import DockerCpuCheck
 from scheduler.checks.executor_image import ExecutorImageCheck
+from scheduler.checks.gpu_clock_lock import GpuClockLockCheck
 from scheduler.checks.gpu_count import GpuCountCheck
 from scheduler.checks.gpu_fingerprint import GpuFingerprintCheck
 from scheduler.checks.gpu_fault import GpuFaultCheck
@@ -23,6 +24,7 @@ from scheduler.checks.gpu_kernel_count import GpuKernelCountCheck
 from scheduler.checks.gpu_memory_health import GpuMemoryHealthCheck
 from scheduler.checks.gpu_model_measured import GpuModelMeasuredCheck
 from scheduler.checks.gpu_model_valid import GpuModelValidCheck
+from scheduler.checks.gpu_power_limit import GpuPowerLimitCheck
 from scheduler.checks.gpu_thermal_throttle import GpuThermalThrottleCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.gpu_work_proof import GpuWorkProofCheck
@@ -39,6 +41,7 @@ from scheduler.checks.ports import PortsCheck
 from scheduler.checks.provider_maintenance import ProviderMaintenanceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.checks.rental_network import RentalNetworkCheck
+from scheduler.checks.rented_gpu_inventory import RentedGpuInventoryCheck
 from scheduler.checks.rented_pod_ownership import RentedPodOwnershipCheck
 from scheduler.checks.rented_pod_proc_filesystem import RentedPodProcFilesystemCheck
 from scheduler.checks.rented_pod_resources import RentedPodResourcesCheck
@@ -120,7 +123,8 @@ def construct_scheduler(
             RentedPodProcFilesystemCheck, RentedPodStorageCheck, RentedPodOwnershipCheck,
         ))]
         checks.extend((DuplicateExecutorCheck(miner_service.redis_service), GpuFingerprintCheck(miner_service.redis_service),
-                       SpecChangeCheck(miner_service.redis_service)))
+                       SpecChangeCheck(miner_service.redis_service), RentedGpuInventoryCheck(miner_service.redis_service),
+                       GpuClockLockCheck(miner_service.redis_service), GpuPowerLimitCheck()))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:

@@ -29,6 +29,10 @@ STALE_LOCK_GRACE_SECONDS = 30 * 60
 STUCK_LOCK_LOG_MSG = "gpu_clock_lock: stuck lock record, GPU unrentable until its clock reset succeeds"
 
 
+def is_stale_clock_lock(record: dict, live_pods: set[str] | frozenset[str], observed_at: float) -> bool:
+    return record.get("pod_id") not in live_pods and observed_at - record.get("locked_at", 0) >= STALE_LOCK_GRACE_SECONDS
+
+
 class GpuClockLockCheck:
     check_id = "gpu.validate.clock_lock"
     fatal = True
@@ -44,7 +48,7 @@ class GpuClockLockCheck:
                 if not isinstance(raw, (str, bytes)):
                     continue
                 record = json.loads(raw)
-                if record.get("pod_id") not in live_pods and time.time() - record.get("locked_at", 0) >= STALE_LOCK_GRACE_SECONDS:
+                if is_stale_clock_lock(record, live_pods, time.time()):
                     stale[uuid] = raw
         except Exception:
             stale = {}  # Redis down: the create path still refuses a recorded GPU; judged next cycle

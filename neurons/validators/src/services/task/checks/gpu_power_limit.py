@@ -131,6 +131,47 @@ class LiveCapReadout:
     recapped_watts_by_uuid: dict[str, int]
 
 
+def classify_gpu_power_limits(
+    gpu_details: list[dict], floors: dict[str, float],
+) -> tuple[list[GpuPowerMeasurement], list[GpuPowerMeasurement], list[GpuPowerMeasurement], list[GpuPowerMeasurement]]:
+    # Separate reportable, incomplete, unsupported and below-floor card measurements.
+    measurements: list[GpuPowerMeasurement] = []
+    incomplete: list[GpuPowerMeasurement] = []
+    unsupported: list[GpuPowerMeasurement] = []
+    rejected: list[GpuPowerMeasurement] = []
+
+    for index, detail in enumerate(gpu_details):
+        current_limit = _to_float(detail.get("power_limit"))
+        default_limit = _to_float(detail.get("power_default_limit"))
+        max_limit = _to_float(detail.get("power_max_limit"))
+        measurement = GpuPowerMeasurement(
+            index=index,
+            name=detail.get("name"),
+            uuid=detail.get("uuid"),
+            power_limit=current_limit,
+            power_default_limit=default_limit,
+            power_min_limit=_to_float(detail.get("power_min_limit")),
+            power_max_limit=max_limit,
+        )
+
+        if current_limit is None and measurement.name in UNIFIED_MEMORY_GPU_MODELS:
+            # DAH-5863: the GB10 has no settable power limit (NVML answers Not Supported), so there is no cap
+            # to judge; every other model with no reading still fails below
+            unsupported.append(measurement)
+            continue
+        if current_limit is None or default_limit is None or default_limit <= 0:
+            incomplete.append(measurement)
+            continue
+
+        ratio = current_limit / default_limit
+        measurement.power_limit_ratio = round(ratio, 4)
+        measurements.append(measurement)
+
+        if ratio < floors.get(measurement.uuid or "", floors.get("", MIN_POWER_LIMIT_RATIO)):
+            rejected.append(measurement)
+    return measurements, incomplete, unsupported, rejected
+
+
 class GpuPowerLimitCheck:
     """Gate validation on the current GPU power cap relative to the default cap."""
 
@@ -168,41 +209,9 @@ class GpuPowerLimitCheck:
                 updates=_with_host_limits(ctx, readout.records, readout.recapped_watts_by_uuid),
             )
 
-        measurements: list[GpuPowerMeasurement] = []
-        incomplete: list[GpuPowerMeasurement] = []
-        unsupported: list[GpuPowerMeasurement] = []
-        rejected: list[GpuPowerMeasurement] = []
-        floors = await self._rented_floors(ctx)
-
-        for index, detail in enumerate(ctx.state.gpu_details or []):
-            current_limit = _to_float(detail.get("power_limit"))
-            default_limit = _to_float(detail.get("power_default_limit"))
-            max_limit = _to_float(detail.get("power_max_limit"))
-            measurement = GpuPowerMeasurement(
-                index=index,
-                name=detail.get("name"),
-                uuid=detail.get("uuid"),
-                power_limit=current_limit,
-                power_default_limit=default_limit,
-                power_min_limit=_to_float(detail.get("power_min_limit")),
-                power_max_limit=max_limit,
-            )
-
-            if current_limit is None and measurement.name in UNIFIED_MEMORY_GPU_MODELS:
-                # DAH-5863: the GB10 has no settable power limit (NVML answers Not Supported), so there is no cap
-                # to judge; every other model with no reading still fails below
-                unsupported.append(measurement)
-                continue
-            if current_limit is None or default_limit is None or default_limit <= 0:
-                incomplete.append(measurement)
-                continue
-
-            ratio = current_limit / default_limit
-            measurement.power_limit_ratio = round(ratio, 4)
-            measurements.append(measurement)
-
-            if ratio < floors.get(measurement.uuid or "", floors.get("", MIN_POWER_LIMIT_RATIO)):
-                rejected.append(measurement)
+        measurements, incomplete, unsupported, rejected = classify_gpu_power_limits(
+            ctx.state.gpu_details or [], await self._rented_floors(ctx),
+        )
 
         if rejected:
             stale_cap_event = await self._rescue_stale_lium_caps(ctx, rejected)

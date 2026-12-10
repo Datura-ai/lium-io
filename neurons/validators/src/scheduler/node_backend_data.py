@@ -25,6 +25,7 @@ def build_node_backend_data(
         banned_provider_gpu_uuids=backend_data.banned_provider_guids,
         retained_volume_pod_ids=backend_data.retained_volume_pod_ids,
         is_spot=executor_id in backend_data.spot_executor_ids,
+        default_job_owner=backend_data.get_default_job_owner(executor_id),
     )
 
 
