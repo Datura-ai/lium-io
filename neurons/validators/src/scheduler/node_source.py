@@ -67,6 +67,7 @@ class MinerNodeSource:
                     miner_hotkey=node_location.miner_hotkey,
                     public_address=node_location.public_address,
                     is_rented=rented_executor is not None,
+                    rental_pod_ids=frozenset(pod.pod_id for pod in rented_executor.pods) if rented_executor else frozenset(),
                     rented_pods=get_watched_rented_pods(executor_id, rented_executor),
                     miner_coldkey=node_location.miner_coldkey,
                     executor_port=node_location.executor_port,

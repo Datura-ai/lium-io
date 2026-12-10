@@ -754,6 +754,21 @@ async def test_a_node_whose_rented_state_changed_during_the_task_gets_no_decisio
 
 
 @pytest.mark.asyncio
+async def test_replacing_a_rented_pod_without_ssh_discards_the_checks():
+    node = dataclasses.replace(IDLE_NODE, is_rented=True, rental_pod_ids=frozenset({"first"}))
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], target_kind=TargetKind.NODE)
+    fakes = build_scheduler([check], [node])
+    fakes.storage.current_node_by_executor_id[node.executor_id] = dataclasses.replace(
+        node, rental_pod_ids=frozenset({"second"})
+    )
+
+    await run_one_pass(fakes.scheduler)
+
+    assert not check.check_inputs
+    assert fakes.check_table.saved_finishes[0].decision is None
+
+
+@pytest.mark.asyncio
 async def test_a_node_gone_during_the_task_gets_no_decision_and_comes_back_soon():
     check = RecordingCheck("alpha", Family.READS, [ReadAlpha()])
     fakes = build_scheduler([check], [IDLE_NODE])

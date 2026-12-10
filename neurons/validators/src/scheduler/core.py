@@ -107,10 +107,15 @@ class Scheduler:
         finished_at = time.time()
         # a rental that began or ended during the checks, or a node that is gone, makes their readings worthless
         node_now = await self.storage.get_node(node.executor_id)
-        registration_unchanged = node_now is not None and node_now.miner_hotkey == node.miner_hotkey
-        rental_unchanged = registration_unchanged and node_now.is_rented == node.is_rented and {
-            pod.pod_id for pod in node_now.rented_pods
-        } == {pod.pod_id for pod in node.rented_pods}
+        rental_unchanged = (
+            node_now is not None
+            and node_now.miner_hotkey == node.miner_hotkey
+            and node_now.public_address == node.public_address
+            and node_now.executor_port == node.executor_port
+            and node_now.is_rented == node.is_rented
+            and node_now.rental_pod_ids == node.rental_pod_ids
+            and set(node_now.rented_pods) == set(node.rented_pods)
+        )
         if not rental_unchanged:
             logger.info("node changed hands during its checks: node=%s", node.executor_id)
             readings_by_command = {}
@@ -145,6 +150,8 @@ class Scheduler:
                 "pass_id": scheduler_pass_id.get(), "rental_unchanged": rental_unchanged,
                 "executor_uuid": node.executor_id, "miner_hotkey": node.miner_hotkey,
                 "miner_coldkey": node.miner_coldkey, "executor_ip": node.public_address,
+                "netuid": settings.BITTENSOR_NETUID, "is_rented": node.is_rented,
+                "rental_pod_ids": sorted(node.rental_pod_ids),
                 **({"executor_port": node.executor_port} if node.executor_port is not None else {}),
                 "started_at": commands_started_at, "finished_at": finished_at,
                 "is_spot": node_backend_data.is_spot,

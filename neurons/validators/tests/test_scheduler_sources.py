@@ -180,6 +180,7 @@ async def test_nodes_are_every_listed_node_merged_with_its_rental_state():
             public_address="203.0.113.7",
             executor_port=8001,
             is_rented=True,
+            rental_pod_ids=frozenset({"pod-running", "pod-without-ssh", "pod-rebooting"}),
             rented_pods=(
                 RentedPod(
                     pod_id="pod-running",
@@ -215,6 +216,7 @@ async def test_a_rented_executor_no_miner_listed_is_still_a_node():
             miner_hotkey="miner-b",
             public_address="10.0.0.1",
             is_rented=True,
+            rental_pod_ids=frozenset({"pod-1"}),
             rented_pods=(
                 RentedPod(
                     pod_id="pod-1",
@@ -297,6 +299,7 @@ async def test_a_node_keeps_the_id_the_miner_sent_and_matches_the_backend_rental
             public_address="203.0.113.7",
             executor_port=8001,
             is_rented=True,
+            rental_pod_ids=frozenset({"pod-1"}),
             rented_pods=(
                 RentedPod(
                     pod_id="pod-1",

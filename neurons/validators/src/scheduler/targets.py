@@ -25,6 +25,7 @@ class Node:
     rented_pods: tuple[RentedPod, ...]    # only the running ones with an SSH port
     miner_coldkey: str | None = None    # None for a node only the backend lists
     executor_port: int | None = None
+    rental_pod_ids: frozenset[str] = frozenset()    # includes stopped pods and pods without SSH
 
     @property
     def target_id(self) -> str:
