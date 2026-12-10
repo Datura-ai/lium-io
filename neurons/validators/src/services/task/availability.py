@@ -497,9 +497,11 @@ REASONS_THAT_HIDE_AT_ONCE = frozenset(
 # (DAH-7044: an unreadable rental-probe record, or a probe the validator cannot run for a reason on its own side,
 # neither lists an unproven node nor hides a proven one)
 # (GPU_FOREIGN_PROCESS: the GPU usage check is fatal and runs before the later checks re-read the stored holds)
+# (GPU_LOST_CARDS_WITHHELD: a pod's new cards withheld stops the run where an unread pod does)
 REASONS_THAT_KEEP_STORED = frozenset(
     {
         "GPU_FOREIGN_PROCESS",
+        "GPU_LOST_CARDS_WITHHELD",
         "GPU_LOST_POD_UNREAD",
         "NVML_DIGEST_UNREAD",
         "RENTAL_PROBE_PROOF_UNREADABLE",

@@ -27,17 +27,22 @@ from services.redis_service import (
     GPU_ANCHOR_KEY,
     GPU_HOLDER_RELEASE_SECONDS,
     GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS,
+    VERIFIED_JOB_COUNT_KEY,
     RedisWrites,
     anchor_holder,
+    anchor_uuids,
     gpu_anchor_holder_key,
     gpu_identity_pass_key,
+    gpu_uuid_key,
     holder_executor,
     holder_hotkey,
+    same_node,
 )
 
 from ..messages import GpuAttestationIdentityMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
 from .banned_provider import has_live_rental, reported_gpu_uuids
+from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
 
@@ -108,22 +113,22 @@ KEY_HOST = "gpu_identity:host"  # executor address:port -> {uuids, slots}
 # redis_service). Refused in every mode: shadow must not move the anchor onto them.
 REANCHOR_REFUSING_FINDINGS = {"serial_moved", "identity_moved", "hardware_changed_under_uuid", "identity_changed"}
 _HEX32 = re.compile(r"[0-9a-f]{32}")
+_UUID_PREFIXES = re.compile(r"^(?:(?:mig|gpu)-)+")
 
 
 def placeholder_uuid(gpu_uuid: str) -> bool:
-    """A UUID whose 32 hex digits are all one, in any case and spacing, with or without the GPU- or MIG- prefix and
-    the dashes: a filler value, never a card's."""
-    digits = gpu_uuid.strip().lower()
-    for prefix in ("mig-", "gpu-"):
-        digits = digits.removeprefix(prefix)
+    """A UUID whose 32 hex digits are all one, in any case and spacing, with or without GPU-/MIG- prefixes (in any
+    order) and the dashes: a filler value, never a card's."""
+    digits = _UUID_PREFIXES.sub("", "".join(gpu_uuid.split()).lower())
     digits = digits.split("/")[0].replace("-", "")
     return bool(_HEX32.fullmatch(digits)) and len(set(digits)) == 1
 
 
 # ECC on/off moves the reported total by ~6%; a different model moves it far more.
 CAPACITY_TOLERANCE = 0.10
-# compared lowercased and without spaces; a serial of one repeated character is filler too
-NO_SERIAL = {"", "n/a", "[n/a]", "notsupported", "none", "unknown"}
+# compared lowercased and without spaces: NVML's and the tools' "no serial" words, bracketed or repeated; a serial of
+# one repeated character is filler too
+NO_SERIAL = re.compile(r"(?:n/a|notsupported|notavailable|none|unknown|\[|\])*")
 # These fields a real swap or a model spoof would have to keep; VBIOS and driver change on legit updates.
 PINNED_HW_FIELDS = ("name", "capacity", "serial")
 SWAP_FINDINGS = {"identity_moved", "serial_moved", "uuids_changed_same_slots"}
@@ -205,7 +210,7 @@ def _text(raw) -> str | None:
 def _serial(hw: dict) -> str | None:
     serial = (hw.get("serial") or "").strip()
     compact = "".join(serial.split()).lower()
-    return None if compact in NO_SERIAL or len(set(compact)) == 1 else serial
+    return None if NO_SERIAL.fullmatch(compact) or len(set(compact)) == 1 else serial
 
 
 def hw_changes(previous: dict, current: dict, sxm_on_pcie_adapter: bool = False) -> list[str]:
@@ -289,22 +294,39 @@ def cc_vbios_findings(hw_by_uuid: dict[str, dict], rows: list[dict], minimums: d
     return found
 
 
-# the fault a check names when it keeps new cards from the backend because new_cards_withheld says so
+# the faults a check names when it keeps new cards from the backend because new_cards_withheld says so: the identity
+# check refuses them, or could not judge them (its record unreadable, or no time left in the cycle)
 FAULT_CARDS_WITHHELD = "cards_withheld"
+FAULT_IDENTITY_UNREAD = "identity_unread"
+# cycle time kept after the judgement, to report the result
+JUDGE_RESERVE_SECONDS = 30
 
 
-async def new_cards_withheld(ctx: Context) -> bool:
-    """Whether the cards this cycle lists must not be handed to the backend as a rented pod's new ones: this check,
-    run as a re-anchor that records nothing, refuses them or could not read its pins. For the checks that run before
-    this one (RentedGpuDropCheck, GpuLossHoldCheck); judged afresh every cycle, nothing is kept."""
+async def new_cards_withheld(ctx: Context) -> str | None:
+    """The fault that keeps the cards this cycle lists from the backend as a rented pod's new ones, or None: this
+    check, run as a re-anchor that records nothing, refuses them (FAULT_CARDS_WITHHELD) or could not judge them
+    (FAULT_IDENTITY_UNREAD). For the checks that run before this one (RentedGpuDropCheck, GpuLossHoldCheck,
+    GpuFingerprintCheck): judged once per cycle (the verdict is kept on ctx for the others) and only within the
+    task's time left, so a slow read withholds the cards instead of the deadline cancelling the cycle."""
+    listed = ",".join(sorted(set(reported_gpu_uuids(ctx))))
+    if listed in ctx.gpu_cards_judged:
+        return ctx.gpu_cards_judged[listed]
+    fault = FAULT_IDENTITY_UNREAD
+    budget = task_seconds_left(ctx) - JUDGE_RESERVE_SECONDS
     try:
-        judged = await GpuAttestationIdentityCheck(record=False).run(ctx.model_copy(update={"gpu_reanchor": True}))
+        if budget <= 0:
+            raise TimeoutError
+        async with asyncio.timeout(budget):
+            judged = await GpuAttestationIdentityCheck(record=False).run(ctx.model_copy(update={"gpu_reanchor": True}))
+        if not (judged.event.what_we_saw or {}).get("identity_unread"):
+            refused = judged.event.reason_code == Msg.REANCHOR_REFUSED.reason
+            fault = FAULT_CARDS_WITHHELD if refused else None
     except Exception:  # noqa: BLE001 — no verdict is no clearance
-        logger.warning("identity judgement of the new GPU set failed", exc_info=True, extra=ctx.default_extra)
-        return True
-    return judged.event.reason_code == Msg.REANCHOR_REFUSED.reason or bool(
-        (judged.event.what_we_saw or {}).get("identity_unread")
-    )
+        logger.warning(
+            "identity judgement of the new GPU set failed", exc_info=True, extra={**ctx.default_extra, "budget": budget}
+        )
+    ctx.gpu_cards_judged[listed] = fault
+    return fault
 
 
 def _claims_cards(ctx: Context) -> bool:
@@ -457,22 +479,31 @@ class GpuAttestationIdentityCheck:
                     if serial := _serial(hw):
                         keys.append(f"{KEY_SERIAL}:{serial}")
             stored = dict(zip(keys, (_text(v) for v in await redis.mget(keys))))
-            if self.record and not stored[GPU_ANCHOR_HOLDERS_BUILT_KEY]:
+            if not stored[GPU_ANCHOR_HOLDERS_BUILT_KEY]:
                 await redis.backfill_gpu_anchor_holders()
                 held_keys = [gpu_anchor_holder_key(u) for u in reported]
                 stored.update(zip(held_keys, (_text(v) for v in await redis.mget(held_keys))))
-            holders_seen = {u: stored[gpu_anchor_holder_key(u)] for u in reported}
+            holders_seen = {gpu_uuid_key(u): stored[gpu_anchor_holder_key(u)] for u in reported}
+            # the node's own anchored cards are never a claim, whoever the index names for them
+            anchored = set(anchor_uuids(ctx.verified))
             foreign = {
-                u: h for u, h in holders_seen.items() if h and holder_executor(h) != str(ctx.executor.uuid)
+                u: h
+                for u in reported
+                if gpu_uuid_key(u) not in anchored
+                and (h := holders_seen[gpu_uuid_key(u)])
+                and not same_node(h, own)
             }
             if foreign:
                 others = sorted(set(foreign.values()))
                 passes = dict(
                     zip(others, (_text(v) for v in await redis.mget([gpu_identity_pass_key(h) for h in others])))
                 )
+                records = dict(zip(others, await redis.hmget(VERIFIED_JOB_COUNT_KEY, others)))
                 now = time.time()
                 for gpu_uuid, holder in foreign.items():
-                    if _still_held(holder, passes[holder], ctx.miner_hotkey, now):
+                    # an entry whose record no longer anchors the card holds nothing
+                    holds = gpu_uuid_key(gpu_uuid) in anchor_uuids(json.loads(records[holder] or "{}"))
+                    if holds and _still_held(holder, passes[holder], ctx.miner_hotkey, now):
                         elsewhere[gpu_uuid] = holder_executor(holder)
             for gpu_uuid in reported:
                 pinned = stored[f"{KEY_UUID}:{gpu_uuid}"]

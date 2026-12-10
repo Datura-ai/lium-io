@@ -968,10 +968,10 @@ def _swapped(context_factory, redis, listed, serials=None):
     return ctx.model_copy(update={"ssh": _AttestingDockerHost(UUIDS, ["container_pod1"], rows)})
 
 
-def _withheld(result) -> bool:
+def _withheld(result, fault="cards_withheld") -> bool:
     return (
         result.event.reason_code == Msg.CARDS_WITHHELD.reason
-        and result.event.what_we_saw["faults"] == ["cards_withheld"]
+        and result.event.what_we_saw["faults"] == [fault]
         and _fatal(result)
         and not result.passed
         and "clear_verified_job_info" not in result.updates
@@ -1019,7 +1019,72 @@ async def test_a_withheld_cycle_keeps_nothing_once_redis_reads_again(context_fac
 
     redis.mget = down
     first = await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS))
-    assert _withheld(first)
+    assert _withheld(first, "identity_unread")
     redis.mget = mget
     again = await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS))
     assert again.event.event == Msg.POD_GPUS_GONE.event and again.event.what_we_saw["faults"] == ["pod_gpus_gone"]
+
+
+@pytest.mark.asyncio
+async def test_a_node_whose_anchor_another_record_is_indexed_for_still_reports_pod_gpus_gone(context_factory):
+    import time
+
+    # the index build gave this node's anchored cards to another record that anchors them too
+    redis = FakeRedis()
+    redis.store["gpu_anchor:holders_built"] = "1"
+    for gpu_uuid in UUIDS:
+        await redis.set(f"gpu_anchor:holder:{gpu_uuid.lower()}", "other-hotkey:executor-999")
+    await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": ",".join(UUIDS)}))
+    await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
+    result = await GpuLossHoldCheck().run(
+        _swapped(context_factory, redis, NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    )
+    assert result.event.event == Msg.POD_GPUS_GONE.event and result.event.what_we_saw["faults"] == ["pod_gpus_gone"]
+
+
+@pytest.mark.asyncio
+async def test_the_new_cards_are_judged_once_per_cycle_across_the_drop_report_and_the_loss_hold(context_factory):
+    from neurons.validators.src.services.task.checks.rented_gpu_drop import RentedGpuDropCheck
+
+    ctx = _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    reads = []
+    run = ctx.ssh.run
+
+    async def counted(cmd, timeout=None):
+        if "--gpu-attest--" in cmd:
+            reads.append(cmd)
+        return await run(cmd, timeout=timeout)
+
+    ctx.ssh.run = counted
+    await RentedGpuDropCheck().run(ctx)
+    assert len(reads) == 1  # the drop report judged the set
+    result = await GpuLossHoldCheck().run(ctx.model_copy(update={"gpu_reanchor": False}))
+    assert result.event.event == Msg.POD_GPUS_GONE.event
+    assert len(reads) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unread_record_and_a_refusal_report_different_faults(context_factory):
+    refused = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(), [*NEW_CARDS[:3], FILLER]))
+    unread = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(failing=True), NEW_CARDS))
+    assert _withheld(refused, "cards_withheld") and _withheld(unread, "identity_unread")
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_cycle_keeps_the_stored_restrictions(context_factory):
+    from neurons.validators.src.services.task.availability import run_availability_errors
+
+    result = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(), [*NEW_CARDS[:3], FILLER]))
+    assert _withheld(result)
+    # None, not []: the backend keeps the restrictions it stored, as on any run that stops before they are re-read
+    assert run_availability_errors(False, [result.event]) is None
+
+
+@pytest.mark.asyncio
+async def test_a_set_not_judged_before_the_task_deadline_is_withheld_not_cancelled(context_factory):
+    import time
+
+    ctx = _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    # the cycle is about to reach the task's deadline: no time left to judge the new cards
+    ctx = ctx.model_copy(update={"deadline_monotonic": time.monotonic() + 5})
+    assert _withheld(await GpuLossHoldCheck().run(ctx), "identity_unread")

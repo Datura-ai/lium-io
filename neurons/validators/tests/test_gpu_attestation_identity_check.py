@@ -222,7 +222,7 @@ async def test_uuid_moved_to_another_card_fails_only_when_enforced(context_facto
     assert result.event.reason_code == Msg.MISMATCH.reason
     assert result.event.what_we_saw["moved"] == {"GPU-a": "uuid_changed_identity"}
     assert result.updates == (
-        {"gpu_attestation_identity_passed": False} if enforce else {"gpu_anchor_holders_seen": {"GPU-a": None}}
+        {"gpu_attestation_identity_passed": False} if enforce else {"gpu_anchor_holders_seen": {"gpu-a": None}}
     )
 
 
@@ -710,16 +710,21 @@ HOUR, DAY = 3600, 24 * 3600
 
 
 async def _anchored(redis, gpu_uuid, executor="executor-123", hotkey="miner-hotkey", passed_ago=0.0):
-    """`gpu_uuid` held by that node's anchor (the GPU anchor index), its identity check last passed `passed_ago`
-    seconds ago (None: no pass mark left, i.e. none within the release time)."""
+    """`gpu_uuid` held by that node's anchor (its record anchors it and the GPU anchor index names it; hotkey None: a
+    record from before the per-hotkey key), its identity check last passed `passed_ago` seconds ago (None: no pass
+    mark left, i.e. none within the release time)."""
     import time
 
+    holder = f"{hotkey}:{executor}" if hotkey else executor
     redis.store["gpu_anchor:holders_built"] = "1"
-    await redis.set(f"gpu_anchor:holder:{gpu_uuid}", f"{hotkey}:{executor}")
+    await redis.set(f"gpu_anchor:holder:{gpu_uuid.lower()}", holder)
+    record = json.loads(await redis.hget("verified_job_counts", holder) or "{}")
+    cards = {*filter(None, record.get("uuids", "").split(",")), gpu_uuid}
+    await redis.hset("verified_job_counts", holder, json.dumps({**record, "uuids": ",".join(sorted(cards))}))
     if passed_ago is None:
-        await redis.delete(f"gpu_identity:pass:{hotkey}:{executor}")
+        await redis.delete(f"gpu_identity:pass:{holder}")
     else:
-        await redis.set(f"gpu_identity:pass:{hotkey}:{executor}", str(time.time() - passed_ago))
+        await redis.set(f"gpu_identity:pass:{holder}", str(time.time() - passed_ago))
 
 
 def _node_b(ctx):
@@ -861,6 +866,8 @@ async def test_a_reanchor_onto_a_uuid_that_attests_as_another_card_is_refused(co
         "GPU-11111111111111111111111111111111",
         "MIG-11111111-1111-1111-1111-111111111111",
         "MIG-GPU-ffffffff-ffff-ffff-ffff-ffffffffffff/1/0",
+        "GPU-1111 1111-1111-1111-1111-111111111111",
+        "GPU-MIG-11111111-1111-1111-1111-111111111111",
     ],
 )
 async def test_a_filler_uuid_in_any_form_is_refused(context_factory, gpu_uuid):
@@ -877,14 +884,17 @@ async def test_a_vm_restart_onto_other_real_cards_still_reanchors(context_factor
     ctx, result = await _shadow_cycle(context_factory, ca, NEW, "1650000000009", ctx.services.redis)
     assert result.passed is True
     assert "gpu_reanchor" not in result.updates and result.updates["gpu_reanchor_identity_cleared"] is True
-    assert result.updates["gpu_anchor_holders_seen"] == {NEW: None}
+    assert result.updates["gpu_anchor_holders_seen"] == {NEW.lower(): None}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enforce", [False, True])
 @pytest.mark.parametrize(
     "blank",
-    ["", " [N/A] ", "n/a", " [n/a]", "not supported", "0000000000000", "00000000", "none", "Unknown", "N / A"],
+    [
+        "", " [N/A] ", "n/a", " [n/a]", "not supported", "0000000000000", "00000000", "none", "Unknown", "N / A",
+        "[Not Supported]", "Not Available", "N/A N/A",
+    ],
 )
 async def test_blank_serials_on_two_nodes_never_match(context_factory, enforce, blank):
     ca = FakeCa()
@@ -904,3 +914,97 @@ async def test_a_refused_reanchor_scores_zero_and_keeps_a_rental_running(context
     result = await _run(_reanchoring(ctx), FakeCa(), enforce=False)
     assert _refused(result) and result.fatal is (not rented)
     assert calculate_scores(_scorable(ctx.model_copy(update=result.updates)), rented=rented)[0] == 0.0
+
+
+# --- a node is its whole verified record (hotkey and executor id): an executor id alone is node-reported
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize("reanchor", [True, False], ids=["reanchor", "first-anchor"])
+async def test_the_same_executor_id_under_another_hotkey_is_another_node(context_factory, enforce, reanchor):
+    redis = build_services().redis
+    await _anchored(redis, NEW, executor="executor-456", hotkey="other-hotkey", passed_ago=0)
+    result = await _claim(context_factory, FakeCa(), NEW, redis, reanchor=reanchor, hotkey="second-hotkey", enforce=enforce)
+    assert _refused(result) and "gpu_anchor_holders_seen" not in result.updates
+    assert result.event.what_we_saw["refused"]["listed_by_another_node"] == [NEW]
+
+
+@pytest.mark.asyncio
+async def test_a_holder_from_before_the_per_hotkey_key_is_matched_by_its_executor_id(context_factory):
+    redis = build_services().redis
+    await _anchored(redis, NEW, executor="executor-456", hotkey=None, passed_ago=0)
+    assert (await _claim(context_factory, FakeCa(), NEW, redis, hotkey="any-hotkey")).passed is True
+    await _anchored(redis, OLD, executor="executor-789", hotkey=None, passed_ago=0)
+    assert _refused(await _claim(context_factory, FakeCa(), OLD, redis, hotkey="any-hotkey"))
+
+
+# --- the node's own current anchor is never a claim, whoever the index names for its cards
+
+
+async def _judge(ctx, ca):
+    from neurons.validators.src.services.task.checks.gpu_attestation_identity import new_cards_withheld
+
+    with patch(f"{MODULE}.settings") as s, patch(f"{MODULE}.nvidia_root", return_value=ca.root):
+        s.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED = False
+        s.CC_VBIOS_MINIMUMS = MINIMUMS
+        s.CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED = False
+        return await new_cards_withheld(ctx)
+
+
+@pytest.mark.asyncio
+async def test_a_card_the_index_build_gave_to_another_record_never_holds_back_the_node_that_anchors_it(
+    context_factory,
+):
+    ca = FakeCa()
+    redis = build_services().redis
+    await _anchored(redis, NEW, executor="executor-999", hotkey="other-hotkey", passed_ago=0)
+    ctx = _ctx(context_factory, ca, lambda n: [_hw(NEW, serial="1650000000002")], gpus=(NEW,), redis=redis)
+    ctx = ctx.model_copy(update={"verified": {"uuids": NEW}})
+    assert (await _run(ctx, ca, enforce=True)).passed is True
+    assert await _judge(ctx, ca) is None
+
+
+# --- an index entry whose record no longer anchors the card holds nothing
+
+
+@pytest.mark.asyncio
+async def test_an_index_entry_whose_record_moved_off_the_card_holds_nothing(context_factory):
+    redis = build_services().redis
+    await _anchored(redis, NEW, executor="executor-999", hotkey="other-hotkey", passed_ago=0)
+    # that record re-anchored onto another card after its entry for NEW was written
+    await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": OLD}))
+    claim = await _claim(context_factory, FakeCa(), NEW, redis, hotkey="second-hotkey")
+    assert claim.passed is True and claim.updates["gpu_anchor_holders_seen"] == {NEW.lower(): "other-hotkey:executor-999"}
+
+
+# --- the move-carrying checks judge the new cards once per cycle, within the task's time
+
+
+@pytest.mark.asyncio
+async def test_the_new_cards_are_judged_once_per_cycle(context_factory):
+    ca = FakeCa()
+    reads = []
+    ctx = _ctx(context_factory, ca, lambda n: reads.append(n) or [_hw(FILLER)], gpus=(FILLER,))
+    assert await _judge(ctx, ca) == "cards_withheld"
+    # the later checks of the cycle get the cycle's context copied with their updates: the verdict is kept
+    assert await _judge(ctx.model_copy(update={"gpu_reanchor": True}), ca) == "cards_withheld"
+    assert await _judge(ctx.model_copy(update={"rented": True}), ca) == "cards_withheld"
+    assert len(reads) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_judgement_that_would_pass_the_task_deadline_withholds_the_cards(context_factory):
+    import asyncio
+    import time
+
+    ca = FakeCa()
+    ctx = _ctx(context_factory, ca, lambda n: [_hw(NEW, serial="1650000000002")], gpus=(NEW,))
+
+    async def hangs(cmd, *args, **kwargs):
+        await asyncio.sleep(3600)
+
+    ctx = ctx.model_copy(update={"ssh": SimpleNamespace(run=hangs), "deadline_monotonic": time.monotonic() + 31.5})
+    started = time.monotonic()
+    assert await _judge(ctx, ca) == "identity_unread"
+    assert time.monotonic() - started < 5  # cut at the budget, long before the task deadline cancels the cycle

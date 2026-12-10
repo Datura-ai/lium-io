@@ -60,7 +60,7 @@ from ..availability import ReachSource, ReachTarget
 from ..messages import GpuLossHoldMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
-from .gpu_attestation_identity import FAULT_CARDS_WITHHELD, new_cards_withheld
+from .gpu_attestation_identity import new_cards_withheld
 from .gpu_fingerprint import full_set_changed, split_uuids
 from .post_rental_gpu_recheck import SOURCE_GPU_LOSS_HOLD, RecheckMarker, record_marker
 from .rented_gpu_drop import (
@@ -289,17 +289,15 @@ class GpuLossHoldCheck:
                         Msg.POD_UNREAD, ctx=ctx, check_id=self.check_id, what={"faults": ["pod_unread"], **stranded}
                     )
                     return _with_pod_states(CheckResult(passed=False, event=event, fatal=True), ctx, pod_states)
-                if await new_cards_withheld(ctx):
+                if fault := await new_cards_withheld(ctx):
                     # the backend moves a pod onto the scraped cards on pod_gpus_gone: not onto cards the identity
                     # check refuses or could not judge. Fatal, nothing re-anchors; judged again next cycle, nothing kept.
-                    logger.warning(
-                        "%s: new GPUs not accepted, pod not moved onto them", FAULT_CARDS_WITHHELD, extra=ctx.default_extra
-                    )
+                    logger.warning("%s: new GPUs not accepted, pod not moved onto them", fault, extra=ctx.default_extra)
                     event = render_message(
                         Msg.CARDS_WITHHELD,
                         ctx=ctx,
                         check_id=self.check_id,
-                        what={"faults": [FAULT_CARDS_WITHHELD], **stranded},
+                        what={"faults": [fault], **stranded},
                     )
                     return _with_pod_states(CheckResult(passed=False, event=event, fatal=True), ctx, pod_states)
                 stamp = now.isoformat()

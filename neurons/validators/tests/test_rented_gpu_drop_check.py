@@ -1126,15 +1126,22 @@ async def test_a_new_set_with_a_filler_uuid_is_reported_without_its_cards(contex
     assert (call.kwargs["gpu_details"], call.kwargs["cpu_count"], call.kwargs["ram_total"]) == (None, None, None)
 
 
-@pytest.mark.asyncio
-async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_lets_it_go(context_factory):
+async def _held_by(redis, holder, *gpu_uuids):
+    """`gpu_uuids` anchored by the record `holder`, which passed its identity check just now."""
     import time
 
+    redis.store["gpu_anchor:holders_built"] = "1"
+    for gpu_uuid in gpu_uuids:
+        await redis.set(f"gpu_anchor:holder:{gpu_uuid.lower()}", holder)
+    await redis.hset("verified_job_counts", holder, json.dumps({"count": 5, "uuids": ",".join(gpu_uuids)}))
+    await redis.set(f"gpu_identity:pass:{holder}", str(time.time()))
+
+
+@pytest.mark.asyncio
+async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_lets_it_go(context_factory):
     redis = FakeRedis()
     services = _services(redis=redis)
-    redis.store["gpu_anchor:holders_built"] = "1"
-    await redis.set(f"gpu_anchor:holder:{NEW_SET[3]}", "other-hotkey:executor-999")
-    await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
+    await _held_by(redis, "other-hotkey:executor-999", NEW_SET[3])
     withheld = await _post_new_set(context_factory, services, NEW_SET)
     assert FAULT_ANCHORED_MISSING in withheld.kwargs["faults"]
     assert withheld.kwargs["gpu_details"] is None
@@ -1149,10 +1156,21 @@ async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_
 async def test_a_new_set_this_nodes_own_anchor_holds_is_posted_with_its_cards(context_factory):
     redis = FakeRedis()
     services = _services(redis=redis)
-    for gpu_uuid in NEW_SET:
-        await redis.set(f"gpu_anchor:holder:{gpu_uuid}", f"miner-hotkey:{default_executor().uuid}")
+    await _held_by(redis, f"miner-hotkey:{default_executor().uuid}", *NEW_SET)
     call = await _post_new_set(context_factory, services, NEW_SET)
     assert call.kwargs["gpu_details"] == _details(NEW_SET)
+
+
+@pytest.mark.asyncio
+async def test_a_card_of_the_nodes_own_anchor_another_record_is_indexed_for_still_moves_with_the_set(context_factory):
+    # the index build gave this node's anchored card to another record that anchors it too: that is no claim
+    redis = FakeRedis()
+    services = _services(redis=redis)
+    await _held_by(redis, "other-hotkey:executor-999", UUIDS[0])
+    listed = [*NEW_SET[:7], UUIDS[0]]
+    call = await _post_new_set(context_factory, services, listed)
+    assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
+    assert call.kwargs["gpu_details"] == _details(listed)
 
 
 @pytest.mark.asyncio
@@ -1199,8 +1217,8 @@ async def test_a_new_set_with_a_card_known_under_another_uuid_is_reported_withou
     call = await _post_new_set_read(context_factory, services, [f"165000000010{i}" for i in range(7)] + ["1650000000042"])
     assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
     assert call.kwargs["gpu_details"] is None
-    # judged only: the drop check writes no identity pin of its own
-    assert await redis.get(f"gpu_identity:node:{NEW_SET[0]}") is None
+    # judged only: the drop check writes no identity pass mark of its own
+    assert not [key for key in redis.store if key.startswith("gpu_identity:pass:")]
 
 
 @pytest.mark.asyncio
@@ -1211,3 +1229,5 @@ async def test_a_clean_swap_with_blank_serials_is_posted_on_its_first_cycle(cont
     call = await _post_new_set_read(context_factory, services, ["[N/A]", "n/a", "", " N/A "] + [f"16500000002{i}" for i in range(4)])
     assert services.backend.report_rented_gpu_drop.await_count == 1
     assert call.kwargs["gpu_details"] == _details(NEW_SET)
+    # a clean judgement records nothing either: no pass mark, so the node holds no card before its own check passes
+    assert not [key for key in redis.store if key.startswith("gpu_identity:pass:")]

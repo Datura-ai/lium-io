@@ -238,6 +238,10 @@ class FakeRedis:
         self._touch()
         return self.hashes.get(key, {}).get(field)
 
+    async def hmget(self, key: str, fields: list[str]):
+        self._touch()
+        return [self.hashes.get(key, {}).get(field) for field in fields]
+
     async def hgetall(self, key: str):
         self._touch()
         # redis-py returns bytes for both sides; the module must decode them

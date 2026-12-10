@@ -5,6 +5,8 @@ resets verification (GPU_MISSING when only anchored cards are missing). Nothing 
 anchor for good.
 """
 
+import json
+
 import pytest
 
 from neurons.validators.src.services.task.checks.gpu_fingerprint import GpuFingerprintCheck
@@ -219,7 +221,8 @@ async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_fac
     redis = FakeRedis()
     added = ADDED if held_elsewhere else "GPU-11111111-1111-1111-1111-111111111111"
     if held_elsewhere:
-        await redis.set(f"gpu_anchor:holder:{ADDED}", "other-hotkey:executor-999")
+        await redis.set(f"gpu_anchor:holder:{ADDED.lower()}", "other-hotkey:executor-999")
+        await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": ADDED}))
         await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
     result = await _partial_swap(context_factory, added, redis)
     seen = result.event.what_we_saw
@@ -230,10 +233,29 @@ async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_fac
 
 
 @pytest.mark.asyncio
+async def test_a_partial_swap_names_its_added_cards_while_another_record_is_indexed_for_a_kept_one(context_factory):
+    import time
+
+    from tests.helpers import FakeRedis
+
+    # the index build gave the node's kept card to another record that anchors it too: that is no claim
+    redis = FakeRedis()
+    redis.store["gpu_anchor:holders_built"] = "1"
+    await redis.set(f"gpu_anchor:holder:{KEPT.lower()}", "other-hotkey:executor-999")
+    await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": KEPT}))
+    await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
+    seen = (await _partial_swap(context_factory, ADDED, redis)).event.what_we_saw
+    assert seen["unexpected"] == sorted([ADDED, SECOND]) and "faults" not in seen
+    assert seen["current"] == f"{KEPT},{ADDED},{SECOND}"
+
+
+@pytest.mark.asyncio
 async def test_a_partial_swap_is_withheld_only_while_the_record_is_unreadable(context_factory):
     from tests.helpers import FakeRedis
 
     redis = FakeRedis(failing=True)
-    assert (await _partial_swap(context_factory, ADDED, redis)).event.what_we_saw["unexpected"] == []
+    unread = (await _partial_swap(context_factory, ADDED, redis)).event.what_we_saw
+    # not judged is told apart from refused
+    assert unread["unexpected"] == [] and unread["faults"] == ["identity_unread"]
     redis.failing = False
     assert (await _partial_swap(context_factory, ADDED, redis)).event.what_we_saw["unexpected"] == sorted([ADDED, SECOND])

@@ -383,12 +383,12 @@ async def test_a_node_keeping_its_anchor_never_takes_a_card_another_node_holds()
 
 
 @pytest.mark.asyncio
-async def test_the_index_build_indexes_existing_anchors_once_and_logs_each_card_two_nodes_anchor(caplog):
+async def test_the_index_build_indexes_existing_anchors_once_and_logs_each_pair_of_records_once(caplog):
     service = _redis_service()
     third = "33333333-3333-3333-3333-333333333333"
     records = {
         f"hk:{EXECUTOR}": {"count": 9, "uuids": "gpu-001,gpu-002"},
-        f"hk2:{OTHER}": {"count": 2, "uuids": "gpu-002,gpu-003"},
+        f"hk2:{OTHER}": {"count": 2, "uuids": "gpu-001,gpu-002,gpu-003"},
         f"hk3:{third}": {"count": 1, "uuids": "gpu-004"},
     }
     for field, record in records.items():
@@ -405,9 +405,117 @@ async def test_the_index_build_indexes_existing_anchors_once_and_logs_each_card_
         f"hk:{EXECUTOR}",
     ]
     conflicts = [r for r in caplog.records if "GPU anchored by two nodes" in r.getMessage()]
+    # one line per pair of records, with the cards they share and the executor ids only
     assert len(conflicts) == 1
-    # executor ids only, for review as spoof candidates
-    assert conflicts[0].msg.extra == {"executor_uuids": [EXECUTOR, OTHER]}
+    assert conflicts[0].msg.extra == {"executor_uuids": [EXECUTOR, OTHER], "gpu_uuids": ["gpu-001", "gpu-002"]}
     for field in records:
         assert await service.redis.get(f"gpu_identity:pass:{field}")
     assert await service.redis.get("gpu_anchor:holders_built") == b"1"
+
+
+@pytest.mark.asyncio
+async def test_the_index_build_gives_a_card_two_records_anchor_to_the_one_anchored_first():
+    service = _redis_service()
+    await service.redis.hset(
+        VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 1, "uuids": "gpu-001", "anchored_at": 100})
+    )
+    await service.redis.hset(
+        VERIFIED_JOB_COUNT_KEY, f"hk2:{OTHER}", json.dumps({"count": 40, "uuids": "gpu-001", "anchored_at": 200})
+    )
+    await service.backfill_gpu_anchor_holders()
+    assert await _holder(service, "gpu-001") == f"hk:{EXECUTOR}"
+
+
+@pytest.mark.asyncio
+async def test_a_set_anchor_carries_the_time_it_was_set_until_it_moves():
+    service = _redis_service()
+    await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={})
+    first = await service.get_verified_job_info("hk", EXECUTOR)
+    assert first["anchored_at"] > 0
+    await service.set_verified_job_info("hk", EXECUTOR, prev_info=first, uuids="gpu-001")
+    assert (await service.get_verified_job_info("hk", EXECUTOR))["anchored_at"] == first["anchored_at"]
+
+
+# --- a node is its whole verified record: another hotkey listing the same executor id never takes its cards
+
+
+@pytest.mark.asyncio
+async def test_the_same_executor_id_under_another_hotkey_never_takes_the_index():
+    service = _redis_service()
+    await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={"gpu-001": None})
+    # the identity check refused that claim, so the write gets no holder it read: the anchor stays off the card
+    await service.set_verified_job_info("hk2", EXECUTOR, uuids="gpu-001", holders_seen={})
+    assert (await service.get_verified_job_info("hk2", EXECUTOR)).get("uuids", "") == ""
+    assert await _holder(service, "gpu-001") == f"hk:{EXECUTOR}"
+
+
+@pytest.mark.asyncio
+async def test_moving_a_record_from_before_the_per_hotkey_key_moves_its_index_entries():
+    service = _redis_service()
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, EXECUTOR, json.dumps({"count": 5, "uuids": "gpu-001,gpu-002"}))
+    await service.backfill_gpu_anchor_holders()
+    assert await _holder(service, "gpu-001") == EXECUTOR
+    record = await service.get_verified_job_info("hk", EXECUTOR, listed_owner_hotkey="hk")
+    assert record["uuids"] == "gpu-001,gpu-002"
+    assert [await _holder(service, u) for u in ("gpu-001", "gpu-002")] == [f"hk:{EXECUTOR}"] * 2
+    assert await service.redis.get(f"gpu_identity:pass:hk:{EXECUTOR}")
+    assert await service.redis.hget(VERIFIED_JOB_COUNT_KEY, EXECUTOR) is None
+
+
+# --- the index write is one watched transaction with the record
+
+
+@pytest.mark.asyncio
+async def test_another_index_write_between_watch_and_exec_aborts_and_the_retry_keeps_the_old_anchor():
+    from unittest.mock import patch
+
+    from redis.asyncio.client import Pipeline as AioPipeline
+
+    server = FakeServer()
+    service = _redis_service()
+    service.redis = FakeRedis(server=server)
+    other_client = FakeRedis(server=server)
+    await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={"gpu-001": None})
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+
+    original = AioPipeline.mget
+    calls = []
+
+    async def interleaving_mget(self, keys, *args):
+        result = await original(self, keys, *args)
+        calls.append(list(keys))
+        if len(calls) == 1:
+            # another node's anchor write commits between this transaction's WATCH and its EXEC
+            await other_client.set("gpu_anchor:holder:gpu-005", f"hk2:{OTHER}")
+        return result
+
+    with patch.object(AioPipeline, "mget", interleaving_mget):
+        await service.set_verified_job_info(
+            "hk", EXECUTOR, prev_info={**record, "uuids": ""}, uuids="gpu-005", holders_seen={"gpu-005": None}
+        )
+    assert len(calls) == 2  # EXEC aborted once, then the transaction read again
+    assert (await service.get_verified_job_info("hk", EXECUTOR))["uuids"] == "gpu-001"
+    assert await _holder(service, "gpu-005") == f"hk2:{OTHER}"
+    assert await _holder(service, "gpu-001") == f"hk:{EXECUTOR}"
+
+
+# --- an index entry written from a snapshot older than its record's move holds nothing
+
+
+@pytest.mark.asyncio
+async def test_an_index_build_from_a_snapshot_older_than_a_move_leaves_the_card_free():
+    service = _redis_service()
+    await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={})
+    snapshot = await service.redis.hgetall(VERIFIED_JOB_COUNT_KEY)
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    await service.set_verified_job_info(
+        "hk", EXECUTOR, prev_info={**record, "uuids": ""}, uuids="gpu-002", holders_seen={"gpu-002": None}
+    )
+    await service.redis.delete("gpu_anchor:holders_built")
+    service.redis.hgetall = AsyncMock(return_value=snapshot)  # the build read the records before the move
+    await service.backfill_gpu_anchor_holders()
+    assert await _holder(service, "gpu-001") == f"hk:{EXECUTOR}"  # an entry its record no longer backs
+    # the identity check reads that entry as no holder (its record anchors gpu-002), so the next node takes the card
+    await service.set_verified_job_info("hk2", OTHER, uuids="gpu-001", holders_seen={"gpu-001": f"hk:{EXECUTOR}"})
+    assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == "gpu-001"
+    assert await _holder(service, "gpu-001") == f"hk2:{OTHER}"

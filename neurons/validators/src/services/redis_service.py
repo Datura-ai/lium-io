@@ -455,16 +455,27 @@ def holder_hotkey(holder: str) -> str:
     return holder.rpartition(":")[0]
 
 
+def same_node(holder: str, field: str) -> bool:
+    """Whether the index's `holder` is the verified record `field`. Executor ids are node-reported, so the whole
+    "hotkey:executor" is compared; a bare executor id (a record from before the per-hotkey key) by its id."""
+    return holder == field or (":" not in holder and holder == holder_executor(field))
+
+
+def gpu_uuid_key(gpu_uuid: str) -> str:
+    """A GPU UUID as the index and the anchor comparisons read it: one spelling per card."""
+    return gpu_uuid.strip().lower()
+
+
 def gpu_anchor_holder_key(gpu_uuid: str) -> str:
-    return f"{GPU_ANCHOR_HOLDER_PREFIX}:{gpu_uuid}"
+    return f"{GPU_ANCHOR_HOLDER_PREFIX}:{gpu_uuid_key(gpu_uuid)}"
 
 
 def gpu_identity_pass_key(holder: str) -> str:
     return f"{GPU_IDENTITY_PASS_PREFIX}:{holder}"
 
 
-def anchor_uuids(record: dict) -> list[str]:
-    return [u for u in (u.strip() for u in (record.get(GPU_ANCHOR_KEY) or "").split(",")) if u]
+def anchor_uuids(record: dict | None) -> list[str]:
+    return [gpu_uuid_key(u) for u in ((record or {}).get(GPU_ANCHOR_KEY) or "").split(",") if u.strip()]
 
 
 def _decoded(raw) -> str | None:
@@ -1114,6 +1125,12 @@ class RedisService:
     async def hget(self, key: str, field: str):
         return await self.redis.hget(key, field)
 
+    async def hmget(self, key: str, fields: list[str]) -> list:
+        """Several fields of one hash in one round trip; None for a missing field."""
+        if not fields:
+            return []
+        return await self.redis.hmget(key, fields)
+
     async def hgetall(self, key: str):
         return await self.redis.hgetall(key)
 
@@ -1696,7 +1713,8 @@ class RedisService:
         """Writes the verified record as `after(current)` in one watched transaction, together with the GPU anchor
         index: each card of the anchor names this record, a card the anchor leaves is released. An anchor moving onto
         a card whose holder is not the one the identity check read this cycle (`holders_seen`) keeps the old anchor,
-        so two nodes never take one card in the same cycle; the next cycle's check refuses the late one."""
+        so two nodes never take one card in the same cycle; the next cycle's check refuses the late one. A set
+        anchor carries `anchored_at`, the time it was set, kept until the anchor moves again."""
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
                 try:
@@ -1713,7 +1731,12 @@ class RedisService:
                         holders = dict(zip(cards, (_decoded(v) for v in await pipe.mget(keys))))
                     moved = set(new) != set(old)
                     seen = holders_seen or {}
-                    if moved and any(holders[u] not in (None, field, seen.get(u)) for u in new):
+                    # a card the anchor already had is the node's own: never a claim, never taken from its holder
+                    taken = [u for u in new if u not in old]
+                    if any(
+                        holders[u] is not None and not same_node(holders[u], field) and holders[u] != seen.get(u)
+                        for u in taken
+                    ):
                         logger.warning(
                             _m(
                                 "GPU anchor not moved: a card of the new set got another holder this cycle",
@@ -1721,15 +1744,19 @@ class RedisService:
                             )
                         )
                         data = {**data, GPU_ANCHOR_KEY: current.get(GPU_ANCHOR_KEY, "")}
-                        new, moved = old, False
+                        new, taken, moved = old, [], False
+                    anchored_at = int(time.time()) if moved and new else current.get("anchored_at") if new else None
+                    data = {k: v for k, v in data.items() if k != "anchored_at"}
+                    if anchored_at:
+                        data["anchored_at"] = anchored_at
                     pipe.multi()
                     pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
                     for u in set(old) - set(new):
-                        if holders[u] == field:
+                        if holders[u] and same_node(holders[u], field):
                             pipe.delete(gpu_anchor_holder_key(u))
                     for u in new:
-                        # an unchanged anchor only fills a missing entry: it never takes a card another node holds
-                        pipe.set(gpu_anchor_holder_key(u), field, nx=not moved)
+                        # a card new to the anchor takes its entry; any other card only fills a missing one
+                        pipe.set(gpu_anchor_holder_key(u), field, nx=u not in taken)
                     await pipe.execute()
                     return
                 except redis.exceptions.WatchError:
@@ -1737,36 +1764,41 @@ class RedisService:
 
     async def backfill_gpu_anchor_holders(self) -> None:
         """Indexes the anchors recorded before the GPU anchor index, once (GPU_ANCHOR_HOLDERS_BUILT_KEY). A card two
-        records anchor is held by the one verified longest (the higher count; records carry no anchor date), each such
-        pair is logged, and an entry a live anchor write made since is kept. Each holder starts its release clock now,
-        so a node offline at the build keeps its cards for the full release time."""
+        records anchor is held by the one anchored first (`anchored_at`), else the one verified longest (the higher
+        count), and each such pair of records is logged once with the cards they share; an entry a live anchor write
+        made since is kept. Each holder starts its release clock now, so a node offline at the build keeps its cards
+        for the full release time. An entry whose record moved off the card meanwhile is released when it is read."""
         if not await self.redis.set(GPU_ANCHOR_HOLDERS_BUILT_KEY, "building", ex=600, nx=True):
             return
-        candidates: dict[str, list[tuple[int, str]]] = {}
+        candidates: dict[str, list[tuple[float, int, str]]] = {}
         for raw_field, raw in (await self.redis.hgetall(VERIFIED_JOB_COUNT_KEY)).items():
             try:
                 record = json.loads(raw)
             except ValueError:
                 continue
+            rank = (float(record.get("anchored_at") or math.inf), -int(record.get("count") or 0), _decoded(raw_field))
             for gpu_uuid in anchor_uuids(record):
-                candidates.setdefault(gpu_uuid, []).append((int(record.get("count") or 0), _decoded(raw_field)))
+                candidates.setdefault(gpu_uuid, []).append(rank)
+        shared: dict[tuple[str, str], list[str]] = {}
         now = str(time.time())
         async with self.redis.pipeline(transaction=False) as pipe:
-            for gpu_uuid, held in candidates.items():
-                held.sort(key=lambda c: (-c[0], c[1]))
-                for _, other in held[1:]:
-                    if holder_executor(other) != holder_executor(held[0][1]):
-                        logger.warning(
-                            _m(
-                                "GPU anchored by two nodes",
-                                extra={"executor_uuids": [holder_executor(held[0][1]), holder_executor(other)]},
-                            )
-                        )
-                pipe.set(gpu_anchor_holder_key(gpu_uuid), held[0][1], nx=True)
-            for holder in {f for held in candidates.values() for _, f in held}:
+            for gpu_uuid, held in sorted(candidates.items()):
+                held.sort()
+                holder = held[0][2]
+                for *_, other in held[1:]:
+                    shared.setdefault((holder, other), []).append(gpu_uuid)
+                pipe.set(gpu_anchor_holder_key(gpu_uuid), holder, nx=True)
+            for holder in {f for held in candidates.values() for *_, f in held}:
                 pipe.set(gpu_identity_pass_key(holder), now, ex=GPU_HOLDER_RELEASE_SECONDS, nx=True)
             pipe.set(GPU_ANCHOR_HOLDERS_BUILT_KEY, "1")
             await pipe.execute()
+        for (holder, other), cards in shared.items():
+            logger.warning(
+                _m(
+                    "GPU anchored by two nodes",
+                    extra={"executor_uuids": [holder_executor(holder), holder_executor(other)], "gpu_uuids": cards},
+                )
+            )
 
     async def clear_verified_job_info(
         self,
@@ -1835,14 +1867,39 @@ class RedisService:
         if not data and listed_owner_hotkey == miner_hotkey:
             # shortcut: a record from before the per-hotkey key moves to the hotkey the backend lists, and only
             # to it, so no other hotkey with this id inherits its GPU anchor; drop once no bare-id field is left.
-            data = await self.hget(VERIFIED_JOB_COUNT_KEY, executor_id)
-            if data:
-                await self.hset(VERIFIED_JOB_COUNT_KEY, field, data)
-                await self.hdel(VERIFIED_JOB_COUNT_KEY, executor_id)
+            data = await self._move_bare_record(executor_id, field)
         if not data:
             return {}
 
         return json.loads(data)
+
+    async def _move_bare_record(self, executor_id: str, field: str):
+        """Moves the bare-id record to `field` in one watched transaction, with the GPU anchor index entries that name
+        it, so its cards stay held by the node; the moved holder's release clock starts if it had none."""
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(VERIFIED_JOB_COUNT_KEY)
+                    data = await pipe.hget(VERIFIED_JOB_COUNT_KEY, executor_id)
+                    if not data:
+                        return None
+                    keys = [gpu_anchor_holder_key(u) for u in anchor_uuids(json.loads(data))]
+                    holders = []
+                    if keys:
+                        await pipe.watch(VERIFIED_JOB_COUNT_KEY, *keys)
+                        holders = [_decoded(v) for v in await pipe.mget(keys)]
+                    pipe.multi()
+                    pipe.hset(VERIFIED_JOB_COUNT_KEY, field, data)
+                    pipe.hdel(VERIFIED_JOB_COUNT_KEY, executor_id)
+                    moved = [key for key, holder in zip(keys, holders) if holder == executor_id]
+                    for key in moved:
+                        pipe.set(key, field)
+                    if moved:
+                        pipe.set(gpu_identity_pass_key(field), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS, nx=True)
+                    await pipe.execute()
+                    return data
+                except redis.exceptions.WatchError:
+                    continue
 
     async def set_portion_per_gpu_type(self, gpu_type: str, portion: float):
         await self.hset(PORTION_PER_GPU_TYPE_SET, gpu_type, str(portion))
