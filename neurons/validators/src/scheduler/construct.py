@@ -21,6 +21,7 @@ from scheduler.checks.gpu_count import GpuCountCheck
 from scheduler.checks.gpu_fingerprint import GpuFingerprintCheck
 from scheduler.checks.gpu_fault import GpuFaultCheck
 from scheduler.checks.gpu_kernel_count import GpuKernelCountCheck
+from scheduler.checks.gpu_loss_hold import GpuLossHoldCheck
 from scheduler.checks.gpu_memory_health import GpuMemoryHealthCheck
 from scheduler.checks.gpu_model_measured import GpuModelMeasuredCheck
 from scheduler.checks.gpu_model_valid import GpuModelValidCheck
@@ -131,7 +132,7 @@ def construct_scheduler(
                        SpecChangeCheck(miner_service.redis_service), RentedGpuInventoryCheck(miner_service.redis_service),
                        GpuClockLockCheck(miner_service.redis_service), GpuPowerLimitCheck(), RentedPodNetworkCheck(),
                        PostRentalGpuRecheckCheck(miner_service.redis_service), GpuUsageCheck(miner_service.redis_service),
-                       MachineLoadCheck(), SysboxLayerResetCheck(), SysboxRuntimeWrapperCheck()))
+                       MachineLoadCheck(), SysboxLayerResetCheck(), SysboxRuntimeWrapperCheck(), GpuLossHoldCheck(miner_service.redis_service)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:
