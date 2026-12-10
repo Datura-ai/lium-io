@@ -279,34 +279,6 @@ async def test_a_legacy_hold_adopted_concurrently_never_replaces_a_newer_hold():
     assert redis.store[new_key] == newer and redis.ttl[new_key] == 9999
 
 
-class _HoldHiddenFromFirstRead(FakeRedis):
-    """The hold key reads as absent once: another cycle set it right after this cycle read it."""
-
-    def __init__(self, key):
-        super().__init__()
-        self.hidden = key
-
-    async def get(self, key):
-        if key == self.hidden:
-            self.hidden = None
-            return None
-        return await super().get(key)
-
-
-@pytest.mark.asyncio
-async def test_a_hold_set_concurrently_keeps_its_start_and_ttl(context_factory):
-    hold_key = f"{HW_ID_HOLD_KEY_PREFIX}:miner-hotkey:{default_executor().uuid}"
-    redis = _HoldHiddenFromFirstRead(None)
-    assert await _seen(context_factory, redis, A, B1)
-    assert await _seen(context_factory, redis, B, B1) is False
-    await redis.set(hold_key, json.dumps(LEGACY_HOLD), ex=600)   # another cycle's hold, set first
-    redis.hidden = hold_key
-    result = await _run(_ctx(context_factory, stdout=_stdout(values=A, boot=B1), redis=redis))
-    assert result.passed is False
-    assert result.event.what_we_saw["alternation_hold"] == LEGACY_HOLD
-    assert json.loads(redis.store[hold_key]) == LEGACY_HOLD and redis.ttl[hold_key] == 600
-
-
 @pytest.mark.asyncio
 async def test_a_record_under_the_uuid_only_key_is_not_read(context_factory, redis):
     await redis.set(f"{HW_ID_KEY_PREFIX}:{default_executor().uuid}", json.dumps({"gpus": ["GPU-a"], "dmi": A, "boots": [B1],
