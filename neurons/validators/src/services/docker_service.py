@@ -168,7 +168,7 @@ from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetReport, 
 from services.gpu_wedge import cure_wedged_gpus, query_wedged_gpu_uuids
 from services.hung_gpu_reset import HungGpuResult, reset_hung_pod_gpus
 from services.host_memory_guard import TIMEOUT_SECONDS as HOST_MEMORY_GUARD_TIMEOUT_SECONDS
-from services.host_memory_guard import apply_host_memory_guard
+from services.host_memory_guard import apply_host_memory_guard, host_ram_reserve_kib
 from services.host_pid_max import (
     MIN_RENTAL_PIDS_LIMIT as _MIN_RENTAL_PIDS_LIMIT,
     READ_HOST_PID_MAX_COMMAND,
@@ -5793,10 +5793,7 @@ class DockerService:
         """
         if not host_ram_kib:
             return memory_gb
-        reserve_kib = max(
-            settings.RENTAL_HOST_RAM_RESERVE_GB * _KIB_PER_GIB,
-            host_ram_kib * settings.RENTAL_HOST_RAM_RESERVE_PERCENT / 100,
-        )
+        reserve_kib = host_ram_reserve_kib(host_ram_kib)
         share = min(max(gpu_share, 0.0), 1.0)
         ceiling_gb = max(int(((host_ram_kib - reserve_kib) * share) // _KIB_PER_GIB), 1)
         return min(memory_gb, ceiling_gb) if memory_gb else ceiling_gb

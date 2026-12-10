@@ -18,9 +18,19 @@ import shlex
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from core.config import settings
 from core.utils import _m, get_extra_info
 
 logger = logging.getLogger(__name__)
+
+
+def host_ram_reserve_kib(host_ram_kib: float) -> float:
+    """The host RAM no rental is sized into: max(RENTAL_HOST_RAM_RESERVE_GB, RENTAL_HOST_RAM_RESERVE_PERCENT of it),
+    the backend's rule. A rental's memory limit is (host - this) times its GPU share."""
+    return max(
+        settings.RENTAL_HOST_RAM_RESERVE_GB * 1024 * 1024,
+        host_ram_kib * settings.RENTAL_HOST_RAM_RESERVE_PERCENT / 100,
+    )
 
 TIMEOUT_SECONDS = 30
 MIB = 1024 * 1024

@@ -3651,6 +3651,18 @@ class RentedPodResourcesMessages:
             "cores in both its cpuset and its CPU quota; remove the script or loosen it to that."
         ),
     )
+    HOST_RAM_TAKEN = MessageTemplate(
+        event="Host memory outside Lium containers exceeds the reserve left beside rented pods",
+        reason="RENTED_POD_HOST_RAM_TAKEN",
+        severity="error",
+        category="policy",
+        impact="Score set to 0",
+        remediation=(
+            "A rented pod's memory limit is the host's RAM less a reserve of max(8 GiB, 10%), times its GPU "
+            "share. Processes, VMs or containers outside Lium's pods hold more than that reserve (see host_ram, "
+            "in kB), so the renter cannot get the memory it rented. Stop them or move them off this machine."
+        ),
+    )
     PROC_FUSE_DISCONNECTED = MessageTemplate(
         event="A rented pod's /proc is disconnected on the host",
         reason="RENTED_POD_PROC_FUSE_DISCONNECTED",

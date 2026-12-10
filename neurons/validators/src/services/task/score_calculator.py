@@ -114,7 +114,11 @@ def calculate_scores(
     if not ctx.rented_pod_resources_passed:
         actual_score = 0.0
         job_score = 0.0
-        warning_messages.append("Host pinned or throttled a rented pod below its deployed CPUs")
+        warning_messages.append(
+            "Host memory outside Lium containers exceeds the reserve left beside rented pods"
+            if ctx.rented_pod_host_ram_taken
+            else "Host pinned or throttled a rented pod below its deployed CPUs"
+        )
 
     # Rented throughput gate: same mechanics.
     if not ctx.rented_throughput_passed:

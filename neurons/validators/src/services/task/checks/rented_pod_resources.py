@@ -9,7 +9,7 @@ import asyncssh
 from services.const import RENTAL_CPU_COUNT_LABEL
 
 from core.config import settings
-from services.host_memory_guard import apply_host_memory_guard
+from services.host_memory_guard import apply_host_memory_guard, host_ram_reserve_kib
 
 from ..messages import RentedPodResourcesMessages as Msg
 from ..messages import render_message
@@ -130,10 +130,34 @@ def pod_verdict_updates(ctx: Context, codes_by_container: dict[str, list[str]]) 
     return {"state": replace(ctx.state, rented_pod_faults=faults)} if faults else {}
 
 
+HOST_RAM_TAKEN_UPDATES = {"rented_pod_resources_passed": False, "rented_pod_host_ram_taken": True}
+
+
+def host_ram_outside_pods(specs: dict | None) -> dict | None:
+    """F-2120: the scrape's host memory outside the pod_/filler_ containers, judged against the host reserve the
+    rentals' memory limits leave (host_ram_reserve_kib). Above it, a renter cannot reach the limit it was sold. None when
+    the reading is missing or not numbers: never a verdict.
+
+    The kernel's unreclaimable figure (liumd) is used when sent; otherwise the scrape's figure without page cache.
+    """
+    memory = (specs or {}).get("host_memory")
+    if not isinstance(memory, dict):
+        return None
+    total = memory.get("mem_total_kb")
+    outside = memory.get("outside_workloads_unreclaimable_kb")
+    if outside is None:
+        outside = memory.get("outside_workloads_no_cache_kb")
+    if type(total) is not int or type(outside) is not int or total <= 0:
+        return None
+    reserve = int(host_ram_reserve_kib(total))
+    return {"total_kb": total, "outside_pods_kb": outside, "reserve_kb": reserve, "over_reserve": outside > reserve}
+
+
 class RentedPodResourcesCheck:
     """Read each running rented pod's HostConfig and its init PID's oom_score_adj and effective cgroup
     cpuset/cpu.max, and flag a host that cut the renter below MIN_RENTAL_CPU_SHARE of its advertised
-    cores (cpuset or quota), by `docker update` or by writing the cgroup directly.
+    cores (cpuset or quota), by `docker update` or by writing the cgroup directly, and a host whose memory outside the
+    Lium containers exceeds the reserve the rentals were sized around (F-2120: the renter's RAM is not there).
 
     The validator never sets a cpuset and records the --cpus it deployed in an immutable label
     (RENTAL_CPU_COUNT_LABEL). Non-fatal: a cpuset/quota finding fails the check and zeroes the score.
@@ -162,15 +186,21 @@ class RentedPodResourcesCheck:
             if settings.DRY_RUN
             else await apply_host_memory_guard(ctx.ssh, {"executor_uuid": ctx.executor.uuid})
         )
+        host_ram = host_ram_outside_pods(ctx.state.specs)
         try:
             pods = await self._inspect(ctx.ssh, names)
             init_reads_by_pid = await self._read_init(ctx.ssh, [p.pid for p in pods])
         except (asyncssh.Error, OSError) as exc:
-            return self._unknown(ctx, reason="ssh transport error", details={"error": repr(exc)})
+            pods, reason, details = [], "ssh transport error", {"error": repr(exc)}
+        else:
+            reason, details = "no rented container readable", {"pods": names}
         if not pods:
-            return self._unknown(
-                ctx, reason="no rented container readable", details={"pods": names}
-            )
+            # the RAM reading came with the scrape, so it is judged without the pods' own reads
+            if host_ram and host_ram["over_reserve"]:
+                what = {"executor_uuid": ctx.executor.uuid, "pods": [], "host_ram": host_ram, "reason": reason}
+                event = render_message(Msg.HOST_RAM_TAKEN, ctx=ctx, check_id=self.check_id, what=what)
+                return CheckResult(passed=False, event=event, updates=HOST_RAM_TAKEN_UPDATES)
+            return self._unknown(ctx, reason=reason, details=details)
 
         host_cpus = advertised_cpu_count(ctx)
         outcomes = [
@@ -191,12 +221,16 @@ class RentedPodResourcesCheck:
             "executor_uuid": ctx.executor.uuid,
             "pods": [asdict(o) for o in outcomes],
             "memory_guard": {"set": len(memory_guard["set"]), "failed": memory_guard["failed"]},
+            "host_ram": host_ram,
         }
         if any(f in SCORED_FINDINGS for o in outcomes for f in o.findings):
             event = render_message(Msg.RESOURCES_REDUCED, ctx=ctx, check_id=self.check_id, what=what)
             return CheckResult(
                 passed=False, event=event, updates={"rented_pod_resources_passed": False, **verdicts}
             )
+        if host_ram and host_ram["over_reserve"]:
+            event = render_message(Msg.HOST_RAM_TAKEN, ctx=ctx, check_id=self.check_id, what=what)
+            return CheckResult(passed=False, event=event, updates={**HOST_RAM_TAKEN_UPDATES, **verdicts})
         if any(PROC_FUSE_FINDING in o.findings for o in outcomes):
             event = render_message(
                 Msg.PROC_FUSE_DISCONNECTED, ctx=ctx, check_id=self.check_id, what=what
