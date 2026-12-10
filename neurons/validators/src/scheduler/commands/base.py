@@ -36,10 +36,11 @@ class FollowUpCommand(Command):
 class OpenChallenge:
     """One challenge sent to the node: it owns whatever must live until the answer is judged, a key for example."""
 
-    node_command: NodeCommand
+    node_command: NodeCommand | None    # None when the earlier answers already decide: nothing is sent
 
     def judge_answer(self, node_answer: Any, seconds_waited: float) -> Any:
-        # the validator's own clock measured the wait; the node's word about time is not used
+        # the validator's own clock measured the wait; the node's word about time is not used.
+        # With nothing sent the answer is None and the wait is zero.
         raise NotImplementedError
 
     def close(self) -> None:

@@ -273,3 +273,43 @@ async def test_a_challenge_whose_judging_raises_is_left_out_and_still_closed():
     # Assert
     assert readings_by_command == {ReadOnNodeAlpha(): "read_alpha/1 reading"}
     assert events[-1] == "closed"
+
+
+class OpenChallengeWithNothingToSend(OpenChallenge):
+    def __init__(self, events: list[str]) -> None:
+        self.node_command = None
+        self.events = events
+
+    def judge_answer(self, node_answer: Any, seconds_waited: float) -> str:
+        return f"judged without the node: answer={node_answer} seconds_waited={seconds_waited}"
+
+    def close(self) -> None:
+        self.events.append("closed")
+
+
+@dataclass(frozen=True)
+class ChallengeDecidedByAlpha(ChallengeCommand):
+    events: list[str] = field(compare=False)
+
+    def get_needed_node_commands(self) -> list[NodeCommand]:
+        return [ReadOnNodeAlpha()]
+
+    def open_challenge(self, readings_by_command: dict[Command, Any]) -> OpenChallenge:
+        return OpenChallengeWithNothingToSend(self.events)
+
+
+@pytest.mark.asyncio
+async def test_a_challenge_with_nothing_to_send_is_judged_without_a_second_request_and_closed():
+    # Arrange
+    events: list[str] = []
+    node_command_client = FakeNodeCommandClient(events)
+    runner = CommandRunner(node_command_client=node_command_client)
+    challenge_command = ChallengeDecidedByAlpha(events)
+
+    # Act
+    readings_by_command = await runner.do_many(NODE, [challenge_command, ReadOnNodeAlpha()], one_at_a_time=False)
+
+    # Assert
+    assert node_command_client.asked_commands == [[ReadOnNodeAlpha()]]
+    assert readings_by_command[challenge_command] == "judged without the node: answer=None seconds_waited=0.0"
+    assert events == ["read_alpha/1", "closed"]

@@ -6,10 +6,20 @@ import pytest
 import scheduler.construct as scheduler_construct
 from core.config import settings
 from scheduler.checks.base import Decision, Family, StartBlocker, TargetKind, Verdict
+from scheduler.checks.gpu_model_measured import GpuModelMeasuredCheck
 from scheduler.checks.gpu_work_proof import GpuWorkProofCheck, GpuWorkProofEvidence, GpuWorkProofReason
 from scheduler.checks.verifyx import VerifyXCheck
 from scheduler.commands.machine_specs import ReadMachineSpecs
-from scheduler.commands.matmul import GpuWorkAnswer, GpuWorkProof, ProveGpuWork
+from scheduler.commands.matmul import (
+    CardGpuWorkAnswer,
+    CardGpuWorkProof,
+    EveryCardGpuWorkProof,
+    EveryCardGpuWorkRun,
+    GpuWorkAnswer,
+    GpuWorkProof,
+    ProveGpuWork,
+    ProveGpuWorkOnEveryCard,
+)
 from scheduler.commands.step_result import StepStatus
 from scheduler.construct import construct_scheduler
 from scheduler.core import Scheduler
@@ -30,8 +40,30 @@ def build_gpu_work_proof(**changed_fields) -> GpuWorkProof:
     )
 
 
-def decide_on_gpu_work_proof(**changed_fields) -> Decision:
-    readings = {ProveGpuWork: build_gpu_work_proof(**changed_fields)}
+ONE_CARD_NODE_NEEDS_NO_CARD_CHALLENGE = EveryCardGpuWorkProof(run=EveryCardGpuWorkRun.NOT_NEEDED, seconds_waited=0.0)
+
+
+def build_every_card_proof(card_answers: list[CardGpuWorkAnswer], **changed_fields) -> EveryCardGpuWorkProof:
+    # the judged cards of a node; the wave's judge fails the node unless every card is correct
+    return EveryCardGpuWorkProof(
+        **{
+            "run": EveryCardGpuWorkRun.JUDGED,
+            "seconds_waited": 30.0,
+            "step_status": StepStatus.OK,
+            "fails_the_node": set(card_answers) != {CardGpuWorkAnswer.CORRECT},
+            "card_proofs": tuple(
+                CardGpuWorkProof(card_index=card_index, answer=card_answer, wave_reason="")
+                for card_index, card_answer in enumerate(card_answers)
+            ),
+            **changed_fields,
+        }
+    )
+
+
+def decide_on_gpu_work_proof(
+    every_card: EveryCardGpuWorkProof = ONE_CARD_NODE_NEEDS_NO_CARD_CHALLENGE, **changed_fields
+) -> Decision:
+    readings = {ProveGpuWorkOnEveryCard: every_card, ProveGpuWork: build_gpu_work_proof(**changed_fields)}
     return GpuWorkProofCheck(validation_service=MagicMock()).decide_verdict(build_check_input(readings))
 
 
@@ -41,7 +73,7 @@ def construct_scheduler_over_mocks() -> Scheduler:
     )
 
 
-def test_the_needed_commands_are_the_specs_and_the_challenge_built_from_them():
+def test_the_needed_commands_are_the_specs_the_cards_challenges_and_then_the_challenge_on_no_card():
     # Arrange
     validation_service = MagicMock()
 
@@ -51,9 +83,13 @@ def test_the_needed_commands_are_the_specs_and_the_challenge_built_from_them():
     # Assert
     assert commands == [
         ReadMachineSpecs(),
+        ProveGpuWorkOnEveryCard(
+            executor_id="executor-1", miner_hotkey="miner-hotkey", validation_service=validation_service
+        ),
         ProveGpuWork(executor_id="executor-1", miner_hotkey="miner-hotkey", validation_service=validation_service),
     ]
     assert commands[1].validation_service is validation_service
+    assert commands[2].validation_service is validation_service
 
 
 def test_the_check_runs_on_idle_nodes_in_the_gpu_family_and_a_busy_card_blocks_its_start():
@@ -87,8 +123,132 @@ def test_a_correct_answer_is_ok_with_the_figures_as_evidence():
             error_message=None,
             is_sealed=True,
             metrics={"tflops": 42.0},
+            every_card=ONE_CARD_NODE_NEEDS_NO_CARD_CHALLENGE,
         ),
     )
+
+
+def test_every_card_correct_and_the_challenge_on_no_card_correct_is_ok():
+    # Arrange
+    every_card = build_every_card_proof([CardGpuWorkAnswer.CORRECT, CardGpuWorkAnswer.CORRECT])
+
+    # Act
+    decision = decide_on_gpu_work_proof(every_card)
+
+    # Assert
+    assert decision.verdict is Verdict.OK
+    assert decision.evidence.every_card is every_card
+
+
+@pytest.mark.parametrize(
+    ("card_answers", "expected_verdict", "expected_reason"),
+    [
+        (
+            [CardGpuWorkAnswer.CORRECT, CardGpuWorkAnswer.REFUSED],
+            Verdict.FAILED,
+            GpuWorkProofReason.CARD_VERIFY_FAILED,
+        ),
+        (
+            [CardGpuWorkAnswer.REFUSED, CardGpuWorkAnswer.VRAM_BUSY, CardGpuWorkAnswer.NOT_JUDGED],
+            Verdict.FAILED,
+            GpuWorkProofReason.CARD_VERIFY_FAILED,
+        ),
+        (
+            [CardGpuWorkAnswer.CORRECT, CardGpuWorkAnswer.VRAM_BUSY, CardGpuWorkAnswer.NOT_JUDGED],
+            Verdict.UNKNOWN,
+            GpuWorkProofReason.CARD_VRAM_UNAVAILABLE,
+        ),
+        (
+            [CardGpuWorkAnswer.CORRECT, CardGpuWorkAnswer.NOT_JUDGED],
+            Verdict.UNKNOWN,
+            GpuWorkProofReason.CARD_NOT_JUDGED,
+        ),
+    ],
+)
+def test_a_card_without_a_correct_answer_decides_before_the_challenge_on_no_card(
+    card_answers, expected_verdict, expected_reason
+):
+    # Arrange
+    every_card = build_every_card_proof(card_answers)
+
+    # Act
+    decision = decide_on_gpu_work_proof(every_card)
+
+    # Assert
+    assert decision.verdict is expected_verdict
+    assert decision.reason == expected_reason
+
+
+def test_correct_cards_over_the_waves_wall_clock_fail():
+    # Arrange
+    every_card = build_every_card_proof(
+        [CardGpuWorkAnswer.CORRECT, CardGpuWorkAnswer.CORRECT], fails_the_node=True, is_over_wall_clock=True
+    )
+
+    # Act
+    decision = decide_on_gpu_work_proof(every_card)
+
+    # Assert
+    assert decision.verdict is Verdict.FAILED
+    assert decision.reason == GpuWorkProofReason.CARDS_OVER_WALL_CLOCK
+
+
+def test_a_refused_card_the_wave_does_not_enforce_leaves_the_verdict_to_the_challenge_on_no_card():
+    # Arrange
+    every_card = build_every_card_proof([CardGpuWorkAnswer.CORRECT, CardGpuWorkAnswer.REFUSED], fails_the_node=False)
+
+    # Act
+    decision = decide_on_gpu_work_proof(every_card)
+
+    # Assert
+    assert decision.verdict is Verdict.OK
+
+
+def test_cards_that_passed_do_not_cover_a_rejected_answer_to_the_challenge_on_no_card():
+    # Arrange
+    every_card = build_every_card_proof([CardGpuWorkAnswer.CORRECT, CardGpuWorkAnswer.CORRECT])
+
+    # Act
+    decision = decide_on_gpu_work_proof(every_card, answer=GpuWorkAnswer.REJECTED, metrics=None)
+
+    # Assert
+    assert decision.verdict is Verdict.FAILED
+    assert decision.reason == GpuWorkProofReason.VERIFY_FAILED
+
+
+def test_cards_no_challenge_could_be_built_for_are_unknown():
+    # Arrange
+    every_card = EveryCardGpuWorkProof(run=EveryCardGpuWorkRun.NOT_PROBED, seconds_waited=0.0)
+
+    # Act
+    decision = decide_on_gpu_work_proof(every_card)
+
+    # Assert
+    assert decision.verdict is Verdict.UNKNOWN
+    assert decision.reason == GpuWorkProofReason.CARDS_NOT_PROBED
+
+
+@pytest.mark.parametrize(
+    ("step_status", "expected_reason"),
+    [
+        (StepStatus.TIMEOUT, GpuWorkProofReason.TIMED_OUT),
+        (StepStatus.SKIPPED, GpuWorkProofReason.STEP_SKIPPED),
+        (StepStatus.FAILED, GpuWorkProofReason.STEP_FAILED),
+        (StepStatus.OK, GpuWorkProofReason.NO_OUTPUT),
+    ],
+)
+def test_a_cards_step_that_gave_no_cards_run_is_unknown_with_the_reason_of_its_status(step_status, expected_reason):
+    # Arrange
+    every_card = EveryCardGpuWorkProof(
+        run=EveryCardGpuWorkRun.NOT_ANSWERED, seconds_waited=2.0, step_status=step_status
+    )
+
+    # Act
+    decision = decide_on_gpu_work_proof(every_card)
+
+    # Assert
+    assert decision.verdict is Verdict.UNKNOWN
+    assert decision.reason == expected_reason
 
 
 @pytest.mark.parametrize(
@@ -158,7 +318,7 @@ def test_the_constructed_scheduler_has_no_gpu_family_checks_by_default():
     assert Family.GPU not in scheduler.checks_by_family
 
 
-def test_the_constructed_scheduler_runs_both_gpu_checks_at_the_gpu_period_with_the_setting_on(monkeypatch):
+def test_the_constructed_scheduler_runs_the_gpu_checks_at_the_gpu_period_with_the_setting_on(monkeypatch):
     # Arrange
     monkeypatch.setattr(settings, "SCHEDULER_GPU_CHECKS_ENABLED", True)
     validation_service = MagicMock()
@@ -170,9 +330,11 @@ def test_the_constructed_scheduler_runs_both_gpu_checks_at_the_gpu_period_with_t
     scheduler = construct_scheduler_over_mocks()
 
     # Assert
-    gpu_work_proof_check, verifyx_check = scheduler.checks_by_family[Family.GPU]
+    gpu_work_proof_check, gpu_model_measured_check, verifyx_check = scheduler.checks_by_family[Family.GPU]
     assert isinstance(gpu_work_proof_check, GpuWorkProofCheck)
     assert gpu_work_proof_check.validation_service is validation_service
+    assert isinstance(gpu_model_measured_check, GpuModelMeasuredCheck)
+    assert gpu_model_measured_check.validation_service is validation_service
     assert isinstance(verifyx_check, VerifyXCheck)
     assert verifyx_check.verifyx_validation_service is verifyx_validation_service
     assert scheduler.period_seconds_by_family[Family.GPU] == settings.SCHEDULER_GPU_PERIOD_SECONDS

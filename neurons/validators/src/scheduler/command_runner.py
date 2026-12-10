@@ -68,6 +68,8 @@ class CommandRunner:
             logger.exception("command failed: node=%s command=%s", node.executor_id, command)
             return {}
         try:
+            if open_challenge.node_command is None:
+                return {command: open_challenge.judge_answer(None, 0.0)}
             sent_at = time.monotonic()
             node_readings = await self.run_node_commands(node, [open_challenge.node_command], one_at_a_time=True)
             if open_challenge.node_command not in node_readings:
