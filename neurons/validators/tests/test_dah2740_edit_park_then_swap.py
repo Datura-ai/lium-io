@@ -1168,6 +1168,65 @@ def test_the_direct_kill_aborts_fuse_mounts_a_child_made_in_its_own_mount_namesp
     assert "fuse_aborted=63," in ran.stdout
 
 
+def _fake_proc_kill(tmp_path, rows, conns_ids, edit=lambda s, proc: s):
+    """run the direct kill against a fake /proc (pid 100 = the pod's init) and fake fusectl dirs; returns (stdout, conns)"""
+    import subprocess
+
+    proc = tmp_path / "proc"
+    for pid, (cgroup, mountinfo) in rows.items():
+        (proc / pid).mkdir(parents=True)
+        (proc / pid / "cgroup").write_text(cgroup)
+        (proc / pid / "mountinfo").write_text(mountinfo)
+    host_info = tmp_path / "host_mountinfo"
+    host_info.write_text("")
+    conns = tmp_path / "connections"
+    for conn in conns_ids:
+        (conns / conn).mkdir(parents=True)
+        (conns / conn / "abort").write_text("")
+    script = DockerCommand.kill_container_processes("pod_x")
+    lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
+    child = subprocess.Popen(["sleep", "60"])
+    try:
+        fake = edit(
+            script.replace(lookup, str(child.pid))
+            .replace("/proc/$pid/cgroup", str(proc / "100" / "cgroup"))
+            .replace("/proc/$pid/mountinfo", str(proc / "100" / "mountinfo"))
+            .replace("/proc/[0-9]*", f"{proc}/[0-9]*")
+            .replace("/proc/1/mountinfo /proc/self/mountinfo", str(host_info))
+            .replace("/proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections", str(conns)),
+            proc,
+        )
+        ran = subprocess.run(["sh", "-c", fake], capture_output=True, text=True, timeout=20)
+    finally:
+        child.kill()
+    child.wait()
+    return ran.stdout, conns
+
+
+def test_on_a_hybrid_cgroup_host_a_shared_unified_path_never_selects_another_pod(tmp_path):
+    # every container reads the same 0:: path while the memory path is per container: the memory path decides
+    shared = "0::/system.slice/containerd.service\n"
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": (shared + "5:memory:/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n"),
+        "101": (shared + "5:memory:/docker/abc\n", "70 1 0:63 / /data rw - fuse.sshfs sshfs rw\n"),
+        "200": (shared + "5:memory:/docker/def\n", "70 1 0:77 / /other rw - fuse.gocryptfs gocryptfs rw\n"),
+    }, ("63", "77"))
+    assert (conns / "63" / "abort").read_text() == "1\n", out
+    assert (conns / "77" / "abort").read_text() == "", out
+
+
+def test_a_pid_that_leaves_the_pods_cgroup_while_its_mounts_are_read_is_dropped(tmp_path):
+    # the pid is reused by another pod's process between the cgroup scan and the mountinfo read
+    def reuse_before_mount_read(script, proc):
+        return script.replace("ids=$(", f"[ \"$p\" = {proc}/300 ] && echo 0::/docker/def > {proc}/300/cgroup; ids=$(", 1)
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n"),
+        "300": ("0::/docker/abc\n", "70 1 0:77 / /other rw - fuse.gocryptfs gocryptfs rw\n"),
+    }, ("77",), edit=reuse_before_mount_read)
+    assert (conns / "77" / "abort").read_text() == "", out
+    assert "fuse_aborted=none" in out
+
+
 def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone():
     # Docker can still return the pid of an init that already exited and was reaped: no /proc entry is gone, not unknown
     import subprocess

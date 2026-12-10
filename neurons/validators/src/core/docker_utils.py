@@ -126,11 +126,12 @@ class DockerCommand:
         quoted = shlex.quote(name)
         # /proc/<pid>/stat after the comm's closing paren: field 1 is the state, field 20 the start time
         stat = "sed 's/.*) //' /proc/$pid/stat 2>/dev/null"
-        # The container's cgroup (v2, else the v1 memory one) from a /proc/<pid>/cgroup file; every process in it or a
-        # sub-cgroup is the container's, whatever mount namespace it unshared.
+        # The container's cgroup from a /proc/<pid>/cgroup file: the v1 memory one, else the v2 (0::) one. On a hybrid host the
+        # unified path can be shared by every container while the memory path is per container; a pure v2 host has no memory
+        # line. Every process in that cgroup or a sub-cgroup is the container's, whatever mount namespace it unshared.
         cgroup = (
             "awk -F: '$1==0&&$2==\"\"{v=$3} $2~/(^|,)memory(,|$)/{m=$3} "
-            "END{print (v!=\"\"&&v!=\"/\")?v:m}'"
+            "END{print (m!=\"\"&&m!=\"/\")?m:v}'"
         )
         # FUSE connection ids (the fusectl dir name: the mount's dev_t, major<<20|minor) from mountinfo lines.
         fuse_ids = (
@@ -142,11 +143,13 @@ class DockerCommand:
             "if [ -n \"$pid\" ] && [ \"$pid\" != 0 ]; then "
             f"started=$({stat} | cut -d' ' -f20); "
             "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
-            f"cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); mi=/proc/$pid/mountinfo; "
+            f"own=$({fuse_ids} /proc/$pid/mountinfo 2>/dev/null); cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); "
             "if [ -n \"$cg\" ] && [ \"$cg\" != / ]; then for p in /proc/[0-9]*; do "
-            f"case \"$({cgroup} $p/cgroup 2>/dev/null)\" in \"$cg\"|\"$cg\"/*) mi=\"$mi $p/mountinfo\";; esac; "
+            f"c=$({cgroup} $p/cgroup 2>/dev/null); case \"$c\" in \"$cg\"|\"$cg\"/*) "
+            # read the mounts at once, then keep them only if the pid still sits in the same cgroup (not reused meanwhile)
+            f"ids=$({fuse_ids} $p/mountinfo 2>/dev/null); "
+            f"[ \"$({cgroup} $p/cgroup 2>/dev/null)\" = \"$c\" ] && own=\"$own $ids\";; esac; "
             "done; fi; "
-            f"own=$(for f in $mi; do {fuse_ids} \"$f\" 2>/dev/null; done); "
             f"shared=\" $({fuse_ids} /proc/1/mountinfo /proc/self/mountinfo 2>/dev/null) \"; fuse=; "
             "for c in $own; do case \"$shared ,$fuse\" in *\" $c \"*|*\",$c,\"*) continue;; esac; "
             "for d in /proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections; do "
