@@ -90,6 +90,12 @@ class Scheduler:
             return
         token = scheduler_pass_id.set(str(uuid4()))
         try:
+            if node.rental_registration_conflict:
+                queue_observation("scheduler_registration_conflict", {
+                    "pass_id": scheduler_pass_id.get(), "executor_uuid": node.executor_id,
+                    "miner_hotkey": node.miner_hotkey, "started_at": pass_started_at, "finished_at": time.time(),
+                })
+                return
             await self.run_node_checks(node, rows, pass_started_at)
         except RentalMarkersUnavailable:
             queue_observation("scheduler_rental_read_error", {
@@ -135,6 +141,7 @@ class Scheduler:
             and node_now.executor_port == node.executor_port
             and node_now.is_rented == node.is_rented
             and node_now.rental_pod_ids == node.rental_pod_ids
+            and not node_now.rental_registration_conflict
             and node_now.owned_rental_gpu_count == node.owned_rental_gpu_count
             and set(node_now.rented_pods) == set(node.rented_pods)
         )

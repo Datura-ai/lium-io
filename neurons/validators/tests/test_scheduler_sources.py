@@ -412,3 +412,4 @@ async def test_shadow_gpu_allocation_belongs_to_the_validated_registration(monke
     nodes = await source.get_nodes()
 
     assert nodes[0].owned_rental_gpu_count == expected_count
+    assert nodes[0].rental_registration_conflict == (miner != "owner")

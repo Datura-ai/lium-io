@@ -901,3 +901,19 @@ async def test_a_node_whose_task_raises_does_not_stop_the_other_nodes():
 
     assert [saved.due_check.target for saved in fakes.check_table.saved_finishes] == [OTHER_IDLE_NODE]
     assert fakes.scheduler.task_by_executor_id == {}
+
+
+@pytest.mark.asyncio
+async def test_shadow_skips_a_registration_with_another_nodes_rental(monkeypatch):
+    monkeypatch.setattr("core.config.settings.VALIDATION_COMPARISON_ENABLED", True)
+    node = dataclasses.replace(IDLE_NODE, is_rented=True, rental_registration_conflict=True)
+    check = RecordingCheck("alpha", Family.READS, [ReadAlpha()], target_kind=TargetKind.NODE)
+    fakes = build_scheduler([check], [node])
+    captured = []
+    monkeypatch.setattr("scheduler.core.queue_observation", lambda source, payload: captured.append((source, payload)))
+
+    await run_one_pass(fakes.scheduler)
+
+    assert [source for source, _ in captured] == ["scheduler_registration_conflict"]
+    assert not fakes.command_runner.asked_commands
+    assert not fakes.check_table.saved_finishes

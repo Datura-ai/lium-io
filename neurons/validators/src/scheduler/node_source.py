@@ -65,6 +65,12 @@ class MinerNodeSource:
             if lowercase_id in manual_rental_lowercase_ids:
                 continue
             rented_executor = rented_executor_by_lowercase_id.get(lowercase_id)
+            owned_rental = None
+            if settings.VALIDATION_COMPARISON_ENABLED and rented_executor:
+                owned_rental = rental_owned_by(
+                    rented_executor, node_location.miner_hotkey, node_location.public_address,
+                    node_location.executor_port if node_location.executor_port is not None else "",
+                )
             nodes.append(
                 Node(
                     executor_id=executor_id,
@@ -73,10 +79,9 @@ class MinerNodeSource:
                     is_rented=rented_executor is not None,
                     rental_snapshot_at=backend_data.read_at,
                     fleet_ssh_target_count=fleet_ssh_target_count,
-                    owned_rental_gpu_count=(
-                        rental_gpu_count(rental_owned_by(
-                            rented_executor, node_location.miner_hotkey, node_location.public_address, node_location.executor_port
-                        )) if settings.VALIDATION_COMPARISON_ENABLED else None
+                    owned_rental_gpu_count=rental_gpu_count(owned_rental),
+                    rental_registration_conflict=bool(
+                        settings.VALIDATION_COMPARISON_ENABLED and rented_executor and not owned_rental
                     ),
                     rental_pod_ids=frozenset(pod.pod_id for pod in rented_executor.pods) if rented_executor else frozenset(),
                     rented_pods=get_watched_rented_pods(executor_id, rented_executor),
