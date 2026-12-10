@@ -1,6 +1,6 @@
 """What a check is run on: a node or a rented pod on it."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,7 @@ class Node:
     listed_owner_hotkey: str | None = None
     rental_registration_conflict: bool = False
     owned_rental_gpu_count: int | None = None
+    fleet_protected_containers: frozenset[str] | None = field(default=None, repr=False)
 
     def has_same_registration_and_rental(self, other: "Node | None") -> bool:
         # Only measurements from the same registered endpoint and tenant set can be reused.

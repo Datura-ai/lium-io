@@ -64,6 +64,7 @@ from scheduler.checks.storage_limit import StorageLimitCheck
 from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
 from scheduler.checks.sshd_auth_log import SshdAuthLogCheck
 from scheduler.checks.sshd_bootstrap import SshdBootstrapCheck
+from scheduler.checks.stale_container_cleanup import StaleContainerCleanupCheck
 from scheduler.checks.sysbox_installation import SysboxLayerResetCheck, SysboxRuntimeWrapperCheck, SysboxUpgradeCheck
 from scheduler.checks.tenant_enforcement import TenantEnforcementCheck
 from scheduler.checks.tdx_host import TdxHostCheck
@@ -143,7 +144,7 @@ def construct_scheduler(
                        PostRentalGpuRecheckCheck(miner_service.redis_service), GpuUsageCheck(miner_service.redis_service),
                        MachineLoadCheck(), SysboxLayerResetCheck(), SysboxRuntimeWrapperCheck(), GpuLossHoldCheck(miner_service.redis_service),
                        CachedTemplateVerificationCheck(backend_client), RentalVerificationCheck(), SysboxUpgradeCheck(),
-                       HalfStartedStopRetryCheck(miner_service.redis_service), SshdAuthLogCheck(), TenantEnforcementCheck(),
+                       HalfStartedStopRetryCheck(miner_service.redis_service), SshdAuthLogCheck(), TenantEnforcementCheck(), StaleContainerCleanupCheck(),
                        CustomBuildOrphanSweepCheck(miner_service.redis_service), SshdBootstrapCheck(miner_service.redis_service)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))

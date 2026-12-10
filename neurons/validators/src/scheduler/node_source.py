@@ -7,6 +7,7 @@ from core.config import settings
 from protocol.vc_protocol.compute_requests import RentedExecutor
 from scheduler.interfaces import BackendDataSource
 from scheduler.targets import Node, RentedPod
+from services.container_cleanup import listed_container_names
 from services.miner_service import MinerService
 from services.task.checks.rental_owner import rental_owned_by
 from services.task.result_handler import rental_gpu_count
@@ -59,6 +60,7 @@ class MinerNodeSource:
         }
         nodes: list[Node] = []
         fleet_ssh_target_count = len(pod_ssh_targets(backend_data)) if settings.VALIDATION_COMPARISON_ENABLED else None
+        protected_containers = frozenset(listed_container_names(backend_data)) if settings.VALIDATION_COMPARISON_ENABLED else None
         for executor_id, node_location in node_location_by_executor_id.items():
             lowercase_id = executor_id.lower()
             # a manual rental is the renter's machine: the validator does not contact it
@@ -79,6 +81,7 @@ class MinerNodeSource:
                     is_rented=rented_executor is not None,
                     rental_snapshot_at=backend_data.read_at,
                     fleet_ssh_target_count=fleet_ssh_target_count,
+                    fleet_protected_containers=protected_containers,
                     listed_owner_hotkey=(
                         backend_data.executor_owner_hotkeys.get(executor_id) if settings.VALIDATION_COMPARISON_ENABLED else None
                     ),
