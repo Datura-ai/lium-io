@@ -330,7 +330,7 @@ def test_the_constructed_scheduler_runs_the_gpu_checks_at_the_gpu_period_with_th
     scheduler = construct_scheduler_over_mocks()
 
     # Assert
-    gpu_work_proof_check, gpu_model_measured_check, verifyx_check = scheduler.checks_by_family[Family.GPU]
+    gpu_work_proof_check, gpu_model_measured_check, verifyx_check = scheduler.checks_by_family[Family.GPU][:3]
     assert isinstance(gpu_work_proof_check, GpuWorkProofCheck)
     assert gpu_work_proof_check.validation_service is validation_service
     assert isinstance(gpu_model_measured_check, GpuModelMeasuredCheck)

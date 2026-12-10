@@ -28,8 +28,10 @@ from scheduler.checks.hardware_identity import HardwareIdentityCheck
 from scheduler.checks.host_pid_max import HostPidMaxCheck
 from scheduler.checks.login_user import LoginUserCheck
 from scheduler.checks.needrestart_guard import NeedrestartGuardCheck
+from scheduler.checks.nvlink_fault import NvlinkFaultCheck
 from scheduler.checks.nvml_digest import NvmlDigestCheck
 from scheduler.checks.pid_host_required import PidHostRequiredCheck
+from scheduler.checks.pinned_memory import PinnedMemoryCheck
 from scheduler.checks.ports import PortsCheck
 from scheduler.checks.provider_maintenance import ProviderMaintenanceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
@@ -108,6 +110,8 @@ def construct_scheduler(
         checks.append(GpuWorkProofCheck(validation_service=validation_service))
         checks.append(GpuModelMeasuredCheck(validation_service=validation_service))
         checks.append(VerifyXCheck(verifyx_validation_service=VerifyXValidationService()))
+        checks.append(NvlinkFaultCheck())
+        checks.append(PinnedMemoryCheck())
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
     )
