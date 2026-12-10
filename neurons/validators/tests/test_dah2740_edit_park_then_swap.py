@@ -1107,6 +1107,7 @@ def test_the_direct_kill_aborts_only_the_pods_own_fuse_connections_before_the_ki
     try:
         fake = (
             script.replace(lookup, str(child.pid))
+            .replace("/proc/$pid/cgroup", str(tmp_path / "no_cgroup"))  # init only: no host process scan
             .replace("/proc/$pid/mountinfo", str(pod_info))
             .replace("/proc/1/mountinfo /proc/self/mountinfo", str(host_info))
             .replace("/proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections", str(conns))
@@ -1121,6 +1122,50 @@ def test_the_direct_kill_aborts_only_the_pods_own_fuse_connections_before_the_ki
         assert (conns / untouched / "abort").read_text() == "", untouched
     assert "fuse_aborted=52," in ran.stdout
     assert ran.stdout.strip().endswith("init=gone"), ran.stdout
+
+
+def test_the_direct_kill_aborts_fuse_mounts_a_child_made_in_its_own_mount_namespace(tmp_path):
+    # A child that unshared its mount namespace has FUSE mounts init's mountinfo never shows; the container's
+    # cgroup finds it. Fake /proc: 100 is init, 101 its child (a sub-cgroup), 200 another pod (cgroup name shares a prefix).
+    import subprocess
+
+    proc = tmp_path / "proc"
+    rows = {
+        "100": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n"),
+        "101": ("0::/docker/abc/inner\n", "1 0 0:41 / / rw - overlay overlay rw\n70 1 0:63 / /data rw - fuse.sshfs sshfs rw\n"),
+        "200": ("0::/docker/abcd\n", "70 1 0:77 / /other rw - fuse.s3fs s3fs rw\n"),
+    }
+    for pid, (cgroup, mountinfo) in rows.items():
+        (proc / pid).mkdir(parents=True)
+        (proc / pid / "cgroup").write_text(cgroup)
+        (proc / pid / "mountinfo").write_text(mountinfo)
+    host_info = tmp_path / "host_mountinfo"
+    host_info.write_text("")
+    conns = tmp_path / "connections"
+    for conn in ("63", "77"):
+        (conns / conn).mkdir(parents=True)
+        (conns / conn / "abort").write_text("")
+
+    script = DockerCommand.kill_container_processes("pod_x")
+    lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
+    child = subprocess.Popen(["sleep", "60"])
+    try:
+        fake = (
+            script.replace(lookup, str(child.pid))
+            .replace("/proc/$pid/cgroup", str(proc / "100" / "cgroup"))
+            .replace("/proc/$pid/mountinfo", str(proc / "100" / "mountinfo"))
+            .replace("/proc/[0-9]*", f"{proc}/[0-9]*")
+            .replace("/proc/1/mountinfo /proc/self/mountinfo", str(host_info))
+            .replace("/proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections", str(conns))
+        )
+        ran = subprocess.run(["sh", "-c", fake], capture_output=True, text=True, timeout=20)
+    finally:
+        child.kill()
+    child.wait()
+
+    assert (conns / "63" / "abort").read_text() == "1\n", ran.stdout
+    assert (conns / "77" / "abort").read_text() == "", ran.stdout
+    assert "fuse_aborted=63," in ran.stdout
 
 
 def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone():

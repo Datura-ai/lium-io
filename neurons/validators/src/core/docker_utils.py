@@ -118,7 +118,7 @@ class DockerCommand:
         privileged, so the host pids are visible: killing the shim makes containerd report the task
         as exited and dockerd then lets `docker rm -f` through. A process blocked on a FUSE mount whose
         daemon no longer answers sleeps uninterruptibly and outlives any SIGKILL, so first the FUSE
-        connections mounted in the container's own mount namespace are aborted (fusectl ``abort``);
+        connections mounted in any mount namespace of the container's processes (its cgroup) are aborted (fusectl ``abort``);
         one the host or the executor also has mounted is never touched. Prints what was killed and
         ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
         zombie: the wedge), ``init=unknown`` when its start time could not be read from a /proc entry that is still there, else ``init=gone``; exit 0 always.
@@ -126,8 +126,13 @@ class DockerCommand:
         quoted = shlex.quote(name)
         # /proc/<pid>/stat after the comm's closing paren: field 1 is the state, field 20 the start time
         stat = "sed 's/.*) //' /proc/$pid/stat 2>/dev/null"
+        # The container's cgroup (v2, else the v1 memory one) from a /proc/<pid>/cgroup file; every process in it or a
+        # sub-cgroup is the container's, whatever mount namespace it unshared.
+        cgroup = (
+            "awk -F: '$1==0&&$2==\"\"{v=$3} $2~/(^|,)memory(,|$)/{m=$3} "
+            "END{print (v!=\"\"&&v!=\"/\")?v:m}'"
+        )
         # FUSE connection ids (the fusectl dir name: the mount's dev_t, major<<20|minor) from mountinfo lines.
-        # shortcut: reads the init's mount namespace only, not ones its children unshared; widen if that is seen.
         fuse_ids = (
             "awk -v ORS=' ' '{for(i=7;i<=NF;i++) if($i==\"-\"){t=$(i+1); "
             "if(t==\"fuse\"||t==\"fuseblk\"||t~/^fuse[.]/){split($3,d,\":\"); print d[1]*1048576+d[2]} break}}'"
@@ -137,9 +142,13 @@ class DockerCommand:
             "if [ -n \"$pid\" ] && [ \"$pid\" != 0 ]; then "
             f"started=$({stat} | cut -d' ' -f20); "
             "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
-            f"own=$({fuse_ids} /proc/$pid/mountinfo 2>/dev/null); "
+            f"cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); mi=/proc/$pid/mountinfo; "
+            "if [ -n \"$cg\" ] && [ \"$cg\" != / ]; then for p in /proc/[0-9]*; do "
+            f"case \"$({cgroup} $p/cgroup 2>/dev/null)\" in \"$cg\"|\"$cg\"/*) mi=\"$mi $p/mountinfo\";; esac; "
+            "done; fi; "
+            f"own=$(for f in $mi; do {fuse_ids} \"$f\" 2>/dev/null; done); "
             f"shared=\" $({fuse_ids} /proc/1/mountinfo /proc/self/mountinfo 2>/dev/null) \"; fuse=; "
-            "for c in $own; do case \"$shared\" in *\" $c \"*) continue;; esac; "
+            "for c in $own; do case \"$shared ,$fuse\" in *\" $c \"*|*\",$c,\"*) continue;; esac; "
             "for d in /proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections; do "
             "[ -e \"$d/$c/abort\" ] || continue; { echo 1 > \"$d/$c/abort\"; } 2>/dev/null && fuse=\"$fuse$c,\"; break; "
             "done; done; "
