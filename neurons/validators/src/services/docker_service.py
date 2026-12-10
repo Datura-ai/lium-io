@@ -3215,13 +3215,28 @@ async def require_rental_egress_rules(
     executor_apply = partial(client.apply_rental_egress, executor_info, miner_hotkey)
     await executor_apply()
 
+    # one connection of its own for the whole read, not one per command (each dial and key exchange cost the create
+    # about a second, five times over): an unanswered read still never holds the session the create and its cleanup
+    # go on with (MaxSessions=1), as the dial and every command keep their own deadline and the connection is aborted
+    bound = HELPER_TIMEOUT_SECONDS + _OWN_SSH_CONNECTION_MARGIN_SEC
+    own_ssh = None
+
     async def run(command: str):
-        # its own connection under one deadline for dial, command and close, aborted when it fires: an unanswered
-        # read never holds the session the create and its cleanup go on with (MaxSessions=1)
-        return await _run_on_own_ssh_connection(connect_ssh, command, HELPER_TIMEOUT_SECONDS)
+        async with asyncio.timeout(bound):
+            result = await own_ssh.run(_host_bounded_command(command, HELPER_TIMEOUT_SECONDS))
+            # sshd frees a closed session only on its next loop turn, so on a MaxSessions=1 host the next command's
+            # session, opened at once, is refused ("no more sessions"); a request it answers after that turn orders it
+            await own_ssh._make_global_request(b"keepalive@openssh.com")
+            return result
 
     try:
-        found, error = await verify_rules(run)
+        async with contextlib.AsyncExitStack() as stack:
+            async with asyncio.timeout(bound):
+                own_ssh = await stack.enter_async_context(connect_ssh())
+            try:
+                found, error = await verify_rules(run)
+            finally:
+                own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
@@ -12237,6 +12252,8 @@ class DockerService:
                     payload.miner_hotkey,
                 )
                 _PROBE_CREATES_IN_RENTAL_EGRESS.discard(payload.pod_id)
+                profilers.append(ProfilerStep.since(ProfilerStepName.RENTAL_EGRESS, prev_timestamp))
+                prev_timestamp = now_ms()
 
                 # No logout counterpart below: the SDK login is a POST /auth to the executor's
                 # Docker daemon and the credential stays in this validator's client, so nothing is
