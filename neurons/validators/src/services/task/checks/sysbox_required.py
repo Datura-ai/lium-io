@@ -7,6 +7,7 @@ from services.executor_connectivity.models import DIND_INNER_DOCKERD_CODES
 
 from core.config import settings
 
+from ..availability import ReachSource, ReachTarget
 from ..messages import MessageTemplate, render_message
 from ..messages import SysboxRequiredMessages as Msg
 from ..models import ValidationEvent
@@ -32,6 +33,9 @@ class SysboxRequiredCheck:
     AND is not currently rented is rejected here (fatal) so the pipeline halts before scoring
     and the executor is reported with a zero score. Already-rented no-sysbox machines are left
     untouched so live rentals are never disrupted.
+
+    With SYSBOX_MIN_VERSION_ENFORCE on, a rented node below SYSBOX_MIN_VERSION takes no new rentals
+    (availability error, not fatal); its running rental is kept.
     """
 
     check_id = "executor.validate.sysbox_required"
@@ -64,6 +68,27 @@ class SysboxRequiredCheck:
                     ),
                 )
                 return CheckResult(passed=False, event=event)
+        if outdated and is_rented and settings.SYSBOX_MIN_VERSION_ENFORCE == "on":
+            # a rented host takes no new pods on an old Sysbox: an availability error hides its free GPUs,
+            # and the running rental runs on (not fatal, the node stays verified)
+            what.update(
+                {
+                    "sysbox_below_minimum": outdated,
+                    "reach_source": str(ReachSource.VALIDATOR),
+                    "reach_target": str(ReachTarget.NODE),
+                }
+            )
+            event = render_message(
+                Msg.SYSBOX_OUTDATED_RENTED,
+                ctx=ctx,
+                check_id=self.check_id,
+                what=what,
+                remediation=(
+                    f"Sysbox {outdated} is older than {settings.SYSBOX_MIN_VERSION}. "
+                    f"{Msg.SYSBOX_OUTDATED_RENTED.remediation}"
+                ),
+            )
+            return CheckResult(passed=False, event=event, fatal=False)
 
         event = render_message(Msg.SYSBOX_OK, ctx=ctx, check_id=self.check_id, what=what)
         return CheckResult(passed=True, event=event)

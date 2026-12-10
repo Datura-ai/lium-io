@@ -4,6 +4,7 @@ from .cached_template_verification import CachedTemplateVerificationCheck
 from .capability import CapabilityCheck
 from .collateral_status import CollateralStatusCheck
 from .container_download_speed import ContainerDownloadSpeedCheck
+from .container_outbound import ContainerOutboundCheck
 from .cpu_truth import CpuTruthCheck
 from .custom_build_orphan_sweep import CustomBuildOrphanSweepCheck
 from .disk_health import DiskHealthCheck
@@ -26,6 +27,7 @@ from .gpu_power_limit import GpuPowerLimitCheck
 from .gpu_thermal_throttle import GpuThermalThrottleCheck
 from .gpu_usage import GpuUsageCheck
 from .gpu_vram_precheck import GpuVramPrecheck
+from .grace_host_arch import GraceHostArchCheck
 from .hardware_identity import HardwareIdentityCheck
 from .host_pid_max import HostPidMaxCheck
 from .idle_disk_write import IdleDiskWriteCheck
@@ -61,6 +63,7 @@ from .rented_mid_cycle import RentedMidCycleCheck
 from .rented_pod_network import RentedPodNetworkCheck
 from .rented_pod_ownership import RentedPodOwnershipCheck
 from .rented_pod_resources import RentedPodResourcesCheck
+from .rented_pod_storage import RentedPodStorageCheck
 from .rented_throughput import RentedThroughputCheck
 from .score import ScoreCheck
 from .spec_change import SpecChangeCheck
@@ -69,6 +72,7 @@ from .sshd_auth_log import SshdAuthLogCheck
 from .sshd_bootstrap import SshdBootstrapCheck
 from .stale_container_cleanup import StaleContainerCleanupCheck
 from .start_gpu_monitor import StartGPUMonitorCheck
+from .static_sshd_push import StaticSshdPushCheck
 from .storage_limit import StorageLimitCheck
 from .sysbox_layer_reset import SysboxLayerResetCheck
 from .sysbox_required import SysboxRequiredCheck
@@ -106,6 +110,7 @@ __all__ = [
     "GpuThermalThrottleCheck",
     "GpuUsageCheck",
     "GpuVramPrecheck",
+    "GraceHostArchCheck",
     "SpecFloorCheck",
     "GpuModelVerdictCheck",
     "HardwareIdentityCheck",
@@ -113,6 +118,8 @@ __all__ = [
     "RentedPodNetworkCheck",
     "RentedPodOwnershipCheck",
     "RentedPodResourcesCheck",
+    "RentedPodStorageCheck",
+    "StaticSshdPushCheck",
     "RentedThroughputCheck",
     "SshdAuthLogCheck",
     "LiumdDockerShadowCheck",
@@ -134,6 +141,7 @@ __all__ = [
     "ProviderSideLoadCheck",
     "RegistryPullCheck",
     "ContainerDownloadSpeedCheck",
+    "ContainerOutboundCheck",
     "IdleDiskWriteCheck",
     "RentalProbeCheck",
     "RentalVerificationCheck",

@@ -487,10 +487,16 @@ async def test_encrypted_bootstrap_restore_spec_never_carries_the_passphrase(mon
 OVERLAY_LINE = "40 1 0:50 / / rw - overlay overlay rw\n"
 
 
-async def _run_encrypted_restic_backup(monkeypatch, mountinfo: str):
+async def _run_encrypted_restic_backup(monkeypatch, mountinfo: str, stat_stderr: str = ""):
     # DAH-5047: pre-backup gocryptfs liveness check and remount
     ssh_client = AsyncMock()
-    ssh_client.run.return_value = SimpleNamespace(stdout=mountinfo)
+
+    async def run(command, **_):
+        if " stat -c %i " in command:
+            return SimpleNamespace(stdout="" if stat_stderr else "42\n", stderr=stat_stderr)
+        return SimpleNamespace(stdout=mountinfo, stderr="")
+
+    ssh_client.run.side_effect = run
     monkeypatch.setattr(miner_service_module.asyncssh, "connect", Mock(return_value=_FakeSshContext(ssh_client)))
     start = AsyncMock()
     monkeypatch.setattr(miner_service_module, "start_storage_operation", start)
@@ -520,3 +526,23 @@ async def test_restic_backup_remounts_a_dropped_gocryptfs_mount_without_init(mon
     assert (kwargs["container_name"], kwargs["plaintext_path"], kwargs["volume_name"], kwargs["pod_id"]) == (
         "container_pod", "/root", "source-volume", "pod",
     )
+
+
+GOCRYPTFS_ROOT_LINE = "41 40 0:51 / /root rw - fuse.gocryptfs /lium-cipher rw\n"
+
+
+@pytest.mark.asyncio
+async def test_restic_backup_keeps_a_live_gocryptfs_mount(monkeypatch):
+    setup = await _run_encrypted_restic_backup(monkeypatch, OVERLAY_LINE + GOCRYPTFS_ROOT_LINE)
+    setup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restic_backup_remounts_a_listed_but_dead_gocryptfs_mount(monkeypatch):
+    # the daemon died and mountinfo still lists /root: without a remount every backup fails on ENOTCONN
+    setup = await _run_encrypted_restic_backup(
+        monkeypatch,
+        OVERLAY_LINE + GOCRYPTFS_ROOT_LINE,
+        stat_stderr="stat: cannot stat '/root': Transport endpoint is not connected\n",
+    )
+    assert setup.await_args.kwargs["allow_init"] is False

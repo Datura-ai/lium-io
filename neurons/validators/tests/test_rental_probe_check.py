@@ -1483,6 +1483,19 @@ async def test_a_create_that_cannot_open_its_ssh_session_is_inconclusive():
 
 
 @pytest.mark.asyncio
+async def test_a_registry_that_does_not_answer_the_probe_image_is_inconclusive():
+    # Review on lium-io#2627: a Docker Hub 429 on the probe's image ask zeroed a healthy node
+    ctx, docker, redis = make_probe_context(
+        docker=FakeDocker(create_result=create_failed("registry_access_unconfirmed"))
+    )
+    with probe_settings(), renter_path():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True
+    assert result.event.reason_code == Msg.INCONCLUSIVE.reason
+    assert not redis.stamped() and redis.standing_failure() is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("step", ["rental_egress", "docker_run"])
 async def test_a_create_refused_for_missing_rental_egress_rules_leaves_no_standing_failure(step):
     """Regression (stand 2544-04, 2544-25 for the pre-start read-back at docker_run): the refusal only stops new
@@ -1854,6 +1867,16 @@ def test_docker_rm_exit_one_means_gone_only_with_no_such_container():
     assert error is not None and "docker rm exited 1" in error
     error, _ = asyncio.run(run_case(0, ""))
     assert error is None
+    # Docker 29 says it in lower case
+    error, _ = asyncio.run(run_case(1, "Error response from daemon: no such container: pod_x"))
+    assert error is None
+    # lio#2704 review: a missing-object line about another container is no proof this one is gone
+    for stderr in (
+        "Error response from daemon: internal error\nerror: no such object: qa_other",
+        "Error response from daemon: No such container: pod_x0",
+    ):
+        error, _ = asyncio.run(run_case(1, stderr))
+        assert error is not None and "docker rm exited 1" in error
 
 
 def test_a_volume_rm_that_fails_is_a_leftover_not_a_clean_teardown():
@@ -2241,7 +2264,8 @@ async def test_egress_step_runs_the_script_inside_the_renter_container_and_passe
     assert result.passed and result.event.reason_code == Msg.PROBE_OK.reason
     assert _steps(result)[STEP_EGRESS]["ok"] is True
     egress_command = seen["conn"].commands[1]
-    assert egress_command.startswith("sh -c ") and "getent hosts pypi.org" in egress_command
+    assert egress_command.startswith("sh -c ") and "getent hosts" in egress_command
+    assert "p pypi pypi.org " in egress_command  # the shared probe, over pypi only
     # headers of a 325-byte file, not the 46 MB index (self-review)
     assert "https://pypi.org/robots.txt" in egress_command and "/simple" not in egress_command
     assert len(seen["conn"].commands) == 2
