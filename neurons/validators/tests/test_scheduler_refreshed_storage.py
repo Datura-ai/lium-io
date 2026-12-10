@@ -328,3 +328,38 @@ async def test_the_stored_reading_of_a_node_no_longer_listed_is_dropped():
     await fakes.storage.get_nodes()
 
     assert list(fakes.storage.stored_telemetry_by_executor_id) == [OTHER_IDLE_NODE.executor_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [{"miner_hotkey": "new-miner"}, {"public_address": "203.0.113.9"},
+                                     {"is_rented": True, "rental_pod_ids": frozenset({"rental"})}])
+async def test_registration_or_rental_change_requires_a_fresh_read(changes):
+    fakes = await build_storage([IDLE_NODE])
+    first = await fakes.storage.get_telemetry(IDLE_NODE.executor_id)
+    fakes.node_source.nodes = [dataclasses.replace(IDLE_NODE, **changes)]
+    await fakes.storage.get_nodes()
+
+    second = await fakes.storage.get_telemetry(IDLE_NODE.executor_id)
+
+    assert second is not None and second is not first
+    assert len(fakes.command_runner.read_executor_ids) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_read_from_before_a_registration_change_cannot_replace_the_new_read():
+    fakes = await build_storage([IDLE_NODE])
+    fakes.command_runner.held_executor_ids = (IDLE_NODE.executor_id,)
+    first_read = asyncio.create_task(fakes.storage.get_telemetry(IDLE_NODE.executor_id))
+    await fakes.command_runner.held_read_started.wait()
+    fakes.node_source.nodes = [dataclasses.replace(IDLE_NODE, miner_hotkey="new-miner")]
+    await fakes.storage.get_nodes()
+    fakes.command_runner.held_executor_ids = ()
+
+    second_read = asyncio.create_task(fakes.storage.get_telemetry(IDLE_NODE.executor_id))
+    await asyncio.sleep(0)
+    fakes.command_runner.release_held_reads.set()
+    previous, current = await asyncio.gather(first_read, second_read)
+
+    assert previous is None and current is not None
+    assert await fakes.storage.get_telemetry(IDLE_NODE.executor_id) is current
+    assert [call.node.miner_hotkey for call in fakes.decision_publisher.published_telemetries] == ["new-miner"]

@@ -134,18 +134,7 @@ class Scheduler:
         finished_at = time.time()
         # a rental that began or ended during the checks, or a node that is gone, makes their readings worthless
         node_now = await self.storage.get_node(node.executor_id)
-        rental_unchanged = (
-            node_now is not None
-            and node_now.miner_hotkey == node.miner_hotkey
-            and node_now.public_address == node.public_address
-            and node_now.executor_port == node.executor_port
-            and node_now.is_rented == node.is_rented
-            and node_now.rental_pod_ids == node.rental_pod_ids
-            and node_now.listed_owner_hotkey == node.listed_owner_hotkey
-            and not node_now.rental_registration_conflict
-            and node_now.owned_rental_gpu_count == node.owned_rental_gpu_count
-            and set(node_now.rented_pods) == set(node.rented_pods)
-        )
+        rental_unchanged = node.has_same_registration_and_rental(node_now)
         new_renter_pod = None
         if settings.VALIDATION_COMPARISON_ENABLED and rental_unchanged:
             new_renter_pod = await self.storage.get_new_renter_pod(node, pass_started_at)

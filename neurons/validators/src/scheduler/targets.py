@@ -33,6 +33,22 @@ class Node:
     rental_registration_conflict: bool = False
     owned_rental_gpu_count: int | None = None
 
+    def has_same_registration_and_rental(self, other: "Node | None") -> bool:
+        # Only measurements from the same registered endpoint and tenant set can be reused.
+        return (
+            other is not None
+            and self.executor_id == other.executor_id
+            and self.miner_hotkey == other.miner_hotkey
+            and self.public_address == other.public_address
+            and self.executor_port == other.executor_port
+            and self.listed_owner_hotkey == other.listed_owner_hotkey
+            and not (self.rental_registration_conflict or other.rental_registration_conflict)
+            and self.is_rented == other.is_rented
+            and self.rental_pod_ids == other.rental_pod_ids
+            and self.owned_rental_gpu_count == other.owned_rental_gpu_count
+            and set(self.rented_pods) == set(other.rented_pods)
+        )
+
     @property
     def target_id(self) -> str:
         return self.executor_id

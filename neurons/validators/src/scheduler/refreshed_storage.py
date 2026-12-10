@@ -46,14 +46,15 @@ class RefreshedStorage:
         self.node_slots = asyncio.Semaphore(NODES_READ_AT_ONCE)
 
     async def get_nodes(self) -> list[Node]:
-        # the stored telemetry of a node no longer listed is dropped here, so the dict follows the node list
+        # A replacement registration or rental needs a fresh reading, including when the old request is in flight.
         nodes = await self.node_source.get_nodes()
-        self.listed_node_by_executor_id = {node.executor_id: node for node in nodes}
-        self.stored_telemetry_by_executor_id = {
-            executor_id: stored_telemetry
-            for executor_id, stored_telemetry in self.stored_telemetry_by_executor_id.items()
-            if executor_id in self.listed_node_by_executor_id
-        }
+        current_nodes = {node.executor_id: node for node in nodes}
+        for executor_id in self.stored_telemetry_by_executor_id.keys() | self.telemetry_read_task_by_executor_id.keys():
+            previous = self.listed_node_by_executor_id[executor_id]
+            if not previous.has_same_registration_and_rental(current_nodes.get(executor_id)):
+                self.stored_telemetry_by_executor_id.pop(executor_id, None)
+                self.telemetry_read_task_by_executor_id.pop(executor_id, None)
+        self.listed_node_by_executor_id = current_nodes
         return nodes
 
     async def get_node(self, executor_id: str) -> Node | None:
@@ -83,12 +84,17 @@ class RefreshedStorage:
         if read_task is None:
             read_task = asyncio.create_task(self.read_and_store_telemetry(node))
             self.telemetry_read_task_by_executor_id[executor_id] = read_task
-            read_task.add_done_callback(lambda _: self.telemetry_read_task_by_executor_id.pop(executor_id))
-        return await read_task
+        try:
+            return await read_task
+        finally:
+            if self.telemetry_read_task_by_executor_id.get(executor_id) is read_task:
+                self.telemetry_read_task_by_executor_id.pop(executor_id)
 
     async def read_and_store_telemetry(self, node: Node) -> StoredTelemetry | None:
         # a silent node loses its stored reading: None tells the core it is silent now
         reading = await self.read_telemetry(node)
+        if self.telemetry_read_task_by_executor_id.get(node.executor_id) is not asyncio.current_task():
+            return None
         if reading is None:
             self.stored_telemetry_by_executor_id.pop(node.executor_id, None)
             return None
