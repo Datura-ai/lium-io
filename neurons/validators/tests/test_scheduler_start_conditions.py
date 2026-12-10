@@ -10,7 +10,7 @@ from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.due_checks import CheckRow
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
-from scheduler.commands.node_telemetry import ContainerReading
+from scheduler.commands.node_telemetry import ContainerReading, GpuTelemetryReading, NodeTelemetryReading
 from scheduler.start_conditions import (
     CONTAINER_JUST_STARTED_SECONDS,
     DISK_VERDICT_MAX_AGE_SECONDS,
@@ -446,6 +446,81 @@ def test_a_check_needing_docker_is_blocked_when_the_daemon_named_an_error_instea
 def test_a_check_needing_docker_is_not_blocked_by_a_daemon_too_old_to_send_the_container_list():
     # Act
     start_blocker = get_start_blocker(CheckNeedingAnsweringDocker(), NODE, TELEMETRY_READING, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+class CheckNeedingFreeGpus(Check):
+    name = "needing_free_gpus"
+    family = Family.GPU
+    target_kind = TargetKind.IDLE_NODE
+    start_blockers = (StartBlocker.GPU_BUSY,)
+
+
+def build_telemetry_with_gpu(
+    utilization_percent: int | None, memory_used_mib: int | None, memory_total_mib: int | None = 24000
+) -> NodeTelemetryReading:
+    gpu = GpuTelemetryReading(
+        index=0,
+        uuid="GPU-11111111-2222-3333-4444-555555555555",
+        utilization_percent=utilization_percent,
+        memory_used_mib=memory_used_mib,
+        memory_total_mib=memory_total_mib,
+        temperature_celsius=40,
+        power_draw_watts=30.0,
+        power_limit_watts=300.0,
+    )
+    return dataclasses.replace(TELEMETRY_READING, gpus=(gpu,))
+
+
+def test_a_check_needing_free_gpus_is_not_blocked_by_a_resting_card():
+    # Arrange
+    telemetry = build_telemetry_with_gpu(utilization_percent=0, memory_used_mib=4)
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingFreeGpus(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+def test_a_check_needing_free_gpus_is_blocked_by_a_card_at_work():
+    # Arrange
+    telemetry = build_telemetry_with_gpu(utilization_percent=90, memory_used_mib=4)
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingFreeGpus(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is StartBlocker.GPU_BUSY
+
+
+def test_a_check_needing_free_gpus_is_blocked_by_a_card_that_holds_memory():
+    # Arrange
+    telemetry = build_telemetry_with_gpu(utilization_percent=0, memory_used_mib=12000)
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingFreeGpus(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is StartBlocker.GPU_BUSY
+
+
+def test_a_check_needing_free_gpus_is_not_blocked_by_figures_the_driver_did_not_report():
+    # Arrange
+    telemetry = build_telemetry_with_gpu(utilization_percent=None, memory_used_mib=None, memory_total_mib=None)
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingFreeGpus(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+def test_a_check_needing_free_gpus_alone_is_not_blocked_on_a_silent_node():
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingFreeGpus(), NODE, None, {}, NOW)
 
     # Assert
     assert start_blocker is None

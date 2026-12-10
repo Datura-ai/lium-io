@@ -6,7 +6,12 @@ from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.commands.node_telemetry import NodeTelemetryReading
 from scheduler.due_checks import CheckRow
 from scheduler.targets import Node
-from services.const import EGRESS_PROBE_CONTAINER_PREFIX, POD_CONTAINER_PREFIX
+from services.const import (
+    EGRESS_PROBE_CONTAINER_PREFIX,
+    GPU_MEMORY_UTILIZATION_LIMIT,
+    GPU_UTILIZATION_LIMIT,
+    POD_CONTAINER_PREFIX,
+)
 
 # an ok older than this says nothing about the disk now
 DISK_VERDICT_MAX_AGE_SECONDS: float = 900.0
@@ -45,6 +50,8 @@ def get_start_blocker(
             node, telemetry
         ):
             return start_blocker
+        if start_blocker is StartBlocker.GPU_BUSY and has_busy_gpu(telemetry):
+            return start_blocker
     return None
 
 
@@ -81,6 +88,20 @@ def has_rental_container_on_idle_node(node: Node, telemetry: NodeTelemetryReadin
         return False
     for container in telemetry.containers:
         if container.name.startswith(POD_CONTAINER_PREFIX):
+            return True
+    return False
+
+
+def has_busy_gpu(telemetry: NodeTelemetryReading | None) -> bool:
+    # any card over the limits the wave's own GPU usage check has; a figure the driver did not report does not block
+    if telemetry is None:
+        return False
+    for gpu in telemetry.gpus:
+        if gpu.utilization_percent is not None and gpu.utilization_percent >= GPU_UTILIZATION_LIMIT:
+            return True
+        if gpu.memory_used_mib is None or not gpu.memory_total_mib:
+            continue
+        if gpu.memory_used_mib * 100 > GPU_MEMORY_UTILIZATION_LIMIT * gpu.memory_total_mib:
             return True
     return False
 

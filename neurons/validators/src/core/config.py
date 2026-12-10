@@ -484,6 +484,9 @@ class Settings(BaseSettings):
     SCHEDULER_PORTS_PERIOD_SECONDS: int = Field(env="SCHEDULER_PORTS_PERIOD_SECONDS", default=900, gt=0)
     # the wave runs its host repairs once per cycle too
     SCHEDULER_HOST_UPKEEP_PERIOD_SECONDS: int = Field(env="SCHEDULER_HOST_UPKEEP_PERIOD_SECONDS", default=900, gt=0)
+    # on, the scheduler runs the GPU work-proof and VerifyX on idle nodes; the wave runs its own on the same cards
+    SCHEDULER_GPU_CHECKS_ENABLED: bool = Field(env="SCHEDULER_GPU_CHECKS_ENABLED", default=False)
+    SCHEDULER_GPU_PERIOD_SECONDS: int = Field(env="SCHEDULER_GPU_PERIOD_SECONDS", default=900, gt=0)
     SCHEDULER_TASK_TIMEOUT_SECONDS: int = Field(env="SCHEDULER_TASK_TIMEOUT_SECONDS", default=600, gt=0)
     SCHEDULER_SOURCE_REFRESH_SECONDS: int = Field(env="SCHEDULER_SOURCE_REFRESH_SECONDS", default=15, gt=0)
     # A rented node whose scrape, run in the already-running executor, finds the GPU runtime

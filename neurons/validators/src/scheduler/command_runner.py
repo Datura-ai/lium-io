@@ -1,8 +1,9 @@
 import asyncio
 import logging
+import time
 from typing import Any, Protocol
 
-from scheduler.commands.base import Command, FollowUpCommand, NodeCommand, ValidatorCommand
+from scheduler.commands.base import ChallengeCommand, Command, FollowUpCommand, NodeCommand, ValidatorCommand
 from scheduler.targets import Node
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ class CommandRunner:
         # a command that raised is logged and left out, the others still answer
         node_commands = [command for command in commands if isinstance(command, NodeCommand)]
         validator_commands = [command for command in commands if isinstance(command, ValidatorCommand)]
+        challenge_commands = [command for command in commands if isinstance(command, ChallengeCommand)]
         follow_up_commands = [command for command in commands if isinstance(command, FollowUpCommand)]
         readings_by_command: dict[Command, Any] = {}
         readings_of_each_run = await asyncio.gather(
@@ -35,6 +37,9 @@ class CommandRunner:
         )
         for readings_of_one_run in readings_of_each_run:
             readings_by_command |= readings_of_one_run
+        # one after another: each challenge has the node to itself, so the wait measured here is its own
+        for challenge_command in challenge_commands:
+            readings_by_command |= await self.run_challenge_command(node, challenge_command, readings_by_command)
         # after the node answered: these ask the validator's side about what the node said
         readings_of_each_follow_up = await asyncio.gather(
             *(self.run_follow_up_command(node, command, readings_by_command) for command in follow_up_commands)
@@ -49,6 +54,31 @@ class CommandRunner:
         except Exception:
             logger.exception("command failed: node=%s command=%s", node.executor_id, command)
             return {}
+
+    async def run_challenge_command(
+        self, node: Node, command: ChallengeCommand, readings_by_command: dict[Command, Any]
+    ) -> dict[Command, Any]:
+        # left out when the node did not give an answer the challenge is built from, or gave none to the challenge
+        for needed_command in command.get_needed_node_commands():
+            if needed_command not in readings_by_command:
+                return {}
+        try:
+            open_challenge = command.open_challenge(readings_by_command)
+        except Exception:
+            logger.exception("command failed: node=%s command=%s", node.executor_id, command)
+            return {}
+        try:
+            sent_at = time.monotonic()
+            node_readings = await self.run_node_commands(node, [open_challenge.node_command], one_at_a_time=True)
+            if open_challenge.node_command not in node_readings:
+                return {}
+            node_answer = node_readings[open_challenge.node_command]
+            return {command: open_challenge.judge_answer(node_answer, time.monotonic() - sent_at)}
+        except Exception:
+            logger.exception("command failed: node=%s command=%s", node.executor_id, command)
+            return {}
+        finally:
+            open_challenge.close()
 
     async def run_follow_up_command(
         self, node: Node, command: FollowUpCommand, readings_by_command: dict[Command, Any]

@@ -35,6 +35,7 @@ class StartBlocker(StrEnum):
     CONTAINER_JUST_STARTED = "container_just_started"        # a rental or another probe is coming up
     PROBE_CONTAINER_RUNNING = "probe_container_running"      # an earlier probe is still at work
     RENTAL_CONTAINER_PRESENT = "rental_container_present"    # a rental is starting or ending on a node listed idle
+    GPU_BUSY = "gpu_busy"                    # a card is at work or holds memory: a filler, or a job the backend does not list
 
 
 # for a check that runs containers on the node

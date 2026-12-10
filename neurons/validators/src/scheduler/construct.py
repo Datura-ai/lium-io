@@ -20,6 +20,7 @@ from scheduler.checks.gpu_kernel_count import GpuKernelCountCheck
 from scheduler.checks.gpu_model_valid import GpuModelValidCheck
 from scheduler.checks.gpu_thermal_throttle import GpuThermalThrottleCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
+from scheduler.checks.gpu_work_proof import GpuWorkProofCheck
 from scheduler.checks.grace_host_arch import GraceHostArchCheck
 from scheduler.checks.hardware_identity import HardwareIdentityCheck
 from scheduler.checks.host_pid_max import HostPidMaxCheck
@@ -41,12 +42,15 @@ from scheduler.checks.split_disk import SplitDiskCheck
 from scheduler.checks.storage_limit import StorageLimitCheck
 from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
 from scheduler.checks.tdx_host import TdxHostCheck
+from scheduler.checks.verifyx import VerifyXCheck
 from scheduler.command_runner import CommandRunner
 from scheduler.core import Scheduler
 from scheduler.decision_publisher import BackendDecisionPublisher
 from scheduler.liumd_node_command_client import LiumdNodeCommandClient
 from scheduler.node_source import MinerNodeSource
+from services.matrix_validation_service import ValidationService
 from services.miner_service import MinerService
+from services.verifyx_validation_service import VerifyXValidationService
 
 SECONDS_PER_HOUR = 3600
 
@@ -95,6 +99,10 @@ def construct_scheduler(
         BannedProviderCheck(),
         HardwareIdentityCheck(),
     ]
+    if settings.SCHEDULER_GPU_CHECKS_ENABLED:
+        # the services load the validator's native libraries, so they are built only when the checks run
+        checks.append(GpuWorkProofCheck(validation_service=ValidationService()))
+        checks.append(VerifyXCheck(verifyx_validation_service=VerifyXValidationService()))
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
     )
@@ -120,6 +128,7 @@ def construct_scheduler(
             Family.HOST_CONFIG: settings.SCHEDULER_HOST_CONFIG_PERIOD_SECONDS,
             Family.PORTS: settings.SCHEDULER_PORTS_PERIOD_SECONDS,
             Family.HOST_UPKEEP: settings.SCHEDULER_HOST_UPKEEP_PERIOD_SECONDS,
+            Family.GPU: settings.SCHEDULER_GPU_PERIOD_SECONDS,
             Family.NETWORK: settings.REGISTRY_PULL_PROBE_INTERVAL_HOURS * SECONDS_PER_HOUR,
         },
         task_timeout_seconds=settings.SCHEDULER_TASK_TIMEOUT_SECONDS,

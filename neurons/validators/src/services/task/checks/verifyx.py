@@ -797,13 +797,18 @@ def verifyx_verdict(
     ema_download = gated_download_ema(network, prev_ema)
     if download_gate(ema_download, prev_ema, first_pass=first_pass) == "too_slow":
         return False
-    # The verdict holds no count: a 429 is read as within MAX_KEPT_UPLOAD_PROBES.
-    upload_fallback = bool(network.get("cloudflare_upload_fallback"))
-    upload = _fallback_upload_reading(network.get("upload_speed"), upload_fallback)
+    upload = _fallback_upload_reading(network.get("upload_speed"), bool(network.get("cloudflare_upload_fallback")))
+    return not upload_too_slow(gated_upload_ema(network, prev_ema), upload, prev_ema, first_pass=first_pass)
+
+
+def gated_upload_ema(verifyx_network: dict, prev_ema: NetworkEMA | None) -> float | None:
+    """The upload EMA the gate reads for one judged probe, computed from the stored EMA without
+    writing anything. It holds no count: a 429 is read as within MAX_KEPT_UPLOAD_PROBES."""
+    upload_fallback = bool(verifyx_network.get("cloudflare_upload_fallback"))
+    upload = _fallback_upload_reading(verifyx_network.get("upload_speed"), upload_fallback)
     prev_upload = prev_ema.ema_verifyx_upload_speed if prev_ema else None
     kept = upload is None and (upload_fallback or prev_upload is None)
-    ema_upload = prev_upload if kept else _ema_if_gated(_upload_ema_base(prev_upload, upload), upload)
-    return not upload_too_slow(ema_upload, upload, prev_ema, first_pass=first_pass)
+    return prev_upload if kept else _ema_if_gated(_upload_ema_base(prev_upload, upload), upload)
 
 
 def _upload_ema_base(prev_upload: float | None, reading: object) -> float | None:

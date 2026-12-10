@@ -5,7 +5,14 @@ from typing import Any, ClassVar
 
 import pytest
 from scheduler.command_runner import CommandRunner
-from scheduler.commands.base import Command, FollowUpCommand, NodeCommand, ValidatorCommand
+from scheduler.commands.base import (
+    ChallengeCommand,
+    Command,
+    FollowUpCommand,
+    NodeCommand,
+    OpenChallenge,
+    ValidatorCommand,
+)
 from scheduler.targets import Node
 
 NODE = Node(
@@ -182,3 +189,87 @@ async def test_a_follow_up_command_that_raises_is_left_out_and_the_node_answers_
 
     # Assert
     assert readings_by_command == {ReadOnNodeAlpha(): "read_alpha/1 reading"}
+
+
+@dataclass(frozen=True)
+class AnswerOnNodeToAlpha(NodeCommand):
+    name: ClassVar[str] = "answer_to_alpha/1"
+    reading_type: ClassVar[type] = str
+    question: str
+
+
+class OpenAlphaChallenge(OpenChallenge):
+    def __init__(self, question: str, events: list[str], raises: bool) -> None:
+        self.node_command = AnswerOnNodeToAlpha(question)
+        self.events = events
+        self.raises = raises
+
+    def judge_answer(self, node_answer: Any, seconds_waited: float) -> str:
+        if self.raises:
+            raise RuntimeError("judging failed")
+        return f"judged {node_answer}"
+
+    def close(self) -> None:
+        self.events.append("closed")
+
+
+@dataclass(frozen=True)
+class ChallengeFromAlpha(ChallengeCommand):
+    events: list[str] = field(compare=False)
+    raises_on_judging: bool = field(default=False, compare=False)
+
+    def get_needed_node_commands(self) -> list[NodeCommand]:
+        return [ReadOnNodeAlpha()]
+
+    def open_challenge(self, readings_by_command: dict[Command, Any]) -> OpenChallenge:
+        return OpenAlphaChallenge(readings_by_command[ReadOnNodeAlpha()], self.events, self.raises_on_judging)
+
+
+@pytest.mark.asyncio
+async def test_a_challenge_is_built_from_the_first_answers_sent_alone_judged_and_closed():
+    # Arrange
+    events: list[str] = []
+    node_command_client = FakeNodeCommandClient(events)
+    runner = CommandRunner(node_command_client=node_command_client)
+    challenge_command = ChallengeFromAlpha(events)
+
+    # Act
+    readings_by_command = await runner.do_many(NODE, [challenge_command, ReadOnNodeAlpha()], one_at_a_time=False)
+
+    # Assert
+    assert node_command_client.asked_commands == [
+        [ReadOnNodeAlpha()],
+        [AnswerOnNodeToAlpha("read_alpha/1 reading")],
+    ]
+    assert readings_by_command[challenge_command] == "judged answer_to_alpha/1 reading"
+    assert events == ["read_alpha/1", "answer_to_alpha/1", "closed"]
+
+
+@pytest.mark.asyncio
+async def test_a_challenge_is_not_opened_when_the_node_did_not_give_what_it_is_built_from():
+    # Arrange
+    events: list[str] = []
+    runner = CommandRunner(node_command_client=FakeNodeCommandClient(events, raises=True))
+
+    # Act
+    readings_by_command = await runner.do_many(NODE, [ChallengeFromAlpha(events), ReadOnNodeAlpha()], one_at_a_time=False)
+
+    # Assert
+    assert readings_by_command == {}
+    assert "closed" not in events
+
+
+@pytest.mark.asyncio
+async def test_a_challenge_whose_judging_raises_is_left_out_and_still_closed():
+    # Arrange
+    events: list[str] = []
+    runner = CommandRunner(node_command_client=FakeNodeCommandClient(events))
+
+    # Act
+    readings_by_command = await runner.do_many(
+        NODE, [ChallengeFromAlpha(events, raises_on_judging=True), ReadOnNodeAlpha()], one_at_a_time=False
+    )
+
+    # Assert
+    assert readings_by_command == {ReadOnNodeAlpha(): "read_alpha/1 reading"}
+    assert events[-1] == "closed"
