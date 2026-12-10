@@ -2,6 +2,8 @@ from protocol.vc_protocol.compute_requests import MaintenanceWindow, RentedExecu
 
 from scheduler.storage import NodeBackendData
 from scheduler.targets import Node
+from services.task.checks.rental_owner import rental_owned_by
+from services.task.result_handler import rental_gpu_count
 
 
 def build_node_backend_data(
@@ -18,7 +20,7 @@ def build_node_backend_data(
     return NodeBackendData(
         running_maintenance_window=get_running_maintenance_window(executor_id, backend_data),
         gpu_splitting_min_count=backend_data.gpu_splitting_config.get(executor_id),
-        rented_gpu_count=get_rented_gpu_count_when_every_pod_reports_it(executor_id, backend_data),
+        rented_gpu_count=get_owned_rental_gpu_count(listed_node, backend_data),
         filler_ports=backend_data.get_filler_ports(executor_id),
         is_provider_banned_by_keys_or_executor_id=is_provider_banned_by_keys_or_executor_id,
         banned_gpu_uuids=backend_data.banned_guids,
@@ -43,18 +45,14 @@ def get_running_maintenance_window(executor_id: str, backend_data: RentedExecuto
     return None
 
 
-def get_rented_gpu_count_when_every_pod_reports_it(
-    executor_id: str, backend_data: RentedExecutorsResponse
-) -> int | None:
-    # None for a node without a pod, and when a pod does not say how many GPUs it holds
-    for listed_executor_id, rented_executor in backend_data.executors.items():
-        # the backend's ids are matched case-insensitively, as the node source does
-        if listed_executor_id.lower() != executor_id.lower():
-            continue
-        rented_gpu_count = 0
-        for pod in rented_executor.pods:
-            if pod.gpu_count is None or pod.gpu_count <= 0:
-                return None
-            rented_gpu_count += pod.gpu_count
-        return rented_gpu_count or None
+def get_owned_rental_gpu_count(listed_node: Node | None, backend_data: RentedExecutorsResponse) -> int | None:
+    # Split sizing uses only the pods owned by this miner or running on its registered endpoint.
+    if listed_node is None:
+        return None
+    for executor_id, rental in backend_data.executors.items():
+        if executor_id.lower() == listed_node.executor_id.lower():
+            return rental_gpu_count(rental_owned_by(
+                rental, listed_node.miner_hotkey, listed_node.public_address,
+                listed_node.executor_port if listed_node.executor_port is not None else "",
+            ))
     return None

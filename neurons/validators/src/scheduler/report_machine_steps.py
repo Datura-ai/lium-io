@@ -2,9 +2,10 @@
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
 from scheduler.report_specs import raw_readings_by_command
 from services.task.checks.disk_health import DiskHealthCheck, disk_health_message
+from services.task.checks.disk_space import SplitDiskCheck
 from services.task.checks.pid_host_required import PidHostRequiredCheck, pid_host_message
 from services.task.checks.tdx_host import TdxHostCheck
-from services.task.messages import MessageTemplate, render_message
+from services.task.messages import DiskSpaceMessages, MessageTemplate, render_message
 
 RUN_FIELDS = {"pipeline_id", "trace_id", "when", "context"}
 
@@ -23,7 +24,8 @@ def machine_steps_from_observations(record: dict, exchanges: list[dict]) -> dict
     documents = raw_readings_by_command(record, exchanges).get(ReadMachineSpecs.name, [])
     if len(documents) != 1:
         raise ValueError("Expected one raw document for the accepted machine reading")
-    specs = MachineSpecsReading.model_validate(documents[0]).specs
+    machine = MachineSpecsReading.model_validate(documents[0])
+    specs = machine.specs
     template, what = disk_health_message(specs)
     effects = {DiskHealthCheck.check_id: check_effect(DiskHealthCheck.check_id, DiskHealthCheck.fatal, True,
                                                        template, what, {})}
@@ -36,6 +38,12 @@ def machine_steps_from_observations(record: dict, exchanges: list[dict]) -> dict
     pods = record.get("rental_pod_ids")
     if type(record.get("is_rented")) is bool and isinstance(pods, list) and (record["is_rented"] or not pods):
         is_rented = record["is_rented"] and bool(pods)
+        rented_gpus = record.get("owned_rental_gpu_count")
+        if not is_rented or (type(rented_gpus) is int and rented_gpus > 0 and rented_gpus >= machine.gpu_count):
+            # Idle and fully rented nodes have no free split to size, regardless of their storage capability.
+            effects[SplitDiskCheck.check_id] = check_effect(
+                SplitDiskCheck.check_id, SplitDiskCheck.fatal, True, DiskSpaceMessages.SPLIT_DISK, {"split_disk": None}, {},
+            )
         pid_mode = specs.get("executor_pid_mode")
         template, passed = pid_host_message(pid_mode, is_rented)
         effects[PidHostRequiredCheck.check_id] = check_effect(

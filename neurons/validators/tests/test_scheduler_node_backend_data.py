@@ -199,3 +199,18 @@ def test_a_rental_without_a_pod_has_no_rented_gpu_count():
 
     # Assert
     assert node_backend_data.rented_gpu_count is None
+
+
+def test_split_gpu_count_requires_this_registration_to_own_the_rental():
+    rental = build_rented_executor([3]).model_copy(update={"miner_hotkey": "other-miner"})
+    backend = RentedExecutorsResponse(executors={NODE.executor_id: rental})
+    other_endpoint = dataclasses.replace(NODE, public_address="192.0.2.11", executor_port=8080)
+    same_endpoint = dataclasses.replace(NODE, public_address=rental.executor_ip_address, executor_port=8080)
+
+    foreign = build_node_backend_data(NODE.executor_id, other_endpoint, backend)
+    shared = build_node_backend_data(NODE.executor_id, same_endpoint, backend)
+    unlisted = build_node_backend_data(NODE.executor_id, None, backend)
+
+    assert foreign.rented_gpu_count is None
+    assert shared.rented_gpu_count == 3
+    assert unlisted.rented_gpu_count is None
