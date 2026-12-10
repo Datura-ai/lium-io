@@ -1243,16 +1243,37 @@ def test_a_pid_that_leaves_the_pods_cgroup_while_its_mounts_are_read_is_dropped(
 
 
 def test_a_mount_seen_only_by_a_live_thread_of_an_exited_leader_is_still_aborted(tmp_path):
-    # a zombie leader has no mount namespace (its mountinfo fails); the thread still blocked on the mount lists it
+    # a zombie leader has no mount namespace (its mountinfo and its own task entry fail); the thread still blocked on the
+    # mount lists it
     out, conns = _fake_proc_kill(tmp_path, {
         "100": ("0::/docker/abc\n", None, {"107": "70 1 0:63 / /a rw - fuse fuse rw\n"}),
-        "101": ("0::/docker/abc\n", None, {"101": "", "108": "71 1 0:64 / /tmp/w rw - fuse fuse rw\n"}),
+        "101": ("0::/docker/abc\n", None, {"108": "71 1 0:64 / /tmp/w rw - fuse fuse rw\n"}),
         "200": ("0::/docker/def\n", None, {"201": "72 1 0:77 / /other rw - fuse.s3fs s3fs rw\n"}),
     }, ("63", "64", "77"))
     assert (conns / "63" / "abort").read_text() == "1\n", out
     assert (conns / "64" / "abort").read_text() == "1\n", out
     assert (conns / "77" / "abort").read_text() == "", out
     assert "fuse_aborted=63,64," in out
+
+
+def test_a_process_with_a_live_leader_has_its_thread_tables_never_read(tmp_path):
+    # a renter can fill its pid allowance with threads: with the leader's table readable, none of theirs is read
+    threads = {str(1000 + i): "71 1 0:65 / /t rw - fuse fuse rw\n" for i in range(50)}
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/abc\n", "70 1 0:63 / /a rw - fuse fuse rw\n"),
+        "101": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n", threads),
+    }, ("63", "65"))
+    assert (conns / "63" / "abort").read_text() == "1\n", out
+    assert (conns / "65" / "abort").read_text() == "", out
+
+
+def test_under_a_zombie_leader_only_the_first_readable_thread_table_is_read(tmp_path):
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n"),
+        "101": ("0::/docker/abc\n", None, {"1001": "71 1 0:64 / /w rw - fuse fuse rw\n", "1002": "72 1 0:65 / /x rw - fuse fuse rw\n"}),
+    }, ("64", "65"))
+    assert (conns / "64" / "abort").read_text() == "1\n", out
+    assert (conns / "65" / "abort").read_text() == "", out
 
 
 def test_on_a_hybrid_host_a_root_memory_path_never_falls_back_to_the_shared_unified_one(tmp_path):

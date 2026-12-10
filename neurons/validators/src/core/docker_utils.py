@@ -139,9 +139,12 @@ class DockerCommand:
         )
 
         # A process whose leader thread exited (a zombie) has no mount namespace of its own, so its /proc/<pid>/mountinfo
-        # fails while a live worker thread still blocks on the mount: read every thread's mountinfo too, one file per awk.
+        # fails while a live worker thread still blocks on the mount: only then fall to the threads' tables, and stop at the
+        # first that reads (threads share the process's mount namespace), so a process with many threads costs one read.
+        # shortcut: a thread made without CLONE_FS can unshare its own mount namespace; under a zombie leader only the first
+        # readable thread's table is read. Read each distinct task/*/ns/mnt if a stand shows that case.
         def mounts(proc_dir: str) -> str:
-            return f"$(for f in {proc_dir}/mountinfo {proc_dir}/task/*/mountinfo; do {fuse_ids} \"$f\" 2>/dev/null; done)"
+            return f"$(for f in {proc_dir}/mountinfo {proc_dir}/task/*/mountinfo; do {fuse_ids} \"$f\" 2>/dev/null && break; done)"
 
         return (
             f"pid=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {quoted} 2>/dev/null); "
