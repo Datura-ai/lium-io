@@ -3313,7 +3313,8 @@ class MinerService:
         registration = None
         if settings.VALIDATION_COMPARISON_ENABLED:
             registration = {
-                "observed_at": time.time(), "executor_ssh_port": executor.ssh_port,
+                "observed_at": time.time(), "executor_ip": executor.address, "executor_port": executor.port,
+                "executor_ssh_port": executor.ssh_port,
                 "price_per_gpu": executor.price_per_gpu,
                 "ssh_host_key": executor.ssh_host_key if known_hosts is not None else None,
                 "attestation_digest": host_policy.attestation_digest, "tee_type": host_policy.tee_type,

@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, Mock
@@ -330,6 +330,20 @@ async def test_a_second_call_runs_on_the_same_connection_without_a_new_key(keypa
 
 
 @pytest.mark.asyncio
+async def test_registrations_that_move_to_another_endpoint_reconnect(keypair):
+    original = KeptFakeConnection(DISK_USAGE_ANSWER)
+    moved = KeptFakeConnection(DISK_USAGE_ANSWER)
+    service = make_miner_service_opening(original, moved)
+    client = make_client_on(keypair, service)
+
+    await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
+    await client.do_many(replace(NODE, public_address="192.0.2.8"), [DISK_USAGE], one_at_a_time=False)
+
+    assert original.is_closed_now and len(moved.calls) == 1
+    assert service.open_node_ssh_connection_with_key_removed.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_a_reused_connection_logs_no_key_or_connect_time(keypair, caplog):
     # Arrange
     client = make_client(keypair, KeptFakeConnection(DISK_USAGE_ANSWER))
@@ -501,7 +515,7 @@ async def test_comparison_records_the_registration_observed_on_ssh_connect(keypa
     events = []
     service = build_miner_service_accepting_the_key(keypair, monkeypatch, events)
     monkeypatch.setattr(miner_service_module.settings, "VALIDATION_COMPARISON_ENABLED", True)
-    executor = SimpleNamespace(uuid="exec-1", address="192.0.2.1", ssh_port=2200, ssh_username="root",
+    executor = SimpleNamespace(uuid="exec-1", address="192.0.2.1", port=8091, ssh_port=2200, ssh_username="root",
                                price_per_gpu=None, ssh_host_key="reported key")
     monkeypatch.setattr(miner_service_module, "_parse_miner_response",
                         lambda _: Mock(spec=AcceptSSHKeyRequest, executors=[executor]))

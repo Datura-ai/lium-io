@@ -63,7 +63,8 @@ class CommandsAnswer:
 @dataclasses.dataclass
 class KeptConnection:
     node_ssh: NodeSshConnection
-    miner_hotkey: str    # the miner the key was installed through; another miner's call connects anew
+    miner_hotkey: str
+    listed_endpoint: tuple[str, int | None]
     opened_at: float    # time.monotonic()
     last_used_at: float    # time.monotonic()
 
@@ -244,6 +245,7 @@ class LiumdNodeCommandClient:
         if (
             kept is not None
             and kept.miner_hotkey == node.miner_hotkey
+            and kept.listed_endpoint == (node.public_address, node.executor_port)
             and now - kept.opened_at <= KEPT_CONNECTION_MAX_AGE_SECONDS
             and not kept.node_ssh.connection.is_closed()
         ):
@@ -259,7 +261,8 @@ class LiumdNodeCommandClient:
         )
         opened_at = time.monotonic()
         self.kept_connection_by_executor_id[node.executor_id] = KeptConnection(
-            node_ssh=node_ssh, miner_hotkey=node.miner_hotkey, opened_at=opened_at, last_used_at=opened_at
+            node_ssh=node_ssh, miner_hotkey=node.miner_hotkey, listed_endpoint=(node.public_address, node.executor_port),
+            opened_at=opened_at, last_used_at=opened_at
         )
         timing.key_exchange_ms = node_ssh.key_exchange_ms
         timing.ssh_connect_ms = node_ssh.ssh_connect_ms
