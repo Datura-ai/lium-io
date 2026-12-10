@@ -161,3 +161,20 @@ def test_rebuild_keeps_measured_disk_pressure_fields_only(seconds, verdict):
     assert pressure == expected
     with pytest.raises(ValueError, match="one raw document"):
         build_specs_from_observations(record, [])
+
+
+@pytest.mark.parametrize("disk,expected", [
+    ({"hard_disk_data_root_used": 900, "hard_disk_data_root_docker_used": 250}, {"disk_kb": 650}),
+    ({"hard_disk_data_root_used": 900}, None),
+    ({"hard_disk_used": 500, "hard_disk_images": 30, "hard_disk_containers": 40, "hard_disk_volumes": 100}, {"disk_kb": 330}),
+])
+def test_provider_disk_measurement_uses_only_the_captured_disk_breakdown(disk, expected):
+    record = {"pass_id": "pass", "executor_uuid": "node", "miner_hotkey": "miner", "rental_unchanged": True,
+              "specs": {}, "checks": []}
+    exchange = {**record, "commands": [{
+        "name": "read_machine_specs/1", "outcome": {"error": None, "reading": {"data_hard_disk": disk}},
+    }]}
+
+    specs = build_specs_from_observations(record, [exchange])
+
+    assert specs.get("provider_side_load") == expected

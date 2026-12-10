@@ -3,6 +3,7 @@ from typing import Any
 from scheduler.commands.disk_pressure import ReadDiskPressure
 from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
+from services.task.checks.provider_side_load import compute_provider_side_load
 from services.task.result_handler import _canonicalize_published_gpu_names
 
 
@@ -23,6 +24,10 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
         if len(documents) != 1:
             raise ValueError("Expected one raw document for the accepted machine reading")
         specs = _canonicalize_published_gpu_names(MachineSpecsReading.model_validate(documents[0]).specs)
+        # Plain reads omit CPU sampling and workload attribution. Only the disk component can be measured here.
+        measured_load = compute_provider_side_load(specs, core_count=None, lium_container_keys=None)
+        if measured_load.is_measured:
+            specs = {**specs, "provider_side_load": measured_load.to_specs_fields()}
     if pass_record.get("host_capabilities_read"):
         documents = raw_by_command.get(ProbeHostCapabilities.name, [])
         if len(documents) != 1:
