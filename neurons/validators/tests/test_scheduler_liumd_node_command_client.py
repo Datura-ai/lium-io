@@ -30,6 +30,7 @@ from scheduler.targets import Node
 from test_liumd_exec_client import FakeConnection, FakeProcess
 
 from services import miner_service as miner_service_module
+from services.validation_observations import scheduler_pass_id
 from services.liumd_exec_client import liumd_command
 from services.local_verify_client import canonical_intent_message
 from services.miner_service import (
@@ -287,16 +288,25 @@ def test_a_float_input_is_refused_when_the_request_is_built():
 
 
 @pytest.mark.asyncio
-async def test_a_node_a_lane_is_driving_gets_no_readings_and_opens_nothing(keypair):
+async def test_a_node_a_lane_is_driving_gets_no_readings_and_opens_nothing(keypair, monkeypatch):
     # Arrange
     miner_service = make_miner_service_opening(KeptFakeConnection(DISK_USAGE_ANSWER))
     miner_service.in_flight["exec-1"] = CYCLE_LANE
     client = make_client_on(keypair, miner_service)
 
-    # Act
-    readings_by_command = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
+    saved = Mock()
+    monkeypatch.setattr("scheduler.liumd_node_command_client.queue_observation", saved)
+    token = scheduler_pass_id.set("test-pass")
+    try:
+        readings_by_command = await client.do_many(NODE, [DISK_USAGE], one_at_a_time=False)
+    finally:
+        scheduler_pass_id.reset(token)
 
     # Assert
+    source, record = saved.call_args.args
+    assert source == "scheduler_exchange"
+    assert record["blocked_by_lane"] and not record["answered"]
+    assert record["commands"] == [DISK_USAGE.name]
     assert readings_by_command == {}
     miner_service.open_node_ssh_connection_with_key_removed.assert_not_awaited()
     assert miner_service.in_flight == {"exec-1": CYCLE_LANE}

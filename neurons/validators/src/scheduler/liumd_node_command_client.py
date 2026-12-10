@@ -179,12 +179,21 @@ class LiumdNodeCommandClient:
         self.close_idle_connections(time.monotonic())
         async with self.lock_by_executor_id[node.executor_id]:
             timing = CommandsTiming()
+            started_at = time.time()
+            blocked_by_lane = False
             try:
                 return await self.run_commands_on_node(node, commands, one_at_a_time, timing)
             except NodeHeldByLane:
+                blocked_by_lane = True
                 logger.info("liumd commands skipped: node=%s is driven by another lane", node.executor_id)
                 return {}
             finally:
+                if scheduler_pass_id.get() is not None:
+                    queue_observation("scheduler_exchange", {
+                        "pass_id": scheduler_pass_id.get(), "executor_uuid": node.executor_id, "miner_hotkey": node.miner_hotkey,
+                        "started_at": started_at, "finished_at": time.time(), "blocked_by_lane": blocked_by_lane,
+                        "answered": timing.answer is not None, "commands": [command.name for command in commands],
+                    })
                 log_commands_timing(node, commands, timing)
 
     async def run_commands_on_node(
