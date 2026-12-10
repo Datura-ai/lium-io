@@ -9,14 +9,8 @@ from typing import Any
 import pytest
 from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
 from scheduler.commands.base import Command, ValidatorCommand
-from scheduler.core import (
-    BLOCKING_VERDICT_MAX_AGE_PERIODS,
-    CheckRow,
-    DueCheck,
-    RunningFamily,
-    Scheduler,
-    get_check_targets,
-)
+from scheduler.core import RunningFamily, Scheduler
+from scheduler.due_checks import BLOCKING_VERDICT_MAX_AGE_PERIODS, CheckRow, DueCheck, get_check_targets
 from scheduler.targets import Node, RentedPod
 
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse

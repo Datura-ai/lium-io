@@ -4,7 +4,7 @@ from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 from scheduler.checks.base import Check, Decision, Verdict
-from scheduler.core import CheckRow, DueCheck
+from scheduler.due_checks import CheckRow, DueCheck
 from sqlmodel import col, select
 
 from daos.base import BaseDao

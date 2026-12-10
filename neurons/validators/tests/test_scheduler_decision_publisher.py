@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 from protocol.vc_protocol.compute_requests import CheckDecisionResponse
 from scheduler.checks.base import Check, Decision, Family, TargetKind, Verdict
-from scheduler.core import DueCheck
+from scheduler.due_checks import DueCheck
 from scheduler.decision_publisher import BackendDecisionPublisher
 from scheduler.targets import Node, RentedPod
 

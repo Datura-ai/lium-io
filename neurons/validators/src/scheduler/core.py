@@ -7,47 +7,31 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
-from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
+from scheduler.checks.base import Check, Decision, Family
 from scheduler.commands.base import Command
-from scheduler.targets import Node, Target
+from scheduler.due_checks import (
+    CheckRow,
+    DueCheck,
+    DueFamily,
+    build_due_check,
+    get_check_targets,
+    get_commands_from_checks,
+    get_decision,
+    is_check_blocked_on_node,
+    should_publish_decision,
+)
+from scheduler.interfaces import BackendDataSource, CheckTable, CommandRunner, DecisionPublisher, NodeSource
+from scheduler.targets import Node
 
 logger = logging.getLogger(__name__)
 
 LOOP_PAUSE_SECONDS: float = 1.0
-# a failed verdict older than this many periods of its family no longer blocks other checks
-BLOCKING_VERDICT_MAX_AGE_PERIODS: int = 3
 # a check due within this share of its family's period runs with the family now: one request per node, not two
 JOINING_PERIOD_SHARE: float = 0.5
-
-
-@dataclass(frozen=True)
-class CheckRow:
-    # the past of one check on one target
-    verdict: Verdict | None    # None until the first decision
-    checked_at: float | None    # unix time of the last decision
-    memory: Any | None
-    next_due_at: float
-
-
-@dataclass(frozen=True)
-class DueCheck:
-    check: Check
-    target: Target
-    commands: list[Command]
-    memory: Any | None
-    previous_verdict: Verdict | None = None
-
-
-@dataclass(frozen=True)
-class DueFamily:
-    # the unit of work: the due checks of one family on one node, run by one task
-    node: Node
-    family: Family
-    due_checks: list[DueCheck]
 
 
 @dataclass(frozen=True)
@@ -55,111 +39,6 @@ class RunningFamily:
     # one task at a time per node per family
     executor_id: str
     family: Family
-
-
-class NodeSource(Protocol):
-    async def get_nodes(self) -> list[Node]: ...
-
-
-class BackendDataSource(Protocol):
-    async def get_backend_data(self) -> RentedExecutorsResponse: ...
-
-
-class CommandRunner(Protocol):
-    async def do_many(self, node: Node, commands: list[Command], *, one_at_a_time: bool) -> dict[Command, Any]:
-        # a command that gave no reading is absent from the answer
-        ...
-
-
-class CheckTable(Protocol):
-    async def load_rows(self) -> dict[tuple[str, str], CheckRow]:
-        # rows of the registered checks, keyed by (target_id, check_name)
-        ...
-
-    async def save_finished(self, due_check: DueCheck, decision: Decision | None, next_due_at: float) -> None: ...
-
-
-class DecisionPublisher(Protocol):
-    # True when the backend recorded the decision; never raises
-    async def publish_decision(self, due_check: DueCheck, decision: Decision, decided_at: float) -> bool: ...
-
-
-def get_check_targets(node: Node, check: Check) -> list[Target]:
-    # "every node", "only idle nodes" and "every rented pod" are decided here, not in each check
-    if check.target_kind is TargetKind.RENTED_POD:
-        return list(node.rented_pods)
-    if check.target_kind is TargetKind.NODE:
-        return [node]
-    return [] if node.is_rented else [node]
-
-
-def is_check_blocked_on_node(
-    check: Check,
-    node: Node,
-    rows: dict[tuple[str, str], CheckRow],
-    now: float,
-    period_seconds_by_family: dict[Family, float],
-) -> bool:
-    # blocked while a check it names stands failed on this node; a failure nobody re-decided lately blocks nothing
-    for blocking_check in check.blocked_by:
-        blocking_row = rows.get((node.executor_id, blocking_check.name))
-        if blocking_row is None or blocking_row.verdict is not Verdict.FAILED or blocking_row.checked_at is None:
-            continue
-        max_age_seconds = BLOCKING_VERDICT_MAX_AGE_PERIODS * period_seconds_by_family[blocking_check.family]
-        if now - blocking_row.checked_at <= max_age_seconds:
-            return True
-    return False
-
-
-def build_due_check(check: Check, target: Target, row: CheckRow | None) -> DueCheck:
-    # a check with no row yet starts with no memory and no previous verdict
-    commands = check.get_needed_commands(target)
-    if row is None:
-        return DueCheck(check, target, commands, memory=None, previous_verdict=None)
-    return DueCheck(check, target, commands, memory=row.memory, previous_verdict=row.verdict)
-
-
-def get_commands_from_checks(due_checks: list[DueCheck]) -> list[Command]:
-    # checks share commands: each command once, in the order the checks asked for
-    commands: list[Command] = []
-    for due_check in due_checks:
-        for command in due_check.commands:
-            if command not in commands:
-                commands.append(command)
-    return commands
-
-
-def get_decision(
-    due_check: DueCheck,
-    readings_by_command: dict[Command, Any],
-    backend_data: RentedExecutorsResponse,
-    checked_at: float,
-) -> Decision | None:
-    # None when a reading is missing or the rule broke: the previous verdict stands
-    has_every_reading = all(command in readings_by_command for command in due_check.commands)
-    if not has_every_reading:
-        return None
-    check_input = CheckInput(
-        target=due_check.target,
-        readings={type(command): readings_by_command[command] for command in due_check.commands},
-        backend_data=backend_data,
-        memory=due_check.memory,
-        checked_at=checked_at,
-    )
-    try:
-        return due_check.check.decide_verdict(check_input)
-    except Exception:
-        logger.exception("rule failed: target=%s check=%s", due_check.target.target_id, due_check.check.name)
-        return None
-
-
-def should_publish_decision(due_check: DueCheck, decision: Decision | None) -> bool:
-    # only a changed verdict is news, unless the check publishes every decision
-    if decision is None:
-        return False
-    if due_check.check.is_every_decision_published:
-        return True
-    return decision.verdict not in (Verdict.UNKNOWN, due_check.previous_verdict)
 
 
 class Scheduler:

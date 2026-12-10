@@ -11,7 +11,8 @@ from scheduler.checks.disk_pressure import (
 from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.commands.disk_pressure import DiskPressureReading, ReadDiskPressure
-from scheduler.core import CheckRow, Scheduler
+from scheduler.core import Scheduler
+from scheduler.due_checks import CheckRow
 from scheduler_factories import NODE, build_check_input
 
 from services.task.host_disk import DISK_PRESSURE_SYNCFS_SECONDS, SYNCFS_POLL_SECONDS

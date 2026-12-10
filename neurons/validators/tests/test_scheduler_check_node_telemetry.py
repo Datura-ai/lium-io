@@ -12,7 +12,7 @@ from scheduler.commands.node_telemetry import (
     NodeTelemetryReading,
     ReadNodeTelemetry,
 )
-from scheduler.core import DueCheck, get_check_targets
+from scheduler.due_checks import DueCheck, get_check_targets
 from scheduler.decision_publisher import BackendDecisionPublisher
 from scheduler.targets import Node
 from scheduler_factories import build_check_input
