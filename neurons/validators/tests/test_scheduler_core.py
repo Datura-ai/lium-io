@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from scheduler.checks.base import Check, CheckInput, Decision, Family, StartBlocker, TargetKind, Verdict
+from scheduler.checks.base import Check, CheckInput, Decision, Family, KnownVerdict, StartBlocker, TargetKind, Verdict
 from scheduler.commands.base import Command, ValidatorCommand
 from scheduler.commands.node_telemetry import NodeTelemetryReading, ReadNodeTelemetry
 from scheduler.core import DUE_SOON_SECONDS, RETRY_AFTER_NO_DECISION_SECONDS, RunningFamily, Scheduler
@@ -51,6 +51,12 @@ class ReadBeta(ValidatorCommand):
 @dataclass(frozen=True)
 class ReadGamma(ValidatorCommand):
     pass
+
+
+class CheckNamedAlpha(Check):
+    name = "alpha"
+    family = Family.HOST_CONFIG
+    target_kind = TargetKind.IDLE_NODE
 
 
 class RecordingCheck(Check):
@@ -743,6 +749,19 @@ async def test_a_decision_of_a_24_hour_family_the_backend_did_not_record_comes_b
 
     [saved_finish] = fakes.check_table.saved_finishes
     assert saved_finish.next_due_at == PASS_STARTED_AT + RETRY_AFTER_NO_DECISION_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_a_rule_gets_the_last_verdict_of_the_check_it_names_on_the_same_node():
+    reading_check = RecordingCheck("beta", Family.READS, [ReadBeta()], decision=Decision(verdict=Verdict.OK))
+    reading_check.needed_checks = (CheckNamedAlpha,)
+    rows = {(IDLE_NODE.executor_id, "alpha"): build_row(next_due_at=PASS_STARTED_AT + 3600, verdict=Verdict.FAILED)}
+    fakes = build_scheduler([reading_check], [IDLE_NODE], rows=rows)
+
+    await run_one_pass(fakes.scheduler)
+
+    [check_input] = reading_check.check_inputs
+    assert check_input.known_verdicts == {CheckNamedAlpha: KnownVerdict(Verdict.FAILED, PASS_STARTED_AT)}
 
 
 @pytest.mark.asyncio

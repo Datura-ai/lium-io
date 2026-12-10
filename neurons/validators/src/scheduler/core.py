@@ -192,7 +192,7 @@ class Scheduler:
                     row = scheduler_pass.rows.get((target.target_id, check.name))
                     # a check with no row yet is due at once
                     if row is None or row.next_due_at <= due_before:
-                        due_checks.append(build_due_check(check, target, row))
+                        due_checks.append(build_due_check(check, target, node, scheduler_pass.rows))
             if due_checks:
                 due_families.append(DueFamily(node, family, due_checks))
         return due_families

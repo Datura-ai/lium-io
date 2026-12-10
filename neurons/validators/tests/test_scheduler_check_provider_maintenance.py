@@ -96,7 +96,7 @@ def test_a_window_whose_node_is_not_listed_as_in_maintenance_is_ok():
 
 def test_the_check_decides_without_any_reading():
     # Arrange
-    due_check = build_due_check(ProviderMaintenanceCheck(), NODE, row=None)
+    due_check = build_due_check(ProviderMaintenanceCheck(), NODE, NODE, {})
 
     # Act
     decision = get_decision(due_check, {}, RentedExecutorsResponse(executors={}), CHECKED_AT)

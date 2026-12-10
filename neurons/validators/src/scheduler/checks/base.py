@@ -1,6 +1,6 @@
 """What a check is: its family, its target kind, the one input of its rule and the decision it returns."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, ClassVar
 
@@ -64,6 +64,13 @@ class Decision:
 
 
 @dataclass(frozen=True)
+class KnownVerdict:
+    # the last verdict of another check on the same node, as the table had it when the pass began
+    verdict: Verdict
+    verdict_at: float    # unix time it was last decided: the rule judges whether that is fresh enough
+
+
+@dataclass(frozen=True)
 class CheckInput:
     # the one input of every rule
     target: Target
@@ -71,6 +78,8 @@ class CheckInput:
     backend_data: RentedExecutorsResponse
     memory: Any | None                     # what the rule returned as next_memory last time
     checked_at: float    # unix time of this decision; a rule never reads the clock itself
+    # of the checks named in `needed_checks`; a check never decided on this node is absent
+    known_verdicts: dict[type["Check"], KnownVerdict] = field(default_factory=dict)
 
 
 class Check:
@@ -81,6 +90,8 @@ class Check:
     period_seconds: ClassVar[float | None] = None    # the check's own period; None runs at the family's period
     # what must not hold on the node when this check starts; judged in `start_conditions.py` before every start
     start_blockers: ClassVar[tuple[StartBlocker, ...]] = ()
+    # checks on the same node whose last verdict this rule reads
+    needed_checks: ClassVar[tuple[type["Check"], ...]] = ()
 
     def get_needed_commands(self, target: Any) -> list[Command]:
         raise NotImplementedError

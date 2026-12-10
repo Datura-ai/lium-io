@@ -1,12 +1,21 @@
 """A due check and the steps of one pass over it: its targets, its commands, its decision, whether that is news."""
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 
-from scheduler.checks.base import Check, CheckInput, Decision, Family, StartBlocker, TargetKind, Verdict
+from scheduler.checks.base import (
+    Check,
+    CheckInput,
+    Decision,
+    Family,
+    KnownVerdict,
+    StartBlocker,
+    TargetKind,
+    Verdict,
+)
 from scheduler.commands.base import Command
 from scheduler.targets import Node, Target
 
@@ -30,6 +39,7 @@ class DueCheck:
     memory: Any | None
     previous_verdict: Verdict | None = None
     previous_start_blocker: StartBlocker | None = None
+    known_verdicts: dict[type[Check], KnownVerdict] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -49,12 +59,26 @@ def get_check_targets(node: Node, check: Check) -> list[Target]:
     return [] if node.is_rented else [node]
 
 
-def build_due_check(check: Check, target: Target, row: CheckRow | None) -> DueCheck:
+def build_due_check(check: Check, target: Target, node: Node, rows: dict[tuple[str, str], CheckRow]) -> DueCheck:
     # a check with no row yet starts with no memory and no previous verdict
     commands = check.get_needed_commands(target)
+    known_verdicts = get_known_verdicts(check, node, rows)
+    row = rows.get((target.target_id, check.name))
     if row is None:
-        return DueCheck(check, target, commands, memory=None)
-    return DueCheck(check, target, commands, row.memory, row.verdict, row.start_blocker)
+        return DueCheck(check, target, commands, memory=None, known_verdicts=known_verdicts)
+    return DueCheck(check, target, commands, row.memory, row.verdict, row.start_blocker, known_verdicts)
+
+
+def get_known_verdicts(
+    check: Check, node: Node, rows: dict[tuple[str, str], CheckRow]
+) -> dict[type[Check], KnownVerdict]:
+    # the last verdicts, on this node, of the checks the rule says it reads
+    known_verdicts: dict[type[Check], KnownVerdict] = {}
+    for needed_check in check.needed_checks:
+        row = rows.get((node.executor_id, needed_check.name))
+        if row is not None and row.verdict is not None and row.verdict_at is not None:
+            known_verdicts[needed_check] = KnownVerdict(row.verdict, row.verdict_at)
+    return known_verdicts
 
 
 def is_node_rented(node: Node, backend_data: RentedExecutorsResponse) -> bool:
@@ -90,6 +114,7 @@ def get_decision(
         readings={type(command): readings_by_command[command] for command in due_check.commands},
         backend_data=backend_data,
         memory=due_check.memory,
+        known_verdicts=due_check.known_verdicts,
         checked_at=checked_at,
     )
     try:
