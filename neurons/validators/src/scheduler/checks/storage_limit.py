@@ -18,7 +18,7 @@ class StorageLimitEvidence:
     storage_limit_scrape_error: str | None
 
 
-class StorageLimitCheck(Check[None]):
+class StorageLimitCheck(Check):
     name = "storage_limit"
     family = Family.HOST_CONFIG
     target_kind = TargetKind.IDLE_NODE
@@ -26,7 +26,7 @@ class StorageLimitCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ProbeHostCapabilities()]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, StorageLimitEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # whether the node's Docker can cap one container's disk
         host_capabilities: HostCapabilitiesReading = check_input.readings[ProbeHostCapabilities]
         if host_capabilities.storage_limit_supported:

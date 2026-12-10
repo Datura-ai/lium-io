@@ -17,7 +17,7 @@ class SpecFloorEvidence:
     findings: tuple[str, ...]
 
 
-class SpecFloorCheck(Check[None]):
+class SpecFloorCheck(Check):
     name = "spec_floor"
     family = Family.READS
     target_kind = TargetKind.NODE
@@ -25,7 +25,7 @@ class SpecFloorCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadMachineSpecs()]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, SpecFloorEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         evidence = SpecFloorEvidence(findings=tuple(spec_floor_findings(machine_specs.specs)))
         if evidence.findings:

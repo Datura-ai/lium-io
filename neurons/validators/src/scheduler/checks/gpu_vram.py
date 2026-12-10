@@ -22,7 +22,7 @@ class GpuVramEvidence:
     gpu_capacity_mb: int
 
 
-class GpuVramCheck(Check[None]):
+class GpuVramCheck(Check):
     name = "gpu_vram"
     family = Family.READS
     target_kind = TargetKind.NODE
@@ -30,7 +30,7 @@ class GpuVramCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadMachineSpecs()]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, GpuVramEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # the first card's model against its reported VRAM, as the wave's precheck judges it
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         capacity_mb = int(machine_specs.gpu_details[0].get("capacity", 0) or 0) if machine_specs.gpu_details else 0

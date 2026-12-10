@@ -44,7 +44,7 @@ class ReadGamma(ValidatorCommand):
     pass
 
 
-class RecordingCheck(Check[str]):
+class RecordingCheck(Check):
     def __init__(
         self,
         name: str,
@@ -58,12 +58,12 @@ class RecordingCheck(Check[str]):
         self.target_kind = target_kind
         self.commands = commands
         self.decision = decision
-        self.check_inputs: list[CheckInput[str]] = []
+        self.check_inputs: list[CheckInput] = []
 
     def get_needed_commands(self, target: Any) -> list[Command]:
         return self.commands
 
-    def decide_verdict(self, check_input: CheckInput[str]) -> Decision[str, Any]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         self.check_inputs.append(check_input)
         return self.decision
 
@@ -460,7 +460,7 @@ async def test_the_rule_gets_readings_by_command_class_and_its_own_memory():
 
 
 class RaisingCheck(RecordingCheck):
-    def decide_verdict(self, check_input: CheckInput[str]) -> Decision[str, Any]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         raise RuntimeError("rule failed")
 
 

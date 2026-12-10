@@ -35,7 +35,7 @@ def classify_registry_pull_outcome(pull_reading: RegistryPullReading) -> Outcome
     return classify_pull_error(pull_reading.pull_exit_code, pull_reading.pull_output_tail)
 
 
-class RegistryPullCheck(Check[RegistryPullMemory]):
+class RegistryPullCheck(Check):
     name = "registry_pull"
     family = Family.NETWORK
     target_kind = TargetKind.IDLE_NODE
@@ -49,9 +49,7 @@ class RegistryPullCheck(Check[RegistryPullMemory]):
             ReadDockerHubReachability(),
         ]
 
-    def decide_verdict(
-        self, check_input: CheckInput[RegistryPullMemory]
-    ) -> Decision[RegistryPullMemory, RegistryPullEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # an idle node's pull of a tiny pinned image through its own registry path
         pull_reading: RegistryPullReading = check_input.readings[PullRegistryImage]
         docker_hub_reading: DockerHubReading = check_input.readings[ReadDockerHubReachability]

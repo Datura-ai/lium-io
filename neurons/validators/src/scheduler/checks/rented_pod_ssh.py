@@ -17,7 +17,7 @@ class PodSshMemory:
     is_unreachable: bool = False
 
 
-class RentedPodSshCheck(Check[PodSshMemory]):
+class RentedPodSshCheck(Check):
     name = "rented_pod_ssh"
     family = Family.POD_WATCH
     target_kind = TargetKind.RENTED_POD
@@ -26,7 +26,7 @@ class RentedPodSshCheck(Check[PodSshMemory]):
     def get_needed_commands(self, target: RentedPod) -> list[Command]:
         return [ReadSshBanner(node_ip_address=target.node_ip_address, ssh_port=target.ssh_port)]
 
-    def decide_verdict(self, check_input: CheckInput[PodSshMemory]) -> Decision[PodSshMemory, None]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # one running pod's latest banner reading; pure, so prod readings can be replayed through it
         banner_reading: SshBannerReading = check_input.readings[ReadSshBanner]
         memory: PodSshMemory = check_input.memory or PodSshMemory()

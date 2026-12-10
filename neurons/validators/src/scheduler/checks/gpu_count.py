@@ -18,7 +18,7 @@ class GpuCountEvidence:
     max_gpu_count: int
 
 
-class GpuCountCheck(Check[None]):
+class GpuCountCheck(Check):
     name = "gpu_count"
     family = Family.READS
     target_kind = TargetKind.NODE
@@ -26,7 +26,7 @@ class GpuCountCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadMachineSpecs()]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, GpuCountEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         evidence = GpuCountEvidence(gpu_count=machine_specs.gpu_count, max_gpu_count=MAX_GPU_COUNT)
         if machine_specs.gpu_count > MAX_GPU_COUNT:

@@ -21,7 +21,7 @@ class DiskSpaceEvidence:
     free_gb: float
 
 
-class DiskSpaceCheck(Check[None]):
+class DiskSpaceCheck(Check):
     name = "disk_space"
     family = Family.READS
     target_kind = TargetKind.IDLE_NODE
@@ -29,7 +29,7 @@ class DiskSpaceCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadDiskUsage()]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, DiskSpaceEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # an idle node's disk; a volume kept after a balance stop is the stopped renter's, so it is not "used"
         disk_usage: DiskUsageReading = check_input.readings[ReadDiskUsage]
         kept_volume_pod_ids: list[str] = check_input.backend_data.retained_volume_pod_ids

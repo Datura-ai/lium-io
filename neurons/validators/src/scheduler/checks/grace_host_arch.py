@@ -22,7 +22,7 @@ class GraceHostArchEvidence:
     machine_arch: str | None
 
 
-class GraceHostArchCheck(Check[None]):
+class GraceHostArchCheck(Check):
     name = "grace_host_arch"
     family = Family.READS
     target_kind = TargetKind.NODE
@@ -30,7 +30,7 @@ class GraceHostArchCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadMachineSpecs()]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, GraceHostArchEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # a Grace module GPU sits on an aarch64 host
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         machine_arch = machine_specs.specs.get("machine_arch")

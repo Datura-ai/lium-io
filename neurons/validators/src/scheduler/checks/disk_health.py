@@ -27,7 +27,7 @@ class DiskHealthEvidence:
     scrape_error: Any | None
 
 
-class DiskHealthCheck(Check[None]):
+class DiskHealthCheck(Check):
     name = "disk_health"
     family = Family.READS
     target_kind = TargetKind.NODE
@@ -35,7 +35,7 @@ class DiskHealthCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadMachineSpecs()]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, DiskHealthEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # whether the disk that holds the containers still takes writes
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         disk_health = machine_specs.specs.get("disk_health")

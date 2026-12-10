@@ -29,14 +29,14 @@ class FakeEvidence:
     used_percent: float
 
 
-class FakeCheckWithMemory(Check[FakeMemory]):
+class FakeCheckWithMemory(Check):
     name = "fake_with_memory"
     family = Family.READS
     target_kind = TargetKind.IDLE_NODE
     memory_type = FakeMemory
 
 
-class FakeCheckWithoutMemory(Check[None]):
+class FakeCheckWithoutMemory(Check):
     name = "fake_without_memory"
     family = Family.PORTS
     target_kind = TargetKind.IDLE_NODE

@@ -64,7 +64,7 @@ def convert_judged_gpu_to_finding(judged_gpu: dict[str, Any]) -> GpuThrottleFind
     return GpuThrottleFinding(**{**judged_gpu, "reasons": tuple(judged_gpu["reasons"]), "causes": tuple(judged_gpu["causes"])})
 
 
-class GpuThermalThrottleCheck(Check[GpuThermalThrottleMemory]):
+class GpuThermalThrottleCheck(Check):
     name = "gpu_thermal_throttle"
     family = Family.READS
     target_kind = TargetKind.NODE
@@ -73,9 +73,7 @@ class GpuThermalThrottleCheck(Check[GpuThermalThrottleMemory]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadMachineSpecs()]
 
-    def decide_verdict(
-        self, check_input: CheckInput[GpuThermalThrottleMemory]
-    ) -> Decision[GpuThermalThrottleMemory, GpuThermalThrottleEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # each busy card's clock and slowdown bits, with the brake sightings and the hold carried between readings
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         memory: GpuThermalThrottleMemory = check_input.memory or GpuThermalThrottleMemory()

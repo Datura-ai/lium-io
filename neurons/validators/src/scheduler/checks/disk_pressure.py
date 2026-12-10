@@ -20,7 +20,7 @@ class DiskPressureEvidence:
     writeback_kb: int
 
 
-class DiskPressureCheck(Check[None]):
+class DiskPressureCheck(Check):
     name = "disk_pressure"
     family = Family.READS
     target_kind = TargetKind.NODE
@@ -28,7 +28,7 @@ class DiskPressureCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadDiskPressure(sync_wait_seconds=SYNCFS_POLL_SECONDS)]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, DiskPressureEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # the time a sync of the node's Docker root takes, judged as the wave judges it
         disk_pressure: DiskPressureReading = check_input.readings[ReadDiskPressure]
         evidence = DiskPressureEvidence(

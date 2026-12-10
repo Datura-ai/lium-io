@@ -25,7 +25,7 @@ class GpuModelValidEvidence:
     card_references: tuple[str | None, ...]
 
 
-class GpuModelValidCheck(Check[None]):
+class GpuModelValidCheck(Check):
     name = "gpu_model_valid"
     family = Family.READS
     target_kind = TargetKind.NODE
@@ -33,7 +33,7 @@ class GpuModelValidCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadMachineSpecs()]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, GpuModelValidEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # every card's model against the supported models, in the wave's order of findings
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         gpu_details = machine_specs.gpu_details

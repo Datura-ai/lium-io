@@ -29,7 +29,7 @@ class CpuTruthEvidence:
     present_cpu_count: int | None
 
 
-class CpuTruthCheck(Check[None]):
+class CpuTruthCheck(Check):
     name = "cpu_truth"
     family = Family.READS
     target_kind = TargetKind.NODE
@@ -37,7 +37,7 @@ class CpuTruthCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadMachineSpecs(), ReadCpuPresent()]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, CpuTruthEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # the advertised core count against the kernel-present CPU population
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         cpu_present: CpuPresentReading = check_input.readings[ReadCpuPresent]

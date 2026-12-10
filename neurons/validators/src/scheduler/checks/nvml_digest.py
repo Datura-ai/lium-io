@@ -35,7 +35,7 @@ class NvmlDigestEvidence:
     is_confirmed_spoof: bool = False
 
 
-class NvmlDigestCheck(Check[NvmlDigestMemory]):
+class NvmlDigestCheck(Check):
     name = "nvml_digest"
     family = Family.READS
     target_kind = TargetKind.NODE
@@ -54,9 +54,7 @@ class NvmlDigestCheck(Check[NvmlDigestMemory]):
             return served_digests.get(f"{AARCH64_KEY_PREFIX}{driver}") or LIB_NVIDIA_ML_DIGESTS_AARCH64.get(driver)
         return (served_digests or LIB_NVIDIA_ML_DIGESTS).get(driver)
 
-    def decide_verdict(
-        self, check_input: CheckInput[NvmlDigestMemory]
-    ) -> Decision[NvmlDigestMemory, NvmlDigestEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # the node's libnvidia-ml digest against the known digest of its driver
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         specs = machine_specs.specs

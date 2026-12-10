@@ -1,10 +1,10 @@
 from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
 from scheduler.commands.base import Command
-from scheduler.commands.node_telemetry import NodeTelemetryReading, ReadNodeTelemetry
+from scheduler.commands.node_telemetry import ReadNodeTelemetry
 from scheduler.targets import Node
 
 
-class NodeTelemetryCheck(Check[None]):
+class NodeTelemetryCheck(Check):
     # records what the node reports; the core never calls the rule without the reading
     name = "node_telemetry"
     family = Family.TELEMETRY
@@ -14,5 +14,5 @@ class NodeTelemetryCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadNodeTelemetry()]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, NodeTelemetryReading]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         return Decision(Verdict.OK, evidence=check_input.readings[ReadNodeTelemetry])

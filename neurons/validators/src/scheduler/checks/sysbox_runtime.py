@@ -19,7 +19,7 @@ class SysboxRuntimeEvidence:
     sysbox_version: str | None
 
 
-class SysboxRuntimeCheck(Check[None]):
+class SysboxRuntimeCheck(Check):
     name = "sysbox_runtime"
     family = Family.HOST_CONFIG
     target_kind = TargetKind.IDLE_NODE
@@ -27,7 +27,7 @@ class SysboxRuntimeCheck(Check[None]):
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ProbeHostCapabilities()]
 
-    def decide_verdict(self, check_input: CheckInput[None]) -> Decision[None, SysboxRuntimeEvidence]:
+    def decide_verdict(self, check_input: CheckInput) -> Decision:
         # whether a GPU container starts under the sysbox runtime on the node
         host_capabilities: HostCapabilitiesReading = check_input.readings[ProbeHostCapabilities]
         evidence = SysboxRuntimeEvidence(
