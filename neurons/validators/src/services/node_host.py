@@ -60,6 +60,19 @@ def registered_host_keys(executor) -> set[str]:
     return {host_key_body(line) for line in (executor.expected_ssh_host_key or "").splitlines()} - {""}
 
 
+def session_host_key_body(connection) -> str:
+    try:
+        key = connection.get_server_host_key()
+    except Exception:
+        return ""
+    return host_key_body(key.export_public_key("openssh").decode()) if key is not None else ""
+
+
+def registered_host_key_matches_session(executor, connection) -> bool | None:
+    expected = registered_host_keys(executor)
+    return session_host_key_body(connection) in expected if expected else None
+
+
 def reports_registered_host_key(executor) -> bool:
     """A hostname can be repointed at another machine: every key it reports must be one the portal recorded
     (known_hosts is built from all reported lines, so one unregistered line is enough to trust another machine)."""

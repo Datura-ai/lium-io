@@ -94,6 +94,7 @@ from services.node_host import (
     is_ip_literal,
     node_session,
     node_ssh_connect,
+    registered_host_key_matches_session,
     resolve_node_host,
     trusted_session,
 )
@@ -3346,6 +3347,8 @@ class MinerService:
                 "declared_ports": {"port_range": executor.port_range, "port_mappings": executor.port_mappings},
                 "price_per_gpu": executor.price_per_gpu,
                 "ssh_host_key": executor.ssh_host_key if known_hosts is not None else None,
+                "account_host_key_matches": registered_host_key_matches_session(executor, connection),
+                "account_binding_required": bool(executor.expected_node_hotkeys),
                 "attestation_digest": host_policy.attestation_digest, "tee_type": host_policy.tee_type,
                 "tdx_attestation_passed": host_policy.attestation_passed,
                 "gpu_attestation_passed": host_policy.gpu_attestation_passed,

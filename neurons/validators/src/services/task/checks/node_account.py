@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from core.utils import _m, get_extra_info, get_logger
 from clients.validator_portal_api import portal_owner_hotkeys
-from services.node_host import host_key_body, is_ip_literal, registered_host_keys
+from services.node_host import is_ip_literal, registered_host_keys, session_host_key_body
 
 from ..messages import NodeAccountMessages as Msg, render_message
 from ..availability import ReachSource, ReachTarget
@@ -49,11 +49,7 @@ _logged_without_expected: set[str] = set()
 
 
 def presented_host_key(ctx: Context) -> str:
-    try:
-        key = ctx.ssh.get_server_host_key()
-    except Exception:
-        return ""
-    return host_key_body(key.export_public_key("openssh").decode()) if key is not None else ""
+    return session_host_key_body(ctx.ssh)
 
 
 class NodeAccountCheck:
