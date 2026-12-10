@@ -8,8 +8,9 @@ from helpers import build_context_config, make_context
 from scheduler.checks.gpu_count import GpuCountCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.tdx_host import TdxHostCheck
+from scheduler.commands.host_capabilities import HostCapabilitiesReading
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
-from scheduler.report_machine_steps import RUN_FIELDS
+from scheduler.report_machine_steps import RUN_FIELDS, hardware_event_context
 from services.const import MAX_GPU_COUNT
 from services.local_verify_client import LocalVerifyAnswer
 from services.task.checks.disk_health import DiskHealthCheck
@@ -81,7 +82,11 @@ async def test_due_hardware_checks_record_the_wave_verdict_events_and_writes(cas
         event, = receipt["events"]
         wave_event, = expected["events"]
         assert {k: v for k, v in event.items() if k not in RUN_FIELDS} == {k: v for k, v in wave_event.items() if k not in RUN_FIELDS}
-        assert event["context"] == {"executor_uuid": node.executor_id, "miner_hotkey": node.miner_hotkey}
+        assert event["context"]["executor_uuid"] == node.executor_id
+        assert event["context"]["miner_hotkey"] == node.miner_hotkey
+        assert event["context"]["execution_time_ms"] >= 0 and event["context"]["elapsed_time_ms"] >= 0
+        assert event["context"]["rented"] is False and event["context"]["renting_in_progress"] is False
+        assert "sysbox_runtime" not in event["context"]
         assert event["pipeline_id"] == record["pass_id"]
         assert UUID(event["trace_id"]) and event["when"]
     assert len(record["checks"]) == 3
@@ -102,3 +107,24 @@ async def test_hardware_check_never_records_a_completed_read_against_a_replaced_
     check, = record["checks"]
     assert check["decision"] is None and record["specs"] is None
     assert check["accepted_check"] == {"check": WaveTdxHostCheck.check_id, "outcome": "not_run"}
+
+
+@pytest.mark.parametrize(("capabilities", "minimum", "expected"), [
+    (None, None, {"supports_gpu_splitting": False}),
+    (None, 2, {}),
+    ({"sysbox_runtime": True, "storage_limit_supported": False}, 2, {"sysbox_runtime": True, "supports_gpu_splitting": False}),
+    ({"sysbox_runtime": False, "storage_limit_supported": True}, 2, {"sysbox_runtime": False, "supports_gpu_splitting": True}),
+])
+def test_hardware_receipts_include_only_context_supported_by_the_session_and_same_pass(capabilities, minimum, expected):
+    machine = MachineSpecsReading.model_validate(build_raw_machine_specs()).model_copy(
+        update={"session_event_context": {"executor_ssh_port": 2200, "executor_ssh_username": "root"}})
+    reading = None if capabilities is None else HostCapabilitiesReading.model_validate(capabilities)
+    cycle = {"job_batch_id": "2026-12-10 22:00:00"}
+
+    context = hardware_event_context(machine, reading, minimum, cycle)
+
+    assert {key: context[key] for key in ("sysbox_runtime", "supports_gpu_splitting") if key in context} == expected
+    assert context["job_batch_id"] == cycle["job_batch_id"]
+    assert context["executor_ssh_port"] == 2200 and context["executor_ssh_username"] == "root"
+    assert context["gpu_splitting_min_count"] == minimum
+    assert "job_batch_id" not in hardware_event_context(machine, reading, minimum, None)

@@ -1,15 +1,13 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
-from incentive.config import BASE_GPU_MAP
-
+from core.config import settings
 from scheduler.checks.base import Check, CheckInput, Decision, Family, TargetKind, Verdict
 from scheduler.commands.base import Command
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
 from scheduler.targets import Node
-from services.task.checks.grace_host_arch import GRACE_MODULE_GPU_FAMILIES
-
-GRACE_HOST_ARCH = "aarch64"
+from services.task.checks.grace_host_arch import grace_host_arch_message
+from services.task.messages import GraceHostArchMessages
 
 
 class GraceHostArchFailure(StrEnum):
@@ -35,6 +33,11 @@ class GraceHostArchCheck(Check):
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         machine_arch = machine_specs.specs.get("machine_arch")
         evidence = GraceHostArchEvidence(gpu_model=machine_specs.gpu_model, machine_arch=machine_arch)
-        if BASE_GPU_MAP.get(machine_specs.gpu_model) in GRACE_MODULE_GPU_FAMILIES and machine_arch != GRACE_HOST_ARCH:
+        node = check_input.target
+        owned_rental = settings.VALIDATION_COMPARISON_ENABLED and node.is_rented and bool(node.rental_pod_ids) and not node.rental_registration_conflict
+        template = grace_host_arch_message(machine_specs.gpu_model, machine_arch, owned_rental)
+        if template == GraceHostArchMessages.REJECTED_WHILE_RENTED:
+            return Decision(Verdict.OK, reason=template.reason, evidence=evidence)
+        if template == GraceHostArchMessages.REJECTED:
             return Decision(Verdict.FAILED, reason=GraceHostArchFailure.HOST_NOT_AARCH64, evidence=evidence)
         return Decision(Verdict.OK, evidence=evidence)

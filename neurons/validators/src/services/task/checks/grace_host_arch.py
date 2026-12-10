@@ -3,11 +3,17 @@ from __future__ import annotations
 from incentive.config import BASE_GPU_MAP
 
 from ..messages import GraceHostArchMessages as Msg
-from ..messages import render_message
+from ..messages import MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
 from .banned_provider import has_live_rental
 
 GRACE_MODULE_GPU_FAMILIES = frozenset({"GB200", "GB300"})
+
+
+def grace_host_arch_message(gpu_model: str | None, machine_arch: str | None, rented: bool) -> MessageTemplate:
+    if BASE_GPU_MAP.get(gpu_model) not in GRACE_MODULE_GPU_FAMILIES or machine_arch == "aarch64":
+        return Msg.OK
+    return Msg.REJECTED_WHILE_RENTED if rented else Msg.REJECTED
 
 
 class GraceHostArchCheck:
@@ -21,16 +27,8 @@ class GraceHostArchCheck:
         gpu_model = ctx.state.gpu_model
         machine_arch = (ctx.state.specs or {}).get("machine_arch")
         what = {"gpu_model": gpu_model, "machine_arch": machine_arch}
-        if (
-            BASE_GPU_MAP.get(gpu_model) not in GRACE_MODULE_GPU_FAMILIES
-            or machine_arch == "aarch64"
-        ):
-            event = render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what)
-            return CheckResult(passed=True, event=event)
-        if has_live_rental(ctx):
-            event = render_message(
-                Msg.REJECTED_WHILE_RENTED, ctx=ctx, check_id=self.check_id, what=what
-            )
-            return CheckResult(passed=True, event=event)
-        event = render_message(Msg.REJECTED, ctx=ctx, check_id=self.check_id, what=what)
-        return CheckResult(passed=False, event=event, updates={"clear_verified_job_info": True})
+        template = grace_host_arch_message(gpu_model, machine_arch, has_live_rental(ctx))
+        event = render_message(template, ctx=ctx, check_id=self.check_id, what=what)
+        if template == Msg.REJECTED:
+            return CheckResult(passed=False, event=event, updates={"clear_verified_job_info": True})
+        return CheckResult(passed=True, event=event)

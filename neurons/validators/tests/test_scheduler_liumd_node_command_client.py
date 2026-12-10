@@ -529,6 +529,7 @@ async def test_comparison_records_the_registration_observed_on_ssh_connect(keypa
 
     session = await service.open_node_ssh_connection_with_key_removed("miner", "192.0.2.1", 8091, "exec-1")
 
+    assert session.observed_registration["executor_ssh_username"] == "root"
     assert session.observed_registration["executor_ssh_port"] == 2200
     assert session.observed_registration["ssh_host_key"] is None
     assert session.observed_registration["account_host_key_matches"] is None

@@ -26,7 +26,7 @@ from scheduler.due_checks import (
     should_publish_decision,
 )
 from scheduler.interfaces import CheckTable, CommandRunner, DecisionPublisher
-from scheduler.report_machine_steps import accepted_machine_check
+from scheduler.report_machine_steps import accepted_machine_check, hardware_event_context
 from scheduler.start_conditions import get_start_blocker
 from scheduler.storage import Storage
 from scheduler.targets import Node
@@ -111,6 +111,7 @@ class Scheduler:
 
     async def run_node_checks(self, node: Node, rows: dict[tuple[str, str], CheckRow], pass_started_at: float) -> None:
         # one node, top to bottom: its telemetry, the due checks nothing blocks, their commands, each rule's decision
+        run_started = time.perf_counter()
         stored_telemetry = await self.storage.get_telemetry(node.executor_id)
         telemetry = None if stored_telemetry is None else stored_telemetry.reading
 
@@ -148,6 +149,7 @@ class Scheduler:
             readings_by_command = {}
         node_backend_data = await self.storage.get_node_backend_data(node.executor_id)
 
+        cycle_at_finish = self.cycle_identity() if settings.VALIDATION_COMPARISON_ENABLED and self.cycle_identity else None
         comparison_checks = []
         verdict_by_check_name: dict[str, str] = {}
         for due_check in startable_checks:
@@ -157,6 +159,7 @@ class Scheduler:
                     settings.VALIDATION_COMPARISON_ENABLED and due_check.check.uses_only_registered_machine_document
                     and node.has_same_registration(node_now)
                 )
+                decision_started = time.perf_counter()
                 measured = get_decision(due_check, returned_readings, node_backend_data, finished_at) if rental_unchanged or may_measure_host else None
                 decision = measured if rental_unchanged else None
                 if settings.VALIDATION_COMPARISON_ENABLED:
@@ -168,8 +171,17 @@ class Scheduler:
                             if not isinstance(command, NodeCommand) and command in returned_readings
                         },
                     }
+                    machine = returned_readings.get(ReadMachineSpecs())
+                    event_context = None
+                    if measured and machine is not None and due_check.check.uses_only_registered_machine_document:
+                        elapsed_ms = int((time.perf_counter() - decision_started) * 1000)
+                        event_context = hardware_event_context(
+                            machine, returned_readings.get(ProbeHostCapabilities()), node_backend_data.gpu_splitting_min_count,
+                            cycle_at_finish if cycle_at_finish == cycle_at_start else None,
+                        )
+                        event_context.update(execution_time_ms=elapsed_ms, elapsed_time_ms=int((time.perf_counter() - run_started) * 1000))
                     accepted = accepted_machine_check(
-                        due_check.check.name, measured, returned_readings.get(ReadMachineSpecs()), node, scheduler_pass_id.get(),
+                        due_check.check.name, measured, machine, node, scheduler_pass_id.get(), event_context,
                     )
                     if accepted is not None:
                         check_observation["accepted_check"] = accepted
@@ -189,7 +201,6 @@ class Scheduler:
                 # one failed check must not leave the node's other checks unsaved
                 logger.exception("save failed: node=%s check=%s", node.executor_id, due_check.check.name)
         if settings.VALIDATION_COMPARISON_ENABLED:
-            cycle_at_finish = self.cycle_identity() if self.cycle_identity else None
             reading = readings_by_command.get(ReadMachineSpecs())
             queue_observation("scheduler", {
                 "pass_id": scheduler_pass_id.get(), "rental_unchanged": rental_unchanged,

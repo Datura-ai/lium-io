@@ -274,9 +274,15 @@ class LiumdNodeCommandClient:
         readings = get_readings_by_command(node, commands, timing.answer)
         machine = ReadMachineSpecs()
         if machine in readings and node_ssh.observed_registration is not None:
-            passed = node_ssh.observed_registration.get("tdx_attestation_passed")
-            if type(passed) is bool:
-                readings[machine] = readings[machine].model_copy(update={"session_tdx_attestation_passed": passed})
+            registration = node_ssh.observed_registration
+            context_fields = {"executor_ip": "executor_ip_address", "executor_port": "executor_port",
+                              "executor_ssh_port": "executor_ssh_port", "executor_ssh_username": "executor_ssh_username"}
+            session_context = {key: registration[source] for source, key in context_fields.items() if source in registration}
+            passed = registration.get("tdx_attestation_passed")
+            readings[machine] = readings[machine].model_copy(update={
+                "session_tdx_attestation_passed": passed if type(passed) is bool else None,
+                "session_event_context": session_context,
+            })
         return readings
 
     async def get_live_connection(self, node: Node, timing: CommandsTiming) -> NodeSshConnection:

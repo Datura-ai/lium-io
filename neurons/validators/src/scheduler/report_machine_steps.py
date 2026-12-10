@@ -1,4 +1,6 @@
 """Check effects that can be rebuilt from one accepted machine document, conditional on reaching the check."""
+from core.config import settings
+from scheduler.commands.host_capabilities import HostCapabilitiesReading
 from scheduler.checks.base import Decision, Verdict
 from scheduler.checks.gpu_count import GpuCountCheck as SchedulerGpuCountCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
@@ -65,8 +67,23 @@ def machine_steps_from_observations(record: dict, exchanges: list[dict]) -> dict
     return effects
 
 
+def hardware_event_context(machine: MachineSpecsReading, capabilities: HostCapabilitiesReading | None,
+                           splitting_min_count: int | None, cycle: dict | None) -> dict:
+    # These hardware checks precede the wave's rented-machine stage; its two stage flags still have their initial values.
+    context = {**(machine.session_event_context or {}), "version": settings.VERSION, "rented": False,
+               "renting_in_progress": False, "gpu_splitting_min_count": splitting_min_count}
+    if cycle and cycle.get("job_batch_id"):
+        context["job_batch_id"] = cycle["job_batch_id"]
+    measured = {**machine.specs, **(capabilities.specs if capabilities else {})}
+    if type(measured.get("sysbox_runtime")) is bool:
+        context["sysbox_runtime"] = measured["sysbox_runtime"]
+    if splitting_min_count is None or type(measured.get("storage_limit_supported")) is bool:
+        context["supports_gpu_splitting"] = splitting_min_count is not None and measured["storage_limit_supported"]
+    return context
+
+
 def accepted_machine_check(name: str, decision: Decision | None, machine: MachineSpecsReading | None,
-                           node: Node, pass_id: str | None) -> dict | None:
+                           node: Node, pass_id: str | None, event_context: dict | None = None) -> dict | None:
     # Only an actual due decision on this registration can supply an accepted check event.
     check = MACHINE_CHECKS.get(name)
     if check is None or not pass_id:
@@ -92,7 +109,7 @@ def accepted_machine_check(name: str, decision: Decision | None, machine: Machin
             what["error"] = decision.evidence.error
     event = render_message(template, ctx=None, check_id=check.check_id, what=what)
     event.pipeline_id = pass_id
-    event.context.update(miner_hotkey=node.miner_hotkey, executor_uuid=node.executor_id)
+    event.context.update(event_context or {}, miner_hotkey=node.miner_hotkey, executor_uuid=node.executor_id)
     return {"check": check.check_id, "outcome": "passed" if decision.verdict == Verdict.OK else "failed",
             "events": [event.model_dump(mode="json")], "applied_fields": applied, "removed_specs": [],
             "halt": False, "fatal": check.fatal, "held_from_last_read": False}

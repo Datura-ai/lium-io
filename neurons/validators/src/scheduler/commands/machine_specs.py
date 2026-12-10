@@ -21,6 +21,8 @@ class MachineSpecsReading(BaseModel):
     gpu_model_count: str | None
     session_tdx_attestation_passed: bool | None = None
 
+    session_event_context: dict[str, Any] | None = None
+
     def has_accepted_gpu_document(self, evidence_mode: str) -> bool:
         # An empty device list stops the wave at the scrape. A disputed identity needs its own kernel read.
         gpu = self.specs.get("gpu")
