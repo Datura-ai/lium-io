@@ -58,6 +58,8 @@ class RentedPod(BaseModel):
     # pod with an ssh_port whatever its status, and counts only RUNNING (or None = backend predates
     # the field) pods towards the our-own-outage share.
     status: str | None = None
+    # The GPU UUIDs the backend assigned to this pod. None = backend predates the field: no card of the pod is known to be held by it.
+    gpu_uuids: list[str] | None = None
     # the id of the container this validator reported creating for the pod. None = not reported yet or an
     # older backend; the pod is then known by its name alone.
     container_id: str | None = None
@@ -202,6 +204,8 @@ class RentedExecutorsResponse(BaseModel):
     # these ports never show up in executors[].pods and port verification used to probe them and
     # collide. Empty for a backend that predates the field — the collision simply stays.
     filler_ports_by_executor: dict[str, list[int]] = {}
+    # executor_id -> the GPU UUIDs its active fillers hold (a whole-node filler lists every card). Empty for a backend that predates the field: then no card is known to be held by a filler.
+    filler_gpu_uuids_by_executor: dict[str, list[str]] = {}
     banned_guids: list[str] = []
     banned_hotkeys: list[str] = []
     banned_coldkeys: list[str] = []

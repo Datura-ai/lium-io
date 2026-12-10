@@ -19,7 +19,7 @@ from tests.rental.test_rental import (
 
 pytestmark = pytest.mark.timeout(900)
 
-BARE_SHELL_IMAGE = "lium-e2e/pod-bare-shell:latest"
+BARE_SHELL_IMAGE = f"{lib.ENV['E2E_POD_REGISTRY']}/lium-e2e/pod-bare-shell:latest"
 
 
 @pytest.fixture(scope="module")
@@ -31,7 +31,7 @@ def test_an_image_whose_default_command_is_a_bare_shell_stays_up(services):
     """`pytorch/pytorch` and `nvidia/cuda` default to CMD ["/bin/bash"], which exits at once without a TTY. A
     create with no start command runs `sleep infinity` instead, so the pod stays up and the renter's key opens
     it (lium-io#1529). The image is the stack's pod image with its CMD set to a bare shell, made on the
-    executor's dockerd, so no registry is involved."""
+    executor's dockerd and pushed to the stack's registry, which the create asks before it uses a local image."""
     from payload_models.payloads import ContainerCreated
 
     builder_container = f"e2e-bare-shell-{uuid.uuid4().hex[:8]}"
@@ -44,6 +44,7 @@ def test_an_image_whose_default_command_is_a_bare_shell_stays_up(services):
             f"docker create --name {builder_container} {lib.ENV['E2E_POD_IMAGE']} >/dev/null"
             f" && docker commit --change 'CMD [\"/bin/bash\"]' {builder_container} {BARE_SHELL_IMAGE} >/dev/null"
             f" && docker rm {builder_container} >/dev/null"
+            f" && docker push -q {BARE_SHELL_IMAGE} >/dev/null"
             f" && docker image inspect -f '{{{{json .Config.Cmd}}}}' {BARE_SHELL_IMAGE}"
         )
         assert rc == 0 and out.strip() == '["/bin/bash"]', (rc, out)

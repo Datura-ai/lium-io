@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, fields, replace
 from typing import Any, Awaitable, Callable, List, Optional, Protocol, Tuple, runtime_checkable
 
 import asyncssh
+import redis.exceptions
 from pydantic import BaseModel, Field
 
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -201,6 +202,8 @@ class ContextState:
     # attempted once per cycle. Bans match against these too.
     kernel_gpu_uuids: list[str] | None = None
     kernel_gpu_uuids_read_attempted: bool = False
+    # the list above is None because the validator's own read failed (SSH, timeout), not the node's
+    kernel_gpu_read_failed: bool = False
     # mounts that are not procfs at or under /proc/driver/nvidia/gpus ("<mount point> <fstype>");
     # non-empty = the kernel list above was withheld because it was read through them
     kernel_gpu_foreign_mounts: list[str] = field(default_factory=list)
@@ -308,6 +311,9 @@ class CheckResult(BaseModel):
     fatal: bool | None = None
     # Events of checks this one ran inside itself, reported before its own (the scrape's GPU_LOST hold).
     extra_events: list[ValidationEvent] = []
+    # The failure repeats an earlier read's verdict because this cycle's read got no answer: nothing was read off the
+    # node, so a session that dropped under it is reconnected and read again, never ended on it as a finding.
+    held_from_last_read: bool = False
 
 
 class Context(BaseModel):
@@ -406,6 +412,8 @@ class Context(BaseModel):
     # False once HardwareIdentityCheck has a finding; non-fatal on a live rental, so the score
     # gate lives in calculate_scores.
     hardware_identity_passed: bool = True
+    # with hardware_identity_passed False: the cause is the unreadable kernel GPU list, not an identity finding
+    kernel_gpu_uuids_missing: bool = False
     # False only once BannedProviderCheck finds the kernel GPU view overlaid; the check is
     # non-fatal on a live rental, so the score gate lives in calculate_scores.
     kernel_gpu_view_passed: bool = True
@@ -446,6 +454,7 @@ PROVIDER_STATE_REASON_CODES: frozenset[str] = frozenset(
     {
         "EXECUTOR_IMAGE_OUTDATED",
         "EXECUTOR_IMAGE_UNOFFICIAL",
+        "GRACE_HOST_ARCH_REJECTED_WHILE_RENTED",
         "PROVIDER_BANNED",
         "PROVIDER_SIDE_LOAD_ABOVE_LIMIT",
     }
@@ -698,7 +707,7 @@ async def _session_dropped(ssh: asyncssh.SSHClientConnection) -> bool:
     return ssh.is_closed() is True
 
 
-_TRANSPORT_REASONS = frozenset(
+TRANSPORT_REASONS = frozenset(
     {
         TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason,
         RentalVerificationMessages.FILLER_TRANSPORT_UNREACHABLE.reason,
@@ -712,7 +721,7 @@ def _ending_decides_publication(passed: bool, events: list[ValidationEvent]) -> 
     return (
         not passed
         and bool(events)
-        and events[-1].reason_code in REASONS_THAT_HIDE_AT_ONCE | REASONS_THAT_KEEP_STORED | _TRANSPORT_REASONS
+        and events[-1].reason_code in REASONS_THAT_HIDE_AT_ONCE | REASONS_THAT_KEEP_STORED | TRANSPORT_REASONS
     )
 
 
@@ -730,6 +739,8 @@ def _a_finding(ran: _RanCheck) -> bool:
     # its extra events count too (the GPU recheck's failure carries GPU_LOST there)
     # NODE_ACCOUNT_UNVERIFIED is a read that did not finish, not a fault read off the node: a dropped session is
     # reconnected and the read run again (DAH-6539, Sergej lio#2288 at 72215ea)
+    if ran.result.held_from_last_read:
+        return False
     return any(
         (event.is_availability_error or event.reason_code in REASONS_THAT_HIDE_AT_ONCE)
         and event.reason_code != AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED
@@ -892,7 +903,7 @@ class Pipeline:
             and self.reconnect is not None
             and any(not r.result.passed for r in ran)
             # a check that already names the dead session keeps its own event and check_id
-            and not any(r.result.event.reason_code in _TRANSPORT_REASONS for r in ran)
+            and not any(r.result.event.reason_code in TRANSPORT_REASONS for r in ran)
             and await _session_dropped(ctx.ssh)
         ):
             findings = [r for r in ran if not r.result.passed and _a_finding(r)]
@@ -929,6 +940,9 @@ class Pipeline:
         for chk in self.on_completion:
             try:
                 res = await chk.run(end_ctx)
+            except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError):
+                # the validator's own Redis: what it holds is unknown, so the cycle is withheld, never sent without it
+                raise
             except Exception as exc:  # noqa: BLE001 — a completion step never changes the run's verdict
                 logger.warning(_m("Completion check failed", extra={**end_ctx.default_extra, "error": repr(exc)[:300]}))
                 continue

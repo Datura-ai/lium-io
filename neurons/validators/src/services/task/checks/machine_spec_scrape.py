@@ -555,6 +555,7 @@ class MachineSpecScrapeCheck:
             state_updates.update(
                 kernel_gpu_uuids=view.uuids,
                 kernel_gpu_uuids_read_attempted=True,
+                kernel_gpu_read_failed=view.read_failed,
                 kernel_gpu_foreign_mounts=view.foreign_mounts,
                 kernel_gpu_minors=view.minors,
                 kernel_gpu_pcis=view.pcis,

@@ -6,7 +6,7 @@ The validator↔backend wire, once. Pydantic v2 models for:
 - `lium_protocol.backend_to_validator` — every message the backend sends down that socket (`BackendMessageType`, 20 types: container lifecycle (with the identity-checked delete on a node a moved pod left), ssh keys, backups, Jupyter, the estimate request, the staging-only forced cycle, the one-node recheck), plus the three typeless replies it sends there (`SOCKET_REPLIES`: `Response`, `RentedMachineResponse`, `RevenuePerGpuTypeResponse` — no `message_type`, told apart by the request the validator is waiting for).
 - `lium_protocol.http` — the bodies of the backend HTTP API the validator reads between cycles (`HTTP_MODELS`, 10 bodies).
 
-No application code: nothing here imports the validator or the backend. `PROTOCOL_VERSION` (`2.18.0`) is semver over the wire.
+No application code: nothing here imports the validator or the backend. `PROTOCOL_VERSION` (`2.20.0`) is semver over the wire.
 
 ## Using it
 
@@ -100,6 +100,8 @@ To undo a wire change that is not released yet, `git revert` alone is not enough
   - `ContainerDeleted.command_id` (optional, default empty): the `ContainerDeleteRequest`'s `command_id`, echoed, as `SshPubKeyAdded` and a delete's `FailedContainerRequest` already do. Empty from an older validator.
   - `ContainerDeleteOnNodeLeftRequest` (backend → validator) and `FailedContainerErrorCodes.NotTheNodeLeft`: the delete of a moved pod's container on the node it left; the validator removes only the container labelled with this pod and `create_command_id`, and answers anything else `NotTheNodeLeft`. Its `ContainerDeleted` and `FailedContainerRequest` echo the delete's `command_id`.
   - `ContainerCreated.container_id` and `RentedPod.container_id` (optional): the id Docker gave the container a create made, and the id the backend last reported for the pod; the validator checks that the container running under the pod's name is that container. None from an older peer: the pod is known by its name alone, as before.
+- `2.19.0` — `RentedPod.gpu_uuids` (optional) and `RentedExecutorsResponse.filler_gpu_uuids_by_executor` (optional, default empty): the GPU UUIDs the backend assigned to each pod, and per executor the GPU UUIDs its active fillers hold (a whole-node filler lists every card). An older backend sends neither.
+- `2.20.0` — `ResetPodGpuRequest.answer_until_receipt` (optional, default false) and `GpuResetResultReceipt` (backend → validator; `reset_command_id`): a backend that sets the flag sends the receipt once it has handled the reset's `PodGpuResetResult`, a replay or a late one included. The validator then keeps that reset's finished answer until the receipt or the pod's delete (a node-left delete included) instead of for 900 s, so a resend of the same `command_id` after any outage or validator restart replays the result and never resets the GPUs twice. A flagged request requires a nonempty `command_id` (the answer is kept under it). Without the flag (an older backend): as before. `AwaitedGpuResets` (backend → validator; `reset_command_ids`), sent once on every connect before any resend: the validator drops every answer kept until a receipt whose id is not listed (a reset still running is left to finish), so the answer of a pod now served by another validator does not stay forever. A backend that sends no list changes nothing; an older validator ignores the message.
 - `1.0.0` — first release.
 
 ## Tests
