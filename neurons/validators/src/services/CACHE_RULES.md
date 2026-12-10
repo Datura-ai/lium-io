@@ -19,6 +19,8 @@ then the code.
 - The exception is a cache volume that a container other than a filler mounts. The validator
   cannot remove it, so it stays used.
 - A cache volume is never mounted into a customer pod.
+- The liumd scrape obeys this rule. The older Python scrape (`machine_scrape.py`) is frozen: it
+  reports only the Engy cache as free.
 
 ## 2. When a node gets a cache
 
@@ -31,6 +33,10 @@ only when both tests pass, on the free disk the validator reads at that moment:
 - **Listing floor.** Free disk less the download and the run volume stays above 150 GB
   (`DPHN_CACHE_LISTING_FLOOR_GB` + `DPHN_CACHE_FREE_MARGIN_GB`).
 
+The size of a download comes from the volume name (`..._<N>gb_...`). A Dolphin volume has no size
+in its name, so the validator charges the Dolphin set as 40 GB (`DPHN_CACHE_SIZE_GB`), and the
+backend holds the real size in its own fit check. This is a known gap, not a second rule.
+
 A node that fails a test starts the filler with no cache. The filler then downloads into its own
 run volume on each start.
 
@@ -38,8 +44,8 @@ The code is `DockerService.select_affordable_cache_volumes`.
 
 ## 3. When a cache goes
 
-- **A rental needs the disk.** The validator removes cache volumes, oldest first, until the
-  rental fits. A rental with no ordered disk size removes nothing.
+- **A rental needs the disk.** The validator removes cache volumes, the Engy cache first and then
+  oldest first, until the rental fits. A rental with no ordered disk size removes nothing.
 - **The disk gets tight.** A node with no running filler that drops under the listing floor loses
   its caches.
 - **The filler changes its model.** A start sweeps the older volumes of its own family.

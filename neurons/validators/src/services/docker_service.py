@@ -7543,7 +7543,7 @@ class DockerService:
         """Free filler cache volumes when a customer rental's volume does not fit beside them; True when
         volumes may have been removed.
 
-        DAH-5260: the scrape lists the Engy checkpoint cache as free disk (the Dolphin cache stays used), and the
+        DAH-5260: the scrape lists the caches as free disk (liumd: all three families, CACHE_RULES.md), and the
         backend sizes the renter's volume and container storage on that listing. So the caches stay while the
         rental fits beside them, and go oldest first until it does; the listing can also be stale (~15 min old,
         an Engy download writes ~1 GB/s until the filler is removed). With no requested size (no --storage-opt)
@@ -7579,9 +7579,8 @@ class DockerService:
             rental_needs_free_gb = fit.needs_free_gb
             if free_gb >= rental_needs_free_gb:
                 return False
-            # DAH-6481: the listing floor is write room, not the renter's volume. The listing never counts the
-            # Dolphin cache as free, so the volume never needs it gone: a Dolphin cache goes only while the volume
-            # itself does not fit with the cache's free margin beside it (the container must start on a disk that is
+            # DAH-6481: the listing floor is write room, not the renter's volume: a Dolphin cache goes only while the
+            # volume itself does not fit with the cache's free margin beside it (the container must start on a disk that is
             # not full); the tight-disk sweep evicts it later if the pod's writes need the room. The Engy cache is
             # listed as free disk, so it still gives way until the floor fits too.
             volume_needs_free_gb = rental_needs_free_gb - DPHN_CACHE_LISTING_FLOOR_GB + DPHN_CACHE_FREE_MARGIN_GB
