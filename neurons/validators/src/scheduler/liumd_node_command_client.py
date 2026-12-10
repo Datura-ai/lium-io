@@ -211,6 +211,7 @@ class LiumdNodeCommandClient:
                     queue_observation("scheduler_readings", {
                         "pass_id": scheduler_pass_id.get(), "executor_uuid": node.executor_id,
                         "miner_hotkey": node.miner_hotkey, "build_sha": timing.answer.build_sha,
+                        "registration": node_ssh.observed_registration,
                         "commands": [{"name": command.name, "container_name": getattr(command, "container_name", None),
                                       "outcome": outcome}
                                      for command, outcome in zip(commands, timing.answer.outcomes, strict=True)],

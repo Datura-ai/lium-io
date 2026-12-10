@@ -442,6 +442,7 @@ class NodeSshConnection:
     connection: asyncssh.SSHClientConnection
     key_exchange_ms: int
     ssh_connect_ms: int
+    observed_registration: dict | None = None
 
 def _miner_base_url(address: str | None, port: int | str | None) -> str:
     """http://host:port of a miner's axon, with an IPv6 address bracketed (a bare one makes an unparsable URL)."""
@@ -3268,7 +3269,8 @@ class MinerService:
             executor = msg.executors[0] if isinstance(msg, AcceptSSHKeyRequest) and msg.executors else None
             if executor is None or executor.uuid.lower() != executor_id.lower():
                 raise NodeSshRefused(f"status={status} answer={str(msg or response_data)[:200]}")
-            known_hosts = (await self.attestation_service.prepare_host_policy(executor)).known_hosts
+            host_policy = await self.attestation_service.prepare_host_policy(executor)
+            known_hosts = host_policy.known_hosts
             key_exchange_ms = int((time.perf_counter() - key_exchange_started) * 1000)
             ssh_connect_started = time.perf_counter()
             connection = await node_ssh_connect(
@@ -3308,6 +3310,17 @@ class MinerService:
             # a connection is kept only while its key is known to be gone from the node
             connection.close()
             raise NodeSshKeyNotRemoved(executor_id)
-        return NodeSshConnection(connection=connection, key_exchange_ms=key_exchange_ms, ssh_connect_ms=ssh_connect_ms)
+        registration = None
+        if settings.VALIDATION_COMPARISON_ENABLED:
+            registration = {
+                "observed_at": time.time(), "executor_ssh_port": executor.ssh_port,
+                "price_per_gpu": executor.price_per_gpu,
+                "ssh_host_key": executor.ssh_host_key if known_hosts is not None else None,
+                "attestation_digest": host_policy.attestation_digest, "tee_type": host_policy.tee_type,
+                "tdx_attestation_passed": host_policy.attestation_passed,
+                "gpu_attestation_passed": host_policy.gpu_attestation_passed,
+            }
+        return NodeSshConnection(connection=connection, key_exchange_ms=key_exchange_ms,
+                                 ssh_connect_ms=ssh_connect_ms, observed_registration=registration)
 
 MinerServiceDep = Annotated[MinerService, Depends(MinerService)]

@@ -487,6 +487,29 @@ def build_miner_service_accepting_the_key(keypair, monkeypatch, events: list[str
 
 
 @pytest.mark.asyncio
+async def test_comparison_records_the_registration_observed_on_ssh_connect(keypair, monkeypatch):
+    events = []
+    service = build_miner_service_accepting_the_key(keypair, monkeypatch, events)
+    monkeypatch.setattr(miner_service_module.settings, "VALIDATION_COMPARISON_ENABLED", True)
+    executor = SimpleNamespace(uuid="exec-1", address="192.0.2.1", ssh_port=2200, ssh_username="root",
+                               price_per_gpu=None, ssh_host_key="reported key")
+    monkeypatch.setattr(miner_service_module, "_parse_miner_response",
+                        lambda _: Mock(spec=AcceptSSHKeyRequest, executors=[executor]))
+    service.attestation_service.prepare_host_policy.return_value = SimpleNamespace(
+        known_hosts=None, attestation_passed=False, gpu_attestation_passed=None, attestation_digest=None, tee_type=None,
+    )
+    monkeypatch.setattr(miner_service_module, "node_ssh_connect", AsyncMock())
+
+    session = await service.open_node_ssh_connection_with_key_removed("miner", "192.0.2.1", 8091, "exec-1")
+
+    assert session.observed_registration["executor_ssh_port"] == 2200
+    assert session.observed_registration["ssh_host_key"] is None
+    assert session.observed_registration["price_per_gpu"] is None
+    assert session.observed_registration["tdx_attestation_passed"] is False
+    assert events == ["key removed"]
+
+
+@pytest.mark.asyncio
 async def test_the_key_is_removed_right_after_connect_and_the_connection_stays_open(keypair, monkeypatch):
     # Arrange
     events: list[str] = []

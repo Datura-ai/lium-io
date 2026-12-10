@@ -1,6 +1,7 @@
 from typing import Any
 
 from scheduler.commands.machine_specs import MachineSpecsReading
+from services.task.result_handler import _canonicalize_published_gpu_names
 
 
 def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) -> dict[str, Any] | None:
@@ -19,7 +20,7 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
     if pass_record["specs"] is not None:
         if len(raw_specs) != 1:
             raise ValueError("Expected one raw document for the accepted machine reading")
-        specs = MachineSpecsReading.model_validate(raw_specs[0]).specs
+        specs = _canonicalize_published_gpu_names(MachineSpecsReading.model_validate(raw_specs[0]).specs)
     for check in pass_record["checks"]:
         decision = check["decision"]
         if check["target"] != pass_record["executor_uuid"] or not decision or decision["verdict"] == "unknown":
@@ -28,4 +29,10 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
             specs = {**(specs or {}), **decision["spec_values"]}
     if specs is not None and pass_record.get("is_spot") is not None:
         specs["is_spot"] = pass_record["is_spot"]
+    registrations = [exchange["registration"] for exchange in raw_exchanges if exchange.get("registration")]
+    if specs is not None and registrations:
+        registration = max(registrations, key=lambda observed: observed["observed_at"])
+        specs["tdx_attestation_passed"] = registration["tdx_attestation_passed"]
+        if registration["gpu_attestation_passed"] is not None:
+            specs["gpu_attestation_passed"] = registration["gpu_attestation_passed"]
     return specs
