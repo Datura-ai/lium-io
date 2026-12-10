@@ -81,7 +81,7 @@ class Scheduler:
 
     async def process_node(self, node: Node, rows: dict[tuple[str, str], CheckRow], pass_started_at: float) -> None:
         # one node, top to bottom: its telemetry, the due checks nothing blocks, their commands, each rule's decision
-        stored_telemetry = await self.storage.get_telemetry(node)
+        stored_telemetry = await self.storage.get_telemetry(node.executor_id)
         telemetry = None if stored_telemetry is None else stored_telemetry.reading
 
         due_checks = get_due_checks(self.checks, node, rows, due_before=pass_started_at + DUE_SOON_SECONDS)

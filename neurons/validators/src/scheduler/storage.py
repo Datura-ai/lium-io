@@ -39,10 +39,11 @@ class Storage(Protocol):
         """
         ...
 
-    async def get_telemetry(self, node: Node) -> StoredTelemetry | None:
+    async def get_telemetry(self, executor_id: str) -> StoredTelemetry | None:
         """The node's last telemetry.
 
-        In: the node.
+        In: the executor id of a node `get_nodes` lists. Only the key: how the storage reaches the node, if it
+        has to, is its own business.
         Out: the reading with the time the node gave it, or None when the storage has nothing young enough:
         the node did not answer, or its last answer is older than the storage keeps. None is how the core
         learns a node is silent.
