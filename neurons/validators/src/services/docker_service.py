@@ -229,7 +229,7 @@ from services.rental_docker_observability import (
     rental_run_spec_log_fields,
     run_logged_rental_docker_sdk_operation,
 )
-from services.local_verify_client import LocalVerifyClient, applies_rental_egress
+from services.executor_api_client import ExecutorApiClient, applies_rental_egress
 from services.rental_docker_sdk import (
     DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     FILLER_VOLUME_LABELS,
@@ -3235,12 +3235,11 @@ async def executor_rental_egress_apply(
     a parked pod's recovery, a stale mount's recovery and a GPU reset (signed with this validator's hotkey, as every
     other request to it)."""
     timeouts = dict(
-        timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
-    if not await applies_rental_egress(LocalVerifyClient(None, **timeouts), executor_info):
+    if not await applies_rental_egress(ExecutorApiClient(None, **timeouts), executor_info):
         return None
-    client = LocalVerifyClient(settings.get_bittensor_wallet().get_hotkey(), **timeouts)
+    client = ExecutorApiClient(settings.get_bittensor_wallet().get_hotkey(), **timeouts)
     return partial(client.apply_rental_egress, executor_info, miner_hotkey)
 
 
@@ -3258,9 +3257,8 @@ async def require_rental_egress_rules(
     guarded right before its start (``_guard_pod_network_before_start``), which binds the container to it by ID.
     Returns the executor's own apply when it writes the rules, for that pre-start guard to call then read back (the
     validator writes no rule there); None for an older executor, whose rules the guard writes."""
-    client = LocalVerifyClient(
+    client = ExecutorApiClient(
         keypair,
-        timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
     if not await applies_rental_egress(client, executor_info):

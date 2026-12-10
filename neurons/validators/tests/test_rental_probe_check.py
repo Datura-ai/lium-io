@@ -2159,9 +2159,10 @@ def test_gpu_count_step_fails_a_listing_with_the_right_count_but_a_non_zero_exit
     assert outcome.steps[-1].ok is False and "listed 2 (exit 1)" in outcome.steps[-1].detail
 
 
-def test_the_probe_runs_last_before_scoring_and_never_in_dry_run():
+def test_the_probe_runs_last_before_scoring_and_never_in_dry_run(monkeypatch):
     """Regression: the probe is placed before the port or rented checks it depends on, or the dry-run
     pipeline (staging, DRY_RUN=true) starts creating containers on providers' nodes."""
+    monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "shadow")
     ids = [type(check).__name__ for check in pipeline_factory.PipelineFactory.build_checks()]
     # DAH-5933: the rental verification moved ahead of VerifyX; the probe stays after every GPU check
     assert ids.index("RentalProbeCheck") == ids.index("CachedTemplateVerificationCheck") + 1
@@ -2169,7 +2170,7 @@ def test_the_probe_runs_last_before_scoring_and_never_in_dry_run():
     assert ids.index("RentalProbeCheck") == ids.index("IdleDiskWriteCheck") - 1
     # DAH-5462: then VerifyX's cold-sample retry, in the time every other check left
     assert ids.index("IdleDiskWriteCheck") == ids.index("VerifyXColdRetryCheck") - 1
-    assert ids.index("VerifyXColdRetryCheck") == ids.index("ScoreCheck") - 1
+    assert ids.index("VerifyXColdRetryCheck") == ids.index("ScoreCheck") - 2
     assert ids.index("RentalProbeCheck") > ids.index("PortConnectivityCheck")
     assert ids.index("RentalProbeCheck") > ids.index("TenantEnforcementCheck")
     dry = [
@@ -2180,7 +2181,12 @@ def test_the_probe_runs_last_before_scoring_and_never_in_dry_run():
     # the rental egress guard sits between ScoreCheck and FinalizeCheck (DAH-6442), in the run and at completion
     # (DAH-6855)
     score = fast.index("ScoreCheck")
-    assert fast[score - 3 : score] == ["RentalProbeCheck", "IdleDiskWriteCheck", "VerifyXColdRetryCheck"]
+    assert fast[score - 4 : score] == [
+        "RentalProbeCheck",
+        "IdleDiskWriteCheck",
+        "VerifyXColdRetryCheck",
+        "LiumdVerifyCheck",
+    ]
 
 
 @pytest.mark.asyncio

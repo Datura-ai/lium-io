@@ -362,19 +362,7 @@ class Settings(BaseSettings):
     # keep the full NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
     # (DAH-7126). A library without sizing ignores the keys and waits the full time.
     VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45)
-    # liumd phase 1 (DAH-2834): for an executor whose `/version` advertises `local_verify/1`, run the
-    # capability matmul and VerifyX with ONE signed `POST /verify` instead of the SSH commands, and
-    # judge the answer with the same unseal/verify code. The POST travels through a direct-tcpip
-    # channel of the pipeline's SSH session to the executor's loopback port (`/version` names it);
-    # the executor refuses any other peer. Any refusal, timeout, mismatch or local failure falls
-    # back to the SSH path for that step (logged per outcome, `[local_verify]`).
-    # Whole-call budget for `POST /verify` (seconds). Only the first pass calls it (a full-size VerifyX
-    # stays on SSH), so keep this above VERIFYX first-pass p90 (90 s) + matmul.
-    # The executor is told to stop 30 s earlier (`deadline_s` = this − 30, min 5) so a cut answer
-    # with finished steps inside still arrives inside the budget.
-    LOCAL_VERIFY_TIMEOUT_SECONDS: int = Field(env="LOCAL_VERIFY_TIMEOUT_SECONDS", default=240)
-    # `GET /version` (connect, and twice this as its whole budget) and the tunnel's local bind and
-    # connect; the direct-tcpip channel open on the executor runs inside the whole-call budget.
+    # `GET /version` connect timeout; twice this is its whole budget.
     LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS: int = Field(env="LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS", default=5)
     VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(
         env="VALIDATOR_LIUMD_EVIDENCE_MODE", default="shadow"
@@ -394,6 +382,28 @@ class Settings(BaseSettings):
     LIUMD_BINARY_PATH: str = Field(env="LIUMD_BINARY_PATH", default="/usr/local/bin/liumd")
     # The liumd facts read's whole-call budget (seconds); the intent's `deadline_s` is this - 30.
     LIUMD_SHADOW_TIMEOUT_SECONDS: int = Field(env="LIUMD_SHADOW_TIMEOUT_SECONDS", default=330)
+    # Each GPU step: off = SSH only; shadow = SSH decides, liumd runs beside it and only logs;
+    # enforce = liumd decides and the SSH step is not run.
+    VALIDATOR_LIUMD_MATMUL: Literal["off", "shadow", "enforce"] = Field(
+        env="VALIDATOR_LIUMD_MATMUL", default="off"
+    )
+    VALIDATOR_LIUMD_VERIFYX: Literal["off", "shadow", "enforce"] = Field(
+        env="VALIDATOR_LIUMD_VERIFYX", default="off"
+    )
+    # Shadow sampling cadence: one sampled cycle in N, the same rule for every node. Staging 1,
+    # prod 4.
+    LIUMD_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    # The VerifyX cap around the liumd call; matmul is sized from the card count and the SSH
+    # check's own per-card timeout, so it needs no setting.
+    LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS", default=210
+    )
+    # Enforce runs early, so its cap must leave the rest of the 15-minute cycle for later checks.
+    LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS", default=210
+    )
     # DAH-6804: the boot-time layer reset (nvidia_docker_sysbox_setup.sh --install-layer-reset) on Sysbox hosts whose
     # unit is missing or older than the setup script's, on hosts with no rental. off (default) = install nothing;
     # allowlist = install on SYSBOX_LAYER_RESET_INSTALL_HOTKEYS (comma-separated miner hotkeys) only; all = every host;

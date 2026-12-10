@@ -29,7 +29,7 @@ from .spec_floor import SpecFloorCheck
 from .gpu_model_verdict import GpuModelVerdictCheck
 from .hardware_identity import HardwareIdentityCheck
 from .inspector import InspectorRentedCheck
-from .local_verify import LocalVerifyCheck
+from .liumd_verify import LiumdVerifyCheck
 from .machine_spec_scrape import MachineSpecScrapeCheck
 from .login_user import LoginUserCheck
 from .node_account import NodeAccountCheck
@@ -116,7 +116,7 @@ __all__ = [
     "StaticSshdPushCheck",
     "RentedThroughputCheck",
     "SshdAuthLogCheck",
-    "LocalVerifyCheck",
+    "LiumdVerifyCheck",
     "MachineSpecScrapeCheck",
     "LoginUserCheck",
     "NodeAccountCheck",

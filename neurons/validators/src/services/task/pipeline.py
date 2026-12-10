@@ -17,12 +17,11 @@ from clients.backend_client import BackendClient
 from services.ssh_service import SSHService
 from services.file_encrypt_service import ScrapeBinaryBuild
 from services.redis_service import RedisService
-from services.matrix_validation_service import ValidationService
-from services.verifyx_validation_service import VerifyXValidationService
+from services.matrix_validation_service import ValidationResult, ValidationService
+from services.verifyx_validation_service import VerifyXResponse, VerifyXValidationService
 from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_connectivity.models import DindLogCause
 from services.executor_image_policy import ExecutorImageReport, ExpectedImageSnapshot
-from services.local_verify_client import LocalVerifyOutcome
 from services.interactive_shell_service import InteractiveShellService
 from services.inspector_validation_service import InspectorValidationService
 from services.container_cleanup import ContainerCleanup
@@ -294,10 +293,10 @@ class ContextState:
     # new recommended image (UPDATE_PENDING): RentalProbeCheck skips, as its probe needs the current image
     recommended_image_update_pending: bool = False
     executor_image_report: ExecutorImageReport | None = None
-    # liumd phase 1 (DAH-2834): what `POST /verify` answered this cycle, already judged. None =
-    # not attempted or fell back entirely; the capability and VerifyX checks consume a judged
-    # step when present and run over SSH otherwise.
-    local_verify: LocalVerifyOutcome | None = None
+    # The liumd transport's judged results for this cycle. None = not attempted; the capability
+    # and VerifyX checks consume a result when present and run over SSH otherwise.
+    liumd_matmul: ValidationResult | None = None
+    liumd_verifyx: VerifyXResponse | None = None
     # DAH-5462: VerifyX's cold first sample, re-measured by VerifyXColdRetryCheck just before scoring
     verifyx_cold_retry: Any = None
 
