@@ -82,3 +82,17 @@ def test_silent_node_and_changed_rental_do_not_reuse_previous_specs():
     pass_record = {"executor_uuid": "node", "rental_unchanged": True, "checks": [], "specs": None}
     assert build_specs_from_observations(pass_record, []) is None
     assert build_specs_from_observations({**pass_record, "rental_unchanged": False, "specs": {"old": True}}, []) is None
+
+
+def test_rebuild_uses_only_the_accepted_capability_document():
+    record = {"pass_id": "pass", "executor_uuid": "node", "miner_hotkey": "miner", "rental_unchanged": True,
+              "checks": [], "specs": None, "host_capabilities_read": True}
+    raw = {"data_sysbox_runtime": True, "data_storage_limit_supported": False, "data_egress_ip": "192.0.2.1"}
+    exchange = {**record, "commands": [{"name": "probe_host_capabilities/1", "outcome": {"error": None, "reading": raw}}]}
+
+    assert build_specs_from_observations(record, [exchange]) == {
+        "sysbox_runtime": True, "storage_limit_supported": False, "egress_ip": "192.0.2.1"
+    }
+    assert build_specs_from_observations({**record, "host_capabilities_read": False}, [exchange]) is None
+    with pytest.raises(ValueError, match="one raw document"):
+        build_specs_from_observations(record, [])

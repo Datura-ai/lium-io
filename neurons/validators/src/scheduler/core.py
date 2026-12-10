@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from core.config import settings
 from services.validation_observations import queue_observation, scheduler_pass_id
+from scheduler.commands.host_capabilities import ProbeHostCapabilities
 from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler.checks.base import Check, Decision, Family
 from scheduler.commands.base import Command
@@ -156,6 +157,7 @@ class Scheduler:
                 "started_at": commands_started_at, "finished_at": finished_at,
                 "is_spot": node_backend_data.is_spot,
                 "specs": reading.specs if reading is not None else None, "checks": comparison_checks,
+                "host_capabilities_read": ProbeHostCapabilities() in readings_by_command,
             })
         logger.info(
             "node done: node=%s seconds=%.1f verdicts=%s",

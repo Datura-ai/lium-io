@@ -1,6 +1,7 @@
 from typing import Any
 
-from scheduler.commands.machine_specs import MachineSpecsReading
+from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
+from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
 from services.task.result_handler import _canonicalize_published_gpu_names
 
 
@@ -8,19 +9,25 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
     # Only this registration's accepted readings and node decisions from the selected pass contribute.
     if not pass_record["rental_unchanged"]:
         return None
-    raw_specs = []
+    raw_by_command = {}
     for exchange in raw_exchanges:
         if any(exchange[key] != pass_record[key] for key in ("pass_id", "executor_uuid", "miner_hotkey")):
             raise ValueError("Reading belongs to another scheduler pass or node registration")
         for command in exchange["commands"]:
-            outcome = command["outcome"]
-            if command["name"] == "read_machine_specs/1" and outcome["error"] is None:
-                raw_specs.append(outcome["reading"])
+            if command["outcome"]["error"] is None:
+                raw_by_command.setdefault(command["name"], []).append(command["outcome"]["reading"])
     specs = None
     if pass_record["specs"] is not None:
-        if len(raw_specs) != 1:
+        documents = raw_by_command.get(ReadMachineSpecs.name, [])
+        if len(documents) != 1:
             raise ValueError("Expected one raw document for the accepted machine reading")
-        specs = _canonicalize_published_gpu_names(MachineSpecsReading.model_validate(raw_specs[0]).specs)
+        specs = _canonicalize_published_gpu_names(MachineSpecsReading.model_validate(documents[0]).specs)
+    if pass_record.get("host_capabilities_read"):
+        documents = raw_by_command.get(ProbeHostCapabilities.name, [])
+        if len(documents) != 1:
+            raise ValueError("Expected one raw document for the accepted capability reading")
+        capabilities = HostCapabilitiesReading.model_validate(documents[0])
+        specs = {**(specs or {}), **capabilities.specs}
     for check in pass_record["checks"]:
         decision = check["decision"]
         if check["target"] != pass_record["executor_uuid"] or not decision or decision["verdict"] == "unknown":
