@@ -31,6 +31,7 @@ def upgrade() -> None:
     sa.Column('reason', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
     sa.Column('memory', sa.JSON(), nullable=True),
     sa.Column('evidence', sa.JSON(), nullable=True),
+    sa.Column('spec_values', sa.JSON(), nullable=True),
     sa.Column('checked_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('verdict_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('next_due_at', sa.DateTime(timezone=True), nullable=False),

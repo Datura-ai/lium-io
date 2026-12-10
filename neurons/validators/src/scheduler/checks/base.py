@@ -59,6 +59,7 @@ class Decision:
     reason: str | None = None              # short code of why it failed
     next_memory: Any | None = None         # handed back to the same check next time
     evidence: Any | None = None            # the figures behind the verdict, saved and published with it
+    spec_values: dict[str, Any] | None = None    # keys of the node's published specs this check owns
     recheck_after_minutes: float | None = None    # sooner than the family period
 
 

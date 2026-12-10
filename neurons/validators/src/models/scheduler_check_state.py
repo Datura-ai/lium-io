@@ -18,6 +18,7 @@ class SchedulerCheckState(SQLModel, table=True):
     reason: str | None = None
     memory: Any | None = Field(default=None, sa_type=JSON)
     evidence: Any | None = Field(default=None, sa_type=JSON)
+    spec_values: Any | None = Field(default=None, sa_type=JSON)    # what the check adds to the published specs
     checked_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))    # last decision of any verdict
     verdict_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))    # last decision of ok or failed
     next_due_at: datetime = Field(sa_type=DateTime(timezone=True))

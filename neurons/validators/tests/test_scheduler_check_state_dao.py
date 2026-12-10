@@ -385,3 +385,17 @@ def test_a_naive_datetime_is_read_as_utc():
 
     # Assert
     assert epoch_seconds == datetime(2026, 12, 9, 19, 0, tzinfo=UTC).timestamp()
+
+
+@pytest.mark.asyncio
+async def test_save_finished_keeps_the_spec_values_of_the_last_decision_when_a_run_decides_nothing(dao, session_maker):
+    # Arrange
+    due_check = DueCheck(FakeCheckWithoutMemory(), NODE, [], None)
+    spec_values = {"tdx_host_supported": True}
+    await dao.save_finished(due_check, Decision(verdict=Verdict.OK, spec_values=spec_values), NEXT_DUE_AT)
+
+    # Act
+    await dao.save_finished(due_check, None, NEXT_DUE_AT + 600)
+
+    # Assert
+    assert (await get_state(session_maker, "fake_without_memory")).spec_values == spec_values

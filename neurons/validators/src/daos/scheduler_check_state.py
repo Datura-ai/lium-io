@@ -96,6 +96,7 @@ class SchedulerCheckStateDao(BaseDao):
                 state.checked_at = now
                 state.memory = dump_to_json_value(decision.next_memory)
                 state.evidence = dump_to_json_value(decision.evidence)
+                state.spec_values = decision.spec_values
                 if decision.verdict is not Verdict.UNKNOWN:
                     state.verdict_at = now
                     state.verdict = decision.verdict
