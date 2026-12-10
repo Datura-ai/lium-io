@@ -153,7 +153,16 @@ class VerifyXCheck(Check):
                 next_memory=replace(memory, is_cold_sample_taken=True),
                 evidence=evidence,
             )
-        resource_specs = verifyx_resource_specs(judged_figures, check_input.readings[ReadMachineSpecs].specs)
+        scraped_specs = check_input.readings[ReadMachineSpecs].specs
+        resource_specs = verifyx_resource_specs(judged_figures, scraped_specs)
+        # The wave selects alternate samples using cycle history when the external service limits a direction.
+        measured_speeds = {}
+        for direction, source_changed in (("download", "cloudflare_fallback"), ("upload", "cloudflare_upload_fallback")):
+            speed = network_figures.get(f"{direction}_speed")
+            if not network_figures.get(source_changed) and _is_speed_reading(speed):
+                measured_speeds[f"verifyx_{direction}_speed"] = speed
+        if measured_speeds:
+            resource_specs["network"] = {**(scraped_specs.get("network") or {}), **measured_speeds}
         if not verifyx_verdict(judged_figures, previous_ema, first_pass=False):
             # the wave's backend keeps a node's averages only from a cycle that passed
             return Decision(
