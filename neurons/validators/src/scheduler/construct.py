@@ -46,6 +46,7 @@ from scheduler.checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
 from scheduler.checks.provider_maintenance import ProviderMaintenanceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.checks.rental_network import RentalNetworkCheck
+from scheduler.checks.rental_verification import RentalVerificationCheck
 from scheduler.checks.rented_gpu_inventory import RentedGpuInventoryCheck
 from scheduler.checks.rented_pod_network import RentedPodNetworkCheck
 from scheduler.checks.rented_pod_ownership import RentedPodOwnershipCheck
@@ -135,7 +136,7 @@ def construct_scheduler(
                        GpuClockLockCheck(miner_service.redis_service), GpuPowerLimitCheck(), RentedPodNetworkCheck(),
                        PostRentalGpuRecheckCheck(miner_service.redis_service), GpuUsageCheck(miner_service.redis_service),
                        MachineLoadCheck(), SysboxLayerResetCheck(), SysboxRuntimeWrapperCheck(), GpuLossHoldCheck(miner_service.redis_service),
-                       CachedTemplateVerificationCheck(backend_client)))
+                       CachedTemplateVerificationCheck(backend_client), RentalVerificationCheck()))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
             if settings.IDLE_DISK_WRITE_CHECK_ENABLED:

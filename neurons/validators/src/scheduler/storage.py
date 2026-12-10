@@ -34,6 +34,8 @@ class NodeBackendData:
     retained_volume_pod_ids: list[str]
     is_spot: bool | None = None
     default_job_owner: str | None = None
+    filler_containers: tuple[str, ...] | None = None
+    filler_killed_at_create: bool | None = None
 
 
 class Storage(Protocol):

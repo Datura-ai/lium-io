@@ -26,6 +26,8 @@ def build_node_backend_data(
         retained_volume_pod_ids=backend_data.retained_volume_pod_ids,
         is_spot=executor_id in backend_data.spot_executor_ids,
         default_job_owner=backend_data.get_default_job_owner(executor_id),
+        filler_containers=tuple(backend_data.get_filler_containers(executor_id)),
+        filler_killed_at_create=executor_id in backend_data.filler_create_kill_executor_ids,
     )
 
 

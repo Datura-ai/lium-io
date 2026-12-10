@@ -49,6 +49,8 @@ def test_an_executor_the_backend_says_nothing_about_gets_empty_facts_and_the_fle
         filler_ports=[],
         is_provider_banned_by_keys_or_executor_id=False,
         is_spot=False,
+        filler_containers=(),
+        filler_killed_at_create=False,
         banned_gpu_uuids=["gpu-banned"],
         banned_provider_gpu_uuids=["gpu-of-banned-provider"],
         retained_volume_pod_ids=["pod-kept"],
