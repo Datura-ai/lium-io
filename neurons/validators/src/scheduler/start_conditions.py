@@ -6,9 +6,18 @@ from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.commands.node_telemetry import NodeTelemetryReading
 from scheduler.due_checks import CheckRow
 from scheduler.targets import Node
+from services.const import EGRESS_PROBE_CONTAINER_PREFIX
 
 # an ok older than this says nothing about the disk now
 DISK_VERDICT_MAX_AGE_SECONDS: float = 900.0
+# a container that started within this long before the pass is still coming up
+CONTAINER_JUST_STARTED_SECONDS: float = 120.0
+# the names `probe_host_capabilities/1` gives its containers, each suffixed per run
+PROBE_CONTAINER_NAME_PREFIXES: tuple[str, ...] = (
+    "lium_capability_check_",
+    "lium_storage_check_",
+    EGRESS_PROBE_CONTAINER_PREFIX,
+)
 
 
 def get_start_blocker(
@@ -24,7 +33,40 @@ def get_start_blocker(
             return start_blocker
         if start_blocker is StartBlocker.DISK_NOT_HEALTHY and not is_disk_healthy(node, rows, now):
             return start_blocker
+        if start_blocker is StartBlocker.DOCKER_NOT_ANSWERING and is_docker_not_answering(telemetry):
+            return start_blocker
+        if start_blocker is StartBlocker.CONTAINER_JUST_STARTED and has_container_just_started(telemetry, now):
+            return start_blocker
+        if start_blocker is StartBlocker.LEFTOVER_PROBE_CONTAINER and has_leftover_probe_container(telemetry):
+            return start_blocker
     return None
+
+
+def is_docker_not_answering(telemetry: NodeTelemetryReading | None) -> bool:
+    # a daemon too old to send the container list names no error and does not block
+    return telemetry is not None and telemetry.containers is None and telemetry.docker_error is not None
+
+
+def has_container_just_started(telemetry: NodeTelemetryReading | None, now: float) -> bool:
+    # any container of the node, whatever its state; an unknown container list does not block
+    if telemetry is None or telemetry.containers is None:
+        return False
+    for container in telemetry.containers:
+        if container.started_at is None:
+            continue
+        if now - container.started_at.timestamp() < CONTAINER_JUST_STARTED_SECONDS:
+            return True
+    return False
+
+
+def has_leftover_probe_container(telemetry: NodeTelemetryReading | None) -> bool:
+    # a probe container in any state; an unknown container list does not block
+    if telemetry is None or telemetry.containers is None:
+        return False
+    for container in telemetry.containers:
+        if container.name.startswith(PROBE_CONTAINER_NAME_PREFIXES):
+            return True
+    return False
 
 
 def is_disk_healthy(node: Node, rows: dict[tuple[str, str], CheckRow], now: float) -> bool:

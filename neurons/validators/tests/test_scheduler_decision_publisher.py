@@ -8,7 +8,14 @@ from scheduler.checks.base import Check, Decision, Family, TargetKind, Verdict
 from scheduler.due_checks import DueCheck
 from scheduler.decision_publisher import BackendDecisionPublisher
 from scheduler.targets import Node, RentedPod
-from scheduler_factories import GPU_WIRE, TELEMETRY_READING, build_telemetry_wire
+from scheduler_factories import (
+    CONTAINER_WIRE,
+    GPU_WIRE,
+    NEW_DAEMON_TELEMETRY_READING,
+    TELEMETRY_READING,
+    build_new_daemon_telemetry_wire,
+    build_telemetry_wire,
+)
 
 DECIDED_AT = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
 EXECUTOR_ID = "7b0b8a3e-3f5c-4c1e-9d0a-2f6f1b9c8e11"
@@ -130,9 +137,32 @@ async def test_telemetry_is_sent_under_the_names_it_had_as_a_check_with_the_read
         family="telemetry",
         verdict="ok",
         reason=None,
-        evidence=build_telemetry_wire([GPU_WIRE]),
+        evidence={
+            **build_telemetry_wire([GPU_WIRE]),
+            "memory_dirty_bytes": None,
+            "memory_writeback_bytes": None,
+            "root_filesystem": None,
+            "docker_data_root_filesystem": None,
+            "docker_error": None,
+        },
         decided_at="2026-12-09T10:00:00+00:00",
     )
+
+
+@pytest.mark.asyncio
+async def test_telemetry_of_a_new_daemon_is_sent_with_the_disk_figures_and_without_the_container_list():
+    # Arrange
+    backend_client = _backend_client(CheckDecisionResponse(recorded=True))
+    expected_evidence = build_new_daemon_telemetry_wire([CONTAINER_WIRE])
+    del expected_evidence["containers"]
+
+    # Act
+    await BackendDecisionPublisher(backend_client).publish_telemetry(
+        RENTED_NODE, NEW_DAEMON_TELEMETRY_READING, DECIDED_AT.timestamp()
+    )
+
+    # Assert
+    assert backend_client.report_check_decision.await_args.kwargs["evidence"] == expected_evidence
 
 
 @pytest.mark.asyncio

@@ -52,6 +52,8 @@ class BackendDecisionPublisher:
 
     async def publish_telemetry(self, node: Node, telemetry: NodeTelemetryReading, read_at: float) -> None:
         # a reading the backend did not take is lost: the next pass sends a newer one
+        # the container list is too big to send every minute
+        evidence = TypeAdapter(NodeTelemetryReading).dump_python(telemetry, mode="json", exclude={"containers"})
         try:
             response = await self.backend_client.report_check_decision(
                 node.executor_id,
@@ -61,7 +63,7 @@ class BackendDecisionPublisher:
                 family=TELEMETRY_FAMILY,
                 verdict=TELEMETRY_VERDICT,
                 reason=None,
-                evidence=TypeAdapter(NodeTelemetryReading).dump_python(telemetry, mode="json"),
+                evidence=evidence,
                 decided_at=datetime.fromtimestamp(read_at, UTC).isoformat(),
             )
         except Exception:

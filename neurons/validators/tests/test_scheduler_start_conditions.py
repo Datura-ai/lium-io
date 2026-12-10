@@ -1,12 +1,29 @@
 """DAH-8032: why a due check is not started now (src/scheduler/start_conditions.py)."""
 
+import dataclasses
+from datetime import UTC, datetime
+
 import pytest
 from scheduler.checks.base import Check, Family, StartBlocker, TargetKind, Verdict
 from scheduler.checks.disk_pressure import DiskPressureCheck
 from scheduler.checks.disk_space import DiskSpaceCheck
 from scheduler.due_checks import CheckRow
-from scheduler.start_conditions import DISK_VERDICT_MAX_AGE_SECONDS, get_start_blocker, is_disk_healthy
-from scheduler_factories import CHECKED_AT, NODE, TELEMETRY_READING
+from scheduler.checks.registry_pull import RegistryPullCheck
+from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
+from scheduler.commands.node_telemetry import ContainerReading
+from scheduler.start_conditions import (
+    CONTAINER_JUST_STARTED_SECONDS,
+    DISK_VERDICT_MAX_AGE_SECONDS,
+    get_start_blocker,
+    is_disk_healthy,
+)
+from scheduler_factories import (
+    CHECKED_AT,
+    CONTAINER_READING,
+    NODE,
+    TELEMETRY_READING,
+    build_telemetry_with_containers,
+)
 
 NOW = CHECKED_AT
 
@@ -36,6 +53,30 @@ class CheckNeedingTelemetryAndHealthyDisk(Check):
     family = Family.HOST_CONFIG
     target_kind = TargetKind.IDLE_NODE
     start_blockers = (StartBlocker.NO_TELEMETRY, StartBlocker.DISK_NOT_HEALTHY)
+
+
+class CheckNeedingSettledContainers(Check):
+    name = "needing_settled_containers"
+    family = Family.HOST_CONFIG
+    target_kind = TargetKind.IDLE_NODE
+    start_blockers = (StartBlocker.CONTAINER_JUST_STARTED,)
+
+
+class CheckNeedingNoLeftoverProbeContainer(Check):
+    name = "needing_no_leftover_probe_container"
+    family = Family.HOST_CONFIG
+    target_kind = TargetKind.IDLE_NODE
+    start_blockers = (StartBlocker.LEFTOVER_PROBE_CONTAINER,)
+
+
+def build_container(
+    name: str = "pod-1", state: str = "running", started_seconds_ago: float | None = 3600.0
+) -> ContainerReading:
+    # a long-running rental container unless the test says otherwise; None = never started
+    started_at = None
+    if started_seconds_ago is not None:
+        started_at = datetime.fromtimestamp(NOW - started_seconds_ago, UTC)
+    return dataclasses.replace(CONTAINER_READING, name=name, state=state, started_at=started_at)
 
 
 def build_disk_row(verdict: Verdict = Verdict.OK, checked_seconds_ago: float = 60.0) -> CheckRow:
@@ -173,3 +214,177 @@ def test_the_first_declared_blocker_that_holds_is_the_one_returned():
 
     # Assert
     assert start_blocker is StartBlocker.NO_TELEMETRY
+
+
+def test_a_check_needing_settled_containers_is_blocked_by_a_container_started_within_the_window():
+    # Arrange
+    telemetry = build_telemetry_with_containers(
+        (build_container(), build_container("pod-2", started_seconds_ago=CONTAINER_JUST_STARTED_SECONDS - 1))
+    )
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingSettledContainers(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is StartBlocker.CONTAINER_JUST_STARTED
+
+
+def test_a_check_needing_settled_containers_is_blocked_by_a_just_started_container_that_already_exited():
+    # Arrange
+    telemetry = build_telemetry_with_containers((build_container(state="exited", started_seconds_ago=5.0),))
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingSettledContainers(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is StartBlocker.CONTAINER_JUST_STARTED
+
+
+def test_a_check_needing_settled_containers_is_not_blocked_by_a_container_started_at_the_edge_of_the_window():
+    # Arrange
+    telemetry = build_telemetry_with_containers(
+        (build_container(started_seconds_ago=CONTAINER_JUST_STARTED_SECONDS),)
+    )
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingSettledContainers(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+def test_a_check_needing_settled_containers_is_not_blocked_by_a_never_started_container():
+    # Arrange
+    telemetry = build_telemetry_with_containers((build_container(state="created", started_seconds_ago=None),))
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingSettledContainers(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+def test_a_check_needing_settled_containers_is_not_blocked_on_a_node_without_containers():
+    # Arrange
+    telemetry = build_telemetry_with_containers(())
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingSettledContainers(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+@pytest.mark.parametrize(
+    "container_name",
+    ["lium_capability_check_4242_a1b2c3", "lium_storage_check_4242_a1b2c3", "lium_egress_probe_4242_1765000000"],
+)
+@pytest.mark.parametrize("state", ["running", "exited", "created"])
+def test_a_check_needing_no_leftover_probe_container_is_blocked_by_a_probe_container_in_any_state(
+    container_name: str, state: str
+):
+    # Arrange
+    telemetry = build_telemetry_with_containers((build_container(), build_container(container_name, state)))
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingNoLeftoverProbeContainer(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is StartBlocker.LEFTOVER_PROBE_CONTAINER
+
+
+@pytest.mark.parametrize("container_name", ["pod-1", "filler_engy_1", "lium_cache_sweep", "my_lium_capability_check_1"])
+def test_a_check_needing_no_leftover_probe_container_is_not_blocked_by_other_containers(container_name: str):
+    # Arrange
+    telemetry = build_telemetry_with_containers((build_container(container_name),))
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingNoLeftoverProbeContainer(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+@pytest.mark.parametrize("check_type", [CheckNeedingSettledContainers, CheckNeedingNoLeftoverProbeContainer])
+def test_an_unknown_container_list_does_not_block(check_type: type[Check]):
+    # Arrange: an old daemon, or a docker that did not answer
+    telemetry = build_telemetry_with_containers(None)
+
+    # Act
+    start_blocker = get_start_blocker(check_type(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+@pytest.mark.parametrize("check_type", [CheckNeedingSettledContainers, CheckNeedingNoLeftoverProbeContainer])
+def test_the_container_blockers_alone_do_not_block_a_silent_node(check_type: type[Check]):
+    # Act
+    start_blocker = get_start_blocker(check_type(), NODE, None, {}, NOW)
+
+    # Assert
+    assert start_blocker is None
+
+
+def test_the_registry_pull_declares_its_start_blockers_in_the_order_they_are_judged():
+    # Act
+    start_blockers = RegistryPullCheck.start_blockers
+
+    # Assert
+    assert start_blockers == (
+        StartBlocker.NO_TELEMETRY,
+        StartBlocker.DISK_NOT_HEALTHY,
+        StartBlocker.DOCKER_NOT_ANSWERING,
+        StartBlocker.CONTAINER_JUST_STARTED,
+        StartBlocker.LEFTOVER_PROBE_CONTAINER,
+    )
+
+
+def test_a_container_probe_on_a_healthy_disk_is_blocked_by_a_just_started_container_before_a_leftover_one():
+    # Arrange
+    telemetry = build_telemetry_with_containers(
+        (build_container("lium_capability_check_4242_a1b2c3", started_seconds_ago=5.0),)
+    )
+
+    # Act
+    start_blocker = get_start_blocker(SysboxRuntimeCheck(), NODE, telemetry, build_disk_rows(), NOW)
+
+    # Assert
+    assert start_blocker is StartBlocker.CONTAINER_JUST_STARTED
+
+
+def test_a_container_probe_with_an_unhealthy_disk_is_blocked_by_the_disk_before_the_containers():
+    # Arrange
+    telemetry = build_telemetry_with_containers((build_container(started_seconds_ago=5.0),))
+
+    # Act
+    start_blocker = get_start_blocker(SysboxRuntimeCheck(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is StartBlocker.DISK_NOT_HEALTHY
+
+
+class CheckNeedingAnsweringDocker(Check):
+    name = "needing_answering_docker"
+    family = Family.HOST_CONFIG
+    target_kind = TargetKind.IDLE_NODE
+    start_blockers = (StartBlocker.DOCKER_NOT_ANSWERING,)
+
+
+def test_a_check_needing_docker_is_blocked_when_the_daemon_named_an_error_instead_of_the_container_list():
+    # Arrange
+    telemetry = dataclasses.replace(build_telemetry_with_containers(None), docker_error="docker: no answer within 3s")
+
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingAnsweringDocker(), NODE, telemetry, {}, NOW)
+
+    # Assert
+    assert start_blocker is StartBlocker.DOCKER_NOT_ANSWERING
+
+
+def test_a_check_needing_docker_is_not_blocked_by_a_daemon_too_old_to_send_the_container_list():
+    # Act
+    start_blocker = get_start_blocker(CheckNeedingAnsweringDocker(), NODE, TELEMETRY_READING, {}, NOW)
+
+    # Assert
+    assert start_blocker is None

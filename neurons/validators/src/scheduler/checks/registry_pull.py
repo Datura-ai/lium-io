@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 from core.config import settings
-from scheduler.checks.base import Check, CheckInput, Decision, Family, StartBlocker, TargetKind, Verdict
+from scheduler.checks.base import CONTAINER_PROBE_START_BLOCKERS, Check, CheckInput, Decision, Family, TargetKind, Verdict
 from scheduler.commands.base import Command
 from scheduler.commands.docker_hub import DockerHubReading, ReadDockerHubReachability
 from scheduler.commands.registry_pull import PullRegistryImage, RegistryPullReading
@@ -38,7 +38,7 @@ class RegistryPullCheck(Check):
     family = Family.NETWORK
     target_kind = TargetKind.IDLE_NODE
     memory_type = RegistryPullMemory
-    start_blockers = (StartBlocker.NO_TELEMETRY, StartBlocker.DISK_NOT_HEALTHY)
+    start_blockers = CONTAINER_PROBE_START_BLOCKERS
 
     def get_needed_commands(self, target: Node) -> list[Command]:
         # in this order: Docker Hub is read after the pull, so it cannot go down under the pull unseen

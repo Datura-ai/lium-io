@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
-from scheduler.checks.base import Check, CheckInput, Decision, Family, StartBlocker, TargetKind, Verdict
+from scheduler.checks.base import CONTAINER_PROBE_START_BLOCKERS, Check, CheckInput, Decision, Family, TargetKind, Verdict
 from scheduler.commands.base import Command
 from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
 from scheduler.targets import Node
@@ -23,7 +23,7 @@ class StorageLimitCheck(Check):
     family = Family.HOST_CONFIG
     target_kind = TargetKind.IDLE_NODE
     # the probe starts containers: not on a host whose disk is full or stalled
-    start_blockers = (StartBlocker.NO_TELEMETRY, StartBlocker.DISK_NOT_HEALTHY)
+    start_blockers = CONTAINER_PROBE_START_BLOCKERS
 
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ProbeHostCapabilities()]

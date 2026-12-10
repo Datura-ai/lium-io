@@ -1,10 +1,17 @@
 """DAH-8032: the input of a scheduler rule and a node telemetry reading, shared by the scheduler tests."""
 
+import dataclasses
+from datetime import UTC, datetime
 from typing import Any
 
 from scheduler.checks.base import CheckInput
 from scheduler.commands.base import Command
-from scheduler.commands.node_telemetry import GpuTelemetryReading, NodeTelemetryReading
+from scheduler.commands.node_telemetry import (
+    ContainerReading,
+    FilesystemSpaceReading,
+    GpuTelemetryReading,
+    NodeTelemetryReading,
+)
 from scheduler.targets import Node, Target
 
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
@@ -43,6 +50,55 @@ TELEMETRY_READING = NodeTelemetryReading(
     memory_available_kb=812000000,
     gpus=(GpuTelemetryReading(**GPU_WIRE),),
 )
+
+
+FILESYSTEM_WIRE = {
+    "total_bytes": 512_000_000_000,
+    "free_bytes": 128_000_000_000,
+    "total_inodes": 32_000_000,
+    "free_inodes": 30_000_000,
+}
+CONTAINER_WIRE = {
+    "name": "pod-1",
+    "image": "x",
+    "state": "running",
+    "created_at": "2026-12-09T10:00:00.123456789Z",
+    "started_at": "2026-12-09T10:00:01.5Z",
+}
+CONTAINER_READING = ContainerReading(
+    name="pod-1",
+    image="x",
+    state="running",
+    created_at=datetime(2026, 12, 9, 10, 0, 0, 123456, tzinfo=UTC),
+    started_at=datetime(2026, 12, 9, 10, 0, 1, 500000, tzinfo=UTC),
+)
+
+
+def build_new_daemon_telemetry_wire(containers: list[dict] | None, docker_error: str | None = None) -> dict:
+    # the telemetry document of a daemon that also sends the disk and container fields
+    return {
+        **build_telemetry_wire([GPU_WIRE]),
+        "memory_dirty_bytes": 2097152,
+        "memory_writeback_bytes": 524288,
+        "root_filesystem": FILESYSTEM_WIRE,
+        "docker_data_root_filesystem": FILESYSTEM_WIRE,
+        "containers": containers,
+        "docker_error": docker_error,
+    }
+
+
+NEW_DAEMON_TELEMETRY_READING = dataclasses.replace(
+    TELEMETRY_READING,
+    memory_dirty_bytes=2097152,
+    memory_writeback_bytes=524288,
+    root_filesystem=FilesystemSpaceReading(**FILESYSTEM_WIRE),
+    docker_data_root_filesystem=FilesystemSpaceReading(**FILESYSTEM_WIRE),
+    containers=(CONTAINER_READING,),
+)
+
+
+def build_telemetry_with_containers(containers: tuple[ContainerReading, ...] | None) -> NodeTelemetryReading:
+    return dataclasses.replace(NEW_DAEMON_TELEMETRY_READING, containers=containers)
 
 
 def build_check_input(
