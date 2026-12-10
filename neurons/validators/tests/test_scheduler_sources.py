@@ -399,3 +399,16 @@ async def test_the_call_after_a_failed_node_discovery_discovers_again():
     nodes = await source.get_nodes()
 
     assert [node.executor_id for node in nodes] == ["executor-a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("miner,expected_count", [("owner", 4), ("different", None)])
+async def test_shadow_gpu_allocation_belongs_to_the_validated_registration(monkeypatch, miner, expected_count):
+    monkeypatch.setattr(settings, "VALIDATION_COMPARISON_ENABLED", True)
+    pod = build_backend_pod("pod", ssh_port=10001, status="RUNNING")
+    pod.gpu_count = 4
+    source = build_node_source({miner: ["node"]}, build_backend_data({"node": build_rented_executor("owner", [pod])}))
+
+    nodes = await source.get_nodes()
+
+    assert nodes[0].owned_rental_gpu_count == expected_count

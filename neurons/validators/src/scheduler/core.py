@@ -135,6 +135,7 @@ class Scheduler:
             and node_now.executor_port == node.executor_port
             and node_now.is_rented == node.is_rented
             and node_now.rental_pod_ids == node.rental_pod_ids
+            and node_now.owned_rental_gpu_count == node.owned_rental_gpu_count
             and set(node_now.rented_pods) == set(node.rented_pods)
         )
         new_renter_pod = None
@@ -184,6 +185,7 @@ class Scheduler:
                 "netuid": settings.BITTENSOR_NETUID, "is_rented": node.is_rented,
                 "rental_pod_ids": sorted(node.rental_pod_ids), "new_renter_pod": new_renter_pod,
                 "rental_containers": {pod.pod_id: pod.container_name for pod in node.rented_pods},
+                "owned_rental_gpu_count": node.owned_rental_gpu_count,
                 "rental_container_ids": {pod.pod_id: pod.container_id for pod in node.rented_pods},
                 "fleet_ssh_target_count": (
                     node.fleet_ssh_target_count if node_now and node_now.fleet_ssh_target_count == node.fleet_ssh_target_count

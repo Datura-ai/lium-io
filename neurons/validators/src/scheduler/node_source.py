@@ -8,6 +8,8 @@ from protocol.vc_protocol.compute_requests import RentedExecutor
 from scheduler.interfaces import BackendDataSource
 from scheduler.targets import Node, RentedPod
 from services.miner_service import MinerService
+from services.task.checks.rental_owner import rental_owned_by
+from services.task.result_handler import rental_gpu_count
 from services.pod_ssh_probe import POD_STATUS_RUNNING, pod_ssh_targets
 
 
@@ -71,6 +73,11 @@ class MinerNodeSource:
                     is_rented=rented_executor is not None,
                     rental_snapshot_at=backend_data.read_at,
                     fleet_ssh_target_count=fleet_ssh_target_count,
+                    owned_rental_gpu_count=(
+                        rental_gpu_count(rental_owned_by(
+                            rented_executor, node_location.miner_hotkey, node_location.public_address, node_location.executor_port
+                        )) if settings.VALIDATION_COMPARISON_ENABLED else None
+                    ),
                     rental_pod_ids=frozenset(pod.pod_id for pod in rented_executor.pods) if rented_executor else frozenset(),
                     rented_pods=get_watched_rented_pods(executor_id, rented_executor),
                     miner_coldkey=node_location.miner_coldkey,
