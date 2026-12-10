@@ -93,6 +93,7 @@ from core.utils import _m, get_extra_info
 from ..messages import RentedGpuDropMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context, ContextState
+from .gpu_attestation_identity import new_set_blockers
 from .gpu_fingerprint import split_uuids
 from .gpu_memory_health import (
     card_fault_uuids,
@@ -190,6 +191,8 @@ class GpuDrop:
     # the cards named for uncorrected ECC and for a hardware fault: the mark keeps them named while their read is unread
     ecc_uuids: list[str] = field(default_factory=list)
     hw_uuids: list[str] = field(default_factory=list)
+    # the listed cards are not posted as the pod's new ones: a card of them is one the identity check refuses
+    cards_withheld: bool = False
 
     def evidence(self, rented_total: int | None, pod_gpu_count: int | None) -> list[Any]:
         """What the report tells the backend about this pod; a change is reported again."""
@@ -202,6 +205,8 @@ class GpuDrop:
             self.nvml_count,
             rented_total,
             pod_gpu_count,
+            # only when set, so an incident recorded before this field is not posted again; cleared, it posts the cards
+            *(["cards_withheld"] if self.cards_withheld else []),
         ]
 
 
@@ -586,11 +591,21 @@ class RentedGpuDropCheck:
         memory = await _read_broken_uuids(ctx)
         broken_uuids, hw_uuids, updates = memory.uuids, memory.hw_uuids, memory.updates
         reset_uuids = memory.reset_uuids
+        anchor_uuids = split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or "")
+        listed = sorted(set(_listed_uuids(gpu_details)))
+        # the post below hands the listed cards to the backend's pod move before GpuAttestationIdentityCheck has read
+        # them: cards it would refuse are not handed over, and an unread pin counts as refused
+        withheld = False
+        if set(anchor_uuids) - set(listed):
+            try:
+                withheld = bool(await new_set_blockers(ctx, listed))
+            except GPU_DROP_REDIS_ERRORS:
+                withheld = True
 
         def judge(reset: list[str], held_ecc: list[str] | None = None, held_hw: list[str] | None = None) -> GpuDrop | None:
-            return judge_rented_gpus(
+            found = judge_rented_gpus(
                 rented_gpu_count=rented_total,
-                anchor_uuids=split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or ""),
+                anchor_uuids=anchor_uuids,
                 nvml_count=nvml_count,
                 listed_uuids=_listed_uuids(gpu_details),
                 listed_count=len(gpu_details),
@@ -599,6 +614,7 @@ class RentedGpuDropCheck:
                 hw_fault_uuids=sorted({*(hw_uuids or ()), *(held_hw or ())}),
                 reset_uuids=reset,
             )
+            return replace(found, cards_withheld=withheld) if found else None
 
         drop = judge(reset_uuids)
 
@@ -658,6 +674,7 @@ class RentedGpuDropCheck:
                 if isinstance(scrape_error, str)
                 else None,
                 "faults": drop.faults,
+                "cards_withheld": drop.cards_withheld,
                 "pod_gpu_devices": None if devices is None else {name: asdict(d) for name, d in devices.items()},
                 "pods": outcomes,
             }
@@ -902,7 +919,7 @@ class RentedGpuDropCheck:
         specs = ctx.state.specs or {}
         # the anchored cards are gone: the cards the node lists now, so the pod can move onto them, and the host's
         # counts, so its recreate fits the host it is on now (DAH-7143)
-        swapped = bool(drop and FAULT_ANCHORED_MISSING in drop.faults)
+        swapped = bool(drop and FAULT_ANCHORED_MISSING in drop.faults and not drop.cards_withheld)
         try:
             answer = await ctx.services.backend.report_rented_gpu_drop(
                 pod.pod_id,

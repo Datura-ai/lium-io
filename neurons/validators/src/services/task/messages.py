@@ -3855,6 +3855,16 @@ class GpuAttestationIdentityMessages:
         impact="Score set to 0 while the finding stands",
         remediation="Each GPU UUID must keep its model, memory size and serial; a node lists one GPU model.",
     )
+    # Fails in every mode: the node keeps its anchored cards and does not verify on the new ones.
+    REANCHOR_REFUSED = MessageTemplate(
+        event="GPU set change refused: the new GPUs' identity is not verifiable",
+        reason="GPU_REANCHOR_REFUSED",
+        severity="warning",
+        category="policy",
+        impact="Score set to 0; the node is verified on its own GPUs again",
+        remediation="Report the GPUs the host really has under their real UUIDs. A GPU another node lists, or a card "
+        "already known under another UUID, is not accepted as this node's.",
+    )
     # Expected on most hosts: NVML only attests Hopper/Blackwell cards in Confidential Computing mode.
     UNAVAILABLE = MessageTemplate(
         event="GPU attestation not available on this node",

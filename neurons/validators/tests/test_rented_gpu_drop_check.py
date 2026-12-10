@@ -1103,3 +1103,61 @@ async def test_one_cycle_advances_consecutive_cycles_at_most_once(
     await Pipeline([RentedGpuDropCheck()], _Sink(), reconnect=reconnect).run(ctx)
 
     assert services.backend.report_rented_gpu_drop.await_count == (1 if posted else 0)
+
+
+# --- a new set the identity check would refuse is reported without its cards, so the pod is not moved onto them -----
+
+
+NEW_SET = [f"GPU-c0c{i}e5a1-4b2c-4d3e-8f4a-5b6c7d8e9f0{i}" for i in range(8)]
+
+
+async def _post_new_set(context_factory, services, listed):
+    ctx = _ctx(context_factory, services, listed=listed).model_copy(update={"runner": FakeRunner(_report("ok"))})
+    await RentedGpuDropCheck().run(ctx)
+    return services.backend.report_rented_gpu_drop.await_args
+
+
+@pytest.mark.asyncio
+async def test_a_new_set_with_a_filler_uuid_is_reported_without_its_cards(context_factory):
+    services = _services()
+    call = await _post_new_set(context_factory, services, [*NEW_SET[:7], "GPU-11111111-1111-1111-1111-111111111111"])
+    assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
+    assert (call.kwargs["gpu_details"], call.kwargs["cpu_count"], call.kwargs["ram_total"]) == (None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_a_new_set_another_node_lists_is_withheld_until_that_node_lets_it_go(context_factory):
+    redis = FakeRedis()
+    services = _services(redis=redis)
+    await redis.set(f"gpu_identity:node:{NEW_SET[3]}", "executor-999")
+    withheld = await _post_new_set(context_factory, services, NEW_SET)
+    assert FAULT_ANCHORED_MISSING in withheld.kwargs["faults"]
+    assert withheld.kwargs["gpu_details"] is None
+    # the other node stopped listing it (its pin lapsed): the next cycle posts the cards, the move goes ahead
+    await redis.delete(f"gpu_identity:node:{NEW_SET[3]}")
+    posted = await _post_new_set(context_factory, services, NEW_SET)
+    assert services.backend.report_rented_gpu_drop.await_count == 2
+    assert posted.kwargs["gpu_details"] == _details(NEW_SET)
+
+
+@pytest.mark.asyncio
+async def test_a_new_set_on_this_nodes_own_pins_is_posted_with_its_cards(context_factory):
+    redis = FakeRedis()
+    services = _services(redis=redis)
+    for gpu_uuid in NEW_SET:
+        await redis.set(f"gpu_identity:node:{gpu_uuid}", default_executor().uuid)
+    call = await _post_new_set(context_factory, services, NEW_SET)
+    assert call.kwargs["gpu_details"] == _details(NEW_SET)
+
+
+@pytest.mark.asyncio
+async def test_a_new_set_whose_pins_cannot_be_read_is_reported_without_its_cards(context_factory):
+    services = _services()
+
+    async def unreadable(keys):
+        raise ConnectionError("redis down")
+
+    services.redis.mget = unreadable
+    call = await _post_new_set(context_factory, services, NEW_SET)
+    assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
+    assert call.kwargs["gpu_details"] is None

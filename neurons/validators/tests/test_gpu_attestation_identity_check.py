@@ -656,3 +656,88 @@ async def test_cc_vbios_at_minimum_passes_under_its_flag(context_factory):
     ca = FakeCa()
     ok = await _run(_cc_b200_ctx(context_factory, ca, "97.00.E4.00.2D"), ca, enforce=False, enforce_cc_vbios=True)
     assert ok.passed is True and ok.updates == {} and "cc_vbios" not in ok.event.what_we_saw
+
+# --- a new GPU set is anchored only on an identity that can be real, in shadow too
+
+
+FILLER = "GPU-11111111-1111-1111-1111-111111111111"
+OLD = "GPU-0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+NEW = "GPU-5d6e7f80-9a1b-4c2d-8e3f-4a5b6c7d8e9f"
+
+
+def _reanchoring(ctx, **update):
+    return ctx.model_copy(update={"gpu_reanchor": True, **update})
+
+
+async def _shadow_cycle(context_factory, ca, gpu_uuid, serial, redis=None, *, reanchor=True, executor=None):
+    ctx = _ctx(context_factory, ca, lambda n: [_hw(gpu_uuid, serial=serial)], gpus=(gpu_uuid,), redis=redis)
+    update = {"executor": executor} if executor else {}
+    ctx = _reanchoring(ctx, **update) if reanchor else ctx.model_copy(update=update)
+    return ctx, await _run(ctx, ca, enforce=False)
+
+
+def _refused(result):
+    return (
+        result.passed is False
+        and result.event.reason_code == Msg.REANCHOR_REFUSED.reason
+        and result.updates["gpu_reanchor"] is False
+        and result.updates["gpu_attestation_identity_passed"] is False
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reanchor", [True, False])
+async def test_a_filler_uuid_is_refused_in_shadow(context_factory, reanchor):
+    _, result = await _shadow_cycle(context_factory, FakeCa(), FILLER, "1650000000001", reanchor=reanchor)
+    assert _refused(result)
+    assert result.event.what_we_saw["refused"]["placeholder_uuids"] == [FILLER]
+
+
+@pytest.mark.asyncio
+async def test_a_reanchor_onto_a_card_known_under_another_uuid_is_refused_in_shadow(context_factory):
+    ca = FakeCa()
+    ctx, first = await _shadow_cycle(context_factory, ca, OLD, "1650000000001", reanchor=False)
+    assert first.passed is True
+    _, result = await _shadow_cycle(context_factory, ca, NEW, "1650000000001", ctx.services.redis)
+    assert _refused(result)
+    assert "serial_moved" in result.event.what_we_saw["findings"]
+
+
+@pytest.mark.asyncio
+async def test_a_reanchor_onto_a_gpu_another_node_lists_is_refused_but_its_holder_is_not(context_factory):
+    ca = FakeCa()
+    holder, first = await _shadow_cycle(context_factory, ca, NEW, "1650000000002", reanchor=False)
+    assert first.passed is True
+    other = holder.executor.model_copy(update={"uuid": "executor-456", "address": "node-b.test"})
+    _, copied = await _shadow_cycle(context_factory, ca, NEW, "1650000000002", holder.services.redis, executor=other)
+    assert _refused(copied)
+    assert copied.event.what_we_saw["refused"]["listed_by_another_node"] == [NEW]
+    assert "executor-123" not in json.dumps(copied.event.what_we_saw)  # the other node's id stays in the log
+    # a node copying the GPU never knocks out the node that listed it: its own cycles go on as before
+    _, again = await _shadow_cycle(context_factory, ca, NEW, "1650000000002", holder.services.redis, reanchor=False)
+    assert again.passed is True
+
+
+@pytest.mark.asyncio
+async def test_a_vm_restart_onto_other_real_cards_still_reanchors(context_factory):
+    ca = FakeCa()
+    ctx, first = await _shadow_cycle(context_factory, ca, OLD, "1650000000001", reanchor=False)
+    assert first.passed is True
+    ctx, result = await _shadow_cycle(context_factory, ca, NEW, "1650000000009", ctx.services.redis)
+    assert result.passed is True
+    assert "gpu_reanchor" not in result.updates
+    assert await ctx.services.redis.get(f"gpu_identity:node:{NEW}") in ("executor-123", b"executor-123")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize("blank", ["", " [N/A] ", "n/a", " [n/a]", "not supported"])
+async def test_blank_serials_on_two_nodes_never_match(context_factory, enforce, blank):
+    ca = FakeCa()
+    first = _ctx(context_factory, ca, lambda n: [_hw(OLD, serial=blank)], gpus=(OLD,))
+    assert (await _run(first, ca, enforce=enforce)).passed is True
+    other = first.executor.model_copy(update={"uuid": "executor-456", "address": "node-b.test"})
+    ctx = _ctx(context_factory, ca, lambda n: [_hw(NEW, serial=blank)], gpus=(NEW,), redis=first.services.redis)
+    result = await _run(_reanchoring(ctx, executor=other), ca, enforce=enforce)
+    assert result.passed is True
+    assert result.event.what_we_saw["moved"] == {}
