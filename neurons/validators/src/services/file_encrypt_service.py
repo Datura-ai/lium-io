@@ -263,6 +263,18 @@ ORIGINAL_KEYS = {
     'hm_oom_kills_since_boot': "oom_kills_since_boot",
     'hm_last_oom_kind': "last_oom_kind",
     'hm_last_oom_at': "last_oom_at",
+    # reported by liumd only; machine_scrape.py does not emit them
+    'hm_kreclaimable_kb': "kreclaimable_kb",
+    'hm_sunreclaim_kb': "sunreclaim_kb",
+    'hm_anon_pages_kb': "anon_pages_kb",
+    'hm_page_tables_kb': "page_tables_kb",
+    'hm_kernel_stack_kb': "kernel_stack_kb",
+    'hm_zfs_arc_evictable_kb': "zfs_arc_evictable_kb",
+    'hm_zfs_arc_kb': "zfs_arc_kb",
+    'hm_outside_workloads_unreclaimable_kb': "outside_workloads_unreclaimable_kb",
+    'hm_last_oom_constraint': "last_oom_constraint",
+    'hm_last_oom_victim_cgroup': "last_oom_victim_cgroup",
+    'hm_last_oom_victim_in_workload': "last_oom_victim_in_workload",
 }
 
 
@@ -509,6 +521,17 @@ class FileEncryptService:
             'hm_oom_kills_since_boot': "",
             'hm_last_oom_kind': "",
             'hm_last_oom_at': "",
+            'hm_kreclaimable_kb': "",
+            'hm_sunreclaim_kb': "",
+            'hm_anon_pages_kb': "",
+            'hm_page_tables_kb': "",
+            'hm_kernel_stack_kb': "",
+            'hm_zfs_arc_evictable_kb': "",
+            'hm_zfs_arc_kb': "",
+            'hm_outside_workloads_unreclaimable_kb': "",
+            'hm_last_oom_constraint': "",
+            'hm_last_oom_victim_cgroup': "",
+            'hm_last_oom_victim_in_workload': "",
         }
 
         # Names must be unique: the validator reverses this map, so a shared name loses a key.
