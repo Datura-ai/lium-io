@@ -9,7 +9,7 @@ from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
-from core.config import settings
+from core.config import settings, shared_client
 from services.task.checks.rented_mid_cycle import RentalMarkersUnavailable
 from services.validation_observations import queue_observation, scheduler_pass_id
 from scheduler.commands.host_capabilities import ProbeHostCapabilities
@@ -191,6 +191,11 @@ class Scheduler:
                 **({"executor_port": node.executor_port} if node.executor_port is not None else {}),
                 "started_at": commands_started_at, "finished_at": finished_at,
                 "is_spot": node_backend_data.is_spot,
+                "score_policy": {
+                    "base_price": shared_client.config.machine_prices.get(reading.gpu_model or "", 0) if reading else None,
+                    "max_price_rate": shared_client.config.machine_max_price_rate,
+                    "tcb_enforced": settings.ENABLE_TCB_ENFORCEMENT,
+                },
                 "specs": reading.specs if reading is not None else None, "checks": comparison_checks,
                 "host_capabilities_read": ProbeHostCapabilities() in readings_by_command,
             })

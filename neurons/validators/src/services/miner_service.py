@@ -3349,6 +3349,7 @@ class MinerService:
                 "ssh_host_key": executor.ssh_host_key if known_hosts is not None else None,
                 "account_host_key_matches": registered_host_key_matches_session(executor, connection),
                 "account_binding_required": bool(executor.expected_node_hotkeys),
+                "tdx_quote_present": bool(executor.tdx_quote),
                 "attestation_digest": host_policy.attestation_digest, "tee_type": host_policy.tee_type,
                 "tdx_attestation_passed": host_policy.attestation_passed,
                 "gpu_attestation_passed": host_policy.gpu_attestation_passed,
