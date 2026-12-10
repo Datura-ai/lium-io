@@ -452,6 +452,31 @@ def test_normalization_maps_the_liumd_contract_without_mutating_the_snapshot():
     assert raw == snapshot
 
 
+LIUMD_ONLY_HOST_MEMORY = {
+    "hm_kreclaimable_kb": 3000000,
+    "hm_sunreclaim_kb": 700000,
+    "hm_anon_pages_kb": 21000000,
+    "hm_page_tables_kb": 400000,
+    "hm_kernel_stack_kb": 300000,
+    "hm_zfs_arc_kb": 8000000,
+    "hm_zfs_arc_evictable_kb": 2000000,
+    "hm_outside_workloads_unreclaimable_kb": 1200000,
+    "hm_last_oom_constraint": "none",
+    "hm_last_oom_victim_cgroup": "/user.slice",
+    "hm_last_oom_victim_in_workload": False,
+}
+
+
+def test_the_liumd_host_memory_readings_reach_the_backend_under_their_model_names():
+    # the backend model declares these without the wire prefix and drops any key it does not declare
+    raw = {"data_host_memory": {"hm_mem_total_kb": 1, "hm_errors": {}, **LIUMD_ONLY_HOST_MEMORY}}
+
+    host_memory = normalize_liumd_specs(raw)["host_memory"]
+
+    assert {key: host_memory.get(key.removeprefix("hm_")) for key in LIUMD_ONLY_HOST_MEMORY} == LIUMD_ONLY_HOST_MEMORY
+    assert [key for key in host_memory if key.startswith("hm_")] == []
+
+
 def _with_identity(mutation=None):
     specs = copy.deepcopy(LIUMD_SPECS)
     if mutation is not None:
