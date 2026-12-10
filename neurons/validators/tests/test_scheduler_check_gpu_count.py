@@ -1,5 +1,6 @@
 """DAH-8032: the gpu_count rule on the machine specs reading."""
 
+import pytest
 from scheduler.checks.base import Decision, Verdict
 from scheduler.checks.gpu_count import GpuCountCheck, GpuCountEvidence, GpuCountFailure
 from scheduler.commands.machine_specs import ReadMachineSpecs
@@ -33,3 +34,12 @@ def test_a_gpu_count_above_the_maximum_fails():
     # Assert
     assert decision.verdict is Verdict.FAILED
     assert decision.reason == GpuCountFailure.EXCEEDS_MAX
+
+
+@pytest.mark.parametrize("gpu_section", [{}, {"gpu_count": None}, {"gpu_count": False}, {"gpu_count": "1"}, {"gpu_count": -1}])
+def test_a_missing_or_invalid_count_cannot_clear_the_previous_result(gpu_section):
+    reading = build_machine_specs_reading({"data_gpu": gpu_section})
+
+    decision = GpuCountCheck().decide_verdict(build_check_input({ReadMachineSpecs: reading}))
+
+    assert decision.verdict is Verdict.UNKNOWN

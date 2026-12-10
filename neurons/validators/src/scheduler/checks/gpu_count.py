@@ -28,7 +28,11 @@ class GpuCountCheck(Check):
 
     def decide_verdict(self, check_input: CheckInput) -> Decision:
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
-        evidence = GpuCountEvidence(gpu_count=machine_specs.gpu_count, max_gpu_count=MAX_GPU_COUNT)
-        if machine_specs.gpu_count > MAX_GPU_COUNT:
+        gpu = machine_specs.specs.get("gpu")
+        count = gpu.get("count") if isinstance(gpu, dict) else None
+        if type(count) is not int or count < 0:
+            return Decision(Verdict.UNKNOWN, reason="gpu_count_not_reported")
+        evidence = GpuCountEvidence(gpu_count=count, max_gpu_count=MAX_GPU_COUNT)
+        if count > MAX_GPU_COUNT:
             return Decision(Verdict.FAILED, reason=GpuCountFailure.EXCEEDS_MAX, evidence=evidence)
         return Decision(Verdict.OK, evidence=evidence)
