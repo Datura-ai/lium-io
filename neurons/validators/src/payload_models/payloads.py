@@ -986,6 +986,7 @@ class PodGpuResetResult(ContainerBaseResponse):
     gpus: list[GpuResetOutcome] = []
     detail: str | None = None
     pod_stopped: bool | None = None
+    stopped_by_reset: bool = False
 
 
 class GpuClockOutcome(BaseModel):

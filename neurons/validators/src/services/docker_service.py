@@ -164,7 +164,7 @@ from services.gpu_clocks import (
     reset_leftover_clock_locks,
     reset_pod_clock_locks,
 )
-from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetReport, reset_pod_gpus
+from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetRefused, GpuResetReport, reset_pod_gpus
 from services.gpu_wedge import cure_wedged_gpus, query_wedged_gpu_uuids
 from services.hung_gpu_reset import HungGpuResult, reset_hung_pod_gpus
 from services.host_memory_guard import TIMEOUT_SECONDS as HOST_MEMORY_GUARD_TIMEOUT_SECONDS
@@ -1459,9 +1459,9 @@ def failed_create_error_code(
 
     Down after the host's egress guard refused the replacement (or its rules read back missing), or after the pod's guarded bridge was lost (removed
     on the host, or Docker refusing to move the stopped pod onto it, at the start or at the undo): ExecutorUnreachable,
-    the host's. Down after the undo's own guard was refused, the one refusal the validator can prove is its own:
-    PodDownNotHostFault, not billed and not the host's, whatever the replacement failed on, a vanished replacement
-    included (F-26)."""
+    the host's. Down after the undo's own guard was refused or read the rules back missing, the one refusal the
+    validator can prove is its own: PodDownNotHostFault, not billed and not the host's, whatever the replacement failed
+    on, a vanished replacement included (F-26)."""
     if pod_left_down and (isinstance(last_exc, (RentalEgressGuardRefused, *_BRIDGE_LOST)) or undo_bridge_lost):
         return FailedContainerErrorCodes.ExecutorUnreachable
     if pod_left_down and undo_guard_refused:
@@ -2856,7 +2856,7 @@ class _EditSwap:
                     raise RuntimeError(f"docker rename: {(renamed.stderr or '').strip()}")
             except Exception as exc:  # noqa: BLE001 — the undo is best effort; the error is what we log
                 error = f"{type(exc).__name__}: {exc}"
-                self.undo_guard_refused = isinstance(_last_attempt_exception(exc), RentalEgressGuardRefused)
+                self.undo_guard_refused = isinstance(_last_attempt_exception(exc), _GUARD_REFUSALS)
                 if isinstance(_last_attempt_exception(exc), _BRIDGE_LOST):
                     self.undo_bridge_lost = _last_attempt_exception(exc)
                 # left running under its kept name, nothing would ever stop it or free the pod's GPUs: stopped,
@@ -2883,7 +2883,7 @@ class _EditSwap:
                     await self.bring_up(self.container_name, True, budget.when())
             except Exception as exc:  # noqa: BLE001 — the undo is best effort; the error is what we log
                 error = f"{type(exc).__name__}: {exc}"
-                self.undo_guard_refused = isinstance(_last_attempt_exception(exc), RentalEgressGuardRefused)
+                self.undo_guard_refused = isinstance(_last_attempt_exception(exc), _GUARD_REFUSALS)
                 if isinstance(_last_attempt_exception(exc), _BRIDGE_LOST):
                     self.undo_bridge_lost = _last_attempt_exception(exc)
         else:
@@ -3201,7 +3201,14 @@ def _is_filler_create_beside_customer_create(payload: ContainerCreateRequest) ->
 
 
 class _RentalEgressRulesMissing(ContainerCreateRefused):
-    """The rental network's isolation rules were read back missing on the node: the container is never created."""
+    """The rental network's isolation rules were read back missing on the node: the container is never created, or
+    an existing one never started; ``pod_running`` as on :class:`RentalEgressGuardRefused`."""
+
+    pod_running = False
+
+
+# a pre-start guard's own refusal: refused, or a capable executor's rules read back missing; the pod is never started
+_GUARD_REFUSALS = (RentalEgressGuardRefused, _RentalEgressRulesMissing)
 
 
 # DAH-6855: rental probe creates (pod ids) inside the rental_egress step; one left here when the probe's deadline cut
@@ -3216,6 +3223,24 @@ def probe_create_was_in_rental_egress(pod_id: str) -> bool:
     except KeyError:
         return False
     return True
+
+
+async def executor_rental_egress_apply(
+    executor_info: ExecutorSSHInfo, miner_hotkey: str
+) -> Callable[[], Awaitable[bool]] | None:
+    """DAH-6855: the executor's own signed apply when it writes the rental egress rules itself (its /version, or its
+    last readable one, says so), for a start's pre-start guard to call and then only read back; None for an older
+    executor, whose rules the validator writes. For the starts with no keypair of their own: a restart, an edit's undo,
+    a parked pod's recovery, a stale mount's recovery and a GPU reset (signed with this validator's hotkey, as every
+    other request to it)."""
+    timeouts = dict(
+        timeout_s=settings.LOCAL_VERIFY_TIMEOUT_SECONDS,
+        connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
+    )
+    if not await applies_rental_egress(LocalVerifyClient(None, **timeouts), executor_info):
+        return None
+    client = LocalVerifyClient(settings.get_bittensor_wallet().get_hotkey(), **timeouts)
+    return partial(client.apply_rental_egress, executor_info, miner_hotkey)
 
 
 async def require_rental_egress_rules(
@@ -4803,6 +4828,8 @@ class DockerService:
         deadline: float | None = None,
         executor_apply: Callable[[], Awaitable[bool]] | None = None,
         probe_pod_id: str | None = None,
+        executor_info: ExecutorSSHInfo | None = None,
+        miner_hotkey: str | None = None,
     ) -> str | None:
         """The pod's own bridge exists and is in the host's link-local egress drop before the pod starts (DAH-6737),
         under the same host lock as the periodic guard. Fail closed: a bridge the drop could not be confirmed on is
@@ -4816,8 +4843,10 @@ class DockerService:
         session the caller's next commands need (MaxSessions=1). ``deadline`` (event loop time): the caller's own, which
         the guard ends before, so a stall in it is the guard's refusal, never the caller's timeout. ``executor_apply``
         (DAH-6855, a create on an executor that writes its own rules): the executor writes them, covering the new bridge,
-        and the validator only reads them back, the same fail-closed way; restart and an edit's undo have no executor
-        keypair and keep the validator's own apply."""
+        and the validator only reads them back, the same fail-closed way. A start with no apply of its own (a restart,
+        an edit's undo, a parked pod's recovery, a GPU reset) passes ``executor_info`` and ``miner_hotkey``: the guard
+        learns there whether the executor writes its rules and, if so, takes the same read-back route, so a capable
+        executor's rules are never written by the validator on any start."""
         from services.rental_docker_sdk import pools_exhausted
         from services.task.checks.rental_egress_guard import (
             apply_rental_egress_guard,
@@ -4864,6 +4893,10 @@ class DockerService:
         own = hold.connect if hold is not None and hold.connect is not None else connect
 
         async def _guard() -> tuple[str, str | None]:
+            nonlocal executor_apply
+            if executor_apply is None and executor_info is not None and miner_hotkey:
+                # under the guard's deadline; an unanswered /version keeps the executor's last answer
+                executor_apply = await executor_rental_egress_apply(executor_info, miner_hotkey)
             if own is not None:
                 # its own session: a start_existing_container (which opens SSH only after the start), or a hold's
                 return await _on_own_ssh(own, _ensure_and_apply)
@@ -12732,6 +12765,7 @@ class DockerService:
                         connect_own_ssh=connect_own_ssh,
                         start_lock_ssh=start_lock_ssh,
                         deadline=deadline,
+                        executor_apply=executor_apply,
                     )
                     edit_swap.plaintext_path = local_volume_path
                     current_step = "park_current_container"
@@ -14589,6 +14623,7 @@ class DockerService:
                 local_volume_path=payload.local_volume_path,
                 pod_id=payload.pod_id,
                 default_extra=default_extra,
+                miner_hotkey=payload.miner_hotkey,
             )
         except Exception as exc:
             log_text = _m(
@@ -14611,7 +14646,8 @@ class DockerService:
                 error_type=FailedContainerErrorTypes.ContainerStartFailed,
                 error_code=(
                     FailedContainerErrorCodes.ExecutorUnreachable
-                    if isinstance(exc, RentalEgressGuardRefused) and not exc.pod_running
+                    # refused, or a capable executor's rules read back missing (DAH-6855): the pod stays down
+                    if isinstance(exc, (RentalEgressGuardRefused, _RentalEgressRulesMissing)) and not exc.pod_running
                     # the bridge guarded for this start was lost on the host: refused on a stopped pod, which the
                     # cleanup keeps down; the host's, not billed (DAH-6737, review on lium-platform#3246)
                     else FailedContainerErrorCodes.ExecutorUnreachable
@@ -14637,6 +14673,7 @@ class DockerService:
         local_volume_path: str | None,
         pod_id: str,
         default_extra: dict[str, Any],
+        miner_hotkey: str,
         expected_id: str | None = None,
     ) -> None:
         # start a container that already exists and restore the two things a bare `docker start`
@@ -14701,8 +14738,10 @@ class DockerService:
                         connect=guard_ssh,
                         executor_uuid=executor_info.uuid,
                         hold=bridge_hold,
+                        executor_info=executor_info,
+                        miner_hotkey=miner_hotkey,
                     )
-                except RentalEgressGuardRefused as refused:
+                except (RentalEgressGuardRefused, _RentalEgressRulesMissing) as refused:
                     refused.pod_running = running_before
                     raise
                 stale_mount_error: Exception | None = None
@@ -15239,6 +15278,7 @@ class DockerService:
         connect_own_ssh: Callable[[], Any] | None = None,
         start_lock_ssh: Callable[[], Any] | None = None,
         deadline: float | None = None,
+        executor_apply: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         """`docker start` plus :meth:`_restore_mount_and_sshd_after_start`, on clients the caller already
         holds — the undo of a failed edit (``_EditSwap.restore``), whose SSH session is open anyway. ``network``: the
@@ -15246,7 +15286,8 @@ class DockerService:
         ``connect_own_ssh``: the pod bridge's guard, renewals and release run on connections it opens, so the undo's
         own reads (what Docker reports for the pod) keep ``ssh_client``'s session. ``start_lock_ssh``: the connection the
         pod's host start lock is held over (one dialled now without it). ``deadline``: the undo's, which the guard ends
-        before."""
+        before. ``executor_apply``: the edit's own, on an executor that writes its rules (DAH-6855), so the undo's guard
+        only reads them back, as the edit's create did."""
         network = network or rental_network_for(container_name)
         starts: list[asyncio.Future] = []
 
@@ -15289,6 +15330,7 @@ class DockerService:
                     default_extra=default_extra,
                     hold=bridge_hold,
                     deadline=deadline,
+                    executor_apply=executor_apply,
                 )
                 try:
                     try:
@@ -15541,6 +15583,7 @@ class DockerService:
                 local_volume_path=local_volume_path,
                 pod_id=pod_id,
                 default_extra=log_extra,
+                miner_hotkey=miner_hotkey,
                 expected_id=recorded_id,
             )
             with node_owner(miner_hotkey):  # a hostname node's DNS counts against its miner
@@ -15747,6 +15790,7 @@ class DockerService:
                     local_volume_path=local_volume_path,
                     pod_id=pod_id,
                     default_extra=log_extra,
+                    miner_hotkey=miner_hotkey,
                     expected_id=container_id,
                 )
         except (asyncio.CancelledError, Exception) as exc:
@@ -17500,15 +17544,23 @@ class DockerService:
 
         async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
             async def start_container() -> None:
-                await self.start_existing_container(
-                    executor_info=executor_info,
-                    private_key=private_key,
-                    known_hosts_policy=known_hosts_policy,
-                    container_name=payload.container_name,
-                    local_volume_path=payload.local_volume_path,
-                    pod_id=payload.pod_id,
-                    default_extra=default_extra,
-                )
+                try:
+                    await self.start_existing_container(
+                        executor_info=executor_info,
+                        private_key=private_key,
+                        known_hosts_policy=known_hosts_policy,
+                        container_name=payload.container_name,
+                        local_volume_path=payload.local_volume_path,
+                        pod_id=payload.pod_id,
+                        default_extra=default_extra,
+                        miner_hotkey=payload.miner_hotkey,
+                    )
+                except _GUARD_REFUSALS as refused:
+                    # the pod stays down on the host's egress refusal: the host's, as on every other start path. Never
+                    # keyed on refused.pod_running: this reset stopped the pod itself, so a container read as running
+                    # before the refused start is that stop's tail (still exiting, or a stop that did not hold), never
+                    # a pod this start brought up
+                    raise GpuResetRefused(GpuResetErrorCode.ExecutorUnreachable, str(refused)) from refused
 
             return await reset_pod_gpus(
                 runner,
@@ -17548,6 +17600,7 @@ class DockerService:
             gpus=report.gpus,
             detail=report.detail,
             pod_stopped=report.stopped_during_reset,
+            stopped_by_reset=report.pod_stopped,
         )
 
     async def lock_pod_gpu_clocks(
