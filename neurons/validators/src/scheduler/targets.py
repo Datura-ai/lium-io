@@ -9,6 +9,7 @@ class RentedPod:
     executor_id: str
     node_ip_address: str
     ssh_port: int | None
+    container_name: str    # the pod's container on the node, as the backend's rented list names it
 
     @property
     def target_id(self) -> str:

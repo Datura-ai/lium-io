@@ -28,7 +28,13 @@ PASS_STARTED_AT = CHECKED_AT
 BACKEND_DATA = RentedExecutorsResponse(executors={})
 IDLE_NODE = Node(executor_id="executor-idle", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
 OTHER_IDLE_NODE = Node(executor_id="executor-other", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
-RENTED_POD = RentedPod(pod_id="pod-1", executor_id="executor-rented", node_ip_address="10.0.0.1", ssh_port=2222)
+RENTED_POD = RentedPod(
+    pod_id="pod-1",
+    executor_id="executor-rented",
+    node_ip_address="10.0.0.1",
+    ssh_port=2222,
+    container_name="container_pod-1",
+)
 RENTED_NODE = Node(executor_id="executor-rented", miner_hotkey="miner-hotkey", is_rented=True, rented_pods=(RENTED_POD,))
 
 

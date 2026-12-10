@@ -49,7 +49,13 @@ def _backend_client(response: CheckDecisionResponse | None) -> AsyncMock:
 @pytest.mark.asyncio
 async def test_rented_pod_decision_is_sent_with_the_pod_as_target():
     backend_client = _backend_client(CheckDecisionResponse(recorded=True))
-    pod = RentedPod(pod_id=POD_ID, executor_id=EXECUTOR_ID, node_ip_address="198.51.100.7", ssh_port=40022)
+    pod = RentedPod(
+        pod_id=POD_ID,
+        executor_id=EXECUTOR_ID,
+        node_ip_address="198.51.100.7",
+        ssh_port=40022,
+        container_name="pod-container",
+    )
     due_check = DueCheck(check=RentedPodStubCheck(), target=pod, commands=[], memory=None)
     decision = Decision(verdict=Verdict.FAILED, reason="no_banner")
 

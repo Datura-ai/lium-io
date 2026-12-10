@@ -23,7 +23,11 @@ from scheduler.checks.pid_host_required import PidHostRequiredCheck
 from scheduler.checks.provider_maintenance import ProviderMaintenanceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
 from scheduler.checks.rental_network import RentalNetworkCheck
+from scheduler.checks.rented_pod_ownership import RentedPodOwnershipCheck
+from scheduler.checks.rented_pod_proc_filesystem import RentedPodProcFilesystemCheck
+from scheduler.checks.rented_pod_resources import RentedPodResourcesCheck
 from scheduler.checks.rented_pod_ssh import RentedPodSshCheck
+from scheduler.checks.rented_pod_storage import RentedPodStorageCheck
 from scheduler.checks.spec_floor import SpecFloorCheck
 from scheduler.checks.storage_limit import StorageLimitCheck
 from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
@@ -66,6 +70,10 @@ def construct_scheduler(
         DockerCpuCheck(),
         PidHostRequiredCheck(),
         ProviderMaintenanceCheck(),
+        RentedPodResourcesCheck(),
+        RentedPodProcFilesystemCheck(),
+        RentedPodStorageCheck(),
+        RentedPodOwnershipCheck(),
     ]
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS

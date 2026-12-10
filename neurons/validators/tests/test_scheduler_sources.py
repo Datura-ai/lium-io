@@ -164,7 +164,11 @@ async def test_nodes_are_every_listed_node_merged_with_its_rental_state():
             is_rented=True,
             rented_pods=(
                 RentedPod(
-                    pod_id="pod-running", executor_id="executor-rented", node_ip_address="10.0.0.1", ssh_port=2222
+                    pod_id="pod-running",
+                    executor_id="executor-rented",
+                    node_ip_address="10.0.0.1",
+                    ssh_port=2222,
+                    container_name="container_pod-running",
                 ),
             ),
         ),
@@ -193,7 +197,13 @@ async def test_a_rented_executor_no_miner_listed_is_still_a_node():
             miner_hotkey="miner-b",
             is_rented=True,
             rented_pods=(
-                RentedPod(pod_id="pod-1", executor_id="executor-unlisted", node_ip_address="10.0.0.1", ssh_port=2222),
+                RentedPod(
+                    pod_id="pod-1",
+                    executor_id="executor-unlisted",
+                    node_ip_address="10.0.0.1",
+                    ssh_port=2222,
+                    container_name="container_pod-1",
+                ),
             ),
         )
     ]
@@ -246,7 +256,13 @@ async def test_a_node_keeps_the_id_the_miner_sent_and_matches_the_backend_rental
             miner_hotkey="miner-a",
             is_rented=True,
             rented_pods=(
-                RentedPod(pod_id="pod-1", executor_id="EXECUTOR-A", node_ip_address="10.0.0.1", ssh_port=2222),
+                RentedPod(
+                    pod_id="pod-1",
+                    executor_id="EXECUTOR-A",
+                    node_ip_address="10.0.0.1",
+                    ssh_port=2222,
+                    container_name="container_pod-1",
+                ),
             ),
         )
     ]

@@ -97,6 +97,7 @@ def get_watched_rented_pods(executor_id: str, rented_executor: RentedExecutor | 
             executor_id=executor_id,
             node_ip_address=rented_executor.executor_ip_address,
             ssh_port=pod.ssh_port,
+            container_name=pod.docker_container_name,
         )
         for pod in rented_executor.pods
         if pod.ssh_port and pod.status == POD_STATUS_RUNNING

@@ -13,7 +13,13 @@ BANNER = PodSshResult.BANNER
 REFUSED = PodSshResult.REFUSED
 NO_BANNER = PodSshResult.NO_BANNER
 TIMEOUT = PodSshResult.TIMEOUT
-POD = RentedPod(pod_id="pod-1", executor_id="executor-1", node_ip_address="192.0.2.10", ssh_port=40022)
+POD = RentedPod(
+    pod_id="pod-1",
+    executor_id="executor-1",
+    node_ip_address="192.0.2.10",
+    ssh_port=40022,
+    container_name="container_pod-1",
+)
 STARTED_AT = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
 
 
