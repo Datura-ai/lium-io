@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from services.gpu_precheck import GpuPrecheckError, precheck_gpu_spec
 
-from ..messages import GpuVramMessages as Msg, render_message
+from ..messages import GpuVramMessages as Msg, MessageTemplate, render_message
 from ..pipeline import CheckResult, Context
 
 
@@ -30,25 +30,15 @@ class GpuVramPrecheck:
         if gpu_details:
             capacity_mb = gpu_details[0].get("capacity", 0) or 0
 
-        try:
-            precheck_gpu_spec(gpu_model=gpu_model, gpu_capacity_mb=int(capacity_mb))
-        except GpuPrecheckError as exc:
-            event = render_message(
-                Msg.VRAM_REJECTED,
-                ctx=ctx,
-                check_id=self.check_id,
-                what={
-                    "gpu_model": gpu_model,
-                    "gpu_capacity_mb": capacity_mb,
-                    "error": str(exc),
-                },
-            )
-            return CheckResult(passed=False, event=event)
+        template, what = vram_message(gpu_model, capacity_mb)
+        event = render_message(template, ctx=ctx, check_id=self.check_id, what=what)
+        return CheckResult(passed=template == Msg.VRAM_OK, event=event)
 
-        event = render_message(
-            Msg.VRAM_OK,
-            ctx=ctx,
-            check_id=self.check_id,
-            what={"gpu_model": gpu_model, "gpu_capacity_mb": capacity_mb},
-        )
-        return CheckResult(passed=True, event=event)
+
+def vram_message(gpu_model: str | None, capacity_mb: int | float) -> tuple[MessageTemplate, dict]:
+    what = {"gpu_model": gpu_model, "gpu_capacity_mb": capacity_mb}
+    try:
+        precheck_gpu_spec(gpu_model=gpu_model, gpu_capacity_mb=int(capacity_mb))
+    except GpuPrecheckError as exc:
+        return Msg.VRAM_REJECTED, {**what, "error": str(exc)}
+    return Msg.VRAM_OK, what

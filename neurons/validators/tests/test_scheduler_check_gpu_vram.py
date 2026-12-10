@@ -1,7 +1,7 @@
 """DAH-8032: the gpu_vram rule on the machine specs reading."""
 
 from scheduler.checks.base import Decision, Verdict
-from scheduler.checks.gpu_vram import GpuVramCheck, GpuVramEvidence, GpuVramFailure, GpuVramUnknown
+from scheduler.checks.gpu_vram import GpuVramCheck, GpuVramEvidence, GpuVramFailure
 from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler_factories import build_check_input
 from test_scheduler_machine_specs import build_machine_specs_reading, build_raw_machine_specs
@@ -39,7 +39,7 @@ def test_a_model_with_another_models_vram_fails():
     assert decision.reason == GpuVramFailure.VRAM_MISMATCH
 
 
-def test_no_card_read_is_unknown():
+def test_returned_document_without_a_card_fails_the_vram_precheck():
     # Arrange
     raw_document = {"gpu_scrape_error": "NVMLError(16)"}
 
@@ -47,5 +47,5 @@ def test_no_card_read_is_unknown():
     decision = decide_on_document(raw_document)
 
     # Assert
-    assert decision.verdict is Verdict.UNKNOWN
-    assert decision.reason == GpuVramUnknown.NO_GPU_READ
+    assert decision.verdict is Verdict.FAILED
+    assert decision.reason == GpuVramFailure.VRAM_MISMATCH

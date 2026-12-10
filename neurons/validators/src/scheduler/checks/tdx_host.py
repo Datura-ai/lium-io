@@ -14,6 +14,7 @@ class TdxHostEvidence:
 
 class TdxHostCheck(Check):
     name = "tdx_host"
+    uses_only_registered_machine_document = True
     family = Family.READS
     target_kind = TargetKind.NODE
 

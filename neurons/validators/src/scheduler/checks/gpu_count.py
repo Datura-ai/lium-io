@@ -20,6 +20,7 @@ class GpuCountEvidence:
 
 class GpuCountCheck(Check):
     name = "gpu_count"
+    uses_only_registered_machine_document = True
     family = Family.READS
     target_kind = TargetKind.NODE
 
@@ -30,8 +31,9 @@ class GpuCountCheck(Check):
         machine_specs: MachineSpecsReading = check_input.readings[ReadMachineSpecs]
         gpu = machine_specs.specs.get("gpu")
         count = gpu.get("count") if isinstance(gpu, dict) else None
-        if type(count) is not int or count < 0:
+        if not machine_specs.gpu_details and (type(count) is not int or count < 0):
             return Decision(Verdict.UNKNOWN, reason="gpu_count_not_reported")
+        count = machine_specs.gpu_count
         evidence = GpuCountEvidence(gpu_count=count, max_gpu_count=MAX_GPU_COUNT)
         if count > MAX_GPU_COUNT:
             return Decision(Verdict.FAILED, reason=GpuCountFailure.EXCEEDS_MAX, evidence=evidence)

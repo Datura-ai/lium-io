@@ -34,8 +34,7 @@ class Node:
     owned_rental_gpu_count: int | None = None
     fleet_protected_containers: frozenset[str] | None = field(default=None, repr=False)
 
-    def has_same_registration_and_rental(self, other: "Node | None") -> bool:
-        # Only measurements from the same registered endpoint and tenant set can be reused.
+    def has_same_registration(self, other: "Node | None") -> bool:
         return (
             other is not None
             and self.executor_id == other.executor_id
@@ -44,6 +43,12 @@ class Node:
             and self.executor_port == other.executor_port
             and self.listed_owner_hotkey == other.listed_owner_hotkey
             and not (self.rental_registration_conflict or other.rental_registration_conflict)
+        )
+
+    def has_same_registration_and_rental(self, other: "Node | None") -> bool:
+        # Only measurements from the same registered endpoint and tenant set can be reused.
+        return (
+            self.has_same_registration(other)
             and self.is_rented == other.is_rented
             and self.rental_pod_ids == other.rental_pod_ids
             and self.owned_rental_gpu_count == other.owned_rental_gpu_count

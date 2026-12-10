@@ -4,6 +4,7 @@ from typing import Any, ClassVar
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from scheduler.commands.base import NodeCommand
+from services.task.checks.gpu_identity import enforced, evaluate_gpu_identity
 from services.task.checks.machine_spec_scrape import _normalize_liumd_document, derive_gpu_facts
 
 
@@ -19,6 +20,17 @@ class MachineSpecsReading(BaseModel):
     gpu_uuids: str
     gpu_model_count: str | None
     session_tdx_attestation_passed: bool | None = None
+
+    def has_accepted_gpu_document(self, evidence_mode: str) -> bool:
+        # An empty device list stops the wave at the scrape. A disputed identity needs its own kernel read.
+        gpu = self.specs.get("gpu")
+        details = gpu.get("details") if isinstance(gpu, dict) else None
+        if not details:
+            return False
+        if evidence_mode != "enforce":
+            return True
+        judged = evaluate_gpu_identity(self.specs.get("gpu_identity"), len(details), claimed_model=details[0].get("name"))
+        return not enforced(evidence_mode, judged)
 
     @model_validator(mode="before")
     @classmethod

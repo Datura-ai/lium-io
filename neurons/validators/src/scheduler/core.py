@@ -26,6 +26,7 @@ from scheduler.due_checks import (
     should_publish_decision,
 )
 from scheduler.interfaces import CheckTable, CommandRunner, DecisionPublisher
+from scheduler.report_machine_steps import accepted_machine_check
 from scheduler.start_conditions import get_start_blocker
 from scheduler.storage import Storage
 from scheduler.targets import Node
@@ -151,17 +152,28 @@ class Scheduler:
         verdict_by_check_name: dict[str, str] = {}
         for due_check in startable_checks:
             try:
-                # 1. the rule decides
-                decision = get_decision(due_check, readings_by_command, node_backend_data, finished_at) if rental_unchanged else None
+                # Host-only check events describe the observed registration even when the final rental guard withholds the pass.
+                may_measure_host = (
+                    settings.VALIDATION_COMPARISON_ENABLED and due_check.check.uses_only_registered_machine_document
+                    and node.has_same_registration(node_now)
+                )
+                measured = get_decision(due_check, returned_readings, node_backend_data, finished_at) if rental_unchanged or may_measure_host else None
+                decision = measured if rental_unchanged else None
                 if settings.VALIDATION_COMPARISON_ENABLED:
-                    comparison_checks.append({
+                    check_observation = {
                         "check": due_check.check.name, "target": due_check.target.target_id, "decision": decision,
                         "validator_readings": {
                             type(command).__name__: returned_readings[command]
                             for command in due_check.commands
                             if not isinstance(command, NodeCommand) and command in returned_readings
                         },
-                    })
+                    }
+                    accepted = accepted_machine_check(
+                        due_check.check.name, measured, returned_readings.get(ReadMachineSpecs()), node, scheduler_pass_id.get(),
+                    )
+                    if accepted is not None:
+                        check_observation["accepted_check"] = accepted
+                    comparison_checks.append(check_observation)
                 # 2. news goes to the backend
                 if not settings.VALIDATION_COMPARISON_ENABLED and decision is not None and should_publish_decision(due_check, decision):
                     is_recorded = await self.decision_publisher.publish_decision(due_check, decision, finished_at)

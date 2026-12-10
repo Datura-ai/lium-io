@@ -4,6 +4,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from core.config import settings
 from scheduler.checks.base import (
     Check,
     CheckInput,
@@ -14,6 +15,7 @@ from scheduler.checks.base import (
     Verdict,
 )
 from scheduler.commands.base import Command
+from scheduler.commands.machine_specs import ReadMachineSpecs
 from scheduler.commands.rented_pod import ReadRentedPod
 from scheduler.storage import NodeBackendData
 from scheduler.targets import Node, RentedPod, Target
@@ -105,6 +107,10 @@ def get_decision(
     has_every_reading = all(command in readings_by_command for command in due_check.commands)
     if not has_every_reading:
         return None
+    if settings.VALIDATION_COMPARISON_ENABLED and due_check.check.uses_only_registered_machine_document:
+        machine = readings_by_command[ReadMachineSpecs()]
+        if not machine.has_accepted_gpu_document(settings.VALIDATOR_LIUMD_EVIDENCE_MODE):
+            return None
     if isinstance(due_check.target, RentedPod) and due_check.target.container_id:
         pod_command = ReadRentedPod(due_check.target.container_name)
         if pod_command in due_check.commands:

@@ -1,13 +1,25 @@
 """Check effects that can be rebuilt from one accepted machine document, conditional on reaching the check."""
+from scheduler.checks.base import Decision, Verdict
+from scheduler.checks.gpu_count import GpuCountCheck as SchedulerGpuCountCheck
+from scheduler.checks.gpu_vram import GpuVramCheck
+from scheduler.checks.tdx_host import TdxHostCheck as SchedulerTdxHostCheck
+from scheduler.targets import Node
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
 from scheduler.report_specs import raw_readings_by_command
 from services.task.checks.disk_health import DiskHealthCheck, disk_health_message
 from services.task.checks.disk_space import SplitDiskCheck
+from services.task.checks.gpu_count import GpuCountCheck
+from services.task.checks.gpu_vram_precheck import GpuVramPrecheck
 from services.task.checks.pid_host_required import PidHostRequiredCheck, pid_host_message
 from services.task.checks.tdx_host import TdxHostCheck
-from services.task.messages import DiskSpaceMessages, MessageTemplate, render_message
+from services.task.messages import DiskSpaceMessages, GpuCountMessages, GpuVramMessages, MessageTemplate, TdxHostMessages, render_message
 
 RUN_FIELDS = {"pipeline_id", "trace_id", "when", "context"}
+MACHINE_CHECKS = {
+    SchedulerTdxHostCheck.name: TdxHostCheck,
+    SchedulerGpuCountCheck.name: GpuCountCheck,
+    GpuVramCheck.name: GpuVramPrecheck,
+}
 
 
 def check_effect(check_id: str, fatal: bool, passed: bool, template: MessageTemplate, what: dict,
@@ -51,3 +63,36 @@ def machine_steps_from_observations(record: dict, exchanges: list[dict]) -> dict
             {"executor_pid_mode": pid_mode, "is_rented": is_rented}, {},
         )
     return effects
+
+
+def accepted_machine_check(name: str, decision: Decision | None, machine: MachineSpecsReading | None,
+                           node: Node, pass_id: str | None) -> dict | None:
+    # Only an actual due decision on this registration can supply an accepted check event.
+    check = MACHINE_CHECKS.get(name)
+    if check is None or not pass_id:
+        return None
+    if decision is None:
+        return {"check": check.check_id, "outcome": "not_run"}
+    if machine is None or decision.verdict not in (Verdict.OK, Verdict.FAILED):
+        return None
+    applied = {}
+    if check is TdxHostCheck:
+        supported = decision.spec_values["tdx_host_supported"]
+        what = {"cpu_model": decision.evidence.cpu_model, "tdx_host_supported": supported}
+        template = TdxHostMessages.TDX_SUPPORTED if supported else TdxHostMessages.TDX_NOT_SUPPORTED
+        if machine.specs.get("tdx_host_supported") != supported:
+            applied["state.specs.tdx_host_supported"] = supported
+    elif check is GpuCountCheck:
+        what = {"count": decision.evidence.gpu_count, "max_allowed": decision.evidence.max_gpu_count}
+        template = GpuCountMessages.COUNT_OK if decision.verdict == Verdict.OK else GpuCountMessages.COUNT_EXCEEDS
+    else:
+        what = {"gpu_model": decision.evidence.gpu_model, "gpu_capacity_mb": decision.evidence.gpu_capacity_mb}
+        template = GpuVramMessages.VRAM_OK if decision.verdict == Verdict.OK else GpuVramMessages.VRAM_REJECTED
+        if decision.evidence.error is not None:
+            what["error"] = decision.evidence.error
+    event = render_message(template, ctx=None, check_id=check.check_id, what=what)
+    event.pipeline_id = pass_id
+    event.context.update(miner_hotkey=node.miner_hotkey, executor_uuid=node.executor_id)
+    return {"check": check.check_id, "outcome": "passed" if decision.verdict == Verdict.OK else "failed",
+            "events": [event.model_dump(mode="json")], "applied_fields": applied, "removed_specs": [],
+            "halt": False, "fatal": check.fatal, "held_from_last_read": False}
