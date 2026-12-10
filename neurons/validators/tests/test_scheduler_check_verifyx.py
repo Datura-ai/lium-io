@@ -234,7 +234,10 @@ def test_resource_fields_preserve_scraped_disk_usage():
 
     assert decision.spec_values == {
         "ram": {"total": 400}, "hard_disk": {"free": 20, "device": "disk0"},
-        "network": {"verifyx_download_speed": FAST_DOWNLOAD_MBPS, "verifyx_upload_speed": FAST_UPLOAD_MBPS},
+        "network": {
+            "verifyx_download_speed": FAST_DOWNLOAD_MBPS, "verifyx_upload_speed": FAST_UPLOAD_MBPS,
+            "ema_verifyx_download_speed": FAST_DOWNLOAD_MBPS, "ema_verifyx_upload_speed": FAST_UPLOAD_MBPS,
+        },
     }
 
 
@@ -244,4 +247,14 @@ def test_network_report_omits_the_direction_whose_sample_source_needs_cycle_hist
 
     decision = decide_on_verifyx_proof(memory=MEASURED_MEMORY, judged_figures=figures)
 
-    assert decision.spec_values["network"] == {"verifyx_upload_speed": FAST_UPLOAD_MBPS}
+    assert decision.spec_values["network"] == {"verifyx_upload_speed": FAST_UPLOAD_MBPS, "ema_verifyx_upload_speed": FAST_UPLOAD_MBPS}
+
+
+def test_report_keeps_the_measured_speed_and_the_independent_running_average():
+    previous = decide_on_verifyx_proof()
+    figures = build_judged_figures(FAST_DOWNLOAD_MBPS * 2, FAST_UPLOAD_MBPS * 2)
+
+    decision = decide_on_verifyx_proof(memory=previous.next_memory, judged_figures=figures)
+
+    assert previous.next_memory.ema_verifyx_download_speed < decision.spec_values["network"]["ema_verifyx_download_speed"] < figures["network"]["download_speed"]
+    assert decision.spec_values["network"]["ema_verifyx_upload_speed"] == decision.next_memory.ema_verifyx_upload_speed

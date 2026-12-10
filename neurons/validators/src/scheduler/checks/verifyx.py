@@ -169,6 +169,9 @@ class VerifyXCheck(Check):
                 Verdict.FAILED, reason=VerifyXReason.NETWORK_SPEED_TOO_SLOW, next_memory=memory, evidence=evidence,
                 spec_values=resource_specs,
             )
+        for direction, average in (("download", ema_verifyx_download_speed), ("upload", ema_verifyx_upload_speed)):
+            if f"verifyx_{direction}_speed" in measured_speeds and average is not None:
+                resource_specs["network"][f"ema_verifyx_{direction}_speed"] = average
         return Decision(
             Verdict.OK,
             next_memory=VerifyXMemory(
