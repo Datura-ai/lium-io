@@ -3212,21 +3212,29 @@ def test_a_sysbox_refused_registration_is_flagged_from_the_whole_error():
 class _DeletingSiblingSSH(DummySSHClient):
     """A node whose rented pod runs while its sibling's container is already removed."""
 
+    def __init__(self, *args, missing_stderr: str = "Error: No such object: pod_gone\n", **kwargs):
+        super().__init__(*args, **kwargs)
+        self.missing_stderr = missing_stderr
+
     async def run(self, command: str, **kwargs):
         if command.startswith("/usr/bin/docker inspect --format '{{json .Name}}"):
             self.commands_called.append(command)
-            return SimpleNamespace(stdout="", stderr="Error: No such object: pod_gone\n", exit_status=1)
+            return SimpleNamespace(stdout="", stderr=self.missing_stderr, exit_status=1)
         return await super().run(command)
 
 
 @pytest.mark.asyncio
-async def test_the_rented_halt_reports_the_container_of_a_sibling_pod_being_deleted(context_factory):
+@pytest.mark.parametrize(
+    "missing_stderr",
+    ["Error: No such object: pod_gone\n", "error: no such object: pod_gone\n"],  # Docker CLI 28 and 29 wording
+)
+async def test_the_rented_halt_reports_the_container_of_a_sibling_pod_being_deleted(context_factory, missing_stderr):
     """A node with one rented pod and one pod being deleted: the rented halt ended the cycle before the rental check
     that reads deleting pods, so the deleted pod got no observation and its rental closed as a failed delete. The halt
     now reads it from the rented list's deleting_pods_by_executor and reports it absent beside the running sibling."""
     ctx = _tenant_ctx(
         context_factory,
-        _DeletingSiblingSSH(pod_running=True, ssh_keys=["ssh-rsa AAA"]),
+        _DeletingSiblingSSH(pod_running=True, ssh_keys=["ssh-rsa AAA"], missing_stderr=missing_stderr),
         {"containers": [{"name": "tenant-123", "pod_id": "pod-1"}]},
     )
     ctx.state.rented_data.deleting_pods_by_executor = {

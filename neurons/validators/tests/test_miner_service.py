@@ -326,8 +326,7 @@ def _html_502():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [asyncio.TimeoutError(), _html_502()], ids=["miner-timeout", "miner-html-502"])
 async def test_a_delete_whose_miner_request_fails_answers_that_the_miner_did_not_take_it(mocker, miner_service, error):
-    # DAH-7816 (arhangel66, lp#3854 review 6251789182): it never reached the node, so the backend must not read it as
-    # the node's answer
+    # DAH-7816: it never reached the node, so the backend must not read it as the node's answer
     executor_id = str(uuid4())
     _wire_common_mocks(mocker, miner_service, executor_id)
     miner_service._make_rest_request.side_effect = error

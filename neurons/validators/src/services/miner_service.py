@@ -2915,7 +2915,7 @@ class MinerService:
                 extra=get_extra_info({**default_extra, "error": _get_error_details(e)}),
             )
             # DAH-7816: a delete whose miner request failed (a timeout, an HTML 502) never reached the node, like one the
-            # miner refused; the backend reads an ExceptionError as the node's answer. Creates keep theirs.
+            # miner refused. Creates keep ExceptionError.
             error_code = FailedContainerErrorCodes.ExceptionError
             if asking_miner and isinstance(payload, ContainerDeleteRequest):
                 error_code = FailedContainerErrorCodes.FailedMsgFromMiner
