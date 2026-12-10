@@ -909,6 +909,40 @@ async def test_the_executor_cannot_hold_the_window_open_past_the_grace(
     assert result.event.what_we_saw["update_grace"]["pending"] is False
 
 
+def _rolled_back_doc(last_outcome_at):
+    """The default moved back to a tag (_NEW_REF, e.g. -lium5 -> -lium1) the executor pulled before."""
+    doc = json.loads(_prefetch_doc(**_ESTABLISHED, image_ref=_NEW_REF))
+    doc["images"][_NEW_REF]["last_outcome_at"] = last_outcome_at
+    return json.dumps(doc)
+
+
+@pytest.mark.asyncio
+async def test_a_rollback_to_an_image_the_executor_handled_before_still_gets_the_update_window(
+    context_factory, monkeypatch
+):
+    # Its record of the rolled-back tag, same digest, is from before the tag became current again.
+    ctx = _new_tag_ctx(context_factory, _fake_redis_service(), _rolled_back_doc("2026-09-20T10:00:00Z"))
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.UPDATE_PENDING.reason
+    assert result.event.what_we_saw["update_grace"]["executor_attempted"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_inside_the_window_still_closes_it(context_factory, monkeypatch):
+    # A failed pull of the current target after the window opened: the executor had its chance.
+    doc = json.loads(_prefetch_doc(first_sweep_ok_at="2026-09-20T10:00:00Z", image_ref=_NEW_REF))
+    doc["images"][_NEW_REF]["last_outcome_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60))
+    ctx = _new_tag_ctx(context_factory, _fake_redis_service(), json.dumps(doc))
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.what_we_saw["update_grace"]["executor_attempted"] is True
+
+
 @pytest.mark.asyncio
 async def test_a_held_pull_lock_is_not_the_executors_attempt(context_factory, monkeypatch):
     doc = json.loads(_prefetch_doc(**_ESTABLISHED))
