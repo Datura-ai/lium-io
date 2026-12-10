@@ -340,6 +340,8 @@ def test_the_constructed_scheduler_runs_the_gpu_checks_at_the_gpu_period_with_th
     scheduler = construct_scheduler_over_mocks()
 
     # Assert
+    registry_pull, = [check for check in scheduler.checks if check.name == "registry_pull"]
+    assert registry_pull.target_kind is TargetKind.IDLE_NODE
     gpu_checks = [check for check in scheduler.checks if check.family is Family.GPU]
     assert all(check.target_kind is TargetKind.IDLE_NODE for check in gpu_checks)
     disk_pressure, = [check for check in scheduler.checks if check.name == "disk_pressure"]

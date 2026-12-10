@@ -119,7 +119,7 @@ def construct_scheduler(
         ))]
         checks.append(DuplicateExecutorCheck(miner_service.redis_service))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
-            checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), PortsCheck()))
+            checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), PortsCheck(), RegistryPullCheck()))
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:
         # the services load the validator's native libraries, so they are built only when the checks run
         validation_service = ValidationService()
