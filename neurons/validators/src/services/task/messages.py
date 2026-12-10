@@ -1936,6 +1936,12 @@ class GpuUsageMessages:
         "outside Lium's containers and re-run your node: {processes}. Leave Lium's own filler "
         "running: {fillers}."
     )
+    USAGE_HIGH_FILLER_COPY_REMEDIATION = (
+        "GPU {gpu_index}: utilization {gpu_utilization} and memory utilization {vram_utilization}. "
+        "The load comes from a copy of Lium's idle job of another of your nodes: {processes}. Lium "
+        "did not start it on this node. Remove only this copy and re-run your node; leave Lium's "
+        "jobs on your other nodes running."
+    )
     FOREIGN_PROCESS_IN_FILLER_REMEDIATION = (
         "A GPU process that is not the workload of Lium's filler runs inside the filler container: "
         "{processes}. Stop it, run nothing else inside Lium's containers, and re-run your node."
