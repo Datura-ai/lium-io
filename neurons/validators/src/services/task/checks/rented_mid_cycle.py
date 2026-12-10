@@ -15,6 +15,10 @@ RENT_MARK_READ_TIMEOUT_SECONDS = 5
 POD_UNKNOWN = "a renter's pod"
 
 
+class RentalMarkersUnavailable(Exception):
+    """The validator could not read the rental changes since the snapshot."""
+
+
 async def renter_pod_created_since_cycle_start(ctx: Context) -> str | None:
     """The pod of a renter's create on this node that the cycle-start rented list does not have, else None.
 
@@ -31,9 +35,12 @@ async def renter_pod_created_since_cycle_start(ctx: Context) -> str | None:
         listed_at = time.time() - (time.monotonic() - ctx.started_at_monotonic)
     at_start = rental_of_this_node(ctx)
     listed = frozenset(pod.pod_id for pod in at_start.pods) if at_start else frozenset()
-    return await renter_pod_created_after_snapshot(
-        ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid, listed, listed_at,
-    )
+    try:
+        return await renter_pod_created_after_snapshot(
+            ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid, listed, listed_at,
+        )
+    except RentalMarkersUnavailable:
+        return None
 
 
 async def renter_pod_created_after_snapshot(
@@ -45,8 +52,8 @@ async def renter_pod_created_after_snapshot(
         async with asyncio.timeout(RENT_MARK_READ_TIMEOUT_SECONDS):
             pending = await redis_service.get_pending_pods(miner_hotkey, executor_uuid)
             stamp = await redis_service.get(create_started_at_key(miner_hotkey, executor_uuid))
-    except (redis.exceptions.RedisError, TimeoutError, ValueError):
-        return None
+    except (redis.exceptions.RedisError, TimeoutError, ValueError) as exc:
+        raise RentalMarkersUnavailable from exc
     for item in pending:
         if item.get(PENDING_RENTER_CREATE) and item.get("pod_id") not in listed:
             return item.get("pod_id") or POD_UNKNOWN

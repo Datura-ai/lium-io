@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from core.config import settings
+from services.task.checks.rented_mid_cycle import RentalMarkersUnavailable
 from services.validation_observations import queue_observation, scheduler_pass_id
 from scheduler.commands.host_capabilities import ProbeHostCapabilities
 from scheduler.commands.machine_specs import ReadMachineSpecs
@@ -90,6 +91,12 @@ class Scheduler:
         token = scheduler_pass_id.set(str(uuid4()))
         try:
             await self.run_node_checks(node, rows, pass_started_at)
+        except RentalMarkersUnavailable:
+            queue_observation("scheduler_rental_read_error", {
+                "pass_id": scheduler_pass_id.get(), "executor_uuid": node.executor_id,
+                "miner_hotkey": node.miner_hotkey, "started_at": pass_started_at, "finished_at": time.time(),
+            })
+            raise
         finally:
             scheduler_pass_id.reset(token)
 

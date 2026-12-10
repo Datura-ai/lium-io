@@ -210,3 +210,13 @@ def test_a_hold_for_a_create_mid_cycle_keeps_no_miner_active():
     _, withheld = withhold_renter_gpu_reset_verdicts({"5Miner": [held]})
 
     assert len(withheld) == 1 and session_kept_hotkeys(withheld) == set()
+
+
+@pytest.mark.asyncio
+async def test_comparison_cannot_confirm_an_unchanged_rental_when_redis_is_unreachable():
+    ctx = make_ctx(redis=FakeRedis(failing=True))
+
+    with pytest.raises(rented_mid_cycle_module.RentalMarkersUnavailable):
+        await rented_mid_cycle_module.renter_pod_created_after_snapshot(
+            ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid, frozenset(), time.time()
+        )
