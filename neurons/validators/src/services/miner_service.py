@@ -3,7 +3,9 @@ import json
 import logging
 import shlex
 import time
-from collections.abc import Awaitable, Container, Iterator
+from collections.abc import AsyncIterator, Awaitable, Container, Iterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Annotated
 from uuid import UUID
 
@@ -22,6 +24,7 @@ from datura.requests.miner_requests import (
     SSHKeyRemoved,
 )
 from datura.requests.validator_requests import (
+    ExecutorInfo,
     ExecutorListResponse,
     SimpleValidatorRequest,
     SSHPubKeyRemoveRequest,
@@ -94,6 +97,7 @@ from services.node_host import (
     resolve_node_host,
     trusted_session,
 )
+from services.validation_observations import queue_observation, wave_attempt_id
 from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService
 from services.efa_link_probe import measure_and_attach as measure_and_attach_efa
 from services.roce_link_probe import CYCLE_JOB_WAIT_SECONDS, PROBE_TAIL_MARGIN_SECONDS, measure_and_attach
@@ -346,6 +350,11 @@ EXPRESS_LANE = "express"
 # seeds that set once, after scoring and publishing — minutes after the miner's wave returned).
 # Kept in in_flight so the express lane does not run the same node a second time meanwhile.
 CYCLE_DONE = "cycle-done"
+# the scheduler holds one node for one call; the express lane skips it meanwhile
+SCHEDULER_LANE = "scheduler"
+# the scheduler keeps its node connections open between calls; keepalive closes one whose node went away
+SCHEDULER_SSH_KEEPALIVE_INTERVAL_SECONDS = 30
+SCHEDULER_SSH_KEEPALIVE_COUNT_MAX = 3
 # DAH-6137: a rented node whose pod was left on its old GPUs fails the check; the backend
 # moves the pod to the new cards and recreates it within ~30 s, so the wave (or a provider's
 # express recheck) checks it once more after this wait (12 Nov: the express recheck could not run beside the wave's claim, and the node
@@ -414,6 +423,26 @@ async def _remount_dropped_gocryptfs(ssh_client, payload: BackupContainerRequest
             _m("DAH-5047: pre-backup gocryptfs check/remount failed", extra=get_extra_info({**extra, "error": str(error)}))
         )
 
+
+
+class NodeHeldByLane(Exception):
+    """The wave or the express lane is driving this node right now."""
+
+
+class NodeSshRefused(Exception):
+    """The miner did not install the key on the asked node."""
+
+
+class NodeSshKeyNotRemoved(Exception):
+    """The miner did not confirm removing the key the connection was opened with."""
+
+
+@dataclass(frozen=True)
+class NodeSshConnection:
+    connection: asyncssh.SSHClientConnection
+    key_exchange_ms: int
+    ssh_connect_ms: int
+    observed_registration: dict | None = None
 
 def _miner_base_url(address: str | None, port: int | str | None) -> str:
     """http://host:port of a miner's axon, with an IPv6 address bracketed (a bare one makes an unparsable URL)."""
@@ -1500,72 +1529,72 @@ class MinerService:
         batch_total = len(results) if is_whole_miner_batch else None
         for result in results:
             try:
-                receivers = await self.redis_service.publish(
-                    MACHINE_SPEC_CHANNEL,
-                    {
-                        "specs": result.spec,
-                        "miner_hotkey": miner_hotkey,
-                        "miner_coldkey": miner_coldkey,
-                        "executor_uuid": result.executor_info.uuid,
-                        "executor_ip": result.executor_info.address,
-                        "executor_port": result.executor_info.port,
-                        "executor_ssh_port": result.executor_info.ssh_port,
-                        "price_per_gpu": result.executor_info.price_per_gpu,
-                        "ssh_host_key": (
-                            result.executor_info.ssh_host_key if result.ssh_host_key_verified else None
-                        ),
-                        "score": result.score,
-                        "synthetic_job_score": result.job_score,
-                        "job_batch_id": result.job_batch_id,
-                        "netuid": settings.BITTENSOR_NETUID,
-                        "scored_at": result.scored_at.isoformat() if result.scored_at else None,
-                        "incentive": result.incentive if result.incentive is not None else 0.0,
-                        "incentive_rented": result.incentive_rented,
-                        "incentive_idle": result.incentive_idle,
-                        "incentive_source": result.incentive_source,
-                        "node_state_at_cycle": result.node_state_at_cycle,
-                        "incentive_formula_version": result.incentive_formula_version,
-                        "incentive_formula_inputs": result.incentive_formula_inputs,
-                        "log_status": result.log_status,
-                        "log_text": result.full_log_text,
-                        "validation_event": (
-                            result.validation_event.model_dump(mode="json") if result.validation_event else None
-                        ),
-                        # [] means this cycle reported no catalogued zero-incentive reason.
-                        "incentive_reasons": [
-                            reason.model_dump(mode="json") for reason in result.zero_incentive_reasons
-                        ],
-                        "collateral_deposited": result.collateral_deposited,
-                        "ssh_pub_keys": result.ssh_pub_keys,
-                        "attestation_digest": result.attestation_digest,
-                        "tee_type": result.tee_type,
-                        "tdx_attestation_passed": result.tdx_attestation_passed,
-                        "gpu_attestation_passed": result.gpu_attestation_passed,
-                        "executor_image": result.executor_image_report,
-                        "sent_at": time.time(),
-                        "batch_total": batch_total,
-                        "availability_errors": result.availability_errors,
-                        # DAH-3338: None when the cycle observed no rented pod and reaped nothing.
-                        # The spec carries at most the backend's bound; the rest of the list goes
-                        # in PodStatesReport chunks below, or waits for the next cycle.
-                        "pod_states": self._pod_states_capped_for_spec(result, default_extra),
-                        # None when the cycle's probe saw no rented pod with an ssh_port on this node
-                        "pod_ssh": (
-                            [observation.model_dump(mode="json") for observation in result.pod_ssh]
-                            if result.pod_ssh is not None
-                            else None
-                        ),
-                        "host_runtime_fault": result.host_runtime_fault,
-                        "rented_pod_faults": result.rented_pod_faults,
-                        "rental_held_failures": [
-                            event.model_dump(mode="json") for event in result.rental_held_failures
-                        ],
-                        "idle_checks_passed": result.idle_checks_passed,
-                        "check_started_at": (
-                            result.check_started_at.isoformat() if result.check_started_at else None
-                        ),
-                    },
-                )
+                message = {
+                    "specs": result.spec,
+                    "miner_hotkey": miner_hotkey,
+                    "miner_coldkey": miner_coldkey,
+                    "executor_uuid": result.executor_info.uuid,
+                    "executor_ip": result.executor_info.address,
+                    "executor_port": result.executor_info.port,
+                    "executor_ssh_port": result.executor_info.ssh_port,
+                    "price_per_gpu": result.executor_info.price_per_gpu,
+                    "ssh_host_key": (
+                        result.executor_info.ssh_host_key if result.ssh_host_key_verified else None
+                    ),
+                    "score": result.score,
+                    "synthetic_job_score": result.job_score,
+                    "job_batch_id": result.job_batch_id,
+                    "netuid": settings.BITTENSOR_NETUID,
+                    "scored_at": result.scored_at.isoformat() if result.scored_at else None,
+                    "incentive": result.incentive if result.incentive is not None else 0.0,
+                    "incentive_rented": result.incentive_rented,
+                    "incentive_idle": result.incentive_idle,
+                    "incentive_source": result.incentive_source,
+                    "node_state_at_cycle": result.node_state_at_cycle,
+                    "incentive_formula_version": result.incentive_formula_version,
+                    "incentive_formula_inputs": result.incentive_formula_inputs,
+                    "log_status": result.log_status,
+                    "log_text": result.full_log_text,
+                    "validation_event": (
+                        result.validation_event.model_dump(mode="json") if result.validation_event else None
+                    ),
+                    # [] means this cycle reported no catalogued zero-incentive reason.
+                    "incentive_reasons": [
+                        reason.model_dump(mode="json") for reason in result.zero_incentive_reasons
+                    ],
+                    "collateral_deposited": result.collateral_deposited,
+                    "ssh_pub_keys": result.ssh_pub_keys,
+                    "attestation_digest": result.attestation_digest,
+                    "tee_type": result.tee_type,
+                    "tdx_attestation_passed": result.tdx_attestation_passed,
+                    "gpu_attestation_passed": result.gpu_attestation_passed,
+                    "executor_image": result.executor_image_report,
+                    "sent_at": time.time(),
+                    "batch_total": batch_total,
+                    "availability_errors": result.availability_errors,
+                    # DAH-3338: None when the cycle observed no rented pod and reaped nothing.
+                    # The spec carries at most the backend's bound; the rest of the list goes
+                    # in PodStatesReport chunks below, or waits for the next cycle.
+                    "pod_states": self._pod_states_capped_for_spec(result, default_extra),
+                    # None when the cycle's probe saw no rented pod with an ssh_port on this node
+                    "pod_ssh": (
+                        [observation.model_dump(mode="json") for observation in result.pod_ssh]
+                        if result.pod_ssh is not None
+                        else None
+                    ),
+                    "host_runtime_fault": result.host_runtime_fault,
+                    "rented_pod_faults": result.rented_pod_faults,
+                    "rental_held_failures": [
+                        event.model_dump(mode="json") for event in result.rental_held_failures
+                    ],
+                    "idle_checks_passed": result.idle_checks_passed,
+                    "check_started_at": (
+                        result.check_started_at.isoformat() if result.check_started_at else None
+                    ),
+                }
+                receivers = await self.redis_service.publish(MACHINE_SPEC_CHANNEL, message)
+                if settings.VALIDATION_COMPARISON_ENABLED and wave_attempt_id.get() is not None:
+                    queue_observation("wave_message", {"attempt_id": wave_attempt_id.get(), "message": message})
             except Exception as e:
                 logger.error(
                     _m(
@@ -2065,7 +2094,14 @@ class MinerService:
         }
 
     async def list_executor_ids(self, miner: bittensor.NeuronInfo) -> list[str] | None:
-        """The executor uuids a miner lists for this validator, or None when it does not answer.
+        """The executor uuids a miner lists for this validator, or None when it does not answer."""
+        executors = await self.list_executors(miner)
+        if executors is None:
+            return None
+        return [executor.uuid for executor in executors]
+
+    async def list_executors(self, miner: bittensor.NeuronInfo) -> list[ExecutorInfo] | None:
+        """The executors a miner lists for this validator, each with its address, or None when it does not answer.
 
         The miner's POST /executors (verify_simple_validator_signature: the signed headers, plus the
         legacy signature over our own hotkey for miners that predate DAH-6430) is
@@ -2091,7 +2127,7 @@ class MinerService:
             )
             if status != 200 or data is None:
                 raise ValueError(f"status {status}")
-            return [executor.uuid for executor in ExecutorListResponse.model_validate(data).executors]
+            return ExecutorListResponse.model_validate(data).executors
         except Exception as exc:
             logger.info(
                 _m(
@@ -3176,5 +3212,117 @@ class MinerService:
                 executor_id=payload.executor_id,
                 msg=str(log_text),
             )
+
+    @asynccontextmanager
+    async def claim_node_for_scheduler_call(self, executor_id: str) -> AsyncIterator[None]:
+        # one scheduler call on one node; raises NodeHeldByLane while the wave or the express lane drives it
+        if self.in_flight.get(executor_id) in (CYCLE_LANE, EXPRESS_LANE):
+            raise NodeHeldByLane(executor_id)
+        # a CYCLE_DONE entry is not a lane driving the node, and it keeps the express lane away by itself
+        is_claimed_here = executor_id not in self.in_flight
+        if is_claimed_here:
+            self.in_flight[executor_id] = SCHEDULER_LANE
+        try:
+            yield
+        finally:
+            if is_claimed_here and self.in_flight.get(executor_id) == SCHEDULER_LANE:
+                del self.in_flight[executor_id]
+
+    async def open_node_ssh_connection_with_key_removed(
+        self, miner_hotkey: str, miner_address: str, miner_port: int, executor_id: str
+    ) -> NodeSshConnection:
+        # one node of one miner: the key is installed for the connect only; the caller closes the connection
+        my_key: bittensor.Keypair = settings.get_bittensor_wallet().get_hotkey()
+        log_extra = {"miner_hotkey": miner_hotkey, "executor_id": executor_id}
+        base_url = _miner_base_url(miner_address, miner_port)
+        private_key, public_key = self.ssh_service.generate_ssh_key(my_key.ss58_address)
+        is_key_sent = False
+        connection: asyncssh.SSHClientConnection | None = None
+        is_key_removed = False
+        try:
+            key_exchange_started = time.perf_counter()
+            upload_nonce = upload_nonce_for_miner(miner_hotkey)
+            await first_owner_hotkeys_read()  # DAH-6740: never sign against the empty map of a restart
+            ssh_request = SSHPubKeySubmitRequest(
+                public_key=public_key,
+                validator_signature=self._sign_validator_pubkey(my_key, public_key, nonce=upload_nonce),
+                validator_miner_signature=self._sign_validator_pubkey(
+                    my_key, public_key, nonce=upload_nonce, miner_hotkey=miner_hotkey
+                ),
+                owner_hotkey_signatures=self._owner_hotkey_signatures(my_key, public_key, upload_nonce, miner_hotkey),
+                executor_id=executor_id,
+                is_rental_request=False,
+                miner_hotkey=miner_hotkey,
+                nonce=upload_nonce,
+            )
+            is_key_sent = True
+            status, response_data = await self._make_rest_request(
+                method="POST",
+                url=f"{base_url}/api/validator/ssh-pubkey-submit",
+                json_data=self._serialize_request(ssh_request),
+                headers={**self._generate_auth_headers(my_key, miner_hotkey), "Content-Type": "application/json"},
+                timeout=REST_SSH_SUBMIT_TIMEOUT,
+                log_extra=log_extra,
+                operation_name="SSH key submit (scheduler)",
+            )
+            msg = _parse_miner_response(response_data) if status == 200 and response_data is not None else None
+            executor = msg.executors[0] if isinstance(msg, AcceptSSHKeyRequest) and msg.executors else None
+            if executor is None or executor.uuid.lower() != executor_id.lower():
+                raise NodeSshRefused(f"status={status} answer={str(msg or response_data)[:200]}")
+            host_policy = await self.attestation_service.prepare_host_policy(executor)
+            known_hosts = host_policy.known_hosts
+            key_exchange_ms = int((time.perf_counter() - key_exchange_started) * 1000)
+            ssh_connect_started = time.perf_counter()
+            connection = await node_ssh_connect(
+                host=executor.address,
+                port=executor.ssh_port,
+                username=executor.ssh_username,
+                client_keys=[
+                    asyncssh.import_private_key(
+                        self.ssh_service.decrypt_payload(my_key.ss58_address, private_key.decode("utf-8"))
+                    )
+                ],
+                known_hosts=known_hosts,
+                keepalive_interval=SCHEDULER_SSH_KEEPALIVE_INTERVAL_SECONDS,
+                keepalive_count_max=SCHEDULER_SSH_KEEPALIVE_COUNT_MAX,
+            )
+            ssh_connect_ms = int((time.perf_counter() - ssh_connect_started) * 1000)
+        finally:
+            if is_key_sent:
+                # sshd does not re-check an established session against authorized_keys, so the key goes now;
+                # a submit that timed out may still have installed it, a cancelled call still removes it
+                try:
+                    is_key_removed = await _cleanup_to_completion(
+                        self._remove_ssh_key_via_rest(
+                            base_url=base_url,
+                            my_key=my_key,
+                            public_key=public_key,
+                            miner_hotkey=miner_hotkey,
+                            executor_id=executor_id,
+                            log_extra=log_extra,
+                        )
+                    )
+                except BaseException:
+                    if connection is not None:
+                        connection.close()
+                    raise
+        if not is_key_removed:
+            # a connection is kept only while its key is known to be gone from the node
+            connection.close()
+            raise NodeSshKeyNotRemoved(executor_id)
+        registration = None
+        if settings.VALIDATION_COMPARISON_ENABLED:
+            registration = {
+                "observed_at": time.time(), "executor_ip": executor.address, "executor_port": executor.port,
+                "executor_ssh_port": executor.ssh_port,
+                "declared_ports": {"port_range": executor.port_range, "port_mappings": executor.port_mappings},
+                "price_per_gpu": executor.price_per_gpu,
+                "ssh_host_key": executor.ssh_host_key if known_hosts is not None else None,
+                "attestation_digest": host_policy.attestation_digest, "tee_type": host_policy.tee_type,
+                "tdx_attestation_passed": host_policy.attestation_passed,
+                "gpu_attestation_passed": host_policy.gpu_attestation_passed,
+            }
+        return NodeSshConnection(connection=connection, key_exchange_ms=key_exchange_ms,
+                                 ssh_connect_ms=ssh_connect_ms, observed_registration=registration)
 
 MinerServiceDep = Annotated[MinerService, Depends(MinerService)]

@@ -479,6 +479,10 @@ class PodSshReachabilityResponse(BaseModel):
     recorded: bool
 
 
+class CheckDecisionResponse(BaseModel):
+    recorded: bool
+
+
 GPU_DROP_DELIVERY_DISABLED = "disabled"
 GPU_DROP_DELIVERY_NOT_RENTED = "not_rented"
 

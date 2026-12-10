@@ -13,6 +13,7 @@ from urllib.parse import quote, urlencode
 import aiohttp
 import bittensor
 from protocol.vc_protocol.compute_requests import (
+    CheckDecisionResponse,
     DefaultDockerImage,
     DefaultDockerImagesResponse,
     ExecutorHealthCheckResponse,
@@ -34,6 +35,7 @@ from tenacity import retry, retry_if_result, stop_after_attempt, wait_fixed
 
 from clients.validator_portal_api import portal_owner_hotkeys
 from core.utils import _m, get_extra_info
+from scheduler.checks.base import TargetKind, Verdict
 from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
@@ -548,6 +550,36 @@ class BackendClient:
             # once a minute per down pod: the watch logs the counts, not every failed post
             non_200_log_level=logging.DEBUG,
             raise_on_4xx=True,
+        )
+
+    async def report_check_decision(
+        self,
+        executor_id: str,
+        *,
+        target_id: str,
+        target_kind: TargetKind,
+        check_name: str,
+        family: str,
+        verdict: Verdict,
+        reason: str | None,
+        evidence: dict[str, Any] | None,
+        decided_at: str,
+    ) -> CheckDecisionResponse | None:
+        """Store one decision of the check scheduler in the backend's history. None on any failure."""
+        return await self.post(
+            f"/internal/executors/{quote(str(executor_id), safe='')}/check-decisions",
+            CheckDecisionResponse,
+            json_data={
+                "target_id": target_id,
+                "target_kind": target_kind,
+                "check_name": check_name,
+                "family": family,
+                "verdict": verdict,
+                "reason": reason,
+                "evidence": evidence,
+                "decided_at": decided_at,
+            },
+            timeout=10,
         )
 
     async def get_filler_run_active(

@@ -1,0 +1,169 @@
+import bittensor
+
+from clients.backend_client import BackendClient
+from clients.subtensor_client import SubtensorClient
+from core.config import settings, shared_client
+from daos.scheduler_check_state import SchedulerCheckStateDao
+from scheduler.backend_data_source import RefreshedBackendDataSource
+from scheduler.checks.banned_gpu import BannedGpuCheck
+from scheduler.checks.banned_provider import BannedProviderCheck
+from scheduler.checks.base import Check, Family
+from scheduler.checks.collateral_status import CollateralStatusCheck
+from scheduler.checks.cpu_truth import CpuTruthCheck
+from scheduler.checks.disk_health import DiskHealthCheck
+from scheduler.checks.disk_pressure import DiskPressureCheck, IdleDiskPressureCheck
+from scheduler.checks.disk_space import DiskSpaceCheck
+from scheduler.checks.duplicate_executor import DuplicateExecutorCheck
+from scheduler.checks.docker_cpu import DockerCpuCheck
+from scheduler.checks.executor_image import ExecutorImageCheck
+from scheduler.checks.gpu_count import GpuCountCheck
+from scheduler.checks.gpu_fault import GpuFaultCheck
+from scheduler.checks.gpu_kernel_count import GpuKernelCountCheck
+from scheduler.checks.gpu_memory_health import GpuMemoryHealthCheck
+from scheduler.checks.gpu_model_measured import GpuModelMeasuredCheck
+from scheduler.checks.gpu_model_valid import GpuModelValidCheck
+from scheduler.checks.gpu_thermal_throttle import GpuThermalThrottleCheck
+from scheduler.checks.gpu_vram import GpuVramCheck
+from scheduler.checks.gpu_work_proof import GpuWorkProofCheck
+from scheduler.checks.grace_host_arch import GraceHostArchCheck
+from scheduler.checks.hardware_identity import HardwareIdentityCheck
+from scheduler.checks.host_pid_max import HostPidMaxCheck
+from scheduler.checks.login_user import LoginUserCheck
+from scheduler.checks.needrestart_guard import NeedrestartGuardCheck
+from scheduler.checks.nvlink_fault import NvlinkFaultCheck
+from scheduler.checks.nvml_digest import NvmlDigestCheck
+from scheduler.checks.pid_host_required import PidHostRequiredCheck
+from scheduler.checks.pinned_memory import PinnedMemoryCheck
+from scheduler.checks.ports import PortsCheck
+from scheduler.checks.provider_maintenance import ProviderMaintenanceCheck
+from scheduler.checks.registry_pull import RegistryPullCheck
+from scheduler.checks.rental_network import RentalNetworkCheck
+from scheduler.checks.rented_pod_ownership import RentedPodOwnershipCheck
+from scheduler.checks.rented_pod_proc_filesystem import RentedPodProcFilesystemCheck
+from scheduler.checks.rented_pod_resources import RentedPodResourcesCheck
+from scheduler.checks.rented_pod_ssh import RentedPodSshCheck
+from scheduler.checks.rented_pod_storage import RentedPodStorageCheck
+from scheduler.checks.spec_floor import SpecFloorCheck
+from scheduler.checks.split_disk import SplitDiskCheck
+from scheduler.checks.storage_limit import StorageLimitCheck
+from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
+from scheduler.checks.tdx_host import TdxHostCheck
+from scheduler.checks.verifyx import VerifyXCheck
+from scheduler.command_runner import CommandRunner
+from scheduler.core import Scheduler
+from scheduler.decision_publisher import BackendDecisionPublisher
+from scheduler.liumd_node_command_client import LiumdNodeCommandClient
+from scheduler.node_source import MinerNodeSource
+from scheduler.refreshed_storage import RefreshedStorage
+from services.matrix_validation_service import ValidationService
+from services.miner_service import MinerService
+from services.verifyx_validation_service import VerifyXValidationService
+
+SECONDS_PER_HOUR = 3600
+
+
+def construct_scheduler(
+    *,
+    backend_client: BackendClient,
+    miner_service: MinerService,
+    subtensor_client: SubtensorClient,
+    keypair: bittensor.Keypair,
+) -> Scheduler:
+    checks: list[Check] = [
+        RentedPodSshCheck(),
+        DiskSpaceCheck(),
+        DiskPressureCheck(),
+        RegistryPullCheck(),
+        GpuCountCheck(),
+        GpuVramCheck(),
+        GraceHostArchCheck(),
+        DiskHealthCheck(),
+        SpecFloorCheck(),
+        GpuModelValidCheck(),
+        CpuTruthCheck(),
+        GpuThermalThrottleCheck(),
+        SysboxRuntimeCheck(),
+        StorageLimitCheck(),
+        NvmlDigestCheck(shared_config_client=shared_client),
+        LoginUserCheck(),
+        HostPidMaxCheck(),
+        RentalNetworkCheck(),
+        DockerCpuCheck(),
+        PidHostRequiredCheck(),
+        ProviderMaintenanceCheck(),
+        RentedPodResourcesCheck(),
+        RentedPodProcFilesystemCheck(),
+        RentedPodStorageCheck(),
+        RentedPodOwnershipCheck(),
+        TdxHostCheck(),
+        SplitDiskCheck(),
+        ExecutorImageCheck(),
+        CollateralStatusCheck(),
+        PortsCheck(),
+        NeedrestartGuardCheck(),
+        GpuKernelCountCheck(),
+        BannedGpuCheck(),
+        BannedProviderCheck(),
+        HardwareIdentityCheck(),
+        GpuMemoryHealthCheck(),
+    ]
+    if settings.VALIDATION_COMPARISON_ENABLED:
+        checks = [check for check in checks if isinstance(check, (
+            TdxHostCheck, SplitDiskCheck, GpuCountCheck, ExecutorImageCheck, CollateralStatusCheck,
+            GpuVramCheck, GraceHostArchCheck, DiskHealthCheck, SpecFloorCheck, GpuModelValidCheck,
+            CpuTruthCheck, GpuThermalThrottleCheck, NvmlDigestCheck, PidHostRequiredCheck,
+            ProviderMaintenanceCheck, DiskSpaceCheck, GpuKernelCountCheck, BannedGpuCheck,
+            BannedProviderCheck, HardwareIdentityCheck, GpuMemoryHealthCheck, RentedPodResourcesCheck,
+            LoginUserCheck, HostPidMaxCheck, RentalNetworkCheck, DockerCpuCheck, RentedPodSshCheck,
+            RentedPodProcFilesystemCheck, RentedPodStorageCheck, RentedPodOwnershipCheck,
+        ))]
+        checks.append(DuplicateExecutorCheck(miner_service.redis_service))
+        if settings.SCHEDULER_GPU_CHECKS_ENABLED:
+            checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), PortsCheck()))
+    if settings.SCHEDULER_GPU_CHECKS_ENABLED:
+        # the services load the validator's native libraries, so they are built only when the checks run
+        validation_service = ValidationService()
+        checks.append(GpuWorkProofCheck(validation_service=validation_service))
+        checks.append(GpuModelMeasuredCheck(validation_service=validation_service))
+        checks.append(VerifyXCheck(verifyx_validation_service=VerifyXValidationService()))
+        checks.append(GpuFaultCheck())
+        checks.append(NvlinkFaultCheck())
+        checks.append(PinnedMemoryCheck())
+    backend_data_source = RefreshedBackendDataSource(
+        backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
+    )
+    command_runner = CommandRunner(
+        node_command_client=LiumdNodeCommandClient(
+            miner_service=miner_service, subtensor_client=subtensor_client, keypair=keypair
+        )
+    )
+    decision_publisher = BackendDecisionPublisher(backend_client)
+    storage = RefreshedStorage(
+        redis_service=miner_service.redis_service,
+        node_source=MinerNodeSource(
+            subtensor_client=subtensor_client,
+            miner_service=miner_service,
+            backend_data_source=backend_data_source,
+            refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS,
+        ),
+        backend_data_source=backend_data_source,
+        command_runner=command_runner,
+        decision_publisher=decision_publisher,
+    )
+    return Scheduler(
+        checks=checks,
+        storage=storage,
+        check_table=SchedulerCheckStateDao(checks),
+        command_runner=command_runner,
+        decision_publisher=decision_publisher,
+        period_seconds_by_family={
+            Family.POD_WATCH: settings.SCHEDULER_POD_WATCH_PERIOD_SECONDS,
+            Family.READS: settings.SCHEDULER_READS_PERIOD_SECONDS,
+            Family.HOST_CONFIG: settings.SCHEDULER_HOST_CONFIG_PERIOD_SECONDS,
+            Family.PORTS: settings.SCHEDULER_PORTS_PERIOD_SECONDS,
+            Family.HOST_UPKEEP: settings.SCHEDULER_HOST_UPKEEP_PERIOD_SECONDS,
+            Family.GPU: settings.SCHEDULER_GPU_PERIOD_SECONDS,
+            Family.NETWORK: settings.REGISTRY_PULL_PROBE_INTERVAL_HOURS * SECONDS_PER_HOUR,
+        },
+        task_timeout_seconds=settings.SCHEDULER_TASK_TIMEOUT_SECONDS,
+    )

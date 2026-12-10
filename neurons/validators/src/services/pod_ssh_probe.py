@@ -46,7 +46,7 @@ EXECUTOR_RESULT_MISSING = "EXECUTOR_RESULT_MISSING"
 POD_STATUS_RUNNING = "RUNNING"
 
 
-def _targets(rented: RentedExecutorsResponse) -> list[tuple[str, str, str, int, str | None]]:
+def pod_ssh_targets(rented: RentedExecutorsResponse) -> list[tuple[str, str, str, int, str | None]]:
     """(executor uuid, pod id, host, port, status) for every listed pod with a mapped SSH port, any status."""
     manual = {str(uuid).lower() for uuid in (rented.manual_rental_executors or {})}
     targets = []
@@ -77,7 +77,7 @@ async def probe_rented_pods(
     """This cycle's observations, keyed by the lower-cased executor uuid. Empty without a rented list."""
     if not rented:
         return {}
-    targets = _targets(rented)
+    targets = pod_ssh_targets(rented)
     if not targets:
         return {}
     limit = asyncio.Semaphore(concurrency)

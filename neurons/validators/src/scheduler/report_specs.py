@@ -1,0 +1,51 @@
+from typing import Any
+
+from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
+from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
+from services.task.result_handler import _canonicalize_published_gpu_names
+
+
+def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) -> dict[str, Any] | None:
+    # Only this registration's accepted readings and node decisions from the selected pass contribute.
+    if not pass_record["rental_unchanged"]:
+        return None
+    raw_by_command = {}
+    for exchange in raw_exchanges:
+        if any(exchange[key] != pass_record[key] for key in ("pass_id", "executor_uuid", "miner_hotkey")):
+            raise ValueError("Reading belongs to another scheduler pass or node registration")
+        for command in exchange["commands"]:
+            if command["outcome"]["error"] is None:
+                raw_by_command.setdefault(command["name"], []).append(command["outcome"]["reading"])
+    specs = None
+    if pass_record["specs"] is not None:
+        documents = raw_by_command.get(ReadMachineSpecs.name, [])
+        if len(documents) != 1:
+            raise ValueError("Expected one raw document for the accepted machine reading")
+        specs = _canonicalize_published_gpu_names(MachineSpecsReading.model_validate(documents[0]).specs)
+    if pass_record.get("host_capabilities_read"):
+        documents = raw_by_command.get(ProbeHostCapabilities.name, [])
+        if len(documents) != 1:
+            raise ValueError("Expected one raw document for the accepted capability reading")
+        capabilities = HostCapabilitiesReading.model_validate(documents[0])
+        specs = {**(specs or {}), **capabilities.specs}
+    if specs is not None:
+        # The wave keeps these readings in its event or context, or derives them in later checks.
+        for field in ("port_verify_first_miss", "split_disk", "gpu_identity", "vloopback_check"):
+            specs.pop(field, None)
+    for check in pass_record["checks"]:
+        decision = check["decision"]
+        if check["target"] != pass_record["executor_uuid"] or not decision or decision["verdict"] == "unknown":
+            continue
+        if decision["spec_values"]:
+            specs = {**(specs or {}), **decision["spec_values"]}
+    if specs is not None and pass_record.get("is_spot") is not None:
+        specs["is_spot"] = pass_record["is_spot"]
+    registrations = [exchange["registration"] for exchange in raw_exchanges if exchange.get("registration")]
+    if specs is not None and registrations:
+        registration = max(registrations, key=lambda observed: observed["observed_at"])
+        if "declared_ports" in registration:
+            specs.update(registration["declared_ports"])
+        specs["tdx_attestation_passed"] = registration["tdx_attestation_passed"]
+        if registration["gpu_attestation_passed"] is not None:
+            specs["gpu_attestation_passed"] = registration["gpu_attestation_passed"]
+    return specs

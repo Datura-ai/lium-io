@@ -5,6 +5,7 @@ import json
 import os
 import time
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from clients.backend_client import BackendClient, BackendRejected
 from clients.subtensor_client import ProviderPortalDataUnavailable, SubtensorClient
@@ -61,6 +62,8 @@ from services.redis_service import (
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
 from services.pod_ssh_probe import attach_pod_ssh, pod_ssh_only_results, probe_rented_pods
 from services.rented_pod_watch import RentedPodWatch
+from services.validation_observations import snapshot_missing_node_results, snapshot_wave_attempt, wave_attempt_id
+from scheduler.construct import construct_scheduler
 from services.task.availability import RunningOutageTally, silence_availability_errors_on_our_own_outage
 from services.task.checks.duplicate_executor import keep_one_executor_per_gpu, keep_one_miner_per_executor
 from services.task.checks.verifyx import MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS
@@ -248,6 +251,12 @@ class Validator:
         )
         # DAH-5215: re-probes rented pods' SSH between cycles; observe only.
         self.rented_pod_watch = RentedPodWatch(backend_client=self.backend_client)
+        self.scheduler = construct_scheduler(
+            backend_client=self.backend_client,
+            miner_service=self.miner_service,
+            subtensor_client=self.subtensor_client,
+            keypair=keypair,
+        )
 
         # the tempo index already submitted (or read, in shadow, or found empty): should_set_weights stays true for a
         # tick or two after a submission, and a second attempt for the same frozen window would be rejected as too fast
@@ -327,7 +336,13 @@ class Validator:
             )
             return False
 
+    @property
+    def is_scheduler_loop_started(self) -> bool:
+        # start() runs no background loop under DRY_RUN, so there the wave stays the only checker
+        return settings.VALIDATOR_SCHEDULER_ENABLED and not settings.DRY_RUN
+
     async def sync(self):
+        attempt_token = None
         try:
             logger.info(
                 _m(
@@ -432,6 +447,10 @@ class Validator:
                 ),
             )
 
+            # DAH-8032: with the scheduler on, sync() keeps the miners, weights and settlement above and runs no wave
+            if self.is_scheduler_loop_started and not settings.VALIDATION_COMPARISON_ENABLED:
+                return
+
             # Kept out of last_job_run_blocks on purpose: that field is the throttle's memory of
             # the previous cycle, and sync() can still return early below. Zeroing it would leave
             # the gate open on every following tick instead of running one cycle.
@@ -441,6 +460,8 @@ class Validator:
                 cycle_asked_for_now
                 or current_block - self.last_job_run_blocks >= settings.BLOCKS_FOR_JOB
             ):
+                if settings.VALIDATION_COMPARISON_ENABLED:
+                    attempt_token = wave_attempt_id.set(str(uuid4()))
                 job_block = (current_block // settings.BLOCKS_FOR_JOB) * settings.BLOCKS_FOR_JOB
                 job_batch_id = await self.subtensor_client.get_time_from_block(job_block)
 
@@ -687,6 +708,9 @@ class Validator:
                             task.cancel()
                     # DAH-6951: the cycle end publishes every node itself; an early publish still running would land after it
                     await self.stop_early_publishes()
+
+                    if settings.VALIDATION_COMPARISON_ENABLED:
+                        snapshot_wave_attempt(miners, miner_coldkeys, job_block, job_batch_id, all_job_results)
 
                     # DAH-4658: before the duplicate pass and the GPU count, so a carried result counts in both
                     # DAH-6564: one cycle-end read of the rented list, shared by the carry and the rental-change rule
@@ -1037,6 +1061,8 @@ class Validator:
                 exc_info=True,
             )
         finally:
+            if attempt_token is not None:
+                wave_attempt_id.reset(attempt_token)
             # Persist the current accumulator on every cycle so an unclean
             # restart (SIGKILL / OOM / liveness preempt) does not lose the
             # in-memory state — graceful stop() alone is not enough.
@@ -1613,6 +1639,8 @@ class Validator:
         """
         if not result_missing:
             return
+        if settings.VALIDATION_COMPARISON_ENABLED:
+            snapshot_missing_node_results(result_missing, job_batch_id)
         metagraph_coldkeys = {miner.hotkey: miner.coldkey for miner in miners}
         skipped = []
         for miner_hotkey, results in result_missing.items():
@@ -1904,6 +1932,10 @@ class Validator:
                 if settings.RENTED_POD_WATCH_INTERVAL_SECONDS > 0:
                     self.rented_pod_watch_task = asyncio.create_task(
                         self.rented_pod_watch.run(lambda: self.should_exit)
+                    )
+                if self.is_scheduler_loop_started:
+                    self.scheduler_task = asyncio.create_task(
+                        self.scheduler.run_scheduler(lambda: self.should_exit)
                     )
                 # which code saturates the loop the lane shares with the wave (core/loop_sampler.py)
                 self.loop_sampler_stop = start_loop_sampler()

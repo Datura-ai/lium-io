@@ -229,6 +229,7 @@ class JobResult(BaseModel):
     # DAH-2340 wire reasons for the backend; [] when no catalogued reason was recorded.
     zero_incentive_reasons: list[IncentiveReason] = Field(default_factory=list, exclude=True)
 
+    _wave_checks: list[dict] | None = PrivateAttr(default=None)
     _mixed_formula_inputs: "MixedFormulaInputs | None" = PrivateAttr(default=None)
 
     def set_incentive_split(self, rented: float, idle: float) -> None:

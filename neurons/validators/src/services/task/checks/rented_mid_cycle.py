@@ -3,7 +3,7 @@ import time
 
 import redis.exceptions
 
-from services.redis_service import PENDING_RENTER_CREATE, create_started_at_key
+from services.redis_service import PENDING_RENTER_CREATE, RedisService, create_started_at_key
 
 from ..messages import TenantEnforcementMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
@@ -29,15 +29,24 @@ async def renter_pod_created_since_cycle_start(ctx: Context) -> str | None:
     if listed_at is None:
         # no read time (a list built outside the backend client): the task start, the latest it can have been read
         listed_at = time.time() - (time.monotonic() - ctx.started_at_monotonic)
+    at_start = rental_of_this_node(ctx)
+    listed = frozenset(pod.pod_id for pod in at_start.pods) if at_start else frozenset()
+    return await renter_pod_created_after_snapshot(
+        ctx.services.redis, ctx.miner_hotkey, ctx.executor.uuid, listed, listed_at,
+    )
+
+
+async def renter_pod_created_after_snapshot(
+    redis_service: RedisService, miner_hotkey: str, executor_uuid: str, listed: frozenset[str], listed_at: float,
+) -> str | None:
+    # Either a pending renter create absent at the snapshot, or one that started after the snapshot.
     try:
         # asyncio.timeout, not wait_for: on 3.11 wait_for drops a cancel that lands as the read completes
         async with asyncio.timeout(RENT_MARK_READ_TIMEOUT_SECONDS):
-            pending = await ctx.services.redis.get_pending_pods(ctx.miner_hotkey, ctx.executor.uuid)
-            stamp = await ctx.services.redis.get(create_started_at_key(ctx.miner_hotkey, ctx.executor.uuid))
+            pending = await redis_service.get_pending_pods(miner_hotkey, executor_uuid)
+            stamp = await redis_service.get(create_started_at_key(miner_hotkey, executor_uuid))
     except (redis.exceptions.RedisError, TimeoutError, ValueError):
         return None
-    at_start = rental_of_this_node(ctx)
-    listed = {pod.pod_id for pod in at_start.pods} if at_start else set()
     for item in pending:
         if item.get(PENDING_RENTER_CREATE) and item.get("pod_id") not in listed:
             return item.get("pod_id") or POD_UNKNOWN

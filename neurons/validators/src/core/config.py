@@ -481,6 +481,21 @@ class Settings(BaseSettings):
         env="RENTED_POD_WATCH_NO_BANNER_RETRY_TIMEOUT_SECONDS", default=20.0, gt=0
     )
     RENTED_POD_WATCH_NO_BANNER_MISSES: int = Field(env="RENTED_POD_WATCH_NO_BANNER_MISSES", default=10, ge=1)
+    # DAH-8032: on, the scheduler (src/scheduler/) runs the checks by their own due times and sync() runs no wave
+    VALIDATION_COMPARISON_ENABLED: bool = False
+    VALIDATOR_SCHEDULER_ENABLED: bool = Field(env="VALIDATOR_SCHEDULER_ENABLED", default=False)
+    SCHEDULER_POD_WATCH_PERIOD_SECONDS: int = Field(env="SCHEDULER_POD_WATCH_PERIOD_SECONDS", default=60, gt=0)
+    SCHEDULER_READS_PERIOD_SECONDS: int = Field(env="SCHEDULER_READS_PERIOD_SECONDS", default=300, gt=0)
+    SCHEDULER_HOST_CONFIG_PERIOD_SECONDS: int = Field(env="SCHEDULER_HOST_CONFIG_PERIOD_SECONDS", default=3600, gt=0)
+    # the wave checks the ports once per cycle of BLOCKS_FOR_JOB blocks
+    SCHEDULER_PORTS_PERIOD_SECONDS: int = Field(env="SCHEDULER_PORTS_PERIOD_SECONDS", default=900, gt=0)
+    # the wave runs its host repairs once per cycle too
+    SCHEDULER_HOST_UPKEEP_PERIOD_SECONDS: int = Field(env="SCHEDULER_HOST_UPKEEP_PERIOD_SECONDS", default=900, gt=0)
+    # on, the scheduler runs the GPU work-proof and VerifyX on idle nodes; the wave runs its own on the same cards
+    SCHEDULER_GPU_CHECKS_ENABLED: bool = Field(env="SCHEDULER_GPU_CHECKS_ENABLED", default=False)
+    SCHEDULER_GPU_PERIOD_SECONDS: int = Field(env="SCHEDULER_GPU_PERIOD_SECONDS", default=900, gt=0)
+    SCHEDULER_TASK_TIMEOUT_SECONDS: int = Field(env="SCHEDULER_TASK_TIMEOUT_SECONDS", default=600, gt=0)
+    SCHEDULER_SOURCE_REFRESH_SECONDS: int = Field(env="SCHEDULER_SOURCE_REFRESH_SECONDS", default=15, gt=0)
     # A rented node whose scrape, run in the already-running executor, finds the GPU runtime
     # dead on the host (NVML: driver not loaded, GPU lost, GPU requires reset, GPU not found; or zero
     # cards) is reset the way POD_NOT_RUNNING and GPU_MISSING are: verified job cleared, so the backend

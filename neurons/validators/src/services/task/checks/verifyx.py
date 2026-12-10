@@ -480,11 +480,7 @@ class VerifyXCheck:
             verifyx_network = sanitized.get("network", {})
             speedtest_network = base_specs.get("network", {}) or {}
             updated_specs = dict(base_specs)
-            updated_specs.update(
-                {
-                    "ram": sanitized.get("ram", updated_specs.get("ram")),
-                }
-            )
+            updated_specs.update(verifyx_resource_specs(sanitized, base_specs))
 
             # Each direction keeps its previous EMA when Cloudflare, not the host, failed it (see
             # _fallback_upload_reading); a download fallback feeds the package reading, never 0.
@@ -523,20 +519,6 @@ class VerifyXCheck:
                 unavailable_readings,
                 keep_previous_on_none=upload_blocked or prev_upload is None,
             )
-
-            # Update storage specs if storage is present. Merged rather than replaced: VerifyX
-            # measures only its own df-derived fields, so overwriting the dict wholesale would drop
-            # the scrape's docker usage breakdown on every node where VerifyX runs.
-            # The scrape's own total/used/free win: they count the filler's preallocated run volume
-            # as free (a rental removes it), and VerifyX's raw df put it back as used, so an idle
-            # node listed terabytes less free disk until the next cycle without VerifyX.
-            if "hard_disk" in sanitized:
-                verifyx_hard_disk = sanitized.get("hard_disk")
-                scraped_hard_disk = updated_specs.get("hard_disk")
-                if isinstance(verifyx_hard_disk, dict) and isinstance(scraped_hard_disk, dict):
-                    updated_specs["hard_disk"] = {**verifyx_hard_disk, **scraped_hard_disk}
-                else:
-                    updated_specs["hard_disk"] = verifyx_hard_disk
 
             event = render_message(
                 Msg.VERIFY_SUCCESS,
@@ -797,13 +779,18 @@ def verifyx_verdict(
     ema_download = gated_download_ema(network, prev_ema)
     if download_gate(ema_download, prev_ema, first_pass=first_pass) == "too_slow":
         return False
-    # The verdict holds no count: a 429 is read as within MAX_KEPT_UPLOAD_PROBES.
-    upload_fallback = bool(network.get("cloudflare_upload_fallback"))
-    upload = _fallback_upload_reading(network.get("upload_speed"), upload_fallback)
+    upload = _fallback_upload_reading(network.get("upload_speed"), bool(network.get("cloudflare_upload_fallback")))
+    return not upload_too_slow(gated_upload_ema(network, prev_ema), upload, prev_ema, first_pass=first_pass)
+
+
+def gated_upload_ema(verifyx_network: dict, prev_ema: NetworkEMA | None) -> float | None:
+    """The upload EMA the gate reads for one judged probe, computed from the stored EMA without
+    writing anything. It holds no count: a 429 is read as within MAX_KEPT_UPLOAD_PROBES."""
+    upload_fallback = bool(verifyx_network.get("cloudflare_upload_fallback"))
+    upload = _fallback_upload_reading(verifyx_network.get("upload_speed"), upload_fallback)
     prev_upload = prev_ema.ema_verifyx_upload_speed if prev_ema else None
     kept = upload is None and (upload_fallback or prev_upload is None)
-    ema_upload = prev_upload if kept else _ema_if_gated(_upload_ema_base(prev_upload, upload), upload)
-    return not upload_too_slow(ema_upload, upload, prev_ema, first_pass=first_pass)
+    return prev_upload if kept else _ema_if_gated(_upload_ema_base(prev_upload, upload), upload)
 
 
 def _upload_ema_base(prev_upload: float | None, reading: object) -> float | None:
@@ -1144,6 +1131,20 @@ def specs_with_last_known_verifyx_ema(ctx: Context, network_ema: NetworkEMA | No
         network.setdefault("ema_verifyx_upload_speed", network_ema.ema_verifyx_upload_speed)
     specs["network"] = network
     return specs
+
+
+def verifyx_resource_specs(judged_figures: dict, scraped_specs: dict) -> dict:
+    # Scraped disk usage treats removable filler storage as free.
+    resource_specs = {"ram": judged_figures.get("ram", scraped_specs.get("ram"))}
+    if "hard_disk" in judged_figures:
+        measured_disk = judged_figures["hard_disk"]
+        scraped_disk = scraped_specs.get("hard_disk")
+        resource_specs["hard_disk"] = (
+            {**measured_disk, **scraped_disk}
+            if isinstance(measured_disk, dict) and isinstance(scraped_disk, dict)
+            else measured_disk
+        )
+    return resource_specs
 
 
 def _to_iso(value: Any) -> Any:
