@@ -923,6 +923,15 @@ class HardwareIdentityMessages:
         remediation="Remove any mount or script over /sys/class/dmi/id on the host and in the executor "
         "container, and make sure every GPU NVML reports is listed in /proc/driver/nvidia/gpus.",
     )
+    KERNEL_GPU_UUIDS_MISSING = MessageTemplate(
+        event="The kernel's GPU list could not be read",
+        reason="KERNEL_GPU_UUIDS_MISSING",
+        severity="warning",
+        category="policy",
+        impact="Score set to 0 until the list is readable",
+        remediation="Make /proc/driver/nvidia/gpus readable in the executor container (the NVIDIA driver "
+        "must be loaded and the directory must not be hidden or replaced).",
+    )
     OK = MessageTemplate(
         event="Host hardware identity ok",
         reason="HARDWARE_IDENTITY_OK",
@@ -1041,6 +1050,15 @@ class SysboxRequiredMessages:
         category="policy",
         impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
         remediation="Re-run the executor installer (nvidia_docker_sysbox_setup.sh) while the node has no rental.",
+    )
+    SYSBOX_OUTDATED_RENTED = MessageTemplate(
+        event="Sysbox older than the minimum on a rented executor",
+        reason="SYSBOX_BELOW_MINIMUM_VERSION",
+        severity="error",
+        # an availability error: the backend hides the node and refuses new rentals, a rental on it runs on
+        category=AVAILABILITY_CATEGORY,
+        impact="Node hidden and not rentable until its Sysbox is at the minimum version (a running rental is kept)",
+        remediation="Re-run the executor installer (nvidia_docker_sysbox_setup.sh) once the current rental ends.",
     )
     SYSBOX_OK = MessageTemplate(
         event="Sysbox requirement satisfied",
@@ -1935,6 +1953,12 @@ class GpuUsageMessages:
         "{vram_utilization}, with Lium's filler running on the node. Stop the GPU processes "
         "outside Lium's containers and re-run your node: {processes}. Leave Lium's own filler "
         "running: {fillers}."
+    )
+    USAGE_HIGH_FILLER_COPY_REMEDIATION = (
+        "GPU {gpu_index}: utilization {gpu_utilization} and memory utilization {vram_utilization}. "
+        "The load comes from a copy of Lium's idle job of another of your nodes: {processes}. Lium "
+        "did not start it on this node. Remove only this copy and re-run your node; leave Lium's "
+        "jobs on your other nodes running."
     )
     FOREIGN_PROCESS_IN_FILLER_REMEDIATION = (
         "A GPU process that is not the workload of Lium's filler runs inside the filler container: "

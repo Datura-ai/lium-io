@@ -693,6 +693,8 @@ class ProfilerStepName(str, enum.Enum):
     # DAH-3246: the image-presence probe, once folded into DOCKER_PULL (whose value was ~0.4 s
     # of probe on a rental whose pull was skipped). Its own step from here on.
     DOCKER_IMAGE_INSPECT = "Docker image inspect step finished"
+    # DAH-6855: the rental egress rules written and read back, once part of the step after it
+    RENTAL_EGRESS = "Rental egress step finished"
     CUSTOM_DOCKER_BUILD = "Custom docker build step finished"
     DOCKER_PULL = "Docker pull step finished"
     CONTAINER_CLEANING = "Container cleaning step finished"

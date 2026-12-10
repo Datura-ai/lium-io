@@ -379,6 +379,11 @@ class Settings(BaseSettings):
     VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(
         env="VALIDATOR_LIUMD_EVIDENCE_MODE", default="shadow"
     )
+    # shadow: a node with no kernel GPU list is only logged; enforce: it fails the cycle. The backend's
+    # KERNEL_GPU_UUID_DUPLICATE_ENFORCE is the other half of the same switch: flip both together.
+    VALIDATOR_KERNEL_GPU_UUID_MODE: Literal["shadow", "enforce"] = Field(
+        env="VALIDATOR_KERNEL_GPU_UUID_MODE", default="shadow"
+    )
     # Prod repair path: fetch the liumd manifest from lium-io main and replace a missing/stale
     # /usr/local/bin/liumd only after the manifest sha256 matches.
     LIUMD_BINARY_REFRESH_ENABLED: bool = Field(env="LIUMD_BINARY_REFRESH_ENABLED", default=False)
@@ -399,7 +404,8 @@ class Settings(BaseSettings):
     )
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default="")
     # An unrented node whose Sysbox is older than SYSBOX_MIN_VERSION is not listed (SysboxRequiredCheck). off = not
-    # checked; log (default) = passes, the event records the old version; on = fails. Not on yet: providers get 48
+    # checked; log (default) = passes, the event records the old version; on = fails, and a rented node below it takes
+    # no new rentals while its running rental is kept. Not on yet: providers get 48
     # hours' notice to re-run the installer first. The security owner sets on when the notice ends.
     SYSBOX_MIN_VERSION_ENFORCE: Literal["off", "log", "on"] = Field(env="SYSBOX_MIN_VERSION_ENFORCE", default="log")
     SYSBOX_MIN_VERSION: str = Field(env="SYSBOX_MIN_VERSION", default="0.7.2", pattern=r"^\d+\.\d+\.\d+$")
