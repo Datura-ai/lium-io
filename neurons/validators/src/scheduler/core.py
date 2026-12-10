@@ -1,5 +1,6 @@
-"""One pass a minute over a due-time table instead of the wave. Two levels: `run_pass` reads the telemetry of
-every node, `process_node` takes one node from that telemetry to its saved decisions."""
+"""One pass a minute over a due-time table instead of the wave. Two levels: `run_pass` gives every node a task,
+`process_node` takes one node from its telemetry to its saved decisions. Nodes, rentals and telemetry come from
+the storage; the core reads nothing from the outside itself."""
 
 import asyncio
 import logging
@@ -9,7 +10,7 @@ from typing import Any
 
 from scheduler.checks.base import Check, Decision, Family
 from scheduler.commands.base import Command
-from scheduler.commands.node_telemetry import NodeTelemetryReading, ReadNodeTelemetry
+from scheduler.commands.node_telemetry import NodeTelemetryReading
 from scheduler.due_checks import (
     CheckRow,
     DueCheck,
@@ -19,8 +20,9 @@ from scheduler.due_checks import (
     is_node_rented,
     should_publish_decision,
 )
-from scheduler.interfaces import BackendDataSource, CheckTable, CommandRunner, DecisionPublisher, NodeSource
+from scheduler.interfaces import CheckTable, CommandRunner, DecisionPublisher
 from scheduler.start_conditions import get_start_blocker
+from scheduler.storage import Storage
 from scheduler.targets import Node
 
 logger = logging.getLogger(__name__)
@@ -28,9 +30,6 @@ logger = logging.getLogger(__name__)
 PASS_PERIOD_SECONDS: float = 60.0
 # a check due before the middle of the gap to the next pass runs in this pass
 DUE_SOON_SECONDS: float = PASS_PERIOD_SECONDS / 2
-TELEMETRY_TIMEOUT_SECONDS: float = 10.0
-# nodes read and started at the same time; the rest of the pass waits its turn
-NODES_AT_ONCE: int = 50
 # a check that decided nothing comes back after this long, or after its family period if that is sooner
 RETRY_AFTER_NO_DECISION_SECONDS: float = 300.0
 
@@ -40,8 +39,7 @@ class Scheduler:
         self,
         *,
         checks: list[Check],
-        node_source: NodeSource,
-        backend_data_source: BackendDataSource,
+        storage: Storage,
         check_table: CheckTable,
         command_runner: CommandRunner,
         decision_publisher: DecisionPublisher,
@@ -49,8 +47,7 @@ class Scheduler:
         task_timeout_seconds: float,
     ) -> None:
         self.checks = checks
-        self.node_source = node_source
-        self.backend_data_source = backend_data_source
+        self.storage = storage
         self.check_table = check_table
         self.command_runner = command_runner
         self.decision_publisher = decision_publisher
@@ -58,7 +55,6 @@ class Scheduler:
         self.task_timeout_seconds = task_timeout_seconds
         # one task at a time per node; the task object is held because asyncio keeps only a weak reference
         self.task_by_executor_id: dict[str, asyncio.Task] = {}
-        self.node_slots = asyncio.Semaphore(NODES_AT_ONCE)
 
     async def run_scheduler(self, should_exit: Callable[[], bool]) -> None:
         while not should_exit():
@@ -70,35 +66,23 @@ class Scheduler:
             await asyncio.sleep(max(0.0, PASS_PERIOD_SECONDS - (time.monotonic() - pass_started_at)))
 
     async def run_pass(self) -> None:
-        # the telemetry of every free node first, then each of them gets its own task;
-        # a node whose previous task still runs waits for the next pass
+        # every node gets its own task; a node whose previous task still runs waits for the next pass
         pass_started_at = time.time()
         # taken before the rows are read: a task that ends while they load has saved rows this pass does not see
         busy_executor_ids = set(self.task_by_executor_id)
-        nodes, rows = await asyncio.gather(self.node_source.get_nodes(), self.check_table.load_rows())
-        free_nodes = [node for node in nodes if node.executor_id not in busy_executor_ids]
-        telemetry_of_each_node = await asyncio.gather(*[self.read_telemetry(node) for node in free_nodes])
-        for node, telemetry in zip(free_nodes, telemetry_of_each_node):
-            task = asyncio.create_task(self.process_node(node, telemetry, rows, pass_started_at))
+        nodes, rows = await asyncio.gather(self.storage.get_nodes(), self.check_table.load_rows())
+        for node in nodes:
+            if node.executor_id in busy_executor_ids:
+                continue
+            task = asyncio.create_task(self.process_node(node, rows, pass_started_at))
             self.task_by_executor_id[node.executor_id] = task
             task.add_done_callback(self.forget_task)
-        logger.info(
-            "scheduler pass: nodes=%d still_busy=%d silent=%d seconds=%.1f",
-            len(nodes),
-            len(busy_executor_ids),
-            sum(telemetry is None for telemetry in telemetry_of_each_node),
-            time.time() - pass_started_at,
-        )
+        logger.info("scheduler pass: nodes=%d still_busy=%d", len(nodes), len(busy_executor_ids))
 
-    async def process_node(
-        self,
-        node: Node,
-        telemetry: NodeTelemetryReading | None,
-        rows: dict[tuple[str, str], CheckRow],
-        pass_started_at: float,
-    ) -> None:
-        # one node, top to bottom: the due checks its telemetry does not block, their commands, each rule's decision
-        await self.publish_telemetry(node, telemetry, pass_started_at)
+    async def process_node(self, node: Node, rows: dict[tuple[str, str], CheckRow], pass_started_at: float) -> None:
+        # one node, top to bottom: its telemetry, the due checks nothing blocks, their commands, each rule's decision
+        stored_telemetry = await self.storage.get_telemetry(node)
+        telemetry = None if stored_telemetry is None else stored_telemetry.reading
 
         due_checks = get_due_checks(self.checks, node, rows, due_before=pass_started_at + DUE_SOON_SECONDS)
         startable_checks = await self.keep_startable_checks(due_checks, node, telemetry, rows, pass_started_at)
@@ -108,7 +92,7 @@ class Scheduler:
         readings_by_command = await self.run_commands(node, startable_checks)
         finished_at = time.time()
         # read again: a rental that began or ended during the check makes its readings worthless
-        backend_data = await self.backend_data_source.get_backend_data()
+        backend_data = await self.storage.get_backend_data()
         if is_node_rented(node, backend_data) != node.is_rented:
             logger.info("node changed hands during its checks: node=%s", node.executor_id)
             readings_by_command = {}
@@ -132,32 +116,6 @@ class Scheduler:
         del self.task_by_executor_id[executor_id]
         if not task.cancelled() and task.exception() is not None:
             logger.error("node task failed: node=%s", executor_id, exc_info=task.exception())
-
-    async def read_telemetry(self, node: Node) -> NodeTelemetryReading | None:
-        # None when the node did not answer in time
-        read_telemetry = ReadNodeTelemetry()
-        try:
-            # the wait for a slot is not the node's fault: the timeout starts after it
-            async with self.node_slots:
-                readings_by_command = await asyncio.wait_for(
-                    self.command_runner.do_many(node, [read_telemetry], one_at_a_time=False),
-                    timeout=TELEMETRY_TIMEOUT_SECONDS,
-                )
-        except Exception:
-            logger.exception("telemetry failed: node=%s", node.executor_id)
-            return None
-        return readings_by_command.get(read_telemetry)
-
-    async def publish_telemetry(
-        self, node: Node, telemetry: NodeTelemetryReading | None, pass_started_at: float
-    ) -> None:
-        # a failed publish must not stop the node's checks
-        if telemetry is None:
-            return
-        try:
-            await self.decision_publisher.publish_telemetry(node, telemetry, pass_started_at)
-        except Exception:
-            logger.exception("telemetry publish failed: node=%s", node.executor_id)
 
     async def keep_startable_checks(
         self,

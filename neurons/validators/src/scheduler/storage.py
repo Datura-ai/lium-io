@@ -1,0 +1,51 @@
+"""Where the scheduler takes what it knows about the outside world. The core never asks a miner, the backend or
+a node for these: it takes the last known value from the storage and trusts the storage to keep it fresh.
+
+Who fills the storage is not the core's business. Today the storage reads a value itself when it has none young
+enough; later a loop of its own fills it; later still a stream from the node does. The core stays the same."""
+
+from dataclasses import dataclass
+from typing import Protocol
+
+from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+
+from scheduler.commands.node_telemetry import NodeTelemetryReading
+from scheduler.targets import Node
+
+
+@dataclass(frozen=True)
+class StoredTelemetry:
+    reading: NodeTelemetryReading
+    read_at: float    # unix time the node answered; a rule that needs young figures compares it with now
+
+
+class Storage(Protocol):
+    async def get_nodes(self) -> list[Node]:
+        """Every node the scheduler checks: the nodes the miners list merged with the backend's rentals.
+
+        In: nothing.
+        Out: one `Node` per executor, with `is_rented` and its rented pods as the backend last said. A manual
+        rental is left out. A node only the backend knows is included.
+        Freshness: the miners' lists and the rentals are each as old as the storage lets them get.
+        """
+        ...
+
+    async def get_backend_data(self) -> RentedExecutorsResponse:
+        """What the backend last said about rentals.
+
+        In: nothing.
+        Out: the backend's rented list as it is, the same one `get_nodes` merged in or a newer one.
+        Used after a node's commands: a rental that began or ended meanwhile makes their readings worthless.
+        """
+        ...
+
+    async def get_telemetry(self, node: Node) -> StoredTelemetry | None:
+        """The node's last telemetry.
+
+        In: the node.
+        Out: the reading with the time the node gave it, or None when the storage has nothing young enough:
+        the node did not answer, or its last answer is older than the storage keeps. None is how the core
+        learns a node is silent.
+        A reading is published to the backend by whoever put it into the storage, once, not by the core.
+        """
+        ...
