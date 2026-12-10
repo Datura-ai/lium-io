@@ -49,6 +49,7 @@ from scheduler.checks.ports import PortsCheck
 from scheduler.checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
 from scheduler.checks.provider_maintenance import ProviderMaintenanceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
+from scheduler.checks.rental_egress import RentalEgressGuardCheck
 from scheduler.checks.rental_network import RentalNetworkCheck
 from scheduler.checks.rental_verification import RentalVerificationCheck
 from scheduler.checks.rented_gpu_inventory import RentedGpuInventoryCheck
@@ -145,10 +146,10 @@ def construct_scheduler(
                        PostRentalGpuRecheckCheck(miner_service.redis_service), GpuUsageCheck(miner_service.redis_service),
                        MachineLoadCheck(), SysboxLayerResetCheck(), SysboxRuntimeWrapperCheck(), GpuLossHoldCheck(miner_service.redis_service),
                        CachedTemplateVerificationCheck(backend_client), RentalVerificationCheck(), SysboxUpgradeCheck(),
-                       HalfStartedStopRetryCheck(miner_service.redis_service), SshdAuthLogCheck(), TenantEnforcementCheck(), StaleContainerCleanupCheck(),
+                       HalfStartedStopRetryCheck(miner_service.redis_service), SshdAuthLogCheck(), TenantEnforcementCheck(), StaleContainerCleanupCheck(), RentalEgressGuardCheck(),
                        CustomBuildOrphanSweepCheck(miner_service.redis_service), SshdBootstrapCheck(miner_service.redis_service)))
         if settings.SCHEDULER_GPU_CHECKS_ENABLED:
-            checks.extend((GpuAttestationIdentityCheck(), IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
+            checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
             if settings.IDLE_DISK_WRITE_CHECK_ENABLED:
                 checks.append(IdleDiskWriteCheck())
             if settings.NO_OUTBOUND_INTERNET_CHECK_ENABLED:
@@ -165,6 +166,7 @@ def construct_scheduler(
         checks.append(NvlinkFaultCheck())
         checks.append(PinnedMemoryCheck())
         if settings.VALIDATION_COMPARISON_ENABLED:
+            checks.append(GpuAttestationIdentityCheck())
             # Start the listeners after other node commands so their lifetime covers the external read.
             checks.append(PortsCheck())
     backend_data_source = RefreshedBackendDataSource(
