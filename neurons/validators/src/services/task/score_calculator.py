@@ -7,7 +7,7 @@ based on executor checks and rental state.
 from dataclasses import dataclass
 
 from core.config import settings, shared_client
-from services.executor_image_policy import ImageVerdict
+from services.executor_image_policy import ExecutorImageReport, ImageVerdict
 from services.gpu_spec_table import normalize_gpu_model, reference_gpu_model
 from services.task.pipeline import Context
 
@@ -77,7 +77,7 @@ def calculate_scores(
     image = getattr(ctx.state, "executor_image_report", None)
     ema = ((ctx.state.specs or {}).get("network") or {}).get("ema_verifyx_download_speed")
     return scores_from_inputs(ScoreInputs(
-        image_refused=bool(image and executor_image_refused(image.status, image.rented_when_read)),
+        image_refused=bool(image and executor_image_refused(image)),
         price_per_gpu=ctx.executor.price_per_gpu, price_limit=price_limit, tdx_refused=_tdx_gate_failed(ctx),
         cpu_truth_passed=ctx.cpu_truth_passed,
         spec_floor_passed=ctx.spec_floor_passed,
@@ -98,8 +98,8 @@ def calculate_scores(
     ))
 
 
-def executor_image_refused(status: ImageVerdict, rented_when_read: bool) -> bool:
-    return status is ImageVerdict.UNOFFICIAL or (status is ImageVerdict.OUTDATED and not rented_when_read)
+def executor_image_refused(image: ExecutorImageReport) -> bool:
+    return image.status is ImageVerdict.UNOFFICIAL or (image.status is ImageVerdict.OUTDATED and not image.rented_when_read)
 
 
 def gpu_price_limit(model: str, capacity_mb: int | None, base_price: float, max_price_rate: float) -> float | None:
