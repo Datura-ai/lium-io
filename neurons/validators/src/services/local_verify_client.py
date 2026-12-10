@@ -32,6 +32,12 @@ from typing import Any
 
 import aiohttp
 import asyncssh
+from datura.rental_egress import (
+    HELPER_TIMEOUT_SECONDS,
+    RENTAL_EGRESS_APPLY_PATH,
+    RENTAL_EGRESS_APPLY_PURPOSE,
+    RENTAL_EGRESS_CAPABILITY,
+)
 from datura.requests.validator_requests import (
     LOCAL_VERIFY_CAPABILITY,
     LOCAL_VERIFY_SCHEMA,
@@ -45,7 +51,7 @@ from datura.requests.validator_requests import (
 # when it is built — a name only the type checker sees leaves every cycle unbuildable
 # (test_rented_machine_check.test_context_annotations_resolve_at_runtime).
 from services.matrix_validation_service import ValidationResult
-from services.node_host import public_host_connector
+from services.node_host import node_session, trusted_session
 from services.verifyx_validation_service import VerifyXResponse
 
 # One definition for both sides (datura, #1339): the executor's payloads/verify.py and
@@ -216,6 +222,8 @@ class LocalVerifyAnswer:
     steps: dict[str, StepEvidence]
     round_trip_ms: int
     specs: dict[str, Any] = field(default_factory=dict)
+    build_sha: str = ""
+    target: str = ""
 
     def step(self, name: str) -> StepEvidence:
         return self.steps.get(name) or StepEvidence(status="skipped")
@@ -243,6 +251,8 @@ def parse_answer(raw: Any, *, intent: dict[str, Any], round_trip_ms: int) -> Loc
         steps={name: StepEvidence.from_wire(steps[name]) for name in STEP_NAMES if name in steps},
         round_trip_ms=round_trip_ms,
         specs=raw.get("specs") if isinstance(raw.get("specs"), dict) else {},
+        build_sha=str(raw.get("build_sha") or "")[:EXECUTOR_VERSION_MAX_CHARS],
+        target=str(raw.get("target") or "")[:EXECUTOR_VERSION_MAX_CHARS],
     )
 
 
@@ -254,6 +264,26 @@ class Advertised:
 
     capabilities: set[str]
     local_verify_port: int | None
+    # True when /version answered 200 with a JSON body (a list or none); False when it could not be read at all
+    answered: bool = False
+
+
+# DAH-6855: executors whose last readable /version listed RENTAL_EGRESS_CAPABILITY. One whose /version cannot be
+# read at the moment keeps its last answer, so a brief outage never takes a capable executor off the read-back; an
+# answer without it (a downgrade) moves it back to the older-executor path. Not kept across a validator restart.
+_APPLIES_RENTAL_EGRESS: set[tuple] = set()
+
+
+async def applies_rental_egress(client: "LocalVerifyClient", executor_info) -> bool:
+    """Whether this executor writes the rental egress rules itself, from its /version or, while that cannot be read,
+    from its last answer."""
+    advertised = await client.advertised(executor_info)
+    key = tuple(getattr(executor_info, name, None) for name in ("uuid", "address", "port"))
+    if RENTAL_EGRESS_CAPABILITY in advertised.capabilities:
+        _APPLIES_RENTAL_EGRESS.add(key)
+    elif getattr(advertised, "answered", True):
+        _APPLIES_RENTAL_EGRESS.discard(key)
+    return key in _APPLIES_RENTAL_EGRESS
 
 
 def _wire_port(value: Any) -> int | None:
@@ -261,11 +291,6 @@ def _wire_port(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value if 1 <= value <= 65535 else None
-
-
-def _node_session(**kwargs) -> aiohttp.ClientSession:
-    # the executor's address may be a hostname: it is dialled only at an address checked to be public
-    return aiohttp.ClientSession(connector=public_host_connector(), **kwargs)
 
 
 class LocalVerifyClient:
@@ -277,11 +302,37 @@ class LocalVerifyClient:
         self.keypair = keypair
         self.timeout_s = timeout_s
         self.connect_timeout_s = connect_timeout_s
-        self._session_factory = session_factory or _node_session
+        self._session_factory = session_factory or node_session
 
     @staticmethod
     def base_url(executor_info) -> str:
         return f"http://{executor_info.address}:{executor_info.port}"
+
+    async def apply_rental_egress(self, executor_info, miner_hotkey: str) -> bool:
+        """DAH-6855: ask the executor to write the rental egress rules now (`RENTAL_EGRESS_APPLY_PATH`), signed with
+        this validator's hotkey for `miner_hotkey`'s nodes. True when it answered that they were applied; False on
+        anything else, and the caller's read-back decides."""
+        timestamp = int(time.time())
+        message = f"{RENTAL_EGRESS_APPLY_PURPOSE}:{miner_hotkey}:{timestamp}"
+        body = {
+            "miner_hotkey": miner_hotkey,
+            "timestamp": timestamp,
+            "bound_signature": "0x" + self.keypair.sign(message).hex(),
+        }
+        # the executor runs one apply at a time: at worst the one in progress, then this one, each bounded by the
+        # helper's own timeout
+        timeout = aiohttp.ClientTimeout(total=2 * HELPER_TIMEOUT_SECONDS, connect=self.connect_timeout_s)
+        try:
+            async with self._session_factory(timeout=timeout) as session:
+                async with session.post(
+                    f"{self.base_url(executor_info)}{RENTAL_EGRESS_APPLY_PATH}", json=body, allow_redirects=False
+                ) as response:
+                    if response.status != 200:
+                        return False
+                    answer = json.loads(await _read_bounded(response, MAX_ANSWER_BYTES))
+        except Exception:
+            return False
+        return isinstance(answer, dict) and answer.get("applied") is True
 
     async def advertised(self, executor_info) -> Advertised:
         """What the executor's `/version` advertises; nothing on any error (an old image has none).
@@ -305,7 +356,8 @@ class LocalVerifyClient:
             return nothing
         caps = body.get("capabilities") if isinstance(body, dict) else None
         if not isinstance(caps, list):
-            return nothing
+            # a 200 the executor answered in full, with no capability list: an image that has none (a downgrade)
+            return Advertised(capabilities=set(), local_verify_port=None, answered=True)
         # A closed-size set: the event that lists them is a log sink, not a place for a novel.
         return Advertised(
             capabilities={
@@ -314,6 +366,7 @@ class LocalVerifyClient:
                 if isinstance(c, str) and len(c) <= MAX_CAPABILITY_CHARS
             },
             local_verify_port=_wire_port(body.get("local_verify_port")),
+            answered=True,
         )
 
     async def verify(
@@ -342,7 +395,8 @@ class LocalVerifyClient:
         except Exception as exc:  # asyncssh errors (session gone), a loopback bind failure
             raise LocalVerifyUnavailable("transport", f"tunnel: {type(exc).__name__}: {exc}")
         try:
-            async with self._session_factory(timeout=timeout) as session:
+            # our own loopback end of the SSH tunnel, not the node's address: no node-address check applies
+            async with trusted_session(timeout=timeout) as session:
                 async with session.post(
                     f"http://{TUNNEL_LISTEN_HOST}:{listener.get_port()}/verify",
                     json=signed,

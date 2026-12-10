@@ -21,7 +21,9 @@ from protocol.vc_protocol.compute_requests import (
     RentedPod,
 )
 
+from core.config import settings
 from services.executor_connectivity.models import DindLogCause
+from services.task.availability import NODE_GPU_FAULT_CODES, AvailabilityErrorCode
 from tests.helpers import build_state
 
 
@@ -161,6 +163,18 @@ async def test_no_sysbox_without_dind_probe_error_keeps_the_install_advice(conte
     assert result.passed is False
     assert result.event.remediation == Msg.SYSBOX_MISSING.remediation
     assert "dind_probe_error" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_no_sysbox_event_carries_the_nodes_own_sysbox_test_error(context_factory):
+    error = "Sysbox runtime does not support GPU access. docker: Error response from daemon: unknown runtime"
+    ctx = context_factory(state=build_state(sysbox_runtime=False, specs={"sysbox_runtime_scrape_error": error}))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.SYSBOX_MISSING.reason
+    assert result.event.what_we_saw["sysbox_scrape_error"] == error
+    assert error in result.event.remediation and Msg.SYSBOX_MISSING.remediation in result.event.remediation
 
 
 # DAH-3634 — the probe's `docker run` was refused by the NVIDIA container hook.
@@ -334,3 +348,113 @@ async def test_no_sysbox_under_another_miners_rental_on_a_different_endpoint_fai
 
     assert result.passed is False
     assert result.event.reason_code == Msg.SYSBOX_MISSING.reason
+
+
+def _sysbox_state(version, **overrides):
+    return build_state(sysbox_runtime=True, specs={"sysbox_version": version}, **overrides)
+
+
+@pytest.mark.asyncio
+async def test_unrented_node_below_the_minimum_sysbox_fails_when_enforced(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state("0.7.1"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.SYSBOX_OUTDATED.reason
+    assert settings.SYSBOX_MIN_VERSION in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_rented_node_below_the_minimum_sysbox_takes_no_new_rentals_when_on(context_factory, monkeypatch):
+    """The rented host's free GPUs are hidden from new rentals; the running rental runs on (not fatal)."""
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state("0.7.1", rented_data=_rented_data()))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.fatal is False
+    assert result.event.is_availability_error
+    assert result.event.reason_code == AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION
+    assert result.event.what_we_saw["sysbox_below_minimum"] == "0.7.1"
+    assert settings.SYSBOX_MIN_VERSION in result.event.remediation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["log", "off"])
+async def test_rented_node_below_the_minimum_sysbox_passes_unless_on(context_factory, monkeypatch, mode):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", mode)
+    ctx = context_factory(state=_sysbox_state("0.7.1", rented_data=_rented_data()))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.SYSBOX_OK.reason
+    assert "sysbox_below_minimum" not in result.event.what_we_saw
+
+
+def test_sysbox_below_minimum_is_the_nodes_own_fault():
+    """Read off the node's own report, so never silenced as our own outage."""
+    assert AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION in NODE_GPU_FAULT_CODES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["0.7.2", "0.10.0", "1.0.0"])
+async def test_node_at_or_above_the_minimum_sysbox_passes_when_enforced(context_factory, monkeypatch, version):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state(version))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+    assert "sysbox_below_minimum" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, "", "unknown"])
+async def test_node_with_an_unreadable_sysbox_version_passes_when_enforced(context_factory, monkeypatch, version):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state(version))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+async def test_log_mode_passes_a_node_below_the_minimum_sysbox_and_records_it(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "log")
+    ctx = context_factory(state=_sysbox_state("0.6.6"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.what_we_saw["sysbox_below_minimum"] == "0.6.6"
+
+
+@pytest.mark.asyncio
+async def test_off_mode_ignores_the_sysbox_version(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "off")
+    ctx = context_factory(state=_sysbox_state("0.6.6"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is True
+    assert "sysbox_below_minimum" not in result.event.what_we_saw
+
+
+@pytest.mark.asyncio
+async def test_a_version_with_a_prefix_is_still_compared(context_factory, monkeypatch):
+    monkeypatch.setattr(settings, "SYSBOX_MIN_VERSION_ENFORCE", "on")
+    ctx = context_factory(state=_sysbox_state("v0.7.1"))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+
+
+def test_a_malformed_minimum_version_is_refused_at_startup():
+    with pytest.raises(ValueError):
+        type(settings)(SYSBOX_MIN_VERSION="0.7.x")

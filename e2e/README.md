@@ -22,7 +22,7 @@ renter's `lium up` to the container on the provider's host.
 |---|---|---|
 | `dind` | `docker:27-dind` + a no-op `nvidia-container-runtime-hook` (`dind/`) | the executor host's dockerd. Rental containers land here and publish their ports on this address — which is also the executor's, because the executor shares this network namespace like an executor shares its host's. The hook lets `docker run --gpus …` start a GPU-less container on a runner with no GPU |
 | `executor` | built from `neurons/executor` | the real executor: FastAPI on :8001 (`/version`, `/upload_ssh_key`, …), sshd on :2222 — the port it advertises (`E2E_EXECUTOR_SSH_PORT`; the compose `command:` writes it into `sshd_config.d`, since the stack has no docker port map to bridge :22), `/var/run/docker.sock` = dind's socket (bind-mounted, as a provider's host socket is). Trusts the e2e validator through `executor/trust_anchor.py` (mounted as `core/config_override.py`) (the mechanism the `:dev` images use) and the e2e miner through `MINER_HOTKEY_SS58_ADDRESS` |
-| `miner` + `miner-db` | built from `neurons/miners`, Postgres 15 | the real miner: wallet from the stack mnemonic (`run.sh`), `alembic upgrade head`, uvicorn. `DEBUG_SKIP_SYNC_FLOW` keeps it off the chain; `DEFAULT_VALIDATOR_HOTKEY` is the e2e validator (the real registration check, not the debug bypass). `miner/seed.sql` gives it two executors: the stack's and one nobody answers on |
+| `miner` + `miner-db` | built from `neurons/miners`, Postgres 15 | the real miner: wallet from the stack mnemonic (`run.sh`), `alembic upgrade head`, uvicorn. `DEBUG_SKIP_SYNC_FLOW` keeps it off the chain; trusts the e2e validator through `miner/trust_anchor.py` (mounted as `core/config_override.py`, as the executor's; the real registration check, not the debug bypass). `miner/seed.sql` gives it two executors: the stack's and one nobody answers on |
 | `redis`, `val-db` | Redis 7, Postgres 15 | the validator's stores (`MACHINE_SPEC_CHANNEL` is where verdicts go) |
 | `tester` | `tester/Dockerfile` = `FROM` the image compose builds from `neurons/validators/Dockerfile` (the build-only `validator` service) + pytest | the validator. Each suite is one `docker compose run tester pytest tests/<suite>`; the suites import `services.ioc` and call `MinerService` / `TaskService` / `DockerService` directly |
 
@@ -72,7 +72,9 @@ downloads and the five `--load`s) and the whole `e2e-gate` job took 4 min 20 s a
 needs the Actions cache URL and token in the environment and a builder that can export cache: `test.yml` adds
 `docker/setup-buildx-action` and `crazy-max/ghaction-github-runtime` before `gate.sh` for that. `make build` also builds the
 `pod` image on the host (cache scope `e2e-pod`) and `seed` loads it onto the executor host's dockerd (dind; on the GPU
-path the executor uses the host's daemon, which already has it), so `make up` needs a `make build` first. Cache reads follow the
+path the executor uses the host's daemon, which already has it), so `make up` needs a `make build` first. `seed` also
+pushes it to a registry (`registry:2`, `e2e-registry`) on that daemon's loopback, `E2E_POD_REGISTRY`: the validator
+starts an image already on the host only once a registry confirms the rent may read it. Cache reads follow the
 Actions cache rules: a `pull_request` run reads the entries of its merge ref (`refs/pull/N/merge`) and of main, and
 writes to its merge ref; a push to main writes main's, which every later PR reads.
 

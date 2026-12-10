@@ -144,6 +144,16 @@ def test_remove_ssh_key_removes_a_key_the_previous_release_wrote_without_a_marke
     assert authorized_keys.read_text() == RENTER_KEY
 
 
+def test_remove_ssh_key_on_a_host_with_no_authorized_keys_file_is_a_no_op(authorized_keys):
+    # regression: /remove_ssh_key raised FileNotFoundError when the provider's host had no
+    # authorized_keys file; a missing file holds no keys, so there is nothing to remove
+    authorized_keys.unlink()
+
+    SSHService().remove_pubkey_from_host("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDE19e79FjEfwVyfX0MeovSOipEmFuvguBBljNtq2Ag+ v@l")
+
+    assert not authorized_keys.exists()
+
+
 def test_a_public_key_with_an_embedded_newline_is_refused_by_the_writer(authorized_keys):
     # regression: "key-a\nkey-b" appended verbatim puts key-b on its own unmarked line — a
     # permanent key smuggled past the TTL by whoever holds the validator hotkey

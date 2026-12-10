@@ -6,7 +6,11 @@ import pytest
 
 from payload_models.payloads import CacheVolume, ContainerCreateRequest, WorkloadKind
 from services.const import DPHN_CACHE_FREE_MARGIN_GB, DPHN_CACHE_LISTING_FLOOR_GB
-from services.container_cleanup import idle_filler_images_removal_command
+from services.container_cleanup import (
+    FILLER_IMAGE_REPOSITORIES,
+    FILLER_WORKLOADS,
+    idle_filler_images_removal_command,
+)
 from services.docker_service import (
     DockerService,
     RentalDiskFit,
@@ -899,6 +903,20 @@ def test_the_idle_filler_removal_keeps_the_rented_image_under_any_docker_hub_pre
     assert "reference=daturaai/dlph " in command
 
 
+# The image whose every GPU process is foreign: no Lium workload runs on dlph any more.
+_FILLER_IMAGES_WITHOUT_PROCESS_NAMES = {"daturaai/dlph"}
+
+
+def test_every_filler_image_is_judged_by_its_gpu_process_names():
+    assert {repository for repository, workload in FILLER_WORKLOADS.items() if not workload.process_names} == (
+        _FILLER_IMAGES_WITHOUT_PROCESS_NAMES
+    )
+
+
+def test_the_idle_filler_image_removal_takes_every_filler_image_but_pearl_miner():
+    assert FILLER_IMAGE_REPOSITORIES == ("ghcr.io/hanlinai/engy-golden-serve", "daturaai/dolphin", "daturaai/dlph")
+
+
 class CacheDuHostSshClient(RemovingHostSshClient):
     """The helper's `du -sk /cache/0 /cache/1 ...` answers with these GB per cache, in mount order; the idle filler
     images' `docker image inspect` with `image_gb`."""
@@ -963,3 +981,181 @@ async def test_a_hung_size_read_does_not_stall_the_create(docker_service, monkey
 
     assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, rental, {}) is True  # unreadable: as before
     assert _removed_volumes(ssh_client) == sorted(_DPHN)
+
+
+# ---------------------------------------------------------------- DAH-6406: a provider job's cache, the Engy rules
+
+_JOB = "job_cache_500gb_0123456789ab"
+
+
+def _job_filler(volume_limit_gb: int | None = 100) -> ContainerCreateRequest:
+    payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=_JOB, target="/cache")])
+    payload.volume_limit_gb = volume_limit_gb
+    return payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "granted"), [(1600, False), (1700, True)])
+async def test_a_new_job_cache_is_at_most_30pct_of_free_disk(docker_service, free_gb, granted):
+    # the size comes from the name: 500 GB is 31% of 1600 GB, 29% of 1700 GB
+    ssh_client = HostSshClient(["volume_pod"], free_gb=free_gb)
+
+    affordable = await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {})
+
+    assert bool(affordable) is granted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("volume_limit_gb", [1000, None])
+async def test_a_job_cache_never_gets_the_engy_exception_to_the_30pct_share(docker_service, volume_limit_gb):
+    # 900 GB is 31% of 2950 GB. An Engy checkpoint would pass: the run volume could hold it and 2050 GB stay free.
+    big = "job_cache_900gb_0123456789ab"
+    payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=big, target="/cache")])
+    payload.volume_limit_gb = volume_limit_gb
+
+    assert await docker_service.select_affordable_cache_volumes(HostSshClient([], free_gb=2950), payload, {}) == []
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_must_leave_the_listing_floor_and_margin(docker_service):
+    # 10 GB of 200 free is 5%, but 200 - 10 - 100 (run volume) = 90 is under the 150 GB floor + margin
+    small = "job_cache_10gb_0123456789ab"
+    payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=small, target="/cache")])
+    payload.volume_limit_gb = 100
+
+    assert await docker_service.select_affordable_cache_volumes(HostSshClient([], free_gb=200), payload, {}) == []
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_without_a_size_is_never_granted(docker_service):
+    payload = _make_payload(
+        workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name="job_cache_0123456789ab", target="/cache")]
+    )
+
+    assert await docker_service.select_affordable_cache_volumes(HostSshClient([], free_gb=100_000), payload, {}) == []
+
+
+@pytest.mark.asyncio
+async def test_an_existing_full_job_cache_is_mounted_without_measuring_free_disk(docker_service):
+    ssh_client = DuHostSshClient([_JOB], free_gb=10, du_stdout=_kb(499))
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == _job_filler().cache_volumes
+    assert not any("df -P" in command for command in ssh_client.commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "granted"), [(1400, True), (1300, False)])
+async def test_an_existing_job_cache_is_charged_what_it_can_still_grow_by(docker_service, free_gb, granted):
+    # 100 of 500 GB held: 400 GB is charged like an interrupted Engy download (29% of 1400, 31% of 1300)
+    ssh_client = DuHostSshClient([_JOB], free_gb=free_gb, du_stdout=_kb(100))
+
+    assert bool(await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {})) is granted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "granted"), [(1700, True), (1600, False)])
+async def test_a_job_cache_over_its_size_is_removed_and_charged_as_new(docker_service, free_gb, granted):
+    # 600 GB held in a 500 GB cache: never mounted again as complete; it goes and its whole 500 GB is charged
+    ssh_client = DuHostSshClient([_JOB], free_gb=free_gb, du_stdout=_kb(600))
+
+    assert bool(await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {})) is granted
+    assert _removed_volumes(ssh_client) == [_JOB]
+
+
+class RefusingRemovalDuHostSshClient(DuHostSshClient):
+    async def run(self, command: str, *args, **kwargs):
+        if "volume rm" in command:
+            self.commands.append(command)
+            return SimpleNamespace(exit_status=1, stdout="", stderr="volume is in use")
+        return await super().run(command, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_over_its_size_that_docker_keeps_is_never_mounted(docker_service):
+    ssh_client = RefusingRemovalDuHostSshClient([_JOB], free_gb=100_000, du_stdout=_kb(600))
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
+class HangingRemovalDuHostSshClient(DuHostSshClient):
+    async def run(self, command: str, *args, **kwargs):
+        if "volume rm" in command:
+            await asyncio.sleep(3600)  # a wedged dockerd
+        return await super().run(command, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_over_its_size_whose_removal_hangs_is_never_mounted(docker_service, monkeypatch):
+    monkeypatch.setattr("services.docker_service.CACHE_VOLUME_REMOVE_TIMEOUT_SECONDS", 0.01)
+    ssh_client = HangingRemovalDuHostSshClient([_JOB], free_gb=100_000, du_stdout=_kb(600))
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
+class FailingListingDuHostSshClient(DuHostSshClient):
+    async def run(self, command: str, *args, **kwargs):
+        if "volume ls" in command:
+            self.commands.append(command)
+            return SimpleNamespace(exit_status=1, stdout="", stderr="Cannot connect to the Docker daemon")
+        return await super().run(command, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_job_cache_is_not_mounted_when_the_volume_listing_fails(docker_service):
+    # an unlisted job cache can still exist and be over its size, so it is not mounted this run
+    ssh_client = FailingListingDuHostSshClient([_JOB], free_gb=100_000, du_stdout=_kb(600))
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("du_stdout", ["", "du: /cache: I/O error\n", "garbage"])
+async def test_an_unmeasurable_job_cache_is_never_mounted(docker_service, du_stdout):
+    # it can be over its size (a du that times out on it), so it is never mounted free
+    ssh_client = DuHostSshClient([_JOB], free_gb=100_000, du_stdout=du_stdout)
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {}) == []
+
+
+@pytest.mark.asyncio
+async def test_a_launch_measures_only_its_own_job_cache(docker_service):
+    other = "job_cache_100gb_ba9876543210"
+    ssh_client = DuHostSshClient([_JOB, other], free_gb=100_000, du_stdout=_kb(600))
+
+    await docker_service.select_affordable_cache_volumes(ssh_client, _job_filler(), {})
+
+    assert [command for command in ssh_client.commands if other in command and "volume ls" not in command] == []
+
+
+@pytest.mark.asyncio
+async def test_a_providers_own_job_cache_lookalike_is_never_swept_or_reclaimed(docker_service):
+    # only job_cache_<N>gb_<12 hex> is ours; a provider's job_cache_backup stays
+    old = "job_cache_100gb_0123456789ab"
+    ssh_client = FakeSshClient([_JOB, old, "job_cache_backup", "job_cache_100gb_mine"])
+
+    assert await docker_service.sweep_stale_cache_volumes(ssh_client, _job_filler(), {}) == [old]
+
+    ssh_client = HostSshClient(["job_cache_backup", "volume_pod"], free_gb=800)
+    assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, _rental(1000), {}) is False
+    assert _removed_volumes(ssh_client) == []
+
+
+@pytest.mark.asyncio
+async def test_a_job_create_sweeps_another_job_cache_and_a_lium_create_keeps_it(docker_service):
+    old = "job_cache_100gb_0123456789ab"
+    ssh_client = FakeSshClient([_JOB, old, "dphn_cache_hf_x", "volume_pod"])
+
+    assert await docker_service.sweep_stale_cache_volumes(ssh_client, _job_filler(), {}) == [old]
+
+    dolphin = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name="dphn_cache_hf_x", target="/c")])
+    assert await docker_service.sweep_stale_cache_volumes(FakeSshClient([_JOB, "dphn_cache_hf_x"]), dolphin, {}) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("free_gb", "removed"), [(2500, []), (800, [_JOB])])
+async def test_a_rental_evicts_a_job_cache_only_when_it_needs_the_disk(docker_service, free_gb, removed):
+    # the same eviction as the Lium caches: the job cache is one more filler cache volume
+    ssh_client = HostSshClient([_JOB, "volume_pod"], free_gb=free_gb)
+
+    assert await docker_service.reclaim_dphn_cache_for_rental(ssh_client, _rental(1000), {}) is bool(removed)
+    assert _removed_volumes(ssh_client) == removed

@@ -826,12 +826,57 @@ async def test_enforced_pressure_republishes_the_last_verified_ports_without_a_c
     result = await PortConnectivityCheck().run(ctx)
 
     assert result.passed and result.event.reason_code == Msg.VERIFY_DEFERRED.reason
+    assert result.event.event == Msg.VERIFY_DEFERRED.event
+    assert result.event.what_we_saw["message"].startswith("sync -f on the Docker root took ")
     assert connectivity.called_with is None
     state = result.updates["state"]
     assert state.verified_port_count == 3 and state.verified_port_pairs == MEMORY_PAIRS
     assert state.specs["verified_ports"] == [40020, 40021, 40022]
     assert state.sysbox_runtime is True and state.specs["sysbox_runtime"] is True  # the remembered sysbox
     assert state.specs["disk_pressure"]["pressure"] is True and state.specs["disk_pressure"]["syncfs_timed_out"] is True
+    # the disk-pressure control: its structured fields name disk pressure (DAH-7833 review 5)
+    assert result.event.what_we_saw["disk_pressure_would_defer"] is True
+    assert result.updates["default_extra"]["disk_pressure_deferred"] is True
+    assert result.updates["default_extra"]["port_check_deferred_cause"] == "disk_pressure"
+
+
+class HungStartConnectivityService(DummyConnectivityService):
+    """DAH-7833: no batch test container started; only the DinD probe's port answered."""
+
+    def __init__(self):
+        super().__init__(success=True, sysbox_runtime=True, verified_port_count=1)
+
+    async def verify_ports(self, *args, **kwargs) -> PortVerificationResult:
+        return dataclasses.replace(await super().verify_ports(*args, **kwargs), batch_start_hung=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state_builder, deferred", [(_rented_state, True), (build_state, False)], ids=["rented", "idle"])
+async def test_a_hung_batch_start_republishes_the_last_verified_ports_instead_of_its_one_port(
+    context_factory, monkeypatch, state_builder, deferred
+):
+    monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
+    redis_service = DummyRedis()
+    ctx, _ = _gate_ctx(
+        context_factory,
+        redis_service=redis_service,
+        state=state_builder(),
+        reading=QUICK,
+        connectivity=HungStartConnectivityService(),
+    )
+    _remember(redis_service, ctx)
+
+    result = await PortConnectivityCheck().run(ctx)
+
+    state = result.updates["state"]
+    if deferred:
+        assert result.event.reason_code == Msg.VERIFY_DEFERRED.reason
+        assert state.specs["verified_ports"] == [40020, 40021, 40022]
+        assert redis_service.verified_ports[("miner-hotkey", "executor-123")]["pairs"] == MEMORY_PAIRS
+        assert redis_service.deferrals[("miner-hotkey", "executor-123", False)] == 1
+    else:
+        # an idle node's writer would be the miner's: the reading stands, as before
+        assert state.specs["verified_ports"] == [8000]
 
 
 @pytest.mark.asyncio
@@ -1116,7 +1161,7 @@ async def test_a_replayed_memory_keeps_the_listing_but_never_pays_free_gpus_acro
 
     monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
     redis_service = DummyRedis()
-    unpaid, deferred, listed = [], [], []
+    unpaid, deferred, listed, flagged = [], [], [], []
     for _ in range(8):
         ctx, connectivity = _gate_ctx(context_factory, redis_service=redis_service, state=_rented_state(), reading=STALLED)
         if not redis_service.verified_ports:
@@ -1132,8 +1177,11 @@ async def test_a_replayed_memory_keeps_the_listing_but_never_pays_free_gpus_acro
         incentive._expand_partially_rented_split_results()
         limited = RentalPriceIncentive._port_limited_remainder(incentive.job_results[MINER_HOTKEY][1])
         unpaid.append(limited.unpaid_gpu_count if limited else 0)
+        flagged.append(limited.port_check_deferred if limited else None)
 
     assert deferred == [True, True, True, False] * 2
+    # the listed ports cover every free split: the deferral, not the node's ports, is what leaves them unpaid
+    assert flagged == [True, True, True, None] * 2
     assert unpaid == [7, 7, 7, 0] * 2  # 7 free one-GPU splits: paid only on the measured cycle
     # DAH-5851: the free GPUs stay listed on the last completed check's ports (24 remembered, then the forced 100)
     assert listed == [24, 24, 24, 100, 100, 100, 100, 100]
@@ -1158,6 +1206,8 @@ async def test_a_deferred_cycle_withholds_an_idle_nodes_verdict_and_never_carrie
     assert connectivity.called_with is None
     reason = PortCountMessages.VERDICT_WITHHELD_PORT_CHECK_DEFERRED.reason
     assert not counted.passed and counted.event.reason_code == reason
+    # control for the hung-start case: a disk-pressure deferral keeps its own wording
+    assert counted.event.event == PortCountMessages.VERDICT_WITHHELD_PORT_CHECK_DEFERRED.event
     assert "listing_hidden" not in counted.event.model_dump_json()
     standing, withheld = withhold_renter_gpu_reset_verdicts(
         {"miner": [_failed("deferred-node", reason), _failed("other-node", "INSUFFICIENT_PORTS")]}
@@ -1966,6 +2016,7 @@ async def _create_task_on_a_session_lost_in_the_port_check(context_factory, monk
             return False
 
     service = TaskService.__new__(TaskService)
+    service.held_resets = {}
     service.ssh_service = MagicMock(decrypt_payload=MagicMock(return_value="key"))
     service.attestation_service = MagicMock(prepare_host_policy=AsyncMock(return_value=HostPolicyResult()))
     service.redis_service = MagicMock()
@@ -1978,7 +2029,6 @@ async def _create_task_on_a_session_lost_in_the_port_check(context_factory, monk
     monkeypatch.setattr(task_service_module, "InteractiveShellService", lambda **_: _Shell())
     monkeypatch.setattr(task_service_module, "ResultHandler", lambda *a, **k: handler)
     monkeypatch.setattr(task_service_module.settings, "DRY_RUN", False)
-    monkeypatch.setattr(task_service_module.settings, "VALIDATOR_LIUMD_SHADOW", False)
 
     result = await service.create_task(
         miner_info=MagicMock(job_batch_id="batch-123", miner_hotkey="5Miner"),
@@ -2102,3 +2152,140 @@ async def test_a_skipped_dind_probe_after_a_timed_out_scrape_test_is_no_sysbox_m
     result = await PortConnectivityCheck().run(ctx)
 
     assert result.updates["state"].sysbox_runtime is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_runtime_fault, deferred", [(False, True), (True, False)], ids=["hung", "host-down"])
+async def test_a_hung_batch_start_from_the_real_service_republishes_unless_dind_sshd_never_answered(
+    context_factory, monkeypatch, host_runtime_fault, deferred
+):
+    # DAH-7833 review (arhangel66): through ExecutorConnectivityService itself, which used to drop batch_start_hung;
+    # a host whose DinD sshd never answered is the host-down fault, and deferring it would delay the billing stop
+    from neurons.validators.src.services.executor_connectivity.service import ExecutorConnectivityService
+
+    monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
+    orchestrator = MagicMock()
+    orchestrator.verify = AsyncMock(
+        return_value=PortVerificationResult(
+            selected_ports=(PortPair(8000, 8000),),
+            successful_ports=(PortPair(8000, 8000),),
+            failed_ports=(),
+            dind_port=PortPair(8000, 8000),
+            dind_ok=True,
+            sysbox_runtime=True,
+            status="ok",
+            batch_start_hung=True,
+            host_runtime_fault=host_runtime_fault,
+        )
+    )
+    redis_service = DummyRedis()
+    ctx, _ = _gate_ctx(
+        context_factory,
+        redis_service=redis_service,
+        state=_rented_state(),
+        reading=QUICK,
+        connectivity=ExecutorConnectivityService(orchestrator=orchestrator),
+    )
+    _remember(redis_service, ctx)
+
+    result = await PortConnectivityCheck().run(ctx)
+
+    assert orchestrator.verify.await_count == 1
+    if deferred:
+        assert result.event.reason_code == Msg.VERIFY_DEFERRED.reason
+        assert result.updates["state"].specs["verified_ports"] == [40020, 40021, 40022]
+        # DAH-7833 review 2 (arhangel66): the title says what the detail says, not the disk-backlog title
+        assert result.event.event == Msg.VERIFY_DEFERRED_NO_TEST_CONTAINER.event
+        assert result.event.what_we_saw["message"].startswith("no port test container started; ")
+        # review 5: the structured fields name the same cause; the normal disk reading asked for no deferral
+        assert result.event.what_we_saw["disk_pressure"]["pressure"] is False
+        assert result.event.what_we_saw["disk_pressure_would_defer"] is False
+        logged = result.updates["default_extra"]
+        assert logged["disk_pressure_deferred"] is False
+        assert logged["port_check_deferred_cause"] == "no_test_container"
+    else:
+        assert result.event.reason_code != Msg.VERIFY_DEFERRED.reason
+
+
+@pytest.mark.asyncio
+async def test_a_hung_start_on_an_idle_node_withholds_and_skips_the_probe_for_its_own_cause(context_factory, monkeypatch):
+    # DAH-7833 review 6 (arhangel66, scenario 2): the withheld-verdict event and the rental probe's skip reason said
+    # disk pressure on a hung start with a normal disk reading; both now name the cause the port check deferred for
+    from neurons.validators.src.services.executor_connectivity.service import ExecutorConnectivityService
+    from neurons.validators.src.services.task.checks.port_count import PortCountCheck
+    from neurons.validators.src.services.task.checks.rental_probe import _skip_reason
+    from neurons.validators.src.services.task.messages import PortCountMessages
+
+    monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
+    orchestrator = MagicMock()
+    orchestrator.verify = AsyncMock(
+        return_value=PortVerificationResult(
+            selected_ports=(PortPair(8000, 8000),),
+            successful_ports=(PortPair(8000, 8000),),
+            failed_ports=(),
+            dind_port=PortPair(8000, 8000),
+            dind_ok=True,
+            sysbox_runtime=True,
+            status="ok",
+            batch_start_hung=True,
+        )
+    )
+    redis_service = DummyRedis()
+    ctx, _ = _gate_ctx(
+        context_factory,
+        redis_service=redis_service,
+        state=_filler_state(),
+        reading=QUICK,
+        connectivity=ExecutorConnectivityService(orchestrator=orchestrator),
+    )
+    _remember(redis_service, ctx, pairs=[(port, port) for port in range(40020, 40044)])
+    connected = await PortConnectivityCheck().run(ctx)
+    after = ctx.model_copy(update=connected.updates)
+    counted = await PortCountCheck().run(after)
+    skip, _ = await _skip_reason(after)
+
+    assert connected.updates["state"].port_check_deferred_cause == "no_test_container"
+    assert not counted.passed
+    assert counted.event.reason_code == PortCountMessages.VERDICT_WITHHELD_PORT_CHECK_DEFERRED.reason
+    assert counted.event.event == PortCountMessages.VERDICT_WITHHELD_NO_TEST_CONTAINER.event
+    assert "disk pressure" not in counted.event.event
+    assert skip == "port check deferred: Docker started no port test container"
+
+
+@pytest.mark.asyncio
+async def test_a_hung_start_on_a_rented_node_hands_its_cause_to_idle_pay_scoring(context_factory, monkeypatch):
+    # DAH-7833 review 7 (arhangel66, scenario 3): the provider's idle-pay message said disk pressure on a hung start;
+    # the spec scoring reads now carries the cause next to the deferred idle-pay port count
+    from neurons.validators.src.services.executor_connectivity.service import ExecutorConnectivityService
+    from neurons.validators.src.services.task.checks.port_count import PortCountCheck
+
+    monkeypatch.setattr(settings, "DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED", True)
+    orchestrator = MagicMock()
+    orchestrator.verify = AsyncMock(
+        return_value=PortVerificationResult(
+            selected_ports=(PortPair(8000, 8000),),
+            successful_ports=(PortPair(8000, 8000),),
+            failed_ports=(),
+            dind_port=PortPair(8000, 8000),
+            dind_ok=True,
+            sysbox_runtime=True,
+            status="ok",
+            batch_start_hung=True,
+        )
+    )
+    redis_service = DummyRedis()
+    ctx, _ = _gate_ctx(
+        context_factory,
+        redis_service=redis_service,
+        state=_rented_state(),
+        reading=QUICK,
+        connectivity=ExecutorConnectivityService(orchestrator=orchestrator),
+    )
+    _remember(redis_service, ctx)
+    connected = await PortConnectivityCheck().run(ctx)
+    after = ctx.model_copy(update=connected.updates)
+
+    _, _, counted_state = PortCountCheck._count(after, after.state.rented_data)
+
+    assert "deferred_idle_pay_port_count" in counted_state.specs
+    assert counted_state.specs["port_check_deferred_cause"] == "no_test_container"

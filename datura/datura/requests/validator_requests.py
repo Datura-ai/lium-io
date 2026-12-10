@@ -80,6 +80,20 @@ def ssh_pubkey_signing_blob(
     return f"{blob}\nminer:{miner_hotkey}" if miner_hotkey else blob
 
 
+SSH_KEY_REMOVAL_TAG = "lium:remove_ssh_key"
+
+
+def ssh_pubkey_removal_blob(public_key: str) -> str:
+    """The message the validator signs to have an executor remove an SSH key (/remove_ssh_key).
+
+    It used to be the bare public key, which is also what /upload_ssh_key accepts from a miner that
+    relays no nonce, so a captured removal re-added the key it removed and restarted its expiry.
+    The tag line keeps this blob apart from every ssh_pubkey_signing_blob: a public key is one line,
+    so no upload blob can start with it.
+    """
+    return f"{SSH_KEY_REMOVAL_TAG}\n{public_key}"
+
+
 # I-78: a validator signature over an SSH key used to be good forever, so one captured upload could be
 # replayed to any executor at any time. Every upload now carries a nonce whose first bytes say when it
 # was minted; the signature covers it, and executors refuse it once stale. Still 32 hex-encoded bytes,
@@ -196,6 +210,9 @@ class SSHPubKeySubmitRequest(BaseValidatorRequest):
     # the miner so the executor can check the key was issued for its own miner hotkey. Optional
     # while validators, miners and executors roll out.
     validator_miner_signature: str | None = None
+    # DAH-6740: the same signature for each other hotkey of the listing owner's accounts, hotkey -> signature, so the
+    # executor of a node the owner set up under another of their own keys accepts the key. Optional like the above.
+    owner_hotkey_signatures: dict[str, str] | None = None
 
 
 class SSHPubKeyRemoveRequest(BaseValidatorRequest):

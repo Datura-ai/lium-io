@@ -22,8 +22,12 @@ from neurons.validators.src.services.task.messages import TenantEnforcementMessa
 from neurons.validators.src.services.task.pipeline import Pipeline
 from neurons.validators.src.services.task.score_calculator import calculate_scores
 
-from neurons.validators.src.services.redis_service import EDIT_PARKED_CONTAINER_PREFIX, STOPPED_BY_RECOVERY_PREFIX
-from tests.helpers import build_context_config, build_services, build_state, default_executor
+from neurons.validators.src.services.redis_service import (
+    EDIT_PARKED_CONTAINER_PREFIX,
+    STOPPED_BY_RECOVERY_PREFIX,
+    verifyx_stale_runs_key,
+)
+from tests.helpers import FakeRedis, build_context_config, build_services, build_state, default_executor
 
 
 @pytest.mark.parametrize(
@@ -1323,20 +1327,118 @@ async def test_foreign_event_payload_serializes_to_json(context_factory):
     assert dumped["foreign_processes"][0]["pid"] == 4242
 
 
-@pytest.mark.asyncio
-async def test_validator_own_gpu_work_in_the_executors_cgroup_passes(context_factory):
-    # A VerifyX run that outlived its SSH command timeout shares the scrape's cgroup namespace,
-    # so it carries no container id and no name — it must not read as a competitor's workload.
+def _run_dir_runner(stdout: str = "", success: bool = True) -> MagicMock:
+    runner = MagicMock()
+    runner.run = AsyncMock(return_value=MagicMock(exit_code=0 if success else 1, stdout=stdout, success=success))
+    return runner
+
+
+RECORDED_RUN = ".verifyx-retry-0123456789abcdef"
+
+
+async def _executor_cgroup_ctx(context_factory, runner, recorded: bool = True, record_unreadable: bool = False):
     state = _idle_state(
         [{"gpu_utilization": 0, "memory_utilization": 0, "memory_used_mb": 3000}],
         [{"pid": 91011, "info": "0::/init.scope", "container_name": None}],
     )
-    ctx = context_factory(services=build_services(), config=build_context_config(), state=state)
+    redis = FakeRedis()
+    if record_unreadable:
+        redis.hgetall = AsyncMock(side_effect=ConnectionError("redis down"))
+    ctx = context_factory(
+        services=build_services(redis=redis), config=build_context_config(), state=state, runner=runner
+    )
+    if recorded:
+        redis.hashes[verifyx_stale_runs_key(ctx.miner_hotkey, ctx.executor.uuid)] = {RECORDED_RUN: "1"}
+    return ctx
+
+
+@pytest.mark.asyncio
+async def test_validator_own_gpu_work_bound_to_a_run_it_recorded_passes(context_factory):
+    # A VerifyX run shares the scrape's cgroup namespace, so it carries no container id and no
+    # name; bound to a run this validator launched and recorded, it must not read as a competitor's workload.
+    runner = _run_dir_runner("ours 91011\n")
+    ctx = await _executor_cgroup_ctx(context_factory, runner)
 
     result = await GpuUsageCheck().run(ctx)
 
     assert result.passed is True
     assert result.event.reason_code == Msg.USAGE_OK.reason
+    command = runner.run.await_args.args[0]
+    assert "91011" in command and RECORDED_RUN in command
+    assert ".verifyx-*" not in command  # never a run dir found on the executor
+
+
+@pytest.mark.parametrize(
+    "runner, recorded, record_unreadable",
+    [
+        (_run_dir_runner(""), True, False),  # a workload started with `docker exec` into the executor
+        (_run_dir_runner("ours 4242\n"), True, False),  # another pid's binding never covers this one
+        (_run_dir_runner("ours 91011\n", success=False), True, False),  # an unreadable binding binds nothing
+        (_run_dir_runner("ours 91011\n"), False, False),  # no launch on this validator's record: nothing binds
+        (_run_dir_runner("ours 91011\n"), True, True),  # an unreadable record binds nothing
+    ],
+    ids=["unbound", "other-pid", "read-failed", "no-recorded-launch", "record-unreadable"],
+)
+@pytest.mark.asyncio
+async def test_an_executor_cgroup_process_without_a_recorded_validator_run_is_foreign(
+    context_factory, runner, recorded, record_unreadable
+):
+    ctx = await _executor_cgroup_ctx(context_factory, runner, recorded=recorded, record_unreadable=record_unreadable)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.FOREIGN_PROCESS.reason
+    assert [p.pid for p in result.event.what_we_saw["foreign_processes"]] == [91011]
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+@pytest.mark.asyncio
+async def test_an_executor_cgroup_process_gone_before_the_judgment_is_not_judged(context_factory, recorded):
+    # a cut-off run that outlived its cleanup and exited between the scrape and this read holds no card
+    ctx = await _executor_cgroup_ctx(context_factory, _run_dir_runner("gone 91011\n"), recorded=recorded)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert result.passed is True
+
+
+class _ShellRunner:
+    """Runs the command under the local sh, as the executor would."""
+
+    async def run(self, command, **_):
+        import asyncio
+
+        proc = await asyncio.create_subprocess_shell(command, stdout=asyncio.subprocess.PIPE)
+        out, _ = await proc.communicate()
+        return MagicMock(success=proc.returncode == 0, stdout=out.decode(), exit_code=proc.returncode)
+
+
+@pytest.mark.skipif(not __import__("os").path.isdir("/proc/self"), reason="needs /proc")
+@pytest.mark.parametrize("bound_first", [True, False])
+@pytest.mark.parametrize("departed_first", [True, False])
+@pytest.mark.asyncio
+async def test_each_pid_is_read_on_its_own_whatever_the_order(context_factory, tmp_path, departed_first, bound_first):
+    import os
+    import subprocess
+
+    run_dir = tmp_path / RECORDED_RUN
+    run_dir.mkdir()
+    worker = subprocess.Popen(["sleep", "30"], cwd=run_dir, start_new_session=True)
+    try:
+        (run_dir / "pid").write_text(str(worker.pid))
+        departed, unbound = 2000000000, os.getpid()
+        pids = [departed, unbound] if departed_first else [unbound, departed]
+        pids = [worker.pid, *pids] if bound_first else [*pids, worker.pid]
+        ctx = await _executor_cgroup_ctx(context_factory, _ShellRunner())
+        ctx.services.redis.hashes[verifyx_stale_runs_key(ctx.miner_hotkey, ctx.executor.uuid)] = {str(run_dir): "1"}
+
+        spared = await gpu_usage._executor_pids_not_judged(ctx, [{"pid": pid} for pid in pids])
+    finally:
+        worker.kill()
+        worker.wait()
+
+    assert spared == {departed, worker.pid}
 
 
 @pytest.mark.asyncio
@@ -1416,6 +1518,51 @@ async def test_a_lium_named_container_is_judged_by_the_backend(
     result = await GpuUsageCheck().run(ctx)
 
     assert result.passed is expected_pass
+
+
+@pytest.mark.parametrize(
+    "filler_run,expected_pass",
+    [
+        (FillerRunActiveResponse(active=True, status="RUNNING"), True),
+        (FillerRunActiveResponse(active=False, status="STARTING"), True),
+        (FillerRunActiveResponse(active=False, status="STOPPED"), False),
+        (FillerRunActiveResponse(active=False), False),
+        (None, False),  # no answer: the load is judged as it was before the question
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_late_filler_at_full_load_is_judged_by_the_backend_once(context_factory, filler_run, expected_pass):
+    # DAH-7071: a live filler started after the snapshot is settled by the backend on every path,
+    # with one question per container.
+    state = _idle_state(
+        [{"gpu_utilization": 100, "memory_utilization": 95, "memory_used_mb": 70000}],
+        [{"pid": 111, "info": "0::/../docker-a.scope", "container_name": LATE_FILLER}],
+    )
+    services = build_services()
+    services.backend.get_filler_run_active.return_value = filler_run
+    ctx = context_factory(services=services, config=build_context_config(), state=state)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert result.passed is expected_pass
+    services.backend.get_filler_run_active.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_late_filler_the_backend_disowned_is_not_asked_about_again(context_factory):
+    # DAH-7071: the idle path reuses the answer the load path already got.
+    state = _idle_state(
+        [{"gpu_utilization": 0, "memory_utilization": 0, "memory_used_mb": 20000}],
+        [{"pid": 111, "info": "0::/../docker-a.scope", "container_name": LATE_FILLER}],
+    )
+    services = build_services()
+    services.backend.get_filler_run_active.return_value = FillerRunActiveResponse(active=False, status="STOPPED")
+    ctx = context_factory(services=services, config=build_context_config(), state=state)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert result.passed is False
+    services.backend.get_filler_run_active.assert_awaited_once()
 
 
 @pytest.mark.parametrize("gpu_utilization", [0, 5])
@@ -1925,9 +2072,10 @@ async def _filler_process_ctx(context_factory, cmdline, repository="daturaai/pea
 
 
 @pytest.mark.asyncio
-async def test_unlisted_process_in_a_filler_on_its_own_image(context_factory, caplog):
-    # a GPU process in a PEARL filler on its own image whose command is not the workload's
-    ctx, filler = await _filler_process_ctx(context_factory, "/opt/other/gpu-app --run")
+@pytest.mark.parametrize("repository", ["daturaai/pearl-miner", "ghcr.io/hanlinai/engy-golden-serve"])
+async def test_unlisted_process_in_a_filler_on_its_own_image(context_factory, caplog, repository):
+    # a GPU process in a filler on its own image whose command is not the workload's
+    ctx, filler = await _filler_process_ctx(context_factory, "/opt/other/gpu-app --run", repository)
 
     with caplog.at_level("WARNING"):
         result = await GpuUsageCheck().run(ctx)
@@ -1949,6 +2097,16 @@ async def test_unlisted_process_in_a_filler_on_its_own_image(context_factory, ca
         ("daturaai/dolphin", "VLLM::EngineCore"),
         ("daturaai/dolphin", "python3 -m sonar.entrypoints serve"),
         ("daturaai/dolphin", "sonar serve model"),
+        ("ghcr.io/hanlinai/engy-golden-serve", "python3 -m sglang.launch_server --model-path /models/m --tp 8"),
+        ("ghcr.io/hanlinai/engy-golden-serve", "sglang::scheduler_TP0"),
+        ("ghcr.io/hanlinai/engy-golden-serve", "sglang::detokenizer"),
+        ("ghcr.io/hanlinai/engy-golden-serve", "/usr/local/bin/python3 /usr/local/bin/vllm serve /models/m --tp 8"),
+        ("ghcr.io/hanlinai/engy-golden-serve", "VLLM::EngineCore"),
+        (
+            "ghcr.io/hanlinai/engy-golden-serve",
+            "/usr/bin/python3 -c from multiprocessing.spawn import spawn_main; "
+            "spawn_main(tracker_fd=5, pipe_handle=7) --multiprocessing-fork",
+        ),
         # the engine's GPU P2P probe at start runs in children multiprocessing spawned
         (
             "daturaai/dolphin",
@@ -1981,7 +2139,7 @@ async def test_a_fillers_own_workload_passes(
         ("daturaai/pearl-miner", ""),  # the scrape could not read it, or liumd does not report it
         ("daturaai/pearl-miner", None),
         (None, "/opt/other/gpu-app"),  # no record and no running image reported
-        ("ghcr.io/hanlinai/engy-golden-serve", "/opt/other/gpu-app"),  # a workload with no allowlist
+        ("daturaai/other-filler", "/opt/other/gpu-app"),  # an image outside FILLER_WORKLOADS
     ],
 )
 @pytest.mark.asyncio
@@ -2273,3 +2431,91 @@ async def test_inline_python_that_is_not_the_workloads_own_child_is_foreign(cont
     result = await GpuUsageCheck().run(ctx)
 
     assert result.passed is False
+
+
+@pytest.mark.parametrize(
+    "repository, cmdline",
+    [
+        ("daturaai/dlph", "/opt/dolphinpod/dolphinpod-worker start"),  # retired: no Lium workload runs on it
+    ],
+)
+@pytest.mark.asyncio
+async def test_any_gpu_process_in_a_filler_on_an_image_without_process_names_is_foreign(
+    context_factory, repository, cmdline
+):
+    ctx, _ = await _filler_process_ctx(context_factory, cmdline, repository)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert result.passed is False
+
+
+COPIED_FILLER = "filler_ea47779c-5a8a-4d6a-9d3e-6f1c2b7e9a10"
+
+
+@pytest.mark.parametrize("named_by", ["snapshot", "backend"])
+@pytest.mark.asyncio
+async def test_a_copy_of_another_nodes_filler_is_named_as_a_copy_not_as_an_outside_workload(
+    context_factory, named_by
+):
+    """A filler container copied over from the provider's other node is Lium's job of that node, not
+    a workload of the provider's: the advice says so and asks to remove only the copy."""
+    services = build_services()
+    if named_by == "snapshot":
+        rented_data = RentedExecutorsResponse(
+            executors={}, all_filler_containers_by_executor={"another-node": [COPIED_FILLER]}
+        )
+    else:
+        rented_data = RentedExecutorsResponse(executors={}, all_filler_containers_by_executor={})
+        services.backend.get_filler_run_active.return_value = FillerRunActiveResponse(
+            active=True, executor_id="another-node"
+        )
+    state = build_state(
+        gpu_details=[{"gpu_utilization": 100, "memory_utilization": 61}],
+        gpu_processes=[{"pid": 3217038, "container_name": COPIED_FILLER}],
+        rented_data=rented_data,
+    )
+    ctx = context_factory(services=services, config=build_context_config(), state=state)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.USAGE_HIGH.reason
+    remediation = result.event.remediation
+    assert "Stop these processes" not in remediation
+    assert f"{COPIED_FILLER} (pid 3217038)" in remediation
+    assert "copy of Lium's idle job of another of your nodes" in remediation
+
+
+@pytest.mark.parametrize("status", ["STOPPED", "FAILED"])
+@pytest.mark.asyncio
+async def test_a_copy_of_an_ended_run_of_another_node_does_not_say_the_original_still_runs(context_factory, status):
+    services = build_services()
+    services.backend.get_filler_run_active.return_value = FillerRunActiveResponse(
+        active=False, executor_id="another-node", status=status
+    )
+    state = build_state(
+        gpu_details=[{"gpu_utilization": 100, "memory_utilization": 61}],
+        gpu_processes=[{"pid": 3217038, "container_name": COPIED_FILLER}],
+        rented_data=RentedExecutorsResponse(executors={}, all_filler_containers_by_executor={}),
+    )
+    ctx = context_factory(services=services, config=build_context_config(), state=state)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert "copy of Lium's idle job of another of your nodes" in result.event.remediation
+    assert "keeps running" not in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_filler_name_keeps_the_outside_workload_advice(context_factory):
+    state = build_state(
+        gpu_details=[{"gpu_utilization": 100, "memory_utilization": 61}],
+        gpu_processes=[{"pid": 3217038, "container_name": COPIED_FILLER}],
+        rented_data=RentedExecutorsResponse(executors={}, all_filler_containers_by_executor={}),
+    )
+    ctx = context_factory(services=build_services(), config=build_context_config(), state=state)
+
+    result = await GpuUsageCheck().run(ctx)
+
+    assert "Stop these processes" in result.event.remediation

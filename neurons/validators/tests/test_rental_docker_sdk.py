@@ -27,7 +27,10 @@ from services.rental_docker_sdk import (
     PortBinding,
     RentalDockerConnectionError,
     RentalDockerOperationError,
+    RentalPodBridgeGone,
     RentalDockerSdkClient,
+    ContainerNameTakenOnRetry,
+    created_container_id,
     RentalDockerSdkClientFactory,
     VolumeMount,
     build_authorized_keys_exec_spec,
@@ -90,6 +93,7 @@ class FakeApiClient:
         self.login_calls = []
         self.inspected_images = []
         self.missing_images = set()
+        self.configless_images = set()
         self.inspect_image_error = None
         self.repo_digests = []
         self.remote_digest = "sha256:remote"
@@ -149,7 +153,8 @@ class FakeApiClient:
             raise self.inspect_image_error
         if image in self.missing_images:
             raise ImageNotFound("missing image")
-        return {"Id": "image-id", "RepoDigests": self.repo_digests, "RepoTags": self.repo_tags}
+        config = None if image in self.configless_images else {"Labels": None}
+        return {"Id": "image-id", "RepoDigests": self.repo_digests, "RepoTags": self.repo_tags, "Config": config}
 
     def inspect_distribution(self, image, auth_config=None):
         self.distribution_calls.append({"image": image, "auth_config": auth_config})
@@ -529,44 +534,74 @@ async def test_local_image_repo_digests_reads_one_inspect_and_none_for_a_missing
 
 
 @pytest.mark.asyncio
-async def test_local_image_is_current_when_a_repo_digest_matches_the_registry():
+async def test_an_image_record_with_no_config_is_not_present_so_the_create_pulls_it():
+    # DAH-7272: a half-finished pull leaves a record whose Config is null; using it failed the label read
     api_client = FakeApiClient()
-    api_client.repo_digests = ["ghcr.io/org/app@sha256:old", "ghcr.io/org/app@sha256:remote"]
+    api_client.repo_digests = ["daturaai/pytorch@sha256:abc"]
+    api_client.configless_images.add("daturaai/pytorch:prod")
+    client = RentalDockerSdkClient(api_client)
+
+    assert await client.local_image_repo_digests(image="daturaai/pytorch:prod") is None
+
+
+@pytest.mark.asyncio
+async def test_registry_digest_asks_with_the_rents_credentials_without_reading_the_local_image():
+    api_client = FakeApiClient()
     client = RentalDockerSdkClient(api_client)
     auth_config = {"username": "renter", "password": "secret"}
 
-    assert await client.local_image_is_current(image="ghcr.io/org/app:prod", auth_config=auth_config) is True
+    digest = await client.registry_digest(image="ghcr.io/org/app@sha256:remote", auth_config=auth_config)
 
-    assert api_client.distribution_calls == [{"image": "ghcr.io/org/app:prod", "auth_config": auth_config}]
+    assert digest == "sha256:remote"
 
-
-@pytest.mark.asyncio
-async def test_local_image_is_stale_when_the_registry_tag_moved():
-    api_client = FakeApiClient()
-    api_client.repo_digests = ["ghcr.io/org/app@sha256:old"]
-    client = RentalDockerSdkClient(api_client)
-
-    assert await client.local_image_is_current(image="ghcr.io/org/app:prod") is False
+    assert api_client.distribution_calls == [{"image": "ghcr.io/org/app@sha256:remote", "auth_config": auth_config}]
 
 
 @pytest.mark.asyncio
-async def test_local_image_is_current_raises_when_the_registry_check_fails():
+async def test_registry_digest_without_credentials_asks_anonymously_never_with_the_clients_own():
+    # docker-py reads auth_config=None as "use the client's configured credentials"
     api_client = FakeApiClient()
-    api_client.inspect_distribution_error = APIError("toomanyrequests")
     client = RentalDockerSdkClient(api_client)
 
-    with pytest.raises(RentalDockerOperationError, match="toomanyrequests"):
-        await client.local_image_is_current(image="ghcr.io/org/app:prod")
+    assert await client.registry_digest(image="ghcr.io/org/app:prod") == "sha256:remote"
+
+    assert api_client.distribution_calls == [{"image": "ghcr.io/org/app:prod", "auth_config": {}}]
 
 
 @pytest.mark.asyncio
-async def test_local_image_is_current_skips_the_registry_for_a_digest_reference():
+async def test_registry_digest_retries_anonymously_when_the_attached_credential_is_refused():
+    # a public image whose attached credential expired is still readable by this rent
     api_client = FakeApiClient()
     client = RentalDockerSdkClient(api_client)
+    auth_config = {"username": "renter", "password": "expired"}
+    answer_anonymous_only = api_client.inspect_distribution
 
-    assert await client.local_image_is_current(image="ghcr.io/org/app@sha256:pinned") is True
+    def inspect_distribution(image, auth_config=None):
+        if auth_config:
+            api_client.distribution_calls.append({"image": image, "auth_config": auth_config})
+            raise APIError("unauthorized")
+        return answer_anonymous_only(image, auth_config=auth_config)
 
-    assert api_client.distribution_calls == []
+    api_client.inspect_distribution = inspect_distribution
+
+    assert await client.registry_digest(image="library/app:prod", auth_config=auth_config) == "sha256:remote"
+    assert [call["auth_config"] for call in api_client.distribution_calls] == [auth_config, {}]
+
+
+@pytest.mark.asyncio
+async def test_registry_digest_raises_when_the_registry_refuses_this_rent():
+    api_client = FakeApiClient()
+    api_client.inspect_distribution_error = APIError("unauthorized")
+    client = RentalDockerSdkClient(api_client)
+
+    with pytest.raises(RentalDockerOperationError, match="unauthorized"):
+        await client.registry_digest(
+            image="ghcr.io/org/app@sha256:remote", auth_config={"username": "renter", "password": "revoked"}
+        )
+    assert [call["auth_config"] for call in api_client.distribution_calls] == [
+        {"username": "renter", "password": "revoked"},
+        {},
+    ]
 
 
 @pytest.mark.asyncio
@@ -651,7 +686,7 @@ async def test_run_container_maps_spec_to_docker_sdk_api():
     assert api_client.host_config_kwargs["mem_limit"] == "8g"
     assert api_client.host_config_kwargs["storage_opt"] == {"size": "20g"}
     assert api_client.host_config_kwargs["pids_limit"] == 8192
-    assert api_client.started == ["pod_test"]
+    assert api_client.started == ["container-id"]  # by ID, never a same-name successor
 
 
 # --- DAH-3199: a rental joins the ICC-off bridge, never docker0 ---
@@ -774,14 +809,56 @@ async def test_run_container_refuses_a_same_named_network_that_does_not_isolate(
 async def test_run_container_creates_the_container_with_the_spec_labels_and_the_cpu_label():
     api_client = FakeApiClient()
 
-    await RentalDockerSdkClient(api_client).run_container(
-        ContainerRunSpec(image="img", name="pod_t", labels={"io.lium.pod_id": "t"}, cpu_count=4)
-    )
+    spec = ContainerRunSpec(image="img", name="pod_t", labels={"io.lium.pod_id": "t"}, cpu_count=4)
+    await RentalDockerSdkClient(api_client).run_container(spec)
 
     assert api_client.created_container["labels"] == {
         "io.lium.pod_id": "t",
         "io.lium.cpu_count": "4",
+        rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
     }
+
+
+@pytest.mark.parametrize(
+    "bridge", ["kept", "gone_since_the_guard", "made_again_since_the_guard", "removed_at_the_create", "removed_at_the_start"]
+)
+@pytest.mark.asyncio
+async def test_run_container_never_creates_a_pods_own_bridge(bridge):
+    # DAH-6737: a pod's bridge is made only by ensure_network, before the egress drop; one removed between the drop
+    # and the start (another create's cleanup) fails the attempt instead of starting on a bridge the drop never saw.
+    # F-28: the container is bound to the guarded bridge's ID, so a same-name bridge made since is never used, and
+    # one removed inside the create or start call is the same refusal, not a generic Docker error
+    api_client = FakeApiClient()
+    pod_net = "lium-rentals-pod_test"
+    api_client.networks[pod_net] = {**_bridge_network({RENTAL_NETWORK_ICC_OPTION: "false"}), "Id": "guarded-id"}
+    if bridge == "gone_since_the_guard":
+        del api_client.networks[pod_net]
+    elif bridge == "made_again_since_the_guard":
+        api_client.networks[pod_net] = {**api_client.networks[pod_net], "Id": "other-id"}
+    elif bridge in ("removed_at_the_create", "removed_at_the_start"):
+        call = "create_container" if bridge == "removed_at_the_create" else "start"
+        real = getattr(api_client, call)
+
+        def removed(*args, **kwargs):
+            api_client.networks.pop(pod_net)
+            if call == "start":
+                real(*args, **kwargs)
+            raise APIError("network guarded-id not found")
+
+        setattr(api_client, call, removed)
+    client = RentalDockerSdkClient(api_client)
+    spec = _rental_spec(network=pod_net)
+    spec.network_id = "guarded-id"
+
+    if bridge == "kept":
+        await client.run_container(spec)
+        assert api_client.host_config_kwargs["network_mode"] == "guarded-id"
+    else:
+        with pytest.raises(RentalPodBridgeGone, match="gone since its egress drop"):
+            await client.run_container(spec)
+        if bridge in ("gone_since_the_guard", "made_again_since_the_guard"):
+            assert api_client.created_container is None and api_client.started == []
+    assert api_client.created_networks == []
 
 
 @pytest.mark.asyncio
@@ -1380,7 +1457,8 @@ def test_require_rental_docker_ssh_host_key_strips_present_key():
     ],
 )
 def test_require_rental_docker_ssh_host_key_checks_a_hostnames_registered_key(reported, registered, accepted):
-    executor_info = ExecutorSSHInfo(
+    # the model refuses a multi-line reported key from a node; the check refuses it all the same
+    executor_info = ExecutorSSHInfo.model_construct(
         uuid="executor-id",
         address="node.example",
         port=8000,
@@ -1973,3 +2051,67 @@ def test_a_cpu_share_that_rounded_down_to_0_gets_one_core_not_no_limit(cpu_count
     spec = ContainerRunSpec(image="registry.example/app:tag", name="pod_test", cpu_count=cpu_count)
 
     assert rental_docker_sdk._build_host_config_kwargs(spec).get("nano_cpus") == nano_cpus
+
+
+def _guarded_pod_api() -> tuple[FakeApiClient, ContainerRunSpec]:
+    api = FakeApiClient()
+    net = f"{RENTAL_NETWORK_NAME}-pod_a"
+    api.networks[net] = {**_bridge_network({RENTAL_NETWORK_ICC_OPTION: "false"}), "Id": "guarded-id"}
+    return api, ContainerRunSpec(name="pod_a", image="img", network=net, network_id="guarded-id")
+
+
+def test_a_retried_create_never_adopts_a_same_name_container_on_another_bridge():
+    # gateway review at 129a43b: a restored container that took the pod's name sits on its own network; the transport
+    # retry must not adopt (and start) it as this create's container
+    api, spec = _guarded_pod_api()
+    api.container_states = [{"Id": "successor", "Config": {"Image": "img"}, "HostConfig": {"NetworkMode": "other-id"}}]
+
+    with pytest.raises(ContainerNameTakenOnRetry, match="not the guarded 'guarded-id'"):
+        RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
+    assert api.started == []
+
+    ours = {"Image": "img", "Labels": {rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token}}
+    api.container_states = [{"Id": "ours", "Config": ours, "HostConfig": {"NetworkMode": "guarded-id"}}]
+    assert RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True) == "ours"
+    assert api.started == ["ours"]
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [None, {}, {rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: "another-create"}],
+    ids=["no-labels", "label-missing", "label-different"],
+)
+def test_a_retried_create_adopts_only_the_container_this_create_labelled(labels):
+    api, spec = _guarded_pod_api()
+    occupant = {"Image": "img", "Labels": labels}
+    api.container_states = [{"Id": "occupant", "Config": occupant, "HostConfig": {"NetworkMode": "guarded-id"}}]
+
+    # its own type: the create's caller keeps a container another create made, never removes it as its own leftover
+    with pytest.raises(rental_docker_sdk.ContainerNameHeldByOtherCreate, match="did not make it"):
+        RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
+    assert api.started == []
+
+
+def test_a_create_stamps_its_own_label():
+    api, spec = _guarded_pod_api()
+
+    RentalDockerSdkClient(api)._run_container_sync(spec)
+
+    assert api.created_container["labels"][rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL] == spec.create_token
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_carries_the_created_id_so_its_cleanup_never_removes_a_same_name_successor():
+    api, spec = _guarded_pod_api()
+
+    def start(container_name):
+        api.started.append(container_name)
+        raise RuntimeError("start failed")
+
+    api.start = start
+
+    with pytest.raises(RentalDockerOperationError) as failed:
+        await RentalDockerSdkClient(api).run_container(spec)
+
+    assert api.started == ["container-id"]  # by ID, not by the name a successor may hold
+    assert created_container_id(failed.value) == "container-id"

@@ -1,10 +1,11 @@
 """RENTED_GPU_DROP: a rented node that lost a GPU is reported the cycle it is seen, once per incident."""
 
-import json
+import asyncio
 from unittest.mock import patch
 
 import pytest
 from neurons.validators.src.services.task.checks import (
+    GpuMemoryHealthCheck,
     MachineSpecScrapeCheck,
     RentedGpuDropCheck,
     rented_gpu_drop,
@@ -14,6 +15,7 @@ from neurons.validators.src.services.task.checks.rented_gpu_drop import (
     FAULT_BELOW_RENTED,
     FAULT_DETAILS_SHORT,
     FAULT_ECC_UNCORRECTED,
+    FAULT_GPU_RESET_REQUIRED,
     FAULT_NVML_ERROR,
     judge_rented_gpus,
 )
@@ -26,6 +28,7 @@ from protocol.vc_protocol.compute_requests import (
     RentedPod,
 )
 
+from services.local_verify_client import LocalVerifyAnswer
 from tests.helpers import (
     FakeRedis,
     build_context_config,
@@ -91,10 +94,11 @@ def _ctx(
     scrape_error: str | None = None,
     rented=True,
     anchor: list[str] = UUIDS,
+    host: dict | None = None,
     **rented_kwargs,
 ):
     executor = default_executor()
-    specs: dict = {"gpu": {"count": count, "details": _details(listed)}}
+    specs: dict = {"gpu": {"count": count, "details": _details(listed)}, **(host or {})}
     if scrape_error is not None:
         specs["gpu_scrape_error"] = scrape_error
     state = build_state(
@@ -135,13 +139,32 @@ BR, DS, AM, NV = FAULT_BELOW_RENTED, FAULT_DETAILS_SHORT, FAULT_ANCHORED_MISSING
 # --- the check ----------------------------------------------------------------------------------------------------
 
 
+
+
+def _start_liumd_with_specs(specs: dict):
+    answer = LocalVerifyAnswer(
+        nonce="nonce",
+        executor_uuid="executor-123",
+        executor_version="liumd/0.1.0",
+        elapsed_ms=1,
+        deadline_hit=False,
+        steps={},
+        round_trip_ms=2,
+        specs=specs,
+    )
+
+    async def done():
+        return answer
+
+    task = asyncio.ensure_future(done())
+    return lambda _ctx: task
+
 async def _scrape_listing_no_gpu(
     context_factory, services, *, count, scrape_error, anchor=UUIDS, **rented_kwargs
 ):
     data: dict = {"data_gpu": {"gpu_count": count, "gpu_details": []}}
     if scrape_error:
         data["gpu_scrape_error"] = scrape_error
-    report = json.dumps({"error": "no_gpu_details", "data": data})
     executor = default_executor()
     ctx = context_factory(
         services=services,
@@ -152,13 +175,20 @@ async def _scrape_listing_no_gpu(
             remote_dir="/remote/path", rented_data=_rented(executor.uuid, **rented_kwargs)
         ),
         runner=DummySSHCommandRunner(
-            result=make_command_result(success=False, exit_code=1, stdout=report)
+            result=make_command_result(success=False, exit_code=1, stdout="")
         ),
         executor=executor,
         verified={"uuids": ",".join(anchor)},
         encrypt_key="test-encrypt-key",
     )
-    return await MachineSpecScrapeCheck().run(ctx)
+    specs = {"gpu": {"count": count, "details": []}, "gpu_processes": []}
+    if scrape_error:
+        specs["gpu_scrape_error"] = scrape_error
+    with patch(
+        "neurons.validators.src.services.task.liumd_facts.start_liumd_facts",
+        _start_liumd_with_specs(specs),
+    ):
+        return await MachineSpecScrapeCheck().run(ctx)
 
 
 @pytest.mark.asyncio
@@ -223,6 +253,572 @@ async def test_a_failed_memory_read_does_not_recover_an_uncorrected_ecc_incident
 
 
 ECC_FLAGS = [f"gpu 3 ({UUIDS[3]}): 1 uncorrected ECC error(s) since the driver loaded"]
+RESET_WARNINGS = [f"gpu 3 ({UUIDS[3]}): NVML recovery action GPU_RESET required"]
+NVML_CLEAN = {"available": True, "gpus": [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}]}
+
+
+@pytest.fixture(autouse=True)
+def _no_reset_runs_between_tests():
+    # the runs live in process memory: one test's run must not count toward the next test's
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    gpu_memory_health._reset_required_streak.clear()
+    gpu_memory_health._card_recovery_runs.clear()
+    yield
+    gpu_memory_health._reset_required_streak.clear()
+    gpu_memory_health._card_recovery_runs.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counted_before, reported", [(0, False), (1, False), (2, True)])
+async def test_a_card_nvml_keeps_asking_to_reset_is_lost_once_the_memory_check_would_fail_it(
+    context_factory, counted_before, reported
+):
+    """DAH-7421 (F-2007): no uncorrected ECC and no new Xid, but a recovery action still required on the read where
+    GpuMemoryHealthCheck's streak reaches RESET_REQUIRED_STREAK_LIMIT: the same verdict here, on that cycle."""
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(
+        update={"runner": FakeRunner(_report("ok", flags=[], warnings=RESET_WARNINGS, nvml=NVML_CLEAN))}
+    )
+    gpu_memory_health._reset_required_streak.clear()
+    if counted_before:
+        gpu_memory_health._reset_required_streak[(ctx.miner_hotkey, ctx.executor.uuid)] = {UUIDS[3]: counted_before}
+        gpu_memory_health._card_recovery_runs[(ctx.miner_hotkey, ctx.executor.uuid)] = {UUIDS[3]: counted_before}
+
+    result = await RentedGpuDropCheck().run(ctx)
+    failed = await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+
+    assert (result.event.reason_code == Msg.DROP.reason) is reported
+    assert failed.passed is not reported
+    if reported:
+        call = services.backend.report_rented_gpu_drop.await_args
+        # its own fault name: the notice says the card needs a reset, never uncorrected ECC
+        assert (call.kwargs["faults"], call.kwargs["missing_uuids"]) == ([FAULT_GPU_RESET_REQUIRED], [UUIDS[3]])
+    else:
+        services.backend.report_rented_gpu_drop.assert_not_awaited()
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action, reported", [("NODE_REBOOT", True), ("DRAIN_AND_RESET", True), ("DRAIN_P2P", False), (5, False)])
+async def test_only_a_reset_or_reboot_recovery_action_is_reported_on_a_rented_card(context_factory, action, reported):
+    # DAH-7421 review point 4: DRAIN_P2P is the GPU processes' own drain, and an undocumented code is no reset request
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(
+        update={
+            "runner": FakeRunner(
+                _report("ok", flags=[], warnings=[f"gpu 3 ({UUIDS[3]}): NVML recovery action {action} required"], nvml=NVML_CLEAN)
+            )
+        }
+    )
+    gpu_memory_health._reset_required_streak.clear()
+    gpu_memory_health._reset_required_streak[(ctx.miner_hotkey, ctx.executor.uuid)] = {UUIDS[3]: 2}
+    gpu_memory_health._card_recovery_runs[(ctx.miner_hotkey, ctx.executor.uuid)] = {UUIDS[3]: 2}
+
+    result = await RentedGpuDropCheck().run(ctx)
+
+    assert (result.event.reason_code == Msg.DROP.reason) is reported
+    assert services.backend.report_rented_gpu_drop.await_count == int(reported)
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_card_mixing_a_reset_with_another_recovery_action_is_reported_only_after_three_reset_reads_in_a_row(
+    context_factory,
+):
+    # lio#2548 review: the reported run counts only the reads that ask for a reset or reboot; a read naming the card
+    # with another action starts it over
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    drain = [f"gpu 3 ({UUIDS[3]}): NVML recovery action DRAIN_P2P required"]
+    reads = [RESET_WARNINGS, drain, RESET_WARNINGS, RESET_WARNINGS, RESET_WARNINGS]
+    reported = []
+    for warnings in reads:
+        result = await _memory_cycle(context_factory, services, _report("ok", flags=[], warnings=warnings, nvml=NVML_CLEAN))
+        reported.append(result.event.reason_code == Msg.DROP.reason)
+
+    assert reported == [False, False, False, False, True]
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_the_reset_streak_is_counted_per_card(context_factory):
+    # review on lio#2548: cards taking turns to ask for a reset never build one streak, so neither is failed
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    other = [f"gpu 5 ({UUIDS[5]}): NVML recovery action GPU_RESET required"]
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    for warnings in (RESET_WARNINGS, other, RESET_WARNINGS, other):
+        ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(
+            update={"runner": FakeRunner(_report("ok", flags=[], warnings=warnings, nvml=NVML_CLEAN))}
+        )
+        result = await RentedGpuDropCheck().run(ctx)
+        memory = await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+        assert (result.event.reason_code, memory.passed) == (Msg.OK.reason, True)
+    services.backend.report_rented_gpu_drop.assert_not_awaited()
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_reset_required_card_stays_reported_when_another_card_is_flagged(context_factory):
+    # review on lio#2548 at e34f081: a flagged read still carries the warnings of the other cards
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    flagged = [f"gpu 5 ({UUIDS[5]}): 1 uncorrected ECC error(s) since the driver loaded"]
+    for report in [_report("ok", flags=[], warnings=RESET_WARNINGS, nvml=NVML_CLEAN)] * 3 + [
+        _report("flagged", flags=flagged, warnings=RESET_WARNINGS, nvml=NVML_CLEAN)
+    ]:
+        ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(update={"runner": FakeRunner(report)})
+        result = await RentedGpuDropCheck().run(ctx)
+        await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert call.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    assert call.kwargs["faults"] == [FAULT_ECC_UNCORRECTED, FAULT_GPU_RESET_REQUIRED]
+    assert gpu_memory_health._reset_required_streak[(ctx.miner_hotkey, ctx.executor.uuid)] == {UUIDS[3]: 4}
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_reset_incident_on_a_card_whose_ecc_nvml_cannot_read_recovers_after_the_reset(context_factory):
+    # review on lio#2548 at 936f1d9: the reset incident held on ecc_unread (via mark.ecc) until the rental ended
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    no_ecc = {"available": True, "gpus": [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": None}]}
+
+    async def cycle(report):
+        ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(update={"runner": FakeRunner(report)})
+        result = await RentedGpuDropCheck().run(ctx)
+        await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+        return result
+
+    for _ in range(3):
+        await cycle(_report("ok", flags=[], warnings=RESET_WARNINGS, nvml=no_ecc))
+    assert _states(services) == ["fault"]
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["faults"] == [FAULT_GPU_RESET_REQUIRED]
+
+    reset = {"available": True, "gpus": [{**no_ecc["gpus"][0], "recovery_action": 0}]}
+    healed = await cycle(_report("ok", flags=[], nvml=reset))
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_memory_read_keeps_a_reset_incident_open(context_factory):
+    # an unread memory read is no proof the card asked to reset healed
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    for _ in range(3):
+        ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(
+            update={"runner": FakeRunner(_report("ok", flags=[], warnings=RESET_WARNINGS, nvml=NVML_CLEAN))}
+        )
+        result = await RentedGpuDropCheck().run(ctx)
+        await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+    assert _states(services) == ["fault"]
+
+    failed, _ = await _run_with_memory_read(
+        context_factory, services, _report("error", flags=[], nvml={"available": False})
+    )
+    # the card is still named; the same evidence is not posted twice
+    assert failed.event.reason_code == Msg.DROP.reason
+    assert _states(services) == ["fault"]
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_an_unread_recovery_action_neither_recovers_nor_ends_the_reset_run(context_factory):
+    # review on lio#2548: NVML could not read the card's recovery action, so the read proves nothing either way
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+
+    async def cycle(report):
+        ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(update={"runner": FakeRunner(report)})
+        result = await RentedGpuDropCheck().run(ctx)
+        await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+        return result
+
+    for _ in range(3):
+        await cycle(_report("ok", flags=[], warnings=RESET_WARNINGS, nvml=NVML_CLEAN))
+    assert _states(services) == ["fault"]
+    probe = _ctx(context_factory, services, listed=UUIDS)
+    key = (probe.miner_hotkey, probe.executor.uuid)
+
+    unread = await cycle(_report("ok", flags=[], nvml=NVML_CLEAN))
+    assert unread.event.reason_code == Msg.DROP.reason
+    assert _states(services) == ["fault"]
+    assert gpu_memory_health._reset_required_streak[key] == {UUIDS[3]: 3}
+
+    read = {"available": True, "gpus": [{**NVML_CLEAN["gpus"][0], "recovery_action": 0}]}
+    healed = await cycle(_report("ok", flags=[], nvml=read))
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+    assert key not in gpu_memory_health._reset_required_streak
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_card_still_asking_to_reset_below_the_streak_keeps_an_incident_open(context_factory):
+    # a validator restart starts the streak over: the card is not healed, so no recovery is posted
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    await _run_with_memory_read(context_factory, services, _report("flagged", flags=ECC_FLAGS))
+    gpu_memory_health._reset_required_streak.clear()
+
+    pending, _ = await _run_with_memory_read(
+        context_factory, services, _report("ok", flags=[], warnings=RESET_WARNINGS, nvml=NVML_CLEAN)
+    )
+
+    assert pending.event.reason_code == Msg.OK.reason
+    assert _states(services) == ["fault"]
+    gpu_memory_health._reset_required_streak.clear()
+
+
+async def _reset_incident(context_factory, services):
+    """X (UUIDS[3]) asks to reset for RESET_REQUIRED_STREAK_LIMIT reads: the incident is posted naming it."""
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    gpu_memory_health._reset_required_streak.clear()
+    for _ in range(3):
+        await _memory_cycle(context_factory, services, _report("ok", flags=[], warnings=RESET_WARNINGS, nvml=NVML_CLEAN))
+    assert _states(services) == ["fault"]
+
+
+async def _memory_cycle(context_factory, services, report):
+    ctx = _ctx(context_factory, services, listed=UUIDS).model_copy(update={"runner": FakeRunner(report)})
+    result = await RentedGpuDropCheck().run(ctx)
+    await GpuMemoryHealthCheck().run(ctx.model_copy(update=result.updates))
+    return result
+
+
+def _restart_validator():
+    # Redis (the services' FakeRedis) keeps the mark; this process's reset runs and local marks are gone
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    gpu_memory_health._reset_required_streak.clear()
+    gpu_memory_health._card_recovery_runs.clear()
+    rented_gpu_drop._LOCAL_MARKS.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_a_reset_card_stays_named_when_another_card_is_flagged_later(context_factory, restart):
+    # DAH-7421 review case 1: X has a reset incident, Y is flagged by the memory read; X's recovery action is unread,
+    # or a restart put X below the streak: the report still names X
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    await _reset_incident(context_factory, services)
+    if restart:
+        _restart_validator()
+    flagged = [f"gpu 5 ({UUIDS[5]}): 1 uncorrected ECC error(s) since the driver loaded"]
+    gpus = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 1}]
+
+    result = await _memory_cycle(
+        context_factory,
+        services,
+        _report("flagged", flags=flagged, warnings=RESET_WARNINGS if restart else [], nvml={"available": True, "gpus": gpus}),
+    )
+
+    assert result.event.reason_code == Msg.DROP.reason
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert call.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    assert call.kwargs["faults"] == [FAULT_ECC_UNCORRECTED, FAULT_GPU_RESET_REQUIRED]
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_an_unread_recovery_action_after_a_restart_does_not_recover_a_reset_incident(context_factory):
+    # DAH-7421 review case 2: the mark is in Redis, the reset run was only in process memory
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    await _reset_incident(context_factory, services)
+    _restart_validator()
+
+    unread = await _memory_cycle(context_factory, services, _report("ok", flags=[], nvml=NVML_CLEAN))
+
+    assert unread.event.reason_code == Msg.DROP.reason
+    assert _states(services) == ["fault"]
+    read = {"available": True, "gpus": [{**NVML_CLEAN["gpus"][0], "recovery_action": 0}]}
+    healed = await _memory_cycle(context_factory, services, _report("ok", flags=[], nvml=read))
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["DRAIN_P2P", 5])
+async def test_an_ecc_incident_recovers_beside_another_card_whose_recovery_action_is_no_reset(context_factory, action):
+    # lio#2548 review: Y's recovery action that is never reported (no reset or reboot) does not hold X's incident open
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    gpu_memory_health._reset_required_streak.clear()
+    await _memory_cycle(context_factory, services, _report("flagged", flags=ECC_FLAGS))
+    assert _states(services) == ["fault"]
+    gpus = [
+        {"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0},
+        {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 0},
+    ]
+    other = [f"gpu 5 ({UUIDS[5]}): NVML recovery action {action} required"]
+
+    healed = await _memory_cycle(
+        context_factory, services, _report("ok", flags=[], warnings=other, nvml={"available": True, "gpus": gpus})
+    )
+
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["DRAIN_P2P", 5])
+async def test_an_ecc_incident_recovers_beside_an_unread_run_another_card_built_on_no_reset(context_factory, action):
+    # lio#2548 review: Y's stored run came from a recovery action that is never reported, so Y's unread action on a
+    # later read does not hold X's incident open either
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    _restart_validator()
+    other = [f"gpu 5 ({UUIDS[5]}): NVML recovery action {action} required"]
+    sick = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 1}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 0}]
+    await _memory_cycle(
+        context_factory, services, _report("flagged", flags=ECC_FLAGS, warnings=other, nvml={"available": True, "gpus": sick})
+    )
+    assert _states(services) == ["fault"]
+    probe = _ctx(context_factory, services, listed=UUIDS)
+    assert gpu_memory_health._reset_required_streak[(probe.miner_hotkey, probe.executor.uuid)] == {UUIDS[5]: 1}
+    clean = [{**gpu, "ecc_uncorrected": 0} for gpu in sick]
+
+    healed = await _memory_cycle(context_factory, services, _report("ok", flags=[], nvml={"available": True, "gpus": clean}))
+
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+    _restart_validator()
+
+
+@pytest.mark.asyncio
+async def test_an_ecc_card_stays_named_beside_a_reset_card_while_its_ecc_is_unread(context_factory):
+    # lio#2548 review: re-judging the incident for X's pending reset must not drop Y, whose ECC this read could not read
+    services = _services()
+    ecc_y = [f"gpu 5 ({UUIDS[5]}): 1 uncorrected ECC error(s) since the driver loaded"]
+    both = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 1}]
+    for _ in range(3):
+        await _memory_cycle(
+            context_factory,
+            services,
+            _report("flagged", flags=ecc_y, warnings=RESET_WARNINGS, nvml={"available": True, "gpus": both}),
+        )
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    unread = [both[0], {**both[1], "ecc_uncorrected": None}]
+
+    result = await _memory_cycle(context_factory, services, _report("ok", flags=[], nvml={"available": True, "gpus": unread}))
+
+    assert result.event.reason_code == Msg.DROP.reason
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert call.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    assert call.kwargs["faults"] == [FAULT_ECC_UNCORRECTED, FAULT_GPU_RESET_REQUIRED]
+
+
+@pytest.mark.asyncio
+async def test_an_ecc_card_read_clean_drops_out_while_another_card_still_asks_to_reset(context_factory):
+    # lio#2548 review: X still asking to reset leaves the memory read inconclusive, but Y's own ECC was read clean
+    services = _services()
+    ecc_y = [f"gpu 5 ({UUIDS[5]}): 1 uncorrected ECC error(s) since the driver loaded"]
+    both = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 1}]
+    for _ in range(3):
+        await _memory_cycle(
+            context_factory,
+            services,
+            _report("flagged", flags=ecc_y, warnings=RESET_WARNINGS, nvml={"available": True, "gpus": both}),
+        )
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    clean = [both[0], {**both[1], "ecc_uncorrected": 0}]
+
+    result = await _memory_cycle(
+        context_factory, services, _report("ok", flags=[], warnings=RESET_WARNINGS, nvml={"available": True, "gpus": clean})
+    )
+
+    assert result.event.reason_code == Msg.DROP.reason
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert call.kwargs["missing_uuids"] == [UUIDS[3]]
+    assert call.kwargs["faults"] == [FAULT_GPU_RESET_REQUIRED]
+    # lio#2548 review: the mark now names no ECC card, so Y starting to ask to reset does not hold X's recovery
+    cleared = [{**clean[0], "recovery_action": 0}, clean[1]]
+    y_reset = [f"gpu 5 ({UUIDS[5]}): NVML recovery action GPU_RESET required"]
+
+    healed = await _memory_cycle(
+        context_factory, services, _report("ok", flags=[], warnings=y_reset, nvml={"available": True, "gpus": cleared})
+    )
+
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services)[-1] == "recovered"
+
+
+@pytest.mark.asyncio
+async def test_an_ecc_card_the_gpu_set_was_re_anchored_without_drops_out_beside_a_reset_card(context_factory):
+    # lio#2548 review: Y left the GPU set, so its ECC hold ends there as X's pending reset does
+    services = _services()
+    ecc_y = [f"gpu 5 ({UUIDS[5]}): 1 uncorrected ECC error(s) since the driver loaded"]
+    both = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 1}]
+    for _ in range(3):
+        await _memory_cycle(
+            context_factory,
+            services,
+            _report("flagged", flags=ecc_y, warnings=RESET_WARNINGS, nvml={"available": True, "gpus": both}),
+        )
+    assert services.backend.report_rented_gpu_drop.await_args.kwargs["missing_uuids"] == [UUIDS[3], UUIDS[5]]
+    cards = [*UUIDS[:5], "GPU-b0b5-0000-0000-0000-000000000005", *UUIDS[6:]]
+    report = _report("ok", flags=[], warnings=RESET_WARNINGS, nvml={"available": True, "gpus": [both[0]]})
+    ctx = _ctx(context_factory, services, listed=cards, anchor=cards).model_copy(update={"runner": FakeRunner(report)})
+
+    result = await RentedGpuDropCheck().run(ctx)
+
+    assert result.event.reason_code == Msg.DROP.reason
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert call.kwargs["missing_uuids"] == [UUIDS[3]]
+    assert call.kwargs["faults"] == [FAULT_GPU_RESET_REQUIRED]
+
+
+@pytest.mark.asyncio
+async def test_an_ecc_incident_recovers_when_its_card_reads_clean_while_another_card_starts_asking_to_reset(
+    context_factory,
+):
+    # lio#2548 review: X asking to reset, below the streak and in no incident, leaves the read inconclusive for the
+    # whole node, but Y's own ECC was read clean, so Y's incident recovers
+    services = _services()
+    both = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 1}]
+    ecc_y = [f"gpu 5 ({UUIDS[5]}): 1 uncorrected ECC error(s) since the driver loaded"]
+    await _memory_cycle(context_factory, services, _report("flagged", flags=ecc_y, nvml={"available": True, "gpus": both}))
+    assert _states(services) == ["fault"]
+    clean = [both[0], {**both[1], "ecc_uncorrected": 0}]
+
+    healed = await _memory_cycle(
+        context_factory, services, _report("ok", flags=[], warnings=RESET_WARNINGS, nvml={"available": True, "gpus": clean})
+    )
+
+    assert healed.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered"]
+
+
+_TWO_CARDS = [{"index": 3, "uuid": UUIDS[3], "ecc_uncorrected": 0}, {"index": 5, "uuid": UUIDS[5], "ecc_uncorrected": 0}]
+_RESTART_STEPS = (
+    [_report("ok", flags=[], warnings=RESET_WARNINGS, nvml={"available": True, "gpus": _TWO_CARDS})] * 3
+    + [_report("ok", flags=[], nvml={"available": True, "gpus": _TWO_CARDS})] * 2
+    + [_report("error", flags=[], nvml={"available": False})]
+    + [_report("ok", flags=[], nvml={"available": True, "gpus": [{**g, "recovery_action": 0} for g in _TWO_CARDS]})] * 2
+)
+
+
+async def _restart_path(context_factory, restart_at):
+    """Each step's verdict: the event, the cards the last report named and the incident's last posted state."""
+    services = _services()
+    _restart_validator()
+    seen = []
+    for step, report in enumerate(_RESTART_STEPS):
+        if step == restart_at:
+            _restart_validator()
+        result = await _memory_cycle(context_factory, services, report)
+        call = services.backend.report_rented_gpu_drop.await_args
+        seen.append((result.event.reason_code, call.kwargs["missing_uuids"] if call else None, _states(services)[-1:]))
+    _restart_validator()
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart_at", range(1, len(_RESTART_STEPS)))
+async def test_a_restart_at_any_step_gives_the_verdicts_of_a_validator_that_kept_running(context_factory, restart_at):
+    # the restart scenario of the evidence report: X asks to reset beside a healthy Y, then unread, failed and clean
+    # reads; Redis is kept, process memory is not, and both paths must name the same cards and leave the incident in
+    # the same state at every step
+    kept = await _restart_path(context_factory, None)
+    restarted = await _restart_path(context_factory, restart_at)
+
+    assert restarted == kept
+
+
+@pytest.mark.asyncio
+async def test_a_memory_read_listing_no_card_does_not_recover_a_reset_incident(context_factory):
+    # DAH-7421 review case 3: a successful read with an empty card list read no recovery action
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    await _reset_incident(context_factory, services)
+
+    empty = await _memory_cycle(context_factory, services, _report("ok", flags=[], nvml={"available": True, "gpus": []}))
+
+    assert empty.event.reason_code == Msg.DROP.reason
+    assert _states(services) == ["fault"]
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["failed", "empty"])
+@pytest.mark.parametrize("reanchored", [False, True])
+async def test_a_reset_card_is_dropped_only_when_the_gpu_set_is_re_anchored_without_it(context_factory, read, reanchored):
+    # DAH-7421 review: an empty or failed read keeps the stored card; a GPU set re-anchored without it drops it
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    await _reset_incident(context_factory, services)
+    _restart_validator()
+    cards = [*UUIDS[:3], "GPU-b0b3-0000-0000-0000-000000000003", *UUIDS[4:]] if reanchored else UUIDS
+    report = _report("error") if read == "failed" else _report("ok", flags=[], nvml={"available": True, "gpus": []})
+    ctx = _ctx(context_factory, services, listed=cards, anchor=cards).model_copy(update={"runner": FakeRunner(report)})
+
+    result = await RentedGpuDropCheck().run(ctx)
+
+    mark = rented_gpu_drop.DropMark.load(await services.redis.get(rented_gpu_drop._key(POD_ID)))
+    if reanchored:
+        assert result.event.reason_code == Msg.RECOVERED.reason
+        assert _states(services) == ["fault", "recovered"]
+        assert mark is None
+    else:
+        assert result.event.reason_code == Msg.DROP.reason
+        assert _states(services) == ["fault"]
+        assert mark.reset_uuids == [UUIDS[3]]
+    gpu_memory_health._reset_required_streak.clear()
+
+
+@pytest.mark.asyncio
+async def test_an_owed_recovery_keeps_the_reset_card_its_read_cleared_off_the_mark(context_factory):
+    # DAH-7421 review: the read clearing X leaves the recovery owed; the saved mark must not name X, or the next
+    # unread cycle reports X again instead of retrying the recovery
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    services = _services()
+    await _reset_incident(context_factory, services)
+    services.backend.report_rented_gpu_drop.return_value = None
+    read = {"available": True, "gpus": [{**NVML_CLEAN["gpus"][0], "recovery_action": 0}]}
+
+    owed = await _memory_cycle(context_factory, services, _report("ok", flags=[], nvml=read))
+
+    assert owed.event.reason_code == Msg.RECOVERED.reason
+    mark = rented_gpu_drop.DropMark.load(await services.redis.get(rented_gpu_drop._key(POD_ID)))
+    assert mark.recovering and mark.reset_uuids == []
+    _restart_validator()
+    services.backend.report_rented_gpu_drop.return_value = NOTIFIED
+    retried = await _memory_cycle(context_factory, services, _report("ok", flags=[], nvml=NVML_CLEAN))
+    assert retried.event.reason_code == Msg.RECOVERED.reason
+    assert _states(services) == ["fault", "recovered", "recovered"]
+    gpu_memory_health._reset_required_streak.clear()
 
 
 @pytest.mark.asyncio
@@ -356,6 +952,33 @@ async def test_a_pod_whose_reboot_failed_still_posts_the_new_cards(context_facto
     assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]
     assert call.kwargs["missing_uuids"] == sorted(UUIDS)
     assert call.kwargs["gpu_details"] == _details(new)
+
+
+@pytest.mark.asyncio
+async def test_a_whole_set_of_other_cards_is_posted_with_the_hosts_cpu_and_ram_counts(context_factory):
+    # DAH-7143: the swap can be a move to a host with fewer cores; the backend recreates the pod with these
+    services = _services()
+    new = [f"GPU-b0b{i}-0000-0000-0000-00000000000{i}" for i in range(8)]
+    host = {"cpu": {"count": 64}, "ram": {"total": 528_000_000.0}}
+    ctx = _ctx(context_factory, services, listed=new, host=host).model_copy(
+        update={"runner": FakeRunner(_report("ok"))}
+    )
+
+    await RentedGpuDropCheck().run(ctx)
+
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert (call.kwargs["cpu_count"], call.kwargs["ram_total"]) == (64, 528_000_000)
+
+
+@pytest.mark.asyncio
+async def test_a_fault_with_every_anchored_card_listed_posts_no_host_counts(context_factory):
+    services = _services()
+    flags = [f"gpu 3 ({UUIDS[3]}): 1 uncorrected ECC error(s) since the driver loaded"]
+
+    await _run_with_memory_read(context_factory, services, _report("flagged", flags=flags))
+
+    call = services.backend.report_rented_gpu_drop.await_args
+    assert (call.kwargs["cpu_count"], call.kwargs["ram_total"]) == (None, None)
 
 
 @pytest.mark.asyncio

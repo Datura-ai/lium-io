@@ -1,4 +1,5 @@
 import json
+import io
 import os
 import sys
 from pathlib import Path
@@ -29,7 +30,9 @@ from workspace_mount import (
 )
 
 from services import docker_service as docker_service_module
+from services import executor_payload
 from services import miner_service as miner_service_module
+from tests.test_storage_volume_lock import VolumeLockRedis
 
 
 def _restore_args() -> SimpleNamespace:
@@ -69,6 +72,24 @@ def test_encrypted_restore_hands_the_target_dir_back_to_the_renter(monkeypatch):
     chown_commands = [command for command in run_commands if "chown" in command]
     assert chown_commands, f"no chown issued: {run_commands}"
     assert chown_commands[0][-2:] == ["renter", "/root/restored"]
+
+
+def test_a_restore_whose_aws_is_gone_before_it_reads_its_keys_reports_the_aws_failure(monkeypatch):
+    # stand 2561-03: the key write hit a closed pipe and "[Errno 32] Broken pipe" hid aws_status=127 and its stderr
+    import time
+
+    monkeypatch.setattr(
+        restore_storage, "aws_command",
+        lambda *_: ["sh", "-c", "exec 0<&-; echo 'exec: \"aws\": executable file not found in $PATH' >&2; exit 127"],
+    )
+    monkeypatch.setattr(restore_storage, "aws_credentials", lambda: (time.sleep(0.3), b"k\ns\n")[1])
+    monkeypatch.setattr(restore_storage, "workspace_command", lambda *_, **__: ["sh", "-c", "cat >/dev/null", "sh"])
+
+    with pytest.raises(RuntimeError) as failure:
+        restore_storage.aws_restore(_restore_args(), VolumeAccess("vol", "/root"), "/root/restored")
+
+    assert "aws_status=127" in str(failure.value) and "executable file not found" in str(failure.value)
+    assert "Broken pipe" not in str(failure.value)
 
 
 def test_unreadable_image_user_fails_the_restore_instead_of_skipping_chown(monkeypatch):
@@ -161,37 +182,6 @@ def test_detect_volume_access_raises_when_gocryptfs_conf_present(monkeypatch):
         detect_volume_access("source-volume", "/root")
 
 
-class _FakeRemoteFile:
-    def __init__(self, files, path):
-        self.files, self.path = files, path
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return None
-
-    async def write(self, data):
-        self.files[self.path] = data
-
-
-class _FakeSftpContext:
-    def __init__(self):
-        self.put = AsyncMock()
-        self.files: dict[str, str] = {}
-        self.opens: list[tuple] = []
-
-    def open(self, path, mode, attrs=None):
-        self.opens.append((path, mode, attrs))
-        return _FakeRemoteFile(self.files, path)
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return None
-
-
 class _FakeSshContext:
     def __init__(self, ssh_client):
         self.ssh_client = ssh_client
@@ -229,14 +219,15 @@ def _docker_service_with_pinned_hosts() -> Mock:
     return docker_service
 
 
-def _assert_secrets_only_in_the_0600_file(ssh_client, sftp_context) -> None:
+def _assert_secrets_only_on_stdin(ssh_client) -> None:
+    # no credentials file on the node: no SFTP at all, and the values only in the start command's stdin
     commands = " ".join(str(call.args[0]) for call in ssh_client.run.await_args_list)
     for value in (ACCESS_KEY, SECRET_KEY, AUTH_TOKEN):
         assert value not in commands
-    ((path, mode, attrs),) = sftp_context.opens
-    assert mode == "x" and attrs.permissions == 0o600
-    assert f"--secrets-file {path}" in commands
-    assert json.loads(sftp_context.files[path]) == {
+    ssh_client.start_sftp_client.assert_not_called()
+    (start,) = [call for call in ssh_client.run.await_args_list if "input" in call.kwargs]
+    assert "secrets" not in start.args[0]
+    assert json.loads(start.kwargs["input"]) == {
         "auth_token": AUTH_TOKEN,
         "aws_access_key_id": ACCESS_KEY,
         "aws_secret_access_key": SECRET_KEY,
@@ -309,8 +300,9 @@ async def test_cancel_storage_operation_pins_the_host_key(monkeypatch):
 @pytest.mark.asyncio
 async def test_legacy_bootstrap_restore_keeps_secrets_off_the_command_line():
     ssh_client = AsyncMock()
-    sftp_context = _FakeSftpContext()
-    ssh_client.start_sftp_client = Mock(return_value=sftp_context)
+    # the staging command prints the job's fresh directory
+    ssh_client.run.return_value = SimpleNamespace(stdout=executor_payload.service_dir_glob("restore") + "AbCd1234")
+    ssh_client.start_sftp_client = Mock()
     payload = _restore_payload()
     restore = SimpleNamespace(
         restore_path="/root/test",
@@ -328,28 +320,67 @@ async def test_legacy_bootstrap_restore_keeps_secrets_off_the_command_line():
         local_volume_path="/root",
     )
 
-    _assert_secrets_only_in_the_0600_file(ssh_client, sftp_context)
+    _assert_secrets_only_on_stdin(ssh_client)
 
 
-def test_scripts_pass_s3_keys_to_docker_by_name_only():
+def test_s3_keys_never_reach_docker_run_and_aws_reads_them_then_the_stream_on_stdin(tmp_path, monkeypatch):
+    # docker keeps `-e` values in the container's config on the host, so no key may be named there at all
+    for command in (backup_storage.docker_base_command(SimpleNamespace()), restore_storage.docker_base_command(SimpleNamespace()),
+                    workspace_mount_module.aws_command("s3", "cp", "-", "s3://b/k")):
+        env_flags = [command[i + 1] for i, item in enumerate(command) if item in ("-e", "--env", "--env-file")]
+        assert not any(e.startswith(("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")) for e in env_flags), command
+    # run the entrypoint script itself with a fake aws: keys come from stdin, the rest of stdin is the upload, untouched
+    fake = tmp_path / "aws"
+    fake.write_text('#!/bin/sh\nprintf "%s|%s|%s\\n" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" "$*"\ncat\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+    command = workspace_mount_module.aws_command("s3", "cp", "-", "s3://b/k")
+    script = command[command.index("daturaai/aws-cli") + 1:]
+    stream = b"tar-bytes\n\x00\xffmore"
+    import subprocess
+    out = subprocess.run(["sh", *script], input=workspace_mount_module.aws_credentials() + stream, capture_output=True,
+                         env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, check=True).stdout
+    assert out == f"{ACCESS_KEY}|{SECRET_KEY}|s3 cp - s3://b/k\n".encode() + stream
+
+
+def test_both_head_object_checks_hand_aws_its_keys_on_stdin(monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+    args = SimpleNamespace(backup_volume_name="b", backup_target_path="k", backup_source_path="k")
     for script in (backup_storage, restore_storage):
-        command = script.docker_base_command(SimpleNamespace())
-        assert command[command.index("AWS_SECRET_ACCESS_KEY") - 1] == "-e"
-        assert command[command.index("AWS_ACCESS_KEY_ID") - 1] == "-e"
-        assert not any(item.startswith(("AWS_SECRET_ACCESS_KEY=", "AWS_ACCESS_KEY_ID=")) for item in command)
+        seen = {}
+        monkeypatch.setattr(script.subprocess, "run",
+                            lambda cmd, **kw: seen.update(kw) or SimpleNamespace(returncode=0, stdout="{}", stderr=""))
+        script.aws_head_object(args)
+        assert seen["input"] == f"{ACCESS_KEY}\n{SECRET_KEY}\n", script.__name__
 
 
-def test_load_secrets_file_exports_keys_and_deletes_the_file(tmp_path, monkeypatch):
+def test_the_upload_feeds_aws_its_keys_then_the_whole_tar_stream(monkeypatch):
+    import subprocess
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+    data = os.urandom(3 << 20)   # larger than one relay chunk
+    tar = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    aws = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    import threading
+    feeder = threading.Thread(target=lambda: (tar.stdin.write(data), tar.stdin.close()))
+    feeder.start()
+    relay = threading.Thread(target=backup_storage._feed_upload, args=(tar.stdout, aws.stdin))
+    relay.start()
+    out = aws.stdout.read()
+    relay.join(); feeder.join(); tar.wait(); aws.wait()
+    assert out == f"{ACCESS_KEY}\n{SECRET_KEY}\n".encode() + data
+
+
+def test_load_secrets_reads_one_stdin_line_and_exports_the_keys(monkeypatch):
     monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
     monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
-    path = tmp_path / "secrets.json"
-    path.write_text(
-        json.dumps({"auth_token": AUTH_TOKEN, "aws_access_key_id": ACCESS_KEY, "aws_secret_access_key": SECRET_KEY})
-    )
+    line = json.dumps({"auth_token": AUTH_TOKEN, "aws_access_key_id": ACCESS_KEY, "aws_secret_access_key": SECRET_KEY})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(line + "\n"))
 
-    assert workspace_mount_module.load_secrets_file(str(path)) == AUTH_TOKEN
+    assert workspace_mount_module.load_secrets() == AUTH_TOKEN
 
-    assert not path.exists()
     assert os.environ["AWS_ACCESS_KEY_ID"] == ACCESS_KEY
     assert os.environ["AWS_SECRET_ACCESS_KEY"] == SECRET_KEY
 
@@ -367,9 +398,9 @@ async def test_restic_backup_with_excludes_stops_on_an_executor_that_cannot_appl
     payload.exclude_patterns = [".ssh"]
 
     with pytest.raises(RuntimeError, match="exclude_patterns"):
-        await MinerService.__new__(MinerService).handle_backup_container_req(
-            _executor_info(), payload, Mock(), _docker_service_with_pinned_hosts()
-        )
+        miner = MinerService.__new__(MinerService)
+        miner.redis_service = VolumeLockRedis()
+        await miner.handle_backup_container_req(_executor_info(), payload, Mock(), _docker_service_with_pinned_hosts())
     start.assert_not_awaited()
 
 
@@ -453,14 +484,19 @@ async def test_encrypted_bootstrap_restore_spec_never_carries_the_passphrase(mon
 
 
 
-
 OVERLAY_LINE = "40 1 0:50 / / rw - overlay overlay rw\n"
 
 
-async def _run_encrypted_restic_backup(monkeypatch, mountinfo: str):
+async def _run_encrypted_restic_backup(monkeypatch, mountinfo: str, stat_stderr: str = ""):
     # DAH-5047: pre-backup gocryptfs liveness check and remount
     ssh_client = AsyncMock()
-    ssh_client.run.return_value = SimpleNamespace(stdout=mountinfo)
+
+    async def run(command, **_):
+        if " stat -c %i " in command:
+            return SimpleNamespace(stdout="" if stat_stderr else "42\n", stderr=stat_stderr)
+        return SimpleNamespace(stdout=mountinfo, stderr="")
+
+    ssh_client.run.side_effect = run
     monkeypatch.setattr(miner_service_module.asyncssh, "connect", Mock(return_value=_FakeSshContext(ssh_client)))
     start = AsyncMock()
     monkeypatch.setattr(miner_service_module, "start_storage_operation", start)
@@ -490,3 +526,23 @@ async def test_restic_backup_remounts_a_dropped_gocryptfs_mount_without_init(mon
     assert (kwargs["container_name"], kwargs["plaintext_path"], kwargs["volume_name"], kwargs["pod_id"]) == (
         "container_pod", "/root", "source-volume", "pod",
     )
+
+
+GOCRYPTFS_ROOT_LINE = "41 40 0:51 / /root rw - fuse.gocryptfs /lium-cipher rw\n"
+
+
+@pytest.mark.asyncio
+async def test_restic_backup_keeps_a_live_gocryptfs_mount(monkeypatch):
+    setup = await _run_encrypted_restic_backup(monkeypatch, OVERLAY_LINE + GOCRYPTFS_ROOT_LINE)
+    setup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restic_backup_remounts_a_listed_but_dead_gocryptfs_mount(monkeypatch):
+    # the daemon died and mountinfo still lists /root: without a remount every backup fails on ENOTCONN
+    setup = await _run_encrypted_restic_backup(
+        monkeypatch,
+        OVERLAY_LINE + GOCRYPTFS_ROOT_LINE,
+        stat_stderr="stat: cannot stat '/root': Transport endpoint is not connected\n",
+    )
+    assert setup.await_args.kwargs["allow_init"] is False

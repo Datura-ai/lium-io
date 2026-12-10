@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -24,8 +25,10 @@ from core.config import settings
 from core.utils import _m, get_extra_info
 from services.ssh_service import SSHService
 
+from .checks.nvlink_fault import NvlinkFaultCheck
 from .checks.port_connectivity import PortConnectivityCheck
 from .checks.post_rental_gpu_recheck import PostRentalGpuRecheckCheck
+from .checks.rental_probe import with_the_unproven_hold
 from .availability import (
     MAX_PEER_TEXT_LENGTH,
     ReachSource,
@@ -34,9 +37,10 @@ from .availability import (
     build_ssh_unreachable_event,
     run_availability_errors,
 )
-from .liumd_shadow import run_liumd_shadow, shadow_deadline
 from .messages import (
+    CYCLE_END_READ_REASONS,
     REASON_CODE_DOCS_URL,
+    ZEROED_BEFORE_THE_BUDGET_STOP,
     GpuLossHoldMessages,
     PostRentalGpuRecheckMessages,
     TenantEnforcementMessages,
@@ -46,8 +50,36 @@ from .models import VALIDATOR_REDIS_UNAVAILABLE, JobResult, ValidationEvent, bui
 from .pipeline import PodRecoverer
 from .pipeline_factory import PipelineFactory
 from .result_handler import ResultHandler
+from .score_calculator import calculate_scores, zero_score_gate_failed
 
 logger = logging.getLogger(__name__)
+
+
+def budget_stop_reason(reason: str | None, events: list[ValidationEvent], ctx) -> str | None:
+    """A budget stop after a check that already zeroed this cycle's score is that check's failure, not a result
+    the rollout may hold back or replace with the last scored one. The check's own event stays in `events`; the
+    reason is never the last earlier event, which can be one a rollout withholds (review at ea74f37)."""
+    # a rented-since-the-snapshot hold is carried the same way, so it too must not carry over a zero this run found
+    if reason not in CYCLE_END_READ_REASONS or not zero_score_gate_failed(ctx):
+        return reason
+    return ZEROED_BEFORE_THE_BUDGET_STOP
+
+
+def budget_stop_event(events: list[ValidationEvent], ctx) -> ValidationEvent:
+    """What the provider is shown for a ZEROED_BEFORE_THE_BUDGET_STOP result: the zeroing check's own failure (the last
+    error before the stop), else the score's own warning for a gate with no event (a price over the cap), never the
+    no-time event that says the last score stands (review at a8afce8)."""
+    failed = [event for event in events[:-1] if event.severity == "error"]
+    if failed:
+        return failed[-1]
+    warning = calculate_scores(ctx, ctx.rented, verifyx_ema_required=False)[2].replace("WARNING:", "").strip()
+    return build_msg(
+        event="Score zeroed before the task time ran out",
+        reason=ZEROED_BEFORE_THE_BUDGET_STOP,
+        severity="error",
+        impact=warning or "This cycle's score is zero",
+    )
+
 
 def _is_ssh_transport_failure(error: BaseException) -> bool:
     """The pair the rented-machine check uses; OSError also covers a hung handshake since 3.11.
@@ -80,6 +112,16 @@ def _transport_unreachable_event(*, executor_uuid: str, error: BaseException) ->
     )
 
 
+@dataclass(eq=False)
+class HeldReset:
+    """DAH-3405: one verified-job reset held for its cycle's end, with its run's result: handle_result's, or the error
+    result when the run raised after the reset was held (DAH-6951). None only while the run is still going."""
+
+    executor_id: str
+    reset: dict
+    result: JobResult | None = None
+
+
 class TaskService:
     def __init__(
         self,
@@ -99,6 +141,11 @@ class TaskService:
         self.wallet = settings.get_bittensor_wallet()
         # DAH-3019: the start reports run in the background; the set keeps them referenced until done.
         self._start_reports: set[asyncio.Task] = set()
+        # DAH-3405: the verified-job resets the wave held, by job_batch_id, for that cycle's end to decide; kept here,
+        # not on the miner's job, so a job that times out before the cycle end still has its resets decided
+        self.held_resets: dict[str, list[HeldReset]] = {}
+        # DAH-6951: the one cycle whose resets may still be held; a reset of any other (decided) cycle is sent at once
+        self.open_hold_batch: str | None = None
 
         # Initialize pipeline factory with all required services
         self.pipeline_factory = PipelineFactory(
@@ -134,6 +181,12 @@ class TaskService:
         self._start_reports.add(task)
         task.add_done_callback(self._start_reports.discard)
 
+    def take_held_resets(self, job_batch_id: str) -> list[HeldReset]:
+        """The cycle's held resets, for its end to decide; from here on that cycle holds none (sent at once)."""
+        if self.open_hold_batch == job_batch_id:
+            self.open_hold_batch = None
+        return self.held_resets.pop(job_batch_id, [])
+
     async def create_task(
         self,
         miner_info: MinerJobRequestPayload,
@@ -147,11 +200,15 @@ class TaskService:
         executor_image_snapshot: ExpectedImageSnapshot | None = None,
         attestation_nonce: AttestationNonce | None = None,
         first_pass: bool = False,
+        hold_rollout_resets: bool = False,
+        deadline_monotonic: float | None = None,
     ):
         """New pipeline-based validation task implementation.
 
         `first_pass` (DAH-3011): the caller knows this is the executor's first, unscored verification
         (the express lane, DAH-2958). The wave never sets it.
+        `hold_rollout_resets` (DAH-6951): the cycle's wave asks for it (Validator.request_wave_job); a verified-job
+        reset the rollout window may explain is kept in `held_resets` for the cycle end, not sent now.
         """
         task_started_at = time.monotonic()
         attestation_digest = None
@@ -163,6 +220,8 @@ class TaskService:
         is_opening_ssh_connection = False
         # Once the shell is open the node is proven reachable, whatever fails afterwards.
         has_reached_the_node = False
+        # the run's held resets; the error path below attaches its result to them too
+        held: list[HeldReset] = []
 
         try:
             # Decrypt private key. The encrypted form is kept for the rental probe (DAH-3436), whose
@@ -225,6 +284,7 @@ class TaskService:
                     first_pass=first_pass,
                     encrypted_private_key=encrypted_private_key,
                     task_started_at=task_started_at,
+                    deadline_monotonic=deadline_monotonic,
                 )
 
                 # Build and run validation pipeline
@@ -252,6 +312,25 @@ class TaskService:
                 log_text = _m(last_event.event, extra=last_event.model_dump())
                 success = False if not ok else last_context.success
 
+                # executor_rollout imports services.task, so it is imported here and not at the top
+                from services.executor_rollout import a_rollout_may_withhold_the_reset
+
+                def hold_reset(reset: dict) -> bool:
+                    """DAH-3405: filed before any further await, so neither a cancel nor an error can lose it."""
+                    if not (
+                        hold_rollout_resets
+                        and miner_info.job_batch_id == self.open_hold_batch
+                        and a_rollout_may_withhold_the_reset(
+                            reset.get("evidence") or {},
+                            last_context.score,
+                            last_event.reason_code,
+                        )
+                    ):
+                        return False
+                    held.append(HeldReset(executor_info.uuid, reset))
+                    self.held_resets.setdefault(miner_info.job_batch_id, []).append(held[-1])
+                    return True
+
                 # Handle result using ResultHandler
                 result_handler = ResultHandler(self.redis_service, dry_run=settings.DRY_RUN)
                 result = await result_handler.handle_result(
@@ -262,7 +341,12 @@ class TaskService:
                     log_text=log_text.to_full_string(),
                     success=success,
                     validation_event=last_event,
+                    # DAH-3405: a wave reset the rollout window could withhold waits for the cycle end; every other
+                    # reset, and every reset of the express lane and the CLI, is sent now
+                    hold_reset=hold_reset,
                 )
+                for entry in held:
+                    entry.result = result
                 result.attestation_digest = attestation_digest
                 result.tee_type = tee_type
                 result.gpu_attestation_passed = gpu_attestation_passed
@@ -271,11 +355,27 @@ class TaskService:
                 # event list is read, so a new reachability check needs no change here.
                 # DAH-5395: a run ended by a failure in REASONS_THAT_HIDE_AT_ONCE hides the node too
                 result.availability_errors = run_availability_errors(ok, events)
-                if not ok and last_event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason:
-                    # DAH-5718: the checks after the one whose session died never ran, so [] would clear holds only
-                    # they re-read (a GPU-loss hold the scrape cleared waits for its recheck); None leaves the stored ones
-                    # alone. DAH-5792: any check, not only the port check (the pipeline ends a dead session the same way)
+                session_lost = (
+                    not ok and last_event.reason_code == TenantEnforcementMessages.EXECUTOR_TRANSPORT_UNREACHABLE.reason
+                )
+                if session_lost:
                     result.session_lost_in_port_check = last_event.check_id == PortConnectivityCheck.check_id
+                else:
+                    # a run that ended before the rental probe still holds a node no probe has passed on. Decided
+                    # before an early stop keeps the stored list below, which would drop it; a lost session keeps
+                    # the stored list as is
+                    result.availability_errors = await with_the_unproven_hold(
+                        last_context, checks, events, result.availability_errors
+                    )
+                # every pipeline ends its hold re-reads (model mismatch, GPU-loss load test, NVLink) with this check
+                stopped_before_the_rereads = not ok and not any(
+                    event.check_id == NvlinkFaultCheck.check_id for event in events
+                )
+                if session_lost or stopped_before_the_rereads:
+                    # the checks after the one that ended the run never ran, so [] would clear holds only they
+                    # re-read (a GPU-loss hold the scrape cleared waits for its recheck); None leaves the stored ones
+                    # alone. A session lost at any check, or any fatal failure before the re-reads (VerifyX, the disk
+                    # floor): only a run that re-read a hold may clear it
                     reasons = {event.reason_code for event in events}
                     # a recheck that already passed cleared the marker: nothing is waiting for a load test
                     if (
@@ -292,11 +392,15 @@ class TaskService:
                                 "reach_source": str(ReachSource.VALIDATOR),
                                 "reach_target": str(ReachTarget.GPU),
                                 "executor_uuid": executor_info.uuid,
-                                "load_test": "not run: the SSH session closed first",
+                                "load_test": "not run: the SSH session closed first"
+                                if session_lost
+                                else f"not run: the run ended at {last_event.check_id}",
                             },
                         )
-                        result.availability_errors += [
-                            error.model_dump(mode="json") for error in availability_errors([waiting])
+                        # a run ended on a REASONS_THAT_KEEP_STORED reason arrives here with None
+                        result.availability_errors = [
+                            *(result.availability_errors or []),
+                            *(error.model_dump(mode="json") for error in availability_errors([waiting])),
                         ]
                     result.availability_errors = result.availability_errors or None
                 # DAH-3405: the last event is the one that ended the run — the failed fatal check,
@@ -304,15 +408,10 @@ class TaskService:
                 # (success=True, score 0 when the image is OUTDATED).
                 if not success or result.score <= 0:
                     result.failure_reason_code = last_event.reason_code
-                # The liumd shadow is logged only; the result above is final before it starts.
-                # Never on a first pass: the express lane publishes only after this returns.
-                if settings.VALIDATOR_LIUMD_SHADOW and not settings.DRY_RUN and not first_pass:
-                    await run_liumd_shadow(
-                        last_context,
-                        ok=ok,
-                        events=events,
-                        deadline_monotonic=shadow_deadline(task_started_at),
-                    )
+                result.failure_reason_code = budget_stop_reason(result.failure_reason_code, events, last_context)
+                if result.failure_reason_code == ZEROED_BEFORE_THE_BUDGET_STOP:
+                    # the rollout reads the reason; the provider reads the event, which names the zeroing check
+                    result.validation_event = budget_stop_event(events, last_context)
                 return result
 
         except Exception as e:
@@ -363,7 +462,7 @@ class TaskService:
                 # there says nothing, and must not clear what the cycle before it found.
                 availability_problems = [] if has_reached_the_node and failure_reason_code != VALIDATOR_REDIS_UNAVAILABLE else None
             logger.error(log_text, exc_info=True)
-            return JobResult(
+            error_result = JobResult(
                 spec=None,
                 executor_info=executor_info,
                 score=0,
@@ -382,6 +481,12 @@ class TaskService:
                 failure_reason_code=failure_reason_code,
                 validation_event=event,
             )
+            # DAH-6951: a run that raised after holding its reset (a Redis write in handle_result) is decided on this
+            # result at the cycle end, so a reset Redis cannot take withholds it instead of scoring it unreset
+            # every held entry, also one handle_result already attached its (now discarded) result to
+            for entry in held:
+                entry.result = error_result
+            return error_result
 
 
 TaskServiceDep = Annotated[TaskService, Depends(TaskService)]

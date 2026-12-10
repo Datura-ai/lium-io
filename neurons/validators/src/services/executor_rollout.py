@@ -29,25 +29,29 @@ from datetime import UTC, datetime
 from core.config import settings
 from core.utils import _m
 from incentive.config import BASE_GPU_MAP
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
-from services.executor_image_policy import ImageVerdict, normalize_sha256_digest
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
+from services.executor_image_policy import normalize_sha256_digest
 from services.redis_service import (
     LAST_SCORED_RESULT_TTL_SECONDS,
     RedisService,
     RedisWrites,
     last_scored_result_key,
+    last_scored_result_vouch_key,
 )
 from services.task.availability import AvailabilityErrorCode, _is_the_nodes_own_fault
 from services.task.checks.rental_owner import listed_under_another_miner, rental_owned_by
 from services.task.checks.executor_image import observed_executor_digest
 from services.task.messages import (
+    CYCLE_END_READ_REASONS,
     ExecutorImageMessages,
     FinalizeMessages,
     GpuPowerLimitMessages,
     GpuUsageMessages,
     MachineSpecMessages,
+    NO_TASK_TIME_REASONS,
     PortConnectivityMessages,
     PortCountMessages,
+    RENTED_AFTER_START_REASONS,
     RentalVerificationMessages,
     SCRAPE_HOST_SIDE_FAILURE_REASONS,
     SCRAPE_UNDETERMINED_FAILURE_REASONS,
@@ -55,7 +59,7 @@ from services.task.messages import (
     UploadFilesMessages,
 )
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE, JobResult
-from services.task.result_handler import pods_rented_gpu_count
+from services.task.result_handler import rental_gpu_count, rental_pay_flags
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +81,8 @@ MAX_ROLLOUT_GRACE_CYCLES = 2
 # the change is seen is cycle 1) and restarted by every change, a second push inside the window too.
 # Separate from the window: it changes only the image verdict, never withholds a result, so it has no
 # 1-hour cap. Many more nodes are still on the previous image after 2 cycles than after 8.
-PREVIOUS_RELEASE_CURRENT_CYCLES = 8
+# DAH-6845: 16 (~4 h): over 9 releases (16-19 Nov) up to 13 of ~650 nodes per release updated only after 2-4 h.
+PREVIOUS_RELEASE_CURRENT_CYCLES = 16
 
 # What a watchtower container recreate makes a running validation look like, in the order the
 # pipeline meets them: the connect never opens; the shell dies under the upload, under a check
@@ -106,7 +111,12 @@ ROLLOUT_FAILURE_REASONS = frozenset(
         ExecutorImageMessages.OUTDATED.reason,
     }
 )
+# DAH-6951: the causes of a verified-job reset the rollout window may explain, read off the reset's own evidence: a read
+# that did not finish. A reset a finished finding set (GPU_BANNED, EXECUTOR_DUPLICATE, NVML_DIGEST_MISMATCH,
+# SPEC_CHANGED, GPU_COUNT_ZERO) is sent at once, whatever ended the run after it (a session found closed afterwards).
+ROLLOUT_RESET_CAUSES = ROLLOUT_FAILURE_REASONS | {AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED.value}
 _OUTDATED = ExecutorImageMessages.OUTDATED.reason
+_NODE_ACCOUNT_UNVERIFIED = AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED.value
 # The ways a run ends with score 0 and the OUTDATED report attached instead of failing at the
 # image check: a rented executor's image check passes and the tenant-enforcement halt ends the run
 # (RENTED); a run that reaches finalize ends on VALIDATION_COMPLETED.
@@ -226,6 +236,11 @@ class RolloutWindow:
         if self.grace_cycles <= 0 or self.opened_job_block is None:
             return False
         return job_block >= self.opened_job_block and 0 < self.cycles_seen <= self.grace_cycles
+
+    def a_new_window_may_open(self) -> bool:
+        """True when no window was ever opened, or one uncovered cycle has published since: a digest change seen now
+        opens a window (ExecutorRolloutTracker). DAH-6951: read at cycle start, for the early publishes."""
+        return self.opened_job_block is None or self.cycles_seen >= self.grace_cycles + 2
 
     def previous_reads_current(self, job_block: int) -> bool:
         """DAH-6560: a node still on the release just replaced reads CURRENT, not OUTDATED, in this cycle."""
@@ -375,7 +390,7 @@ class ExecutorRolloutTracker:
 
     def _a_new_window_may_open(self, state: RolloutState) -> bool:
         """True when no window was ever opened, or one uncovered cycle has published since."""
-        return state.opened_job_block is None or state.cycles_seen >= self.grace_cycles + 2
+        return self._window(state).a_new_window_may_open()
 
     async def _close_the_window_when_it_is_over(
         self, state: RolloutState, job_block: int
@@ -453,32 +468,43 @@ def _observed_digest(result: JobResult) -> str | None:
     return observed_executor_digest(result.spec or {})
 
 
+def withholdable_reason(score: float, reason: str | None) -> str | None:
+    """The reason a covering window could withhold a run with this score and final reason for (rollout_grace_reason
+    before its window and digest tests), or None when no window ever withholds it."""
+    # DAH-6845: a rented OUTDATED node keeps its score, so a run that ended at 0 without failing got it elsewhere
+    return reason if score <= 0 and reason in ROLLOUT_FAILURE_REASONS else None
+
+
+def a_rollout_may_withhold_the_reset(evidence: dict, score: float, run_reason: str | None) -> bool:
+    """DAH-6951: a verified-job reset waits for the cycle end only when a rollout window could withhold its run
+    (withholdable_reason) and its own cause is a read that did not finish (ROLLOUT_RESET_CAUSES). A finding, the
+    host-confirmed GPU runtime fault of a rented node included, never waits; nor does an account read that timed out
+    (a stall), only one whose session closed under it."""
+    cause = evidence.get("reason_code")
+    return (
+        cause in ROLLOUT_RESET_CAUSES
+        and (cause != _NODE_ACCOUNT_UNVERIFIED or bool(evidence.get("session_closed_under_read")))
+        and not evidence.get("host_gpu_fault_reset")
+        and withholdable_reason(score, run_reason) is not None
+    )
+
+
 def rollout_grace_reason(result: JobResult, window: RolloutWindow, job_block: int) -> str | None:
     """The reason code this result's verdict is withheld for, or None when the verdict stands.
 
-    Withheld: the window covers this cycle, the run ended on one of `ROLLOUT_FAILURE_REASONS` (or
-    it ended without failing — the rented halt or finalize — with score 0 and the image check had
-    read OUTDATED: a rented executor's image check passes, so the run halts as RENTED instead of
-    failing), and, for every reason but OUTDATED, the executor's observed image is not the new
-    digest. The OUTDATED-without-failing case counts only while `EXECUTOR_IMAGE_CHECK_ENFORCE` is
-    on: off (the default since DAH-3439), the image check passes an OUTDATED node and leaves its
-    score alone, so a score of 0 under an OUTDATED report came from another gate (price cap, TDX) and stands. An executor that already runs
-    the new image failed for a reason of its own; a rented executor that failed a later check of
-    its own (pod not running, filler killed) failed for that reason, OUTDATED or not; and a result
-    with a score is never touched.
+    Withheld: the window covers this cycle, the run ended on one of `ROLLOUT_FAILURE_REASONS`, and,
+    for every reason but OUTDATED, the executor's observed image is not the new digest. A rented
+    OUTDATED node keeps its score (DAH-6845), so a rented run that ended without failing at score 0
+    under an OUTDATED report got that 0 from another gate (price cap, TDX) and stands. An executor
+    that already runs the new image failed for a reason of its own; a rented executor that failed a
+    later check of its own (pod not running, filler killed) failed for that reason, OUTDATED or not;
+    and a result with a score is never touched.
     """
-    if not window.covers(job_block) or result.score > 0:
+    if not window.covers(job_block):
         return None
-    reason = result.failure_reason_code
-    if reason not in ROLLOUT_FAILURE_REASONS:
-        ended_without_failing = reason in RUN_ENDED_WITHOUT_FAILING
-        outdated = (
-            settings.EXECUTOR_IMAGE_CHECK_ENFORCE
-            and (result.executor_image_report or {}).get("status") == ImageVerdict.OUTDATED.value
-        )
-        if not (ended_without_failing and outdated):
-            return None
-        reason = _OUTDATED
+    reason = withholdable_reason(result.score, result.failure_reason_code)
+    if reason is None:
+        return None
     # OUTDATED is withheld whatever the observed digest says: old = not pulled yet, new = the
     # validator's own snapshot predated the push. Every other reason on an executor that already
     # runs the new image is that executor's own failure.
@@ -523,6 +549,7 @@ def withhold_rollout_verdicts(
                         "job_block": job_block,
                         "reason_code": reason,
                         "observed_digest": _observed_digest(result),
+                        "is_rented": result.is_rented,
                         **window.as_extra(),
                     },
                 )
@@ -539,6 +566,7 @@ def withhold_renter_gpu_reset_verdicts(
 ) -> tuple[dict[str, list[JobResult]], list[WithheldVerdict]]:
     """DAH-4658: a scrape held for the renter's own GPU reset gets no verdict, as a rollout failure gets none.
     DAH-5805: neither does a run the validator's own Redis ended; the node is not scored 0 for it.
+    DAH-5933: nor a rental probe the task had no time left for, when no last scored result was carried.
     DAH-5851: neither does an idle node's port check deferred for disk pressure; it is never carried, so no
     idle pay comes from the republished ports."""
     standing_by_miner: dict[str, list[JobResult]] = {}
@@ -551,14 +579,23 @@ def withhold_renter_gpu_reset_verdicts(
             if not (redis_fault or port_check_deferred or _held_for_renter_gpu_reset(result)):
                 standing_by_miner[miner_hotkey].append(result)
                 continue
-            withheld.append(WithheldVerdict(miner_hotkey=miner_hotkey, result=result))
+            withheld.append(
+                WithheldVerdict(
+                    miner_hotkey=miner_hotkey,
+                    result=result,
+                    # the node's own checks can spend the task's time, and a provider can start a create on his own
+                    # node: neither keeps a miner active (reviews)
+                    keeps_miner_active=result.failure_reason_code not in NO_TASK_TIME_REASONS
+                    and result.failure_reason_code != TenantEnforcementMessages.RENTED_SINCE_CYCLE_START.reason,
+                )
+            )
             logger.info(
                 _m(
                     "Verdict withheld: the validator's Redis was unavailable"
                     if redis_fault
-                    else "Verdict withheld: the port check was deferred for disk pressure"
+                    else "Verdict withheld: the port check was deferred (its event names the cause)"
                     if port_check_deferred
-                    else "Verdict withheld: the renter is resetting the node's GPUs, or its power tier is unknown",
+                    else "Verdict withheld: the renter is resetting the node's GPUs, its power tier is unknown, or the task had no time left for a check",
                     extra={
                         "miner_hotkey": miner_hotkey,
                         "executor_uuid": result.executor_info.uuid,
@@ -596,12 +633,15 @@ def withhold_session_lost_verdicts(
 
 
 # DAH-6564: failures a rental or filler that started or ended during the cycle produces (the checks judge the node
-# against the list read at the cycle start)
+# against the list read at the cycle start). An OUTDATED image fails only a node that list has free (DAH-6845), so a
+# rental that starts later in the cycle gets no verdict instead of a zero, and the next cycle scores it rented
 RENTAL_CHANGE_REASONS = frozenset(
     {
         PortCountMessages.INSUFFICIENT_PORTS.reason,
         RentalVerificationMessages.FAILED.reason,
+        RentalVerificationMessages.PROBE_SKIPPED_FOR_AN_UNLISTED_POD.reason,
         GpuUsageMessages.USAGE_HIGH.reason,
+        ExecutorImageMessages.OUTDATED.reason,
     }
 )
 # one hash for the fleet: "<miner hotkey>:<executor uuid>" -> {"batches": [withheld job_batch_ids], "at": epoch}
@@ -657,9 +697,11 @@ async def withhold_rental_change_verdicts(
     redis_service: RedisService,
     published_early: set[str],
 ) -> tuple[dict[str, list[JobResult]], list[WithheldVerdict]]:
-    """DAH-6564: a ports, rental-check or GPU-usage failure on a node whose pods or fillers changed between the
-    cycle-start list and the cycle-end list gets no verdict, at most MAX_RENTAL_CHANGE_WITHHELD_CYCLES cycles
-    since the node's last real pass. No cycle-end list, or Redis not answering: every verdict stands."""
+    """DAH-6564: a ports, rental-check (DAH-7586: also a probe skipped for an unlisted pod), GPU-usage or free-node
+    outdated-image failure on a node whose pods or
+    fillers changed between the cycle-start list and the cycle-end list gets no verdict, at most
+    MAX_RENTAL_CHANGE_WITHHELD_CYCLES cycles since the node's last real pass. No cycle-end list, or Redis not
+    answering: every verdict stands."""
     candidates = has_rental_change_candidates(job_results)
     if candidates and rented_at_end is None:
         logger.warning(_m("Rental-change rule: the cycle-end rented list gave no answer; every verdict stands"))
@@ -681,7 +723,10 @@ async def withhold_rental_change_verdicts(
         for result in results:
             field = f"{miner_hotkey}:{result.executor_info.uuid}"
             change = None
-            if result.is_successful and not result.carried_for_renter_gpu_reset:
+            if result.carried_for_rental_change:
+                # DAH-7118: the carry already counted this cycle toward the cap; a credit is no pass, so nothing resets
+                pass
+            elif result.is_successful and not result.carried_for_renter_gpu_reset:
                 if field in state:
                     writes.hdel(RENTAL_CHANGE_STATE_KEY, field)
                     state.pop(field)
@@ -748,9 +793,13 @@ def has_renter_gpu_reset_holds(job_results: dict[str, list[JobResult]]) -> bool:
     return any(_held_for_renter_gpu_reset(result) for results in job_results.values() for result in results)
 
 
-# a cycle that cannot tell the node's state gives no verdict: the renter's GPU reset (DAH-4658), or a power tier
-# reading whose clear was not confirmed (F-43)
-_HELD_REASONS = (MachineSpecMessages.SCRAPE_GPU_RESET_IN_PROGRESS.reason, GpuPowerLimitMessages.TIER_STATE_UNKNOWN.reason)
+# a cycle that cannot tell the node's state gives no verdict: the renter's GPU reset (DAH-4658), a power tier
+# reading whose clear was not confirmed (F-43), or a check the task had no time left for (DAH-5933)
+_HELD_REASONS = (
+    MachineSpecMessages.SCRAPE_GPU_RESET_IN_PROGRESS.reason,
+    GpuPowerLimitMessages.TIER_STATE_UNKNOWN.reason,
+    *CYCLE_END_READ_REASONS,
+)
 
 
 def _held_for_renter_gpu_reset(result: JobResult) -> bool:
@@ -761,12 +810,52 @@ def _held_for_renter_gpu_reset(result: JobResult) -> bool:
 _FRESH_PAY_FIELDS = (
     "is_spot",
     "is_on_spot_pay_list",
+    "is_flex",
     "is_provider_email_held",
     "provider_discord_connected",
     "is_new_rentals_paused",
+    "is_filler_low_output",
     "default_job_owner",
     "has_lium_filler",
 )
+
+
+def rental_pod_ids(rental: RentedExecutor | None) -> frozenset[str] | None:
+    """The rental state a carry compares: no rental -> empty, a rental -> its pod ids, one listed with no pod -> None."""
+    if rental is None:
+        return frozenset()
+    if not rental.pods:
+        return None
+    return frozenset(str(pod.pod_id) for pod in rental.pods)
+
+
+def rental_state_unchanged(
+    held: JobResult,
+    previous: JobResult | None,
+    rental_at_start: RentedExecutor | None,
+    rental_at_end: RentedExecutor | None,
+) -> bool:
+    """The one rule every carry goes through (DAH-5933): a kept result stands in for a held cycle only when it was
+    scored with exactly the node's rental state that cycle saw at its start (the snapshot) and at the cycle-end read:
+    no rental, or the same rental pod ids holding the same known GPU count. A cycle that itself saw the node rented
+    after its start (RENTED_AFTER_START_REASONS: found during the check, or a renter's create it stopped for) saw a
+    change. Anything else is withheld: never scored or paid.
+    `rental_at_start` / `rental_at_end` are the node's own rentals (rental_owned_by), None for none."""
+    if held.failure_reason_code in RENTED_AFTER_START_REASONS:
+        return False
+    if previous is None or previous.rental_pod_ids is None:
+        return False
+    at_start, at_end = rental_pod_ids(rental_at_start), rental_pod_ids(rental_at_end)
+    if at_start is None or at_end is None or not at_start == at_end == frozenset(previous.rental_pod_ids):
+        return False
+    if previous.is_rented != bool(at_end):
+        return False
+    if not at_end:
+        return True
+    # a split node is paid rented and idle GPUs apart: the same pods holding another count, or a count nobody knows,
+    # is not the allocation the kept result was scored with
+    count_at_end = rental_gpu_count(rental_at_end)
+    return count_at_end is not None and rental_gpu_count(rental_at_start) == count_at_end == previous.rented_gpu_count
 
 
 async def carry_renter_gpu_reset_results(
@@ -775,23 +864,67 @@ async def carry_renter_gpu_reset_results(
     rented_executor_ids: set[str],
     rented_data: RentedExecutorsResponse | None,
     miner_coldkeys: dict[str, str | None],
+    rented_at_end: RentedExecutorsResponse | None = None,
+    *,
+    job_block: int,
 ) -> None:
-    """DAH-4658: a scrape held for the renter's own GPU reset takes the node's last scored result, in place.
-
-    The provider loses nothing: the carried result is scored as in the cycle it came from, with this cycle's
-    pay flags and a fresh ban lookup. A node the backend no longer lists as rented (`rented_executor_ids`,
-    lower-case), or without a readable last result, keeps the held one, and `withhold_renter_gpu_reset_verdicts`
-    takes it out.
+    """DAH-4658: a held scrape (the renter's own GPU reset, an unconfirmed power tier, no task time) takes the node's
+    last scored result, in place, scored as in the cycle it came from with this cycle's pay flags and a fresh ban
+    lookup. It carries only by `rental_state_unchanged`, on the cycle-start snapshot `rented_data` and the cycle-end
+    read `rented_at_end`. With no end read (None: the backend gave none) a GPU-reset or power-tier hold still carries,
+    on the start snapshot: its own scrape ran inside that rental; a no-task-time or rented-during-check one does not. A kept result that fails the rule is
+    dropped, and so is one a cycle saw rented after its start even when a read is missing: the rental state it was
+    scored with is gone. A held result not carried is taken out by
+    `withhold_renter_gpu_reset_verdicts`. The GPU-reset and power-tier holds carry a rented node only; a no-task-time
+    hold carries a rented or an idle node once (`_spend_kept_result`, `_take_idle_pass`). A kept result is eligible
+    only while every cycle since it was scored vouched for it (`_last_scored_result`, `_take_idle_pass`).
+    `rented_executor_ids` is kept for the caller's signature.
     """
+    def by_uuid(rented: RentedExecutorsResponse | None) -> dict[str, RentedExecutor] | None:
+        return None if rented is None else {str(uuid).lower(): rental for uuid, rental in rented.executors.items()}
+
+    rentals_at_start, rentals_at_end = by_uuid(rented_data), by_uuid(rented_at_end)
     for miner_hotkey, results in job_results.items():
         for index, held in enumerate(results):
             if not _held_for_renter_gpu_reset(held):
                 continue
-            if str(held.executor_info.uuid).lower() not in rented_executor_ids:
-                continue
-            previous = await _last_scored_result(redis_service, miner_hotkey, held)
+            previous = _take_idle_pass(miner_hotkey, held, job_block)
+            in_redis = previous is None
+            if in_redis:
+                previous = await _last_scored_result(redis_service, miner_hotkey, held, job_block)
             if previous is None:
                 continue
+            # a GPU-reset or power-tier hold carries a rented node only, on its start snapshot as before this change:
+            # its own scrape ran inside that rental. A no-task-time or rented-during-check cycle needs the end read
+            needs_end_read = held.failure_reason_code in CYCLE_END_READ_REASONS
+            if rentals_at_start is None or (rentals_at_end is None and needs_end_read):
+                # a rental state that cannot be read carries nothing; one the cycle saw change still drops the kept result
+                seen_rented = held.failure_reason_code in RENTED_AFTER_START_REASONS
+                if in_redis and seen_rented:
+                    await _spend_kept_result(redis_service, miner_hotkey, held)
+                continue
+            info = held.executor_info
+            uuid = str(info.uuid).lower()
+            # owned as the checks own it: the uuid is the miner's word, so another miner's rental on another endpoint
+            # under it is not this node's (review at a8afce8)
+            rental_at_start = rental_owned_by(rentals_at_start.get(uuid), miner_hotkey, info.address, info.port)
+            rental_at_end = (
+                rental_at_start
+                if rentals_at_end is None
+                else rental_owned_by(rentals_at_end.get(uuid), miner_hotkey, info.address, info.port)
+            )
+            if not rental_state_unchanged(held, previous, rental_at_start, rental_at_end):
+                if in_redis:
+                    await _spend_kept_result(redis_service, miner_hotkey, held)
+                continue
+            no_task_time = held.failure_reason_code in NO_TASK_TIME_REASONS
+            rented_now = rental_at_end is not None
+            if not no_task_time and not rented_now:
+                continue
+            rented_gpu_count = rental_gpu_count(rental_at_end) if rented_now else 0
+            if no_task_time and in_redis and not await _spend_kept_result(redis_service, miner_hotkey, held):
+                continue
+            # the held run's own pay flags (its checks may have read a fresher list than the cycle-start one)
             results[index] = previous.model_copy(
                 update={
                     "executor_info": held.executor_info,
@@ -801,7 +934,14 @@ async def carry_renter_gpu_reset_results(
                     "is_provider_banned": _banned_now(
                         rented_data, miner_hotkey, miner_coldkeys.get(miner_hotkey), previous, held
                     ),
-                    "filler_revenue_per_gpu_hour": _filler_revenue_now(rented_data, previous),
+                    # into or out of FLEX the average is read as the held run's tier reads it; any other result
+                    # keeps the read of the tier it was scored on
+                    "filler_revenue_per_gpu_hour": _filler_revenue_now(
+                        rented_data, previous, held.is_spot if held.is_flex or previous.is_flex else previous.is_spot
+                    ),
+                    "filler_revenue_per_gpu_hour_at_spot_sample": _flex_spot_sample_filler_revenue_now(
+                        rented_data, previous, held.is_flex
+                    ),
                     "filler_revenue_usd_per_hour": (
                         rented_data.get_filler_revenue_usd_per_hour(
                             BASE_GPU_MAP.get(previous.gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
@@ -809,14 +949,14 @@ async def carry_renter_gpu_reset_results(
                         if rented_data
                         else previous.filler_revenue_usd_per_hour
                     ),
-                    # the hold ends the run before the rented check, so the held result counts no rented GPU
-                    "rented_gpu_count": pods_rented_gpu_count(rented_data, str(held.executor_info.uuid))
-                    or previous.rented_gpu_count,
+                    "rented_gpu_count": rented_gpu_count or previous.rented_gpu_count,
                 }
             )
             logger.info(
                 _m(
-                    "Score carried: the renter is resetting the node's GPUs, the last scored result stands",
+                    "Score carried: the task had no time left for a check, the last scored result stands"
+                    if no_task_time
+                    else "Score carried: the renter is resetting the node's GPUs, the last scored result stands",
                     extra={
                         "miner_hotkey": miner_hotkey,
                         "executor_uuid": held.executor_info.uuid,
@@ -828,6 +968,187 @@ async def carry_renter_gpu_reset_results(
                     },
                 )
             )
+
+
+def _carried_row(
+    previous: JobResult,
+    held: JobResult,
+    rented_data: RentedExecutorsResponse | None,
+    miner_hotkey: str,
+    miner_coldkey: str | None,
+    **update,
+) -> JobResult:
+    """DAH-7118: the pass credited in this cycle's place: scored as in the cycle it came from, with the pay flags, ban
+    lookup and filler averages of `rented_data` (the cycle-end list it takes its layout from), and this cycle's
+    image report when its run read one. The renter GPU reset carry keeps its own fields (the held run's flags)."""
+    pay_flags = rental_pay_flags(rented_data, held.executor_info.uuid) if rented_data else {}
+    return previous.model_copy(
+        update={
+            "executor_info": held.executor_info,
+            "job_batch_id": held.job_batch_id,
+            **pay_flags,
+            "executor_image_report": held.executor_image_report or previous.executor_image_report,
+            "is_provider_banned": _banned_now(rented_data, miner_hotkey, miner_coldkey, previous, held),
+            "filler_revenue_per_gpu_hour": _filler_revenue_now(
+                rented_data, previous, pay_flags.get("is_spot", previous.is_spot)
+            ),
+            "filler_revenue_per_gpu_hour_at_spot_sample": _flex_spot_sample_filler_revenue_now(
+                rented_data, previous, pay_flags.get("is_flex", previous.is_flex)
+            ),
+            "filler_revenue_usd_per_hour": (
+                rented_data.get_filler_revenue_usd_per_hour(
+                    BASE_GPU_MAP.get(previous.gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
+                )
+                if rented_data
+                else previous.filler_revenue_usd_per_hour
+            ),
+            **update,
+        }
+    )
+
+
+def _same_layout_at_start(previous: JobResult, rental_at_start: RentedExecutor | None) -> bool:
+    """DAH-7118 point 3: the pass was scored on the node's cycle-start layout: the same rental pods holding the same
+    known GPU count, or no rental."""
+    at_start = rental_pod_ids(rental_at_start)
+    if at_start is None or previous.rental_pod_ids is None or at_start != frozenset(previous.rental_pod_ids):
+        return False
+    if not at_start:
+        return not previous.is_rented
+    count = rental_gpu_count(rental_at_start)
+    return previous.is_rented and count is not None and count == previous.rented_gpu_count
+
+
+async def carry_rental_change_passes(
+    job_results: dict[str, list[JobResult]],
+    redis_service: RedisService,
+    rented_at_start: RentedExecutorsResponse | None,
+    rented_at_end: RentedExecutorsResponse | None,
+    miner_coldkeys: dict[str, str | None],
+    published_early: set[str],
+    rollout_window: RolloutWindow,
+    *,
+    job_block: int,
+) -> list[tuple[str, JobResult, dict]]:
+    """DAH-7118: every failure `withhold_rental_change_verdicts` would withhold (its reasons and exceptions; a rollout
+    or session-lost hold comes first) takes the node's real pass of the cycle right before (rented: the vouched Redis
+    copy; idle: `_take_idle_pass`), in place, before duplicates and GPU counts are settled. The pass must be one this
+    process scored itself (a validator restart waits for a new one), never a carry, on this cycle's start layout, and
+    is used once. The credited row takes its layout, pay flags, ban, filler averages and (when read) image report
+    from the end of this cycle (a busy GPU count nobody knows, or an outdated image on a node free at the end: no
+    credit). The cycle counts toward the rental-change cap once, written before the swap: cap reached or
+    write failed, the original verdict stands. RENTAL_CHANGE_CARRY_ENABLED off: consumes and writes nothing and
+    returns the rows it would credit, for `log_would_credit` to score once the cycle is scored."""
+    would_credit: list[tuple[str, JobResult, dict]] = []
+    if rented_at_start is None or rented_at_end is None or not has_rental_change_candidates(job_results):
+        return would_credit
+    try:
+        state = {
+            (field.decode() if isinstance(field, bytes) else field): json.loads(raw)
+            for field, raw in (await redis_service.hgetall(RENTAL_CHANGE_STATE_KEY)).items()
+        }
+    except Exception as exc:
+        logger.warning(_m("Rental-change credit: state unreadable; every such cycle is withheld", extra={"error": str(exc)}))
+        return would_credit
+    enabled = settings.RENTAL_CHANGE_CARRY_ENABLED
+    for miner_hotkey, results in job_results.items():
+        for index, failed in enumerate(results):
+            if failed.session_lost_in_port_check or rollout_grace_reason(failed, rollout_window, job_block):
+                continue
+            change = _rental_change(failed, miner_hotkey, rented_at_start, rented_at_end, published_early)
+            if change is None:
+                continue
+            uuid = str(failed.executor_info.uuid)
+            field = f"{miner_hotkey}:{failed.executor_info.uuid}"
+            batches = state.get(field, {}).get("batches", [])
+            if failed.job_batch_id not in batches and len(batches) >= MAX_RENTAL_CHANGE_WITHHELD_CYCLES:
+                continue
+            # a Redis vouch alone is no proof: only a node this process saw really pass the cycle before is credited
+            if (miner_hotkey, failed.executor_info.uuid) not in _passed_last_cycle:
+                continue
+            rental_at_start = rental_owned_by(
+                rented_at_start.executors.get(uuid), miner_hotkey, failed.executor_info.address, failed.executor_info.port
+            )
+            rental_at_end = rental_owned_by(
+                rented_at_end.executors.get(uuid), miner_hotkey, failed.executor_info.address, failed.executor_info.port
+            )
+            pods_at_end = rental_pod_ids(rental_at_end)
+            rented_gpus_at_end = rental_gpu_count(rental_at_end) if pods_at_end else 0
+            if pods_at_end is None or rented_gpus_at_end is None:
+                continue
+            # an outdated image on a node free at the end earns nothing (DAH-6845); a pass from before cannot vouch
+            if failed.failure_reason_code == _OUTDATED and not pods_at_end:
+                continue
+            previous = _take_idle_pass(miner_hotkey, failed, job_block, take=False)
+            if previous is None:
+                previous = await _last_scored_result(redis_service, miner_hotkey, failed, job_block, take=False)
+            if previous is None or not _same_layout_at_start(previous, rental_at_start):
+                continue
+            extra = {
+                "miner_hotkey": miner_hotkey,
+                "executor_uuid": failed.executor_info.uuid,
+                "job_batch_id": failed.job_batch_id,
+                "reason_code": failed.failure_reason_code,
+                "carried_from_job_batch_id": previous.job_batch_id,
+                "carried_score": previous.score,
+                "started": sorted(change[1] - change[0]),
+                "ended": sorted(change[0] - change[1]),
+            }
+            report = failed.executor_image_report or previous.executor_image_report
+            credited = _carried_row(
+                previous,
+                failed,
+                rented_at_end,
+                miner_hotkey,
+                miner_coldkeys.get(miner_hotkey),
+                # the row is the end layout, so the image is judged as a pass read now would be (DAH-6845)
+                executor_image_report={**report, "rented_when_read": bool(pods_at_end)} if report else report,
+                carried_for_rental_change=True,
+                is_rented=bool(pods_at_end),
+                rental_pod_ids=sorted(pods_at_end),
+                rented_gpu_count=rented_gpus_at_end,
+            )
+            if not enabled:
+                would_credit.append((miner_hotkey, credited, extra))
+                continue
+            entry = {"batches": list(dict.fromkeys([*batches, failed.job_batch_id])), "at": time.time()}
+            try:
+                await redis_service.write_atomically(
+                    RedisWrites().hset(RENTAL_CHANGE_STATE_KEY, field, json.dumps(entry))
+                )
+            except Exception as exc:
+                logger.warning(_m("Rental-change credit: cap not written; the verdict stands", extra={**extra, "error": str(exc)}))
+                continue
+            state[field] = entry
+            # spent only now: a cycle that could not count the credit keeps its pass for the withhold rule as before
+            if _take_idle_pass(miner_hotkey, failed, job_block) is None:
+                await _last_scored_result(redis_service, miner_hotkey, failed, job_block)
+            results[index] = credited
+            logger.info(_m("Score carried: the node's rentals or fillers changed during the cycle", extra=extra))
+    return would_credit
+
+
+async def log_would_credit(
+    would_credit: list[tuple[str, JobResult, dict]], incentive_config, redis_service: RedisService, snapshot
+) -> None:
+    """DAH-7118, flag off: log each row the credit would add with the reward it would earn, scored as the enabled run
+    scores it (same pipeline, this cycle's snapshot plus the row). No snapshot (not the rental-price incentive): the
+    log carries no reward."""
+    from incentive.rental_price import score_added_result
+
+    for miner_hotkey, credited, extra in would_credit:
+        reward = None
+        if snapshot is not None:
+            try:
+                reward = (await score_added_result(incentive_config, redis_service, snapshot, miner_hotkey, credited)).incentive
+            except Exception as exc:
+                logger.warning(_m("Rental-change credit: would-credit reward not scored", extra={**extra, "error": str(exc)}))
+        logger.info(
+            _m(
+                "Rental-change credit: would credit the last pass (RENTAL_CHANGE_CARRY_ENABLED off)",
+                extra={**extra, "would_add_incentive": reward},
+            )
+        )
 
 
 def _banned_now(
@@ -849,24 +1170,95 @@ def _banned_now(
     )
 
 
-def _filler_revenue_now(rented_data: RentedExecutorsResponse | None, previous: JobResult) -> float | None:
+def _filler_revenue_now(rented_data: RentedExecutorsResponse | None, previous: JobResult, is_spot: bool) -> float | None:
     """This cycle's filler average for the carried GPU configuration (the held scrape may list none)."""
     if rented_data is None:
         return previous.filler_revenue_per_gpu_hour
     return rented_data.get_filler_revenue_per_gpu_hour(
         BASE_GPU_MAP.get(previous.gpu_model or ""),
         previous.gpu_count,
-        settings.get_filler_revenue_min_gpu_hours(previous.is_spot),
+        settings.get_filler_revenue_min_gpu_hours(is_spot),
     )
 
 
-async def _last_scored_result(
-    redis_service: RedisService, miner_hotkey: str, held: JobResult
-) -> JobResult | None:
-    """None when there is none or it cannot be read: the held result is then withheld, as before."""
+def _flex_spot_sample_filler_revenue_now(
+    rented_data: RentedExecutorsResponse | None, previous: JobResult, is_flex: bool
+) -> float | None:
+    """This cycle's filler average at the Spot sample size, which only a FLEX node reads next to its own."""
+    if not is_flex:
+        return None
+    if rented_data is None:
+        return previous.filler_revenue_per_gpu_hour_at_spot_sample
+    return _filler_revenue_now(rented_data, previous, is_spot=True)
+
+
+async def _spend_kept_result(redis_service: RedisService, miner_hotkey: str, held: JobResult) -> bool:
+    """Drops the node's kept result. A cycle the task had no time for carries the last pass once: the next such
+    cycle, with no pass between, is withheld. The node's own checks spend the task's time, so a node that keeps
+    running out of it never keeps its score (review). A kept result invalidated by a rental change is dropped here
+    too. False when it could not be deleted: the held result is withheld then, and since a withheld cycle vouches for
+    nothing, the row left behind is not eligible in any later cycle either (`_last_scored_result`)."""
     try:
-        raw = await redis_service.get(last_scored_result_key(miner_hotkey, held.executor_info.uuid))
-        return JobResult.model_validate_json(raw) if raw else None
+        await redis_service.delete(last_scored_result_key(miner_hotkey, held.executor_info.uuid))
+        return True
+    except Exception as exc:
+        logger.warning(
+            _m(
+                "Kept result could not be dropped; the held verdict is withheld",
+                extra={"miner_hotkey": miner_hotkey, "executor_uuid": held.executor_info.uuid, "error": str(exc)},
+            )
+        )
+        return False
+
+
+# DAH-5933: each node's idle pass of the last cycle, in this process only and never in Redis: taking or dropping one
+# cannot fail, and a restart starts with none (the next held cycle is withheld). (result, job block it was scored on)
+_idle_passes: dict[tuple[str, str], tuple[JobResult, int]] = {}
+# DAH-7118: the nodes the last cycle scored a real pass for (not a carried result), in this process only
+_passed_last_cycle: set[tuple[str, str]] = set()
+
+
+def _take_idle_pass(miner_hotkey: str, held: JobResult, job_block: int, *, take: bool = True) -> JobResult | None:
+    """The node's idle pass kept by the cycle right before this one, or None. Taken on read, so whatever this cycle
+    decides, no later cycle finds it; only a pass this cycle scores is kept for the next. take=False only looks."""
+    node = (miner_hotkey, held.executor_info.uuid)
+    kept = _idle_passes.pop(node, None) if take else _idle_passes.get(node)
+    if kept is None or kept[1] < job_block - settings.BLOCKS_FOR_JOB:
+        return None
+    return kept[0]
+
+
+async def _last_scored_result(
+    redis_service: RedisService, miner_hotkey: str, held: JobResult, job_block: int, *, take: bool = True
+) -> JobResult | None:
+    """The node's kept rented result (an idle one is `_take_idle_pass`'s), or None: none, unreadable, or not vouched
+    for by the cycle right before this one (the held result is then withheld, as before). Eligibility is a fact of
+    the store, not of a process: every cycle that keeps the result eligible writes its job block with the cycle's
+    results (`remember_rented_scored_results`). A cycle that dropped it, withheld the node, or wrote nothing at all
+    (a Redis outage, a restart) leaves no vouch, so a row such a cycle could not delete is never read as eligible
+    again. The read takes the vouch it finds, so a cycle that shares the job block of the one before it cannot
+    leave that cycle's vouch behind. take=False only looks: the vouch stays."""
+    try:
+        # the read spends the vouch: only this cycle's own write can vouch for the next one, so a cycle that drops the
+        # result (on any job block) and cannot delete it leaves nothing a later cycle accepts
+        key = last_scored_result_key(miner_hotkey, held.executor_info.uuid)
+        vouch_key = last_scored_result_vouch_key(miner_hotkey, held.executor_info.uuid)
+        if take:
+            raw, vouch = await redis_service.read_and_take(key, vouch_key)
+        else:
+            raw, vouch = await redis_service.mget([key, vouch_key])
+        if not raw:
+            return None
+        # a cycle an operator asks for runs on the job block of the cycle before it, so the vouch may be this block too
+        if vouch is None or int(vouch) < job_block - settings.BLOCKS_FOR_JOB:
+            logger.info(
+                _m(
+                    "Last scored result not vouched for by the previous cycle; the held verdict is withheld",
+                    extra={"miner_hotkey": miner_hotkey, "executor_uuid": held.executor_info.uuid, "vouch": vouch},
+                )
+            )
+            return None
+        return JobResult.model_validate_json(raw)
     except Exception as exc:
         logger.warning(
             _m(
@@ -878,24 +1270,50 @@ async def _last_scored_result(
 
 
 async def remember_rented_scored_results(
-    job_results: dict[str, list[JobResult]], redis_service: RedisService
+    job_results: dict[str, list[JobResult]], redis_service: RedisService, *, job_block: int
 ) -> None:
-    """DAH-4658: keep each rented node's scored result of this cycle for `carry_renter_gpu_reset_results`.
+    """DAH-4658: keep each node's scored result of this cycle for `carry_renter_gpu_reset_results`.
 
     Any other standing result drops the kept one, so only the cycle right before a reset is carried.
     A carried result is not kept again, so the TTL bounds how long one result can stand in. A Redis
     error only logs: the next cycle writes again.
+
+    A rented pass is kept in Redis, as on main, and in the same write each node whose kept rented result stays
+    eligible (a new pass, or a carried one) is vouched for at `job_block`; a node withheld this cycle is left out of
+    `job_results` and gets no vouch (`_last_scored_result`). DAH-5933: an idle pass is kept in this process only
+    (`_take_idle_pass`), and the cycle's idle passes replace the last cycle's, so a node withheld this cycle has none.
     """
     writes = RedisWrites()
+    idle_passes: dict[tuple[str, str], tuple[JobResult, int]] = {}
+    passed: set[tuple[str, str]] = set()
     for miner_hotkey, results in job_results.items():
         for result in results:
+            vouch = last_scored_result_vouch_key(miner_hotkey, result.executor_info.uuid)
+            if result.carried_for_rental_change:
+                # DAH-7118: a credited pass is used once: the next cycle finds nothing to carry
+                writes.delete(last_scored_result_key(miner_hotkey, result.executor_info.uuid))
+                writes.delete(vouch)
+                continue
             if result.carried_for_renter_gpu_reset:
+                if result.is_rented:
+                    writes.set(vouch, str(job_block), ex=LAST_SCORED_RESULT_TTL_SECONDS)
                 continue
             key = last_scored_result_key(miner_hotkey, result.executor_info.uuid)
+            if result.is_successful:
+                passed.add((miner_hotkey, result.executor_info.uuid))
             if result.is_rented and result.is_successful:
                 writes.set(key, result.model_dump_json(), ex=LAST_SCORED_RESULT_TTL_SECONDS)
-            else:
-                writes.delete(key)
+                writes.set(vouch, str(job_block), ex=LAST_SCORED_RESULT_TTL_SECONDS)
+                continue
+            writes.delete(key)
+            writes.delete(vouch)
+            if result.is_successful:
+                # a copy as it stands now, as the rented pass's Redis copy is: scoring later sets flags on `result`
+                idle_passes[(miner_hotkey, result.executor_info.uuid)] = (result.model_copy(deep=True), job_block)
+    _idle_passes.clear()
+    _idle_passes.update(idle_passes)
+    _passed_last_cycle.clear()
+    _passed_last_cycle.update(passed)
     try:
         await redis_service.write_atomically(writes)
     except Exception as exc:

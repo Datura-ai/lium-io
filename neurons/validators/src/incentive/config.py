@@ -40,22 +40,40 @@ RENTAL_PRICES_PER_HOUR: dict[str, float] = {
 RENTAL_PRICES_PER_HOUR["NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"] = RENTAL_PRICES_PER_HOUR[
     "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
 ]
+# RTX 5090 idle rate = 0.40 for every node size (DAH-7567, Rustam, 2 Dec 2026). At 0.65 an idle 8-card
+# node got $0.47 per GPU-hour after cap dilution, close to the $0.50 median rent price,
+# so idle pay competed with renting. A validator-only pin: lium-core keeps 0.65 for its other readers.
+RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 5090"] = 0.40
+# H200 and H200 NVL idle rate = 2.00 for every node size (Rustam, 7 Dec 2026): renter demand for H200 fell
+# and idle supply grew. A validator-only pin: lium-core keeps its own value for its other readers.
+RENTAL_PRICES_PER_HOUR["NVIDIA H200"] = 2.0
+RENTAL_PRICES_PER_HOUR["NVIDIA H200 NVL"] = 2.0
 # `NVIDIA B300 SXM6 PC`: provider-observed on real hardware, 21 Sep 2026 (nvidia-smi: name NVIDIA B300
 # SXM6 PC, memory.total 275040 MiB, all 8 GPUs of the host); not in NVIDIA's public chip list, which has
 # only the AC spelling. Listed as the AC card's alias and never a row of its own: every table derives it
 # from the AC entry, so a re-price of the AC card moves both names.
 RENTAL_PRICES_PER_HOUR["NVIDIA B300 SXM6 PC"] = RENTAL_PRICES_PER_HOUR["NVIDIA B300 SXM6 AC"]
-# `NVIDIA GB300` is priced like B300 for now. A different card from the B300, so its own base
-# model and idle tier (it never fills the B300 cap), at the B300 rate and caps.
-RENTAL_PRICES_PER_HOUR["NVIDIA GB300"] = RENTAL_PRICES_PER_HOUR["NVIDIA B300 SXM6 AC"]  # mirrors B300; revisit when GB300 market data exists
-# DAH-6008: `NVIDIA GB200` (Grace Blackwell superchip GPU) is priced like B200 for now, its own base model as GB300 is.
-RENTAL_PRICES_PER_HOUR["NVIDIA GB200"] = RENTAL_PRICES_PER_HOUR["NVIDIA B200"]  # mirrors B200; revisit when GB200 market data exists
+# `NVIDIA GB300` is a different card from the B300, so its own base model and idle tier (it never fills
+# the B300 cap). Idle rate = 1.50 (Rustam, 7 Dec 2026): renter demand is low, idle pay at the B300 rate
+# was far above it, and no Lium filler runs on its ARM host.
+RENTAL_PRICES_PER_HOUR["NVIDIA GB300"] = 1.5
+# DAH-6008: `NVIDIA GB200` (Grace Blackwell superchip GPU), its own base model as GB300 is. Idle rate = 1.50,
+# as GB300: no rental so far.
+RENTAL_PRICES_PER_HOUR["NVIDIA GB200"] = 1.5
 # DAH-5508: memory-modded cards (gpu_spec_table.MODDED_VRAM_MODELS), each its own model and idle tier. Anchor = the
 # backend's MACHINE_PRICES: the base card x the same-chip Quadro RTX 8000/6000 double-memory ratio (0.21/0.13):
-# RTX 4080 / 4080 SUPER 0.16 -> 0.26. The RTX 4090 48GB is a set number, not this ratio: 0.42 (1.4x the RTX 4090).
+# RTX 4080 / 4080 SUPER 0.16 -> 0.26. Set numbers, not this ratio: RTX 4090 48GB 0.42 (1.4x the RTX 4090),
+# RTX 4090 D 48GB 0.16, RTX 3080 20GB 0.09 and RTX 2080 Ti 22GB 0.08 (the last two at their base cards' prices).
 RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 4090 48GB"] = 0.42
 RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 4080 32GB"] = 0.26
 RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 4080 SUPER 32GB"] = 0.26
+RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 4090 D 48GB"] = 0.16
+RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 3080 20GB"] = 0.09
+RENTAL_PRICES_PER_HOUR["NVIDIA GeForce RTX 2080 Ti 22GB"] = 0.08
+# DAH-5863: `NVIDIA GB10` (DGX Spark), its own model and idle tier. Idle rate 0.20 (owner, 1 Dec 2026), below the
+# backend's listing price 0.25 (DAH-5864): 53% of the 5 Nov Vast median 0.376, the share an idle RTX 4090 is paid
+# of its rented price. The host is arm64 and no Lium filler has an arm64 build, so nothing earns this pay back.
+RENTAL_PRICES_PER_HOUR["NVIDIA GB10"] = 0.20
 
 # Unrented incentive for more GPU types (DAH-4042). Anchors are the backend's MACHINE_PRICES, the listing
 # price renters see; the rows are in lium-core's defaults too, so this override drops on the next lium-core release.
@@ -152,35 +170,39 @@ RENTAL_PRICES_PER_HOUR.update({
 # `{1: 10, 8: 64}` — 10 single-GPU machines (10 GPUs) and 8 full chassis (8×8 = 64
 # GPUs), matching `GPU_COUNT_CUSTOM_PRICES` eligibility.
 #
-# B300 1× bucket = 4 (DAH-3601, P157/P164, 17 Sep 2026): renters held at most 6 single
-# B300 cards at once over 3–17 Sep (p95 = 5) while 17 were listed and 12 sat idle.
-# The bucket pays for 4 cards, one below that p95 (Rustam, 18 Sep 2026). The
-# 8× bucket is unchanged. The 1× cap also dilutes the free GPUs of partially rented
-# split 8× nodes: their free portion is scored as a virtual result (DAH-2467) that is
-# always rated at the node's `gpu_splitting_min_count` tier (`_resolve_bucket`: a
-# remainder never claims a bundle tier), the 1× bucket for a 1-card split minimum, so
-# those cards share the 4 with the idle single-card nodes.
+# Lower, demand-based caps: B300 1× (DAH-3601), RTX 6000 Ada 1× and 8×, A100 8× and
+# CMP 170HX (DAH-7495), RTX PRO 5000 1× (DAH-7567), and L40S 8×. Each follows the renter
+# demand seen for that card, so idle pay does not fund idle capacity beyond it; the values
+# are in the table below.
 #
-# The A100 and L40S 8-card buckets use lower, demand-based caps than the default
-# 8-card bucket; the values are in the table below.
+# H100 and RTX PRO 6000 = 5 single cards and 4 full chassis (Rustam, 7 Dec 2026): idle supply grew
+# faster than renter demand.
+#
+# GB300 and GB200 = 1 single card and 1 full chassis (Rustam, 7 Dec 2026): see their idle rate above.
+#
+# The 1× cap also dilutes the free GPUs of partially rented split 8× nodes: their free
+# portion is scored as a virtual result (DAH-2467) that is always rated at the node's
+# `gpu_splitting_min_count` tier (`_resolve_bucket`: a remainder never claims a bundle
+# tier), the 1× bucket for a 1-card split minimum, so those cards share that cap with
+# the idle single-card nodes.
 MAX_UNRENTED_GPUS_BY_TYPE: dict[str, dict[int, int]] = {
     "B300": {1: 4, 8: 32},
     "B200": {1: 10, 8: 64},
-    "H200": {1: 10, 8: 64},
-    "H100": {1: 10, 8: 64},
+    "H200": {1: 5, 8: 32},
+    "H100": {1: 5, 8: 32},
     "RTX 4090": {1: 10, 8: 64},
-    "A100": {1: 10, 8: 40},
+    "A100": {1: 10, 8: 32},
     "RTX A6000": {1: 10, 8: 64},
     "RTX 3090": {1: 10, 8: 64},
     "H800": {1: 10, 8: 64},
     "A800": {1: 10, 8: 64},
     "A100 40GB": {1: 10, 8: 64},  # own family: no demand data yet, the default caps
-    "CMP 170HX": {1: 10, 8: 64},
+    "CMP 170HX": {1: 1, 8: 8},
     "RTX 5090": {1: 10, 8: 64},
     "RTX 5090 D": {1: 10, 8: 64},
     "RTX 4000 Ada Generation": {1: 10, 8: 64},
-    "RTX 6000 Ada Generation": {1: 10, 8: 64},
-    "RTX PRO 6000": {1: 10, 8: 64},
+    "RTX 6000 Ada Generation": {1: 5, 8: 32},
+    "RTX PRO 6000": {1: 5, 8: 32},
     "L4": {1: 10, 8: 64},
     "L40S": {1: 10, 8: 16},
     "L40": {1: 10, 8: 64},
@@ -206,7 +228,7 @@ MAX_UNRENTED_GPUS_BY_TYPE: dict[str, dict[int, int]] = {
     "RTX PRO 2000": {1: 10, 8: 64},
     "RTX PRO 4000": {1: 10, 8: 64},
     "RTX PRO 4500": {1: 10, 8: 64},
-    "RTX PRO 5000": {1: 10, 8: 64},
+    "RTX PRO 5000": {1: 5, 8: 64},
     "RTX PRO 6000D": {1: 10, 8: 64},
     "RTX 4500 Ada Generation": {1: 10, 8: 64},
     "RTX 5000 Ada Generation": {1: 10, 8: 64},
@@ -248,12 +270,16 @@ MAX_UNRENTED_GPUS_BY_TYPE: dict[str, dict[int, int]] = {
     "GTX 1060": {1: 10, 8: 64},
     "Tesla M40": {1: 10, 8: 64},
 }
-MAX_UNRENTED_GPUS_BY_TYPE["GB300"] = dict(MAX_UNRENTED_GPUS_BY_TYPE["B300"])  # mirrors B300; revisit when GB300 market data exists
-MAX_UNRENTED_GPUS_BY_TYPE["GB200"] = dict(MAX_UNRENTED_GPUS_BY_TYPE["B200"])  # mirrors B200; revisit when GB200 market data exists
+MAX_UNRENTED_GPUS_BY_TYPE["GB300"] = {1: 1, 8: 8}
+MAX_UNRENTED_GPUS_BY_TYPE["GB200"] = {1: 1, 8: 8}
 # DAH-5508: memory-modded cards get the default tier (DAH-5070)
 MAX_UNRENTED_GPUS_BY_TYPE["RTX 4090 48GB"] = {1: 10, 8: 64}
 MAX_UNRENTED_GPUS_BY_TYPE["RTX 4080 32GB"] = {1: 10, 8: 64}
 MAX_UNRENTED_GPUS_BY_TYPE["RTX 4080 SUPER 32GB"] = {1: 10, 8: 64}
+MAX_UNRENTED_GPUS_BY_TYPE["RTX 4090 D 48GB"] = {1: 10, 8: 64}
+MAX_UNRENTED_GPUS_BY_TYPE["RTX 3080 20GB"] = {1: 10, 8: 64}
+MAX_UNRENTED_GPUS_BY_TYPE["RTX 2080 Ti 22GB"] = {1: 10, 8: 64}
+MAX_UNRENTED_GPUS_BY_TYPE["GB10"] = {1: 10, 8: 64}  # DAH-5863: the default tier (DAH-5070)
 # Per-(gpu_model, gpu_count) hourly prices in USD.
 # Keys are full NVIDIA GPU names; values are dicts of {count_str: price_or_default}.
 # Use DEFAULT_PRICE sentinel to fall back to rental_prices_per_hour.
@@ -382,6 +408,10 @@ BASE_GPU_MAP["NVIDIA GB200"] = "GB200"  # own family, see RENTAL_PRICES_PER_HOUR
 BASE_GPU_MAP["NVIDIA GeForce RTX 4090 48GB"] = "RTX 4090 48GB"
 BASE_GPU_MAP["NVIDIA GeForce RTX 4080 32GB"] = "RTX 4080 32GB"
 BASE_GPU_MAP["NVIDIA GeForce RTX 4080 SUPER 32GB"] = "RTX 4080 SUPER 32GB"
+BASE_GPU_MAP["NVIDIA GeForce RTX 4090 D 48GB"] = "RTX 4090 D 48GB"
+BASE_GPU_MAP["NVIDIA GeForce RTX 3080 20GB"] = "RTX 3080 20GB"
+BASE_GPU_MAP["NVIDIA GeForce RTX 2080 Ti 22GB"] = "RTX 2080 Ti 22GB"
+BASE_GPU_MAP["NVIDIA GB10"] = "GB10"  # own family, see RENTAL_PRICES_PER_HOUR
 
 
 class IncentiveConfig(BaseModel):

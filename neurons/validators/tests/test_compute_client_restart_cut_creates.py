@@ -16,7 +16,9 @@ from clients.compute_client import (
 )
 from payload_models.payloads import (
     ContainerCreated,
+    ContainerDeleted,
     ContainerCreateRequest,
+    ContainerDeleteOnNodeLeftRequest,
     ContainerDeleteRequest,
     ExecutorRentFinishedRequest,
     FailedContainerRequest,
@@ -32,6 +34,7 @@ from services.redis_service import (
     RedisService,
     create_started_at_key,
     renter_create_id,
+    resumed_create,
 )
 
 
@@ -68,6 +71,7 @@ def _client(redis_service: RedisService) -> ComputeClient:
     client.deleted_pod_ids = set()
     client.unrecorded_create_acceptances = {}
     client.miner_drivers = asyncio.Queue()
+    client.in_flight_drivers = set()
     client.resumed_creates_report = None
     client.report_awaiting = {}
     client.create_accepted_while_report_pending = False
@@ -486,6 +490,26 @@ async def test_the_backends_resend_is_tracked_with_its_resume_counted() -> None:
 
 
 @pytest.mark.asyncio
+async def test_only_the_backends_resend_runs_as_a_resumed_create() -> None:
+    # DAH-6992: the docker create replaces the cut-off attempt's container only on the re-send
+    redis_service = _redis_service()
+    await redis_service.add_inflight_backend_create("pod-1", "miner-hk", "exec-1", WorkloadKind.FILLER)
+    client = _client(redis_service)
+    await client.fail_creates_cut_off_by_restart()
+    resumed_flag_per_create: list[bool] = []
+
+    async def fake_drive_miner_job(job_request: ContainerCreateRequest) -> None:
+        resumed_flag_per_create.append(resumed_create.get())
+
+    client._drive_miner_job = fake_drive_miner_job
+    await client._run_miner_job(_create_request())  # the re-send
+    await client._run_miner_job(_create_request())  # a later fresh create of the pod
+
+    assert resumed_flag_per_create == [True, False]
+    assert resumed_create.get() is False
+
+
+@pytest.mark.asyncio
 async def test_a_create_already_resumed_once_is_reported_failed() -> None:
     redis_service = _redis_service()
     await redis_service.add_inflight_backend_create("pod-1", "miner-hk", "exec-1", WorkloadKind.FILLER, resumes=1)
@@ -656,6 +680,79 @@ async def test_a_delete_on_the_node_a_moved_pod_left_keeps_its_create_on_the_new
 
 
 @pytest.mark.asyncio
+async def test_a_node_left_delete_keeps_the_source_creates_record_for_a_restart() -> None:
+    """DAH-6531: the node-left delete may be refused as another host; it waits for the create instead of retiring it."""
+    from services.docker_service import inflight_creates
+
+    redis_service = _redis_service()
+    await redis_service.add_inflight_backend_create("pod-1", "miner-hk", "exec-1", WorkloadKind.FILLER, "c-1")
+    client = _client(redis_service)
+    client._drive_miner_job = AsyncMock()
+
+    with inflight_creates.track("pod-1", ("miner-hk", "exec-1")):
+        await client._run_miner_job(
+            ContainerDeleteOnNodeLeftRequest.model_construct(
+                pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1"
+            )
+        )
+
+    assert client.deleted_pod_ids == set()
+    assert list(await redis_service.inflight_backend_creates()) == ["pod-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", [True, False])
+@pytest.mark.parametrize("node_left", [True, False])
+async def test_every_delete_answer_echoes_its_own_command_id(deleted: bool, node_left: bool) -> None:
+    """DAH-6531 with DAH-7216/DAH-7723: any answer to a delete, node-left or plain, carries that send's own
+    command_id, so a plain delete's answer can never match the node-left delete the backend waits on."""
+    client = _client(_redis_service())
+    client.lock = asyncio.Lock()
+    client.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="1.2.3.4", port=8000))
+    ids = {"pod_id": "pod-1", "miner_hotkey": "miner-hk", "executor_id": "exec-1"}
+    client.miner_service.handle_container = AsyncMock(
+        return_value=ContainerDeleted(**ids) if deleted else FailedContainerRequest(**ids, msg="not the node left")
+    )
+    fields = {**ids, "container_name": "", "command_id": "cmd-1"}
+    request = (
+        ContainerDeleteOnNodeLeftRequest(**fields, create_command_id="c")
+        if node_left
+        else ContainerDeleteRequest(**fields)
+    )
+
+    await client._drive_miner_job(request)
+
+    assert [m.command_id for m in client.message_queue] == ["cmd-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_creates_result_is_queued_only_once_it_left_the_in_flight_registry() -> None:
+    """The backend answers a late create from the node a pod left with a delete there, which a create of the pod still
+    registered on that node refuses: its record retirement alone left it registered past its result."""
+    from services.docker_service import inflight_creates
+
+    client = _client(_redis_service())
+    client.lock = asyncio.Lock()
+    client.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="1.2.3.4", port=8000))
+    ids = {"pod_id": "pod-1", "miner_hotkey": "miner-hk", "executor_id": "exec-1"}
+    client.miner_service.handle_container = AsyncMock(return_value=FailedContainerRequest(**ids, msg="late"))
+    at_retirement: list[tuple[int, bool]] = []
+    retire = client._retire_backend_create_record
+
+    async def retiring(pod_id: str, create_id: str) -> None:
+        at_retirement.append((len(client.message_queue), inflight_creates.is_running("pod-1", ("miner-hk", "exec-1"))))
+        await retire(pod_id, create_id)
+
+    client._retire_backend_create_record = retiring
+
+    await client._run_miner_job(_create_request())
+
+    assert at_retirement == [(0, True)]
+    assert [m.msg for m in client.message_queue] == ["late"]
+    assert not inflight_creates.is_running("pod-1", ("miner-hk", "exec-1"))
+
+
+@pytest.mark.asyncio
 async def test_a_create_whose_container_runs_is_not_resumed_after_a_restart() -> None:
     # it ended, but its record removal failed; a re-run would replace the running container by name
     redis_service = _redis_service()
@@ -768,6 +865,25 @@ async def test_a_container_created_lost_to_a_backend_reconnect_is_resent_once(mo
 
     await client.handle_connection(_ReconnectedSocket())  # still queued: not doubled
     assert len(client.message_queue) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reconnect_while_a_create_holds_its_result_does_not_double_it() -> None:
+    """A reconnect replay during the create's registry exit finds the held ContainerCreated and leaves it to the flush."""
+    redis_service = _redis_service()
+    client = await _create_and_send_container_created(redis_service)  # saves an unacked report for pod-1
+    request = ContainerCreateRequest.model_construct(
+        pod_id="pod-1", miner_hotkey="miner-hk", executor_id="exec-1", workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+        command_id="",
+    )
+
+    async with client._create_result_after_registry():
+        await client._drive_miner_job(request)  # held, not queued yet
+        assert client.message_queue == []
+        await client.resend_unacked_container_created()
+        assert client.message_queue == []
+
+    assert [type(m) for m in client.message_queue] == [ContainerCreated]
 
 
 @pytest.mark.asyncio
@@ -1438,14 +1554,17 @@ async def test_a_restart_releases_the_create_lock_its_cut_off_create_held() -> N
 async def test_a_restart_keeps_a_create_lock_held_by_another_create(holder: str) -> None:
     redis_service = _fakeredis_service()
     lock = redis_service.executor_create_lock("exec-1")
+    held_cm = None  # keep the exclusion referenced: once collected, its finally releases the lock
     if holder == "probe":
         assert await lock.acquire(blocking=False)
     elif holder == "other-pod":
-        assert await redis_service.executor_create_exclusion("exec-1", "pod-2").__aenter__()
+        held_cm = redis_service.executor_create_exclusion("exec-1", "pod-2")
+        assert await held_cm.__aenter__()
     else:
         token = renter_create_id.set("live-create")
         try:
-            assert await redis_service.executor_create_exclusion("exec-1", "pod-1").__aenter__()
+            held_cm = redis_service.executor_create_exclusion("exec-1", "pod-1")
+            assert await held_cm.__aenter__()
         finally:
             renter_create_id.reset(token)
     await redis_service.add_inflight_backend_create(

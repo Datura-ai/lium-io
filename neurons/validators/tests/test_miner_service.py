@@ -26,6 +26,7 @@ from payload_models.payloads import (
 )
 import services.miner_service as miner_service_module
 from services.miner_service import MinerService
+from services.node_host import NodeHostError
 
 
 def _make_executor_info(executor_id: str) -> ExecutorSSHInfo:
@@ -178,7 +179,7 @@ async def test_an_old_executor_image_reports_its_specific_reason(mocker, miner_s
     ssh.__aenter__ = AsyncMock(return_value=Mock())
     ssh.__aexit__ = AsyncMock(return_value=False)
     mocker.patch("services.miner_service.asyncssh.connect", return_value=ssh)
-    mocker.patch("services.miner_service.public_host_sock", AsyncMock(return_value={}))
+    mocker.patch("services.node_host.public_host_sock", AsyncMock(return_value={}))
     mocker.patch("services.miner_service.supports_workspace_field", AsyncMock(return_value=False))
     start = mocker.patch("services.miner_service.start_storage_operation", AsyncMock())
     report = mocker.patch("services.miner_service.report_launch_failure", AsyncMock())
@@ -194,6 +195,31 @@ async def test_an_old_executor_image_reports_its_specific_reason(mocker, miner_s
 
 def _refused():
     return aiohttp.ClientConnectorError(Mock(host="10.0.0.1", port=8000, ssl=None), OSError(111, "Connect call failed"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, retried",
+    [
+        (miner_service_module.NonPublicAddressError("miner.example.net resolves to a non-public address"), False),
+        (NodeHostError("miner.example.net does not resolve"), True),
+    ],
+    ids=["non-public-address", "lookup-failed"],
+)
+async def test_a_create_fails_at_once_on_a_non_public_miner_address_but_retries_a_failed_lookup(
+    mocker, miner_service, error, retried
+):
+    executor_id = str(uuid4())
+    _wire_common_mocks(mocker, miner_service, executor_id)
+    dns_error = aiohttp.ClientConnectorDNSError(Mock(host="miner.example.net", port=8000, ssl=None), error)
+    miner_service._make_rest_request.side_effect = [dns_error, (200, {"message_type": "AcceptSSHKeyRequest"})]
+    mocker.patch("services.miner_service.asyncio.sleep", AsyncMock())
+    create_mock = mocker.patch("services.miner_service.DockerService.create_container", AsyncMock(return_value=Mock()))
+
+    await miner_service._handle_container(_make_create_payload(executor_id))
+
+    assert miner_service._make_rest_request.await_count == (2 if retried else 1)
+    assert create_mock.await_count == (1 if retried else 0)
 
 
 @pytest.mark.asyncio
@@ -415,6 +441,17 @@ async def test_a_failed_report_under_the_new_gpu_uuid_does_not_hide_the_recovery
     assert [spec["executor_uuid"] for spec in published] == [node]
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passed", [None, [], ["executor.validate.rental_probe"]])
+async def test_the_published_spec_names_the_idle_only_checks_that_passed(mocker, miner_service, passed):
+    """DAH-6784: compute_client reads the key off this payload into ExecutorSpecRequest.idle_checks_passed."""
+    mocker.patch("services.miner_service.settings.DRY_RUN", False)
+    result = _passed_result(str(uuid4()), "GPU-1").model_copy(update={"idle_checks_passed": passed})
+    await miner_service.publish_machine_specs([result], "hk", "ck")
+    [spec] = [call.args[1] for call in miner_service.redis_service.publish.await_args_list]
+    assert spec["idle_checks_passed"] == passed
+
 # DAH-5510: the backend stops a moved pod's old container on the node it left
 
 
@@ -543,3 +580,87 @@ def test_a_start_request_failing_before_docker_is_reported_as_a_start_failure(mi
 
     assert isinstance(result, FailedContainerRequest)
     assert result.error_type == FailedContainerErrorTypes.ContainerStartFailed
+
+
+@pytest.mark.asyncio
+async def test_a_node_left_delete_whose_miner_names_another_executor_keeps_that_executors_rental_entry(
+    mocker, miner_service
+):
+    # DAH-6531 (2394-11): the endpoint the left node had may be the replacement's now; the entry keyed by it is not
+    # the left node's to erase
+    from payload_models.payloads import ContainerDeleteOnNodeLeftRequest, FailedContainerRequest
+
+    _wire_common_mocks(mocker, miner_service, str(uuid4()))
+    delete = mocker.patch("services.miner_service.DockerService.delete_container", AsyncMock())
+    pod_id = str(uuid4())
+    payload = ContainerDeleteOnNodeLeftRequest(
+        miner_hotkey="5TestMiner", executor_id=str(uuid4()), miner_address="192.0.2.1", miner_port=8000,
+        pod_id=pod_id, container_name=f"pod_{pod_id}",
+        create_command_id=str(uuid4()),
+    )
+
+    assert isinstance(await miner_service._handle_container(payload), FailedContainerRequest)
+    miner_service.redis_service.remove_rented_machine.assert_not_awaited()
+    delete.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        miner_service_module.NonPublicAddressError("0.0.0.0 is not a public address"),
+        aiohttp.ClientConnectorDNSError(
+            Mock(host="miner.example.net", port=8000, ssl=None),
+            miner_service_module.NonPublicAddressError("miner.example.net resolves to a non-public address"),
+        ),
+    ],
+    ids=["refused-literal", "refused-name"],
+)
+def test_a_refused_axon_address_is_an_unreachable_miner_whether_literal_or_name(error):
+    assert miner_service_module._is_miner_unreachable_error(error)
+
+
+def test_a_bug_in_the_validator_is_not_an_unreachable_miner():
+    assert not miner_service_module._is_miner_unreachable_error(KeyError("results"))
+
+
+def test_each_executors_binding_answer_is_logged_and_an_older_or_odd_one_never_fails(monkeypatch):
+    # DAH-6740: counted before the check is enforced; an older executor sends none, a bad one anything
+    logger = MagicMock()
+    monkeypatch.setattr(miner_service_module, "logger", logger)
+    executors = [_make_executor_info(f"e{i}") for i in range(6)]
+    for executor, answer in zip(executors, ["bound", "legacy", None]):
+        executor.ssh_key_miner_binding = answer
+    # a miner relays the executor's answer as parsed JSON: an unknown string or another type is unrecognised, never a drop
+    raw = [{**executors[3].model_dump(), "ssh_key_miner_binding": "x" * 500},
+           {**executors[4].model_dump(), "ssh_key_miner_binding": 0}, {**executors[5].model_dump(), "ssh_key_miner_binding": ["bound"]}]
+    msg = AcceptSSHKeyRequest.model_validate({"executors": executors[:3] + raw})
+
+    miner_service_module._log_miner_bindings(msg, {"miner_hotkey": "5TestMiner"})
+
+    [call] = logger.info.call_args_list
+    assert str(call.args[0]) == "ssh_key_miner_binding"
+    assert call.args[0].extra["bindings"] == {
+        "e0": "bound", "e1": "legacy", "e2": "unknown", "e3": "unrecognised", "e4": "unrecognised", "e5": "unrecognised"
+    }
+    assert call.args[0].extra["miner_hotkey"] == "5TestMiner"
+    # a string that cannot be encoded (a lone surrogate) is unrecognised too, so the whole answer still serialises
+    odd = AcceptSSHKeyRequest.model_validate({"executors": [{**executors[0].model_dump(), "ssh_key_miner_binding": "\ud800"}]})
+    assert odd.executors[0].ssh_key_miner_binding == "unrecognised" and odd.model_dump_json()
+    # a uuid answered twice logs its first entry, the one kept for verification
+    logger.reset_mock()
+    twice = [{**raw[0], "ssh_key_miner_binding": "mismatch"}, {**raw[0], "ssh_key_miner_binding": "bound"}]
+    miner_service_module._log_miner_bindings(AcceptSSHKeyRequest.model_validate({"executors": twice}), {})
+    assert logger.info.call_args.args[0].extra["bindings"] == {"e3": "mismatch"}
+    # a miner with no executors in the answer logs nothing
+    miner_service_module._log_miner_bindings(AcceptSSHKeyRequest(executors=[]), {})
+    assert logger.info.call_count == 1
+
+
+def test_storage_repository_spec_passes_a_non_aws_endpoint_only_when_sent():
+    from payload_models.payloads import ExternalVolumeInfo
+
+    aws = ExternalVolumeInfo(name="b", plugin="s3", iam_user_access_key="a", iam_user_secret_key="s")
+    assert "endpoint" not in miner_service_module._storage_repository_spec(aws, None)
+    other = aws.model_copy(update={"endpoint": "s3.example.com", "region": "decentralized"})
+    spec = miner_service_module._storage_repository_spec(other, None)
+    assert (spec["endpoint"], spec["region"]) == ("s3.example.com", "decentralized")

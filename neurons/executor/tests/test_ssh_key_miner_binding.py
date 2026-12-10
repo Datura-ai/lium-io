@@ -86,12 +86,15 @@ def test_matching_hotkey_accepted_without_log(client, miner_kp, validator_kp, ca
     resp = client.post("/upload_ssh_key", json=_payload(miner_kp, validator_kp, miner_kp.ss58_address, nonce))
     assert resp.status_code == 200
     assert _binding_logs(caplog) == []
+    # DAH-6740: the answer carries the result for the validator to count; the service's own fields are kept
+    assert resp.json() == {"ssh_username": "u", "ssh_port": 2200, "ssh_key_miner_binding": "bound"}
 
 
 def test_mismatched_hotkey_logged_and_accepted(client, miner_kp, validator_kp, other_miner_kp, caplog):
     caplog.set_level(logging.INFO)
     resp = client.post("/upload_ssh_key", json=_payload(miner_kp, validator_kp, other_miner_kp.ss58_address))
     assert resp.status_code == 200
+    assert resp.json()["ssh_key_miner_binding"] == "mismatch"
     [rec] = _binding_logs(caplog)
     assert "mismatch" in rec.getMessage() and other_miner_kp.ss58_address in rec.getMessage()
 
@@ -106,7 +109,8 @@ def test_hotkey_not_signed_by_validator_is_bad_signature(client, miner_kp, valid
     # the miner-bound signature is not the validator's: the claimed hotkey proves nothing
     caplog.set_level(logging.INFO)
     body = _payload(miner_kp, validator_kp, miner_kp.ss58_address, signer=other_miner_kp)
-    assert client.post("/upload_ssh_key", json=body).status_code == 200
+    resp = client.post("/upload_ssh_key", json=body)
+    assert resp.status_code == 200 and resp.json()["ssh_key_miner_binding"] == "bad_signature"
     [rec] = _binding_logs(caplog)
     assert "bad_signature" in rec.getMessage()
     monkeypatch.setattr(settings, "REQUIRE_MINER_BOUND_SSH_KEY", True)
@@ -115,7 +119,8 @@ def test_hotkey_not_signed_by_validator_is_bad_signature(client, miner_kp, valid
 
 def test_legacy_payload_accepted_and_logged(client, miner_kp, validator_kp, caplog):
     caplog.set_level(logging.INFO)
-    assert client.post("/upload_ssh_key", json=_payload(miner_kp, validator_kp)).status_code == 200
+    resp = client.post("/upload_ssh_key", json=_payload(miner_kp, validator_kp))
+    assert resp.status_code == 200 and resp.json()["ssh_key_miner_binding"] == "legacy"
     [rec] = _binding_logs(caplog)
     assert "legacy" in rec.getMessage()
 
@@ -170,3 +175,68 @@ def test_accepted_hotkeys_never_take_an_empty_or_portal_pool():
     assert accepted_miner_hotkeys(own="5Own", pool="", shared_portal_hotkey="5Portal") == {"5Own"}
     assert accepted_miner_hotkeys(own="5Own", pool="5Portal", shared_portal_hotkey="5Portal") == {"5Own"}
     assert accepted_miner_hotkeys(own="5Own", pool="5Pool", shared_portal_hotkey="5Portal") == {"5Own", "5Pool"}
+
+
+# --- DAH-6740: a node set up under another of the listing owner's own keys --------------------------------------
+
+
+def _owner_signed(miner_kp, validator_kp, listing_hotkey, signatures):
+    body = _payload(miner_kp, validator_kp, listing_hotkey)
+    body["owner_hotkey_signatures"] = signatures
+    return body
+
+
+def test_owner_set_signature_for_the_own_hotkey_is_accepted_when_enforced(
+    client, miner_kp, validator_kp, other_miner_kp, caplog, monkeypatch
+):
+    monkeypatch.setattr(settings, "REQUIRE_MINER_BOUND_SSH_KEY", True)
+    caplog.set_level(logging.INFO)
+    own = miner_kp.ss58_address
+    body = _owner_signed(
+        miner_kp, validator_kp, other_miner_kp.ss58_address,
+        {own: _sign(validator_kp, ssh_pubkey_signing_blob(_SSH_KEY, None, own))},
+    )
+    resp = client.post("/upload_ssh_key", json=body)
+    assert resp.status_code == 200 and resp.json()["ssh_key_miner_binding"] == "owner_set"
+    assert _binding_logs(caplog) == []
+
+
+@pytest.mark.parametrize("case", ["forged", "other_owner", "for_another_key"])
+def test_owner_set_signature_not_for_this_node_is_refused_when_enforced(
+    client, miner_kp, validator_kp, other_miner_kp, monkeypatch, case
+):
+    monkeypatch.setattr(settings, "REQUIRE_MINER_BOUND_SSH_KEY", True)
+    own, other = miner_kp.ss58_address, other_miner_kp.ss58_address
+    signatures = {
+        # signed by someone who is not a validator
+        "forged": {own: _sign(other_miner_kp, ssh_pubkey_signing_blob(_SSH_KEY, None, own))},
+        # the listing owner's set does not hold this node's hotkey
+        "other_owner": {other: _sign(validator_kp, ssh_pubkey_signing_blob(_SSH_KEY, None, other))},
+        # a validator signature for another hotkey, filed under this node's
+        "for_another_key": {own: _sign(validator_kp, ssh_pubkey_signing_blob(_SSH_KEY, None, other))},
+    }[case]
+    body = _owner_signed(miner_kp, validator_kp, other, signatures)
+    assert client.post("/upload_ssh_key", json=body).status_code == 403
+
+
+def test_owner_set_never_accepts_the_pool_hotkey(client, miner_kp, validator_kp, other_miner_kp, monkeypatch):
+    # the pool hotkey is accepted on every pool node: an own-key listing's set must not bind a key to it
+    pool = Keypair.create_from_uri("//LiumTestPool").ss58_address
+    monkeypatch.setattr(settings, "LIUM_POOL_HOTKEY", pool)
+    monkeypatch.setattr(settings, "REQUIRE_MINER_BOUND_SSH_KEY", True)
+    body = _owner_signed(
+        miner_kp, validator_kp, other_miner_kp.ss58_address,
+        {pool: _sign(validator_kp, ssh_pubkey_signing_blob(_SSH_KEY, None, pool))},
+    )
+    assert client.post("/upload_ssh_key", json=body).status_code == 403
+
+
+@pytest.mark.parametrize("signatures", [None, {}])
+def test_without_an_owner_set_the_binding_is_unchanged(
+    client, miner_kp, validator_kp, other_miner_kp, monkeypatch, signatures
+):
+    monkeypatch.setattr(settings, "REQUIRE_MINER_BOUND_SSH_KEY", True)
+    own_body = _owner_signed(miner_kp, validator_kp, miner_kp.ss58_address, signatures)
+    other_body = _owner_signed(miner_kp, validator_kp, other_miner_kp.ss58_address, signatures)
+    assert client.post("/upload_ssh_key", json=own_body).status_code == 200
+    assert client.post("/upload_ssh_key", json=other_body).status_code == 403

@@ -62,6 +62,42 @@ def _withheld_uuids(withheld) -> list[str]:
     return [w.result.executor_info.uuid for w in withheld]
 
 
+UNLISTED_POD_SKIP = "RENTAL_PROBE_SKIPPED_UNLISTED_POD"
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [(_listed(pods={NODE: ["p1"]}), _listed()), (_listed(), _listed(pods={NODE: ["p1"]}))],
+    ids=["pod-in-start-list-only", "pod-in-end-list-only"],
+)
+@pytest.mark.asyncio
+async def test_an_unlisted_pod_probe_skip_is_withheld_when_a_pod_changed_between_the_lists(start, end):
+    _, withheld = await _rule([_fail(UNLISTED_POD_SKIP)], start, end)
+    assert _withheld_uuids(withheld) == [NODE]
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_pod_probe_skip_stands_when_both_lists_are_equal():
+    failed = _fail(UNLISTED_POD_SKIP)
+    standing, withheld = await _rule([failed], _listed(), _listed())
+    assert (standing, withheld) == ({MINER: [failed]}, [])
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_pod_probe_skip_stands_after_the_cap_and_a_pass_resets_it():
+    service = _redis_service()
+    start, end = _listed(pods={NODE: ["p1"]}), _listed()
+    outcomes = []
+    for batch in ["b1", "b2", "b3"]:
+        _, withheld = await _rule([_fail(UNLISTED_POD_SKIP, batch=batch)], start, end, service)
+        outcomes.append(bool(withheld))
+    await _rule([_scored(NODE)], start, end, service)
+    _, after_pass = await _rule([_fail(UNLISTED_POD_SKIP, batch="b5")], start, end, service)
+
+    assert outcomes == [True, True, False]
+    assert _withheld_uuids(after_pass) == [NODE]
+
+
 @pytest.mark.asyncio
 async def test_a_filler_started_between_the_lists_withholds_a_gpu_usage_failure():
     failed = _fail(GPU_USAGE)
@@ -270,3 +306,31 @@ async def test_the_cycle_end_takes_the_withheld_result_out_and_it_keeps_no_miner
     assert kept == {MINER: [healthy]}
     assert [w.result for w in withheld] == [failed]
     assert session_kept_hotkeys(withheld) == set()
+
+
+OUTDATED_IMAGE = "EXECUTOR_IMAGE_OUTDATED"
+
+
+@pytest.mark.asyncio
+async def test_a_rental_started_after_a_free_nodes_outdated_image_read_withholds_its_zero():
+    # review on lium-io#2389: a node free when its OUTDATED image was read, rented before the cycle published
+    standing, withheld = await _rule([_fail(OUTDATED_IMAGE)], _listed(), _listed(pods={NODE: ["p1"]}))
+
+    assert standing == {MINER: []}
+    assert _withheld_uuids(withheld) == [NODE]
+
+
+@pytest.mark.asyncio
+async def test_a_free_node_on_an_outdated_image_still_free_at_the_cycle_end_stands():
+    standing, withheld = await _rule([_fail(OUTDATED_IMAGE)], _listed(), _listed())
+
+    assert [r.executor_info.uuid for r in standing[MINER]] == [NODE]
+    assert withheld == []
+
+
+@pytest.mark.asyncio
+async def test_an_unofficial_image_stands_when_a_rental_started():
+    standing, withheld = await _rule([_fail("EXECUTOR_IMAGE_UNOFFICIAL")], _listed(), _listed(pods={NODE: ["p1"]}))
+
+    assert [r.executor_info.uuid for r in standing[MINER]] == [NODE]
+    assert withheld == []

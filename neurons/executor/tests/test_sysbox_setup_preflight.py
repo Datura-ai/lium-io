@@ -119,7 +119,10 @@ STUBS = {
                     *" --storage-opt "*)
                         [ -z "${STUB_STORAGE_OPT_UNSUPPORTED:-}" ] || { echo "docker: Error response from daemon: --storage-opt is supported only for overlay over xfs with 'pquota' mount option." >&2; exit 125; }
                         [ "${STUB_STORAGE_OPT_PROBE:-}" != hangs ] || exit 124
-                        [ "${STUB_STORAGE_OPT_PROBE:-}" != errors ] || { echo "docker: Error response from daemon: failed to create task for container: context deadline exceeded" >&2; exit 125; } ;;
+                        [ "${STUB_STORAGE_OPT_PROBE:-}" != errors ] || { echo "docker: Error response from daemon: failed to create task for container: context deadline exceeded" >&2; exit 125; }
+                        # the root the size=1g container sees (STUB_STORAGE_ROOT_KIB: the host disk where the cap is ignored)
+                        echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+                        echo "overlay ${STUB_STORAGE_ROOT_KIB:-1048576} 8 1048568 1% /" ;;
                     *) [ -z "${STUB_SYSBOX_RUN_FAILS:-}" ] && echo ok || { echo "OCI runtime create failed" >&2; exit 125; } ;;
                 esac ;;
         esac
@@ -132,6 +135,7 @@ STUBS = {
             --query-gpu=driver_version) echo "${STUB_NV_DRIVER:-580.65.06}" ;;
             --query-gpu=name) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_NAME:-NVIDIA H100 80GB HBM3}"; done ;;
             --query-gpu=memory.total) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_MEM_MIB:-81559}"; done ;;
+            --query-gpu=name,memory.total) for _ in $(seq "${STUB_NV_GPUS:-8}"); do echo "${STUB_NV_NAME:-NVIDIA H100 80GB HBM3}, ${STUB_NV_MEM_MIB:-81559}"; done ;;
             --list-gpus) for i in $(seq "${STUB_NV_GPUS:-8}"); do echo "GPU $((i - 1)): NVIDIA H100 80GB HBM3"; done ;;
         esac
         """
@@ -152,7 +156,7 @@ STUBS = {
     "apparmor_parser": '#!/bin/bash\necho "$*" >> "$SYSBOX_SETUP_HOST_ROOT/.stub-docker/apparmor"\n',
     "nvidia-container-cli": '#!/bin/bash\nprintf "cli-version: 1.17.8\\nlib-version: 1.17.8\\n"\n',
     # the real `sysbox-runc --version`: the name alone on line 1, the version on line 2
-    "sysbox-runc": '#!/bin/bash\nprintf "sysbox-runc\\n\\tversion:\\t${STUB_SYSBOX_VERSION:-0.7.1}\\n\\tcommit:\\tabc123\\n"\n',
+    "sysbox-runc": '#!/bin/bash\nprintf "sysbox-runc\\n\\tversion:\\t${STUB_SYSBOX_VERSION:-0.7.2}\\n\\tcommit:\\tabc123\\n"\n',
     "fusermount3": "#!/bin/bash\nexit 0\n",
     "lspci": '#!/bin/bash\necho "${STUB_LSPCI:-17:00.0 3D controller: NVIDIA Corporation GH100 [H100 SXM5 80GB] (rev a1)}"\n',
     # loads the legacy iptables modules into the fixture /proc/modules, or fails with STUB_MODPROBE_FAILS
@@ -343,6 +347,29 @@ def test_blackwell_without_a_driver_gets_the_open_module_from_pci(tmp_path):
 # ── disk >= 1.5x VRAM (validators' MIN_DISK_TO_VRAM_RATE) ────────────────────
 
 
+def test_disk_rule_uses_nvidia_smi_memory(tmp_path):
+    # 8 x 81559 MiB = 637.2 GB VRAM needs 955.8 GB; the stub disk is 1000.0 GB
+    rc, out, _ = run_check(tmp_path, "check_total_disk_for_vram")
+    assert rc == 0, out
+    assert "(1.5x of 637.2 GB VRAM)" in out
+
+
+def test_gb10_unified_memory_counts_host_ram_like_the_validator(tmp_path):
+    # DGX Spark: nvidia-smi prints [N/A] for memory.total; the validator's scrape takes the host RAM
+    env = {"STUB_NV_GPUS": "1", "STUB_NV_NAME": "NVIDIA GB10", "STUB_NV_MEM_MIB": "[N/A]", "STUB_DF_TOTAL_KB": str(100 * 1024 * 1024)}
+    files = {"proc/meminfo": "MemTotal:       127535272 kB\nMemFree:        1000 kB\n"}
+    rc, out, _ = run_check(tmp_path, "check_total_disk_for_vram", env=env, files=files)
+    assert rc == 1, out
+    assert "(1.5x of 121.6 GB VRAM)" in out and "SKIP Disk" not in out
+
+
+def test_unknown_card_without_memory_is_still_skipped(tmp_path):
+    env = {"STUB_NV_GPUS": "1", "STUB_NV_NAME": "NVIDIA Other", "STUB_NV_MEM_MIB": "[N/A]"}
+    rc, out, _ = run_check(tmp_path, "check_total_disk_for_vram", env=env, files={"proc/meminfo": "MemTotal: 1000 kB\n"})
+    assert rc == 0
+    assert "nvidia-smi reports no GPU memory" in out
+
+
 # ── free disk for the node's images and VerifyX's storage test ───────────────
 
 
@@ -430,6 +457,20 @@ def test_check_asks_for_the_disk_limit_where_rentals_get_none(tmp_path, seed):
     assert not [call for call in _docker_calls(tmp_path) if call.startswith(("volume ", "plugin "))]
 
 
+def test_check_asks_for_the_disk_limit_where_docker_accepts_the_size_and_ignores_it(tmp_path):
+    # DAH-7639: the containerd snapshotter takes --storage-opt size=1g, and the container sees the whole host disk
+    rc, out, fix = run_check(tmp_path, "check_vloopback", env={"STUB_STORAGE_ROOT_KIB": "258932720"})
+    assert rc == 1 and fix == 1
+    assert "FIX  Docker here cannot limit a container's disk" in out
+    assert any("--storage-opt size=1g" in call and call.endswith("df -kP /") for call in _docker_calls(tmp_path))
+
+
+def test_check_passes_the_disk_limit_when_the_container_sees_a_1g_root(tmp_path):
+    rc, out, _ = run_check(tmp_path, "check_vloopback")
+    assert "cannot limit a container's disk" not in out
+    assert rc == 0
+
+
 def test_install_mode_does_not_change_the_plugin_under_a_rental(tmp_path):
     proc = run_script(tmp_path, env={"STUB_VLOOPBACK": "relative", "STUB_PODS": "pod_4f1c"})
     assert proc.returncode == 1
@@ -439,7 +480,15 @@ def test_install_mode_does_not_change_the_plugin_under_a_rental(tmp_path):
 # ── fuse3 ───────────────────────────────────────────────────────────────────
 
 APPARMOR_RULE = "mount fstype=@{fuse_types} -> /var/lib/sysboxfs/**,"
-APPARMOR_ON = {"sys/module/apparmor/parameters/enabled": "Y\n", "etc/apparmor.d/fusermount3": "profile fusermount3 {}\n"}
+APPARMOR_UMOUNT_RULE = "umount /var/lib/sysboxfs/**,"
+BOTH_RULES = APPARMOR_RULE + "\n" + APPARMOR_UMOUNT_RULE + "\n"
+APPARMOR_ON = {
+    "sys/module/apparmor/parameters/enabled": "Y\n",
+    "sys/kernel/security/apparmor/profiles": "fusermount3 (enforce)\n",
+    "etc/apparmor.d/fusermount3": "profile fusermount3 {}\n",
+}
+# apparmor=0: the kernel holds no profiles, the file stays on disk
+APPARMOR_OFF = {"sys/module/apparmor/parameters/enabled": "N\n", "etc/apparmor.d/fusermount3": "profile fusermount3 {}\n"}
 
 
 def test_ubuntu_2604_fusermount3_profile_without_the_sysboxfs_rule_is_a_fix(tmp_path):
@@ -453,11 +502,62 @@ def test_ubuntu_2604_fusermount3_profile_without_the_sysboxfs_rule_is_a_fix(tmp_
 
 def test_install_reloads_the_profile_even_when_an_earlier_run_already_wrote_the_rule(tmp_path):
     # an earlier run may have appended the rule and then failed to reload: a rerun must retry the reload
-    files = {**APPARMOR_ON, "etc/apparmor.d/local/fusermount3": APPARMOR_RULE + "\n"}
+    files = {**APPARMOR_ON, "etc/apparmor.d/local/fusermount3": BOTH_RULES}
     rc, _, _ = run_check(tmp_path, "allow_sysboxfs_in_fusermount3_apparmor", files=files)
     assert rc == 0
     assert (tmp_path / "root/.stub-docker/apparmor").read_text() == "-r /etc/apparmor.d/fusermount3\n"
-    assert (tmp_path / "root/etc/apparmor.d/local/fusermount3").read_text().count(APPARMOR_RULE) == 1
+    assert (tmp_path / "root/etc/apparmor.d/local/fusermount3").read_text() == BOTH_RULES
+
+
+def test_a_profile_with_only_the_mount_rule_is_a_fix_and_the_install_adds_the_umount_rule(tmp_path):
+    # without umount a stopped container's sysbox-fs mount stays behind and every next job start fails
+    files = {**APPARMOR_ON, "etc/apparmor.d/local/fusermount3": APPARMOR_RULE + "\n"}
+    rc, out, fixes = run_check(tmp_path, "check_fusermount3_apparmor", files=files)
+    assert (rc, fixes) == (1, 1)
+
+    rc, _, _ = run_check(tmp_path, "allow_sysboxfs_in_fusermount3_apparmor", files=files)
+    local = (tmp_path / "root/etc/apparmor.d/local/fusermount3").read_text()
+    assert rc == 0
+    assert (local.count(APPARMOR_RULE), local.count(APPARMOR_UMOUNT_RULE)) == (1, 1)
+
+
+def test_install_mode_adds_the_umount_rule_on_a_host_where_sysbox_already_works(tmp_path):
+    # a hand-added mount-only rule means sysbox already starts containers, so the run takes the "already working" exit
+    files = {**APPARMOR_ON, "etc/apparmor.d/local/fusermount3": APPARMOR_RULE + "\n"}
+    proc = run_script(tmp_path, files=files)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Sysbox is already working." in proc.stdout
+    local = (tmp_path / "root/etc/apparmor.d/local/fusermount3").read_text()
+    assert (local.count(APPARMOR_RULE), local.count(APPARMOR_UMOUNT_RULE)) == (1, 1)
+    assert (tmp_path / "root/.stub-docker/apparmor").read_text() == "-r /etc/apparmor.d/fusermount3\n"
+
+
+def test_install_mode_adds_the_umount_rule_before_a_rental_stops_the_run(tmp_path):
+    # no local VERIFY_IMAGE and a pod_* rental: the run exits at abort_on_active_rentals, after the repair
+    files = {**APPARMOR_ON, "etc/apparmor.d/local/fusermount3": APPARMOR_RULE + "\n"}
+    proc = run_script(tmp_path, env={"STUB_PODS": "pod_4f1c", "STUB_NO_VERIFY_IMAGE": "1"}, files=files)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "Rentals found (pod_* containers, running or stopped). Cannot proceed." in proc.stdout
+    local = (tmp_path / "root/etc/apparmor.d/local/fusermount3").read_text()
+    assert (local.count(APPARMOR_RULE), local.count(APPARMOR_UMOUNT_RULE)) == (1, 1)
+    assert (tmp_path / "root/.stub-docker/apparmor").read_text() == "-r /etc/apparmor.d/fusermount3\n"
+
+
+@pytest.mark.parametrize(
+    "local",
+    [APPARMOR_RULE + "\n# " + APPARMOR_UMOUNT_RULE + "\n", "# " + APPARMOR_UMOUNT_RULE + "\n"],
+    ids=["mount-and-commented-umount", "only-commented-umount"],
+)
+def test_a_commented_rule_does_not_count_and_the_install_adds_it(tmp_path, local):
+    # AppArmor ignores a commented line, so the rule it carries is still missing
+    files = {**APPARMOR_ON, "etc/apparmor.d/local/fusermount3": local}
+    rc, _, fixes = run_check(tmp_path, "check_fusermount3_apparmor", files=files)
+    assert (rc, fixes) == (1, 1)
+
+    rc, _, _ = run_check(tmp_path, "allow_sysboxfs_in_fusermount3_apparmor", files=files)
+    active = [line.strip() for line in (tmp_path / "root/etc/apparmor.d/local/fusermount3").read_text().splitlines()]
+    assert rc == 0
+    assert (active.count(APPARMOR_RULE), active.count(APPARMOR_UMOUNT_RULE)) == (1, 1)
 
 
 def test_install_gives_sysbox_services_time_to_start_and_a_restart(tmp_path):
@@ -489,25 +589,43 @@ def test_check_sysbox_passes_with_the_restart_dropins(tmp_path):
 
 def test_install_with_apparmor_off_skips_the_reload(tmp_path):
     # apparmor_parser fails with AppArmor off (apparmor=0); the install must not stop on it
-    files = {**APPARMOR_ON, "sys/module/apparmor/parameters/enabled": "N\n"}
+    files = APPARMOR_OFF
     rc, _, _ = run_check(tmp_path, "allow_sysboxfs_in_fusermount3_apparmor", files=files)
     assert rc == 0
     assert not (tmp_path / "root/.stub-docker/apparmor").exists()
+
+
+def test_install_leaves_a_profile_the_provider_disabled_unloaded(tmp_path):
+    # aa-disable unloads the profile and links it under disable/; the file stays, AppArmor stays on. A reload would load
+    # it back and confine every fusermount3 again, e.g. FUSE mounts under /srv
+    files = {
+        **APPARMOR_ON,
+        "sys/kernel/security/apparmor/profiles": "man_groff (enforce)\n",
+        "etc/apparmor.d/disable/fusermount3": "",
+        "etc/apparmor.d/local/fusermount3": APPARMOR_RULE + "\n",
+    }
+    proc = run_script(tmp_path, env={"STUB_PODS": "pod_4f1c", "STUB_NO_VERIFY_IMAGE": "1"}, files=files)
+    assert "Rentals found (pod_* containers, running or stopped). Cannot proceed." in proc.stdout
+    assert not (tmp_path / "root/.stub-docker/apparmor").exists()
+    assert (tmp_path / "root/etc/apparmor.d/local/fusermount3").read_text() == APPARMOR_RULE + "\n"
+    rc, out, fixes = run_check(tmp_path, "check_fusermount3_apparmor", files=files)
+    assert (rc, fixes) == (0, 0)
+    assert "PASS fusermount3 may mount and unmount sysbox-fs" in out
 
 
 @pytest.mark.parametrize(
     "files",
     [
         {},
-        {**APPARMOR_ON, "etc/apparmor.d/local/fusermount3": APPARMOR_RULE + "\n"},
-        {**APPARMOR_ON, "sys/module/apparmor/parameters/enabled": "N\n"},
+        {**APPARMOR_ON, "etc/apparmor.d/local/fusermount3": BOTH_RULES},
+        APPARMOR_OFF,
     ],
     ids=["no-profile", "rule-in-local", "apparmor-off"],
 )
 def test_fusermount3_without_a_profile_or_with_the_rule_passes(tmp_path, files):
     rc, out, _ = run_check(tmp_path, "check_fusermount3_apparmor", files=files)
     assert rc == 0
-    assert "PASS fusermount3 may mount sysbox-fs" in out
+    assert "PASS fusermount3 may mount and unmount sysbox-fs" in out
 
 
 # ── the script as a provider runs it ─────────────────────────────────────────
@@ -578,6 +696,20 @@ def test_aarch64_host_passes_the_arch_check(tmp_path):
     # GB300 / Grace: nestybox ships an arm64 .deb, so aarch64 is no longer a blocking FIX
     proc = run_script(tmp_path, "--check", env={"STUB_ARCH": "aarch64"})
     assert "PASS Architecture aarch64." in proc.stdout
+
+
+def test_aarch64_install_never_installs_the_x86_only_plugin(tmp_path):
+    # the pinned legacy plugin is an x86 binary (exec format error on GB10) and no arm64 build is published yet
+    proc = run_script(tmp_path, env={"STUB_ARCH": "aarch64", "STUB_VLOOPBACK": "absent"})
+    assert "vloopback: skipped on aarch64" in proc.stdout
+    assert "The validator installs the arm64 build of vloopback:v3" in proc.stdout
+    assert not [call for call in _docker_calls(tmp_path) if call.startswith("plugin install")]
+
+
+def test_aarch64_check_skips_the_x86_only_plugin(tmp_path):
+    rc, out, fixes = run_check(tmp_path, "check_vloopback", env={"STUB_ARCH": "aarch64", "STUB_VLOOPBACK": "absent"})
+    assert (rc, fixes) == (0, 0)
+    assert "SKIP vloopback volumes — the pinned plugin is x86-only" in out
 
 
 # ── ports ────────────────────────────────────────────────────────────────────

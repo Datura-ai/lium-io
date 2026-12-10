@@ -17,13 +17,13 @@ from bittensor import AsyncSubtensor  # noqa: F401  # unused here; tests/test_pr
 from core.config import settings
 from core.utils import get_logger, _m
 from clients.subtensor_client import SubtensorClient
+from services.node_host import trusted_session
 from tenacity import before_sleep_log, retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-# Default fallback values when fetch/query fails and no cache exists
-# These values are based on the worked example in SPEC.md and provide
-# reasonable defaults to ensure the system can continue operating
-DEFAULT_TAO_PRICE = 200.0  # USD
+# Default fallback value when the alpha rate query fails and no cache exists
 DEFAULT_ALPHA_RATE = 0.001  # TAO emission rate per block
+# The last TAO price a feed answered, so a restarted validator with every feed down still prices with a real figure
+LAST_GOOD_TAO_PRICE_KEY = "validator:last_good_tao_price_usd"
 
 logger = get_logger(__name__)
 
@@ -32,7 +32,7 @@ class CoinbaseProvider:
     name = "Coinbase"
 
     async def get_rate(self) -> float:
-        async with aiohttp.ClientSession() as session:
+        async with trusted_session() as session:
             async with session.get(
                 "https://api.coinbase.com/v2/prices/TAO-USD/spot",
                 timeout=10,
@@ -46,7 +46,7 @@ class CoinGeckoProvider:
     name = "CoinGecko"
 
     async def get_rate(self) -> float:
-        async with aiohttp.ClientSession() as session:
+        async with trusted_session() as session:
             async with session.get(
                 "https://api.coingecko.com/api/v3/coins/bittensor",
                 timeout=10,
@@ -61,7 +61,7 @@ class CryptoCompareProvider:
     name = "CryptoCompare"
 
     async def get_rate(self) -> float:
-        async with aiohttp.ClientSession() as session:
+        async with trusted_session() as session:
             async with session.get(
                 "https://min-api.cryptocompare.com/data/price?fsym=TAO&tsyms=USD",
                 timeout=10,
@@ -146,15 +146,15 @@ class PriceProvider:
     async def _get_alpha_rate(self) -> float:
         return await asyncio.to_thread(self.subtensor_client.get_alpha_rate)
 
-    async def get_tao_price(self) -> Optional[float]:
+    async def get_tao_price(self, redis_service=None) -> Optional[float]:
         """
         Get the current TAO price in USD.
 
-        Fetches from CoinGecko API with 15-minute caching. On fetch failures,
-        falls back to cached value (even if expired) or returns default value if no cache exists.
+        Fetches from the price feeds with 15-minute caching and saves each fetched price in Redis. On fetch failures,
+        falls back to the cached value (even if expired), then to the last good price saved in Redis.
 
         Returns:
-            TAO price in USD (float, always returns a value)
+            TAO price in USD, or None when no feed answers and no earlier price is known
         """
         # Check cache validity
         if self._is_cache_valid(self._tao_price_timestamp):
@@ -177,6 +177,11 @@ class PriceProvider:
                     extra={"tao_price": tao_price}
                 )
             )
+            if redis_service is not None:
+                try:
+                    await redis_service.set(LAST_GOOD_TAO_PRICE_KEY, repr(tao_price))
+                except Exception as e:
+                    logger.warning(_m("Could not save the last good TAO price", extra={"error": str(e)}))
             return tao_price
         except Exception as e:
             logger.error(
@@ -200,14 +205,22 @@ class PriceProvider:
                 )
                 return self._cached_tao_price
 
-            # No cache available, return default value
-            logger.warning(
-                _m(
-                    "No TAO price cache available, falling back to default value",
-                    extra={"default_tao_price": DEFAULT_TAO_PRICE}
-                )
-            )
-            return DEFAULT_TAO_PRICE
+            # A restart empties the in-memory cache: the last good price saved in Redis survives it
+            if redis_service is not None:
+                try:
+                    saved = await redis_service.get(LAST_GOOD_TAO_PRICE_KEY)
+                except Exception as redis_error:
+                    saved = None
+                    logger.warning(_m("Could not read the last good TAO price", extra={"error": str(redis_error)}))
+                if saved is not None:
+                    self._cached_tao_price = float(saved)
+                    logger.warning(
+                        _m("Falling back to the last good TAO price saved in Redis", extra={"tao_price": float(saved)})
+                    )
+                    return self._cached_tao_price
+
+            logger.error(_m("No TAO price from any feed and none saved: no price this cycle"))
+            return None
 
     async def get_alpha_rate(self) -> Optional[float]:
         """

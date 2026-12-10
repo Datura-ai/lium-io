@@ -1,5 +1,6 @@
 import re
 
+# The preflight image copies this file without the datura package: no datura import here.
 MIN_JOB_TAKEN_TIME = 20
 
 # the plugin aliases new rental volumes are created on: v3 with LOOPBACK_PLUGIN_V3_ENABLED, else v2
@@ -45,6 +46,9 @@ GPU_MODEL_RATES = {
     "NVIDIA GeForce RTX 4090 48GB": 0.0,
     "NVIDIA GeForce RTX 4080 32GB": 0.0,
     "NVIDIA GeForce RTX 4080 SUPER 32GB": 0.0,
+    "NVIDIA GeForce RTX 4090 D 48GB": 0.0,
+    "NVIDIA GeForce RTX 3080 20GB": 0.0,
+    "NVIDIA GeForce RTX 2080 Ti 22GB": 0.0,
     # "NVIDIA RTX 4000 Ada Generation": 0.005,
     "NVIDIA RTX PRO 2000 Blackwell": 0.0,
     "NVIDIA RTX PRO 4000 Blackwell": 0.0,
@@ -118,6 +122,8 @@ GPU_MODEL_RATES = {
 GPU_MODEL_RATES["NVIDIA B300 SXM6 PC"] = GPU_MODEL_RATES["NVIDIA B300 SXM6 AC"]
 # `NVIDIA GB300` is priced like B300 for now; revisit when GB300 market data exists.
 GPU_MODEL_RATES["NVIDIA GB300"] = GPU_MODEL_RATES["NVIDIA B300 SXM6 AC"]
+# DAH-5863: `NVIDIA GB10` (DGX Spark), no rental history yet, so no share, as the RTX 4090 48GB.
+GPU_MODEL_RATES["NVIDIA GB10"] = 0.0
 # DAH-6008: `NVIDIA GB200` is priced like B200 for now; revisit when GB200 market data exists.
 GPU_MODEL_RATES["NVIDIA GB200"] = GPU_MODEL_RATES["NVIDIA B200"]
 
@@ -180,6 +186,9 @@ SECONDS_PER_BLOCK = 12  # seconds per block
 FIXED_RATIO = 0.50  # miners' share of subnet emission; converts USD pay to emission share
 
 DOCKER_DIND_IMAGE = "daturaai/dind:0.0.3"
+# DAH-5863: 0.0.3 is amd64 only. 0.0.4 holds the same amd64 image plus an arm64 one; only an aarch64 host takes it,
+# so x86 nodes keep the image they have cached and pull nothing new from Docker Hub
+DOCKER_DIND_IMAGE_AARCH64 = "daturaai/dind:0.0.4"
 
 LIB_NVIDIA_ML_DIGESTS = {
     "535.54.03": "49e63c42aa95bba6b9aa562ee57e496c:15a37892671187547b6dd21a07e8149315e529211dc30ca6ee8d8d089a338d53",
@@ -298,11 +307,13 @@ LIB_NVIDIA_ML_DIGESTS_AARCH64 = {
     "590.44.01": "eb0b6919501c6894f02a2a0b753fddf2:8465fbce660ba69f7851ff8630c199216c2503025d3c756c66bacf3cc512d9c7",
     "590.48.01": "20509d316b378be12590c61719eea001:d6f90985f9886521a942cff690aa04d64addf384026b66146ef0651bec90dcec",
     "595.45.04": "a32c0e088ae28512e54e13a5b6fd7158:3380938dbbcce38067b626fceba38ae541c9cfba037292f7d3458975ed504edb",
+    "595.112.07": "ba3ff459eaf78bc954fb490290198a62:b61671a481f5ee917964699a735ca1a1138280d49c6f4be0aa55124287f7ca7a",  # DAH-5863: NVIDIA-Linux-aarch64-595.112.07.run
     "595.58.03": "f4e9e83a1dbd00df8baa29befd9b73a8:36fd2889bf8ae3bb402f4415a1c2f6d2921e9c7a135ad2f74e9f2aeeeea6d9a5",
     "595.71.05": "2f4c1964369bbf03f44a2b1c3476503b:81a588bfd00dd1f1057e223ba31058986a2d6883b0ee17af3cfdfe143c5e817e",
     "595.84": "8d90210dd076ed602f6138012db1bdb2:e8b24d320ffe8a81f6b3d3d28df65f1bc4784d63846018d6d4eefdd37b5b7add",
     "595.91.07": "d9203a180539470dfa0ecbc1e5a542e3:010a3e72716ede40e7d9d5d4c1aac6281fb472a8e1dffa4d4e31b6597c7366b2",
     "610.43.02": "70554053baa7aabad0ed9d1d6cf12ba5:93069270ffa587009eb1535d9b8ae31fa396c22da604f60e0215f310911c4454",
+    "610.57.04": "450a46b8cfd9356560373225f8c317b7:d066e6ccd4c4e4a7716f89bdd105ad040e7ad65f1092bd3f57407b07ca632f58",
 }
 
 # VerifyX Validation Constants
@@ -347,7 +358,20 @@ DPHN_CACHE_VOLUME_PREFIX = "dphn_cache_"
 # DAH-2805: only the download-temporary sweep looks at the ENGY cache — reclaiming a whole ENGY
 # volume is a separate decision nobody has made, so the DPHN-only paths keep using their own prefix.
 ENGY_CACHE_VOLUME_PREFIX = "engy_cache_"
-FILLER_CACHE_VOLUME_PREFIXES = (DPHN_CACHE_VOLUME_PREFIX, ENGY_CACHE_VOLUME_PREFIX)
+# DAH-6406: a provider's Custom Docker job keeps one cache volume across launches (job_cache_<N>gb_<job>).
+# It follows the Engy cache's rules, without the Engy exception to the free-disk share.
+JOB_CACHE_VOLUME_PREFIX = "job_cache_"
+FILLER_CACHE_VOLUME_PREFIXES = (DPHN_CACHE_VOLUME_PREFIX, ENGY_CACHE_VOLUME_PREFIX, JOB_CACHE_VOLUME_PREFIX)
+# the backend names a job cache exactly job_cache_<N>gb_<12 hex>: a provider's own job_cache_backup is never ours
+JOB_CACHE_VOLUME_NAME = re.compile(rf"{JOB_CACHE_VOLUME_PREFIX}\d+gb_[0-9a-f]{{12}}")
+
+
+def is_cache_volume(name: str, prefixes: tuple[str, ...]) -> bool:
+    """Whether `name` is one of our cache volumes in these families; the job family matches whole names only."""
+    return any(
+        JOB_CACHE_VOLUME_NAME.fullmatch(name) if prefix == JOB_CACHE_VOLUME_PREFIX else name.startswith(prefix)
+        for prefix in prefixes
+    )
 # DAH-2475: what one node's DPHN cache costs on disk, and how much room the node must keep free after
 # downloading it. The floor mirrors the backend's EXECUTORS_FILTER_MIN_GB — below it the node drops out
 # of the rental listing, where neither renters nor fillers can reach it — and the margin is headroom
@@ -374,6 +398,9 @@ ENGY_CACHE_MIN_FREE_BESIDE_GB = 2000
 # by file, but what is still missing is charged like a download.
 ENGY_CACHE_COMPLETE_SHARE = 0.98
 FILLER_CONTAINER_GRACE_MINUTES = 15
+# DAH-7071: a filler_ container created this long before the cycle's rented list was read, and absent
+# from it, is no live run: the backend writes the run row before it creates the container.
+FILLER_LIST_READ_MARGIN_MINUTES = 2
 # DAH-2757: how long after a rental closes a BROKEN pod's container still counts as ours. The
 # container lives until the sweep above collects it, so the bound follows that grace with one cycle
 # of margin. It must stay SHORT: the pod row itself survives 24 h, and an exemption that long would
@@ -415,14 +442,12 @@ RENTAL_CONTAINER_PREFIXES = ("pod_", "filler_", "container_", "health_check_")
 # the value is the pod id (a filler's run id, a probe's own name). The stale cleanup reaps only a
 # labelled container whose pod is no longer live, so a provider's container is never touched.
 LIUM_POD_ID_LABEL = "io.lium.pod_id"
+# DAH-6531: the backend's create command id that made a pod container (ContainerCreateRequest.command_id; every
+# placement gets a new one). The delete for the node a moved pod left removes only what that create made.
+LIUM_CREATE_COMMAND_LABEL = "io.lium.create_command_id"
 # Backend ownership lookups (one sequential request each) the stale cleanup makes per node per cycle;
 # the rest of a host's pod_/filler_ candidates wait for a later cycle, so a host cannot flood the backend.
 LIUM_WORKLOAD_LOOKUPS_PER_CYCLE = 10
-# A pod or filler container created before the label: reaped only when the backend's record of
-# that pod or filler run confirms it ended.
-LEGACY_LIUM_CONTAINER_NAME = re.compile(
-    r"^(?:pod|filler)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:__prev|__stopped)?$"
-)
 # The backend's own probe, created over SSH and so never labelled: health_check_{uuid4().hex}, or
 # the int(time.time()) suffix it used before (lium-platform orchestrator/executor_health_check.py).
 LIUM_HEALTH_CHECK_CONTAINER_NAME = re.compile(r"^health_check_(?:[0-9a-f]{32}|[0-9]{10})$")
@@ -508,6 +533,13 @@ TDX_WHITELIST = {
             # DAH-6549 — the same runner digest with pre_launch_script.sh keeping the guest's own rsync (the
             # sysbox installer's static rsync crashed in __libc_early_init). Version 8.
             "24ddd0868ee11bb38981420c157f00013651491002333c7f90d0ffc30d56377e": 8,
+            # The same runner digest with pre_launch_script.sh stopping the boot when the sysbox install or its
+            # sysbox-runc + --gpus test run fails, the installer pulled only when not cached. Version 9.
+            "fa664c7e89ef0dbbf313673b9bb18c642bf404ec0bf6c97d7210d24575f53ebc": 9,
+            # The same runner digest with init_script.sh keeping containers off the VM host before docker starts (no
+            # new connections to the default gateway, no IPv6 forwarding) and pre_launch_script.sh checking it after
+            # its docker restart. Version 10.
+            "bb68bd3ef2965bc425a4611987dd16753c97203622992575f0eb068ccc0c9672": 10,
             # Version 3 (ab4d1433…, July runner sha256:f85b948b…) is gone and its number burned:
             # that runner bakes the STAGING validator hotkey via config_override.py and answers every
             # prod validator with 401. Removed, not demoted: TDX_MINIMUM_COMPOSE_VERSION defaults to 0.

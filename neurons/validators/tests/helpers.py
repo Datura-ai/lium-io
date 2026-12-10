@@ -171,6 +171,8 @@ class FakeRedis:
 
     async def set(self, key: str, value: str, ex: int | None = None):
         self._touch()
+        if isinstance(ex, float):
+            raise redis.exceptions.DataError("ex must be datetime.timedelta or int")  # as redis-py does
         self._set_hook(key)
         self.store[key] = value
         self.ttl[key] = ex
@@ -287,9 +289,7 @@ def default_executor() -> ExecutorSSHInfo:
 
 def build_context_config(**overrides) -> ContextConfig:
     base = dict(
-        executor_root="/root/app",
         compute_rest_app_url="http://validator",
-        gpu_monitor_script_relative="src/gpus_utility.py",
         machine_scrape_filename="scrape.sh",
         machine_scrape_timeout=300,
         obfuscation_keys={},

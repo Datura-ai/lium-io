@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 import shlex
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -44,11 +45,35 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 CLOCK_LOCK_KEY_PREFIX = "gpu_clock_lock:"
-# its own budget, after the -rgc batch: a stalled -rac/-rmc never costs the -rgc results (review)
-APP_MEM_CLOCK_RESET_TIMEOUT_SECONDS = 30
+# each nvidia-smi of a reset (-rgc, -rac, -rmc) is killed on the host past this, so every GPU answers in time
+PER_RESET_TIMEOUT_SECONDS = 15
+_APP_MEM_FLAGS = ("-rac", "-rmc")
+# one GPU's three resets run in a row, all GPUs at once; with a margin the call answers before the runner gives up
+_RESET_CALL_TIMEOUT_SECONDS = (1 + len(_APP_MEM_FLAGS)) * PER_RESET_TIMEOUT_SECONDS + 10
 # 3 = "not supported": a GPU without application or memory clock control
 _APP_MEM_RESET_OK_EXITS = {"0", "3"}
+# 6 = NVML "not found" (no such clock setting); only when the same GPU's -rgc reset it or refused it as having no clock
+# control (0, 3, 4), so the GPU itself was found and reachable. Any other -rgc exit (15 "fell off the bus", 6, killed,
+# none) leaves the GPU itself in doubt, so a 6 there is a failed reset (review). Ada GeForce answers 6 to -rac/-rmc on
+# every GPU (application clocks exist on Maxwell GeForce only, nvidia-smi docs)
+_APP_MEM_NOT_FOUND_EXIT = "6"
+_RGC_GPU_PRESENT_EXITS = {"0", "3", "4"}
+# the host's timeout killed that nvidia-smi, so it gave no verdict. Its exit depends on the timeout flavour: GNU
+# `timeout -s KILL` exits 137 (128 + SIGKILL), uutils timeout (Ubuntu 26.04) exits 124 (review lio#2499); nvidia-smi
+# itself never exits either
+_KILLED_EXITS = {"124", "137"}
 CLOCK_LOCK_POD_KEY_PREFIX = "gpu_clock_lock_pod:"
+
+
+def _rgc_failure(code: str) -> str:
+    return f"nvidia-smi -rgc failed (exit {code})"
+
+
+# a completed -rgc refusal by a GPU whose clocks cannot be changed from here: 3 "not supported", 4 "insufficient
+# permissions" (a passthrough VM), as -lgc answers for the lock (_record_and_lock): no clock lock to undo
+_NO_CLOCK_CONTROL = {_rgc_failure("3"), _rgc_failure("4")}
+# no "<uuid> <exit>" line for the GPU: the SSH call timed out or lost its answer (the runner answers -1, no output)
+_NO_ANSWER = "nvidia-smi -rgc gave no answer"
 # one per GPU uuid this validator ever changed; a few thousand at most, never freed
 _GPU_LOCKS: dict[str, asyncio.Lock] = {}
 
@@ -114,32 +139,73 @@ def build_clock_command(
     return f"nvidia-smi -i {shlex.quote(uuid)} -lgc {int(min_mhz)},{int(max_mhz)}"
 
 
-def _reset_app_and_memory_clocks(uuid: str) -> str:
-    q = shlex.quote(uuid)
-    return "; ".join(f"nvidia-smi -i {q} {flag} >/dev/null 2>&1; echo {q} {flag} $?" for flag in ("-rac", "-rmc"))
-
-
-async def _reset_app_and_memory_clocks_of(runner: SSHCommandRunner, uuids: list[str]) -> None:
-    """Application clocks (-ac, or any process once the host ran -acp UNRESTRICTED) and locked memory clocks (-lmc)
-    back to default, so a create never hands a renter clocks the host or the last pod lowered. Best effort, after the
-    -rgc batch and in its own call: it never changes a GPU's -rgc verdict or its lock record. Exits other than 0 and 3
-    (not supported), a timeout and a lost answer are logged."""
-    try:
-        result = await _run(
-            runner,
-            "; ".join(_reset_app_and_memory_clocks(u) for u in uuids),
-            timeout=APP_MEM_CLOCK_RESET_TIMEOUT_SECONDS,
-        )
-        stdout = result.stdout or ""
-    except Exception as exc:
-        stdout = ""
-        logger.warning("gpu_clock_action=rac_rmc_failed error=%s", exc)
-    exits = {(p[0], p[1]): p[2] for p in (line.split() for line in stdout.splitlines()) if len(p) >= 3}
+def _reset_command(uuids: list[str], pod_gpu_uuids: set[str] | None, results: str) -> str:
+    """One job per GPU, all GPUs at once: -rgc, then -rac (application clocks: -ac, or any process once the host ran
+    -acp UNRESTRICTED), then -rmc (locked memory clocks: -lmc), each echoing "<uuid> <exit>" (-rgc) or
+    "<uuid> <flag> <exit>", so a create never hands a renter clocks the host or the last pod lowered. Every nvidia-smi
+    is the direct child of its own SIGKILL timeout, so the call answers within three resets whatever the GPU count:
+    the -rgc runs used to go one GPU after another with no bound of their own, and on an 8x H200 node they and the
+    -rac/-rmc batch outlasted the runner's budget, so the call gave no answer at all and no GPU had a verdict (prod
+    25 Nov). The kill is per nvidia-smi and nothing wraps the batch: uutils timeout (Ubuntu 26.04) signals only its
+    direct child and GNU timeout gives each inner timeout its own process group, so an outer kill left resets running
+    (lio#2362). `wait` returns only once every reset has exited. A killed reset echoes 137 or 124. Each line goes to stdout
+    and is appended to the host file `results` (tee -a) the moment its reset ends, so a call that answers never depends
+    on the file (a host whose /tmp cannot be written still answers, review); if the call overruns the runner's budget
+    (its answer lost), the GPUs that answered are read back from the file and only the others are unknown. The file
+    goes once every reset has exited."""
+    per_reset = f"timeout -s KILL {PER_RESET_TIMEOUT_SECONDS:g}"
+    quoted = shlex.quote(results)
+    jobs = []
     for uuid in uuids:
-        for flag in ("-rac", "-rmc"):
-            code = exits.get((uuid, flag), "unknown")
-            if code not in _APP_MEM_RESET_OK_EXITS:
-                logger.warning("gpu_clock_action=rac_rmc_failed gpu=%s flag=%s exit=%s", uuid, flag, code)
+        rgc = build_clock_command("reset", uuid, pod_gpu_uuids=pod_gpu_uuids)
+        # tee's own error (an unwritable file) goes to /dev/null: the line still reaches stdout
+        steps = [f"{per_reset} {rgc} >/dev/null 2>&1; echo {shlex.quote(uuid)} $? | tee -a {quoted} 2>/dev/null"] + [
+            f"{per_reset} nvidia-smi -i {shlex.quote(uuid)} {flag} >/dev/null 2>&1; "
+            f"echo {shlex.quote(uuid)} {flag} $? | tee -a {quoted} 2>/dev/null"
+            for flag in _APP_MEM_FLAGS
+        ]
+        jobs.append("( " + "; ".join(steps) + " ) &")
+    return f"sh -c {shlex.quote(' '.join(jobs) + f' wait; rm -f {quoted}')}"
+
+
+def _app_mem_outcome(code: str, rgc_exit: str | None) -> str:
+    if code in _APP_MEM_RESET_OK_EXITS:
+        return "ok" if code == "0" else "unsupported"
+    if code == _APP_MEM_NOT_FOUND_EXIT and rgc_exit in _RGC_GPU_PRESENT_EXITS:
+        return "not_found"
+    return "no_answer" if code == "unknown" or code in _KILLED_EXITS else "failed"
+
+
+def _app_mem_outcomes(uuids: list[str], lines: list[list[str]]) -> dict[tuple[str, str], tuple[str, str]]:
+    """(uuid, flag) -> (outcome, exit) of each -rac/-rmc."""
+    rgc_exits = {p[0]: p[1] for p in lines if len(p) == 2}
+    exits = {(p[0], p[1]): p[2] for p in lines if len(p) >= 3}
+    return {
+        (uuid, flag): (_app_mem_outcome(code, rgc_exits.get(uuid)), code)
+        for uuid in uuids for flag in _APP_MEM_FLAGS for code in [exits.get((uuid, flag), "unknown")]
+    }
+
+
+def _log_reset_outcome(
+    purpose: str, pod_id: str | None, uuids: list[str], lines: list[list[str]], failures: dict[str, str | None], result
+) -> None:
+    """One line per reset call, success too, so the resets can be counted (`failures` are the -rgc verdicts); plus one
+    warning per -rac/-rmc that failed or gave no answer."""
+    counts = dict.fromkeys(("ok", "unsupported", "not_found", "failed", "no_answer"), 0)
+    for (uuid, flag), (outcome, code) in _app_mem_outcomes(uuids, lines).items():
+        counts[outcome] += 1
+        if outcome in ("failed", "no_answer"):
+            logger.warning("gpu_clock_action=rac_rmc_failed gpu=%s flag=%s exit=%s", uuid, flag, code)
+    rgc = list(failures.values())
+    logger.info(
+        "gpu_clock_action=reset_outcome purpose=%s pod=%s gpus=%d rgc_ok=%d rgc_failed=%d rgc_no_answer=%d "
+        "app_mem_ok=%d app_mem_unsupported=%d app_mem_not_found=%d app_mem_failed=%d app_mem_no_answer=%d "
+        "call_exit=%s call_error=%s duration_ms=%s",
+        purpose, pod_id or "-", len(uuids), rgc.count(None), sum(1 for f in rgc if f not in (None, _NO_ANSWER)),
+        rgc.count(_NO_ANSWER), counts["ok"], counts["unsupported"], counts["not_found"], counts["failed"],
+        counts["no_answer"], getattr(result, "exit_code", "-"), getattr(result, "error_type", None) or "-",
+        getattr(result, "duration_ms", "-"),
+    )
 
 
 def clamp_range(min_mhz: int | None, max_mhz: int | None, supported: list[int]) -> tuple[int, int]:
@@ -215,24 +281,39 @@ async def _reset_gpu_clocks(
     uuids: list[str],
     pod_gpu_uuids: set[str] | None = None,
     *,
+    purpose: str,
+    pod_id: str | None = None,
     forget: bool = True,
 ) -> dict[str, str | None]:
-    """`-rgc` each GPU in one SSH call (a create runs this on every GPU); the record goes only once its reset
-    succeeded (forget=False: the caller drops it). uuid -> failure (None = reset)."""
+    """`-rgc`, `-rac`, `-rmc` on every GPU, the GPUs in parallel, in one SSH call (a create runs this on every GPU);
+    the record goes only once its -rgc succeeded and its -rac/-rmc answered (forget=False: the caller drops it).
+    uuid -> failure (None = reset)."""
     if not uuids:
+        _log_reset_outcome(purpose, pod_id, [], [], {}, None)
         return {}
-    # each reset echoes "<uuid> <exit>", so one GPU's failure never hides another's result
-    cmd = "; ".join(
-        f"{build_clock_command('reset', uuid, pod_gpu_uuids=pod_gpu_uuids)} >/dev/null 2>&1; echo {shlex.quote(uuid)} $?"
-        for uuid in uuids
-    )
-    result = await _run(runner, cmd)
-    exits = dict(line.split()[:2] for line in (result.stdout or "").splitlines() if len(line.split()) >= 2)
+    results = f"/tmp/lium-gpu-clock-reset-{secrets.token_hex(8)}"
+    result = await _run(runner, _reset_command(uuids, pod_gpu_uuids, results), timeout=_RESET_CALL_TIMEOUT_SECONDS)
+    stdout = result.stdout or ""
+    if result.exit_code != 0:
+        # the answer may be lost or partial (budget overrun, channel closed, a non-zero exit): every line that did
+        # come back counts whatever the exit code (review), plus what the GPUs wrote to the file; a reset still running
+        # after this read writes a line nobody reads (a few bytes left in /tmp), its GPU counted as no answer
+        # 10 s (review): the create's wait stays under the budget it had before the read-back
+        stdout += "\n" + ((await _run(runner, f"cat {results} 2>/dev/null; rm -f {results}", timeout=10)).stdout or "")
+    lines = [line.split() for line in stdout.splitlines()]
+    # the -rgc lines (a -rac/-rmc line has 3 fields); a killed -rgc gave no verdict, as a lost answer
+    exits = {p[0]: p[1] for p in lines if len(p) == 2 and p[1] not in _KILLED_EXITS}
     failures: dict[str, str | None] = {
-        uuid: None if exits.get(uuid) == "0" else f"nvidia-smi -rgc failed (exit {exits.get(uuid, 'unknown')})"
+        uuid: None if exits.get(uuid) == "0" else _rgc_failure(exits[uuid]) if uuid in exits else _NO_ANSWER
         for uuid in uuids
     }
-    await _reset_app_and_memory_clocks_of(runner, uuids)
+    _log_reset_outcome(purpose, pod_id, uuids, lines, failures, result)
+    # a -rac/-rmc that gave no answer leaves that GPU's application or memory clocks unknown: the GPU fails closed as a
+    # no-answer -rgc does. An answered failure or not-found (exit 6 beside an -rgc exit 0/3/4) stays logged only.
+    # The validation check (purpose "check") keeps main's rule, only its -rgc verdict counts there (review lio#2499)
+    for (uuid, flag), (outcome, _code) in _app_mem_outcomes(uuids, lines).items():
+        if purpose != "check" and outcome == "no_answer" and (failures[uuid] is None or failures[uuid] in _NO_CLOCK_CONTROL):
+            failures[uuid] = f"nvidia-smi {flag} gave no answer"
     if forget:
         await _forget(redis, [uuid for uuid, failure in failures.items() if failure is None])
     return failures
@@ -263,7 +344,7 @@ async def lock_pod_gpu_clocks(
 
     if reset:
         async with _holding(targets):
-            failures = await _reset_gpu_clocks(runner, redis, targets, pod_gpu_uuids)
+            failures = await _reset_gpu_clocks(runner, redis, targets, pod_gpu_uuids, purpose="lock_reset", pod_id=pod_id)
         gpus = [
             GpuClockOutcome(index=index_by_uuid[u], uuid=u, result="failed" if f else "reset", detail=f)
             for u, f in failures.items()
@@ -368,7 +449,7 @@ async def _record_and_lock(
     if locked.exit_code != 0:
         # -1, the runner's timeout or lost answer: an applied -lgc may hide behind it, so reset the GPU, and its record
         # goes only once that reset succeeded; else it stays, so a later create refuses rather than hand it on locked
-        reset_failure = (await _reset_gpu_clocks(runner, redis, [uuid], pod_gpu_uuids))[uuid]
+        reset_failure = (await _reset_gpu_clocks(runner, redis, [uuid], pod_gpu_uuids, purpose="lock_unanswered"))[uuid]
         outcome.detail = "nvidia-smi -lgc did not answer"
         outcome.detail += "; clocks reset to default" if reset_failure is None else f"; {reset_failure}"
         return outcome
@@ -402,7 +483,7 @@ async def reset_pod_clock_locks(
         candidates = await _on_this_host(runner, candidates, records)
     async with _holding(candidates):  # re-read under the lock: no other pod's lock between the owner read and the reset
         owned = [u for u in candidates if _owned_by(await _record(redis, u), pod_id, miner_hotkey, executor_id)]
-        failures = await _reset_gpu_clocks(runner, redis, owned)
+        failures = await _reset_gpu_clocks(runner, redis, owned, purpose="teardown", pod_id=pod_id)
     await redis.delete(pod_key)  # a GPU whose reset failed keeps its own record for the next create
     if raw_legacy:
         left = [u for u in json.loads(raw_legacy) if u not in owned]
@@ -432,15 +513,18 @@ async def reset_leftover_clock_locks(
     gpu_uuids: list[str] | None,
     keep_pod_id: str | None = None,
     expected: dict[str, str] | None = None,
+    purpose: str = "check",
+    node_id: str | None = None,
 ) -> list[str]:
     """Safety net before a create: `-rgc` every GPU of the new pod (None/empty = every host GPU), with or
-    without a lock record, so a lost record never hands a renter another's locked clocks (as
-    raise_low_power_limits_to_default does for power). Answers the GPUs with a lock record whose reset failed
-    (their records stay): the create must not start on them. A failed reset of a GPU with no record (one that
-    does not support -rgc, never locked here) is not counted; while Redis cannot say which GPUs have a record,
-    every failed reset counts. A GPU whose record names `keep_pod_id` (the pod's own edit or reboot) keeps its lock and
+    without a lock record, so neither a lost record nor a lock set outside Lium hands a renter locked clocks (as
+    raise_low_power_limits_to_default does for power). Answers the GPUs whose reset failed or gave no answer (records
+    stay): the create must not start on them, so a GPU whose clocks cannot be confirmed reset fails closed. A GPU with no record that refuses -rgc as having no clock control here (exit 3
+    or 4: nobody locked it from here) is not counted; any other failure is, record or not. While Redis cannot say
+    which GPUs have a record, every failed reset counts. A GPU whose record names `keep_pod_id` (the pod's own edit or reboot) keeps its lock and
     record (review). `expected` (uuid -> the record read before the GPU lock) resets only a GPU whose record is
-    still that one: a new renter's lock taken meanwhile is left alone (review F-83)."""
+    still that one: a new renter's lock taken meanwhile is left alone (review F-83). A GPU with no record whose reset gave no
+    answer is logged per GPU; it refuses a create, and the validation check (`purpose="check"`) does not count it."""
     if not gpu_uuids:
         host = await _run(runner, HOST_GPUS_COMMAND)
         gpu_uuids = [gpu.uuid for gpu in parse_host_gpus(host.stdout or "")]
@@ -452,11 +536,20 @@ async def reset_leftover_clock_locks(
                 return []  # unknown: touch nothing, the caller judges again next cycle
             if not gpu_uuids:
                 return []
-        return await _reset_leftovers(runner, redis, gpu_uuids, keep_pod_id)
+        return await _reset_leftovers(runner, redis, gpu_uuids, keep_pod_id, purpose, node_id)
+
+
+def _no_answer(failure: str | None) -> bool:
+    return failure is not None and failure.endswith("gave no answer")
 
 
 async def _reset_leftovers(
-    runner: SSHCommandRunner, redis: RedisService, gpu_uuids: list[str], keep_pod_id: str | None
+    runner: SSHCommandRunner,
+    redis: RedisService,
+    gpu_uuids: list[str],
+    keep_pod_id: str | None,
+    purpose: str,
+    node_id: str | None = None,
 ) -> list[str]:
     try:
         raws = {uuid: await redis.get(_lock_key(uuid)) for uuid in gpu_uuids}
@@ -465,17 +558,46 @@ async def _reset_leftovers(
     except Exception:
         recorded, own = set(gpu_uuids), set()  # unknown (review): every failed reset counts, never a silent pass
     gpu_uuids = [uuid for uuid in gpu_uuids if uuid not in own]
-    try:
-        failures = await _reset_gpu_clocks(runner, redis, gpu_uuids, forget=False)
-    except Exception:
-        if not recorded:
-            raise
-        failures = dict.fromkeys(gpu_uuids, "the reset did not run")
+    for _ in range(2):
+        try:
+            failures = await _reset_gpu_clocks(
+                runner, redis, gpu_uuids, purpose=purpose, pod_id=keep_pod_id, forget=False
+            )
+        except Exception:
+            failures = dict.fromkeys(gpu_uuids, _NO_ANSWER)  # the SSH call failed: no GPU answered
+        # a call no GPU answered is most likely a dropped connection (the runner has no retry): run it once more, so
+        # one drop does not refuse the create on a healthy node (review lio#2657)
+        if not gpu_uuids or any(failure != _NO_ANSWER for failure in failures.values()):
+            break
     try:
         await _forget(redis, [uuid for uuid, failure in failures.items() if failure is None])
     except Exception:
         pass  # the GPUs are reset; a record left over costs the next create one more -rgc (review)
-    return [uuid for uuid in gpu_uuids if uuid in recorded and failures[uuid] is not None]
+    # fail closed on a recorded GPU and on any answered failure; a completed exit 3/4 on an unrecorded GPU (no clock
+    # control from here) is not counted. An unrecorded GPU with no answer fails a create too: its clocks are unknown,
+    # so a renter could get clocks someone else lowered. The validation check still only logs it.
+    refused = [
+        uuid for uuid in gpu_uuids
+        if failures[uuid] is not None
+        and (
+            uuid in recorded
+            or (
+                failures[uuid] not in _NO_CLOCK_CONTROL
+                and (purpose != "check" or not _no_answer(failures[uuid]))
+            )
+        )
+    ]
+    for uuid in (u for u in gpu_uuids if u not in recorded and _no_answer(failures[u])):
+        logger.warning(
+            "gpu_clock_action=reset_no_answer_unrecorded purpose=%s node=%s pod=%s gpu=%s failure=%s",
+            purpose, node_id or "-", keep_pod_id or "-", uuid, failures[uuid],
+        )
+    for uuid in (u for u in gpu_uuids if failures[u] is not None):
+        logger.warning(
+            "gpu_clock_action=rgc_failed node=%s pod=%s gpu=%s recorded=%s failure=%s",
+            node_id or "-", keep_pod_id or "-", uuid, str(uuid in recorded).lower(), failures[uuid],
+        )
+    return refused
 
 
 async def clock_locked_gpu_uuids(redis: RedisService, gpu_uuids: list[str]) -> set[str]:

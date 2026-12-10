@@ -1,4 +1,5 @@
 import asyncio
+import re
 
 import pytest
 
@@ -22,7 +23,7 @@ async def test_semi_batch_fails_a_chunk_that_does_not_answer_in_time(mocker):
     runner.run = mocker.AsyncMock(side_effect=slow_then_ok)
     runner.cleanup = mocker.AsyncMock()
     port_tester = mocker.Mock()
-    port_tester.test_many = mocker.AsyncMock(side_effect=lambda _s, _h, chunk, *_a: (chunk, []))
+    port_tester.test_many = mocker.AsyncMock(side_effect=lambda _h, chunk, *_a: (chunk, []))
     verifier = SemiBatchVerifier(port_tester, runner)
     mocker.patch.object(SemiBatchVerifier, "CHUNK_TIMEOUT_SEC", 0.1)
 
@@ -31,6 +32,68 @@ async def test_semi_batch_fails_a_chunk_that_does_not_answer_in_time(mocker):
     assert failed == ports[:10]
     assert successful == ports[10:]
 
+
+@pytest.mark.asyncio
+async def test_semi_batch_publishes_a_mapped_port_on_the_host_port_the_router_forwards_to(mocker):
+    # port_mappings: the router forwards external 40000 to host port 9000, where a rental pod binds
+    ports = [PortPair(9000, 40000)]
+    runner = mocker.Mock()
+    runner.run = mocker.AsyncMock(return_value=CONTAINER_STARTED)
+    runner.cleanup = mocker.AsyncMock()
+    port_tester = mocker.Mock()
+    port_tester.test_many = mocker.AsyncMock(side_effect=lambda _h, chunk, *_a: (chunk, []))
+
+    await SemiBatchVerifier(port_tester, runner).verify(ports, ssh_client=mocker.Mock(), host="1.2.3.4")
+
+    assert runner.run.await_args.args[3] == "-p 9000:9000"
+
+
+
+@pytest.mark.asyncio
+async def test_semi_batch_one_busy_host_port_fails_only_itself(mocker):
+    # review: a rental started after selection holds host port 9003; docker refused its whole chunk and the
+    # cycle kept one verified port of eleven
+    ports = [PortPair(9000 + i, 40000 + i) for i in range(11)]
+
+    async def run(_ssh, _name, _script, publish_flags, _timeout):
+        if "-p 9003:" in publish_flags:
+            return ContainerStartResult(
+                ok=False,
+                container_id=None,
+                status="docker: Error response from daemon: driver failed programming external connectivity on "
+                "endpoint port_test_pub_x: Bind for 0.0.0.0:9003 failed: port is already allocated.",
+            )
+        return CONTAINER_STARTED
+
+    runner = mocker.Mock()
+    runner.run = mocker.AsyncMock(side_effect=run)
+    runner.cleanup = mocker.AsyncMock()
+    port_tester = mocker.Mock()
+    port_tester.test_many = mocker.AsyncMock(side_effect=lambda _h, chunk, *_a: (chunk, []))
+
+    successful, failed = await SemiBatchVerifier(port_tester, runner).verify(
+        ports, ssh_client=mocker.Mock(), host="1.2.3.4"
+    )
+
+    assert failed == [ports[3]]
+    assert set(successful) == set(ports) - {ports[3]} and len(successful) == 10
+
+
+@pytest.mark.asyncio
+async def test_semi_batch_a_start_failure_naming_no_chunk_port_fails_the_chunk(mocker):
+    ports = [PortPair(9000 + i, 9000 + i) for i in range(3)]
+    runner = mocker.Mock()
+    runner.run = mocker.AsyncMock(
+        return_value=ContainerStartResult(ok=False, container_id=None, status="Bind for 0.0.0.0:9500 failed")
+    )
+    port_tester = mocker.Mock()
+
+    successful, failed = await SemiBatchVerifier(port_tester, runner).verify(
+        ports, ssh_client=mocker.Mock(), host="1.2.3.4"
+    )
+
+    assert (successful, failed) == ([], ports)
+    assert runner.run.await_count == 1
 
 @pytest.mark.asyncio
 async def test_fallback_stops_when_a_container_start_hangs(mocker):
@@ -118,7 +181,9 @@ async def test_dind_start_is_killed_on_the_node_before_the_container_is_removed(
 
     assert result.success is False
     assert commands[0].startswith(f"timeout -s KILL {dind_probe.DIND_RUN_TIMEOUT_SECONDS} /usr/bin/docker run ")
-    assert "docker rm -fv container_x_9000" in commands[-1]
+    assert re.search(r"docker rm -fv container_x_9000_[0-9a-f]{8}$", commands[-1])
+    # the name the run created is the one removed
+    assert re.search(r"--name (container_x_9000_[0-9a-f]{8}) ", commands[0]).group(1) in commands[-1]
 
 
 @pytest.mark.asyncio
@@ -217,7 +282,7 @@ async def test_batch_reprobes_missed_ports_once_when_most_fail(mocker):
     ports = [PortPair(9000 + i, 9000 + i) for i in range(10)]
     calls = []
 
-    def late_listeners(_s, _h, probed, *_a):
+    def late_listeners(_h, probed, *_a):
         calls.append(list(probed))
         return (probed[:1], probed[1:]) if len(calls) == 1 else (probed, [])
 
@@ -233,7 +298,7 @@ async def test_batch_reprobes_missed_ports_once_when_most_fail(mocker):
 @pytest.mark.asyncio
 async def test_batch_does_not_reprobe_when_most_ports_pass(mocker):
     ports = [PortPair(9000 + i, 9000 + i) for i in range(10)]
-    verifier, port_tester = _batch_verifier(mocker, lambda _s, _h, probed, *_a: (probed[:8], probed[8:]))
+    verifier, port_tester = _batch_verifier(mocker, lambda _h, probed, *_a: (probed[:8], probed[8:]))
 
     result = await verifier.verify(ports, ssh_client=mocker.Mock(), host="1.2.3.4")
 
@@ -249,7 +314,7 @@ async def test_batch_late_bind_with_enforced_outside_prober_is_not_externally_bl
     ports = [PortPair(9000 + i, 9000 + i) for i in range(10)]
     calls = []
 
-    def late_listeners(_s, _h, probed, *_a):
+    def late_listeners(_h, probed, *_a):
         calls.append(list(probed))
         return (probed[:1], probed[1:]) if len(calls) == 1 else (probed, [])
 
@@ -271,7 +336,7 @@ async def test_batch_reprobes_two_of_three_below_the_port_floor(mocker):
     ports = [PortPair(9000 + i, 9000 + i) for i in range(3)]
     calls = []
 
-    def late_listeners(_s, _h, probed, *_a):
+    def late_listeners(_h, probed, *_a):
         calls.append(list(probed))
         return (probed[:2], probed[2:]) if len(calls) == 1 else (probed, [])
 
@@ -288,7 +353,7 @@ async def test_batch_reprobe_gives_up_after_its_budget(mocker):
     from services.executor_connectivity.port_verifiers import BatchVerifier
 
     ports = [PortPair(9000 + i, 9000 + i) for i in range(3)]
-    verifier, port_tester = _batch_verifier(mocker, lambda _s, _h, probed, *_a: ([], probed))
+    verifier, port_tester = _batch_verifier(mocker, lambda _h, probed, *_a: ([], probed))
 
     result = await verifier.verify(ports, ssh_client=mocker.Mock(), host="1.2.3.4")
 
@@ -307,7 +372,7 @@ async def test_batch_reprobes_late_host_listeners_when_only_the_published_sample
     mocker.patch("services.executor_connectivity.port_verifiers.random.sample", lambda ps, k: ps[:k])
     calls = []
 
-    def late_listeners(_s, _h, probed, *_a):
+    def late_listeners(_h, probed, *_a):
         calls.append(list(probed))
         return ([], probed) if len(calls) == 1 else (probed, [])
 
@@ -330,7 +395,7 @@ async def test_batch_caps_the_reprobe_when_only_the_published_sample_answers(moc
     external = mocker.Mock()
     external.reached = mocker.AsyncMock(return_value=ports[:3])
     mocker.patch("services.executor_connectivity.port_verifiers.random.sample", lambda ps, k: ps[:k])
-    verifier, port_tester = _batch_verifier(mocker, lambda _s, _h, probed, *_a: ([], probed), external)
+    verifier, port_tester = _batch_verifier(mocker, lambda _h, probed, *_a: ([], probed), external)
 
     result = await verifier.verify(ports, ssh_client=mocker.Mock(), host="1.2.3.4")
 
@@ -346,7 +411,7 @@ async def test_batch_runs_attempt_2_when_the_deadline_fires_below_min_ports(mock
 
     ports = [PortPair(9000 + i, 9000 + i) for i in range(10)]
 
-    async def one_then_past_the_deadline(_s, _h, probed, *_a):
+    async def one_then_past_the_deadline(_h, probed, *_a):
         if port_tester.test_many.await_count > 1:
             await asyncio.sleep(5)
         return probed[:1], probed[1:]
@@ -364,7 +429,7 @@ async def test_batch_reprobes_past_the_floor_up_to_the_ports_a_split_node_needs(
     ports = [PortPair(9000 + i, 9000 + i) for i in range(24)]
     calls = []
 
-    def late_listeners(_s, _h, probed, *_a):
+    def late_listeners(_h, probed, *_a):
         calls.append(list(probed))
         return (probed[:20], probed[20:]) if len(calls) == 1 else (probed, [])
 
@@ -384,7 +449,7 @@ async def test_batch_is_start_hung_only_when_every_attempt_times_out_inside_the_
     async def hang(*_args):
         await asyncio.sleep(5)
 
-    verifier, _ = _batch_verifier(mocker, lambda _s, _h, probed, *_a: ([], probed))
+    verifier, _ = _batch_verifier(mocker, lambda _h, probed, *_a: ([], probed))
     verifier.runner.run.side_effect = hang
     mocker.patch.object(BatchVerifier, "ATTEMPT_TIMEOUT_SEC", 0.1)
     mocker.patch.object(BatchVerifier, "HUNG_START_MIN_SEC", 0.05)
@@ -399,7 +464,7 @@ async def test_batch_is_start_hung_only_when_every_attempt_times_out_inside_the_
 async def test_batch_is_not_start_hung_when_the_container_started_and_the_ports_timed_out(mocker):
     from services.executor_connectivity.port_verifiers import BatchVerifier
 
-    async def slow_ports(_s, _h, probed, *_a):
+    async def slow_ports(_h, probed, *_a):
         await asyncio.sleep(5)
 
     verifier, _ = _batch_verifier(mocker, slow_ports)
@@ -422,7 +487,7 @@ async def test_batch_is_not_start_hung_when_a_slow_outside_start_left_the_batch_
 
     external = mocker.Mock()
     external.reached = mocker.AsyncMock(return_value=None)
-    verifier, _ = _batch_verifier(mocker, lambda _s, _h, probed, *_a: ([], probed), external)
+    verifier, _ = _batch_verifier(mocker, lambda _h, probed, *_a: ([], probed), external)
     verifier.runner.run.side_effect = slow_then_hang
     mocker.patch.object(BatchVerifier, "ATTEMPT_TIMEOUT_SEC", 0.1)
     mocker.patch.object(BatchVerifier, "HUNG_START_MIN_SEC", 0.05)
@@ -457,7 +522,7 @@ async def test_batch_keeps_verified_ports_when_cleanup_passes_the_attempt_timeou
     from services.executor_connectivity.port_verifiers import BatchVerifier
 
     ports = [PortPair(9000 + i, 9000 + i) for i in range(10)]
-    verifier, _ = _batch_verifier(mocker, lambda _s, _h, probed, *_a: (probed[:7], probed[7:]))
+    verifier, _ = _batch_verifier(mocker, lambda _h, probed, *_a: (probed[:7], probed[7:]))
     cleanup_calls = []
 
     async def slow_cleanup(*_args):
@@ -472,3 +537,28 @@ async def test_batch_keeps_verified_ports_when_cleanup_passes_the_attempt_timeou
     assert result.successful == ports[:7]
     assert verifier.runner.run.await_count == 1  # no second attempt, no fallback tier
     assert len(cleanup_calls) == 1  # the batch container is removed once, after the attempt
+
+
+@pytest.mark.asyncio
+async def test_two_probes_on_one_port_never_share_a_container_name(mocker):
+    # a second probe on the same host and port (another validator or lane) removed a live probe's container by its
+    # shared name, so the first probe's sshd "never answered" and its log read said "No such container"
+    from services.executor_connectivity import dind_probe
+
+    names = []
+
+    async def run(cmd):
+        if "docker run" in cmd:
+            names.append(re.search(r"--name (\S+) ", cmd).group(1))
+            return mocker.Mock(exit_status=125, stdout="", stderr="refused")
+        return mocker.Mock(exit_status=0, stdout="", stderr="")
+
+    ssh_service = mocker.Mock()
+    ssh_service.generate_keypair = mocker.Mock(return_value=("private", "public"))
+    for _ in range(2):
+        await dind_probe.DindVerifier(ssh_service).verify(
+            PortPair(9000, 9000), ssh_client=mocker.Mock(run=run), host="1.2.3.4", container_name_prefix="container_x", sysbox=False
+        )
+
+    assert len(names) == 2 and names[0] != names[1]
+    assert all(name.startswith("container_x_9000_") for name in names)  # rentals still clear probes by the prefix
