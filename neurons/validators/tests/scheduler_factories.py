@@ -4,7 +4,7 @@ import dataclasses
 from datetime import UTC, datetime
 from typing import Any
 
-from scheduler.checks.base import CheckInput
+from scheduler.checks.base import Check, CheckInput, KnownVerdict
 from scheduler.commands.base import Command
 from scheduler.commands.node_telemetry import (
     ContainerReading,
@@ -108,6 +108,7 @@ def build_check_input(
     memory: Any = None,
     backend_data: RentedExecutorsResponse | None = None,
     checked_at: float = CHECKED_AT,
+    known_verdicts: dict[type[Check], KnownVerdict] | None = None,
 ) -> CheckInput:
     # the one input of a rule, with a free node and an empty backend answer unless the test says otherwise
     if backend_data is None:
@@ -118,4 +119,5 @@ def build_check_input(
         backend_data=backend_data,
         memory=memory,
         checked_at=checked_at,
+        known_verdicts=known_verdicts or {},
     )

@@ -31,6 +31,7 @@ from scheduler.checks.rented_pod_resources import RentedPodResourcesCheck
 from scheduler.checks.rented_pod_ssh import RentedPodSshCheck
 from scheduler.checks.rented_pod_storage import RentedPodStorageCheck
 from scheduler.checks.spec_floor import SpecFloorCheck
+from scheduler.checks.split_disk import SplitDiskCheck
 from scheduler.checks.storage_limit import StorageLimitCheck
 from scheduler.checks.sysbox_runtime import SysboxRuntimeCheck
 from scheduler.checks.tdx_host import TdxHostCheck
@@ -78,6 +79,7 @@ def construct_scheduler(
         RentedPodStorageCheck(),
         RentedPodOwnershipCheck(),
         TdxHostCheck(),
+        SplitDiskCheck(),
         ExecutorImageCheck(),
         CollateralStatusCheck(),
     ]
