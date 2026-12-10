@@ -9,6 +9,7 @@ from scheduler.checks.banned_gpu import BannedGpuCheck
 from scheduler.checks.banned_provider import BannedProviderCheck
 from scheduler.checks.base import Check, Family
 from scheduler.checks.collateral_status import CollateralStatusCheck
+from scheduler.checks.container_network import ContainerDownloadSpeedCheck, ContainerOutboundCheck
 from scheduler.checks.cpu_truth import CpuTruthCheck
 from scheduler.checks.disk_health import DiskHealthCheck
 from scheduler.checks.disk_pressure import DiskPressureCheck, IdleDiskPressureCheck
@@ -141,6 +142,10 @@ def construct_scheduler(
             checks.extend((IdleDiskPressureCheck(), SysboxRuntimeCheck(), StorageLimitCheck(), RegistryPullCheck()))
             if settings.IDLE_DISK_WRITE_CHECK_ENABLED:
                 checks.append(IdleDiskWriteCheck())
+            if settings.NO_OUTBOUND_INTERNET_CHECK_ENABLED:
+                checks.append(ContainerOutboundCheck())
+            if settings.CONTAINER_DOWNLOAD_SPEED_CHECK_ENABLED:
+                checks.append(ContainerDownloadSpeedCheck())
     if settings.SCHEDULER_GPU_CHECKS_ENABLED:
         # the services load the validator's native libraries, so they are built only when the checks run
         validation_service = ValidationService()
