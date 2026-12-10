@@ -76,9 +76,11 @@ class Scheduler:
         nodes = await self.node_source.get_nodes()
         # taken before the rows are read: a task that ends while they load has saved rows this pass does not see
         busy_executor_ids = set(self.task_by_executor_id)
-        rows = await self.check_table.load_rows()
         free_nodes = [node for node in nodes if node.executor_id not in busy_executor_ids]
-        telemetry_of_each_node = await asyncio.gather(*[self.read_telemetry(node) for node in free_nodes])
+        rows, telemetry_of_each_node = await asyncio.gather(
+            self.check_table.load_rows(),
+            asyncio.gather(*[self.read_telemetry(node) for node in free_nodes]),
+        )
         for node, telemetry in zip(free_nodes, telemetry_of_each_node):
             task = asyncio.create_task(self.process_node(node, telemetry, rows, pass_started_at))
             self.task_by_executor_id[node.executor_id] = task
