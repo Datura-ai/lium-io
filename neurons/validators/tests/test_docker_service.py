@@ -230,8 +230,8 @@ class _FakeRentalDockerClient:
         if self.pull_error is not None:
             raise self.pull_error
 
-    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
-        return image, ()
+    async def image_volume_targets(self, *, image: str) -> tuple[str, ...]:
+        return ()
 
     async def run_container(self, spec) -> None:
         self.run_specs.append(spec)
@@ -9445,8 +9445,7 @@ async def test_an_edit_keeps_image_volumes_only_in_a_sized_workspace(docker_serv
     make_dirs = AsyncMock()
     monkeypatch.setattr(docker_service, "_make_image_volume_dirs", make_dirs)
     client = docker_service.rental_docker_client_factory.client
-    image_id = "sha256:" + "3" * 64
-    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=(image_id, ("/lium-fill",))), raising=False)
+    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=("/lium-fill",)), raising=False)
     monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
     payload = ContainerCreateRequest(
         miner_hotkey="miner",
@@ -9491,7 +9490,7 @@ async def test_an_edit_keeps_image_volumes_only_in_a_sized_workspace(docker_serv
         make_dirs.assert_not_awaited()
         return
     run_spec = client.run_specs[-1]
-    assert run_spec.image == image_id
+    assert run_spec.image == payload.docker_image  # the name, never the id: guards read .Config.Image
     assert ("volume_existing", "/lium-fill", docker_service_module.image_volume_subpath("/lium-fill")) in [
         (v.source, v.target, v.subpath) for v in run_spec.volumes
     ]
@@ -9508,8 +9507,7 @@ async def test_a_fresh_plain_workspace_is_seeded_from_the_image_before_its_volum
     monkeypatch.setattr(docker_service, "_seed_fresh_workspace", seed, raising=False)
     monkeypatch.setattr(docker_service, "_make_image_volume_dirs", make_dirs)
     client = docker_service.rental_docker_client_factory.client
-    image_id = "sha256:" + "4" * 64
-    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=(image_id, ("/data",))), raising=False)
+    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=("/data",)), raising=False)
     monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
     payload = ContainerCreateRequest(
         miner_hotkey="miner",
@@ -9548,8 +9546,8 @@ async def test_a_fresh_plain_workspace_is_seeded_from_the_image_before_its_volum
     assert not isinstance(result, FailedContainerRequest), result
     assert [step for step, _, _ in order] == ["seed", "mkdir"]
     _, seed_args, _ = order[0]
-    assert client.run_specs[-1].image == image_id
-    assert image_id in seed_args and ("/data",) in seed_args
+    assert client.run_specs[-1].image == payload.docker_image
+    assert payload.docker_image in seed_args and ("/data",) in seed_args
 
 
 @pytest.mark.asyncio
@@ -10502,14 +10500,8 @@ def _run_gocryptfs_setup_script_in_sandbox(script: str) -> tuple[int, str, str]:
     os.makedirs(stub_bin)
     gocryptfs_stub = os.path.join(stub_bin, "gocryptfs")
     with open(gocryptfs_stub, "w") as handle:
-        # like the real `gocryptfs -init DIR`, writes the config pair the setup script moves up from its staging dir
         handle.write(
             "#!/bin/sh\n"
-            "_prev=\n"
-            'for arg in "$@"; do\n'
-            '  [ "$_prev" = "-init" ] && : > "$arg/gocryptfs.conf" && : > "$arg/gocryptfs.diriv"\n'
-            '  _prev=$arg\n'
-            "done\n"
             'for arg in "$@"; do\n'
             '  [ "$arg" = "-passfile" ] && exit 0\n'
             "done\n"
@@ -12104,7 +12096,7 @@ def test_gocryptfs_script_still_initialises_at_create_time():
         passfile_path="/tmp/pf",
     )
 
-    assert 'gocryptfs -init "$_i" -scryptn 10 ' in script and "mv \"$_i\"/gocryptfs.* /lium-cipher/" in script
+    assert "gocryptfs -init /lium-cipher -scryptn 10 " in script
 
 
 def test_gocryptfs_mount_keeps_the_page_cache_on_open():

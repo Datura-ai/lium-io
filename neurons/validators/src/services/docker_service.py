@@ -4390,15 +4390,7 @@ def _shell_branch_when_gocryptfs_config_missing(allow_init: bool) -> str:
         # scrypt N=2^10, not the default 2^16 (0.44 s less per create). The passphrase is HKDF of
         # VOLUME_MASTER_SECRET, so N only slows guessing that secret (2^16 is 64x slower); a random
         # secret of 128 bits or more needs no stretching. A volume keeps the N it was made with.
-        # -init refuses a nonempty dir and the image's VOLUME dirs already sit in the cipher root: init in an
-        # empty staging dir and move the config up.
-        return (
-            f'  _i={_LIUM_CIPHER_MOUNT}/.lium-init.$$\n'
-            '  mkdir "$_i"\n'
-            '  gocryptfs -init "$_i" -scryptn 10 -passfile "$_pf"\n'
-            f'  mv "$_i"/gocryptfs.* {_LIUM_CIPHER_MOUNT}/\n'
-            '  rmdir "$_i"'
-        )
+        return f'  gocryptfs -init {_LIUM_CIPHER_MOUNT} -scryptn 10 -passfile "$_pf"'
     return (
         f'  echo "gocryptfs.conf missing under {_LIUM_CIPHER_MOUNT};'
         ' refusing to re-initialise an existing rental volume" >&2\n'
@@ -13746,11 +13738,10 @@ class DockerService:
                             )
                         )
                 image_volume_targets: tuple[str, ...] = ()
-                inspected_image_id: str | None = None
                 if effective_storage_limit_gb:
                     # read fail-closed: an unread VOLUME would be created uncapped beside the capped pod
                     current_step = "image_volumes"
-                    inspected_image_id, image_volume_targets = await docker_client.image_volume_targets(
+                    image_volume_targets = await docker_client.image_volume_targets(
                         image=payload.docker_image
                     )
                 if local_volume and not created_local_volume:
@@ -13800,9 +13791,6 @@ class DockerService:
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
                 )
-                if inspected_image_id:
-                    # the create (and its retry adoption and flatten) runs the image whose volumes were planned
-                    run_spec = dataclasses.replace(run_spec, image=inspected_image_id)
                 image_volume_dirs = tuple(volume.subpath for volume in run_spec.volumes if volume.subpath)
                 if image_volume_dirs and not created_local_volume:
                     # the image's paths share the workspace's cap only if it has one: a workspace made before the

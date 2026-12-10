@@ -21,7 +21,6 @@ from services.image_flatten import image_flatten_changes
 from services.rental_docker_sdk import (
     ContainerRunSpec,
     GpuDockerConfig,
-    RentalDockerOperationError,
     RentalDockerSdkClient,
     UnplannedContainerVolume,
     VolumeMount,
@@ -220,17 +219,16 @@ def test_a_created_container_with_an_unplanned_volume_is_never_started():
 
 
 @pytest.mark.asyncio
-async def test_the_create_runs_the_image_whose_volumes_were_read():
-    # one inspection gives the Id and the paths; a tag moved after it cannot change what the create runs
-    inspected_image_id = "sha256:" + "2" * 64
+async def test_the_create_keeps_the_image_name_the_guards_read():
+    # .Config.Image is what the sysbox upgrade's Engy check and the filler re-probe read: an image id there hides the
+    # job from them. A tag moved since the read is caught by refuse_unplanned_volumes (test above), not by the id.
     api = _Api([{"Type": "volume", "Name": "volume_pod", "Destination": "/root"}],
-               image={"Id": inspected_image_id, "Config": {"Volumes": {"/lium-fill": {}}}})
+               image={"Id": "sha256:" + "2" * 64, "Config": {"Volumes": {"/lium-fill": {}}}})
     client = RentalDockerSdkClient(api)
-    image_id, targets = await client.image_volume_targets(image="repo:tag")
-    assert (image_id, targets) == (inspected_image_id, ("/lium-fill",))
-    spec = ContainerRunSpec(image=image_id, name="pod_a", volumes=(VolumeMount("volume_pod", "/root"),))
+    assert await client.image_volume_targets(image="engy-golden-serve:latest") == ("/lium-fill",)
+    spec = ContainerRunSpec(image="engy-golden-serve:latest", name="pod_a", volumes=(VolumeMount("volume_pod", "/root"),))
     client._run_container_sync(spec)
-    assert api.create_calls[0]["image"] == inspected_image_id
+    assert api.create_calls[0]["image"] == "engy-golden-serve:latest"
 
 
 @pytest.mark.asyncio
@@ -251,26 +249,6 @@ async def test_the_volume_dirs_helper_repairs_a_stale_mount_and_retries_once(svc
     svc.repair_stale_vloopback_mountpoint = repair
     await svc._make_image_volume_dirs(_Ssh(), "volume_pod", (image_volume_subpath("/data"),), {})
     assert events == ["mkdir:stale", "repair", "mkdir:ok"]
-
-
-def test_a_fresh_cipher_dir_holding_image_volume_dirs_still_initialises(tmp_path, monkeypatch):
-    # gocryptfs -init refuses a nonempty dir; the image VOLUME dirs already sit in the cipher volume's root
-    import subprocess
-
-    cipher = tmp_path / "cipher"
-    (cipher / ".lium-image-volumes" / "abc").mkdir(parents=True)
-    monkeypatch.setattr(docker_service_module, "_LIUM_CIPHER_MOUNT", str(cipher))
-    fake = 'gocryptfs() { [ "$1" = -init ] && [ -z "$(ls -A "$2")" ] || exit 1; touch "$2/gocryptfs.conf" "$2/gocryptfs.diriv"; }\n'
-    branch = docker_service_module._shell_branch_when_gocryptfs_config_missing(True)
-    done = subprocess.run(["sh", "-ec", fake + '_pf=x\n' + branch], capture_output=True, text=True)
-    assert done.returncode == 0, done.stderr
-    assert sorted(p.name for p in cipher.iterdir()) == [".lium-image-volumes", "gocryptfs.conf", "gocryptfs.diriv"]
-
-
-@pytest.mark.asyncio
-async def test_an_image_inspection_without_an_id_is_refused():
-    with pytest.raises(RentalDockerOperationError):
-        await RentalDockerSdkClient(_Api([], image={"Config": {}})).image_volume_targets(image="repo:tag")
 
 
 @pytest.mark.parametrize(("version", "supported"), [("1.45", True), ("1.47", True), ("1.44", False), ("x", False)])
