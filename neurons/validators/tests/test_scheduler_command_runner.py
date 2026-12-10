@@ -5,7 +5,7 @@ from typing import Any, ClassVar
 
 import pytest
 from scheduler.command_runner import CommandRunner
-from scheduler.commands.base import NodeCommand, ValidatorCommand
+from scheduler.commands.base import ChainCommand, NodeCommand, NodeCommandClient, ValidatorCommand
 from scheduler.targets import Node
 
 NODE = Node(executor_id="executor-1", miner_hotkey="miner-hotkey", is_rented=False, rented_pods=())
@@ -118,3 +118,43 @@ async def test_no_node_request_is_sent_without_node_commands():
     await runner.do_many(NODE, [RecordedValidatorCommand("validator", events)], one_at_a_time=False)
 
     assert node_command_client.asked_commands == []
+
+
+@dataclass(frozen=True)
+class ReadAlphaThenBeta(ChainCommand):
+    raises: bool = field(default=False, compare=False)
+
+    async def run_chain(self, node: Node, node_command_client: NodeCommandClient) -> str:
+        if self.raises:
+            raise RuntimeError("chain failed")
+        alpha_readings = await node_command_client.do_many(node, [ReadOnNodeAlpha()])
+        beta_readings = await node_command_client.do_many(node, [ReadOnNodeBeta()])
+        return f"{alpha_readings[ReadOnNodeAlpha()]} then {beta_readings[ReadOnNodeBeta()]}"
+
+
+@pytest.mark.asyncio
+async def test_a_chain_command_asks_the_node_itself_after_the_request_of_the_family():
+    # Arrange
+    events: list[str] = []
+    runner = CommandRunner(node_command_client=FakeNodeCommandClient(events))
+
+    # Act
+    readings_by_command = await runner.do_many(NODE, [ReadAlphaThenBeta(), ReadOnNodeBeta()], one_at_a_time=False)
+
+    # Assert
+    assert events == ["read_beta/1", "read_alpha/1", "read_beta/1"]
+    assert readings_by_command[ReadAlphaThenBeta()] == "read_alpha/1 reading then read_beta/1 reading"
+
+
+@pytest.mark.asyncio
+async def test_a_chain_command_that_raises_is_left_out_and_the_other_commands_still_answer():
+    # Arrange
+    runner = CommandRunner(node_command_client=FakeNodeCommandClient([]))
+
+    # Act
+    readings_by_command = await runner.do_many(
+        NODE, [ReadAlphaThenBeta(raises=True), ReadOnNodeBeta()], one_at_a_time=True
+    )
+
+    # Assert
+    assert readings_by_command == {ReadOnNodeBeta(): "read_beta/1 reading"}

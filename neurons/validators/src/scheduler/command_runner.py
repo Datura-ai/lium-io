@@ -1,17 +1,11 @@
 import asyncio
 import logging
-from typing import Any, Protocol
+from typing import Any
 
-from scheduler.commands.base import Command, NodeCommand, ValidatorCommand
+from scheduler.commands.base import ChainCommand, Command, NodeCommand, NodeCommandClient, ValidatorCommand
 from scheduler.targets import Node
 
 logger = logging.getLogger(__name__)
-
-
-class NodeCommandClient(Protocol):
-    async def do_many(self, node: Node, commands: list[NodeCommand]) -> dict[NodeCommand, Any]:
-        # one signed liumd request for the whole list; a command without an answer is absent
-        ...
 
 
 class CommandRunner:
@@ -27,6 +21,8 @@ class CommandRunner:
             for command in commands:
                 if isinstance(command, NodeCommand):
                     readings_by_command |= await self.run_node_commands(node, [command])
+                elif isinstance(command, ChainCommand):
+                    readings_by_command |= await self.run_chain_command(node, command)
                 else:
                     readings_by_command |= await self.run_validator_command(node, command)
             return readings_by_command
@@ -38,7 +34,18 @@ class CommandRunner:
         )
         for readings_of_one_run in readings_of_each_run:
             readings_by_command |= readings_of_one_run
+        # a chain sends its own requests to the node: after the family's request, one chain at a time
+        for command in commands:
+            if isinstance(command, ChainCommand):
+                readings_by_command |= await self.run_chain_command(node, command)
         return readings_by_command
+
+    async def run_chain_command(self, node: Node, command: ChainCommand) -> dict[Command, Any]:
+        try:
+            return {command: await command.run_chain(node, self.node_command_client)}
+        except Exception:
+            logger.exception("command failed: node=%s command=%s", node.executor_id, command)
+            return {}
 
     async def run_validator_command(self, node: Node, command: ValidatorCommand) -> dict[Command, Any]:
         try:
