@@ -1,8 +1,9 @@
 """GPU_LOST: a node whose GPU dropped out is hidden and takes no new rentals until its cards stay back (DAH-4457)."""
 
+import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from neurons.validators.src.services.task.availability import (
@@ -18,11 +19,13 @@ from neurons.validators.src.services.task.checks import (
     PostRentalGpuRecheckCheck,
     RentedGpuDropCheck,
     TenantEnforcementCheck,
+    banned_provider,
     gpu_loss_hold,
     machine_spec_scrape,
     post_rental_gpu_recheck,
     rented_gpu_drop,
 )
+from neurons.validators.src.services.nvidia_devices import KernelGpuView
 from neurons.validators.src.services.task.messages import GpuLossHoldMessages as Msg
 from neurons.validators.src.services.task.messages import PostRentalGpuRecheckMessages as RecheckMsg
 from neurons.validators.src.services.task.models import JobResult
@@ -612,6 +615,49 @@ async def test_other_cards_under_a_live_rental_reset_the_verified_job_so_the_ren
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kernel", [OTHER_CARDS, None], ids=["kernel_read", "kernel_unreadable"])
+async def test_other_cards_under_a_live_rental_report_the_kernels_card_list(context_factory, kernel):
+    """The cycle ends here, before the banned-provider step puts the kernel's card list in the specs; the report
+    still carries it. An unreadable kernel list is left out, never guessed."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,), pod_gpus=UUIDS)
+    views = banned_provider.KernelGpuViews(
+        KernelGpuView(uuids=kernel, foreign_mounts=[]), "container", KernelGpuView(uuids=None, foreign_mounts=[]), None
+    )
+
+    with patch.object(banned_provider, "kernel_gpu_view_with_source", AsyncMock(return_value=views)):
+        result = await GpuLossHoldCheck().run(ctx)
+
+    assert result.event.event == Msg.POD_GPUS_GONE.event and _fatal(result)
+    state = result.updates["state"]
+    assert state.specs.get("kernel_gpu_uuids") == kernel
+    assert state.kernel_gpu_uuids_read_attempted is True  # the banned-provider step will not read it again
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds_left", [0.05, 0.0], ids=["read_outruns_the_budget", "no_time_left"])
+async def test_a_kernel_read_that_would_outrun_the_deadline_is_cut_and_the_hold_is_still_reported(
+    context_factory, seconds_left
+):
+    """A slow kernel read near the task deadline must not let the cycle be cancelled before the hold and reset are
+    reported: the read gets only the time left after the reserve, and the report goes out without the list."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,), pod_gpus=UUIDS)
+
+    async def hangs(_ctx):
+        await asyncio.sleep(60)
+
+    left = gpu_loss_hold.KERNEL_READ_RESERVE_SECONDS + seconds_left
+    with (
+        patch.object(banned_provider, "kernel_gpu_view_with_source", hangs),
+        patch.object(gpu_loss_hold, "task_seconds_left", lambda _ctx: left),
+    ):
+        result = await asyncio.wait_for(GpuLossHoldCheck().run(ctx), timeout=5)
+
+    assert result.event.event == Msg.POD_GPUS_GONE.event and _fatal(result)
+    assert result.updates["clear_verified_job_info"] is True  # the reset is still reported
+    assert "kernel_gpu_uuids" not in result.updates["state"].specs
+
+
+@pytest.mark.asyncio
 async def test_a_pod_left_on_the_old_cards_asks_for_a_recheck_once_instead_of_waiting_a_cycle(context_factory):
     """DAH-6137 (d1a7498a, 10 Nov): the backend recreated the pod on the new cards seconds after this cycle failed,
     and the node waited 15 min for the next one. Ask the express lane to check it again, once per window."""
@@ -822,7 +868,7 @@ async def test_a_paused_or_restarting_pod_is_no_exited_reading(context_factory, 
     result = await GpuLossHoldCheck().run(ctx)
 
     assert result.event.event == Msg.POD_GPUS_GONE.event
-    assert "state" not in result.updates
+    assert not result.updates["state"].pod_states  # the cycle's state carries the kernel list, no pod reading
 
 
 @pytest.mark.asyncio
