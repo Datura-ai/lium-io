@@ -59,7 +59,7 @@ def test_the_executor_runs_the_same_rule_commands_the_validator_sends(monkeypatc
 
     helper = calls[-1]
     # applied only if no other writer (a validator's pre-start guard) changed the rules since this inventory
-    assert helper == rules._helper(rules.link_local_drop_script("br-0123456789ab", []), "0")
+    assert helper == rules._helper(rules.link_local_drop_script("br-0123456789ab", [], counted=[]), "0")
     assert rules.HOST_LOCK in helper and all(chain in helper for chain in rules.CHAINS)
     assert f"-d {rules.LINK_LOCAL_CIDR}" in helper and "! --dport 53 -j DROP" in helper
 
@@ -71,7 +71,11 @@ def test_every_pods_own_bridge_is_in_the_executors_rules_its_pod_running_or_not(
 
     assert service.apply_once() is True
     assert any(f"label={rules.POD_NETWORK_LABEL}=pod" in c for c in calls)
-    assert calls[-1] == rules._helper(rules.link_local_drop_script("br-0123456789ab", [f"br-{POD_NET_ID[:12]}"]), "0")
+    # its SSH bytes are counted too: one pod per own bridge (DAH-8104)
+    pod_bridge = f"br-{POD_NET_ID[:12]}"
+    assert calls[-1] == rules._helper(
+        rules.link_local_drop_script("br-0123456789ab", [pod_bridge], counted=[pod_bridge]), "0"
+    )
 
 
 def test_nothing_to_guard_removes_stale_rules_like_the_validator(monkeypatch):
