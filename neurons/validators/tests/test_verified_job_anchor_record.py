@@ -393,6 +393,7 @@ async def test_a_released_holder_seen_by_the_identity_check_is_taken_over_unless
     service = _redis_service()
     await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={})
     await service.set_verified_job_info("hk2", OTHER, uuids="gpu-009", holders_seen={})
+    await service.redis.set("gpu_anchor:attested:gpu-001", f"hk:{EXECUTOR}")  # held across hotkeys: attested
     record = await service.get_verified_job_info("hk2", OTHER)
     # the claimant's identity check read the holder's pass mark as expired; the holder passes before the write
     if holder_passes_again:
@@ -553,6 +554,8 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
     await service.redis.hset(VERIFIED_JOB_COUNT_KEY, h2, json.dumps({"uuids": "gpu-b"}))
     await service.redis.set("gpu_anchor:holder:gpu-a", h1)
     await service.redis.set("gpu_anchor:holder:gpu-b", h2)
+    await service.redis.set("gpu_anchor:attested:gpu-a", h1)  # held across hotkeys: attested
+    await service.redis.set("gpu_anchor:attested:gpu-b", h2)
     if between == "first_holder_mark_expires":
         await service.redis.set(f"gpu_identity:pass:{h1}", str(time.time()))
     await service.set_verified_job_info("hk-3", "e3", uuids="gpu-c", holders_seen={"gpu-c": None})
@@ -627,6 +630,7 @@ async def test_a_card_the_index_build_gave_to_a_record_nobody_runs_is_taken_back
     if case == "claim_lost":  # the same pass also claims a card another live node holds
         await service.set_verified_job_info("hk4", "e4", uuids="gpu-007", holders_seen={"gpu-007": None})
         await service.redis.set("gpu_identity:pass:hk4:e4", str(time.time()))
+        await service.redis.set("gpu_anchor:attested:gpu-007", "hk4:e4")
         uuids, seen = "gpu-001,gpu-007", {"gpu-001": dead, "gpu-007": "hk4:e4"}
     lost = await service.set_verified_job_info("hk", EXECUTOR, prev_info=prev, uuids=uuids, holders_seen=seen)
     assert lost is (case in ("claim_lost", "card_not_in_the_old_anchor"))

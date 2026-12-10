@@ -125,6 +125,8 @@ async def test_a_merge_into_a_record_with_another_anchor_releases_the_cards_it_d
     assert (await _cycle(context_factory, ca, service, live)).passed is True
     assert await _holder(service, NEW) == (live if merge else BARE)
     if merge:
+        # across hotkeys only a card the holder proved by attestation is held
+        await service.redis.set(f"gpu_anchor:attested:{NEW.lower()}", live)
         taker = await _cycle(context_factory, ca, service, "taker-hk:exec-t")
         assert not taker.passed and await _holder(service, NEW) == live
         assert (await _cycle(context_factory, ca, service, live)).passed is True

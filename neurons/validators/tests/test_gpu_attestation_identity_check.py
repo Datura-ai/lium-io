@@ -709,14 +709,19 @@ async def test_a_reanchor_onto_a_card_known_under_another_uuid_is_refused_in_sha
 HOUR, DAY = 3600, 24 * 3600
 
 
-async def _anchored(redis, gpu_uuid, executor="executor-123", hotkey="miner-hotkey", passed_ago=0.0, anchored_at=None):
+async def _anchored(
+    redis, gpu_uuid, executor="executor-123", hotkey="miner-hotkey", passed_ago=0.0, anchored_at=None, attested=True
+):
     """`gpu_uuid` held by that node's anchor (its record anchors it, set at `anchored_at`, and the GPU anchor index
     names it; hotkey None: a record from before the per-hotkey key), its identity check last passed `passed_ago`
-    seconds ago (None: no pass mark left, i.e. none within the release time)."""
+    seconds ago (None: no pass mark left, i.e. none within the release time), and proved the card by attestation
+    (`attested`; a record from before the per-hotkey key never did)."""
     import time
 
     holder = f"{hotkey}:{executor}" if hotkey else executor
     redis.store["gpu_anchor:holders_built"] = "1"
+    if attested and hotkey:
+        await redis.set(f"gpu_anchor:attested:{gpu_uuid.lower()}", holder)
     for key in {gpu_uuid, gpu_uuid.lower()}:  # the index key in the listed and in the lower-case spelling
         await redis.set(f"gpu_anchor:holder:{key}", holder)
     record = json.loads(await redis.hget("verified_job_counts", holder) or "{}")
@@ -945,9 +950,7 @@ async def test_the_same_executor_id_under_another_hotkey_is_another_node(context
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reanchor", [True, False], ids=["reanchor", "first-anchor"])
-async def test_a_holder_from_before_the_per_hotkey_key_holds_its_cards_until_its_listed_owner_is_seen(
-    context_factory, reanchor
-):
+async def test_a_holder_from_before_the_per_hotkey_key_holds_no_card_against_another_hotkey(context_factory, reanchor):
     from services.redis_service import VERIFIED_JOB_COUNT_KEY
 
     from tests.test_verified_job_anchor_record import _redis_service
@@ -956,9 +959,10 @@ async def test_a_holder_from_before_the_per_hotkey_key_holds_its_cards_until_its
     service = _redis_service()
     await service.redis.hset(VERIFIED_JOB_COUNT_KEY, "executor-456", json.dumps({"count": 5, "uuids": NEW}))
     await service.backfill_gpu_anchor_holders()
-    # another hotkey reporting the same executor id: no node's record, so it is held against it
+    # another hotkey reporting the same executor id: the bare record never proved the card by attestation
     other = await _claim(context_factory, ca, NEW, service, reanchor=reanchor, hotkey="any-hotkey")
-    assert _refused(other) and "gpu_anchor_holders_seen" not in other.updates
+    assert other.passed is True and not _refused(other)
+    # a write that never read the bare holder this cycle still does not take its entry
     await service.set_verified_job_info("any-hotkey", "executor-456", uuids=NEW, holders_seen={})
     assert await service.redis.get(f"gpu_anchor:holder:{NEW.lower()}") == b"executor-456"
     # the hotkey the backend lists for it: the record and its index entries move to it, and it passes
@@ -981,9 +985,10 @@ async def test_a_record_from_before_the_per_hotkey_key_is_merged_into_one_a_cycl
     service = _redis_service()
     await service.redis.hset(VERIFIED_JOB_COUNT_KEY, "executor-456", json.dumps({"count": 5, "uuids": NEW}))
     await service.backfill_gpu_anchor_holders()
-    # a cycle the backend's owner list does not cover: no move, so the node's own set is a claim, refused
+    # a cycle the backend's owner list does not cover: no move, so the node's own set is a claim; a bare record never
+    # proved the card by attestation, so it does not refuse it
     assert await service.get_verified_job_info("owner-hotkey", "executor-456") == {}
-    assert _refused(await _claim(context_factory, ca, NEW, service, reanchor=False, hotkey="owner-hotkey"))
+    assert not _refused(await _claim(context_factory, ca, NEW, service, reanchor=False, hotkey="owner-hotkey"))
     await service.set_verified_job_info("owner-hotkey", "executor-456", success=False, holders_seen={})  # its failure
     # the next listed cycle moves the old record into the one that failure wrote, with its index entry and pass mark
     record = await service.get_verified_job_info("owner-hotkey", "executor-456", listed_owner_hotkey="owner-hotkey")

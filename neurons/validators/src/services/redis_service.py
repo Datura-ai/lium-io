@@ -170,6 +170,9 @@ GPU_ANCHOR_HOLDERS_BUILT_KEY = "gpu_anchor:holders_built"  # the anchors recorde
 GPU_ANCHOR_HOLDERS_BUILT = "1"  # the marker's value once the build is complete ("building" while it runs)
 # "hotkey:executor" -> when its GPU identity check last passed; a holder with none for this long is released
 GPU_IDENTITY_PASS_PREFIX = "gpu_identity:pass"
+# GPU UUID -> the verified record whose own identity check last proved the card by attestation (a passing cycle with no
+# finding); only such a holder holds the card against a node under another hotkey. Kept as long as a pass mark.
+GPU_ATTESTED_PREFIX = "gpu_anchor:attested"
 GPU_HOLDER_RELEASE_SECONDS = 14 * 24 * 3600
 # the holder's own hotkey may move its cards to another of its nodes once the holder has not passed for this long
 GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS = 3600
@@ -460,13 +463,19 @@ def holder_hotkey(holder: str) -> str:
 BUILD_PASS_TAG = "build:"
 
 
-def holder_still_held(holder: str, last_pass: str | None, claimant_hotkey: str, now: float) -> bool:
+def holder_still_held(
+    holder: str, last_pass: str | None, claimant_hotkey: str, now: float, attested_by: str | None
+) -> bool:
     """Whether another record's anchor still holds a card against a claimant under `claimant_hotkey`: released once
     the holder has not passed its identity check for GPU_HOLDER_RELEASE_SECONDS (its pass mark expired), or for
     GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS when the claimant is under the holder's own hotkey. The holder is compared
-    as the whole record field; a bare executor id (a record from before the per-hotkey key) is no hotkey's, so it is
-    held against every claimant until get_verified_job_info moves it to its listed owner."""
+    as the whole record field. Against another hotkey the card is held only when the holder's own identity check
+    proved it by attestation (`attested_by`, gpu_attested_key): a UUID the host reports without that proof is no
+    ownership across hotkeys. A bare executor id (a record from before the per-hotkey key) is no hotkey's and never
+    proved a card this way, so it holds none against any claimant; get_verified_job_info moves it to its listed owner."""
     if last_pass is None:
+        return False
+    if holder_hotkey(holder) != claimant_hotkey and attested_by != holder:
         return False
     return not (
         holder_hotkey(holder) == claimant_hotkey
@@ -490,6 +499,10 @@ def gpu_anchor_holder_key(gpu_uuid: str) -> str:
 
 def gpu_identity_pass_key(holder: str) -> str:
     return f"{GPU_IDENTITY_PASS_PREFIX}:{holder}"
+
+
+def gpu_attested_key(gpu_uuid: str) -> str:
+    return f"{GPU_ATTESTED_PREFIX}:{gpu_uuid_key(gpu_uuid)}"
 
 
 def anchor_uuids(record: dict | None) -> list[str]:
@@ -1766,10 +1779,15 @@ class RedisService:
                     others = sorted({holders[u] for u in taken + kept if holders[u] and holders[u] != field})
                     passes: dict[str, str | None] = {}
                     records: dict[str, list[str]] = {}
+                    attested: dict[str, str | None] = {}
                     if others:
                         pass_keys = [gpu_identity_pass_key(h) for h in others]
-                        await pipe.watch(*pass_keys)
+                        claimed = [u for u in taken if holders[u] and holders[u] != field]
+                        attested_keys = [gpu_attested_key(u) for u in claimed]
+                        await pipe.watch(*pass_keys, *attested_keys)
                         passes = dict(zip(others, (_decoded(v) for v in await pipe.mget(pass_keys))))
+                        if claimed:
+                            attested = dict(zip(claimed, (_decoded(v) for v in await pipe.mget(attested_keys))))
                         raw_records = await pipe.hmget(VERIFIED_JOB_COUNT_KEY, others)
                         records = {h: anchor_uuids(json.loads(r) if r else {}) for h, r in zip(others, raw_records)}
                     now = time.time()
@@ -1780,7 +1798,9 @@ class RedisService:
                             holders[u] != seen.get(u)
                             or (
                                 u in records[holders[u]]
-                                and holder_still_held(holders[u], passes[holders[u]], holder_hotkey(field), now)
+                                and holder_still_held(
+                                    holders[u], passes[holders[u]], holder_hotkey(field), now, attested.get(u)
+                                )
                             )
                         )
                         for u in taken

@@ -225,6 +225,7 @@ async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_fac
             await redis.set(f"gpu_anchor:holder:{key}", "other-hotkey:executor-999")
         await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": ADDED}))
         await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
+        await redis.set(f"gpu_anchor:attested:{ADDED.lower()}", "other-hotkey:executor-999")
     result = await _partial_swap(context_factory, added, redis)
     seen = result.event.what_we_saw
     assert result.event.reason_code == Msg.UUID_CHANGED.reason and result.passed is False

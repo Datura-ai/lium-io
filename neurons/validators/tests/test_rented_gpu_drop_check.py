@@ -1175,12 +1175,15 @@ async def test_a_new_set_the_identity_judgment_does_not_pass_is_reported_without
 
 
 async def _held_by(redis, holder, *gpu_uuids):
-    """`gpu_uuids` anchored by the record `holder`, which passed its identity check just now."""
+    """`gpu_uuids` anchored by the record `holder`, which passed its identity check just now and proved them by
+    attestation."""
     import time
 
     redis.store["gpu_anchor:holders_built"] = "1"
     for key in {*gpu_uuids, *(u.lower() for u in gpu_uuids)}:  # the listed and the lower-case spelling
         await redis.set(f"gpu_anchor:holder:{key}", holder)
+    for gpu_uuid in gpu_uuids:
+        await redis.set(f"gpu_anchor:attested:{gpu_uuid.lower()}", holder)
     await redis.hset("verified_job_counts", holder, json.dumps({"count": 5, "uuids": ",".join(gpu_uuids)}))
     await redis.set(f"gpu_identity:pass:{holder}", str(time.time()))
 
