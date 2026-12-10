@@ -38,6 +38,7 @@ from core.docker_utils import (
     df_available_bytes,
     df_command,
     parse_df_available_bytes,
+    reports_missing_container,
 )
 from datura.rental_egress import (
     HELPER_TIMEOUT_SECONDS,
@@ -180,6 +181,7 @@ from services.image_flatten import (
     FlattenLockTimedOut,
     FlattenMeasureFailed,
     ImageFlattenNoDisk,
+    ImageFlattenRefused,
     flatten_copy_bytes,
     flatten_image_on_host,
     flatten_lease_release_command,
@@ -678,7 +680,6 @@ class _VolumeEncryptionState(enum.Enum):
     UNKNOWN = "unknown"
 
 
-_DOCKER_NO_SUCH_CONTAINER_PHRASE = "No such container"
 _DOCKER_REMOVAL_IN_PROGRESS_PHRASES = ("409", "removal", "already in progress")
 _DOCKER_READ_TIMEOUT_PHRASE = "read timed out"
 _DOCKER_READ_TIMEOUT_EXCEPTION_NAMES = frozenset({"ReadTimeout", "ReadTimeoutError"})
@@ -2537,8 +2538,9 @@ class _EditSwap:
             # a write between the running read and the stop (or by its shutdown) shows only on the stopped layer:
             # decided here, before the replacement exists; a failed edit brings it back unmounted
             self.keep_parked = True
-        if self.keep_parked and kept:
-            # one rolling kept copy per pod: an earlier one takes these files too, so the count never grows
+        if self.keep_parked and kept and not recover_kept:
+            # one rolling kept copy per pod: an earlier one takes these files too, so the count never grows. A recovered
+            # one stays as it is: it was judged with the start windows counted, and the copy leaves their files out
             await self._copy_into_kept(parked, ids_by_name.get(kept[-1]) or kept[-1], upper_dir)
         logger.info(_m("Parked current container for edit", extra=get_extra_info({**self.default_extra, "parked": parked})))
         return parked
@@ -3503,8 +3505,8 @@ pending_deletions = _PendingDeletionRegistry()
 CANCELLED_CREATE_ABORT_TIMEOUT_SECONDS = 30.0
 
 
-def _is_missing_docker_container_error(exc: Exception) -> bool:
-    return any(_DOCKER_NO_SUCH_CONTAINER_PHRASE in text for text in _exception_texts(exc))
+def _is_missing_docker_container_error(exc: Exception, container_name: str) -> bool:
+    return any(reports_missing_container(text, container_name) for text in _exception_texts(exc))
 
 
 def _is_docker_container_removal_in_progress_error(exc: Exception) -> bool:
@@ -5118,9 +5120,12 @@ class DockerService:
             flat_image = await flatten_image_on_host(
                 ssh_client, image, lease=lease, reserved_bytes=reserved_bytes, sized_mark=sized_mark.strip()
             )
-        except ImageFlattenNoDisk as exc:
-            extra = {**default_extra, "image": image, "short_bytes": exc.short_bytes}
-            logger.warning(_m("SYSBOX_FLATTEN_NO_DISK", extra=get_extra_info(extra)))
+        except ImageFlattenRefused as exc:
+            if isinstance(exc, ImageFlattenNoDisk):
+                extra = {**default_extra, "image": image, "short_bytes": exc.short_bytes}
+                logger.warning(_m("SYSBOX_FLATTEN_NO_DISK", extra=get_extra_info(extra)))
+            else:
+                logger.warning(_m("SYSBOX_FLATTEN_REFUSED", extra=get_extra_info({**default_extra, "image": image})))
             await self.stream_log(exc.renter_sentence, "error", log_tag)
             raise
         except Exception as exc:
@@ -14073,7 +14078,7 @@ class DockerService:
                         (
                             ContainerKilledDuringBootstrap,
                             DockerLoginFailed,
-                            ImageFlattenNoDisk,
+                            ImageFlattenRefused,
                             RequestedCapabilityUnavailable,
                         ),
                     )
@@ -16394,7 +16399,7 @@ class DockerService:
                 stop_grace_seconds=stop_grace_seconds,
             )
         except Exception as exc:
-            if _is_missing_docker_container_error(exc):
+            if _is_missing_docker_container_error(exc, payload.container_name):
                 log.info(
                     "Graceful stop skipped: container is already absent",
                     container_name=payload.container_name,
@@ -16504,7 +16509,7 @@ class DockerService:
             # that is already gone (e.g. removed by failed-create cleanup) must not
             # fail the delete, or the backend retries a doomed request until
             # force-removal and penalizes the miner.
-            if not _is_missing_docker_container_error(exc):
+            if not _is_missing_docker_container_error(exc, payload.container_name):
                 raise
             log.info(
                 "Container is already absent",

@@ -1854,6 +1854,16 @@ def test_docker_rm_exit_one_means_gone_only_with_no_such_container():
     assert error is not None and "docker rm exited 1" in error
     error, _ = asyncio.run(run_case(0, ""))
     assert error is None
+    # Docker 29 says it in lower case
+    error, _ = asyncio.run(run_case(1, "Error response from daemon: no such container: pod_x"))
+    assert error is None
+    # lio#2704 review: a missing-object line about another container is no proof this one is gone
+    for stderr in (
+        "Error response from daemon: internal error\nerror: no such object: qa_other",
+        "Error response from daemon: No such container: pod_x0",
+    ):
+        error, _ = asyncio.run(run_case(1, stderr))
+        assert error is not None and "docker rm exited 1" in error
 
 
 def test_a_volume_rm_that_fails_is_a_leftover_not_a_clean_teardown():

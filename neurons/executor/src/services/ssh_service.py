@@ -205,9 +205,13 @@ def _replace_authorized_keys(path: str, lines: list[bytes]) -> None:
 
 
 def _rewrite_authorized_keys(path: str, keep: Callable[[bytes], bool]) -> int:
-    """Rewrite `path` keeping the lines `keep(line)` accepts byte-for-byte; returns lines dropped."""
-    with open(path, "rb") as file:
-        lines = file.readlines()
+    """Rewrite `path` keeping the lines `keep(line)` accepts byte-for-byte; returns lines dropped.
+    A missing file holds no keys, so there is nothing to drop."""
+    try:
+        with open(path, "rb") as file:
+            lines = file.readlines()
+    except FileNotFoundError:
+        return 0
     kept = [line for line in lines if keep(line)]
     dropped = len(lines) - len(kept)
     if dropped == 0:
@@ -306,10 +310,7 @@ def purge_expired_uploaded_keys(ttl_s: int, now: float | None = None) -> int:
             return False
 
     with _authorized_keys_lock:
-        try:
-            removed = _rewrite_authorized_keys(path, keep)
-        except FileNotFoundError:
-            return 0
+        removed = _rewrite_authorized_keys(path, keep)
     if unmarked:
         # fingerprints only: the key text is never logged
         logger.warning(
