@@ -1103,11 +1103,15 @@ def test_the_direct_kill_aborts_only_the_pods_own_fuse_connections_before_the_ki
     script = DockerCommand.kill_container_processes("pod_x")
     assert script.index("/abort") < script.index("kill -9 $pid")
     lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
+    (tmp_path / "cgroup").write_text("0::/docker/abc\n")
+    (tmp_path / "no_procs").mkdir()
     child = subprocess.Popen(["sleep", "60"])
     try:
         fake = (
             script.replace(lookup, str(child.pid))
-            .replace("/proc/$pid/cgroup", str(tmp_path / "no_cgroup"))  # init only: no host process scan
+            .replace(ID_LOOKUP, "abc")
+            .replace("/proc/$pid/cgroup", str(tmp_path / "cgroup"))
+            .replace("/proc/[0-9]*", f"{tmp_path / 'no_procs'}/[0-9]*")  # init only: no other process
             .replace("/proc/$pid/mountinfo", str(pod_info))
             .replace("/proc/1/mountinfo /proc/self/mountinfo", str(host_info))
             .replace("/proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections", str(conns))
@@ -1152,6 +1156,7 @@ def test_the_direct_kill_aborts_fuse_mounts_a_child_made_in_its_own_mount_namesp
     try:
         fake = (
             script.replace(lookup, str(child.pid))
+            .replace(ID_LOOKUP, "abc")
             .replace("/proc/$pid/cgroup", str(proc / "100" / "cgroup"))
             .replace("/proc/$pid/mountinfo", str(proc / "100" / "mountinfo"))
             .replace("/proc/[0-9]*", f"{proc}/[0-9]*")
@@ -1166,6 +1171,9 @@ def test_the_direct_kill_aborts_fuse_mounts_a_child_made_in_its_own_mount_namesp
     assert (conns / "63" / "abort").read_text() == "1\n", ran.stdout
     assert (conns / "77" / "abort").read_text() == "", ran.stdout
     assert "fuse_aborted=63," in ran.stdout
+
+
+ID_LOOKUP = "$(/usr/bin/docker inspect -f '{{.Id}}' pod_x 2>/dev/null)"  # the fakes' container id is abc
 
 
 def _fake_proc_kill(tmp_path, rows, conns_ids, edit=lambda s, proc: s):
@@ -1194,6 +1202,7 @@ def _fake_proc_kill(tmp_path, rows, conns_ids, edit=lambda s, proc: s):
     try:
         fake = edit(
             script.replace(lookup, str(child.pid))
+            .replace(ID_LOOKUP, "abc")
             .replace("/proc/$pid/cgroup", str(proc / "100" / "cgroup"))
             .replace("/proc/$pid/mountinfo", str(proc / "100" / "mountinfo"))
             .replace("/proc/$pid/task", str(proc / "100" / "task"))
@@ -1224,7 +1233,7 @@ def test_on_a_hybrid_cgroup_host_a_shared_unified_path_never_selects_another_pod
 def test_a_pid_that_leaves_the_pods_cgroup_while_its_mounts_are_read_is_dropped(tmp_path):
     # the pid is reused by another pod's process between the cgroup scan and the mountinfo read
     def reuse_before_mount_read(script, proc):
-        return script.replace("ids=$(", f"[ \"$p\" = {proc}/300 ] && echo 0::/docker/def > {proc}/300/cgroup; ids=$(", 1)
+        return script.replace(") ids=$(", f") [ \"$p\" = {proc}/300 ] && echo 0::/docker/def > {proc}/300/cgroup; ids=$(", 1)
     out, conns = _fake_proc_kill(tmp_path, {
         "100": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n"),
         "300": ("0::/docker/abc\n", "70 1 0:77 / /other rw - fuse.gocryptfs gocryptfs rw\n"),
@@ -1244,6 +1253,37 @@ def test_a_mount_seen_only_by_a_live_thread_of_an_exited_leader_is_still_aborted
     assert (conns / "64" / "abort").read_text() == "1\n", out
     assert (conns / "77" / "abort").read_text() == "", out
     assert "fuse_aborted=63,64," in out
+
+
+def test_on_a_hybrid_host_a_root_memory_path_never_falls_back_to_the_shared_unified_one(tmp_path):
+    shared = "0::/system.slice/containerd.service-abc\n"  # names the id yet is every container's
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": (shared + "5:memory:/\n", "70 1 0:63 / /a rw - fuse.sshfs sshfs rw\n"),
+        "200": (shared + "5:memory:/\n", "70 1 0:77 / /other rw - fuse.gocryptfs gocryptfs rw\n"),
+    }, ("63", "77"))
+    assert (conns / "77" / "abort").read_text() == "", out
+    assert "fuse_aborted=none" in out
+
+
+def test_an_init_pid_reused_by_another_pods_process_aborts_nothing(tmp_path):
+    # Docker still names the exited init's pid; the process now there sits in another container's cgroup
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/def\n", "70 1 0:77 / /other rw - fuse.gocryptfs gocryptfs rw\n"),
+        "200": ("0::/docker/def\n", "71 1 0:78 / /more rw - fuse.s3fs s3fs rw\n"),
+    }, ("77", "78"))
+    assert (conns / "77" / "abort").read_text() == "", out
+    assert (conns / "78" / "abort").read_text() == "", out
+    assert "fuse_aborted=none" in out
+
+
+def test_an_init_pid_reused_while_its_mounts_are_read_keeps_none_of_them(tmp_path):
+    def reuse_during_init_read(script, proc):
+        return script.replace("then ids=$(", f"then echo 0::/docker/def > {proc}/100/cgroup; ids=$(", 1)
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/abc\n", "70 1 0:77 / /other rw - fuse.gocryptfs gocryptfs rw\n"),
+    }, ("77",), edit=reuse_during_init_read)
+    assert (conns / "77" / "abort").read_text() == "", out
+    assert "fuse_aborted=none" in out
 
 
 def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone():

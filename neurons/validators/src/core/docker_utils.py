@@ -118,7 +118,8 @@ class DockerCommand:
         privileged, so the host pids are visible: killing the shim makes containerd report the task
         as exited and dockerd then lets `docker rm -f` through. A process blocked on a FUSE mount whose
         daemon no longer answers sleeps uninterruptibly and outlives any SIGKILL, so first the FUSE
-        connections mounted in any mount namespace of the container's processes or their threads (its cgroup) are aborted (fusectl ``abort``);
+        connections mounted in any mount namespace of the container's processes or their threads (its cgroup, trusted only while it
+        names the container's id) are aborted (fusectl ``abort``);
         one the host or the executor also has mounted is never touched. Prints what was killed and
         ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
         zombie: the wedge), ``init=unknown`` when its start time could not be read from a /proc entry that is still there, else ``init=gone``; exit 0 always.
@@ -127,12 +128,10 @@ class DockerCommand:
         # /proc/<pid>/stat after the comm's closing paren: field 1 is the state, field 20 the start time
         stat = "sed 's/.*) //' /proc/$pid/stat 2>/dev/null"
         # The container's cgroup from a /proc/<pid>/cgroup file: the v1 memory one, else the v2 (0::) one. On a hybrid host the
-        # unified path can be shared by every container while the memory path is per container; a pure v2 host has no memory
-        # line. Every process in that cgroup or a sub-cgroup is the container's, whatever mount namespace it unshared.
-        cgroup = (
-            "awk -F: '$1==0&&$2==\"\"{v=$3} $2~/(^|,)memory(,|$)/{m=$3} "
-            "END{print (m!=\"\"&&m!=\"/\")?m:v}'"
-        )
+        # unified path can be shared by every container while the memory path is per container (a root memory path stays /,
+        # never the unified one); a pure v2 host has no memory line. Every process in that cgroup or a sub-cgroup is the
+        # container's, whatever mount namespace it unshared.
+        cgroup = "awk -F: '$1==0&&$2==\"\"{v=$3} $2~/(^|,)memory(,|$)/{m=$3} END{print m!=\"\"?m:v}'"
         # FUSE connection ids (the fusectl dir name: the mount's dev_t, major<<20|minor) from mountinfo lines.
         fuse_ids = (
             "awk -v ORS=' ' '{for(i=7;i<=NF;i++) if($i==\"-\"){t=$(i+1); "
@@ -146,11 +145,17 @@ class DockerCommand:
 
         return (
             f"pid=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {quoted} 2>/dev/null); "
+            f"id=$(/usr/bin/docker inspect -f '{{{{.Id}}}}' {quoted} 2>/dev/null); "
             "if [ -n \"$pid\" ] && [ \"$pid\" != 0 ]; then "
             f"started=$({stat} | cut -d' ' -f20); "
             "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
-            f"own={mounts('/proc/$pid')}; cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); "
-            "if [ -n \"$cg\" ] && [ \"$cg\" != / ]; then for p in /proc/[0-9]*; do "
+            # Docker's pid may already be another process's (the init exited, the pid was reused): its mounts and its cgroup
+            # count only while that cgroup names this container's id, read again after the mounts
+            f"own=; cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); "
+            "if [ -n \"$id\" ] && [ \"${cg#*$id}\" != \"$cg\" ]; then "
+            f"ids={mounts('/proc/$pid')}; "
+            f"[ \"$({cgroup} /proc/$pid/cgroup 2>/dev/null)\" = \"$cg\" ] && own=\"$ids\"; "
+            "for p in /proc/[0-9]*; do "
             f"c=$({cgroup} $p/cgroup 2>/dev/null); case \"$c\" in \"$cg\"|\"$cg\"/*) "
             # read the mounts at once, then keep them only if the pid still sits in the same cgroup (not reused meanwhile)
             f"ids={mounts('$p')}; "
