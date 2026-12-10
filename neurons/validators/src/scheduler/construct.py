@@ -10,13 +10,19 @@ from scheduler.checks.cpu_truth import CpuTruthCheck
 from scheduler.checks.disk_health import DiskHealthCheck
 from scheduler.checks.disk_pressure import DiskPressureCheck
 from scheduler.checks.disk_space import DiskSpaceCheck
+from scheduler.checks.docker_cpu import DockerCpuCheck
 from scheduler.checks.gpu_count import GpuCountCheck
 from scheduler.checks.gpu_model_valid import GpuModelValidCheck
 from scheduler.checks.gpu_thermal_throttle import GpuThermalThrottleCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.grace_host_arch import GraceHostArchCheck
+from scheduler.checks.host_pid_max import HostPidMaxCheck
+from scheduler.checks.login_user import LoginUserCheck
 from scheduler.checks.nvml_digest import NvmlDigestCheck
+from scheduler.checks.pid_host_required import PidHostRequiredCheck
+from scheduler.checks.provider_maintenance import ProviderMaintenanceCheck
 from scheduler.checks.registry_pull import RegistryPullCheck
+from scheduler.checks.rental_network import RentalNetworkCheck
 from scheduler.checks.rented_pod_ssh import RentedPodSshCheck
 from scheduler.checks.spec_floor import SpecFloorCheck
 from scheduler.checks.storage_limit import StorageLimitCheck
@@ -54,6 +60,12 @@ def construct_scheduler(
         SysboxRuntimeCheck(),
         StorageLimitCheck(),
         NvmlDigestCheck(shared_config_client=shared_client),
+        LoginUserCheck(),
+        HostPidMaxCheck(),
+        RentalNetworkCheck(),
+        DockerCpuCheck(),
+        PidHostRequiredCheck(),
+        ProviderMaintenanceCheck(),
     ]
     backend_data_source = RefreshedBackendDataSource(
         backend_client=backend_client, refresh_seconds=settings.SCHEDULER_SOURCE_REFRESH_SECONDS
