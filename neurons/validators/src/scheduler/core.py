@@ -17,7 +17,6 @@ from scheduler.due_checks import (
     get_commands_from_checks,
     get_decision,
     get_due_checks,
-    is_node_rented,
     should_publish_decision,
 )
 from scheduler.interfaces import CheckTable, CommandRunner, DecisionPublisher
@@ -91,11 +90,12 @@ class Scheduler:
 
         readings_by_command = await self.run_commands(node, startable_checks)
         finished_at = time.time()
-        # read again: a rental that began or ended during the check makes its readings worthless
-        backend_data = await self.storage.get_backend_data()
-        if is_node_rented(node, backend_data) != node.is_rented:
+        # a rental that began or ended during the checks, or a node that is gone, makes their readings worthless
+        node_now = await self.storage.get_node(node.executor_id)
+        if node_now is None or node_now.is_rented != node.is_rented:
             logger.info("node changed hands during its checks: node=%s", node.executor_id)
             readings_by_command = {}
+        backend_data = await self.storage.get_backend_data()
 
         verdict_by_check_name: dict[str, str] = {}
         for due_check in startable_checks:

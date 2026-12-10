@@ -85,14 +85,6 @@ def get_known_verdicts(
     return known_verdicts
 
 
-def is_node_rented(node: Node, backend_data: RentedExecutorsResponse) -> bool:
-    # the backend's ids are matched case-insensitively, as the node source does
-    for executor_id in backend_data.executors:
-        if executor_id.lower() == node.executor_id.lower():
-            return True
-    return False
-
-
 def get_commands_from_checks(due_checks: list[DueCheck]) -> list[Command]:
     # checks share commands: each command once, in the order the checks asked for
     commands: list[Command] = []

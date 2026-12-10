@@ -30,12 +30,22 @@ class Storage(Protocol):
         """
         ...
 
+    async def get_node(self, executor_id: str) -> Node | None:
+        """One node as the storage knows it now.
+
+        In: an executor id.
+        Out: the `Node` with its current rental state, or None when the miners and the backend no longer list
+        it. Used after a node's commands: a node whose rental began or ended meanwhile, or that is gone, makes
+        their readings worthless.
+        """
+        ...
+
     async def get_backend_data(self) -> RentedExecutorsResponse:
         """What the backend last said about rentals.
 
         In: nothing.
         Out: the backend's rented list as it is, the same one `get_nodes` merged in or a newer one.
-        Used after a node's commands: a rental that began or ended meanwhile makes their readings worthless.
+        Given to the rules that read it.
         """
         ...
 
