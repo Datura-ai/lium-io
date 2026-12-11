@@ -512,14 +512,21 @@ REASONS_THAT_KEEP_STORED = frozenset(
 EXPECTED_IMAGE_UNREAD = "expected_image_unread"
 
 
-def run_availability_errors(ok: bool, events: list[ValidationEvent]) -> list[dict] | None:
+def run_availability_errors(ok: bool, events: list[ValidationEvent], image_rule: bool = True) -> list[dict] | None:
     """The availability errors a run sends: its own, plus the failed check's entry. A run ended by a reason in
-    REASONS_THAT_KEEP_STORED, or one that could not verify the executor image, sends None when it found none, so the
-    backend keeps what it stored (an image hold is lifted only by a run that read the image)."""
+    REASONS_THAT_KEEP_STORED, or (``image_rule``, see ``image_unread_keeps_stored``) one that could not verify the
+    executor image, sends None when it found none, so the backend keeps what it stored."""
     failed = failed_check_event(ok, events)
     errors = [e.model_dump(mode="json") for e in availability_errors([*events, failed] if failed else events)]
     if not ok and events and events[-1].reason_code in REASONS_THAT_KEEP_STORED:
         return errors or None
+    return image_unread_keeps_stored(events, errors) if image_rule else errors
+
+
+def image_unread_keeps_stored(events: list[ValidationEvent], errors: list[dict] | None) -> list[dict] | None:
+    """None for a run that could not verify the executor image and found nothing to send, so the backend keeps what it
+    stored: an image hold is lifted only by a run that read the image. The service applies it after every hold that
+    adds to the list (the unproven node's), so the image rule never sends None in place of such a hold."""
     if any(event.what_we_saw.get(EXPECTED_IMAGE_UNREAD) for event in events):
         return errors or None
     return errors

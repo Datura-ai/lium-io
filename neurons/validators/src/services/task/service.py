@@ -36,6 +36,7 @@ from .availability import (
     ReachTarget,
     availability_errors,
     build_ssh_unreachable_event,
+    image_unread_keeps_stored,
     run_availability_errors,
 )
 from .messages import (
@@ -355,7 +356,7 @@ class TaskService:
                 # DAH-2748: any check that could not reach something hides the node. The whole
                 # event list is read, so a new reachability check needs no change here.
                 # DAH-5395: a run ended by a failure in REASONS_THAT_HIDE_AT_ONCE hides the node too
-                result.availability_errors = run_availability_errors(ok, events)
+                result.availability_errors = run_availability_errors(ok, events, image_rule=False)
                 # the executor's session or the filler's, under any check: the pipeline's one list of transport losses
                 session_lost = not ok and last_event.reason_code in TRANSPORT_REASONS
                 if session_lost:
@@ -366,6 +367,9 @@ class TaskService:
                     result.availability_errors = await with_the_unproven_hold(
                         last_context, checks, events, result.availability_errors
                     )
+                # after the unproven hold: a run that could not read the image keeps the stored list only when it
+                # has nothing to send, never in place of that hold
+                result.availability_errors = image_unread_keeps_stored(events, result.availability_errors)
                 # every pipeline ends its hold re-reads (model mismatch, GPU-loss load test, NVLink) with this check
                 stopped_before_the_rereads = not ok and not any(
                     event.check_id == NvlinkFaultCheck.check_id for event in events

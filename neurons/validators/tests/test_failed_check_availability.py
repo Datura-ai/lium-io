@@ -569,3 +569,33 @@ async def test_a_node_no_probe_has_proven_stays_held_after_a_fatal_failure_befor
     result = await _create_task(service)
 
     assert [e["what_we_saw"]["failed_reason"] for e in result.availability_errors] == ["RENTAL_PROBE_NOT_YET_PROVEN"]
+
+
+@pytest.mark.asyncio
+async def test_an_unread_image_never_sends_none_in_place_of_the_unproven_hold(monkeypatch) -> None:
+    # gateway review at 3d8b846: the image went unread and a fatal failure ended the run before the probe on a node
+    # whose pass is revoked. The image rule keeps the stored list only when nothing is sent, so the hold still goes
+    from services.task.checks import rental_probe
+    from services.task.checks.rental_probe import RentalProbeCheck
+
+    async def held(ctx):
+        return True
+
+    monkeypatch.setattr(rental_probe, "_held_unproven", held)
+    monkeypatch.setattr(rental_probe, "rental_of_this_node", lambda ctx: None)
+    unread = _event("executor.validate.image", "OK", "info").model_copy(
+        update={"what_we_saw": {EXPECTED_IMAGE_UNREAD: True}}
+    )
+    service = _service(pipeline_run=(False, [unread, _event("gpu.validate.verifyx", "VERIFYX_FAILED")], _ctx()))
+    service.pipeline_factory.build_checks.return_value = [RentalProbeCheck()]
+
+    result = await _create_task(service)
+
+    assert [e["what_we_saw"]["failed_reason"] for e in result.availability_errors] == ["RENTAL_PROBE_NOT_YET_PROVEN"]
+    # with no hold to send the unread image still keeps the stored list
+    monkeypatch.setattr(rental_probe, "_held_unproven", lambda ctx: _false())
+    assert (await _create_task(service)).availability_errors is None
+
+
+async def _false() -> bool:
+    return False
