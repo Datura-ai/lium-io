@@ -1417,6 +1417,38 @@ class RentalNetworkMessages:
     )
 
 
+class HostIpForwardMessages:
+    # with forwarding off Docker gives every pod a network that reaches nothing ("IPv4 forwarding is disabled")
+    DISABLED = MessageTemplate(
+        event="Host IPv4 forwarding is disabled; rental pods get no network",
+        reason="HOST_IP_FORWARD_DISABLED",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Verification failed; node hidden and not rentable while the host answers forwarding off, listed "
+        "again on the first cycle that reads it on (a running rental is kept)",
+        remediation=(
+            "Every rental on this node fails: net.ipv4.ip_forward is 0, so containers cannot reach the network "
+            "(Docker warns \"IPv4 forwarding is disabled. Networking will not work.\"). Enable it with "
+            "`sysctl -w net.ipv4.ip_forward=1` and keep it across reboots with `net.ipv4.ip_forward = 1` in "
+            "/etc/sysctl.d/99-ip-forward.conf, and check that no other sysctl file or firewall tool sets it back to 0."
+        ),
+    )
+    NOT_READ = MessageTemplate(
+        event="Host IPv4 forwarding not read this cycle",
+        reason="HOST_IP_FORWARD_NOT_READ",
+        severity="info",
+        category="policy",
+        impact="Proceed; the read got no answer, which says nothing about the host's setting",
+    )
+    OK = MessageTemplate(
+        event="Host IPv4 forwarding is enabled",
+        reason="HOST_IP_FORWARD_OK",
+        severity="info",
+        category="policy",
+        impact="Proceed",
+    )
+
+
 class DuplicateExecutorMessages:
     DUPLICATE = MessageTemplate(
         event="Duplicate executor registration",
@@ -2379,7 +2411,10 @@ class RentedThroughputMessages:
         ),
     )
     SLOW_ONCE = MessageTemplate(
-        event="A rented pod's network or disk throughput was slow once; the next reading decides",
+        event=(
+            "A rented pod's network or disk throughput was slow on this reading; a second slow reading among the "
+            "last three on the same side sets the score to 0"
+        ),
         reason="RENTED_THROUGHPUT_SLOW_ONCE",
         severity="info",
         category="runtime",
@@ -3593,8 +3628,8 @@ class CachedTemplateMessages:
     )
 
 
-class LocalVerifyMessages:
-    """liumd phase 1: one signed `POST /verify` in place of the SSH-driven matmul and VerifyX."""
+class LiumdVerifyMessages:
+    """The liumd transport's events."""
 
     SKIPPED = MessageTemplate(
         event="Local verification skipped",
@@ -3602,14 +3637,6 @@ class LocalVerifyMessages:
         severity="info",
         category="transport",
         impact="None — nothing for the local path to run this cycle",
-    )
-    NOT_ADVERTISED = MessageTemplate(
-        event="Executor does not advertise local verification",
-        reason="LOCAL_VERIFY_NOT_ADVERTISED",
-        severity="info",
-        category="transport",
-        impact="None — the matmul and VerifyX run over SSH as before",
-        remediation="Update the executor image to take the one-call path.",
     )
     FALLBACK = MessageTemplate(
         event="Local verification not used, SSH path taken",
@@ -3624,6 +3651,21 @@ class LocalVerifyMessages:
         severity="info",
         category="transport",
         impact="The matmul and VerifyX verdicts below come from the executor's local run, judged by the validator",
+    )
+    ENFORCE_FAILED = MessageTemplate(
+        event="Local verification failed in enforce mode",
+        reason="LOCAL_VERIFY_FAILED",
+        severity="error",
+        category="transport",
+        impact="The GPU step could not be proven this cycle; the SSH path is not run in enforce mode",
+        remediation="Check liumd, the host's GPU state and the chain fields in the answer.",
+    )
+    SHADOW = MessageTemplate(
+        event="Local verification shadow comparison",
+        reason="LOCAL_VERIFY_SHADOW",
+        severity="info",
+        category="transport",
+        impact="None — the SSH verdict stands; this line only records the comparison",
     )
 
 
@@ -3749,6 +3791,37 @@ class RentedPodNetworkMessages:
     NOT_RENTED = MessageTemplate(
         event="Rented pod network summary skipped: no running rental",
         reason="RENTED_POD_NETWORK_NOT_RENTED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+
+
+class RentedFabricPortMessages:
+    OK = MessageTemplate(
+        event="Rented node fabric ports up",
+        reason="RENTED_FABRIC_PORT_OK",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    DOWN = MessageTemplate(
+        event="Rented node lost a fabric port it had active",
+        reason="RENTED_FABRIC_PORT_DOWN",
+        severity="warning",
+        category="runtime",
+        impact="Proceed; the backend decides whom to tell",
+    )
+    UNREAD = MessageTemplate(
+        event="Rented node fabric ports not read",
+        reason="RENTED_FABRIC_PORT_UNREAD",
+        severity="info",
+        category="runtime",
+        impact="Proceed; no verdict this cycle",
+    )
+    NOT_RENTED = MessageTemplate(
+        event="Fabric port check skipped: no running rental",
+        reason="RENTED_FABRIC_PORT_NOT_RENTED",
         severity="info",
         category="runtime",
         impact="Proceed",

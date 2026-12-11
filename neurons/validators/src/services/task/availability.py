@@ -83,6 +83,8 @@ class AvailabilityErrorCode(StrEnum):
     RENTAL_EGRESS_RULES_MISSING = "RENTAL_EGRESS_RULES_MISSING"
     # the host's lium-rentals network is one the create refuses every rental on (RentalNetworkCheck).
     RENTAL_NETWORK_UNUSABLE = "RENTAL_NETWORK_UNUSABLE"
+    # the host answered net.ipv4.ip_forward=0: no pod on it reaches the network (HostIpForwardCheck).
+    HOST_IP_FORWARD_DISABLED = "HOST_IP_FORWARD_DISABLED"
     # a rented host whose Sysbox is below SYSBOX_MIN_VERSION, with the switch on (SysboxRequiredCheck)
     SYSBOX_BELOW_MINIMUM_VERSION = "SYSBOX_BELOW_MINIMUM_VERSION"
 
@@ -104,6 +106,7 @@ NODE_GPU_FAULT_CODES = frozenset(
         # read back off the host's own iptables after the executor had to apply them (RentalEgressGuardCheck)
         AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING,
         AvailabilityErrorCode.RENTAL_NETWORK_UNUSABLE,
+        AvailabilityErrorCode.HOST_IP_FORWARD_DISABLED,
         # the Sysbox version the node itself reported
         AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION,
         # only raised for REASONS_THAT_HIDE_AT_ONCE, all read off the node's own report or probe

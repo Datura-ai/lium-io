@@ -1617,7 +1617,7 @@ async def test_states_that_do_not_prove_a_death_are_never_punished(docker_status
 @pytest.mark.parametrize("reason_code", ["skipped_rented", "rented_during_check"])
 async def test_a_rental_the_snapshot_missed_stops_the_pipeline_as_rented(reason_code):
     """The backend answers success=True for a node it found rented after this cycle's snapshot: the pipeline stops, so
-    no later check (LocalVerify, VerifyX) loads the renter's pod, and nothing is scored from the snapshot, which still
+    no later check (the liumd check, VerifyX) loads the renter's pod, and nothing is scored from the snapshot, which still
     has the node idle (its GPU count of a split rental would be None). The cycle-end rented read decides."""
     backend_client = DummyBackendClient(
         response=ExecutorHealthCheckResponse(success=True, error=None, reason_code=reason_code)

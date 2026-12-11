@@ -80,6 +80,10 @@ METADATA_CIDRS = (LINK_LOCAL_CIDR, "168.63.129.16/32", "100.100.100.200/32")
 # ("is incompatible, use 'nft' tool"). Those chains are never read; only their DOCKER-USER jumps are detached
 # (OLD_CHAINS).
 CHAINS = ("LIUM-EGRESS-HOST-A", "LIUM-EGRESS-HOST-B")
+# Counting only (no target): each pod-own bridge's SSH bytes, read by liumd for the node scrape. Never flushed or
+# swapped, so its counters live as long as the bridge's rules do; reconciled rule by rule by ``ssh_count_step``
+COUNT_CHAIN = "LIUM-SSH-COUNT"
+COUNT_FAILED = "ssh count not applied"
 BRIDGE_NAME_OPTION = "com.docker.network.bridge.name"
 _IFNAME = re.compile(r"[A-Za-z0-9_.-]{1,15}")
 # One host-wide lock around every apply, cleanup and read: two miners can report the same host, the executor and a
@@ -302,7 +306,42 @@ def drop_rule(iface: str, proto: str, cidr: str = LINK_LOCAL_CIDR) -> str:
     return f"-i {iface} -d {cidr} -p {proto} ! --dport 53 -j DROP"
 
 
-def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_root: str = HOST_ROOT) -> str:
+def ssh_count_rules(bridge: str) -> tuple[str, str]:
+    """The two counting rules of a pod-own bridge, as ``-S`` prints them: renter to pod (rx), then pod to renter (tx).
+    Matched on the bridge, never the pod's address, which changes on a restart or a Move; a pod's own outbound
+    ``:22`` connection (``-i <bridge> --dport 22``) is not counted."""
+    return f"-o {bridge} -p tcp -m tcp --dport 22", f"-i {bridge} -p tcp -m tcp --sport 22"
+
+
+def ssh_count_step(bridges: list[str]) -> str:
+    """Reconcile ``COUNT_CHAIN`` to exactly the rules of ``bridges``: add the missing ones, delete those of bridges that
+    left, never flush (a flush zeroes the counters liumd reads). Its jump goes right behind the egress jump the swap
+    just put first, so the read never finds it ahead of our drops. Measurement only: a failure is reported on stdout
+    and never fails the apply."""
+    # 1 is "no such rule": any other failed check adds nothing, since a second copy would count those bytes twice
+    def ensure(chain: str, rule: str, add: str) -> str:
+        return (
+            f"$IPT -C {chain} {rule} 2>/dev/null; RC=$?; [ $RC -eq 0 ] || {{ [ $RC -eq 1 ] && $IPT {add} {rule}; }} || "
+            f'echo "{COUNT_FAILED}: {rule}"'
+        )
+
+    keep = "".join(f"*' {r} '*) continue ;; " for b in bridges for r in ssh_count_rules(b))
+    return "; ".join(
+        [
+            f"$IPT -N {COUNT_CHAIN} 2>/dev/null",
+            ensure("DOCKER-USER", f"-j {COUNT_CHAIN}", "-I DOCKER-USER 2"),
+            f"if L=$($IPT -S {COUNT_CHAIN} 2>/dev/null); then printf '%s\\n' \"$L\" | while read -r OP C RULE; do "
+            f'[ "$OP" = -A ] || continue; case " $RULE " in {keep}esac; '
+            f'$IPT -D {COUNT_CHAIN} $RULE || echo "{COUNT_FAILED}: $RULE"; done; '
+            f'else echo "{COUNT_FAILED}: chain not listed"; fi',
+            *(ensure(COUNT_CHAIN, r, f"-A {COUNT_CHAIN}") for b in bridges for r in ssh_count_rules(b)),
+        ]
+    )
+
+
+def link_local_drop_script(
+    bridge: str | None, legacy_bridges: list[str], host_root: str = HOST_ROOT, counted: list[str] | None = None
+) -> str:
     """Host DOCKER-USER rules: drop rental egress to link-local, except DNS, reconciled to exactly this set.
 
     Matched by the bridge the traffic comes in on, never by source address: a renter with NET_ADMIN can add
@@ -361,6 +400,8 @@ def link_local_drop_script(bridge: str | None, legacy_bridges: list[str], host_r
             *lines,
             f"step boot-late; if [ -f {mark} ]; then echo '{BOOT_LATE_LINE}'; rm -f {mark}; fi",
             f"step boot-restore; {_boot_restore(boot, host_root)}",
+            # after the boot copy, and not in it: counters need no restore before dockerd, the next apply adds them
+            *([f"step ssh-count; {ssh_count_step(counted)}"] if counted is not None else []),
             "exit 0",
         ]
     )
@@ -473,6 +514,12 @@ def link_local_cleanup_script(host_root: str = HOST_ROOT) -> str:
             f"$IPT -F {chain} || fail; $IPT -X {chain} || fail; "
             f'else case "$ERR" in *"No chain"*|*"does not exist"*) ;; *) echo "$ERR" >&2; exit 4;; esac; fi'
         ))
+    # the counting chain goes with them; one iptables cannot list is left (measurement only, never an error here)
+    steps.append((
+        "remove-count",
+        f"if $IPT -n -L {COUNT_CHAIN} >/dev/null 2>&1; then while $IPT -D DOCKER-USER -j {COUNT_CHAIN} 2>/dev/null; "
+        f"do :; done; $IPT -F {COUNT_CHAIN} && $IPT -X {COUNT_CHAIN} || echo '{COUNT_FAILED}: chain not removed'; fi",
+    ))
     steps += [("old-releases", _DETACH_OLD_JUMPS), ("boot-clear", clear)]
     return "; ".join(_steps(steps)) + "; exit 0"
 
@@ -778,11 +825,12 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
 
 async def inventory(
     run: Runner, required_network_id: str | None = None
-) -> tuple[str | None, list[str], bool, list[str]]:
+) -> tuple[str | None, list[str], bool, list[str], list[str]]:
     """(rental bridge, the other rental bridges, whether ``required_network_id`` resolved to none of them, the bridges
     a read judges) as Docker shows them host-wide; InventoryUnknown when it cannot say. The others are every pod's own
     bridge (labelled ``POD_NETWORK_LABEL=pod``, its pod started or not), those of running pods on any other network,
-    and the required one whatever its labels. The judged ones are the rental bridge, those of running rentals and the
+    and the required one whatever its labels; last, the pod-own bridges (labelled ones: one pod each, so their SSH count is
+    that pod's). The judged ones are the rental bridge, those of running rentals and the
     required one: a pod bridge no rental runs on carries no traffic, and its pod's start reads it back first, so a
     concurrent create's new bridge whose apply has not run yet is never another create's miss. Every command
     ``exec``s Docker, so a timeout's kill reaches the CLI itself and no stalled child holds the output."""
@@ -812,10 +860,12 @@ async def inventory(
     labelled = await run(f"exec /usr/bin/docker network ls -q --no-trunc --filter label={POD_NETWORK_LABEL}=pod")
     if labelled.exit_status != 0:
         raise InventoryUnknown(error_of(labelled) or "pod network list failed")
-    network_ids += [nid for nid in legacy_network_ids(labelled.stdout) if nid not in network_ids]
+    pod_ids = legacy_network_ids(labelled.stdout)
+    network_ids += [nid for nid in pod_ids if nid not in network_ids]
     if required_network_id and required_network_id not in network_ids:
         network_ids.append(required_network_id)
     legacy: list[str] = []
+    pod_bridges: list[str] = []
     judged = [bridge] if bridge else []
     required_missing = bool(required_network_id)
     if network_ids:
@@ -828,7 +878,8 @@ async def inventory(
         legacy = list(dict.fromkeys(by_id.values()))
         required_missing = bool(required_network_id) and required_network_id not in by_id
         judged = list(dict.fromkeys(judged + [by_id[nid] for nid in judged_ids if nid in by_id]))
-    return bridge, legacy, required_missing, judged
+        pod_bridges = list(dict.fromkeys(by_id[nid] for nid in pod_ids if nid in by_id))
+    return bridge, legacy, required_missing, judged, pod_bridges
 
 
 async def host_generation(run: Runner) -> str:
@@ -854,10 +905,13 @@ async def apply_rules(
     tries = 0
     while True:
         generation = await host_generation(run)
-        bridge, legacy, required_missing, _ = await inventory(run, required_network_id)
+        bridge, legacy, required_missing, _, pod_bridges = await inventory(run, required_network_id)
         guarded = None if bridge is None and not legacy else {"bridge": bridge, "legacy_bridges": legacy}
         # rules from a rental that has since ended must not outlive it (Docker reuses its address)
-        script = link_local_cleanup_script() if guarded is None else link_local_drop_script(bridge, legacy)
+        script = (
+            link_local_cleanup_script() if guarded is None
+            else link_local_drop_script(bridge, legacy, counted=pod_bridges)
+        )
         result = await run(_helper(script, generation))
         if result.exit_status != STALE_INVENTORY_EXIT:
             break
@@ -873,6 +927,8 @@ async def apply_rules(
         logger.warning("Rental egress: Docker started before the boot copy put the rules back")
         if guarded is not None:
             guarded["boot_late"] = True
+    if uncounted := [line for line in lines if line.startswith(COUNT_FAILED)]:
+        logger.warning(f"Rental egress: SSH counting rules not reconciled: {uncounted}")
     if left := [line for line in lines if line.startswith("old jump")]:
         logger.warning(f"Rental egress: an old release's jump was not detached: {left}")
         if guarded is not None:
@@ -895,7 +951,7 @@ async def verify_rules(
     rental bridge, running rentals' and the required one). ``required_network_id`` (a pod's own bridge, read back
     before its start) is inventoried whatever its labels, and is an error when it resolves to no bridge."""
     if bridges is None:
-        bridge, legacy, required_missing, bridges = await inventory(run, required_network_id)
+        bridge, legacy, required_missing, bridges, _ = await inventory(run, required_network_id)
         if required_missing:
             return None, f"the pod's bridge {required_network_id[:12]} is not a rental bridge on the host"
         if bridge is None and not legacy:

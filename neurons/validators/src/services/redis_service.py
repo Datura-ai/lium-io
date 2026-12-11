@@ -996,6 +996,14 @@ class RedisService:
         """Get a value by key from Redis."""
         return await self.redis.get(key)
 
+    async def incr(self, key: str, ex: int | None = None) -> int:
+        """Increment a counter and return its new value; `ex` is a lifetime in seconds."""
+        async with self.lock:
+            value = await self.redis.incr(key)
+            if ex is not None:
+                await self.redis.expire(key, ex)
+            return int(value)
+
     async def pttl(self, key: str) -> int:
         """Milliseconds `key` has left; -1 with no expiry, -2 when it does not exist."""
         return await self.redis.pttl(key)

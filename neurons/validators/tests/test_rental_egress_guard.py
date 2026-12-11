@@ -158,7 +158,7 @@ async def test_applies_the_drop_in_the_hosts_namespaces_without_any_image(contex
     assert result.passed is True
     assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
     [helper] = _helper_calls(ssh)
-    root = f"HOST_NS={shlex.quote(rental_egress_guard.HOST_NS)} " + helper_command(link_local_drop_script("br-0123456789ab", []), "0")
+    root = f"HOST_NS={shlex.quote(rental_egress_guard.HOST_NS)} " + helper_command(link_local_drop_script("br-0123456789ab", [], counted=[]), "0")
     assert helper.startswith('if ! { [ "$(id -u)" = 0 ] && { [ "$(readlink /proc/1/ns/mnt)" ') and helper.endswith(
         f"; fi; {root}"
     )
@@ -388,7 +388,7 @@ async def test_the_guard_runs_once_per_cycle_however_the_pipeline_ends(context_f
     assert [event.check_id for event in events] == ["login", *ran]
     assert sink.emit.await_args_list[-1].args[0].check_id == RentalEgressGuardCheck.check_id
     [helper] = _helper_calls(ssh)
-    assert helper_command(link_local_drop_script("br-0123456789ab", []), "0").removeprefix("exec ") in helper
+    assert helper_command(link_local_drop_script("br-0123456789ab", [], counted=[]), "0").removeprefix("exec ") in helper
     assert len(last_run) == 1
 
 
@@ -459,7 +459,7 @@ async def test_a_running_legacy_rental_off_the_rental_network_is_guarded(context
     assert inspect.endswith(f"{POD_A} filler_00000000-0000-4000-8000-00000000000c {POD_B}__prev")
     assert ".State.Running" in inspect
     [helper] = _helper_calls(ssh)
-    assert helper_command(link_local_drop_script(None, ["docker0"]), "0").removeprefix("exec ") in helper
+    assert helper_command(link_local_drop_script(None, ["docker0"], counted=[]), "0").removeprefix("exec ") in helper
     assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
 
 
@@ -486,7 +486,7 @@ async def test_apply_and_cleanup_take_the_same_host_lock(context_factory):
     await RentalEgressGuardCheck().run(context_factory(ssh=cleaned))
 
     [apply_cmd], [cleanup_cmd] = _helper_calls(applied), _helper_calls(cleaned)
-    assert helper_command(link_local_drop_script("br-0123456789ab", []), "0").removeprefix("exec ") in apply_cmd
+    assert helper_command(link_local_drop_script("br-0123456789ab", [], counted=[]), "0").removeprefix("exec ") in apply_cmd
     assert helper_command(link_local_cleanup_script(), "0").removeprefix("exec ") in cleanup_cmd
     # the host file the previous release locked too, reached through PID 1's root
     assert rental_egress.HOST_LOCK == "/proc/1/root/run/lock/lium-rental-egress/apply.lock"
@@ -522,7 +522,7 @@ async def test_two_registrations_of_one_host_reconcile_the_same_host_wide_set(
     for ctx, rented_only in order:
         await RentalEgressGuardCheck(rented_only=rented_only).run(ctx)
 
-    expected = helper_command(link_local_drop_script("br-0123456789ab" if network_present else None, ["docker0"]), "0").removeprefix("exec ")
+    expected = helper_command(link_local_drop_script("br-0123456789ab" if network_present else None, ["docker0"], counted=[]), "0").removeprefix("exec ")
     assert [expected in helper for helper in _helper_calls(ssh)] == [True, True]
 
 
@@ -1911,7 +1911,7 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
     from services import docker_service
 
     events = []
-    monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, capable))
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", _executor(events, capable))
     monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
     call = docker_service.require_rental_egress_rules(_reads(events, answer), SimpleNamespace(), None, "miner-hk")
@@ -1931,7 +1931,7 @@ async def test_the_create_reads_every_rental_bridge_back_on_one_ssh_connection(m
     from services import docker_service
 
     events = []
-    monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, True))
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", _executor(events, True))
     reads = _reads(events, True)
     dials = []
 
@@ -1954,7 +1954,7 @@ async def test_on_a_one_session_host_every_read_on_the_shared_connection_is_answ
     from services import docker_service
 
     events = []
-    monkeypatch.setattr(docker_service, "LocalVerifyClient", _executor(events, True))
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", _executor(events, True))
     reads = _reads(events, True)
 
     @contextlib.asynccontextmanager
@@ -2003,18 +2003,18 @@ async def test_a_pre_start_read_back_judges_its_own_bridge_never_another_creates
 async def test_a_capable_executor_whose_version_is_briefly_unreadable_still_has_its_rules_read(monkeypatch):
     # stand check: a /version that cannot be read at the moment never skips the read-back of an executor last seen
     # applying the rules; a readable answer without the capability (a downgrade) puts it back on the older path
-    from services import docker_service, local_verify_client
-    from services.local_verify_client import Advertised
+    from services import docker_service, executor_api_client
+    from services.executor_api_client import Advertised
     from services.rental_docker_sdk import ContainerCreateRefused
 
-    monkeypatch.setattr(local_verify_client, "_APPLIES_RENTAL_EGRESS", set())
+    monkeypatch.setattr(executor_api_client, "_APPLIES_RENTAL_EGRESS", set())
     monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
     executor = SimpleNamespace(uuid="e1", address="203.0.113.7", port=8080)
     answers = iter([
-        Advertised({rental_egress.RENTAL_EGRESS_CAPABILITY}, None, answered=True),
-        Advertised(set(), None),  # unreadable at the moment
-        Advertised(set(), None, answered=True),  # answered without it
+        Advertised({rental_egress.RENTAL_EGRESS_CAPABILITY}, answered=True),
+        Advertised(set()),  # unreadable at the moment
+        Advertised(set(), answered=True),  # answered without it
     ])
     events = []
 
@@ -2022,7 +2022,7 @@ async def test_a_capable_executor_whose_version_is_briefly_unreadable_still_has_
         async def advertised(self, executor_info):
             return next(answers)
 
-    monkeypatch.setattr(docker_service, "LocalVerifyClient", Client)
+    monkeypatch.setattr(docker_service, "ExecutorApiClient", Client)
 
     async def create():
         await docker_service.require_rental_egress_rules(_reads(events, False), executor, None, "miner-hk")
