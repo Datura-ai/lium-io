@@ -20,7 +20,7 @@ from payload_models.payloads import (
     SshPubKeyAdded,
     SshPubKeyRemoved,
 )
-from services.redis_service import BACKEND_COMMAND_PREFIX, RedisService
+from services.redis_service import BACKEND_COMMAND_PREFIX, ConnectorLeadLost, RedisService
 
 LEAD_KEY, LEAD_TOKEN = "lock:connector-lead", "this-connector"
 
@@ -49,7 +49,7 @@ class FakeRedis:
             key, lead_key, claim, value, lead_token = args
             ttl = 0
             if await self.get(lead_key) != lead_token:
-                return
+                return -1
         else:
             key, claim, value, ttl = args
         if await self.get(key) == claim:
@@ -205,9 +205,33 @@ async def test_a_start_clear_that_lost_the_lead_leaves_the_new_leaders_running_c
     service = client.miner_service.redis_service
     await service.claim_backend_command("taken-by-new-leader", json.dumps({"state": "running"}))
     await service.redis.set(LEAD_KEY, "new-leader")  # the lead passed on while this start stalled
-    await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
+    with pytest.raises(ConnectorLeadLost):
+        await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
     await client.miner_driver(request("taken-by-new-leader"))
     assert client.miner_service.handle_container.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_start_clear_refused_by_an_expired_lead_is_retried_under_the_lead_taken_again(client, monkeypatch):
+    service = client.miner_service.redis_service
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    await service.claim_backend_command("interrupted", json.dumps({"state": "running"}))
+    await service.redis.delete(LEAD_KEY)  # the lead expired in a stall; nobody else took it
+    lead = {"token": LEAD_TOKEN, "refused": 0}
+
+    async def clear():
+        try:
+            await service.clear_running_backend_commands(LEAD_KEY, lead["token"])
+        except ConnectorLeadLost:
+            lead["refused"] += 1
+            lead["token"] = "re-taken"  # the lead keeper takes the free lead again under a new token
+            await service.redis.set(LEAD_KEY, lead["token"])
+            raise
+
+    await client._until_stored("clear", clear)
+    await client.miner_driver(request("interrupted"))
+    assert lead["refused"] == 1
+    assert client.miner_service.handle_container.await_count == 1
 
 
 @pytest.mark.asyncio

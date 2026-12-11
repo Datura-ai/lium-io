@@ -336,6 +336,10 @@ class _CommandLock:
 
 
 
+class ConnectorLeadLost(Exception):
+    """A start-up write found the lead key no longer holding this connector's token."""
+
+
 class BackendCommand(BaseModel):
     # cut_off: a kept reset's run a connector start found running; its result is unknown, so it never runs again
     state: Literal["running", "finished", "cut_off"]
@@ -1469,7 +1473,8 @@ class RedisService:
         going in a frozen process the lead passed from, so it is marked cut off and its resend is answered, not rerun.
 
         Each write holds only while lead_key still holds lead_token: a start that lost the lead mid-way (a retry after
-        a stall) never touches the claims of the connector leading now."""
+        a stall) never touches the claims of the connector leading now. A refused write raises ConnectorLeadLost, so
+        the start is retried under the current lead and never counts as done with claims left behind."""
         async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):
             value = await self.redis.get(key)
             if value is None:
@@ -1479,9 +1484,12 @@ class RedisService:
                 continue
             command_id = (key.decode() if isinstance(key, bytes) else key).removeprefix(BACKEND_COMMAND_PREFIX)
             cut_off = BackendCommand(state="cut_off", kept=True).model_dump_json() if command.kept else ""
-            await self.redis.eval(
+            written = await self.redis.eval(
                 """
-                if redis.call('GET', KEYS[2]) == ARGV[3] and redis.call('GET', KEYS[1]) == ARGV[1] then
+                if redis.call('GET', KEYS[2]) ~= ARGV[3] then
+                    return -1
+                end
+                if redis.call('GET', KEYS[1]) == ARGV[1] then
                     if ARGV[2] == '' then
                         return redis.call('DEL', KEYS[1])
                     end
@@ -1495,6 +1503,8 @@ class RedisService:
                 cut_off,
                 lead_token,
             )
+            if written == -1:
+                raise ConnectorLeadLost(lead_key)
 
     async def add_inflight_backend_create(
         self,
