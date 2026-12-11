@@ -3017,7 +3017,8 @@ class _InflightCreateRegistry:
             yield started
         finally:
             watches = self._start_watches[key]
-            watches.remove(started)
+            # by identity: an overlapping block's list is equal (both [] or both [True]) and must stay
+            watches[:] = [watch for watch in watches if watch is not started]
             if not watches:
                 del self._start_watches[key]
 
@@ -3083,6 +3084,10 @@ class _InflightCreateRegistry:
 
     def is_running(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         return bool(self._matching(pod_id, executor))
+
+    def runs_uncancelled(self, pod_id: str) -> bool:
+        """A create of the pod runs on some registration and no delete has cancelled it."""
+        return any(not create.cancelled_by_delete for create in self._matching(pod_id, None))
 
     def is_only_create(self, pod_id: str, executor: ExecutorKey | None = None) -> bool:
         """Exactly one create for this pod is registered (the caller's): no other attempt is live."""
@@ -11620,18 +11625,19 @@ class DockerService:
         pods (no-op when the artifacts do not exist).
 
         `unless_create_runs` (a delete's call): both are named by the pod alone, so each removal is skipped once a
-        create of the pod runs on any registration; that create removes its own on failure (DAH-6531).
+        create of the pod runs on any registration; that create removes its own on failure (DAH-6531). A create a
+        delete cancelled does not skip it: it may exit without reaching its own removal, and nothing else removes them.
         """
         image_tag = self._custom_build_image_tag(pod_id)
         scratch_dir = self._custom_build_scratch_dir(pod_id)
         try:
-            if unless_create_runs and inflight_creates.is_running(pod_id):
+            if unless_create_runs and inflight_creates.runs_uncancelled(pod_id):
                 return
             await ssh_client.run(
                 f"/usr/bin/docker image rm {shlex.quote(image_tag)} 2>/dev/null || true",
                 check=False,
             )
-            if unless_create_runs and inflight_creates.is_running(pod_id):
+            if unless_create_runs and inflight_creates.runs_uncancelled(pod_id):
                 return
             await ssh_client.run(
                 f"/usr/bin/rm -rf {shlex.quote(scratch_dir)}",
@@ -17262,8 +17268,8 @@ class DockerService:
                 # DAH-2211: always-on inline cleanup of custom-build artifacts
                 # for this pod. No-op if the pod was not a custom build.
                 # (self-guarding: logs and never raises)
-                # DAH-6531: named by the pod alone, so skipped while a create of the pod runs on any registration (a
-                # moved pod's create on a daemon both share), checked right before each removal
+                # DAH-6531: named by the pod alone, so skipped while a create of the pod no delete cancelled runs on any
+                # registration (a moved pod's create on a daemon both share), checked right before each removal
                 await self._cleanup_custom_build_artifacts(
                     ssh_client=ssh_client,
                     pod_id=payload.pod_id,

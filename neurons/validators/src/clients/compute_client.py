@@ -164,6 +164,9 @@ command_responses: ContextVar[list[str] | None] = ContextVar("command_responses"
 _held_create_results: ContextVar[list | None] = ContextVar("held_create_results", default=None)
 # every list of held results, by holder: the reconnect replay's dedup counts these as queued
 _held_create_result_lists: dict[int, list] = {}
+# a command's finished state, stored by the frame holding its create's result just before it queues that result:
+# a duplicate replays the finished state, so it must not come while the create is still registered
+_finishes_after_held_results: ContextVar[list | None] = ContextVar("finishes_after_held_results", default=None)
 # a reset's answers kept until the receipt, held until stored (see ComputeClient.miner_driver)
 _held_kept_answers: ContextVar[list | None] = ContextVar("held_kept_answers", default=None)
 
@@ -1194,16 +1197,24 @@ class ComputeClient:
                 if succeeded or responses
                 else ""
             )
-            try:
-                await redis_service.update_backend_command(
-                    command_id, claim, value, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
-                )
-            except Exception:
-                logger.exception("Failed to finish backend command: %s", command_id)
-            if held:
-                async with self.lock:
-                    for message in held:
-                        self.message_queue.append(message)
+
+            async def finish() -> None:
+                try:
+                    await redis_service.update_backend_command(
+                        command_id, claim, value, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
+                    )
+                except Exception:
+                    logger.exception("Failed to finish backend command: %s", command_id)
+                if held:
+                    async with self.lock:
+                        for message in held:
+                            self.message_queue.append(message)
+
+            # an outer frame still holds this create's result: it stores finished once the create left the registry
+            if (finishes := _finishes_after_held_results.get()) is not None:
+                finishes.append(finish)
+            else:
+                await finish()
 
     async def _reply_reset_not_kept(self, job_request: ResetPodGpuRequest, exc: Exception) -> None:
         """A reset whose answer cannot be kept until the receipt is never run: a resend after a lost answer would
@@ -1317,12 +1328,19 @@ class ComputeClient:
             return
         held: list = []
         token = _held_create_results.set(held)
+        finishes: list = []
+        finishes_token = _finishes_after_held_results.set(finishes)
         _held_create_result_lists[id(held)] = held
         try:
             yield
         finally:
             _held_create_results.reset(token)
+            _finishes_after_held_results.reset(finishes_token)
             try:
+                # finished is stored before the result can be sent, and only now that the create left the registry:
+                # a restart after the send never runs the create again, and a duplicate never replays it while tracked
+                for finish in finishes:
+                    await finish()
                 if held:
                     recorded = command_responses.set(None)  # kept for replay when held
                     try:
