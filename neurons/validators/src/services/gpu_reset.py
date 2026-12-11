@@ -247,6 +247,8 @@ EXIT_WAIT_SECONDS = 90
 KILL_WAIT_SECONDS = 30
 _QUERY_TIMEOUT_SECONDS = 30
 _RESET_TIMEOUT_SECONDS = 120
+# how often the validator reads a host unit that outlived the reset's wait
+UNIT_POLL_SECONDS = 10
 _DETAIL_TAIL_CHARS = 300
 _LOG_OUTPUT_CHARS = 4000
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -747,8 +749,8 @@ def build_fabric_reset_command(units: list[str], reset_command: str, containers:
     return f"{HOST_SYSTEMD_RUN} /bin/sh -c {shlex.quote(script)}"
 
 
-async def _reset_unit_gone(runner: SSHCommandRunner) -> bool:
-    """True once the host unit of a reset that did not return is proven gone.
+async def _reset_unit_gone(runner: SSHCommandRunner) -> bool | None:
+    """True once the host unit of a reset that did not return is proven gone; None when the host did not answer.
 
     Never stopped: a stop kills the unit's shell, so nothing would start the fabric when the reset ends."""
     try:
@@ -756,7 +758,11 @@ async def _reset_unit_gone(runner: SSHCommandRunner) -> bool:
         procs = await _run(runner, FABRIC_RESET_UNIT_PROCS)
     except Exception as exc:
         logger.error("could not read the hung GPU reset unit: %s", exc)
-        return False
+        return None
+    # the runner turns a timeout or a dropped session into exit code -1 instead of raising
+    if state.exit_code < 0 or procs.exit_code < 0:
+        logger.error("could not read the hung GPU reset unit: the host did not answer")
+        return None
     # a collected unit reads "inactive"; anything else (running, stopping, no answer) may still be resetting.
     # "failed" alone is no proof: systemd also fails a unit whose processes survive its final SIGKILL (a reset in
     # D state on a wedged GPU), so the unit's cgroup must also be empty
@@ -931,7 +937,11 @@ async def reset_pod_gpus(
     encrypted_volume_mount: str | None = None,
     local_volume_path: str | None = None,
     settle_seconds: float = 2.0,
+    keep_waiting: Callable[[], bool] = lambda: False,
 ) -> GpuResetReport:
+    """keep_waiting: whether to go on waiting for a host unit that outlived the reset's wait, so the pod is still
+    started once it ends (False once anything else waits on the pod, such as its delete)."""
+
     async def precheck() -> _Plan:
         return await _precheck(
             runner,
@@ -946,7 +956,7 @@ async def reset_pod_gpus(
     report = GpuResetReport(ok=False)
     notes: list[str] = []
     fabric_manager_problem: str | None = None
-    reset_still_running = False
+    reset_still_running = pod_left_to_its_delete = False
     if await _reset_unit_pending(runner):
         # an earlier reset that outlived its SSH timeout still holds the GPUs and the fabric: before the stopped
         # container is started and before the fabric check (Fabric Manager is down until that unit ends)
@@ -1068,8 +1078,20 @@ async def reset_pod_gpus(
                     timeout=_RESET_TIMEOUT_SECONDS + 120,
                 )
             finally:
-                # a reset that did not return (timeout, dropped session) may still hold the GPUs and the fabric
-                if (reset is None or reset.exit_code < 0) and not await _reset_unit_gone(runner):
+                # a reset that did not return (timeout, dropped session) may still hold the GPUs and the fabric. Its
+                # unit has no total bound (nvidia-smi -r has none), so the validator keeps the pod's start by waiting
+                # for the unit to end, never by a longer timeout; a host that stops answering ends the wait
+                gone = True
+                if reset is None or reset.exit_code < 0:
+                    gone = await _reset_unit_gone(runner)
+                    waited = False
+                    while gone is False and keep_waiting():
+                        waited = True
+                        await asyncio.sleep(UNIT_POLL_SECONDS)
+                        gone = await _reset_unit_gone(runner)
+                    # a delete that began waiting during the last sleep or read gets the pod, never a started one
+                    pod_left_to_its_delete = bool(gone and waited and not keep_waiting())
+                if not gone:
                     reset_still_running = True
                     fabric_manager_problem = "the GPU reset is still running on the host"
                 else:
@@ -1099,6 +1121,12 @@ async def reset_pod_gpus(
             if reset.exit_code == _FABRIC_STOP_FAILED_EXIT:
                 raise GpuResetRefused(
                     GpuResetErrorCode.ResetNotSupported, _tail(reset.stderr) or "a host GPU holder did not stop"
+                )
+            if reset.exit_code < 0:
+                # the SSH timeout says nothing of the reset: never a refusal, nor the latch cure on GPUs it may have reset
+                raise GpuResetRefused(
+                    GpuResetErrorCode.ExecutorUnreachable,
+                    "the GPU reset outlived its SSH session, so its result is unknown: the GPUs may have been reset",
                 )
         if reset.exit_code == 0:
             report.ok = True
@@ -1130,6 +1158,8 @@ async def reset_pod_gpus(
         if reset_still_running:
             # never start the pod on GPUs a reset may still be resetting; the host unit starts the fabric itself
             notes.append("the container was not started again while the GPU reset still runs")
+        elif pod_left_to_its_delete:
+            notes.append("the container was not started again: its delete waits for the pod")
         else:
             # a stop without an exit event leaves the container dying: `docker start` is then a no-op,
             # the remount's exec fails on setns and the pod exits seconds later. Wait for the exit, then start; a

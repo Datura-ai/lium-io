@@ -3531,6 +3531,8 @@ class _PodGpuOperationLocks:
     def __init__(self) -> None:
         self._locks: dict[tuple[str, ExecutorKey], asyncio.Lock] = {}
         self._holders: dict[tuple[str, ExecutorKey], int] = {}
+        # pods some caller waited for while the lock was held, until their last holder leaves
+        self._waited: set[tuple[str, ExecutorKey]] = set()
 
     @contextlib.asynccontextmanager
     async def hold(self, pod_id: str, executor: ExecutorKey, wait: float):
@@ -3546,6 +3548,8 @@ class _PodGpuOperationLocks:
             if wait == 0:
                 acquired = not lock.locked() and await lock.acquire()
             else:
+                if lock.locked():
+                    self._waited.add(key)
                 try:
                     acquired = await asyncio.wait_for(lock.acquire(), wait)
                 except TimeoutError:
@@ -3557,6 +3561,12 @@ class _PodGpuOperationLocks:
             self._holders[key] -= 1
             if not self._holders[key]:
                 del self._holders[key], self._locks[key]
+                self._waited.discard(key)
+
+    def waited_on(self, pod_id: str, executor: ExecutorKey) -> bool:
+        """True once another caller waited for the held lock (a delete, or a create's clock reset), also after its
+        own wait timed out: the holder polls, and a waiter that came and went between two reads still counts."""
+        return (pod_id, executor) in self._waited
 
 
 pod_gpu_operation_locks = _PodGpuOperationLocks()
@@ -17659,6 +17669,8 @@ class DockerService:
                 in_tee=bool(executor_info.tdx_quote),
                 encrypted_volume_mount=_LIUM_CIPHER_MOUNT,
                 local_volume_path=payload.local_volume_path,
+                # a host unit that outlived the reset's wait: the pod is started once it ends, unless a delete waits
+                keep_waiting=lambda: not pod_gpu_operation_locks.waited_on(payload.pod_id, executor_key(payload)),
             )
 
         report: GpuResetReport = await self._pod_gpu_operation(
