@@ -6,6 +6,9 @@ from scheduler.commands.machine_load import MachineLoadReading, ReadMachineLoad
 from scheduler.commands.disk_pressure import ReadDiskPressure
 from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
+from services.gpu_power_limit import GpuPowerRestoreReadResult
+from services.task.checks.gpu_power_limit import gpu_details_with_host_limits
+from services.task.messages import GpuPowerLimitMessages
 from services.task.checks.disk_space import split_disk_sizing
 from services.task.checks.provider_side_load import compute_provider_side_load
 from services.task.result_handler import _canonicalize_published_gpu_names
@@ -102,6 +105,15 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
             specs = {**(specs or {}), **decision["spec_values"]}
             if check["check"] == "ports" and specs.get("port_verify_first_miss") is False:
                 specs.pop("port_verify_first_miss")
+        if (check["check"] == "gpu_power_limit" and decision.get("reason") == GpuPowerLimitMessages.SKIPPED_ACTIVE_LIUM_FILLER.reason
+                and decision["verdict"] == "ok" and specs is not None and isinstance(specs.get("gpu"), dict)):
+            restore = GpuPowerRestoreReadResult.model_validate(check["validator_readings"]["ReadGpuPowerRestoreRecords"])
+            host_watts = {record.gpu_uuid: record.watts for record in restore.records if record.executor_id == pass_record["executor_uuid"]}
+            if restore.read_failed or host_watts != decision["evidence"]["host_watts"]:
+                raise ValueError("Power limit decision differs from the observed restore records")
+            if host_watts and isinstance(specs["gpu"].get("details"), list):
+                details = gpu_details_with_host_limits(specs["gpu"]["details"], host_watts, {})
+                specs = {**specs, "gpu": {**specs["gpu"], "details": details}}
         if check["check"] == "disk_pressure":
             documents = raw_by_command.get(ReadDiskPressure.name, [])
             if len(documents) != 1:

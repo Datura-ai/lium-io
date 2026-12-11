@@ -86,6 +86,7 @@ class MinerNodeSource:
                         backend_data.executor_owner_hotkeys.get(executor_id) if settings.VALIDATION_COMPARISON_ENABLED else None
                     ),
                     owned_rental_gpu_count=rental_gpu_count(owned_rental),
+                    default_job_owner=backend_data.get_default_job_owner(executor_id) if settings.VALIDATION_COMPARISON_ENABLED else None,
                     rental_registration_conflict=bool(
                         settings.VALIDATION_COMPARISON_ENABLED and rented_executor and not owned_rental
                     ),

@@ -33,6 +33,7 @@ class Node:
     rental_registration_conflict: bool = False
     owned_rental_gpu_count: int | None = None
     fleet_protected_containers: frozenset[str] | None = field(default=None, repr=False)
+    default_job_owner: str | None = None
 
     def has_same_registration(self, other: "Node | None") -> bool:
         return (

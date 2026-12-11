@@ -57,6 +57,21 @@ def _to_float(value: Any) -> float | None:
         return None
 
 
+def gpu_details_with_host_limits(
+    details: list[dict], host_watts: dict[str, int], recapped_watts: dict[str, int],
+) -> list[dict]:
+    # A saved limit belongs only to the card with that UUID; a re-cap also changes its live limit.
+    def published(detail: dict[str, Any]) -> dict[str, Any]:
+        uuid = detail["uuid"]
+        live = {"power_limit": recapped_watts[uuid]} if uuid in recapped_watts else {}
+        return {**detail, "power_host_limit": host_watts[uuid], **live}
+
+    return [
+        published(detail) if isinstance(detail, dict) and detail.get("uuid") in host_watts else detail
+        for detail in details
+    ]
+
+
 def _with_host_limits(
     ctx: Context, records: list[GpuPowerRestoreRecord], recapped_watts: dict[str, int] | None = None
 ) -> dict[str, Any]:
@@ -70,15 +85,7 @@ def _with_host_limits(
     if not host_watts or not isinstance(gpu, dict) or not isinstance(gpu.get("details"), list):
         return {}
 
-    def published(detail: dict[str, Any]) -> dict[str, Any]:
-        uuid = detail["uuid"]
-        live = {"power_limit": recapped_watts[uuid]} if uuid in recapped_watts else {}
-        return {**detail, "power_host_limit": host_watts[uuid], **live}
-
-    details = [
-        published(detail) if isinstance(detail, dict) and detail.get("uuid") in host_watts else detail
-        for detail in gpu["details"]
-    ]
+    details = gpu_details_with_host_limits(gpu["details"], host_watts, recapped_watts)
     gpu_details = [
         {**detail, "power_limit": recapped_watts[detail["uuid"]]}
         if isinstance(detail, dict) and detail.get("uuid") in recapped_watts
