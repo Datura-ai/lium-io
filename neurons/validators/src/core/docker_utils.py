@@ -119,8 +119,9 @@ class DockerCommand:
         as exited and dockerd then lets `docker rm -f` through. A process blocked on a FUSE mount whose
         daemon no longer answers sleeps uninterruptibly and outlives any SIGKILL, so first the FUSE
         connections mounted in any mount namespace of the container's processes or their threads (its cgroup, trusted only while it
-        names the container's id) are aborted (fusectl ``abort``);
-        one the host or the executor also has mounted is never touched. Prints what was killed and
+        names the container's id) are aborted (fusectl ``abort``), in one bounded pass with no fork per process;
+        one any other mount namespace also has (the host's, the executor's, another pod's) is never touched, and an
+        incomplete read aborts nothing. Prints what was killed and
         ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
         zombie: the wedge), ``init=unknown`` when its start time could not be read from a /proc entry that is still there, else ``init=gone``; exit 0 always.
         """
@@ -132,23 +133,39 @@ class DockerCommand:
         # never the unified one); a pure v2 host has no memory line. Every process in that cgroup or a sub-cgroup is the
         # container's, whatever mount namespace it unshared.
         cgroup = "awk -F: '$1==0&&$2==\"\"{v=$3} $2~/(^|,)memory(,|$)/{m=$3} END{print m!=\"\"?m:v}'"
-        # FUSE connection ids (the fusectl dir name: the mount's dev_t, major<<20|minor) from mountinfo lines.
+        # FUSE connection ids (the fusectl dir name: the mount's dev_t, major<<20|minor) from mountinfo lines, space-separated;
+        # %d so a large major never prints in exponent form
         fuse_ids = (
-            "awk -v ORS=' ' '{for(i=7;i<=NF;i++) if($i==\"-\"){t=$(i+1); "
-            "if(t==\"fuse\"||t==\"fuseblk\"||t~/^fuse[.]/){split($3,d,\":\"); print d[1]*1048576+d[2]} break}}'"
+            "awk '{for(i=7;i<=NF;i++) if($i==\"-\"){t=$(i+1); "
+            "if(t==\"fuse\"||t==\"fuseblk\"||t~/^fuse[.]/){split($3,d,\":\"); printf \"%d \", d[1]*1048576+d[2]} break}}'"
         )
-
-        # A process whose leader thread exited (a zombie) has no mount namespace of its own, so its /proc/<pid>/mountinfo
-        # fails while a live worker thread still blocks on the mount: only then fall to the threads' tables, and stop at the
-        # first that reads (threads share the process's mount namespace), so a process with many threads costs one read.
-        # shortcut: a thread made without CLONE_FS can unshare its own mount namespace; under a zombie leader only the first
-        # readable thread's table is read. Read each distinct task/*/ns/mnt if a stand shows that case.
-        def mounts(proc_dir: str) -> str:
-            return f"$(for f in {proc_dir}/mountinfo {proc_dir}/task/*/mountinfo; do {fuse_ids} \"$f\" 2>/dev/null && break; done)"
-
-        # the mount namespace (nsfs inode) of a process, by the same leader-then-first-thread order
-        def nsid(proc_dir: str) -> str:
-            return f"$(for f in {proc_dir}/ns/mnt {proc_dir}/task/*/ns/mnt; do stat -L -c %i \"$f\" 2>/dev/null && break; done)"
+        # a batched stat whose output ends in STATOK only when the stat stage itself ran (xargs 123 = some path vanished)
+        def stat_all(fmt: str) -> str:
+            return f"{{ xargs stat -L -c '{fmt}' 2>/dev/null; r=$?; {{ [ $r = 0 ] || [ $r = 123 ]; }} && echo STATOK; }}"
+        # One pass over every mount namespace of every process and thread, no fork per process: input is "<nsfs inode>
+        # <.../ns/mnt>" lines. Each member's cgroup is read right then: inside the pod's cgroup (or a sub-cgroup) it is the
+        # pod's, anywhere else another's (the host's, the executor's, another pod's). A namespace with any other member is
+        # shared, so none of its connections is aborted, whatever namespaces the pod makes. Each namespace's table is read
+        # once, through the first member whose table reads and whose side is the same on a cgroup read after it (a pid reused
+        # across cgroups in between is not trusted; reuse inside one side reads a table of that same side). A member whose
+        # cgroup does not read, or another's namespace with no table read, prints CHK: the caller re-stats those, and one
+        # still in that namespace aborts nothing (a member that exited is skipped). DONE only after the whole input.
+        scan = (
+            "function cg(f,  l,m,v,r,p) { m = \"\"; v = \"\"; while ((r = (getline l < f)) > 0) { p = l; "
+            "sub(/^[^:]*:[^:]*:/, \"\", p); if (l ~ /^0::/) v = p; else if (l ~ /^[^:]*:([^:]*,)?memory(,[^:]*)?:/) m = p } "
+            "close(f); if (r < 0) return \"?\"; return m != \"\" ? m : v } "
+            "function fu(f,  l,a,n,i,t,d,s,r) { s = \" \"; while ((r = (getline l < f)) > 0) { n = split(l, a, \" \"); "
+            "for (i = 7; i <= n; i++) if (a[i] == \"-\") { t = a[i+1]; if (t == \"fuse\" || t == \"fuseblk\" || t ~ /^fuse[.]/) "
+            "{ split(a[3], d, \":\"); s = s sprintf(\"%d \", d[1]*1048576 + d[2]) } break } } close(f); return r < 0 ? \"\" : s } "
+            "function pod(c) { return c == pc || index(c, pc \"/\") == 1 } "
+            "$0 == \"STATOK\" { ok = 1; next } "
+            "{ d = $2; sub(/ns\\/mnt$/, \"\", d); c = cg(d \"cgroup\"); if (c == \"?\") { print \"CHK\", $1, $2; next } "
+            "s = pod(c); if (s) own[$1] = 1; else peer[$1] = 1; if ($1 in tab) next; if (!s) mem[$1] = mem[$1] \" \" $2; "
+            "m = fu(d \"mountinfo\"); if (m != \"\" && pod(cg(d \"cgroup\")) == s) tab[$1] = m } "
+            "END { if (!ok) exit; for (i in peer) if (i in tab) sh = sh tab[i]; "
+            "else { n = split(mem[i], a, \" \"); for (j = 1; j <= n; j++) print \"CHK\", i, a[j] } "
+            "for (i in own) if (!(i in peer) && (i in tab)) o = o tab[i]; print \"OWN\" o; print \"SHR\" sh; print \"DONE\" }"
+        )
 
         return (
             f"pid=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {quoted} 2>/dev/null); "
@@ -156,31 +173,23 @@ class DockerCommand:
             "if [ -n \"$pid\" ] && [ \"$pid\" != 0 ]; then "
             f"started=$({stat} | cut -d' ' -f20); "
             "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
-            # Docker's pid may already be another process's (the init exited, the pid was reused): its mounts and its cgroup
-            # count only while that cgroup names this container's id, read again after the mounts
-            f"own=; tns=; cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); "
-            "if [ -n \"$id\" ] && [ \"${cg#*$id}\" != \"$cg\" ]; then "
-            f"ids={mounts('/proc/$pid')}; "
-            f"[ \"$({cgroup} /proc/$pid/cgroup 2>/dev/null)\" = \"$cg\" ] && own=\"$ids\"; "
-            "for p in /proc/[0-9]*; do "
-            f"c=$({cgroup} $p/cgroup 2>/dev/null); case \"$c\" in \"$cg\"|\"$cg\"/*) "
-            # read its namespace and mounts at once, then keep both only if the pid still sits in the same cgroup (not reused)
-            f"n={nsid('$p')}; ids={mounts('$p')}; "
-            f"[ \"$({cgroup} $p/cgroup 2>/dev/null)\" = \"$c\" ] && own=\"$own $ids\" && tns=\"$tns $n\";; esac; "
-            "done; fi; "
-            # a connection any other mount namespace also has (the host's, the executor's, another pod's) is never aborted.
-            # The host's tables must read, or nothing is aborted. Every namespace other than the pod's own (by inode, as kept
-            # above) is read through the first of its processes or threads whose table reads (a zombie leader's threads
-            # included); a member that exited is skipped, but one still in that namespace whose table fails aborts nothing.
-            "host=$(cat /proc/1/mountinfo /proc/self/mountinfo 2>/dev/null) || own=; "
-            "peer=$(printf '%s\\n' /proc/[0-9]*/ns/mnt /proc/[0-9]*/task/[0-9]*/ns/mnt | xargs stat -L -c '%i %n' 2>/dev/null "
-            "| awk -v t=\" $tns \" '!index(t, \" \" $1 \" \")' | sort -s -n -k1,1 | { cur=; ok=; while read i f; do "
-            "[ \"$i\" = \"$cur\" ] && [ -n \"$ok\" ] && continue; [ \"$i\" != \"$cur\" ] && cur=$i && ok=; "
-            # space-padded, never newline-joined, so the " $c " match below finds ids from every namespace, not just the first
-            f"m=$({fuse_ids} \"${{f%ns/mnt}}mountinfo\" 2>/dev/null) && ok=1 && printf ' %s ' \"$m\" && continue; "
-            "[ \"$(stat -L -c %i \"$f\" 2>/dev/null)\" = \"$i\" ] && echo FAIL; done; }); "
-            "case \"$peer\" in *FAIL*) own=;; esac; "
-            f"shared=\" $(printf '%s\\n' \"$host\" | {fuse_ids}) $peer \"; fuse=; "
+            # The pod's cgroup is the init's path up to the end of the component naming this container's id, so the init's
+            # own sub-cgroup never narrows it. Docker's pid may already be another process's (the init exited, the pid was
+            # reused): a cgroup that does not name the id selects nothing.
+            f"own=; shared=; fuse=; pc=; cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); "
+            "if [ -n \"$id\" ]; then case \"$cg\" in *\"$id\"*) r=${cg#*\"$id\"}; pc=${cg%%\"$id\"*}$id${r%%/*};; esac; fi; "
+            # The host's tables must read, every stage must finish (STATOK, DONE, a clean re-stat), or nothing is aborted.
+            "if [ -n \"$pc\" ] && host=$(cat /proc/1/mountinfo /proc/self/mountinfo 2>/dev/null); then "
+            "out=$(printf '%s\\n' /proc/[0-9]*/ns/mnt /proc/[0-9]*/task/[0-9]*/ns/mnt | "
+            f"{stat_all('%i %n')} | awk -v pc=\"$pc\" '{scan}'); "
+            "case \"$out\" in *DONE*) "
+            "chk=$(printf '%s\\n' \"$out\" | awk '$1==\"CHK\"{print $3}' | "
+            f"{stat_all('CHK %i %n')}); "
+            "case \"$chk\" in *STATOK*) "
+            "clean=$(printf '%s\\n%s\\n' \"$out\" \"$chk\" | awk '$1==\"CHK\"{k=$2\" \"$3; if(k in s) f=1; s[k]=1} END{if(!f) print \"CLEAN\"}'); "
+            "if [ \"$clean\" = CLEAN ]; then own=$(printf '%s\\n' \"$out\" | sed -n 's/^OWN//p'); "
+            f"shared=\" $(printf '%s\\n' \"$host\" | {fuse_ids}) $(printf '%s\\n' \"$out\" | sed -n 's/^SHR//p') \"; fi;; "
+            "esac;; esac; fi; "
             "for c in $own; do case \"$shared ,$fuse\" in *\" $c \"*|*\",$c,\"*) continue;; esac; "
             "for d in /proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections; do "
             "[ -e \"$d/$c/abort\" ] || continue; { echo 1 > \"$d/$c/abort\"; } 2>/dev/null && fuse=\"$fuse$c,\"; break; "
