@@ -161,6 +161,9 @@ SSHD_VERIFY_FAILED_MARKER = "sshd verification failed"
 # where the sshd bootstrap script is copied in a filler container
 IN_CONTAINER_SSH_BOOTSTRAP_PATH = "/tmp/lium-ssh-bootstrap.sh"
 VERIFIED_JOB_COUNT_KEY = "verified_job_counts"
+# "hotkey:executor" -> a counter every write of that record bumps in the same transaction: a watch on a record is a watch
+# on its version key, so a write to one record never aborts a transaction that read only others
+VERIFIED_RECORD_VERSION_PREFIX = "verified_job_version"
 # The anchor: the GPU UUID set of the executor's first successful verification, kept by every later write.
 GPU_ANCHOR_KEY = "uuids"
 # GPU UUID -> the verified record ("hotkey:executor") whose anchor holds the card; written with the anchor itself, so
@@ -244,7 +247,9 @@ WRITE_ATTEMPTS = 5
 
 
 class ReadChanged(Exception):
-    """A watched write found a key its caller decided on changed, or kept aborting: nothing was applied."""
+    """A watched write found a key its caller decided on changed, or kept aborting: nothing was applied. Once the
+    caller's own retries are spent it ends the run as a validator Redis fault (VALIDATOR_REDIS_UNAVAILABLE): the verdict
+    is withheld, never scored, and the next cycle checks the node again."""
 # When the express lane first saw a never-validated executor (epoch s), kept across validator restarts:
 # an in-memory stamp restarted with every rollout and logged discovery waits of up to 25 min (5 Nov).
 EXPRESS_LANE_FIRST_SEEN_PREFIX = "express_lane:first_seen"
@@ -463,6 +468,10 @@ def _verified_job_field(miner_hotkey: str, executor_id: str) -> str:
     """The verified record is per (miner hotkey, executor id): an executor id is unique only per hotkey, so a
     hotkey that lists another's executor id writes, resets and marks only its own record."""
     return f"{miner_hotkey}:{executor_id}"
+
+
+def verified_record_version_key(field: str) -> str:
+    return f"{VERIFIED_RECORD_VERSION_PREFIX}:{field}"
 
 
 def anchor_holder(miner_hotkey: str, executor_id: str) -> str:
@@ -1840,11 +1849,15 @@ class RedisService:
         names this record after the write, with the card's pins (KEY_UUID, KEY_IDENTITY) in the same transaction, and a
         card the anchor leaves loses the proof that names this record. A
         proof holds a card against a claim under another hotkey only when the claim attests that same identity. A set
-        anchor carries `anchored_at`, the time it was set, kept until the anchor moves again."""
+        anchor carries `anchored_at`, the time it was set, kept until the anchor moves again. A write with no holders
+        read (`holders_seen` None: the check could not finish its reads) takes no card that has a holder. Only the
+        records involved are watched (this one and the holders it reads, by their version keys), so a write to any other
+        record never aborts it; after WRITE_ATTEMPTS aborts nothing is applied and ReadChanged is raised, which withholds
+        the run's verdict (VALIDATOR_REDIS_UNAVAILABLE) instead of scoring it."""
         async with self.redis.pipeline(transaction=True) as pipe:
             for _ in range(WRITE_ATTEMPTS):
                 try:
-                    await pipe.watch(VERIFIED_JOB_COUNT_KEY)
+                    await pipe.watch(verified_record_version_key(field))
                     raw = await pipe.hget(VERIFIED_JOB_COUNT_KEY, field)
                     current = json.loads(raw) if raw else {}
                     data = after(current)
@@ -1853,7 +1866,7 @@ class RedisService:
                     holders: dict[str, str | None] = {}
                     if cards:
                         keys = [gpu_anchor_holder_key(u) for u in cards]
-                        await pipe.watch(VERIFIED_JOB_COUNT_KEY, *keys)
+                        await pipe.watch(*keys)
                         holders = dict(zip(cards, (_decoded(v) for v in await pipe.mget(keys))))
                     moved = set(new) != set(old)
                     seen = holders_seen or {}
@@ -1868,7 +1881,7 @@ class RedisService:
                         pass_keys = [gpu_identity_pass_key(h) for h in others]
                         claimed = [u for u in taken if holders[u] and holders[u] != field]
                         attested_keys = [gpu_attested_key(u) for u in claimed]
-                        await pipe.watch(*pass_keys, *attested_keys)
+                        await pipe.watch(*pass_keys, *attested_keys, *map(verified_record_version_key, others))
                         passes = dict(zip(others, (_decoded(v) for v in await pipe.mget(pass_keys))))
                         if claimed:
                             proofs = dict(zip(claimed, (_decoded(v) for v in await pipe.mget(attested_keys))))
@@ -1963,6 +1976,7 @@ class RedisService:
                         data["anchored_at"] = anchored_at
                     pipe.multi()
                     pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
+                    pipe.incr(verified_record_version_key(field))
                     for u in left:
                         if holders[u] == field:
                             pipe.delete(gpu_anchor_holder_key(u))
@@ -2114,7 +2128,7 @@ class RedisService:
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
                 try:
-                    await pipe.watch(VERIFIED_JOB_COUNT_KEY)
+                    await pipe.watch(verified_record_version_key(executor_id), verified_record_version_key(field))
                     bare, own = await pipe.hmget(VERIFIED_JOB_COUNT_KEY, [executor_id, field])
                     if not bare:
                         return own
@@ -2133,7 +2147,7 @@ class RedisService:
                         data = json.dumps(merged)
                     cards = anchor_uuids(json.loads(bare))
                     keys = [gpu_anchor_holder_key(u) for u in cards]
-                    await pipe.watch(VERIFIED_JOB_COUNT_KEY, bare_pass, own_pass, *keys)
+                    await pipe.watch(bare_pass, own_pass, *keys)
                     holders = [_decoded(v) for v in await pipe.mget(keys)] if keys else []
                     bare_mark, own_mark = (_decoded(v) for v in await pipe.mget([bare_pass, own_pass]))
                     bare_ttl = await pipe.pttl(bare_pass)
@@ -2141,6 +2155,8 @@ class RedisService:
                     pipe.multi()
                     pipe.hset(VERIFIED_JOB_COUNT_KEY, field, data)
                     pipe.hdel(VERIFIED_JOB_COUNT_KEY, executor_id)
+                    pipe.incr(verified_record_version_key(field))
+                    pipe.incr(verified_record_version_key(executor_id))
                     moved = False
                     for u, key, holder in zip(cards, keys, holders):
                         if holder != executor_id:

@@ -828,32 +828,52 @@ async def test_one_uuid_listed_in_two_spellings_on_two_cards_is_reported_and_pin
 
 
 @pytest.mark.asyncio
-async def test_a_check_whose_decided_keys_change_before_every_commit_is_left_unread(context_factory):
+async def test_a_check_whose_decided_keys_change_before_every_commit_is_withheld_not_judged(context_factory):
     ca = FakeCa()
     service = _redis_service()
     calls = _set_before_the_checks_write(service, f"gpu_identity:uuid:{NEW.lower()}", "theirs", every=True)
 
-    result = await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(ca.card()), (NEW,), write=False)
+    # the run ends as a validator Redis fault (VALIDATOR_REDIS_UNAVAILABLE): no verdict, no score
+    with pytest.raises(ReadChanged):
+        await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(ca.card()), (NEW,), write=False)
 
     assert len(calls) == IDENTITY_READ_ATTEMPTS
-    assert result.event.what_we_saw.get("identity_unread") is True
-    assert "gpu_attested_cards" not in result.updates and "gpu_anchor_holders_seen" not in result.updates
     assert await _pass_mark(service, "hk-b:exec-b") is None
 
 
 @pytest.mark.asyncio
-async def test_an_anchor_write_whose_record_changes_before_every_commit_takes_nothing(monkeypatch):
-    service = _redis_service()
+def verified_record_version_key(field):
+    """The key every write of a verified record bumps in its own transaction (redis_service)."""
+    return f"verified_job_version:{field}"
+
+
+async def _write_record_as_the_validator_does(service, field, record):
+    async with service.redis.pipeline(transaction=True) as other:
+        other.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(record))
+        other.incr(verified_record_version_key(field))
+        await other.execute()
+
+
+def _write_before_every_exec(monkeypatch, service, field):
+    """Another client writes `field`'s record (as every record write does: the record and its version key in one
+    transaction) after the anchor write's reads and before each of its EXECs."""
     real = redis.asyncio.client.Pipeline.execute
     calls = []
 
     async def execute(pipe, *args, **kwargs):
         if pipe.watching:
             calls.append(True)
-            await service.redis.hset(VERIFIED_JOB_COUNT_KEY, "hk-z:exec-z", str(len(calls)))
+            await _write_record_as_the_validator_does(service, field, {"count": len(calls)})
         return await real(pipe, *args, **kwargs)
 
     monkeypatch.setattr(redis.asyncio.client.Pipeline, "execute", execute)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_an_anchor_write_whose_record_changes_before_every_commit_takes_nothing(monkeypatch):
+    service = _redis_service()
+    calls = _write_before_every_exec(monkeypatch, service, "hk-h:exec-h")
 
     with pytest.raises(ReadChanged):
         await _take_with_proof(service)
@@ -865,6 +885,47 @@ async def test_an_anchor_write_whose_record_changes_before_every_commit_takes_no
 
 
 @pytest.mark.asyncio
+async def test_another_nodes_record_write_between_the_watch_and_the_commit_does_not_abort_the_anchor_write(monkeypatch):
+    service = _redis_service()
+    calls = _write_before_every_exec(monkeypatch, service, "hk-z:exec-z")
+
+    assert await _take_with_proof(service) is False
+    monkeypatch.undo()
+
+    assert len(calls) == 1  # committed on the first EXEC
+    assert await _holder(service, NEW) == "hk-h:exec-h" and await _proof(service, NEW) == "hk-h:exec-h"
+
+
+@pytest.mark.asyncio
+async def test_a_holders_record_write_between_the_watch_and_the_commit_aborts_and_the_retry_decides_again(monkeypatch):
+    """The claimed card's live holder (same hotkey, passing) moves its own anchor off the card before the claim
+    commits: the first read held the card, the retry reads the new record and the claim takes it."""
+    service = _redis_service()
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, "hk-h:exec-o", json.dumps({"count": 1, "uuids": NEW}))
+    await service.redis.set(f"gpu_anchor:holder:{NEW.lower()}", "hk-h:exec-o")
+    await service.redis.set(gpu_identity_pass_key("hk-h:exec-o"), str(time.time()))
+    real = redis.asyncio.client.Pipeline.execute
+    calls = []
+
+    async def execute(pipe, *args, **kwargs):
+        if pipe.watching and not calls:
+            calls.append(True)
+            await _write_record_as_the_validator_does(service, "hk-h:exec-o", {"count": 1, "uuids": OLD})
+        elif pipe.watching:
+            calls.append(True)
+        return await real(pipe, *args, **kwargs)
+
+    monkeypatch.setattr(redis.asyncio.client.Pipeline, "execute", execute)
+    lost = await service._write_record(
+        "hk-h:exec-h", lambda current: {"count": 1, "uuids": NEW}, {NEW.lower(): "hk-h:exec-o"}, passed=True
+    )
+    monkeypatch.undo()
+
+    assert len(calls) == 2  # the first EXEC aborted, the retry committed
+    assert lost is False and await _holder(service, NEW) == "hk-h:exec-h"
+
+
+@pytest.mark.asyncio
 async def test_a_card_that_only_coexists_gets_no_pin_from_the_write(context_factory):
     fleet = _Fleet()
     assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=False)).passed
@@ -873,3 +934,88 @@ async def test_a_card_that_only_coexists_gets_no_pin_from_the_write(context_fact
     assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
     assert await _proof(fleet.service, NEW) is None
     assert await _get(fleet.service, f"gpu_identity:uuid:{NEW.lower()}") is None
+
+
+def _run_before_the_checks_first_write(service, other_check):
+    """Runs `other_check` (another node's whole identity check) after this check's read and before its first write."""
+    real = service.write_atomically
+    calls = []
+
+    async def write(writes):
+        if not calls:
+            service.write_atomically = real
+            await other_check()
+            service.write_atomically = write
+        calls.append(True)
+        return await real(writes)
+
+    service.write_atomically = write
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_two_lapsed_siblings_re_anchoring_onto_each_others_cards_in_one_cycle_do_not_both_pass(context_factory):
+    """Two nodes of one hotkey, both lapsed, each holding the card the other now lists. The second check passes and
+    renews its pass mark between the first check's read and its write: the first commits nothing on what it read and
+    decides again, now against a live holder, so it is refused rather than both passing."""
+    fleet = _Fleet()
+    assert (await fleet.cycle(context_factory, "hk", "e1", attest=False, gpus=(OLD,))).passed
+    assert (await fleet.cycle(context_factory, "hk", "e2", attest=False, gpus=(NEW,))).passed
+    for holder in ("hk:e1", "hk:e2"):
+        await fleet.service.redis.delete(gpu_identity_pass_key(holder))
+
+    second = []
+
+    async def e2_moves_onto_e1s_card():
+        second.append(
+            await fleet.cycle(context_factory, "hk", "e2", attest=False, gpus=(OLD,), write=False, reanchor=True)
+        )
+
+    calls = _run_before_the_checks_first_write(fleet.service, e2_moves_onto_e1s_card)
+    first = await fleet.cycle(context_factory, "hk", "e1", attest=False, gpus=(NEW,), write=False, reanchor=True)
+
+    assert second[0].passed and await _pass_mark(fleet.service, "hk:e2") is not None
+    assert len(calls) == 2  # the first commit found the holder's pass mark changed and the check read again
+    assert _refused(first) and first.event.what_we_saw["refused"]["listed_by_another_node"] == [NEW]
+    assert await _pass_mark(fleet.service, "hk:e1") is None
+
+
+@pytest.mark.asyncio
+async def test_a_holders_proof_renewed_with_the_same_pins_between_the_read_and_the_write_refuses_the_claim(
+    context_factory,
+):
+    """Under another hotkey only the holder's proof holds the card. Its proof lapsed when the claim read it, and the
+    holder's own anchor write renews it (the pins it binds unchanged) before the claim commits: the claim decides
+    again on the renewed proof and is refused."""
+    fleet = _Fleet()
+    assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=True)).passed
+    proof_key = f"gpu_anchor:attested:{NEW.lower()}"
+    proof = await _get(fleet.service, proof_key)
+    assert proof and proof.startswith("hk-a:exec-a ")
+    await fleet.service.redis.delete(proof_key)
+
+    async def holder_renews_its_proof():
+        await fleet.service.redis.set(proof_key, proof)
+
+    calls = _run_before_the_checks_first_write(fleet.service, holder_renews_its_proof)
+    result = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True, write=False)
+
+    assert len(calls) == 2
+    assert _refused(result) and result.event.what_we_saw["refused"]["listed_by_another_node"] == [NEW]
+    assert await _pass_mark(fleet.service, "hk-b:exec-b") is None
+
+
+async def _noop():
+    return None
+
+
+@pytest.mark.asyncio
+async def test_the_check_that_builds_the_anchor_index_commits_on_its_first_read(context_factory):
+    fleet = _Fleet()
+    assert await _get(fleet.service, "gpu_anchor:holders_built") is None
+    calls = _run_before_the_checks_first_write(fleet.service, _noop)
+
+    assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=True, write=False)).passed
+
+    assert len(calls) == 1  # the index it built is what it decided on: no read spent on its own build
+    assert await _pass_mark(fleet.service, "hk-a:exec-a") is not None

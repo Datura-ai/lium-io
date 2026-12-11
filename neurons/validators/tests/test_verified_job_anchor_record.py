@@ -572,7 +572,11 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
                 if between == "second_holder_passes":
                     await other.set(f"gpu_identity:pass:{h2}", str(time.time()))
                 elif between == "first_holder_moves_off":
-                    await other.hset(VERIFIED_JOB_COUNT_KEY, h1, json.dumps({"uuids": "gpu-z"}))
+                    # as every record write: the record and its version key in one transaction
+                    async with other.pipeline(transaction=True) as pipe:
+                        pipe.hset(VERIFIED_JOB_COUNT_KEY, h1, json.dumps({"uuids": "gpu-z"}))
+                        pipe.incr(f"verified_job_version:{h1}")
+                        await pipe.execute()
                 else:
                     await other.delete(f"gpu_identity:pass:{h1}")
         return result
