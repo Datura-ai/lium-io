@@ -16,7 +16,13 @@ from clients.backend_client import (
 )
 from clients.subtensor_client import fold_unregistered_into_burner, scored_registered_neurons
 from core.settlement import cycle_node_shares, share_moved, tempo_index
-from core.validator import PENDING_INCLUSION_KEY, UNACKED_CYCLE_REPORTS_MAX, UNACKED_LIVE_WEIGHTS_KEY, Validator
+from core.validator import (
+    PENDING_INCLUSION_KEY,
+    UNACKED_CYCLE_REPORTS_MAX,
+    UNACKED_LIVE_WEIGHTS_KEY,
+    UNLANDED_WINDOW_KEY,
+    Validator,
+)
 from incentive.burn_service import verified_burner_hotkey
 
 WINDOW = SettledWeights(
@@ -38,6 +44,7 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
     validator.miner_scores = {"hk": 0.5, "burn": 0.5}
     validator.live_cycle_ids = ["c1"]
     validator._unacknowledged_inclusions = {}
+    validator._unlanded_window = None
     validator.backend_client = MagicMock(
         get_settled_weights=AsyncMock(return_value=window),
         report_settled_weights_result=AsyncMock(return_value=None),
@@ -507,6 +514,62 @@ async def test_a_rejected_submission_is_retried_on_the_next_tick():
     await validator.submit_settled_window()
 
     assert validator.subtensor_client.set_weights.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_window_that_landed_while_the_client_saw_an_error_has_its_inclusion_reported():
+    # DAH-8118 tempo 26885: the weights went in, the client got 'Block not found'
+    validator = _validator(window=WINDOW, accepted=True)
+    validator.subtensor_client.set_weights = AsyncMock(side_effect=RuntimeError("Block not found"))
+    await validator.submit_settled_window()
+
+    validator.subtensor_client.set_weights = AsyncMock(return_value=True)
+    validator.subtensor_client.get_last_update_block.return_value = 123460
+    validator.subtensor_client.get_current_block.return_value = 123456 + 360
+    validator.backend_client.report_settled_weights_result = AsyncMock(return_value=MagicMock(inclusion_block=1))
+    validator.backend_client.get_settled_weights = AsyncMock(return_value=WINDOW.model_copy(update={"tempo_index": 343}))
+    await validator.submit_settled_window()
+
+    assert validator.backend_client.report_settled_weights_result.await_args_list[0].args == (342, 123460)
+    validator.backend_client.get_settled_weights.assert_awaited_once_with(343, 360)
+    assert validator._unlanded_window is None
+
+
+@pytest.mark.asyncio
+async def test_a_window_that_never_landed_is_sent_in_the_next_tempo_and_not_skipped():
+    # DAH-8118 tempo 26918: the extrinsic sat in the pool and the retries were refused until the tempo ended
+    validator = _validator(window=WINDOW, accepted=False)
+    await validator.submit_settled_window()
+
+    validator.subtensor_client.set_weights = AsyncMock(return_value=True)
+    validator.subtensor_client.get_last_update_block.return_value = 120000
+    validator.subtensor_client.get_current_block.return_value = 123456 + 360
+    validator.backend_client.report_settled_weights_result = AsyncMock(return_value=MagicMock(inclusion_block=1))
+    await validator.submit_settled_window()
+
+    assert validator.backend_client.get_settled_weights.await_args_list[-1].args == (342, 360)
+    validator.subtensor_client.set_weights.assert_awaited_once()
+    validator.backend_client.report_settled_weights_result.assert_awaited_once_with(342, 123456 + 360)
+    assert validator._unlanded_window is None
+    # this tempo's window is never read, so its cycles fold into the next one the backend serves
+    validator.subtensor_client.get_current_block.return_value = 123456 + 720
+    await validator.submit_settled_window()
+    assert validator.backend_client.get_settled_weights.await_args_list[-1].args == (344, 360)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_window_is_kept_across_a_restart_and_waits_while_the_chain_cannot_be_read():
+    validator = _validator(window=WINDOW, accepted=True)
+    validator.redis_service.get = AsyncMock(
+        side_effect=lambda key: json.dumps([341, 123000]) if key == UNLANDED_WINDOW_KEY else None
+    )
+    validator.subtensor_client.get_last_update_block.side_effect = RuntimeError("rpc down")
+
+    settled = await validator.submit_settled_window()
+
+    assert settled is False
+    validator.backend_client.get_settled_weights.assert_not_awaited()
+    validator.subtensor_client.set_weights.assert_not_awaited()
 
 
 @pytest.mark.asyncio
