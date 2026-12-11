@@ -361,8 +361,26 @@ class Context(BaseModel):
     # path only; the backend lifts a hold such a check left on a rented node only when that check is listed here.
     idle_checks_passed: tuple[str, ...] = ()
     # Set by GpuFingerprintCheck when the node lists a full set of other GPUs (full_set_changed): ResultHandler
-    # makes this cycle's set the anchor.
+    # makes this cycle's set the anchor, only once both identity checks below cleared it.
     gpu_reanchor: bool = False
+    # Set on their pass by GpuAttestationIdentityCheck and HardwareIdentityCheck when this cycle re-anchors: a cycle
+    # that stops before either, or fails either, keeps the old anchor.
+    gpu_reanchor_identity_cleared: bool = False
+    gpu_reanchor_hardware_cleared: bool = False
+    # GPU UUID -> the record whose anchor held it when GpuAttestationIdentityCheck read it (None: no holder); an anchor
+    # write keeps the old anchor when a holder changed since (another node took the card in the same cycle)
+    gpu_anchor_holders_seen: dict[str, str | None] = {}
+    # GPU UUID -> attested identity, for the cards GpuAttestationIdentityCheck attested this cycle with no finding; a
+    # passing anchor write records the proof (gpu_attested_key) for those whose index entry it holds
+    gpu_attested_cards: dict[str, str] = {}
+    # GPU UUID -> the hardware GpuAttestationIdentityCheck read this cycle with no finding (name, capacity, serial, ...);
+    # the anchor write pins it (hardware, serial) for the cards whose entry it holds; None: no such read this cycle
+    gpu_hw_cards: dict[str, dict] | None = None
+    # gpu_attestation_identity.new_cards_withheld's verdict per listed GPU set, judged once per cycle: filled in place,
+    # so every copy of this cycle's context (they share the dict) reads it
+    gpu_cards_judged: dict[str, str | None] = Field(default_factory=dict)
+    # the same judgement's cards withheld for another node's anchor hold alone (gpu_uuid_key), per listed set
+    gpu_cards_held: dict[str, set[str]] = Field(default_factory=dict)
     # Set by SpecChangeCheck: the reset records this cycle's model:count, so the next cycle audits the node as it is now
     gpu_respec: bool = False
     collateral_deposited: bool = False

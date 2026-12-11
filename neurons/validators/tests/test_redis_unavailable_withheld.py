@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import redis.exceptions
 from services.executor_rollout import withhold_renter_gpu_reset_verdicts
+from services.redis_service import ReadChanged
 from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
 from test_executor_rollout_grace import _failed, _scored
 
@@ -53,7 +54,12 @@ async def _run_with(error: Exception):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "error",
-    [redis.exceptions.ConnectionError("No connection available."), redis.exceptions.TimeoutError("Timeout")],
+    [
+        redis.exceptions.ConnectionError("No connection available."),
+        redis.exceptions.TimeoutError("Timeout"),
+        # a watched write whose keys kept changing past its retries could not decide: withheld, never scored 0
+        ReadChanged("the decided keys kept changing: 5 commits aborted"),
+    ],
 )
 async def test_a_run_the_validator_redis_ended_is_named_and_leaves_the_node_listing_alone(error):
     result = await _run_with(error)

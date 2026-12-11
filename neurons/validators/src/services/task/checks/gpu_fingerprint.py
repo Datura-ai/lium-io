@@ -8,6 +8,7 @@ from services.redis_service import GPU_ANCHOR_KEY
 from ..messages import GpuFingerprintMessages as Msg, render_message
 from ..pipeline import CheckResult, Context
 from .banned_provider import has_live_rental
+from .gpu_attestation_identity import hold_failure_shadowed, new_cards_withheld
 from .rental_probe import revoke_rental_probe_pass
 
 logger = logging.getLogger(__name__)
@@ -78,7 +79,9 @@ class GpuFingerprintCheck:
     Any other difference (cards missing, or a card count that changed) is fatal with a verification reset and
     keeps the anchor: GPU_MISSING (DAH-3457) when only anchored cards are missing, GPU_UUID_CHANGED otherwise. The node passes again on the first cycle that shows the full set. This check runs
     before SpecChangeCheck (pipeline_factory), so every such change is filed here, and SpecChangeCheck only fires
-    when the UUIDs match but the model:count string differs.
+    when the UUIDs match but the model:count string differs. In shadow (GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED
+    off) a difference made only of added cards another node's anchor holds is logged and passes, the anchor kept and
+    those cards unnamed (hold_failure_shadowed).
 
     Every failure is fatal only when no renter's pod is running. Under a live rental the score is zeroed
     through `gpu_fingerprint_passed` instead and the run goes on to the rented-pod checks, so a pod on a
@@ -142,11 +145,30 @@ class GpuFingerprintCheck:
             missing = sorted(set(anchor) - set(current))
             unexpected = sorted(set(current) - set(anchor))
             decision = DECISION_GPU_MISSING if not unexpected else DECISION_ANCHOR_BROKEN
+            failing = missing + unexpected
+            withheld = {}
+            if unexpected and (fault := await new_cards_withheld(ctx)):
+                # the backend moves a rented pod onto the cards this event names: never onto ones the identity check
+                # would refuse or could not judge (judged afresh every cycle)
+                logger.warning("%s: new GPUs not named, pod not moved onto them", fault, extra=ctx.default_extra)
+                listed = [u for u in listed if u not in unexpected]
+                withheld = {"faults": [fault]}
+                unexpected = []
+            if withheld and hold_failure_shadowed(ctx, failing, self.check_id):
+                # the anchor stays and the held cards stay unnamed; only the failure is shadowed
+                event = render_message(
+                    Msg.UUID_OK,
+                    ctx=ctx,
+                    check_id=self.check_id,
+                    what={"gpu_uuids": ",".join(listed), "card_hold_shadow": len(failing), **withheld, **seen},
+                )
+                return CheckResult(passed=True, event=event)
             what = {
                 "previous": prev_uuids,
-                "current": current_uuids,
+                "current": ",".join(listed) if withheld else current_uuids,
                 "missing": missing,
                 "unexpected": unexpected,
+                **withheld,
                 **seen,
             }
             if decision == DECISION_GPU_MISSING:

@@ -288,7 +288,8 @@ async def test_an_older_registry_read_finishing_last_never_clears_a_seen_push(mo
 
 
 @pytest.mark.asyncio
-async def test_a_run_whose_reset_is_held_waits_for_the_cycle_end_where_a_failed_reset_withholds_it():
+@pytest.mark.parametrize("error", ["connection", "read_changed"])
+async def test_a_run_whose_reset_is_held_waits_for_the_cycle_end_where_a_failed_reset_withholds_it(error):
     """DAH-6951: a run whose verified-job reset is still held is not published early; the cycle end decides the reset
     first, and a reset Redis refuses withholds the run (VALIDATOR_REDIS_UNAVAILABLE), so the node was never hidden
     on a verdict the cycle then withholds. A run with nothing held goes early as before."""
@@ -310,7 +311,11 @@ async def test_a_run_whose_reset_is_held_waits_for_the_cycle_end_where_a_failed_
     validator = Validator.__new__(Validator)
     validator.default_extra = {}
     validator.miner_service = SimpleNamespace(task_service=SimpleNamespace(take_held_resets=lambda batch: [held]))
-    validator.redis_service = MagicMock(clear_verified_job_info=AsyncMock(side_effect=redis.exceptions.ConnectionError()))
+    from services.redis_service import ReadChanged
+
+    # a reset whose watched write kept aborting past its retries is withheld like one Redis refused
+    exc = redis.exceptions.ConnectionError() if error == "connection" else ReadChanged("5 commits aborted")
+    validator.redis_service = MagicMock(clear_verified_job_info=AsyncMock(side_effect=exc))
     window = RolloutWindow(digest=OLD, previous_digest=None, started_at=None, opened_job_block=None, cycles_seen=0,
                            grace_cycles=2)
     await validator.send_held_verified_job_resets(BATCH, window, 7500)

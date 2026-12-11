@@ -56,6 +56,7 @@ from services.miner_service import MinerService
 from services.redis_service import (
     GPU_ESTIMATES_CHANNEL,
     PENDING_PODS_PREFIX,
+    ReadChanged,
     RedisService,
 )
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
@@ -1783,7 +1784,7 @@ class Validator:
         judged on itself, whether or not it reached the cycle end (a miner job cancelled at the wait timeout, a
         session-lost verdict): what would withhold its verdict drops its reset, nothing else does. A run that raised
         after holding its reset is judged on its error result. A reset Redis cannot take (a connection or timeout
-        error) makes its run VALIDATOR_REDIS_UNAVAILABLE, as the same error did at base: the next withhold step takes
+        error, or a watched write whose keys kept changing past its retries) makes its run VALIDATOR_REDIS_UNAVAILABLE, as the same error did at base: the next withhold step takes
         that verdict out of the cycle, so the node is neither scored nor published without its reset, and the next
         cycle checks it again. Any other error ends the run as base's generic pipeline error did."""
         for held in self.miner_service.task_service.take_held_resets(job_batch_id):
@@ -1795,7 +1796,7 @@ class Validator:
                 await self.redis_service.clear_verified_job_info(**held.reset, held=True)
             except Exception as exc:
                 if held.result is not None:
-                    if isinstance(exc, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):
+                    if isinstance(exc, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, ReadChanged)):
                         held.result.failure_reason_code = VALIDATOR_REDIS_UNAVAILABLE
                         held.result.availability_errors = None
                     else:

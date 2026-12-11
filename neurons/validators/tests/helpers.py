@@ -225,6 +225,13 @@ class FakeRedis:
         self.hashes.pop(key, None)
         self.ttl.pop(key, None)
 
+    async def backfill_gpu_anchor_holders(self):
+        """`RedisService.backfill_gpu_anchor_holders` with no records to index (the real one is tested on fakeredis)."""
+        self._touch()
+        if self.store.setdefault("gpu_anchor:holders_built", "1") != "1":  # another call is still building it
+            return False
+        return True
+
     async def hset(self, key: str, field: str, value: str):
         self._touch()
         self.hashes.setdefault(key, {})[field] = value
@@ -232,6 +239,10 @@ class FakeRedis:
     async def hget(self, key: str, field: str):
         self._touch()
         return self.hashes.get(key, {}).get(field)
+
+    async def hmget(self, key: str, fields: list[str]):
+        self._touch()
+        return [self.hashes.get(key, {}).get(field) for field in fields]
 
     async def hgetall(self, key: str):
         self._touch()
