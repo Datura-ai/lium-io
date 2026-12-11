@@ -102,6 +102,7 @@ from services.const import (
     KEPT_UNMOUNTED_PREFIX,
     LIUM_POD_ID_LABEL,
     LIUM_CREATE_COMMAND_LABEL,
+    LIUM_IMAGE_LABEL,
     LEGACY_LOOPBACK_PLUGIN_ALIAS,
     LOOPBACK_PLUGIN_ALIAS,
     FILLER_CACHE_VOLUME_PREFIXES,
@@ -4410,14 +4411,13 @@ def _gocryptfs_mount_listed(plaintext_path: str, mounts_file: str = "/proc/mount
 
 def _image_volume_dirs_in_decrypted_tree(plaintext_path: str, mounts_file: str = "/proc/mounts") -> str:
     # An image VOLUME inside the workspace is a tmpfs mount on an encrypted pod (_build_rental_container_run_spec); the
-    # gocryptfs mount now covers it, so the path is made a directory of the decrypted tree, owned like the workspace.
+    # gocryptfs mount now covers it, so the path is made a directory of the decrypted tree. Run as the image's user once
+    # the workspace is theirs: only a missing path is made, so it is theirs, and a kept one keeps its owner.
     # /proc/mounts escapes a space as \040; printf %b turns it back.
     plain = shlex.quote(posixpath.normpath(plaintext_path).rstrip("/") + "/")
     return (
-        f"_o=$(stat -c %u:%g {shlex.quote(plaintext_path)} 2>/dev/null || true)\n"
-        f"awk -v p={plain} '$3 == \"tmpfs\" && index($2, p) == 1 {{print $2}}' {mounts_file} | while IFS= read -r _v; do\n"
-        '  _v=$(printf \'%b\' "$_v"); mkdir -p "$_v" && { [ -z "$_o" ] || chown "$_o" "$_v" || true; }\n'
-        "done"
+        f"awk -v p={plain} '$3 == \"tmpfs\" && index($2, p) == 1 {{print $2}}' {mounts_file} | while IFS= read -r _v; do "
+        '_v=$(printf \'%b\' "$_v"); [ -d "$_v" ] || mkdir -p "$_v" || exit 1; done'
     )
 
 
@@ -4490,7 +4490,6 @@ fi
 if ! {mount_check}; then
   gocryptfs {_LIUM_CIPHER_MOUNT} {plaintext} -passfile "$_pf" -kernel_cache -o allow_other -nonempty
 fi
-{_image_volume_dirs_in_decrypted_tree(plaintext_path)}
 """ + (f"mkdir -p {cache_root} 2>/dev/null || true\n" if create_model_cache else "")
 
 
@@ -5798,7 +5797,11 @@ class DockerService:
             log_opts={"max-size": settings.RENTAL_LOG_MAX_SIZE, "max-file": str(settings.RENTAL_LOG_MAX_FILE)},
             entrypoint=custom_options.entrypoint,
             network=rental_network_for(container_name),
-            labels={LIUM_POD_ID_LABEL: payload.pod_id, LIUM_CREATE_COMMAND_LABEL: payload.command_id},
+            labels={
+                LIUM_POD_ID_LABEL: payload.pod_id,
+                LIUM_CREATE_COMMAND_LABEL: payload.command_id,
+                LIUM_IMAGE_LABEL: payload.docker_image,
+            },
             before_create=lambda: _refuse_filler_during_customer_create(payload),
             # a customer pod created since the cleanup's listing is seen here, before the filler starts
             before_start=(
@@ -8956,7 +8959,18 @@ class DockerService:
             )
 
         image_user: str = (user_inspect_result.stdout or "").strip()
+        volume_dirs: str = _image_volume_dirs_in_decrypted_tree(plaintext_path)
         if image_user in ("", "0", "root", "0:0", "root:root"):
+            dirs_result = await _run_with_host_timeout(
+                ssh_client,
+                f"/usr/bin/docker exec -u 0 {container_q} sh -c {shlex.quote(volume_dirs)}",
+                _VOLUME_SETUP_COMMAND_TIMEOUT_SECONDS,
+            )
+            if dirs_result.exit_status != 0:
+                return (
+                    f"could not make the image's VOLUME paths in the encrypted workspace at {plaintext_path} "
+                    f"(exit={dirs_result.exit_status}, stderr={(dirs_result.stderr or '')[-300:]!r})"
+                )
             return None
 
         user_q: str = shlex.quote(image_user)
@@ -8981,7 +8995,8 @@ class DockerService:
         # Unique name: the workspace may already hold renter data on a remount, and
         # a fixed probe path would delete a same-named file of theirs.
         probe_path_q: str = shlex.quote(f"{plaintext_path}/.lium-write-probe-{uuid4().hex}")
-        probe_script: str = f"touch {probe_path_q} && rm -f {probe_path_q}"
+        # the image's VOLUME paths are made as the user, after the workspace is theirs, so the user can write them
+        probe_script: str = f"{volume_dirs} && touch {probe_path_q} && rm -f {probe_path_q}"
         probe_result = await _run_with_host_timeout(
             ssh_client,
             f"/usr/bin/docker exec -u {user_q} {container_q} sh -c {shlex.quote(probe_script)}",
@@ -13738,10 +13753,11 @@ class DockerService:
                             )
                         )
                 image_volume_targets: tuple[str, ...] = ()
+                inspected_image_id: str | None = None
                 if effective_storage_limit_gb:
                     # read fail-closed: an unread VOLUME would be created uncapped beside the capped pod
                     current_step = "image_volumes"
-                    image_volume_targets = await docker_client.image_volume_targets(
+                    inspected_image_id, image_volume_targets = await docker_client.image_volume_targets(
                         image=payload.docker_image
                     )
                 if local_volume and not created_local_volume:
@@ -13791,6 +13807,9 @@ class DockerService:
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
                 )
+                if inspected_image_id:
+                    # the create (and its retry adoption and flatten) runs the image whose volumes were planned
+                    run_spec = dataclasses.replace(run_spec, image=inspected_image_id)
                 image_volume_dirs = tuple(volume.subpath for volume in run_spec.volumes if volume.subpath)
                 if image_volume_dirs and not created_local_volume:
                     # the image's paths share the workspace's cap only if it has one: a workspace made before the

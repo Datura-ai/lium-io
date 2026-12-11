@@ -110,13 +110,14 @@ class RecordingRentalDockerClient:
         self.run_container_error = None
         self.image_volumes: tuple[str, ...] = ()
         self.image_volume_reads: list[str] = []
+        self.image_id: str | None = None
         self.volume_subpath = True
         self.registry_check_error = None
         self.inspect_error = None
 
-    async def image_volume_targets(self, *, image: str) -> tuple[str, ...]:
+    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
         self.image_volume_reads.append(image)
-        return self.image_volumes
+        return self.image_id or image, self.image_volumes
 
     def supports_volume_subpath(self) -> bool:
         return self.volume_subpath
@@ -634,6 +635,7 @@ async def test_create_container_puts_a_volume_the_image_declares_inside_the_pods
     monkeypatch.setattr(docker_service, "create_local_volume", AsyncMock(return_value="vloopback:v2"))
     client = docker_service.rental_docker_client_factory.client
     client.image_volumes = ("/lium-fill", "/workspace")
+    client.image_id = "sha256:" + "1" * 64
     payload = _base_create_payload()
     if custom_dockerfile:
         payload = payload.model_copy(update={"dockerfile_content": 'FROM ubuntu:24.04\nVOLUME ["/lium-fill"]\n'})
@@ -660,8 +662,7 @@ async def test_create_container_puts_a_volume_the_image_declares_inside_the_pods
     assert client.image_volume_reads == [read_image]
     if custom_dockerfile:  # the build container gets the pod's pids cap, clamped to the host's pid_max read
         assert build.await_args.kwargs["host_pid_max"] == 4_194_304
-    # the container keeps the image's name: guards read it from .Config.Image (the Engy check in sysbox_upgrade)
-    assert run_spec.image == read_image
+    assert run_spec.image == client.image_id  # the create runs the image whose volumes were read
     mkdirs = [c for c in ssh_client.commands if "--entrypoint mkdir" in c]
     assert len(mkdirs) == 1 and f"-v {volume}:/v " in mkdirs[0]
     assert mkdirs[0].endswith(f" -p /v/{image_volume_subpath('/lium-fill')}")

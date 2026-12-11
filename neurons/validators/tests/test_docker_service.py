@@ -230,8 +230,8 @@ class _FakeRentalDockerClient:
         if self.pull_error is not None:
             raise self.pull_error
 
-    async def image_volume_targets(self, *, image: str) -> tuple[str, ...]:
-        return ()
+    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
+        return image, ()
 
     async def run_container(self, spec) -> None:
         self.run_specs.append(spec)
@@ -9445,7 +9445,8 @@ async def test_an_edit_keeps_image_volumes_only_in_a_sized_workspace(docker_serv
     make_dirs = AsyncMock()
     monkeypatch.setattr(docker_service, "_make_image_volume_dirs", make_dirs)
     client = docker_service.rental_docker_client_factory.client
-    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=("/lium-fill",)), raising=False)
+    image_id = "sha256:" + "3" * 64
+    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=(image_id, ("/lium-fill",))), raising=False)
     monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
     payload = ContainerCreateRequest(
         miner_hotkey="miner",
@@ -9490,7 +9491,7 @@ async def test_an_edit_keeps_image_volumes_only_in_a_sized_workspace(docker_serv
         make_dirs.assert_not_awaited()
         return
     run_spec = client.run_specs[-1]
-    assert run_spec.image == payload.docker_image  # the name, never the id: guards read .Config.Image
+    assert run_spec.image == image_id
     assert ("volume_existing", "/lium-fill", docker_service_module.image_volume_subpath("/lium-fill")) in [
         (v.source, v.target, v.subpath) for v in run_spec.volumes
     ]
@@ -9507,7 +9508,8 @@ async def test_a_fresh_plain_workspace_is_seeded_from_the_image_before_its_volum
     monkeypatch.setattr(docker_service, "_seed_fresh_workspace", seed, raising=False)
     monkeypatch.setattr(docker_service, "_make_image_volume_dirs", make_dirs)
     client = docker_service.rental_docker_client_factory.client
-    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=("/data",)), raising=False)
+    image_id = "sha256:" + "4" * 64
+    monkeypatch.setattr(client, "image_volume_targets", AsyncMock(return_value=(image_id, ("/data",))), raising=False)
     monkeypatch.setattr(client, "supports_volume_subpath", lambda: True, raising=False)
     payload = ContainerCreateRequest(
         miner_hotkey="miner",
@@ -9546,8 +9548,8 @@ async def test_a_fresh_plain_workspace_is_seeded_from_the_image_before_its_volum
     assert not isinstance(result, FailedContainerRequest), result
     assert [step for step, _, _ in order] == ["seed", "mkdir"]
     _, seed_args, _ = order[0]
-    assert client.run_specs[-1].image == payload.docker_image
-    assert payload.docker_image in seed_args and ("/data",) in seed_args
+    assert client.run_specs[-1].image == image_id
+    assert image_id in seed_args and ("/data",) in seed_args
 
 
 @pytest.mark.asyncio
@@ -10188,8 +10190,8 @@ async def test_run_jupyter_with_encrypted_volume_installs_into_plaintext_mount(
     ("setup_opens_second", "inspect_error", "raised", "commands_run"),
     [
         # an sshd with MaxSessions=1 refuses whichever channel opens second: it runs again alone
-        (False, None, contextlib.nullcontext(), ["setup", "inspect"]),
-        (True, None, contextlib.nullcontext(), ["inspect", "setup"]),
+        (False, None, contextlib.nullcontext(), ["setup", "inspect", "dirs"]),
+        (True, None, contextlib.nullcontext(), ["inspect", "setup", "dirs"]),
         (False, asyncssh.ConnectionLost("lost"), pytest.raises(asyncssh.ConnectionLost), ["setup"]),
         # the inspect failed: the create fails, the refused setup never runs
         (True, 1, pytest.raises(asyncssh.ChannelOpenError), ["inspect"]),
@@ -10205,7 +10207,8 @@ async def test_the_volume_setup_and_the_inspect_settle_together(
 
     async def one_session_host(cmd, *args, **kwargs):
         nonlocal session_in_use
-        command = "setup" if kwargs.get("input") is not None else "inspect"
+        # "dirs": the image's VOLUME paths, made as the image user once both settled (the workspace is theirs)
+        command = "setup" if kwargs.get("input") is not None else "dirs" if "tmpfs" in cmd else "inspect"
         if command == "setup" and setup_opens_second and not commands:
             await asyncio.sleep(0)
         if command == "inspect" and isinstance(inspect_error, Exception):

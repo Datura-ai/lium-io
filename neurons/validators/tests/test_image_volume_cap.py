@@ -21,6 +21,8 @@ from services.image_flatten import image_flatten_changes
 from services.rental_docker_sdk import (
     ContainerRunSpec,
     GpuDockerConfig,
+    ImageFilesUnderTmpfs,
+    RentalDockerOperationError,
     RentalDockerSdkClient,
     UnplannedContainerVolume,
     VolumeMount,
@@ -118,9 +120,11 @@ def test_an_encrypted_pod_keeps_image_volumes_inside_its_encrypted_tree(svc):  #
     assert unplanned_volume_targets(spec, {"Mounts": tmpfs}) == []
 
 
-def test_the_mount_script_makes_the_image_volumes_directories_of_the_decrypted_tree(tmp_path):
+def test_the_image_volumes_become_directories_of_the_decrypted_tree_and_a_kept_one_stays_as_it_is(tmp_path):
     plain = tmp_path / "root"
-    plain.mkdir()
+    (plain / "cache").mkdir(parents=True)
+    (plain / "cache" / "kept").write_text("renter data")
+    (plain / "cache").chmod(0o750)
     mounts = tmp_path / "mounts"
     mounts.write_text(
         f"tmpfs {plain}/cache tmpfs rw 0 0\n"
@@ -134,11 +138,22 @@ def test_the_mount_script_makes_the_image_volumes_directories_of_the_decrypted_t
     subprocess.run(["sh", "-ec", script], check=True)
     made = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_dir())
     assert made == ["root", "root/a b", "root/a b/c", "root/cache"]
+    assert (plain / "cache" / "kept").read_text() == "renter data" and (plain / "cache").stat().st_mode & 0o777 == 0o750
+    # made by the image's user after the grant (_grant_workspace_to_container_user), never by the root mount script
     mount_script = docker_service_module._build_gocryptfs_setup_and_mount_script(
         "/root", pad_hex="00", wrapped_hex="00", pad_var="a", wrapped_var="b", passfile_path="/p"
     )
-    gocryptfs_mount = mount_script.index("gocryptfs /lium-cipher /root")
-    assert mount_script.index(docker_service_module._image_volume_dirs_in_decrypted_tree("/root")) > gocryptfs_mount
+    assert "tmpfs" not in mount_script and "chown" not in mount_script
+
+
+def test_a_path_that_cannot_be_made_fails_the_script(tmp_path):
+    plain = tmp_path / "root"
+    plain.mkdir()
+    (plain / "file").write_text("")
+    mounts = tmp_path / "mounts"
+    mounts.write_text(f"tmpfs {plain}/file/sub tmpfs rw 0 0\n")
+    script = docker_service_module._image_volume_dirs_in_decrypted_tree(str(plain), str(mounts))
+    assert subprocess.run(["sh", "-ec", script], capture_output=True).returncode != 0
 
 
 def test_only_a_capped_pod_checks_its_created_container(svc):  # noqa: F811
@@ -219,16 +234,17 @@ def test_a_created_container_with_an_unplanned_volume_is_never_started():
 
 
 @pytest.mark.asyncio
-async def test_the_create_keeps_the_image_name_the_guards_read():
-    # .Config.Image is what the sysbox upgrade's Engy check and the filler re-probe read: an image id there hides the
-    # job from them. A tag moved since the read is caught by refuse_unplanned_volumes (test above), not by the id.
+async def test_the_create_runs_the_image_whose_volumes_were_read():
+    # one inspection gives the Id and the paths; a tag moved after it cannot change what the create runs
+    inspected_image_id = "sha256:" + "2" * 64
     api = _Api([{"Type": "volume", "Name": "volume_pod", "Destination": "/root"}],
-               image={"Id": "sha256:" + "2" * 64, "Config": {"Volumes": {"/lium-fill": {}}}})
+               image={"Id": inspected_image_id, "Config": {"Volumes": {"/lium-fill": {}}}})
     client = RentalDockerSdkClient(api)
-    assert await client.image_volume_targets(image="engy-golden-serve:latest") == ("/lium-fill",)
-    spec = ContainerRunSpec(image="engy-golden-serve:latest", name="pod_a", volumes=(VolumeMount("volume_pod", "/root"),))
+    image_id, targets = await client.image_volume_targets(image="repo:tag")
+    assert (image_id, targets) == (inspected_image_id, ("/lium-fill",))
+    spec = ContainerRunSpec(image=image_id, name="pod_a", volumes=(VolumeMount("volume_pod", "/root"),))
     client._run_container_sync(spec)
-    assert api.create_calls[0]["image"] == "engy-golden-serve:latest"
+    assert api.create_calls[0]["image"] == inspected_image_id
 
 
 @pytest.mark.asyncio
@@ -249,6 +265,12 @@ async def test_the_volume_dirs_helper_repairs_a_stale_mount_and_retries_once(svc
     svc.repair_stale_vloopback_mountpoint = repair
     await svc._make_image_volume_dirs(_Ssh(), "volume_pod", (image_volume_subpath("/data"),), {})
     assert events == ["mkdir:stale", "repair", "mkdir:ok"]
+
+
+@pytest.mark.asyncio
+async def test_an_image_inspection_without_an_id_is_refused():
+    with pytest.raises(RentalDockerOperationError):
+        await RentalDockerSdkClient(_Api([], image={"Config": {}})).image_volume_targets(image="repo:tag")
 
 
 @pytest.mark.parametrize(("version", "supported"), [("1.45", True), ("1.47", True), ("1.44", False), ("x", False)])
@@ -330,3 +352,54 @@ def test_a_container_removed_between_the_list_and_its_inspect_is_skipped_by_the_
 def test_an_inspect_failure_of_a_container_still_listed_fails_the_grant_read(tmp_path):
     # its grant is unknown, not gone: the read fails rather than count it as nothing
     assert _grant_read(tmp_path, "aaa bbb", broken="bbb").returncode == 1
+
+
+def _archive(*names):
+    import io
+    import tarfile
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name in names:
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.REGTYPE if name.endswith(".txt") else tarfile.DIRTYPE
+            archive.addfile(info, io.BytesIO(b"") if info.isfile() else None)
+    data = buffer.getvalue()
+    return [data[i : i + 700] for i in range(0, len(data), 700)]  # in chunks, as docker-py streams it
+
+
+class _ArchiveApi(_Api):
+    def __init__(self, archives):
+        super().__init__([{"Type": "tmpfs", "Destination": "/root/cache"}])
+        self.archives = archives
+
+    def get_archive(self, container, path):
+        found = self.archives.get(path)
+        if found is None:
+            raise type("NotFound", (Exception,), {})()
+        return iter(found), {}
+
+
+@pytest.mark.parametrize(
+    ("archive", "started"),
+    [(None, True), (_archive("cache"), True), (_archive("cache", "cache/model.txt"), False)],
+    ids=["no such path in the image", "an empty directory", "files the tmpfs would hide"],
+)
+def test_an_encrypted_pod_never_starts_over_image_files_its_tmpfs_would_hide(archive, started):
+    spec = ContainerRunSpec(image="img", name="pod_a", tmpfs=("/root/cache",), refuse_unplanned_volumes=True)
+    api = _ArchiveApi({} if archive is None else {"/root/cache": archive})
+    if started:
+        assert RentalDockerSdkClient(api)._run_container_sync(spec) == "cid" and api.started == ["cid"]
+        return
+    with pytest.raises(ImageFilesUnderTmpfs) as refused:
+        RentalDockerSdkClient(api)._run_container_sync(spec)
+    assert api.started == [] and refused.value.container_id == "cid"
+
+
+def test_the_requested_image_name_rides_on_a_label_for_the_guards_that_read_it(svc):  # noqa: F811
+    from services.const import LIUM_IMAGE_LABEL
+    from services.task.checks.sysbox_upgrade import ENGY_IMAGE, LAUNCH_COMMAND
+
+    assert _spec(svc, []).labels[LIUM_IMAGE_LABEL] == "img"  # the create itself runs the inspected image ID
+    # the guard sees an Engy container created by its image ID through that label
+    assert "{{json .Config.Labels}}" in LAUNCH_COMMAND and f"grep -q {ENGY_IMAGE}" in LAUNCH_COMMAND

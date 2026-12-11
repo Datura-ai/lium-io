@@ -100,8 +100,8 @@ class _FakeRentalDockerClient:
         if self.pull_error is not None:
             raise self.pull_error
 
-    async def image_volume_targets(self, *, image: str) -> tuple[str, ...]:
-        return ()
+    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
+        return image, ()
 
     async def run_container(self, spec) -> None:
         self.run_specs.append(spec)

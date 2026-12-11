@@ -6,6 +6,7 @@ import ipaddress
 import logging
 import posixpath
 import socket as socket_module
+import tarfile
 import tempfile
 import threading
 import time
@@ -15,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import TypeVar
 
@@ -148,6 +150,17 @@ class UnplannedContainerVolume(RentalDockerOperationError):
 
     def __init__(self) -> None:
         super().__init__("the image's VOLUME paths changed during the create; the pod was not started")
+
+
+class ImageFilesUnderTmpfs(RentalDockerOperationError):
+    """The image ships files at a VOLUME path the run spec mounts as a tmpfs (inside an encrypted pod's workspace): the
+    empty tmpfs would hide them from the pod's start, so the container is left unstarted. Fixed text, as above."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This image keeps files in a VOLUME path inside the pod's encrypted volume, where the pod would start "
+            "without them; deploy it with volume encryption off"
+        )
 
 
 class InflightCreateNameStillHeld(RentalDockerOperationError):
@@ -670,17 +683,19 @@ class RentalDockerSdkClient:
             ) from exc
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
 
-    async def image_volume_targets(self, *, image: str) -> tuple[str, ...]:
-        """The local image's declared VOLUME paths (Config.Volumes). The create keeps the image's name (guards read it
-        from .Config.Image); a tag moved since that brings a path the run spec did not plan is refused before the start
-        (refuse_unplanned_volumes)."""
+    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
+        """The local image's immutable Id and its declared VOLUME paths (Config.Volumes), read in one inspection:
+        the create runs that Id, so a tag moved since cannot bring paths the run spec did not plan."""
         try:
             image_attrs = await _in_docker_thread(self._api_client.inspect_image, image)
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK inspect image failed", exc)
             ) from exc
-        return tuple((image_attrs.get("Config") or {}).get("Volumes") or ())
+        image_id = image_attrs.get("Id")
+        if not isinstance(image_id, str) or not image_id:
+            raise RentalDockerOperationError("Docker SDK inspect image returned no Id")
+        return image_id, tuple((image_attrs.get("Config") or {}).get("Volumes") or ())
 
     def supports_volume_subpath(self) -> bool:
         """The daemon mounts a volume subpath (API 1.45, Docker 26): the client speaks the daemon's own version."""
@@ -1335,6 +1350,8 @@ class RentalDockerSdkClient:
                 spec, self._api_client.inspect_container(container_id or spec.name)
             ):
                 raise UnplannedContainerVolume()
+            if any(self._image_has_files_at_sync(container_id or spec.name, target) for target in spec.tmpfs):
+                raise ImageFilesUnderTmpfs()
             if spec.before_start is not None:
                 spec.before_start(
                     [
@@ -1356,6 +1373,23 @@ class RentalDockerSdkClient:
                 exc.container_id = container_id
             raise
         return container_id
+
+    def _image_has_files_at_sync(self, container: str, target: str) -> bool:
+        """Whether the image holds anything at `target`, read from the created, unstarted container (no mount is up
+        yet, so the archive is the image's own tree): its first entry is the path itself, a second one is a file."""
+        try:
+            stream, _ = self._api_client.get_archive(container, target)
+        except Exception as exc:
+            if _is_docker_not_found_error(exc):
+                return False  # the image has no such path; Docker makes the mount point
+            raise
+        try:
+            with tarfile.open(fileobj=_ChunkReader(stream), mode="r|") as archive:
+                return next(islice(archive, 1, None), None) is not None
+        finally:
+            close = getattr(stream, "close", None)
+            if close:
+                close()
 
     def _adopt_container_by_name_sync(self, spec: ContainerRunSpec) -> str | None:
         """The idempotency check before a retried `containers/create`.
@@ -2552,6 +2586,23 @@ def pull_progress_text(progress: dict[str, list] | None) -> str | None:
 
 def _with_default_tag(driver: str) -> str:
     return driver if ":" in driver else f"{driver}:latest"
+
+
+class _ChunkReader:
+    """A file-like read() over docker-py's archive chunks, for tarfile's stream mode: reads only what it parses."""
+
+    def __init__(self, chunks) -> None:
+        self._chunks, self._buffer = iter(chunks), b""
+
+    def read(self, size: int = -1) -> bytes:
+        while size < 0 or len(self._buffer) < size:
+            chunk = next(self._chunks, None)
+            if chunk is None:
+                break
+            self._buffer += chunk
+        size = len(self._buffer) if size < 0 else size
+        out, self._buffer = self._buffer[:size], self._buffer[size:]
+        return out
 
 
 def _is_docker_not_found_error(exc: Exception) -> bool:
