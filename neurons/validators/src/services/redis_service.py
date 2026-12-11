@@ -341,11 +341,19 @@ class ConnectorLeadLost(Exception):
 
 
 class BackendCommand(BaseModel):
-    # cut_off: a kept reset's run a connector start found running; its result is unknown, so it never runs again
-    state: Literal["running", "finished", "cut_off"]
+    state: Literal["running", "finished"]
     owner: str = ""
     responses: list[str] = []
     kept: bool = False  # a reset whose answer is kept until the backend's receipt
+
+    @property
+    def cut_off(self) -> bool:
+        return self.state == "running" and self.owner == CUT_OFF_OWNER
+
+
+# A kept reset's run a connector start found running: its result is unknown, so it never runs again. Stored as a running
+# claim of this owner, a shape every earlier validator reads (a rollback's start-up clear removes it, as it did any claim).
+CUT_OFF_OWNER = "cut-off"
 
 
 class InflightBackendCreate(BaseModel):
@@ -1411,10 +1419,10 @@ class RedisService:
 
     async def update_backend_command(
         self, command_id: str, claim: str, value: str, ttl: int
-    ) -> None:
-        """ttl 0 keeps the value until it is deleted."""
+    ) -> bool:
+        """ttl 0 keeps the value until it is deleted. False: the claim was no longer this one, nothing was written."""
         # Compare ownership atomically: a stale job must not touch a retry's claim.
-        await self.redis.eval(
+        written = await self.redis.eval(
             """
             if redis.call('GET', KEYS[1]) == ARGV[1] then
                 if ARGV[2] == '' then
@@ -1432,6 +1440,7 @@ class RedisService:
             value,
             ttl,
         )
+        return written is not None  # no match returns nil; a DEL or SET returns its reply
 
     async def index_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
         await self.redis.sadd(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
@@ -1445,7 +1454,8 @@ class RedisService:
         resend of it can never start a second run."""
         value = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
         if value is not None:
-            if BackendCommand.model_validate_json(value).state == "running":
+            command = BackendCommand.model_validate_json(value)
+            if command.state == "running" and not command.cut_off:
                 return
             await self.update_backend_command(command_id, value, "", 0)
         await self.redis.srem(index_key, command_id)
@@ -1483,7 +1493,11 @@ class RedisService:
             if command.state != "running":
                 continue
             command_id = (key.decode() if isinstance(key, bytes) else key).removeprefix(BACKEND_COMMAND_PREFIX)
-            cut_off = BackendCommand(state="cut_off", kept=True).model_dump_json() if command.kept else ""
+            if command.cut_off:
+                continue
+            cut_off = (
+                BackendCommand(state="running", owner=CUT_OFF_OWNER, kept=True).model_dump_json() if command.kept else ""
+            )
             written = await self.redis.eval(
                 """
                 if redis.call('GET', KEYS[2]) ~= ARGV[3] then

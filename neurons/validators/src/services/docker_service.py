@@ -164,7 +164,13 @@ from services.gpu_clocks import (
     reset_leftover_clock_locks,
     reset_pod_clock_locks,
 )
-from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetRefused, GpuResetReport, reset_pod_gpus
+from services.gpu_reset import (
+    RECENT_RENTER_GPU_RESET_SECONDS,
+    GpuResetRefused,
+    GpuResetReport,
+    _reset_unit_pending,
+    reset_pod_gpus,
+)
 from services.gpu_wedge import cure_wedged_gpus, query_wedged_gpu_uuids
 from services.hung_gpu_reset import HungGpuResult, reset_hung_pod_gpus
 from services.host_memory_guard import TIMEOUT_SECONDS as HOST_MEMORY_GUARD_TIMEOUT_SECONDS
@@ -1598,6 +1604,11 @@ def failure_step_detail(exc: BaseException, current_step: str | None) -> str | N
     if _is_dead_docker_ssh_session(exc):
         return DEAD_DOCKER_SSH_SESSION_HINT
     return None
+
+
+# set by the connector around the resend of a reset a connector start cut off: that reset reads the host only, to
+# show its reset unit gone (ok), and changes nothing
+cut_off_reset_check: contextvars.ContextVar[bool] = contextvars.ContextVar("cut_off_reset_check", default=False)
 
 
 class CustomBuildFailed(Exception):
@@ -17602,6 +17613,8 @@ class DockerService:
         pending-pod mark (kind gpu_reset) is held throughout, so the rented GPU checks skip the pod
         and no verified-job reset it can cause is sent: a renter's reset is never a provider fault. A short
         recent-reset mark then covers the scrape that ends just after it."""
+        if cut_off_reset_check.get():
+            return await self.check_cut_off_reset(payload, executor_info, keypair, private_key)
 
         async def mark_recent(report: GpuResetReport | None, default_extra: dict) -> None:
             # a scrape that ends just after the reset can still miss cards: keep a short mark past the pending one;
@@ -17689,6 +17702,46 @@ class DockerService:
             detail=report.detail,
             pod_stopped=report.stopped_during_reset,
             stopped_by_reset=report.pod_stopped,
+        )
+
+    async def check_cut_off_reset(
+        self,
+        payload: ResetPodGpuRequest,
+        executor_info: ExecutorSSHInfo,
+        keypair: bittensor.Keypair,
+        private_key: str,
+    ) -> PodGpuResetResult:
+        """ok only when the host shows no reset unit left (the one a connector start cut off ran in it); nothing on
+        the host is changed. Every other outcome, an unreached host included, is not ok."""
+
+        async def operate(runner: SSHCommandRunner, private_key: str, known_hosts_policy, default_extra: dict):
+            if await _reset_unit_pending(runner):
+                return GpuResetReport(
+                    ok=False, error_code=GpuResetErrorCode.OperationInProgress, detail="a GPU reset unit may still run"
+                )
+            return GpuResetReport(ok=True)
+
+        report: GpuResetReport = await self._pod_gpu_operation(
+            payload,
+            executor_info,
+            keypair,
+            private_key,
+            label="Check a cut-off GPU reset",
+            kind=GPU_RESET_PENDING_KIND,
+            operate=operate,
+            failed=lambda detail: GpuResetReport(ok=False, error_code=GpuResetErrorCode.OperationInProgress, detail=detail),
+            gpu_uuids=payload.gpu_uuids,
+        )
+        return PodGpuResetResult(
+            miner_hotkey=payload.miner_hotkey,
+            executor_id=payload.executor_id,
+            pod_id=payload.pod_id,
+            workload_kind=payload.workload_kind,
+            request_id=payload.request_id,
+            ok=report.ok,
+            error_code=report.error_code,
+            detail=report.detail,
+            pod_stopped=None,
         )
 
     async def lock_pod_gpu_clocks(

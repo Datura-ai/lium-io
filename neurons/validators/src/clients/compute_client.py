@@ -8,7 +8,7 @@ import signal
 import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from typing import Awaitable, Callable, NoReturn
+from typing import Awaitable, Callable, NoReturn, TypeVar
 from uuid import UUID, uuid4
 
 import aiohttp
@@ -93,7 +93,7 @@ from websockets.asyncio.client import ClientConnection
 from core.config import settings
 from core.utils import _m, get_extra_info
 from clients.subtensor_client import SubtensorClient
-from services.docker_service import create_steps_after_reply, executor_key, inflight_creates
+from services.docker_service import create_steps_after_reply, cut_off_reset_check, executor_key, inflight_creates
 from services.gpu_reset import renter_gpu_reset_in_progress, renter_gpu_reset_recent, reset_caused
 from services.miner_service import _KEY_REMOVALS_AFTER_STOP_RETRY, MinerService
 from services.task.event_report_fit import MAX_FRAME_BYTES
@@ -118,6 +118,7 @@ from clients.handlers.backup_handler import BackupHandler
 from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 # DAH-2792: the keepalive pong queues behind a scoring-cycle burst and missed the 20 s default;
 # mirrors ws_ping_* in compute-app apps/server/src/core/uvicorn_worker.py, which holds the burst.
@@ -1197,23 +1198,23 @@ class ComputeClient:
                 else ""
             )
             # a claim left running holds its command for good, so the end is stored before the command counts as done
-            await self._until_stored(
+            stored = await self._until_stored(
                 f"finish backend command {command_id}",
                 lambda: redis_service.update_backend_command(
                     command_id, claim, value, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
                 ),
             )
-            if held:
+            # a claim taken from this run (a connector start cut it off) has its answer from the new leader only
+            if held and stored:
                 async with self.lock:
                     for message in held:
                         self.message_queue.append(message)
 
-    async def _until_stored(self, what: str, store: Callable[[], Awaitable[None]]) -> None:
+    async def _until_stored(self, what: str, store: Callable[[], Awaitable[T]]) -> T:
         """Retries an owner-checked Redis write until it lands; a repeat after a lost reply changes nothing."""
         while True:
             try:
-                await store()
-                return
+                return await store()
             except Exception:
                 logger.exception("Failed to %s; retrying", what)
                 await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
@@ -1235,7 +1236,20 @@ class ComputeClient:
 
     async def _answer_cut_off_reset(self, job_request: ResetPodGpuRequest, existing: BackendCommand) -> None:
         """Its run may have reset the GPUs before the connector start cut it off: answered as unknown and kept as that
-        answer, so every resend replays it and none runs the reset again."""
+        answer, so every resend replays it and none runs the reset again. Any answer ends the backend's hold on the pod,
+        so none is sent until the host shows the run's reset unit gone; until then the resend gets no reply."""
+        extra = get_extra_info({**self.logging_extra, "command_id": job_request.command_id})
+        flag = cut_off_reset_check.set(True)
+        try:
+            check = await self.miner_service.handle_container(job_request)
+        finally:
+            cut_off_reset_check.reset(flag)
+        if not (isinstance(check, PodGpuResetResult) and check.ok):
+            logger.warning(_m(
+                "Cut-off GPU reset not answered: the host does not show it stopped",
+                extra={**extra, "detail": getattr(check, "detail", None) or str(check)},
+            ))
+            return
         reply = PodGpuResetResult(
             miner_hotkey=job_request.miner_hotkey,
             executor_id=job_request.executor_id,
@@ -1248,12 +1262,14 @@ class ComputeClient:
             pod_stopped=None,
         )
         answer = BackendCommand(state="finished", responses=[reply.model_dump_json()], kept=True).model_dump_json()
-        try:
-            await self.miner_service.redis_service.update_backend_command(
+        # only the resend whose write lands answers: another one, or a receipt, has changed the record since
+        if not await self._until_stored(
+            f"keep the answer of cut-off GPU reset {job_request.command_id}",
+            lambda: self.miner_service.redis_service.update_backend_command(
                 job_request.command_id, existing.model_dump_json(), answer, 0
-            )
-        except Exception:
-            logger.exception("Failed to keep the answer of a cut-off GPU reset: %s", job_request.command_id)
+            ),
+        ):
+            return
         async with self.lock:
             self.message_queue.append(reply)
 
@@ -1261,7 +1277,7 @@ class ComputeClient:
         self, job_request: BaseServerRequest, existing: BackendCommand
     ) -> None:
         command_id = job_request.command_id
-        if existing.state == "cut_off":
+        if existing.cut_off:
             return await self._answer_cut_off_reset(job_request, existing)
         if existing.state == "finished":
             try:
@@ -1659,13 +1675,16 @@ class ComputeClient:
         extra = get_extra_info(self.logging_extra)
         while True:
             await asyncio.sleep(LEAD_RENEWAL_INTERVAL_SECONDS)
+            # one handler for every Redis error, the re-take included: an error escaping it would end this task, and a
+            # start-up write waiting on the lead would then retry for good
             try:
-                await lock.reacquire()
-            except redis.exceptions.LockNotOwnedError:
-                # expired in a Redis outage or a stalled loop: lead on if nobody took over, else stop
-                if not await lock.acquire(blocking=False):
-                    logger.error(_m("Another connector took the lead; exiting", extra=extra))
-                    os._exit(1)
+                try:
+                    await lock.reacquire()
+                except redis.exceptions.LockNotOwnedError:
+                    # expired in a Redis outage or a stalled loop: lead on if nobody took over, else stop
+                    if not await lock.acquire(blocking=False):
+                        logger.error(_m("Another connector took the lead; exiting", extra=extra))
+                        os._exit(1)
             except Exception as exc:
                 logger.warning(_m("Could not renew the connector lead", extra={**extra, "error": str(exc)}))
 

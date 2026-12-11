@@ -55,8 +55,9 @@ class FakeRedis:
         if await self.get(key) == claim:
             if value:
                 await self.set(key, value, ex=ttl)
-            else:
-                await self.delete(key)
+                return "OK"
+            await self.delete(key)
+            return 1
 
     async def hset(self, key, field, value):
         self.values.setdefault(key, ({}, float("inf")))[0][field] = value

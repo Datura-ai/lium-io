@@ -88,6 +88,32 @@ async def test_a_redis_error_while_taking_the_lead_unreadies_the_pod_and_retries
     assert ready.exists()
 
 
+@pytest.mark.asyncio
+async def test_a_redis_error_while_taking_a_lost_lead_back_keeps_the_lead_task_running(monkeypatch) -> None:
+    monkeypatch.setattr(compute_client, "LEAD_RENEWAL_INTERVAL_SECONDS", 0.01)
+    retaken = asyncio.Event()
+    acquires = []
+
+    class Lock:
+        async def reacquire(self):
+            if not retaken.is_set():
+                raise redis.exceptions.LockNotOwnedError("expired")
+
+        async def acquire(self, blocking=True):
+            acquires.append(blocking)
+            if len(acquires) == 1:
+                raise redis.exceptions.ConnectionError("failover")
+            retaken.set()
+            return True
+
+    task = asyncio.create_task(_client(FakeServer())._keep_connector_lead(Lock()))
+    await asyncio.wait_for(retaken.wait(), 2)
+    await asyncio.sleep(0.05)
+    assert not task.done()  # the error was retried, not the end of the renewal
+    assert acquires == [False, False]
+    task.cancel()
+
+
 def test_an_unready_connector_has_no_ready_file(tmp_path, monkeypatch) -> None:
     ready = tmp_path / "ready"
     monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(ready))
