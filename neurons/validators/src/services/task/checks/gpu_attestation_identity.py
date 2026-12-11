@@ -31,6 +31,7 @@ from services.redis_service import (
     KEY_TTL_SECONDS,
     KEY_UUID,
     VERIFIED_JOB_COUNT_KEY,
+    ReadChanged,
     RedisWrites,
     anchor_holder,
     anchor_uuids,
@@ -108,6 +109,8 @@ ATTEST_TIMEOUT_SECONDS = 60
 KEY_HW = "gpu_identity:hw"  # GPU UUID -> {name, capacity, serial, vbios, pci, board_part}
 KEY_SERIAL = "gpu_identity:serial"  # board serial -> GPU UUID, across executors and hotkeys
 KEY_HOST = "gpu_identity:host"  # executor address:port -> {uuids, slots}
+# a cycle whose decided keys change before every commit is left unread: no pass mark, no attested cards
+IDENTITY_READ_ATTEMPTS = 3
 # A new set of cards becomes the node's anchor (GpuFingerprintCheck) only without these (a card known under another
 # UUID, or a UUID seen before as other hardware) and with no card another node's anchor holds (the GPU anchor index in
 # redis_service). Refused in every mode: shadow must not move the anchor onto them.
@@ -473,6 +476,8 @@ class GpuAttestationIdentityCheck:
         identities = [v["identity"] for v in verified.values()]
         if len(set(identities)) != len(identities):
             findings.append("one_card_under_several_uuids")
+        if len({gpu_uuid_key(u) for u in reported}) != len(reported):
+            findings.append("duplicate_uuid")  # one UUID in two spellings: two cards would share its pins
         if len({hw["name"] for hw in hw_by_uuid.values() if hw.get("name")}) > 1:
             findings.append("mixed_models_one_host")
         serials = [_serial(hw) for hw in hw_by_uuid.values() if _serial(hw)]
@@ -484,135 +489,144 @@ class GpuAttestationIdentityCheck:
             v["status"] == "below" for v in cc_vbios.values()
         )
 
-        moved: dict[str, str] = {}
-        changed: dict[str, list[str]] = {}
-        elsewhere: dict[str, str] = {}  # GPU UUID -> the other executor whose anchor holds it
-        holders_seen: dict[str, str | None] = {}  # GPU UUID -> the anchor index's holder as read here
-        unread = False  # the record could not be read: nothing above says whether the cards are held elsewhere
         placeholders = [u for u in reported if placeholder_uuid(u)]
         slots = host_slots(hw_by_uuid)
         host_key = f"{KEY_HOST}:{ctx.executor.address}:{ctx.executor.port}"
         own = anchor_holder(ctx.miner_hotkey, str(ctx.executor.uuid))
-        try:
-            redis = ctx.services.redis
-            # Every read in one MGET: each call holds the validator-wide Redis lock, and one call per key
-            # left a multi-GPU node waiting minutes behind the other jobs (p90 186 s, 20 Oct).
-            keys = [host_key, GPU_ANCHOR_HOLDERS_BUILT_KEY]
-            for gpu_uuid in reported:
-                keys += _pin_keys(KEY_UUID, gpu_uuid)
-                keys.append(gpu_anchor_holder_key(gpu_uuid))
-                if identity := verified.get(gpu_uuid, {}).get("identity"):
-                    keys.append(f"{KEY_IDENTITY}:{identity}")
-                if hw := hw_by_uuid.get(gpu_uuid):
-                    keys += _pin_keys(KEY_HW, gpu_uuid)
-                    if serial := _serial(hw):
-                        keys.append(f"{KEY_SERIAL}:{serial}")
-            stored = dict(zip(keys, (_text(v) for v in await redis.mget(keys))))
-            if stored[GPU_ANCHOR_HOLDERS_BUILT_KEY] != GPU_ANCHOR_HOLDERS_BUILT:
-                # an index still being built may miss a card's holder: no claim is cleared on it
-                if not await redis.backfill_gpu_anchor_holders():
-                    raise RuntimeError("GPU anchor index is being built")
-                held_keys = [gpu_anchor_holder_key(u) for u in reported]
-                stored.update(zip(held_keys, (_text(v) for v in await redis.mget(held_keys))))
-            holders_seen = {gpu_uuid_key(u): stored[gpu_anchor_holder_key(u)] for u in reported}
-            anchored = set(anchor_uuids(ctx.verified))
-            anchored_since = float((ctx.verified or {}).get("anchored_at") or 0)
-            foreign = {u: h for u in reported if (h := holders_seen[gpu_uuid_key(u)]) and h != own}
-            if foreign:
-                others = sorted(set(foreign.values()))
-                cards = sorted(foreign)
-                marks = await redis.mget(
-                    [gpu_identity_pass_key(h) for h in others] + [gpu_attested_key(u) for u in cards]
-                )
-                passes = dict(zip(others, (_text(v) for v in marks[: len(others)])))
-                attested = dict(zip(cards, (_text(v) for v in marks[len(others) :])))
-                raw_records = await redis.hmget(VERIFIED_JOB_COUNT_KEY, others)
-                records = {h: json.loads(r or "{}") for h, r in zip(others, raw_records)}
-                now = time.time()
-                for gpu_uuid, holder in foreign.items():
-                    # an entry whose record no longer anchors the card holds nothing; a card of this node's own anchor
-                    # is held against it only by an anchor set on the card after its own (the card was released and
-                    # taken), never by one the index build preferred
-                    holds = gpu_uuid_key(gpu_uuid) in anchor_uuids(records[holder]) and (
-                        gpu_uuid_key(gpu_uuid) not in anchored
-                        or float(records[holder].get("anchored_at") or 0) > anchored_since
+        decided = list(findings)
+        for _ in range(IDENTITY_READ_ATTEMPTS):
+            findings = list(decided)
+            moved: dict[str, str] = {}
+            changed: dict[str, list[str]] = {}
+            elsewhere: dict[str, str] = {}  # GPU UUID -> the other executor whose anchor holds it
+            holders_seen: dict[str, str | None] = {}  # GPU UUID -> the anchor index's holder as read here
+            unread = False  # the record could not be read: nothing above says whether the cards are held elsewhere
+            try:
+                redis = ctx.services.redis
+                # Every read in one MGET: each call holds the validator-wide Redis lock, and one call per key
+                # left a multi-GPU node waiting minutes behind the other jobs (p90 186 s, 20 Oct).
+                keys = [host_key, GPU_ANCHOR_HOLDERS_BUILT_KEY]
+                for gpu_uuid in reported:
+                    keys += _pin_keys(KEY_UUID, gpu_uuid)
+                    keys.append(gpu_anchor_holder_key(gpu_uuid))
+                    if identity := verified.get(gpu_uuid, {}).get("identity"):
+                        keys.append(f"{KEY_IDENTITY}:{identity}")
+                    if hw := hw_by_uuid.get(gpu_uuid):
+                        keys += _pin_keys(KEY_HW, gpu_uuid)
+                        if serial := _serial(hw):
+                            keys.append(f"{KEY_SERIAL}:{serial}")
+                stored = dict(zip(keys, (_text(v) for v in await redis.mget(keys))))
+                if stored[GPU_ANCHOR_HOLDERS_BUILT_KEY] != GPU_ANCHOR_HOLDERS_BUILT:
+                    # an index still being built may miss a card's holder: no claim is cleared on it
+                    if not await redis.backfill_gpu_anchor_holders():
+                        raise RuntimeError("GPU anchor index is being built")
+                    held_keys = [gpu_anchor_holder_key(u) for u in reported]
+                    stored.update(zip(held_keys, (_text(v) for v in await redis.mget(held_keys))))
+                holders_seen = {gpu_uuid_key(u): stored[gpu_anchor_holder_key(u)] for u in reported}
+                anchored = set(anchor_uuids(ctx.verified))
+                anchored_since = float((ctx.verified or {}).get("anchored_at") or 0)
+                foreign = {u: h for u in reported if (h := holders_seen[gpu_uuid_key(u)]) and h != own}
+                if foreign:
+                    others = sorted(set(foreign.values()))
+                    cards = sorted(foreign)
+                    marks = await redis.mget(
+                        [gpu_identity_pass_key(h) for h in others] + [gpu_attested_key(u) for u in cards]
                     )
-                    if holds and holder_still_held(
-                        holder, passes[holder], ctx.miner_hotkey, now, attested[gpu_uuid],
-                        verified.get(gpu_uuid, {}).get("identity"),
-                    ):
-                        elsewhere[gpu_uuid] = holder_executor(holder)
-            for gpu_uuid in reported:
-                pinned = _pin(stored, KEY_UUID, gpu_uuid)
-                identity = verified.get(gpu_uuid, {}).get("identity")
-                if pinned and identity and pinned != identity:
-                    moved[gpu_uuid] = "uuid_changed_identity"
-                elif pinned and (gpu_uuid in unavailable or gpu_uuid in invalid):
-                    moved[gpu_uuid] = "attested_before_unavailable_now"
-                if identity:
-                    owner = stored[f"{KEY_IDENTITY}:{identity}"]
-                    if owner and gpu_uuid_key(owner) != gpu_uuid_key(gpu_uuid):
-                        moved[gpu_uuid] = f"identity_was_under:{owner}"
-                hw = hw_by_uuid.get(gpu_uuid)
-                if hw:
-                    previous_hw = _pin(stored, KEY_HW, gpu_uuid)
-                    if previous_hw and (fields := hw_changes(json.loads(previous_hw), hw, sxm_on_pcie_adapter)):
-                        changed[gpu_uuid] = fields
-                    if serial := _serial(hw):
-                        owner = stored[f"{KEY_SERIAL}:{serial}"]
+                    passes = dict(zip(others, (_text(v) for v in marks[: len(others)])))
+                    attested = dict(zip(cards, (_text(v) for v in marks[len(others) :])))
+                    raw_records = await redis.hmget(VERIFIED_JOB_COUNT_KEY, others)
+                    records = {h: json.loads(r or "{}") for h, r in zip(others, raw_records)}
+                    now = time.time()
+                    for gpu_uuid, holder in foreign.items():
+                        # an entry whose record no longer anchors the card holds nothing; a card of this node's own anchor
+                        # is held against it only by an anchor set on the card after its own (the card was released and
+                        # taken), never by one the index build preferred
+                        holds = gpu_uuid_key(gpu_uuid) in anchor_uuids(records[holder]) and (
+                            gpu_uuid_key(gpu_uuid) not in anchored
+                            or float(records[holder].get("anchored_at") or 0) > anchored_since
+                        )
+                        if holds and holder_still_held(
+                            holder, passes[holder], ctx.miner_hotkey, now, attested[gpu_uuid],
+                            verified.get(gpu_uuid, {}).get("identity"),
+                        ):
+                            elsewhere[gpu_uuid] = holder_executor(holder)
+                for gpu_uuid in reported:
+                    pinned = _pin(stored, KEY_UUID, gpu_uuid)
+                    identity = verified.get(gpu_uuid, {}).get("identity")
+                    if pinned and identity and pinned != identity:
+                        moved[gpu_uuid] = "uuid_changed_identity"
+                    elif pinned and (gpu_uuid in unavailable or gpu_uuid in invalid):
+                        moved[gpu_uuid] = "attested_before_unavailable_now"
+                    if identity:
+                        owner = stored[f"{KEY_IDENTITY}:{identity}"]
                         if owner and gpu_uuid_key(owner) != gpu_uuid_key(gpu_uuid):
-                            moved[gpu_uuid] = f"serial_was_under:{owner}"
-                            findings.append("serial_moved")
-            previous_host = stored[host_key]
-            previous_host = json.loads(previous_host) if previous_host else None
-            if (
-                previous_host
-                and slots
-                and stored_slots(previous_host) == slots
-                and not set(previous_host.get("uuids") or []) & set(reported)
-                and not all(_serial(hw) for hw in hw_by_uuid.values())
-            ):
-                # every UUID new, same models in the same slots, no serials to tell the cards apart: renamed cards.
-                # With a real serial on every card, a known card under a new UUID is serial_moved; none moved means
-                # a different card set (e.g. a VM moved to new hardware), so it is re-pinned below.
-                findings.append("uuids_changed_same_slots")
-            if any(m.startswith("identity_was_under") for m in moved.values()):
-                findings.append("identity_moved")  # the attested card under a new UUID: a swap
-            if any(m in ("uuid_changed_identity", "attested_before_unavailable_now") for m in moved.values()):
-                findings.append("identity_changed")  # the UUID now on another card, or gone dark
-            if changed:
-                findings.append("hardware_changed_under_uuid")
-            writes = RedisWrites()
-            if not (
-                _reanchor_refused(ctx, placeholders, elsewhere, findings, unread=False)
-                or cc_vbios_fails
-                or (findings and settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED)
-            ):
-                # the node keeps holding its anchored cards while this stays fresh, so only a passing verdict renews it
-                writes.set(gpu_identity_pass_key(own), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS)
-            if not findings:  # a node under a finding cannot rewrite its per-card pins
-                # a card whose index entry another record holds is not this node's to pin: the pins bind a UUID to a
-                # card for every node, and the host chooses which UUID it pairs with a card. So a coexisting node's
-                # attested card gets no identity pin either: "an identity may not change UUID" holds for pinned
-                # cards only
-                for gpu_uuid, v in verified.items():
-                    if gpu_uuid in foreign:
-                        continue
-                    # re-read and watched at the write: a binding committed since this cycle's read is kept
-                    writes.pin(gpu_uuid, v["identity"])
-                for gpu_uuid, hw in hw_by_uuid.items():
-                    if gpu_uuid in foreign:
-                        continue
-                    writes.set(f"{KEY_HW}:{gpu_uuid_key(gpu_uuid)}", json.dumps(hw), ex=KEY_TTL_SECONDS)
-                    if serial := _serial(hw):
-                        writes.set(f"{KEY_SERIAL}:{serial}", gpu_uuid_key(gpu_uuid), ex=KEY_TTL_SECONDS)
-            if slots:  # always: a whole-set change is reported once, not on every cycle for the TTL
-                writes.set(host_key, json.dumps({"uuids": reported, "slots": slots}), ex=KEY_TTL_SECONDS)
-            if self.record:
-                await redis.write_atomically(writes)
-        except Exception:
-            unread = True
-            logger.warning("gpu identity record unavailable", exc_info=True, extra=ctx.default_extra)
+                            moved[gpu_uuid] = f"identity_was_under:{owner}"
+                    hw = hw_by_uuid.get(gpu_uuid)
+                    if hw:
+                        previous_hw = _pin(stored, KEY_HW, gpu_uuid)
+                        if previous_hw and (fields := hw_changes(json.loads(previous_hw), hw, sxm_on_pcie_adapter)):
+                            changed[gpu_uuid] = fields
+                        if serial := _serial(hw):
+                            owner = stored[f"{KEY_SERIAL}:{serial}"]
+                            if owner and gpu_uuid_key(owner) != gpu_uuid_key(gpu_uuid):
+                                moved[gpu_uuid] = f"serial_was_under:{owner}"
+                                findings.append("serial_moved")
+                previous_host = stored[host_key]
+                previous_host = json.loads(previous_host) if previous_host else None
+                if (
+                    previous_host
+                    and slots
+                    and stored_slots(previous_host) == slots
+                    and not set(previous_host.get("uuids") or []) & set(reported)
+                    and not all(_serial(hw) for hw in hw_by_uuid.values())
+                ):
+                    # every UUID new, same models in the same slots, no serials to tell the cards apart: renamed cards.
+                    # With a real serial on every card, a known card under a new UUID is serial_moved; none moved means
+                    # a different card set (e.g. a VM moved to new hardware), so it is re-pinned below.
+                    findings.append("uuids_changed_same_slots")
+                if any(m.startswith("identity_was_under") for m in moved.values()):
+                    findings.append("identity_moved")  # the attested card under a new UUID: a swap
+                if any(m in ("uuid_changed_identity", "attested_before_unavailable_now") for m in moved.values()):
+                    findings.append("identity_changed")  # the UUID now on another card, or gone dark
+                if changed:
+                    findings.append("hardware_changed_under_uuid")
+                writes = RedisWrites()
+                if not (
+                    _reanchor_refused(ctx, placeholders, elsewhere, findings, unread=False)
+                    or cc_vbios_fails
+                    or (findings and settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED)
+                ):
+                    # the node keeps holding its anchored cards while this stays fresh, so only a passing verdict renews it
+                    writes.set(gpu_identity_pass_key(own), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS)
+                if not findings:  # a node under a finding cannot rewrite its per-card pins
+                    # a card whose index entry another record holds is not this node's to pin: the pins bind a UUID to a
+                    # card for every node, and the host chooses which UUID it pairs with a card. So a coexisting node's
+                    # attested card gets no identity pin either: "an identity may not change UUID" holds for pinned
+                    # cards only
+                    for gpu_uuid, v in verified.items():
+                        if gpu_uuid in foreign:
+                            continue
+                        writes.set(f"{KEY_UUID}:{gpu_uuid_key(gpu_uuid)}", v["identity"], ex=KEY_TTL_SECONDS)
+                        writes.set(f"{KEY_IDENTITY}:{v['identity']}", gpu_uuid_key(gpu_uuid), ex=KEY_TTL_SECONDS)
+                    for gpu_uuid, hw in hw_by_uuid.items():
+                        if gpu_uuid in foreign:
+                            continue
+                        writes.set(f"{KEY_HW}:{gpu_uuid_key(gpu_uuid)}", json.dumps(hw), ex=KEY_TTL_SECONDS)
+                        if serial := _serial(hw):
+                            writes.set(f"{KEY_SERIAL}:{serial}", gpu_uuid_key(gpu_uuid), ex=KEY_TTL_SECONDS)
+                if slots:  # always: a whole-set change is reported once, not on every cycle for the TTL
+                    writes.set(host_key, json.dumps({"uuids": reported, "slots": slots}), ex=KEY_TTL_SECONDS)
+                if self.record:
+                    # committed only while every key decided on above still holds what was read; a change since
+                    # (another node's pin, serial, hardware or holder entry) re-runs the read and the decision
+                    await redis.write_atomically(writes.unchanged(stored))
+            except ReadChanged:
+                unread = True
+                continue
+            except Exception:
+                unread = True
+                logger.warning("gpu identity record unavailable", exc_info=True, extra=ctx.default_extra)
+            break
 
         if cc_vbios:
             logger.warning(

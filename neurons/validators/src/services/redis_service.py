@@ -239,6 +239,12 @@ EXPRESS_LANE_RECHECK_ONCE_PREFIX = "express_lane:recheck_once"
 # executor id -> how many times it was requested; a run ends only the request it started from (review 4510532999)
 EXPRESS_LANE_RECHECK_GENERATIONS_HASH = "express_lane:recheck_generations"
 RECHECK_POP_ATTEMPTS = 5
+# a watched write that keeps aborting applies nothing and raises ReadChanged rather than retrying forever
+WRITE_ATTEMPTS = 5
+
+
+class ReadChanged(Exception):
+    """A watched write found a key its caller decided on changed, or kept aborting: nothing was applied."""
 # When the express lane first saw a never-validated executor (epoch s), kept across validator restarts:
 # an in-memory stamp restarted with every rollout and logged discovery waits of up to 25 min (5 Nov).
 EXPRESS_LANE_FIRST_SEEN_PREFIX = "express_lane:first_seen"
@@ -402,11 +408,11 @@ class RedisWrites:
 
     def __init__(self):
         self.ops: list[RedisWrite] = []
-        self.pins: list[tuple[str, str]] = []
+        self.read: dict[str, str | None] = {}
 
-    def pin(self, gpu_uuid: str, identity: str) -> "RedisWrites":
-        """The card's UUID and identity pins (KEY_UUID, KEY_IDENTITY), written only where pin_free holds at the commit."""
-        self.pins.append((gpu_uuid_key(gpu_uuid), identity))
+    def unchanged(self, read: dict[str, str | None]) -> "RedisWrites":
+        """The keys the caller decided on, as it read them: the commit applies nothing if one changed since."""
+        self.read.update(read)
         return self
 
     def set(self, key: str, value: str, ex: int | None = None) -> "RedisWrites":
@@ -434,7 +440,7 @@ class RedisWrites:
         return self
 
     def __len__(self) -> int:
-        return len(self.ops) + len(self.pins)
+        return len(self.ops)
 
 
 class RecentGpuReset(BaseModel):
@@ -1261,35 +1267,30 @@ class RedisService:
         way; the caller sees "this transition did not happen" or the whole transition). The server
         refusing one command is a bug in the batch, not a Redis state.
 
-        The pins (`writes.pin`) are watched and re-read first and written only where pin_free holds, so a binding
-        written after the caller's read is kept; one written before the commit aborts it and the retry re-reads.
+        The keys the caller decided on (`writes.unchanged`) are watched and re-read first: if one changed since the
+        caller read it, nothing is applied and ReadChanged is raised, so the caller decides again on what is there
+        now. A change before the commit aborts it and the retry re-reads; after WRITE_ATTEMPTS aborts, ReadChanged.
         """
-        if not writes:
+        if not (writes or writes.read):
             return
         async with self.redis.pipeline(transaction=True) as pipe:
-            while True:
+            for _ in range(WRITE_ATTEMPTS):
                 try:
-                    free: list[tuple[str, str]] = []
-                    if writes.pins:
-                        keys = [k for card, identity in writes.pins for k in pin_keys(card, identity)]
-                        await pipe.watch(*keys)
-                        pinned = [_decoded(v) for v in await pipe.mget(keys)]
-                        free = [
-                            (card, identity)
-                            for (card, identity), by_uuid, by_identity in zip(writes.pins, pinned[::2], pinned[1::2])
-                            if pin_free(card, identity, by_uuid, by_identity)
-                        ]
+                    if writes.read:
+                        await pipe.watch(*writes.read)
+                        now = [_decoded(v) for v in await pipe.mget(list(writes.read))]
+                        if now != list(writes.read.values()):
+                            raise ReadChanged("a key the write was decided on changed since it was read")
+                        if not writes:  # nothing to write: the read it was decided on still holds
+                            return
                         pipe.multi()
                     for write in writes.ops:
                         getattr(pipe, write.command)(*write.args, **write.kwargs)
-                    for card, identity in free:
-                        uuid_key, identity_key = pin_keys(card, identity)
-                        pipe.set(uuid_key, identity, ex=KEY_TTL_SECONDS)
-                        pipe.set(identity_key, card, ex=KEY_TTL_SECONDS)
                     await pipe.execute()
                     return
                 except redis.exceptions.WatchError:
                     continue
+        raise ReadChanged(f"the decided keys kept changing: {WRITE_ATTEMPTS} commits aborted")
 
     async def clear_by_pattern(self, pattern: str):
         async with self.lock:
@@ -1841,7 +1842,7 @@ class RedisService:
         proof holds a card against a claim under another hotkey only when the claim attests that same identity. A set
         anchor carries `anchored_at`, the time it was set, kept until the anchor moves again."""
         async with self.redis.pipeline(transaction=True) as pipe:
-            while True:
+            for _ in range(WRITE_ATTEMPTS):
                 try:
                     await pipe.watch(VERIFIED_JOB_COUNT_KEY)
                     raw = await pipe.hget(VERIFIED_JOB_COUNT_KEY, field)
@@ -1874,8 +1875,22 @@ class RedisService:
                         raw_records = await pipe.hmget(VERIFIED_JOB_COUNT_KEY, others)
                         records = {h: anchor_uuids(json.loads(r) if r else {}) for h, r in zip(others, raw_records)}
                     proven = {gpu_uuid_key(u): i for u, i in (attested or {}).items()}
+                    # a pin only where pin_free holds; both pins are watched, so a binding written before the commit
+                    # aborts it and the retry keeps it
+                    pin_cards = [u for u in new if u in proven]
+                    pins_free: set[str] = set()
+                    if pin_cards:
+                        keys = [k for u in pin_cards for k in pin_keys(u, proven[u])]
+                        await pipe.watch(*keys)
+                        pinned = [_decoded(v) for v in await pipe.mget(keys)]
+                        pins_free = {
+                            u
+                            for u, by_uuid, by_identity in zip(pin_cards, pinned[::2], pinned[1::2])
+                            if pin_free(u, proven[u], by_uuid, by_identity)
+                        }
                     now = time.time()
-                    if any(
+                    # a card new to the anchor whose pin binds another card is a lost claim too: the old anchor stays
+                    if any(u in proven and u not in pins_free for u in taken) or any(
                         holders[u] is not None
                         and holders[u] != field
                         and (
@@ -1892,7 +1907,7 @@ class RedisService:
                     ):
                         logger.warning(
                             _m(
-                                "GPU anchor not moved: a card of the new set got another holder this cycle",
+                                "GPU anchor not moved: a card of the new set got another holder or binding this cycle",
                                 extra={"executor_uuid": holder_executor(field)},
                             )
                         )
@@ -1942,19 +1957,6 @@ class RedisService:
                             for u, v in zip(left, await pipe.mget(left_keys))
                             if (_decoded(v) or "").split(" ")[0] == field
                         ]
-                    # a pin only where pin_free holds, as write_atomically writes the check's; both are watched, so a
-                    # binding written before the commit aborts it and the retry keeps it
-                    pin_cards = [u for u in ours if u in proven]
-                    pins_free: set[str] = set()
-                    if pin_cards:
-                        keys = [k for u in pin_cards for k in pin_keys(u, proven[u])]
-                        await pipe.watch(*keys)
-                        pinned = [_decoded(v) for v in await pipe.mget(keys)]
-                        pins_free = {
-                            u
-                            for u, by_uuid, by_identity in zip(pin_cards, pinned[::2], pinned[1::2])
-                            if pin_free(u, proven[u], by_uuid, by_identity)
-                        }
                     anchored_at = int(time.time()) if moved and new else current.get("anchored_at") if new else None
                     data = {k: v for k, v in data.items() if k != "anchored_at"}
                     if anchored_at:
@@ -1971,19 +1973,19 @@ class RedisService:
                         take = (u in taken and u not in coexist) or u in retaken
                         pipe.set(gpu_anchor_holder_key(u), field, nx=not take)
                     for u in ours:
-                        if u in proven:
+                        # a card whose pin binds another card gets no proof: the node's next check pass reads the pin
+                        # and reports the conflict. With the proof, a card taken here is pinned from this write
+                        if u in pins_free:
                             proof = attested_proof(field, proven[u])
                             pipe.set(gpu_attested_key(u), proof, ex=GPU_HOLDER_RELEASE_SECONDS)
-                            # the check skips a card's pins while another record holds its entry: written with the
-                            # proof, a card taken here is pinned from this write, not from its next pass
-                            if u in pins_free:
-                                uuid_key, identity_key = pin_keys(u, proven[u])
-                                pipe.set(uuid_key, proven[u], ex=KEY_TTL_SECONDS)
-                                pipe.set(identity_key, u, ex=KEY_TTL_SECONDS)
+                            uuid_key, identity_key = pin_keys(u, proven[u])
+                            pipe.set(uuid_key, proven[u], ex=KEY_TTL_SECONDS)
+                            pipe.set(identity_key, u, ex=KEY_TTL_SECONDS)
                     await pipe.execute()
                     return lost
                 except redis.exceptions.WatchError:
                     continue
+            raise ReadChanged(f"the anchor write of {field} kept aborting: {WRITE_ATTEMPTS} commits, nothing taken")
 
     async def backfill_gpu_anchor_holders(self) -> bool:
         """Indexes the anchors recorded before the GPU anchor index, once (GPU_ANCHOR_HOLDERS_BUILT_KEY); whether the

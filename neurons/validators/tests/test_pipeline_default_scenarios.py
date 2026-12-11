@@ -36,7 +36,6 @@ from neurons.validators.src.services.task.checks import (
     VerifyXCheck,
 )
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse, RentedExecutor, RentedPod
-from services.redis_service import pin_free, pin_keys
 
 from helpers import FERNET_TOKEN, build_context_config, build_services, build_state
 from services.local_verify_client import LocalVerifyAnswer
@@ -255,11 +254,6 @@ class DummyRedisService:
     async def write_atomically(self, writes):
         for name, args, kwargs in writes.ops:
             await getattr(self, name)(*args, **kwargs)
-        for card, identity in writes.pins:
-            uuid_key, identity_key = pin_keys(card, identity)
-            if pin_free(card, identity, await self.get(uuid_key), await self.get(identity_key)):
-                await self.set(uuid_key, identity)
-                await self.set(identity_key, card)
 
 
 class DummyValidationService:

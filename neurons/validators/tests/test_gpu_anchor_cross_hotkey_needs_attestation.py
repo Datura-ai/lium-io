@@ -13,7 +13,8 @@ import pytest
 import redis.asyncio.client
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from services.redis_service import VERIFIED_JOB_COUNT_KEY, anchor_uuids
+from services.redis_service import VERIFIED_JOB_COUNT_KEY, ReadChanged, anchor_uuids, gpu_identity_pass_key
+from services.task.checks.gpu_attestation_identity import IDENTITY_READ_ATTEMPTS, KEY_HW, KEY_SERIAL
 
 from tests.helpers import make_context
 from tests.test_gpu_attestation_identity_check import NEW, OLD, FakeCa, _ctx, _hw, _judge, _refused, _row, _run
@@ -552,21 +553,47 @@ async def _take_with_proof(service):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bound", ["uuid_on_another_card", "identity_on_another_uuid"])
-async def test_an_anchor_write_keeps_a_newer_binding_of_the_card_it_pins(bound):
+async def test_an_anchor_moving_onto_a_card_whose_pin_binds_another_card_is_a_lost_claim(bound):
     service = _redis_service()
-    key, value = (
-        (f"gpu_identity:uuid:{NEW.lower()}", "theirs")
-        if bound == "uuid_on_another_card"
-        else ("gpu_identity:id:mine", "gpu-elsewhere")
-    )
+    key, value = _binding(bound)
+    await service.redis.set(key, value)
+
+    assert await _take_with_proof(service)
+
+    assert await _holder(service, NEW) is None and await _proof(service, NEW) is None
+    assert not anchor_uuids(json.loads(await service.redis.hget(VERIFIED_JOB_COUNT_KEY, "hk-h:exec-h")))
+    assert await _get(service, key) == value
+    assert await _get(service, _other_pin(bound)) is None
+
+
+def _binding(bound):
+    if bound == "uuid_on_another_card":
+        return f"gpu_identity:uuid:{NEW.lower()}", "theirs"
+    return "gpu_identity:id:mine", "gpu-elsewhere"
+
+
+def _other_pin(bound):
+    return "gpu_identity:id:mine" if bound == "uuid_on_another_card" else f"gpu_identity:uuid:{NEW.lower()}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", ["uuid_on_another_card", "identity_on_another_uuid"])
+async def test_a_pass_on_a_card_already_anchored_whose_pin_binds_another_card_gives_it_no_proof(bound):
+    service = _redis_service()
+    await _take_with_proof(service)
+    await service.redis.delete("gpu_anchor:attested:" + NEW.lower(), *_binding_keys())
+    key, value = _binding(bound)
     await service.redis.set(key, value)
 
     assert not await _take_with_proof(service)
 
-    assert await _holder(service, NEW) == "hk-h:exec-h" and await _proof(service, NEW) == "hk-h:exec-h"
+    assert await _holder(service, NEW) == "hk-h:exec-h" and await _proof(service, NEW) is None
     assert await _get(service, key) == value
-    other = "gpu_identity:id:mine" if bound == "uuid_on_another_card" else f"gpu_identity:uuid:{NEW.lower()}"
-    assert await _get(service, other) is None
+    assert await _get(service, _other_pin(bound)) is None
+
+
+def _binding_keys():
+    return f"gpu_identity:uuid:{NEW.lower()}", "gpu_identity:id:mine"
 
 
 def _before_exec(monkeypatch, action):
@@ -670,11 +697,171 @@ async def test_a_binding_written_just_before_the_checks_commit_aborts_it_and_the
         )
 
     calls = _before_exec(monkeypatch, take)
-    await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(card_y), (NEW,), enforce=False, write=False)
+    result = await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(card_y), (NEW,), write=False)
     monkeypatch.undo()
 
     await _holder_keeps_its_binding(context_factory, ca, service, card_x, identity_x)
-    assert len(calls) >= 2  # the check's commit aborted once and its retry re-read the pins
+    # the check's EXEC (aborted) and the take's own; the second decision has a finding and only confirms its read
+    assert len(calls) == 2
+    assert not result.passed and "identity_changed" in result.event.what_we_saw["findings"]
+
+
+def _before_a_uuid_pin_exec(monkeypatch, action):
+    """Runs `action` once, right before the EXEC of the first pipeline that queues a SET of a card's UUID pin."""
+    real = redis.asyncio.client.Pipeline.execute
+    fired = []
+
+    async def execute(pipe, *args, **kwargs):
+        queued = [a for a, _ in pipe.command_stack]
+        if not fired and any(a[0] == "SET" and str(a[1]).startswith("gpu_identity:uuid:") for a in queued):
+            fired.append(True)
+            await action()
+        return await real(pipe, *args, **kwargs)
+
+    monkeypatch.setattr(redis.asyncio.client.Pipeline, "execute", execute)
+    return fired
+
+
+@pytest.mark.asyncio
+async def test_a_binding_taken_right_before_the_checks_pin_commit_is_kept_and_reported(context_factory, monkeypatch):
+    ca = FakeCa()
+    card_x, card_y = ca.card(), ca.card()
+    identity_x = await _identity_of(context_factory, ca, card_x)
+    service = _redis_service()
+
+    async def take():
+        assert not await service._write_record(
+            "hk-a:exec-a", lambda current: {"count": 1, "uuids": NEW}, {}, passed=True, attested={NEW: identity_x}
+        )
+
+    fired = _before_a_uuid_pin_exec(monkeypatch, take)
+    result = await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(card_y), (NEW,), write=False)
+    monkeypatch.undo()
+
+    assert fired
+    await _holder_keeps_its_binding(context_factory, ca, service, card_x, identity_x)
+    assert not result.passed and "gpu_attested_cards" not in result.updates
+
+
+def _set_before_the_checks_write(service, key, value, every=False):
+    """Sets `key` on another connection after the check's read and before its write: once, or (`every`) to a new
+    value before each write."""
+    real = service.write_atomically
+    calls = []
+
+    async def write(writes):
+        if every or not calls:
+            await service.redis.set(key, f"{value}{len(calls)}" if every else value)
+        calls.append(True)
+        return await real(writes)
+
+    service.write_atomically = write
+    return calls
+
+
+async def _pass_mark(service, holder):
+    return await _get(service, gpu_identity_pass_key(holder))
+
+
+@pytest.mark.asyncio
+async def test_a_uuid_pin_bound_to_another_card_after_the_checks_read_fails_the_check_with_no_pass_mark(
+    context_factory,
+):
+    ca = FakeCa()
+    service = _redis_service()
+    _set_before_the_checks_write(service, f"gpu_identity:uuid:{NEW.lower()}", "theirs")
+
+    result = await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(ca.card()), (NEW,), write=False)
+
+    assert not result.passed and "identity_changed" in result.event.what_we_saw["findings"]
+    assert "gpu_attested_cards" not in result.updates
+    assert await _pass_mark(service, "hk-b:exec-b") is None
+    assert await _get(service, f"gpu_identity:uuid:{NEW.lower()}") == "theirs"
+
+
+@pytest.mark.asyncio
+async def test_a_serial_bound_to_another_card_after_the_checks_read_is_reported_and_kept(context_factory):
+    ca = FakeCa()
+    card = ca.card()
+    service = _redis_service()
+    serial_key = f"{KEY_SERIAL}:1650123456789"
+    _set_before_the_checks_write(service, serial_key, "gpu-elsewhere")
+
+    def rows(n):
+        return [{**_row(NEW, card, n), "serial": "1650123456789"}]
+
+    result = await _cycle(context_factory, ca, service, "hk-b", "exec-b", rows, (NEW,), write=False)
+
+    assert not result.passed and "serial_moved" in result.event.what_we_saw["findings"]
+    assert await _pass_mark(service, "hk-b:exec-b") is None
+    assert await _get(service, serial_key) == "gpu-elsewhere"
+
+
+@pytest.mark.asyncio
+async def test_hardware_pinned_to_the_uuid_after_the_checks_read_is_reported_and_kept(context_factory):
+    ca = FakeCa()
+    service = _redis_service()
+    hw_key = f"{KEY_HW}:{NEW.lower()}"
+    other = json.dumps({"name": "NVIDIA A100", "capacity": 40960})
+    _set_before_the_checks_write(service, hw_key, other)
+
+    result = await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(ca.card()), (NEW,), write=False)
+
+    assert not result.passed and "hardware_changed_under_uuid" in result.event.what_we_saw["findings"]
+    assert await _pass_mark(service, "hk-b:exec-b") is None
+    assert await _get(service, hw_key) == other
+
+
+@pytest.mark.asyncio
+async def test_one_uuid_listed_in_two_spellings_on_two_cards_is_reported_and_pins_neither(context_factory):
+    ca = FakeCa()
+    a, b = ca.card(), ca.card()
+    service = _redis_service()
+
+    def rows(n):
+        return [_row(NEW, a, n), _row(VARIANT, b, n)]
+
+    result = await _cycle(context_factory, ca, service, "hk-b", "exec-b", rows, (NEW, VARIANT), write=False)
+
+    assert not result.passed and "duplicate_uuid" in result.event.what_we_saw["findings"]
+    assert await _get(service, f"gpu_identity:uuid:{NEW.lower()}") is None
+
+
+@pytest.mark.asyncio
+async def test_a_check_whose_decided_keys_change_before_every_commit_is_left_unread(context_factory):
+    ca = FakeCa()
+    service = _redis_service()
+    calls = _set_before_the_checks_write(service, f"gpu_identity:uuid:{NEW.lower()}", "theirs", every=True)
+
+    result = await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(ca.card()), (NEW,), write=False)
+
+    assert len(calls) == IDENTITY_READ_ATTEMPTS
+    assert result.event.what_we_saw.get("identity_unread") is True
+    assert "gpu_attested_cards" not in result.updates and "gpu_anchor_holders_seen" not in result.updates
+    assert await _pass_mark(service, "hk-b:exec-b") is None
+
+
+@pytest.mark.asyncio
+async def test_an_anchor_write_whose_record_changes_before_every_commit_takes_nothing(monkeypatch):
+    service = _redis_service()
+    real = redis.asyncio.client.Pipeline.execute
+    calls = []
+
+    async def execute(pipe, *args, **kwargs):
+        if pipe.watching:
+            calls.append(True)
+            await service.redis.hset(VERIFIED_JOB_COUNT_KEY, "hk-z:exec-z", str(len(calls)))
+        return await real(pipe, *args, **kwargs)
+
+    monkeypatch.setattr(redis.asyncio.client.Pipeline, "execute", execute)
+
+    with pytest.raises(ReadChanged):
+        await _take_with_proof(service)
+    monkeypatch.undo()
+
+    assert len(calls) == 5
+    assert await _holder(service, NEW) is None and await _proof(service, NEW) is None
+    assert await _get(service, f"gpu_identity:uuid:{NEW.lower()}") is None
 
 
 @pytest.mark.asyncio

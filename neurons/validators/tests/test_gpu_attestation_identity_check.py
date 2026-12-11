@@ -197,6 +197,8 @@ async def test_verified_cards_pass_and_are_pinned(context_factory):
 @pytest.mark.asyncio
 async def test_an_eight_gpu_node_reads_and_pins_in_two_redis_round_trips(context_factory):
     # Each Redis call waits on the validator-wide lock; one per key kept multi-GPU nodes minutes in this check.
+    # Counted on FakeRedis, where write_atomically is one call; the real write adds its WATCH and re-read, which hold
+    # no validator-wide lock.
     ca = FakeCa()
     gpus = tuple(f"GPU-{i}" for i in range(8))
     cards = {g: ca.card() for g in gpus}
