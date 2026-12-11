@@ -1202,6 +1202,27 @@ async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_
 
 
 @pytest.mark.asyncio
+async def test_a_new_set_on_a_card_another_hotkeys_holder_attested_is_withheld_by_its_pin(context_factory):
+    redis = FakeRedis()
+    services = _services(redis=redis)
+    # a live holder under another hotkey with its proof: the proof holds nothing against this unattested listing,
+    # and the card's pin (attested before, unavailable now) is what withholds it
+    held = NEW_SET[3].lower()
+    await _held_by(redis, "other-hotkey:executor-999", NEW_SET[3])
+    await redis.set(f"gpu_anchor:attested:{held}", "other-hotkey:executor-999 card-identity")
+    await redis.set(f"gpu_identity:uuid:{held}", "card-identity")
+    await redis.set("gpu_identity:id:card-identity", held)
+    withheld, _ = await _post_new_set(context_factory, services, NEW_SET)
+    assert FAULT_ANCHORED_MISSING in withheld.kwargs["faults"]
+    assert withheld.kwargs["gpu_details"] is None
+    # without the pin nothing withholds it: the listing coexists with the holder and the cards are posted
+    await redis.delete(f"gpu_identity:uuid:{held}")
+    await redis.delete("gpu_identity:id:card-identity")
+    posted, _ = await _post_new_set(context_factory, services, NEW_SET)
+    assert posted.kwargs["gpu_details"] == _details(NEW_SET)
+
+
+@pytest.mark.asyncio
 async def test_a_new_set_this_nodes_own_anchor_holds_is_posted_with_its_cards(context_factory):
     redis = FakeRedis()
     services = _services(redis=redis)

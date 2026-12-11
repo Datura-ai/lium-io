@@ -212,7 +212,11 @@ async def test_a_clean_partial_swap_under_a_rental_names_the_added_card(context_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("held_elsewhere", [False, True], ids=["filler", "another-nodes-card"])
+@pytest.mark.parametrize(
+    "held_elsewhere",
+    [None, "miner-hotkey:executor-999", "other-hotkey:executor-999"],
+    ids=["filler", "same-hotkey-live-holder", "another-hotkeys-pinned-card"],
+)
 async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_factory, held_elsewhere):
     import time
 
@@ -220,12 +224,18 @@ async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_fac
 
     redis = FakeRedis()
     added = ADDED if held_elsewhere else "GPU-11111111-1111-1111-1111-111111111111"
-    if held_elsewhere:  # the node's own other record (same hotkey), live: it holds the card against any listing
-        holder = "miner-hotkey:executor-999"
+    if held_elsewhere:
+        # same hotkey: the live holder holds the card against any listing. Another hotkey: its proof holds nothing
+        # against an unattested listing, so what withholds the card is its pin (it attested before, unavailable now)
+        holder = held_elsewhere
         for key in {ADDED, ADDED.lower()}:  # the listed and the lower-case spelling
             await redis.set(f"gpu_anchor:holder:{key}", holder)
         await redis.hset("verified_job_counts", holder, json.dumps({"uuids": ADDED}))
         await redis.set(f"gpu_identity:pass:{holder}", str(time.time()))
+        if holder.startswith("other-hotkey:"):
+            await redis.set(f"gpu_anchor:attested:{ADDED.lower()}", f"{holder} card-identity")
+            await redis.set(f"gpu_identity:uuid:{ADDED.lower()}", "card-identity")
+            await redis.set("gpu_identity:id:card-identity", ADDED.lower())
     result = await _partial_swap(context_factory, added, redis)
     seen = result.event.what_we_saw
     assert result.event.reason_code == Msg.UUID_CHANGED.reason and result.passed is False

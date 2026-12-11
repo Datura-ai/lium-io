@@ -806,17 +806,30 @@ async def test_a_card_is_released_only_once_its_attested_holder_has_not_passed_f
 @pytest.mark.parametrize("enforce", [False, True])
 @pytest.mark.parametrize("reanchor", [True, False], ids=["reanchor", "first-anchor"])
 @pytest.mark.parametrize("claim", ["another_card", "no_attestation"])
+@pytest.mark.parametrize("pinned", [False, True], ids=["unpinned", "pinned"])
 async def test_a_live_attested_holder_never_holds_its_uuid_against_another_hotkeys_claim_on_another_card_or_none(
-    context_factory, enforce, reanchor, claim
+    context_factory, enforce, reanchor, claim, pinned
 ):
-    """The attestation authenticates a card, not the UUID the host lists it under: a UUID alone is no ownership."""
+    """The attestation authenticates a card, not the UUID the host lists it under: a UUID alone is no ownership. The
+    holder's proof refuses neither claim; what reports one is the card's pin (identity_changed), which refuses a
+    re-anchor in every mode and fails a first anchor only when enforced."""
     ca = FakeCa()
     held, other = ca.card(), ca.card()
     redis = build_services().redis
-    await _anchored(redis, NEW, hotkey="other-hotkey", passed_ago=2 * HOUR, identity=_identity_of(ca, held))
+    identity = _identity_of(ca, held)
+    await _anchored(redis, NEW, hotkey="other-hotkey", passed_ago=2 * HOUR, identity=identity)
+    if pinned:
+        await redis.set(f"gpu_identity:uuid:{NEW.lower()}", identity)
+        await redis.set(f"gpu_identity:id:{identity}", NEW.lower())
     card = other if claim == "another_card" else None
     result = await _claim(context_factory, ca, NEW, redis, reanchor=reanchor, enforce=enforce, card=card)
-    assert result.passed is True and not _refused(result)
+    findings = result.event.what_we_saw.get("findings") or []
+    if not pinned:
+        assert result.passed is True and not _refused(result) and "identity_changed" not in findings
+    elif reanchor:
+        assert _refused(result) and "identity_changed" in findings
+    else:
+        assert not _refused(result) and "identity_changed" in findings and result.passed is (not enforce)
     assert await redis.get(f"gpu_anchor:holder:{NEW.lower()}") == "other-hotkey:executor-123"
 
 

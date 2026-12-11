@@ -27,6 +27,9 @@ from services.redis_service import (
     GPU_ANCHOR_HOLDERS_BUILT_KEY,
     GPU_ANCHOR_KEY,
     GPU_HOLDER_RELEASE_SECONDS,
+    KEY_IDENTITY,
+    KEY_TTL_SECONDS,
+    KEY_UUID,
     VERIFIED_JOB_COUNT_KEY,
     RedisWrites,
     anchor_holder,
@@ -99,9 +102,6 @@ except Exception as e:
 print("{ATTEST_MARKER}" + json.dumps(out))
 """
 ATTEST_TIMEOUT_SECONDS = 60
-KEY_UUID = "gpu_identity:uuid"  # GPU UUID -> device identity
-KEY_IDENTITY = "gpu_identity:id"  # device identity -> GPU UUID, across executors and hotkeys
-KEY_TTL_SECONDS = 180 * 24 * 3600
 # Fallback for cards that cannot attest. All of it is NVML text: a root provider who fakes every field
 # consistently passes. It catches the inconsistent fakes (a swap that keeps the serial, one host listing a
 # model mix); only attestation (CC mode) is an anchor the host cannot fake.
@@ -401,10 +401,14 @@ class GpuAttestationIdentityCheck:
     cannot be read; a re-anchor also when a card of it was seen before under another UUID or as other hardware; any
     set with a filler UUID always. Against a node under another hotkey a card is held only when the holder has the
     proof its own anchor write recorded for a card it held and attested on a passing cycle with no finding
-    (gpu_attested_key). The attestation binds a card, not the UUID string the host pairs it with, so the proof only
-    defends an entry the holder already has; a UUID without it is never ownership across hotkeys, so two hotkeys can
-    list it. Pins are keyed by gpu_uuid_key (a pin under the listed spelling from before is still read). Only this check's pass (with HardwareIdentityCheck's) lets ResultHandler save a
-    re-anchor. Shadow observes a node's own cards; it never moves the anchor onto cards that fail these.
+    (gpu_attested_key), and only against a node attesting that same card. The attestation binds a card, not the UUID
+    string the host pairs it with, so the proof only defends an entry the holder already has; a UUID alone,
+    unattested or on another card, is no ownership across hotkeys and coexists with the holder. Such a listing is
+    reported by the card's pin (identity_changed: the UUID on another card, or a card that attested before with no
+    or invalid evidence now), which the anchor write sets with the proof. Pins are keyed by gpu_uuid_key (a pin from
+    before under the listed spelling or under NVML's own is still read). Only this check's pass (with
+    HardwareIdentityCheck's) lets ResultHandler save a re-anchor. Shadow observes a node's own cards; it never moves
+    the anchor onto cards that fail these.
 
     On a multi-GPU node in CC mode, a B200/B300 whose VBIOS is below NVIDIA's minimum VBIOS for CC in R595
     (CC_VBIOS_MINIMUMS) is logged, and fails the node under CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED (on by default).
@@ -543,7 +547,7 @@ class GpuAttestationIdentityCheck:
                 identity = verified.get(gpu_uuid, {}).get("identity")
                 if pinned and identity and pinned != identity:
                     moved[gpu_uuid] = "uuid_changed_identity"
-                elif pinned and gpu_uuid in unavailable:
+                elif pinned and (gpu_uuid in unavailable or gpu_uuid in invalid):
                     moved[gpu_uuid] = "attested_before_unavailable_now"
                 if identity:
                     owner = stored[f"{KEY_IDENTITY}:{identity}"]

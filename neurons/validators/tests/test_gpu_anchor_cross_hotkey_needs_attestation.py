@@ -10,11 +10,12 @@ import json
 import time
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 
-from services.redis_service import VERIFIED_JOB_COUNT_KEY
+from services.redis_service import VERIFIED_JOB_COUNT_KEY, anchor_uuids
 
 from tests.helpers import make_context
-from tests.test_gpu_attestation_identity_check import NEW, OLD, FakeCa, _ctx, _hw, _refused, _row, _run
+from tests.test_gpu_attestation_identity_check import NEW, OLD, FakeCa, _ctx, _hw, _judge, _refused, _row, _run
 from tests.test_gpu_anchor_take_back_same_hotkey_only import _holder
 from tests.test_verified_job_anchor_record import _redis_service
 
@@ -457,3 +458,96 @@ async def test_a_holder_back_after_its_sibling_took_its_card_takes_it_back_once_
     assert await _holder(service, NEW) == "hk-y:e2"
     back = await _cycle(context_factory, ca, service, "hk-y", "e2", _bare, (NEW,), write=False)
     assert back.passed and not _refused(back)
+
+
+# --- a pinned card's downgrade: evidence that is unavailable or invalid where the card attested before
+
+
+async def _proved_and_pinned(context_factory, ca, service, card):
+    """hk-h:exec-h holds NEW with its proof and the card's pins, anchored two days ago."""
+    assert (await _cycle(context_factory, ca, service, "hk-h", "exec-h", lambda n: [_row(NEW, card, n)], (NEW,))).passed
+    await _backdate(service, "hk-h:exec-h", 2 * DAY)
+    assert await _proof(service, NEW) == "hk-h:exec-h"
+    assert await _get(service, f"gpu_identity:uuid:{NEW.lower()}") is not None
+
+
+def _downgraded(ca, kind):
+    if kind == "invalid":  # a chain no NVIDIA root signed
+        return lambda n: [_row(NEW, ca.card(), n, signer=ec.generate_private_key(ec.SECP384R1()))]
+    return _bare
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["invalid", "unavailable"])
+async def test_a_reanchor_onto_a_pinned_card_with_invalid_or_no_evidence_is_refused_in_shadow(context_factory, kind):
+    ca = FakeCa()
+    service = _redis_service()
+    await _proved_and_pinned(context_factory, ca, service, ca.card())
+    assert (await _cycle(context_factory, ca, service, "hk-c", "exec-c", lambda n: [_row(OLD, ca.card(), n)], (OLD,))).passed
+    await _backdate(service, "hk-c:exec-c", DAY)
+
+    result = await _cycle(context_factory, ca, service, "hk-c", "exec-c", _downgraded(ca, kind), (NEW,), enforce=False,
+                          reanchor=True)
+    assert _refused(result) and "identity_changed" in result.event.what_we_saw["findings"]
+    assert anchor_uuids(json.loads(await service.redis.hget(VERIFIED_JOB_COUNT_KEY, "hk-c:exec-c"))) == [OLD.lower()]
+    assert await _holder(service, NEW) == "hk-h:exec-h"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["invalid", "unavailable"])
+async def test_a_rented_nodes_new_card_that_is_pinned_with_invalid_or_no_evidence_is_withheld_in_shadow(
+    context_factory, kind
+):
+    ca = FakeCa()
+    service = _redis_service()
+    await _proved_and_pinned(context_factory, ca, service, ca.card())
+    own = ca.card()
+    assert (await _cycle(context_factory, ca, service, "hk-c", "exec-c", lambda n: [_row(OLD, own, n)], (OLD,))).passed
+    new_rows = _downgraded(ca, kind)
+    ctx = _ctx(context_factory, ca, lambda n: [_row(OLD, own, n), *new_rows(n)], gpus=(OLD, NEW), redis=service)
+    ctx = ctx.model_copy(
+        update={
+            "executor": ctx.executor.model_copy(update={"uuid": "exec-c", "address": "exec-c.test"}),
+            "miner_hotkey": "hk-c",
+            "verified": await service.get_verified_job_info("hk-c", "exec-c", "hk-c"),
+        }
+    )
+    assert await _judge(ctx, ca, enforce=False) == "cards_withheld"
+
+
+# --- a card a pass takes with its proof is pinned by the same write
+
+
+@pytest.mark.asyncio
+async def test_a_card_taken_with_its_proof_is_pinned_in_the_same_write_and_refuses_an_unattested_reanchor_at_once(
+    context_factory,
+):
+    ca = FakeCa()
+    service = _redis_service()
+    # a bare holder lapses (no pass mark); an attesting node under another hotkey takes NEW with its proof
+    assert (await _cycle(context_factory, ca, service, "hk-d", "exec-d", _bare, (NEW,))).passed
+    await _backdate(service, "hk-d:exec-d", 3 * DAY)
+    await service.redis.delete("gpu_identity:pass:hk-d:exec-d")
+    card = ca.card()
+    assert (await _cycle(context_factory, ca, service, "hk-h", "exec-h", lambda n: [_row(NEW, card, n)], (NEW,))).passed
+    assert await _holder(service, NEW) == "hk-h:exec-h" and await _proof(service, NEW) == "hk-h:exec-h"
+    identity = await _get(service, f"gpu_identity:uuid:{NEW.lower()}")
+    assert identity is not None
+    assert await _get(service, f"gpu_identity:id:{identity}") == NEW.lower()
+    await _backdate(service, "hk-h:exec-h", 2 * DAY)
+
+    # before the taker's next pass, an unattested re-anchor of another hotkey onto NEW is refused by the pin
+    result = await _cycle(context_factory, ca, service, "hk-c", "exec-c", _bare, (NEW,), enforce=False, reanchor=True)
+    assert _refused(result) and "identity_changed" in result.event.what_we_saw["findings"]
+    assert await _holder(service, NEW) == "hk-h:exec-h"
+
+
+@pytest.mark.asyncio
+async def test_a_card_that_only_coexists_gets_no_pin_from_the_write(context_factory):
+    fleet = _Fleet()
+    assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=False)).passed
+    # an attesting claim under another hotkey coexists with the live bare holder: no entry, so no proof and no pin
+    assert (await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True)).passed
+    assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
+    assert await _proof(fleet.service, NEW) is None
+    assert await _get(fleet.service, f"gpu_identity:uuid:{NEW.lower()}") is None

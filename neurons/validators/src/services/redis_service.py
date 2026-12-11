@@ -177,6 +177,10 @@ GPU_IDENTITY_PASS_PREFIX = "gpu_identity:pass"
 # hotkeys. It never takes an entry. Kept as long as a pass mark.
 GPU_ATTESTED_PREFIX = "gpu_anchor:attested"
 GPU_HOLDER_RELEASE_SECONDS = 14 * 24 * 3600
+# the card pins GpuAttestationIdentityCheck reads; the anchor write also sets them for a card it takes with its proof
+KEY_UUID = "gpu_identity:uuid"  # GPU UUID -> device identity
+KEY_IDENTITY = "gpu_identity:id"  # device identity -> GPU UUID, across executors and hotkeys
+KEY_TTL_SECONDS = 180 * 24 * 3600
 # the holder's own hotkey may move its cards to another of its nodes once the holder has not passed for this long
 GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS = 3600
 
@@ -1793,7 +1797,8 @@ class RedisService:
         coexisted, or one moving between executor ids under its hotkey, holds its card from its first pass after the
         holder lapses. The cards this pass attested (`attested`, UUID
         -> attested identity) get the proof (gpu_attested_key: this record and that identity) only where the entry
-        names this record after the write, and a card the anchor leaves loses the proof that names this record. A
+        names this record after the write, with the card's pins (KEY_UUID, KEY_IDENTITY) in the same transaction, and a
+        card the anchor leaves loses the proof that names this record. A
         proof holds a card against a claim under another hotkey only when the claim attests that same identity. A set
         anchor carries `anchored_at`, the time it was set, kept until the anchor moves again."""
         async with self.redis.pipeline(transaction=True) as pipe:
@@ -1917,6 +1922,10 @@ class RedisService:
                         if u in proven:
                             proof = attested_proof(field, proven[u])
                             pipe.set(gpu_attested_key(u), proof, ex=GPU_HOLDER_RELEASE_SECONDS)
+                            # the check skips a card's pins while another record holds its entry: written with the
+                            # proof, a card taken here is pinned from this write, not from its next pass
+                            pipe.set(f"{KEY_UUID}:{u}", proven[u], ex=KEY_TTL_SECONDS)
+                            pipe.set(f"{KEY_IDENTITY}:{proven[u]}", u, ex=KEY_TTL_SECONDS)
                     await pipe.execute()
                     return lost
                 except redis.exceptions.WatchError:
