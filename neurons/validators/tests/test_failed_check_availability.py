@@ -593,9 +593,6 @@ async def test_an_unread_image_never_sends_none_in_place_of_the_unproven_hold(mo
 
     assert [e["what_we_saw"]["failed_reason"] for e in result.availability_errors] == ["RENTAL_PROBE_NOT_YET_PROVEN"]
     # with no hold to send the unread image still keeps the stored list
-    monkeypatch.setattr(rental_probe, "_held_unproven", lambda ctx: _false())
+    monkeypatch.setattr(rental_probe, "_held_unproven", AsyncMock(return_value=False))
     assert (await _create_task(service)).availability_errors is None
 
-
-async def _false() -> bool:
-    return False
