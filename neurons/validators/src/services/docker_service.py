@@ -168,7 +168,13 @@ from services.gpu_clocks import (
     reset_leftover_clock_locks,
     reset_pod_clock_locks,
 )
-from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetRefused, GpuResetReport, reset_pod_gpus
+from services.gpu_reset import (
+    RECENT_RENTER_GPU_RESET_SECONDS,
+    GpuResetRefused,
+    GpuResetReport,
+    container_gpu_uuids,
+    reset_pod_gpus,
+)
 from services.gpu_wedge import cure_wedged_gpus, query_wedged_gpu_uuids
 from services.hung_gpu_reset import HungGpuResult, reset_hung_pod_gpus
 from services.host_memory_guard import TIMEOUT_SECONDS as HOST_MEMORY_GUARD_TIMEOUT_SECONDS
@@ -200,7 +206,11 @@ from services.loopback_plugin_setup import (
     loopback_plugin_setup_command,
     pinned_loopback_plugin_digests,
 )
-from services.nvidia_devices import MissingRentedGpuError, build_gpu_docker_config_for_executor
+from services.nvidia_devices import (
+    COUNTED_HOST_GPU_LIST_CMD,
+    build_gpu_docker_config_for_executor,
+    parse_complete_counted_gpu_list,
+)
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT, cluster_pod_networking
 from services.redis_service import (
     GPU_CLOCKS_PENDING_KIND,
@@ -2135,6 +2145,8 @@ _EDIT_PARKED_RECORD_TIMEOUT_SECONDS = 2
 _RESTORE_BRING_UP_TIMEOUT_SECONDS = 300
 # copying the renter files of a parked layer onto the pod's kept copy: a renter may have written gigabytes unmounted
 _KEPT_COPY_TIMEOUT_SECONDS = 900
+# the kept copy's exit when the parked layer has no readable upper dir; set before its pipeline runs
+_PARKED_LAYER_UNREADABLE_EXIT = 86
 
 
 def _seconds_left(deadline: float) -> int:
@@ -2339,13 +2351,8 @@ class _UnkillableParkedContainer(Exception):
     """Park could not end the container even by killing its processes directly: a wedged host process (F-1633)."""
 
 
-def _pod_gpus_gone(exc: BaseException | None) -> bool:
-    """The create's GPU check saw cards on the node but none of the pod's: the card set changed under it."""
-    return (
-        isinstance(exc, MissingRentedGpuError)
-        and bool(exc.visible_uuids)
-        and set(exc.missing_uuids) >= set(exc.requested_uuids)
-    )
+class _ParkedLayerUnreadable(Exception):
+    """The parked layer has no readable upper dir (a container already stopped on the containerd store)."""
 
 
 class _EditSwap:
@@ -2408,6 +2415,8 @@ class _EditSwap:
         self.undo_guard_refused = False
         # the undo's bridge-lost refusal (the host's), kept to hold the node on it
         self.undo_bridge_lost: BaseException | None = None
+        # why the failed edit's undo did not bring the pod back, None when it did: the failure reason says so, never the park
+        self.undo_error: str | None = None
         # The replacement's own Docker ID, once `docker run` returned it. The undo removes by this ID:
         # a concurrent retry may hold the pod name by then, and removing by name would delete it.
         self.replacement_id: str | None = None
@@ -2574,31 +2583,44 @@ class _EditSwap:
             # decided here, before the replacement exists; a failed edit brings it back unmounted
             self.keep_parked = True
         if self.keep_parked and kept and not recover_kept:
-            # one rolling kept copy per pod: an earlier one takes these files too, so the count never grows. A recovered
-            # one stays as it is: it was judged with the start windows counted, and the copy leaves their files out
-            await self._copy_into_kept(parked, ids_by_name.get(kept[-1]) or kept[-1], upper_dir)
+            # one rolling kept copy per pod while the layer is readable: an earlier one takes these files too. A
+            # recovered one stays as it is: it was judged with the start windows counted, the copy leaves their files out
+            try:
+                await self._copy_into_kept(parked, ids_by_name.get(kept[-1]) or kept[-1], upper_dir)
+            except _ParkedLayerUnreadable:
+                # its files are unknown, so it stays as another kept copy; the pod's delete removes them all
+                logger.warning(
+                    _m(
+                        "Parked layer unreadable; kept as another copy",
+                        extra=get_extra_info(
+                            {**self.default_extra, "parked": parked, "kept": kept[-1], "kept_copies": len(kept) + 1}
+                        ),
+                    )
+                )
         logger.info(_m("Parked current container for edit", extra=get_extra_info({**self.default_extra, "parked": parked})))
         return parked
 
     async def _copy_into_kept(self, parked: str, kept: str, upper_dir: str | None) -> None:
         """Copy the files the parked layer itself added or changed under the plaintext path, outside the validator start
         windows (the ones its layer check counts), onto the earlier kept copy, newer over older. Read from the upper dir:
-        the stopped container's merged path would carry image files over older renter files. No readable upper dir or
-        any other failure fails the edit; the pod comes back."""
+        the stopped container's merged path would carry image files over older renter files. No readable upper dir
+        raises _ParkedLayerUnreadable; any other failure fails the edit, which the undo then reverses."""
         if not self.plaintext_path:
-            raise Exception("[park_current_container] the pod's volume path is unknown; the pod was restored")
+            raise Exception("[park_current_container] the pod's volume path is unknown")
         path = self.plaintext_path.rstrip("/")
         copy = (
             f"set -o pipefail; {_layer_upper_scope(shlex.quote(parked), path, upper_dir)} "
-            "|| { echo 'the parked layer could not be read' >&2; exit 1; }; [ -d \"$x\" ] || exit 0; "
+            f"|| {{ echo 'the parked layer could not be read' >&2; exit {_PARKED_LAYER_UNREADABLE_EXIT}; }}; [ -d \"$x\" ] || exit 0; "
             "cd \"$x\" && find . -mindepth 1 \\( -type f -o -type l \\) $w -print0 | tar --null -T - -cf - "
             f"| /usr/bin/docker cp - {shlex.quote(f'{kept}:{path}')}"
         )
         copied = await _run_with_host_timeout(self.ssh_client, f"bash -c {shlex.quote(copy)}", _KEPT_COPY_TIMEOUT_SECONDS)
+        if copied.exit_status == _PARKED_LAYER_UNREADABLE_EXIT:
+            raise _ParkedLayerUnreadable(parked)
         if copied.exit_status != 0:
             raise Exception(
                 f"[park_current_container] the renter files could not be copied onto the pod's kept copy ({kept}): "
-                f"{(copied.stderr or '').strip() or f'exit {copied.exit_status}'}; the pod was restored"
+                f"{(copied.stderr or '').strip() or f'exit {copied.exit_status}'}"
             )
         self.copied_to_kept = True
 
@@ -2821,7 +2843,7 @@ class _EditSwap:
                         )
                     )
             else:
-                await self.restore(start=not _pod_gpus_gone(exc))
+                await self.restore(start=not await self._parked_gpus_missing_from_node())
         except Exception as cleanup_exc:  # noqa: BLE001 — logged; the create's own result stands
             logger.error(
                 _m(
@@ -2831,16 +2853,40 @@ class _EditSwap:
             )
         return False
 
+    async def _parked_gpus_missing_from_node(self) -> bool:
+        # the parked container's requested GPUs against a completely read kernel GPU list: Docker refuses its start
+        # with `unknown device` if any one is gone. Unread, partial or empty lists, and `--gpus all`, read as present
+        try:
+            inspected = await self._run(
+                f"/usr/bin/docker inspect -f '{{{{json .HostConfig.DeviceRequests}}}}' {shlex.quote(self.parked_id)}"
+            )
+            if inspected.exit_status != 0:
+                return False
+            requested = container_gpu_uuids(json.loads((inspected.stdout or "").strip() or "null"), [])
+            if not requested:
+                return False
+            listed = await self._run(COUNTED_HOST_GPU_LIST_CMD)
+        except Exception:  # noqa: BLE001 — unknown keeps the start the undo always attempted
+            return False
+        if listed.exit_status != 0:
+            return False
+        node_gpus = parse_complete_counted_gpu_list(listed.stdout or "")
+        if node_gpus is None:
+            return False
+        return not set(requested) <= node_gpus.keys()
+
     async def restore(self, start: bool = True) -> None:
         """Undo the edit: drop the half-built replacement, give the parked container its name back and
         bring it up — start, gocryptfs remount (``allow_init=False``) and sshd, the way
         ``start_existing_container`` does. Park stopped it, so the FUSE mount is gone; a bare
         ``docker start`` would hand the customer ciphertext in the workspace.
 
-        ``start=False``: the pod's GPUs are no longer on the node and its device request names the old
-        cards, so it cannot start; the container gets its name back, stopped. A kept one (``keep_parked``)
+        ``start=False``: a GPU its device request names is no longer on the node, so it cannot start;
+        the container gets its name back, stopped. A kept one (``keep_parked``)
         is brought up the same way, remounted only if it was mounted when parked, and takes the pod name only once it is seen running."""
         q_name, q_parked = shlex.quote(self.container_name), shlex.quote(self.parked_name)
+        # replaced by the outcome below; stays if the undo raises before it
+        self.undo_error = "the undo did not finish"
         if self.replacement_id or not self.name_held_by_other:
             q_replacement = shlex.quote(self.replacement_id) if self.replacement_id else q_name
             await self._run(f"/usr/bin/docker rm -fv {q_replacement} 2>/dev/null || true")
@@ -2877,6 +2923,7 @@ class _EditSwap:
             error = f"docker rename: {(renamed.stderr or '').strip()}"
         elif not start:
             # a kept one stays stopped under its kept name, out of every sweep
+            self.undo_error = "not started: the pod's GPUs are no longer on the node"
             logger.warning(
                 _m(
                     "Edit failed; restore skipped: pod GPUs no longer on node",
@@ -2898,6 +2945,7 @@ class _EditSwap:
             started = await self._run(f"/usr/bin/docker start {q_name}")
             if started.exit_status != 0:
                 error = f"docker start: {(started.stderr or '').strip()}"
+        self.undo_error = error
         extra = get_extra_info({**self.default_extra, "parked": self.parked_name, "restored": error is None})
         if error is None:
             logger.warning(_m("Edit failed; the pod's previous container was restored", extra=extra))
@@ -14267,6 +14315,8 @@ class DockerService:
                     "failure_step": current_step,
                     **({"error_class": error_class} if error_class else {}),
                     **({"container_logs_tail": log_tail} if log_tail else {}),
+                    # a failed edit's undo that did not bring the pod back: the reason never reads as restored
+                    **({"undo_error": edit_swap.undo_error} if edit_swap is not None and edit_swap.undo_error else {}),
                 }),
             )
             # DAH-3593: an expected outcome is one line with a reason and no traceback. The renter
