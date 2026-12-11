@@ -1112,16 +1112,65 @@ def test_a_cgroup_without_cgroup_kill_is_frozen_and_every_member_killed(tmp_path
         files = {f"{cgroup}/{name}": text for name, text in frozen.items()}
         files[f"{cgroup}/cgroup.procs"] = f"{member.pid}\n"
         files[f"{cgroup}/sub/cgroup.procs"] = f"{child.pid}\n"   # a sub-cgroup the renter made
+        files[f"{cgroup}/sub/{freeze}"] = "FROZEN\n" if thawed == "THAWED\n" else "1\n"   # and froze itself
         files[f"freezer/docker/{'cd' * 32}/cgroup.procs"] = f"{other.pid}\n"   # another container
         out, _ = _cgroup_kill(tmp_path, CID, {}, files=files)
         assert "others=killed " in out, out
         assert member.wait(timeout=5) == -9 and child.wait(timeout=5) == -9
         assert other.poll() is None   # never a process outside the container's own cgroup
-        assert (tmp_path / cgroup / freeze).read_text() == thawed   # thawed again, so the kills land
+        # thawed again, the self-frozen sub-cgroup too, so every kill lands
+        assert (tmp_path / cgroup / freeze).read_text() == thawed
+        assert (tmp_path / cgroup / "sub" / freeze).read_text() == thawed
     finally:
         for p in (member, child, other):
             p.kill()
             p.wait()
+
+
+@pytest.mark.parametrize("v1", [True, False])
+def test_a_freeze_that_never_completes_still_kills_within_its_bound(tmp_path, v1):
+    # a task in uninterruptible sleep never freezes (v1 stays FREEZING, v2 frozen stays 0): the wait for the freeze is
+    # bounded and the kill never depends on it
+    import subprocess
+    import threading
+
+    cgroup = f"freezer/docker/{CID}" if v1 else f"docker/{CID}"
+    member = subprocess.Popen(["sleep", "60"])
+    stop = threading.Event()
+
+    def stays_freezing():   # the kernel's answer for a v1 freezer that cannot finish: FREEZING, whatever was written
+        while not stop.is_set():
+            (tmp_path / cgroup / "freezer.state").write_text("FREEZING\n")
+            stop.wait(0.01)
+
+    files = {f"{cgroup}/cgroup.procs": f"{member.pid}\n"}
+    files.update({f"{cgroup}/freezer.state": "THAWED\n"} if v1 else {f"{cgroup}/cgroup.events": "populated 1\nfrozen 0\n"})
+    writer = threading.Thread(target=stays_freezing) if v1 else None
+    try:
+        if writer:
+            (tmp_path / cgroup).mkdir(parents=True)
+            writer.start()
+        started = time.monotonic()
+        out, _ = _cgroup_kill(tmp_path, CID, {}, files=files)
+        elapsed = time.monotonic() - started
+        assert member.wait(timeout=5) == -9, out
+        assert "others=killed " in out and elapsed < 12, (out, elapsed)
+    finally:
+        stop.set()
+        if writer:
+            writer.join()
+        member.kill()
+        member.wait()
+
+
+def test_a_process_that_outlives_the_kill_reads_as_failed(tmp_path):
+    # pid 1 ignores the SIGKILL (the kernel never delivers it to an init): it stands in for a task stuck in
+    # uninterruptible I/O, which no kill ends. `killed` would let the caller confirm a removal while it still runs
+    out, kills = _cgroup_kill(
+        tmp_path, CID, {f"docker/{CID}": True}, files={f"docker/{CID}/sub/cgroup.procs": "1\n"}
+    )
+    assert kills == {f"docker/{CID}": "1\n"}
+    assert "others=failed " in out and DockerCommand.processes_left(out), out
 
 
 def test_a_cgroup_that_cannot_be_frozen_reads_as_failed(tmp_path):

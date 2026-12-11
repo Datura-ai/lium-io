@@ -41,20 +41,31 @@ _DIND_IMAGE_FOR_HOST_CPU = (
 # paths remove_stale_container_cgroup uses, in the v2 tree and in the v1 freezer tree. A cgroup is never looked up by
 # name: a name says nothing about who owns it. cgroup.kill where the kernel has it (v2, 5.14+); otherwise `fk`
 # freezes the cgroup (no process can fork out of it), SIGKILLs every member of it and its sub-cgroups, then thaws it
-# so the signals land. Prints killed, none (no such cgroup: nothing left) or failed (the cgroup could not be frozen)
+# and every sub-cgroup (one the renter froze itself included) so the signals land. A task in uninterruptible sleep
+# never freezes, so the wait for the freeze is bounded and the kill runs whether or not it completed. `killed` only
+# once no live (non-zombie) process is left in the cgroup tree; a process that outlives the kill (one stuck in
+# uninterruptible I/O) or a freeze that cannot be written reads `failed`, and the caller must not count the container
+# as removed. Prints killed, none (no such cgroup: nothing left) or failed
 _CGROUP_KILL_SCRIPT = (
     # fk <dir> <freeze file> <freeze value> <state file> <frozen line> <thaw value>
     'fk() { echo "$3" > "$1/$2" || return 1; i=0; '
     'while [ $i -lt 30 ] && ! grep -qx "$5" "$1/$4" 2>/dev/null; do sleep 0.1; i=$((i+1)); done; '
     'find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null | xargs -r kill -9 2>/dev/null; '
-    'echo "$6" > "$1/$2"; }; '
+    'find "$1" -name "$2" | while read -r t; do echo "$6" > "$t"; done 2>/dev/null; }; '
+    # gone <dir>: up to 3 s for every member of the tree to have exited (a zombie has; its state is Z)
+    'gone() { i=0; while [ $i -lt 30 ]; do n=0; '
+    'for p in $(find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null); do '
+    's=$(sed "s/.*) //" /proc/$p/stat 2>/dev/null | cut -d" " -f1); [ -n "$s" ] && [ "$s" != Z ] && n=1 && break; done; '
+    '[ $n = 0 ] && return 0; sleep 0.1; i=$((i+1)); done; return 1; }; '
     'k=0; f=0; for d in "/sys/fs/cgroup/system.slice/docker-$1.scope" "/sys/fs/cgroup/docker/$1"; do '
     '[ -d "$d" ] || continue; '
-    'if { [ -e "$d/cgroup.kill" ] && echo 1 > "$d/cgroup.kill"; } 2>/dev/null '
-    '|| fk "$d" cgroup.freeze 1 cgroup.events "frozen 1" 0 2>/dev/null; then k=$((k+1)); else f=$((f+1)); fi; done; '
+    'if { { [ -e "$d/cgroup.kill" ] && echo 1 > "$d/cgroup.kill"; } 2>/dev/null '
+    '|| fk "$d" cgroup.freeze 1 cgroup.events "frozen 1" 0 2>/dev/null; } && gone "$d"; '
+    'then k=$((k+1)); else f=$((f+1)); fi; done; '
     'for d in "/sys/fs/cgroup/freezer/system.slice/docker-$1.scope" "/sys/fs/cgroup/freezer/docker/$1"; do '
     '[ -d "$d" ] || continue; '
-    'if fk "$d" freezer.state FROZEN freezer.state FROZEN THAWED 2>/dev/null; then k=$((k+1)); else f=$((f+1)); fi; done; '
+    'if fk "$d" freezer.state FROZEN freezer.state FROZEN THAWED 2>/dev/null && gone "$d"; '
+    'then k=$((k+1)); else f=$((f+1)); fi; done; '
     'if [ $f -gt 0 ]; then echo failed; elif [ $k -gt 0 ]; then echo killed; else echo none; fi'
 )
 
@@ -140,8 +151,9 @@ class DockerCommand:
         privileged, so the host pids are visible: killing the shim makes containerd report the task
         as exited and dockerd then lets `docker rm -f` through. Then the container's own cgroup (docker's path for
         its full id) is killed (cgroup.kill, or freeze and SIGKILL where the kernel has no cgroup.kill), so none of
-        the pod's processes outlives it on the host: ``others=killed|none|failed`` (``failed``: the cgroup could not
-        be frozen; ``skipped``: no full id, and then nothing is read or killed). The name is resolved to the full id
+        the pod's processes outlives it on the host: ``others=killed|none|failed`` (``killed`` only once no live
+        process is left in it; ``failed``: one outlived the kill, or the cgroup could not be frozen, and the caller
+        must then not count the container as removed, see ``processes_left``; ``skipped``: no full id, and then nothing is read or killed). The name is resolved to the full id
         once and every read after it uses the id. The cgroup kill runs even when Docker reports no init pid, which then
         prints ``killed pid=none others=...`` only. Otherwise prints what was killed and
         ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
@@ -177,6 +189,12 @@ class DockerCommand:
             "echo \"killed pid=$pid started=$started shim=${shim:-none} others=$others init=$init\"; "
             "else echo \"killed pid=none others=$others\"; fi; true"
         )
+
+    @staticmethod
+    def processes_left(direct: str) -> bool:
+        """True when a direct kill's output says processes of the container may still run (``others=failed``): the
+        container must then not be counted as removed, even if a later `docker rm -f` succeeds."""
+        return "others=failed" in (direct or "")
 
     @staticmethod
     def init_state(direct: str) -> str | None:

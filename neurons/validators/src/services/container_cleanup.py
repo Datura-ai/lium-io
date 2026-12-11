@@ -1134,8 +1134,11 @@ class ContainerCleanup:
                     )
                 )
                 killed = await ssh_client.run(DockerCommand.kill_container_processes(container_name))
-                result = await ssh_client.run(DockerCommand.remove_with_volumes(container_name))
-                if result.exit_status != 0:
+                # processes that outlived the kill keep it unremovable: an rm now would hide them, still running
+                left = DockerCommand.processes_left(getattr(killed, "stdout", "") or "")
+                if not left:
+                    result = await ssh_client.run(DockerCommand.remove_with_volumes(container_name))
+                if left or result.exit_status != 0:
                     logger.error(
                         _m(
                             f"Container {container_name} survives docker rm -f and a direct kill",

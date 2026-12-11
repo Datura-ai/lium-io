@@ -692,7 +692,9 @@ COULD_NOT_KILL = (
 )
 
 
-def _make_unkillable_ssh_mock(name: str, rm_failures: int, current_ts: int = 1_000_000_000):
+def _make_unkillable_ssh_mock(
+    name: str, rm_failures: int, current_ts: int = 1_000_000_000, killed: str = "killed pid=4242 shim=4141"
+):
     """docker rm -fv fails `rm_failures` times with dockerd's could-not-kill error, then succeeds."""
     calls: list[str] = []
     state = {"rm_left": rm_failures}
@@ -707,7 +709,7 @@ def _make_unkillable_ssh_mock(name: str, rm_failures: int, current_ts: int = 1_0
                 return MagicMock(exit_status=1, stdout="", stderr=COULD_NOT_KILL)
             return MagicMock(exit_status=0, stdout="", stderr="")
         if ".State.Pid" in cmd:
-            return MagicMock(exit_status=0, stdout="killed pid=4242 shim=4141", stderr="")
+            return MagicMock(exit_status=0, stdout=killed, stderr="")
         return MagicMock(exit_status=0, stdout="", stderr="")
 
     return _ssh_mock_from_calls(handler), calls
@@ -743,6 +745,23 @@ async def test_cleanup_reports_container_that_survives_the_direct_kill():
     assert removed_count == 0 and removed_names == []
     assert unremovable == [name]
     assert sum(1 for c in calls if "docker rm -f" in c and name in c) == 2  # one retry, no loop
+
+
+@pytest.mark.asyncio
+async def test_cleanup_never_removes_a_container_whose_processes_outlived_the_direct_kill():
+    """A kill that left processes running (others=failed) keeps the container: an rm that went through would hide
+    processes still running on the host behind a removed container."""
+    name = "pod_11655dc5-53ba-4a8d-a341-fe6c9d12bda7"
+    ssh, calls = _make_unkillable_ssh_mock(
+        name, rm_failures=1, killed="killed pid=4242 started=1 shim=4141 others=failed init=gone"
+    )
+
+    removed_count, removed_names, unremovable = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
+        ssh_client=ssh, rented_data=_listed(), executor_uuid=EXECUTOR_UUID, lium_workload_ended=_rental_closed
+    )
+
+    assert removed_count == 0 and removed_names == [] and unremovable == [name]
+    assert sum(1 for c in calls if "docker rm -f" in c and name in c) == 1   # no rm after the failed kill
 
 
 # ---------------------------------------------------------------------------
