@@ -10,6 +10,8 @@ Tests cover:
 - Helper methods (refresh_cache, clear_cache, set_mock_prices, get_cache_status)
 """
 
+import asyncio
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -33,6 +35,12 @@ def price_provider():
     """Fresh PriceProvider instance for each test."""
     with patch("incentive.price_provider.SubtensorClient") as mock_sc_cls:
         mock_client = MagicMock()
+
+        async def run_chain_read(chain_read, *args):
+            # the real client runs the read in a thread; mock_subtensor's to_thread shim stands in for the chain
+            return await asyncio.to_thread(chain_read, *args)
+
+        mock_client.run_chain_read = run_chain_read
         mock_sc_cls.get_instance.return_value = mock_client
         yield PriceProvider()
 
