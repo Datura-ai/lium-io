@@ -146,6 +146,10 @@ class DockerCommand:
         def mounts(proc_dir: str) -> str:
             return f"$(for f in {proc_dir}/mountinfo {proc_dir}/task/*/mountinfo; do {fuse_ids} \"$f\" 2>/dev/null && break; done)"
 
+        # the mount namespace (nsfs inode) of a process, by the same leader-then-first-thread order
+        def nsid(proc_dir: str) -> str:
+            return f"$(for f in {proc_dir}/ns/mnt {proc_dir}/task/*/ns/mnt; do stat -L -c %i \"$f\" 2>/dev/null && break; done)"
+
         return (
             f"pid=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {quoted} 2>/dev/null); "
             f"id=$(/usr/bin/docker inspect -f '{{{{.Id}}}}' {quoted} 2>/dev/null); "
@@ -154,22 +158,28 @@ class DockerCommand:
             "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
             # Docker's pid may already be another process's (the init exited, the pid was reused): its mounts and its cgroup
             # count only while that cgroup names this container's id, read again after the mounts
-            f"own=; mine=; cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); "
+            f"own=; tns=; cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); "
             "if [ -n \"$id\" ] && [ \"${cg#*$id}\" != \"$cg\" ]; then "
             f"ids={mounts('/proc/$pid')}; "
             f"[ \"$({cgroup} /proc/$pid/cgroup 2>/dev/null)\" = \"$cg\" ] && own=\"$ids\"; "
             "for p in /proc/[0-9]*; do "
-            f"c=$({cgroup} $p/cgroup 2>/dev/null); case \"$c\" in \"$cg\"|\"$cg\"/*) mine=\"$mine $p \"; "
-            # read the mounts at once, then keep them only if the pid still sits in the same cgroup (not reused meanwhile)
-            f"ids={mounts('$p')}; "
-            f"[ \"$({cgroup} $p/cgroup 2>/dev/null)\" = \"$c\" ] && own=\"$own $ids\";; esac; "
+            f"c=$({cgroup} $p/cgroup 2>/dev/null); case \"$c\" in \"$cg\"|\"$cg\"/*) "
+            # read its namespace and mounts at once, then keep both only if the pid still sits in the same cgroup (not reused)
+            f"n={nsid('$p')}; ids={mounts('$p')}; "
+            f"[ \"$({cgroup} $p/cgroup 2>/dev/null)\" = \"$c\" ] && own=\"$own $ids\" && tns=\"$tns $n\";; esac; "
             "done; fi; "
-            # a connection any other mount namespace also has (the host's, the executor's, another pod's) is never aborted:
-            # the host's tables must read or nothing is; every other namespace is read once, through one of its processes
+            # a connection any other mount namespace also has (the host's, the executor's, another pod's) is never aborted.
+            # The host's tables must read, or nothing is aborted. Every namespace other than the pod's own (by inode, as kept
+            # above) is read through the first of its processes or threads whose table reads (a zombie leader's threads
+            # included); a member that exited is skipped, but one still in that namespace whose table fails aborts nothing.
             "host=$(cat /proc/1/mountinfo /proc/self/mountinfo 2>/dev/null) || own=; "
-            "others=$(stat -L -c '%i %n' /proc/[0-9]*/ns/mnt 2>/dev/null | awk -v mine=\"$mine\" "
-            "'{p=$2; sub(\"/ns/mnt$\",\"\",p); if(!index(mine,\" \" p \" \") && !($1 in s)){s[$1]=1; print p \"/mountinfo\"}}'); "
-            f"shared=\" $(printf '%s\\n' \"$host\" | {fuse_ids}) $(cat $others 2>/dev/null | {fuse_ids}) \"; fuse=; "
+            "peer=$(printf '%s\\n' /proc/[0-9]*/ns/mnt /proc/[0-9]*/task/[0-9]*/ns/mnt | xargs stat -L -c '%i %n' 2>/dev/null "
+            "| awk -v t=\" $tns \" '!index(t, \" \" $1 \" \")' | sort -s -n -k1,1 | { cur=; ok=; while read i f; do "
+            "[ \"$i\" = \"$cur\" ] && [ -n \"$ok\" ] && continue; [ \"$i\" != \"$cur\" ] && cur=$i && ok=; "
+            f"m=$({fuse_ids} \"${{f%ns/mnt}}mountinfo\" 2>/dev/null) && ok=1 && echo \"$m\" && continue; "
+            "[ \"$(stat -L -c %i \"$f\" 2>/dev/null)\" = \"$i\" ] && echo FAIL; done; }); "
+            "case \"$peer\" in *FAIL*) own=;; esac; "
+            f"shared=\" $(printf '%s\\n' \"$host\" | {fuse_ids}) $peer \"; fuse=; "
             "for c in $own; do case \"$shared ,$fuse\" in *\" $c \"*|*\",$c,\"*) continue;; esac; "
             "for d in /proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections; do "
             "[ -e \"$d/$c/abort\" ] || continue; { echo 1 > \"$d/$c/abort\"; } 2>/dev/null && fuse=\"$fuse$c,\"; break; "

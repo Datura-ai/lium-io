@@ -1178,21 +1178,22 @@ ID_LOOKUP = "$(/usr/bin/docker inspect -f '{{.Id}}' pod_x 2>/dev/null)"  # the f
 
 def _fake_proc_kill(tmp_path, rows, conns_ids, edit=lambda s, proc: s, ns=()):
     """run the direct kill against a fake /proc (pid 100 = the pod's init) and fake fusectl dirs; returns (stdout, conns).
-    rows: pid -> (cgroup, mountinfo or None when unreadable[, {tid: thread mountinfo}]); ns: pids given their own ns/mnt"""
+    rows: pid -> (cgroup, mountinfo or None when unreadable[, {tid: thread mountinfo}]); ns: dirs under proc ("101",
+    "200/task/201") given their own ns/mnt, each a distinct file and so a distinct namespace inode"""
     import subprocess
 
     proc = tmp_path / "proc"
     for pid, (cgroup, mountinfo, *threads) in rows.items():
         (proc / pid).mkdir(parents=True)
         (proc / pid / "cgroup").write_text(cgroup)
-        if pid in ns:
-            (proc / pid / "ns").mkdir()
-            (proc / pid / "ns" / "mnt").write_text(pid)  # a distinct file: a distinct namespace inode
         if mountinfo is not None:
             (proc / pid / "mountinfo").write_text(mountinfo)
         for tid, info in (threads[0] if threads else {}).items():
             (proc / pid / "task" / tid).mkdir(parents=True)
             (proc / pid / "task" / tid / "mountinfo").write_text(info)
+    for d in ns:
+        (proc / d / "ns").mkdir(parents=True)
+        (proc / d / "ns" / "mnt").write_text(d)
     host_info = tmp_path / "host_mountinfo"
     host_info.write_text("")
     conns = tmp_path / "connections"
@@ -1236,7 +1237,7 @@ def test_on_a_hybrid_cgroup_host_a_shared_unified_path_never_selects_another_pod
 def test_a_pid_that_leaves_the_pods_cgroup_while_its_mounts_are_read_is_dropped(tmp_path):
     # the pid is reused by another pod's process between the cgroup scan and the mountinfo read
     def reuse_before_mount_read(script, proc):
-        return script.replace("$p \"; ids=$(", f"$p \"; [ \"$p\" = {proc}/300 ] && echo 0::/docker/def > {proc}/300/cgroup; ids=$(", 1)
+        return script.replace("done); ids=$(", f"done); [ \"$p\" = {proc}/300 ] && echo 0::/docker/def > {proc}/300/cgroup; ids=$(", 1)
     out, conns = _fake_proc_kill(tmp_path, {
         "100": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n"),
         "300": ("0::/docker/abc\n", "70 1 0:77 / /other rw - fuse.gocryptfs gocryptfs rw\n"),
@@ -1269,6 +1270,39 @@ def test_a_connection_another_pod_also_mounts_is_never_aborted(tmp_path):
     assert (conns / "63" / "abort").read_text() == "", out
     assert (conns / "64" / "abort").read_text() == "1\n", out
     assert "fuse_aborted=64," in out
+
+
+def test_a_peer_namespace_reachable_only_through_a_non_leader_task_is_read(tmp_path):
+    # the other pod's leader is a zombie (no ns/mnt, no mountinfo): its live thread still holds the namespace that mounts 63
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n"),
+        "101": ("0::/docker/abc\n", "70 1 0:63 / /s rw - fuse.s3fs s3fs rw\n71 1 0:64 / /w rw - fuse fuse rw\n"),
+        "200": ("0::/docker/def\n", None, {"201": "72 1 0:63 / /s rw - fuse.s3fs s3fs rw\n"}),
+    }, ("63", "64"), ns=("100", "101", "200/task/201"))
+    assert (conns / "63" / "abort").read_text() == "", out
+    assert (conns / "64" / "abort").read_text() == "1\n", out
+
+
+def test_a_pods_pid_reused_by_another_pods_process_before_the_peer_scan_is_still_read(tmp_path):
+    # 300 was the pod's when listed; before the peer scan its pid belongs to another pod's process (a new namespace) mounting 63
+    def reuse_before_peer_scan(script, proc):
+        return script.replace(
+            "host=$(", f"echo 0::/docker/def > {proc}/300/cgroup; echo x > {proc}/300/ns/new; mv {proc}/300/ns/new {proc}/300/ns/mnt; "
+            f"echo '72 1 0:63 / /s rw - fuse.s3fs s3fs rw' > {proc}/300/mountinfo; host=$(", 1)
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/abc\n", "70 1 0:63 / /s rw - fuse.s3fs s3fs rw\n"),
+        "300": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n"),
+    }, ("63",), edit=reuse_before_peer_scan, ns=("100", "300"))
+    assert (conns / "63" / "abort").read_text() == "", out
+
+
+def test_a_peer_namespace_that_still_exists_but_does_not_read_aborts_nothing(tmp_path):
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/abc\n", "70 1 0:64 / /w rw - fuse fuse rw\n"),
+        "200": ("0::/docker/def\n", None),
+    }, ("64",), ns=("100", "200"))
+    assert (conns / "64" / "abort").read_text() == "", out
+    assert "fuse_aborted=none" in out
 
 
 def test_an_unreadable_host_mount_table_aborts_nothing(tmp_path):
