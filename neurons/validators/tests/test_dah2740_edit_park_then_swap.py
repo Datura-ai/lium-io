@@ -1010,7 +1010,7 @@ def test_the_direct_kill_reads_a_killed_init_as_gone():
 CID = "ab" * 32
 
 
-def _cgroup_kill(tmp_path, cid, dirs):
+def _cgroup_kill(tmp_path, cid, dirs, pid=None):
     """Run the direct kill on a real child (the init), its id lookup answering `cid`, against a fake host cgroup tree
     (tmp_path/<dir>, with a cgroup.kill file where dirs[dir] is True); returns (stdout, {dir: cgroup.kill text})."""
     import subprocess
@@ -1026,7 +1026,7 @@ def _cgroup_kill(tmp_path, cid, dirs):
         id_lookup = "$(/usr/bin/docker inspect -f '{{.Id}}' pod_x 2>/dev/null)"
         host = "nsenter -t 1 -m -C -- "
         assert pid_lookup in script and id_lookup in script and host in script and "/sys/fs/cgroup" in script
-        script = (script.replace(pid_lookup, str(init.pid)).replace(id_lookup, f"'{cid}'").replace(host, "")
+        script = (script.replace(pid_lookup, str(init.pid) if pid is None else pid).replace(id_lookup, f"'{cid}'").replace(host, "")
                   .replace("/sys/fs/cgroup", str(tmp_path)))
         ran = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20)
     finally:
@@ -1075,6 +1075,15 @@ def test_the_direct_kill_spares_a_cgroup_with_the_containers_name_elsewhere_in_t
     assert (f"others={'killed' if own else 'none'} " in out), out
     if own:
         assert kills[f"system.slice/docker-{CID}.scope"] == "1\n", kills
+
+
+@pytest.mark.parametrize("pid", ["0", "''"])
+def test_the_cgroup_kill_runs_when_docker_reports_no_init_pid(tmp_path, pid):
+    # init already gone (pid 0) does not mean the container's other processes are: its cgroup is still killed
+    out, kills = _cgroup_kill(tmp_path, CID, {f"system.slice/docker-{CID}.scope": True}, pid=pid)
+    assert kills == {f"system.slice/docker-{CID}.scope": "1\n"}, out
+    assert out.strip() == "killed pid=none others=killed", out
+    assert DockerCommand.init_state(out) is None
 
 
 def test_a_cgroup_without_cgroup_kill_reads_as_failed(tmp_path):

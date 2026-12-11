@@ -130,7 +130,8 @@ class DockerCommand:
         as exited and dockerd then lets `docker rm -f` through. Then the container's own cgroup (docker's path for
         its full id) is killed through cgroup.kill, so none of the pod's processes outlives it on the
         host: ``others=killed|none|failed`` (``failed``: no cgroup.kill, a cgroup v1 host or a kernel
-        before 5.14; ``skipped``: no full id). Prints what was killed and
+        before 5.14; ``skipped``: no full id); the cgroup kill runs even when Docker reports no init pid, which then
+        prints ``killed pid=none others=...`` only. Otherwise prints what was killed and
         ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
         zombie: the wedge), ``init=unknown`` when its start time could not be read from a /proc entry that is still there, else ``init=gone``; exit 0 always.
         """
@@ -139,24 +140,28 @@ class DockerCommand:
         stat = "sed 's/.*) //' /proc/$pid/stat 2>/dev/null"
         return (
             f"pid=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {quoted} 2>/dev/null); "
-            "if [ -n \"$pid\" ] && [ \"$pid\" != 0 ]; then "
+            "live=; [ -n \"$pid\" ] && [ \"$pid\" != 0 ] && live=1; "
+            "if [ -n \"$live\" ]; then "
             f"started=$({stat} | cut -d' ' -f20); "
             "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
             "kill -9 $pid 2>/dev/null; "
             "if [ -n \"$shim\" ] && grep -qa containerd-shim /proc/$shim/cmdline 2>/dev/null; "
-            "then kill -9 $shim 2>/dev/null; else shim=; fi; "
+            "then kill -9 $shim 2>/dev/null; else shim=; fi; fi; "
             # every other process of the container: the kernel kills the whole cgroup (cgroup.kill), so no pid is
-            # matched and then signalled; the host's cgroup tree, entered like gpu_reset's host reads
+            # matched and then signalled; the host's cgroup tree, entered like gpu_reset's host reads. Runs whatever
+            # pid Docker reports: with init gone (pid 0) the container's other processes can still be running
             f"cid=$(/usr/bin/docker inspect -f '{{{{.Id}}}}' {quoted} 2>/dev/null); others=skipped; "
             "case \"$cid\" in *[!0-9a-f]*) cid= ;; esac; "
             "if [ ${#cid} -eq 64 ]; then "
             f"others=$(nsenter -t 1 -m -C -- /bin/sh -c {shlex.quote(_CGROUP_KILL_SCRIPT)} sh \"$cid\" 2>/dev/null) "
             "|| others=failed; [ -n \"$others\" ] || others=failed; fi; "
+            "if [ -n \"$live\" ]; then "
             f"sleep 3; now=$({stat} | cut -d' ' -f1,20); init=gone; "
             # no /proc entry at all: init exited and was reaped before the lookup, Docker just has not caught up
             "if [ -z \"$started\" ]; then [ -e /proc/$pid ] && init=unknown; "
             "elif [ \"${now#* }\" = \"$started\" ] && [ \"${now%% *}\" != Z ]; then init=alive; fi; "
-            "echo \"killed pid=$pid started=$started shim=${shim:-none} others=$others init=$init\"; fi; true"
+            "echo \"killed pid=$pid started=$started shim=${shim:-none} others=$others init=$init\"; "
+            "else echo \"killed pid=none others=$others\"; fi; true"
         )
 
     @staticmethod
