@@ -351,11 +351,8 @@ async def new_cards_withheld(ctx: Context) -> str | None:
     return fault
 
 
-_pin_keys = pin_spellings
-
-
 def _pin(stored: dict, prefix: str, gpu_uuid: str) -> str | None:
-    return next((v for v in (stored[k] for k in _pin_keys(prefix, gpu_uuid)) if v), None)
+    return next((v for v in (stored[k] for k in pin_spellings(prefix, gpu_uuid)) if v), None)
 
 
 def _claims_cards(ctx: Context, verified: dict | None) -> bool:
@@ -534,12 +531,12 @@ class GpuAttestationIdentityCheck:
                 # the node's own record decides the pass mark below: its version is read here, before the record
                 keys = [host_key, GPU_ANCHOR_HOLDERS_BUILT_KEY, verified_record_version_key(own)]
                 for gpu_uuid in reported:
-                    keys += _pin_keys(KEY_UUID, gpu_uuid)
+                    keys += pin_spellings(KEY_UUID, gpu_uuid)
                     keys.append(gpu_anchor_holder_key(gpu_uuid))
                     if identity := verified.get(gpu_uuid, {}).get("identity"):
                         keys.append(f"{KEY_IDENTITY}:{identity}")
                     if hw := hw_by_uuid.get(gpu_uuid):
-                        keys += _pin_keys(KEY_HW, gpu_uuid)
+                        keys += pin_spellings(KEY_HW, gpu_uuid)
                         if serial := _serial(hw):
                             keys.append(f"{KEY_SERIAL}:{serial}")
                 stored = dict(zip(keys, (_text(v) for v in await redis.mget(keys))))

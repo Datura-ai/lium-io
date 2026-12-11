@@ -516,13 +516,6 @@ def attested_proof(holder: str, identity: str) -> str:
     return f"{holder} {identity}"
 
 
-def holder_live(last_pass: str | None) -> bool:
-    """Whether a holder still keeps its cards: while its own pass mark is there. Only the holder's own passes renew the
-    mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS), the same against a node under any hotkey, so no
-    other node's run releases a holder."""
-    return last_pass is not None
-
-
 def holder_still_held(
     holder: str,
     last_pass: str | None,
@@ -531,7 +524,8 @@ def holder_still_held(
     claimant_identity: str | None = None,
 ) -> bool:
     """Whether another record's anchor still holds a card against a claimant under `claimant_hotkey`: while the holder
-    is live (holder_live). The holder is compared as the whole record field. Against another hotkey the card is held
+    is live: while its own pass mark is there. Only the holder's own passes renew the mark and it lapses only by its TTL
+    (GPU_HOLDER_RELEASE_SECONDS), so no other node's run releases a holder. The holder is compared as the whole record field. Against another hotkey the card is held
     only when the holder's proof (`proof`, gpu_attested_key) names the very card the claimant attests this cycle (`claimant_identity`): the attestation
     authenticates a card, not the UUID the host lists it under, so a UUID alone, unattested or on another card, is no
     ownership across hotkeys. A bare
@@ -541,7 +535,7 @@ def holder_still_held(
         claimant_identity and proof == attested_proof(holder, claimant_identity)
     ):
         return False
-    return holder_live(last_pass)
+    return last_pass is not None
 
 
 def holds_only_the_build_mark(last_pass: str | None) -> bool:
@@ -1893,8 +1887,8 @@ class RedisService:
         sees the renewal. A claim under another hotkey that is not lost never takes the entry of a holder whose pass
         mark is still there and whose record still anchors the card: the two coexist. A pass (`passed`) that is not
         lost, for cards the identity check read this cycle, takes the entry of a card its anchor already had from a
-        holder that is not live for this node as a claim judges it (its record off the card, or released by
-        holder_live: its pass mark has lapsed), and
+        holder that is not live for this node as a claim judges it (its record off the card, or its pass mark has
+        lapsed), and
         from the node's own other record (same hotkey) that has not passed since the index build; so a node that
         coexisted, or one moving between executor ids under its hotkey, holds its card from its first pass after the
         holder lapses. The cards this pass attested (`attested`, UUID
@@ -2066,7 +2060,7 @@ class RedisService:
                     else:
                         lost = False
                     # a card the anchor already had whose holder is not live for this node, as a claim judges it (its
-                    # record left the card, or holder_live's release; the proof only matters for claims), or is the
+                    # record left the card, or its pass mark lapsed; the proof only matters for claims), or is the
                     # node's own other record (same hotkey) that has not passed since the index build: this pass takes
                     # the entry, as a claim of that card would
                     retaken = set() if lost else {
@@ -2076,7 +2070,7 @@ class RedisService:
                         and seen.get(u) == h
                         and (
                             u not in records[h]
-                            or not holder_live(passes[h])
+                            or passes[h] is None
                             or (holder_hotkey(h) == holder_hotkey(field) and holds_only_the_build_mark(passes[h]))
                         )
                     }
