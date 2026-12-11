@@ -629,6 +629,10 @@ class PodGpuResetResult(PodContainerResponse):
     # earlier reset). False: it was seen running and never touched, so it runs as before (container_restarted is
     # then false too). None: not known (refused before its state was read, a lost session, an older validator)
     pod_stopped: bool | None = None
+    # this reset's own `docker stop` succeeded, so the pod is down because of this reset (also when it was refused
+    # before any GPU was reset). False: never stopped by it (found stopped, a stop that failed, or refused before the
+    # stop), and from validators older than this field
+    stopped_by_reset: bool = False
 
 
 class GpuClockOutcome(pydantic.BaseModel):

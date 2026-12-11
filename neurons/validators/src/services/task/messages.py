@@ -439,16 +439,18 @@ class GpuThermalThrottleMessages:
         "rentals and wait for running ones to end before work that shuts the node down.",
     )
     COLLAPSED = MessageTemplate(
-        event="GPU clock collapsed under load",
+        # the check names the cause when this cycle saw one; a retained hold may be a brake at full clock
+        event="GPU on hold after a slowdown or power brake under load",
         reason="GPU_THERMAL_COLLAPSE",
         severity="error",
         # an availability error: the backend hides the node and refuses new rentals at once
         category=AVAILABILITY_CATEGORY,
         impact="Node hidden, job skipped and score set to 0 until the hold ends (see remediation)",
-        remediation="A busy GPU runs below half its max clock with a slowdown the driver reports (see gpus[], "
-        "held_gpu_uuids: causes, temperature_c, graphics_clock_mhz, max_graphics_clock_mhz, reasons). The hold "
-        "ends when the card runs busy at half its max clock or more with no slowdown (for example under the Lium "
-        "filler or the host's own load), or after 7 days, or when the card is replaced.",
+        remediation="A busy GPU runs below half its max clock with a slowdown the driver reports, or under a "
+        "hardware power brake seen on two busy readings (see gpus[], held_gpu_uuids: causes, temperature_c, "
+        "graphics_clock_mhz, max_graphics_clock_mhz, reasons). The hold ends when the card runs busy at half its "
+        "max clock or more with no thermal slowdown or power brake (for example under the Lium filler or the "
+        "host's own load), or after 7 days, or when the card is replaced.",
     )
     OK = MessageTemplate(
         event="GPU clocks not throttled",
@@ -457,6 +459,13 @@ class GpuThermalThrottleMessages:
         category="env",
         impact="Proceed",
     )
+
+
+# Docker accepting --storage-opt is not proof (the containerd snapshotter ignores it): the container must see a small root
+STORAGE_LIMIT_CHECK_SENTENCE = (
+    "Check with `sudo docker run --rm --storage-opt size=1g daturaai/compute-subnet-executor:latest df -kP /`: the "
+    "limit holds only when the size it prints for / is about 1048576 (1 GiB, 2097152 at most), not the host disk."
+)
 
 
 class StorageLimitMessages:
@@ -468,8 +477,7 @@ class StorageLimitMessages:
         impact="Proceed; score not changed while the requirement is not enforced (see enforced). A renter who "
         "fills their disk fills the host's Docker storage and takes the host and every pod on it down",
         remediation="Set up Docker storage that enforces a per-container limit (overlay2 on xfs mounted with "
-        "pquota): https://docs.lium.io/providers/nodes/docker-storage . Check with `sudo docker run --rm "
-        "--storage-opt size=1g --gpus all daturaai/compute-subnet-executor:latest nvidia-smi`.",
+        "pquota): https://docs.lium.io/providers/nodes/docker-storage . " + STORAGE_LIMIT_CHECK_SENTENCE,
     )
     REQUIRED = MessageTemplate(
         event="Node rejected: Docker cannot limit a container's disk",
@@ -479,8 +487,7 @@ class StorageLimitMessages:
         impact="Job skipped; score set to 0 until the host enforces a per-container storage limit",
         remediation="Set up Docker storage that enforces a per-container limit (overlay2 on xfs mounted with "
         "pquota): https://docs.lium.io/providers/nodes/docker-storage . The node passes again on the next "
-        "validation once `sudo docker run --rm --storage-opt size=1g --gpus all "
-        "daturaai/compute-subnet-executor:latest nvidia-smi` works.",
+        "validation once the limit holds. " + STORAGE_LIMIT_CHECK_SENTENCE,
     )
     OK = MessageTemplate(
         event="Docker limits a container's disk",
@@ -916,6 +923,15 @@ class HardwareIdentityMessages:
         remediation="Remove any mount or script over /sys/class/dmi/id on the host and in the executor "
         "container, and make sure every GPU NVML reports is listed in /proc/driver/nvidia/gpus.",
     )
+    KERNEL_GPU_UUIDS_MISSING = MessageTemplate(
+        event="The kernel's GPU list could not be read",
+        reason="KERNEL_GPU_UUIDS_MISSING",
+        severity="warning",
+        category="policy",
+        impact="Score set to 0 until the list is readable",
+        remediation="Make /proc/driver/nvidia/gpus readable in the executor container (the NVIDIA driver "
+        "must be loaded and the directory must not be hidden or replaced).",
+    )
     OK = MessageTemplate(
         event="Host hardware identity ok",
         reason="HARDWARE_IDENTITY_OK",
@@ -1034,6 +1050,15 @@ class SysboxRequiredMessages:
         category="policy",
         impact="Score set to 0 for this cycle; verification is kept until repeated failures deactivate the executor",
         remediation="Re-run the executor installer (nvidia_docker_sysbox_setup.sh) while the node has no rental.",
+    )
+    SYSBOX_OUTDATED_RENTED = MessageTemplate(
+        event="Sysbox older than the minimum on a rented executor",
+        reason="SYSBOX_BELOW_MINIMUM_VERSION",
+        severity="error",
+        # an availability error: the backend hides the node and refuses new rentals, a rental on it runs on
+        category=AVAILABILITY_CATEGORY,
+        impact="Node hidden and not rentable until its Sysbox is at the minimum version (a running rental is kept)",
+        remediation="Re-run the executor installer (nvidia_docker_sysbox_setup.sh) once the current rental ends.",
     )
     SYSBOX_OK = MessageTemplate(
         event="Sysbox requirement satisfied",
@@ -1386,6 +1411,38 @@ class RentalNetworkMessages:
     OK = MessageTemplate(
         event="The lium-rentals Docker network is usable for a rental",
         reason="RENTAL_NETWORK_OK",
+        severity="info",
+        category="policy",
+        impact="Proceed",
+    )
+
+
+class HostIpForwardMessages:
+    # with forwarding off Docker gives every pod a network that reaches nothing ("IPv4 forwarding is disabled")
+    DISABLED = MessageTemplate(
+        event="Host IPv4 forwarding is disabled; rental pods get no network",
+        reason="HOST_IP_FORWARD_DISABLED",
+        severity="error",
+        category=AVAILABILITY_CATEGORY,
+        impact="Verification failed; node hidden and not rentable while the host answers forwarding off, listed "
+        "again on the first cycle that reads it on (a running rental is kept)",
+        remediation=(
+            "Every rental on this node fails: net.ipv4.ip_forward is 0, so containers cannot reach the network "
+            "(Docker warns \"IPv4 forwarding is disabled. Networking will not work.\"). Enable it with "
+            "`sysctl -w net.ipv4.ip_forward=1` and keep it across reboots with `net.ipv4.ip_forward = 1` in "
+            "/etc/sysctl.d/99-ip-forward.conf, and check that no other sysctl file or firewall tool sets it back to 0."
+        ),
+    )
+    NOT_READ = MessageTemplate(
+        event="Host IPv4 forwarding not read this cycle",
+        reason="HOST_IP_FORWARD_NOT_READ",
+        severity="info",
+        category="policy",
+        impact="Proceed; the read got no answer, which says nothing about the host's setting",
+    )
+    OK = MessageTemplate(
+        event="Host IPv4 forwarding is enabled",
+        reason="HOST_IP_FORWARD_OK",
         severity="info",
         category="policy",
         impact="Proceed",
@@ -1929,6 +1986,12 @@ class GpuUsageMessages:
         "outside Lium's containers and re-run your node: {processes}. Leave Lium's own filler "
         "running: {fillers}."
     )
+    USAGE_HIGH_FILLER_COPY_REMEDIATION = (
+        "GPU {gpu_index}: utilization {gpu_utilization} and memory utilization {vram_utilization}. "
+        "The load comes from a copy of Lium's idle job of another of your nodes: {processes}. Lium "
+        "did not start it on this node. Remove only this copy and re-run your node; leave Lium's "
+        "jobs on your other nodes running."
+    )
     FOREIGN_PROCESS_IN_FILLER_REMEDIATION = (
         "A GPU process that is not the workload of Lium's filler runs inside the filler container: "
         "{processes}. Stop it, run nothing else inside Lium's containers, and re-run your node."
@@ -2348,7 +2411,10 @@ class RentedThroughputMessages:
         ),
     )
     SLOW_ONCE = MessageTemplate(
-        event="A rented pod's network or disk throughput was slow once; the next reading decides",
+        event=(
+            "A rented pod's network or disk throughput was slow on this reading; a second slow reading among the "
+            "last three on the same side sets the score to 0"
+        ),
         reason="RENTED_THROUGHPUT_SLOW_ONCE",
         severity="info",
         category="runtime",
@@ -3562,8 +3628,8 @@ class CachedTemplateMessages:
     )
 
 
-class LocalVerifyMessages:
-    """liumd phase 1: one signed `POST /verify` in place of the SSH-driven matmul and VerifyX."""
+class LiumdVerifyMessages:
+    """The liumd transport's events."""
 
     SKIPPED = MessageTemplate(
         event="Local verification skipped",
@@ -3571,14 +3637,6 @@ class LocalVerifyMessages:
         severity="info",
         category="transport",
         impact="None — nothing for the local path to run this cycle",
-    )
-    NOT_ADVERTISED = MessageTemplate(
-        event="Executor does not advertise local verification",
-        reason="LOCAL_VERIFY_NOT_ADVERTISED",
-        severity="info",
-        category="transport",
-        impact="None — the matmul and VerifyX run over SSH as before",
-        remediation="Update the executor image to take the one-call path.",
     )
     FALLBACK = MessageTemplate(
         event="Local verification not used, SSH path taken",
@@ -3593,6 +3651,21 @@ class LocalVerifyMessages:
         severity="info",
         category="transport",
         impact="The matmul and VerifyX verdicts below come from the executor's local run, judged by the validator",
+    )
+    ENFORCE_FAILED = MessageTemplate(
+        event="Local verification failed in enforce mode",
+        reason="LOCAL_VERIFY_FAILED",
+        severity="error",
+        category="transport",
+        impact="The GPU step could not be proven this cycle; the SSH path is not run in enforce mode",
+        remediation="Check liumd, the host's GPU state and the chain fields in the answer.",
+    )
+    SHADOW = MessageTemplate(
+        event="Local verification shadow comparison",
+        reason="LOCAL_VERIFY_SHADOW",
+        severity="info",
+        category="transport",
+        impact="None — the SSH verdict stands; this line only records the comparison",
     )
 
 
@@ -3652,6 +3725,43 @@ class RentedPodResourcesMessages:
         reason="RENTED_POD_RESOURCES_DISABLED",
         severity="info",
         category="policy",
+        impact="Proceed",
+    )
+
+
+class RentedPodStorageMessages:
+    """DAH-7639 — a rented pod's recorded disk limit (--storage-opt size) is not what the pod's root shows."""
+
+    OK = MessageTemplate(
+        event="Rented pods see their disk limit",
+        reason="RENTED_POD_STORAGE_LIMIT_OK",
+        severity="info",
+        category="env",
+        impact="Proceed",
+    )
+    NOT_APPLIED = MessageTemplate(
+        event="A rented pod's disk limit is not applied",
+        reason="RENTED_POD_STORAGE_LIMIT_NOT_APPLIED",
+        severity="error",
+        category="env",
+        impact="Proceed; score not changed. The renter can fill the host's Docker storage (see pods[]: "
+        "storage_opt_size and the root_bytes the pod sees)",
+        remediation="Docker took the pod's --storage-opt size but the host does not enforce it. Set up Docker "
+        "storage that does (overlay2 on xfs mounted with pquota, without the containerd image store): "
+        "https://docs.lium.io/providers/nodes/docker-storage . " + STORAGE_LIMIT_CHECK_SENTENCE,
+    )
+    UNKNOWN = MessageTemplate(
+        event="Rented pod disk limit could not be read",
+        reason="RENTED_POD_STORAGE_LIMIT_UNKNOWN",
+        severity="info",
+        category="env",
+        impact="Proceed without penalty",
+    )
+    NOT_RENTED = MessageTemplate(
+        event="Rented pod disk limit check skipped: no running rental",
+        reason="RENTED_POD_STORAGE_LIMIT_NOT_RENTED",
+        severity="info",
+        category="env",
         impact="Proceed",
     )
 
@@ -3866,6 +3976,40 @@ class SshdAuthLogMessages:
         severity="info",
         category="runtime",
         impact="Proceed; observation only",
+    )
+
+
+class StaticSshdPushMessages:
+    """A pin marked CRITICAL (a critical OpenSSH/OpenSSL CVE) is pushed into running rented pods that run
+    an older pinned static sshd. Never scored: the validator's own update, not the node's fault."""
+
+    SKIPPED = MessageTemplate(
+        event="Pinned sshd push not needed",
+        reason="STATIC_SSHD_PUSH_SKIPPED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    UP_TO_DATE = MessageTemplate(
+        event="Rented pods run the current pinned sshd",
+        reason="STATIC_SSHD_UP_TO_DATE",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    PUSHED = MessageTemplate(
+        event="Pushed the critical pinned sshd into running rented pods",
+        reason="STATIC_SSHD_PUSHED",
+        severity="info",
+        category="runtime",
+        impact="Proceed",
+    )
+    PUSH_FAILED = MessageTemplate(
+        event="Could not push the critical pinned sshd into a running rented pod",
+        reason="STATIC_SSHD_PUSH_FAILED",
+        severity="warning",
+        category="runtime",
+        impact="Proceed without penalty; retried on the next check",
     )
 
 

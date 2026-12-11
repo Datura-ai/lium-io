@@ -1884,13 +1884,15 @@ class RentalPriceIncentive(DefaultIncentive):
         if self._seed_snapshot is not None:
             epoch_subnet_emission = self.epoch_subnet_emission
         else:
-            tao_price = await self.price_provider.get_tao_price()
+            tao_price = await self.price_provider.get_tao_price(self.redis_service)
             alpha_rate = await self.price_provider.get_alpha_rate()
 
             if tao_price is None or alpha_rate is None:
+                # the validator loop keeps the previous weights for this cycle (price_missing)
+                self.price_missing = True
                 logger.warning(
                     _m(
-                        "Failed to fetch TAO price or alpha rate - falling back to 0 rental share",
+                        "Failed to fetch TAO price or alpha rate - this cycle changes no weights",
                         extra={
                             "tao_price": tao_price,
                             "alpha_rate": alpha_rate,

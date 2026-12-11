@@ -717,15 +717,21 @@ class SubtensorClient:
         return neurons[0]
 
     async def get_miners(self, chain_read_timeout: float | None = None) -> list[bittensor.NeuronInfo]:
-        # chain_read_timeout bounds only the chain read: the portal and its cached-snapshot fallback keep their own
+        # chain_read_timeout bounds the chain read and the wait for another caller's first load, each on its own
+        # (so a lookup takes at most twice it plus the portal); the portal and its cached-snapshot fallback keep their own
         if not self.miners:
             if not self._chain_reads_in_thread:
                 await self.fetch_miners(chain_read_timeout)
                 return self.miners
-            # a caller arriving during the first load waits for it instead of reading the chain again
-            async with self._miners_fetch_lock:
+            # a caller arriving during the first load waits for it instead of reading the chain again; the wait is
+            # bounded too, since the load it waits on may be an unbounded one (the connector's warm-up)
+            async with asyncio.timeout(chain_read_timeout):
+                await self._miners_fetch_lock.acquire()
+            try:
                 if not self.miners:
                     await self.fetch_miners(chain_read_timeout)
+            finally:
+                self._miners_fetch_lock.release()
         return self.miners
     
     async def send_weights_to_lium(self, payload: dict):

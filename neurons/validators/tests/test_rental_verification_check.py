@@ -1617,7 +1617,7 @@ async def test_states_that_do_not_prove_a_death_are_never_punished(docker_status
 @pytest.mark.parametrize("reason_code", ["skipped_rented", "rented_during_check"])
 async def test_a_rental_the_snapshot_missed_stops_the_pipeline_as_rented(reason_code):
     """The backend answers success=True for a node it found rented after this cycle's snapshot: the pipeline stops, so
-    no later check (LocalVerify, VerifyX) loads the renter's pod, and nothing is scored from the snapshot, which still
+    no later check (the liumd check, VerifyX) loads the renter's pod, and nothing is scored from the snapshot, which still
     has the node idle (its GPU count of a split rental would be None). The cycle-end rented read decides."""
     backend_client = DummyBackendClient(
         response=ExecutorHealthCheckResponse(success=True, error=None, reason_code=reason_code)
@@ -1685,20 +1685,22 @@ async def test_a_pod_the_backend_is_still_removing_is_no_rental_and_the_check_fa
 class _InspectSSH:
     """The host's `docker inspect` of the held pods: one running, one removed (docker's "No such object")."""
 
-    def __init__(self):
+    def __init__(self, stderr="Error: No such object: pod_gone\n"):
         self.commands: list[str] = []
+        self.stderr = stderr
 
     async def run(self, command, **kwargs):
         self.commands.append(command)
         if command.startswith("/usr/bin/docker inspect"):
-            return SimpleNamespace(
-                stdout='"/pod_still" "running"\n', stderr="Error: No such object: pod_gone\n", exit_status=1
-            )
+            return SimpleNamespace(stdout='"/pod_still" "running"\n', stderr=self.stderr, exit_status=1)
         return SimpleNamespace(stdout="", stderr="", exit_status=0)
 
 
 @pytest.mark.asyncio
-async def test_the_containers_of_pods_the_backend_is_still_deleting_are_read_and_reported():
+@pytest.mark.parametrize(
+    "stderr", ["Error: No such object: pod_gone\n", "error: no such object: pod_gone\n"]  # Docker 29 is lowercase
+)
+async def test_the_containers_of_pods_the_backend_is_still_deleting_are_read_and_reported(stderr):
     """DAH-7816: a delete whose docker rm outlived its reply finishes on the host later, and no check read the
     container of a DELETING pod (the rented list leaves it out), so the backend never learned it was gone and penalised
     a live node. The backend's skipped answer names those pods; their containers are read here and reported."""
@@ -1717,7 +1719,7 @@ async def test_the_containers_of_pods_the_backend_is_still_deleting_are_read_and
 
     from tests.helpers import make_context
 
-    ctx = make_context(services=services, state=state, ssh=_InspectSSH())
+    ctx = make_context(services=services, state=state, ssh=_InspectSSH(stderr))
 
     with patch("neurons.validators.src.services.task.checks.rental_verification.settings"):
         result = await RentalVerificationCheck().run(ctx)
@@ -1725,6 +1727,35 @@ async def test_the_containers_of_pods_the_backend_is_still_deleting_are_read_and
     assert result.event.reason_code == Msg.PROBE_SKIPPED_FOR_AN_UNLISTED_POD.reason
     states = {s.pod_id: s.container_state.value for s in result.updates["state"].pod_states}
     assert states == {"pod-gone": "absent", "pod-still": "running"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stderr", ["Error: No such object: pod_gone0\n", "error: no such object: pod_gone0\n"])
+async def test_a_missing_object_line_about_another_container_leaves_the_deleting_pod_unread(stderr):
+    """lio#2704 review: "pod_gone0" is missing, not "pod_gone"; a prefix match told the backend a pod it was still
+    deleting is gone."""
+    deleting = [
+        {"pod_id": "pod-gone", "container_name": "pod_gone"},
+        {"pod_id": "pod-still", "container_name": "pod_still"},
+    ]
+    backend_client = DummyBackendClient(
+        response=ExecutorHealthCheckResponse(
+            success=True, error=None, reason_code="skipped_rented", details={"deleting_pods": deleting}
+        )
+    )
+    backend_client.rented_now = RentedExecutorsResponse(executors={})
+    services = build_services(backend=backend_client, container_cleanup=ContainerCleanup())
+    state = build_state(specs={"verified_ports": [8080]})
+
+    from tests.helpers import make_context
+
+    ctx = make_context(services=services, state=state, ssh=_InspectSSH(stderr))
+
+    with patch("neurons.validators.src.services.task.checks.rental_verification.settings"):
+        result = await RentalVerificationCheck().run(ctx)
+
+    states = {s.pod_id: s.container_state.value for s in result.updates["state"].pod_states}
+    assert states == {"pod-still": "running"}
 
 
 class _SlowInspectSSH(_InspectSSH):

@@ -17,10 +17,13 @@ from services.image_flatten import (
     FLATTEN_USE_LOCK_PATH,
     FLATTEN_NO_DISK_EXIT,
     FLATTEN_NO_DISK_RENTER_SENTENCE,
+    IMAGE_VOLUME_PATH_RENTER_SENTENCE,
     ImageFlattenNoDisk,
+    ImageFlattenRefused,
     _flatten_command,
     flatten_image_on_host,
     image_flatten_changes,
+    image_volume_paths,
 )
 
 _IMAGE_ID = "sha256:" + "ab" * 32
@@ -935,3 +938,30 @@ async def test_the_flattens_own_disk_check_budgets_the_containerd_import_twice(d
     assert f"-ge {copies * 24 * 1024**3 + FLATTEN_DISK_MARGIN_BYTES + 79 * 1024**3} ]" in command
     # containerd also counts the real export bytes (a sparse file reports a small Size); overlay2's Size does not under-count
     assert ("| wc -c" in command) == (copies == 2)
+
+
+_BAD_VOLUME_PATHS = ["/data,readonly", "/data=x", "/data\n/etc", "/data/../etc", "data", "/da ta", "/data;x", ""]
+
+
+@pytest.mark.parametrize("path", ["/data", "/var/lib/my-app_1", "/", "/a.b@c+d"])
+def test_plain_absolute_volume_paths_pass(path):
+    assert image_volume_paths({"Volumes": {path: {}}}) == [path]
+    assert image_flatten_changes({"Volumes": {path: {}}}) == [f"VOLUME {json.dumps([path])}"]
+
+
+@pytest.mark.parametrize("path", _BAD_VOLUME_PATHS)
+def test_any_other_volume_path_is_refused_with_the_renter_sentence(path):
+    for check in (image_volume_paths, image_flatten_changes):
+        with pytest.raises(ImageFlattenRefused) as exc:
+            check({"Volumes": {"/ok": {}, path: {}}})
+        assert exc.value.renter_sentence == IMAGE_VOLUME_PATH_RENTER_SENTENCE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", _BAD_VOLUME_PATHS)
+async def test_a_bad_volume_path_never_reaches_docker_create(path, monkeypatch):
+    monkeypatch.setitem(_CONFIG, "Volumes", {path: {}})
+    ssh = _ssh(exists=False)
+    with pytest.raises(ImageFlattenRefused):
+        await flatten_image_on_host(ssh, "model:dev", lease="r1")
+    assert not any("docker create" in call.args[0] for call in ssh.run.await_args_list)
