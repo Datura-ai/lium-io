@@ -1902,7 +1902,8 @@ class RedisService:
         names this record after the write, with the card's pins (KEY_UUID, KEY_IDENTITY) in the same transaction, and a
         card the anchor leaves loses the proof that names this record. A card whose pin binds another card (pin_free
         does not hold) gets no proof, and when that card is new to the anchor the claim is lost; so is the claim of a card
-        new to the anchor that carries a UUID pin this write does not prove, and, under the enforcement setting, of one
+        new to the anchor that carries a UUID pin this write does not prove, or whose attested identity
+        pins another card, and, under the enforcement setting, of one
         whose serial names another card. A
         proof holds a card against a claim under another hotkey only when the claim attests that same identity. The
         hardware the check read with no finding (`hw`, UUID -> {"hw", "serial", "pin": the KEY_HW pin the check read}) is
@@ -2018,6 +2019,20 @@ class RedisService:
                         await pipe.watch(*uuid_keys)
                         stored_uuid = dict(zip(uuid_keys, (_decoded(v) for v in await pipe.mget(uuid_keys))))
                         uuid_bound = {u for u in unproven if any(stored_uuid[k] is not None for k in spellings[u])}
+                    # and the identity the check attested for such a card must pin no other card: a write that is not a
+                    # pass proves nothing, yet the attested card it takes may already be anchored under another UUID
+                    claimed_ids = {
+                        k: i for u, i in (attested or {}).items() if (k := gpu_uuid_key(u)) in unproven and i
+                    }
+                    identity_bound: set[str] = set()
+                    if claimed_ids:
+                        id_keys = [f"{KEY_IDENTITY}:{i}" for i in claimed_ids.values()]
+                        await pipe.watch(*id_keys)
+                        identity_bound = {
+                            u
+                            for u, raw in zip(claimed_ids, await pipe.mget(id_keys))
+                            if (v := _decoded(raw)) is not None and gpu_uuid_key(v) != u
+                        }
                     # a card new to the anchor whose pin binds another card is a lost claim too: the old anchor stays.
                     # So, under the enforcement setting (a serial is NVML's word, not proof), is one whose serial names
                     # another card
@@ -2025,7 +2040,7 @@ class RedisService:
                         (u in serials and u not in serials_free) or (u in claim_serials and u not in claim_serials_free)
                         for u in taken
                     )
-                    if uuid_bound or serial_bound or any(u in proven and u not in pins_free for u in taken) or any(
+                    if uuid_bound or identity_bound or serial_bound or any(u in proven and u not in pins_free for u in taken) or any(
                         holders[u] is not None
                         and holders[u] != field
                         and (
@@ -2199,9 +2214,10 @@ class RedisService:
         unrented_only: bool = False,
         holders_seen: dict | None = None,
         hw: dict[str, dict] | None = None,
+        attested: dict[str, str] | None = None,
     ):
-        """`hw`: the identity check's hardware read, for a re-anchor, so the write checks the serials of the cards it
-        takes as every anchor write does."""
+        """`hw` and `attested`: the identity check's hardware read and attested identities, for a re-anchor, so the
+        write checks the serials and identity pins of the cards it takes as every anchor write does."""
         # a changed model:count is reset once, then verified from scratch as it is now
         spec = respec or prev_info.get('spec', '')
         # a full set of other cards is anchored now, even on a cycle a later check failed
@@ -2215,9 +2231,9 @@ class RedisService:
         }
         field = _verified_job_field(miner_hotkey, executor_id)
         if held:
-            lost = await self._write_held_reset(field, data, prev_info, holders_seen, hw)
+            lost = await self._write_held_reset(field, data, prev_info, holders_seen, hw, attested)
         else:
-            lost = await self._write_record(field, lambda current: data, holders_seen, hw=hw)
+            lost = await self._write_record(field, lambda current: data, holders_seen, attested=attested, hw=hw)
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the
         # penalty row (lium-platform DAH-3385). Optional on the wire: an older backend ignores the keys.
@@ -2240,7 +2256,13 @@ class RedisService:
         return lost
 
     async def _write_held_reset(
-        self, field: str, cleared: dict, prev_info: dict, holders_seen: dict | None = None, hw: dict | None = None
+        self,
+        field: str,
+        cleared: dict,
+        prev_info: dict,
+        holders_seen: dict | None = None,
+        hw: dict | None = None,
+        attested: dict | None = None,
     ) -> bool:
         """DAH-6951: a held reset reconciled with the record as it is now, read and written in one watched
         transaction: a pass that writes the record (an express pass's new GPU anchor) between the read and the write
@@ -2249,6 +2271,7 @@ class RedisService:
             field,
             lambda current: _after_held_reset(cleared, prev_info, current) if current != prev_info else cleared,
             holders_seen,
+            attested=attested,
             hw=hw,
         )
 

@@ -17,6 +17,7 @@ from core.config import settings
 from services.redis_service import (
     BUILD_PASS_TAG,
     KEY_HW,
+    KEY_IDENTITY,
     KEY_SERIAL,
     KEY_UUID,
     VERIFIED_JOB_COUNT_KEY,
@@ -250,6 +251,33 @@ async def test_a_re_anchor_that_is_not_a_pass_takes_no_card_whose_serial_names_a
     assert lost is True
     assert await _get(service, f"gpu_anchor:holder:{key}") is None
     assert await _get(service, f"{KEY_SERIAL}:S-MINE") == "gpu-elsewhere"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", ["failed_cycle", "reset"])
+@pytest.mark.parametrize(("pinned_to", "lost_claim"), [("GPU-ELSEWHERE", True), (NEW, False)], ids=["other", "own"])
+async def test_a_re_anchor_that_is_not_a_pass_takes_no_card_whose_attested_identity_pins_another_card(
+    write, pinned_to, lost_claim
+):
+    """The failing-cycle write and the reset write prove nothing, so the identity the check attested for a card they
+    take is read under the write: bound to another card, the claim is lost; bound to this card, it stands."""
+    service = _redis_service()
+    key = NEW.lower()
+    await service.redis.set(f"{KEY_IDENTITY}:identity-i", pinned_to)
+    prev = {"count": 1, "uuids": ""}
+    attested = {NEW: "identity-i"}
+    if write == "failed_cycle":
+        lost = await service.set_verified_job_info(
+            "hk", "e", prev_info=prev, success=False, uuids=NEW, holders_seen={key: None}, attested=attested
+        )
+    else:
+        service.publish = _no_publish
+        lost = await service.clear_verified_job_info(
+            "hk", "e", prev_info=prev, reanchor_uuids=NEW, holders_seen={key: None}, attested=attested
+        )
+    assert lost is lost_claim
+    assert await _get(service, f"gpu_anchor:holder:{key}") == (None if lost_claim else "hk:e")
+    assert await _get(service, f"{KEY_IDENTITY}:identity-i") == pinned_to
 
 
 async def _no_publish(*args, **kwargs):

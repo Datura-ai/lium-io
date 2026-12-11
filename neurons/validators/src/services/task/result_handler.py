@@ -497,6 +497,8 @@ class ResultHandler:
                     holders_seen=holders_seen,
                     # a re-anchor checks the serials of the cards it takes, as every anchor write does
                     hw=context.gpu_hw_cards if reanchor else None,
+                    # and the identity pins of the cards it takes
+                    attested=context.gpu_attested_cards if reanchor else None,
                 )
                 if hold_reset is not None and hold_reset(reset):
                     return False
