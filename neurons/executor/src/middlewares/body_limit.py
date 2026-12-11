@@ -48,7 +48,8 @@ class BodySizeLimitMiddleware:
 
         try:
             await self.app(scope, limited_receive, tracking_send)
-        except BodyTooLarge:
+        # except*: an inner BaseHTTPMiddleware runs the app in a task group, which wraps the raise
+        except* BodyTooLarge:
             if not response_started:
                 await _refuse(send)
 
