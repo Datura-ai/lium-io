@@ -39,21 +39,16 @@ _DIND_IMAGE_FOR_HOST_CPU = (
 # $1: a container's full id (64 hex, checked by the caller). Kills every process of the cgroup docker itself places
 # that container in: system.slice/docker-<id>.scope (systemd driver) or docker/<id> (cgroupfs driver), the same two
 # paths remove_stale_container_cgroup uses, in the v2 tree and in the v1 freezer tree. A cgroup is never looked up by
-# name: a name says nothing about who owns it. cgroup.kill where the kernel has it (v2, 5.14+); otherwise `fk`
-# freezes the cgroup and, only once the kernel reports it frozen, SIGKILLs every member of it and its sub-cgroups: a
-# frozen task can neither exit nor fork, so each pid read then still names the pod's process when the signal lands. It
-# then thaws the cgroup and every sub-cgroup (one the renter froze itself included) so the signals land. A task in
-# uninterruptible sleep never freezes: the wait is bounded, nothing is signalled and the cgroup reads `failed`.
-# `killed` only once no live (non-zombie) process is left in the cgroup tree; a process that outlives the kill, a
-# freeze that never completes or cannot be written reads `failed`, and the caller must not count the container as
+# name: a name says nothing about who owns it. cgroup.kill where the kernel has it (v2, 5.14+). No pid read from a
+# cgroup is ever signalled: the pod can thaw its own cgroup or move a task out, so a listed pid may name another's
+# process by the time a signal lands. Without cgroup.kill the init's SIGKILL (the caller's, before this runs) has the
+# kernel kill every task of the pod's pid namespace, nested ones included; `th` thaws the cgroup and every sub-cgroup
+# (one the renter froze itself included) so those kills land. `killed` only once no live (non-zombie) process is left
+# in the cgroup tree; a process that outlives that reads `failed`, and the caller must not count the container as
 # removed. Prints killed, none (no such cgroup: nothing left) or failed
 _CGROUP_KILL_SCRIPT = (
-    # fk <dir> <freeze file> <freeze value> <state file> <frozen line> <thaw value>
-    'fk() { echo "$3" > "$1/$2" || return 1; i=0; '
-    'while [ $i -lt 30 ] && ! grep -qx "$5" "$1/$4" 2>/dev/null; do sleep 0.1; i=$((i+1)); done; r=1; '
-    'if grep -qx "$5" "$1/$4" 2>/dev/null; then r=0; '
-    'find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null | xargs -r kill -9 2>/dev/null; fi; '
-    'find "$1" -name "$2" | while read -r t; do echo "$6" > "$t"; done 2>/dev/null; return $r; }; '
+    # th <dir> <freeze file> <thaw value>
+    'th() { find "$1" -name "$2" | while read -r t; do echo "$3" > "$t"; done 2>/dev/null; }; '
     # gone <dir>: up to 3 s for every member of the tree to have exited (a zombie has; its state is Z)
     'gone() { i=0; while [ $i -lt 30 ]; do n=0; '
     'for p in $(find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null); do '
@@ -61,12 +56,11 @@ _CGROUP_KILL_SCRIPT = (
     '[ $n = 0 ] && return 0; sleep 0.1; i=$((i+1)); done; return 1; }; '
     'k=0; f=0; for d in "/sys/fs/cgroup/system.slice/docker-$1.scope" "/sys/fs/cgroup/docker/$1"; do '
     '[ -d "$d" ] || continue; '
-    'if { { [ -e "$d/cgroup.kill" ] && echo 1 > "$d/cgroup.kill"; } 2>/dev/null '
-    '|| fk "$d" cgroup.freeze 1 cgroup.events "frozen 1" 0 2>/dev/null; } && gone "$d"; '
-    'then k=$((k+1)); else f=$((f+1)); fi; done; '
+    '{ [ -e "$d/cgroup.kill" ] && echo 1 > "$d/cgroup.kill"; } 2>/dev/null || th "$d" cgroup.freeze 0; '
+    'if gone "$d"; then k=$((k+1)); else f=$((f+1)); fi; done; '
     'for d in "/sys/fs/cgroup/freezer/system.slice/docker-$1.scope" "/sys/fs/cgroup/freezer/docker/$1"; do '
-    '[ -d "$d" ] || continue; '
-    'if fk "$d" freezer.state FROZEN freezer.state FROZEN THAWED 2>/dev/null && gone "$d"; '
+    '[ -d "$d" ] || continue; th "$d" freezer.state THAWED; '
+    'if gone "$d"; '
     'then k=$((k+1)); else f=$((f+1)); fi; done; '
     'if [ $f -gt 0 ]; then echo failed; elif [ $k -gt 0 ]; then echo killed; else echo none; fi'
 )
@@ -86,12 +80,19 @@ _FUSE_ABORT_SCRIPT = (
     '"$C/freezer/system.slice/docker-$1.scope" "$C/freezer/docker/$1"; do [ -d "$r" ] && '
     'find "$r" \\( -name cgroup.threads -o -name tasks \\) -exec cat {} +; done 2>/dev/null); '
     '[ -n "$T" ] || { echo none; exit 0; }; '
-    # one line per mount namespace: P (only the pod's tasks) or O (any other task), its inode, one member's pid and tid
+    # one line per mount namespace: P (only the pod's tasks) or O (any other task), its inode, one member's pid and tid.
+    # The scan must be whole: a task missing from it could hide another's namespace, so any stat error other than a
+    # task that exited meanwhile, or a listing that did not finish, prints BAD and nothing is aborted
     'R=$( { printf "%s\\nEND\\n" "$T"; printf "%s\\n" /proc/[0-9]*/task/[0-9]*/ns/mnt '
-    '| xargs -r stat -L -c "%i %n" 2>/dev/null; } | awk \''
+    '| LC_ALL=C xargs -r stat -L -c "%i %n" 2>&1; echo "XR $?"; } | awk \''
     's == 0 { if ($0 == "END") s = 1; else P[$0] = 1; next } '
-    '{ k = split($2, a, "/"); if (!($1 in M)) M[$1] = a[k-4] " " a[k-2]; if (!(a[k-2] in P)) O[$1] = 1 } '
-    'END { for (n in M) print ((n in O) ? "O" : "P"), n, M[n] }\'); '
+    '/^XR / { x = $2; next } '
+    '/^[0-9]+ \\// { k = split($2, a, "/"); if (!($1 in M)) M[$1] = a[k-4] " " a[k-2]; if (!(a[k-2] in P)) O[$1] = 1; '
+    'next } '
+    '/: (No such file or directory|No such process)$/ { next } { bad = 1 } '
+    'END { if (bad || (x != "0" && x != "123")) { print "BAD"; exit } '
+    'for (n in M) print ((n in O) ? "O" : "P"), n, M[n] }\'); '
+    'case "$R" in *BAD*|"") echo none; exit 0;; esac; '
     'printf "%s\\n" "$R" | { own=; shr=; ok=1; while read -r k n p t; do [ -n "$k" ] || continue; '
     'f=/proc/$p/task/$t; m=$(cat "$f/mountinfo" 2>/dev/null); '
     # read through the member, then confirm it is still that namespace's (and, for the pod's, still in its cgroup)
@@ -188,9 +189,10 @@ class DockerCommand:
         privileged, so the host pids are visible: killing the shim makes containerd report the task
         as exited and dockerd then lets `docker rm -f` through. Before any kill, the pod's own FUSE connections are
         aborted (``fuse_aborted=<ids>|none|skipped``, see ``_FUSE_ABORT_SCRIPT``). Then the container's own cgroup (docker's path for
-        its full id) is killed (cgroup.kill, or freeze and SIGKILL where the kernel has no cgroup.kill), so none of
+        its full id) is killed (cgroup.kill; where the kernel has none, the init's death kills the pod's pid namespace
+        and the cgroup is thawed and watched; no listed pid is ever signalled), so none of
         the pod's processes outlives it on the host: ``others=killed|none|failed`` (``killed`` only once no live
-        process is left in it; ``failed``: one outlived the kill, or the cgroup could not be frozen, and the caller
+        process is left in it; ``failed``: one outlived the kill, and the caller
         must then not count the container as removed, see ``processes_left``; ``skipped``: no full id, and then nothing is read or killed). The name is resolved to the full id
         once and every read after it uses the id. The cgroup kill runs even when Docker reports no init pid, which then
         prints ``killed pid=none others=...`` only. Otherwise prints what was killed and

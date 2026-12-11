@@ -1096,69 +1096,45 @@ def test_the_cgroup_kill_runs_when_docker_reports_no_init_pid(tmp_path, pid):
     assert DockerCommand.init_state(out) is None
 
 
-@pytest.mark.parametrize("cgroup, freeze, frozen, thawed", [
+@pytest.mark.parametrize("cgroup, freeze, thawed", [
     # cgroup v1: the freezer tree's own cgroup for the container
-    (f"freezer/docker/{CID}", "freezer.state", {"freezer.state": "THAWED\n"}, "THAWED\n"),
-    (f"freezer/system.slice/docker-{CID}.scope", "freezer.state", {"freezer.state": "THAWED\n"}, "THAWED\n"),
-    # cgroup v2 on a kernel before 5.14: no cgroup.kill, but cgroup.freeze
-    (f"docker/{CID}", "cgroup.freeze", {"cgroup.freeze": "0\n", "cgroup.events": "populated 1\nfrozen 1\n"}, "0\n"),
+    (f"freezer/docker/{CID}", "freezer.state", "THAWED\n"),
+    (f"freezer/system.slice/docker-{CID}.scope", "freezer.state", "THAWED\n"),
+    # cgroup v2 on a kernel before 5.14: no cgroup.kill
+    (f"docker/{CID}", "cgroup.freeze", "0\n"),
 ])
-def test_a_cgroup_without_cgroup_kill_is_frozen_and_every_member_killed(tmp_path, cgroup, freeze, frozen, thawed):
+def test_a_cgroup_without_cgroup_kill_signals_no_listed_pid_and_thaws(tmp_path, cgroup, freeze, thawed):
+    # a pid listed in the cgroup may name another's process by the time a signal lands (the pod can thaw its cgroup or
+    # move a task out), so none is signalled: the init's death kills the pod's pid namespace, the thaw lets those kills
+    # land, and a listed process still running reads failed
     import subprocess
 
     member, child = subprocess.Popen(["sleep", "60"]), subprocess.Popen(["sleep", "60"])
-    other = subprocess.Popen(["sleep", "60"])
     try:
-        files = {f"{cgroup}/{name}": text for name, text in frozen.items()}
-        files[f"{cgroup}/cgroup.procs"] = f"{member.pid}\n"
-        files[f"{cgroup}/sub/cgroup.procs"] = f"{child.pid}\n"   # a sub-cgroup the renter made
-        files[f"{cgroup}/sub/{freeze}"] = "FROZEN\n" if thawed == "THAWED\n" else "1\n"   # and froze itself
-        files[f"freezer/docker/{'cd' * 32}/cgroup.procs"] = f"{other.pid}\n"   # another container
+        frozen = "FROZEN\n" if thawed == "THAWED\n" else "1\n"
+        files = {
+            f"{cgroup}/cgroup.procs": f"{member.pid}\n", f"{cgroup}/{freeze}": frozen,
+            f"{cgroup}/sub/cgroup.procs": f"{child.pid}\n", f"{cgroup}/sub/{freeze}": frozen,   # the renter froze it
+        }
         out, _ = _cgroup_kill(tmp_path, CID, {}, files=files)
-        assert "others=killed " in out, out
-        assert member.wait(timeout=5) == -9 and child.wait(timeout=5) == -9
-        assert other.poll() is None   # never a process outside the container's own cgroup
-        # thawed again, the self-frozen sub-cgroup too, so every kill lands
+        assert "others=failed " in out and DockerCommand.processes_left(out), out
+        assert member.poll() is None and child.poll() is None
         assert (tmp_path / cgroup / freeze).read_text() == thawed
         assert (tmp_path / cgroup / "sub" / freeze).read_text() == thawed
     finally:
-        for p in (member, child, other):
+        for p in (member, child):
             p.kill()
             p.wait()
 
 
-@pytest.mark.parametrize("v1", [True, False])
-def test_a_freeze_that_never_completes_signals_nothing_and_reads_failed(tmp_path, monkeypatch, v1):
-    # a task in uninterruptible sleep never freezes (v1 stays FREEZING, v2 frozen stays 0): the wait is bounded, and
-    # since an unfrozen member can exit and its pid be reused, no pid read from the cgroup is signalled
+@pytest.mark.parametrize("cgroup", [f"freezer/docker/{CID}", f"docker/{CID}"])
+def test_a_cgroup_without_cgroup_kill_whose_members_died_with_the_init_reads_killed(tmp_path, cgroup):
     import subprocess
 
-    from core import docker_utils
-
-    cgroup = f"freezer/docker/{CID}" if v1 else f"docker/{CID}"
-    files = {f"{cgroup}/cgroup.freeze": "0\n", f"{cgroup}/cgroup.events": "populated 1\nfrozen 0\n"}
-    if v1:
-        # v1 reads its state back from the file the freeze is written to; the kernel answers FREEZING whatever was
-        # written, which a plain file cannot, so the fake's state is read from a file the script never writes
-        v1_call = "fk \"$d\" freezer.state FROZEN freezer.state FROZEN THAWED"
-        assert v1_call in docker_utils._CGROUP_KILL_SCRIPT
-        monkeypatch.setattr(docker_utils, "_CGROUP_KILL_SCRIPT", docker_utils._CGROUP_KILL_SCRIPT.replace(
-            v1_call, "fk \"$d\" freezer.state FROZEN freezer.kernel FROZEN THAWED"))
-        files = {f"{cgroup}/freezer.state": "THAWED\n", f"{cgroup}/freezer.kernel": "FREEZING\n"}
-    member = subprocess.Popen(["sleep", "60"])
-    files[f"{cgroup}/cgroup.procs"] = f"{member.pid}\n"
-    try:
-        started = time.monotonic()
-        out, _ = _cgroup_kill(tmp_path, CID, {}, files=files)
-        elapsed = time.monotonic() - started
-        assert member.poll() is None, out
-        assert "others=failed " in out and DockerCommand.processes_left(out) and elapsed < 12, (out, elapsed)
-        # thawed again all the same
-        thawed = (tmp_path / cgroup / ("freezer.state" if v1 else "cgroup.freeze")).read_text()
-        assert thawed == ("THAWED\n" if v1 else "0\n"), thawed
-    finally:
-        member.kill()
-        member.wait()
+    member = subprocess.Popen(["true"])
+    member.wait()   # gone with the pod's pid namespace
+    out, _ = _cgroup_kill(tmp_path, CID, {}, files={f"{cgroup}/cgroup.procs": f"{member.pid}\n"})
+    assert "others=killed " in out, out
 
 
 def test_a_process_that_outlives_the_kill_reads_as_failed(tmp_path):
@@ -1169,11 +1145,6 @@ def test_a_process_that_outlives_the_kill_reads_as_failed(tmp_path):
     )
     assert kills == {f"docker/{CID}": "1\n"}
     assert "others=failed " in out and DockerCommand.processes_left(out), out
-
-
-def test_a_cgroup_that_cannot_be_frozen_reads_as_failed(tmp_path):
-    out, _ = _cgroup_kill(tmp_path, CID, {}, files={f"freezer/docker/{CID}/freezer.state": None})
-    assert "others=failed " in out, out
 
 
 def test_no_cgroup_left_reads_as_none(tmp_path):
@@ -1188,7 +1159,7 @@ def _fuse(dev, at):
     return f"36 25 {dev} / {at} rw,nosuid,nodev - fuse.sshfs h:/ rw,user_id=0,group_id=0\n"
 
 
-def _fuse_abort(tmp_path, tasks, threads, conns=(50, 51, 314572805)):
+def _fuse_abort(tmp_path, tasks, threads, conns=(50, 51, 314572805), unreadable=()):
     """Run _FUSE_ABORT_SCRIPT for CID against a fake host: tasks maps "pid/tid" to (namespace name, cgroup text,
     mountinfo text or None for a table that does not read); threads are the container cgroup's thread ids.
     Returns (stdout, {connection id: abort file text})."""
@@ -1206,6 +1177,11 @@ def _fuse_abort(tmp_path, tasks, threads, conns=(50, 51, 314572805)):
         (task / "cgroup").write_text(cgroup)
         if mounts is not None:
             (task / "mountinfo").write_text(mounts)
+    for key in unreadable:   # a task whose namespace cannot be stat'ed, though it has not exited (a symlink loop)
+        pid, tid = key.split("/")
+        task = tmp_path / "proc" / pid / "task" / tid
+        (task / "ns").mkdir(parents=True)
+        (task / "ns" / "mnt").symlink_to(task / "ns" / "mnt")
     scope = tmp_path / "cg" / "system.slice" / f"docker-{CID}.scope"
     scope.mkdir(parents=True)
     (scope / "cgroup.threads").write_text("".join(f"{t}\n" for t in threads))
@@ -1248,6 +1224,15 @@ def test_the_fuse_abort_aborts_nothing_when_another_namespaces_table_does_not_re
         "1/1": ("host", "0::/init.scope\n", None),
         "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
     }, threads=[100])
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+def test_the_fuse_abort_aborts_nothing_when_the_namespace_scan_is_incomplete(tmp_path):
+    # a task that could not be stat'ed may be the one member of another's namespace sharing a pod connection
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+    }, threads=[100], unreadable=["7/7"])
     assert out == "none" and set(aborts.values()) == {""}, out
 
 
