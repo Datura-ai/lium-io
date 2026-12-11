@@ -58,6 +58,19 @@ class CustomOptions(BaseModel):
         )
 
     @staticmethod
+    def user_port_count(custom_options: 'CustomOptions | None', enable_jupyter: bool | None) -> int:
+        """The port mappings a create asks for besides SSH and Jupyter, which the validator adds itself whatever the
+        list says. An initial_port_count of 0 asks for none; a negative one is unset."""
+        if not custom_options:
+            return 0
+        if custom_options.internal_ports:
+            own_ports = {22, 8888} if enable_jupyter else {22}
+            # distinct ports: generate_portMappings maps each container port once
+            return len(set(custom_options.internal_ports) - own_ports)
+        count = custom_options.initial_port_count
+        return count if count is not None and count >= 1 else 0
+
+    @staticmethod
     def reserved_volume_paths(volumes: list[str] | None) -> list[str]:
         """Container paths at or under /mnt or /lium-cipher. A create refuses them: dropping one put the encrypted
         volume at /root while the pod showed encryption on."""
@@ -693,6 +706,8 @@ class ProfilerStepName(str, enum.Enum):
     # DAH-3246: the image-presence probe, once folded into DOCKER_PULL (whose value was ~0.4 s
     # of probe on a rental whose pull was skipped). Its own step from here on.
     DOCKER_IMAGE_INSPECT = "Docker image inspect step finished"
+    # DAH-6855: the rental egress rules written and read back, once part of the step after it
+    RENTAL_EGRESS = "Rental egress step finished"
     CUSTOM_DOCKER_BUILD = "Custom docker build step finished"
     DOCKER_PULL = "Docker pull step finished"
     CONTAINER_CLEANING = "Container cleaning step finished"
@@ -984,6 +999,7 @@ class PodGpuResetResult(ContainerBaseResponse):
     gpus: list[GpuResetOutcome] = []
     detail: str | None = None
     pod_stopped: bool | None = None
+    stopped_by_reset: bool = False
 
 
 class GpuClockOutcome(BaseModel):

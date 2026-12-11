@@ -8,7 +8,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 from neurons.validators.src.services.task.checks import sysbox_upgrade
-from neurons.validators.src.services.task.checks.sysbox_upgrade import LAUNCH_COMMAND, SysboxUpgradeCheck
+from neurons.validators.src.services.task.checks.sysbox_upgrade import (
+    LAUNCH_COMMAND,
+    PRECHECK_COMMAND,
+    SysboxUpgradeCheck,
+)
 from neurons.validators.src.services.task.messages import SysboxUpgradeMessages as Msg
 
 from core.config import settings
@@ -21,8 +25,11 @@ PINNED = re.search(r'^SYSBOX_VERSION="(.+)"$', SETUP_SCRIPT.read_text(), re.M).g
 HOTKEY = "5HotkeyOnTheAllowlist"
 
 
-def _ssh(stdout: str = "upgrade_launched\n"):
-    return SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_status=0, stdout=stdout, stderr="")))
+def _ssh(*stdouts: str):
+    """One answer per ssh.run call: the precheck, then the launch."""
+    stdouts = stdouts or ("last_outcome\nupgrade_ready\n", "upgrade_launched\n")
+    answers = [SimpleNamespace(exit_status=0, stdout=out, stderr="") for out in stdouts]
+    return SimpleNamespace(run=AsyncMock(side_effect=answers))
 
 
 def _run(context_factory, monkeypatch, ssh, version="0.7.1", mode="all", hotkeys="", rented=False, slot=True):
@@ -48,8 +55,10 @@ async def test_an_idle_host_on_an_older_sysbox_gets_the_shipped_script_started_a
     result = await _run(context_factory, monkeypatch, ssh, mode=mode, hotkeys=hotkeys, slot=slot)
 
     assert (result.passed, result.event.reason_code, result.updates) == (True, Msg.LAUNCHED.reason, {})
-    assert ssh.run.await_args.args[0] == LAUNCH_COMMAND
-    assert ssh.run.await_args.kwargs["input"] == SETUP_SCRIPT.read_text()
+    precheck, launch = ssh.run.await_args_list
+    assert (precheck.args[0], "input" in precheck.kwargs) == (PRECHECK_COMMAND, False)
+    assert launch.args[0] == LAUNCH_COMMAND
+    assert launch.kwargs["input"] == SETUP_SCRIPT.read_text()
 
 
 @pytest.mark.asyncio
@@ -84,16 +93,31 @@ async def test_a_current_or_unreadable_version_is_left_alone(context_factory, mo
 
 @pytest.mark.asyncio
 async def test_a_refused_start_is_reported_and_keeps_the_score(context_factory, monkeypatch):
-    result = await _run(context_factory, monkeypatch, _ssh("upgrade_failed launch\n"))
+    result = await _run(context_factory, monkeypatch, _ssh("upgrade_ready\n", "upgrade_failed launch\n"))
 
     assert (result.passed, result.event.reason_code, result.updates) == (True, Msg.LAUNCH_FAILED.reason, {})
 
 
 @pytest.mark.asyncio
-async def test_a_host_that_tried_today_is_not_reported_as_started(context_factory, monkeypatch):
-    result = await _run(context_factory, monkeypatch, _ssh("upgrade_skipped attempted_today\n"))
+@pytest.mark.parametrize("answer", ["upgrade_skipped attempted_today", "upgrade_skipped no_nsenter"])
+async def test_a_host_that_will_not_run_the_script_is_reported_skipped_and_never_sent_it(
+    context_factory, monkeypatch, answer
+):
+    ssh = _ssh(f"last_outcome\n{answer}\n")
+
+    result = await _run(context_factory, monkeypatch, ssh)
 
     assert (result.passed, result.event.reason_code) == (True, Msg.OUTDATED.reason)
+    assert [("input" in c.kwargs) for c in ssh.run.await_args_list] == [False]
+
+
+@pytest.mark.asyncio
+async def test_the_last_unattended_runs_outcome_line_reaches_the_event(context_factory, monkeypatch):
+    ssh = _ssh("last_outcome 0.7.2 1765000000 rc=1 step=4 Docker failed\x1b[0m\nupgrade_skipped attempted_today\n")
+
+    result = await _run(context_factory, monkeypatch, ssh)
+
+    assert result.event.what_we_saw["last_outcome"] == "0.7.2 1765000000 rc=1 step=4 Docker failed?[0m"
 
 
 def _launch_on_a_host_running(images: str, tmp_path: Path) -> tuple[str, bool]:
@@ -111,11 +135,14 @@ def _launch_on_a_host_running(images: str, tmp_path: Path) -> tuple[str, bool]:
         stub = tmp_path / name
         stub.write_text(f"#!/bin/sh\n{body}\n")
         stub.chmod(0o755)
-    command = LAUNCH_COMMAND.replace(sysbox_upgrade.HOST_SCRIPT, f"{tmp_path}/sysbox-upgrade.sh")
-    answer = subprocess.run(
-        ["sh", "-c", command], input="script", capture_output=True, text=True, env={"PATH": f"{tmp_path}:/usr/bin:/bin"}
-    )
-    return answer.stdout.strip(), (tmp_path / "unit_started").exists()
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+    answer = subprocess.run(["sh", "-c", PRECHECK_COMMAND], capture_output=True, text=True, env=env).stdout
+    answer = answer.strip().splitlines()[-1]
+    if answer == "upgrade_ready":
+        command = LAUNCH_COMMAND.replace(sysbox_upgrade.HOST_SCRIPT, f"{tmp_path}/sysbox-upgrade.sh")
+        answer = subprocess.run(["sh", "-c", command], input="script", capture_output=True, text=True, env=env)
+        answer = answer.stdout.strip()
+    return answer, (tmp_path / "unit_started").exists()
 
 
 def test_a_host_that_runs_an_engy_container_is_not_upgraded(tmp_path):

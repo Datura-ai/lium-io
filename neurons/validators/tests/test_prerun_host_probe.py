@@ -185,7 +185,9 @@ def test_shared_device_nodes_command_whole_host_only_is_the_tail_of_the_whole_ho
         "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm" in whole
         and "find /dev/nvidia-caps-imex-channels" in whole
     )
-    assert tail.startswith("for p in /dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm; do")
+    assert "nvswitch" not in partial and "/dev/nvidia-nvlink" not in partial
+    assert "/dev/nvidia-nvswitchctl" in tail and "/dev/nvidia-nvlink" in tail
+    assert "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm; do" in tail
     assert "find /dev/nvidia-caps-imex-channels" in tail
     assert "/dev/nvidiactl" not in tail
 
@@ -1094,7 +1096,7 @@ async def test_the_ordered_share_is_checked_on_the_final_volume_size_only_after_
 
 
 @pytest.mark.parametrize(("switch_pci_addresses", "expected_nvswitch_nodes"), [([], []), (["0000:05:00.0"], ["/dev/nvidia-nvswitchctl"])])
-def test_probe_shared_section_lists_nvswitch_nodes_only_with_a_switch(tmp_path, switch_pci_addresses, expected_nvswitch_nodes):
+def test_probe_whole_host_section_lists_nvswitch_nodes_only_with_a_switch(tmp_path, switch_pci_addresses, expected_nvswitch_nodes):
     # DAH-6184: the NVSwitch check must survive the shlex quoting `t SHARED '...'` wraps it in.
     (tmp_path / "dev").mkdir()
     for node in ("nvidiactl", "nvidia-nvswitchctl"):
@@ -1108,8 +1110,11 @@ def test_probe_shared_section_lists_nvswitch_nodes_only_with_a_switch(tmp_path, 
 
     stdout = subprocess.run(["sh", "-c", command], capture_output=True, text=True).stdout
 
-    shared_nodes = [line.split("\t", 1)[1].removeprefix(str(tmp_path)) for line in stdout.splitlines() if line.startswith("SHARED\t")]
-    assert shared_nodes == ["/dev/nvidiactl", *expected_nvswitch_nodes]
+    def section(tag):
+        return [line.split("\t", 1)[1].removeprefix(str(tmp_path)) for line in stdout.splitlines() if line.startswith(f"{tag}\t")]
+
+    assert section("SHARED") == ["/dev/nvidiactl"]  # a partial rental never gets the fabric's nodes
+    assert section("SHAREDW") == expected_nvswitch_nodes
 
 
 @pytest.mark.asyncio

@@ -460,6 +460,8 @@ class KernelGpuView(NamedTuple):
     # Lower-cased UUID -> kernel device minor and PCI bus id, when the same read carried them.
     minors: dict[str, int] | None = None
     pcis: dict[str, str] | None = None
+    # the validator's own read failed (SSH error, timeout), so None says nothing about the node's list
+    read_failed: bool = False
 
 
 def foreign_mounts_over_proc_nvidia_gpus(
@@ -574,6 +576,9 @@ async def _read_kernel_gpu_views(
             ssh.run(HOST_KERNEL_GPU_VIEW_CMD if host_view else KERNEL_GPU_VIEW_CMD),
             timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS,
         )
+        if res.exit_status is None:
+            # the channel closed before the command reported: our read never finished
+            raise ConnectionError("kernel GPU view read ended with no exit status")
         if res.exit_status != 0:
             raise RuntimeError(
                 "NVIDIA /proc GPU view query failed on executor: "
@@ -602,7 +607,8 @@ async def _read_kernel_gpu_views(
             ),
             repr(exc)[:500],
         )
-        return _both(KernelGpuView(uuids=None, foreign_mounts=[]))
+        # RuntimeError is the node's own command failing; anything else is our SSH read
+        return _both(KernelGpuView(uuids=None, foreign_mounts=[], read_failed=not isinstance(exc, RuntimeError)))
     foreign_mounts = foreign_mounts_over_proc_nvidia_gpus(mountinfo, file_fs, host_view=host_view)
     if foreign_mounts and host_view:
         # the usual case: PID 1 is the container's own init, so this is its mount table again
@@ -691,17 +697,20 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
     """The `sh` command listing the shared device nodes a rental of this shape gets.
 
     ``whole_host_only`` prints just the nodes a whole-host rental gets ON TOP of a partial one (the
-    RDMA verbs devices and the IMEX channel nodes), in the order the full command prints them
-    after the common nodes — the pre-run probe (DAH-3257) lists both parts once and picks later.
+    NVSwitch and NVLink nodes, the RDMA verbs devices and the IMEX channel nodes), in the order the
+    full command prints them after the common nodes — the pre-run probe (DAH-3257) lists both parts
+    once and picks later.
     """
+    # A partial rental gets the set NVIDIA's container runtime injects (control, modeset, uvm); CUDA,
+    # NVLS included, needs nothing more. The NVSwitch and NVLink nodes drive the fabric every GPU of the
+    # host shares, so only a rental of the whole host gets them.
+    common_globs = "/dev/nvidiactl /dev/nvidia-modeset /dev/nvidia-uvm /dev/nvidia-uvm-tools"
     # DAH-6184: $nvswitch_globs is set by the prefix below. This SSH runs inside the executor
     # container, where nvidia-modprobe creates /dev/nvidia-nvswitchctl on every host with the
     # driver loaded; the host dockerd has no such node without a switch and fails the create.
-    common_globs = (
-        "/dev/nvidiactl /dev/nvidia-modeset /dev/nvidia-uvm "
-        "/dev/nvidia-uvm-tools $nvswitch_globs /dev/nvidia-nvlink[0-9]*"
+    whole_host_globs = (
+        "$nvswitch_globs /dev/nvidia-nvlink[0-9]* /dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm"
     )
-    whole_host_globs = "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm"
     if whole_host_only:
         globs = whole_host_globs
     elif is_whole_host_rental:
@@ -715,7 +724,7 @@ def shared_device_nodes_command(*, is_whole_host_rental: bool, whole_host_only: 
         'nvswitch_globs="/dev/nvidia-nvswitchctl /dev/nvidia-nvswitch[0-9]*"; '
     )
     cmd = (
-        f"{'' if whole_host_only else nvswitch_prefix}for p in {globs}; do "
+        f"{nvswitch_prefix if is_whole_host_rental else ''}for p in {globs}; do "
         '[ -e "$p" ] && printf "%s\\n" "$p"; '
         "done"
     )
@@ -735,7 +744,8 @@ async def _query_shared_nodes(
     """Enumerate shared NVIDIA control nodes, and the RDMA verbs nodes, that exist on the host.
 
     No rental gets /dev/nvidia-caps/* (see shared_device_nodes_command). On a partial-host rental
-    this also skips the IMEX channel nodes and every RDMA device — both belong to the host as a whole, and forwarding them would hand a tenant
+    this also skips the IMEX channel nodes, the NVSwitch and NVLink nodes and every RDMA device —
+    all of them belong to the host as a whole, and forwarding them would hand a tenant
     control nodes of a GPU or a card another tenant is renting on the same box.
 
     A whole-host rental gets the verbs devices unconditionally. It rode a separate
