@@ -707,6 +707,7 @@ async def test_a_renter_of_the_engy_image_keeps_the_keys_and_sshd_bootstrap(svc,
 async def test_an_engy_filler_keeps_the_keys_and_sshd_bootstrap_while_the_flag_is_off(svc, monkeypatch):
     from payload_models.payloads import WorkloadKind
 
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", False)
     await _create_container_and_spy_on_the_host_key_step(
         svc, monkeypatch, docker_image=ENGY_IMAGE, workload_kind=WorkloadKind.FILLER
     )
