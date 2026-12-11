@@ -858,6 +858,82 @@ async def test_a_container_that_did_not_start_goes_with_no_code():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["RentalEgressGuardRefused", "_RentalEgressRulesMissing"])
+@pytest.mark.parametrize("found_stopped", [False, True])
+@pytest.mark.parametrize("read_running", [False, True])
+async def test_the_real_reset_reports_the_hosts_code_when_the_egress_guard_refuses_every_start(
+    refusal, found_stopped, read_running
+):
+    # the whole reset, both paths: a running pod stopped by the reset, or one an earlier reset left stopped; every
+    # start is refused by the egress guard, so the pod stays down and the answer is the host's, never no code
+    from services import docker_service as docker_service_module
+    from services import gpu_reset
+    from test_gpu_reset import NAME, U, FakeHost
+
+    host = FakeHost(main_pid=0) if found_stopped else FakeHost()
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    def refuse(**_):
+        # read_running: the pre-start inspect saw the container up (a restart policy, or a stop that did not hold)
+        exc = getattr(docker_service_module, refusal)("isolation not in place")
+        exc.pod_running = read_running
+        raise exc
+
+    start = AsyncMock(side_effect=refuse)
+
+    async def reset(runner, **kwargs):
+        return await gpu_reset.reset_pod_gpus(
+            host, **{**kwargs, "container_name": NAME, "pod_gpu_uuids": [U[0], U[1]], "settle_seconds": 0}
+        )
+
+    with patch("services.docker_service.reset_pod_gpus", reset), patch.object(
+        DockerService, "start_existing_container", start, create=True
+    ):
+        result = await _run_reset(_redis_service(), return_value=connection)
+
+    assert (result.ok, result.error_code, result.pod_stopped, result.container_restarted) == (
+        False,
+        GpuResetErrorCode.ExecutorUnreachable,
+        True,
+        False,
+    )
+    assert result.stopped_by_reset is (not found_stopped)  # a container found stopped was not stopped by this reset
+    assert start.await_count == (1 if found_stopped else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["reset", "held_after_stop", "stop_failed"])
+async def test_the_answer_says_whether_this_reset_stopped_the_pod(case):
+    # the whole reset: a normal one, one refused after its own stop and before any GPU reset, and one whose stop failed
+    from services import gpu_reset
+    from test_gpu_reset import NAME, U, FakeHost
+
+    host = {
+        "reset": FakeHost(),
+        "held_after_stop": FakeHost(apps_after_stop=[(901, U[0])], cgroups={901: "0::/system.slice/other.service"}),
+        "stop_failed": FakeHost(stop_exit=1),
+    }[case]
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+
+    async def reset(runner, **kwargs):
+        return await gpu_reset.reset_pod_gpus(
+            host, **{**kwargs, "container_name": NAME, "pod_gpu_uuids": [U[0], U[1]], "settle_seconds": 0}
+        )
+
+    with patch("services.docker_service.reset_pod_gpus", reset), patch.object(
+        DockerService, "start_existing_container", AsyncMock(), create=True
+    ):
+        result = await _run_reset(_redis_service(), return_value=connection)
+
+    assert (result.ok, result.stopped_by_reset) == {
+        "reset": (True, True),
+        "held_after_stop": (False, True),
+        "stop_failed": (False, False),
+    }[case]
+    if case == "held_after_stop":
+        assert result.error_code == GpuResetErrorCode.GpuInUseOutsidePod and result.gpus == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stopped", [True, False, None])
 async def test_the_answer_says_whether_the_reset_stopped_the_pod(stopped):
     # DAH-6741: a refusal before the stop has container_restarted false on a pod that still runs
@@ -875,6 +951,7 @@ async def test_a_reset_whose_session_failed_does_not_say_the_pod_was_not_stopped
     result = await _run_reset(_redis_service(), side_effect=OSError("dropped"))
 
     assert result.error_code == GpuResetErrorCode.ExecutorUnreachable and result.pod_stopped is None
+    assert result.stopped_by_reset is False
 
 
 @pytest.mark.asyncio

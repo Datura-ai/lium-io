@@ -77,6 +77,10 @@ _CREATE_STEPS_BEFORE_THE_HOST = frozenset(
         "ssh_connect",
     }
 )
+# docker_service.REGISTRY_ACCESS_UNCONFIRMED_STEP (a literal: docker_service imports this package). The image
+# registry did not answer the digest ask (rate limit, outage, refusal): a third party's outcome, never the node's.
+_REGISTRY_ACCESS_UNCONFIRMED_STEP = "registry_access_unconfirmed"
+
 # create_container refusals whose verdict on the node is another check's, by (failure_step, step_detail): rules
 # read back missing only stop new rentals until a later cycle reads them back, so the probe reaches no verdict.
 # Any other failure at the same step (the rental network itself refused) stays the node's.
@@ -1660,6 +1664,8 @@ async def _step_container_start(
             outcome.inconclusive_reason = "create returned a result without a failure step"
         elif create_step in _CREATE_STEPS_BEFORE_THE_HOST:
             outcome.inconclusive_reason = f"create failed on the validator's side at {create_step}"
+        elif create_step == _REGISTRY_ACCESS_UNCONFIRMED_STEP:
+            outcome.inconclusive_reason = "the image registry did not answer for the probe image"
         elif (create_step, result.step_detail) in _CREATE_REFUSALS_JUDGED_ELSEWHERE:
             outcome.inconclusive_reason = f"create refused at {create_step}"
         else:

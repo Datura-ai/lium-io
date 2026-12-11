@@ -29,7 +29,7 @@ from .spec_floor import SpecFloorCheck
 from .gpu_model_verdict import GpuModelVerdictCheck
 from .hardware_identity import HardwareIdentityCheck
 from .inspector import InspectorRentedCheck
-from .local_verify import LocalVerifyCheck
+from .liumd_verify import LiumdVerifyCheck
 from .machine_spec_scrape import MachineSpecScrapeCheck
 from .login_user import LoginUserCheck
 from .node_account import NodeAccountCheck
@@ -50,6 +50,7 @@ from .rented_pod_network import RentedPodNetworkCheck
 from .rented_pod_ownership import RentedPodOwnershipCheck
 from .rented_pod_resources import RentedPodResourcesCheck
 from .rented_pod_storage import RentedPodStorageCheck
+from .static_sshd_push import StaticSshdPushCheck
 from .rented_throughput import RentedThroughputCheck
 from .rented_gpu_drop import RentedGpuDropCheck
 from .provider_maintenance import ProviderMaintenanceCheck
@@ -69,6 +70,7 @@ from .sysbox_runtime_wrapper import SysboxRuntimeWrapperCheck
 from .sysbox_upgrade import SysboxUpgradeCheck
 from .host_pid_max import HostPidMaxCheck
 from .rental_network import RentalNetworkCheck
+from .host_ip_forward import HostIpForwardCheck
 from .pid_host_required import PidHostRequiredCheck
 from .sysbox_required import SysboxRequiredCheck
 from .tdx_host import TdxHostCheck
@@ -112,9 +114,10 @@ __all__ = [
     "RentedPodOwnershipCheck",
     "RentedPodResourcesCheck",
     "RentedPodStorageCheck",
+    "StaticSshdPushCheck",
     "RentedThroughputCheck",
     "SshdAuthLogCheck",
-    "LocalVerifyCheck",
+    "LiumdVerifyCheck",
     "MachineSpecScrapeCheck",
     "LoginUserCheck",
     "NodeAccountCheck",
@@ -148,6 +151,7 @@ __all__ = [
     "SysboxUpgradeCheck",
     "HostPidMaxCheck",
     "RentalNetworkCheck",
+    "HostIpForwardCheck",
     "PidHostRequiredCheck",
     "SysboxRequiredCheck",
     "SpecChangeCheck",
