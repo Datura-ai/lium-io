@@ -35,6 +35,13 @@ def observed_score_inputs(record: dict, reading: MachineSpecsReading | None, reg
         return {}
     observed = {}
     policy = record.get("score_policy") or {}
+    named_pods = record.get("rental_containers") or {}
+    pod_ids = record.get("rental_pod_ids") or []
+    has_owned_workload = record.get("is_rented") is True and any(
+        pod in pod_ids and isinstance(name, str) and name for pod, name in named_pods.items()
+    )
+    if policy.get("provider_load_enforced") is False or has_owned_workload:
+        observed["provider_side_load_passed"] = True
     if reading is not None and policy.get("base_price") is not None and policy.get("max_price_rate") is not None:
         capacity = reading.gpu_details[0].get("capacity") if reading.gpu_details else None
         observed["price_limit"] = gpu_price_limit(reading.gpu_model or "", capacity, policy["base_price"], policy["max_price_rate"])
@@ -47,7 +54,10 @@ def observed_score_inputs(record: dict, reading: MachineSpecsReading | None, reg
         elif (policy.get("tcb_enforced") is True and registration.get("tdx_quote_present") is True
                 and registration.get("tdx_attestation_passed") is False and "gpu_attestation_passed" in registration):
             observed["tdx_refused"] = True
-        if registration.get("account_host_key_matches") is True and registration.get("account_binding_required") is False:
+        if registration.get("account_host_key_matches") is False:
+            observed["node_account_passed"] = False
+        elif ("account_host_key_matches" in registration and registration["account_host_key_matches"] in (True, None)
+              and registration.get("account_binding_required") is False):
             observed["node_account_passed"] = True
     for check in record["checks"]:
         decision = check["decision"]
