@@ -2778,8 +2778,14 @@ def _floors_enforced(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("driver", ["580.159.03", "590.48.01"])
-async def test_once_enforced_a_free_node_below_its_branch_floor_is_held_despite_a_recent_pass(monkeypatch, driver):
+@pytest.mark.parametrize(("driver", "required"), [
+    ("580.159.03", "580.178.04"),
+    ("590.48.01", "595.91.07"),   # another branch: the remediation names the target's branch, not the node's
+    ("575.57.08", "580.178.04"),  # below the network minimum too: the floor is named, never the lower minimum
+])
+async def test_once_enforced_a_free_node_below_its_branch_floor_is_held_despite_a_recent_pass(
+    monkeypatch, driver, required
+):
     """A pass inside the probe interval used to keep a node below the floor rentable: it is held, names the version
     to install, and its probe record is left as it was so the first cycle after the upgrade lists it again."""
     _floors_enforced(monkeypatch)
@@ -2788,9 +2794,11 @@ async def test_once_enforced_a_free_node_below_its_branch_floor_is_held_despite_
     ctx.state.specs["gpu"]["driver"] = driver
     with probe_settings():
         result = await RentalProbeCheck().run(ctx)
-    required = "580.178.04" if driver.startswith("580") else "595.91.07"
     assert result.passed is False and result.event.reason_code == Msg.DRIVER_BELOW_MINIMUM.reason
-    assert result.event.what_we_saw["required"] == required and required in result.event.remediation
+    assert result.event.what_we_saw["required"] == required
+    assert result.event.remediation == (
+        f"Upgrade the NVIDIA driver from {driver} to {required} or a newer release of the {required[:3]} branch."
+    )
     assert [e.what_we_saw["failed_reason"] for e in result.extra_events] == [Msg.DRIVER_BELOW_MINIMUM.reason]
     assert redis.standing_failure() is None and docker.create_calls == []
 

@@ -30,7 +30,8 @@ def get_min_driver_multiplier(
     unrented executor is fully gated (multiplier 0.0).
 
     Currently-rented executors are always exempt — an active customer must not be
-    penalised because their miner has not yet upgraded the host driver.
+    penalised because their miner has not yet upgraded the host driver. Callers pass the free
+    remainder of a partly rented split node as rented too: its host cannot upgrade under the rental.
 
     A missing or unparseable ``driver_version`` means the value was not reported (a real
     GPU always reports a driver string), so the gate fails open rather than penalising an

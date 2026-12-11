@@ -810,7 +810,7 @@ def _driver_below_minimum_event(ctx: Context, driver: str, minimum: str):
         ctx=ctx,
         check_id=RentalProbeCheck.check_id,
         what={"executor_uuid": ctx.executor.uuid, "driver": driver, "required": minimum},
-        remediation=f"Upgrade the NVIDIA driver from {driver} to {minimum} or newer in the same branch.",
+        remediation=f"Upgrade the NVIDIA driver from {driver} to {minimum} or a newer release of the {minimum.split('.')[0]} branch.",
     )
 
 

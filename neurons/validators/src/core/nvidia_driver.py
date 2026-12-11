@@ -19,14 +19,15 @@ def parse_driver_version(value: str) -> tuple[int, ...] | None:
 def driver_below_minimum(driver_version: str) -> str | None:
     """The network minimum when the reported driver is older than it, else None. A missing or unparseable reading is
     not below: a real GPU always reports a driver string, so an unknown reading fails open rather than penalising.
-    With NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE=on, the floor of the driver's branch counts as a minimum too."""
+    With NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE=on, the floor of the driver's branch counts as a minimum too, and is the
+    version named first: a node told the lower network minimum would need a second upgrade."""
+    if branch_floor_enforced() and (floor := driver_below_branch_floor(driver_version)):
+        return floor
     minimum = settings.MIN_NVIDIA_DRIVER_VERSION
     reported = parse_driver_version(driver_version)
     required = parse_driver_version(minimum)
     if reported is not None and required is not None and reported < required:
         return minimum
-    if branch_floor_enforced():
-        return driver_below_branch_floor(driver_version)
     return None
 
 
