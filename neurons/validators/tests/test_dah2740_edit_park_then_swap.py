@@ -1296,6 +1296,18 @@ def test_a_pods_pid_reused_by_another_pods_process_before_the_peer_scan_is_still
     assert (conns / "63" / "abort").read_text() == "", out
 
 
+def test_connections_shared_with_several_peer_namespaces_are_all_recognised(tmp_path):
+    # two other pods, each mounting one of the pod's connections: whichever peer namespace is read second must still count
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/abc\n", "70 1 0:63 / /s rw - fuse.s3fs s3fs rw\n71 1 0:65 / /t rw - fuse fuse rw\n"),
+        "200": ("0::/docker/def\n", "72 1 0:63 / /s rw - fuse.s3fs s3fs rw\n"),
+        "201": ("0::/docker/ghi\n", "73 1 0:65 / /t rw - fuse fuse rw\n"),
+    }, ("63", "65"), ns=("100", "200", "201"))
+    assert (conns / "63" / "abort").read_text() == "", out
+    assert (conns / "65" / "abort").read_text() == "", out
+    assert "fuse_aborted=none" in out
+
+
 def test_a_peer_namespace_that_still_exists_but_does_not_read_aborts_nothing(tmp_path):
     out, conns = _fake_proc_kill(tmp_path, {
         "100": ("0::/docker/abc\n", "70 1 0:64 / /w rw - fuse fuse rw\n"),

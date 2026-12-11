@@ -176,7 +176,8 @@ class DockerCommand:
             "peer=$(printf '%s\\n' /proc/[0-9]*/ns/mnt /proc/[0-9]*/task/[0-9]*/ns/mnt | xargs stat -L -c '%i %n' 2>/dev/null "
             "| awk -v t=\" $tns \" '!index(t, \" \" $1 \" \")' | sort -s -n -k1,1 | { cur=; ok=; while read i f; do "
             "[ \"$i\" = \"$cur\" ] && [ -n \"$ok\" ] && continue; [ \"$i\" != \"$cur\" ] && cur=$i && ok=; "
-            f"m=$({fuse_ids} \"${{f%ns/mnt}}mountinfo\" 2>/dev/null) && ok=1 && echo \"$m\" && continue; "
+            # space-padded, never newline-joined, so the " $c " match below finds ids from every namespace, not just the first
+            f"m=$({fuse_ids} \"${{f%ns/mnt}}mountinfo\" 2>/dev/null) && ok=1 && printf ' %s ' \"$m\" && continue; "
             "[ \"$(stat -L -c %i \"$f\" 2>/dev/null)\" = \"$i\" ] && echo FAIL; done; }); "
             "case \"$peer\" in *FAIL*) own=;; esac; "
             f"shared=\" $(printf '%s\\n' \"$host\" | {fuse_ids}) $peer \"; fuse=; "
