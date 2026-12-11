@@ -230,54 +230,40 @@ async def test_the_anchor_write_takes_no_card_whose_serial_names_another_card_un
     assert await _get(service, f"{KEY_SERIAL}:S-MINE") == OLD.lower()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("write", ["failed_cycle", "reset"])
-async def test_a_re_anchor_that_is_not_a_pass_takes_no_card_whose_serial_names_another_card(monkeypatch, write):
-    """The failing-cycle write and the reset write move the anchor too, so they check the serials of the cards they
-    take as a pass does."""
-    monkeypatch.setattr(settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", True)
-    service = _redis_service()
-    key = NEW.lower()
-    await service.redis.set(f"{KEY_SERIAL}:S-MINE", "gpu-elsewhere")
-    hw = {NEW: {"hw": {"name": "mine", "serial": "S-MINE"}, "serial": "S-MINE", "pin": None}}
-    prev = {"count": 1, "uuids": ""}
-    if write == "failed_cycle":
-        lost = await service.set_verified_job_info(
-            "hk", "e", prev_info=prev, success=False, uuids=NEW, holders_seen={key: None}, hw=hw
-        )
-    else:
-        service.publish = _no_publish
-        lost = await service.clear_verified_job_info("hk", "e", prev_info=prev, reanchor_uuids=NEW, holders_seen={key: None}, hw=hw)
-    assert lost is True
-    assert await _get(service, f"gpu_anchor:holder:{key}") is None
-    assert await _get(service, f"{KEY_SERIAL}:S-MINE") == "gpu-elsewhere"
+# binding case: (pin key, the card it is bound to, the write's binding argument, whether the claim is lost)
+_SERIAL_HW = {NEW: {"hw": {"name": "mine", "serial": "S-MINE"}, "serial": "S-MINE", "pin": None}}
+_BINDINGS = {
+    "serial-other": (f"{KEY_SERIAL}:S-MINE", "gpu-elsewhere", {"hw": _SERIAL_HW}, True),
+    "attested-other": (f"{KEY_IDENTITY}:identity-i", "GPU-ELSEWHERE", {"attested": {NEW: "identity-i"}}, True),
+    "attested-own": (f"{KEY_IDENTITY}:identity-i", NEW, {"attested": {NEW: "identity-i"}}, False),
+}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("write", ["failed_cycle", "reset"])
-@pytest.mark.parametrize(("pinned_to", "lost_claim"), [("GPU-ELSEWHERE", True), (NEW, False)], ids=["other", "own"])
-async def test_a_re_anchor_that_is_not_a_pass_takes_no_card_whose_attested_identity_pins_another_card(
-    write, pinned_to, lost_claim
-):
-    """The failing-cycle write and the reset write prove nothing, so the identity the check attested for a card they
-    take is read under the write: bound to another card, the claim is lost; bound to this card, it stands."""
+@pytest.mark.parametrize("binding", list(_BINDINGS))
+async def test_a_re_anchor_that_is_not_a_pass_takes_no_card_bound_to_another_card(monkeypatch, write, binding):
+    """The failing-cycle write and the reset write move the anchor too but prove nothing, so the serial (under
+    enforcement) or the attested identity of a card they take is read under the write: bound to another card, the
+    claim is lost and the binding stays; bound to this card, it stands."""
+    pin_key, pinned_to, binding_arg, lost_claim = _BINDINGS[binding]
+    monkeypatch.setattr(settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", binding.startswith("serial"))
     service = _redis_service()
+    service.publish = _no_publish
     key = NEW.lower()
-    await service.redis.set(f"{KEY_IDENTITY}:identity-i", pinned_to)
-    prev = {"count": 1, "uuids": ""}
-    attested = {NEW: "identity-i"}
+    await service.redis.set(pin_key, pinned_to)
+    prev, seen = {"count": 1, "uuids": ""}, {key: None}
     if write == "failed_cycle":
         lost = await service.set_verified_job_info(
-            "hk", "e", prev_info=prev, success=False, uuids=NEW, holders_seen={key: None}, attested=attested
+            "hk", "e", prev_info=prev, success=False, uuids=NEW, holders_seen=seen, **binding_arg
         )
     else:
-        service.publish = _no_publish
         lost = await service.clear_verified_job_info(
-            "hk", "e", prev_info=prev, reanchor_uuids=NEW, holders_seen={key: None}, attested=attested
+            "hk", "e", prev_info=prev, reanchor_uuids=NEW, holders_seen=seen, **binding_arg
         )
     assert lost is lost_claim
     assert await _get(service, f"gpu_anchor:holder:{key}") == (None if lost_claim else "hk:e")
-    assert await _get(service, f"{KEY_IDENTITY}:identity-i") == pinned_to
+    assert await _get(service, pin_key) == pinned_to
 
 
 async def _no_publish(*args, **kwargs):
