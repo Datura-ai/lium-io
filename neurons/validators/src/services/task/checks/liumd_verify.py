@@ -226,18 +226,29 @@ class LiumdVerifyCheck:
                     "; ".join(f"{k}={v}" for k, v in fallbacks.items()),
                 )
 
-            cards_asked = cards is not None and bool(cards.challenges)
-            cards_count = len(cards.challenges) if cards_asked else 0
             margin = 60.0 if self.mode == "shadow" else 30.0
-            budget = min(
-                self._cap_seconds(want_matmul, want_verifyx, cards_count),
-                float(task_seconds_left(ctx)) - margin,
-            )
-            floor = self._floor_seconds(want_matmul, want_verifyx, cards_count)
-            if budget < floor:
-                return self._miss(
-                    ctx, "no_task_time", f"{budget:.0f}s left below the {floor}s floor"
-                )
+            left = float(task_seconds_left(ctx)) - margin
+            rest_floor = _MIN_MATMUL_SECONDS + (_MIN_VERIFYX_SECONDS if want_verifyx else 0)
+            while True:
+                cards_asked = cards is not None and bool(cards.challenges)
+                cards_count = len(cards.challenges) if cards_asked else 0
+                budget = min(self._cap_seconds(want_matmul, want_verifyx, cards_count), left)
+                floor = self._floor_seconds(want_matmul, want_verifyx, cards_count)
+                short = None
+                if budget < floor:
+                    short = f"{budget:.0f}s left below the {floor}s floor"
+                elif cards_asked:
+                    cards_budget = min(self._cards_cap_seconds(cards_count), budget - rest_floor)
+                    if cards_budget < _MIN_MATMUL_SECONDS:
+                        short = f"{cards_budget:.0f}s left for the cards"
+                if short is None:
+                    break
+                if not cards_asked or self._allcards_decides(ctx, "no_task_time", short):
+                    return self._miss(ctx, "no_task_time", short)
+                # the cards do not fit: send the primary card alone, as with an unbuildable plan
+                cards.close()
+                cards = None
+                matmul_step = matmul_step.model_copy(update={"devices": None, "primary": True})
 
             split = cards_asked and matmul_step is not None
             card_answer: LiumdAnswer | None = None
@@ -250,19 +261,21 @@ class LiumdVerifyCheck:
                 # Shadow sends the same two calls, so it exercises what enforce runs.
                 cards_wire = matmul_step.model_copy(update={"primary": False})
                 primary_wire = matmul_step.model_copy(update={"devices": None, "primary": True})
-                rest_floor = _MIN_MATMUL_SECONDS + (
-                    _MIN_VERIFYX_SECONDS if want_verifyx else 0
-                )
-                cards_budget = min(self._cards_cap_seconds(cards_count), budget - rest_floor)
-                if cards_budget < _MIN_MATMUL_SECONDS:
-                    return self._miss(
-                        ctx, "no_task_time", f"{cards_budget:.0f}s left for the cards"
-                    )
                 started = time.perf_counter()
-                card_answer = await self._exchange(ctx, cards_budget, cards_wire, None)
-                if isinstance(card_answer, CheckResult):
-                    return card_answer
-                cards_elapsed_s = time.perf_counter() - started
+                try:
+                    card_answer = await self._call(ctx, cards_budget, cards_wire, None)
+                except _NothingToSend as exc:
+                    if self._allcards_decides(ctx, exc.reason, exc.detail):
+                        return self._miss(ctx, exc.reason, exc.detail)
+                    cards.close()
+                    cards = None
+                    matmul_step = primary_wire
+                    budget -= cards_budget
+                else:
+                    cards_elapsed_s = time.perf_counter() - started
+            if card_answer is not None:
+                # a broken chain or specs mismatch is the answer's integrity, not an all-cards
+                # outcome, so it fails the node whatever the all-cards setting
                 if self.mode == "enforce":
                     failure = self._enforced_answer(ctx, card_answer)
                     if failure is not None:
@@ -395,6 +408,19 @@ class LiumdVerifyCheck:
         matmul: MatmulStep | None,
         verifyx: VerifyXStep | None,
     ) -> "LiumdAnswer | CheckResult":
+        try:
+            return await self._call(ctx, budget, matmul, verifyx)
+        except _NothingToSend as exc:
+            return self._miss(ctx, exc.reason, exc.detail)
+
+    async def _call(
+        self,
+        ctx: Context,
+        budget: float,
+        matmul: MatmulStep | None,
+        verifyx: VerifyXStep | None,
+    ) -> LiumdAnswer:
+        """One liumd run; raises _NothingToSend when no answer came back."""
         intent = build_intent(
             executor_uuid=ctx.executor.uuid,
             miner_hotkey=ctx.miner_hotkey,
@@ -409,12 +435,10 @@ class LiumdVerifyCheck:
         try:
             answer = await client.run(ctx.ssh, intent)
         except LiumdUnavailable as exc:
-            return self._miss(ctx, exc.reason, exc.detail)
+            raise _NothingToSend(exc.reason, exc.detail) from exc
         if isinstance(answer, LiumdRefusal):
-            return self._miss(
-                ctx,
-                f"refused_{answer.error}",
-                f"exit {answer.exit_status}: {answer.detail}",
+            raise _NothingToSend(
+                f"refused_{answer.error}", f"exit {answer.exit_status}: {answer.detail}"
             )
         return answer
 
@@ -534,17 +558,9 @@ class LiumdVerifyCheck:
         if allcards_skip is None:
             cards = ctx.services.validation.prepare_all_cards(specs, ctx.default_extra)
         if isinstance(cards, AllCardsProbe):
-            if allcards_enforced():
+            if self._allcards_decides(ctx, cards.failure_reason):
                 primary.close()
                 raise _NothingToSend("allcards_unbuildable", cards.failure_reason)
-            logger.info(
-                _m(
-                    "All-cards verdict (shadow)",
-                    extra=get_extra_info(
-                        {**ctx.default_extra, "outcome": "failed", "reason": cards.failure_reason}
-                    ),
-                )
-            )
             cards = None
         try:
             devices = (
@@ -601,12 +617,17 @@ class LiumdVerifyCheck:
         all_cards = None
         if cards_asked:
             evidence = {int(card.get("card_index")): card for card in (data.get("per_card") or [])}
-            if not evidence:
+            if not evidence and self._allcards_decides(
+                ctx, f"cards_{cards_step.status}", "no per-card evidence"
+            ):
                 fallbacks["matmul"] = f"cards_{cards_step.status}"
                 self._metric(
                     ctx, "fallback", "matmul", fallbacks["matmul"], step_ms=cards_step.ms
                 )
                 return None
+            cards_asked = bool(evidence)
+
+        if cards_asked:
             card_outcomes = []
             for index, challenge in enumerate(cards.challenges):
                 card = evidence.get(index) or {}
@@ -749,6 +770,22 @@ class LiumdVerifyCheck:
             passed=True,
             event=render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id, what={"why": why}),
         )
+
+    @staticmethod
+    def _allcards_decides(ctx: Context, reason: str, detail: str = "") -> bool:
+        """The one gate on a missed all-cards run (unbuildable, no time, no answer, no evidence).
+
+        True when all-cards enforcement is on and the miss decides the node, as before. Off, the
+        verdict is logged and the caller sends or judges the primary card alone, as the SSH path
+        does (capability.py drops the verdict, all_cards_failure returns None).
+        """
+        if allcards_enforced():
+            return True
+        fields = {"outcome": "failed", "reason": reason, **({"detail": detail} if detail else {})}
+        logger.info(
+            _m("All-cards verdict (shadow)", extra=get_extra_info({**ctx.default_extra, **fields}))
+        )
+        return False
 
     def _miss(self, ctx: Context, reason: str, detail: str = "") -> CheckResult:
         if self.mode == "enforce":
