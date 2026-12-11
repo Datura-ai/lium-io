@@ -19,6 +19,7 @@ class SpecFloorEvidence:
 
 class SpecFloorCheck(Check):
     name = "spec_floor"
+    uses_machine_and_initial_registration = True
     family = Family.READS
     target_kind = TargetKind.NODE
 

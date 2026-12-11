@@ -20,7 +20,7 @@ class GpuCountEvidence:
 
 class GpuCountCheck(Check):
     name = "gpu_count"
-    uses_only_registered_machine_document = True
+    uses_machine_and_initial_registration = True
     family = Family.READS
     target_kind = TargetKind.NODE
 

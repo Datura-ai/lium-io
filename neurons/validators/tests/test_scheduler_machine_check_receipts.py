@@ -8,6 +8,7 @@ from helpers import build_context_config, make_context
 from scheduler.checks.disk_health import DiskHealthCheck as SchedulerDiskHealthCheck
 from scheduler.checks.gpu_count import GpuCountCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
+from scheduler.checks.spec_floor import SpecFloorCheck as SchedulerSpecFloorCheck
 from scheduler.checks.tdx_host import TdxHostCheck
 from scheduler.commands.host_capabilities import HostCapabilitiesReading
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
@@ -19,6 +20,7 @@ from services.task.checks.gpu_count import GpuCountCheck as WaveGpuCountCheck
 from services.task.checks.gpu_vram_precheck import GpuVramPrecheck
 from services.task.checks.machine_spec_scrape import MachineSpecScrapeCheck
 from services.task.checks.rented_mid_cycle import RentedMidCycleCheck
+from services.task.checks.spec_floor import SpecFloorCheck
 from services.task.checks.tdx_host import TdxHostCheck as WaveTdxHostCheck
 from services.task.pipeline import Pipeline
 from test_executor_image_check import rented_data
@@ -55,9 +57,9 @@ async def test_due_hardware_checks_record_the_wave_verdict_events_and_writes(cas
     monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_EVIDENCE_MODE", "shadow")
     read_change = AsyncMock(return_value="new-renter" if case == "rental_change" else None)
     monkeypatch.setattr("services.task.checks.rented_mid_cycle.renter_pod_created_since_cycle_start", read_change)
-    wave = Pipeline([MachineSpecScrapeCheck(), WaveTdxHostCheck(), WaveGpuCountCheck(), GpuVramPrecheck(), DiskHealthCheck(),
+    wave = Pipeline([MachineSpecScrapeCheck(), WaveTdxHostCheck(), WaveGpuCountCheck(), GpuVramPrecheck(), SpecFloorCheck(), DiskHealthCheck(),
                      RentedMidCycleCheck()], AsyncMock())
-    checks = [TdxHostCheck(), GpuCountCheck(), GpuVramCheck(), SchedulerDiskHealthCheck()]
+    checks = [TdxHostCheck(), GpuCountCheck(), GpuVramCheck(), SchedulerSpecFloorCheck(), SchedulerDiskHealthCheck()]
     rows = {} if case == "first" else {(node.target_id, check.name): build_row(next_due_at=0) for check in checks}
     fakes = build_scheduler(checks, [node], rows)
     if case == "rental_change":
@@ -73,12 +75,15 @@ async def test_due_hardware_checks_record_the_wave_verdict_events_and_writes(cas
     (source, record), = observations
     assert source == "scheduler"
     assert record["rental_unchanged"] == (case != "rental_change")
-    assert wave_passed == (case not in {"silent", "absent", "partial", "rental_change"})
+    assert wave_passed == (case not in {"silent", "absent", "partial", "missing_cpu", "rental_change"})
     for entry in record["checks"]:
         receipt = entry["accepted_check"]
         step, = [step for step in completed.wave_checks if step["check"] == receipt["check"]]
         if step["outcome"] == "not_run":
-            assert receipt == step and entry["decision"] is None
+            if case == "missing_cpu" and entry["check"] == "disk_health":
+                assert entry["decision"] is not None and receipt["outcome"] == "passed"
+            else:
+                assert receipt == step and entry["decision"] is None
             continue
         assert (entry["decision"] is None) == (case == "rental_change")
         expected = {key: value for key, value in step.items() if key not in {"started_at", "finished_at"}}
@@ -86,6 +91,14 @@ async def test_due_hardware_checks_record_the_wave_verdict_events_and_writes(cas
             assert receipt[key] == expected[key]
         event, = receipt["events"]
         wave_event, = expected["events"]
+        if case == "missing_cpu" and entry["check"] == "spec_floor":
+            wave_details = dict(wave_event["what_we_saw"])
+            assert wave_details.pop("steps_failed") == SpecFloorCheck.check_id
+            timed_steps = wave_details.pop("steps")
+            assert list(timed_steps) == [step["check"] for step in completed.wave_checks if step["outcome"] != "not_run"]
+            assert all(duration >= 0 for duration in timed_steps.values()) and wave_details.pop("steps_total_s") >= 0
+            assert "steps" not in event["what_we_saw"]
+            wave_event = {**wave_event, "what_we_saw": wave_details}
         assert {k: v for k, v in event.items() if k not in RUN_FIELDS} == {k: v for k, v in wave_event.items() if k not in RUN_FIELDS}
         assert event["context"]["executor_uuid"] == node.executor_id
         assert event["context"]["miner_hotkey"] == node.miner_hotkey
@@ -94,7 +107,7 @@ async def test_due_hardware_checks_record_the_wave_verdict_events_and_writes(cas
         assert "sysbox_runtime" not in event["context"]
         assert event["pipeline_id"] == record["pass_id"]
         assert UUID(event["trace_id"]) and event["when"]
-    assert len(record["checks"]) == 4
+    assert len(record["checks"]) == 5
 
 
 @pytest.mark.asyncio

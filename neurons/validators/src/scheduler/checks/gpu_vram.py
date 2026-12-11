@@ -22,7 +22,7 @@ class GpuVramEvidence:
 
 class GpuVramCheck(Check):
     name = "gpu_vram"
-    uses_only_registered_machine_document = True
+    uses_machine_and_initial_registration = True
     family = Family.READS
     target_kind = TargetKind.NODE
 

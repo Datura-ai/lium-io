@@ -107,7 +107,7 @@ def get_decision(
     has_every_reading = all(command in readings_by_command for command in due_check.commands)
     if not has_every_reading:
         return None
-    if settings.VALIDATION_COMPARISON_ENABLED and due_check.check.uses_only_registered_machine_document:
+    if settings.VALIDATION_COMPARISON_ENABLED and due_check.check.uses_machine_and_initial_registration:
         machine = readings_by_command[ReadMachineSpecs()]
         if not machine.has_accepted_gpu_document(settings.VALIDATOR_LIUMD_EVIDENCE_MODE):
             return None

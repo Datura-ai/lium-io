@@ -154,13 +154,13 @@ class Scheduler:
         verdict_by_check_name: dict[str, str] = {}
         for due_check in startable_checks:
             try:
-                # Host-only check events describe the observed registration even when the final rental guard withholds the pass.
-                may_measure_host = (
-                    settings.VALIDATION_COMPARISON_ENABLED and due_check.check.uses_only_registered_machine_document
+                # These wave positions read the initial snapshot before the rental-change guard. A registration change invalidates it.
+                can_use_initial_registration = (
+                    settings.VALIDATION_COMPARISON_ENABLED and due_check.check.uses_machine_and_initial_registration
                     and node.has_same_registration(node_now)
                 )
                 decision_started = time.perf_counter()
-                measured = get_decision(due_check, returned_readings, node_backend_data, finished_at) if rental_unchanged or may_measure_host else None
+                measured = get_decision(due_check, returned_readings, node_backend_data, finished_at) if rental_unchanged or can_use_initial_registration else None
                 decision = measured if rental_unchanged else None
                 if settings.VALIDATION_COMPARISON_ENABLED:
                     check_observation = {
@@ -173,7 +173,7 @@ class Scheduler:
                     }
                     machine = returned_readings.get(ReadMachineSpecs())
                     event_context = None
-                    if measured and machine is not None and due_check.check.uses_only_registered_machine_document:
+                    if measured and machine is not None and due_check.check.uses_machine_and_initial_registration:
                         elapsed_ms = int((time.perf_counter() - decision_started) * 1000)
                         event_context = hardware_event_context(
                             machine, returned_readings.get(ProbeHostCapabilities()), node_backend_data.gpu_splitting_min_count,

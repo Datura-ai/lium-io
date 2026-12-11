@@ -5,6 +5,7 @@ from scheduler.checks.base import Decision, Verdict
 from scheduler.checks.disk_health import DiskHealthCheck as SchedulerDiskHealthCheck
 from scheduler.checks.gpu_count import GpuCountCheck as SchedulerGpuCountCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
+from scheduler.checks.spec_floor import SpecFloorCheck as SchedulerSpecFloorCheck
 from scheduler.checks.tdx_host import TdxHostCheck as SchedulerTdxHostCheck
 from scheduler.targets import Node
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
@@ -14,12 +15,14 @@ from services.task.checks.disk_space import SplitDiskCheck
 from services.task.checks.gpu_count import GpuCountCheck
 from services.task.checks.gpu_vram_precheck import GpuVramPrecheck
 from services.task.checks.pid_host_required import PidHostRequiredCheck, pid_host_message
+from services.task.checks.spec_floor import SpecFloorCheck
 from services.task.checks.tdx_host import TdxHostCheck
-from services.task.messages import DiskSpaceMessages, GpuCountMessages, GpuVramMessages, MessageTemplate, TdxHostMessages, render_message
+from services.task.messages import DiskSpaceMessages, GpuCountMessages, GpuVramMessages, MessageTemplate, SpecFloorMessages, TdxHostMessages, render_message
 
 RUN_FIELDS = {"pipeline_id", "trace_id", "when", "context"}
 MACHINE_CHECKS = {
     SchedulerDiskHealthCheck.name: DiskHealthCheck,
+    SchedulerSpecFloorCheck.name: SpecFloorCheck,
     SchedulerTdxHostCheck.name: TdxHostCheck,
     SchedulerGpuCountCheck.name: GpuCountCheck,
     GpuVramCheck.name: GpuVramPrecheck,
@@ -101,10 +104,17 @@ def accepted_machine_check(name: str, decision: Decision | None, machine: Machin
         return None
     applied = {}
     passed = decision.verdict == Verdict.OK
+    fatal = check.fatal
     if check is DiskHealthCheck:
         # The wave records an unhealthy or unread disk as a warning and still accepts this observation.
         template, what = disk_health_message(machine.specs)
         passed = True
+    elif check is SpecFloorCheck:
+        findings = list(decision.evidence.findings)
+        template, what = (SpecFloorMessages.REJECTED, {"findings": findings}) if findings else (SpecFloorMessages.OK, {})
+        if findings and node.is_rented and node.rental_pod_ids:
+            fatal = False
+            applied["spec_floor_passed"] = False
     elif check is TdxHostCheck:
         supported = decision.spec_values["tdx_host_supported"]
         what = {"cpu_model": decision.evidence.cpu_model, "tdx_host_supported": supported}
@@ -124,4 +134,4 @@ def accepted_machine_check(name: str, decision: Decision | None, machine: Machin
     event.context.update(event_context or {}, miner_hotkey=node.miner_hotkey, executor_uuid=node.executor_id)
     return {"check": check.check_id, "outcome": "passed" if passed else "failed",
             "events": [event.model_dump(mode="json")], "applied_fields": applied, "removed_specs": [],
-            "halt": False, "fatal": check.fatal, "held_from_last_read": False}
+            "halt": False, "fatal": fatal, "held_from_last_read": False}
