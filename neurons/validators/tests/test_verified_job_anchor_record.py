@@ -20,7 +20,7 @@ from neurons.validators.src.services.task.messages import GpuAttestationIdentity
 from neurons.validators.src.services.task.pipeline import CheckResult, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 from neurons.validators.src.services.task.result_handler import ResultHandler
-from services.redis_service import VERIFIED_JOB_COUNT_KEY, RedisService
+from services.redis_service import VERIFIED_JOB_COUNT_KEY, RedisService, queue_record_write
 
 from tests.helpers import build_state, default_executor
 
@@ -574,8 +574,7 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
                 elif between == "first_holder_moves_off":
                     # as every record write: the record and its version key in one transaction
                     async with other.pipeline(transaction=True) as pipe:
-                        pipe.hset(VERIFIED_JOB_COUNT_KEY, h1, json.dumps({"uuids": "gpu-z"}))
-                        pipe.incr(f"verified_job_version:{h1}")
+                        queue_record_write(pipe, h1, json.dumps({"uuids": "gpu-z"}))
                         await pipe.execute()
                 else:
                     await other.delete(f"gpu_identity:pass:{h1}")

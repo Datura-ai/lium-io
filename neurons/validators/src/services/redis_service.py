@@ -474,6 +474,16 @@ def verified_record_version_key(field: str) -> str:
     return f"{VERIFIED_RECORD_VERSION_PREFIX}:{field}"
 
 
+def queue_record_write(pipe, field: str, data: str | None) -> None:
+    """The only way a verified record is written: the record (hdel when `data` is None) and its version bump in the
+    same transaction, so every write watching that version aborts on it."""
+    if data is None:
+        pipe.hdel(VERIFIED_JOB_COUNT_KEY, field)
+    else:
+        pipe.hset(VERIFIED_JOB_COUNT_KEY, field, data)
+    pipe.incr(verified_record_version_key(field))
+
+
 def anchor_holder(miner_hotkey: str, executor_id: str) -> str:
     """The name the GPU anchor index gives a node: its verified record's field."""
     return _verified_job_field(miner_hotkey, executor_id)
@@ -1847,7 +1857,8 @@ class RedisService:
         holder lapses. The cards this pass attested (`attested`, UUID
         -> attested identity) get the proof (gpu_attested_key: this record and that identity) only where the entry
         names this record after the write, with the card's pins (KEY_UUID, KEY_IDENTITY) in the same transaction, and a
-        card the anchor leaves loses the proof that names this record. A
+        card the anchor leaves loses the proof that names this record. A card whose pin binds another card (pin_free
+        does not hold) gets no proof, and when that card is new to the anchor the claim is lost. A
         proof holds a card against a claim under another hotkey only when the claim attests that same identity. A set
         anchor carries `anchored_at`, the time it was set, kept until the anchor moves again. A write with no holders
         read (`holders_seen` None: the check could not finish its reads) takes no card that has a holder. Only the
@@ -1975,8 +1986,7 @@ class RedisService:
                     if anchored_at:
                         data["anchored_at"] = anchored_at
                     pipe.multi()
-                    pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
-                    pipe.incr(verified_record_version_key(field))
+                    queue_record_write(pipe, field, json.dumps(data))
                     for u in left:
                         if holders[u] == field:
                             pipe.delete(gpu_anchor_holder_key(u))
@@ -2153,10 +2163,8 @@ class RedisService:
                     bare_ttl = await pipe.pttl(bare_pass)
                     anchored = set(anchor_uuids(json.loads(data)))
                     pipe.multi()
-                    pipe.hset(VERIFIED_JOB_COUNT_KEY, field, data)
-                    pipe.hdel(VERIFIED_JOB_COUNT_KEY, executor_id)
-                    pipe.incr(verified_record_version_key(field))
-                    pipe.incr(verified_record_version_key(executor_id))
+                    queue_record_write(pipe, field, data)
+                    queue_record_write(pipe, executor_id, None)
                     moved = False
                     for u, key, holder in zip(cards, keys, holders):
                         if holder != executor_id:

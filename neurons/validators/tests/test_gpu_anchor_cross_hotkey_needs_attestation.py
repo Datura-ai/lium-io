@@ -6,14 +6,24 @@ card pins report it. The proof only defends an entry: a claim under another hotk
 holder, attested or not, and coexists with it as before the anchor index. Same-hotkey rules are unchanged."""
 from __future__ import annotations
 
+import inspect
 import json
+import re
 import time
+from pathlib import Path
 
 import pytest
 import redis.asyncio.client
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from services.redis_service import VERIFIED_JOB_COUNT_KEY, ReadChanged, anchor_uuids, gpu_identity_pass_key
+from services import redis_service as redis_service_module
+from services.redis_service import (
+    VERIFIED_JOB_COUNT_KEY,
+    ReadChanged,
+    anchor_uuids,
+    gpu_identity_pass_key,
+    queue_record_write,
+)
 from services.task.checks.gpu_attestation_identity import IDENTITY_READ_ATTEMPTS, KEY_HW, KEY_SERIAL
 
 from tests.helpers import make_context
@@ -841,17 +851,52 @@ async def test_a_check_whose_decided_keys_change_before_every_commit_is_withheld
     assert await _pass_mark(service, "hk-b:exec-b") is None
 
 
-@pytest.mark.asyncio
-def verified_record_version_key(field):
-    """The key every write of a verified record bumps in its own transaction (redis_service)."""
-    return f"verified_job_version:{field}"
-
-
 async def _write_record_as_the_validator_does(service, field, record):
     async with service.redis.pipeline(transaction=True) as other:
-        other.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(record))
-        other.incr(verified_record_version_key(field))
+        queue_record_write(other, field, json.dumps(record))
         await other.execute()
+
+
+def test_every_src_write_of_a_verified_record_goes_through_queue_record_write():
+    # a write outside the helper would skip the version bump, and no watching write would abort on it
+    src = Path(redis_service_module.__file__).parents[1]
+    helper = inspect.getsource(queue_record_write)
+    writes = re.compile(
+        r"\.(hset|hsetnx|hmset|hdel|hincrby|hincrbyfloat|delete|unlink|rename|renamenx|eval|evalsha)\("
+        r"\s*(VERIFIED_JOB_COUNT_KEY|[\"']verified_job_counts[\"'])"
+    )
+    hits = []
+    for path in sorted(src.rglob("*.py")):
+        text = path.read_text().replace(helper, "")
+        hits += [f"{path.relative_to(src)}: {m.group(0)}" for m in writes.finditer(text)]
+
+    assert writes.search(helper)
+    assert hits == []
+
+
+@pytest.mark.asyncio
+async def test_a_reset_lost_to_exhaustion_is_neither_written_nor_published_and_the_next_cycle_writes_it(monkeypatch):
+    service = _redis_service()
+    field, before = "hk-r:exec-r", {"count": 3, "uuids": NEW}
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(before))
+    published = []
+
+    async def publish(channel, message):
+        published.append(message)
+
+    service.publish = publish
+    calls = _write_before_every_exec(monkeypatch, service, field)
+
+    with pytest.raises(ReadChanged):
+        await service.clear_verified_job_info("hk-r", "exec-r", prev_info=before)
+    monkeypatch.undo()
+    # the record still holds what asked for the reset, so the next cycle derives it again
+    left = json.loads(await service.redis.hget(VERIFIED_JOB_COUNT_KEY, field))
+    await service.clear_verified_job_info("hk-r", "exec-r", prev_info=left)
+
+    assert len(calls) == 5 and left["count"] == 5
+    assert json.loads(await service.redis.hget(VERIFIED_JOB_COUNT_KEY, field))["count"] == 0
+    assert len(published) == 1
 
 
 def _write_before_every_exec(monkeypatch, service, field):
