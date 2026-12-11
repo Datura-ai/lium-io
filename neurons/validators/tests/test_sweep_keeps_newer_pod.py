@@ -14,7 +14,12 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 import services.docker_service as ds_module
-from protocol.vc_protocol.compute_requests import PodRentalActiveResponse, RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import (
+    PodRentalActiveResponse,
+    RentedExecutor,
+    RentedExecutorsResponse,
+    RentedPod,
+)
 from services.docker_service import DockerService, own_sweep_removals
 
 NEWER = "11111111-1111-1111-1111-111111111111"
@@ -23,8 +28,16 @@ CLOSED = PodRentalActiveResponse(active=False)
 ACTIVE = PodRentalActiveResponse(active=True, status="PENDING")
 
 
+ELSEWHERE = "33333333-3333-3333-3333-333333333333"
+
+
 def _snapshot(*retained: str) -> AsyncMock:
-    return AsyncMock(return_value=RentedExecutorsResponse(executors={}, retained_container_names=list(retained)))
+    """A successful fleet answer: it lists a live pod on another node, as a real one always does."""
+    pod = RentedPod(pod_id=ELSEWHERE, container_name=f"pod_{ELSEWHERE}")
+    executor = RentedExecutor(miner_hotkey="m", executor_ip_address="node.example", executor_ip_port="1", pods=[pod])
+    return AsyncMock(
+        return_value=RentedExecutorsResponse(executors={"elsewhere": executor}, retained_container_names=list(retained))
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -110,6 +123,17 @@ async def test_a_closed_pod_the_backend_retains_is_kept_with_its_volume(retry_ss
 @pytest.mark.asyncio
 async def test_a_closed_pod_is_kept_when_the_retained_list_cannot_be_read(retry_ssh_mock, snapshot):
     removed, sent = await _sweep({NEWER: CLOSED, LEFTOVER: CLOSED}, retry_ssh_mock, snapshot=snapshot)
+
+    assert removed == ["pod_target"]
+    assert f"volume_{NEWER}" not in sent and f"volume_{LEFTOVER}" not in sent
+
+
+@pytest.mark.asyncio
+async def test_a_closed_pod_is_kept_when_the_fleet_answer_lists_nothing(retry_ssh_mock):
+    """A successful but empty fleet answer is a backend hiccup to the stale reapers (rented_list_unknown_reason):
+    it cannot show that a closed pod is not retained, so the create's sweep keeps the pod as they do."""
+    empty = AsyncMock(return_value=RentedExecutorsResponse(executors={}, retained_container_names=[]))
+    removed, sent = await _sweep({NEWER: CLOSED, LEFTOVER: CLOSED}, retry_ssh_mock, snapshot=empty)
 
     assert removed == ["pod_target"]
     assert f"volume_{NEWER}" not in sent and f"volume_{LEFTOVER}" not in sent

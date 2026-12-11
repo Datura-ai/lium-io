@@ -83,6 +83,8 @@ class AvailabilityErrorCode(StrEnum):
     RENTAL_EGRESS_RULES_MISSING = "RENTAL_EGRESS_RULES_MISSING"
     # the host's lium-rentals network is one the create refuses every rental on (RentalNetworkCheck).
     RENTAL_NETWORK_UNUSABLE = "RENTAL_NETWORK_UNUSABLE"
+    # a rented host whose Sysbox is below SYSBOX_MIN_VERSION, with the switch on (SysboxRequiredCheck)
+    SYSBOX_BELOW_MINIMUM_VERSION = "SYSBOX_BELOW_MINIMUM_VERSION"
 
 
 # Faults the node itself proved: never a sign of our own outage, and never silenced with one.
@@ -102,6 +104,8 @@ NODE_GPU_FAULT_CODES = frozenset(
         # read back off the host's own iptables after the executor had to apply them (RentalEgressGuardCheck)
         AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING,
         AvailabilityErrorCode.RENTAL_NETWORK_UNUSABLE,
+        # the Sysbox version the node itself reported
+        AvailabilityErrorCode.SYSBOX_BELOW_MINIMUM_VERSION,
         # only raised for REASONS_THAT_HIDE_AT_ONCE, all read off the node's own report or probe
         AvailabilityErrorCode.VERIFICATION_FAILED,
     }
@@ -355,7 +359,7 @@ def is_our_own_outage(unreachable_count: int, checked_count: int) -> bool:
     return unreachable_count / checked_count > FLEET_SHARE_THAT_MEANS_OUR_OWN_OUTAGE
 
 
-def _is_the_validators_own_reading(job_result: JobResult) -> bool:
+def _is_the_validators_own_reading(job_result: JobResult, count_kept: bool = False) -> bool:
     """False for a result the validator wrote without contacting the node.
 
     A RENTED_EXECUTOR_NOT_LISTED row (DAH-3558) is the miner's answer, not a connect the validator
@@ -365,13 +369,18 @@ def _is_the_validators_own_reading(job_result: JobResult) -> bool:
     """
     errors = job_result.availability_errors
     if errors is None:
-        return False
+        # a run that reached the node but keeps the stored list (it stopped before the hold re-reads) still read it.
+        # Counted only at cycle end (count_kept): in the early tally it would make the share look trusted during our
+        # own outage, and a node published early stays hidden after the cycle
+        return count_kept and job_result.reached_the_node
     return not errors or any(error.get("reach_source") != ReachSource.MINER for error in errors)
 
 
-def _checked_and_unreachable(job_results: list[JobResult]) -> tuple[list[JobResult], list[JobResult]]:
+def _checked_and_unreachable(
+    job_results: list[JobResult], count_kept: bool = False
+) -> tuple[list[JobResult], list[JobResult]]:
     """The two sides of the outage share: the validator's own readings, and those that failed at the connect."""
-    checked_results = [result for result in job_results if _is_the_validators_own_reading(result)]
+    checked_results = [result for result in job_results if _is_the_validators_own_reading(result, count_kept)]
     # the node's own faults are never our outage: not counted in the share
     unreachable_results = [
         result
@@ -388,7 +397,7 @@ def silence_availability_errors_on_our_own_outage(job_results: list[JobResult]) 
     trusted and every result keeps what it found. Only the validator's own readings count and
     are silenced (``_is_the_validators_own_reading``).
     """
-    checked_results, unreachable_results = _checked_and_unreachable(job_results)
+    checked_results, unreachable_results = _checked_and_unreachable(job_results, count_kept=True)
     if not is_our_own_outage(len(unreachable_results), len(checked_results)):
         return 0
     for result in checked_results:

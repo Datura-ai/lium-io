@@ -59,6 +59,9 @@ class JobResult(BaseModel):
     gpu_splitting_min_count: int | None = None
     ssh_pub_keys: list[str] | None = None
     is_rented: bool = False
+    # set by TaskService when the run reached the node and ended on a check of its own: a result that sends None
+    # (stored list kept) still counts as one of the validator's own readings in the cycle's outage share. Not sent
+    reached_the_node: bool = Field(default=False, exclude=True)
     # GPUs held by rented pods (DAH-2467). None = unknown (old backend or not rented) — the
     # executor is then scored whole-box; set and below gpu_count on a split node, the incentive
     # engine scores the free GPUs in the unrented pool.

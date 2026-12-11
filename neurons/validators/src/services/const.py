@@ -536,6 +536,10 @@ TDX_WHITELIST = {
             # The same runner digest with pre_launch_script.sh stopping the boot when the sysbox install or its
             # sysbox-runc + --gpus test run fails, the installer pulled only when not cached. Version 9.
             "fa664c7e89ef0dbbf313673b9bb18c642bf404ec0bf6c97d7210d24575f53ebc": 9,
+            # The same runner digest with init_script.sh keeping containers off the VM host before docker starts (no
+            # new connections to the default gateway, no IPv6 forwarding) and pre_launch_script.sh checking it after
+            # its docker restart. Version 10.
+            "bb68bd3ef2965bc425a4611987dd16753c97203622992575f0eb068ccc0c9672": 10,
             # Version 3 (ab4d1433…, July runner sha256:f85b948b…) is gone and its number burned:
             # that runner bakes the STAGING validator hotkey via config_override.py and answers every
             # prod validator with 401. Removed, not demoted: TDX_MINIMUM_COMPOSE_VERSION defaults to 0.

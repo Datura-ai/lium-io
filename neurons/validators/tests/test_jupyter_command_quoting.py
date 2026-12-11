@@ -3,6 +3,7 @@ into a `docker exec ... sh -c <script>` run on the miner host, so it has to stay
 one literal token at BOTH layers — the host shell and the container's own sh."""
 
 import shlex
+from pathlib import Path
 
 import pytest
 
@@ -67,10 +68,10 @@ async def test_volume_script_copy_finishes_before_the_temp_container_is_removed(
         local_volume="vol",
     )
 
-    copy_index = next(i for i, c in enumerate(service.commands) if "/root/app/run_jupyter.sh /mnt/" in c)
+    copy_index = next(i for i, c in enumerate(service.commands) if "> /mnt/run_jupyter.sh" in c)
     assert " -d " not in service.commands[copy_index]
     # a renter-placed FIFO at the target must be unlinked, not opened
-    assert "cp --remove-destination " in service.commands[copy_index]
+    assert "rm -f /mnt/run_jupyter.sh && " in service.commands[copy_index]
     assert "docker rm -fv" in service.commands[copy_index + 1]
 
 
@@ -120,7 +121,7 @@ class _FakeSSH:
 
     def create_process(self, command: str) -> _FakeProcess:
         self.commands.append(command)
-        is_copy = "/root/app/run_jupyter.sh /mnt/" in command
+        is_copy = "> /mnt/run_jupyter.sh" in command
         return _FakeProcess(self.copy_status if is_copy else 0)
 
 
@@ -175,7 +176,36 @@ async def test_the_volume_script_copy_points_jupyter_at_the_template_path():
         local_volume_path="/workspace",
     )
 
-    copy = next(c for c in service.commands if "/root/app/run_jupyter.sh /mnt/" in c)
+    copy = next(c for c in service.commands if "> /mnt/run_jupyter.sh" in c)
     inner = shlex.split(copy)[-1]
-    assert inner.startswith("cp --remove-destination /root/app/run_jupyter.sh /mnt/ && sed -i ")
-    assert shlex.split(inner)[-2] == "s#--ServerApp.root_dir=/root #--ServerApp.root_dir=/workspace #"
+    assert inner.startswith("rm -f /mnt/run_jupyter.sh && sed ")
+    assert shlex.split(inner)[-3] == "s#--ServerApp.root_dir=/root #--ServerApp.root_dir=/workspace #"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("local_volume", "encrypted"), [(None, False), ("vol", False), ("vol", True)], ids=["root", "volume", "encrypted"]
+)
+async def test_the_pod_gets_the_validators_apt_locked_script_not_the_nodes(local_volume, encrypted):
+    # an older executor's /root/app/run_jupyter.sh runs apt without the lock the pod's SSH bootstrap holds
+    # while it installs in the background, so the script the pod runs must be the one this validator ships
+    service = _RecordingDockerService()
+
+    await service.run_jupyter(
+        ssh_client=None,
+        container_name="pod_x",
+        jupyter_token="tok",
+        jupyter_port=8888,
+        log_tag="t",
+        log_extra={},
+        local_volume=local_volume,
+        encrypted_local_volume=encrypted,
+    )
+
+    assert not any("/root/app/run_jupyter.sh" in c for c in service.commands), service.commands
+    install = next(
+        i for i, c in enumerate(service.commands) if "> /mnt/run_jupyter.sh" in c or "cat > /root/run_jupyter.sh" in c
+    )
+    bundled = (Path(__file__).resolve().parents[2] / "executor" / "run_jupyter.sh").read_text()
+    assert service.stdin_datas[install] == bundled
+    assert 'flock -w "$wait_secs" 9' in bundled

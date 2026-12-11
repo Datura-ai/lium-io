@@ -462,6 +462,8 @@ class KernelGpuView(NamedTuple):
     # Lower-cased UUID -> kernel device minor and PCI bus id, when the same read carried them.
     minors: dict[str, int] | None = None
     pcis: dict[str, str] | None = None
+    # the validator's own read failed (SSH error, timeout), so None says nothing about the node's list
+    read_failed: bool = False
 
 
 def foreign_mounts_over_proc_nvidia_gpus(
@@ -576,6 +578,9 @@ async def _read_kernel_gpu_views(
             ssh.run(HOST_KERNEL_GPU_VIEW_CMD if host_view else KERNEL_GPU_VIEW_CMD),
             timeout=KERNEL_GPU_UUID_READ_TIMEOUT_SECONDS,
         )
+        if res.exit_status is None:
+            # the channel closed before the command reported: our read never finished
+            raise ConnectionError("kernel GPU view read ended with no exit status")
         if res.exit_status != 0:
             raise RuntimeError(
                 "NVIDIA /proc GPU view query failed on executor: "
@@ -604,7 +609,8 @@ async def _read_kernel_gpu_views(
             ),
             repr(exc)[:500],
         )
-        return _both(KernelGpuView(uuids=None, foreign_mounts=[]))
+        # RuntimeError is the node's own command failing; anything else is our SSH read
+        return _both(KernelGpuView(uuids=None, foreign_mounts=[], read_failed=not isinstance(exc, RuntimeError)))
     foreign_mounts = foreign_mounts_over_proc_nvidia_gpus(mountinfo, file_fs, host_view=host_view)
     if foreign_mounts and host_view:
         # the usual case: PID 1 is the container's own init, so this is its mount table again
