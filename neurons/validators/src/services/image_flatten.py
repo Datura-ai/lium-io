@@ -327,7 +327,7 @@ async def wait_for_node_flatten(ssh_client: asyncssh.SSHClientConnection) -> int
 FLATTEN_BUDGET_MIN_LAYERS = 30
 
 
-def _copy_bytes(size: int, driver: str) -> int:
+def flatten_copy_size(size: int, driver: str) -> int:
     """The disk a new one-layer copy of an image of `size` writes on the storage `driver`, before the margin. On the
     containerd store (any driver but overlay2) the import stores a compressed blob and unpacks a snapshot, so twice
     Size: a snapshots-only image (compressed blobs gone) passes the store checks with Size ~ its unpacked data."""
@@ -335,7 +335,7 @@ def _copy_bytes(size: int, driver: str) -> int:
 
 
 async def flatten_copy_bytes(ssh_client: asyncssh.SSHClientConnection, image: str) -> int | None:
-    """The disk a one-layer copy of the local `image` would take (`_copy_bytes` plus FLATTEN_DISK_MARGIN_BYTES), for
+    """The disk a one-layer copy of the local `image` would take (`flatten_copy_size` plus FLATTEN_DISK_MARGIN_BYTES), for
     the sizing to keep free; None when the image has too few layers to need one, its copy is already on the
     node (a flatten reuses it, writing nothing), or it cannot be inspected. Raises FlattenSizeUnreadable when a
     many-layer image's size on disk cannot be read: the copy may be needed, so the sizing must not grant its room."""
@@ -367,7 +367,7 @@ async def flatten_copy_bytes(ssh_client: asyncssh.SSHClientConnection, image: st
     size = await image_disk_bytes(ssh_client, image_id, size, driver)
     if size is None:
         raise FlattenSizeUnreadable(f"the size on disk of {image!r} on storage driver {driver!r} is unreadable")
-    return _copy_bytes(size, driver) + FLATTEN_DISK_MARGIN_BYTES
+    return flatten_copy_size(size, driver) + FLATTEN_DISK_MARGIN_BYTES
 
 
 _CONTAINERD_DEFAULT_ROOT = "/var/lib/containerd"
@@ -640,7 +640,7 @@ async def flatten_image_on_host(
     size = await image_disk_bytes(ssh_client, info["Id"], int(info.get("Size") or 0), driver_name)
     if size is None:
         raise RuntimeError(f"not flattening on storage driver {driver_name!r}: the image's size on disk is unreadable")
-    need_bytes = _copy_bytes(size, driver_name) + fixed
+    need_bytes = flatten_copy_size(size, driver_name) + fixed
     command = _flatten_command(
         info["Id"],
         tag,

@@ -897,6 +897,18 @@
           "default": null,
           "title": "Is Sysbox"
         },
+        "keep_container_layer": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Keep Container Layer"
+        },
         "local_volume": {
           "anyOf": [
             {

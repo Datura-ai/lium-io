@@ -20,7 +20,7 @@ from payload_models.payloads import (
 )
 from services.docker_service import _node_left_delete_command, inflight_creates
 
-from tests.test_delete_drops_dirty_volume import _delete, _delete_payload, _wire_delete
+from tests.test_delete_drops_dirty_volume import _delete, _delete_payload, _layer_commit_answers, _wire_delete
 from tests.test_docker_service import (  # noqa: F401
     _make_ssh_command_result,
     docker_service,
@@ -147,11 +147,53 @@ async def test_one_host_command_decides_and_no_sdk_call_is_made(docker_service, 
 
     result = await _delete(docker_service, _payload())
 
-    assert len(order) == 1 and order[0][0] == "ssh"
+    # a removal that answered 0 is followed by the listing of the pod's layer commits only
+    assert all(kind == "ssh" for kind, _ in order) and len(order) == (2 if status == 0 else 1)
     if expected is None:
         assert isinstance(result, ContainerDeleted)
     else:
         assert isinstance(result, FailedContainerRequest) and result.error_code is expected
+
+
+@pytest.mark.asyncio
+async def test_the_node_left_loses_the_pods_layer_commits_too(docker_service, monkeypatch):
+    # review: a platform recreate's commits on the node a pod moved away from would stay on that host's disk
+    rm_seen: list[str] = []
+    _wire_delete(docker_service, monkeypatch, _layer_commit_answers(["sha256:new\nsha256:old\n", ""], rm_seen))
+
+    result = await _delete(docker_service, _payload())
+
+    assert isinstance(result, ContainerDeleted)
+    assert len(rm_seen) == 1 and "docker image rm sha256:new sha256:old" in rm_seen[0]
+
+
+@pytest.mark.asyncio
+async def test_a_layer_commit_left_on_the_node_left_is_never_answered_as_deleted(docker_service, monkeypatch):
+    rm_seen: list[str] = []
+    _wire_delete(docker_service, monkeypatch, _layer_commit_answers(["sha256:new\n", "sha256:new\n"], rm_seen))
+
+    result = await _delete(docker_service, _payload())
+
+    assert isinstance(result, FailedContainerRequest) and "layer commits" in result.msg
+    assert len(rm_seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unread_layer_commit_listing_on_the_node_left_does_not_fail_the_delete(docker_service, monkeypatch):
+    # review (2708, 11 Dec): any `image ls` failure failed the whole delete, also for a pod with no commits; the
+    # normal delete treats it as non-fatal
+    answers = _layer_commit_answers([], [])
+
+    async def answer(command: str):
+        if "docker image ls" in command and "label=lium.pod-layer=" in command:
+            return _make_ssh_command_result(exit_status=1, stderr="error during connect")
+        return await answers(command)
+
+    _wire_delete(docker_service, monkeypatch, answer)
+
+    result = await _delete(docker_service, _payload())
+
+    assert isinstance(result, ContainerDeleted)
 
 
 @pytest.mark.asyncio
