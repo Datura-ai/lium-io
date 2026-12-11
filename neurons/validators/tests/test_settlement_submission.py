@@ -54,7 +54,6 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
         llen=AsyncMock(return_value=0),
     )
     validator.subtensor_client = MagicMock(
-        set_weights=AsyncMock(return_value=accepted),
         get_current_block=MagicMock(return_value=123456),
         get_tempo=MagicMock(return_value=360),
         get_last_update=MagicMock(return_value=50),
@@ -66,6 +65,17 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
     validator.subtensor_client.subtensor.get_subnet_hyperparameters.return_value = MagicMock(
         activity_cutoff=12000
     )
+
+    async def set_weights(**_):
+        # as the real client: an accepted submission comes with the block read right after it, None when that fails
+        if not accepted:
+            return False, None
+        try:
+            return True, validator.subtensor_client.get_current_block()
+        except Exception:
+            return True, None
+
+    validator.subtensor_client.set_weights = AsyncMock(side_effect=set_weights)
     return validator
 
 

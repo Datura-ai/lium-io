@@ -383,7 +383,7 @@ class Validator:
                     else:
                         live_scores, live_cycle_ids = self.miner_scores, self.live_cycle_ids
                         block_before = await self._current_block_or_none()
-                        accepted = await self.subtensor_client.set_weights(
+                        accepted, block = await self.subtensor_client.set_weights(
                             miner_scores=live_scores,
                             active_hotkeys=self.active_hotkeys,
                             wait_for_inclusion=True,
@@ -392,7 +392,6 @@ class Validator:
                         self.live_cycle_ids = []
                         if accepted:
                             # the block read after it landed, or before it when that read fails, as for a window
-                            block = await self._current_block_or_none()
                             block = block if block is not None else block_before
                             if block is not None:
                                 await self.report_live_weights(block, live_cycle_ids)
@@ -1315,7 +1314,8 @@ class Validator:
             )
             return None
 
-    async def _submit_vector(self, vector: dict[str, float]) -> bool:
+    async def _submit_vector(self, vector: dict[str, float]) -> tuple[bool, int | None]:
+        """Whether the chain accepted the vector, and the block read right after it in the same chain call."""
         try:
             return await self.subtensor_client.set_weights(
                 miner_scores=vector,
@@ -1327,7 +1327,7 @@ class Validator:
             logger.error(
                 _m("[settlement] set_weights raised", extra=get_extra_info({**self.default_extra, "error": str(exc)}))
             )
-            return False
+            return False, None
 
     async def submit_settled_window(self) -> bool:
         """DAH-4001 enforce: submit the backend's settled vector for this tempo. When the backend cannot serve one
@@ -1366,10 +1366,9 @@ class Validator:
             )
             await self._alert_if_near_activity_cutoff()
             return False
-        accepted = await self._submit_vector(window.hotkey_scores)
+        accepted, block = await self._submit_vector(window.hotkey_scores)
         if accepted:
             self._settled_tempo_done = index
-            block = await self._current_block_or_none()
             # the block read before the submission when the read after it fails: the window's deposits are owed
             # back only once its inclusion is reported, so it is never left unreported
             await self._confirm_inclusion(index, block if block is not None else block_before)

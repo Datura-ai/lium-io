@@ -809,8 +809,9 @@ class SubtensorClient:
         active_hotkeys: set[str] | None = None,
         wait_for_inclusion: bool = False,
         include_registered_scored: bool = False,
-    ) -> bool:
-        """Set weights using accumulated scores with burning already applied.
+    ) -> tuple[bool, int | None]:
+        """Set weights using accumulated scores with burning already applied. Returns whether the chain accepted
+        them and, when it did, the block read right after in the same chain call (None when that read failed).
 
         The miner_scores dict already includes burning logic from calculate_final_weights
         called per cycle. This method just normalizes and sends to chain.
@@ -838,7 +839,7 @@ class SubtensorClient:
                     extra=get_extra_info(self.default_extra),
                 ),
             )
-            return False
+            return False, None
 
         metagraph = await self.run_chain_read(self.get_metagraph)
         if include_registered_scored:
@@ -964,9 +965,8 @@ class SubtensorClient:
         }
         await self.send_weights_to_lium(payload)
 
-        result, msg = await self.run_chain_read(
-            functools.partial(
-                self.subtensor.set_weights,
+        def submit() -> tuple[bool, str, int | None]:
+            result, msg = self.subtensor.set_weights(
                 wallet=self.wallet,
                 netuid=self.netuid,
                 uids=uint_uids,
@@ -975,7 +975,16 @@ class SubtensorClient:
                 wait_for_finalization=False,
                 wait_for_inclusion=wait_for_inclusion,
             )
-        )
+            if result is not True:
+                return result, msg, None
+            # the inclusion block is read in the same chain call: a read queued behind the submission would run
+            # first and date the inclusion late, into the next epoch (review 6305462817)
+            try:
+                return result, msg, self.get_current_block()
+            except Exception:
+                return result, msg, None
+
+        result, msg, block = await self.run_chain_read(submit)
         if result is True:
             logger.info(
                 _m(
@@ -995,7 +1004,7 @@ class SubtensorClient:
                     ),
                 ),
             )
-        return result is True
+        return result is True, block
 
     def get_last_update(self, block):
         try:
