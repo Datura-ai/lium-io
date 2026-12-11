@@ -361,7 +361,7 @@ DPHN_CACHE_VOLUME_PREFIX = "dphn_cache_"
 # volume is a separate decision nobody has made, so the DPHN-only paths keep using their own prefix.
 ENGY_CACHE_VOLUME_PREFIX = "engy_cache_"
 # DAH-6406: a provider's Custom Docker job keeps one cache volume across launches (job_cache_<N>gb_<job>).
-# It follows the Engy cache's rules, without the Engy exception to the free-disk share.
+# It follows the same rules as the Engy cache.
 JOB_CACHE_VOLUME_PREFIX = "job_cache_"
 FILLER_CACHE_VOLUME_PREFIXES = (DPHN_CACHE_VOLUME_PREFIX, ENGY_CACHE_VOLUME_PREFIX, JOB_CACHE_VOLUME_PREFIX)
 # the backend names a job cache exactly job_cache_<N>gb_<12 hex>: a provider's own job_cache_backup is never ours
@@ -374,27 +374,28 @@ def is_cache_volume(name: str, prefixes: tuple[str, ...]) -> bool:
         JOB_CACHE_VOLUME_NAME.fullmatch(name) if prefix == JOB_CACHE_VOLUME_PREFIX else name.startswith(prefix)
         for prefix in prefixes
     )
-# DAH-2475: what one node's DPHN cache costs on disk, and how much room the node must keep free after
-# downloading it. The floor mirrors the backend's EXECUTORS_FILTER_MIN_GB — below it the node drops out
+# DAH-2475: what a DPHN cache volume costs on disk (the model weights, GiB; the runtime the worker installs), and how
+# much room the node must keep free after downloading it. The sizes mirror the backend's Dolphin free-disk gate
+# (DPHN_MIN_FREE_DISK_GB): a model change moves both. The floor mirrors the backend's EXECUTORS_FILTER_MIN_GB — below it the node drops out
 # of the rental listing, where neither renters nor fillers can reach it — and the margin is headroom
 # above that floor. Duplicated here on purpose: only the host knows whether the cache already exists,
 # so the affordability decision has to live next to that fact. Keep in step with the backend.
-DPHN_CACHE_SIZE_GB = 40
+DPHN_WEIGHTS_CACHE_VOLUME_PREFIX = f"{DPHN_CACHE_VOLUME_PREFIX}hf_"
+DPHN_WEIGHTS_CACHE_SIZE_GB = 476
+DPHN_RUNTIME_CACHE_SIZE_GB = 14
 DPHN_CACHE_LISTING_FLOOR_GB = 100
 DPHN_CACHE_FREE_MARGIN_GB = 50
-# DAH-5014: an Engy checkpoint (up to ~1.6 TB) is downloaded into a persistent cache only when it is at
-# most this share of the node's real free disk. The backend puts its size in the name
-# (engy_cache_hf_<N>gb_...): the wire CacheVolume has no size field.
+# DAH-5014: a cache (an Engy checkpoint is up to ~1.6 TB) is downloaded only when it is at most this share of
+# the node's real free disk, or FILLER_CACHE_MIN_FREE_BESIDE_GB stays free. The backend puts its size in the
+# name (engy_cache_hf_<N>gb_...): the wire CacheVolume has no size field.
 FILLER_CACHE_MAX_FREE_DISK_SHARE = 0.3
 # DAH-5192: a FILLER's run volume (/root, preallocated) when its Engy checkpoint is in the mounted cache
 # (/root/models): the weights are not in it, so it needs room only for kernels, logs and scratch. The
 # backend's size (1900 GB for kimi-k3) still applies when the cache is refused. Tune here.
 FILLER_RUN_VOLUME_GB_BESIDE_ENGY_CACHE = 100
-# DAH-5192: an Engy checkpoint over FILLER_CACHE_MAX_FREE_DISK_SHARE of free disk is cached only when the node
-# still has this much free beside it. The backend gives kimi-k3 only to a node with 1900 + 100 GB free
-# (strategies.py required_free_disk_gb), and the cache stays used: with less beside it, the node never fits
-# the model again and the cache is dead disk. Below it the run re-downloads into its own volume.
-ENGY_CACHE_MIN_FREE_BESIDE_GB = 2000
+# A cache download over FILLER_CACHE_MAX_FREE_DISK_SHARE of free disk is still granted when the node keeps this
+# much free beside it: a node with that room serves a rental or the next filler with the cache on it.
+FILLER_CACHE_MIN_FREE_BESIDE_GB = 2000
 # DAH-5192: an Engy cache volume holding less than this share of its checkpoint (size in its name) is a
 # partial download, e.g. one a rental interrupted. It is kept and remounted, so the next run resumes it file
 # by file, but what is still missing is charged like a download.

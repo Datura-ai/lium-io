@@ -106,14 +106,16 @@ from services.const import (
     FILLER_CACHE_VOLUME_PREFIXES,
     DPHN_CACHE_FREE_MARGIN_GB,
     DPHN_CACHE_LISTING_FLOOR_GB,
-    DPHN_CACHE_SIZE_GB,
+    DPHN_RUNTIME_CACHE_SIZE_GB,
+    DPHN_WEIGHTS_CACHE_SIZE_GB,
+    DPHN_WEIGHTS_CACHE_VOLUME_PREFIX,
     ENGY_CACHE_VOLUME_PREFIX,
     JOB_CACHE_VOLUME_PREFIX,
     is_cache_volume,
     FILLER_CACHE_MAX_FREE_DISK_SHARE,
     FILLER_RUN_VOLUME_GB_BESIDE_ENGY_CACHE,
     ENGY_CACHE_COMPLETE_SHARE,
-    ENGY_CACHE_MIN_FREE_BESIDE_GB,
+    FILLER_CACHE_MIN_FREE_BESIDE_GB,
     CACHE_SWEEP_CONTAINER_NAME,
     DPHN_CACHE_VOLUME_PREFIX,
     FILLER_CONTAINER_PREFIX,
@@ -167,7 +169,13 @@ from services.gpu_clocks import (
     reset_leftover_clock_locks,
     reset_pod_clock_locks,
 )
-from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetRefused, GpuResetReport, reset_pod_gpus
+from services.gpu_reset import (
+    RECENT_RENTER_GPU_RESET_SECONDS,
+    GpuResetRefused,
+    GpuResetReport,
+    container_gpu_uuids,
+    reset_pod_gpus,
+)
 from services.gpu_wedge import cure_wedged_gpus, query_wedged_gpu_uuids
 from services.hung_gpu_reset import HungGpuResult, reset_hung_pod_gpus
 from services.host_memory_guard import TIMEOUT_SECONDS as HOST_MEMORY_GUARD_TIMEOUT_SECONDS
@@ -201,7 +209,11 @@ from services.loopback_plugin_setup import (
     loopback_plugin_setup_command,
     pinned_loopback_plugin_digests,
 )
-from services.nvidia_devices import MissingRentedGpuError, build_gpu_docker_config_for_executor
+from services.nvidia_devices import (
+    COUNTED_HOST_GPU_LIST_CMD,
+    build_gpu_docker_config_for_executor,
+    parse_complete_counted_gpu_list,
+)
 from services.cluster_fabric import WIREGUARD_LISTEN_PORT, cluster_pod_networking
 from services.redis_service import (
     create_lock_kept_alive,
@@ -583,9 +595,12 @@ _CACHE_SIZE_IN_NAME = re.compile(rf"^(?:{ENGY_CACHE_VOLUME_PREFIX}hf_|{JOB_CACHE
 
 def _cache_download_gb(volume_name: str) -> float:
     # DAH-5014: an Engy checkpoint's size is in its name (engy_cache_hf_<N>gb_...), and so is a provider job
-    # cache's (DAH-6406); one without it is never afforded, rather than assumed to be DPHN's 40 GB.
+    # cache's (DAH-6406); one without it is never afforded. A Dolphin name carries no size: its weights and
+    # runtime volumes have fixed sizes.
+    if volume_name.startswith(DPHN_WEIGHTS_CACHE_VOLUME_PREFIX):
+        return DPHN_WEIGHTS_CACHE_SIZE_GB
     if volume_name.startswith(DPHN_CACHE_VOLUME_PREFIX):
-        return DPHN_CACHE_SIZE_GB
+        return DPHN_RUNTIME_CACHE_SIZE_GB
     match: re.Match[str] | None = _CACHE_SIZE_IN_NAME.match(volume_name)
     return int(match.group(1)) if match else math.inf
 
@@ -2177,6 +2192,10 @@ class _KeepLayerRefused(Exception):
     """The platform recreate's commit of the parked container was refused or failed; nothing else changed."""
 
 
+# the kept copy's exit when the parked layer has no readable upper dir; set before its pipeline runs
+_PARKED_LAYER_UNREADABLE_EXIT = 86
+
+
 def _seconds_left(deadline: float) -> int:
     # a host-side `timeout 0` means no limit, so never below one second
     return max(1, math.floor(deadline - time.monotonic()))
@@ -2411,13 +2430,8 @@ class _UnkillableParkedContainer(Exception):
     """Park could not end the container even by killing its processes directly: a wedged host process (F-1633)."""
 
 
-def _pod_gpus_gone(exc: BaseException | None) -> bool:
-    """The create's GPU check saw cards on the node but none of the pod's: the card set changed under it."""
-    return (
-        isinstance(exc, MissingRentedGpuError)
-        and bool(exc.visible_uuids)
-        and set(exc.missing_uuids) >= set(exc.requested_uuids)
-    )
+class _ParkedLayerUnreadable(Exception):
+    """The parked layer has no readable upper dir (a container already stopped on the containerd store)."""
 
 
 class _EditSwap:
@@ -2480,6 +2494,8 @@ class _EditSwap:
         self.undo_guard_refused = False
         # the undo's bridge-lost refusal (the host's), kept to hold the node on it
         self.undo_bridge_lost: BaseException | None = None
+        # why the failed edit's undo did not bring the pod back, None when it did: the failure reason says so, never the park
+        self.undo_error: str | None = None
         # The replacement's own Docker ID, once `docker run` returned it. The undo removes by this ID:
         # a concurrent retry may hold the pod name by then, and removing by name would delete it.
         self.replacement_id: str | None = None
@@ -2652,9 +2668,20 @@ class _EditSwap:
             # decided here, before the replacement exists; a failed edit brings it back unmounted
             self.keep_parked = True
         if self.keep_parked and kept and not recover_kept:
-            # one rolling kept copy per pod: an earlier one takes these files too, so the count never grows. A recovered
-            # one stays as it is: it was judged with the start windows counted, and the copy leaves their files out
-            await self._copy_into_kept(parked, ids_by_name.get(kept[-1]) or kept[-1], upper_dir)
+            # one rolling kept copy per pod while the layer is readable: an earlier one takes these files too. A
+            # recovered one stays as it is: it was judged with the start windows counted, the copy leaves their files out
+            try:
+                await self._copy_into_kept(parked, ids_by_name.get(kept[-1]) or kept[-1], upper_dir)
+            except _ParkedLayerUnreadable:
+                # its files are unknown, so it stays as another kept copy; the pod's delete removes them all
+                logger.warning(
+                    _m(
+                        "Parked layer unreadable; kept as another copy",
+                        extra=get_extra_info(
+                            {**self.default_extra, "parked": parked, "kept": kept[-1], "kept_copies": len(kept) + 1}
+                        ),
+                    )
+                )
         logger.info(_m("Parked current container for edit", extra=get_extra_info({**self.default_extra, "parked": parked})))
         return parked
 
@@ -2747,22 +2774,24 @@ class _EditSwap:
     async def _copy_into_kept(self, parked: str, kept: str, upper_dir: str | None) -> None:
         """Copy the files the parked layer itself added or changed under the plaintext path, outside the validator start
         windows (the ones its layer check counts), onto the earlier kept copy, newer over older. Read from the upper dir:
-        the stopped container's merged path would carry image files over older renter files. No readable upper dir or
-        any other failure fails the edit; the pod comes back."""
+        the stopped container's merged path would carry image files over older renter files. No readable upper dir
+        raises _ParkedLayerUnreadable; any other failure fails the edit, which the undo then reverses."""
         if not self.plaintext_path:
-            raise Exception("[park_current_container] the pod's volume path is unknown; the pod was restored")
+            raise Exception("[park_current_container] the pod's volume path is unknown")
         path = self.plaintext_path.rstrip("/")
         copy = (
             f"set -o pipefail; {_layer_upper_scope(shlex.quote(parked), path, upper_dir)} "
-            "|| { echo 'the parked layer could not be read' >&2; exit 1; }; [ -d \"$x\" ] || exit 0; "
+            f"|| {{ echo 'the parked layer could not be read' >&2; exit {_PARKED_LAYER_UNREADABLE_EXIT}; }}; [ -d \"$x\" ] || exit 0; "
             "cd \"$x\" && find . -mindepth 1 \\( -type f -o -type l \\) $w -print0 | tar --null -T - -cf - "
             f"| /usr/bin/docker cp - {shlex.quote(f'{kept}:{path}')}"
         )
         copied = await _run_with_host_timeout(self.ssh_client, f"bash -c {shlex.quote(copy)}", _KEPT_COPY_TIMEOUT_SECONDS)
+        if copied.exit_status == _PARKED_LAYER_UNREADABLE_EXIT:
+            raise _ParkedLayerUnreadable(parked)
         if copied.exit_status != 0:
             raise Exception(
                 f"[park_current_container] the renter files could not be copied onto the pod's kept copy ({kept}): "
-                f"{(copied.stderr or '').strip() or f'exit {copied.exit_status}'}; the pod was restored"
+                f"{(copied.stderr or '').strip() or f'exit {copied.exit_status}'}"
             )
         self.copied_to_kept = True
 
@@ -2998,8 +3027,9 @@ class _EditSwap:
                         "2>/dev/null || true"
                     )
             else:
-                # a parked container whose cards left the pod cannot start: it comes back stopped, layer and all
-                await self.restore(start=not (_pod_gpus_gone(exc) or self.parked_cards_moved))
+                # a parked container whose cards left the pod or the node cannot start: it comes back stopped, layer
+                # and all
+                await self.restore(start=not (self.parked_cards_moved or await self._parked_gpus_missing_from_node()))
         except Exception as cleanup_exc:  # noqa: BLE001 — logged; the create's own result stands
             logger.error(
                 _m(
@@ -3009,16 +3039,40 @@ class _EditSwap:
             )
         return False
 
+    async def _parked_gpus_missing_from_node(self) -> bool:
+        # the parked container's requested GPUs against a completely read kernel GPU list: Docker refuses its start
+        # with `unknown device` if any one is gone. Unread, partial or empty lists, and `--gpus all`, read as present
+        try:
+            inspected = await self._run(
+                f"/usr/bin/docker inspect -f '{{{{json .HostConfig.DeviceRequests}}}}' {shlex.quote(self.parked_id)}"
+            )
+            if inspected.exit_status != 0:
+                return False
+            requested = container_gpu_uuids(json.loads((inspected.stdout or "").strip() or "null"), [])
+            if not requested:
+                return False
+            listed = await self._run(COUNTED_HOST_GPU_LIST_CMD)
+        except Exception:  # noqa: BLE001 — unknown keeps the start the undo always attempted
+            return False
+        if listed.exit_status != 0:
+            return False
+        node_gpus = parse_complete_counted_gpu_list(listed.stdout or "")
+        if node_gpus is None:
+            return False
+        return not set(requested) <= node_gpus.keys()
+
     async def restore(self, start: bool = True) -> None:
         """Undo the edit: drop the half-built replacement, give the parked container its name back and
         bring it up — start, gocryptfs remount (``allow_init=False``) and sshd, the way
         ``start_existing_container`` does. Park stopped it, so the FUSE mount is gone; a bare
         ``docker start`` would hand the customer ciphertext in the workspace.
 
-        ``start=False``: the pod's GPUs are no longer on the node and its device request names the old
-        cards, so it cannot start; the container gets its name back, stopped. A kept one (``keep_parked``)
+        ``start=False``: a GPU its device request names is no longer on the node, so it cannot start;
+        the container gets its name back, stopped. A kept one (``keep_parked``)
         is brought up the same way, remounted only if it was mounted when parked, and takes the pod name only once it is seen running."""
         q_name, q_parked = shlex.quote(self.container_name), shlex.quote(self.parked_name)
+        # replaced by the outcome below; stays if the undo raises before it
+        self.undo_error = "the undo did not finish"
         if self.replacement_id or not self.name_held_by_other:
             q_replacement = shlex.quote(self.replacement_id) if self.replacement_id else q_name
             await self._run(f"/usr/bin/docker rm -fv {q_replacement} 2>/dev/null || true")
@@ -3059,6 +3113,7 @@ class _EditSwap:
             error = f"docker rename: {(renamed.stderr or '').strip()}"
         elif not start:
             # a kept one stays stopped under its kept name, out of every sweep
+            self.undo_error = "not started: the pod's GPUs are no longer on the node"
             logger.warning(
                 _m(
                     "Edit failed; restore skipped: pod GPUs no longer on node",
@@ -3080,6 +3135,7 @@ class _EditSwap:
             started = await self._run(f"/usr/bin/docker start {q_name}")
             if started.exit_status != 0:
                 error = f"docker start: {(started.stderr or '').strip()}"
+        self.undo_error = error
         extra = get_extra_info({**self.default_extra, "parked": self.parked_name, "restored": error is None})
         if error is None:
             logger.warning(_m("Edit failed; the pod's previous container was restored", extra=extra))
@@ -7902,7 +7958,7 @@ class DockerService:
         """Free filler cache volumes when a customer rental's volume does not fit beside them; True when
         volumes may have been removed.
 
-        DAH-5260: the scrape lists the Engy checkpoint cache as free disk (the Dolphin cache stays used), and the
+        DAH-5260: the scrape lists the caches as free disk (liumd: all three families, CACHE_RULES.md), and the
         backend sizes the renter's volume and container storage on that listing. So the caches stay while the
         rental fits beside them, and go oldest first until it does; the listing can also be stale (~15 min old,
         an Engy download writes ~1 GB/s until the filler is removed). With no requested size (no --storage-opt)
@@ -7938,9 +7994,8 @@ class DockerService:
             rental_needs_free_gb = fit.needs_free_gb
             if free_gb >= rental_needs_free_gb:
                 return False
-            # DAH-6481: the listing floor is write room, not the renter's volume. The listing never counts the
-            # Dolphin cache as free, so the volume never needs it gone: a Dolphin cache goes only while the volume
-            # itself does not fit with the cache's free margin beside it (the container must start on a disk that is
+            # DAH-6481: the listing floor is write room, not the renter's volume: a Dolphin cache goes only while the
+            # volume itself does not fit with the cache's free margin beside it (the container must start on a disk that is
             # not full); the tight-disk sweep evicts it later if the pod's writes need the room. The Engy cache is
             # listed as free disk, so it still gives way until the floor fits too.
             volume_needs_free_gb = rental_needs_free_gb - DPHN_CACHE_LISTING_FLOOR_GB + DPHN_CACHE_FREE_MARGIN_GB
@@ -8192,7 +8247,7 @@ class DockerService:
             return present
 
         floor_gb: int = DPHN_CACHE_LISTING_FLOOR_GB + DPHN_CACHE_FREE_MARGIN_GB
-        # One family per launch: DPHN's whole set is DPHN_CACHE_SIZE_GB, an Engy launch asks for one volume.
+        # One family per launch, charged its largest missing volume: DPHN's weights, an Engy launch's one volume.
         download_gb: float = max(
             missing_gb.get(volume.name) or _cache_download_gb(volume.name)
             for volume in payload.cache_volumes
@@ -8204,16 +8259,10 @@ class DockerService:
         free_after_gb: float = free_gb - download_gb - (
             _filler_run_volume_gb(payload.volume_limit_gb, payload.cache_volumes) or 0
         )
-        # A download the run's own volume could hold is not refused for its share: refused, it lands in that
-        # volume anyway and is fetched again on every launch (prod 26 Oct: kimi-k3 on an 8xB300).
-        # Granted for that reason only while the node still fits the model beside it (ENGY_CACHE_MIN_FREE_BESIDE_GB).
-        # No volume limit (no --storage-opt): the run writes the weights to the same disk anyway.
-        # Only the Engy checkpoint gets that exception (DAH-6406): any other cache keeps the free-disk share.
-        is_engy: bool = any(volume.name.startswith(ENGY_CACHE_VOLUME_PREFIX) for volume in payload.cache_volumes)
-        over_share: bool = download_gb > free_gb * FILLER_CACHE_MAX_FREE_DISK_SHARE and (
-            not is_engy
-            or (payload.volume_limit_gb is not None and download_gb > payload.volume_limit_gb)
-            or free_gb - download_gb < ENGY_CACHE_MIN_FREE_BESIDE_GB
+        # One rule for every cache family (CACHE_RULES.md): at most the share of free disk, or the room beside it.
+        over_share: bool = (
+            download_gb > free_gb * FILLER_CACHE_MAX_FREE_DISK_SHARE
+            and free_gb - download_gb < FILLER_CACHE_MIN_FREE_BESIDE_GB
         )
         if over_share or free_after_gb <= floor_gb:
             logger.info(
@@ -8269,22 +8318,19 @@ class DockerService:
 
         A job cache that cannot be measured, or is over its size and cannot be removed, returns math.inf.
 
-        A Dolphin volume's own size is not known (DPHN_CACHE_SIZE_GB is the whole set), so it is not ready only
-        when empty, as the reclaim's wipe leaves it (DAH-5664): then the set's whole download is charged.
+        A Dolphin volume's size on disk moves (the worker keeps old runtimes), so it is not ready only
+        when empty, as the reclaim's wipe leaves it (DAH-5664): then its whole download is charged.
 
         Measured in a helper container that mounts the volume by name (the SSH session lands inside the executor
         container, where the volume's host path does not exist). A checkpoint is a few hundred large files, so
-        `du` is quick. An unmeasurable Engy cache reads as complete: mounting what exists costs nothing, as before.
+        `du` is quick. An unmeasurable Engy or Dolphin cache reads as complete: mounting what exists costs nothing.
         """
         expected_gb: float = _cache_download_gb(volume_name)
         if math.isinf(expected_gb):
             return 0
         is_dphn_cache: bool = volume_name.startswith(DPHN_CACHE_VOLUME_PREFIX)
-        # an unmeasured Dolphin volume can be one the reclaim wiped, so its download is charged;
         # an unmeasured job cache can be over its size, so it is never mounted
-        unmeasured_missing_gb: float = (
-            expected_gb if is_dphn_cache else math.inf if volume_name.startswith(JOB_CACHE_VOLUME_PREFIX) else 0
-        )
+        unmeasured_missing_gb: float = math.inf if volume_name.startswith(JOB_CACHE_VOLUME_PREFIX) else 0
         try:
             result = await ssh_client.run(
                 f"{REMOVE_CACHE_SWEEP_CONTAINER}; timeout 60 /usr/bin/docker run --rm --name {CACHE_SWEEP_CONTAINER_NAME} "
@@ -14511,6 +14557,8 @@ class DockerService:
                     "failure_step": current_step,
                     **({"error_class": error_class} if error_class else {}),
                     **({"container_logs_tail": log_tail} if log_tail else {}),
+                    # a failed edit's undo that did not bring the pod back: the reason never reads as restored
+                    **({"undo_error": edit_swap.undo_error} if edit_swap is not None and edit_swap.undo_error else {}),
                 }),
             )
             # DAH-3593: an expected outcome is one line with a reason and no traceback. The renter

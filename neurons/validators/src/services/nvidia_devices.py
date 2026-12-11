@@ -413,6 +413,11 @@ HOST_PID1_MOUNTINFO = "/proc/1/mountinfo"
 HOST_PROC_GPU_INFO_CMD = (
     f"{{ {_proc_gpu_info_cmd(HOST_PID1_ROOT, own_cards=True)}; }} | grep . || {{ {PROC_GPU_INFO_CMD}; }}"
 )
+# the number of the executor's GPU entries, then the host's row for each. Host view only: the container's own binds
+# can be stale after a GPU reset (DAH-7076)
+COUNTED_HOST_GPU_LIST_CMD = (
+    f"ls -1 /proc/driver/nvidia/gpus 2>/dev/null | wc -l; {_proc_gpu_info_cmd(HOST_PID1_ROOT, own_cards=True)}"
+)
 # the host's whole list follows this executor's own cards in the host view's output
 HOST_ALL_CARDS_SEPARATOR = "--host-all-gpu-uuids--"
 # then the container's own evidence for its gpus path, whose names pick this executor's cards (r510)
@@ -777,6 +782,16 @@ def _parse_uuid_minor_csv(stdout: str) -> dict[str, int]:
             uuid_to_minor[uuid.strip()] = int(minor.strip())
         except ValueError:
             continue
+    return uuid_to_minor
+
+
+def parse_complete_counted_gpu_list(stdout: str) -> dict[str, int] | None:
+    # COUNTED_HOST_GPU_LIST_CMD output: None unless every counted entry parsed into a row
+    # the procfs loop skips an unreadable entry and the parser a bad row: only a full count proves a card gone
+    entries, _, rows = stdout.partition("\n")
+    uuid_to_minor = _parse_uuid_minor_csv(rows)
+    if not uuid_to_minor or entries.strip() != str(len(uuid_to_minor)):
+        return None
     return uuid_to_minor
 
 

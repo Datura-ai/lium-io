@@ -81,6 +81,7 @@ from .checks import (
     RentalProbeCheck,
     RentedSinceStartCheck,
     RentalVerificationCheck,
+    RentedFabricPortCheck,
     RentedGpuDropCheck,
     RentedPodNetworkCheck,
     RentedPodOwnershipCheck,
@@ -379,6 +380,7 @@ class PipelineFactory:
                 # GPU checks below (DETAILS_MISMATCH, GPU_MISSING), which halt the cycle before
                 # TenantEnforcementCheck; this reports it to the backend on that same cycle.
                 RentedGpuDropCheck(),
+                RentedFabricPortCheck(),
                 # DAH-4457: a node whose GPU dropped out is hidden until its cards stay back; before the fatal GPU
                 # checks and the rented short-circuit, so rented and idle nodes are held alike.
                 GpuLossHoldCheck(),
@@ -618,6 +620,7 @@ class PipelineFactory:
                 # DAH-7354: then the runtime wrapper that shifts a failed start's layer back before each create
                 SysboxRuntimeWrapperCheck(),
                 RentedGpuDropCheck(),
+                RentedFabricPortCheck(),
                 GpuLossHoldCheck(),
                 GpuThermalThrottleCheck(),
                 # a renter filling a node with no per-container disk limit fills the host (18 Oct): pure data, before the rented halt
@@ -750,6 +753,7 @@ class PipelineFactory:
                 SysboxRuntimeWrapperCheck(write=False),
                 # RentedGpuDropCheck: same place as in build_checks(); under DRY_RUN it logs and posts nothing.
                 RentedGpuDropCheck(),
+                RentedFabricPortCheck(),
                 # DAH-4457: same place as in build_checks(); under DRY_RUN it reads the hold and writes none.
                 GpuLossHoldCheck(),
                 # ticket-0492: pure data, same place as in build_checks().
