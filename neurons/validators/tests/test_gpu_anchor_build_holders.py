@@ -12,7 +12,7 @@ import pytest
 from services.redis_service import GPU_HOLDER_RELEASE_SECONDS, VERIFIED_JOB_COUNT_KEY
 
 from tests.helpers import make_context
-from tests.test_gpu_attestation_identity_check import NEW, OLD, FakeCa, _ctx, _hw, _run
+from tests.test_gpu_attestation_identity_check import NEW, OLD, FakeCa, _ctx, _hw, _identity_of, _row, _run
 from tests.test_verified_job_anchor_record import _redis_service
 
 BARE = "exec-x"
@@ -44,11 +44,10 @@ async def _mark(service, field):
     return raw.decode() if raw else None
 
 
-def _node(context_factory, ca, service, field, gpus, verified):
+def _node(context_factory, ca, service, field, gpus, verified, card=None):
     hotkey, _, executor = field.rpartition(":")
-    ctx = _ctx(
-        context_factory, ca, lambda n: [_hw(u, serial=None) for u in gpus], gpus=tuple(gpus), redis=service
-    )
+    rows = (lambda n: [_row(u, card, n) for u in gpus]) if card else (lambda n: [_hw(u, serial=None) for u in gpus])
+    ctx = _ctx(context_factory, ca, rows, gpus=tuple(gpus), redis=service)
     return ctx.model_copy(
         update={
             "executor": ctx.executor.model_copy(update={"uuid": executor, "address": f"{executor}.test"}),
@@ -59,11 +58,12 @@ def _node(context_factory, ca, service, field, gpus, verified):
     )
 
 
-async def _cycle(context_factory, ca, service, field, gpus=(NEW,), enforce=False):
-    """One cycle of the node at `field` on its own anchor: the identity check, then (if it passed) the pass write."""
+async def _cycle(context_factory, ca, service, field, gpus=(NEW,), enforce=False, card=None):
+    """One cycle of the node at `field` on its own anchor (attesting `card` if given): the identity check, then (if it
+    passed) the pass write."""
     hotkey, _, executor = field.rpartition(":")
     record = await _record(service, field)
-    result = await _run(_node(context_factory, ca, service, field, gpus, record), ca, enforce)
+    result = await _run(_node(context_factory, ca, service, field, gpus, record, card), ca, enforce)
     if result.passed:
         await service.set_verified_job_info(
             hotkey, executor, prev_info=record, uuids=",".join(gpus),
@@ -125,9 +125,10 @@ async def test_a_merge_into_a_record_with_another_anchor_releases_the_cards_it_d
     assert (await _cycle(context_factory, ca, service, live)).passed is True
     assert await _holder(service, NEW) == (live if merge else BARE)
     if merge:
-        # across hotkeys only a card the holder proved by attestation is held
-        await service.redis.set(f"gpu_anchor:attested:{NEW.lower()}", live)
-        taker = await _cycle(context_factory, ca, service, "taker-hk:exec-t")
+        # across hotkeys the holder's attested card is held against a claim attesting that same card
+        card = ca.card()
+        await service.redis.set(f"gpu_anchor:attested:{NEW.lower()}", f"{live} {_identity_of(ca, card)}")
+        taker = await _cycle(context_factory, ca, service, "taker-hk:exec-t", card=card)
         assert not taker.passed and await _holder(service, NEW) == live
         assert (await _cycle(context_factory, ca, service, live)).passed is True
 

@@ -471,6 +471,18 @@ def attested_proof(holder: str, identity: str) -> str:
     return f"{holder} {identity}"
 
 
+def holder_live(holder: str, last_pass: str | None, other_hotkey: str, now: float) -> bool:
+    """Whether a holder still keeps its cards against a node under `other_hotkey`: it is released once it has not passed
+    its identity check for GPU_HOLDER_RELEASE_SECONDS (its pass mark expired), or for GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS
+    when that node is under the holder's own hotkey."""
+    if last_pass is None:
+        return False
+    return not (
+        holder_hotkey(holder) == other_hotkey
+        and now - float(last_pass.removeprefix(BUILD_PASS_TAG)) > GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS
+    )
+
+
 def holder_still_held(
     holder: str,
     last_pass: str | None,
@@ -479,25 +491,18 @@ def holder_still_held(
     proof: str | None,
     claimant_identity: str | None = None,
 ) -> bool:
-    """Whether another record's anchor still holds a card against a claimant under `claimant_hotkey`: released once
-    the holder has not passed its identity check for GPU_HOLDER_RELEASE_SECONDS (its pass mark expired), or for
-    GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS when the claimant is under the holder's own hotkey. The holder is compared
-    as the whole record field. Against another hotkey the card is held only when the holder's proof (`proof`,
+    """Whether another record's anchor still holds a card against a claimant under `claimant_hotkey`: while the holder
+    is live for it (holder_live). The holder is compared as the whole record field. Against another hotkey the card is held only when the holder's proof (`proof`,
     gpu_attested_key) names the very card the claimant attests this cycle (`claimant_identity`): the attestation
     authenticates a card, not the UUID the host lists it under, so a UUID alone, unattested or on another card, is no
     ownership across hotkeys. A bare
     executor id (a record from before the per-hotkey key) is no hotkey's and never
     proved a card this way, so it holds none against any claimant; get_verified_job_info moves it to its listed owner."""
-    if last_pass is None:
-        return False
     if holder_hotkey(holder) != claimant_hotkey and not (
         claimant_identity and proof == attested_proof(holder, claimant_identity)
     ):
         return False
-    return not (
-        holder_hotkey(holder) == claimant_hotkey
-        and now - float(last_pass.removeprefix(BUILD_PASS_TAG)) > GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS
-    )
+    return holder_live(holder, last_pass, claimant_hotkey, now)
 
 
 def holds_only_the_build_mark(last_pass: str | None) -> bool:
@@ -1779,14 +1784,14 @@ class RedisService:
         a holder other than the one the identity check read this cycle (`holders_seen`), or that holder still
         anchoring the card and passing again by now. A lost claim adds nothing to the record's count. The holder's
         record and pass mark are watched with the card, so a holder renewed before the commit aborts it and the retry
-        sees the renewal. A pass (`passed`) that is not lost, for cards the identity check read this cycle, takes back
-        the entry of a card the anchor already had from the node's own other record (same hotkey) whose identity check
-        has not passed since the index build. A bare record's cards reach its owner only through the move in
-        get_verified_job_info on a cycle the backend lists that hotkey. A claim under another hotkey that is not lost
-        never takes the entry of a holder whose pass mark is still there and whose record still anchors the card: the
-        two coexist. Once that holder is no longer live (its pass mark gone, or its record off the card), a pass that
-        is not lost takes the entry of a card its anchor already had, as a claim takes a released one, so a node that
-        coexisted holds its card from its first pass after the lapse. The cards this pass attested (`attested`, UUID
+        sees the renewal. A claim under another hotkey that is not lost never takes the entry of a holder whose pass
+        mark is still there and whose record still anchors the card: the two coexist. A pass (`passed`) that is not
+        lost, for cards the identity check read this cycle, takes the entry of a card its anchor already had from a
+        holder that is not live for this node as a claim judges it (its record off the card, or released by
+        holder_live: no pass mark, or under the same hotkey no pass for GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS), and
+        from the node's own other record (same hotkey) that has not passed since the index build; so a node that
+        coexisted, or one moving between executor ids under its hotkey, holds its card from its first pass after the
+        holder lapses. The cards this pass attested (`attested`, UUID
         -> attested identity) get the proof (gpu_attested_key: this record and that identity) only where the entry
         names this record after the write, and a card the anchor leaves loses the proof that names this record. A
         proof holds a card against a claim under another hotkey only when the claim attests that same identity. A set
@@ -1852,25 +1857,20 @@ class RedisService:
                         new, taken, moved, lost = old, [], False, True
                     else:
                         lost = False
-                    # only the node's own records (same hotkey): any other record, a bare one included, keeps the
-                    # build's pick until released; a bare record reaches its listed owner by get_verified_job_info's move
-                    taken_back = set() if lost else {
+                    # a card the anchor already had whose holder is not live for this node, as a claim judges it (its
+                    # record left the card, or holder_live's release; the proof only matters for claims), or is the
+                    # node's own other record (same hotkey) that has not passed since the index build: this pass takes
+                    # the entry, as a claim of that card would
+                    retaken = set() if lost else {
                         u
                         for u in kept
                         if (h := holders[u]) not in (None, field)
                         and seen.get(u) == h
-                        and holder_hotkey(h) == holder_hotkey(field)
-                        and holds_only_the_build_mark(passes[h])
-                    }
-                    # a card the anchor already had whose holder under another hotkey is no longer live (no pass mark,
-                    # or its record left the card): the live node takes the entry, as a claim of that card would
-                    reclaimed = set() if lost else {
-                        u
-                        for u in kept
-                        if (h := holders[u]) not in (None, field)
-                        and seen.get(u) == h
-                        and holder_hotkey(h) != holder_hotkey(field)
-                        and not (u in records[h] and passes[h] is not None)
+                        and (
+                            u not in records[h]
+                            or not holder_live(h, passes[h], holder_hotkey(field), now)
+                            or (holder_hotkey(h) == holder_hotkey(field) and holds_only_the_build_mark(passes[h]))
+                        )
                     }
                     # a live holder under another hotkey keeps its entry, proved or not: the claim only coexists
                     coexist = {
@@ -1886,8 +1886,7 @@ class RedisService:
                         for u in new
                         if holders[u] in (None, field)
                         or (u in taken and u not in coexist)
-                        or u in taken_back
-                        or u in reclaimed
+                        or u in retaken
                     ]
                     left = sorted(set(old) - set(new))
                     stale: list[str] = []
@@ -1911,9 +1910,8 @@ class RedisService:
                     for u in stale:
                         pipe.delete(gpu_attested_key(u))
                     for u in new:
-                        # a card new to the anchor takes its entry, as does one taken back or reclaimed; any other only
-                        # fills a gap
-                        take = (u in taken and u not in coexist) or u in taken_back or u in reclaimed
+                        # a card new to the anchor takes its entry, as does one retaken; any other only fills a gap
+                        take = (u in taken and u not in coexist) or u in retaken
                         pipe.set(gpu_anchor_holder_key(u), field, nx=not take)
                     for u in ours:
                         if u in proven:

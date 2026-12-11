@@ -367,3 +367,93 @@ async def test_an_old_pin_under_the_nvml_spelling_is_read_whatever_spelling_the_
                           (listed,), enforce=False)
     assert "identity_changed" in result.event.what_we_saw["findings"]
     assert await _proof(service, NEW) is None
+
+
+# --- a live lister takes its kept card's entry from a holder that is not live for it, same hotkey included
+
+
+async def _age_pass(service, holder, seconds):
+    """The holder's pass mark is still there, but its last pass was `seconds` ago."""
+    await service.redis.set(f"gpu_identity:pass:{holder}", str(time.time() - seconds), ex=14 * DAY)
+
+
+def _bare(n):
+    return [_hw(NEW, serial=None)]
+
+
+@pytest.mark.asyncio
+async def test_a_same_hotkey_lister_takes_its_entry_back_from_a_sibling_quiet_for_an_hour_and_a_third_hotkey_only_coexists(
+    context_factory,
+):
+    ca = FakeCa()
+    service = _redis_service()
+    fresh = ca.card()
+    # exec-1 anchors NEW; its last pass is over an hour old
+    assert (await _cycle(context_factory, ca, service, "hk-x", "exec-1", _bare, (NEW,))).passed
+    await _backdate(service, "hk-x:exec-1", 2 * DAY)
+    await _age_pass(service, "hk-x:exec-1", 2 * 3600)
+    # the same machine as exec-2 under the same hotkey takes NEW (the 1 h same-hotkey release)
+    assert (await _cycle(context_factory, ca, service, "hk-x", "exec-2", _bare, (NEW,))).passed
+    assert await _holder(service, NEW) == "hk-x:exec-2"
+    await _backdate(service, "hk-x:exec-2", DAY)
+    await _age_pass(service, "hk-x:exec-2", 2 * 3600)
+    # back as exec-1 (its anchor kept NEW): its pass takes the entry back from exec-2, quiet for over an hour
+    assert (await _cycle(context_factory, ca, service, "hk-x", "exec-1", _bare, (NEW,))).passed
+    assert await _holder(service, NEW) == "hk-x:exec-1"
+    # a third hotkey's fresh attesting card lists NEW: it only coexists, and the lister keeps passing
+    other = await _cycle(context_factory, ca, service, "hk-c", "exec-c", lambda n: [_row(NEW, fresh, n)], (NEW,))
+    assert other.passed and not _refused(other)
+    assert await _holder(service, NEW) == "hk-x:exec-1" and await _proof(service, NEW) is None
+    back = await _cycle(context_factory, ca, service, "hk-x", "exec-1", _bare, (NEW,), write=False)
+    assert back.passed and not _refused(back)
+
+
+@pytest.mark.asyncio
+async def test_a_same_hotkey_lister_gets_a_lapsed_siblings_entry_and_a_third_hotkey_claim_only_coexists(context_factory):
+    ca = FakeCa()
+    service = _redis_service()
+    fresh = ca.card()
+    assert (await _cycle(context_factory, ca, service, "hk-e", "exec-1", _bare, (NEW,))).passed
+    await _backdate(service, "hk-e:exec-1", 3 * DAY)
+    # both records anchored NEW before the one-time index (the index picked the earlier exec-1)
+    sibling = json.loads(await service.redis.hget(VERIFIED_JOB_COUNT_KEY, "hk-e:exec-1"))
+    sibling["anchored_at"] = int(time.time()) - 2 * DAY
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, "hk-e:exec-2", json.dumps(sibling))
+    # exec-1 passed after the index (a real mark), then stopped; its 14 days are up
+    await service.redis.delete("gpu_identity:pass:hk-e:exec-1")
+    assert (await _cycle(context_factory, ca, service, "hk-e", "exec-2", _bare, (NEW,))).passed
+    assert await _holder(service, NEW) == "hk-e:exec-2"
+    claim = await _cycle(context_factory, ca, service, "hk-c", "exec-c", lambda n: [_row(NEW, fresh, n)], (NEW,))
+    assert claim.passed and not _refused(claim)
+    assert await _holder(service, NEW) == "hk-e:exec-2" and await _proof(service, NEW) is None
+    back = await _cycle(context_factory, ca, service, "hk-e", "exec-2", _bare, (NEW,), write=False)
+    assert back.passed and not _refused(back)
+
+
+@pytest.mark.asyncio
+async def test_a_holder_back_after_its_sibling_took_its_card_takes_it_back_once_the_sibling_is_quiet_for_an_hour(
+    context_factory,
+):
+    """After deploy: e2 holds and goes offline over an hour; e1 (same hotkey) takes the entry by the 1 h release; e2
+    returns and passes once e1 is quiet for an hour; e2 takes the entry back, and a third hotkey never evicts it."""
+    ca = FakeCa()
+    service = _redis_service()
+    fresh = ca.card()
+    assert (await _cycle(context_factory, ca, service, "hk-y", "e2", _bare, (NEW,))).passed
+    await _backdate(service, "hk-y:e2", 2 * DAY)
+    await _age_pass(service, "hk-y:e2", 2 * 3600)
+    assert (await _cycle(context_factory, ca, service, "hk-y", "e1", _bare, (NEW,))).passed
+    assert await _holder(service, NEW) == "hk-y:e1"
+    await _backdate(service, "hk-y:e1", DAY)
+    # e1 still passing: e2 back on its unchanged anchor is refused and the entry stays with its live sibling
+    early = await _cycle(context_factory, ca, service, "hk-y", "e2", _bare, (NEW,))
+    assert not early.passed and _refused(early)
+    assert await _holder(service, NEW) == "hk-y:e1"
+    await _age_pass(service, "hk-y:e1", 2 * 3600)
+    assert (await _cycle(context_factory, ca, service, "hk-y", "e2", _bare, (NEW,))).passed
+    assert await _holder(service, NEW) == "hk-y:e2"
+    third = await _cycle(context_factory, ca, service, "hk-c", "exec-c", lambda n: [_row(NEW, fresh, n)], (NEW,))
+    assert third.passed and not _refused(third)
+    assert await _holder(service, NEW) == "hk-y:e2"
+    back = await _cycle(context_factory, ca, service, "hk-y", "e2", _bare, (NEW,), write=False)
+    assert back.passed and not _refused(back)

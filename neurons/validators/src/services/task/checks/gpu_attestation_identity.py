@@ -381,7 +381,8 @@ class GpuAttestationIdentityCheck:
     identity key: the validator sends a fresh nonce, the card signs a report over it, and the validator checks
     the chain to NVIDIA's pinned root and the signature itself. The host can still choose which UUID it pairs
     with a card, so the pairing is pinned both ways in Redis: a UUID may not change identity, an identity may
-    not change UUID (on any executor or hotkey), and two UUIDs of one node may not present the same card.
+    not change UUID (on any executor or hotkey, for a pinned card: a node coexisting under a card's entry holder
+    writes no pin), and two UUIDs of one node may not present the same card.
 
     With Confidential Computing off NVML refuses to attest, so on most bare-metal hosts this logs
     GPU_ATTESTATION_UNAVAILABLE and passes. Shadow by default: findings are warning events and the node

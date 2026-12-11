@@ -220,12 +220,12 @@ async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_fac
 
     redis = FakeRedis()
     added = ADDED if held_elsewhere else "GPU-11111111-1111-1111-1111-111111111111"
-    if held_elsewhere:
+    if held_elsewhere:  # the node's own other record (same hotkey), live: it holds the card against any listing
+        holder = "miner-hotkey:executor-999"
         for key in {ADDED, ADDED.lower()}:  # the listed and the lower-case spelling
-            await redis.set(f"gpu_anchor:holder:{key}", "other-hotkey:executor-999")
-        await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": ADDED}))
-        await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
-        await redis.set(f"gpu_anchor:attested:{ADDED.lower()}", "other-hotkey:executor-999")
+            await redis.set(f"gpu_anchor:holder:{key}", holder)
+        await redis.hset("verified_job_counts", holder, json.dumps({"uuids": ADDED}))
+        await redis.set(f"gpu_identity:pass:{holder}", str(time.time()))
     result = await _partial_swap(context_factory, added, redis)
     seen = result.event.what_we_saw
     assert result.event.reason_code == Msg.UUID_CHANGED.reason and result.passed is False

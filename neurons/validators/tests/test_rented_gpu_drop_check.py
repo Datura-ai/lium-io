@@ -1175,15 +1175,12 @@ async def test_a_new_set_the_identity_judgment_does_not_pass_is_reported_without
 
 
 async def _held_by(redis, holder, *gpu_uuids):
-    """`gpu_uuids` anchored by the record `holder`, which passed its identity check just now and proved them by
-    attestation."""
+    """`gpu_uuids` anchored by the record `holder`, which passed its identity check just now."""
     import time
 
     redis.store["gpu_anchor:holders_built"] = "1"
     for key in {*gpu_uuids, *(u.lower() for u in gpu_uuids)}:  # the listed and the lower-case spelling
         await redis.set(f"gpu_anchor:holder:{key}", holder)
-    for gpu_uuid in gpu_uuids:
-        await redis.set(f"gpu_anchor:attested:{gpu_uuid.lower()}", holder)
     await redis.hset("verified_job_counts", holder, json.dumps({"count": 5, "uuids": ",".join(gpu_uuids)}))
     await redis.set(f"gpu_identity:pass:{holder}", str(time.time()))
 
@@ -1192,12 +1189,13 @@ async def _held_by(redis, holder, *gpu_uuids):
 async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_lets_it_go(context_factory):
     redis = FakeRedis()
     services = _services(redis=redis)
-    await _held_by(redis, "other-hotkey:executor-999", NEW_SET[3])
+    # the node's own other record (same hotkey): it holds the card against any listing while it passes
+    await _held_by(redis, "miner-hotkey:executor-999", NEW_SET[3])
     withheld, _ = await _post_new_set(context_factory, services, NEW_SET)
     assert FAULT_ANCHORED_MISSING in withheld.kwargs["faults"]
     assert withheld.kwargs["gpu_details"] is None
     # the other node's hold is released (no identity pass within the release time): the next cycle posts the cards
-    await redis.delete("gpu_identity:pass:other-hotkey:executor-999")
+    await redis.delete("gpu_identity:pass:miner-hotkey:executor-999")
     posted, _ = await _post_new_set(context_factory, services, NEW_SET)
     assert services.backend.report_rented_gpu_drop.await_count == 2
     assert posted.kwargs["gpu_details"] == _details(NEW_SET)
