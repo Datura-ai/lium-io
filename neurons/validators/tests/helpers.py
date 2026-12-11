@@ -20,6 +20,7 @@ from neurons.validators.src.services.task.pipeline import (
     ContextServices,
     ContextState,
 )
+from services.redis_service import KEY_TTL_SECONDS, pin_free, pin_keys
 
 
 def _definition_name(node: ast.stmt) -> str:
@@ -215,6 +216,12 @@ class FakeRedis:
                     self.ttl[key] = seconds
             else:
                 raise AssertionError(f"FakeRedis.write_atomically: unknown write {name}")
+        for card, identity in writes.pins:
+            uuid_key, identity_key = pin_keys(card, identity)
+            if pin_free(card, identity, self.store.get(uuid_key), self.store.get(identity_key)):
+                for key, value in ((uuid_key, identity), (identity_key, card)):
+                    self.store[key] = value
+                    self.ttl[key] = KEY_TTL_SECONDS
 
     async def delete(self, key: str):
         self._touch()

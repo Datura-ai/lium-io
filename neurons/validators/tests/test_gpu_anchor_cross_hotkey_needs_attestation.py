@@ -569,26 +569,112 @@ async def test_an_anchor_write_keeps_a_newer_binding_of_the_card_it_pins(bound):
     assert await _get(service, other) is None
 
 
+def _before_exec(monkeypatch, action):
+    """Runs `action` once, on another connection, right before the first EXEC of a watching pipeline."""
+    real = redis.asyncio.client.Pipeline.execute
+    calls = []
+
+    async def execute(pipe, *args, **kwargs):
+        if pipe.watching:
+            calls.append(True)
+            if len(calls) == 1:
+                await action()
+        return await real(pipe, *args, **kwargs)
+
+    monkeypatch.setattr(redis.asyncio.client.Pipeline, "execute", execute)
+    return calls
+
+
 @pytest.mark.asyncio
 async def test_a_binding_written_between_the_anchor_writes_read_and_commit_is_kept(monkeypatch):
     service = _redis_service()
-    real_mget = redis.asyncio.client.Pipeline.mget
-    raced = []
 
-    async def mget_then_bind(pipe, keys, *args):
-        values = await real_mget(pipe, keys, *args)
-        if not raced and any(str(k).startswith("gpu_identity:uuid:") for k in keys):
-            raced.append(True)
-            await service.redis.set(f"gpu_identity:uuid:{NEW.lower()}", "theirs")
-        return values
+    async def bind():
+        await service.redis.set(f"gpu_identity:uuid:{NEW.lower()}", "theirs")
 
-    monkeypatch.setattr(redis.asyncio.client.Pipeline, "mget", mget_then_bind)
+    calls = _before_exec(monkeypatch, bind)
 
     await _take_with_proof(service)
 
-    assert raced
+    assert len(calls) == 2  # the commit aborted once and the retry re-read the pins
     assert await _get(service, f"gpu_identity:uuid:{NEW.lower()}") == "theirs"
     assert await _get(service, "gpu_identity:id:mine") is None
+
+
+@pytest.mark.asyncio
+async def test_an_anchor_write_reads_an_identity_pin_in_another_spelling_of_the_card_as_this_card():
+    service = _redis_service()
+    await service.redis.set("gpu_identity:id:mine", NEW)  # the card in its listed spelling, as the check reads it
+
+    assert not await _take_with_proof(service)
+
+    assert await _get(service, f"gpu_identity:uuid:{NEW.lower()}") == "mine"
+    assert await _get(service, "gpu_identity:id:mine") == NEW.lower()
+
+
+def _attests(card):
+    return lambda n: [_row(NEW, card, n)]
+
+
+async def _identity_of(context_factory, ca, card):
+    probe = await _cycle(context_factory, ca, _redis_service(), "hk-p", "exec-p", _attests(card), (NEW,), write=False)
+    return next(iter(probe.updates["gpu_attested_cards"].values()))
+
+
+async def _holder_keeps_its_binding(context_factory, ca, service, card_x, identity_x):
+    assert await _holder(service, NEW) == "hk-a:exec-a" and await _proof(service, NEW) == "hk-a:exec-a"
+    assert await _get(service, f"gpu_identity:uuid:{NEW.lower()}") == identity_x
+    assert await _get(service, f"gpu_identity:id:{identity_x}") == NEW.lower()
+    nxt = await _cycle(context_factory, ca, service, "hk-a", "exec-a", _attests(card_x), (NEW,), enforce=False)
+    assert nxt.passed and not nxt.event.what_we_saw["findings"]
+
+
+@pytest.mark.asyncio
+async def test_the_checks_pin_write_keeps_a_binding_committed_after_its_read(context_factory):
+    ca = FakeCa()
+    card_x, card_y = ca.card(), ca.card()
+    identity_x = await _identity_of(context_factory, ca, card_x)
+    service = _redis_service()
+    real = service.write_atomically
+    taken = []
+
+    async def take_then_write(writes):
+        # another node's anchor write takes the free card with its proof after this check read the pins
+        if not taken:
+            taken.append(True)
+            assert not await service._write_record(
+                "hk-a:exec-a", lambda current: {"count": 1, "uuids": NEW}, {}, passed=True, attested={NEW: identity_x}
+            )
+        return await real(writes)
+
+    service.write_atomically = take_then_write
+    await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(card_y), (NEW,), enforce=False, write=False)
+    service.write_atomically = real
+
+    assert taken
+    await _holder_keeps_its_binding(context_factory, ca, service, card_x, identity_x)
+
+
+@pytest.mark.asyncio
+async def test_a_binding_written_just_before_the_checks_commit_aborts_it_and_the_retry_keeps_it(
+    context_factory, monkeypatch
+):
+    ca = FakeCa()
+    card_x, card_y = ca.card(), ca.card()
+    identity_x = await _identity_of(context_factory, ca, card_x)
+    service = _redis_service()
+
+    async def take():
+        assert not await service._write_record(
+            "hk-a:exec-a", lambda current: {"count": 1, "uuids": NEW}, {}, passed=True, attested={NEW: identity_x}
+        )
+
+    calls = _before_exec(monkeypatch, take)
+    await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(card_y), (NEW,), enforce=False, write=False)
+    monkeypatch.undo()
+
+    await _holder_keeps_its_binding(context_factory, ca, service, card_x, identity_x)
+    assert len(calls) >= 2  # the check's commit aborted once and its retry re-read the pins
 
 
 @pytest.mark.asyncio

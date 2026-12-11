@@ -598,8 +598,8 @@ class GpuAttestationIdentityCheck:
                 for gpu_uuid, v in verified.items():
                     if gpu_uuid in foreign:
                         continue
-                    writes.set(f"{KEY_UUID}:{gpu_uuid_key(gpu_uuid)}", v["identity"], ex=KEY_TTL_SECONDS)
-                    writes.set(f"{KEY_IDENTITY}:{v['identity']}", gpu_uuid_key(gpu_uuid), ex=KEY_TTL_SECONDS)
+                    # re-read and watched at the write: a binding committed since this cycle's read is kept
+                    writes.pin(gpu_uuid, v["identity"])
                 for gpu_uuid, hw in hw_by_uuid.items():
                     if gpu_uuid in foreign:
                         continue

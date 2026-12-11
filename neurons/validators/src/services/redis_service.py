@@ -402,6 +402,12 @@ class RedisWrites:
 
     def __init__(self):
         self.ops: list[RedisWrite] = []
+        self.pins: list[tuple[str, str]] = []
+
+    def pin(self, gpu_uuid: str, identity: str) -> "RedisWrites":
+        """The card's UUID and identity pins (KEY_UUID, KEY_IDENTITY), written only where pin_free holds at the commit."""
+        self.pins.append((gpu_uuid_key(gpu_uuid), identity))
+        return self
 
     def set(self, key: str, value: str, ex: int | None = None) -> "RedisWrites":
         self.ops.append(RedisWrite("set", (key, value), {"ex": ex}))
@@ -428,7 +434,7 @@ class RedisWrites:
         return self
 
     def __len__(self) -> int:
-        return len(self.ops)
+        return len(self.ops) + len(self.pins)
 
 
 class RecentGpuReset(BaseModel):
@@ -537,6 +543,16 @@ def anchor_uuids(record: dict | None) -> list[str]:
 
 def _decoded(raw) -> str | None:
     return raw.decode() if isinstance(raw, bytes) else raw
+
+
+def pin_keys(card: str, identity: str) -> tuple[str, str]:
+    return f"{KEY_UUID}:{card}", f"{KEY_IDENTITY}:{identity}"
+
+
+def pin_free(card: str, identity: str, by_uuid: str | None, by_identity: str | None) -> bool:
+    """Whether a card (gpu_uuid_key) may be pinned to `identity`: each pin unset or already this binding, the identity
+    pin's card read as the check reads it (gpu_uuid_key). Never overwrites another binding, nor leaves half of one."""
+    return by_uuid in (None, identity) and (by_identity is None or gpu_uuid_key(by_identity) == card)
 
 
 class VerifiedPortsMemory(NamedTuple):
@@ -1244,13 +1260,36 @@ class RedisService:
         reaches it applies nothing, and one lost after it applies all of it (the client raises either
         way; the caller sees "this transition did not happen" or the whole transition). The server
         refusing one command is a bug in the batch, not a Redis state.
+
+        The pins (`writes.pin`) are watched and re-read first and written only where pin_free holds, so a binding
+        written after the caller's read is kept; one written before the commit aborts it and the retry re-reads.
         """
-        if not writes.ops:
+        if not writes:
             return
         async with self.redis.pipeline(transaction=True) as pipe:
-            for write in writes.ops:
-                getattr(pipe, write.command)(*write.args, **write.kwargs)
-            await pipe.execute()
+            while True:
+                try:
+                    free: list[tuple[str, str]] = []
+                    if writes.pins:
+                        keys = [k for card, identity in writes.pins for k in pin_keys(card, identity)]
+                        await pipe.watch(*keys)
+                        pinned = [_decoded(v) for v in await pipe.mget(keys)]
+                        free = [
+                            (card, identity)
+                            for (card, identity), by_uuid, by_identity in zip(writes.pins, pinned[::2], pinned[1::2])
+                            if pin_free(card, identity, by_uuid, by_identity)
+                        ]
+                        pipe.multi()
+                    for write in writes.ops:
+                        getattr(pipe, write.command)(*write.args, **write.kwargs)
+                    for card, identity in free:
+                        uuid_key, identity_key = pin_keys(card, identity)
+                        pipe.set(uuid_key, identity, ex=KEY_TTL_SECONDS)
+                        pipe.set(identity_key, card, ex=KEY_TTL_SECONDS)
+                    await pipe.execute()
+                    return
+                except redis.exceptions.WatchError:
+                    continue
 
     async def clear_by_pattern(self, pattern: str):
         async with self.lock:
@@ -1903,18 +1942,18 @@ class RedisService:
                             for u, v in zip(left, await pipe.mget(left_keys))
                             if (_decoded(v) or "").split(" ")[0] == field
                         ]
-                    # a pin only where none is set or it already binds this card to this identity, as the check writes
-                    # it; both are watched, so a binding written before the commit aborts it and the retry keeps it
+                    # a pin only where pin_free holds, as write_atomically writes the check's; both are watched, so a
+                    # binding written before the commit aborts it and the retry keeps it
                     pin_cards = [u for u in ours if u in proven]
                     pins_free: set[str] = set()
                     if pin_cards:
-                        pin_keys = [k for u in pin_cards for k in (f"{KEY_UUID}:{u}", f"{KEY_IDENTITY}:{proven[u]}")]
-                        await pipe.watch(*pin_keys)
-                        pinned = [_decoded(v) for v in await pipe.mget(pin_keys)]
+                        keys = [k for u in pin_cards for k in pin_keys(u, proven[u])]
+                        await pipe.watch(*keys)
+                        pinned = [_decoded(v) for v in await pipe.mget(keys)]
                         pins_free = {
                             u
                             for u, by_uuid, by_identity in zip(pin_cards, pinned[::2], pinned[1::2])
-                            if by_uuid in (None, proven[u]) and by_identity in (None, u)
+                            if pin_free(u, proven[u], by_uuid, by_identity)
                         }
                     anchored_at = int(time.time()) if moved and new else current.get("anchored_at") if new else None
                     data = {k: v for k, v in data.items() if k != "anchored_at"}
@@ -1938,8 +1977,9 @@ class RedisService:
                             # the check skips a card's pins while another record holds its entry: written with the
                             # proof, a card taken here is pinned from this write, not from its next pass
                             if u in pins_free:
-                                pipe.set(f"{KEY_UUID}:{u}", proven[u], ex=KEY_TTL_SECONDS)
-                                pipe.set(f"{KEY_IDENTITY}:{proven[u]}", u, ex=KEY_TTL_SECONDS)
+                                uuid_key, identity_key = pin_keys(u, proven[u])
+                                pipe.set(uuid_key, proven[u], ex=KEY_TTL_SECONDS)
+                                pipe.set(identity_key, u, ex=KEY_TTL_SECONDS)
                     await pipe.execute()
                     return lost
                 except redis.exceptions.WatchError:
