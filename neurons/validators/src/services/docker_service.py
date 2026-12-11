@@ -13701,7 +13701,7 @@ class DockerService:
                 keys_in_volume_setup = use_encrypted_volume and not payload.bootstrap_restore
                 # DAH-6634: an Engy filler gets no key, no sshd bootstrap and no host key of ours; its image starts
                 # its own sshd. A renter of the same image is a rental and gets all three.
-                stays_out_of_the_container = (
+                gets_no_key_and_no_sshd_of_ours = (
                     payload.workload_kind == WorkloadKind.FILLER
                     and image_repository(payload.docker_image) in NO_EXEC_FILLER_IMAGE_REPOSITORIES
                 )
@@ -13819,7 +13819,7 @@ class DockerService:
                     try:
                         if keys_write_failure:
                             raise keys_write_failure
-                        if not keys_in_volume_setup and not stays_out_of_the_container:
+                        if not keys_in_volume_setup and not gets_no_key_and_no_sshd_of_ours:
                             await self.add_ssh_public_keys_with_rental_docker(
                                 docker_client=docker_client,
                                 container_name=container_name,
@@ -13853,7 +13853,7 @@ class DockerService:
                     # State check fails the create under this step if the container has stopped since
                     soft_failed_step: str | None = None
                     current_step = "ssh_bootstrap"
-                    if stays_out_of_the_container:
+                    if gets_no_key_and_no_sshd_of_ours:
                         pass
                     elif image_manages_services:
                         # DAH-2265: the default image / cached template ships and
@@ -13892,7 +13892,7 @@ class DockerService:
                         sshd_failed_stamp=sshd_bootstrap_failed_stamp(payload.docker_image, bool(payload.is_sysbox)),
                     ):
                         soft_failed_step = current_step
-                    if soft_failed_step is None and not stays_out_of_the_container:
+                    if soft_failed_step is None and not gets_no_key_and_no_sshd_of_ours:
                         await self.install_pod_ssh_host_key(
                             ssh_client,
                             docker_client=docker_client,
