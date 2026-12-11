@@ -129,7 +129,7 @@ def construct_scheduler(
         HostPidMaxCheck(),
         RentalNetworkCheck(),
         DockerCpuCheck(),
-        PidHostRequiredCheck(),
+        PidHostRequiredCheck(include_rented=preparation is not None),
         ProviderMaintenanceCheck(),
         RentedPodResourcesCheck(),
         RentedPodProcFilesystemCheck(),

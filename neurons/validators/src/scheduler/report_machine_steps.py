@@ -9,6 +9,7 @@ from scheduler.checks.gpu_count import GpuCountCheck as SchedulerGpuCountCheck
 from scheduler.checks.gpu_model_valid import GpuModelValidCheck as SchedulerGpuModelValidCheck, GpuModelValidFailure
 from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.grace_host_arch import GraceHostArchCheck as SchedulerGraceHostArchCheck
+from scheduler.checks.pid_host_required import PidHostRequiredCheck as SchedulerPidHostRequiredCheck
 from scheduler.checks.spec_floor import SpecFloorCheck as SchedulerSpecFloorCheck
 from scheduler.checks.tdx_host import TdxHostCheck as SchedulerTdxHostCheck
 from scheduler.targets import Node
@@ -39,6 +40,7 @@ MACHINE_CHECKS = {
     SchedulerGpuModelValidCheck.name: GpuModelValidCheck,
     GpuVramCheck.name: GpuVramPrecheck,
     SchedulerGraceHostArchCheck.name: GraceHostArchCheck,
+    SchedulerPidHostRequiredCheck.name: PidHostRequiredCheck,
 }
 
 
@@ -139,7 +141,7 @@ def accepted_machine_check(name: str, decision: Decision | None, machine: Machin
         return None
     if decision is None:
         return {"check": check.check_id, "outcome": "not_run"}
-    if machine is None or (decision.verdict == Verdict.UNKNOWN and check is not DiskHealthCheck):
+    if machine is None or (decision.verdict == Verdict.UNKNOWN and check not in (DiskHealthCheck, PidHostRequiredCheck)):
         return None
     applied = {}
     passed = decision.verdict == Verdict.OK
@@ -158,6 +160,11 @@ def accepted_machine_check(name: str, decision: Decision | None, machine: Machin
         # The wave records an unhealthy or unread disk as a warning and still accepts this observation.
         template, what = disk_health_message(machine.specs)
         passed = True
+    elif check is PidHostRequiredCheck:
+        pid_mode = machine.specs.get("executor_pid_mode")
+        is_rented = node.is_rented and bool(node.rental_pod_ids)
+        template, passed = pid_host_message(pid_mode, is_rented)
+        what = {"executor_pid_mode": pid_mode, "is_rented": is_rented}
     elif check is GraceHostArchCheck:
         what = asdict(decision.evidence)
         template = grace_host_arch_message(what["gpu_model"], what["machine_arch"], node.is_rented and bool(node.rental_pod_ids))

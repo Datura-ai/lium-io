@@ -25,6 +25,11 @@ class PidHostRequiredCheck(Check):
     family = Family.READS
     target_kind = TargetKind.IDLE_NODE
 
+    uses_machine_and_initial_registration = True
+
+    def __init__(self, *, include_rented: bool = False) -> None:
+        self.target_kind = TargetKind.NODE if include_rented else TargetKind.IDLE_NODE
+
     def get_needed_commands(self, target: Node) -> list[Command]:
         return [ReadMachineSpecs()]
 
