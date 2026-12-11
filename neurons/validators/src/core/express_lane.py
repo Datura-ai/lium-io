@@ -38,6 +38,7 @@ from services.executor_rollout import RolloutWindow, rollout_grace_reason
 from services.miner_service import EXPRESS_LANE, MinerService
 from services.redis_service import EXPRESS_REDIS_SLOT
 from services.task.messages import CYCLE_END_READ_REASONS, RENTED_AFTER_START_REASONS, ExecutorImageMessages
+from services.task.models import VALIDATOR_REDIS_UNAVAILABLE
 from services.task_service import JobResult
 
 from core.config import settings
@@ -707,6 +708,18 @@ class ExpressLane:
             # DAH-7816: no verdict, but what it observed of the node's pods still goes out
             await self.miner_service.publish_pod_states(result, miner.hotkey)
             self._defer(pending, RENTED_DURING_THE_CHECK if rented else NO_TASK_TIME_FOR_THE_RENTAL_PROBE)
+            return
+        if result.failure_reason_code == VALIDATOR_REDIS_UNAVAILABLE:
+            # DAH-5805: the validator's own Redis ended the run, so it has no verdict; the cycle withholds such a run
+            # (withhold_renter_gpu_reset_verdicts), and published here it would be a zero the node never earned
+            self._left_to_cycle.add(executor_id)
+            self._pending.pop(executor_id, None)
+            logger.info(
+                _m(
+                    "[express] Executor left to the normal cycle: the validator's Redis ended its run",
+                    extra=get_extra_info({"executor_uuid": executor_id, "attempt": pending.attempts}),
+                )
+            )
             return
         passed = result.score > 0 or result.job_score > 0
         if not passed and await self._rollout_explains(result):

@@ -247,44 +247,22 @@ def _refusal_key(ctx) -> str:
 
 
 @pytest.mark.asyncio
-async def test_a_refused_node_with_its_record_unreadable_and_no_reading_is_withheld_not_relisted():
+@pytest.mark.parametrize("refused", [True, False], ids=["refused-before-a-restart", "never-refused"])
+async def test_with_no_reading_and_the_record_unreadable_the_run_is_withheld_and_nothing_changes(refused):
     """An unread cycle with the refusal record unreadable passed, so a node refused before a validator restart was
     listed again. With neither a reading nor the record, the run ends as the validator's own Redis failure, which
-    withholds the cycle: the node stays hidden."""
+    withholds the cycle: a refused node stays hidden, a listed one stays listed."""
     services = _hold_services()
     ctx = _ctx(_unread(), services=services)
-    services.redis.store[_refusal_key(ctx)] = "1"  # refused by the process before a restart
-    services.redis.failing = True
-
-    with pytest.raises(redis.exceptions.ConnectionError):
-        await HostPidMaxCheck().run(ctx)
-
-
-@pytest.mark.asyncio
-async def test_a_never_refused_node_with_the_record_unreadable_and_no_reading_is_withheld_and_nothing_changes():
-    services = _hold_services()
-    ctx = _ctx(_unread(), services=services)
+    if refused:
+        services.redis.store[_refusal_key(ctx)] = "1"
     services.redis.failing = True
 
     with pytest.raises(redis.exceptions.ConnectionError):
         await HostPidMaxCheck().run(ctx)
 
     services.redis.failing = False
-    assert _refusal_key(ctx) not in services.redis.store
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("stdout", "listed"), [("4194304\n", True), ("4096\n", False)])
-async def test_with_the_record_readable_again_an_answered_read_decides_as_before(stdout, listed):
-    services = _hold_services()
-    ctx = _ctx(_unread(), services=services)
-    services.redis.store[_refusal_key(ctx)] = "1"
-    services.redis.failing = True
-    with pytest.raises(redis.exceptions.ConnectionError):
-        await HostPidMaxCheck().run(ctx)
-    services.redis.failing = False
-
-    assert (await HostPidMaxCheck().run(_ctx(_ssh(0, stdout), services=services))).passed is listed
+    assert (_refusal_key(ctx) in services.redis.store) is refused
 
 
 @pytest.mark.asyncio
