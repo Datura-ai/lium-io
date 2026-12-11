@@ -623,11 +623,11 @@ async def test_dolphin_caches_a_live_filler_mounts_are_not_wiped_and_the_order_c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("held_gb", "free_gb", "granted"), [(0, 100, False), (0, 400, True), (12, 100, True)])
+@pytest.mark.parametrize(("held_gb", "free_gb", "granted"), [(0, 1500, False), (0, 1600, True), (12, 100, True)])
 async def test_an_emptied_dolphin_cache_is_charged_its_download_and_a_filled_one_mounts_as_before(
     docker_service, held_gb, free_gb, granted
 ):
-    # the wipe leaves the volume empty: mounting it is a 40 GB download again, refused under the floor + margin
+    # the wipe leaves the volume empty: mounting it is the 476 GB weights download again, 32% of 1500 GB
     payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=_DPHN[1], target="/c")])
     payload.volume_limit_gb = 40
     ssh_client = DuHostSshClient([_DPHN[1]], free_gb=free_gb, du_stdout=_kb(held_gb))
@@ -636,14 +636,33 @@ async def test_an_emptied_dolphin_cache_is_charged_its_download_and_a_filled_one
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("free_gb", "granted"), [(100, False), (400, True)])
-async def test_an_unmeasured_dolphin_cache_is_charged_its_download(docker_service, free_gb, granted):
-    # a failed du can hide a wiped volume: charge the download rather than mount it as ready
-    payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=_DPHN[1], target="/c")])
+@pytest.mark.parametrize(
+    ("volumes", "free_gb", "granted"),
+    [
+        (_DPHN, 1586, False),  # the weights are 476 GB: over 30% of 1586 GB
+        (_DPHN, 1587, True),
+        ([_DPHN[0]], 250, True),  # the runtime volume alone is 14 GB
+        ([_DPHN[0]], 200, False),  # 200 - 14 - 40 is under the listing floor and margin
+    ],
+)
+async def test_a_new_dolphin_cache_is_charged_its_real_size(docker_service, volumes, free_gb, granted):
+    payload = _make_payload(
+        workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=name, target="/c") for name in volumes]
+    )
     payload.volume_limit_gb = 40
-    ssh_client = DuHostSshClient([_DPHN[1]], free_gb=free_gb, du_stdout="")
+    ssh_client = HostSshClient(["volume_pod"], free_gb=free_gb)
 
     assert bool(await docker_service.select_affordable_cache_volumes(ssh_client, payload, {})) is granted
+
+
+@pytest.mark.asyncio
+async def test_an_unmeasured_dolphin_cache_is_mounted_as_before(docker_service):
+    # a failed du on a warm node must not cost it the 476 GB of weights it already holds
+    payload = _make_payload(workload_kind=WorkloadKind.FILLER, cache_volumes=[CacheVolume(name=_DPHN[1], target="/c")])
+    payload.volume_limit_gb = 40
+    ssh_client = DuHostSshClient([_DPHN[1]], free_gb=100, du_stdout="")
+
+    assert await docker_service.select_affordable_cache_volumes(ssh_client, payload, {}) != []
 
 
 @pytest.mark.asyncio

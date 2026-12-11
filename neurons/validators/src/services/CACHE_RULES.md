@@ -34,8 +34,10 @@ only when both tests pass, on the free disk the validator reads at that moment:
   (`DPHN_CACHE_LISTING_FLOOR_GB` + `DPHN_CACHE_FREE_MARGIN_GB`).
 
 The size of a download comes from the volume name (`..._<N>gb_...`). A Dolphin volume has no size
-in its name, so the validator charges the Dolphin set as 40 GB (`DPHN_CACHE_SIZE_GB`), and the
-backend holds the real size in its own fit check. This is a known gap, not a second rule.
+in its name, so the validator holds the sizes: 476 GB for the weights volume
+(`DPHN_WEIGHTS_CACHE_SIZE_GB`) and 14 GB for the runtime volume (`DPHN_RUNTIME_CACHE_SIZE_GB`).
+The backend applies the same weights size before it starts a Dolphin filler. A model change moves
+both values.
 
 A node that fails a test starts the filler with no cache. The filler then downloads into its own
 run volume on each start.

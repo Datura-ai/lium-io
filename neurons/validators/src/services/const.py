@@ -374,12 +374,15 @@ def is_cache_volume(name: str, prefixes: tuple[str, ...]) -> bool:
         JOB_CACHE_VOLUME_NAME.fullmatch(name) if prefix == JOB_CACHE_VOLUME_PREFIX else name.startswith(prefix)
         for prefix in prefixes
     )
-# DAH-2475: what one node's DPHN cache costs on disk, and how much room the node must keep free after
-# downloading it. The floor mirrors the backend's EXECUTORS_FILTER_MIN_GB — below it the node drops out
+# DAH-2475: what a DPHN cache volume costs on disk (the model weights, GiB; the runtime the worker installs), and how
+# much room the node must keep free after downloading it. The sizes mirror the backend's Dolphin free-disk gate
+# (DPHN_MIN_FREE_DISK_GB): a model change moves both. The floor mirrors the backend's EXECUTORS_FILTER_MIN_GB — below it the node drops out
 # of the rental listing, where neither renters nor fillers can reach it — and the margin is headroom
 # above that floor. Duplicated here on purpose: only the host knows whether the cache already exists,
 # so the affordability decision has to live next to that fact. Keep in step with the backend.
-DPHN_CACHE_SIZE_GB = 40
+DPHN_WEIGHTS_CACHE_VOLUME_PREFIX = f"{DPHN_CACHE_VOLUME_PREFIX}hf_"
+DPHN_WEIGHTS_CACHE_SIZE_GB = 476
+DPHN_RUNTIME_CACHE_SIZE_GB = 14
 DPHN_CACHE_LISTING_FLOOR_GB = 100
 DPHN_CACHE_FREE_MARGIN_GB = 50
 # DAH-5014: a cache (an Engy checkpoint is up to ~1.6 TB) is downloaded only when it is at most this share of
