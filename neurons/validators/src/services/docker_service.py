@@ -12533,21 +12533,34 @@ class DockerService:
                                 image=payload.docker_image, auth_config=auth_config
                             )
                         except Exception as exc:
-                            # a pull cannot stand in for this answer: with the image on the host the daemon can
-                            # complete it from its own store without asking the registry, so the create stops here
-                            logger.warning(
-                                _m(
-                                    "Registry did not confirm this rent can read the image on the host; refusing",
-                                    extra=get_extra_info({**default_extra, "error": str(exc)}),
+                            # A Default Job runs the host owner's (or Lium's) own image on that host, with no renter
+                            # the registry could refuse, and it may exist only on the host: it keeps the host copy.
+                            if payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
+                                logger.warning(
+                                    _m(
+                                        "Registry did not answer for a Default Job image; using the copy on the host",
+                                        extra=get_extra_info({**default_extra, "error": str(exc)}),
+                                    )
                                 )
+                                registry_digest = None
+                            else:
+                                # a pull cannot stand in for this answer: with the image on the host the daemon can
+                                # complete it from its own store without asking the registry, so the create stops
+                                logger.warning(
+                                    _m(
+                                        "Registry did not confirm this rent can read the image on the host; refusing",
+                                        extra=get_extra_info({**default_extra, "error": str(exc)}),
+                                    )
+                                )
+                                current_step = REGISTRY_ACCESS_UNCONFIRMED_STEP
+                                raise RequestedCapabilityUnavailable(
+                                    IMAGE_ACCESS_UNCONFIRMED_SENTENCE, diagnosis=registry_failure_class(exc)
+                                ) from exc
+                        if registry_digest is not None:
+                            image_present = any(
+                                repo_digest.endswith(f"@{registry_digest}")
+                                for repo_digest in local_repo_digests or ()
                             )
-                            current_step = REGISTRY_ACCESS_UNCONFIRMED_STEP
-                            raise RequestedCapabilityUnavailable(
-                                IMAGE_ACCESS_UNCONFIRMED_SENTENCE, diagnosis=registry_failure_class(exc)
-                            ) from exc
-                        image_present = any(
-                            repo_digest.endswith(f"@{registry_digest}") for repo_digest in local_repo_digests or ()
-                        )
                         if not image_present:
                             logger.info(
                                 _m(

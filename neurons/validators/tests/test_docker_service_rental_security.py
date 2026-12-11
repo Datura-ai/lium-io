@@ -507,6 +507,37 @@ async def test_an_image_on_the_host_is_not_used_for_a_rent_the_registry_did_not_
         assert docker_client.run_specs == []
 
 
+@pytest.mark.asyncio
+async def test_a_default_job_keeps_its_image_on_the_host_when_the_registry_does_not_answer(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+):
+    # 10 Dec 2026: a provider's own Default Job image existed only on its host, so the registry could never answer
+    # and every run failed at registry_access_unconfirmed. A Default Job has no renter the registry could refuse
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    image = "ghcr.io/owner/own-job:1.8.6-r2"
+    payload = _base_create_payload(
+        docker_image=image, docker_username=None, docker_password=None, workload_kind=WorkloadKind.FILLER
+    )
+    docker_client = docker_service.rental_docker_client_factory.client
+    docker_client.existing_images.add(image)
+    docker_client.registry_check_error = RuntimeError("404 Not Found")
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    assert getattr(result, "failure_step", None) != "registry_access_unconfirmed", result
+    assert docker_client.pulled_images == []
+    assert [spec.image for spec in docker_client.run_specs] == [image]
+
+
 class _RegistryAnswer(Exception):
     def __init__(self, status_code: int):
         self.status_code = status_code
