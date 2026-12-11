@@ -6,6 +6,7 @@ import asyncio
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import redis.exceptions
 from services.docker_service import DockerService
 from services.host_pid_max import pid_max_refused
 from services.task.availability import AvailabilityErrorCode
@@ -241,15 +242,49 @@ async def test_a_refusal_holds_for_the_same_uuid_in_any_case_and_across_a_restar
     assert (await HostPidMaxCheck().run(unread)).passed is False
 
 
+def _refusal_key(ctx) -> str:
+    return f"{host_pid_max.UNUSABLE_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+
+
 @pytest.mark.asyncio
-async def test_with_the_record_unreadable_an_unread_cycle_proceeds():
-    services = build_services()
-    services.redis.get = AsyncMock(side_effect=ConnectionError("redis down"))
+async def test_a_refused_node_with_its_record_unreadable_and_no_reading_is_withheld_not_relisted():
+    """An unread cycle with the refusal record unreadable passed, so a node refused before a validator restart was
+    listed again. With neither a reading nor the record, the run ends as the validator's own Redis failure, which
+    withholds the cycle: the node stays hidden."""
+    services = _hold_services()
+    ctx = _ctx(_unread(), services=services)
+    services.redis.store[_refusal_key(ctx)] = "1"  # refused by the process before a restart
+    services.redis.failing = True
 
-    result = await HostPidMaxCheck().run(_ctx(_unread(), services=services))
+    with pytest.raises(redis.exceptions.ConnectionError):
+        await HostPidMaxCheck().run(ctx)
 
-    assert result.passed is True
-    assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
+
+@pytest.mark.asyncio
+async def test_a_never_refused_node_with_the_record_unreadable_and_no_reading_is_withheld_and_nothing_changes():
+    services = _hold_services()
+    ctx = _ctx(_unread(), services=services)
+    services.redis.failing = True
+
+    with pytest.raises(redis.exceptions.ConnectionError):
+        await HostPidMaxCheck().run(ctx)
+
+    services.redis.failing = False
+    assert _refusal_key(ctx) not in services.redis.store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stdout", "listed"), [("4194304\n", True), ("4096\n", False)])
+async def test_with_the_record_readable_again_an_answered_read_decides_as_before(stdout, listed):
+    services = _hold_services()
+    ctx = _ctx(_unread(), services=services)
+    services.redis.store[_refusal_key(ctx)] = "1"
+    services.redis.failing = True
+    with pytest.raises(redis.exceptions.ConnectionError):
+        await HostPidMaxCheck().run(ctx)
+    services.redis.failing = False
+
+    assert (await HostPidMaxCheck().run(_ctx(_ssh(0, stdout), services=services))).passed is listed
 
 
 @pytest.mark.asyncio

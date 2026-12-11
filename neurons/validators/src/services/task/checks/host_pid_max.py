@@ -10,7 +10,7 @@ Only an answer the host gave decides: a read that timed out or closed without an
 host's setting. A refusal is recorded, and every cycle whose read gets no answer keeps the node hidden until a read
 finds a usable value (as RentalNetworkCheck does): an unread cycle that passed listed a refused node again until the
 next answered read hid it. With no refusal on record an unread cycle passes; the create's own read still refuses that
-rental. The last read this process made decides before the Redis record (a clean read whose record delete failed is
+rental. With the record itself unreadable the cycle is withheld (the validator's own Redis failure): nothing relists. The last read this process made decides before the Redis record (a clean read whose record delete failed is
 not overruled by it). Like NodeAccountCheck's refusal, a failure is an availability error: the backend hides the node
 and refuses new rentals on its free GPUs, while a rental already on it runs on (not fatal there, score unchanged).
 """
@@ -22,6 +22,7 @@ import logging
 import time
 import uuid
 
+import redis.exceptions
 from services.host_pid_max import READ_HOST_PID_MAX_COMMAND, parse_host_pid_max, pid_max_refused
 
 from core.config import settings
@@ -81,11 +82,10 @@ class HostPidMaxCheck:
             if held is None:
                 try:
                     held = bool(await ctx.services.redis.get(key))
-                except Exception:
-                    # shortcut: with Redis down the last refusal is unknown, so this cycle proceeds; the create's own
-                    # read still refuses the rental
-                    logger.warning("host pid_max refusal record unavailable", exc_info=True, extra=ctx.default_extra)
-                    held = False
+                except Exception as exc:  # noqa: BLE001 - whatever left it unread, the last refusal is not known
+                    # no reading and no record: the run ends as the validator's own Redis failure, which withholds the
+                    # cycle, so a refused node stays hidden and a listed one stays listed
+                    raise redis.exceptions.ConnectionError("host pid_max refusal record not read from Redis") from exc
             if not held:
                 return CheckResult(
                     passed=True, event=render_message(Msg.NOT_READ, ctx=ctx, check_id=self.check_id, what=what)
