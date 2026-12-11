@@ -2162,7 +2162,7 @@ async def test_a_failed_copy_onto_the_kept_copy_fails_the_edit_and_keeps_both(sv
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_parked_layer_stays_as_another_kept_copy_and_the_reboot_goes_on(svc, monkeypatch):
+async def test_an_unreadable_parked_layer_stays_as_another_kept_copy_and_the_reboot_goes_on(svc, monkeypatch, caplog):
     # the host rebooted with a changed card set: the pod's container was already stopped, so on the containerd store
     # its layer is never readable and its files cannot go onto the earlier kept copy
     payload = _edit_payload(gpu_uuids=["GPU-new-1", "GPU-new-2"])
@@ -2191,6 +2191,8 @@ async def test_an_unreadable_parked_layer_stays_as_another_kept_copy_and_the_reb
     assert gpu_config.await_args.args[1] == ["GPU-new-1", "GPU-new-2"]
     assert _docker(ssh.commands, "rename") == [f"/usr/bin/docker rename {name} {_kept(payload)}"]
     assert [c for c in _docker(ssh.commands, "rm -fv") if f"id-{name}" in c or f"id-{old}" in c] == []
+    [record] = [r for r in caplog.records if "Parked layer unreadable" in str(r.msg)]
+    assert record.msg.extra["kept_copies"] == 2
 
 
 @pytest.mark.asyncio
@@ -2706,3 +2708,44 @@ async def test_a_create_refused_by_the_rental_egress_read_has_changed_nothing_on
     svc.clean_existing_containers.assert_not_awaited()
     assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
     svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_copy_whose_undo_cannot_start_the_pod_never_reads_as_restored(svc, monkeypatch):
+    # 9 Dec: the reason said "the pod was restored" before the undo ran, and the undo's start then failed
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    ssh.kept = [f"kept_unmounted_{payload.pod_id}_1700000000"]
+    _report_unmounted(ssh)
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/usr/bin/docker cp" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(exit_status=1, stderr="no space left on device")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+    _patch_happy(svc, monkeypatch, ssh)
+    started = AsyncMock(side_effect=RuntimeError("unknown device"))
+    monkeypatch.setattr(docker_service._EditSwap, "restore", _restore_whose_start_fails(started))
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    started.assert_awaited()
+    assert "the pod was restored" not in result.detail
+    assert '"undo_error": "RuntimeError: unknown device"' in result.detail
+
+
+def _restore_whose_start_fails(failing_start):
+    real = docker_service._EditSwap.restore
+
+    async def _restore(self, start: bool = True):
+        async def _bring_up(*_args):
+            await failing_start()
+
+        self.bring_up = _bring_up
+        await real(self, start=start)
+
+    return _restore
