@@ -1639,6 +1639,27 @@ def test_a_peer_pid_reused_by_a_host_process_while_its_table_is_read_aborts_noth
     assert not _aborted(conns, "63"), out
 
 
+def test_a_pod_task_id_reused_by_another_pods_task_before_the_stat_aborts_nothing(tmp_path):
+    # review 4884380938: after the cgroup walk, pod thread 101 exits and another pod's task takes its id (a new namespace
+    # mounting 63, which only it has) before the stat; the snapshot alone would count it as the pod's
+    def reuse_before_stat(script, proc):
+        cg, t = proc.parent / "cg", f"{proc}/101/task/101"
+        return script.replace(
+            "seen=$(",
+            f": > {cg}/docker/{CID}/cgroup.threads; echo 100 > {cg}/docker/{CID}/cgroup.threads; "
+            f"mkdir -p {cg}/docker/def; echo 101 >> {cg}/docker/def/cgroup.threads; "
+            f"echo x > {t}/ns/new; mv {t}/ns/new {t}/ns/mnt; printf '%s\\n' '{F63.strip()}' > {t}/mountinfo; seen=$(", 1)
+    out, conns = _fake_proc_kill(tmp_path, {"100": ("0::/docker/abc\n", F64), "101": ("0::/docker/abc\n", NOFUSE)},
+                                 ("63", "64"), edit=reuse_before_stat)
+    assert not _aborted(conns, "63"), out
+
+
+def test_a_pod_task_still_in_the_pods_cgroup_after_the_tables_are_read_keeps_the_abort(tmp_path):
+    # the control for the second walk: nothing moved, so the pod's own 63 and 64 are aborted
+    out, conns = _fake_proc_kill(tmp_path, {"100": ("0::/docker/abc\n", F64), "101": ("0::/docker/abc\n", F63)}, ("63", "64"))
+    assert _aborted(conns, "63") and _aborted(conns, "64"), out
+
+
 def test_four_thousand_pod_processes_split_into_few_stat_batches_and_keep_a_late_peer(tmp_path):
     # r2703: xargs splits the listing into batches; a peer listed after 4000 pod processes still shields 63
     rows = {"100": ("0::/docker/abc\n", F63 + F64)}

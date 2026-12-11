@@ -172,26 +172,31 @@ class DockerCommand:
             "sec == 1 { if ($0 == \"WALKEND\") { sec = 2; w = 1 } else if ($0 ~ /^[0-9]+$/) M[$0] = 1; else bad = 1; next } "
             "/^XR / { x = $2; next } "
             "/^S [0-9]+ / { i = $2; p = $3; seen[p] = 1; t = p; sub(/\\/ns\\/mnt$/, \"\", t); d = t \"/\"; sub(/.*\\//, \"\", t); "
-            "if (t in M) pod[i] = 1; else out[i] = 1; if ((i in tab) || (i in big)) next; "
+            "if (t in M) { pod[i] = 1; P[t] = 1 } else out[i] = 1; if ((i in tab) || (i in big)) next; "
             "m = fu(d \"mountinfo\"); if (over) { big[i] = 1; next } "
             "if (m == \"\") { cand[i] = cand[i] \" \" p; next } tab[i] = m; via[i] = p; next } "
             f"{{ a = index($0, q); b = substr($0, a + 1); e = index(b, q); if (a && e && {gone}) {{ seen[substr(b, 1, e - 1)] = 1; next }} bad = 1 }} "
             "END { if (!w || bad || (x != \"0\" && x != \"123\")) exit; for (p in L) if (!(p in seen)) exit; "
             "for (i in out) { if (i in big) exit; if (i in tab) sh = sh tab[i]; "
             "else { n = split(cand[i], a, \" \"); for (j = 1; j <= n; j++) print \"C\", i, a[j] } } "
-            "for (i in tab) print \"V\", i, via[i]; "
+            "for (i in tab) print \"V\", i, via[i]; for (t in P) print \"P\", t; "
             "for (i in pod) if (!(i in out) && !(i in big) && (i in tab)) o = o tab[i]; "
             "print \"OWN\" o; print \"SHR\" sh; print \"DONE\" }"
         )
         # the re-stat's verdict: a table read through a path that no longer holds the listed inode (gone included: the pid
-        # may have been reused) is not trusted; a member whose table did not read must be gone or in another namespace
+        # may have been reused) is not trusted; a member whose table did not read must be gone or in another namespace.
+        # Input: the scan (P = a task id counted as the pod's when stat'ed), ENDO, a second walk of the pod's cgroup taken
+        # after the tables were read (to WALKEND), then the re-stat. A P id missing from the second walk may be an id
+        # another's task took over between the first walk and the stat: nothing is aborted.
         recheck = (
             "BEGIN { q = \"\\047\" } "
-            "s == 0 { if ($0 == \"ENDO\") s = 1; else if ($1 == \"V\" || $1 == \"C\") { k[$3] = $1; want[$3] = $2 } next } "
+            "s == 0 { if ($0 == \"ENDO\") s = 1; else if ($1 == \"V\" || $1 == \"C\") { k[$3] = $1; want[$3] = $2 } "
+            "else if ($1 == \"P\") need[$2] = 1; next } "
+            "s == 1 { if ($0 == \"WALKEND\") { s = 2; w = 1 } else if ($0 ~ /^[0-9]+$/) M2[$0] = 1; else bad = 1; next } "
             "/^XR / { x = $2; next } "
             "/^S [0-9]+ / { got[$3] = $2; next } "
             f"{{ a = index($0, q); b = substr($0, a + 1); e = index(b, q); if (a && e && {gone}) {{ van[substr(b, 1, e - 1)] = 1; next }} bad = 1 }} "
-            "END { if (bad || (x != \"0\" && x != \"123\")) exit; for (p in k) { "
+            "END { if (!w || bad || (x != \"0\" && x != \"123\")) exit; for (t in need) if (!(t in M2)) exit; for (p in k) { "
             "if (p in got) { if (k[p] == \"V\" && got[p] != want[p]) exit; if (k[p] == \"C\" && got[p] == want[p]) exit } "
             "else if (!(p in van) || k[p] == \"V\") exit } print \"CLEAN\" }"
         )
@@ -216,9 +221,11 @@ class DockerCommand:
             "&& left && seen=$(printf '%s' \"$list\" | LC_ALL=C timeout -s KILL $l xargs -r stat -L -c 'S %i %n' 2>&1; echo \"XR $?\") "
             f"&& left && scan=$(printf '%s\\nENDL\\n%s\\n%s\\n' \"$list\" \"$walk\" \"$seen\" | timeout -s KILL $l awk -v cap={_FUSE_TABLE_LINE_CAP} '{scan}') "
             "&& case \"$scan\" in *DONE) true;; *) false;; esac "
+            f"&& left && walk2=$(timeout -s KILL $l nsenter -t 1 -m -C -- /bin/sh -c {shlex.quote(walk)} sh \"$cid\" 2>/dev/null) "
+            "&& case \"$walk2\" in *WALKEND) true;; *) false;; esac "
             "&& left && chk=$(printf '%s\\n' \"$scan\" | sed -n 's/^[VC] [0-9]* //p' "
             "| LC_ALL=C timeout -s KILL $l xargs -r stat -L -c 'S %i %n' 2>&1; echo \"XR $?\") "
-            f"&& left && verdict=$(printf '%s\\nENDO\\n%s\\n' \"$scan\" \"$chk\" | timeout -s KILL $l awk '{recheck}') "
+            f"&& left && verdict=$(printf '%s\\nENDO\\n%s\\n%s\\n' \"$scan\" \"$walk2\" \"$chk\" | timeout -s KILL $l awk '{recheck}') "
             "&& [ \"$verdict\" = CLEAN ] && left && hid=$(printf '%s\\n' \"$host\" | timeout -s KILL $l "
             f"{fuse_ids}) && own=$(printf '%s\\n' \"$scan\" | sed -n 's/^OWN//p') "
             "&& shared=\" $hid $(printf '%s\\n' \"$scan\" | sed -n 's/^SHR//p') \"; "
