@@ -342,22 +342,25 @@ def test_the_probe_reruns_the_bootstrap_only_past_the_grace(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("image", "want"),
+    ("flag_on", "image", "want"),
     [
-        ("ghcr.io/hanlinai/engy-golden-serve:v3", 3),
-        ("ghcr.io/hanlinai/engy-golden-serve@sha256:abc", 3),
-        ("ghcr.io/hanlinai/engy-golden-serve", 3),
-        ("daturaai/dolphin:latest", 0),
-        ("ghcr.io/hanlinai/engy-golden-serve-other:v1", 0),
+        (True, "ghcr.io/hanlinai/engy-golden-serve:v3", 3),
+        (True, "ghcr.io/hanlinai/engy-golden-serve@sha256:abc", 3),
+        (True, "ghcr.io/hanlinai/engy-golden-serve", 3),
+        (True, "daturaai/dolphin:latest", 0),
+        (True, "ghcr.io/hanlinai/engy-golden-serve-other:v1", 0),
+        (False, "ghcr.io/hanlinai/engy-golden-serve:v3", 0),
+        (False, "daturaai/dolphin:latest", 0),
     ],
 )
-def test_an_engy_filler_gets_no_exec_and_other_fillers_keep_the_probe(tmp_path, image, want):
+def test_an_engy_filler_gets_no_exec_and_other_fillers_keep_the_probe(tmp_path, monkeypatch, flag_on, image, want):
     import os
     import subprocess
     from datetime import datetime, timedelta, timezone
 
     from services.task.checks.sshd_bootstrap import running_filler_sshd_bootstrap_command
 
+    monkeypatch.setattr("services.task.checks.sshd_bootstrap.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", flag_on)
     docker = tmp_path / "docker"
     fed = tmp_path / "fed.sh"
     date = tmp_path / "date"

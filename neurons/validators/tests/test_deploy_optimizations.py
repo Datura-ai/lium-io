@@ -673,6 +673,7 @@ async def _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, **pay
 async def test_an_engy_filler_gets_no_key_no_sshd_bootstrap_and_no_host_key(svc, monkeypatch):
     from payload_models.payloads import WorkloadKind
 
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", True)
     await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, docker_image=ENGY_IMAGE, workload_kind=WorkloadKind.FILLER)
 
     assert not _wrote_authorized_keys(svc)
@@ -682,6 +683,7 @@ async def test_an_engy_filler_gets_no_key_no_sshd_bootstrap_and_no_host_key(svc,
 
 @pytest.mark.asyncio
 async def test_another_filler_keeps_its_keys_and_sshd_bootstrap(svc, monkeypatch):
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", True)
     from payload_models.payloads import WorkloadKind
 
     await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, docker_image="daturaai/dolphin:latest", workload_kind=WorkloadKind.FILLER)
@@ -693,7 +695,21 @@ async def test_another_filler_keeps_its_keys_and_sshd_bootstrap(svc, monkeypatch
 
 @pytest.mark.asyncio
 async def test_a_renter_of_the_engy_image_keeps_the_keys_and_sshd_bootstrap(svc, monkeypatch):
+    monkeypatch.setattr("services.docker_service.settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", True)
     await _create_container_and_spy_on_the_host_key_step(svc, monkeypatch, docker_image=ENGY_IMAGE)
+
+    assert _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
+    svc.install_pod_ssh_host_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_engy_filler_keeps_the_keys_and_sshd_bootstrap_while_the_flag_is_off(svc, monkeypatch):
+    from payload_models.payloads import WorkloadKind
+
+    await _create_container_and_spy_on_the_host_key_step(
+        svc, monkeypatch, docker_image=ENGY_IMAGE, workload_kind=WorkloadKind.FILLER
+    )
 
     assert _wrote_authorized_keys(svc)
     svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()

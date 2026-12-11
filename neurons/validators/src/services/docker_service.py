@@ -13702,7 +13702,8 @@ class DockerService:
                 # DAH-6634: an Engy filler gets no key, no sshd bootstrap and no host key of ours; its image starts
                 # its own sshd. A renter of the same image is a rental and gets all three.
                 gets_no_key_and_no_sshd_of_ours = (
-                    payload.workload_kind == WorkloadKind.FILLER
+                    settings.ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED
+                    and payload.workload_kind == WorkloadKind.FILLER
                     and image_repository(payload.docker_image) in NO_EXEC_FILLER_IMAGE_REPOSITORIES
                 )
                 keys_write_failure: AuthorizedKeysWriteFailed | None = None
