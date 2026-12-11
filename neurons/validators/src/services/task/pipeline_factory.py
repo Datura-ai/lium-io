@@ -101,6 +101,7 @@ from .checks import (
     SysboxRuntimeWrapperCheck,
     SysboxUpgradeCheck,
     HostPidMaxCheck,
+    HostIpForwardCheck,
     PidHostRequiredCheck,
     RentalNetworkCheck,
     SysboxRequiredCheck,
@@ -468,6 +469,8 @@ class PipelineFactory:
                 HostPidMaxCheck(),
                 # the create refuses every rental on a lium-rentals network that is not an isolated bridge; same place
                 RentalNetworkCheck(),
+                # a host with IPv4 forwarding off gives every pod a network that reaches nothing; same place
+                HostIpForwardCheck(),
                 PortConnectivityCheck(),
                 PortCountCheck(),
                 # Before the rented short-circuit; it leaves a rented node alone itself (no pull beside a
@@ -653,6 +656,7 @@ class PipelineFactory:
                 # DAH-7041: same place as in build_checks(), after the stale container cleanup
                 HostPidMaxCheck(),
                 RentalNetworkCheck(),
+                HostIpForwardCheck(),
                 ExecutorImageCheck(),
                 InspectorRentedCheck(),
                 RentedPodResourcesCheck(),
@@ -760,6 +764,8 @@ class PipelineFactory:
                 HostPidMaxCheck(),
                 # one read-only docker network inspect
                 RentalNetworkCheck(),
+                # one read-only cat
+                HostIpForwardCheck(),
                 GpuCountCheck(),
                 GpuModelValidCheck(),
                 GpuVramPrecheck(),
