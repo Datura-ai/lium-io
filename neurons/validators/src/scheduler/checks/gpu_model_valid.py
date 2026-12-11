@@ -27,6 +27,7 @@ class GpuModelValidEvidence:
 
 class GpuModelValidCheck(Check):
     name = "gpu_model_valid"
+    uses_machine_and_initial_registration = True
     family = Family.READS
     target_kind = TargetKind.NODE
 

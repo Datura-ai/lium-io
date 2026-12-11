@@ -37,23 +37,22 @@ class GpuModelValidCheck:
     fatal = True
 
     async def run(self, ctx: Context) -> CheckResult:
-        gpu_model_rates = ctx.config.gpu_model_rates
-        if not gpu_model_rates:
-            event = render_message(
-                Msg.POLICY_MISSING,
-                ctx=ctx,
-                check_id=self.check_id,
-            )
-            return CheckResult(passed=False, event=event)
-
-        gpu_model_rates_map = gpu_model_rates
         specs = ctx.state.specs
         gpu_count = ctx.state.gpu_count
         if gpu_count is None:
             gpu_count = specs.get("gpu", {}).get("count", 0)
-        gpu_details = ctx.state.gpu_details
-        if not gpu_details:
-            gpu_details = specs.get("gpu", {}).get("details", [])
+        gpu_details = ctx.state.gpu_details or specs.get("gpu", {}).get("details", [])
+        result = self.judge_inventory(gpu_count, gpu_details, ctx.config.gpu_model_rates, has_live_rental(ctx), ctx)
+        if result.event.reason_code == Msg.DETAILS_MISMATCH.reason:
+            anchor = split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or "")
+            await record_gpu_drop(ctx, sorted(set(anchor) - set(_listed_uuids(gpu_details))))
+        return result
+
+    def judge_inventory(self, gpu_count: int, gpu_details: list[dict], gpu_model_rates_map: dict | None,
+                        rented: bool, ctx: Context | None) -> CheckResult:
+        # The decision is independent of the stored verification anchor. Only the wave applies the resulting recheck.
+        if not gpu_model_rates_map:
+            return CheckResult(passed=False, event=render_message(Msg.POLICY_MISSING, ctx=ctx, check_id=self.check_id))
 
         card_models = []
         card_references = []
@@ -70,7 +69,7 @@ class GpuModelValidCheck:
         reference = card_references[0] if card_references else None
 
         if reference not in gpu_model_rates_map:
-            return self._unsupported_model_result(ctx, gpu_model, gpu_count, fatal=True)
+            return self._unsupported_model_result(ctx, gpu_model, gpu_count, gpu_model_rates_map, fatal=True)
 
         if gpu_count == 0:
             event = render_message(
@@ -88,12 +87,10 @@ class GpuModelValidCheck:
                 check_id=self.check_id,
                 what={"gpu_count": gpu_count, "details_len": len(gpu_details)},
             )
-            anchor = split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or "")
-            await record_gpu_drop(ctx, sorted(set(anchor) - set(_listed_uuids(gpu_details))))
             return CheckResult(passed=False, event=event, updates={"clear_verified_job_info": True})
 
         card_mismatch = self._mixed_or_unsupported_card_result(
-            ctx, card_models, card_references, gpu_count
+            ctx, card_models, card_references, gpu_count, gpu_model_rates_map, rented
         )
         if card_mismatch is not None:
             return card_mismatch
@@ -112,21 +109,23 @@ class GpuModelValidCheck:
 
     def _mixed_or_unsupported_card_result(
         self,
-        ctx: Context,
+        ctx: Context | None,
         card_models: list[str | None],
         card_references: list[str | None],
         gpu_count: int,
+        gpu_model_rates: dict,
+        rented: bool,
     ) -> CheckResult | None:
         """DAH-4304: a node is listed, priced and rented as one model, so every GPU on it must be
         the same supported model. A live rental is not cut, as with a GPU ban."""
-        fatal = not has_live_rental(ctx)
+        fatal = not rented
         unsupported = [
             model
             for model, reference in zip(card_models, card_references)
-            if reference not in ctx.config.gpu_model_rates
+            if reference not in gpu_model_rates
         ]
         if unsupported:
-            return self._unsupported_model_result(ctx, unsupported[0], gpu_count, fatal=fatal)
+            return self._unsupported_model_result(ctx, unsupported[0], gpu_count, gpu_model_rates, fatal=fatal)
 
         # DAH-5088: one unknown name with different memory gets different references, so key by both
         model_counts = dict(
@@ -151,9 +150,9 @@ class GpuModelValidCheck:
         return CheckResult(passed=False, event=event, fatal=fatal)
 
     def _unsupported_model_result(
-        self, ctx: Context, gpu_model: str | None, gpu_count: int, *, fatal: bool
+        self, ctx: Context | None, gpu_model: str | None, gpu_count: int, gpu_model_rates: dict, *, fatal: bool
     ) -> CheckResult:
-        supported_models = list(ctx.config.gpu_model_rates.keys())
+        supported_models = list(gpu_model_rates)
         event = render_message(
             Msg.MODEL_UNSUPPORTED,
             ctx=ctx,

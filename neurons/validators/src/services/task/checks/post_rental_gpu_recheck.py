@@ -109,16 +109,17 @@ async def record_marker(ctx: Context, marker: RecheckMarker) -> None:
         )
 
 
+def gpu_drop_marker(missing_uuids: list[str]) -> RecheckMarker:
+    return RecheckMarker(
+        source="gpu_details_mismatch",
+        verdict="gpu_missing",
+        cards=[{"uuid": uuid, "verdict": "missing"} for uuid in missing_uuids[:MAX_MARKED_CARDS]],
+    )
+
+
 async def record_gpu_drop(ctx: Context, missing_uuids: list[str]) -> None:
     """A card fell off the bus: owe a recheck."""
-    await record_marker(
-        ctx,
-        RecheckMarker(
-            source="gpu_details_mismatch",
-            verdict="gpu_missing",
-            cards=[{"uuid": u, "verdict": "missing"} for u in missing_uuids[:MAX_MARKED_CARDS]],
-        ),
-    )
+    await record_marker(ctx, gpu_drop_marker(missing_uuids))
 
 
 def _all_cards_no_verdict(probe: AllCardsProbe) -> bool:
