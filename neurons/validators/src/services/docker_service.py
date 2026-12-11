@@ -123,6 +123,7 @@ from services.const import (
     PREFERRED_POD_PORTS,
 )
 from services.container_cleanup import (
+    NO_EXEC_FILLER_IMAGE_REPOSITORIES,
     REMOVE_CACHE_SWEEP_CONTAINER,
     evict_cache_volumes_oldest_first,
     idle_filler_images_size_command,
@@ -13698,6 +13699,12 @@ class DockerService:
                 # the keys ride in the encrypted volume setup exec, unless a restore must write
                 # /root between the mount and the keys
                 keys_in_volume_setup = use_encrypted_volume and not payload.bootstrap_restore
+                # DAH-6634: an Engy filler gets no key, no sshd bootstrap and no host key of ours; its image starts
+                # its own sshd. A renter of the same image is a rental and gets all three.
+                stays_out_of_the_container = (
+                    payload.workload_kind == WorkloadKind.FILLER
+                    and image_repository(payload.docker_image) in NO_EXEC_FILLER_IMAGE_REPOSITORIES
+                )
                 keys_write_failure: AuthorizedKeysWriteFailed | None = None
                 try:
                     if use_encrypted_volume:
@@ -13812,7 +13819,7 @@ class DockerService:
                     try:
                         if keys_write_failure:
                             raise keys_write_failure
-                        if not keys_in_volume_setup:
+                        if not keys_in_volume_setup and not stays_out_of_the_container:
                             await self.add_ssh_public_keys_with_rental_docker(
                                 docker_client=docker_client,
                                 container_name=container_name,
@@ -13846,7 +13853,9 @@ class DockerService:
                     # State check fails the create under this step if the container has stopped since
                     soft_failed_step: str | None = None
                     current_step = "ssh_bootstrap"
-                    if image_manages_services:
+                    if stays_out_of_the_container:
+                        pass
+                    elif image_manages_services:
                         # DAH-2265: the default image / cached template ships and
                         # starts sshd itself (its start.sh runs `service ssh start`
                         # unconditionally). Skip the validator's sshd bootstrap
@@ -13883,7 +13892,7 @@ class DockerService:
                         sshd_failed_stamp=sshd_bootstrap_failed_stamp(payload.docker_image, bool(payload.is_sysbox)),
                     ):
                         soft_failed_step = current_step
-                    if soft_failed_step is None:
+                    if soft_failed_step is None and not stays_out_of_the_container:
                         await self.install_pod_ssh_host_key(
                             ssh_client,
                             docker_client=docker_client,

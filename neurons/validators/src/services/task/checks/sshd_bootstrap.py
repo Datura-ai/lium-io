@@ -11,7 +11,7 @@ from pathlib import Path
 from core.config import settings
 from core.docker_utils import DockerCommand
 from core.utils import _m, get_extra_info
-from services.container_cleanup import FILLER_WORKLOADS
+from services.container_cleanup import NO_EXEC_FILLER_IMAGE_REPOSITORIES
 from services.redis_service import (
     FILLER_REMOVED_BY_VALIDATOR_PREFIX,
     FILLER_REMOVED_BY_VALIDATOR_TTL_SECONDS,
@@ -39,9 +39,6 @@ _PROBE_TIMEOUT_SECONDS = 300
 _MIN_PROBE_SECONDS = 60
 # kept free before JOB_TIME_OUT, as in rental_probe
 _TASK_TIMEOUT_MARGIN_SECONDS = 120
-NO_EXEC_FILLER_IMAGE_REPOSITORIES = tuple(
-    repository for repository, workload in FILLER_WORKLOADS.items() if workload.strategy == "ENGY_TEE"
-)
 
 
 def running_filler_sshd_bootstrap_command(name: str) -> str:

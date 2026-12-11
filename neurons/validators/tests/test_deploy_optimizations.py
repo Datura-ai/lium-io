@@ -650,3 +650,51 @@ async def test_a_timed_out_host_read_closes_its_channel_before_it_returns(svc, m
     hung.close.assert_called_once()
     hung.wait_closed.assert_awaited_once()
 
+
+
+# ------------------------------------------------------------------
+# DAH-6634: an Engy filler gets no key of ours and no sshd of ours
+# ------------------------------------------------------------------
+
+ENGY_IMAGE = "ghcr.io/hanlinai/engy-golden-serve:2026-12-02"
+
+
+def _wrote_authorized_keys(svc) -> bool:
+    return any("authorized_keys" in " ".join(spec.argv) for spec in _docker_client(svc).exec_specs)
+
+
+async def _create(svc, monkeypatch, **payload_fields) -> None:
+    _patch_happy(svc, monkeypatch, _ssh_client(inspect_exit=0))
+    monkeypatch.setattr(svc, "install_pod_ssh_host_key", AsyncMock())
+    assert isinstance(await _run(svc, _payload(**payload_fields)), ContainerCreated)
+
+
+@pytest.mark.asyncio
+async def test_an_engy_filler_gets_no_key_no_sshd_bootstrap_and_no_host_key(svc, monkeypatch):
+    from payload_models.payloads import WorkloadKind
+
+    await _create(svc, monkeypatch, docker_image=ENGY_IMAGE, workload_kind=WorkloadKind.FILLER)
+
+    assert not _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_not_awaited()
+    svc.install_pod_ssh_host_key.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_another_filler_keeps_its_keys_and_sshd_bootstrap(svc, monkeypatch):
+    from payload_models.payloads import WorkloadKind
+
+    await _create(svc, monkeypatch, docker_image="daturaai/dolphin:latest", workload_kind=WorkloadKind.FILLER)
+
+    assert _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
+    svc.install_pod_ssh_host_key.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_renter_of_the_engy_image_keeps_the_keys_and_sshd_bootstrap(svc, monkeypatch):
+    await _create(svc, monkeypatch, docker_image=ENGY_IMAGE)
+
+    assert _wrote_authorized_keys(svc)
+    svc.install_open_ssh_server_and_start_ssh_service_with_rental_docker.assert_awaited_once()
+    svc.install_pod_ssh_host_key.assert_awaited_once()
