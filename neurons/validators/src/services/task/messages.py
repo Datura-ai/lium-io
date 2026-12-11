@@ -2023,10 +2023,13 @@ class GpuUsageMessages:
         "name and io.lium.pod_id label, or free the GPU; otherwise leave it running and contact Lium "
         "support with the container name."
     )
+    # the process runs on this node's own GPU, so a live rental of another node on it means one GPU listed as two nodes
     ORPHANED_CONTAINER_OF_A_LIVE_RENTAL_REMEDIATION = (
-        "{orphaned_container} is named like a Lium pod container{pod}, and no live rental on this "
-        "node uses it: {rental_status}. Do not stop or remove it: contact Lium support with the "
-        "container name."
+        "{orphaned_container}{pod} runs on this node's GPU, but its rental is live on another node: "
+        "the same physical GPU is listed as two nodes. Each GPU can be listed as one node only, so this "
+        "node scores 0 while that rental runs. Do not stop or remove the container: it is a renter's "
+        "live pod. Remove this node's listing and keep the rented one. If this GPU is listed only once, "
+        "contact Lium support with the container name."
     )
     FOREIGN_PROCESS = MessageTemplate(
         event="Foreign GPU process on idle executor",
