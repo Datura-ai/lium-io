@@ -108,6 +108,69 @@ _FUSE_ABORT_SCRIPT = (
 )
 
 
+# argv: the init's pid (empty: none), the container's full id, then the FUSE abort command. The init and its shim are
+# bound to pidfds before the abort runs (up to _FUSE_ABORT_SECONDS) and signalled only through them, so a pid reused
+# meanwhile is never signalled. The init counts only while its cgroup names the container, the shim only while it is a
+# containerd-shim and still the live init's parent; each /proc read is trusted only if its pidfd is still live after
+# it. No pidfd (kernel before 5.3) signals nothing. Prints started=, shim= and fuse= lines
+_INIT_BIND_SCAN_KILL_CODE = """
+import os, signal, subprocess, sys
+pid, cid, scan = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+def bind(p):
+    try:
+        return os.pidfd_open(int(p))
+    except (OSError, ValueError):
+        return None
+
+def live(fd):
+    try:
+        signal.pidfd_send_signal(fd, 0)
+        return True
+    except OSError:
+        return False
+
+def read(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+def ppid(p):
+    return next((line.split()[1] for line in read(f"/proc/{p}/status").splitlines() if line.startswith("PPid:")), "")
+
+init = bind(pid) if pid else None
+shim = None
+started = shim_pid = ""
+if init is not None:
+    fields = read(f"/proc/{pid}/stat").rpartition(") ")[2].split()
+    if cid in read(f"/proc/{pid}/cgroup") and len(fields) > 19 and live(init):
+        started = fields[19]
+        parent = ppid(pid)
+        shim = bind(parent) if parent else None
+        if shim is not None and not ("containerd-shim" in read(f"/proc/{parent}/cmdline") and ppid(pid) == parent
+                                     and live(init) and live(shim)):
+            shim = None
+        shim_pid = parent if shim is not None else ""
+    else:
+        init = None
+try:
+    fuse = subprocess.run(scan, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+except OSError:
+    fuse = ""
+for fd in (init, shim):
+    if fd is not None:
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except OSError:
+            pass
+print(f"started={started}")
+print(f"shim={shim_pid}")
+print("fuse=" + (fuse or "none"))
+"""
+
+
 class DockerCommand:
     """Builds safe docker command strings."""
 
@@ -194,7 +257,9 @@ class DockerCommand:
         the pod's processes outlives it on the host: ``others=killed|none|failed`` (``killed`` only once no live
         process is left in it; ``failed``: one outlived the kill, and the caller
         must then not count the container as removed, see ``processes_left``; ``skipped``: no full id, and then nothing is read or killed). The name is resolved to the full id
-        once and every read after it uses the id. The cgroup kill runs even when Docker reports no init pid, which then
+        once and every read after it uses the id. The init (only while its cgroup names the container) and its shim
+        are bound to pidfds before the FUSE scan and signalled only through them, never by a pid number that may have
+        been reused meanwhile (see ``_INIT_BIND_SCAN_KILL_CODE``). The cgroup kill runs even when Docker reports no init pid, which then
         prints ``killed pid=none others=...`` only. Otherwise prints what was killed and
         ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
         zombie: the wedge), ``init=unknown`` when its start time could not be read from a /proc entry that is still there, else ``init=gone``; exit 0 always.
@@ -210,16 +275,15 @@ class DockerCommand:
             "[ -n \"$cid\" ] && pid=$(/usr/bin/docker inspect -f '{{.State.Pid}}' \"$cid\" 2>/dev/null); "
             "live=; [ -n \"$pid\" ] && [ \"$pid\" != 0 ] && live=1; "
             # the pod's own FUSE connections are aborted before any kill, whatever Docker reports of the init, so no
-            # task blocked on one outlives the kill; bounded, and a scan cut short aborts nothing new
-            "fuse=skipped; if [ -n \"$cid\" ]; then "
-            f"fuse=$(timeout -s KILL {_FUSE_ABORT_SECONDS} nsenter -t 1 -m -C -- /bin/sh -c "
-            f"{shlex.quote(_FUSE_ABORT_SCRIPT)} sh \"$cid\" 2>/dev/null); [ -n \"$fuse\" ] || fuse=none; fi; "
-            "if [ -n \"$live\" ]; then "
-            f"started=$({stat} | cut -d' ' -f20); "
-            "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
-            "kill -9 $pid 2>/dev/null; "
-            "if [ -n \"$shim\" ] && grep -qa containerd-shim /proc/$shim/cmdline 2>/dev/null; "
-            "then kill -9 $shim 2>/dev/null; else shim=; fi; fi; "
+            # task blocked on one outlives the kill; bounded, and a scan cut short aborts nothing new. The init and its
+            # shim are bound to pidfds before that scan and signalled only through them (_INIT_BIND_SCAN_KILL_CODE)
+            "fuse=skipped; started=; shim=; if [ -n \"$cid\" ]; then "
+            f"r=$(python3 -c {shlex.quote(_INIT_BIND_SCAN_KILL_CODE)} \"${{live:+$pid}}\" \"$cid\" "
+            f"timeout -s KILL {_FUSE_ABORT_SECONDS} nsenter -t 1 -m -C -- /bin/sh -c "
+            f"{shlex.quote(_FUSE_ABORT_SCRIPT)} sh \"$cid\" 2>/dev/null); "
+            "started=$(printf '%s\\n' \"$r\" | sed -n 's/^started=//p'); "
+            "shim=$(printf '%s\\n' \"$r\" | sed -n 's/^shim=//p'); "
+            "fuse=$(printf '%s\\n' \"$r\" | sed -n 's/^fuse=//p'); [ -n \"$fuse\" ] || fuse=none; fi; "
             # every other process of the container: the kernel kills the whole cgroup (cgroup.kill), so no pid is
             # matched and then signalled; the host's cgroup tree, entered like gpu_reset's host reads. Runs whatever
             # pid Docker reports: with init gone (pid 0) the container's other processes can still be running

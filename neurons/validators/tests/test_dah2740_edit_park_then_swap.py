@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 import shlex
 import time
 from types import SimpleNamespace
@@ -989,11 +990,16 @@ def test_the_init_reread_tells_a_live_init_from_an_exited_one():
 CID = "ab" * 32
 
 
-def _cgroup_kill(tmp_path, cid, dirs, pid=None, files=None):
+def _cgroup_kill(tmp_path, cid, dirs, pid=None, files=None, init_cgroup=f"0::/system.slice/docker-{CID}.scope\n",
+                 scan=None, reap=False):
     """Run the direct kill on a real child (the init), its id lookup answering `cid`, against a fake host cgroup tree
-    (tmp_path/<dir>, with a cgroup.kill file where dirs[dir] is True, and each files[path] written as given);
-    returns (stdout, {dir: cgroup.kill text})."""
+    (tmp_path/<dir>, with a cgroup.kill file where dirs[dir] is True, and each files[path] written as given); the
+    init's cgroup reads as `init_cgroup`, and `scan` (a format string given the init's pid) stands in for the FUSE
+    abort. Every shell `kill` is logged to tmp_path/kills. Returns (stdout, {dir: cgroup.kill text})."""
     import subprocess
+    import threading
+
+    from core.docker_utils import _FUSE_ABORT_SCRIPT
 
     for d, has_kill in dirs.items():
         (tmp_path / d).mkdir(parents=True, exist_ok=True)
@@ -1012,8 +1018,16 @@ def _cgroup_kill(tmp_path, cid, dirs, pid=None, files=None):
         pid_lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' \"$cid\" 2>/dev/null)"
         host = "nsenter -t 1 -m -C -- "
         assert pid_lookup in script and id_lookup in script and host in script and "/sys/fs/cgroup" in script
+        if reap:   # the init is reaped the moment it dies, so its pid is free for reuse
+            threading.Thread(target=init.wait, daemon=True).start()
+        (tmp_path / "init.cgroup").write_text(init_cgroup)
+        if scan is not None:
+            script = script.replace(shlex.quote(_FUSE_ABORT_SCRIPT), shlex.quote(scan.format(pid=init.pid)))
         script = (script.replace(pid_lookup, str(init.pid) if pid is None else pid).replace(id_lookup, f"'{cid}'")
-                  .replace(host, "").replace("/sys/fs/cgroup", str(tmp_path)))
+                  .replace(host, "").replace("/sys/fs/cgroup", str(tmp_path))
+                  .replace("/proc/{pid}/cgroup", str(tmp_path / "init.cgroup")))
+        log = tmp_path / "kills"
+        script = f'kill() {{ echo "$*" >> {log}; command kill "$@"; }}; ' + script
         ran = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20)
     finally:
         init.kill()
@@ -1037,6 +1051,24 @@ def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone(tmp_path
     child.wait()
     out, _ = _cgroup_kill(tmp_path, CID, {}, pid=str(child.pid))
     assert out.strip().endswith("init=gone"), out
+
+
+def test_an_init_that_dies_during_the_fuse_scan_is_never_signalled_by_its_pid_number(tmp_path):
+    # the init dies and is reaped while the scan runs, so its pid may name another host process by the end of it: the
+    # init was bound (pidfd, start time) before the scan, and no signal goes to the bare number
+    scan = "kill -9 {pid}; i=0; while [ -e /proc/{pid} ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; echo none"
+    out, _ = _cgroup_kill(tmp_path, CID, {}, scan=scan, reap=True)
+    pid = re.search(r"pid=(\d+)", out).group(1)
+    assert re.fullmatch(rf"killed pid={pid} started=\d+ shim=none fuse_aborted=none others=none init=gone", out.strip()), out
+    kills = (tmp_path / "kills").read_text() if (tmp_path / "kills").exists() else ""
+    assert pid not in kills.split(), kills
+
+
+def test_a_pid_whose_cgroup_does_not_name_the_container_is_never_signalled(tmp_path):
+    # Docker's pid already names another process (the init exited and the pid was reused before the bind)
+    out, _ = _cgroup_kill(tmp_path, CID, {}, init_cgroup="0::/system.slice/cron.service\n")
+    assert re.fullmatch(r"killed pid=\d+ started= shim=none fuse_aborted=none others=none init=unknown", out.strip()), out
+    assert not (tmp_path / "kills").exists() or not (tmp_path / "kills").read_text().strip()
 
 
 def test_the_direct_kill_reads_the_container_by_its_id_after_one_name_lookup():
@@ -1219,20 +1251,15 @@ def test_the_fuse_abort_leaves_a_namespace_another_task_has_joined(tmp_path):
     assert out == "none" and set(aborts.values()) == {""}, out
 
 
-def test_the_fuse_abort_aborts_nothing_when_another_namespaces_table_does_not_read(tmp_path):
+@pytest.mark.parametrize(("host_mounts", "unreadable"), [
+    (None, ()),                 # another namespace's table does not read
+    (_ROOT_MOUNT, ["7/7"]),     # a task that could not be stat'ed may be the one member of another's sharing namespace
+])
+def test_the_fuse_abort_aborts_nothing_unless_every_other_namespace_is_read(tmp_path, host_mounts, unreadable):
     out, aborts = _fuse_abort(tmp_path, {
-        "1/1": ("host", "0::/init.scope\n", None),
+        "1/1": ("host", "0::/init.scope\n", host_mounts),
         "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
-    }, threads=[100])
-    assert out == "none" and set(aborts.values()) == {""}, out
-
-
-def test_the_fuse_abort_aborts_nothing_when_the_namespace_scan_is_incomplete(tmp_path):
-    # a task that could not be stat'ed may be the one member of another's namespace sharing a pod connection
-    out, aborts = _fuse_abort(tmp_path, {
-        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT),
-        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
-    }, threads=[100], unreadable=["7/7"])
+    }, threads=[100], unreadable=unreadable)
     assert out == "none" and set(aborts.values()) == {""}, out
 
 
@@ -1247,11 +1274,13 @@ def test_the_fuse_abort_ignores_a_task_whose_cgroup_no_longer_names_the_containe
 
 def test_the_fuse_abort_runs_before_any_kill_whatever_docker_says_of_the_init():
     from core.docker_utils import _FUSE_ABORT_SCRIPT
+    from core.docker_utils import _INIT_BIND_SCAN_KILL_CODE as code
 
     script = DockerCommand.kill_container_processes("pod_x")
     abort = script.index(shlex.quote(_FUSE_ABORT_SCRIPT))
-    assert abort < script.index("kill -9 $pid") and abort < script.index("cgroup.kill")
-    assert abort < script.index("if [ -n \"$live\" ]")
+    assert abort < script.index("cgroup.kill") and abort < script.index("if [ -n \"$live\" ]")
+    assert "kill -9 $pid" not in script   # the init and shim only through the pidfds bound before the scan
+    assert code.index("os.pidfd_open") < code.index("subprocess.run(scan") < code.index("signal.SIGKILL")
 
 
 @pytest.mark.parametrize("cid", ["", "ab", CID[:-1], CID.upper(), "x" * 64, f"{CID[:-1]}*"])
