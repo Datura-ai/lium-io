@@ -105,36 +105,30 @@ async def test_setting_weights_does_not_stall_the_event_loop_while_the_chain_ans
 
 
 @pytest.mark.asyncio
-async def test_a_chain_read_queued_during_the_submission_does_not_date_its_inclusion_late(monkeypatch, neurons):
-    """Review 6305462817: the inclusion block was read in a chain call of its own after the submission, so a read
-    another task queued meanwhile ran first, and a block a tempo late put the epoch on the previous submission."""
+async def test_a_chain_that_moves_on_after_the_submission_does_not_date_its_inclusion_late(monkeypatch, neurons):
+    """Reviews 6305462817 and 6306442047: the inclusion block was the chain head read after the submission, so a chain
+    that had moved on by then (a queued read ran first, or blocks passed) put the epoch on the previous submission."""
     from tests.test_settlement_submission import WINDOW, _validator
 
     chain = _SlowChain(neurons)
-    chain.block = 115920
-    chain.substrate.query = chain._slow(lambda *_args, **_kwargs: SimpleNamespace(value=chain.block))
+    chain.block, chain.last_update = 115920, 115000
+    storage = {"Uids": lambda: 2, "LastUpdate": lambda: [0, 0, chain.last_update]}
+    chain.substrate.query = chain._slow(
+        lambda _module, name, _params: SimpleNamespace(value=storage.get(name, lambda: chain.block)())
+    )
     validator = _validator(window=WINDOW, accepted=True)
-    client = _validator_client(monkeypatch, chain, neurons)
-    validator.subtensor_client = client
-    loop = asyncio.get_running_loop()
-    other_reads: list[asyncio.Future] = []
-
-    def a_tempo_passes():
-        chain.block += 361
-        return chain.block
+    validator.subtensor_client = _validator_client(monkeypatch, chain, neurons)
+    landed_at = chain.block
 
     def submit(**_):
-        # another task's chain read, queued while the submission holds the websocket
-        loop.call_soon_threadsafe(lambda: other_reads.append(asyncio.ensure_future(client.run_chain_read(a_tempo_passes))))
+        chain.last_update = chain.block  # included here
+        chain.block += 361  # and the chain moves on before any later read
         return True, "ok"
 
     chain.set_weights = chain._slow(submit)
-    landed_at = chain.block
 
     await validator.submit_settled_window()
-    await asyncio.gather(*other_reads)
 
-    assert other_reads
     _, reported_block = validator.backend_client.report_settled_weights_result.await_args.args
     assert reported_block == landed_at
 

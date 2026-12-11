@@ -811,7 +811,7 @@ class SubtensorClient:
         include_registered_scored: bool = False,
     ) -> tuple[bool, int | None]:
         """Set weights using accumulated scores with burning already applied. Returns whether the chain accepted
-        them and, when it did, the block read right after in the same chain call (None when that read failed).
+        them and, when it did, the block the chain recorded them in (LastUpdate; None when that read failed).
 
         The miner_scores dict already includes burning logic from calculate_final_weights
         called per cycle. This method just normalizes and sends to chain.
@@ -977,10 +977,10 @@ class SubtensorClient:
             )
             if result is not True:
                 return result, msg, None
-            # the inclusion block is read in the same chain call: a read queued behind the submission would run
-            # first and date the inclusion late, into the next epoch (review 6305462817)
+            # the chain's own record of the block the weights landed in: the head has moved on by any later read, and
+            # a block a tempo late puts the epoch on the previous submission (reviews 6305462817, 6306442047)
             try:
-                return result, msg, self.get_current_block()
+                return result, msg, self.get_my_last_update_block()
             except Exception:
                 return result, msg, None
 
@@ -1005,6 +1005,12 @@ class SubtensorClient:
                 ),
             )
         return result is True, block
+
+    def get_my_last_update_block(self) -> int:
+        """The block this validator's latest accepted weights were included in (LastUpdate of its uid)."""
+        node = self.get_node()
+        uid = node.query("SubtensorModule", "Uids", [self.netuid, self.wallet.hotkey.ss58_address]).value
+        return int(node.query("SubtensorModule", "LastUpdate", [self.netuid]).value[uid])
 
     def get_last_update(self, block):
         try:
