@@ -263,6 +263,9 @@ class RentedExecutorsResponse(BaseModel):
     # DAH-3333: pod ids whose volume_<pod_id> the reapers keep while still removing the container (a balance stop
     # keeps the renter's disk, never the running container). An older backend names none.
     retained_volume_pod_ids: list[str] = []
+    # executor_id -> [{pod_id, container_name}] of its pods being deleted. The executors map leaves them out, so the
+    # rented halt reads their containers from here. An older backend names none.
+    deleting_pods_by_executor: dict[str, list[dict[str, str]]] = {}
 
     def get_filler_revenue_per_gpu_hour(
         self, base_model: str | None, gpu_count: int, min_gpu_hours: float
