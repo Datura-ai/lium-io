@@ -36,11 +36,13 @@ _DIND_IMAGE_FOR_HOST_CPU = (
     f'"$([ "$(uname -m)" = aarch64 ] && echo {DOCKER_DIND_IMAGE_AARCH64} || echo {DOCKER_DIND_IMAGE})"'
 )
 
-# $1: a container's full id (64 hex, checked by the caller). Writes 1 to cgroup.kill of each topmost cgroup whose
-# name is exactly docker's for that container: docker-<id>.scope (systemd driver) or <id> (cgroupfs driver), never
-# one that merely contains the id. Prints killed, none (no such cgroup: nothing left) or failed (no writable cgroup.kill)
+# $1: a container's full id (64 hex, checked by the caller). Writes 1 to cgroup.kill of the cgroup docker itself
+# places that container in: system.slice/docker-<id>.scope (systemd driver) or docker/<id> (cgroupfs driver), the
+# same two paths remove_stale_container_cgroup uses. A cgroup is never looked up by name: a name says nothing about
+# who owns it. Prints killed, none (no such cgroup: nothing left) or failed (no writable cgroup.kill)
 _CGROUP_KILL_SCRIPT = (
-    'k=0; f=0; for d in $(find /sys/fs/cgroup -type d \\( -name "$1" -o -name "docker-$1.scope" \\) -prune 2>/dev/null); do '
+    'k=0; f=0; for d in "/sys/fs/cgroup/system.slice/docker-$1.scope" "/sys/fs/cgroup/docker/$1"; do '
+    '[ -d "$d" ] || continue; '
     'if [ -e "$d/cgroup.kill" ] && echo 1 > "$d/cgroup.kill"; then k=$((k+1)); else f=$((f+1)); fi; done; '
     'if [ $f -gt 0 ]; then echo failed; elif [ $k -gt 0 ]; then echo killed; else echo none; fi'
 )
@@ -125,7 +127,7 @@ class DockerCommand:
         event": the process is wedged, typically in uninterruptible I/O on a dead mount), `docker rm -f`
         fails forever and the container keeps its published ports. The executor runs `pid: host` and
         privileged, so the host pids are visible: killing the shim makes containerd report the task
-        as exited and dockerd then lets `docker rm -f` through. Then the container's own cgroup (named by
+        as exited and dockerd then lets `docker rm -f` through. Then the container's own cgroup (docker's path for
         its full id) is killed through cgroup.kill, so none of the pod's processes outlives it on the
         host: ``others=killed|none|failed`` (``failed``: no cgroup.kill, a cgroup v1 host or a kernel
         before 5.14; ``skipped``: no full id). Prints what was killed and

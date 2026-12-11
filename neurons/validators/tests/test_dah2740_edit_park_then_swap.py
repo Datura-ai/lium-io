@@ -1058,6 +1058,25 @@ def test_the_direct_kill_spares_a_cgroup_whose_name_only_contains_the_id(tmp_pat
     assert kills == {f"system.slice/{name}": "", f"system.slice/docker-{CID}.scope": "1\n"}, out
 
 
+_SAME_NAME_ELSEWHERE = [
+    f"user.slice/user-1000.slice/docker-{CID}.scope", f"other.slice/{CID}", f"system.slice/other.service/{CID}",
+    f"system.slice/docker-{'cd' * 32}.scope/{CID}",
+]
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_the_direct_kill_spares_a_cgroup_with_the_containers_name_elsewhere_in_the_tree(tmp_path, own):
+    # only docker's own place for the container is its cgroup; the same name anywhere else is another workload's
+    dirs = {d: True for d in _SAME_NAME_ELSEWHERE}
+    if own:
+        dirs[f"system.slice/docker-{CID}.scope"] = True
+    out, kills = _cgroup_kill(tmp_path, CID, dirs)
+    assert all(kills[d] == "" for d in _SAME_NAME_ELSEWHERE), kills
+    assert (f"others={'killed' if own else 'none'} " in out), out
+    if own:
+        assert kills[f"system.slice/docker-{CID}.scope"] == "1\n", kills
+
+
 def test_a_cgroup_without_cgroup_kill_reads_as_failed(tmp_path):
     out, _ = _cgroup_kill(tmp_path, CID, {f"docker/{CID}": False})   # cgroup v1, or a kernel before 5.14
     assert "others=failed " in out, out
