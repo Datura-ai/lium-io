@@ -508,17 +508,23 @@ async def test_an_image_on_the_host_is_not_used_for_a_rent_the_registry_did_not_
 
 
 @pytest.mark.asyncio
-async def test_a_default_job_keeps_its_image_on_the_host_when_the_registry_does_not_answer(
+@pytest.mark.parametrize(
+    ("image", "kept"),
+    [("ghcr.io/owner/own-job@sha256:current", True), ("ghcr.io/owner/own-job:1.8.6-r2", False)],
+)
+async def test_a_default_job_keeps_only_a_pinned_image_on_the_host_when_the_registry_does_not_answer(
     docker_service,
     executor_info,
     keypair,
     monkeypatch,
+    image,
+    kept,
 ):
-    # 10 Dec 2026: a provider's own Default Job image existed only on its host, so the registry could never answer
-    # and every run failed at registry_access_unconfirmed. A Default Job has no renter the registry could refuse
+    # 10 Dec 2026: a Default Job image the registry cannot answer for failed every run at registry_access_unconfirmed.
+    # A Default Job has no renter the registry could refuse, so a copy matching its digest reference runs. A tag is
+    # whatever the host put under it, and the payload does not say whose image it is: refused as before
     ssh_client = RecordingSSHClient()
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
-    image = "ghcr.io/owner/own-job:1.8.6-r2"
     payload = _base_create_payload(
         docker_image=image, docker_username=None, docker_password=None, workload_kind=WorkloadKind.FILLER
     )
@@ -533,9 +539,14 @@ async def test_a_default_job_keeps_its_image_on_the_host_when_the_registry_does_
         private_key="encrypted-private-key",
     )
 
-    assert getattr(result, "failure_step", None) != "registry_access_unconfirmed", result
     assert docker_client.pulled_images == []
-    assert [spec.image for spec in docker_client.run_specs] == [image]
+    if kept:
+        assert getattr(result, "failure_step", None) != "registry_access_unconfirmed", result
+        assert [spec.image for spec in docker_client.run_specs] == [image]
+    else:
+        assert isinstance(result, FailedContainerRequest)
+        assert result.failure_step == "registry_access_unconfirmed"
+        assert docker_client.run_specs == []
 
 
 class _RegistryAnswer(Exception):

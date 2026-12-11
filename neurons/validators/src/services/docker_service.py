@@ -12533,12 +12533,18 @@ class DockerService:
                                 image=payload.docker_image, auth_config=auth_config
                             )
                         except Exception as exc:
-                            # A Default Job runs the host owner's (or Lium's) own image on that host, with no renter
-                            # the registry could refuse, and it may exist only on the host: it keeps the host copy.
-                            if payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL:
+                            # A Default Job has no renter the registry could refuse, so it keeps the host copy, but
+                            # only by a digest reference the copy matches: the payload does not say whose image it
+                            # is, and a tag on the host is whatever the host put under it
+                            pinned = payload.docker_image.partition("@")[2]
+                            if (
+                                payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL
+                                and pinned
+                                and any(repo_digest.endswith(f"@{pinned}") for repo_digest in local_repo_digests or ())
+                            ):
                                 logger.warning(
                                     _m(
-                                        "Registry did not answer for a Default Job image; using the copy on the host",
+                                        "Registry did not answer for a Default Job image; using the pinned copy on the host",
                                         extra=get_extra_info({**default_extra, "error": str(exc)}),
                                     )
                                 )
