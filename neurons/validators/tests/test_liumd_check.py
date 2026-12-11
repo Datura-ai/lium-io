@@ -10,7 +10,7 @@ import services.task.checks.liumd_verify as liumd
 from core.config import settings
 from services.executor_api_client import LiumdAnswer, StepEvidence
 from services.liumd_exec_client import LiumdRefusal
-from services.matrix_validation_service import AllCardsPlan
+from services.matrix_validation_service import AllCardsPlan, _not_probed
 from services.task.checks.liumd_verify import LiumdVerifyCheck
 
 from tests.helpers import build_context_config, build_services, build_state, make_context
@@ -342,3 +342,48 @@ async def test_shadow_logs_a_chain_problem_without_failing(monkeypatch):
 
     assert result.passed is True
     assert any(m[1:] == ("fallback", "chain", "bad_chain") for m in metrics)
+
+
+async def _no_skip(ctx) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforced", [False, True])
+async def test_an_unbuildable_cards_plan_fails_only_under_allcards_enforcement(monkeypatch, enforced):
+    # the SSH path's rule: an unprobeable claim is a shadow verdict until all-cards enforcement is on
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforced)
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", _no_skip, raising=False)
+    ctx = _context(validation=_matmul_validation(_not_probed("no work-proof size for GPU model 'X'")))
+    client = _StubClient([_primary_answer])
+    check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="enforce")
+
+    result = await check.run(ctx)
+
+    assert result.passed is (not enforced), result.event
+    if not enforced:
+        assert len(client.intents) == 1
+        assert "devices" not in client.intents[0]["steps"]["matmul"]
+
+
+@pytest.mark.asyncio
+async def test_a_skip_reason_sends_the_primary_card_only(monkeypatch):
+    # rented_at_snapshot / standing_probe_failure skip the all-cards run here as on the SSH path
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+
+    async def rented(ctx):
+        return "rented_at_snapshot"
+
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", rented, raising=False)
+    validation = _matmul_validation(_two_cards())
+    ctx = _context(validation=validation)
+    client = _StubClient([_primary_answer])
+    check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="enforce")
+
+    result = await check.run(ctx)
+
+    assert result.passed is True, result.event
+    assert len(client.intents) == 1
+    assert "devices" not in client.intents[0]["steps"]["matmul"]
+    validation.prepare_all_cards.assert_not_called()

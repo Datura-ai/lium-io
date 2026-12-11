@@ -190,7 +190,7 @@ def local_verify_signing_blob(intent: dict[str, object]) -> str:
     """Canonical message the validator signs over a `/verify` intent.
 
     CRITICAL: the single source of truth for the intent signature, shared by the validator
-    (signer, `neurons/validators/src/services/local_verify_client.py`) and the executor (verifier,
+    (signer, `neurons/validators/src/services/executor_api_client.py`) and the executor (verifier,
     `neurons/executor/src/services/local_verify_service.py`). The executor rebuilds it from the
     request body it received, so both sides must serialise the same way: every key but `signature`,
     sorted keys, no whitespace, ASCII-escaped. Any change here breaks every /verify fleet-wide.

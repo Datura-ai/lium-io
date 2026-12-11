@@ -70,7 +70,7 @@ KILL_WAIT_SECONDS = 5
 _facts_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="local-verify-facts")
 
 # The bytes the validator signs: the intent without `signature`, canonical JSON — ONE definition
-# for both sides, in datura (validator: services/local_verify_client.py imports the same function).
+# for both sides, in datura (validator: services/executor_api_client.py imports the same function).
 canonical_intent_message = local_verify_signing_blob
 
 

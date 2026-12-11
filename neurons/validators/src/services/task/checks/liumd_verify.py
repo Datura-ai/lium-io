@@ -48,7 +48,7 @@ from core.utils import _m, get_extra_info
 from ..messages import LiumdVerifyMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
-from .capability import get_filler_only_container
+from .capability import _allcards_skip_reason, allcards_enforced, get_filler_only_container
 from .rented_mid_cycle import renter_pod_created_since_cycle_start
 from .task_time import task_seconds_left
 
@@ -206,7 +206,9 @@ class LiumdVerifyCheck:
         try:
             if want_matmul:
                 try:
-                    matmul_step, primary, cards = self._prepare_matmul(ctx, specs)
+                    matmul_step, primary, cards = self._prepare_matmul(
+                        ctx, specs, await _allcards_skip_reason(ctx)
+                    )
                 except _NothingToSend as exc:
                     fallbacks["matmul"] = exc.reason
                     self._metric(ctx, "fallback", "matmul", exc.reason, detail=exc.detail)
@@ -512,7 +514,7 @@ class LiumdVerifyCheck:
         return what
 
     def _prepare_matmul(
-        self, ctx: Context, specs: dict
+        self, ctx: Context, specs: dict, allcards_skip: str | None = None
     ) -> tuple[MatmulStep, MatmulChallenge, AllCardsPlan | None]:
         sizing = (
             {"vram_budget_mb": settings.FIRST_PASS_MATMUL_VRAM_MB} if ctx.config.first_pass else {}
@@ -526,10 +528,24 @@ class LiumdVerifyCheck:
         if not primary.params.cipher_text:
             primary.close()
             raise _NothingToSend("cipher_generation_failed", "matmul cipher text is empty")
-        cards = ctx.services.validation.prepare_all_cards(specs, ctx.default_extra)
+        # the SSH path's rules (checks/capability.py): a skip reason keeps the all-cards run off this
+        # cycle, and an unprobeable claim fails the node only under all-cards enforcement
+        cards = None
+        if allcards_skip is None:
+            cards = ctx.services.validation.prepare_all_cards(specs, ctx.default_extra)
         if isinstance(cards, AllCardsProbe):
-            primary.close()
-            raise _NothingToSend("allcards_unbuildable", cards.failure_reason)
+            if allcards_enforced():
+                primary.close()
+                raise _NothingToSend("allcards_unbuildable", cards.failure_reason)
+            logger.info(
+                _m(
+                    "All-cards verdict (shadow)",
+                    extra=get_extra_info(
+                        {**ctx.default_extra, "outcome": "failed", "reason": cards.failure_reason}
+                    ),
+                )
+            )
+            cards = None
         try:
             devices = (
                 [

@@ -249,6 +249,9 @@ class CapabilityCheck:
         if local is not None:
             result = local
             transport = "liumd"
+            if getattr(local, "all_cards", None) is None:
+                # liumd skips the all-cards run for the same reasons; the verdict then names the reason
+                allcards_skip = await _allcards_skip_reason(ctx)
         else:
             allcards_skip = await _allcards_skip_reason(ctx)
             try:
