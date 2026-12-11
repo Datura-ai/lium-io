@@ -338,7 +338,9 @@ class ComputeClient:
         # before any command is accepted: a running claim no sweep handled would hold its command for good
         await self._until_stored(
             "clear running backend commands on connector start",
-            self.miner_service.redis_service.clear_running_backend_commands,
+            lambda: self.miner_service.redis_service.clear_running_backend_commands(
+                CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+            ),
         )
         await self.fail_creates_cut_off_by_restart_until_done()
         asyncio.create_task(self.handle_send_messages())

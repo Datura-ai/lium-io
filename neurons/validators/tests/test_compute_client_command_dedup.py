@@ -22,6 +22,8 @@ from payload_models.payloads import (
 )
 from services.redis_service import BACKEND_COMMAND_PREFIX, RedisService
 
+LEAD_KEY, LEAD_TOKEN = "lock:connector-lead", "this-connector"
+
 
 class FakeRedis:
     def __init__(self):
@@ -41,7 +43,15 @@ class FakeRedis:
     async def delete(self, key):
         self.values.pop(key, None)
 
-    async def eval(self, script, numkeys, key, claim, value, ttl):
+    async def eval(self, script, numkeys, *args):
+        """The claim compare-and-write; with 2 keys, only while the lead key (KEYS[2]) holds ARGV[3], no expiry."""
+        if numkeys == 2:
+            key, lead_key, claim, value, lead_token = args
+            ttl = 0
+            if await self.get(lead_key) != lead_token:
+                return
+        else:
+            key, claim, value, ttl = args
         if await self.get(key) == claim:
             if value:
                 await self.set(key, value, ex=ttl)
@@ -68,6 +78,7 @@ class FakeRedis:
 def client():
     service = RedisService.__new__(RedisService)
     service.redis = FakeRedis()
+    service.redis.values[LEAD_KEY] = (LEAD_TOKEN, float("inf"))  # this connector leads
     service.lock = asyncio.Lock()
     client = ComputeClient.__new__(ComputeClient)
     client.message_queue = OutgoingMessages()
@@ -180,13 +191,23 @@ async def test_restart_clears_only_running_claims_and_retry_answers(client):
     await service.claim_backend_command("interrupted", json.dumps({"state": "running"}))
     await service.redis.set("unrelated", "keep", ex=900)
     await client.miner_driver(request("finished"))
-    await service.clear_running_backend_commands()
+    await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
     assert await service.redis.get(BACKEND_COMMAND_PREFIX + "interrupted") is None
     assert await service.redis.get("unrelated") == "keep"
     await client.miner_driver(request("finished"))
     await client.miner_driver(request("interrupted"))
     assert client.miner_service.handle_container.await_count == 2
     assert len(client.message_queue) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_start_clear_that_lost_the_lead_leaves_the_new_leaders_running_claims(client):
+    service = client.miner_service.redis_service
+    await service.claim_backend_command("taken-by-new-leader", json.dumps({"state": "running"}))
+    await service.redis.set(LEAD_KEY, "new-leader")  # the lead passed on while this start stalled
+    await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
+    await client.miner_driver(request("taken-by-new-leader"))
+    assert client.miner_service.handle_container.await_count == 0
 
 
 @pytest.mark.asyncio
@@ -220,7 +241,7 @@ async def test_a_failed_start_sweep_is_retried_before_any_command_is_taken(clien
     async def clear():
         if failures:
             raise failures.pop()
-        await original()
+        await original(LEAD_KEY, LEAD_TOKEN)
 
     monkeypatch.setattr(service, "clear_running_backend_commands", clear)
     await client._until_stored("clear", service.clear_running_backend_commands)

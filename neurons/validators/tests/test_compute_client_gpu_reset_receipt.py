@@ -16,7 +16,7 @@ from payload_models.payloads import (
     ResetPodGpuRequest,
 )
 from services.redis_service import BACKEND_COMMAND_PREFIX, BackendCommand, RedisService
-from test_compute_client_command_dedup import FakeRedis
+from test_compute_client_command_dedup import LEAD_KEY, LEAD_TOKEN, FakeRedis
 
 POD = dict(miner_hotkey="miner", executor_id="executor", pod_id="pod")
 
@@ -41,6 +41,7 @@ class KeepingRedis(FakeRedis):
 def client():
     service = RedisService.__new__(RedisService)
     service.redis = KeepingRedis()
+    service.redis.values[LEAD_KEY] = (LEAD_TOKEN, float("inf"))  # this connector leads
     service.lock = asyncio.Lock()
     client = ComputeClient.__new__(ComputeClient)
     client.message_queue = OutgoingMessages()
@@ -305,7 +306,8 @@ async def test_a_connector_taking_the_lead_from_a_frozen_one_never_runs_its_rese
     client.miner_service.handle_container.side_effect = handle_container
     task = asyncio.create_task(client.miner_driver(reset()))
     await asyncio.wait_for(started.wait(), 1)
-    await client.miner_service.redis_service.clear_running_backend_commands()  # the new leader's start
+    # the new leader's start
+    await client.miner_service.redis_service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
     resend = asyncio.create_task(client.miner_driver(reset()))  # the backend's resend to the new leader
     await asyncio.sleep(0.01)
     finish.set()  # the frozen leader's run ends; its answer has no claim left to store into

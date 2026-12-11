@@ -1464,9 +1464,12 @@ class RedisService:
                 if command_id not in awaited:
                     await self._drop_finished_reset_answer(key, command_id)
 
-    async def clear_running_backend_commands(self) -> None:
+    async def clear_running_backend_commands(self, lead_key: str, lead_token: bytes | str) -> None:
         """A connector start: a running claim lets its command run again, except a kept reset's. That run may still be
-        going in a frozen process the lead passed from, so it is marked cut off and its resend is answered, not rerun."""
+        going in a frozen process the lead passed from, so it is marked cut off and its resend is answered, not rerun.
+
+        Each write holds only while lead_key still holds lead_token: a start that lost the lead mid-way (a retry after
+        a stall) never touches the claims of the connector leading now."""
         async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):
             value = await self.redis.get(key)
             if value is None:
@@ -1476,7 +1479,22 @@ class RedisService:
                 continue
             command_id = (key.decode() if isinstance(key, bytes) else key).removeprefix(BACKEND_COMMAND_PREFIX)
             cut_off = BackendCommand(state="cut_off", kept=True).model_dump_json() if command.kept else ""
-            await self.update_backend_command(command_id, value, cut_off, 0)
+            await self.redis.eval(
+                """
+                if redis.call('GET', KEYS[2]) == ARGV[3] and redis.call('GET', KEYS[1]) == ARGV[1] then
+                    if ARGV[2] == '' then
+                        return redis.call('DEL', KEYS[1])
+                    end
+                    return redis.call('SET', KEYS[1], ARGV[2])
+                end
+                """,
+                2,
+                f"{BACKEND_COMMAND_PREFIX}{command_id}",
+                lead_key,
+                value,
+                cut_off,
+                lead_token,
+            )
 
     async def add_inflight_backend_create(
         self,
