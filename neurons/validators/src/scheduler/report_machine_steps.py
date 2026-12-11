@@ -8,6 +8,7 @@ from scheduler.checks.disk_health import DiskHealthCheck as SchedulerDiskHealthC
 from scheduler.checks.gpu_count import GpuCountCheck as SchedulerGpuCountCheck
 from scheduler.checks.gpu_model_valid import GpuModelValidCheck as SchedulerGpuModelValidCheck, GpuModelValidFailure
 from scheduler.checks.gpu_vram import GpuVramCheck
+from scheduler.checks.grace_host_arch import GraceHostArchCheck as SchedulerGraceHostArchCheck
 from scheduler.checks.spec_floor import SpecFloorCheck as SchedulerSpecFloorCheck
 from scheduler.checks.tdx_host import TdxHostCheck as SchedulerTdxHostCheck
 from scheduler.targets import Node
@@ -20,12 +21,14 @@ from services.task.checks.gpu_count import GpuCountCheck
 from services.task.checks.gpu_fingerprint import split_uuids
 from services.task.checks.gpu_model_valid import GpuModelValidCheck
 from services.task.checks.gpu_vram_precheck import GpuVramPrecheck
+from services.task.checks.grace_host_arch import GraceHostArchCheck, grace_host_arch_message
 from services.task.checks.pid_host_required import PidHostRequiredCheck, pid_host_message
 from services.task.checks.post_rental_gpu_recheck import gpu_drop_marker, marker_key
 from services.task.checks.rented_gpu_drop import _listed_uuids
 from services.task.checks.spec_floor import SpecFloorCheck
 from services.task.checks.tdx_host import TdxHostCheck
 from services.task.messages import DiskSpaceMessages, GpuCountMessages, GpuVramMessages, MessageTemplate, SpecFloorMessages, TdxHostMessages, render_message
+from services.task.pipeline import CheckResult, updates_with_clear_verified_job_evidence
 
 RUN_FIELDS = {"pipeline_id", "trace_id", "when", "context"}
 MACHINE_CHECKS = {
@@ -35,6 +38,7 @@ MACHINE_CHECKS = {
     SchedulerGpuCountCheck.name: GpuCountCheck,
     SchedulerGpuModelValidCheck.name: GpuModelValidCheck,
     GpuVramCheck.name: GpuVramPrecheck,
+    SchedulerGraceHostArchCheck.name: GraceHostArchCheck,
 }
 
 
@@ -154,6 +158,11 @@ def accepted_machine_check(name: str, decision: Decision | None, machine: Machin
         # The wave records an unhealthy or unread disk as a warning and still accepts this observation.
         template, what = disk_health_message(machine.specs)
         passed = True
+    elif check is GraceHostArchCheck:
+        what = asdict(decision.evidence)
+        template = grace_host_arch_message(what["gpu_model"], what["machine_arch"], node.is_rented and bool(node.rental_pod_ids))
+        if not passed:
+            applied["clear_verified_job_info"] = True
     elif check is SpecFloorCheck:
         findings = list(decision.evidence.findings)
         template, what = (SpecFloorMessages.REJECTED, {"findings": findings}) if findings else (SpecFloorMessages.OK, {})
@@ -176,6 +185,9 @@ def accepted_machine_check(name: str, decision: Decision | None, machine: Machin
             what["error"] = decision.evidence.error
     if check is not GpuModelValidCheck:
         event = render_message(template, ctx=None, check_id=check.check_id, what=what)
+    if applied.get("clear_verified_job_info"):
+        updates = updates_with_clear_verified_job_evidence(CheckResult(passed=passed, event=event, updates=applied), check.check_id)
+        applied["clear_verified_job_evidence"] = updates["clear_verified_job_evidence"]
     event.pipeline_id = pass_id
     event.context.update(event_context or {}, miner_hotkey=node.miner_hotkey, executor_uuid=node.executor_id)
     return {"check": check.check_id, "outcome": "passed" if passed else "failed",

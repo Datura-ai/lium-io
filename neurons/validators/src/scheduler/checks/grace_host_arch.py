@@ -22,6 +22,7 @@ class GraceHostArchEvidence:
 
 class GraceHostArchCheck(Check):
     name = "grace_host_arch"
+    uses_machine_and_initial_registration = True
     family = Family.READS
     target_kind = TargetKind.NODE
 
