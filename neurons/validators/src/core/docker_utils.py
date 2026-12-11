@@ -36,6 +36,12 @@ _DIND_IMAGE_FOR_HOST_CPU = (
     f'"$([ "$(uname -m)" = aarch64 ] && echo {DOCKER_DIND_IMAGE_AARCH64} || echo {DOCKER_DIND_IMAGE})"'
 )
 
+# The direct kill's FUSE scan may take this long from the command's start, then the kill runs regardless: the tightest
+# caller (an edit's kill wait, _PARK_KILL_WAIT_SECONDS = 30) still has 15 s for the inspects, the kill and its 3 s sleep.
+_FUSE_SCAN_SECONDS = 15
+# A mount table longer than this is not read further: a real host or pod table holds a few thousand lines at most.
+_FUSE_TABLE_LINE_CAP = 20000
+
 
 class DockerCommand:
     """Builds safe docker command strings."""
@@ -121,79 +127,109 @@ class DockerCommand:
         connections mounted in any mount namespace of the container's processes or their threads (its cgroup, trusted only while it
         names the container's id) are aborted (fusectl ``abort``), in one bounded pass with no fork per process;
         one any other mount namespace also has (the host's, the executor's, another pod's) is never touched, and an
-        incomplete read aborts nothing. Prints what was killed and
-        ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
-        zombie: the wedge), ``init=unknown`` when its start time could not be read from a /proc entry that is still there, else ``init=gone``; exit 0 always.
+        incomplete or late read aborts nothing. The abort runs before any kill and needs no live init: the
+        container's processes come from its own cgroup on the host (docker's path for its full id). Prints what
+        was killed and ``init=alive`` when the init process outlived the SIGKILL (the same pid and start time, not a
+        zombie: the wedge), ``init=unknown`` when its start time could not be read from a /proc entry that is still there,
+        else ``init=gone``; with no init pid, ``killed pid=none`` and what was aborted; exit 0 always.
         """
         quoted = shlex.quote(name)
         # /proc/<pid>/stat after the comm's closing paren: field 1 is the state, field 20 the start time
         stat = "sed 's/.*) //' /proc/$pid/stat 2>/dev/null"
-        # The container's cgroup from a /proc/<pid>/cgroup file: the v1 memory one, else the v2 (0::) one. On a hybrid host the
-        # unified path can be shared by every container while the memory path is per container (a root memory path stays /,
-        # never the unified one); a pure v2 host has no memory line. Every process in that cgroup or a sub-cgroup is the
-        # container's, whatever mount namespace it unshared.
-        cgroup = "awk -F: '$1==0&&$2==\"\"{v=$3} $2~/(^|,)memory(,|$)/{m=$3} END{print m!=\"\"?m:v}'"
         # FUSE connection ids (the fusectl dir name: the mount's dev_t, major<<20|minor) from mountinfo lines, space-separated;
         # %d so a large major never prints in exponent form
         fuse_ids = (
             "awk '{for(i=7;i<=NF;i++) if($i==\"-\"){t=$(i+1); "
             "if(t==\"fuse\"||t==\"fuseblk\"||t~/^fuse[.]/){split($3,d,\":\"); printf \"%d \", d[1]*1048576+d[2]} break}}'"
         )
-        # a batched stat whose output ends in STATOK only when the stat stage itself ran (xargs 123 = some path vanished)
-        def stat_all(fmt: str) -> str:
-            return f"{{ xargs stat -L -c '{fmt}' 2>/dev/null; r=$?; {{ [ $r = 0 ] || [ $r = 123 ]; }} && echo STATOK; }}"
-        # One pass over every mount namespace of every process and thread, no fork per process: input is "<nsfs inode>
-        # <.../ns/mnt>" lines. Each member's cgroup is read right then: inside the pod's cgroup (or a sub-cgroup) it is the
-        # pod's, anywhere else another's (the host's, the executor's, another pod's). A namespace with any other member is
-        # shared, so none of its connections is aborted, whatever namespaces the pod makes. Each namespace's table is read
-        # once, through the first member whose table reads and whose side is the same on a cgroup read after it (a pid reused
-        # across cgroups in between is not trusted; reuse inside one side reads a table of that same side). A member whose
-        # cgroup does not read, or another's namespace with no table read, prints CHK: the caller re-stats those, and one
-        # still in that namespace aborts nothing (a member that exited is skipped). DONE only after the whole input.
+        # The container's thread ids from its own cgroup and every sub-cgroup the pod made, in the host's cgroup tree (entered
+        # as lio#2694's cgroup kill does): docker's two paths for the full id, v2 (cgroup.threads) and the v1 freezer tree
+        # (tasks). Walked by relative cd, so no path length limits it; any read that fails ends without WALKEND.
+        walk = (
+            "w() { cd -P -- \"$1\" || exit 1; f=cgroup.threads; [ -e tasks ] && f=tasks; "
+            "while IFS= read -r t; do echo \"$t\"; done < \"$f\" || exit 1; "
+            "for d in * .[!.]* ..?*; do if [ -d \"$d\" ] && [ ! -L \"$d\" ]; then w \"$d\"; fi; done; cd -P .. || exit 1; }; "
+            "for r in \"/sys/fs/cgroup/system.slice/docker-$1.scope\" \"/sys/fs/cgroup/docker/$1\" "
+            "\"/sys/fs/cgroup/freezer/system.slice/docker-$1.scope\" \"/sys/fs/cgroup/freezer/docker/$1\"; do "
+            "if [ -d \"$r\" ]; then (w \"$r\") || exit 1; fi; done; echo WALKEND"
+        )
+        # a stat error is a vanished path only when the kernel says so; anything else is a failed read
+        gone = "$0 ~ /: (No such file or directory|No such process)$/"
+        # One pass, no fork per process. Input: the listed /proc/<pid>/task/<tid>/ns/mnt paths (to ENDL), the pod's thread
+        # ids (to WALKEND), then "S <nsfs inode> <path>" stat lines, stat's errors and xargs' status (XR). A namespace with any
+        # member outside the pod is shared: none of its connections is aborted. Each namespace's table is read once, through
+        # its first listed member, at most `cap` lines: past that, another's namespace aborts nothing and the pod's adds no
+        # ids. Prints V (re-stat: must still be the same inode) for every table read, C (re-stat: must be gone or elsewhere)
+        # for each member of another's namespace whose table did not read, then OWN, SHR and DONE, only when every listed
+        # path was stat'ed or reported vanished.
         scan = (
-            "function cg(f,  l,m,v,r,p) { m = \"\"; v = \"\"; while ((r = (getline l < f)) > 0) { p = l; "
-            "sub(/^[^:]*:[^:]*:/, \"\", p); if (l ~ /^0::/) v = p; else if (l ~ /^[^:]*:([^:]*,)?memory(,[^:]*)?:/) m = p } "
-            "close(f); if (r < 0) return \"?\"; return m != \"\" ? m : v } "
-            "function fu(f,  l,a,n,i,t,d,s,r) { s = \" \"; while ((r = (getline l < f)) > 0) { n = split(l, a, \" \"); "
+            "function fu(f,  l,a,n,i,t,d,s,r,c) { s = \" \"; c = 0; over = 0; while ((r = (getline l < f)) > 0) { "
+            "if (++c > cap) { over = 1; break } n = split(l, a, \" \"); "
             "for (i = 7; i <= n; i++) if (a[i] == \"-\") { t = a[i+1]; if (t == \"fuse\" || t == \"fuseblk\" || t ~ /^fuse[.]/) "
             "{ split(a[3], d, \":\"); s = s sprintf(\"%d \", d[1]*1048576 + d[2]) } break } } close(f); return r < 0 ? \"\" : s } "
-            "function pod(c) { return c == pc || index(c, pc \"/\") == 1 } "
-            "$0 == \"STATOK\" { ok = 1; next } "
-            "{ d = $2; sub(/ns\\/mnt$/, \"\", d); c = cg(d \"cgroup\"); if (c == \"?\") { print \"CHK\", $1, $2; next } "
-            "s = pod(c); if (s) own[$1] = 1; else peer[$1] = 1; if ($1 in tab) next; if (!s) mem[$1] = mem[$1] \" \" $2; "
-            "m = fu(d \"mountinfo\"); if (m != \"\" && pod(cg(d \"cgroup\")) == s) tab[$1] = m } "
-            "END { if (!ok) exit; for (i in peer) if (i in tab) sh = sh tab[i]; "
-            "else { n = split(mem[i], a, \" \"); for (j = 1; j <= n; j++) print \"CHK\", i, a[j] } "
-            "for (i in own) if (!(i in peer) && (i in tab)) o = o tab[i]; print \"OWN\" o; print \"SHR\" sh; print \"DONE\" }"
+            "BEGIN { q = \"\\047\" } "
+            "sec == 0 { if ($0 == \"ENDL\") sec = 1; else if ($0 != \"\") L[$0] = 1; next } "
+            "sec == 1 { if ($0 == \"WALKEND\") { sec = 2; w = 1 } else if ($0 ~ /^[0-9]+$/) M[$0] = 1; else bad = 1; next } "
+            "/^XR / { x = $2; next } "
+            "/^S [0-9]+ / { i = $2; p = $3; seen[p] = 1; t = p; sub(/\\/ns\\/mnt$/, \"\", t); d = t \"/\"; sub(/.*\\//, \"\", t); "
+            "if (t in M) pod[i] = 1; else out[i] = 1; if ((i in tab) || (i in big)) next; "
+            "m = fu(d \"mountinfo\"); if (over) { big[i] = 1; next } "
+            "if (m == \"\") { cand[i] = cand[i] \" \" p; next } tab[i] = m; via[i] = p; next } "
+            f"{{ a = index($0, q); b = substr($0, a + 1); e = index(b, q); if (a && e && {gone}) {{ seen[substr(b, 1, e - 1)] = 1; next }} bad = 1 }} "
+            "END { if (!w || bad || (x != \"0\" && x != \"123\")) exit; for (p in L) if (!(p in seen)) exit; "
+            "for (i in out) { if (i in big) exit; if (i in tab) sh = sh tab[i]; "
+            "else { n = split(cand[i], a, \" \"); for (j = 1; j <= n; j++) print \"C\", i, a[j] } } "
+            "for (i in tab) print \"V\", i, via[i]; "
+            "for (i in pod) if (!(i in out) && !(i in big) && (i in tab)) o = o tab[i]; "
+            "print \"OWN\" o; print \"SHR\" sh; print \"DONE\" }"
         )
+        # the re-stat's verdict: a table read through a path that no longer holds the listed inode (gone included: the pid
+        # may have been reused) is not trusted; a member whose table did not read must be gone or in another namespace
+        recheck = (
+            "BEGIN { q = \"\\047\" } "
+            "s == 0 { if ($0 == \"ENDO\") s = 1; else if ($1 == \"V\" || $1 == \"C\") { k[$3] = $1; want[$3] = $2 } next } "
+            "/^XR / { x = $2; next } "
+            "/^S [0-9]+ / { got[$3] = $2; next } "
+            f"{{ a = index($0, q); b = substr($0, a + 1); e = index(b, q); if (a && e && {gone}) {{ van[substr(b, 1, e - 1)] = 1; next }} bad = 1 }} "
+            "END { if (bad || (x != \"0\" && x != \"123\")) exit; for (p in k) { "
+            "if (p in got) { if (k[p] == \"V\" && got[p] != want[p]) exit; if (k[p] == \"C\" && got[p] == want[p]) exit } "
+            "else if (!(p in van) || k[p] == \"V\") exit } print \"CLEAN\" }"
+        )
+        # every stage runs under one deadline taken at the command's start; once it is spent, no further stage starts
+        left = "left() { n=$(date +%s); case \"$n$end\" in ''|*[!0-9]*) return 1;; esac; l=$((end - n)); [ \"$l\" -gt 0 ]; }; "
 
         return (
+            f"end=$(date +%s); case \"$end\" in ''|*[!0-9]*) end=;; *) end=$((end + {_FUSE_SCAN_SECONDS}));; esac; {left}"
             f"pid=$(/usr/bin/docker inspect -f '{{{{.State.Pid}}}}' {quoted} 2>/dev/null); "
-            f"id=$(/usr/bin/docker inspect -f '{{{{.Id}}}}' {quoted} 2>/dev/null); "
-            "if [ -n \"$pid\" ] && [ \"$pid\" != 0 ]; then "
-            f"started=$({stat} | cut -d' ' -f20); "
-            "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
-            # The pod's cgroup is the init's path up to the end of the component naming this container's id, so the init's
-            # own sub-cgroup never narrows it. Docker's pid may already be another process's (the init exited, the pid was
-            # reused): a cgroup that does not name the id selects nothing.
-            f"own=; shared=; fuse=; pc=; cg=$({cgroup} /proc/$pid/cgroup 2>/dev/null); "
-            "if [ -n \"$id\" ]; then case \"$cg\" in *\"$id\"*) r=${cg#*\"$id\"}; pc=${cg%%\"$id\"*}$id${r%%/*};; esac; fi; "
-            # The host's tables must read, every stage must finish (STATOK, DONE, a clean re-stat), or nothing is aborted.
-            "if [ -n \"$pc\" ] && host=$(cat /proc/1/mountinfo /proc/self/mountinfo 2>/dev/null); then "
-            "out=$(printf '%s\\n' /proc/[0-9]*/ns/mnt /proc/[0-9]*/task/[0-9]*/ns/mnt | "
-            f"{stat_all('%i %n')} | awk -v pc=\"$pc\" '{scan}'); "
-            "case \"$out\" in *DONE*) "
-            "chk=$(printf '%s\\n' \"$out\" | awk '$1==\"CHK\"{print $3}' | "
-            f"{stat_all('CHK %i %n')}); "
-            "case \"$chk\" in *STATOK*) "
-            "clean=$(printf '%s\\n%s\\n' \"$out\" \"$chk\" | awk '$1==\"CHK\"{k=$2\" \"$3; if(k in s) f=1; s[k]=1} END{if(!f) print \"CLEAN\"}'); "
-            "if [ \"$clean\" = CLEAN ]; then own=$(printf '%s\\n' \"$out\" | sed -n 's/^OWN//p'); "
-            f"shared=\" $(printf '%s\\n' \"$host\" | {fuse_ids}) $(printf '%s\\n' \"$out\" | sed -n 's/^SHR//p') \"; fi;; "
-            "esac;; esac; fi; "
+            f"cid=$(/usr/bin/docker inspect -f '{{{{.Id}}}}' {quoted} 2>/dev/null); "
+            "case \"$cid\" in *[!0-9a-f]*) cid=;; esac; [ ${#cid} -eq 64 ] || cid=; "
+            # The FUSE abort, before any kill and whatever Docker says of the init. The host's tables must read, the listing
+            # must end with its marker, every stage must finish inside the deadline and the re-stat must come back CLEAN, or
+            # nothing is aborted (the kill then runs exactly as before).
+            "own=; shared=; fuse=; verdict=; "
+            "[ -n \"$cid\" ] && left && host=$(timeout -s KILL $l cat /proc/1/mountinfo /proc/self/mountinfo 2>/dev/null) "
+            f"&& left && walk=$(timeout -s KILL $l nsenter -t 1 -m -C -- /bin/sh -c {shlex.quote(walk)} sh \"$cid\" 2>/dev/null) "
+            "&& case \"$walk\" in *WALKEND) true;; *) false;; esac "
+            # the glob stops at the task dirs, so a task whose ns entry cannot be looked up is still listed (and its stat fails)
+            "&& list=$(printf '%s/ns/mnt\\n' /proc/[0-9]*/task/[0-9]*; echo LISTEND) "
+            "&& case \"$list\" in *LISTEND) list=${list%LISTEND};; *) false;; esac "
+            "&& left && seen=$(printf '%s' \"$list\" | LC_ALL=C timeout -s KILL $l xargs -r stat -L -c 'S %i %n' 2>&1; echo \"XR $?\") "
+            f"&& left && scan=$(printf '%s\\nENDL\\n%s\\n%s\\n' \"$list\" \"$walk\" \"$seen\" | timeout -s KILL $l awk -v cap={_FUSE_TABLE_LINE_CAP} '{scan}') "
+            "&& case \"$scan\" in *DONE) true;; *) false;; esac "
+            "&& left && chk=$(printf '%s\\n' \"$scan\" | sed -n 's/^[VC] [0-9]* //p' "
+            "| LC_ALL=C timeout -s KILL $l xargs -r stat -L -c 'S %i %n' 2>&1; echo \"XR $?\") "
+            f"&& left && verdict=$(printf '%s\\nENDO\\n%s\\n' \"$scan\" \"$chk\" | timeout -s KILL $l awk '{recheck}') "
+            "&& [ \"$verdict\" = CLEAN ] && left && hid=$(printf '%s\\n' \"$host\" | timeout -s KILL $l "
+            f"{fuse_ids}) && own=$(printf '%s\\n' \"$scan\" | sed -n 's/^OWN//p') "
+            "&& shared=\" $hid $(printf '%s\\n' \"$scan\" | sed -n 's/^SHR//p') \"; "
+            "[ \"$verdict\" = CLEAN ] || own=; "
             "for c in $own; do case \"$shared ,$fuse\" in *\" $c \"*|*\",$c,\"*) continue;; esac; "
             "for d in /proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections; do "
             "[ -e \"$d/$c/abort\" ] || continue; { echo 1 > \"$d/$c/abort\"; } 2>/dev/null && fuse=\"$fuse$c,\"; break; "
             "done; done; "
+            "if [ -n \"$pid\" ] && [ \"$pid\" != 0 ]; then "
+            f"started=$({stat} | cut -d' ' -f20); "
+            "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
             "kill -9 $pid 2>/dev/null; "
             "if [ -n \"$shim\" ] && grep -qa containerd-shim /proc/$shim/cmdline 2>/dev/null; "
             "then kill -9 $shim 2>/dev/null; else shim=; fi; "
@@ -201,7 +237,8 @@ class DockerCommand:
             # no /proc entry at all: init exited and was reaped before the lookup, Docker just has not caught up
             "if [ -z \"$started\" ]; then [ -e /proc/$pid ] && init=unknown; "
             "elif [ \"${now#* }\" = \"$started\" ] && [ \"${now%% *}\" != Z ]; then init=alive; fi; "
-            "echo \"killed pid=$pid started=$started shim=${shim:-none} fuse_aborted=${fuse:-none} init=$init\"; fi; true"
+            "echo \"killed pid=$pid started=$started shim=${shim:-none} fuse_aborted=${fuse:-none} init=$init\"; "
+            "else echo \"killed pid=none fuse_aborted=${fuse:-none}\"; fi; true"
         )
 
     @staticmethod

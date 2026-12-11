@@ -1114,38 +1114,98 @@ def test_the_direct_kill_aborts_fuse_mounts_a_child_made_in_its_own_mount_namesp
     assert "fuse_aborted=63," in out
 
 
-ID_LOOKUP = "$(/usr/bin/docker inspect -f '{{.Id}}' pod_x 2>/dev/null)"  # the fakes' container id is abc
+ID_LOOKUP = "$(/usr/bin/docker inspect -f '{{.Id}}' pod_x 2>/dev/null)"
+CID = "abc".ljust(64, "0")  # the fakes' container id; "abc" in a row's cgroup path stands for it
 
 
-def _fake_proc_kill(tmp_path, rows, conns_ids, edit=lambda s, proc: s, host="", env=None):
-    """run the direct kill against a fake /proc (pid 100 = the pod's init) and fake fusectl dirs; returns (stdout, conns).
-    rows: pid -> (cgroup, mountinfo or None when unreadable[, {tid: thread mountinfo}]). Each process has its own mount
-    namespace (an ns/mnt file: one inode); its threads hard-link it and carry its cgroup. A zombie leader (mountinfo None
-    with threads) has no ns/mnt of its own; its threads then share one."""
+def _cgroup_dir(cgroup):
+    """a row's cgroup text -> (path components under the host cgroupfs, the file listing its threads): a v1 memory line
+    places the process in the freezer tree (tasks), else the v2 path (cgroup.threads)"""
+    lines = cgroup.splitlines()
+    memory = [line.split(":", 2)[2] for line in lines if line.split(":")[1:2] == ["memory"]]
+    if memory:
+        path, top, name = memory[0], ["freezer"], "tasks"
+    else:
+        path, top, name = next(line[3:] for line in lines if line.startswith("0::")), [], "cgroup.threads"
+    names = {"abc": CID, "docker-abc.scope": f"docker-{CID}.scope"}
+    return top + [names.get(c, c) for c in path.split("/") if c], name
+
+
+def _cgroup_add(root, parts, name, tids):
+    """append tids to <root>/<parts...>/<name>, walking by directory fd so a path past PATH_MAX still builds"""
     import os
+
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            try:
+                os.mkdir(part, dir_fd=fd)
+            except FileExistsError:
+                pass
+            sub = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = sub
+        out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644, dir_fd=fd)
+        os.write(out, "".join(f"{t}\n" for t in tids).encode())
+        os.close(out)
+    finally:
+        os.close(fd)
+
+
+def _fake_proc_kill(tmp_path, rows, conns_ids, edit=lambda s, proc: s, host="", env=None, share=None, unreadable=(),
+                    pid_value=None, timeout=20):
+    """run the direct kill against a fake /proc, a fake host cgroup tree (<tmp>/cg) and fake fusectl dirs; returns
+    (stdout, conns). rows: pid -> (cgroup, mountinfo or None when unreadable[, {tid: thread mountinfo}]). Each process
+    has its own mount namespace (task/<pid>/ns/mnt: one inode) unless share maps it to another pid's; its threads
+    hard-link it and carry its cgroup. A zombie leader (mountinfo None with threads) has no task entry of its own; its
+    threads then share one namespace. /proc/<pid>/cgroup (read only by older versions of the script) does not read for
+    a pid in unreadable or a path past PATH_MAX. pid_value replaces Docker's init pid (default: a live sleep)."""
+    import os
+    import re
     import subprocess
 
-    proc = tmp_path / "proc"
+    proc, cg = tmp_path / "proc", tmp_path / "cg"
+    cg.mkdir(parents=True)
+    share, nsof = share or {}, {}
     for pid, (cgroup, mountinfo, *threads) in rows.items():
         threads = threads[0] if threads else {}
         (proc / pid).mkdir(parents=True)
-        (proc / pid / "cgroup").write_text(cgroup)
-        if mountinfo is not None:
-            (proc / pid / "mountinfo").write_text(mountinfo)
+        text = re.sub(r"(?<=/)abc(?=/|\n|$)", CID, cgroup).replace("docker-abc.scope", f"docker-{CID}.scope")
+        if pid in unreadable or len(text) > 4096:
+            (proc / pid / "cgroup").mkdir()  # reading a directory fails, as ENAMETOOLONG does
+        else:
+            (proc / pid / "cgroup").write_text(text)
+        leader = mountinfo is not None or not threads
         ns = None
-        if mountinfo is not None or not threads:
+        if leader:
+            task = proc / pid / "task" / pid
+            (task / "ns").mkdir(parents=True)
+            ns = task / "ns" / "mnt"
+            if pid in share:
+                os.link(nsof[share[pid]], ns)
+            else:
+                ns.write_text(pid)
             (proc / pid / "ns").mkdir()
-            ns = proc / pid / "ns" / "mnt"
-            ns.write_text(pid)
+            os.link(ns, proc / pid / "ns" / "mnt")
+            if mountinfo is not None:
+                (task / "mountinfo").write_text(mountinfo)
+                os.link(task / "mountinfo", proc / pid / "mountinfo")
         for tid, info in threads.items():
             (proc / pid / "task" / tid / "ns").mkdir(parents=True)
-            (proc / pid / "task" / tid / "cgroup").write_text(cgroup)
+            (proc / pid / "task" / tid / "cgroup").write_text(text)
             (proc / pid / "task" / tid / "mountinfo").write_text(info)
             if ns is None:
                 ns = proc / pid / "task" / tid / "ns" / "mnt"
                 ns.write_text(tid)
             else:
                 os.link(ns, proc / pid / "task" / tid / "ns" / "mnt")
+        nsof[pid] = ns
+        parts, name = _cgroup_dir(cgroup)
+        _cgroup_add(cg, parts, name, ([pid] if leader else []) + list(threads))
+    for top, _dirs, files, dir_fd in os.fwalk(cg):
+        if "tasks" not in files and "cgroup.threads" not in files:
+            name = "tasks" if os.path.relpath(top, cg).split(os.sep)[0] == "freezer" else "cgroup.threads"
+            os.close(os.open(name, os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=dir_fd))
     host_info = tmp_path / "host_mountinfo"
     host_info.write_text(host)
     conns = tmp_path / "connections"
@@ -1157,8 +1217,10 @@ def _fake_proc_kill(tmp_path, rows, conns_ids, edit=lambda s, proc: s, host="", 
     child = subprocess.Popen(["sleep", "60"])
     try:
         fake = edit(
-            script.replace(lookup, str(child.pid))
-            .replace(ID_LOOKUP, "abc")
+            script.replace(lookup, str(child.pid) if pid_value is None else pid_value)
+            .replace(ID_LOOKUP, CID)
+            .replace("nsenter -t 1 -m -C -- ", "")
+            .replace("/sys/fs/cgroup", str(cg))
             .replace("/proc/$pid/cgroup", str(proc / "100" / "cgroup"))
             .replace("/proc/$pid/mountinfo", str(proc / "100" / "mountinfo"))
             .replace("/proc/$pid/task", str(proc / "100" / "task"))
@@ -1167,7 +1229,7 @@ def _fake_proc_kill(tmp_path, rows, conns_ids, edit=lambda s, proc: s, host="", 
             .replace("/proc/1/root/sys/fs/fuse/connections /sys/fs/fuse/connections", str(conns)),
             proc,
         )
-        ran = subprocess.run(["sh", "-c", fake], capture_output=True, text=True, timeout=20, env=env)
+        ran = subprocess.run(["sh", "-c", fake], capture_output=True, text=True, timeout=timeout, env=env)
     finally:
         child.kill()
     child.wait()
@@ -1186,28 +1248,32 @@ def test_on_a_hybrid_cgroup_host_a_shared_unified_path_never_selects_another_pod
     assert (conns / "77" / "abort").read_text() == "", out
 
 
-def _cgroup_moves_while_table_is_read(pid, cgroup, table):
-    """edit: <pid>'s mountinfo is a FIFO; once a reader opens it, <pid>'s cgroup becomes <cgroup>, then <table> is
-    written (served twice, for a scan that reads the table twice; the writer is gone after 15 s)"""
+def _while_table_is_read(pid, action, table):
+    """edit: <pid>'s mount table is a FIFO; once the scan opens it, the shell step <action> runs (with $P = the fake
+    /proc), then <table> is served (the writer is gone after 15 s). Set the row's mountinfo to None."""
     import shlex
 
     def edit(script, proc):
-        fifo, cg = proc / pid / "mountinfo", proc / pid / "cgroup"
+        fifo = proc / pid / "task" / pid / "mountinfo"
         writer = (
-            f"mkfifo {fifo}; ( timeout 15 sh -c 'for i in 1 2; do exec 3>\"$1\"; echo \"$2\" > \"$3\"; printf \"%s\" \"$4\" >&3; "
-            f"exec 3>&-; done' sh {fifo} {shlex.quote(cgroup)} {cg} {shlex.quote(table)} ) >/dev/null 2>&1 & "
+            f"mkfifo {fifo}; ( timeout 15 sh -c 'exec 3>\"$1\"; P=$4; eval \"$2\"; printf \"%s\" \"$3\" >&3' "
+            f"sh {fifo} {shlex.quote(action)} {shlex.quote(table)} {proc} ) >/dev/null 2>&1 & "
         )
         return script.replace("host=$(", writer + "host=$(", 1)
     return edit
 
 
+def _pid_reused(pid):
+    """a shell step: <pid> now names another process, in a new mount namespace (a new ns/mnt inode)"""
+    return f"n=$P/{pid}/task/{pid}/ns/mnt; echo x > $n.new && mv $n.new $n"
+
+
 def test_a_pid_that_leaves_the_pods_cgroup_while_its_mounts_are_read_is_dropped(tmp_path):
-    # the pid is reused by another pod's process between its cgroup read and its mountinfo read
+    # the pod's pid 300 is reused by another pod's process while its table is read: the re-stat sees a new namespace
     out, conns = _fake_proc_kill(tmp_path, {
         "100": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n"),
         "300": ("0::/docker/abc\n", None),
-    }, ("77",), edit=_cgroup_moves_while_table_is_read(
-        "300", "0::/docker/def", "70 1 0:77 / /other rw - fuse.gocryptfs gocryptfs rw\n"))
+    }, ("77",), edit=_while_table_is_read("300", _pid_reused("300"), "70 1 0:77 / /other rw - fuse.gocryptfs gocryptfs rw\n"))
     assert (conns / "77" / "abort").read_text() == "", out
     assert "fuse_aborted=none" in out
 
@@ -1252,9 +1318,10 @@ def test_a_peer_namespace_reachable_only_through_a_non_leader_task_is_read(tmp_p
 def test_a_pods_pid_reused_by_another_pods_process_before_the_peer_scan_is_still_read(tmp_path):
     # 300 was the pod's when listed; before the peer scan its pid belongs to another pod's process (a new namespace) mounting 63
     def reuse_before_peer_scan(script, proc):
+        t = f"{proc}/300/task/300"
         return script.replace(
-            "host=$(", f"echo 0::/docker/def > {proc}/300/cgroup; echo x > {proc}/300/ns/new; mv {proc}/300/ns/new {proc}/300/ns/mnt; "
-            f"echo '72 1 0:63 / /s rw - fuse.s3fs s3fs rw' > {proc}/300/mountinfo; host=$(", 1)
+            "scan=$(", f"echo x > {t}/ns/new; mv {t}/ns/new {t}/ns/mnt; "
+            f"echo '72 1 0:63 / /s rw - fuse.s3fs s3fs rw' > {t}/mountinfo; scan=$(", 1)
     out, conns = _fake_proc_kill(tmp_path, {
         "100": ("0::/docker/abc\n", "70 1 0:63 / /s rw - fuse.s3fs s3fs rw\n"),
         "300": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n"),
@@ -1290,10 +1357,11 @@ def test_a_mount_namespace_the_pod_makes_during_the_scan_is_still_the_pods(tmp_p
     # a pod process unshares a new mount namespace (a copy of its mounts) just before the scan: no process outside the pod
     # holds it, so 63 is the pod's alone
     def mint_namespace(script, proc):
+        t = f"{proc}/400/task/400"
         return script.replace(
             "host=$(",
-            f"mkdir -p {proc}/400/ns; echo 0::/docker/abc > {proc}/400/cgroup; echo 400 > {proc}/400/ns/mnt; "
-            f"printf '%s\\n' '70 1 0:63 / /data rw - fuse.sshfs sshfs rw' > {proc}/400/mountinfo; host=$(", 1)
+            f"mkdir -p {t}/ns; echo 400 > {t}/ns/mnt; echo 400 >> {proc.parent}/cg/docker/{CID}/cgroup.threads; "
+            f"printf '%s\\n' '70 1 0:63 / /data rw - fuse.sshfs sshfs rw' > {t}/mountinfo; host=$(", 1)
     out, conns = _fake_proc_kill(tmp_path, {
         "100": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n70 1 0:63 / /data rw - fuse.sshfs sshfs rw\n"),
     }, ("63",), edit=mint_namespace)
@@ -1304,14 +1372,16 @@ def test_a_pod_process_moving_between_the_pods_sub_cgroups_while_read_stays_the_
     out, conns = _fake_proc_kill(tmp_path, {
         "100": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n"),
         "101": ("0::/docker/abc/x\n", None),
-    }, ("63",), edit=_cgroup_moves_while_table_is_read("101", "0::/docker/abc/y", "70 1 0:63 / /data rw - fuse.sshfs sshfs rw\n"))
+    }, ("63",), edit=_while_table_is_read(
+        "101", f"c=$P/../cg/docker/{CID}; mkdir -p $c/y; : > $c/x/cgroup.threads; echo 101 > $c/y/cgroup.threads",
+        "70 1 0:63 / /data rw - fuse.sshfs sshfs rw\n"))
     assert (conns / "63" / "abort").read_text() == "1\n", out
 
 
 def test_a_namespace_listing_stage_that_cannot_run_aborts_nothing(tmp_path):
     # 63 is also another pod's: a listing that never ran must not read as "no other namespace"
     def stat_missing(script, proc):
-        return script.replace("xargs stat", "xargs /nonexistent/stat", 1)
+        return script.replace("xargs -r stat", "xargs -r /nonexistent/stat", 1)
     out, conns = _fake_proc_kill(tmp_path, {
         "100": ("0::/docker/abc\n", "70 1 0:63 / /s rw - fuse.s3fs s3fs rw\n"),
         "200": ("0::/docker/def\n", "72 1 0:63 / /s rw - fuse.s3fs s3fs rw\n"),
@@ -1330,7 +1400,7 @@ def test_the_scan_forks_the_same_number_of_processes_however_many_the_pod_has(tm
         bin_dir, log = base / "bin", base / "forks.log"
         bin_dir.mkdir(parents=True)
         log.write_text("")
-        for tool in ("awk", "stat", "xargs", "cat", "sed", "cut", "grep", "sort", "sleep"):
+        for tool in ("awk", "stat", "xargs", "cat", "sed", "cut", "grep", "sort", "sleep", "timeout", "date"):
             real = shutil.which(tool)
             (bin_dir / tool).write_text(f"#!/bin/sh\necho {tool} >> {log}\nexec {real} \"$@\"\n")
             (bin_dir / tool).chmod(0o755)
@@ -1364,15 +1434,14 @@ def test_an_unreadable_host_mount_table_aborts_nothing(tmp_path):
     assert "fuse_aborted=none" in out
 
 
-def test_a_process_with_a_live_leader_has_its_thread_tables_never_read(tmp_path):
-    # a renter can fill its pid allowance with threads: with the leader's table readable, none of theirs is read
-    threads = {str(1000 + i): "71 1 0:65 / /t rw - fuse fuse rw\n" for i in range(50)}
+def test_a_namespace_is_read_once_however_many_threads_share_it(tmp_path):
+    # a renter can fill its pid allowance with threads: their namespace's table is read once. Fake-only, each thread's
+    # table names its own connection, so the one table read is the one connection aborted.
+    threads = {str(1000 + i): f"71 1 0:{100 + i} / /t rw - fuse fuse rw\n" for i in range(50)}
     out, conns = _fake_proc_kill(tmp_path, {
-        "100": ("0::/docker/abc\n", "70 1 0:63 / /a rw - fuse fuse rw\n"),
-        "101": ("0::/docker/abc\n", "1 0 0:40 / / rw - overlay overlay rw\n", threads),
-    }, ("63", "65"))
-    assert (conns / "63" / "abort").read_text() == "1\n", out
-    assert (conns / "65" / "abort").read_text() == "", out
+        "100": ("0::/docker/abc\n", None, threads),  # a zombie leader: only its threads hold the namespace
+    }, tuple(str(100 + i) for i in range(50)))
+    assert sum((conns / str(100 + i) / "abort").read_text() == "1\n" for i in range(50)) == 1, out
 
 
 def test_under_a_zombie_leader_only_the_first_readable_thread_table_is_read(tmp_path):
@@ -1408,10 +1477,177 @@ def test_an_init_pid_reused_by_another_pods_process_aborts_nothing(tmp_path):
 def test_an_init_pid_reused_while_its_mounts_are_read_keeps_none_of_them(tmp_path):
     out, conns = _fake_proc_kill(tmp_path, {
         "100": ("0::/docker/abc\n", None),
-    }, ("77",), edit=_cgroup_moves_while_table_is_read(
-        "100", "0::/docker/def", "70 1 0:77 / /other rw - fuse.gocryptfs gocryptfs rw\n"))
+    }, ("77",), edit=_while_table_is_read("100", _pid_reused("100"), "70 1 0:77 / /other rw - fuse.gocryptfs gocryptfs rw\n"))
     assert (conns / "77" / "abort").read_text() == "", out
     assert "fuse_aborted=none" in out
+
+
+# r2702/r2703 and c4210 rows, red at b72be9d6
+
+NOFUSE = "1 0 0:40 / / rw - overlay overlay rw\n"
+F63 = "70 1 0:63 / /d rw - fuse.sshfs sshfs rw\n"
+F64 = "71 1 0:64 / /w rw - fuse fuse rw\n"
+SHARED = {"100": ("0::/docker/abc\n", F63 + F64), "200": ("0::/docker/def\n", F63)}  # 63 is also pod def's, 64 the pod's
+
+
+def _aborted(conns, conn):
+    return (conns / conn / "abort").read_text() == "1\n"
+
+
+def _wrapped(base, tool, body):
+    """PATH env whose <tool> is a wrapper: logs one line per call to <base>/<tool>.log ($n = this call's number), runs
+    the real tool into $out (status $r), then the sh <body>, then prints $out and exits $r"""
+    import os
+    import shutil
+
+    real = shutil.which(tool)
+    bin_dir = base / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / tool).write_text(
+        f"#!/bin/sh\necho x >> {base}/{tool}.log; n=$(wc -l < {base}/{tool}.log)\nout={base}/{tool}.$$\n"
+        f"{real} \"$@\" > \"$out\"; r=$?\n{body}\ncat \"$out\"; rm -f \"$out\"; exit $r\n"
+    )
+    (bin_dir / tool).chmod(0o755)
+    return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+
+def _stat_error_on(pid, on_call, message):
+    """stat body: on call <on_call>, <pid>'s path is not printed and stat reports <message> for it, exit 1"""
+    return (
+        f"if [ \"$n\" = {on_call} ] && grep -q /proc/{pid}/ \"$out\"; then p=$(grep /proc/{pid}/ \"$out\" | sed 's/^S [0-9]* //'); "
+        f"grep -v /proc/{pid}/ \"$out\" > \"$out.f\"; mv \"$out.f\" \"$out\"; echo \"stat: cannot statx '$p': {message}\" >&2; r=1; fi"
+    )
+
+
+def test_a_pod_process_in_a_sub_cgroup_past_path_max_is_still_the_pods(tmp_path):
+    # c4210 item 1: the pod's own deep sub-cgroup makes /proc/<pid>/cgroup unreadable; the host tree still lists it
+    deep = "0::/docker/abc/" + "/".join(["d" * 50] * 90) + "\n"
+    out, conns = _fake_proc_kill(tmp_path, {"100": ("0::/docker/abc\n", F63), "101": (deep, F63)}, ("63",), share={"101": "100"})
+    assert _aborted(conns, "63"), out
+
+
+def test_a_pod_process_whose_proc_cgroup_does_not_read_is_still_the_pods(tmp_path):
+    # r2703 late probe: in the init's own namespace, its cgroup file failing must not block the abort
+    out, conns = _fake_proc_kill(tmp_path, {"100": ("0::/docker/abc\n", F63), "101": ("0::/docker/abc\n", F63)}, ("63",),
+                                 share={"101": "100"}, unreadable=("101",))
+    assert _aborted(conns, "63"), out
+
+
+def test_a_member_whose_proc_cgroup_changes_after_the_listing_keeps_its_namespace_the_pods(tmp_path):
+    # r2702 n7: 101 and 102 share the pod's namespace; after the listing /proc/101/cgroup reads as another pod's
+    def edit(script, proc):
+        return script.replace("seen=$(", f"echo 0::/docker/def > {proc}/101/cgroup; seen=$(", 1)
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/abc\n", NOFUSE), "101": ("0::/docker/abc\n", F63), "102": ("0::/docker/abc\n", F63),
+    }, ("63",), share={"102": "101"}, edit=edit)
+    assert _aborted(conns, "63"), out
+
+
+@pytest.mark.parametrize("pid_value", ["0", ""])
+def test_the_abort_runs_with_no_live_init(tmp_path, pid_value):
+    # c4210 item 2: Docker reports init pid 0 or nothing; the pod's tasks still come from its cgroup
+    out, conns = _fake_proc_kill(tmp_path, {"100": ("0::/docker/abc\n", F63)}, ("63",), pid_value=pid_value)
+    assert _aborted(conns, "63"), out
+    assert out.strip() == "killed pid=none fuse_aborted=63,", out
+
+
+def test_a_spent_deadline_starts_no_scan_stage_and_the_kill_still_runs(tmp_path):
+    # c4210 item 3, a fake clock: the first reading is the start, every later one is past the deadline
+    env = _wrapped(tmp_path, "date", ": > \"$out\"; if [ \"$n\" = 1 ]; then echo 1000 > \"$out\"; else echo 2000 > \"$out\"; fi")
+    out, conns = _fake_proc_kill(tmp_path, {"100": ("0::/docker/abc\n", F64)}, ("64",), env=env)
+    assert not _aborted(conns, "64"), out
+    assert out.startswith("killed pid=") and "init=gone" in out, out
+    assert len((tmp_path / "date.log").read_text().splitlines()) == 2, out  # the start, then one refused stage
+
+
+def test_a_table_read_that_blocks_ends_at_the_deadline_and_the_kill_still_runs(tmp_path, monkeypatch):
+    # c4210 item 3: a pod table that never finishes reading (a FIFO nobody writes) is cut at the deadline
+    from core import docker_utils
+
+    monkeypatch.setattr(docker_utils, "_FUSE_SCAN_SECONDS", 2)
+
+    def blocking_table(script, proc):
+        return script.replace("host=$(", f"mkfifo {proc}/101/task/101/mountinfo; host=$(", 1)
+    out, conns = _fake_proc_kill(tmp_path, {"100": ("0::/docker/abc\n", F64), "101": ("0::/docker/abc\n", None)}, ("64",),
+                                 edit=blocking_table)
+    assert not _aborted(conns, "64"), out
+    assert out.startswith("killed pid=") and "init=gone" in out, out
+
+
+@pytest.mark.parametrize("outside", [True, False])
+def test_a_mount_table_past_the_line_cap_is_not_read_further(tmp_path, monkeypatch, outside):
+    # c4210 item 3, a line counter: another's namespace past the cap aborts nothing; the pod's own adds no ids
+    from core import docker_utils
+
+    monkeypatch.setattr(docker_utils, "_FUSE_TABLE_LINE_CAP", 50)
+    long_table = NOFUSE * 60 + F63
+    out, conns = _fake_proc_kill(tmp_path, {
+        "100": ("0::/docker/abc\n", F64),
+        "101": ("0::/docker/def\n" if outside else "0::/docker/abc\n", long_table),
+    }, ("63", "64"))
+    assert not _aborted(conns, "63"), out
+    assert _aborted(conns, "64") is not outside, out
+
+
+def test_a_listing_cut_short_aborts_nothing(tmp_path):
+    # r2702 w5 / c4210 item 4: the listing stops after its first path, without its end marker
+    def edit(script, proc):
+        return script.replace("list=$(", "list=$({ ", 1).replace("; echo LISTEND)", "; echo LISTEND; } | head -n 1)", 1)
+    out, conns = _fake_proc_kill(tmp_path, SHARED, ("63", "64"), edit=edit)
+    assert not _aborted(conns, "63") and not _aborted(conns, "64"), out
+
+
+def test_a_live_peer_namespace_stat_cannot_read_aborts_nothing(tmp_path):
+    # r2702 w6: a real EACCES on the other pod's ns entry while it lives is not a vanished process
+    import os
+
+    def edit(script, proc):
+        os.chmod(proc / "200" / "task" / "200" / "ns", 0)
+        return script
+    try:
+        out, conns = _fake_proc_kill(tmp_path, SHARED, ("63", "64"), edit=edit)
+    finally:
+        os.chmod(tmp_path / "proc" / "200" / "task" / "200" / "ns", 0o755)
+    assert not _aborted(conns, "63") and not _aborted(conns, "64"), out
+
+
+@pytest.mark.parametrize("on_call", [1, 2])
+def test_a_stat_error_on_a_live_path_in_the_listing_or_the_recheck_aborts_nothing(tmp_path, on_call):
+    # r2703: the listing's stat (call 1) or the re-stat (call 2) fails on the other pod's live path, not by vanishing
+    env = _wrapped(tmp_path, "stat", _stat_error_on("200", on_call, "Permission denied"))
+    out, conns = _fake_proc_kill(tmp_path, SHARED, ("63", "64"), env=env)
+    assert not _aborted(conns, "63") and not _aborted(conns, "64"), out
+
+
+@pytest.mark.parametrize("body", [": > \"$out\"; r=1", "if [ \"$n\" = 2 ]; then : > \"$out\"; r=127; fi"])
+def test_a_stat_that_prints_nothing_or_a_recheck_that_cannot_run_aborts_nothing(tmp_path, body):
+    out, conns = _fake_proc_kill(tmp_path, SHARED, ("63", "64"), env=_wrapped(tmp_path, "stat", body))
+    assert not _aborted(conns, "63") and not _aborted(conns, "64"), out
+
+
+def test_a_pod_process_that_vanished_before_its_stat_still_lets_the_abort_run(tmp_path):
+    # c4210 item 4, the xargs 123 path: a real "No such file or directory" is a vanished process, nothing more
+    env = _wrapped(tmp_path, "stat", _stat_error_on("300", 1, "No such file or directory"))
+    out, conns = _fake_proc_kill(tmp_path, {"100": ("0::/docker/abc\n", F64), "300": ("0::/docker/abc\n", NOFUSE)}, ("64",), env=env)
+    assert _aborted(conns, "64"), out
+
+
+def test_a_peer_pid_reused_by_a_host_process_while_its_table_is_read_aborts_nothing(tmp_path):
+    # r2703: the other pod's 200 exits after the listing and its pid goes to a host process with no FUSE mounts
+    out, conns = _fake_proc_kill(tmp_path, {"100": ("0::/docker/abc\n", F63 + F64), "200": ("0::/docker/def\n", None)},
+                                 ("63", "64"), edit=_while_table_is_read("200", _pid_reused("200"), NOFUSE))
+    assert not _aborted(conns, "63"), out
+
+
+def test_four_thousand_pod_processes_split_into_few_stat_batches_and_keep_a_late_peer(tmp_path):
+    # r2703: xargs splits the listing into batches; a peer listed after 4000 pod processes still shields 63
+    rows = {"100": ("0::/docker/abc\n", F63 + F64)}
+    rows.update({str(1000 + i): ("0::/docker/abc\n", NOFUSE) for i in range(4000)})
+    rows["9999"] = ("0::/docker/def\n", F63)
+    out, conns = _fake_proc_kill(tmp_path, rows, ("63", "64"), env=_wrapped(tmp_path, "stat", ":"), timeout=600)
+    calls = len((tmp_path / "stat.log").read_text().splitlines())
+    assert not _aborted(conns, "63") and _aborted(conns, "64"), out
+    assert calls < 10, calls
 
 
 def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone():
