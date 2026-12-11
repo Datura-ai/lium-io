@@ -374,6 +374,9 @@ class Context(BaseModel):
     # GPU UUID -> attested identity, for the cards GpuAttestationIdentityCheck attested this cycle with no finding; a
     # passing anchor write records the proof (gpu_attested_key) for those whose index entry it holds
     gpu_attested_cards: dict[str, str] = {}
+    # GPU UUID -> the hardware GpuAttestationIdentityCheck read this cycle with no finding (name, capacity, serial, ...);
+    # the anchor write pins it (hardware, serial) for the cards whose entry it holds; None: no such read this cycle
+    gpu_hw_cards: dict[str, dict] | None = None
     # gpu_attestation_identity.new_cards_withheld's verdict per listed GPU set, judged once per cycle: filled in place,
     # so every copy of this cycle's context (they share the dict) reads it
     gpu_cards_judged: dict[str, str | None] = Field(default_factory=dict)

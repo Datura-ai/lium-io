@@ -302,7 +302,12 @@ class GpuLossHoldCheck:
                     # the pod's missing cards are always among the failing ones, so this fails in both modes as today
                     failing = [*stranded["missing_uuids"], *sorted(set(listed) - set(anchor))]
                     passed = hold_failure_shadowed(ctx, failing, self.check_id)
-                    return _with_pod_states(CheckResult(passed=passed, event=event, fatal=not passed), ctx, pod_states)
+                    # the pod's lost cards still carry their GPU_LOST entry (the backend refuses to recreate the pod on
+                    # them); its fault is not pod_gpus_gone, so it moves no pod onto the withheld cards
+                    stamp = now.isoformat()
+                    loss = self._lost(ctx, DropMark(True, stamp, stamp), {"faults": [fault], **stranded}, fatal=True)
+                    result = CheckResult(passed=passed, event=event, fatal=not passed, extra_events=[loss.event])
+                    return _with_pod_states(result, ctx, pod_states)
                 stamp = now.isoformat()
                 ctx = await _with_kernel_gpu_uuids(ctx)
                 # fatal: the cycle scores 0 (no passing report for a pod with no GPU) and nothing re-anchors yet

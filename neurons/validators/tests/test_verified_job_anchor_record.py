@@ -403,6 +403,7 @@ async def test_a_released_holder_seen_by_the_identity_check_is_taken_over_unless
     await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={})
     await service.set_verified_job_info("hk2", OTHER, uuids="gpu-009", holders_seen={})
     await service.redis.set("gpu_anchor:attested:gpu-001", f"hk:{EXECUTOR} card-1")  # held across hotkeys: attested
+    await service.redis.delete(f"gpu_identity:pass:hk:{EXECUTOR}")  # the pass mark its anchor write set has lapsed
     record = await service.get_verified_job_info("hk2", OTHER)
     # the claimant's identity check read the holder's pass mark as expired; the holder passes before the write
     if holder_passes_again:

@@ -464,6 +464,7 @@ class ResultHandler:
                     uuids=gpu_uuids,
                     holders_seen=holders_seen,
                     attested=context.gpu_attested_cards,
+                    hw=context.gpu_hw_cards,
                 )
         else:
             # On failure, either clear or mark as failed
@@ -502,6 +503,9 @@ class ResultHandler:
                     success=False,
                     uuids=reanchor_uuids,
                     holders_seen=holders_seen,
+                    # renews the pins of cards the record already anchors, when the identity check read them clean
+                    attested=context.gpu_attested_cards,
+                    hw=context.gpu_hw_cards,
                 )
         return lost is True
 

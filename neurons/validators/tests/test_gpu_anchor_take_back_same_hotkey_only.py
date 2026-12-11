@@ -57,11 +57,12 @@ def _node(context_factory, ca, service, hotkey, executor, gpus, verified, reanch
 async def _cycle(context_factory, ca, service, hotkey, executor, listed, gpus=(NEW,), enforce=True):
     """One cycle as the pipeline runs it: the record read (with the backend's listing), the check, the pass write."""
     record = await service.get_verified_job_info(hotkey, executor, listed)
-    result = await _run(_node(context_factory, ca, service, hotkey, executor, gpus, record), ca, enforce)
+    result = await _run(_node(context_factory, ca, service, hotkey, executor, gpus, record), ca, enforce, anchor=False)
     if result.passed:
         await service.set_verified_job_info(
             hotkey, executor, prev_info=record, uuids=",".join(gpus),
             holders_seen=result.updates.get("gpu_anchor_holders_seen"),
+            attested=result.updates.get("gpu_attested_cards"), hw=result.updates.get("gpu_hw_cards"),
         )
     return result
 
@@ -156,7 +157,7 @@ async def test_an_identity_check_whose_write_failed_hands_on_no_holders_and_take
     assert await _holder(service, NEW) == dead
     record = await _record(service, live)
     with patch.object(service, "write_atomically", AsyncMock(side_effect=RuntimeError("down"))):
-        result = await _run(_node(context_factory, ca, service, "hk", "exec-new", [NEW], record), ca, True)
+        result = await _run(_node(context_factory, ca, service, "hk", "exec-new", [NEW], record), ca, True, anchor=False)
     assert result.passed is True and result.event is not None
     assert "gpu_anchor_holders_seen" not in result.updates
     assert (await _mark(service, live)).startswith("build:")  # its own mark was not renewed this cycle

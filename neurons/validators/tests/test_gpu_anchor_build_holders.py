@@ -63,11 +63,12 @@ async def _cycle(context_factory, ca, service, field, gpus=(NEW,), enforce=False
     passed) the pass write."""
     hotkey, _, executor = field.rpartition(":")
     record = await _record(service, field)
-    result = await _run(_node(context_factory, ca, service, field, gpus, record, card), ca, enforce)
+    result = await _run(_node(context_factory, ca, service, field, gpus, record, card), ca, enforce, anchor=False)
     if result.passed:
         await service.set_verified_job_info(
             hotkey, executor, prev_info=record, uuids=",".join(gpus),
             holders_seen=result.updates.get("gpu_anchor_holders_seen"),
+            attested=result.updates.get("gpu_attested_cards"), hw=result.updates.get("gpu_hw_cards"),
         )
     return result
 

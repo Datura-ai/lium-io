@@ -983,6 +983,11 @@ async def test_a_placeholder_set_under_a_pod_is_withheld_not_pod_gpus_gone(conte
     result = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(), [*NEW_CARDS[:3], FILLER]))
     assert _withheld(result)
     assert result.event.event != Msg.POD_GPUS_GONE.event and not _hidden(result)
+    # the pod's lost cards still carry GPU_LOST, so the backend never recreates the pod on them; no pod move rides on it
+    (loss,) = availability_errors([*result.extra_events, result.event])
+    assert loss.reason_code == AvailabilityErrorCode.GPU_LOST
+    assert loss.what_we_saw["missing_uuids"] == result.event.what_we_saw["missing_uuids"]
+    assert "pod_gpus_gone" not in loss.what_we_saw["faults"]
 
 
 @pytest.mark.asyncio

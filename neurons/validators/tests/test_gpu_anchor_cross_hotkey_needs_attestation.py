@@ -76,12 +76,13 @@ async def _cycle(context_factory, ca, service, hotkey, executor, rows_for, gpus,
             "gpu_reanchor": reanchor,
         }
     )
-    result = await _run(ctx, ca, enforce)
+    result = await _run(ctx, ca, enforce, anchor=False)
     if result.passed and write:
         await service.set_verified_job_info(
             hotkey, executor, prev_info={**record, "uuids": ""} if reanchor else record, uuids=",".join(gpus),
             holders_seen=result.updates.get("gpu_anchor_holders_seen"),
             attested=result.updates.get("gpu_attested_cards"),
+            hw=result.updates.get("gpu_hw_cards"),
         )
     return result
 
@@ -744,24 +745,27 @@ def _before_a_uuid_pin_exec(monkeypatch, action):
 
 
 @pytest.mark.asyncio
-async def test_a_binding_taken_right_before_the_checks_pin_commit_is_kept_and_reported(context_factory, monkeypatch):
+async def test_the_loser_of_a_claim_race_keeps_no_pins(context_factory, monkeypatch):
     ca = FakeCa()
     card_x, card_y = ca.card(), ca.card()
     identity_x = await _identity_of(context_factory, ca, card_x)
+    identity_y = await _identity_of(context_factory, ca, card_y)
     service = _redis_service()
 
     async def take():
+        # another hotkey's anchor write takes the free card with its proof, right before this node's anchor write commits
         assert not await service._write_record(
             "hk-a:exec-a", lambda current: {"count": 1, "uuids": NEW}, {}, passed=True, attested={NEW: identity_x}
         )
 
     fired = _before_a_uuid_pin_exec(monkeypatch, take)
-    result = await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(card_y), (NEW,), write=False)
+    result = await _cycle(context_factory, ca, service, "hk-b", "exec-b", _attests(card_y), (NEW,), enforce=False)
     monkeypatch.undo()
 
-    assert fired
+    assert fired and result.passed  # its check read a free card; its anchor write lost the entry
+    assert await _get(service, f"gpu_identity:id:{identity_y}") is None
+    assert await _get(service, f"gpu_identity:hw:{NEW.lower()}") is None
     await _holder_keeps_its_binding(context_factory, ca, service, card_x, identity_x)
-    assert not result.passed and "gpu_attested_cards" not in result.updates
 
 
 def _set_before_the_checks_write(service, key, value, every=False):
@@ -1010,10 +1014,13 @@ def _run_before_the_checks_first_write(service, other_check):
 
 
 @pytest.mark.asyncio
-async def test_two_lapsed_siblings_re_anchoring_onto_each_others_cards_in_one_cycle_do_not_both_pass(context_factory):
-    """Two nodes of one hotkey, both lapsed, each holding the card the other now lists. The second check passes and
-    renews its pass mark between the first check's read and its write: the first commits nothing on what it read and
-    decides again, now against a live holder, so it is refused rather than both passing."""
+async def test_two_lapsed_siblings_re_anchoring_onto_each_others_cards_in_one_cycle_take_each_entry_once(
+    context_factory,
+):
+    """Two nodes of one hotkey, both lapsed, each holding the card the other now lists. The second node's whole cycle
+    (check and anchor write) runs between the first check's read and its write. A pass on cards not anchored yet holds
+    nothing, so the first check decides again on what is there now and passes too; each entry is taken once, by its
+    node's own anchor write, and no card is ever anchored by two records."""
     fleet = _Fleet()
     assert (await fleet.cycle(context_factory, "hk", "e1", attest=False, gpus=(OLD,))).passed
     assert (await fleet.cycle(context_factory, "hk", "e2", attest=False, gpus=(NEW,))).passed
@@ -1023,17 +1030,17 @@ async def test_two_lapsed_siblings_re_anchoring_onto_each_others_cards_in_one_cy
     second = []
 
     async def e2_moves_onto_e1s_card():
-        second.append(
-            await fleet.cycle(context_factory, "hk", "e2", attest=False, gpus=(OLD,), write=False, reanchor=True)
-        )
+        second.append(await fleet.cycle(context_factory, "hk", "e2", attest=False, gpus=(OLD,), reanchor=True))
 
     calls = _run_before_the_checks_first_write(fleet.service, e2_moves_onto_e1s_card)
-    first = await fleet.cycle(context_factory, "hk", "e1", attest=False, gpus=(NEW,), write=False, reanchor=True)
+    first = await fleet.cycle(context_factory, "hk", "e1", attest=False, gpus=(NEW,), reanchor=True)
 
-    assert second[0].passed and await _pass_mark(fleet.service, "hk:e2") is not None
-    assert len(calls) == 2  # the first commit found the holder's pass mark changed and the check read again
-    assert _refused(first) and first.event.what_we_saw["refused"]["listed_by_another_node"] == [NEW]
-    assert await _pass_mark(fleet.service, "hk:e1") is None
+    assert second[0].passed and first.passed
+    assert len(calls) == 2  # the first commit found the entry it read changed and the check read again
+    assert await _holder(fleet.service, OLD) == "hk:e2" and await _holder(fleet.service, NEW) == "hk:e1"
+    records = await fleet.service.redis.hgetall(VERIFIED_JOB_COUNT_KEY)
+    anchored = [u for raw in records.values() for u in anchor_uuids(json.loads(raw))]
+    assert sorted(anchored) == sorted([OLD.lower(), NEW.lower()])  # each card under one record
 
 
 @pytest.mark.asyncio
