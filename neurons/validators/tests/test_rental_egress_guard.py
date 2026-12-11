@@ -589,7 +589,7 @@ esac
 case "$op" in
   -L) [ -f "$STATE/$chain" ] || { echo "iptables: No chain/target/match by that name." >&2; exit 1; } ;;
   -S) echo "-N DOCKER-USER"; grep -v RETURN "$STATE/DOCKER-USER" | sed 's/^/-A DOCKER-USER -j /' ;;
-  -C) grep -qx "$4" "$STATE/$chain" 2>/dev/null || exit 1 ;;  # 1 is "no such rule", as iptables answers
+  -C) grep -qx "$4" "$STATE/$chain" 2>/dev/null || { shift 2; grep -qxF -- "$*" "$STATE/$chain" 2>/dev/null; } || exit 1 ;;  # 1 is "no such rule", as iptables answers
   -D) grep -qx "$4" "$STATE/$chain" || exit 1
       awk -v c="$4" '$0 == c && !d { d = 1; next } 1' "$STATE/$chain" > "$STATE/t"; mv "$STATE/t" "$STATE/$chain" ;;
   -N) [ -f "$STATE/$chain" ] && exit 1; : > "$STATE/$chain" ;;
@@ -1640,17 +1640,21 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
     assert read() == bridges
 
 
+# the stub with `-S <chain>` listing that chain
+_LISTING_STUB = _IPTABLES_STUB.replace(
+    '  -S) echo "-N DOCKER-USER";',
+    '  -S) [ "$chain" != DOCKER-USER ] && { [ -f "$STATE/$chain" ] || exit 1; echo "-N $chain"; '
+    'sed "s/^/-A $chain /" "$STATE/$chain"; exit 0; }; '
+    'echo "-N DOCKER-USER";',
+)
+
+
 def _stub_host(tmp_path, extra: str = ""):
     """The iptables stub with `-S <chain>` listing that chain; ``extra`` runs first in the stub (a delay, a fault)."""
     bin_dir, state = tmp_path / "bin", tmp_path / "state"
     bin_dir.mkdir()
     state.mkdir()
-    stub = _IPTABLES_STUB.replace(
-        '  -S) echo "-N DOCKER-USER";',
-        '  -S) [ "$chain" != DOCKER-USER ] && { [ -f "$STATE/$chain" ] || exit 1; echo "-N $chain"; '
-        'sed "s/^/-A $chain /" "$STATE/$chain"; exit 0; }; '
-        'echo "-N DOCKER-USER";',
-    ).replace('chain=$2\n', f"chain=$2\n{extra}\n", 1)
+    stub = _LISTING_STUB.replace('chain=$2\n', f"chain=$2\n{extra}\n", 1)
     for name in ("iptables-nft", "iptables-legacy"):
         (bin_dir / name).write_text(stub)
         (bin_dir / name).chmod(0o755)
@@ -1734,11 +1738,10 @@ def test_an_older_release_flushing_docker_users_chains_leaves_forwards_own_guard
     assert all(line.endswith("-j DROP") for line in (state / ours).read_text().splitlines())
 
 
-def test_a_bridge_only_an_older_release_added_reads_missing_until_this_release_applies(tmp_path):
-    """Review at b1a9294 asked FORWARD's chain to jump to DOCKER-USER's pair; review at 5f9767c: those jumps keep a
-    release that knows only CHAINS from deleting them. FORWARD's chain holds its own drops only, so a bridge only that
-    release added reads missing where a FORWARD accept ahead of DOCKER-USER lets it through, until this release's next
-    apply adds it to FORWARD's chain."""
+def test_a_bridge_only_an_older_release_added_is_copied_into_forwards_chain_at_the_next_apply(tmp_path):
+    """Review at beb5ab5: FORWARD's chain never jumps to CHAINS (a release that knows only CHAINS deletes them in its
+    cleanup), so each apply copies the drops of DOCKER-USER's chain in force into it, whoever wrote them. A bridge only
+    that release added, which this release's inventory does not hold, is dropped from FORWARD from the next apply on."""
     env, state = _stub_host(tmp_path)
     bridges = ["br-0123456789ab", "br-fedcba987654"]
     (state / "FORWARD").write_text("".join(f"ACCEPT -i {bridge}\n" for bridge in bridges) + "DOCKER-USER\n")
@@ -1755,9 +1758,11 @@ def test_a_bridge_only_an_older_release_added_reads_missing_until_this_release_a
     read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
     assert set(rental_egress.miss_reasons(read.stdout, bridges)) == {bridges[1]}
 
-    subprocess.run(["sh", "-c", link_local_drop_script(bridges[0], bridges[1:])], env=env, check=True)
+    subprocess.run(["sh", "-c", link_local_drop_script(bridges[0], [])], env=env, check=True)  # this release's own set
     read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
     assert rental_egress.miss_reasons(read.stdout, bridges) == {}
+    ours = (state / "FORWARD").read_text().splitlines()[0]
+    assert (state / ours).read_text().splitlines() == rules  # each drop once
 
 
 def test_forwards_chains_never_name_docker_users_so_an_older_cleanup_can_delete_them():
@@ -2693,6 +2698,38 @@ def test_a_stale_forward_copy_never_replaces_newer_rules_the_first_copy_put_back
 
     [(_, rules)] = _jumps_and_rules(state)
     assert rules == [rental_egress.drop_rule(b, p) for b in newer for p in ("tcp", "udp")]
+
+
+def test_the_forward_copy_drops_every_bridge_the_first_copy_put_back(tmp_path):
+    """Review at beb5ab5: a release that knows only CHAINS rewrote the first boot copy with a bridge the FORWARD copy,
+    written earlier, does not hold. After a reboot FORWARD's chain drops that bridge too, so an accept ahead of
+    DOCKER-USER never lets it through."""
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    (tmp_path / "bin" / "iptables").write_text(_LISTING_STUB)
+    first = root / rental_egress_guard.BOOT_SCRIPT.lstrip("/")
+    newer = ["br-0123456789ab", "br-fedcba987654"]
+    newer_copy = ""
+    for bridges in (newer, newer[:1]):  # the later apply leaves the FORWARD copy with one bridge
+        applied = subprocess.run(
+            ["sh", "-c", link_local_drop_script(bridges[0], bridges[1:], str(root))], env=env, capture_output=True, text=True
+        )
+        assert applied.returncode == 0, applied.stderr
+        newer_copy = newer_copy or first.read_text()  # stands in for the older release's rewrite with both bridges
+    first.write_text(newer_copy)
+    for chain in [p for p in state.iterdir() if p.name not in ("FORWARD", "reloads")]:
+        chain.unlink()
+    (state / "DOCKER-USER").write_text("RETURN\n")
+    (state / "FORWARD").write_text("".join(f"ACCEPT -i {bridge}\n" for bridge in newer) + "DOCKER-USER\n")
+    for script in (rental_egress_guard.BOOT_SCRIPT, rental_egress.BOOT_FORWARD_SCRIPT):  # the units' order
+        booted = subprocess.run(["sh", str(root / script.lstrip("/"))], env=env, capture_output=True, text=True)
+        assert booted.returncode == 0, booted.stderr
+
+    ours = next(line for line in (state / "FORWARD").read_text().splitlines() if line in rental_egress.FORWARD_CHAINS)
+    assert sorted((state / ours).read_text().splitlines()) == sorted(
+        rental_egress.drop_rule(b, p) for b in newer for p in ("tcp", "udp")
+    )
+    read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
+    assert rental_egress.miss_reasons(read.stdout, newer) == {}
 
 
 def test_the_boot_read_reports_a_forward_copy_without_the_forward_guard(tmp_path):

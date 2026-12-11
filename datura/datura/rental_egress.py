@@ -78,8 +78,9 @@ LINK_LOCAL_CIDR = str(ipaddress.ip_network("169.254.169.254/16", strict=False))
 CHAINS = ("LIUM-EGRESS-HOST-A", "LIUM-EGRESS-HOST-B")
 # The same rules again, reached by FORWARD's own jump ahead of the host's rules that can let traffic through. A pair of
 # its own: a release that knows only CHAINS swaps and flushes those through DOCKER-USER, and must never flush the chain
-# FORWARD jumps to. DOCKER-USER's chain stays as that release keeps it until no writer of that release is left. After
-# its own drops each one jumps to both CHAINS, so a bridge such a release adds there is dropped from FORWARD as well.
+# FORWARD jumps to. DOCKER-USER's chain stays as that release keeps it until no writer of that release is left. Each
+# apply and the FORWARD boot copy also copy the drops of DOCKER-USER's chain in force into it, so a bridge such a
+# release adds there is dropped from FORWARD as well.
 FORWARD_CHAINS = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
 # Counting only (no target): each pod-own bridge's SSH bytes, read by liumd for the node scrape. Never flushed or
 # swapped, so its counters live as long as the bridge's rules do; reconciled rule by rule by ``ssh_count_step``
@@ -373,10 +374,23 @@ def ssh_count_step(bridges: list[str]) -> str:
     )
 
 
+# Every drop of DOCKER-USER's chain in force ($ACTIVE, whoever wrote it) into FORWARD's new chain too: a bridge only a
+# release that knows only CHAINS added, at its apply or in the first boot copy it rewrote, is dropped from FORWARD as
+# well. Copied, never jumped to: that release's cleanup deletes CHAINS, which iptables refuses while a jump names one.
+# Drops only: anything else of that chain could let traffic past the FORWARD rules behind ours.
+_COPY_ACTIVE_DROPS = (
+    '[ -z "$ACTIVE" ] || { L=$($IPT -S $ACTIVE) || fail "$ACTIVE not readable"; '
+    "printf '%s\\n' \"$L\" | awk -v c=\"$ACTIVE\" '$1 == \"-A\" && $2 == c && $(NF - 1) == \"-j\" && $NF == \"DROP\" "
+    "{ $1 = \"\"; $2 = \"\"; print }' | while read -r R; do $IPT -C $FNEW $R 2>/dev/null || $IPT -A $FNEW $R || exit 1; "
+    'done || fail "drops of $ACTIVE not copied"; }'
+)
+
+
 def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: bool = False) -> list[tuple[str, str]]:
     """The apply's steps: DOCKER-USER's pair and FORWARD's, or FORWARD's alone (``forward_only``). FORWARD's pair holds
-    its own drops and never jumps to CHAINS: a release that knows only CHAINS deletes them in its cleanup, and iptables
-    refuses to delete a chain another one still jumps to."""
+    its own drops plus a copy of the drops of DOCKER-USER's chain in force (``_COPY_ACTIVE_DROPS``), and never jumps to
+    CHAINS: a release that knows only CHAINS deletes them in its cleanup, and iptables refuses to delete a chain another
+    one still jumps to."""
     a, b = CHAINS
     fa, fb = FORWARD_CHAINS
     pick_forward = (
@@ -388,7 +402,8 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
             ("probe", _BACKEND_PROBE),
             ("docker-user", _ENSURE_DOCKER_USER),
             ("chains", f"for C in {fa} {fb}; do $IPT -N $C 2>/dev/null; done"),
-            ("pick", pick_forward),
+            ("read", 'RULES=$($IPT -S DOCKER-USER) || fail "DOCKER-USER not readable"'),
+            ("pick", f"ACTIVE=$({_first_ours('RULES', CHAINS)}); {pick_forward}"),
             ("unhook-new", _unhook("FORWARD", "$FNEW")),
             ("flush-new", "$IPT -F $FNEW || fail"),
         ]
@@ -412,6 +427,7 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
         for proto in PROTOCOLS:
             for chain in chains:
                 steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto)} || fail"))
+    steps.append(("forward-copies", _COPY_ACTIVE_DROPS))
     if forward_only:
         return steps + [
             ("forward-jump", _FORWARD_JUMP),
