@@ -379,6 +379,24 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
     assert kwargs["local_volume_path"] == "/root" and kwargs["ssh_client"] is ssh
 
 
+@pytest.mark.asyncio
+async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(svc, monkeypatch):
+    # gateway review at 37f8176: the run kept a container under the pod's name that this edit did not make; the undo
+    # has no replacement id, and must not remove that container by the pod's name
+    payload = _edit_payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    kept = docker_service._SameNameContainerKept("a container named the pod already exists, but this create did not make it")
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=kept))
+    name = _pod_name(payload)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert not [c for c in _docker(ssh.commands, "rm") if c.split()[-1] == name or f" {name} " in c]
+
+
 @pytest.mark.parametrize(
     ("present", "error", "restore_fails", "after_undo", "code"),
     [
@@ -408,6 +426,15 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
         # the undo's move of the stopped original onto its bridge refused by the host's Docker: the host's
         (True, "ordinary", "move", "down", "ExecutorUnreachable"),
         (True, "ordinary", "move", "running", "UnknownError"),
+        # gateway review at 27ac820: the replacement's rules read back missing before its start leave the pod down as
+        # the guard's refusal does: Docker's state is read, never UnknownError for a pod the reboot left down
+        (False, "readback", False, "down", "ExecutorUnreachable"),
+        (True, "readback", False, "running", "UnknownError"),
+        # stand 2544-31: the undo's own guard refused too and the pod is down: neutral, as after any other failure
+        (True, "readback", "guard", "down", "PodDownNotHostFault"),
+        # an edit that failed on anything, whose undo read the rules back missing: the undo's guard refusal as above
+        (True, "ordinary", "readback", "down", "PodDownNotHostFault"),
+        (True, "ordinary", "readback", "running", "UnknownError"),
     ],
     ids=[
         "absent_guard",
@@ -428,6 +455,11 @@ async def test_a_failed_edit_restores_the_previous_container(svc, monkeypatch):
         "bridge_gone_unreadable",
         "undo_move_refused_down",
         "undo_move_refused_running",
+        "readback_refused_absent",
+        "readback_refused_restored",
+        "readback_refused_undo_guard_refused_down",
+        "ordinary_undo_readback_missing_down",
+        "ordinary_undo_readback_missing_running",
     ],
 )
 @pytest.mark.asyncio
@@ -436,7 +468,7 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
 ):
     # DAH-6737 review: the code follows what Docker reports for the pod after the undo, never the undo's own steps
     from payload_models.payloads import FailedContainerErrorCodes
-    from services.docker_service import RentalEgressGuardRefused
+    from services.docker_service import RentalEgressGuardRefused, _RentalEgressRulesMissing
 
     payload = _edit_payload()
     ssh = _ssh_recording(container_present=present, after_undo=after_undo)
@@ -446,6 +478,7 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
     restore_error = {
         "guard": RentalEgressGuardRefused("undo not applied"),
         "move": RentalPodNetworkMoveFailed("Docker SDK move of pod_x onto network lium-rentals-pod_x failed"),
+        "readback": _RentalEgressRulesMissing("undo rules missing"),
     }.get(restore_fails, RuntimeError("sshd"))
     monkeypatch.setattr(
         svc, "_bring_up_existing_container", AsyncMock(side_effect=restore_error if restore_fails else None)
@@ -456,6 +489,7 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
         "guard": RentalEgressGuardRefused("not applied"),
         "bridge": RentalPodBridgeGone("Docker network lium-rentals-pod_x is gone since its egress drop was applied"),
         "drop": RentalDockerTransportDropped("ssh channel closed"),
+        "readback": _RentalEgressRulesMissing("rules missing"),
     }.get(error, RuntimeError("gocryptfs: EPERM"))
     monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", AsyncMock(side_effect=exc))
 
@@ -467,7 +501,8 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
 
     held = [c for c in svc.redis_service.set.await_args_list if str(c.args[0]).startswith(RENTAL_PROBE_FAILED_PREFIX)]
     # the node is held only for its own fault, never with the neutral code (no hold, no provider penalty)
-    if code == "PodDownNotHostFault":
+    # rules read back missing stop new rentals only: no hold on the node (stand 2544-25), whatever the code
+    if code == "PodDownNotHostFault" or error == "readback":
         assert held == []
     elif error in ("guard", "drop") or code == "ExecutorUnreachable":
         assert held
@@ -613,6 +648,74 @@ async def test_a_release_that_stalls_near_the_undos_deadline_keeps_the_undos_res
         # the restored original keeps running and gets the pod's name back
         assert any(c.startswith("/usr/bin/docker rename kept_unmounted_") for c in undo)
         assert not any(c.startswith("/usr/bin/docker stop") for c in undo)
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
+async def test_a_failed_edit_outliving_its_ssh_key_still_restores_the_pod_under_its_start_lock(svc, monkeypatch):
+    # 8 Dec (5e0e8399; review on lium-io#2689): the executor purges the validator's key 15 min after its upload. An
+    # edit whose replacement fails after that undoes itself: its bridge guard and the pod's host start lock each run on
+    # a connection of their own, and one dialled by then is refused ("Permission denied"), leaving the pod down. Both
+    # are opened while the key is there.
+    import asyncssh
+    from services.rental_docker_sdk import ContainerStateSnapshot
+
+    payload = _edit_payload()
+    ssh = _ssh_recording(after_undo="running")
+    _patch_happy(svc, monkeypatch, ssh)
+    key = {"purged": False}
+
+    async def replacement_fails_after_the_purge(*args, **kwargs):
+        key["purged"] = True
+        raise RuntimeError("gocryptfs: EPERM")
+
+    monkeypatch.setattr(svc, "_run_rental_docker_create_with_port_retry", replacement_fails_after_the_purge)
+    dials, holds, holders = [], [], []
+
+    def connection():
+        process = Mock(stdout=Mock(readline=AsyncMock(return_value="held\n")))
+        holders.append(process)
+        conn = Mock(create_process=AsyncMock(side_effect=lambda command: holds.append(command) or process))
+        conn.is_closed = Mock(return_value=False)
+        return conn
+
+    @contextlib.asynccontextmanager
+    async def own_ssh(*args, **kwargs):
+        dials.append(key["purged"])
+        if key["purged"]:
+            raise asyncssh.PermissionDenied("Permission denied for user root on host")
+        yield connection()
+
+    async def reserve(on_ssh, network, token):
+        return None
+
+    async def guard(on_ssh, attempts=None, required_network_id=None):
+        return {}, None
+
+    monkeypatch.setattr(docker_service, "_connect_own_ssh", own_ssh)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.reserve_pod_bridge", reserve)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", guard)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.release_pod_bridge", AsyncMock())
+    svc._hold_pod_start_host_lock = DockerService._hold_pod_start_host_lock.__get__(svc)
+    svc._prepare_known_hosts_policy = AsyncMock(return_value=object())
+    svc._restore_mount_and_sshd_after_start = AsyncMock()
+    client = svc.rental_docker_client_factory.client
+    client.ensure_network = AsyncMock(return_value="guarded-id")
+    client.inspect_container_state = AsyncMock(return_value=ContainerStateSnapshot(
+        status="exited", running=False, restarting=False, exit_code=0, restart_count=0, error=None, oom_killed=False
+    ))
+    client.start = AsyncMock()
+    monkeypatch.setattr(docker_service._EditSwap, "_layer_safe_to_remove", AsyncMock(return_value=False))
+
+    result = await asyncio.wait_for(_run(svc, payload), 10)
+
+    assert isinstance(result, FailedContainerRequest)
+    assert key["purged"]
+    client.start.assert_awaited_once()  # the original pod was started again
+    assert holds == [docker_service._pod_start_fence_hold_command(payload.pod_id)]  # under the pod's host start lock
+    assert True not in dials  # nothing authenticated after the purge
+    assert len(dials) == 2  # the guard's connection and the start lock's, both at the edit's start
+    assert all(p.close.called for p in holders if p.stdout.readline.await_count)  # the lock went with its hold
 
 
 @pytest.mark.parametrize(("undo", "after_undo", "code"), [
@@ -2036,6 +2139,26 @@ async def test_a_kept_container_left_by_a_crashed_edit_is_the_pod_and_stays_kept
     assert _docker(ssh.commands, "rm -fv id-") == []
 
 
+@pytest.mark.asyncio
+async def test_a_recovered_kept_container_is_never_merged_into_an_older_kept_copy(svc, monkeypatch):
+    # the recovered copy was judged with the validator start windows counted, the merge leaves them out:
+    # merged and removed, the files written in those windows would be lost
+    payload = _edit_payload()
+    ssh = _ssh_recording(container_present=False)
+    older = f"kept_unmounted_{payload.pod_id}_1700000000"
+    newest = f"kept_unmounted_{payload.pod_id}_1700000060"
+    ssh.kept = [older, newest]
+    _report_unmounted(ssh)  # both layers hold renter files
+    _patch_happy(svc, monkeypatch, ssh)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, ContainerCreated)
+    assert _docker(ssh.commands, "stop") == [f"/usr/bin/docker stop -t 10 {newest}"]  # recovered, then left as it is
+    assert _docker(ssh.commands, "cp") == []
+    assert _docker(ssh.commands, "rm -fv id-") == []
+
+
 @pytest.mark.parametrize(
     ("mounts", "diff", "kept"),
     [
@@ -2454,3 +2577,27 @@ async def test_a_probe_that_may_still_hold_the_session_stops_the_edit_before_it_
     assert _docker(ssh.commands, "rename") == []
     assert _docker(ssh.commands, "stop") == []
     svc._bring_up_existing_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [True, False])
+async def test_a_create_refused_by_the_rental_egress_read_has_changed_nothing_on_the_node(svc, monkeypatch, edit):
+    # stand check 2544-10: no filler removed, no edited pod parked before the refusal
+    payload = _edit_payload() if edit else _payload()
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+    remove_fillers = AsyncMock()
+    monkeypatch.setattr(svc, "remove_fillers_at_ssh_connect", remove_fillers)
+    monkeypatch.setattr(
+        docker_service,
+        "require_rental_egress_rules",
+        AsyncMock(side_effect=docker_service._RentalEgressRulesMissing("isolation not in place")),
+    )
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, FailedContainerRequest) and result.failure_step == "rental_egress"
+    remove_fillers.assert_not_awaited()
+    svc.clean_existing_containers.assert_not_awaited()
+    assert _docker(ssh.commands, "rename") == [] and _docker(ssh.commands, "stop") == []
+    svc._run_rental_docker_create_with_port_retry.assert_not_awaited()

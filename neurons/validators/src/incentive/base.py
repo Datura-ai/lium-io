@@ -41,6 +41,8 @@ class BaseIncentive(ABC):
         self.burn_service = burn_service or BurnService()
         self.job_results = jobs_results
         self.total_gpu_model_count_map = total_gpu_model_count_map
+        # set when the cycle has no TAO price to score with: the cycle then changes no weights
+        self.price_missing = False
 
     async def calculate_mining_scores(self):
         """Normalize the score of a job result.

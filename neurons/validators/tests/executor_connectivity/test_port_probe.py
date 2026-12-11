@@ -262,5 +262,6 @@ async def test_port_probe_skips_later_tiers_after_a_hung_start(mocker):
 
     assert list(result.failed) == ports
     assert result.tier == "batch"
+    assert result.start_hung is True  # DAH-7833: the port check defers on it instead of publishing no ports
     semi.verify.assert_not_called()
     fallback.verify.assert_not_called()

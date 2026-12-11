@@ -13,6 +13,7 @@ from services.executor_image_policy import (
     ImageVerdict,
 )
 from services.default_docker_image_digest_service import executor_build_published as real_executor_build_published
+from services.task.availability import run_availability_errors
 from services.task.checks.executor_image import ExecutorImageCheck
 from services.task.messages import ExecutorImageMessages as Msg
 from services.task.score_calculator import calculate_scores
@@ -210,14 +211,17 @@ async def test_an_older_published_build_fails_only_a_free_node(no_registry_looku
 
 @pytest.mark.asyncio
 async def test_current_build_needs_no_registry_lookup(no_registry_lookup_for_executor_build):
+    bound = specs()
+    bound["docker"]["containers"].append({"container_id": "other-id", "digest": STALE_DIGEST, "name": "x-executor-2"})
     context = make_context(
         config=build_context_config(executor_image_snapshot=policy()),
-        state=build_state(specs=specs(), rented_data=SimpleNamespace(executors={})),
+        state=build_state(specs=bound, rented_data=SimpleNamespace(executors={})),
     )
 
     result = await ExecutorImageCheck().run(context)
 
     assert result.passed is True
+    assert result.updates["state"].executor_image_report.status is ImageVerdict.CURRENT
     no_registry_lookup_for_executor_build.assert_not_awaited()
 
 
@@ -300,3 +304,28 @@ def test_only_an_outdated_image_text_says_a_rented_node_keeps_its_incentive():
     assert "keeps its rental and incentive" in outdated_image_remediation("executor:latest", "OUTDATED")
     unofficial = outdated_image_remediation("executor:latest", "UNOFFICIAL")
     assert "incentive" not in unofficial and unofficial.endswith("stopped-updating.")
+
+
+LOOKALIKE = {"container_id": "lookalike-id", "digest": EXECUTOR_DIGEST, "name": "x-executor-1"}
+
+
+# the scrape binds the executor to the container it runs in; another container's image never stands in for it, and a
+# free node that fails on it is hidden at once, not left rentable until a sweep
+@pytest.mark.parametrize("docker_fields", [{"container_id": ""}, {"container_id": "agent-id"}, {}])
+@pytest.mark.asyncio
+async def test_a_current_image_in_another_container_never_reads_current(
+    docker_fields, no_registry_lookup_for_executor_build
+):
+    no_registry_lookup_for_executor_build.side_effect = real_executor_build_published
+    node_specs = {"docker": {**docker_fields, "containers": [LOOKALIKE]}}
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        state=build_state(specs=node_specs, rented_data=SimpleNamespace(executors={})),
+    )
+
+    result = await ExecutorImageCheck().run(context)
+    hidden = run_availability_errors(False, [result.event])
+
+    assert result.passed is False
+    assert result.updates["state"].executor_image_report.status is ImageVerdict.UNOFFICIAL
+    assert [e["what_we_saw"]["failed_reason"] for e in hidden] == ["EXECUTOR_IMAGE_UNOFFICIAL"]

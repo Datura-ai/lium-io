@@ -45,6 +45,12 @@ class BackendMessageType(enum.Enum):
     LockPodGpuClocksRequest = "LockPodGpuClocksRequest"
     # 2.6.0: validate one node now (a provider's "Recheck now")
     RecheckExecutorRequest = "RecheckExecutorRequest"
+    # delete a moved pod's container on the node it left, by its create id (and its boot, when the backend knows it)
+    ContainerDeleteOnNodeLeftRequest = "ContainerDeleteOnNodeLeftRequest"
+    # the backend handled a PodGpuResetResult; the validator stops keeping that reset's answer
+    GpuResetResultReceipt = "GpuResetResultReceipt"
+    # on every connect: the resets the backend still awaits; the validator drops every other answer kept for a receipt
+    AwaitedGpuResets = "AwaitedGpuResets"
 
 
 BACKEND_MESSAGES: Registry[BackendMessage] = Registry(BackendMessageType)
@@ -86,6 +92,9 @@ class ExternalVolumeInfo(pydantic.BaseModel):
     iam_user_access_key: str = pydantic.Field(repr=False)
     iam_user_secret_key: str = pydantic.Field(repr=False)
     session_token: str | None = pydantic.Field(default=None, repr=False)
+    # an S3-compatible store other than AWS (DAH-7653); absent means AWS S3, as before
+    endpoint: str | None = None
+    region: str | None = None
 
 
 class BootstrapRestoreSpec(pydantic.BaseModel):
@@ -206,6 +215,20 @@ class ContainerDeleteRequest(ContainerRequest):
 
 
 @BACKEND_MESSAGES.register
+class ContainerDeleteOnNodeLeftRequest(ContainerDeleteRequest):
+    """A ContainerDeleteRequest for the node a moved pod left. The validator removes, by the inspected ID, only the
+    pod's container labelled with this pod and `create_command_id`; anything else under the name is kept and answered
+    `NotTheNodeLeft`. The delete is sent before the replacement create, which gets another create id, so the label
+    alone tells the container the pod left from any later one.
+    Its own type, not a field: a validator that does not know it refuses the message instead of deleting unchecked."""
+
+    message_type: BackendMessageType = BackendMessageType.ContainerDeleteOnNodeLeftRequest
+    # the `command_id` of the ContainerCreateRequest that placed the pod on the node it left (the pod's create command
+    # id there): the validator removes only a container that create made, never a later placement's on the same boot
+    create_command_id: str
+
+
+@BACKEND_MESSAGES.register
 class AddSshPublicKeyRequest(ContainerRequest):
     message_type: BackendMessageType = BackendMessageType.AddSshPublicKey
     container_name: str
@@ -319,6 +342,26 @@ class ResetPodGpuRequest(ContainerRequest):
     request_id: str
     # the plaintext path of an encrypted pod volume: the restart remounts it; without it such a pod is refused
     local_volume_path: str | None = None
+    # True: the backend sends GpuResetResultReceipt once it has handled the result, and the validator keeps the
+    # finished answer until then or the pod's delete, so a resend replays it. False (an older backend): kept 900 s
+    answer_until_receipt: bool = False
+
+    @pydantic.model_validator(mode="after")
+    def _kept_answer_needs_its_command_id(self) -> ResetPodGpuRequest:
+        # the validator keeps the answer under the command_id: without one, a resend would run the reset again
+        if self.answer_until_receipt and not self.command_id:
+            raise ValueError("answer_until_receipt requires a command_id")
+        return self
+
+
+@BACKEND_MESSAGES.register
+class GpuResetResultReceipt(ContainerRequest):
+    """The backend handled the `PodGpuResetResult` of the reset sent with `command_id` = `reset_command_id`. Sent for
+    every result it reads, a replay or a late one included; the validator drops that reset's kept answer."""
+
+    message_type: BackendMessageType = BackendMessageType.GpuResetResultReceipt
+    # not `command_id`: the validator dedupes requests on that
+    reset_command_id: str
 
 
 @BACKEND_MESSAGES.register
@@ -370,6 +413,18 @@ class RecheckExecutorRequest(BackendMessage):
 
     message_type: BackendMessageType = BackendMessageType.RecheckExecutorRequest
     executor_id: str
+
+
+@BACKEND_MESSAGES.register
+class AwaitedGpuResets(BackendMessage):
+    """Sent once on every connect, before any resend: the `command_id`s of the resets sent with `answer_until_receipt`
+    that the backend still awaits from this validator. The validator drops every other answer it keeps until a receipt
+    (a reset still running is left to finish), so an answer for a pod now served elsewhere does not stay forever. An
+    answer the backend no longer awaits is never resent, so dropping it never runs a reset twice. A backend that
+    sends no list changes nothing; an older validator ignores the message."""
+
+    message_type: BackendMessageType = BackendMessageType.AwaitedGpuResets
+    reset_command_ids: list[str]
 
 
 # --- typeless replies on the socket -----------------------------------------------------------------

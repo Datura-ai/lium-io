@@ -87,6 +87,9 @@ jobs:
       # same pin as lium-platform's CI
       - run: pip install ruff==0.15.5
       - run: ruff check --select F,ASYNC210,ASYNC251,TID251 --ignore F541 --extend-exclude migrations neurons datura watchtower
+      # this repository is public: comments and docs state settings and reasons, never demand figures (counts, utilisation)
+      - name: public text carries no business figures
+        run: python3 scripts/check_public_figures.py
 
   validators:
     name: Validators Tests
@@ -164,8 +167,57 @@ jobs:
       - name: Install dependencies
         run: pdm install
 
+      # The real-restic tests run the binary the Dockerfile pins. They used to download it from GitHub releases in
+      # every run, and a bad download failed the merge queue (run 46613279533). It now comes from the cache that the
+      # restic-cache job fills on main, once per pin. Only a cache miss fetches it, in this step, checksum-verified.
+      - name: Restic pin
+        id: restic-pin
+        run: echo "key=restic-amd64-$(sed -n 's/^ARG RESTIC_LINUX_AMD64_SHA256=//p' Dockerfile)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore restic
+        id: restic
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/restic-bin
+          key: ${{ steps.restic-pin.outputs.key }}
+
+      - name: Fetch restic (cache miss)
+        if: steps.restic.outputs.cache-hit != 'true'
+        run: ../../.github/scripts/fetch-restic.sh ~/restic-bin
+
+      - name: Put restic on PATH
+        run: echo "$HOME/restic-bin" >> "$GITHUB_PATH"
+
       - name: Run tests
         run: mkdir -p tmp && pdm run pytest tests/ -v --tb=short
+
+  restic-cache:
+    # Fills the main-scoped restic cache the executor job restores. A merge-group or PR run can read main's caches but
+    # not another group's, and with the queue on, the executor job never runs on main. So this job is the one that
+    # saves it. It is a cache hit, a few seconds, except after the Dockerfile's restic pin changes.
+    name: Restic cache
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Restic pin
+        id: restic-pin
+        run: echo "key=restic-amd64-$(sed -n 's/^ARG RESTIC_LINUX_AMD64_SHA256=//p' neurons/executor/Dockerfile)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache restic
+        id: restic
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/restic-bin
+          key: ${{ steps.restic-pin.outputs.key }}
+
+      - name: Fetch restic (cache miss)
+        if: steps.restic.outputs.cache-hit != 'true'
+        run: .github/scripts/fetch-restic.sh ~/restic-bin
 
   miners:
     # neurons/miners/tests never ran in CI; the miner talks to the portal API and the

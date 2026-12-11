@@ -170,6 +170,11 @@ class Settings(BaseSettings):
     BACKEND_COMMAND_CLAIM_TTL_SECONDS: int = Field(default=60, gt=0)
     BACKEND_COMMAND_HEARTBEAT_SECONDS: float = Field(default=20, gt=0)
     BACKEND_COMMAND_ANSWER_TTL_SECONDS: int = Field(default=900, gt=0)
+    # the chain read in one backend request's miner address lookup on a cold cache, which can hang, and separately
+    # the wait behind another caller's first load; the portal read and its cached-snapshot fallback keep their own
+    # bounds (the portal's is 60 s), so 60 + 60 + 60 s leaves the request its failure answer inside the backend's
+    # own wait (300 s for a GPU reset)
+    MINER_LOOKUP_CHAIN_READ_TIMEOUT_SECONDS: float = Field(default=60, gt=0)
     # DAH-5592: how long a host-fault create failure is sent again on each new backend socket (redis_service)
     HOST_FAULT_FAILURE_RESEND_SECONDS: int = Field(default=2 * 3600, gt=0)
     COMPUTE_APP_URI: str = Field(env="COMPUTE_APP_URI", default="wss://lium.io/api")
@@ -220,6 +225,16 @@ class Settings(BaseSettings):
     # ships CUDA 13.0. Non-compliant unrented executors are fully gated (multiplier 0).
     # Currently-rented executors are always exempt.
     MIN_NVIDIA_DRIVER_VERSION: str = Field(env="MIN_NVIDIA_DRIVER_VERSION", default="580.65.06")
+    # A second floor per driver branch (the major version): a driver is compared with the floor of the highest listed
+    # branch at or below its own; one older than the lowest listed branch is below. off = not checked; log (default) =
+    # the NVML check event records the floor a driver is below, nothing else changes; on = below it counts as below
+    # MIN_NVIDIA_DRIVER_VERSION (the incentive gate and the rental probe). Set on only with the security owner.
+    NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE: Literal["off", "log", "on"] = Field(
+        env="NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", default="log"
+    )
+    NVIDIA_DRIVER_BRANCH_FLOORS: str = Field(
+        env="NVIDIA_DRIVER_BRANCH_FLOORS", default="580.159.03,595.71.05", pattern=r"^\d+(\.\d+)+(,\d+(\.\d+)+)*$"
+    )
 
     TIME_DELTA_FOR_EMISSION: float = 0.01
 
@@ -347,39 +362,16 @@ class Settings(BaseSettings):
     # keep the full NETWORK_TIMEOUT_SECONDS, because a package's speed is set by its source, not by the node
     # (DAH-7126). A library without sizing ignores the keys and waits the full time.
     VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS: int = Field(env="VERIFYX_NETWORK_MIN_TIMEOUT_SECONDS", default=45)
-    # liumd phase 1 (DAH-2834): for an executor whose `/version` advertises `local_verify/1`, run the
-    # capability matmul and VerifyX with ONE signed `POST /verify` instead of the SSH commands, and
-    # judge the answer with the same unseal/verify code. The POST travels through a direct-tcpip
-    # channel of the pipeline's SSH session to the executor's loopback port (`/version` names it);
-    # the executor refuses any other peer. Any refusal, timeout, mismatch or local failure falls
-    # back to the SSH path for that step (logged per outcome, `[local_verify]`).
-    # Whole-call budget for `POST /verify` (seconds). Only the first pass calls it (a full-size VerifyX
-    # stays on SSH), so keep this above VERIFYX first-pass p90 (90 s) + matmul.
-    # The executor is told to stop 30 s earlier (`deadline_s` = this − 30, min 5) so a cut answer
-    # with finished steps inside still arrives inside the budget.
-    LOCAL_VERIFY_TIMEOUT_SECONDS: int = Field(env="LOCAL_VERIFY_TIMEOUT_SECONDS", default=240)
-    # `GET /version` (connect, and twice this as its whole budget) and the tunnel's local bind and
-    # connect; the direct-tcpip channel open on the executor runs inside the whole-call budget.
+    # `GET /version` connect timeout; twice this is its whole budget.
     LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS: int = Field(env="LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS", default=5)
-    # The liumd shadow: after the pipeline has produced the node's result, run the same
-    # GPU steps again through `liumd run` on an SSH exec channel of the same session and log one
-    # `[liumd_shadow] comparison` line per node (per-step verdicts, agreement, durations). Nothing
-    # it finds is scored or stored: the result is built before it starts. Off: nothing new runs.
-    VALIDATOR_LIUMD_SHADOW: bool = Field(env="VALIDATOR_LIUMD_SHADOW", default=False)
-    # DAH-2834: hardware identity from the machine scrape's `gpu_identity` block (NVML, driver
-    # procfs, PCI sysfs). Requires VALIDATOR_LIUMD_SPECS. `shadow` logs one `[liumd_evidence]`
-    # line per node and never scores; `enforce` fails the scrape check on a mismatch, or when
-    # liumd cannot produce the scrape at all (fail-closed; the Python fallback would bypass the
-    # gate), which ends the run at score 0. Timing, clocks, TFLOPS and bandwidth stay
-    # measurements on the run and are never judged here.
     VALIDATOR_LIUMD_EVIDENCE_MODE: Literal["shadow", "enforce"] = Field(
         env="VALIDATOR_LIUMD_EVIDENCE_MODE", default="shadow"
     )
-    # Use the full machine-scrape document returned by the same early `liumd run` instead of
-    # running the Python machine scrape. Off: Python remains authoritative and the early run is
-    # only compared in the shadow. On: a liumd document that cannot be read (unavailable, empty,
-    # malformed or timed out) falls back to the Python scrape for that node.
-    VALIDATOR_LIUMD_SPECS: bool = Field(env="VALIDATOR_LIUMD_SPECS", default=False)
+    # shadow: a node with no kernel GPU list is only logged; enforce: it fails the cycle. The backend's
+    # KERNEL_GPU_UUID_DUPLICATE_ENFORCE is the other half of the same switch: flip both together.
+    VALIDATOR_KERNEL_GPU_UUID_MODE: Literal["shadow", "enforce"] = Field(
+        env="VALIDATOR_KERNEL_GPU_UUID_MODE", default="shadow"
+    )
     # Prod repair path: fetch the liumd manifest from lium-io main and replace a missing/stale
     # /usr/local/bin/liumd only after the manifest sha256 matches.
     LIUMD_BINARY_REFRESH_ENABLED: bool = Field(env="LIUMD_BINARY_REFRESH_ENABLED", default=False)
@@ -388,19 +380,30 @@ class Settings(BaseSettings):
         default="https://raw.githubusercontent.com/Datura-ai/lium-io/main/neurons/executor/liumd/manifest.json",
     )
     LIUMD_BINARY_PATH: str = Field(env="LIUMD_BINARY_PATH", default="/usr/local/bin/liumd")
-    # The shadow's whole-call budget (seconds), clipped to what the executor task has left; the
-    # intent's `deadline_s` is this − 30. Sized for a scored cycle, where VerifyX (p90 about 150 s)
-    # and the matmul (at most 120 s) run one after the other.
+    # The liumd facts read's whole-call budget (seconds); the intent's `deadline_s` is this - 30.
     LIUMD_SHADOW_TIMEOUT_SECONDS: int = Field(env="LIUMD_SHADOW_TIMEOUT_SECONDS", default=330)
-    # The executors the shadow runs on: comma-separated
-    # `miner_hotkey/executor_uuid/address/ssh_port` entries, or `all` for every executor. A
-    # listed entry is meant to be a reserved, non-rentable dev executor; `all` can include
-    # rentable nodes, so it refuses to start with GPU steps enabled until the rental-overlap
-    # guard lands. A pod or filler started after the cycle's snapshot is not seen, so on a
-    # rentable node the shadow could run its GPU/RAM/disk/network probe next to a workload.
-    # Executor UUIDs are miner-chosen, so an entry matches only that miner's executor at that SSH
-    # endpoint. Empty = none.
-    LIUMD_SHADOW_RESERVED_EXECUTORS: str = Field(env="LIUMD_SHADOW_RESERVED_EXECUTORS", default="")
+    # Each GPU step: off = SSH only; shadow = SSH decides, liumd runs beside it and only logs;
+    # enforce = liumd decides and the SSH step is not run.
+    VALIDATOR_LIUMD_MATMUL: Literal["off", "shadow", "enforce"] = Field(
+        env="VALIDATOR_LIUMD_MATMUL", default="off"
+    )
+    VALIDATOR_LIUMD_VERIFYX: Literal["off", "shadow", "enforce"] = Field(
+        env="VALIDATOR_LIUMD_VERIFYX", default="off"
+    )
+    # Shadow sampling cadence: one sampled cycle in N, the same rule for every node. Staging 1,
+    # prod 4.
+    LIUMD_SHADOW_EVERY_N_CYCLES: int = Field(
+        env="LIUMD_SHADOW_EVERY_N_CYCLES", default=4, ge=1
+    )
+    # The VerifyX cap around the liumd call; matmul is sized from the card count and the SSH
+    # check's own per-card timeout, so it needs no setting.
+    LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS", default=210
+    )
+    # Enforce runs early, so its cap must leave the rest of the 15-minute cycle for later checks.
+    LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS: int = Field(
+        env="LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS", default=210
+    )
     # DAH-6804: the boot-time layer reset (nvidia_docker_sysbox_setup.sh --install-layer-reset) on Sysbox hosts whose
     # unit is missing or older than the setup script's, on hosts with no rental. off (default) = install nothing;
     # allowlist = install on SYSBOX_LAYER_RESET_INSTALL_HOTKEYS (comma-separated miner hotkeys) only; all = every host;
@@ -410,6 +413,19 @@ class Settings(BaseSettings):
         env="SYSBOX_LAYER_RESET_INSTALL", default="off"
     )
     SYSBOX_LAYER_RESET_INSTALL_HOTKEYS: str = Field(env="SYSBOX_LAYER_RESET_INSTALL_HOTKEYS", default="")
+    # An unrented node whose Sysbox is older than SYSBOX_MIN_VERSION is not listed (SysboxRequiredCheck). off = not
+    # checked; log (default) = passes, the event records the old version; on = fails, and a rented node below it takes
+    # no new rentals while its running rental is kept. Not on yet: providers get 48
+    # hours' notice to re-run the installer first. The security owner sets on when the notice ends.
+    SYSBOX_MIN_VERSION_ENFORCE: Literal["off", "log", "on"] = Field(env="SYSBOX_MIN_VERSION_ENFORCE", default="log")
+    SYSBOX_MIN_VERSION: str = Field(env="SYSBOX_MIN_VERSION", default="0.7.2", pattern=r"^\d+\.\d+\.\d+$")
+    # Sysbox itself on hosts with no rental whose version is older than the bundled setup script pins: the validator
+    # starts that script's --upgrade-sysbox as a host unit (SysboxUpgradeCheck). It stops the executor, restarts Docker
+    # and starts the executor again, so all (default) reaches each host in its own six-hour slot within 48 hours, not
+    # the fleet at once; SYSBOX_UPGRADE_HOTKEYS (comma-separated miner hotkeys) do not wait for a slot, and allowlist
+    # upgrades only them. off stops it: the security owner sets it if upgraded hosts start failing.
+    SYSBOX_UPGRADE: Literal["off", "allowlist", "all"] = Field(env="SYSBOX_UPGRADE", default="all")
+    SYSBOX_UPGRADE_HOTKEYS: str = Field(env="SYSBOX_UPGRADE_HOTKEYS", default="")
     # DAH-7354: lium-sysbox-runc (nvidia_docker_sysbox_setup.sh --install-runtime-wrapper) as Docker's sysbox-runc
     # runtime on Sysbox hosts, rented ones too (it reloads Docker, restarts nothing). off (default) = install nothing;
     # allowlist = SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS only; all = every host; remove = --remove-runtime-wrapper.
@@ -420,11 +436,6 @@ class Settings(BaseSettings):
         env="SYSBOX_RUNTIME_WRAPPER_INSTALL", default="off"
     )
     SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS: str = Field(env="SYSBOX_RUNTIME_WRAPPER_INSTALL_HOTKEYS", default="")
-    # The shadow can run only the fact steps while the Python path still owns VerifyX and matmul.
-    # Flip this on when liumd's GPU checks are the thing being compared again.
-    LIUMD_SHADOW_GPU_STEPS_ENABLED: bool = Field(
-        env="LIUMD_SHADOW_GPU_STEPS_ENABLED", default=False
-    )
     # DAH-2671 spec-truth checks. Each pair follows the shadow-first pattern:
     # CHECK_ENABLED is the master switch — shadow mode computes the signal and emits the event/log
     # but returns passed=True and never changes score; ENFORCEMENT (only effective while
@@ -501,6 +512,10 @@ class Settings(BaseSettings):
     # pinned or throttled the renter below 95% of its advertised cores, and zero its score. A raised
     # oom_score_adj is recorded only, never scored.
     RENTED_POD_RESOURCES_CHECK_ENABLED: bool = Field(env="RENTED_POD_RESOURCES_CHECK_ENABLED", default=True)
+    # a rented image without sshd gets the pinned static OpenSSH (services/static_sshd.py) instead of an
+    # apt install from public mirrors; with CRITICAL=1 in its versions.env, running pods on it get the new build too.
+    # On by default so a critical pin reaches pods without a per-deployment step; set false only to roll back.
+    STATIC_SSHD_ENABLED: bool = Field(env="STATIC_SSHD_ENABLED", default=True)
     # RentedPodNetworkCheck logs a pod's network summary as a warning for review from this count up.
     RENTED_POD_OUTBOUND_FANOUT_DESTINATIONS: int = Field(
         env="RENTED_POD_OUTBOUND_FANOUT_DESTINATIONS", default=256, gt=0
@@ -564,6 +579,8 @@ class Settings(BaseSettings):
     # A node whose containers cannot reach the internet passed every check. CHECK runs the rental probe's
     # `egress` step, which resolves and fetches pypi.org inside its renter container, and fails the
     # probe on it with NO_OUTBOUND_INTERNET (score 0). Slow still passes. Decider: taiberium; backup jam6099.
+    # The same flag gates ContainerOutboundCheck, which runs that probe every cycle on the node's container networks
+    # in shadow only (logged and reported, never scored; no setting turns it live).
     NO_OUTBOUND_INTERNET_CHECK_ENABLED: bool = Field(env="NO_OUTBOUND_INTERNET_CHECK_ENABLED", default=True)
     # ticket-0361: a node failed 16 rents in 24 h, every one a template it did not have cached; its
     # dockerd pulls through the mirror docker.m.daocloud.io, whose DNS lookup times out, while cached
@@ -700,6 +717,9 @@ class Settings(BaseSettings):
     # per-card rate the average is built from; 24 left a lone 1-GPU Spot node unpaid for its first
     # day of Default Job and after every restart.
     FILLER_REVENUE_MIN_GPU_HOURS: float = Field(env="FILLER_REVENUE_MIN_GPU_HOURS", default=2.0)
+    # DAH-7118: credit a node's last pass for a cycle the rental-change rule withholds (DAH-6564). False: the
+    # cycle is withheld as before and each credit it would have given is logged ("would credit")
+    RENTAL_CHANGE_CARRY_ENABLED: bool = Field(env="RENTAL_CHANGE_CARRY_ENABLED", default=False)
     # The same threshold for a secure node (the secure floor): kept at 24 GPU-hours, since its
     # top-up is bounded by the remaining burn allocation, not by what the fillers earned.
     SECURE_FILLER_REVENUE_MIN_GPU_HOURS: float = Field(
@@ -775,32 +795,6 @@ class Settings(BaseSettings):
 
     def get_allowed_advisory_ids(self) -> set[str]:
         return {s.strip() for s in self.TDX_ALLOWED_ADVISORY_IDS.split(",") if s.strip()}
-
-    def get_liumd_shadow_reserved_executors(self) -> set[tuple[str, str, str, int]] | None:
-        """`LIUMD_SHADOW_RESERVED_EXECUTORS` as (miner_hotkey, executor_uuid, address, ssh_port).
-
-        `all` means every executor. A malformed entry raises ValueError rather than being dropped.
-        """
-        if self.LIUMD_SHADOW_RESERVED_EXECUTORS.strip().lower() == "all":
-            if self.LIUMD_SHADOW_GPU_STEPS_ENABLED:
-                raise ValueError(
-                    "LIUMD_SHADOW_RESERVED_EXECUTORS=all cannot enable GPU steps until the "
-                    "rental-overlap guard exists; list the executors instead"
-                )
-            return None
-        reserved = set()
-        for entry in self.LIUMD_SHADOW_RESERVED_EXECUTORS.split(","):
-            if not entry.strip():
-                continue
-            fields = [f.strip() for f in entry.split("/")]
-            if len(fields) != 4 or not all(fields) or not fields[3].isdigit():
-                raise ValueError(
-                    "LIUMD_SHADOW_RESERVED_EXECUTORS entry is not "
-                    f"miner_hotkey/executor_uuid/address/ssh_port: {entry.strip()!r}"
-                )
-            hotkey, uuid, address, ssh_port = fields
-            reserved.add((hotkey, uuid, address, int(ssh_port)))
-        return reserved
 
     def get_allowed_gpu_hwmodels(self) -> set[str]:
         return {s.strip() for s in self.GPU_ATTESTATION_ALLOWED_HWMODELS.split(",") if s.strip()}

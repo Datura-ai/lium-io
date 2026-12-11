@@ -1,9 +1,14 @@
 import enum
 import json
 import re
+import uuid as uuid_lib
 
 import pydantic
 from datura.requests.base import BaseRequest
+
+
+# DAH-6740: the executor's answers on whether a key was issued for its miner; anything else is kept as "unrecognised"
+SSH_KEY_MINER_BINDINGS = frozenset({"bound", "owner_set", "legacy", "bad_signature", "mismatch"})
 
 
 class RequestType(enum.Enum):
@@ -69,6 +74,15 @@ def _require(pattern: re.Pattern, value: str, field: str) -> str:
     return value
 
 
+def canonical_executor_id(value: str) -> str:
+    """One machine has one id: case or brace/dash variants of a UUID would otherwise key a second pipeline and
+    score. Every executor id in a miner's answer goes through this, so the lists compared against each other agree."""
+    try:
+        return str(uuid_lib.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        return value
+
+
 class ExecutorSSHInfo(pydantic.BaseModel):
     uuid: str
     address: str
@@ -95,6 +109,22 @@ class ExecutorSSHInfo(pydantic.BaseModel):
     # registration. The validator requires the machine it reached to be set up for them. None from an older miner.
     expected_node_hotkeys: list[str] | None = None
     expected_account_claim: str | None = None
+    # DAH-6740: the executor's own check of whether this key was issued for its miner (bound, owner_set, legacy,
+    # bad_signature, mismatch), as it answered the upload. Not enforced; the validator only logs it. None from an older
+    # executor or miner.
+    ssh_key_miner_binding: str | None = None
+
+    @pydantic.field_validator("uuid")
+    @classmethod
+    def _canonical_uuid(cls, value: str) -> str:
+        return canonical_executor_id(value)
+
+    @pydantic.field_validator("ssh_key_miner_binding", mode="before")
+    @classmethod
+    def _binding_never_rejects(cls, value: object) -> str | None:
+        # only logged, so no value may fail the answer it rides on: an odd one (another type, or a string that cannot be
+        # encoded, such as a lone surrogate) would 500 the whole reply and lose its healthy executors too
+        return value if value is None or (isinstance(value, str) and value in SSH_KEY_MINER_BINDINGS) else "unrecognised"
 
     @pydantic.field_validator("ssh_username")
     @classmethod
@@ -166,6 +196,16 @@ class AcceptSSHKeyRequest(BaseMinerRequest):
     # (its `detail`, cut short). Such a node is reachable: the validator names the refusal instead of "could not
     # reach". None from an older miner.
     refused_executors: dict[str, str] | None = None
+
+    @pydantic.field_validator("known_executor_ids")
+    @classmethod
+    def _canonical_known_ids(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else [canonical_executor_id(v) for v in value]
+
+    @pydantic.field_validator("refused_executors")
+    @classmethod
+    def _canonical_refused_ids(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        return None if value is None else {canonical_executor_id(k): v for k, v in value.items()}
 
 
 class SSHKeyRemoved(BaseMinerRequest):

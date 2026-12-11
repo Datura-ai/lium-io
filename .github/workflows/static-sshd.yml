@@ -1,0 +1,90 @@
+name: static-sshd
+
+# the static OpenSSH the validator copies into rented pods whose image has no sshd
+# (neurons/validators/src/services/assets/static_sshd). Per architecture: the OpenSSH tarball's signature is checked
+# against the pinned release key, the build runs twice and both outputs must match byte for byte, and they must match
+# the committed copy. The build is uploaded as an artifact (what a pin change commits) and smoke-tested in images
+# without sshd: key login, no password login, sftp, and a critical push onto the running sshd.
+on:
+  pull_request:
+    paths:
+      - 'neurons/validators/src/services/assets/static_sshd/**'
+      - 'neurons/validators/src/services/assets/sshd_bootstrap.sh'
+      - 'neurons/validators/src/services/static_sshd.py'
+      - '.github/scripts/static_sshd_smoke.py'
+      - '.github/workflows/static-sshd.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'neurons/validators/src/services/assets/static_sshd/**'
+      - 'neurons/validators/src/services/assets/sshd_bootstrap.sh'
+      - 'neurons/validators/src/services/static_sshd.py'
+      - '.github/scripts/static_sshd_smoke.py'
+      - '.github/workflows/static-sshd.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: static-sshd-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      ASSETS: neurons/validators/src/services/assets/static_sshd
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: the OpenSSH tarball is signed by the pinned release key
+        run: |
+          set -eu
+          set -a; . "$ASSETS/versions.env"; set +a
+          d="$RUNNER_TEMP/sig"; mkdir -p "$d/gnupg"; chmod 700 "$d/gnupg"
+          base="https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-$OPENSSH_VERSION.tar.gz"
+          curl -fsSL -o "$d/openssh.tar.gz" "$base"
+          curl -fsSL -o "$d/openssh.tar.gz.asc" "$base.asc"
+          curl -fsSL -o "$d/release_key.asc" https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/RELEASE_KEY.asc
+          echo "$OPENSSH_SHA256  $d/openssh.tar.gz" | sha256sum -c -
+          export GNUPGHOME="$d/gnupg"
+          gpg --batch --quiet --import "$d/release_key.asc"
+          gpg --batch --status-fd 1 --verify "$d/openssh.tar.gz.asc" "$d/openssh.tar.gz" > "$d/status"
+          grep -q "VALIDSIG .*$OPENSSH_SIGNER_FPR" "$d/status"
+      - name: build twice, byte for byte
+        run: |
+          set -eu
+          "$ASSETS/build.sh" "$RUNNER_TEMP/a/$ARCH"
+          "$ASSETS/build.sh" "$RUNNER_TEMP/b/$ARCH"
+          diff -r "$RUNNER_TEMP/a/$ARCH" "$RUNNER_TEMP/b/$ARCH"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: static-sshd-${{ matrix.arch }}
+          path: ${{ runner.temp }}/a/${{ matrix.arch }}
+          if-no-files-found: error
+      - name: smoke test in images without sshd
+        run: |
+          set -eu
+          . "$ASSETS/versions.env"
+          for image in "$ALPINE_IMAGE" \
+              ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b; do
+            python3 -I .github/scripts/static_sshd_smoke.py "$RUNNER_TEMP/a" "$ARCH" "$image"
+          done
+      - name: the committed build is this build
+        run: |
+          if ! diff -r "$RUNNER_TEMP/a/$ARCH" "$ASSETS/$ARCH"; then
+            echo "::error::$ASSETS/$ARCH differs from this build: commit the static-sshd-$ARCH artifact there"
+            exit 1
+          fi
