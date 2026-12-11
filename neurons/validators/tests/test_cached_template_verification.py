@@ -1180,6 +1180,34 @@ async def test_a_target_restored_after_another_push_opens_a_new_window(context_f
 
 
 @pytest.mark.asyncio
+async def test_a_default_tag_moved_away_and_back_opens_a_new_window(context_factory):
+    # Review: lium1 -> lium5 -> lium1. The lium1 key is not judged while lium5 is the default, so only the
+    # cycle's default list can tell it left; on its return it is current from then, not from its first sighting.
+    redis = _fake_redis_service()
+    lium1, lium5, other = "daturaai/pytorch:lium1", "daturaai/pytorch:lium5", "daturaai/pytorch:cuda13"
+
+    await redis.note_default_image_refs([lium1, other])
+    await redis.target_current_since(lium1, f"{lium1}@sha256:aaa", 1_000.0, 3600)
+    await redis.target_current_since(other, f"{other}@sha256:bbb", 1_000.0, 3600)
+    await redis.note_default_image_refs([lium5, other])
+    await redis.note_default_image_refs([lium1, other])
+
+    assert await redis.target_current_since(lium1, f"{lium1}@sha256:aaa", 3_000.0, 3600) == 3_000.0
+    assert await redis.target_current_since(other, f"{other}@sha256:bbb", 3_000.0, 3600) == 1_000.0
+
+
+@pytest.mark.asyncio
+async def test_an_empty_default_list_forgets_no_window(context_factory):
+    redis = _fake_redis_service()
+    ref = "daturaai/pytorch:lium1"
+    await redis.note_default_image_refs([ref])
+    await redis.target_current_since(ref, f"{ref}@sha256:aaa", 1_000.0, 3600)
+    await redis.note_default_image_refs([])
+
+    assert await redis.target_current_since(ref, f"{ref}@sha256:aaa", 3_000.0, 3600) == 1_000.0
+
+
+@pytest.mark.asyncio
 async def test_an_update_pending_verdict_tells_the_rental_probe_to_skip(context_factory):
     # Review: UPDATE_PENDING passes a node that still holds the previous image; the rental probe needs the current one.
     doc = _prefetch_doc(**_ESTABLISHED, expected_digest="sha256:bbb")

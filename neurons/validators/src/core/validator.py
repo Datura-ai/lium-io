@@ -20,6 +20,7 @@ from services.attestation_service import AttestationService
 from services.default_docker_image_digest_service import (
     fetch_default_image_digests,
     fetch_executor_image_digest,
+    shared_config_image_refs,
 )
 from services.docker_service import DockerService
 from services.executor_image_policy import build_expected_image_snapshot, normalize_sha256_digest
@@ -455,6 +456,16 @@ class Validator:
                     logger.error(
                         _m(
                             "[sync] default docker image digest fetch failed; digest checks skip this cycle",
+                            extra=get_extra_info({**self.default_extra, "error": str(exc)}),
+                        ),
+                    )
+                # a default image that left the list and came back gets a new pre-pull window
+                try:
+                    await self.redis_service.note_default_image_refs(shared_config_image_refs())
+                except Exception as exc:
+                    logger.warning(
+                        _m(
+                            "[sync] default image refs not recorded; a returning default keeps its old window",
                             extra=get_extra_info({**self.default_extra, "error": str(exc)}),
                         ),
                     )

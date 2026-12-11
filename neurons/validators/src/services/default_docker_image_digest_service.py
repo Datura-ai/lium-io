@@ -50,7 +50,7 @@ _DOCKER_HUB_TAGGED_REFERENCE = re.compile(
 _RENT_PATH_DIGEST_TIMEOUT_SECONDS = 2
 
 
-def _shared_config_image_refs() -> tuple[str, ...]:
+def shared_config_image_refs() -> tuple[str, ...]:
     """Default cache-template image refs derived from the backend shared config.
 
     The single source of truth is the backend ``DOCKER_IMAGES`` list, published
@@ -116,7 +116,7 @@ async def fetch_default_image_digests() -> dict[str, str]:
     (rather than mismatching a re-pushed tag and zeroing an honest miner's score —
     DAH-2380). The list of refs comes from the backend shared config.
     """
-    image_refs = _shared_config_image_refs()
+    image_refs = shared_config_image_refs()
     digests: dict[str, str] = {}
     timeout = aiohttp.ClientTimeout(total=30)
     async with trusted_session(timeout=timeout) as session:

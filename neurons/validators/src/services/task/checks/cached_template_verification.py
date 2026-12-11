@@ -155,12 +155,12 @@ def _executor_attempted(
     outcome = record.get("last_outcome")
     if not outcome or outcome == "lock_held":
         return False
-    if since is not None and _epoch(record.get("last_outcome_at")) < since:
+    if since is not None and _executor_stamp_epoch_seconds(record.get("last_outcome_at")) < since:
         return False
     return digest is None or record.get("expected_digest") == digest
 
 
-def _epoch(stamp: object) -> float:
+def _executor_stamp_epoch_seconds(stamp: object) -> float:
     """The executor's ``%Y-%m-%dT%H:%M:%SZ`` stamp as epoch seconds; +inf when absent or unreadable,
     so a record that cannot be dated still counts as an attempt, as it did before records were dated."""
     try:

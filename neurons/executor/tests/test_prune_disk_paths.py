@@ -108,31 +108,30 @@ def test_low_disk_removes_the_previous_default_once_the_new_one_is_here(monkeypa
 
 
 def _ensure(monkeypatch, free_before, free_after):
-    """Run the default-image refresh for :lium1 with :lium5 cached; returns (cleanups, pulled)."""
+    """Run the default-image refresh for :lium1 with :lium5 cached; returns its cleanups and pulls in order."""
     import asyncio
 
-    cleanups, pulled = [], []
+    steps = []
     frees = iter([free_before, free_after])
     monkeypatch.setattr(cts.psutil, "disk_usage", lambda p: Usage(free=next(frees), percent=50))
 
     async def cleanup(client, repo, keep_tag, keep_tags=frozenset()):
-        cleanups.append(keep_tag)
+        steps.append(f"cleanup keeping {keep_tag}")
 
     monkeypatch.setattr(cts, "_cleanup_old_tags", cleanup)
-    monkeypatch.setattr(cts, "_pull", lambda c, repo, tag: pulled.append(tag) or MagicMock())
+    monkeypatch.setattr(cts, "_pull", lambda c, repo, tag: steps.append(f"pull {tag}") or MagicMock())
     client = MagicMock()
     client.images.get.side_effect = cts.docker.errors.ImageNotFound("no")
     data = {"docker_image": "daturaai/pytorch", "docker_image_tag": "lium1",
             "docker_image_size": 10 * 1024**3, "docker_image_digest": "sha256:aaa"}
     asyncio.run(cts._ensure_template(client, data))
-    return cleanups, pulled
+    return steps
 
 
 def test_the_previous_default_goes_after_the_pull_when_both_fit(monkeypatch):
-    cleanups, pulled = _ensure(monkeypatch, 500 * 1024**3, 500 * 1024**3)
-    assert pulled == ["sha256:aaa"] and cleanups == ["lium1"]  # the one cleanup ran after the pull
+    assert _ensure(monkeypatch, 500 * 1024**3, 500 * 1024**3) == ["pull sha256:aaa", "cleanup keeping lium1"]
 
 
 def test_the_previous_default_goes_first_only_when_the_new_one_cannot_fit_beside_it(monkeypatch):
-    cleanups, pulled = _ensure(monkeypatch, 5 * 1024**3, 500 * 1024**3)
-    assert pulled == ["sha256:aaa"] and cleanups == ["lium1", "lium1"]
+    steps = _ensure(monkeypatch, 5 * 1024**3, 500 * 1024**3)
+    assert steps == ["cleanup keeping lium1", "pull sha256:aaa", "cleanup keeping lium1"]
