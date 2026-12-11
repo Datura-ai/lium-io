@@ -2566,7 +2566,10 @@ def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
         assert done.returncode == 0, done.stderr
         return done.stdout.splitlines()
 
-    assert boot_read() == ["boot restore not installed: boot rules not written"]
+    assert boot_read() == [
+        "boot restore not installed: boot rules not written",
+        f"boot restore not installed: boot rules not written{rental_egress.FORWARD_COPY}",
+    ]
     applied = subprocess.run(
         ["sh", "-c", link_local_drop_script(bridges[0], bridges[1:], str(root))], env=env, capture_output=True, text=True
     )
@@ -2574,7 +2577,9 @@ def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
     reloads = (state / "reloads").read_text()
     assert boot_read() == []
     assert boot_read([*bridges, "br-fedcba987654"]) == [
-        f"boot restore not installed: boot rules lack the {proto} drop of br-fedcba987654" for proto in ("tcp", "udp")
+        f"boot restore not installed: boot rules lack the {proto} drop of br-fedcba987654{copy}"
+        for copy in ("", rental_egress.FORWARD_COPY)
+        for proto in ("tcp", "udp")
     ]
     # stand 2544-26 at e855c68: one protocol's drop gone while the bridge is still named elsewhere is not installed
     boot = root / rental_egress_guard.BOOT_SCRIPT.lstrip("/")
@@ -2617,6 +2622,57 @@ def test_the_rules_are_back_before_dockerd_starts_a_container_after_a_reboot(tmp
     assert (state / ours).read_text().splitlines() == rules + [f"-j {chain}" for chain in CHAINS]
     assert rules == [
         f"-i {i} -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for i in ("br-0123456789ab", "docker0") for p in ("tcp", "udp")
+    ]
+
+
+def test_a_release_without_the_forward_guard_rewriting_the_boot_copy_never_takes_it_out_of_the_reboot(tmp_path):
+    """sergej-bot review at d6c2af8: an older executor rewrites the first boot copy with rules that have no FORWARD
+    guard. The FORWARD copy, under names such a release does not know, runs after it and puts the guard back."""
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    applied = subprocess.run(
+        ["sh", "-c", link_local_drop_script("br-0123456789ab", [], str(root))], env=env, capture_output=True, text=True
+    )
+    assert applied.returncode == 0, applied.stderr
+    assert (state / "reloads").read_text().split() == ["x"]  # both copies installed with one reload
+    first = rental_egress_guard.BOOT_UNIT.rsplit("/", 1)[1]
+    name = rental_egress.BOOT_FORWARD_UNIT.rsplit("/", 1)[1]
+    unit = (root / rental_egress.BOOT_FORWARD_UNIT.lstrip("/")).read_text().splitlines()
+    assert f"ExecStart=/bin/sh {rental_egress.BOOT_FORWARD_SCRIPT}" in unit
+    assert f"After={rental_egress_guard.BOOT_AFTER} {first}" in unit
+    dropin = (root / rental_egress.BOOT_FORWARD_DROPIN.lstrip("/")).read_text().splitlines()
+    assert {f"Wants={name}", f"After={name}"} <= set(dropin)
+
+    (root / rental_egress_guard.BOOT_SCRIPT.lstrip("/")).write_text("exit 0\n")  # the older release's copy
+    for chain in [p for p in state.iterdir() if p.name not in ("FORWARD", "reloads")]:
+        chain.unlink()
+    (state / "FORWARD").write_text("")
+    for script in (rental_egress_guard.BOOT_SCRIPT, rental_egress.BOOT_FORWARD_SCRIPT):  # the units' order
+        booted = subprocess.run(["sh", str(root / script.lstrip("/"))], env=env, capture_output=True, text=True)
+        assert booted.returncode == 0, booted.stderr
+
+    [ours] = (state / "FORWARD").read_text().split()
+    assert ours in rental_egress.FORWARD_CHAINS
+    drops = [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+    assert (state / ours).read_text().splitlines() == drops + [f"-j {chain}" for chain in CHAINS]
+
+
+def test_the_boot_read_reports_a_forward_copy_without_the_forward_guard(tmp_path):
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    bridge = "br-0123456789ab"
+    applied = subprocess.run(["sh", "-c", link_local_drop_script(bridge, [], str(root))], env=env, capture_output=True, text=True)
+    assert applied.returncode == 0, applied.stderr
+    copy = root / rental_egress.BOOT_FORWARD_SCRIPT.lstrip("/")
+    # the drops still named, but only in DOCKER-USER's chain
+    copy.write_text("".join(f"$IPT -A $NEW {rental_egress.drop_rule(bridge, p)}\n" for p in ("tcp", "udp")))
+
+    read = subprocess.run(
+        ["sh", "-c", rental_egress.boot_restore_read_script([bridge], str(root))], env=env, capture_output=True, text=True
+    )
+
+    assert read.returncode == 0, read.stderr
+    assert read.stdout.splitlines() == [
+        f"boot restore not installed: boot rules lack the {p} drop of {bridge}{rental_egress.FORWARD_COPY}"
+        for p in ("tcp", "udp")
     ]
 
 
@@ -2699,12 +2755,12 @@ def test_a_docker_start_after_the_last_rental_ended_restores_no_rules(tmp_path):
 
     cleaned = subprocess.run(["sh", "-c", link_local_cleanup_script(str(root))], env=env, capture_output=True, text=True)
     assert cleaned.returncode == 0, cleaned.stderr
-    replayed = subprocess.run(
-        ["sh", str(root / rental_egress_guard.BOOT_SCRIPT.lstrip("/"))], env=env, capture_output=True, text=True
-    )
+    for script in (rental_egress_guard.BOOT_SCRIPT, rental_egress.BOOT_FORWARD_SCRIPT):
+        replayed = subprocess.run(["sh", str(root / script.lstrip("/"))], env=env, capture_output=True, text=True)
+        assert replayed.returncode == 0, replayed.stderr
 
-    assert replayed.returncode == 0, replayed.stderr
     assert not [rules for _, rules in _jumps_and_rules(state) if rules]
+    assert not [c for c in rental_egress.FORWARD_CHAINS if (state / c).exists() and (state / c).read_text().strip()]
     assert (root / rental_egress_guard.BOOT_DROPIN.lstrip("/")).exists()
 
 

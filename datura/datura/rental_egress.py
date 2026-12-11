@@ -111,6 +111,13 @@ HOST_ROOT = "/proc/1/root"
 BOOT_SCRIPT = "/etc/lium/rental-egress-boot.sh"
 BOOT_DROPIN = "/etc/systemd/system/docker.service.d/lium-rental-egress.conf"
 BOOT_UNIT = "/etc/systemd/system/lium-rental-egress-boot.service"
+# A second copy of the same rules under names of its own, started after the first. A release that knows only CHAINS
+# rewrites the first copy with rules that have no FORWARD guard; no such release knows these names, so the FORWARD guard
+# still comes back after a reboot.
+BOOT_FORWARD_SCRIPT = "/etc/lium/rental-egress-forward-boot.sh"
+BOOT_FORWARD_DROPIN = "/etc/systemd/system/docker.service.d/lium-rental-egress-forward.conf"
+BOOT_FORWARD_UNIT = "/etc/systemd/system/lium-rental-egress-forward-boot.service"
+FORWARD_COPY = " (FORWARD copy)"
 # Present from a Docker start whose boot copy has not put the rules back until the next apply, which reports it
 BOOT_LATE = "/etc/lium/rental-egress-boot-late"
 # How long a Docker start waits for the boot copy before it starts without the rules
@@ -443,12 +450,43 @@ NO_BOOT_UNIT = "boot restore not installed: no systemd docker.service"
 BOOT_AFTER = "firewalld.service nftables.service iptables.service netfilter-persistent.service"
 
 
+# (script, unit, drop-in, what its lines end with): each copy's unit starts after the one before it, never beside it
+BOOT_COPIES = (
+    (BOOT_SCRIPT, BOOT_UNIT, BOOT_DROPIN, ""),
+    (BOOT_FORWARD_SCRIPT, BOOT_FORWARD_UNIT, BOOT_FORWARD_DROPIN, FORWARD_COPY),
+)
+
+
+def _systemd_docker(host_root: str) -> str:
+    """The start of an if-chain that ends in ``else`` only on a host whose systemd has docker.service loaded."""
+    return (
+        f"if [ ! -d {shlex.quote(host_root + '/run/systemd/system')} ]; then echo '{NO_BOOT_UNIT}'; "
+        # a state that cannot be read is not taken for "no docker.service": the pod start refuses on it
+        "elif ! boot_unit_state=$($HOST_NS systemctl show -p LoadState --value docker.service 2>/dev/null) || "
+        '[ -z "$boot_unit_state" ]; then echo \'boot restore not installed: docker.service state not read\'; '
+        f'elif [ "$boot_unit_state" != loaded ]; then echo \'{NO_BOOT_UNIT}\'; else '
+    )
+
+
 def _boot_restore(boot: str, host_root: str) -> str:
-    """Install ``boot`` as a unit of its own that ``docker.service`` requires and starts after; daemon-reload when
-    either file is new or systemd has not loaded it yet. Nothing of Docker's own start settings is changed."""
-    script, dropin, own = (shlex.quote(host_root + p) for p in (BOOT_SCRIPT, BOOT_DROPIN, BOOT_UNIT))
-    dirs = " ".join(shlex.quote(host_root + path.rsplit("/", 1)[0]) for path in (BOOT_SCRIPT, BOOT_DROPIN))
-    name = BOOT_UNIT.rsplit("/", 1)[1]
+    """Install ``boot`` as each of ``BOOT_COPIES``: a unit of its own that ``docker.service`` requires and starts after;
+    daemon-reload when a file is new or systemd has not loaded it yet. Nothing of Docker's own start settings is
+    changed."""
+    installs = "; ".join(_boot_install(boot, host_root, i) for i in range(len(BOOT_COPIES)))
+    # one reload for every copy that changed or is not loaded yet
+    reload = (
+        'if [ -n "$RELOAD" ] && ! $HOST_NS systemctl daemon-reload; then '
+        "echo 'boot restore not installed: docker.service drop-in not loaded'; fi"
+    )
+    return f"{_systemd_docker(host_root)}RELOAD=; {installs}; {reload}; fi"
+
+
+def _boot_install(boot: str, host_root: str, i: int) -> str:
+    path, unit_path, dropin_path, what = BOOT_COPIES[i]
+    script, dropin, own = (shlex.quote(host_root + p) for p in (path, dropin_path, unit_path))
+    dirs = " ".join(shlex.quote(host_root + p.rsplit("/", 1)[0]) for p in (path, dropin_path))
+    name = unit_path.rsplit("/", 1)[1]
+    after = "".join(f" {BOOT_COPIES[j][1].rsplit('/', 1)[1]}" for j in range(i))
     # printf makes the newlines, so the command stays on one line
     # dockerd restarts rental containers itself (unless-stopped), past the validator's pre-start guard: After= keeps
     # dockerd from starting until the boot copy has put the rules back or given up. Wants=, not Requires=: a copy that
@@ -457,56 +495,56 @@ def _boot_restore(boot: str, host_root: str) -> str:
     # No RemainAfterExit: the copy runs again on every Docker start, as before. After= the host firewall services
     # Docker itself orders after: their start flushes the ruleset, so the copy must write the rules after they load
     unit = shlex.quote(
-        f"[Unit]\\nDescription=Lium rental egress rules\\nAfter={BOOT_AFTER}\\n"
-        f"[Service]\\nType=oneshot\\nTimeoutStartSec={BOOT_WAIT_SECONDS + 60}\\nExecStart=/bin/sh {BOOT_SCRIPT}\\n"
+        f"[Unit]\\nDescription=Lium rental egress rules{what}\\nAfter={BOOT_AFTER}{after}\\n"
+        f"[Service]\\nType=oneshot\\nTimeoutStartSec={BOOT_WAIT_SECONDS + 60}\\nExecStart=/bin/sh {path}\\n"
     )
     hook = shlex.quote(f"[Unit]\\nWants={name}\\nAfter={name}\\n")
     need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
+    # reported here; a pod start refuses on it (apply_rules with a required network), so no pod Docker would
+    # restart at boot is started without the boot copy
     return (
-        f"if [ ! -d {shlex.quote(host_root + '/run/systemd/system')} ]; then echo '{NO_BOOT_UNIT}'; "
-        # a state that cannot be read is not taken for "no docker.service": the pod start refuses on it
-        "elif ! boot_unit_state=$($HOST_NS systemctl show -p LoadState --value docker.service 2>/dev/null) || "
-        '[ -z "$boot_unit_state" ]; then echo \'boot restore not installed: docker.service state not read\'; '
-        f'elif [ "$boot_unit_state" != loaded ]; then echo \'{NO_BOOT_UNIT}\'; '
-        # reported here; a pod start refuses on it (apply_rules with a required network), so no pod Docker would
-        # restart at boot is started without the boot copy
-        f"elif ! mkdir -p {dirs}; then echo 'boot restore not installed: directories not created'; "
+        f"if ! mkdir -p {dirs}; then echo 'boot restore not installed: directories not created{what}'; "
         f"elif ! {{ printf '%s\\n' {shlex.quote(boot)} > {script}.tmp && mv -f {script}.tmp {script}; }}; then "
-        "echo 'boot restore not installed: boot rules not written'; "
+        f"echo 'boot restore not installed: boot rules not written{what}'; "
         f"elif ! {{ printf {unit} > {own}.tmp && printf {hook} > {dropin}.tmp; }}; then "
-        "echo 'boot restore not installed: drop-in not written'; "
+        f"echo 'boot restore not installed: drop-in not written{what}'; "
         # same bytes: still reloaded while systemd has not loaded them (an earlier run's reload failed); skipped only
         # when both queries succeed and answer exactly "no", so a query that failed never passes for loaded
         f"elif cmp {own}.tmp {own} >/dev/null 2>&1 && cmp {dropin}.tmp {dropin} >/dev/null 2>&1 && "
         f"rm -f {own}.tmp {dropin}.tmp && R=$({need} {name} 2>/dev/null) && [ \"$R\" = no ] && "
         f'R=$({need} docker.service 2>/dev/null) && [ "$R" = no ]; then :; '
         f"elif ! {{ {{ [ ! -e {own}.tmp ] || mv -f {own}.tmp {own}; }} && {{ [ ! -e {dropin}.tmp ] || "
-        f"mv -f {dropin}.tmp {dropin}; }} && $HOST_NS systemctl daemon-reload; }}; then "
-        "echo 'boot restore not installed: docker.service drop-in not loaded'; fi"
+        f"mv -f {dropin}.tmp {dropin}; }}; }}; then "
+        f"echo 'boot restore not installed: docker.service drop-in not loaded{what}'; else RELOAD=1; fi"
     )
 
 
 def boot_restore_read_script(bridges: list[str], host_root: str = HOST_ROOT) -> str:
-    """Read only: one ``boot restore not installed: ...`` line for each way the boot copy ``_boot_restore`` installs is
-    not in place for ``bridges`` (``NO_BOOT_UNIT`` on a host without a systemd docker.service), nothing when it is."""
-    script, dropin, own = (shlex.quote(host_root + p) for p in (BOOT_SCRIPT, BOOT_DROPIN, BOOT_UNIT))
-    name = BOOT_UNIT.rsplit("/", 1)[1]
+    """Read only: one ``boot restore not installed: ...`` line for each way a boot copy ``_boot_restore`` installs is
+    not in place for ``bridges`` (``NO_BOOT_UNIT`` on a host without a systemd docker.service), nothing when it is. The
+    FORWARD copy must hold each drop in the FORWARD chain, which a copy without the FORWARD guard never has."""
+    reads = "; ".join(_boot_read(bridges, host_root, i) for i in range(len(BOOT_COPIES)))
+    return f"{_systemd_docker(host_root)}{reads}; fi"
+
+
+def _boot_read(bridges: list[str], host_root: str, i: int) -> str:
+    path, unit_path, dropin_path, what = BOOT_COPIES[i]
+    script, dropin, own = (shlex.quote(host_root + p) for p in (path, dropin_path, unit_path))
+    name = unit_path.rsplit("/", 1)[1]
     need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
+    # the FORWARD copy's drop as its script appends it to the FORWARD chain
+    held = "{}" if not what else "$FNEW {}"
     lacks = "; ".join(
-        f"grep -qF -- {shlex.quote(drop_rule(bridge, proto))} {script} || "
-        f"echo {shlex.quote(f'boot restore not installed: boot rules lack the {proto} drop of {bridge}')}"
+        f"grep -qF -- {shlex.quote(held.format(drop_rule(bridge, proto)))} {script} || "
+        f"echo {shlex.quote(f'boot restore not installed: boot rules lack the {proto} drop of {bridge}{what}')}"
         for bridge in bridges
         for proto in PROTOCOLS
     )
     return (
-        f"if [ ! -d {shlex.quote(host_root + '/run/systemd/system')} ]; then echo '{NO_BOOT_UNIT}'; "
-        "elif ! boot_unit_state=$($HOST_NS systemctl show -p LoadState --value docker.service 2>/dev/null) || "
-        '[ -z "$boot_unit_state" ]; then echo \'boot restore not installed: docker.service state not read\'; '
-        f'elif [ "$boot_unit_state" != loaded ]; then echo \'{NO_BOOT_UNIT}\'; '
-        f"elif [ ! -f {script} ]; then echo 'boot restore not installed: boot rules not written'; "
-        f"elif [ ! -f {own} ] || [ ! -f {dropin} ]; then echo 'boot restore not installed: drop-in not written'; "
+        f"if [ ! -f {script} ]; then echo 'boot restore not installed: boot rules not written{what}'; "
+        f"elif [ ! -f {own} ] || [ ! -f {dropin} ]; then echo 'boot restore not installed: drop-in not written{what}'; "
         f'elif ! R=$({need} {name} 2>/dev/null) || [ "$R" != no ] || ! R=$({need} docker.service 2>/dev/null) || '
-        "[ \"$R\" != no ]; then echo 'boot restore not installed: docker.service drop-in not loaded'; "
+        f"[ \"$R\" != no ]; then echo 'boot restore not installed: docker.service drop-in not loaded{what}'; "
         f"else {lacks or ':'}; fi"
     )
 
@@ -514,10 +552,10 @@ def boot_restore_read_script(bridges: list[str], host_root: str = HOST_ROOT) -> 
 def _boot_clear(host_root: str) -> str:
     """Replace an installed boot copy with a no-op: the drop-in keeps naming it, and a Docker start never brings back
     the rules of a rental that has ended."""
-    script = shlex.quote(host_root + BOOT_SCRIPT)
-    return (
-        f"rm -f {shlex.quote(host_root + BOOT_LATE)}; if [ -f {script} ]; then printf 'exit 0\\n' > {script}.tmp && mv -f {script}.tmp {script} || "
+    return f"rm -f {shlex.quote(host_root + BOOT_LATE)}; " + "; ".join(
+        f"if [ -f {script} ]; then printf 'exit 0\\n' > {script}.tmp && mv -f {script}.tmp {script} || "
         "{ echo 'boot rules not cleared' >&2; exit 4; }; fi"
+        for script in (shlex.quote(host_root + copy[0]) for copy in BOOT_COPIES)
     )
 
 
