@@ -643,6 +643,14 @@ class RentalDockerSdkClient:
             return None
         return tuple(local_image.get("RepoDigests") or ())
 
+    async def local_image_id(self, *, image: str) -> str:
+        """The local image's Id (`sha256:…`) as Docker inspected it."""
+        try:
+            local_image = await _in_docker_thread(self._api_client.inspect_image, image)
+        except Exception as exc:
+            raise RentalDockerOperationError(_wrap_error_message("Docker SDK inspect image failed", exc)) from exc
+        return local_image.get("Id") or ""
+
     async def image_default_command(self, *, image: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """The local image's (Entrypoint, Cmd) as `docker run` would use them with no override."""
         try:

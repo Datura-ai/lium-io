@@ -612,6 +612,7 @@ _OWN_SSH_CONNECTION_MARGIN_SEC = 5
 # when that lookup fails (DAH-3217).
 _DEFAULT_DOCKER_ROOT_DIR = "/var/lib/docker"
 _ANONYMOUS_VOLUME_NAME_RE = re.compile(r"[0-9a-f]{64}")
+_FULL_IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _DOCKER_VOLUME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 # a clamp within 5% is listing drift (the scrape is ~15 min old and a filler download may still be writing);
 # below it the renter is short-changed, so the create fails and the backend's rent retry moves the pod to another node
@@ -12501,7 +12502,19 @@ class DockerService:
                     # A digest reference needs that answer even when the host seems not to have it (or
                     # the inspect failed): the daemon can complete its pull from cached content without
                     # asking the registry. A tag pull always asks the registry for the tag.
-                    if not image_present and "@" not in payload.docker_image:
+                    if (
+                        image_present
+                        and payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL
+                        and _FULL_IMAGE_ID_RE.fullmatch(payload.docker_image)
+                    ):
+                        # a Default Job built on the host (the classic store gives it no RepoDigests) names it by
+                        # full image ID: no registry holds it, so it runs only when Docker's inspected Id is that ID
+                        if docker_hub_digest_lookup is not None:
+                            docker_hub_digest_lookup.cancel()
+                        image_present = (
+                            await docker_client.local_image_id(image=payload.docker_image) == payload.docker_image
+                        )
+                    elif not image_present and "@" not in payload.docker_image:
                         if docker_hub_digest_lookup is not None:
                             docker_hub_digest_lookup.cancel()
                     elif (

@@ -107,6 +107,7 @@ class RecordingRentalDockerClient:
         self.run_container_error = None
         self.registry_check_error = None
         self.inspect_error = None
+        self.image_ids = {}
 
     async def login(self, *, username: str, password: str, image: str) -> None:
         self.login_calls.append({"username": username, "password": password, "image": image})
@@ -119,6 +120,9 @@ class RecordingRentalDockerClient:
         if self.inspect_error is not None:
             raise self.inspect_error
         return (f"{image}@sha256:current",) if await self.image_exists(image=image) else None
+
+    async def local_image_id(self, *, image: str) -> str:
+        return self.image_ids.get(image, image)
 
     async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
         if self.registry_check_error is not None:
@@ -543,6 +547,61 @@ async def test_a_default_job_keeps_only_a_pinned_image_on_the_host_when_the_regi
     if kept:
         assert getattr(result, "failure_step", None) != "registry_access_unconfirmed", result
         assert [spec.image for spec in docker_client.run_specs] == [image]
+    else:
+        assert isinstance(result, FailedContainerRequest)
+        assert result.failure_step == "registry_access_unconfirmed"
+        assert docker_client.run_specs == []
+
+
+_HOST_BUILT_IMAGE_ID = "sha256:" + "a" * 64
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("workload_kind", "inspected_id", "outcome"),
+    [
+        (WorkloadKind.FILLER, _HOST_BUILT_IMAGE_ID, "runs the host copy"),
+        (WorkloadKind.FILLER, "sha256:" + "b" * 64, "not the host copy"),
+        (WorkloadKind.CUSTOMER_RENTAL, _HOST_BUILT_IMAGE_ID, "refused"),
+    ],
+    ids=["default job, id matches", "default job, id differs", "customer rental"],
+)
+async def test_a_default_job_built_on_the_host_runs_by_its_full_image_id(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+    workload_kind,
+    inspected_id,
+    outcome,
+):
+    # lium-io#2734 review: an image built on the host's classic store has no RepoDigests, so no digest reference can
+    # name it. A Default Job names it by full image ID, kept only when Docker's inspected Id is that ID; a rent still
+    # needs the registry's answer
+    monkeypatch.setattr(docker_service_module, "fetch_docker_hub_digest", AsyncMock(return_value=None))
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    payload = _base_create_payload(
+        docker_image=_HOST_BUILT_IMAGE_ID, docker_username=None, docker_password=None, workload_kind=workload_kind
+    )
+    docker_client = docker_service.rental_docker_client_factory.client
+    docker_client.existing_images.add(_HOST_BUILT_IMAGE_ID)
+    docker_client.image_ids[_HOST_BUILT_IMAGE_ID] = inspected_id
+    docker_client.registry_check_error = RuntimeError("invalid reference format")
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    if outcome == "runs the host copy":
+        assert getattr(result, "failure_step", None) is None, result
+        assert docker_client.pulled_images == []
+        assert [spec.image for spec in docker_client.run_specs] == [_HOST_BUILT_IMAGE_ID]
+    elif outcome == "not the host copy":
+        assert docker_client.pulled_images == [_HOST_BUILT_IMAGE_ID]
     else:
         assert isinstance(result, FailedContainerRequest)
         assert result.failure_step == "registry_access_unconfirmed"
