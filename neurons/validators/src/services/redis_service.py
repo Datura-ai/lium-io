@@ -554,6 +554,14 @@ def gpu_uuid_key(gpu_uuid: str) -> str:
     return gpu_uuid.strip().lower()
 
 
+def pin_spellings(prefix: str, gpu_uuid: str) -> list[str]:
+    """A per-UUID pin's key (gpu_uuid_key), and the spellings a pin written before that may be under: the listed one
+    and NVML's own (`GPU-` and lower-case hex), whatever spelling this node lists."""
+    key = gpu_uuid_key(gpu_uuid)
+    nvml = f"GPU-{key[4:]}" if key.startswith("gpu-") else key
+    return list(dict.fromkeys([f"{prefix}:{key}", f"{prefix}:{gpu_uuid}", f"{prefix}:{nvml}"]))
+
+
 def gpu_anchor_holder_key(gpu_uuid: str) -> str:
     return f"{GPU_ANCHOR_HOLDER_PREFIX}:{gpu_uuid_key(gpu_uuid)}"
 
@@ -2002,9 +2010,14 @@ class RedisService:
                     unproven = [u for u in taken if u not in proven]
                     uuid_bound: set[str] = set()
                     if unproven:
-                        uuid_keys = [f"{KEY_UUID}:{u}" for u in unproven]
+                        # under every spelling a pin may be under, as the check reads it (a pin written before the
+                        # normalized key is under the listed spelling)
+                        as_listed = {gpu_uuid_key(u): u.strip() for u in (data.get(GPU_ANCHOR_KEY) or "").split(",")}
+                        spellings = {u: pin_spellings(KEY_UUID, as_listed.get(u, u)) for u in unproven}
+                        uuid_keys = [k for u in unproven for k in spellings[u]]
                         await pipe.watch(*uuid_keys)
-                        uuid_bound = {u for u, v in zip(unproven, await pipe.mget(uuid_keys)) if _decoded(v) is not None}
+                        stored_uuid = dict(zip(uuid_keys, (_decoded(v) for v in await pipe.mget(uuid_keys))))
+                        uuid_bound = {u for u in unproven if any(stored_uuid[k] is not None for k in spellings[u])}
                     # a card new to the anchor whose pin binds another card is a lost claim too: the old anchor stays.
                     # So, under the enforcement setting (a serial is NVML's word, not proof), is one whose serial names
                     # another card

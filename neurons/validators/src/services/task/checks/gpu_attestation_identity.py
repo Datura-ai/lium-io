@@ -35,6 +35,7 @@ from services.redis_service import (
     VERIFIED_JOB_COUNT_KEY,
     ReadChanged,
     RedisWrites,
+    pin_spellings,
     anchor_holder,
     anchor_uuids,
     entry_taken_after_anchor,
@@ -350,12 +351,7 @@ async def new_cards_withheld(ctx: Context) -> str | None:
     return fault
 
 
-def _pin_keys(prefix: str, gpu_uuid: str) -> list[str]:
-    """A per-UUID pin's key (gpu_uuid_key), and the spellings a pin written before that may be under: the listed one
-    and NVML's own (`GPU-` and lower-case hex), whatever spelling this node lists."""
-    key = gpu_uuid_key(gpu_uuid)
-    nvml = f"GPU-{key[4:]}" if key.startswith("gpu-") else key
-    return list(dict.fromkeys([f"{prefix}:{key}", f"{prefix}:{gpu_uuid}", f"{prefix}:{nvml}"]))
+_pin_keys = pin_spellings
 
 
 def _pin(stored: dict, prefix: str, gpu_uuid: str) -> str | None:

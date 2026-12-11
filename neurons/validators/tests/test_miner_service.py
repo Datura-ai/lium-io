@@ -460,7 +460,7 @@ async def test_a_node_back_under_a_new_gpu_uuid_is_published_before_the_cycle_en
     published = [call.args[1] for call in miner_service.redis_service.publish.await_args_list]
     assert [(spec["executor_uuid"], spec["batch_total"]) for spec in published] == [(changed, None)]
     assert published[0]["specs"]["gpu"]["details"] == [{"uuid": "GPU-new"}]
-    assert miner_service.published_gpu_uuids[changed] == {"GPU-new"}
+    assert miner_service.published_gpu_uuids[changed] == {"gpu-new"}  # one spelling per card (_gpu_uuids)
 
 
 @pytest.mark.asyncio
@@ -471,7 +471,7 @@ async def test_a_failed_report_under_the_new_gpu_uuid_does_not_hide_the_recovery
     await miner_service.publish_machine_specs([_passed_result(node, "GPU-old")], "hk", "ck")
     failed = _passed_result(node, "GPU-new").model_copy(update={"score": 0.0, "job_score": 0.0})
     await miner_service.publish_machine_specs([failed], "hk", "ck")
-    assert miner_service.published_gpu_uuids[node] == {"GPU-old"}
+    assert miner_service.published_gpu_uuids[node] == {"gpu-old"}
 
     miner_service.redis_service.publish.reset_mock()
     await miner_service.publish_gpu_set_changes(

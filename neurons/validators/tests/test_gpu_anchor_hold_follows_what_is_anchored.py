@@ -193,12 +193,21 @@ async def test_the_anchor_write_keeps_a_hardware_pin_written_after_the_checks_re
     assert await _get(service, f"{KEY_HW}:{key}") == theirs
 
 
+UPPER = "GPU-" + NEW[4:].upper()
+
+
 @pytest.mark.asyncio
-async def test_the_anchor_write_takes_no_card_whose_uuid_pin_this_write_does_not_prove():
+@pytest.mark.parametrize(
+    ("listed", "pinned_under"),
+    [(NEW, NEW.lower()), (NEW, NEW), (UPPER, UPPER), (UPPER, NEW)],
+    ids=["normalized", "nvml-as-listed", "listed-spelling", "nvml-other-listing"],
+)
+async def test_the_anchor_write_takes_no_card_whose_uuid_pin_this_write_does_not_prove(listed, pinned_under):
+    # a pin written before the normalized key is under the listed or NVML spelling, as the check reads it
     service = _redis_service()
     key = NEW.lower()
-    await service.redis.set(f"{KEY_UUID}:{key}", "identity-of-another-card")
-    lost = await service._write_record("hk:e", lambda cur: {"count": 1, "uuids": NEW}, {key: None}, passed=True)
+    await service.redis.set(f"{KEY_UUID}:{pinned_under}", "identity-of-another-card")
+    lost = await service._write_record("hk:e", lambda cur: {"count": 1, "uuids": listed}, {key: None}, passed=True)
     assert lost is True
     assert await _get(service, f"gpu_anchor:holder:{key}") is None
 
