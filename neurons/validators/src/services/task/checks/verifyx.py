@@ -34,6 +34,7 @@ from ..pipeline import CheckResult, Context
 from .disk_space import DiskSpaceCheck
 from .rental_probe import has_standing_failure
 from .network_ema import compute_ema
+from .rental_owner import rental_of_this_node
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
@@ -386,6 +387,7 @@ class VerifyXCheck:
             result = await _verifyx_within(ctx, specs, sizing, budget)
             if result is None:
                 return self._no_task_time(ctx, {"cut_off_after_seconds": int(budget)})
+            transport = (getattr(result, "diagnostics", None) or {}).get("transport") or "ssh"
 
         prev_ema = (
             ctx.state.rented_data.network_ema.get(ctx.executor.uuid)
@@ -549,6 +551,9 @@ class VerifyXCheck:
                     "transport": transport,
                 },
             )
+            container_network = (getattr(result, "diagnostics", None) or {}).get("container_network")
+            if container_network:
+                event.what_we_saw["container_network"] = container_network
             if errors:
                 event.what_we_saw["errors"] = errors
             if sizing:
@@ -606,6 +611,8 @@ class VerifyXCheck:
                         "direction": "download",
                         "ema_verifyx_download_speed": ema_download,
                         "min_download_speed_mbps": MIN_VERIFYX_EMA_DOWNLOAD_SPEED_MBPS,
+                        "transport": transport,
+                        **({"container_network": container_network} if container_network else {}),
                     },
                 )
                 if cold_sample_retry is not None:
@@ -629,6 +636,8 @@ class VerifyXCheck:
                         "direction": "upload",
                         "ema_verifyx_upload_speed": ema_upload,
                         "min_upload_speed_mbps": MIN_VERIFYX_EMA_UPLOAD_SPEED_MBPS,
+                        "transport": transport,
+                        **({"container_network": container_network} if container_network else {}),
                     },
                 )
                 if network_gate is not None:
@@ -1038,6 +1047,44 @@ def hold_verifyx_ema(ctx: Context, specs: dict[str, Any]) -> dict[str, Any]:
     return {**specs, "network": held}
 
 
+def _in_container(ctx: Context) -> bool:
+    """Run the probe in a container on the rentals bridge while the node is unrented."""
+    if not getattr(settings, "VERIFYX_IN_CONTAINER", False):
+        return False
+    rented = rental_of_this_node(ctx)
+    return not (rented is not None and rented.pods)
+
+
+async def _run_probe(ctx: Context, specs: dict, sizing: dict, *, run_dir: str | None = None, deadline: float | None = None):
+    service = ctx.services.verifyx
+    if _in_container(ctx):
+        result = await service.validate_verifyx_in_container(
+            ctx,
+            specs,
+            challenge_config_overrides=sizing.get("challenge_config_overrides") if sizing else None,
+            run_dir=run_dir,
+            deadline_monotonic=deadline,
+        )
+        reason = (getattr(result, "diagnostics", None) or {}).get("container_unavailable") if result is not None else None
+        if not reason:
+            return result
+        logger.warning(
+            _m(
+                "VERIFYX_CONTAINER_FALLBACK",
+                extra=get_extra_info({**ctx.default_extra, "reason": reason}),
+            )
+        )
+    return await service.validate_verifyx_and_process_job(
+        shell=ctx.services.shell,
+        executor_info=ctx.executor,
+        default_extra=ctx.default_extra,
+        machine_spec=specs,
+        run_dir=run_dir,
+        deadline_monotonic=deadline,
+        **sizing,
+    )
+
+
 async def _verifyx_within(ctx: Context, specs: dict, sizing: dict, budget: float):
     """DAH-5933: the first sample cut at `budget`; None when the cut came first. A cut-off run, or one whose SSH
     call failed, is killed on the host as the cold retry's is, or kept for the next run to reap."""
@@ -1046,16 +1093,7 @@ async def _verifyx_within(ctx: Context, specs: dict, sizing: dict, budget: float
     result = None
     try:
         result = await asyncio.wait_for(
-            verifyx_service.validate_verifyx_and_process_job(
-                shell=ctx.services.shell,
-                executor_info=ctx.executor,
-                default_extra=ctx.default_extra,
-                machine_spec=specs,
-                run_dir=run_dir,
-                # the remote deadline is this one, so a run whose cleanup cannot connect stops with it (review F-24)
-                deadline_monotonic=time.monotonic() + budget,
-                **sizing,
-            ),
+            _run_probe(ctx, specs, sizing, run_dir=run_dir, deadline=time.monotonic() + budget),
             timeout=budget,
         )
     except TimeoutError:
@@ -1223,17 +1261,17 @@ class VerifyXColdRetryCheck:
         run_dir = f".verifyx-retry-{secrets.token_hex(8)}"
         retry = None
         transport_error = None
+        retry_timeout = min(budget, VERIFYX_COMMAND_TIMEOUT_SECONDS)
         probe = asyncio.ensure_future(
             asyncio.wait_for(
-                verifyx_service.validate_verifyx_and_process_job(
-                    shell=ctx.services.shell,
-                    executor_info=ctx.executor,
-                    default_extra=ctx.default_extra,
-                    machine_spec=ctx.state.specs,
+                _run_probe(
+                    ctx,
+                    ctx.state.specs,
+                    pending.sizing,
                     run_dir=run_dir,
-                    **pending.sizing,
+                    deadline=time.monotonic() + retry_timeout if _in_container(ctx) else None,
                 ),
-                timeout=min(budget, VERIFYX_COMMAND_TIMEOUT_SECONDS),
+                timeout=retry_timeout,
             )
         )
         watch = asyncio.ensure_future(_until_not_idle(ctx, idle_since))
@@ -1242,7 +1280,7 @@ class VerifyXColdRetryCheck:
             if probe.done():
                 try:
                     retry = probe.result()
-                    transport_error = (retry.diagnostics or {}).get("transport_error")
+                    transport_error = (retry.diagnostics or {}).get("transport_error") if retry is not None else None
                 except TimeoutError:
                     pass
             else:
@@ -1287,8 +1325,9 @@ class VerifyXColdRetryCheck:
         )
         if not use_retry:
             return await self._first_sample_stands(ctx, pending, asdict(cold_sample_retry))
+        retry_transport = (getattr(retry, "diagnostics", None) or {}).get("transport") or "ssh"
         return await self._with_disk(
-            ctx, self._judge_once(ctx, pending, retry, "ssh", asdict(cold_sample_retry))
+            ctx, self._judge_once(ctx, pending, retry, retry_transport, asdict(cold_sample_retry))
         )
 
     async def _first_sample_stands(

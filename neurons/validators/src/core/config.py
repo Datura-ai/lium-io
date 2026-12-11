@@ -607,6 +607,9 @@ class Settings(BaseSettings):
     CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS: float = Field(
         env="CONTAINER_DOWNLOAD_SPEED_INTERVAL_HOURS", default=6.0, gt=0
     )
+    VERIFYX_IN_CONTAINER: bool = Field(env="VERIFYX_IN_CONTAINER", default=False)
+    VERIFYX_CONTAINER_IMAGE: str = Field(env="VERIFYX_CONTAINER_IMAGE", default="")
+    VERIFYX_CONTAINER_TIMEOUT_SECONDS: int = Field(env="VERIFYX_CONTAINER_TIMEOUT_SECONDS", default=600, gt=0)
     # DiskSpaceCheck: free-space floor for an idle node, matching the renter listing of the same environment
     MIN_FREE_DISK_GB: int = Field(env="MIN_FREE_DISK_GB", default=50, ge=0)
     # ContainerDownloadSpeedCheck measures idle nodes only; a renter on a node listed at ~3 Gbps got

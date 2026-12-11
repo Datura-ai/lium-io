@@ -117,6 +117,96 @@ def _tail_stderr(stderr: str | None) -> str | None:
     return data[-STDERR_TAIL_BYTES:].decode("utf-8", errors="ignore")
 
 
+DOCKER_BIN = "/usr/bin/docker"
+VERIFYX_CONTAINER_UNAVAILABLE_EXIT = 65
+_DOCKER_START_UNAVAILABLE_EXITS = frozenset({125, 126, 127})
+VERIFYX_CONTAINER_NET_MARKER = "lium_verifyx_net="
+VERIFYX_CONTAINER_UNAVAILABLE_MARKER = "lium_verifyx_container_unavailable="
+_IMAGE_ID_RX = re.compile(r"^(?:sha256:)?[0-9a-f]{12,64}$")
+_CONTAINER_NAME_UNSAFE_RX = re.compile(r"[^A-Za-z0-9_.-]+")
+_EXECUTOR_IMAGE_LOOKUP_TIMEOUT_SECONDS = 15
+
+
+def container_name_for_run(run_dir: str | None) -> str:
+    if run_dir:
+        slug = _CONTAINER_NAME_UNSAFE_RX.sub("-", run_dir.lstrip(".")).strip(".-")
+        if slug:
+            return f"lium-{slug}"
+    return f"lium-verifyx-{secrets.token_hex(8)}"
+
+
+def _parse_container_network(stderr: str | None) -> str | None:
+    for line in (stderr or "").splitlines():
+        if line.startswith(VERIFYX_CONTAINER_NET_MARKER):
+            net = line[len(VERIFYX_CONTAINER_NET_MARKER) :].strip()
+            if net in ("lium-rentals", "bridge"):
+                return net
+    return None
+
+
+def _container_unavailable_reason(capture: SSHCapture) -> str | None:
+    if capture.transport_error is not None:
+        return None
+    if capture.exit_status == VERIFYX_CONTAINER_UNAVAILABLE_EXIT:
+        for line in (capture.stderr or "").splitlines():
+            if line.startswith(VERIFYX_CONTAINER_UNAVAILABLE_MARKER):
+                detail = line[len(VERIFYX_CONTAINER_UNAVAILABLE_MARKER) :].strip()
+                if detail:
+                    return detail
+        return "container_setup_failed"
+    if capture.exit_status in _DOCKER_START_UNAVAILABLE_EXITS:
+        return f"docker_start_exit_{capture.exit_status}"
+    return None
+
+
+def container_command(
+    image: str,
+    seed: int,
+    cipher_text: str,
+    expected_sha256: str,
+    *,
+    container_name: str | None = None,
+    timeout_seconds: int = VERIFYX_COMMAND_TIMEOUT_SECONDS,
+    run_dir: str | None = None,
+) -> str:
+    docker = shlex.quote(DOCKER_BIN)
+    name = container_name or container_name_for_run(run_dir)
+    name_q = shlex.quote(name)
+    gone_guard = f"[ ! -e {shlex.quote(run_dir)}/gone ] || exit 1; " if run_dir else ""
+    inner = (
+        "set -e; "
+        f'got=$(sha256sum /usr/lib/libverifyx.so | cut -d" " -f1); [ "$got" = {expected_sha256} ] || '
+        '{ echo "library digest $got" >&2; exit 3; }; '
+        f"exec python3 /tmp/verifyx_executor.py --lib /usr/lib/libverifyx.so --seed {seed} "
+        f"--cipher_text {cipher_text}"
+    )
+    install = executor_payload.install("verifyx", executor_payload.VERIFYX, parent=".")
+    unavail = VERIFYX_CONTAINER_UNAVAILABLE_EXIT
+    return (
+        "set -e; "
+        f"{gone_guard}"
+        f"{install}; "
+        "trap 'rm -rf \"$d\"' EXIT HUP INT TERM; "
+        f"net=bridge; {docker} network inspect lium-rentals >/dev/null 2>&1 && net=lium-rentals; "
+        f'printf \'{VERIFYX_CONTAINER_NET_MARKER}%s\\n\' "$net" >&2; '
+        f"{gone_guard}"
+        f'c=$({docker} create --name {name_q} --network "$net" --gpus all '
+        f"-e NVIDIA_DRIVER_CAPABILITIES=utility --entrypoint /bin/sh {shlex.quote(image)} "
+        f"-c {shlex.quote(inner)}) || "
+        f'{{ {gone_guard}echo "{VERIFYX_CONTAINER_UNAVAILABLE_MARKER}docker_create" >&2; exit {unavail}; }}; '
+        f"trap '{docker} rm -f \"$c\" >/dev/null 2>&1; rm -rf \"$d\"' EXIT HUP INT TERM; "
+        f"{gone_guard}"
+        f'{docker} cp /usr/lib/libverifyx.so "$c":/usr/lib/libverifyx.so || '
+        f'{{ {gone_guard}echo "{VERIFYX_CONTAINER_UNAVAILABLE_MARKER}docker_cp_lib" >&2; exit {unavail}; }}; '
+        f'{docker} cp "$d"/verifyx_executor.py "$c":/tmp/verifyx_executor.py || '
+        f'{{ {gone_guard}echo "{VERIFYX_CONTAINER_UNAVAILABLE_MARKER}docker_cp_script" >&2; exit {unavail}; }}; '
+        f"{gone_guard}"
+        f'rc=0; timeout -k 10 {int(timeout_seconds)} {docker} start -a "$c" & wait $! || rc=$?; '
+        f'{docker} rm -f "$c" >/dev/null 2>&1 || true; '
+        'exit "$rc"'
+    )
+
+
 class VerifyXValidator:
     def __init__(self, lib_name: str, seed: int):
         lib_path = os.path.join(os.path.dirname(__file__), lib_name)
@@ -436,6 +526,233 @@ class VerifyXValidationService:
         if response.data and response.data.get("success"):
             return response, None
         return response, "local_failed"
+    async def _executor_library(self, shell, default_extra: dict):
+        """The library this executor is to run and its digest, after the checksum gate and any allowed refresh.
+
+        A `VerifyXResponse` is the gate's own failure: both transports carry this library, so neither runs without it.
+        """
+        lib_name = self.gated_lib_name()
+        source = lib_name
+        # the CPU first: an ARM host holding the x86 build matches the native digest and must not pass as current
+        try:
+            arch = await executor_arch(shell)
+        except (asyncssh.Error, OSError) as e:
+            capture = SSHCapture(transport_error=f"{type(e).__name__}: {e}")
+            return self._failure_response(
+                error=f"SSH transport error ({capture.transport_error})",
+                ssh_capture=capture,
+                default_extra=default_extra,
+            )
+        if arch == "aarch64":
+            # an ARM executor holds the aarch64 build: check it against (and send) the validator's copy of that
+            source = aarch64_lib_path(lib_name)
+            if source is None:
+                logger.warning(_m(ARM_VERIFIER_NOT_AVAILABLE, extra=get_extra_info(default_extra)))
+                return VerifyXResponse(
+                    error=ARM_VERIFIER_NOT_AVAILABLE_ERROR,
+                    diagnostics={"event": ARM_VERIFIER_NOT_AVAILABLE, "executor_arch": "aarch64"},
+                )
+        local_checksum = self.lib_sha256(source)
+        executor_checksum = await sha256_from_executor(shell, lib_name)
+
+        if local_checksum != executor_checksum:
+            if arch is None:
+                logger.warning(_m(EXECUTOR_ARCH_UNKNOWN, extra=get_extra_info(default_extra)))
+                return VerifyXResponse(
+                    error=EXECUTOR_ARCH_UNKNOWN_ERROR, diagnostics={"event": EXECUTOR_ARCH_UNKNOWN}
+                )
+            mismatch_extra = {
+                **default_extra,
+                "local_sha256": local_checksum,
+                "executor_sha256": executor_checksum,
+            }
+            if not settings.verifyx.LIBRARY_REFRESH_ENABLED:
+                logger.warning(
+                    _m(
+                        "VERIFYX_LIBRARY_MISMATCH_NO_REFRESH",
+                        extra=get_extra_info(mismatch_extra),
+                    )
+                )
+                return VerifyXResponse(
+                    error=OUTDATED_LIBRARY_ERROR,
+                    diagnostics={"event": "VERIFYX_LIBRARY_MISMATCH_NO_REFRESH"},
+                )
+            if not await self._executor_can_write_lib(shell):
+                logger.warning(
+                    _m(
+                        "VERIFYX_LIBRARY_WRITE_DENIED",
+                        extra=get_extra_info(mismatch_extra),
+                    )
+                )
+                return VerifyXResponse(
+                    error=(
+                        "Executor libverifyx.so hash mismatch and /usr/lib is not writable; "
+                        "library was not replaced"
+                    ),
+                    diagnostics={"event": "VERIFYX_LIBRARY_WRITE_DENIED"},
+                )
+            refreshed = await self._refresh_executor_library(
+                shell, local_checksum, default_extra, source=source
+            )
+            if not refreshed:
+                return VerifyXResponse(error=OUTDATED_LIBRARY_ERROR)
+            executor_checksum = await sha256_from_executor(shell, lib_name)
+            if local_checksum != executor_checksum:
+                logger.warning(
+                    _m(
+                        "VerifyX library hash still mismatched after one fetch",
+                        extra=get_extra_info(
+                            {
+                                **default_extra,
+                                "local_sha256": local_checksum,
+                                "executor_sha256": executor_checksum,
+                            }
+                        ),
+                    )
+                )
+                return VerifyXResponse(error=OUTDATED_LIBRARY_ERROR)
+        return lib_name, local_checksum
+
+    async def _resolve_container_image(self, ctx, machine_spec: dict) -> str | None:
+        configured = (getattr(settings, "VERIFYX_CONTAINER_IMAGE", "") or "").strip()
+        if configured:
+            return configured
+        docker_bin = shlex.quote(DOCKER_BIN)
+        docker_spec = machine_spec.get("docker") if isinstance(machine_spec, dict) else None
+        container_id = docker_spec.get("container_id") if isinstance(docker_spec, dict) else None
+        if isinstance(container_id, str) and container_id.strip():
+            cmd = f"{docker_bin} inspect --format '{{{{.Image}}}}' {shlex.quote(container_id.strip())}"
+        else:
+            cmd = (
+                f'id=$({docker_bin} ps -q --filter label=com.docker.compose.service=executor | head -n 1); '
+                f'[ -n "$id" ] && {docker_bin} inspect --format \'{{{{.Image}}}}\' "$id"'
+            )
+        result = await ctx.runner.run(
+            cmd,
+            timeout=_EXECUTOR_IMAGE_LOOKUP_TIMEOUT_SECONDS,
+            retryable=False,
+        )
+        if result.error_type is not None or result.exit_code != 0:
+            return None
+        image_id = (result.stdout or "").strip()
+        return image_id if _IMAGE_ID_RX.match(image_id) else None
+
+    async def validate_verifyx_in_container(
+        self,
+        ctx,
+        machine_spec: dict,
+        challenge_config_overrides: dict | None = None,
+        *,
+        run_dir: str | None = None,
+        deadline_monotonic: float | None = None,
+    ) -> "VerifyXResponse | None":
+        container_network: str | None = None
+        try:
+            gate = await self._executor_library(ctx.services.shell, ctx.default_extra)
+            if isinstance(gate, VerifyXResponse):
+                return gate
+            lib_name, library_sha256 = gate
+
+            image = await self._resolve_container_image(ctx, machine_spec)
+            if not image:
+                return VerifyXResponse(
+                    error="Container image unavailable",
+                    diagnostics={"container_unavailable": "image_unavailable"},
+                )
+
+            challenge = self.prepare_verifyx_challenge(
+                machine_spec, ctx.default_extra, challenge_config_overrides, lib_name=lib_name
+            )
+
+            configured_timeout = getattr(
+                settings, "VERIFYX_CONTAINER_TIMEOUT_SECONDS", VERIFYX_COMMAND_TIMEOUT_SECONDS
+            )
+            seconds = min(int(configured_timeout), VERIFYX_COMMAND_TIMEOUT_SECONDS)
+            cut = None
+            if deadline_monotonic is not None:
+                remaining = deadline_monotonic - time.monotonic()
+                left = int(remaining)
+                if left <= 0:
+                    return None
+                seconds = min(seconds, left + VERIFYX_KILL_TIMEOUT_SECONDS)
+                cut = remaining if remaining < VERIFYX_COMMAND_TIMEOUT_SECONDS + VERIFYX_KILL_TIMEOUT_SECONDS else None
+
+            container_name = container_name_for_run(run_dir)
+            cmd = container_command(
+                image,
+                challenge.seed,
+                challenge.cipher_text,
+                library_sha256,
+                container_name=container_name,
+                timeout_seconds=seconds,
+                run_dir=run_dir,
+            )
+            runner_timeout = (
+                int(math.ceil(cut)) + VERIFYX_KILL_TIMEOUT_SECONDS
+                if cut is not None
+                else seconds + VERIFYX_KILL_TIMEOUT_SECONDS
+            )
+            try:
+                result = await asyncio.wait_for(
+                    ctx.runner.run(cmd, timeout=runner_timeout, retryable=False),
+                    cut,
+                )
+            except TimeoutError:
+                return None
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return None
+
+            container_network = _parse_container_network(result.stderr)
+            transport_error = result.error_type
+            if transport_error and getattr(result, "error_message", None):
+                transport_error = f"{transport_error}: {result.error_message}"
+            capture = SSHCapture(
+                stdout=result.stdout,
+                stderr=_tail_stderr(result.stderr),
+                exit_status=result.exit_code,
+                transport_error=transport_error,
+            )
+            unavailable_reason = _container_unavailable_reason(capture)
+            if unavailable_reason is not None:
+                return VerifyXResponse(
+                    error=f"Container probe unavailable ({unavailable_reason})",
+                    diagnostics={
+                        "container_unavailable": unavailable_reason,
+                        "container_network": container_network,
+                        "exit_status": capture.exit_status,
+                        "stderr_tail": capture.stderr,
+                    },
+                )
+
+            logger.info(
+                _m(
+                    "VerifyX container probe",
+                    extra=get_extra_info(
+                        {
+                            **ctx.default_extra,
+                            "container_image": image,
+                            "container_name": container_name,
+                            "container_network": container_network,
+                        }
+                    ),
+                )
+            )
+            response = self.evaluate_verifyx_capture(challenge, capture, ctx.default_extra)
+            if isinstance(response, VerifyXResponse):
+                diagnostics = {**(response.diagnostics or {}), "transport": "container"}
+                if container_network:
+                    diagnostics["container_network"] = container_network
+                response.diagnostics = diagnostics
+            return response
+        except Exception as e:
+            diagnostics = {
+                "failure_class": VerifyXFailureClass.UNKNOWN.value,
+                "internal_error": f"{type(e).__name__}: {e}",
+                "transport": "container",
+                **({"container_network": container_network} if container_network else {}),
+            }
+            logger.error(_m("VerifyX validation failed", extra=get_extra_info({**ctx.default_extra, **diagnostics})))
+            return VerifyXResponse(error=f"unexpected error ({e})", diagnostics=diagnostics)
 
     async def validate_verifyx_and_process_job(
         self,
@@ -455,86 +772,10 @@ class VerifyXValidationService:
         # The liumd transport calls the same prepare/evaluate around `liumd run`.
         try:
             # Verify checksum before proceeding with validation
-            lib_name = self.gated_lib_name()
-            source = lib_name
-            # the CPU first: an ARM host holding the x86 build matches the native digest and must not pass as current
-            try:
-                arch = await executor_arch(shell)
-            except (asyncssh.Error, OSError) as e:
-                capture = SSHCapture(transport_error=f"{type(e).__name__}: {e}")
-                return self._failure_response(
-                    error=f"SSH transport error ({capture.transport_error})",
-                    ssh_capture=capture,
-                    default_extra=default_extra,
-                )
-            if arch == "aarch64":
-                # an ARM executor holds the aarch64 build: check it against (and send) the validator's copy of that
-                source = aarch64_lib_path(lib_name)
-                if source is None:
-                    logger.warning(_m(ARM_VERIFIER_NOT_AVAILABLE, extra=get_extra_info(default_extra)))
-                    return VerifyXResponse(
-                        error=ARM_VERIFIER_NOT_AVAILABLE_ERROR,
-                        diagnostics={"event": ARM_VERIFIER_NOT_AVAILABLE, "executor_arch": "aarch64"},
-                    )
-            local_checksum = self.lib_sha256(source)
-            executor_checksum = await sha256_from_executor(shell, lib_name)
-
-            if local_checksum != executor_checksum:
-                if arch is None:
-                    logger.warning(_m(EXECUTOR_ARCH_UNKNOWN, extra=get_extra_info(default_extra)))
-                    return VerifyXResponse(
-                        error=EXECUTOR_ARCH_UNKNOWN_ERROR, diagnostics={"event": EXECUTOR_ARCH_UNKNOWN}
-                    )
-                mismatch_extra = {
-                    **default_extra,
-                    "local_sha256": local_checksum,
-                    "executor_sha256": executor_checksum,
-                }
-                if not settings.verifyx.LIBRARY_REFRESH_ENABLED:
-                    logger.warning(
-                        _m(
-                            "VERIFYX_LIBRARY_MISMATCH_NO_REFRESH",
-                            extra=get_extra_info(mismatch_extra),
-                        )
-                    )
-                    return VerifyXResponse(
-                        error=OUTDATED_LIBRARY_ERROR,
-                        diagnostics={"event": "VERIFYX_LIBRARY_MISMATCH_NO_REFRESH"},
-                    )
-                if not await self._executor_can_write_lib(shell):
-                    logger.warning(
-                        _m(
-                            "VERIFYX_LIBRARY_WRITE_DENIED",
-                            extra=get_extra_info(mismatch_extra),
-                        )
-                    )
-                    return VerifyXResponse(
-                        error=(
-                            "Executor libverifyx.so hash mismatch and /usr/lib is not writable; "
-                            "library was not replaced"
-                        ),
-                        diagnostics={"event": "VERIFYX_LIBRARY_WRITE_DENIED"},
-                    )
-                refreshed = await self._refresh_executor_library(
-                    shell, local_checksum, default_extra, source=source
-                )
-                if not refreshed:
-                    return VerifyXResponse(error=OUTDATED_LIBRARY_ERROR)
-                executor_checksum = await sha256_from_executor(shell, lib_name)
-                if local_checksum != executor_checksum:
-                    logger.warning(
-                        _m(
-                            "VerifyX library hash still mismatched after one fetch",
-                            extra=get_extra_info(
-                                {
-                                    **default_extra,
-                                    "local_sha256": local_checksum,
-                                    "executor_sha256": executor_checksum,
-                                }
-                            ),
-                        )
-                    )
-                    return VerifyXResponse(error=OUTDATED_LIBRARY_ERROR)
+            gate = await self._executor_library(shell, default_extra)
+            if isinstance(gate, VerifyXResponse):
+                return gate
+            lib_name, _ = gate
 
             challenge = self.prepare_verifyx_challenge(
                 machine_spec, default_extra, challenge_config_overrides, lib_name=lib_name
@@ -767,13 +1008,18 @@ class VerifyXValidationService:
         removes the scratch dir with any half-written disk-test file, which a SIGKILL leaves behind. With no pid it
         leaves the dir: the run removes it when it stops, and a mark no run took is cleared 30 min on."""
         d = shlex.quote(run_dir)
+        docker = shlex.quote(DOCKER_BIN)
+        cname = shlex.quote(container_name_for_run(run_dir))
         try:
             capture = await asyncio.wait_for(
                 self._run_ssh_command(
                     shell,
                     "find . -maxdepth 2 -path './.verifyx-*/gone' -mmin +30 2>/dev/null "
                     '| while read -r g; do rm -rf "${g%/gone}"; done; '
-                    f'mkdir {d} 2>/dev/null; : > {d}/gone || exit 1; p=$(cat {d}/pid 2>/dev/null); [ -n "$p" ] || exit 0; '
+                    f'mkdir {d} 2>/dev/null; : > {d}/gone || exit 1; '
+                    f'if [ -x {docker} ] && {docker} inspect {cname} >/dev/null 2>&1; then '
+                    f'{docker} rm -f {cname} >/dev/null 2>&1 || exit 1; fi; '
+                    f'p=$(cat {d}/pid 2>/dev/null); [ -n "$p" ] || exit 0; '
                     f'[ /proc/"$p"/cwd -ef {d} ] && kill -KILL -"$p" "$p" 2>/dev/null; rm -rf {d} && [ ! -e {d} ]',
                     timeout=VERIFYX_KILL_TIMEOUT_SECONDS,
                 ),
