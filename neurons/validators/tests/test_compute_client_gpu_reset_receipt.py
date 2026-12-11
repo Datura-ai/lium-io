@@ -10,7 +10,6 @@ from payload_models.payloads import (
     AwaitedGpuResets,
     ContainerDeleteOnNodeLeftRequest,
     ContainerDeleteRequest,
-    GpuResetErrorCode,
     GpuResetResultReceipt,
     PodGpuResetResult,
     ResetPodGpuRequest,

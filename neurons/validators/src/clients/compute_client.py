@@ -56,7 +56,6 @@ from payload_models.payloads import (
     DebugSshKeyAdded,
     FailedAddDebugSshKey,
     InstallJupyterServerRequest,
-    GpuResetErrorCode,
     LockPodGpuClocksRequest,
     PodGpuClocksResult,
     PodGpuResetResult,
