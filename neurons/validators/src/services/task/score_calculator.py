@@ -115,7 +115,7 @@ def calculate_scores(
         actual_score = 0.0
         job_score = 0.0
         warning_messages.append(
-            "Host memory outside Lium containers exceeds the reserve left beside rented pods"
+            "Host memory outside Lium containers exceeds what the rented pods' limits leave"
             if ctx.rented_pod_host_ram_taken
             else "Host pinned or throttled a rented pod below its deployed CPUs"
         )

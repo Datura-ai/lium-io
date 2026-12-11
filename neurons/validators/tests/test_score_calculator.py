@@ -136,7 +136,7 @@ def test_rented_pod_host_ram_names_the_memory_not_the_cpus():
     ctx = _ctx(500.0).model_copy(update={"rented_pod_resources_passed": False, "rented_pod_host_ram_taken": True})
     actual_score, _, warning = calculate_scores(ctx, rented=True)
     assert actual_score == 0.0
-    assert "Host memory outside Lium containers exceeds the reserve left beside rented pods" in warning
+    assert "Host memory outside Lium containers exceeds what the rented pods' limits leave" in warning
     assert "deployed CPUs" not in warning
 
 

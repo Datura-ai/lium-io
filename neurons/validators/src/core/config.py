@@ -512,6 +512,9 @@ class Settings(BaseSettings):
     # pinned or throttled the renter below 95% of its advertised cores, and zero its score. A raised
     # oom_score_adj is recorded only, never scored.
     RENTED_POD_RESOURCES_CHECK_ENABLED: bool = Field(env="RENTED_POD_RESOURCES_CHECK_ENABLED", default=True)
+    # Zero a rented node's score when host memory outside Lium's containers exceeds the host RAM the rented
+    # pods' limits leave. Off: the reading is only logged in the check's what_we_saw, to count nodes before it scores.
+    HOST_RAM_TAKEN_SCORE_ENABLED: bool = Field(env="HOST_RAM_TAKEN_SCORE_ENABLED", default=False)
     # a rented image without sshd gets the pinned static OpenSSH (services/static_sshd.py) instead of an
     # apt install from public mirrors; with CRITICAL=1 in its versions.env, running pods on it get the new build too.
     # On by default so a critical pin reaches pods without a per-deployment step; set false only to roll back.
