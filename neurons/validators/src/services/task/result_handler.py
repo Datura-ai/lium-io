@@ -495,6 +495,8 @@ class ResultHandler:
                     reanchor_uuids=(context.state.gpu_uuids or '') if reanchor else '',
                     respec=(context.state.gpu_model_count or '') if context.gpu_respec else '',
                     holders_seen=holders_seen,
+                    # a re-anchor checks the serials of the cards it takes, as every anchor write does
+                    hw=context.gpu_hw_cards if reanchor else None,
                 )
                 if hold_reset is not None and hold_reset(reset):
                     return False

@@ -294,6 +294,21 @@ async def test_an_attested_card_under_a_new_uuid_is_recorded_when_its_serial_mov
 
 
 @pytest.mark.asyncio
+async def test_a_first_anchor_on_an_attested_card_pinned_under_another_uuid_is_refused_in_shadow_mode(context_factory):
+    """A node with no anchor yet claims its whole set: an attested conflict refuses it in every mode, as a re-anchor."""
+    ca = FakeCa()
+    card = ca.card()
+    ctx = _ctx(context_factory, ca, lambda n: [_row("GPU-a", card, n)], redis=_service())
+    assert (await _run(ctx, ca, enforce=True, anchor=True)).passed is True
+
+    # node B, no anchor yet, attests the same card under another UUID
+    result = await _claim(context_factory, ca, "GPU-z", ctx.services.redis, reanchor=False, enforce=False, card=card)
+    assert "identity_moved" in result.event.what_we_saw["findings"]
+    assert _refused(result) and result.passed is False
+    assert "gpu_anchor_holders_seen" not in result.updates
+
+
+@pytest.mark.asyncio
 async def test_one_card_answering_for_two_uuids_is_flagged(context_factory):
     ca = FakeCa()
     card = ca.card()

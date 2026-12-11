@@ -386,13 +386,16 @@ def _reanchor_refused(
     now holds (`elsewhere`: across hotkeys, only a holder whose proof names the card this node attests holds). A set about to be anchored is also refused
     when another node's anchor holds a card of it, or the record
     could not be read; a new set (ctx.gpu_reanchor) also on a finding that an attested card of it was seen before
-    under another UUID, or that a UUID of it is now on another attested card. `verified` is the node's own record as the check read it."""
+    under another UUID, or that a UUID of it is now on another attested card, and a first anchor on the former. `verified` is the node's own record as the check read it."""
     anchored = set(anchor_uuids(verified))
     return (
         bool(placeholders)
         or any(gpu_uuid_key(u) in anchored for u in elsewhere)
         or (_claims_cards(ctx, verified) and bool(elsewhere or unread))
         or (ctx.gpu_reanchor and bool(REANCHOR_REFUSING_FINDINGS & set(findings)))
+        # a first anchor too, when the card it attests is pinned under another UUID: the attestation proves it is that
+        # card (a UUID string alone proves nothing, so a first anchor listing a pinned UUID coexists)
+        or (_claims_cards(ctx, verified) and "identity_moved" in findings)
     )
 
 

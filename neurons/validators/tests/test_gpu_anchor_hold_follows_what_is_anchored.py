@@ -221,6 +221,33 @@ async def test_the_anchor_write_takes_no_card_whose_serial_names_another_card_un
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("write", ["failed_cycle", "reset"])
+async def test_a_re_anchor_that_is_not_a_pass_takes_no_card_whose_serial_names_another_card(monkeypatch, write):
+    """The failing-cycle write and the reset write move the anchor too, so they check the serials of the cards they
+    take as a pass does."""
+    monkeypatch.setattr(settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", True)
+    service = _redis_service()
+    key = NEW.lower()
+    await service.redis.set(f"{KEY_SERIAL}:S-MINE", "gpu-elsewhere")
+    hw = {NEW: {"hw": {"name": "mine", "serial": "S-MINE"}, "serial": "S-MINE", "pin": None}}
+    prev = {"count": 1, "uuids": ""}
+    if write == "failed_cycle":
+        lost = await service.set_verified_job_info(
+            "hk", "e", prev_info=prev, success=False, uuids=NEW, holders_seen={key: None}, hw=hw
+        )
+    else:
+        service.publish = _no_publish
+        lost = await service.clear_verified_job_info("hk", "e", prev_info=prev, reanchor_uuids=NEW, holders_seen={key: None}, hw=hw)
+    assert lost is True
+    assert await _get(service, f"gpu_anchor:holder:{key}") is None
+    assert await _get(service, f"{KEY_SERIAL}:S-MINE") == "gpu-elsewhere"
+
+
+async def _no_publish(*args, **kwargs):
+    return None
+
+
+@pytest.mark.asyncio
 async def test_the_anchor_write_renews_the_hardware_pin_the_check_read():
     service = _redis_service()
     key = NEW.lower()

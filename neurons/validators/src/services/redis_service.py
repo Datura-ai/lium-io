@@ -1984,6 +1984,19 @@ class RedisService:
                             serials_free = {
                                 u for u, v in zip(serials, by_serial) if v is None or gpu_uuid_key(v) == u
                             }
+                    # the serial of every card the anchor takes is read and watched whether or not this write is a pass
+                    # (only the pins above are limited to `pinnable`): a write that is not a pass moves the anchor too
+                    hw_serial = {gpu_uuid_key(u): v.get("serial") for u, v in (hw or {}).items()}
+                    claim_serials = {u: s for u in taken if u not in serials and (s := hw_serial.get(u))}
+                    claim_serials_free: set[str] = set()
+                    if claim_serials:
+                        claim_keys = [f"{KEY_SERIAL}:{s}" for s in claim_serials.values()]
+                        await pipe.watch(*claim_keys)
+                        claim_serials_free = {
+                            u
+                            for u, raw in zip(claim_serials, await pipe.mget(claim_keys))
+                            if (v := _decoded(raw)) is None or gpu_uuid_key(v) == u
+                        }
                     # a card new to the anchor that this write does not prove must carry no UUID pin: one pinned to an
                     # attested card is another card's identity
                     unproven = [u for u in taken if u not in proven]
@@ -1996,7 +2009,8 @@ class RedisService:
                     # So, under the enforcement setting (a serial is NVML's word, not proof), is one whose serial names
                     # another card
                     serial_bound = settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED and any(
-                        u in serials and u not in serials_free for u in taken
+                        (u in serials and u not in serials_free) or (u in claim_serials and u not in claim_serials_free)
+                        for u in taken
                     )
                     if uuid_bound or serial_bound or any(u in proven and u not in pins_free for u in taken) or any(
                         holders[u] is not None
@@ -2171,7 +2185,10 @@ class RedisService:
         held: bool = False,
         unrented_only: bool = False,
         holders_seen: dict | None = None,
+        hw: dict[str, dict] | None = None,
     ):
+        """`hw`: the identity check's hardware read, for a re-anchor, so the write checks the serials of the cards it
+        takes as every anchor write does."""
         # a changed model:count is reset once, then verified from scratch as it is now
         spec = respec or prev_info.get('spec', '')
         # a full set of other cards is anchored now, even on a cycle a later check failed
@@ -2185,9 +2202,9 @@ class RedisService:
         }
         field = _verified_job_field(miner_hotkey, executor_id)
         if held:
-            lost = await self._write_held_reset(field, data, prev_info, holders_seen)
+            lost = await self._write_held_reset(field, data, prev_info, holders_seen, hw)
         else:
-            lost = await self._write_record(field, lambda current: data, holders_seen)
+            lost = await self._write_record(field, lambda current: data, holders_seen, hw=hw)
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the
         # penalty row (lium-platform DAH-3385). Optional on the wire: an older backend ignores the keys.
@@ -2210,7 +2227,7 @@ class RedisService:
         return lost
 
     async def _write_held_reset(
-        self, field: str, cleared: dict, prev_info: dict, holders_seen: dict | None = None
+        self, field: str, cleared: dict, prev_info: dict, holders_seen: dict | None = None, hw: dict | None = None
     ) -> bool:
         """DAH-6951: a held reset reconciled with the record as it is now, read and written in one watched
         transaction: a pass that writes the record (an express pass's new GPU anchor) between the read and the write
@@ -2219,6 +2236,7 @@ class RedisService:
             field,
             lambda current: _after_held_reset(cleared, prev_info, current) if current != prev_info else cleared,
             holders_seen,
+            hw=hw,
         )
 
     async def get_verified_job_info(self, miner_hotkey: str, executor_id: str, listed_owner_hotkey: str | None = None):
