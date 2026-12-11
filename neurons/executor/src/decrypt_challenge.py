@@ -9,6 +9,11 @@ from ctypes import CDLL, c_longlong, POINTER, c_void_p, c_char_p
 # matrix_check) never set this, so they pay zero benchmark cost.
 os.environ.setdefault("TFLOPS_ENABLE", "1")
 
+# The .so rebuilds its key from the GPU uuids in CUDA's device order, and the validator lists them in NVML (PCI bus)
+# order. CUDA's default order (FASTEST_FIRST) can rank identical cards differently, so the key differs and the
+# challenge cannot be decrypted. One order on both sides, set before the .so starts CUDA.
+os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+
 
 class DMCompVerifyWrapper:
     def __init__(self, lib_name: str):

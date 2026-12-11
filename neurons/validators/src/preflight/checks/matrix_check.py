@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import random
 import time
 import uuid
@@ -14,6 +15,11 @@ from services.gpu_precheck import GpuPrecheckError, precheck_gpu_spec
 from services.gpu_spec_table import matmul_memory_mb
 
 logger = logging.getLogger(__name__)
+
+# The .so rebuilds its key from the GPU uuids in CUDA's device order, and get_gpu_info lists them in NVML (PCI bus)
+# order. CUDA's default order (FASTEST_FIRST) can rank identical cards differently, so the key differs and the
+# challenge cannot be decrypted. One order on both sides, set at import, before anything here starts CUDA.
+os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
 # --- Domain errors -----------------------------------------------------------
 
