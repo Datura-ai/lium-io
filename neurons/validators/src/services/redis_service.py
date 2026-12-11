@@ -1903,6 +1903,19 @@ class RedisService:
                             for u, v in zip(left, await pipe.mget(left_keys))
                             if (_decoded(v) or "").split(" ")[0] == field
                         ]
+                    # a pin only where none is set or it already binds this card to this identity, as the check writes
+                    # it; both are watched, so a binding written before the commit aborts it and the retry keeps it
+                    pin_cards = [u for u in ours if u in proven]
+                    pins_free: set[str] = set()
+                    if pin_cards:
+                        pin_keys = [k for u in pin_cards for k in (f"{KEY_UUID}:{u}", f"{KEY_IDENTITY}:{proven[u]}")]
+                        await pipe.watch(*pin_keys)
+                        pinned = [_decoded(v) for v in await pipe.mget(pin_keys)]
+                        pins_free = {
+                            u
+                            for u, by_uuid, by_identity in zip(pin_cards, pinned[::2], pinned[1::2])
+                            if by_uuid in (None, proven[u]) and by_identity in (None, u)
+                        }
                     anchored_at = int(time.time()) if moved and new else current.get("anchored_at") if new else None
                     data = {k: v for k, v in data.items() if k != "anchored_at"}
                     if anchored_at:
@@ -1924,8 +1937,9 @@ class RedisService:
                             pipe.set(gpu_attested_key(u), proof, ex=GPU_HOLDER_RELEASE_SECONDS)
                             # the check skips a card's pins while another record holds its entry: written with the
                             # proof, a card taken here is pinned from this write, not from its next pass
-                            pipe.set(f"{KEY_UUID}:{u}", proven[u], ex=KEY_TTL_SECONDS)
-                            pipe.set(f"{KEY_IDENTITY}:{proven[u]}", u, ex=KEY_TTL_SECONDS)
+                            if u in pins_free:
+                                pipe.set(f"{KEY_UUID}:{u}", proven[u], ex=KEY_TTL_SECONDS)
+                                pipe.set(f"{KEY_IDENTITY}:{proven[u]}", u, ex=KEY_TTL_SECONDS)
                     await pipe.execute()
                     return lost
                 except redis.exceptions.WatchError:

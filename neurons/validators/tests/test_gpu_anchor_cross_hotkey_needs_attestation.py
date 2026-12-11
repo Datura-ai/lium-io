@@ -10,6 +10,7 @@ import json
 import time
 
 import pytest
+import redis.asyncio.client
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from services.redis_service import VERIFIED_JOB_COUNT_KEY, anchor_uuids
@@ -540,6 +541,54 @@ async def test_a_card_taken_with_its_proof_is_pinned_in_the_same_write_and_refus
     result = await _cycle(context_factory, ca, service, "hk-c", "exec-c", _bare, (NEW,), enforce=False, reanchor=True)
     assert _refused(result) and "identity_changed" in result.event.what_we_saw["findings"]
     assert await _holder(service, NEW) == "hk-h:exec-h"
+
+
+async def _take_with_proof(service):
+    """A delayed anchor write of hk-h:exec-h taking NEW with its proof, attested as `mine`."""
+    return await service._write_record(
+        "hk-h:exec-h", lambda current: {"count": 1, "uuids": NEW}, {}, passed=True, attested={NEW: "mine"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", ["uuid_on_another_card", "identity_on_another_uuid"])
+async def test_an_anchor_write_keeps_a_newer_binding_of_the_card_it_pins(bound):
+    service = _redis_service()
+    key, value = (
+        (f"gpu_identity:uuid:{NEW.lower()}", "theirs")
+        if bound == "uuid_on_another_card"
+        else ("gpu_identity:id:mine", "gpu-elsewhere")
+    )
+    await service.redis.set(key, value)
+
+    assert not await _take_with_proof(service)
+
+    assert await _holder(service, NEW) == "hk-h:exec-h" and await _proof(service, NEW) == "hk-h:exec-h"
+    assert await _get(service, key) == value
+    other = "gpu_identity:id:mine" if bound == "uuid_on_another_card" else f"gpu_identity:uuid:{NEW.lower()}"
+    assert await _get(service, other) is None
+
+
+@pytest.mark.asyncio
+async def test_a_binding_written_between_the_anchor_writes_read_and_commit_is_kept(monkeypatch):
+    service = _redis_service()
+    real_mget = redis.asyncio.client.Pipeline.mget
+    raced = []
+
+    async def mget_then_bind(pipe, keys, *args):
+        values = await real_mget(pipe, keys, *args)
+        if not raced and any(str(k).startswith("gpu_identity:uuid:") for k in keys):
+            raced.append(True)
+            await service.redis.set(f"gpu_identity:uuid:{NEW.lower()}", "theirs")
+        return values
+
+    monkeypatch.setattr(redis.asyncio.client.Pipeline, "mget", mget_then_bind)
+
+    await _take_with_proof(service)
+
+    assert raced
+    assert await _get(service, f"gpu_identity:uuid:{NEW.lower()}") == "theirs"
+    assert await _get(service, "gpu_identity:id:mine") is None
 
 
 @pytest.mark.asyncio
