@@ -113,7 +113,7 @@ def _stdout(
     gpu_minor_map_rc: int = 0,
     gpudev: tuple[str, ...] = ("/dev/nvidia0", "/dev/nvidia1"),
     shared: tuple[str, ...] = ("/dev/nvidiactl", "/dev/nvidia-uvm"),
-    sharedw: tuple[str, ...] = ("/dev/infiniband/uverbs0", "/dev/nvidia-caps/nvidia-cap1"),
+    sharedw: tuple[str, ...] = ("/dev/infiniband/uverbs0", "/dev/nvidia-caps-imex-channels/channel0"),
     power: tuple[str, ...] | None = ("GPU-1, 300.00, 450.00, 100.00, 450.00",),
     power_rc: int = 0,
     label: tuple[str, ...] = ("1",),
@@ -183,12 +183,12 @@ def test_shared_device_nodes_command_whole_host_only_is_the_tail_of_the_whole_ho
     assert "/dev/infiniband" not in partial and "nvidia-caps" not in partial
     assert (
         "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm" in whole
-        and "find /dev/nvidia-caps" in whole
+        and "find /dev/nvidia-caps-imex-channels" in whole
     )
     assert "nvswitch" not in partial and "/dev/nvidia-nvlink" not in partial
     assert "/dev/nvidia-nvswitchctl" in tail and "/dev/nvidia-nvlink" in tail
     assert "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm; do" in tail
-    assert "find /dev/nvidia-caps" in tail
+    assert "find /dev/nvidia-caps-imex-channels" in tail
     assert "/dev/nvidiactl" not in tail
 
 
@@ -213,7 +213,7 @@ def test_parser_device_node_sections_ignore_the_exit_status_like_the_per_command
         "/dev/nvidiactl",
         "/dev/nvidia-uvm",
         "/dev/infiniband/uverbs0",
-        "/dev/nvidia-caps/nvidia-cap1",
+        "/dev/nvidia-caps-imex-channels/channel0",
     )
 
 
@@ -320,7 +320,7 @@ async def test_gpu_config_with_probe_matches_live_partial_rental():
     probe = _probe(
         gpu_minor_map_stdout=proc,
         shared_nodes=("/dev/nvidiactl", "/dev/nvidia-uvm"),
-        shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps/nvidia-cap1"),
+        shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps-imex-channels/channel0"),
     )
     probed = _ssh()
     from_probe = await build_gpu_docker_config_for_executor(probed, ["GPU-2"], host_probe=probe)
@@ -339,7 +339,7 @@ async def test_gpu_config_with_probe_whole_host_gets_the_whole_host_nodes():
         gpu_minor_map_stdout="GPU-1, 0\nGPU-2, 1\n",
         gpu_device_nodes=("/dev/nvidia0", "/dev/nvidia1"),
         shared_nodes=("/dev/nvidiactl",),
-        shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps/nvidia-cap1"),
+        shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps-imex-channels/channel0"),
     )
     ssh = _ssh()
     by_uuid = await build_gpu_docker_config_for_executor(ssh, ["GPU-1", "GPU-2"], host_probe=probe)
@@ -349,7 +349,7 @@ async def test_gpu_config_with_probe_whole_host_gets_the_whole_host_nodes():
         "/dev/nvidia1",
         "/dev/nvidiactl",
         "/dev/infiniband/uverbs0",
-        "/dev/nvidia-caps/nvidia-cap1",
+        "/dev/nvidia-caps-imex-channels/channel0",
     ]
     assert [d.path_on_host for d in by_uuid.device_mounts] == expected
     assert [d.path_on_host for d in whole_node.device_mounts] == expected

@@ -73,6 +73,18 @@ async def test_partial_rental_unknown_uuid_raises():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("whole_host", [True, False])
+async def test_no_rental_pins_the_on_demand_nvidia_caps_nodes(whole_host):
+    # 10 Dec filler bd430202: after a host reboot /dev/nvidia-caps/nvidia-cap2 was gone and dockerd refused to
+    # restart the container ("error gathering device information while adding custom device"), so the run hung.
+    ssh = fake_ssh(FakeRun(""))
+    await _query_shared_nodes(ssh, is_whole_host_rental=whole_host)
+
+    cmd = ssh.run.call_args.args[0]
+    assert "/dev/nvidia-caps " not in cmd and "/dev/nvidia-caps/" not in cmd
+
+
+@pytest.mark.asyncio
 async def test_query_shared_nodes_skips_host_wide_nodes_on_a_partial_rental():
     ssh = fake_ssh(FakeRun(""))
     await _query_shared_nodes(ssh, is_whole_host_rental=False)
