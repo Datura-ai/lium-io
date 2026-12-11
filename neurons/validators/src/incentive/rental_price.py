@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, Field
 
 from core.config import get_total_burn_emission, settings, shared_client
+from core.nvidia_driver import compliant_driver_version
 from core.utils import _m, get_logger
 from incentive.config import BASE_GPU_MAP
 from incentive.eligibility import earns_spot_rental_incentive, is_missing_discord_after_cutoff
@@ -1814,7 +1815,7 @@ class RentalPriceIncentive(DefaultIncentive):
             collateral_deposited=params.collateral_deposited,
             sysbox_runtime=params.sysbox_runtime,
             # Price estimates assume a compliant driver (no requirement penalty).
-            nvidia_driver_version=settings.MIN_NVIDIA_DRIVER_VERSION,
+            nvidia_driver_version=compliant_driver_version(),
         )
 
         await self.score_added_result("estimate", fake_result)
@@ -1883,13 +1884,15 @@ class RentalPriceIncentive(DefaultIncentive):
         if self._seed_snapshot is not None:
             epoch_subnet_emission = self.epoch_subnet_emission
         else:
-            tao_price = await self.price_provider.get_tao_price()
+            tao_price = await self.price_provider.get_tao_price(self.redis_service)
             alpha_rate = await self.price_provider.get_alpha_rate()
 
             if tao_price is None or alpha_rate is None:
+                # the validator loop keeps the previous weights for this cycle (price_missing)
+                self.price_missing = True
                 logger.warning(
                     _m(
-                        "Failed to fetch TAO price or alpha rate - falling back to 0 rental share",
+                        "Failed to fetch TAO price or alpha rate - this cycle changes no weights",
                         extra={
                             "tao_price": tao_price,
                             "alpha_rate": alpha_rate,

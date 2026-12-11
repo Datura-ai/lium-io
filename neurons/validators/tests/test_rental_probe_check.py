@@ -1483,6 +1483,19 @@ async def test_a_create_that_cannot_open_its_ssh_session_is_inconclusive():
 
 
 @pytest.mark.asyncio
+async def test_a_registry_that_does_not_answer_the_probe_image_is_inconclusive():
+    # Review on lium-io#2627: a Docker Hub 429 on the probe's image ask zeroed a healthy node
+    ctx, docker, redis = make_probe_context(
+        docker=FakeDocker(create_result=create_failed("registry_access_unconfirmed"))
+    )
+    with probe_settings(), renter_path():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True
+    assert result.event.reason_code == Msg.INCONCLUSIVE.reason
+    assert not redis.stamped() and redis.standing_failure() is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("step", ["rental_egress", "docker_run"])
 async def test_a_create_refused_for_missing_rental_egress_rules_leaves_no_standing_failure(step):
     """Regression (stand 2544-04, 2544-25 for the pre-start read-back at docker_run): the refusal only stops new
@@ -1854,6 +1867,16 @@ def test_docker_rm_exit_one_means_gone_only_with_no_such_container():
     assert error is not None and "docker rm exited 1" in error
     error, _ = asyncio.run(run_case(0, ""))
     assert error is None
+    # Docker 29 says it in lower case
+    error, _ = asyncio.run(run_case(1, "Error response from daemon: no such container: pod_x"))
+    assert error is None
+    # lio#2704 review: a missing-object line about another container is no proof this one is gone
+    for stderr in (
+        "Error response from daemon: internal error\nerror: no such object: qa_other",
+        "Error response from daemon: No such container: pod_x0",
+    ):
+        error, _ = asyncio.run(run_case(1, stderr))
+        assert error is not None and "docker rm exited 1" in error
 
 
 def test_a_volume_rm_that_fails_is_a_leftover_not_a_clean_teardown():
@@ -2136,9 +2159,10 @@ def test_gpu_count_step_fails_a_listing_with_the_right_count_but_a_non_zero_exit
     assert outcome.steps[-1].ok is False and "listed 2 (exit 1)" in outcome.steps[-1].detail
 
 
-def test_the_probe_runs_last_before_scoring_and_never_in_dry_run():
+def test_the_probe_runs_last_before_scoring_and_never_in_dry_run(monkeypatch):
     """Regression: the probe is placed before the port or rented checks it depends on, or the dry-run
     pipeline (staging, DRY_RUN=true) starts creating containers on providers' nodes."""
+    monkeypatch.setattr("core.config.settings.VALIDATOR_LIUMD_MATMUL", "shadow")
     ids = [type(check).__name__ for check in pipeline_factory.PipelineFactory.build_checks()]
     # DAH-5933: the rental verification moved ahead of VerifyX; the probe stays after every GPU check
     assert ids.index("RentalProbeCheck") == ids.index("CachedTemplateVerificationCheck") + 1
@@ -2146,7 +2170,7 @@ def test_the_probe_runs_last_before_scoring_and_never_in_dry_run():
     assert ids.index("RentalProbeCheck") == ids.index("IdleDiskWriteCheck") - 1
     # DAH-5462: then VerifyX's cold-sample retry, in the time every other check left
     assert ids.index("IdleDiskWriteCheck") == ids.index("VerifyXColdRetryCheck") - 1
-    assert ids.index("VerifyXColdRetryCheck") == ids.index("ScoreCheck") - 1
+    assert ids.index("VerifyXColdRetryCheck") == ids.index("ScoreCheck") - 2
     assert ids.index("RentalProbeCheck") > ids.index("PortConnectivityCheck")
     assert ids.index("RentalProbeCheck") > ids.index("TenantEnforcementCheck")
     dry = [
@@ -2157,7 +2181,12 @@ def test_the_probe_runs_last_before_scoring_and_never_in_dry_run():
     # the rental egress guard sits between ScoreCheck and FinalizeCheck (DAH-6442), in the run and at completion
     # (DAH-6855)
     score = fast.index("ScoreCheck")
-    assert fast[score - 3 : score] == ["RentalProbeCheck", "IdleDiskWriteCheck", "VerifyXColdRetryCheck"]
+    assert fast[score - 4 : score] == [
+        "RentalProbeCheck",
+        "IdleDiskWriteCheck",
+        "VerifyXColdRetryCheck",
+        "LiumdVerifyCheck",
+    ]
 
 
 @pytest.mark.asyncio
@@ -2235,7 +2264,8 @@ async def test_egress_step_runs_the_script_inside_the_renter_container_and_passe
     assert result.passed and result.event.reason_code == Msg.PROBE_OK.reason
     assert _steps(result)[STEP_EGRESS]["ok"] is True
     egress_command = seen["conn"].commands[1]
-    assert egress_command.startswith("sh -c ") and "getent hosts pypi.org" in egress_command
+    assert egress_command.startswith("sh -c ") and "getent hosts" in egress_command
+    assert "p pypi pypi.org " in egress_command  # the shared probe, over pypi only
     # headers of a 325-byte file, not the 46 MB index (self-review)
     assert "https://pypi.org/robots.txt" in egress_command and "/simple" not in egress_command
     assert len(seen["conn"].commands) == 2

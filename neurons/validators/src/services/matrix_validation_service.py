@@ -276,6 +276,20 @@ class AllCardsProbe:
         )
 
 
+@dataclass
+class AllCardsPlan:
+    """The per-card challenges one all-cards attempt uses; `close()` releases their seal keys."""
+
+    gpu_model: str
+    sized_vram_mb: int
+    card_uuids: list[str]
+    challenges: list["MatmulChallenge"]
+
+    def close(self) -> None:
+        for challenge in self.challenges:
+            challenge.close()
+
+
 # per-card outcomes that say nothing against the card being there: slowness, the transport, our own error. A busy
 # card is a refusal too; it costs at most one probe per interval (revoke_rental_probe_pass_for_card_refusal)
 _NOT_THE_NODES_REFUSAL = frozenset({"timeout", "timeout_after_retry", "validator_error"})
@@ -371,131 +385,28 @@ class ValidationService:
             )
             return False
 
-    async def probe_all_claimed_cards(
-        self, ssh_client, executor_info, default_extra: dict, machine_spec: dict
-    ) -> AllCardsProbe | None:
-        # concurrent per-card work-proof: one independent challenge per claimed card (own seed + own
-        # uuid + own cipher), each pinned with CUDA_VISIBLE_DEVICES=<card UUID>, sized from the registry
-        # SKU (not host self-report), aggregate timed on the validator. Returns None only for a single
-        # claimed card, whose proof is the caller's single-card run; a multi-card claim it cannot run
-        # (no card details, no registry size, our cipher failed) is a failed probe, never a skip.
+    def prepare_all_cards(
+        self, machine_spec: dict, default_extra: dict
+    ) -> AllCardsPlan | AllCardsProbe | None:
+        """One challenge per claimed card, or the reason the claim cannot be probed. None = single card."""
         gpu = machine_spec.get("gpu", {}) or {}
         gpu_count = gpu.get("count", 0) or 0
         details = gpu.get("details", []) or []
         if gpu_count <= 1:
             return None
-        # A multi-card claim the probe cannot size or key fails closed: skipping it would leave
-        # cards 1..N-1 unproven (every model in GPU_MODEL_RATES has a registry size).
         if not details:
             return _not_probed(f"{gpu_count} cards claimed with no card details")
         gpu_model = details[0].get("name", "") or ""
         sized_vram_mb = matmul_probe_vram_mb(gpu_model, details[0].get("capacity"))
         if not sized_vram_mb:
             return _not_probed(f"no work-proof size for GPU model {gpu_model!r}")
-
-        # one tag for every card's run of this attempt: the kill reaches these and nothing else
-        run_tag = executor_payload.new_run_tag()
-
-        # DAH-6241: one challenge per card, pinned to that card's UUID and keyed to it alone (the
-        # executor's .so sees only that card), so each answer is sealed and its metrics are the card's
         card_uuids = [
             (details[index].get("uuid", "") or "") if index < len(details) else ""
             for index in range(gpu_count)
         ]
-        run = await self._run_all_cards(
-            ssh_client, executor_info, run_tag, gpu_model, sized_vram_mb, card_uuids, default_extra
-        )
-        if run is None:
-            return _not_probed("cipher text generation failed (native error)")
-        per_card, elapsed = run
-        waves = -(-gpu_count // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
-        wall_clock_threshold = MATMUL_ALLCARDS_WALL_CLOCK_SECONDS * waves
-        timed_out = any(outcome["reason"] == "timeout" for outcome in per_card)
-        # a slow run where every card answered right is retried the same way (DAH-6576)
-        slow = elapsed > wall_clock_threshold and all(outcome["ok"] for outcome in per_card)
-        # the whole run again, together, so the retry is as concurrent as the first try; only once the first run is
-        # fully cancelled: a retry beside one that may still hold VRAM would measure the node against our own leftover,
-        # so then the first run's result stands
-        if (
-            (timed_out or slow)
-            and all(outcome["reason"] != "wrong_answer" for outcome in per_card)
-            and await self._kill_remote_matmul(ssh_client, run_tag, {**default_extra, "retry": "all_cards"})
-        ):
-            # a fresh tag: the kill left the first one's cancel marker, which stops any run started under it
-            run_tag = executor_payload.new_run_tag()
-            retry = await self._run_all_cards(
-                ssh_client, executor_info, run_tag, gpu_model, sized_vram_mb, card_uuids, default_extra
-            )
-            if retry is None:
-                return _not_probed("cipher text generation failed (native error)")
-            per_card, elapsed = retry
-            for outcome in per_card:
-                outcome["retried"] = True
-                if outcome["reason"] == "timeout":
-                    outcome["reason"] = "timeout_after_retry"
-
-        failed_cards = [outcome for outcome in per_card if not outcome["ok"]]
-        over_wall_clock = elapsed > wall_clock_threshold
-        passed = not failed_cards and not over_wall_clock
-        if failed_cards:
-            failure_reason = f"{len(failed_cards)}/{gpu_count} card(s) failed device work-proof"
-        elif over_wall_clock:
-            failure_reason = (
-                f"aggregate wall-clock {elapsed:.1f}s over {wall_clock_threshold}s "
-                f"(serialisation on fewer real cards than claimed)"
-            )
-        else:
-            failure_reason = ""
-
-        log_extra = {
-            **default_extra,
-            "gpu_count_claimed": gpu_count,
-            "gpu_model": gpu_model,
-            "sized_vram_mb": sized_vram_mb,
-            "elapsed_seconds": round(elapsed, 3),
-            "wall_clock_threshold_seconds": wall_clock_threshold,
-            "over_wall_clock": over_wall_clock,
-            "per_card": per_card,
-            "passed": passed,
-            "enforced": settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED,
-        }
-        log = logger.info if passed else logger.warning
-        log(_m("All-cards GPU work-proof", extra=get_extra_info(log_extra)))
-
-        is_closed = getattr(ssh_client, "is_closed", None)
-        connection_closed = bool(callable(is_closed) and is_closed())
-        if any(self._leaves_matmul_running(outcome) for outcome in per_card):
-            # asyncssh's timeout only abandons the local wait; a timed-out remote matmul keeps
-            # running and holding VRAM. The fatal single-card capability matmul runs next in this
-            # same call, so sweep the orphans first or it OOMs on device 0 — mirrors the legacy path.
-            await self._kill_remote_matmul(ssh_client, run_tag, log_extra)
-
-        return AllCardsProbe(
-            passed=passed,
-            failure_reason=failure_reason,
-            elapsed_seconds=elapsed,
-            over_wall_clock=over_wall_clock,
-            per_card=per_card,
-            connection_closed=connection_closed,
-        )
-
-    async def _run_all_cards(
-        self,
-        ssh_client,
-        executor_info,
-        run_tag: str,
-        gpu_model: str,
-        sized_vram_mb: int,
-        card_uuids: list[str],
-        default_extra: dict,
-    ) -> tuple[list[dict], float] | None:
-        """Every claimed card's own challenge, concurrently, timed on the validator: (per-card
-        outcomes, elapsed seconds), or None when our own cipher failed (nothing was sent)."""
-        challenges: list[MatmulChallenge] = []
+        challenges: list["MatmulChallenge"] = []
         for card_uuid in card_uuids:
             challenge = self._card_challenge(gpu_model, sized_vram_mb, card_uuid, default_extra)
-            # A native error yields an empty cipher. Nothing is sent; the cards stay unproven, so the
-            # probe fails closed, as the single-card path does on the same error.
             if challenge is None:
                 for prepared in challenges:
                     prepared.close()
@@ -505,36 +416,222 @@ class ValidationService:
                         extra=get_extra_info(default_extra),
                     )
                 )
-                return None
+                return _not_probed("cipher text generation failed (native error)")
             challenges.append(challenge)
+        return AllCardsPlan(gpu_model, sized_vram_mb, card_uuids, challenges)
 
-        # One SSH channel per card on a single connection, so the fan-out has to stay under the
-        # executor's sshd MaxSessions (OpenSSH defaults to 10). A 12-14 card host would otherwise
-        # push the tail channels into the ssh_error branch and read as a failed work-proof.
+    def judge_all_cards(
+        self, plan: AllCardsPlan, per_card: list[dict], elapsed: float
+    ) -> AllCardsProbe:
+        """Judge the per-card outcomes one transport returned; the only all-cards verdict logic."""
+        gpu_count = len(plan.card_uuids)
+        waves = -(-gpu_count // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
+        wall_clock_threshold = MATMUL_ALLCARDS_WALL_CLOCK_SECONDS * waves
+        failed_cards = [outcome for outcome in per_card if not outcome["ok"]]
+        over_wall_clock = elapsed > wall_clock_threshold
+        passed = not failed_cards and not over_wall_clock
+        if failed_cards:
+            failure_reason = f"{len(failed_cards)}/{gpu_count} card(s) failed device work-proof"
+        elif over_wall_clock:
+            failure_reason = (
+                f"aggregate wall-clock {elapsed:.1f}s over {wall_clock_threshold}s "
+                "(serialisation on fewer real cards than claimed)"
+            )
+        else:
+            failure_reason = ""
+        return AllCardsProbe(
+            passed=passed,
+            failure_reason=failure_reason,
+            elapsed_seconds=elapsed,
+            over_wall_clock=over_wall_clock,
+            per_card=per_card,
+        )
+
+    def judge_card_output(
+        self,
+        index: int,
+        challenge: "MatmulChallenge",
+        *,
+        status: str,
+        stdout: str = "",
+        stderr: str = "",
+        exit_status: int | None = None,
+        reason: str | None = None,
+    ) -> dict:
+        """Judge one card's raw output; both transports use this and only this."""
+        if status not in {"ok", "failed", "timeout", "skipped", "missing"}:
+            status, reason = "failed", "malformed_status"
+        if isinstance(exit_status, bool) or (
+            exit_status is not None and not isinstance(exit_status, int)
+        ):
+            status, reason = "failed", "malformed_exit_status"
+        if status == "ok" and exit_status not in (None, 0):
+            status, reason = "failed", f"exit_status={exit_status}"
+        stdout = (stdout or "").strip()
+        stderr = (stderr or "").strip()
+        output = f"{stderr}\n{stdout}".lower()
+        vram_busy = any(marker in output for marker in GPU_HELD_BY_ANOTHER_WORKLOAD_MARKERS)
+        if status == "timeout":
+            return {"card_index": index, "ok": False, "reason": "timeout"}
+        if status == "missing":
+            return {"card_index": index, "ok": False, "reason": "missing"}
+        if status != "ok":
+            if reason is None:
+                if vram_busy:
+                    reason = "vram_busy"
+                elif exit_status is not None:
+                    reason = f"exit_status={exit_status}"
+                else:
+                    reason = f"step_{status}"
+            return {"card_index": index, "ok": False, "reason": reason[:100]}
+        if not stdout:
+            return {"card_index": index, "ok": False, "reason": "empty_output"}
+        try:
+            judged = self.evaluate_matmul_output(challenge, stdout=stdout, stderr=stderr)
+        except Exception as e:
+            logger.warning("All-cards per-card answer check failed: %s", str(e))
+            return {"card_index": index, "ok": False, "reason": "validator_error"}
+        if not judged.success:
+            no_answer = (judged.error_message or "").startswith(UUID_MISMATCH_ERROR_PREFIX) and (
+                (judged.returned_uuid or "").strip().lower() in ("", "none", "null")
+            )
+            return {
+                "card_index": index,
+                "ok": False,
+                "reason": ("vram_busy" if vram_busy else "no_answer") if no_answer else "wrong_answer",
+                "error": (judged.error_message or "")[:200],
+                "stderr_tail": (judged.stderr or "")[-200:],
+            }
+        outcome = {"card_index": index, "ok": True, "reason": ""}
+        outcome["seal_ok"] = bool(judged.sealed)
+        if outcome["seal_ok"] and judged.metrics:
+            outcome["metrics"] = judged.metrics
+        return outcome
+
+    def judge_primary(
+        self,
+        challenge: "MatmulChallenge",
+        *,
+        stdout: str,
+        stderr: str,
+        elapsed_seconds: float | None,
+        elapsed_source: str,
+        all_cards: AllCardsProbe | None = None,
+    ) -> ValidationResult:
+        """Judge the primary card's raw output; both transports use this and only this."""
+        judged = self.evaluate_matmul_output(
+            challenge, stdout=(stdout or "").strip(), stderr=(stderr or "").strip()
+        )
+        judged.elapsed_seconds = elapsed_seconds
+        judged.elapsed_source = elapsed_source
+        if all_cards is not None:
+            judged.all_cards = all_cards
+            judged.card_metrics = {
+                outcome["card_index"]: outcome["metrics"]
+                for outcome in all_cards.per_card
+                if outcome.get("metrics")
+            }
+        return judged
+
+    def all_cards_failure(self, all_cards: AllCardsProbe | None) -> ValidationResult | None:
+        if (
+            settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED
+            and all_cards is not None
+            and not all_cards.passed
+        ):
+            return ValidationResult(
+                success=False,
+                error_message=f"{ALL_CARDS_FAILED_ERROR_PREFIX}: {all_cards.failure_reason}",
+                all_cards=all_cards,
+            )
+        return None
+
+    async def probe_all_claimed_cards(
+        self, ssh_client, executor_info, default_extra: dict, machine_spec: dict
+    ) -> AllCardsProbe | None:
+        # The SSH transport of the all-cards plan. The liumd transport prepares the same plan and
+        # feeds the same judge; only this runner and its retry are SSH-specific.
+        plan = self.prepare_all_cards(machine_spec, default_extra)
+        if plan is None or isinstance(plan, AllCardsProbe):
+            return plan
+        run_tag = executor_payload.new_run_tag()
+        per_card, elapsed = await self._run_all_cards(
+            ssh_client, executor_info, run_tag, plan, default_extra
+        )
+        gpu_count = len(plan.card_uuids)
+        waves = -(-gpu_count // MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
+        wall_clock_threshold = MATMUL_ALLCARDS_WALL_CLOCK_SECONDS * waves
+        timed_out = any(outcome["reason"] == "timeout" for outcome in per_card)
+        slow = elapsed > wall_clock_threshold and all(outcome["ok"] for outcome in per_card)
+        if (
+            (timed_out or slow)
+            and all(outcome["reason"] != "wrong_answer" for outcome in per_card)
+            and await self._kill_remote_matmul(
+                ssh_client, run_tag, {**default_extra, "retry": "all_cards"}
+            )
+        ):
+            retry_plan = self.prepare_all_cards(machine_spec, default_extra)
+            if isinstance(retry_plan, AllCardsProbe):
+                return retry_plan
+            if retry_plan is None:
+                return _not_probed("all-cards plan disappeared on retry")
+            run_tag = executor_payload.new_run_tag()
+            per_card, elapsed = await self._run_all_cards(
+                ssh_client, executor_info, run_tag, retry_plan, default_extra
+            )
+            for outcome in per_card:
+                outcome["retried"] = True
+                if outcome["reason"] == "timeout":
+                    outcome["reason"] = "timeout_after_retry"
+
+        probe = self.judge_all_cards(plan, per_card, elapsed)
+        log_extra = {
+            **default_extra,
+            "gpu_count_claimed": gpu_count,
+            "gpu_model": plan.gpu_model,
+            "sized_vram_mb": plan.sized_vram_mb,
+            "elapsed_seconds": round(elapsed, 3),
+            "wall_clock_threshold_seconds": wall_clock_threshold,
+            "over_wall_clock": probe.over_wall_clock,
+            "per_card": per_card,
+            "passed": probe.passed,
+            "enforced": settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED,
+        }
+        log = logger.info if probe.passed else logger.warning
+        log(_m("All-cards GPU work-proof", extra=get_extra_info(log_extra)))
+
+        is_closed = getattr(ssh_client, "is_closed", None)
+        probe.connection_closed = bool(callable(is_closed) and is_closed())
+        if any(self._leaves_matmul_running(outcome) for outcome in per_card):
+            await self._kill_remote_matmul(ssh_client, run_tag, log_extra)
+        return probe
+
+    async def _run_all_cards(
+        self, ssh_client, executor_info, run_tag: str, plan: AllCardsPlan, default_extra: dict
+    ) -> tuple[list[dict], float]:
+        """Run every prepared card challenge over SSH; the plan's challenges are closed here."""
         gate = asyncio.Semaphore(MATMUL_ALLCARDS_MAX_CONCURRENT_CARDS)
 
-        async def run_gated(index: int, challenge: MatmulChallenge) -> dict:
+        async def run_gated(index: int, challenge: "MatmulChallenge") -> dict:
             async with gate:
                 return await self._run_one_card(
-                    ssh_client, executor_info, run_tag, index, challenge, card_uuids[index]
+                    ssh_client, executor_info, run_tag, index, challenge, plan.card_uuids[index]
                 )
 
         start = time.perf_counter()
         try:
             per_card = await asyncio.gather(
-                *(run_gated(index, challenge) for index, challenge in enumerate(challenges))
+                *(run_gated(index, challenge) for index, challenge in enumerate(plan.challenges))
             )
         except asyncio.CancelledError:
-            # the cycle's deadline or the fast path cancelled us: the remote matmuls keep the cards
-            # busy into the next run, so kill them (shielded: a second cancel must not stop the kill)
-            # and stay cancelled, as the single-card run does
             await asyncio.shield(
-                self._kill_remote_matmul(ssh_client, run_tag, {**default_extra, "cancelled": "all_cards"})
+                self._kill_remote_matmul(
+                    ssh_client, run_tag, {**default_extra, "cancelled": "all_cards"}
+                )
             )
             raise
         finally:
-            for challenge in challenges:
-                challenge.close()
+            plan.close()
         return list(per_card), time.perf_counter() - start
 
     @staticmethod
@@ -605,41 +702,21 @@ class ValidationService:
             # the connection is gone, so this is the transport, not the card's answer
             return {"card_index": index, "ok": False, "reason": "ssh_error: channel closed with no exit status"}
         stdout = getattr(result, "stdout", "") or ""
-        # the card is there and another workload holds it (the capability check reads it the same way,
-        # VERIFY_FAILED_VRAM_UNAVAILABLE); a card CUDA cannot see says "no CUDA-capable device" instead
-        output = f"{getattr(result, 'stderr', '') or ''}\n{stdout}".lower()
-        vram_busy = any(marker in output for marker in GPU_HELD_BY_ANOTHER_WORKLOAD_MARKERS)
+        stderr = getattr(result, "stderr", "") or ""
+        reason = None
         if exit_status != 0:
-            return {"card_index": index, "ok": False, "reason": "vram_busy" if vram_busy else f"exit_status={exit_status}"}
-        if not stdout.strip():
-            return {"card_index": index, "ok": False, "reason": "empty_output"}
-        # The card passes only with the right answer to its own challenge (evaluate_matmul_output
-        # also rejects a forged or missing seal from a seal-aware library). A card CUDA cannot see
-        # still exits 0 and prints `UUID:  None`, so exit status alone proves nothing.
-        try:
-            judged = self.evaluate_matmul_output(
-                challenge, stdout=stdout.strip(), stderr=(getattr(result, "stderr", "") or "").strip()
-            )
-        except Exception as e:
-            logger.warning("All-cards per-card answer check failed: %s", str(e))
-            return {"card_index": index, "ok": False, "reason": "validator_error"}
-        if not judged.success:
-            no_answer = (judged.error_message or "").startswith(UUID_MISMATCH_ERROR_PREFIX) and (
-                (judged.returned_uuid or "").strip().lower() in ("", "none", "null")
-            )
-            return {
-                "card_index": index,
-                "ok": False,
-                "reason": ("vram_busy" if vram_busy else "no_answer") if no_answer else "wrong_answer",
-                "error": (judged.error_message or "")[:200],
-                "stderr_tail": (judged.stderr or "")[-200:],
-            }
-        outcome = {"card_index": index, "ok": True, "reason": ""}
-        # DAH-6241: the card's sealed answer gives its own cc and SM count
-        outcome["seal_ok"] = bool(judged.sealed)
-        if outcome["seal_ok"] and judged.metrics:
-            outcome["metrics"] = judged.metrics
-        return outcome
+            output = f"{stderr}\n{stdout}".lower()
+            vram_busy = any(marker in output for marker in GPU_HELD_BY_ANOTHER_WORKLOAD_MARKERS)
+            reason = "vram_busy" if vram_busy else f"exit_status={exit_status}"
+        return self.judge_card_output(
+            index,
+            challenge,
+            status="ok" if exit_status == 0 else "failed",
+            stdout=stdout,
+            stderr=stderr,
+            exit_status=exit_status,
+            reason=reason,
+        )
 
     def prepare_matmul_challenge(
         self,
@@ -902,7 +979,7 @@ class ValidationService:
     ) -> ValidationResult:
         # The SSH transport of the capability matmul: prepare_matmul_challenge → one remote
         # `decrypt_challenge.py` run → evaluate_matmul_output. The local transport (checks/
-        # local_verify.py) calls the same two functions around `POST /verify`.
+        # transport) calls the same two functions around `liumd run`.
         # DAH-2671 item 3: all-claimed-cards work-proof. Under MATMUL_ALLCARDS_ENFORCEMENT_ENABLED it fails
         # any claimed card without its own right answer, and the aggregate wall-clock (off: shadow, it only logs
         # and never changes the returned result); the caller judges a failed probe card by card
@@ -914,12 +991,9 @@ class ValidationService:
             all_cards = await self.probe_all_claimed_cards(
                 ssh_client, executor_info, default_extra, machine_spec
             )
-            if settings.MATMUL_ALLCARDS_ENFORCEMENT_ENABLED and all_cards is not None and not all_cards.passed:
-                return ValidationResult(
-                    success=False,
-                    error_message=f"{ALL_CARDS_FAILED_ERROR_PREFIX}: {all_cards.failure_reason}",
-                    all_cards=all_cards,
-                )
+            failure = self.all_cards_failure(all_cards)
+            if failure is not None:
+                return failure
 
         # Per-call verifier object: its key MUST survive the SSH round-trip so we can
         # unseal the executor's authenticated response. A shared object would be clobbered
@@ -1014,19 +1088,16 @@ class ValidationService:
                 )
 
             run_seconds = time.perf_counter() - run_started
-            judged = self.evaluate_matmul_output(challenge, stdout=stdout, stderr=stderr)
             # The validator's own clock around the remote run: SSH round trip, process start,
             # allocation, the challenge and the node's benchmark together.
-            judged.elapsed_seconds = run_seconds
-            judged.elapsed_source = ELAPSED_SOURCE_VALIDATOR
-            if all_cards is not None:
-                judged.all_cards = all_cards
-                judged.card_metrics = {
-                    outcome["card_index"]: outcome["metrics"]
-                    for outcome in all_cards.per_card
-                    if outcome.get("metrics")
-                }
-            return judged
+            return self.judge_primary(
+                challenge,
+                stdout=stdout,
+                stderr=stderr,
+                elapsed_seconds=run_seconds,
+                elapsed_source=ELAPSED_SOURCE_VALIDATOR,
+                all_cards=all_cards,
+            )
 
         except Exception as e:
             error_msg = f"Unexpected error in validate_gpu_model_and_process_job: {str(e)}"
