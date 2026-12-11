@@ -986,53 +986,63 @@ def test_the_init_reread_tells_a_live_init_from_an_exited_one():
     assert subprocess.run(["sh", "-c", alive], capture_output=True, text=True).stdout.strip() == "init=gone"
 
 
-def test_the_direct_kill_reads_a_killed_init_as_gone():
-    # the script's own /proc reading, on a real process: the pid lookup stands in for docker inspect
-    import subprocess
-
-    script = DockerCommand.kill_container_processes("pod_x")
-    lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
-    assert lookup in script
-    # the killed child stays a zombie until wait(): the same pid and start time, state Z, so it reads as gone
-    child = subprocess.Popen(["sleep", "60"])
-    try:
-        ran = subprocess.run(
-            ["sh", "-c", script.replace(lookup, str(child.pid))],
-            capture_output=True, text=True, timeout=20,
-        )
-    finally:
-        child.kill()
-    child.wait()
-    assert ran.stdout.strip().endswith("init=gone"), ran.stdout
-    assert f"pid={child.pid}" in ran.stdout
-
-
 CID = "ab" * 32
 
 
-def _cgroup_kill(tmp_path, cid, dirs, pid=None):
+def _cgroup_kill(tmp_path, cid, dirs, pid=None, files=None):
     """Run the direct kill on a real child (the init), its id lookup answering `cid`, against a fake host cgroup tree
-    (tmp_path/<dir>, with a cgroup.kill file where dirs[dir] is True); returns (stdout, {dir: cgroup.kill text})."""
+    (tmp_path/<dir>, with a cgroup.kill file where dirs[dir] is True, and each files[path] written as given);
+    returns (stdout, {dir: cgroup.kill text})."""
     import subprocess
 
     for d, has_kill in dirs.items():
         (tmp_path / d).mkdir(parents=True, exist_ok=True)
         if has_kill:
             (tmp_path / d / "cgroup.kill").write_text("")
+    for path, text in (files or {}).items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        if text is None:
+            (tmp_path / path).mkdir()   # a file the script can never write
+        else:
+            (tmp_path / path).write_text(text)
     init = subprocess.Popen(["sleep", "60"])
     try:
         script = DockerCommand.kill_container_processes("pod_x")
-        pid_lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
         id_lookup = "$(/usr/bin/docker inspect -f '{{.Id}}' pod_x 2>/dev/null)"
+        pid_lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' \"$cid\" 2>/dev/null)"
         host = "nsenter -t 1 -m -C -- "
         assert pid_lookup in script and id_lookup in script and host in script and "/sys/fs/cgroup" in script
-        script = (script.replace(pid_lookup, str(init.pid) if pid is None else pid).replace(id_lookup, f"'{cid}'").replace(host, "")
-                  .replace("/sys/fs/cgroup", str(tmp_path)))
+        script = (script.replace(pid_lookup, str(init.pid) if pid is None else pid).replace(id_lookup, f"'{cid}'")
+                  .replace(host, "").replace("/sys/fs/cgroup", str(tmp_path)))
         ran = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=20)
     finally:
         init.kill()
         init.wait()
     return ran.stdout, {d: (tmp_path / d / "cgroup.kill").read_text() for d, has in dirs.items() if has}
+
+
+def test_the_direct_kill_reads_a_killed_init_as_gone(tmp_path):
+    # the killed child stays a zombie until wait(): the same pid and start time, state Z, so it reads as gone
+    import re
+
+    out, _ = _cgroup_kill(tmp_path, CID, {})
+    assert re.fullmatch(r"killed pid=\d+ started=\d+ shim=none others=none init=gone", out.strip()), out
+
+
+def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone(tmp_path):
+    # Docker can still return the pid of an init that already exited and was reaped: no /proc entry is gone, not unknown
+    import subprocess
+
+    child = subprocess.Popen(["true"])
+    child.wait()
+    out, _ = _cgroup_kill(tmp_path, CID, {}, pid=str(child.pid))
+    assert out.strip().endswith("init=gone"), out
+
+
+def test_the_direct_kill_reads_the_container_by_its_id_after_one_name_lookup():
+    # a new container given the same name during the teardown is never read or killed: only the id lookup names it
+    script = DockerCommand.kill_container_processes("pod_x")
+    assert script.count("pod_x") == 1 and "inspect -f '{{.Id}}' pod_x" in script, script
 
 
 def test_the_direct_kill_kills_the_containers_whole_cgroup(tmp_path):
@@ -1086,8 +1096,36 @@ def test_the_cgroup_kill_runs_when_docker_reports_no_init_pid(tmp_path, pid):
     assert DockerCommand.init_state(out) is None
 
 
-def test_a_cgroup_without_cgroup_kill_reads_as_failed(tmp_path):
-    out, _ = _cgroup_kill(tmp_path, CID, {f"docker/{CID}": False})   # cgroup v1, or a kernel before 5.14
+@pytest.mark.parametrize("cgroup, freeze, frozen, thawed", [
+    # cgroup v1: the freezer tree's own cgroup for the container
+    (f"freezer/docker/{CID}", "freezer.state", {"freezer.state": "THAWED\n"}, "THAWED\n"),
+    (f"freezer/system.slice/docker-{CID}.scope", "freezer.state", {"freezer.state": "THAWED\n"}, "THAWED\n"),
+    # cgroup v2 on a kernel before 5.14: no cgroup.kill, but cgroup.freeze
+    (f"docker/{CID}", "cgroup.freeze", {"cgroup.freeze": "0\n", "cgroup.events": "populated 1\nfrozen 1\n"}, "0\n"),
+])
+def test_a_cgroup_without_cgroup_kill_is_frozen_and_every_member_killed(tmp_path, cgroup, freeze, frozen, thawed):
+    import subprocess
+
+    member, child = subprocess.Popen(["sleep", "60"]), subprocess.Popen(["sleep", "60"])
+    other = subprocess.Popen(["sleep", "60"])
+    try:
+        files = {f"{cgroup}/{name}": text for name, text in frozen.items()}
+        files[f"{cgroup}/cgroup.procs"] = f"{member.pid}\n"
+        files[f"{cgroup}/sub/cgroup.procs"] = f"{child.pid}\n"   # a sub-cgroup the renter made
+        files[f"freezer/docker/{'cd' * 32}/cgroup.procs"] = f"{other.pid}\n"   # another container
+        out, _ = _cgroup_kill(tmp_path, CID, {}, files=files)
+        assert "others=killed " in out, out
+        assert member.wait(timeout=5) == -9 and child.wait(timeout=5) == -9
+        assert other.poll() is None   # never a process outside the container's own cgroup
+        assert (tmp_path / cgroup / freeze).read_text() == thawed   # thawed again, so the kills land
+    finally:
+        for p in (member, child, other):
+            p.kill()
+            p.wait()
+
+
+def test_a_cgroup_that_cannot_be_frozen_reads_as_failed(tmp_path):
+    out, _ = _cgroup_kill(tmp_path, CID, {}, files={f"freezer/docker/{CID}/freezer.state": None})
     assert "others=failed " in out, out
 
 
@@ -1097,25 +1135,10 @@ def test_no_cgroup_left_reads_as_none(tmp_path):
 
 
 @pytest.mark.parametrize("cid", ["", "ab", CID[:-1], CID.upper(), "x" * 64, f"{CID[:-1]}*"])
-def test_the_cgroup_kill_touches_nothing_without_a_full_container_id(tmp_path, cid):
+def test_the_direct_kill_touches_nothing_without_a_full_container_id(tmp_path, cid):
     out, kills = _cgroup_kill(tmp_path, cid, {f"docker/{CID}": True, "docker": False})
     assert kills == {f"docker/{CID}": ""}, out
-    assert "others=skipped " in out, out
-
-
-def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone():
-    # Docker can still return the pid of an init that already exited and was reaped: no /proc entry is gone, not unknown
-    import subprocess
-
-    script = DockerCommand.kill_container_processes("pod_x")
-    lookup = "$(/usr/bin/docker inspect -f '{{.State.Pid}}' pod_x 2>/dev/null)"
-    child = subprocess.Popen(["true"])
-    child.wait()
-    ran = subprocess.run(
-        ["sh", "-c", script.replace(lookup, str(child.pid))],
-        capture_output=True, text=True, timeout=20,
-    )
-    assert ran.stdout.strip().endswith("init=gone"), ran.stdout
+    assert out.strip() == "killed pid=none others=skipped", out
 
 
 @pytest.mark.asyncio
