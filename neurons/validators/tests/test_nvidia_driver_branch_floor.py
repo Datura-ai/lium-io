@@ -60,19 +60,25 @@ def test_on_mode_counts_the_branch_floor_as_the_minimum(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_on_mode_keeps_the_idle_pay_of_a_partly_rented_split_nodes_free_remainder(monkeypatch):
-    # the host cannot upgrade its driver under the rental, so its free splits keep the rented-host exemption
+@pytest.mark.parametrize("enforced", [True, False])
+@pytest.mark.parametrize(("driver", "paid"), [
+    ("580.95.05", True),    # below the 580 floor only: the host cannot upgrade under the rental, the floor waits
+    ("575.57.08", False),   # below the network minimum too, which the remainder was already held to
+])
+async def test_a_partly_rented_split_nodes_free_remainder_is_held_to_the_network_minimum_only(
+    monkeypatch, enforced, driver, paid
+):
     from tests.test_split_remainder_port_floor import _make_job, _score
 
     monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "on")
-    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", 0)
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", 0 if enforced else 2**62)
     job = _make_job(available_port_count=8, gpu_count=9, rented_gpu_count=1)
-    job.nvidia_driver_version = "580.95.05"   # below the 580 floor
+    job.nvidia_driver_version = driver
 
-    incentive = await _score(job)
+    await _score(job)
 
-    assert incentive.unrented_count_by_bucket.get(("H200", 1)) == 8
-    assert job.incentive_idle > 0
+    assert (job.incentive_idle > 0) is paid
+    assert get_min_driver_multiplier(driver, is_split_remainder=True) == (1.0 if paid else 0.0)
 
 
 def test_on_mode_before_its_start_time_behaves_as_log(monkeypatch):

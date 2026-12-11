@@ -23,6 +23,11 @@ def driver_below_minimum(driver_version: str) -> str | None:
     version named first: a node told the lower network minimum would need a second upgrade."""
     if branch_floor_enforced() and (floor := driver_below_branch_floor(driver_version)):
         return floor
+    return driver_below_network_minimum(driver_version)
+
+
+def driver_below_network_minimum(driver_version: str) -> str | None:
+    """MIN_NVIDIA_DRIVER_VERSION when the reported driver is older than it, else None (an unknown reading is not)."""
     minimum = settings.MIN_NVIDIA_DRIVER_VERSION
     reported = parse_driver_version(driver_version)
     required = parse_driver_version(minimum)

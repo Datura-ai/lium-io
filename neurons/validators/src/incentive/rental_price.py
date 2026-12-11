@@ -965,7 +965,7 @@ class RentalPriceIncentive(DefaultIncentive):
 
             # Minimum NVIDIA driver penalty: applied later via effective_rate
             result.driver_multiplier = get_min_driver_multiplier(
-                result.nvidia_driver_version, is_rented=result.is_split_remainder
+                result.nvidia_driver_version, is_split_remainder=result.is_split_remainder
             )
 
             cap_spec = self.config.max_unrented_gpus.get(base_model, {})
@@ -1371,7 +1371,7 @@ class RentalPriceIncentive(DefaultIncentive):
         result.spot_cap = cap_spec.get(bucket, 0)
         result.sysbox_multiplier = 1.0 if result.sysbox_runtime else 0.0
         result.driver_multiplier = get_min_driver_multiplier(
-            result.nvidia_driver_version, is_rented=result.is_split_remainder
+            result.nvidia_driver_version, is_split_remainder=result.is_split_remainder
         )
         if base_model not in self.config.rental_incentive_gpu_types:
             result.hourly_rate = 0.0
@@ -1705,7 +1705,9 @@ class RentalPriceIncentive(DefaultIncentive):
         if idle_pool_candidate and not eligible_for_rental_share:
             self._record_zero_driver_and_sysbox_reasons(
                 job_result,
-                get_min_driver_multiplier(job_result.nvidia_driver_version, is_rented=job_result.is_split_remainder),
+                get_min_driver_multiplier(
+                    job_result.nvidia_driver_version, is_split_remainder=job_result.is_split_remainder
+                ),
                 1.0 if job_result.sysbox_runtime else 0.0,
             )
 

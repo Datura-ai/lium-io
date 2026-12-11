@@ -11,7 +11,7 @@ from services.task.messages import ExecutorImageMessages
 from services.task_service import JobResult
 
 from core.config import get_total_burn_emission, settings
-from core.nvidia_driver import driver_below_minimum
+from core.nvidia_driver import driver_below_minimum, driver_below_network_minimum
 from core.utils import _m, get_extra_info, get_logger
 from incentive.base import BaseIncentive
 from incentive.miner_incentive_log import MinerLogLine, ZeroIncentiveReason
@@ -22,6 +22,7 @@ logger = get_logger(__name__)
 def get_min_driver_multiplier(
     driver_version: str,
     is_rented: bool = False,
+    is_split_remainder: bool = False,
 ) -> float:
     """Minimum NVIDIA driver multiplier.
 
@@ -30,8 +31,9 @@ def get_min_driver_multiplier(
     unrented executor is fully gated (multiplier 0.0).
 
     Currently-rented executors are always exempt — an active customer must not be
-    penalised because their miner has not yet upgraded the host driver. Callers pass the free
-    remainder of a partly rented split node as rented too: its host cannot upgrade under the rental.
+    penalised because their miner has not yet upgraded the host driver. The free remainder of a
+    partly rented split node is exempt from the branch floors only (its host cannot upgrade under
+    the rental); the network minimum, which it was already held to, still applies.
 
     A missing or unparseable ``driver_version`` means the value was not reported (a real
     GPU always reports a driver string), so the gate fails open rather than penalising an
@@ -39,7 +41,8 @@ def get_min_driver_multiplier(
     """
     if is_rented:
         return 1.0
-    return 0.0 if driver_below_minimum(driver_version) else 1.0
+    below = driver_below_network_minimum if is_split_remainder else driver_below_minimum
+    return 0.0 if below(driver_version) else 1.0
 
 
 class DefaultIncentive(BaseIncentive):
