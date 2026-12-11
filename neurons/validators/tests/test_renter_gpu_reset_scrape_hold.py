@@ -29,6 +29,7 @@ from services.executor_rollout import (
     session_kept_hotkeys,
 )
 from services.gpu_reset import RECENT_RENTER_GPU_RESET_SECONDS, GpuResetReport, renter_gpu_reset_recent
+from services.docker_service import POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS
 from services.redis_service import (
     GPU_RESET_PENDING_KIND,
     LAST_SCORED_RESULT_TTL_SECONDS,
@@ -412,7 +413,7 @@ async def test_a_carried_score_takes_the_pay_flags_of_this_cycle_and_a_fresh_ban
     await remember_rented_scored_results({"5Miner": [previous]}, service, job_block=PREV_BLOCK)
     held = _failed("node-1", Msg.SCRAPE_GPU_RESET_IN_PROGRESS.reason)
     held.is_spot = held.is_on_spot_pay_list = held.provider_discord_connected = False
-    held.is_provider_email_held = held.is_new_rentals_paused = True
+    held.is_provider_email_held = held.is_new_rentals_paused = held.is_flex = True
     held.default_job_owner, held.has_lium_filler = "lium", True
     job_results = {"5Miner": [held]}
     rented_data = _rented_executors(
@@ -429,11 +430,43 @@ async def test_a_carried_score_takes_the_pay_flags_of_this_cycle_and_a_fresh_ban
     assert carried.carried_for_renter_gpu_reset is True
     assert (carried.is_spot, carried.is_on_spot_pay_list, carried.provider_discord_connected) == (False, False, False)
     assert carried.is_provider_email_held is True
+    assert carried.is_flex is True
     assert carried.is_provider_banned is True
     assert (carried.is_new_rentals_paused, carried.default_job_owner, carried.has_lium_filler) == (True, "lium", True)
     # this cycle's filler average for the carried configuration (8x H100), not the held scrape's
     assert carried.filler_revenue_per_gpu_hour == 2.5
     assert carried.filler_revenue_usd_per_hour == 2.5 * 10_000 / 24
+
+
+_TIER_FLAGS = {"spot": {"is_spot": True, "is_on_spot_pay_list": True}, "flex": {"is_flex": True}, "secure": {}}
+
+
+# into or out of FLEX: the held run's tier; between Spot and Secure: the tier the result was scored on, as before
+_CARRIED = [("spot", "flex", "flex"), ("flex", "spot", "spot"), ("spot", "secure", "spot"), ("secure", "spot", "secure")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scored_on, held_on, average_read_as", _CARRIED)
+async def test_a_carried_result_reads_the_filler_average_of_the_held_runs_tier_only_into_or_out_of_flex(
+    scored_on, held_on, average_read_as
+):
+    service = _redis_service()
+    previous = _rented_scored("node-1").model_copy(update=_TIER_FLAGS[scored_on])
+    previous.gpu_model = "NVIDIA H100 80GB HBM3"
+    await remember_rented_scored_results({"5Miner": [previous]}, service, job_block=PREV_BLOCK)
+    held = _failed("node-1", Msg.SCRAPE_GPU_RESET_IN_PROGRESS.reason).model_copy(update=_TIER_FLAGS[held_on])
+    job_results = {"5Miner": [held]}
+    # enough filler GPU-hours for a Spot node's average, not for the one a paid FLEX node reads
+    gpu_hours = (settings.FILLER_REVENUE_MIN_GPU_HOURS + settings.SECURE_FILLER_REVENUE_MIN_GPU_HOURS) / 2
+    average = FillerRevenueByGpuConfig(base_model="H100", gpu_count=8, usd_per_gpu_hour=2.5, gpu_hours=gpu_hours)
+    rented_data = _rented_executors("node-1", filler_revenue_by_gpu_config=[average])
+
+    await carry_renter_gpu_reset_results(job_results, service, {"node-1"}, rented_data, {}, rented_data, job_block=JOB_BLOCK)
+
+    [carried] = job_results["5Miner"]
+    assert (carried.is_flex, carried.is_spot) == (held.is_flex, held.is_spot)
+    assert carried.filler_revenue_per_gpu_hour == (2.5 if average_read_as == "spot" else None)
+    assert carried.filler_revenue_per_gpu_hour_at_spot_sample == (2.5 if held_on == "flex" else None)
 
 
 @pytest.mark.asyncio
@@ -825,6 +858,82 @@ async def test_a_container_that_did_not_start_goes_with_no_code():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["RentalEgressGuardRefused", "_RentalEgressRulesMissing"])
+@pytest.mark.parametrize("found_stopped", [False, True])
+@pytest.mark.parametrize("read_running", [False, True])
+async def test_the_real_reset_reports_the_hosts_code_when_the_egress_guard_refuses_every_start(
+    refusal, found_stopped, read_running
+):
+    # the whole reset, both paths: a running pod stopped by the reset, or one an earlier reset left stopped; every
+    # start is refused by the egress guard, so the pod stays down and the answer is the host's, never no code
+    from services import docker_service as docker_service_module
+    from services import gpu_reset
+    from test_gpu_reset import NAME, U, FakeHost
+
+    host = FakeHost(main_pid=0) if found_stopped else FakeHost()
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+    def refuse(**_):
+        # read_running: the pre-start inspect saw the container up (a restart policy, or a stop that did not hold)
+        exc = getattr(docker_service_module, refusal)("isolation not in place")
+        exc.pod_running = read_running
+        raise exc
+
+    start = AsyncMock(side_effect=refuse)
+
+    async def reset(runner, **kwargs):
+        return await gpu_reset.reset_pod_gpus(
+            host, **{**kwargs, "container_name": NAME, "pod_gpu_uuids": [U[0], U[1]], "settle_seconds": 0}
+        )
+
+    with patch("services.docker_service.reset_pod_gpus", reset), patch.object(
+        DockerService, "start_existing_container", start, create=True
+    ):
+        result = await _run_reset(_redis_service(), return_value=connection)
+
+    assert (result.ok, result.error_code, result.pod_stopped, result.container_restarted) == (
+        False,
+        GpuResetErrorCode.ExecutorUnreachable,
+        True,
+        False,
+    )
+    assert result.stopped_by_reset is (not found_stopped)  # a container found stopped was not stopped by this reset
+    assert start.await_count == (1 if found_stopped else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["reset", "held_after_stop", "stop_failed"])
+async def test_the_answer_says_whether_this_reset_stopped_the_pod(case):
+    # the whole reset: a normal one, one refused after its own stop and before any GPU reset, and one whose stop failed
+    from services import gpu_reset
+    from test_gpu_reset import NAME, U, FakeHost
+
+    host = {
+        "reset": FakeHost(),
+        "held_after_stop": FakeHost(apps_after_stop=[(901, U[0])], cgroups={901: "0::/system.slice/other.service"}),
+        "stop_failed": FakeHost(stop_exit=1),
+    }[case]
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+
+    async def reset(runner, **kwargs):
+        return await gpu_reset.reset_pod_gpus(
+            host, **{**kwargs, "container_name": NAME, "pod_gpu_uuids": [U[0], U[1]], "settle_seconds": 0}
+        )
+
+    with patch("services.docker_service.reset_pod_gpus", reset), patch.object(
+        DockerService, "start_existing_container", AsyncMock(), create=True
+    ):
+        result = await _run_reset(_redis_service(), return_value=connection)
+
+    assert (result.ok, result.stopped_by_reset) == {
+        "reset": (True, True),
+        "held_after_stop": (False, True),
+        "stop_failed": (False, False),
+    }[case]
+    if case == "held_after_stop":
+        assert result.error_code == GpuResetErrorCode.GpuInUseOutsidePod and result.gpus == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stopped", [True, False, None])
 async def test_the_answer_says_whether_the_reset_stopped_the_pod(stopped):
     # DAH-6741: a refusal before the stop has container_restarted false on a pod that still runs
@@ -842,6 +951,16 @@ async def test_a_reset_whose_session_failed_does_not_say_the_pod_was_not_stopped
     result = await _run_reset(_redis_service(), side_effect=OSError("dropped"))
 
     assert result.error_code == GpuResetErrorCode.ExecutorUnreachable and result.pod_stopped is None
+    assert result.stopped_by_reset is False
+
+
+@pytest.mark.asyncio
+async def test_the_reset_session_connect_is_bounded():
+    connect = MagicMock(side_effect=OSError("dropped"))
+
+    await _run_reset(_redis_service(), new=connect)
+
+    assert connect.call_args.kwargs["connect_timeout"] == POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS
 
 
 @pytest.mark.asyncio

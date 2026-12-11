@@ -32,6 +32,7 @@ _IMAGE_REF = "daturaai/torch:2.4.0"
 _IMAGE_DIGEST = "sha256:aaa"
 _LOCAL_MATCH = '["daturaai/torch@sha256:aaa"]'
 _LOCAL_MISMATCH = '["daturaai/torch@sha256:bbb"]'
+_LOCAL_EXPECTED_SECOND = '["daturaai/torch@sha256:000","daturaai/torch@sha256:aaa"]'
 _GPU = "NVIDIA H200"
 _DRIVER = "580.95.05"
 _SPECS = {"gpu": {"driver": _DRIVER}}
@@ -245,6 +246,46 @@ async def test_digest_match_publishes_true(context_factory):
     assert "--format" in cmd
     assert "RepoDigests" in cmd
     assert ssh.run.await_args.kwargs["check"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stdout",
+    ['["daturaai/torch@sha256:aaa","daturaai/torch@sha256:fff"]', _LOCAL_EXPECTED_SECOND],
+    ids=["expected-first", "expected-second"],
+)
+async def test_digest_matches_when_any_repo_digest_is_the_expected_one(context_factory, stdout):
+    # Two tags of one repo whose manifests share this platform's image give the image one entry per
+    # manifest, sorted: the expected digest may be either one.
+    ctx = context_factory(
+        services=_services([_IMAGE]),
+        config=_config_with_digests({_IMAGE_REF: _IMAGE_DIGEST}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=_ssh(exit_status=0, stdout=stdout),
+    )
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.DIGEST_MATCH.reason
+    assert result.event.what_we_saw["local_digest"] == _IMAGE_DIGEST
+    assert result.updates["state"].recommended_image_digest_match is True
+
+
+@pytest.mark.asyncio
+async def test_digest_mismatch_when_no_repo_digest_is_the_expected_one(context_factory):
+    ctx = context_factory(
+        services=_services([_IMAGE]),
+        config=_config_with_digests({_IMAGE_REF: _IMAGE_DIGEST}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=_ssh(exit_status=0, stdout='["daturaai/torch@sha256:000","daturaai/torch@sha256:bbb"]'),
+    )
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == Msg.DIGEST_MISMATCH.reason
+    assert result.event.what_we_saw["local_digest"] == "sha256:000"
 
 
 @pytest.mark.asyncio
@@ -1034,6 +1075,25 @@ async def test_a_pull_that_completes_between_the_inspect_and_the_prefetch_read_i
     assert (saw["cached"], saw["digest_match"], saw["local_digest"]) == (True, True, _IMAGE_DIGEST)
     assert saw["inspect_before_pull"]["cached"] is (len(first_reads) == 1)
     assert result.updates["state"].recommended_image_digest_match is True
+
+
+@pytest.mark.asyncio
+async def test_the_fresh_inspect_matches_when_the_expected_digest_is_not_the_first_repo_digest(context_factory):
+    redis = _fake_redis_service()
+    await _seen_long_ago(redis, f"{_IMAGE_REF}@{_IMAGE_DIGEST}")
+    doc = _prefetch_doc(**_ESTABLISHED)  # up_to_date at sha256:aaa
+    ctx = context_factory(
+        services=build_services(backend=_backend(images=[_IMAGE]), redis=redis),
+        config=_config_with_digests({_IMAGE_REF: _IMAGE_DIGEST}),
+        state=build_state(gpu_model=_GPU, specs=_SPECS),
+        ssh=_ssh_seq(_result(stdout=_LOCAL_MISMATCH), _result(stdout=doc), _result(stdout=_LOCAL_EXPECTED_SECOND)),
+    )
+
+    result = await CachedTemplateVerificationCheck().run(ctx)
+
+    assert result.passed is True
+    assert result.event.reason_code == Msg.DIGEST_MATCH.reason
+    assert result.event.what_we_saw["local_digest"] == _IMAGE_DIGEST
 
 
 @pytest.mark.asyncio
