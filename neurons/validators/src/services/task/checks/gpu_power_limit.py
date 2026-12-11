@@ -19,6 +19,7 @@ from services.gpu_power_limit import (
     STALE_CAP_GRACE_SECONDS,
     GpuPowerCapRevert,
     GpuPowerRestoreRecord,
+    _pod_index_key,
     cap_cards_a_node_move_brought,
     detect_cap_revert,
     read_gpu_power_restore_records,
@@ -441,7 +442,14 @@ class GpuPowerLimitCheck:
         fillers = rented_data.get_filler_containers(ctx.executor.uuid) if rented_data else []
         if ctx.ssh is None or len(fillers) != 1:
             return []
+        # a split node: once the filler's cards drop, the cards left are a renter's and can match the count
+        rental = rented_data.executors.get(ctx.executor.uuid) if rented_data else None
+        if rental is not None and rental.pods:
+            return []
         pod_id = fillers[0].removeprefix(FILLER_CONTAINER_PREFIX)
+        # no cap record for this run: nothing a move could have dropped, so no SSH read either
+        if not await ctx.services.redis.get(_pod_index_key(pod_id)):
+            return []
         if pod_id not in await _filler_pods_running(ctx, {pod_id}):
             return []
         return await cap_cards_a_node_move_brought(

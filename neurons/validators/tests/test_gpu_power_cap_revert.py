@@ -23,7 +23,7 @@ from helpers import build_services, build_state
 from incentive.config import IncentiveConfig
 from incentive.rental_price import NCU_PROFILING_UNRESTRICTED, RentalPriceIncentive
 from payload_models.payloads import GpuPowerLimit
-from protocol.vc_protocol.compute_requests import RentedExecutorsResponse
+from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 from services.const import DEFAULT_JOB_OWNER_LIUM
 from services.gpu_power_limit import (
     CAP_REVERT_WINDOW_SECONDS,
@@ -876,17 +876,31 @@ def host_after_move(*live_uuids: str, failing: bool = False) -> AsyncMock:
     return ssh
 
 
-async def _check_after_move(context_factory, ssh: AsyncMock, live_uuids: tuple[str, ...], capped_before: list[str]):
+async def _check_after_move(
+    context_factory, ssh: AsyncMock, live_uuids: tuple[str, ...], capped_before: list[str], rented: bool = False
+):
     redis = FakeRedis(
-        {_pod_index_key(POD_ID): json.dumps(capped_before)}
+        ({_pod_index_key(POD_ID): json.dumps(capped_before)} if capped_before else {})
         | {_restore_key(uuid): _record(gpu_uuid=uuid).model_dump_json() for uuid in capped_before}
     )
     state = _running_filler_state(*[(uuid, 400.0) for uuid in live_uuids])
+    rentals = (
+        {
+            CHECK_EXECUTOR_UUID: RentedExecutor(
+                miner_hotkey="miner-hotkey",
+                executor_ip_address="198.51.100.1",
+                executor_ip_port="22",
+                pods=[RentedPod(pod_id="renter-pod", container_name="pod_renter-pod")],
+            )
+        }
+        if rented
+        else {}
+    )
     state = dataclasses.replace(
         state,
         specs={"gpu": {"count": len(live_uuids), "details": state.gpu_details}},
         rented_data=state.rented_data.model_copy(
-            update={"all_filler_containers_by_executor": {CHECK_EXECUTOR_UUID: [f"filler_{POD_ID}"]}}
+            update={"all_filler_containers_by_executor": {CHECK_EXECUTOR_UUID: [f"filler_{POD_ID}"]}, "executors": rentals}
         ),
     )
     ctx = context_factory(state=state, services=build_services(redis=redis), ssh=ssh)
@@ -942,3 +956,22 @@ async def test_no_card_is_capped_unless_a_move_took_the_runs_whole_node(
     await _check_after_move(context_factory, ssh, live_uuids, capped_before)
 
     assert not any(" -pl " in command for command in ssh.commands)
+
+
+@pytest.mark.asyncio
+async def test_a_split_node_whose_filler_cards_dropped_never_caps_the_renters_cards(context_factory) -> None:
+    # review: the renter's cards left on the node match the filler's card count and share none of its cards
+    ssh = host_after_move("GPU-renter")
+
+    await _check_after_move(context_factory, ssh, ("GPU-renter",), [MOVED_AWAY], rented=True)
+
+    assert not any(" -pl " in command for command in ssh.commands)
+
+
+@pytest.mark.asyncio
+async def test_a_filler_with_no_cap_record_costs_no_ssh_read(context_factory) -> None:
+    ssh = host_after_move("GPU-new")
+
+    await _check_after_move(context_factory, ssh, ("GPU-new",), [])
+
+    assert not any(command.startswith("/usr/bin/docker inspect") for command in ssh.commands)
