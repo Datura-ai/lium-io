@@ -117,6 +117,7 @@ from services.const import (
     DPHN_CACHE_VOLUME_PREFIX,
     FILLER_CONTAINER_PREFIX,
     GPU_WEDGE_SWEEP_SETTLE_SECONDS,
+    MAX_POD_PORT_MAPPINGS,
     MIN_POD_PORT_COUNT,
     POD_CONTAINER_PREFIX,
     POD_PORTS_PENDING_TTL_SECONDS,
@@ -6185,8 +6186,12 @@ class DockerService:
                 jupyter_port_map: tuple[int, int] | None = None
 
                 user_defined = bool(internal_ports)
+                if initial_port_count is not None and initial_port_count < 0:
+                    # unset: a negative count would slice PREFERRED_POD_PORTS from its end; 0 stays SSH only
+                    initial_port_count = None
                 # a copy: the edits below must not reach the caller's list or the shared PREFERRED_POD_PORTS
-                docker_internal_ports = list(internal_ports or self._get_preferred_ports(initial_port_count))
+                # one mapping per container port: a port listed twice is mapped once (CustomOptions.user_port_count counts the same way)
+                docker_internal_ports = list(dict.fromkeys(internal_ports or self._get_preferred_ports(initial_port_count)))
                 if ssh_port in docker_internal_ports:
                     docker_internal_ports.remove(ssh_port)
                 docker_internal_ports.insert(0, ssh_port)
@@ -12011,6 +12016,35 @@ class DockerService:
             log_text = _m(
                 f"Volume path {reserved_paths[0]} is reserved: /mnt is where an attached Volume mounts and "
                 "/lium-cipher holds the encrypted data. Use another folder, such as /workspace.",
+                extra=get_extra_info(default_extra),
+            )
+            logger.error(log_text)
+            await self.redis_service.remove_pending_pod(
+                payload.miner_hotkey, payload.executor_id, payload.pod_id, command_id=payload.command_id
+            )
+            return FailedContainerRequest(
+                miner_hotkey=payload.miner_hotkey,
+                executor_id=payload.executor_id,
+                pod_id=payload.pod_id,
+                workload_kind=payload.workload_kind,
+                msg=str(log_text),
+                error_type=FailedContainerErrorTypes.ContainerCreationFailed,
+                error_code=FailedContainerErrorCodes.UnknownError,
+                failure_step=current_step,
+            )
+
+        user_port_count = CustomOptions.user_port_count(payload.custom_options, payload.enable_jupyter)
+        # a reboot or edit sends the pod's own mappings and keeps them whole, however many it already holds; the 8888 one
+        # counts too, since the backend may have moved one of the pod's own user mappings onto Jupyter's slot
+        held_port_count = len({port.docker_port for port in payload.pod_mapping or []} - {22})
+        # a stopped-pod restart sends no pod_mapping; no template exceeds 202 ports (prod 8 Dec) and lium-platform caps new ones at 200
+        port_limit = max(MAX_POD_PORT_MAPPINGS, held_port_count)
+        if user_port_count > port_limit:
+            # refused before any port is taken or command runs, so nothing is left to clean up
+            current_step = "port_count"
+            log_text = _m(
+                f"The pod asks for {user_port_count} ports besides SSH and Jupyter; a pod can have at most "
+                f"{port_limit}. Remove ports from the template and try again.",
                 extra=get_extra_info(default_extra),
             )
             logger.error(log_text)
@@ -18032,7 +18066,7 @@ class DockerService:
         # Need more ports than available in PREFERRED_POD_PORTS
         max_port = max(PREFERRED_POD_PORTS)
         extra_count = initial_port_count - len(PREFERRED_POD_PORTS)
-        extra_ports = [max_port + i for i in range(extra_count)]
+        extra_ports = [max_port + 1 + i for i in range(extra_count)]
 
         return list(PREFERRED_POD_PORTS) + extra_ports
 
