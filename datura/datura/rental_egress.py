@@ -79,8 +79,8 @@ CHAINS = ("LIUM-EGRESS-HOST-A", "LIUM-EGRESS-HOST-B")
 # The same rules again, reached by FORWARD's own jump ahead of the host's rules that can let traffic through. A pair of
 # its own: a release that knows only CHAINS swaps and flushes those through DOCKER-USER, and must never flush the chain
 # FORWARD jumps to. DOCKER-USER's chain stays as that release keeps it until no writer of that release is left. Each
-# apply and the FORWARD boot copy also copy the drops of DOCKER-USER's chain in force into it, so a bridge such a
-# release adds there is dropped from FORWARD as well.
+# chain ends with a link-local jump to DOCKER-USER, so a bridge such a release adds there, at any time, is dropped from
+# FORWARD as well.
 FORWARD_CHAINS = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
 # Counting only (no target): each pod-own bridge's SSH bytes, read by liumd for the node scrape. Never flushed or
 # swapped, so its counters live as long as the bridge's rules do; reconciled rule by rule by ``ssh_count_step``
@@ -374,23 +374,18 @@ def ssh_count_step(bridges: list[str]) -> str:
     )
 
 
-# Every drop of DOCKER-USER's chain in force ($ACTIVE, whoever wrote it) into FORWARD's new chain too: a bridge only a
-# release that knows only CHAINS added, at its apply or in the first boot copy it rewrote, is dropped from FORWARD as
-# well. Copied, never jumped to: that release's cleanup deletes CHAINS, which iptables refuses while a jump names one.
-# Drops only: anything else of that chain could let traffic past the FORWARD rules behind ours.
-_COPY_ACTIVE_DROPS = (
-    '[ -z "$ACTIVE" ] || { L=$($IPT -S $ACTIVE) || fail "$ACTIVE not readable"; '
-    "printf '%s\\n' \"$L\" | awk -v c=\"$ACTIVE\" '$1 == \"-A\" && $2 == c && $(NF - 1) == \"-j\" && $NF == \"DROP\" "
-    "{ $1 = \"\"; $2 = \"\"; print }' | while read -r R; do $IPT -C $FNEW $R 2>/dev/null || $IPT -A $FNEW $R || exit 1; "
-    'done || fail "drops of $ACTIVE not copied"; }'
-)
+# The last rule of FORWARD's chain, behind its own drops: link-local traffic goes on to DOCKER-USER, so whatever chain of
+# CHAINS is in force there now, whichever release wrote or swapped it since, drops from FORWARD too. DOCKER-USER, never a
+# chain of CHAINS: a release that knows only CHAINS deletes those in its cleanup, which iptables refuses while a jump
+# names one, and it never deletes DOCKER-USER. Link-local only: SSH counting there never sees a packet twice.
+_TO_DOCKER_USER = f"-d {LINK_LOCAL_CIDR} -j DOCKER-USER"
 
 
 def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: bool = False) -> list[tuple[str, str]]:
     """The apply's steps: DOCKER-USER's pair and FORWARD's, or FORWARD's alone (``forward_only``). FORWARD's pair holds
-    its own drops plus a copy of the drops of DOCKER-USER's chain in force (``_COPY_ACTIVE_DROPS``), and never jumps to
-    CHAINS: a release that knows only CHAINS deletes them in its cleanup, and iptables refuses to delete a chain another
-    one still jumps to."""
+    its own drops, then goes on to DOCKER-USER for link-local (``_TO_DOCKER_USER``), so it drops whatever DOCKER-USER's
+    chain in force drops at the time; it never jumps to CHAINS: a release that knows only CHAINS deletes them in its
+    cleanup, and iptables refuses to delete a chain another one still jumps to."""
     a, b = CHAINS
     fa, fb = FORWARD_CHAINS
     pick_forward = (
@@ -427,7 +422,7 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
         for proto in PROTOCOLS:
             for chain in chains:
                 steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto)} || fail"))
-    steps.append(("forward-copies", _COPY_ACTIVE_DROPS))
+    steps.append(("forward-on", f"$IPT -A $FNEW {_TO_DOCKER_USER} || fail"))
     if forward_only:
         return steps + [
             ("forward-jump", _FORWARD_JUMP),
@@ -618,7 +613,7 @@ def link_local_cleanup_script(host_root: str = HOST_ROOT) -> str:
             f'echo "{NO_IPTABLES}" >&2; exit 3; }}',
         ),
     ]
-    # FORWARD's pair first: its chains jump to DOCKER-USER's, which cannot be deleted while they do
+    # FORWARD's pair first: its jump goes ahead of the host's rules, so it must not outlive DOCKER-USER's drops
     for chain in FORWARD_CHAINS + CHAINS:
         # a chain iptables says does not exist is done; one that exists must lose its jumps, rules and itself
         steps.append((
@@ -897,7 +892,8 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
     through, and every bridge when FORWARD has no such jump. With the host's routes and raw/mangle rules ahead of all
     three, a rule ahead is judged by where link-local is routed and by which marks this traffic can carry. FORWARD's own
     jump to a chain of ours (``FORWARD_CHAINS``, listed last) is a second guard, judged by the FORWARD rules ahead of
-    that jump only: a bridge either guard keeps is not missing."""
+    that jump only: a bridge either guard keeps is not missing. Its chain going on to DOCKER-USER (``_TO_DOCKER_USER``)
+    keeps the drops of DOCKER-USER's chain in force too, judged by the FORWARD rules ahead of its jump and DOCKER-USER's."""
     host, mark, rest = (read_stdout or "").partition(_HOST_MARK)
     if not mark:
         host, rest = "", host
@@ -919,6 +915,14 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
     ahead: list[list[str]] = []
     if forward and _ahead_of(forward, "FORWARD", FORWARD_CHAINS, ahead):
         guards.append((ahead, len(ahead), forward_chain))
+        # its chain going on to DOCKER-USER behind drops only: DOCKER-USER's chain in force, past DOCKER-USER's rules ahead
+        own = [line.split()[2:] for line in forward_chain.splitlines() if line.split()[:1] == ["-A"]]
+        if _TO_DOCKER_USER.split() in own and all(
+            _target(rule) in (None, *_NOT_LETTING_THROUGH) for rule in own[: own.index(_TO_DOCKER_USER.split())]
+        ):
+            via = list(ahead)
+            if _ahead_of(listing, "DOCKER-USER", CHAINS, via):
+                guards.append((via, len(ahead), chain))
     ahead = []
     if not forward or _ahead_of(forward, "FORWARD", ("DOCKER-USER",), ahead):
         in_forward = len(ahead)
