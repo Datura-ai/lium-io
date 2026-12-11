@@ -3276,6 +3276,15 @@ class RentalProbeMessages:
         category="runtime",
         impact="Score set to 0 and the verified job cleared until a probe passes; the node is probed again next cycle while it stays idle",
     )
+    # the remediation names the version the node must reach (rendered per node); the provider portal shows it
+    DRIVER_BELOW_MINIMUM = MessageTemplate(
+        event="Not rentable: the NVIDIA driver is below the required version",
+        reason="NVIDIA_DRIVER_BELOW_MINIMUM",
+        severity="error",
+        category="policy",
+        impact="Hidden and takes no new rentals until the driver is upgraded; a rental already on it is not touched",
+        remediation="Upgrade the NVIDIA driver to the required version or newer in the same branch.",
+    )
     NOT_YET_PROVEN = MessageTemplate(
         event="Not listed yet: no rental probe has passed on this node",
         reason="RENTAL_PROBE_NOT_YET_PROVEN",

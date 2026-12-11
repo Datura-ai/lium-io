@@ -62,6 +62,15 @@ def _fresh_validator_process_idle_passes():
     _idle_passes.clear()
 
 
+@pytest.fixture(autouse=True)
+def _driver_branch_floors_not_yet_enforced(monkeypatch):
+    """The branch floors take effect at a wall-clock time (NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM): no test may change
+    its verdict when that time passes. A test of the enforced floors sets it to 0 itself."""
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", 2**62)
+
+
 @pytest.fixture
 def make_pcc_job() -> Callable[..., "JobResult"]:
     """Factory for a rental-price `JobResult` (one node, one GPU model, N cards) with the fields the
