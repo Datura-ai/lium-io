@@ -162,6 +162,25 @@ async def test_a_clean_read_ends_the_hold_even_when_its_record_was_not_deleted()
     assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
 
 
+@pytest.mark.asyncio
+async def test_an_answered_read_records_its_value_for_the_create_and_a_refusal_drops_it():
+    """DAH-7721: the create takes this record when its own read gets no answer, so only an answered, usable read
+    writes it, a read with no answer leaves it, and a refusal removes it."""
+    from services.host_pid_max import ANSWERED_TTL_SECONDS, answered_key
+
+    services = _hold_services()
+    ctx = _ctx(_ssh(0, "4194304\n"), services=services)
+    key = answered_key(ctx.miner_hotkey, ctx.executor.uuid)
+
+    assert (await HostPidMaxCheck().run(ctx)).passed is True
+    assert services.redis.store[key] == "4194304"
+    assert services.redis.ttl[key] == ANSWERED_TTL_SECONDS
+    assert (await HostPidMaxCheck().run(_ctx(_unread(), services=services))).passed is True
+    assert services.redis.store[key] == "4194304"
+    assert (await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))).passed is False
+    assert key not in services.redis.store
+
+
 def _gated_ssh(exit_status: int, stdout: str):
     """A host that answers only once `release` is set, so a later cycle's read can finish first."""
     release = asyncio.Event()

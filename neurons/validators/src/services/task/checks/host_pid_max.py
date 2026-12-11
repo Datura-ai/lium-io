@@ -20,9 +20,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-import uuid
 
-from services.host_pid_max import READ_HOST_PID_MAX_COMMAND, parse_host_pid_max, pid_max_refused
+from services.host_pid_max import (
+    ANSWERED_TTL_SECONDS,
+    READ_HOST_PID_MAX_COMMAND,
+    answered_key,
+    parse_host_pid_max,
+    pid_max_refused,
+    unusable_key,
+)
 
 from core.config import settings
 
@@ -35,7 +41,6 @@ from .host_read import read_freeing_the_session
 
 # the create's own bound on this read (docker_service _HOST_READ_TIMEOUT_SECONDS)
 READ_TIMEOUT_SECONDS = 15
-UNUSABLE_KEY_PREFIX = "host_pid_max_unusable"
 UNUSABLE_TTL_SECONDS = 30 * 24 * 3600
 
 logger = logging.getLogger(__name__)
@@ -47,15 +52,6 @@ _LAST_READ_UNUSABLE: dict[str, bool] = {}
 # shortcut: in-process only; a dry run writes no record, so the live validator is the record's only writer.
 _LAST_READ_STARTED: dict[str, float] = {}
 _RECORD_LOCKS: dict[str, asyncio.Lock] = {}
-
-
-def _canonical_id(value: str) -> str:
-    # one record per machine: a miner resending the uuid in another case or form must not find no refusal
-    # (lio#2626 canonicalizes it where the miner's answer is parsed; this key does not rely on that)
-    try:
-        return str(uuid.UUID(value))
-    except (ValueError, TypeError, AttributeError):
-        return value
 
 
 class HostPidMaxCheck:
@@ -74,8 +70,7 @@ class HostPidMaxCheck:
         result = await read_freeing_the_session(ctx, READ_HOST_PID_MAX_COMMAND, READ_TIMEOUT_SECONDS, self.check_id, what)
         if isinstance(result, CheckResult):
             return result
-        # executor uuids are unique only within a miner
-        key = f"{UNUSABLE_KEY_PREFIX}:{ctx.miner_hotkey}:{_canonical_id(ctx.executor.uuid)}"
+        key = unusable_key(ctx.miner_hotkey, ctx.executor.uuid)
         if result is None:
             held = _LAST_READ_UNUSABLE.get(key)
             if held is None:
@@ -95,7 +90,7 @@ class HostPidMaxCheck:
         host_pid_max, why = parse_host_pid_max(result.exit_status, result.stdout)
         what["host_pid_max"] = host_pid_max
         unusable = pid_max_refused(host_pid_max)
-        if not await self._record(ctx, key, unusable=unusable, read_started=read_started):
+        if not await self._record(ctx, key, unusable=unusable, read_started=read_started, host_pid_max=host_pid_max):
             # a newer read already decided this node, so its verdict stands for this cycle too
             what["superseded_by_newer_read"] = True
             unusable = _LAST_READ_UNUSABLE[key]
@@ -108,7 +103,9 @@ class HostPidMaxCheck:
         return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
 
     @staticmethod
-    async def _record(ctx: Context, key: str, unusable: bool, read_started: float) -> bool:
+    async def _record(
+        ctx: Context, key: str, unusable: bool, read_started: float, host_pid_max: int | None = None
+    ) -> bool:
         """Record this read's answer; False when a read that started later already decided the node."""
         # A dry run shares Redis and this process with the live validator, so it reads the record and writes none.
         if settings.DRY_RUN:
@@ -120,11 +117,16 @@ class HostPidMaxCheck:
                 return False
             _LAST_READ_STARTED[key] = read_started
             _LAST_READ_UNUSABLE[key] = unusable
+            # the create's answered value (DAH-7721): written only once the refusal is gone; a refusal is written
+            # first and then drops it, and the create reads the refusal before it, so a failed write refuses
+            answered = answered_key(ctx.miner_hotkey, ctx.executor.uuid)
             try:
                 if unusable:
                     await ctx.services.redis.set(key, "1", ex=UNUSABLE_TTL_SECONDS)
+                    await ctx.services.redis.delete(answered)
                 else:
                     await ctx.services.redis.delete(key)
+                    await ctx.services.redis.set(answered, str(host_pid_max), ex=ANSWERED_TTL_SECONDS)
             except Exception:
                 message = "host pid_max refusal not recorded" if unusable else "host pid_max refusal record not cleared"
                 logger.warning(message, exc_info=True, extra=ctx.default_extra)

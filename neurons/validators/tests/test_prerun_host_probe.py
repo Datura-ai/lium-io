@@ -1177,6 +1177,60 @@ async def test_a_host_read_miss_fails_at_its_own_step(svc_fixture, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("recorded", "created"), [("answered", True), ("nothing", False), ("unusable", False)])
+async def test_a_pid_max_read_with_no_answer_takes_the_validations_answered_read(
+    svc_fixture, monkeypatch, recorded, created
+):
+    """DAH-7721: on a slow host the create's own kernel.pid_max read timed out, although the validation had read an
+    answered, usable value, and the create refused the rental. A read with no answer takes the validation's answered
+    value; with none on record, or with a recorded refusal, it still refuses."""
+    from services.host_pid_max import answered_key, unusable_key
+
+    svc = svc_fixture
+    _wire_early_probes(svc, monkeypatch, image_present=True)
+    payload = _deploy_payload()
+    store: dict[str, str] = {}
+    if recorded in ("answered", "unusable"):
+        store[answered_key(payload.miner_hotkey, payload.executor_id)] = "4194304"
+    if recorded == "unusable":
+        store[unusable_key(payload.miner_hotkey, payload.executor_id)] = "1"
+    svc.redis_service.get = AsyncMock(side_effect=store.get)
+    run = ds_module._run_closing_channel_on_timeout
+
+    async def pid_max_read_gets_no_answer(ssh_client, command, timeout, *args, **kwargs):
+        if command == ds_module.READ_HOST_PID_MAX_COMMAND:
+            raise TimeoutError
+        return await run(ssh_client, command, timeout, *args, **kwargs)
+
+    monkeypatch.setattr(ds_module, "_run_closing_channel_on_timeout", pid_max_read_gets_no_answer)
+
+    result = await _run_create_container(svc, payload)
+
+    if created:
+        assert type(result).__name__ == "ContainerCreated", getattr(result, "msg", "")
+    else:
+        assert result.failure_step == ds_module.HOST_READ_PID_MAX_STEP
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("exit_status", "stdout", "expected"), [(0, "1000\n", 1000), (1, "", None)])
+async def test_an_answered_host_pid_max_read_wins_over_the_validations_record(
+    svc_fixture, monkeypatch, exit_status, stdout, expected
+):
+    """DAH-7721: only a read with no answer falls back; whatever the host answered decides, record or not."""
+    from services.host_pid_max import answered_key
+
+    svc = svc_fixture
+    svc.redis_service.get = AsyncMock(side_effect={answered_key("miner", "node"): "4194304"}.get)
+    monkeypatch.setattr(
+        ds_module, "_run_closing_channel_on_timeout", AsyncMock(return_value=Mock(exit_status=exit_status, stdout=stdout))
+    )
+
+    assert await svc._read_host_pid_max(Mock(), node=("miner", "node")) == expected
+    svc.redis_service.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pid_max", [None, 1000])
 async def test_a_refused_pid_max_opens_no_further_host_read(svc_fixture, monkeypatch, pid_max):
     """Review on lium-io#2364: a host whose pid_max is unreadable or too low fails at the PID guard without the RAM read
@@ -1202,7 +1256,7 @@ async def test_a_filler_create_cancelled_at_ssh_connect_cleans_up_only_after_the
     _wire_customer_create_over_the_host(svc, monkeypatch, probe=_probe_with_containers("filler_x"))
     reads_done = []
 
-    async def slow_pid_max(_ssh):
+    async def slow_pid_max(_ssh, **_):
         await asyncio.sleep(0.05)
         reads_done.append(True)
         return 4194304

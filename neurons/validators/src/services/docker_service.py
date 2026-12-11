@@ -176,8 +176,10 @@ from services.host_memory_guard import apply_host_memory_guard
 from services.host_pid_max import (
     MIN_RENTAL_PIDS_LIMIT as _MIN_RENTAL_PIDS_LIMIT,
     READ_HOST_PID_MAX_COMMAND,
+    answered_key,
     parse_host_pid_max,
     pid_max_refused,
+    unusable_key,
 )
 from services.image_flatten import (
     FLATTEN_NO_DISK_RENTER_SENTENCE,
@@ -5753,7 +5755,7 @@ class DockerService:
             want = min(want, host_room)
         return want
 
-    async def _read_host_pid_max(self, ssh_client) -> int | None:
+    async def _read_host_pid_max(self, ssh_client, node: tuple[str, str] | None = None) -> int | None:
         """The executor host's kernel.pid_max, read before `docker run`, or None when unreadable.
 
         Lets `_rental_pids_limit` keep the rental container's pids cap below the host's global PID
@@ -5763,11 +5765,20 @@ class DockerService:
         fail the read. A timed-out read closes its channel before it returns, so the host's only SSH session
         (MaxSessions=1) is free for the next command; when that close is not confirmed it raises
         SshSessionMayStillBeTakenError and the create stops before any host side effect (review on lium-io#2364).
+
+        A read the host did not answer (DAH-7721) takes the value HostPidMaxCheck last read answered from this
+        ``node`` (miner hotkey, executor uuid): no answer says nothing about the host's setting, which the validation
+        already measured. A recorded refusal, or no record, refuses as before; an answered read always decides.
         """
         try:
             res = await _run_closing_channel_on_timeout(ssh_client, READ_HOST_PID_MAX_COMMAND, _HOST_READ_TIMEOUT_SECONDS)
         except (asyncssh.Error, asyncio.TimeoutError, OSError) as e:
             why = f"read failed: {type(e).__name__}"
+            if node is not None and isinstance(e, (asyncssh.Error, asyncio.TimeoutError)):
+                recorded = await self._answered_host_pid_max(*node)
+                if recorded is not None:
+                    logger.info(_m(f"Host kernel.pid_max {why}; using the validation's answered read {recorded}"))
+                    return recorded
         else:
             # the parser HostPidMaxCheck shares, so validation lists only a node this read accepts (DAH-7041)
             value, why = parse_host_pid_max(getattr(res, "exit_status", 1), getattr(res, "stdout", None))
@@ -5775,6 +5786,18 @@ class DockerService:
                 return value
         logger.warning(_m(f"Host kernel.pid_max could not be read: {why}"))
         return None
+
+    async def _answered_host_pid_max(self, miner_hotkey: str, executor_uuid: str) -> int | None:
+        """The usable kernel.pid_max HostPidMaxCheck last read answered from this node, or None: no record, a recorded
+        refusal (read first, so a refusal beside a leftover value still refuses), or Redis unavailable."""
+        try:
+            if await self.redis_service.get(unusable_key(miner_hotkey, executor_uuid)):
+                return None
+            value, _ = parse_host_pid_max(0, await self.redis_service.get(answered_key(miner_hotkey, executor_uuid)))
+        except Exception:
+            logger.warning(_m("Host kernel.pid_max record unavailable"), exc_info=True)
+            return None
+        return None if pid_max_refused(value) else value
 
     @staticmethod
     def _dind_build_cpus(cpu_count: int | None) -> str:
@@ -12271,7 +12294,9 @@ class DockerService:
             ) -> tuple[int | None, int | None, int | None]:
                 nonlocal host_read_step
                 # one after another on the session; the GPU count only sizes a split rental's share of the RAM read
-                pid_max = await self._read_host_pid_max(connected_ssh_client)
+                pid_max = await self._read_host_pid_max(
+                    connected_ssh_client, node=(payload.miner_hotkey, str(executor_info.uuid))
+                )
                 if pid_max_refused(pid_max):
                     # the create refuses at the PID guard anyway: open no further channel a stalled host may never grant
                     return pid_max, None, None
