@@ -16,7 +16,7 @@ from protocol.vc_protocol.validator_requests import ResetVerifiedJobReason
 from pydantic import BaseModel, ValidationError
 from redis.asyncio.retry import Retry  # NOT redis.retry.Retry: the sync one silently never retries
 from redis.backoff import ExponentialBackoff
-from services.const import GPU_MODEL_RATES
+from services.const import GPU_MODEL_RATES, MAX_ROLLOUT_GRACE_CYCLES, SECONDS_PER_BLOCK
 
 from core.config import settings
 from core.utils import _m
@@ -171,7 +171,8 @@ GPU_ANCHOR_KEY = "uuids"
 GPU_ANCHOR_HOLDER_PREFIX = "gpu_anchor:holder"
 GPU_ANCHOR_HOLDERS_BUILT_KEY = "gpu_anchor:holders_built"  # the anchors recorded before the index are indexed
 GPU_ANCHOR_HOLDERS_BUILT = "1"  # the marker's value once the build is complete ("building" while it runs)
-# "hotkey:executor" -> when its GPU identity check last passed; a holder with none for this long is released
+# "hotkey:executor" -> when its GPU identity check last passed, kept GPU_HOLDER_RELEASE_SECONDS: a holder whose key is
+# gone is released, under any hotkey
 GPU_IDENTITY_PASS_PREFIX = "gpu_identity:pass"
 # GPU UUID -> "<record> <identity>": the record that held the card's index entry when its own passing cycle, with no
 # finding, attested the card listed under that UUID, and that card's attested identity (written by the anchor write,
@@ -179,13 +180,10 @@ GPU_IDENTITY_PASS_PREFIX = "gpu_identity:pass"
 # so the proof holds the entry only against a claim attesting that same card: a UUID alone is no ownership across
 # hotkeys. It never takes an entry. Kept as long as a pass mark.
 GPU_ATTESTED_PREFIX = "gpu_anchor:attested"
-GPU_HOLDER_RELEASE_SECONDS = 14 * 24 * 3600
 # the card pins GpuAttestationIdentityCheck reads; the anchor write also sets them for a card it takes with its proof
 KEY_UUID = "gpu_identity:uuid"  # GPU UUID -> device identity
 KEY_IDENTITY = "gpu_identity:id"  # device identity -> GPU UUID, across executors and hotkeys
 KEY_TTL_SECONDS = 180 * 24 * 3600
-# the holder's own hotkey may move its cards to another of its nodes once the holder has not passed for this long
-GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS = 3600
 
 EXECUTORS_UPTIME_PREFIX = "executors_uptime"
 NORMALIZED_SCORE_CHANNEL = "normalized_score_channel"
@@ -228,6 +226,11 @@ POST_RENTAL_GPU_RECHECK_PREFIX = "post_rental_gpu_recheck"
 # One scheduled window is 75 blocks, about 15 minutes. A request older than a couple of sync
 # ticks is stale: the operator has moved on, or the scheduled cycle covered them anyway.
 FORCED_VALIDATION_CYCLE_TTL_SECONDS = 60
+SCHEDULED_WINDOW_SECONDS = settings.BLOCKS_FOR_JOB * SECONDS_PER_BLOCK
+# A holder keeps its cards while its pass mark lasts: longer than an active node's longest gap between passes, the
+# rollout's withheld cycles plus a cycle each side.
+# shortcut: cycle overrun has not been measured in prod; upgrade once the prod cycle-length line shows a cycle overrunning by more than one window.
+GPU_HOLDER_RELEASE_SECONDS = (MAX_ROLLOUT_GRACE_CYCLES + 3) * SCHEDULED_WINDOW_SECONDS
 # DAH-2958: every executor uuid this validator has ever published a spec for. The express lane
 # treats anything in the portal snapshot that is NOT here as never validated. Seeded by every
 # cycle's publish, so one completed cycle after deploy is enough to know the whole fleet.
@@ -506,29 +509,23 @@ def attested_proof(holder: str, identity: str) -> str:
     return f"{holder} {identity}"
 
 
-def holder_live(holder: str, last_pass: str | None, other_hotkey: str, now: float) -> bool:
-    """Whether a holder still keeps its cards against a node under `other_hotkey`: it is released once it has not passed
-    its identity check for GPU_HOLDER_RELEASE_SECONDS (its pass mark expired), or for GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS
-    when that node is under the holder's own hotkey."""
-    if last_pass is None:
-        return False
-    return not (
-        holder_hotkey(holder) == other_hotkey
-        and now - float(last_pass.removeprefix(BUILD_PASS_TAG)) > GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS
-    )
+def holder_live(last_pass: str | None) -> bool:
+    """Whether a holder still keeps its cards: while its own pass mark is there. Only the holder's own passes renew the
+    mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS), the same against a node under any hotkey, so no
+    other node's run releases a holder."""
+    return last_pass is not None
 
 
 def holder_still_held(
     holder: str,
     last_pass: str | None,
     claimant_hotkey: str,
-    now: float,
     proof: str | None,
     claimant_identity: str | None = None,
 ) -> bool:
     """Whether another record's anchor still holds a card against a claimant under `claimant_hotkey`: while the holder
-    is live for it (holder_live). The holder is compared as the whole record field. Against another hotkey the card is held only when the holder's proof (`proof`,
-    gpu_attested_key) names the very card the claimant attests this cycle (`claimant_identity`): the attestation
+    is live (holder_live). The holder is compared as the whole record field. Against another hotkey the card is held
+    only when the holder's proof (`proof`, gpu_attested_key) names the very card the claimant attests this cycle (`claimant_identity`): the attestation
     authenticates a card, not the UUID the host lists it under, so a UUID alone, unattested or on another card, is no
     ownership across hotkeys. A bare
     executor id (a record from before the per-hotkey key) is no hotkey's and never
@@ -537,7 +534,7 @@ def holder_still_held(
         claimant_identity and proof == attested_proof(holder, claimant_identity)
     ):
         return False
-    return holder_live(holder, last_pass, claimant_hotkey, now)
+    return holder_live(last_pass)
 
 
 def holds_only_the_build_mark(last_pass: str | None) -> bool:
@@ -1851,7 +1848,7 @@ class RedisService:
         mark is still there and whose record still anchors the card: the two coexist. A pass (`passed`) that is not
         lost, for cards the identity check read this cycle, takes the entry of a card its anchor already had from a
         holder that is not live for this node as a claim judges it (its record off the card, or released by
-        holder_live: no pass mark, or under the same hotkey no pass for GPU_HOLDER_SAME_HOTKEY_RELEASE_SECONDS), and
+        holder_live: its pass mark has lapsed), and
         from the node's own other record (same hotkey) that has not passed since the index build; so a node that
         coexisted, or one moving between executor ids under its hotkey, holds its card from its first pass after the
         holder lapses. The cards this pass attested (`attested`, UUID
@@ -1912,7 +1909,6 @@ class RedisService:
                             for u, by_uuid, by_identity in zip(pin_cards, pinned[::2], pinned[1::2])
                             if pin_free(u, proven[u], by_uuid, by_identity)
                         }
-                    now = time.time()
                     # a card new to the anchor whose pin binds another card is a lost claim too: the old anchor stays
                     if any(u in proven and u not in pins_free for u in taken) or any(
                         holders[u] is not None
@@ -1922,8 +1918,7 @@ class RedisService:
                             or (
                                 u in records[holders[u]]
                                 and holder_still_held(
-                                    holders[u], passes[holders[u]], holder_hotkey(field), now, proofs.get(u),
-                                    proven.get(u),
+                                    holders[u], passes[holders[u]], holder_hotkey(field), proofs.get(u), proven.get(u)
                                 )
                             )
                         )
@@ -1951,7 +1946,7 @@ class RedisService:
                         and seen.get(u) == h
                         and (
                             u not in records[h]
-                            or not holder_live(h, passes[h], holder_hotkey(field), now)
+                            or not holder_live(passes[h])
                             or (holder_hotkey(h) == holder_hotkey(field) and holds_only_the_build_mark(passes[h]))
                         )
                     }

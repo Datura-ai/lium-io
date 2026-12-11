@@ -364,9 +364,15 @@ async def _reanchor_result(service, context_factory, hotkey, executor_id, uuids,
 
 
 @pytest.mark.asyncio
-async def test_the_node_losing_a_card_taken_in_the_same_cycle_keeps_its_old_anchor_and_scores_zero(context_factory):
+@pytest.mark.parametrize("enforce", [False, True], ids=["shadow", "enforce"])
+async def test_the_node_losing_a_card_taken_in_the_same_cycle_keeps_its_old_anchor_and_scores_zero(
+    context_factory, monkeypatch, enforce
+):
     """Two nodes taking one fresh card in the same cycle: both checks saw it free; the second write finds another
-    holder, keeps its old anchor (the next cycle's check refuses it) and its result scores 0."""
+    holder, keeps its old anchor (the next cycle's check refuses it) and its result scores 0 (shadow: unchanged)."""
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", enforce)
     service = _redis_service()
     service.publish = AsyncMock()
     await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={"gpu-001": None})
@@ -377,8 +383,11 @@ async def test_the_node_losing_a_card_taken_in_the_same_cycle_keeps_its_old_anch
     winning = await _reanchor_result(service, context_factory, "hk", EXECUTOR, "gpu-005", first)
     losing = await _reanchor_result(service, context_factory, "hk2", OTHER, "gpu-005", second)
     assert (winning.score, winning.job_score) == (5.0, 3.0)
-    assert losing.score == 0 and losing.job_score == 0 and losing.log_status == "warning"
-    # the lost write keeps the old anchor and adds nothing to the count the index build ranks records by
+    if enforce:
+        assert losing.score == 0 and losing.job_score == 0 and losing.log_status == "warning"
+    else:
+        assert (losing.score, losing.job_score) == (5.0, 3.0)
+    # in every mode the lost write keeps the old anchor and adds nothing to the count the index build ranks records by
     after = await service.get_verified_job_info("hk2", OTHER)
     assert (after["uuids"], after["count"]) == (second["uuids"], second["count"])
     assert await _holder(service, "gpu-005") == f"hk:{EXECUTOR}"

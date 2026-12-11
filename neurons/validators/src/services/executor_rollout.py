@@ -30,6 +30,7 @@ from core.config import settings
 from core.utils import _m
 from incentive.config import BASE_GPU_MAP
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
+from services.const import MAX_ROLLOUT_GRACE_CYCLES
 from services.executor_image_policy import normalize_sha256_digest
 from services.redis_service import (
     LAST_SCORED_RESULT_TTL_SECONDS,
@@ -75,8 +76,7 @@ ROLLOUT_GRACE = "ROLLOUT_GRACE"
 # the next scored cycle is not shorter than the last (3600 s + d_next − d_last), and the hourly
 # sweep catches it whenever it runs inside the excess, so the cap stays at 2. A new window may open
 # only once one uncovered cycle has published (`cycles_seen >= grace_cycles + 2`), so two pushes
-# back to back cannot chain windows either.
-MAX_ROLLOUT_GRACE_CYCLES = 2
+# back to back cannot chain windows either. MAX_ROLLOUT_GRACE_CYCLES (services/const.py) is that cap.
 # DAH-6560: how long the release just replaced still reads CURRENT, counted like the window (the cycle
 # the change is seen is cycle 1) and restarted by every change, a second push inside the window too.
 # Separate from the window: it changes only the image verdict, never withholds a result, so it has no

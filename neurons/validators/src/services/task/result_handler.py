@@ -184,6 +184,15 @@ class ResultHandler:
             )
         else:
             logger.info("DRY_RUN: Skipping Redis persistence")
+        if claim_lost and not settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED:
+            # shadow: the anchor stayed on its old cards; the refusal is only logged
+            logger.warning(
+                _m(
+                    "shadow, score not changed: GPU anchor claim lost, another node holds a card of this set",
+                    extra={"miner_hotkey": miner_info.miner_hotkey, "executor_id": executor_info.uuid},
+                )
+            )
+            claim_lost = False
         if claim_lost:
             # another node's anchor holds a card this cycle's set claimed: the set was not anchored, so it is not scored
             log_status = "warning"

@@ -128,8 +128,11 @@ async def test_a_merge_into_a_record_with_another_anchor_releases_the_cards_it_d
         # across hotkeys the holder's attested card is held against a claim attesting that same card
         card = ca.card()
         await service.redis.set(f"gpu_anchor:attested:{NEW.lower()}", f"{live} {_identity_of(ca, card)}")
-        taker = await _cycle(context_factory, ca, service, "taker-hk:exec-t", card=card)
+        taker = await _cycle(context_factory, ca, service, "taker-hk:exec-t", enforce=True, card=card)
         assert not taker.passed and await _holder(service, NEW) == live
+        # shadow keeps the score, and the anchor write still never takes the held card
+        taker = await _cycle(context_factory, ca, service, "taker-hk:exec-t", card=card)
+        assert taker.passed and await _holder(service, NEW) == live
         assert (await _cycle(context_factory, ca, service, live)).passed is True
 
 

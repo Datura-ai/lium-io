@@ -6,6 +6,7 @@ anchor for good.
 """
 
 import json
+from unittest.mock import patch
 
 import pytest
 
@@ -193,13 +194,27 @@ ADDED = "GPU-7e8f9a0b-1c2d-4e3f-8a4b-5c6d7e8f9a0b"
 SECOND = "GPU-8f9a0b1c-2d3e-4f4a-8b5c-6d7e8f9a0b1c"
 
 
-async def _partial_swap(context_factory, added, redis=None):
-    # one anchored card kept, one gone, and one more card than anchored: not a full set change
-    current = f"{KEPT},{added},{SECOND}"
-    ctx = _ctx(context_factory, prev_uuids=f"{KEPT},{GONE}", current_uuids=current, rented=_live_rental())
+async def _partial_swap(context_factory, added, redis=None, enforce=False, prev=f"{KEPT},{GONE}", current=None):
+    # by default one anchored card kept, one gone, and one more card than anchored: not a full set change
+    current = current or f"{KEPT},{added},{SECOND}"
+    ctx = _ctx(context_factory, prev_uuids=prev, current_uuids=current, rented=_live_rental())
     if redis is not None:
         ctx = ctx.model_copy(update={"services": build_services(redis=redis)})
-    return await GpuFingerprintCheck().run(ctx)
+    with patch("neurons.validators.src.services.task.checks.gpu_attestation_identity.settings") as s:
+        s.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED = enforce
+        s.CC_VBIOS_MINIMUMS = {}
+        s.CC_VBIOS_MINIMUM_ENFORCEMENT_ENABLED = False
+        return await GpuFingerprintCheck().run(ctx)
+
+
+async def _hold(redis, holder, card):
+    """`card` anchored by `holder`, which passed its identity check just now."""
+    import time
+
+    for key in {card, card.lower()}:  # the listed and the lower-case spelling
+        await redis.set(f"gpu_anchor:holder:{key}", holder)
+    await redis.hset("verified_job_counts", holder, json.dumps({"uuids": card}))
+    await redis.set(f"gpu_identity:pass:{holder}", str(time.time()))
 
 
 @pytest.mark.asyncio
@@ -212,14 +227,13 @@ async def test_a_clean_partial_swap_under_a_rental_names_the_added_card(context_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", [False, True], ids=["shadow", "enforce"])
 @pytest.mark.parametrize(
     "held_elsewhere",
     [None, "miner-hotkey:executor-999", "other-hotkey:executor-999"],
     ids=["filler", "same-hotkey-live-holder", "another-hotkeys-pinned-card"],
 )
-async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_factory, held_elsewhere):
-    import time
-
+async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_factory, held_elsewhere, enforce):
     from tests.helpers import FakeRedis
 
     redis = FakeRedis()
@@ -228,20 +242,42 @@ async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_fac
         # same hotkey: the live holder holds the card against any listing. Another hotkey: its proof holds nothing
         # against an unattested listing, so what withholds the card is its pin (it attested before, unavailable now)
         holder = held_elsewhere
-        for key in {ADDED, ADDED.lower()}:  # the listed and the lower-case spelling
-            await redis.set(f"gpu_anchor:holder:{key}", holder)
-        await redis.hset("verified_job_counts", holder, json.dumps({"uuids": ADDED}))
-        await redis.set(f"gpu_identity:pass:{holder}", str(time.time()))
+        await _hold(redis, holder, ADDED)
         if holder.startswith("other-hotkey:"):
             await redis.set(f"gpu_anchor:attested:{ADDED.lower()}", f"{holder} card-identity")
             await redis.set(f"gpu_identity:uuid:{ADDED.lower()}", "card-identity")
             await redis.set("gpu_identity:id:card-identity", ADDED.lower())
-    result = await _partial_swap(context_factory, added, redis)
+    # a card really gone besides the held one: fails in both modes
+    result = await _partial_swap(context_factory, added, redis, enforce)
     seen = result.event.what_we_saw
     assert result.event.reason_code == Msg.UUID_CHANGED.reason and result.passed is False
     assert seen["unexpected"] == [] and seen["faults"] == ["cards_withheld"]
     # the whole added set is withheld: the backend gets no card of it to move the pod onto
     assert seen["current"] == KEPT and seen["missing"] == [GONE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", [False, True], ids=["shadow", "enforce"])
+@pytest.mark.parametrize("also_added", [None, SECOND], ids=["only-the-held-card", "and-a-card-not-held"])
+async def test_an_added_card_another_nodes_anchor_holds_fails_the_node_only_when_enforced(
+    context_factory, enforce, also_added
+):
+    from tests.helpers import FakeRedis
+
+    redis = FakeRedis()
+    await _hold(redis, "miner-hotkey:executor-999", ADDED)
+    current = ",".join([KEPT, GONE, ADDED, *([also_added] if also_added else [])])
+    result = await _partial_swap(context_factory, ADDED, redis, enforce, current=current)
+    seen = result.event.what_we_saw
+    # never named to the backend and never anchored, in any mode
+    assert ADDED not in seen.get("current", seen.get("gpu_uuids")) and not result.updates.get("gpu_reanchor")
+    assert seen["faults"] == ["cards_withheld"]
+    if enforce or also_added:
+        assert result.passed is False and result.event.reason_code == Msg.UUID_CHANGED.reason
+        assert "card_hold_shadow" not in seen
+    else:
+        assert result.passed is True and result.event.reason_code == Msg.UUID_OK.reason
+        assert seen["card_hold_shadow"] == 1 and seen["gpu_uuids"] == f"{KEPT},{GONE}"
 
 
 @pytest.mark.asyncio

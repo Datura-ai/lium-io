@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from services import redis_service as redis_service_module
 from services.redis_service import (
+    GPU_HOLDER_RELEASE_SECONDS,
     VERIFIED_JOB_COUNT_KEY,
     ReadChanged,
     anchor_uuids,
@@ -169,14 +170,14 @@ async def test_attestation_that_goes_dark_keeps_the_proof_until_it_runs_out_and_
     assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=True)).passed
     key = f"gpu_anchor:attested:{NEW.lower()}"
     ttl = await fleet.service.redis.pttl(key)
-    assert 0 < ttl <= 14 * 24 * 3600 * 1000
+    assert 0 < ttl <= GPU_HOLDER_RELEASE_SECONDS * 1000
 
     dark = await fleet.cycle(context_factory, "hk-a", "exec-a", attest=False, enforce=False)
     assert "identity_changed" in dark.event.what_we_saw["findings"]
     assert 0 < await fleet.service.redis.pttl(key) <= ttl
     assert _refused(await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True))
 
-    await fleet.service.redis.delete(key)  # the proof's 14 days are up
+    await fleet.service.redis.delete(key)  # the proof ran out (GPU_HOLDER_RELEASE_SECONDS)
     result = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True, enforce=False)
     assert result.passed and not _refused(result)
     assert await _holder(fleet.service, NEW) == "hk-a:exec-a"
@@ -386,8 +387,14 @@ async def test_an_old_pin_under_the_nvml_spelling_is_read_whatever_spelling_the_
 
 
 async def _age_pass(service, holder, seconds):
-    """The holder's pass mark is still there, but its last pass was `seconds` ago."""
-    await service.redis.set(f"gpu_identity:pass:{holder}", str(time.time() - seconds), ex=14 * DAY)
+    """The holder's pass mark is still there (inside GPU_HOLDER_RELEASE_SECONDS), but its last pass was `seconds` ago:
+    a holder rebooting or between cycles."""
+    await service.redis.set(f"gpu_identity:pass:{holder}", str(time.time() - seconds), ex=GPU_HOLDER_RELEASE_SECONDS)
+
+
+async def _lapse(service, holder):
+    """The holder's pass mark ran out: it has not passed for GPU_HOLDER_RELEASE_SECONDS."""
+    await service.redis.delete(f"gpu_identity:pass:{holder}")
 
 
 def _bare(n):
@@ -395,22 +402,22 @@ def _bare(n):
 
 
 @pytest.mark.asyncio
-async def test_a_same_hotkey_lister_takes_its_entry_back_from_a_sibling_quiet_for_an_hour_and_a_third_hotkey_only_coexists(
+async def test_a_same_hotkey_lister_takes_its_entry_back_from_a_lapsed_sibling_and_a_third_hotkey_only_coexists(
     context_factory,
 ):
     ca = FakeCa()
     service = _redis_service()
     fresh = ca.card()
-    # exec-1 anchors NEW; its last pass is over an hour old
+    # exec-1 anchors NEW; its pass mark runs out
     assert (await _cycle(context_factory, ca, service, "hk-x", "exec-1", _bare, (NEW,))).passed
     await _backdate(service, "hk-x:exec-1", 2 * DAY)
-    await _age_pass(service, "hk-x:exec-1", 2 * 3600)
-    # the same machine as exec-2 under the same hotkey takes NEW (the 1 h same-hotkey release)
+    await _lapse(service, "hk-x:exec-1")
+    # the same machine as exec-2 under the same hotkey takes NEW
     assert (await _cycle(context_factory, ca, service, "hk-x", "exec-2", _bare, (NEW,))).passed
     assert await _holder(service, NEW) == "hk-x:exec-2"
     await _backdate(service, "hk-x:exec-2", DAY)
-    await _age_pass(service, "hk-x:exec-2", 2 * 3600)
-    # back as exec-1 (its anchor kept NEW): its pass takes the entry back from exec-2, quiet for over an hour
+    await _lapse(service, "hk-x:exec-2")
+    # back as exec-1 (its anchor kept NEW): its pass takes the entry back from exec-2, whose mark ran out
     assert (await _cycle(context_factory, ca, service, "hk-x", "exec-1", _bare, (NEW,))).passed
     assert await _holder(service, NEW) == "hk-x:exec-1"
     # a third hotkey's fresh attesting card lists NEW: it only coexists, and the lister keeps passing
@@ -444,25 +451,29 @@ async def test_a_same_hotkey_lister_gets_a_lapsed_siblings_entry_and_a_third_hot
 
 
 @pytest.mark.asyncio
-async def test_a_holder_back_after_its_sibling_took_its_card_takes_it_back_once_the_sibling_is_quiet_for_an_hour(
+async def test_a_holder_back_after_its_sibling_took_its_card_takes_it_back_once_the_siblings_pass_mark_runs_out(
     context_factory,
 ):
-    """After deploy: e2 holds and goes offline over an hour; e1 (same hotkey) takes the entry by the 1 h release; e2
-    returns and passes once e1 is quiet for an hour; e2 takes the entry back, and a third hotkey never evicts it."""
+    """After deploy: e2 holds and its pass mark runs out; e1 (same hotkey) takes the entry; e2 returns while e1 is
+    rebooting inside its pass mark and is refused; once e1's mark runs out e2 takes the entry back, and a third hotkey
+    never evicts it. The same hotkey has no shorter timer than another one."""
     ca = FakeCa()
     service = _redis_service()
     fresh = ca.card()
     assert (await _cycle(context_factory, ca, service, "hk-y", "e2", _bare, (NEW,))).passed
     await _backdate(service, "hk-y:e2", 2 * DAY)
-    await _age_pass(service, "hk-y:e2", 2 * 3600)
+    await _lapse(service, "hk-y:e2")
     assert (await _cycle(context_factory, ca, service, "hk-y", "e1", _bare, (NEW,))).passed
     assert await _holder(service, NEW) == "hk-y:e1"
     await _backdate(service, "hk-y:e1", DAY)
-    # e1 still passing: e2 back on its unchanged anchor is refused and the entry stays with its live sibling
-    early = await _cycle(context_factory, ca, service, "hk-y", "e2", _bare, (NEW,))
-    assert not early.passed and _refused(early)
-    assert await _holder(service, NEW) == "hk-y:e1"
-    await _age_pass(service, "hk-y:e1", 2 * 3600)
+    # e1 passing, then rebooting 70 minutes after its last pass: e2 back on its unchanged anchor is refused and the
+    # entry stays with its sibling while the mark lasts
+    for since_last_pass in (0, 70 * 60):
+        await _age_pass(service, "hk-y:e1", since_last_pass)
+        early = await _cycle(context_factory, ca, service, "hk-y", "e2", _bare, (NEW,))
+        assert not early.passed and _refused(early)
+        assert await _holder(service, NEW) == "hk-y:e1"
+    await _lapse(service, "hk-y:e1")
     assert (await _cycle(context_factory, ca, service, "hk-y", "e2", _bare, (NEW,))).passed
     assert await _holder(service, NEW) == "hk-y:e2"
     third = await _cycle(context_factory, ca, service, "hk-c", "exec-c", lambda n: [_row(NEW, fresh, n)], (NEW,))
@@ -1048,6 +1059,34 @@ async def test_a_holders_proof_renewed_with_the_same_pins_between_the_read_and_t
     assert len(calls) == 2
     assert _refused(result) and result.event.what_we_saw["refused"]["listed_by_another_node"] == [NEW]
     assert await _pass_mark(fleet.service, "hk-b:exec-b") is None
+
+
+@pytest.mark.asyncio
+async def test_nothing_a_claimant_does_under_its_own_hotkey_releases_another_hotkeys_holder(context_factory):
+    """The claimant fails a cycle, lists other cards, and has its record reset: the holder's pass mark is untouched
+    and the claim is still refused; only the mark running out lets the claim in."""
+    fleet = _Fleet()
+    assert (await fleet.cycle(context_factory, "hk-a", "exec-a", attest=True)).passed
+    mark = await _pass_mark(fleet.service, "hk-a:exec-a")
+    ttl = await fleet.service.redis.ttl(gpu_identity_pass_key("hk-a:exec-a"))
+
+    assert not (await fleet.cycle(context_factory, "hk-b", "exec-b", attest=False)).passed  # a failing cycle
+    assert (await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True, gpus=(OLD,))).passed  # other cards
+    record = await fleet.service.get_verified_job_info("hk-b", "exec-b", "hk-b")
+    fleet.service.publish = _noop_publish
+    await fleet.service.clear_verified_job_info("hk-b", "exec-b", prev_info=record)
+    assert await _pass_mark(fleet.service, "hk-a:exec-a") == mark
+    assert 0 < await fleet.service.redis.ttl(gpu_identity_pass_key("hk-a:exec-a")) <= ttl
+    claim = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True, reanchor=True)
+    assert _refused(claim) and await _holder(fleet.service, NEW) == "hk-a:exec-a"
+
+    await _lapse(fleet.service, "hk-a:exec-a")
+    claim = await fleet.cycle(context_factory, "hk-b", "exec-b", attest=True, reanchor=True)
+    assert claim.passed and not _refused(claim) and await _holder(fleet.service, NEW) == "hk-b:exec-b"
+
+
+async def _noop_publish(channel, message):
+    return None
 
 
 async def _noop():

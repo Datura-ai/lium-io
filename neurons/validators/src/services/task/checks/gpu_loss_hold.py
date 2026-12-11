@@ -60,7 +60,7 @@ from ..availability import ReachSource, ReachTarget
 from ..messages import GpuLossHoldMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
-from .gpu_attestation_identity import new_cards_withheld
+from .gpu_attestation_identity import hold_failure_shadowed, new_cards_withheld
 from .gpu_fingerprint import full_set_changed, split_uuids
 from .post_rental_gpu_recheck import SOURCE_GPU_LOSS_HOLD, RecheckMarker, record_marker
 from .rented_gpu_drop import (
@@ -299,7 +299,10 @@ class GpuLossHoldCheck:
                         check_id=self.check_id,
                         what={"faults": [fault], **stranded},
                     )
-                    return _with_pod_states(CheckResult(passed=False, event=event, fatal=True), ctx, pod_states)
+                    # the pod's missing cards are always among the failing ones, so this fails in both modes as today
+                    failing = [*stranded["missing_uuids"], *sorted(set(listed) - set(anchor))]
+                    passed = hold_failure_shadowed(ctx, failing, self.check_id)
+                    return _with_pod_states(CheckResult(passed=passed, event=event, fatal=not passed), ctx, pod_states)
                 stamp = now.isoformat()
                 ctx = await _with_kernel_gpu_uuids(ctx)
                 # fatal: the cycle scores 0 (no passing report for a pod with no GPU) and nothing re-anchors yet
