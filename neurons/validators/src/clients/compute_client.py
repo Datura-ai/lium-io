@@ -164,6 +164,9 @@ command_responses: ContextVar[list[str] | None] = ContextVar("command_responses"
 _held_create_results: ContextVar[list | None] = ContextVar("held_create_results", default=None)
 # every list of held results, by holder: the reconnect replay's dedup counts these as queued
 _held_create_result_lists: dict[int, list] = {}
+# a command's finished state, published by the frame holding its create's result once that result is queued: a
+# duplicate replays the finished state, so it must not come before the result itself
+_finishes_after_held_results: ContextVar[list | None] = ContextVar("finishes_after_held_results", default=None)
 # a reset's answers kept until the receipt, held until stored (see ComputeClient.miner_driver)
 _held_kept_answers: ContextVar[list | None] = ContextVar("held_kept_answers", default=None)
 
@@ -1194,16 +1197,24 @@ class ComputeClient:
                 if succeeded or responses
                 else ""
             )
-            try:
-                await redis_service.update_backend_command(
-                    command_id, claim, value, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
-                )
-            except Exception:
-                logger.exception("Failed to finish backend command: %s", command_id)
-            if held:
-                async with self.lock:
-                    for message in held:
-                        self.message_queue.append(message)
+
+            async def finish() -> None:
+                try:
+                    await redis_service.update_backend_command(
+                        command_id, claim, value, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
+                    )
+                except Exception:
+                    logger.exception("Failed to finish backend command: %s", command_id)
+                if held:
+                    async with self.lock:
+                        for message in held:
+                            self.message_queue.append(message)
+
+            # an outer frame still holds this create's result: finished is published once that frame queued it
+            if (finishes := _finishes_after_held_results.get()) is not None:
+                finishes.append(finish)
+            else:
+                await finish()
 
     async def _reply_reset_not_kept(self, job_request: ResetPodGpuRequest, exc: Exception) -> None:
         """A reset whose answer cannot be kept until the receipt is never run: a resend after a lost answer would
@@ -1317,11 +1328,14 @@ class ComputeClient:
             return
         held: list = []
         token = _held_create_results.set(held)
+        finishes: list = []
+        finishes_token = _finishes_after_held_results.set(finishes)
         _held_create_result_lists[id(held)] = held
         try:
             yield
         finally:
             _held_create_results.reset(token)
+            _finishes_after_held_results.reset(finishes_token)
             try:
                 if held:
                     recorded = command_responses.set(None)  # kept for replay when held
@@ -1334,6 +1348,8 @@ class ComputeClient:
             finally:
                 # no await since the lock was released: the dedup always finds the result in the queue or here
                 _held_create_result_lists.pop(id(held), None)
+                for finish in finishes:
+                    await finish()
 
     async def _run_create_job(self, job_request: ContainerCreateRequest, executor):
         with inflight_creates.track(job_request.pod_id, executor):

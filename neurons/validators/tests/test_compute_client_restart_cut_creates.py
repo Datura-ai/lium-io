@@ -753,6 +753,34 @@ async def test_a_creates_result_is_queued_only_once_it_left_the_in_flight_regist
 
 
 @pytest.mark.asyncio
+async def test_a_command_is_published_finished_only_once_its_held_create_result_is_queued(monkeypatch) -> None:
+    """A duplicate of the create replays the finished state, so it is published once the frame that recorded the
+    dispatch queued the create's result, never while that frame still registers the create."""
+    from services.docker_service import inflight_creates
+
+    redis_service = _redis_service()
+    client = _client(redis_service)
+    client.lock = asyncio.Lock()
+    client.get_miner_axon_info = AsyncMock(return_value=MagicMock(ip="1.2.3.4", port=8000))
+    ids = {"pod_id": "pod-1", "miner_hotkey": "miner-hk", "executor_id": "exec-1"}
+    client.miner_service.handle_container = AsyncMock(return_value=FailedContainerRequest(**ids, msg="late"))
+    at_finish: list[tuple[int, bool]] = []
+
+    async def finishing(command_id: str, claim: str, value: str, ttl: int) -> None:
+        at_finish.append((len(client.message_queue), inflight_creates.is_running("pod-1", ("miner-hk", "exec-1"))))
+
+    monkeypatch.setattr(redis_service, "update_backend_command", finishing)
+    monkeypatch.setattr(redis_service, "accept_create_dispatch", AsyncMock())
+    monkeypatch.setattr("clients.compute_client.CREATE_DISPATCH_RECORD_RETRY_DELAYS", (0,))
+    request = _create_request()
+
+    await client._accept_then_drive(request, 1, client.miner_driver(request))
+
+    assert at_finish == [(1, False)]
+    assert [m.msg for m in client.message_queue] == ["late"]
+
+
+@pytest.mark.asyncio
 async def test_a_create_whose_container_runs_is_not_resumed_after_a_restart() -> None:
     # it ended, but its record removal failed; a re-run would replace the running container by name
     redis_service = _redis_service()
