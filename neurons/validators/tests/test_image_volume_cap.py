@@ -398,8 +398,8 @@ def test_an_encrypted_pod_never_starts_over_image_files_its_tmpfs_would_hide(arc
 
 def test_the_requested_image_name_rides_on_a_label_for_the_guards_that_read_it(svc):  # noqa: F811
     from services.const import LIUM_IMAGE_LABEL
-    from services.task.checks.sysbox_upgrade import ENGY_IMAGE, LAUNCH_COMMAND
+    from services.task.checks.sysbox_upgrade import ENGY_IMAGE, PRECHECK_COMMAND
 
     assert _spec(svc, []).labels[LIUM_IMAGE_LABEL] == "img"  # the create itself runs the inspected image ID
     # the guard sees an Engy container created by its image ID through that label
-    assert "{{json .Config.Labels}}" in LAUNCH_COMMAND and f"grep -q {ENGY_IMAGE}" in LAUNCH_COMMAND
+    assert "{{json .Config.Labels}}" in PRECHECK_COMMAND and f"grep -q {ENGY_IMAGE}" in PRECHECK_COMMAND
