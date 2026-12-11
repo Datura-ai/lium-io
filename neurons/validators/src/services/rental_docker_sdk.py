@@ -16,7 +16,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
-from itertools import islice
 from pathlib import Path
 from typing import TypeVar
 
@@ -1376,7 +1375,9 @@ class RentalDockerSdkClient:
 
     def _image_has_files_at_sync(self, container: str, target: str) -> bool:
         """Whether the image holds anything at `target`, read from the created, unstarted container (no mount is up
-        yet, so the archive is the image's own tree): its first entry is the path itself, a second one is a file."""
+        yet, so the archive is the image's own tree): its first entry is the path itself, a second one is a file.
+        Only a missing path or an empty directory is free to mount over: a symlink's archive holds just the link, so
+        its target's files never show as a second entry, and a file at the path is content too."""
         try:
             stream, _ = self._api_client.get_archive(container, target)
         except Exception as exc:
@@ -1385,7 +1386,9 @@ class RentalDockerSdkClient:
             raise
         try:
             with tarfile.open(fileobj=_ChunkReader(stream), mode="r|") as archive:
-                return next(islice(archive, 1, None), None) is not None
+                entries = iter(archive)
+                first = next(entries, None)
+                return first is None or not first.isdir() or next(entries, None) is not None
         finally:
             close = getattr(stream, "close", None)
             if close:

@@ -361,8 +361,10 @@ def _archive(*names):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for name in names:
-            info = tarfile.TarInfo(name)
+            info = tarfile.TarInfo(name.rstrip("@"))
             info.type = tarfile.REGTYPE if name.endswith(".txt") else tarfile.DIRTYPE
+            if name.endswith("@"):  # a symlink: the archive of the path holds only the link, not what it points at
+                info.type, info.linkname = tarfile.SYMTYPE, "/opt/models"
             archive.addfile(info, io.BytesIO(b"") if info.isfile() else None)
     data = buffer.getvalue()
     return [data[i : i + 700] for i in range(0, len(data), 700)]  # in chunks, as docker-py streams it
@@ -382,8 +384,20 @@ class _ArchiveApi(_Api):
 
 @pytest.mark.parametrize(
     ("archive", "started"),
-    [(None, True), (_archive("cache"), True), (_archive("cache", "cache/model.txt"), False)],
-    ids=["no such path in the image", "an empty directory", "files the tmpfs would hide"],
+    [
+        (None, True),
+        (_archive("cache"), True),
+        (_archive("cache", "cache/model.txt"), False),
+        (_archive("cache@"), False),
+        (_archive("cache.txt"), False),
+    ],
+    ids=[
+        "no such path in the image",
+        "an empty directory",
+        "files the tmpfs would hide",
+        "a symlink whose target the tmpfs would hide",
+        "a file at the path",
+    ],
 )
 def test_an_encrypted_pod_never_starts_over_image_files_its_tmpfs_would_hide(archive, started):
     spec = ContainerRunSpec(image="img", name="pod_a", tmpfs=("/root/cache",), refuse_unplanned_volumes=True)
