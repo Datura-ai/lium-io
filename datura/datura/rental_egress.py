@@ -373,6 +373,64 @@ def ssh_count_step(bridges: list[str]) -> str:
     )
 
 
+def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: bool = False) -> list[tuple[str, str]]:
+    """The apply's steps: DOCKER-USER's pair and FORWARD's, or FORWARD's alone (``forward_only``). FORWARD's pair holds
+    its own drops and never jumps to CHAINS: a release that knows only CHAINS deletes them in its cleanup, and iptables
+    refuses to delete a chain another one still jumps to."""
+    a, b = CHAINS
+    fa, fb = FORWARD_CHAINS
+    pick_forward = (
+        f'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; FACTIVE=$({_FORWARD_OURS}); '
+        f'if [ "$FACTIVE" = {fa} ]; then FNEW={fb}; FOLD={fa}; else FNEW={fa}; FOLD={fb}; fi'
+    )
+    if forward_only:
+        steps = [
+            ("probe", _BACKEND_PROBE),
+            ("docker-user", _ENSURE_DOCKER_USER),
+            ("chains", f"for C in {fa} {fb}; do $IPT -N $C 2>/dev/null; done"),
+            ("pick", pick_forward),
+            ("unhook-new", _unhook("FORWARD", "$FNEW")),
+            ("flush-new", "$IPT -F $FNEW || fail"),
+        ]
+    else:
+        steps = [
+            ("probe", _BACKEND_PROBE),
+            ("docker-user", _ENSURE_DOCKER_USER),
+            ("chains", f"for C in {a} {b} {fa} {fb}; do $IPT -N $C 2>/dev/null; done"),
+            ("read", 'RULES=$($IPT -S DOCKER-USER) || fail "DOCKER-USER not readable"'),
+            (
+                "pick",
+                f"ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && $3 == \"-j\" && "
+                f"($4 == \"{a}\" || $4 == \"{b}\") {{ print $4; exit }}'); "
+                f'if [ "$ACTIVE" = {a} ]; then NEW={b}; OLD={a}; else NEW={a}; OLD={b}; fi; {pick_forward}',
+            ),
+            ("unhook-new", f"{_unhook('DOCKER-USER', '$NEW')}; {_unhook('FORWARD', '$FNEW')}"),
+            ("flush-new", "$IPT -F $NEW || fail; $IPT -F $FNEW || fail"),
+        ]
+    chains = ("$FNEW",) if forward_only else ("$NEW", "$FNEW")
+    for match in dict.fromkeys(([bridge] if bridge else []) + legacy_bridges):
+        for proto in PROTOCOLS:
+            for chain in chains:
+                steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto)} || fail"))
+    if forward_only:
+        return steps + [
+            ("forward-jump", _FORWARD_JUMP),
+            ("unhook-old", "while $IPT -D FORWARD -j $FOLD 2>/dev/null; do :; done"),
+            ("flush-old", "$IPT -F $FOLD || fail"),
+        ]
+    return steps + [
+        ("swap", "$IPT -I DOCKER-USER -j $NEW || fail"),
+        ("forward-jump", _FORWARD_JUMP),
+        (
+            "unhook-old",
+            "while $IPT -D DOCKER-USER -j $OLD 2>/dev/null; do :; done; "
+            "while $IPT -D FORWARD -j $FOLD 2>/dev/null; do :; done",
+        ),
+        ("flush-old", "$IPT -F $OLD || fail; $IPT -F $FOLD || fail"),
+        ("old-releases", _DETACH_OLD_JUMPS),
+    ]
+
+
 def link_local_drop_script(
     bridge: str | None, legacy_bridges: list[str], host_root: str = HOST_ROOT, counted: list[str] | None = None
 ) -> str:
@@ -387,58 +445,28 @@ def link_local_drop_script(
     and swapped in; a swap killed after its insert leaves two jumps, and the next run keeps the first one
     (the newer) and takes the other out before flushing it.
     """
-    a, b = CHAINS
-    fa, fb = FORWARD_CHAINS
-    steps = [
-        ("probe", _BACKEND_PROBE),
-        ("docker-user", _ENSURE_DOCKER_USER),
-        ("chains", f"for C in {a} {b} {fa} {fb}; do $IPT -N $C 2>/dev/null; done"),
-        ("read", 'RULES=$($IPT -S DOCKER-USER) || fail "DOCKER-USER not readable"'),
-        (
-            "pick",
-            f"ACTIVE=$(printf '%s\\n' \"$RULES\" | awk '$1 == \"-A\" && $3 == \"-j\" && ($4 == \"{a}\" || $4 == \"{b}\") "
-            "{ print $4; exit }'); "
-            f'if [ "$ACTIVE" = {a} ]; then NEW={b}; OLD={a}; else NEW={a}; OLD={b}; fi; '
-            f'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; FACTIVE=$({_FORWARD_OURS}); '
-            f'if [ "$FACTIVE" = {fa} ]; then FNEW={fb}; FOLD={fa}; else FNEW={fa}; FOLD={fb}; fi',
-        ),
-        ("unhook-new", f"{_unhook('DOCKER-USER', '$NEW')}; {_unhook('FORWARD', '$FNEW')}"),
-        ("flush-new", "$IPT -F $NEW || fail; $IPT -F $FNEW || fail"),
-    ]
-    for match in dict.fromkeys(([bridge] if bridge else []) + legacy_bridges):
-        for proto in PROTOCOLS:
-            for chain in ("$NEW", "$FNEW"):
-                steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto)} || fail"))
-    # then whatever DOCKER-USER's pair holds, whoever wrote it: a bridge a release that knows only CHAINS added is
-    # dropped from FORWARD too. Both, so the one in force is reached while the other is rebuilt.
-    steps.append(("forward-follows", f"$IPT -A $FNEW -j {a} || fail; $IPT -A $FNEW -j {b} || fail"))
-    steps += [
-        ("swap", "$IPT -I DOCKER-USER -j $NEW || fail"),
-        ("forward-jump", _FORWARD_JUMP),
-        (
-            "unhook-old",
-            "while $IPT -D DOCKER-USER -j $OLD 2>/dev/null; do :; done; "
-            "while $IPT -D FORWARD -j $FOLD 2>/dev/null; do :; done",
-        ),
-        ("flush-old", "$IPT -F $OLD || fail; $IPT -F $FOLD || fail"),
-        ("old-releases", _DETACH_OLD_JUMPS),
-    ]
-    lines = _steps(steps)
+    lines = _steps(_drop_steps(bridge, legacy_bridges))
     # the same rules, run by systemd on the host before dockerd starts any container after a reboot. Tried again for
     # BOOT_WAIT_SECONDS: rules that can never apply (no iptables) must not keep Docker, and so the validator, off the
     # host. The mark next to the script stays from the start until they apply, so a late or timed-out copy is reported
     late = '"${0%/*}/' + BOOT_LATE.rsplit("/", 1)[1] + '"'
-    boot = (
-        f"{{ : > {late}; }} 2>/dev/null; E=$(( $(date +%s) + ${{LIUM_EGRESS_BOOT_WAIT:-{BOOT_WAIT_SECONDS}}} )); "
-        "until ( " + "; ".join(["HOST_NS=", *lines, "exit 0"]) + ' ); do [ "$(date +%s)" -lt "$E" ] || exit 1; '
-        f"sleep 1; done; rm -f {late}; exit 0"
-    )
+
+    def boot(boot_lines: list[str]) -> str:
+        return (
+            f"{{ : > {late}; }} 2>/dev/null; E=$(( $(date +%s) + ${{LIUM_EGRESS_BOOT_WAIT:-{BOOT_WAIT_SECONDS}}} )); "
+            "until ( " + "; ".join(["HOST_NS=", *boot_lines, "exit 0"]) + ' ); do [ "$(date +%s)" -lt "$E" ] || '
+            f"exit 1; sleep 1; done; rm -f {late}; exit 0"
+        )
+
+    # the FORWARD copy rebuilds FORWARD's pair only: a release that knows only CHAINS may rewrite the first copy with
+    # newer bridges since, which this copy must never replace with its own older set
+    boots = (boot(lines), boot(_steps(_drop_steps(bridge, legacy_bridges, forward_only=True))))
     mark = shlex.quote(host_root + BOOT_LATE)
     return "; ".join(
         [
             *lines,
             f"step boot-late; if [ -f {mark} ]; then echo '{BOOT_LATE_LINE}'; rm -f {mark}; fi",
-            f"step boot-restore; {_boot_restore(boot, host_root)}",
+            f"step boot-restore; {_boot_restore(boots, host_root)}",
             # after the boot copy, and not in it: counters need no restore before dockerd, the next apply adds them
             *([f"step ssh-count; {ssh_count_step(counted)}"] if counted is not None else []),
             "exit 0",
@@ -468,11 +496,11 @@ def _systemd_docker(host_root: str) -> str:
     )
 
 
-def _boot_restore(boot: str, host_root: str) -> str:
-    """Install ``boot`` as each of ``BOOT_COPIES``: a unit of its own that ``docker.service`` requires and starts after;
-    daemon-reload when a file is new or systemd has not loaded it yet. Nothing of Docker's own start settings is
-    changed."""
-    installs = "; ".join(_boot_install(boot, host_root, i) for i in range(len(BOOT_COPIES)))
+def _boot_restore(boots: tuple[str, ...], host_root: str) -> str:
+    """Install each of ``boots`` as its copy in ``BOOT_COPIES``: a unit of its own that ``docker.service`` requires and
+    starts after; daemon-reload when a file is new or systemd has not loaded it yet. Nothing of Docker's own start
+    settings is changed."""
+    installs = "; ".join(_boot_install(boot, host_root, i) for i, boot in enumerate(boots))
     # one reload for every copy that changed or is not loaded yet
     reload = (
         'if [ -n "$RELOAD" ] && ! $HOST_NS systemctl daemon-reload; then '
