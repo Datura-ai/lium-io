@@ -325,23 +325,43 @@ async def test_no_commit_where_the_containerd_root_is_not_measured(svc, monkeypa
     assert "containerd root is not on Docker's disk" in result.detail
 
 
+def _commit_times_out(ssh):
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if "/usr/bin/docker commit" in cmd:
+            ssh.commands.append(cmd)
+            return _ssh_result(exit_status=124)
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+
+
+@pytest.mark.parametrize("refusal", ["disk_too_small", "commit_timed_out"])
 @pytest.mark.asyncio
-async def test_a_refused_commit_on_a_card_move_starts_fresh_and_keeps_the_parked_container(svc, monkeypatch):
-    # review: the undo restarts the parked container on cards the node no longer has, so the pod stayed down
+async def test_a_refused_commit_on_a_card_move_fails_the_recreate_and_keeps_the_parked_container_stopped(
+    svc, monkeypatch, refusal
+):
+    # review (scenario 2): a clean start on the new cards came back without the renter's files
     payload = _edit_payload(keep_container_layer=True)
     ssh = _ssh_recording()
-    _keep_layer_host(ssh, payload, free=GIB, cards="GPU-old,")
+    _keep_layer_host(ssh, payload, free=GIB if refusal == "disk_too_small" else 100 * GIB, cards="GPU-old,")
+    if refusal == "commit_timed_out":
+        _commit_times_out(ssh)
     _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
     name, parked = _pod_name(payload), _kept(payload)
 
     result = await _run(svc, payload)
 
-    assert isinstance(result, ContainerCreated)
-    assert _docker(ssh.commands, "commit") == []
-    assert _started_image(svc) == payload.docker_image
-    # the renter's layer stays on the node in the parked container
-    assert f"/usr/bin/docker rm -fv id-{name}" not in ssh.commands
-    assert f"/usr/bin/docker rename {parked} {name}" not in ssh.commands
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "keep_container_layer"
+    # no clean replacement; the parked container gets the pod's name back with its layer, stopped (its cards are gone)
+    svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+    assert _docker(ssh.commands, "rm -fv id-") == []
+    assert f"/usr/bin/docker rename {parked} {name}" in ssh.commands
+    assert f"/usr/bin/docker start {name}" not in ssh.commands
+    svc._bring_up_existing_container.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -378,21 +398,24 @@ async def test_the_bytes_label_counts_only_on_the_pods_own_commit(svc, monkeypat
 
 @pytest.mark.parametrize("earlier", ["-5000000000000", "4GB", "1e9"])
 @pytest.mark.asyncio
-async def test_a_bytes_label_that_is_not_a_byte_count_refuses_the_commit_and_the_pod_starts_fresh(
+async def test_a_bytes_label_that_is_not_a_byte_count_refuses_the_commit_and_keeps_the_parked_container(
     svc, monkeypatch, earlier
 ):
-    # review: the label is read before the quota is cut; on a card move the pod must still come back
+    # review: the label is read before the quota is cut; a bad one never reaches the quota or a clean start
     payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
     ssh = _ssh_recording()
     _keep_layer_host(ssh, payload, earlier=earlier, cards="GPU-old,")
     _patch_happy(svc, monkeypatch, ssh)
+    monkeypatch.setattr(svc, "_bring_up_existing_container", AsyncMock())
+    name, parked = _pod_name(payload), _kept(payload)
 
     result = await _run(svc, payload)
 
-    assert isinstance(result, ContainerCreated)
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "keep_container_layer"
     assert _docker(ssh.commands, "commit") == []
-    assert _started_image(svc) == payload.docker_image
-    assert _storage_limit_gb(svc) == 20
+    svc._run_rental_docker_create_with_port_retry.assert_not_awaited()
+    assert f"/usr/bin/docker rename {parked} {name}" in ssh.commands
 
 
 @pytest.mark.asyncio

@@ -159,6 +159,8 @@ GPU_WEDGE_SWEEP_SETTLE_SECONDS = 5  # let GPU state settle after a container is 
 MIN_PORT_COUNT = 3
 # DAH-3698: a pod needs only its SSH port (plus one for Jupyter); generate_portMappings creates it from that many.
 MIN_POD_PORT_COUNT = 1
+# the most port mappings a create may ask for besides SSH and Jupyter; more is refused, not cut
+MAX_POD_PORT_MAPPINGS = 256
 # DAH-6376: a new pod's ports stay out of port checks this long, until the backend's rental list shows them
 POD_PORTS_PENDING_TTL_SECONDS = 900
 # DAH-4961: the disk floor the renter listing used to apply itself; an idle node past it now fails
@@ -539,6 +541,10 @@ TDX_WHITELIST = {
             # The same runner digest with pre_launch_script.sh stopping the boot when the sysbox install or its
             # sysbox-runc + --gpus test run fails, the installer pulled only when not cached. Version 9.
             "fa664c7e89ef0dbbf313673b9bb18c642bf404ec0bf6c97d7210d24575f53ebc": 9,
+            # The same runner digest with init_script.sh keeping containers off the VM host before docker starts (no
+            # new connections to the default gateway, no IPv6 forwarding) and pre_launch_script.sh checking it after
+            # its docker restart. Version 10.
+            "bb68bd3ef2965bc425a4611987dd16753c97203622992575f0eb068ccc0c9672": 10,
             # Version 3 (ab4d1433…, July runner sha256:f85b948b…) is gone and its number burned:
             # that runner bakes the STAGING validator hotkey via config_override.py and answers every
             # prod validator with 401. Removed, not demoted: TDX_MINIMUM_COMPOSE_VERSION defaults to 0.

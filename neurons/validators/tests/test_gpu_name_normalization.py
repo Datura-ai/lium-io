@@ -57,3 +57,35 @@ def test_the_preflight_and_reference_lookup_accept_a_p100_board_name():
     from services.gpu_spec_table import reference_gpu_model
 
     assert reference_gpu_model("Tesla P100-PCIE-16GB", 16384) == "NVIDIA Tesla P100"
+
+
+def test_a_memory_size_inside_the_name_is_its_models_size_variant():
+    assert normalize_gpu_model("NVIDIA RTX PRO 5000 72GB Blackwell") == "NVIDIA RTX PRO 5000 Blackwell"
+    assert normalize_gpu_model("NVIDIA H100 80GB PCIe") == "NVIDIA H100 PCIe"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "NVIDIA H100 80GB HBM3",
+        "NVIDIA A100 80GB PCIe",
+        "NVIDIA A800 80GB PCIe",
+        "NVIDIA RTX PRO 5000 Blackwell",
+        "NVIDIA RTX PRO 9000 72GB Blackwell",
+    ],
+)
+def test_a_name_that_is_a_key_or_whose_family_is_not_passes_through(raw):
+    assert normalize_gpu_model(raw) == raw
+
+
+def test_a_spec_verified_under_the_raw_name_is_not_a_gpu_change():
+    from services.gpu_spec_table import H100_PCIE, H100_SXM
+    from services.task.checks.gpu_fingerprint import as_listed, listed_model
+
+    stored, now = "NVIDIA RTX PRO 5000 72GB Blackwell:8", "NVIDIA RTX PRO 5000 Blackwell:8"
+    assert as_listed(stored) == as_listed(now)
+    assert listed_model(stored) == listed_model(now)
+    # the existing pair and a spec with no count are unchanged
+    assert as_listed(f"{H100_SXM}:8") == f"{H100_PCIE}:8"
+    assert as_listed("NVIDIA GeForce RTX 4090:2") == "NVIDIA GeForce RTX 4090:2"
+    assert as_listed("no-count") == "no-count"
