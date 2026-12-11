@@ -161,6 +161,23 @@ async def test_a_successful_cycle_without_an_identity_pass_sets_no_first_anchor_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refused", ["gpu_attestation_identity_passed", "hardware_identity_passed"])
+async def test_a_successful_cycle_with_a_refused_identity_verdict_sets_no_first_anchor(context_factory, refused):
+    """A rented cycle that handed on its holders but whose identity verdict was negative (not fatal while a rental is
+    live) still ends as a success: its write sets no first anchor and renews no hold."""
+    service = _redis_service()
+    handler = ResultHandler(redis_service=service, dry_run=False)
+    ctx = context_factory(state=build_state(gpu_uuids="gpu-001", gpu_model_count="A100:1"), verified={})
+    ctx = ctx.model_copy(update={"gpu_anchor_holders_seen": {}, refused: False})
+
+    await handler._persist_verification_data(
+        miner_hotkey="hk", executor_id=EXECUTOR, verified_job_info={}, context=ctx, success=True
+    )
+    assert (await _record(service))["uuids"] == ""
+    assert await service.redis.get(gpu_identity_pass_key(f"hk:{EXECUTOR}")) is None
+
+
+@pytest.mark.asyncio
 async def test_a_re_anchor_is_kept_when_a_later_check_fails_the_cycle(context_factory):
     """Regression: a re-anchor on a cycle failed later without a reset was dropped, so every cycle re-anchored."""
     service = _redis_service()

@@ -522,6 +522,8 @@ class GpuAttestationIdentityCheck:
         for _ in range(IDENTITY_READ_ATTEMPTS):
             findings = list(decided)
             moved: dict[str, str] = {}
+            # attested findings, recorded when seen: a later NVML entry for the same card in `moved` must not hide them
+            attested_findings: set[str] = set()
             changed: dict[str, list[str]] = {}
             elsewhere: dict[str, str] = {}  # GPU UUID -> the other executor whose anchor holds it
             holders_seen: dict[str, str | None] = {}  # GPU UUID -> the anchor index's holder as read here
@@ -590,12 +592,15 @@ class GpuAttestationIdentityCheck:
                     identity = verified.get(gpu_uuid, {}).get("identity")
                     if pinned and identity and pinned != identity:
                         moved[gpu_uuid] = "uuid_changed_identity"
+                        attested_findings.add("identity_changed")
                     elif pinned and (gpu_uuid in unavailable or gpu_uuid in invalid):
                         moved[gpu_uuid] = "attested_before_unavailable_now"
+                        attested_findings.add("identity_changed")
                     if identity:
                         owner = stored[f"{KEY_IDENTITY}:{identity}"]
                         if owner and gpu_uuid_key(owner) != gpu_uuid_key(gpu_uuid):
                             moved[gpu_uuid] = f"identity_was_under:{owner}"
+                            attested_findings.add("identity_moved")
                     hw = hw_by_uuid.get(gpu_uuid)
                     if hw:
                         previous_hw = _pin(stored, KEY_HW, gpu_uuid)
@@ -604,7 +609,7 @@ class GpuAttestationIdentityCheck:
                         if serial := _serial(hw):
                             owner = stored[f"{KEY_SERIAL}:{serial}"]
                             if owner and gpu_uuid_key(owner) != gpu_uuid_key(gpu_uuid):
-                                moved[gpu_uuid] = f"serial_was_under:{owner}"
+                                moved.setdefault(gpu_uuid, f"serial_was_under:{owner}")
                                 findings.append("serial_moved")
                 previous_host = stored[host_key]
                 previous_host = json.loads(previous_host) if previous_host else None
@@ -619,9 +624,9 @@ class GpuAttestationIdentityCheck:
                     # With a real serial on every card, a known card under a new UUID is serial_moved; none moved means
                     # a different card set (e.g. a VM moved to new hardware), so it is re-pinned below.
                     findings.append("uuids_changed_same_slots")
-                if any(m.startswith("identity_was_under") for m in moved.values()):
+                if "identity_moved" in attested_findings:
                     findings.append("identity_moved")  # the attested card under a new UUID: a swap
-                if any(m in ("uuid_changed_identity", "attested_before_unavailable_now") for m in moved.values()):
+                if "identity_changed" in attested_findings:
                     findings.append("identity_changed")  # the UUID now on another card, or gone dark
                 if changed:
                     findings.append("hardware_changed_under_uuid")

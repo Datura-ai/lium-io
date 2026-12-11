@@ -277,6 +277,23 @@ async def test_card_re_added_under_a_swapped_uuid_is_flagged(context_factory):
 
 
 @pytest.mark.asyncio
+async def test_an_attested_card_under_a_new_uuid_is_recorded_when_its_serial_moved_too(context_factory):
+    """The serial finding on the same card is recorded beside the attested one, never in its place."""
+    ca = FakeCa()
+    card = ca.card()
+    serial = {"serial": "1650123456789"}
+    ctx = _ctx(context_factory, ca, lambda n: [{**_row("GPU-a", card, n), **serial}], redis=_service())
+    assert (await _run(ctx, ca, enforce=True, anchor=True)).passed is True
+
+    ctx = _ctx(
+        context_factory, ca, lambda n: [{**_row("GPU-z", card, n), **serial}], gpus=("GPU-z",), redis=ctx.services.redis
+    )
+    result = await _run(ctx, ca, enforce=False)
+    assert {"identity_moved", "serial_moved"} <= set(result.event.what_we_saw["findings"])
+    assert result.event.what_we_saw["moved"] == {"GPU-z": "identity_was_under:gpu-a"}
+
+
+@pytest.mark.asyncio
 async def test_one_card_answering_for_two_uuids_is_flagged(context_factory):
     ca = FakeCa()
     card = ca.card()

@@ -454,6 +454,13 @@ class ResultHandler:
             gpu_uuids = context.state.gpu_uuids or ""
 
             if gpu_model_count and gpu_uuids:
+                # a first anchor and a renewed hold need this cycle's identity pass (holders_seen) and both identity
+                # verdicts positive: a rented cycle ends as a success after a refusal that is not fatal while rented
+                seen = (
+                    holders_seen
+                    if context.gpu_attestation_identity_passed and context.hardware_identity_passed
+                    else None
+                )
                 lost = await self.redis_service.set_verified_job_info(
                     miner_hotkey=miner_hotkey,
                     executor_id=executor_id,
@@ -461,9 +468,8 @@ class ResultHandler:
                     prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if reanchor else verified_job_info,
                     success=True,
                     spec=gpu_model_count,
-                    # a first anchor needs this cycle's identity pass (holders_seen), as a renewed hold does
-                    uuids=gpu_uuids if holders_seen is not None else "",
-                    holders_seen=holders_seen,
+                    uuids=gpu_uuids if seen is not None else "",
+                    holders_seen=seen,
                     attested=context.gpu_attested_cards,
                     hw=context.gpu_hw_cards,
                 )
