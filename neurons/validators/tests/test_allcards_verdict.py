@@ -237,6 +237,22 @@ async def test_a_second_deferral_in_a_row_fails_and_a_pass_resets_it(context_fac
 
 
 @pytest.mark.asyncio
+async def test_two_evaluations_in_one_cycle_give_the_same_deferral(context_factory, svc):  # noqa: F811
+    """The same cycle judged twice defers both times; the next cycle is still the one retry."""
+    redis = _proven(FakeRedis())
+    busy, _ = _node({i: OOM for i in range(4)})
+
+    first, _ = await _cycle(context_factory, svc, busy, redis=redis, fresh=_filler_on(range(4)), at=CYCLE_1)
+    repeat, _ = await _cycle(context_factory, svc, busy, redis=redis, fresh=_filler_on(range(4)), at=CYCLE_1)
+    retry, _ = await _cycle(context_factory, svc, busy, redis=redis, fresh=_filler_on(range(4)), at=CYCLE_2)
+
+    assert first.passed is True and repeat.passed is True
+    assert repeat.event.what_we_saw["allcards"]["reason"] == first.event.what_we_saw["allcards"]["reason"]
+    assert retry.passed is False
+    assert retry.event.what_we_saw["allcards"]["reason"].endswith("deferred last time too")
+
+
+@pytest.mark.asyncio
 async def test_a_deferral_long_after_the_last_one_is_a_new_first_deferral(context_factory, svc):  # noqa: F811
     """Filler, then a rental, then a filler again: the retry was the cycle right after the first deferral, so a
     deferral cycles later is judged as a first one, not as the retry."""

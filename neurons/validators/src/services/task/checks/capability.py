@@ -463,9 +463,12 @@ async def judge_all_cards(
             return await _all_cards_failed(ctx, probe.failure_reason)
         reason = "lium_workload"
     cycle = _filler_cycle_index(ctx)
-    if await _deferred_cycle(ctx) in (cycle - 1, cycle):
+    deferred = await _deferred_cycle(ctx)
+    if deferred == cycle - 1:
         return await _all_cards_failed(ctx, f"{probe.failure_reason}; deferred last time too")
-    await _redis_set(ctx, ALLCARDS_DEFERRED_KEY, _cycle_seconds() * 2, value=str(cycle))
+    # a repeat evaluation in the deferral's own cycle gets the same deferral; the retry is still the next cycle
+    if deferred != cycle:
+        await _redis_set(ctx, ALLCARDS_DEFERRED_KEY, _cycle_seconds() * 2, value=str(cycle))
     listed = await _redis_flag(ctx, ALLCARDS_PASS_KEY, default=False)
     return AllCardsVerdict(ALLCARDS_DEFERRED, reason, listed=listed, snapshot=snapshot)
 
