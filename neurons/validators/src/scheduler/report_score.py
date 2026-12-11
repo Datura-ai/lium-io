@@ -1,11 +1,28 @@
 from dataclasses import fields
 from math import isfinite
 
+from scheduler.checks.banned_provider import BannedProviderFailure
+from scheduler.checks.gpu_kernel_count import KernelVerdict
 from scheduler.commands.machine_specs import MachineSpecsReading
+from services.gpu_spec_table import reference_gpu_model
 from services.executor_image_policy import ExecutorImageReport, ImageVerdict
 from services.const import MIN_PORT_COUNT
 from services.task.checks.finalize import FinalizeInputs, finalized_message_fields
 from services.task.score_calculator import ScoreInputs, executor_image_refused, gpu_price_limit, scores_from_inputs
+
+
+def observed_formula_gpu_inputs(record: dict, machine: MachineSpecsReading) -> dict | None:
+    # Both whole-node formula versions use the same two GPU inputs. A mixed node carries two different nested snapshots.
+    if record.get("rental_unchanged") is not True or not machine.gpu_model or not machine.gpu_details:
+        return None
+    count = machine.gpu_count
+    if count <= 0 or len(machine.gpu_details) != count:
+        return None
+    rented = record.get("is_rented")
+    if type(rented) is not bool or (rented and count > 1 and record.get("owned_rental_gpu_count") != count):
+        return None
+    capacity = machine.gpu_details[0].get("capacity")
+    return {"gpu_model": reference_gpu_model(machine.gpu_model, capacity) or machine.gpu_model, "gpu_count": count}
 
 
 def observed_score_inputs(record: dict, reading: MachineSpecsReading | None, registration: dict | None) -> dict:
@@ -32,6 +49,22 @@ def observed_score_inputs(record: dict, reading: MachineSpecsReading | None, reg
         decision = check["decision"]
         if check["target"] != record["executor_uuid"] or not decision or decision["verdict"] not in {"ok", "failed"}:
             continue
+        evidence = decision.get("evidence") or {}
+        if check["check"] == "gpu_kernel_count":
+            judged = evidence.get("kernel_verdict")
+            if decision["verdict"] == "ok" and judged in {KernelVerdict.MATCH, KernelVerdict.MATCH_HOST_VIEW, KernelVerdict.UUID_MISMATCH}:
+                observed.update(gpu_kernel_count_passed=True, gpu_kernel_unattachable=False)
+            elif decision["verdict"] == "failed" and decision.get("reason") == judged and judged in {
+                KernelVerdict.COUNT_LOWER, KernelVerdict.COUNT_LOWER_HOST_VIEW, KernelVerdict.UNATTACHABLE,
+            }:
+                observed.update(gpu_kernel_count_passed=False, gpu_kernel_unattachable=judged == KernelVerdict.UNATTACHABLE)
+        if check["check"] == "banned_provider":
+            mounts = evidence.get("kernel_gpu_foreign_mounts")
+            if decision["verdict"] == "ok" and mounts == [] and (decision.get("spec_values") or {}).get("kernel_gpu_uuids"):
+                observed["kernel_gpu_view_passed"] = True
+            elif (decision["verdict"] == "failed" and decision.get("reason") == BannedProviderFailure.KERNEL_GPU_VIEW_OVERLAID
+                  and isinstance(mounts, list) and mounts):
+                observed["kernel_gpu_view_passed"] = False
         if check["check"] == "cpu_truth":
             observed["cpu_truth_passed"] = decision["verdict"] == "ok"
         if check["check"] == "spec_floor" and (decision["verdict"] == "ok" or record.get("is_rented") is True):

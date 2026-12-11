@@ -4,7 +4,12 @@ from collections import defaultdict
 
 def rental_resource_score_gate(record: dict, exchanges: list[dict]) -> bool | None:
     # Pod names can be reused across creations. Match the full current container IDs with actual reads.
-    if record.get("rental_unchanged") is not True or not record.get("rental_pod_ids"):
+    if record.get("rental_unchanged") is not True:
+        return None
+    if (record.get("is_rented") is False and record.get("rental_pod_ids") == [] and record.get("rental_containers") == {}
+            and "new_renter_pod" in record and record["new_renter_pod"] is None):
+        return True
+    if not record.get("rental_pod_ids"):
         return None
     pods = set(record["rental_pod_ids"])
     names = record.get("rental_containers") or {}

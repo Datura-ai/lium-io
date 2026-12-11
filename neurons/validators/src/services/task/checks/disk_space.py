@@ -72,11 +72,14 @@ def split_disk(ctx: Context, pods: list, free_kb: float) -> dict[str, Any] | Non
     # a pod that does not report its GPUs leaves the free count unknown
     if any(not count or count <= 0 for count in rented_gpus):
         return None
-    free_gpu_count = gpu_count - sum(rented_gpus)
+    return split_disk_sizing(gpu_count - sum(rented_gpus), min_count, free_kb, settings.MIN_FREE_DISK_GB)
+
+
+def split_disk_sizing(free_gpu_count: int, min_count: int, free_kb: float, min_free_gb: int) -> dict[str, int] | None:
     free_split_count = free_gpu_count // min_count
     if free_split_count <= 0:
         return None
-    fits = free_kb >= settings.MIN_FREE_DISK_GB * KB_PER_GB
+    fits = free_kb >= min_free_gb * KB_PER_GB
     return {
         "free_split_count": free_split_count,
         "listable_split_count": free_split_count if fits else 0,

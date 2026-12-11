@@ -32,11 +32,12 @@ from scheduler.targets import Node
 from test_liumd_exec_client import FakeConnection, FakeProcess
 
 from services import miner_service as miner_service_module
-from services.validation_observations import scheduler_pass_id
+from services.validation_observations import scheduler_pass_id, wave_attempt_id
 from services.liumd_exec_client import liumd_command
 from services.local_verify_client import canonical_intent_message
 from services.miner_service import (
     CYCLE_LANE,
+    EXPRESS_LANE,
     SCHEDULER_LANE,
     MinerService,
     NodeSshConnection,
@@ -918,3 +919,29 @@ async def test_machine_read_preserves_the_session_attestation(keypair, verified)
     readings = await make_client_on(keypair, miner).do_many(NODE, [command], one_at_a_time=False)
 
     assert readings[command].session_tdx_attestation_passed is verified
+
+
+def test_skipped_wave_registrations_record_the_owner_at_the_claim(monkeypatch):
+    service = make_miner_service_opening()
+    service.in_flight.update({"scheduler-node": SCHEDULER_LANE, "express-node": EXPRESS_LANE})
+    service.express_queued = {"queued-node"}
+    payload = SimpleNamespace(miner_hotkey="miner-a", job_batch_id="batch")
+    listed = [SimpleNamespace(uuid=name) for name in ("scheduler-node", "express-node", "queued-node", "free-node")]
+    captures = []
+    monkeypatch.setattr(liumd_node_command_client_module.settings, "VALIDATION_COMPARISON_ENABLED", True)
+    monkeypatch.setattr("services.miner_service.queue_observation", lambda kind, record: captures.append((kind, record)))
+    attempt = wave_attempt_id.set("test-attempt")
+    try:
+        claimed = service._claim_for_cycle(payload, listed, {})
+    finally:
+        wave_attempt_id.reset(attempt)
+
+    assert claimed == [listed[-1]]
+    assert captures == [("wave_due_registrations", {
+        "attempt_id": "test-attempt", "miner_hotkey": "miner-a", "listed": [node.uuid for node in listed],
+        "claimed": ["free-node"], "skipped_owners": {
+            "scheduler-node": {"in_flight": SCHEDULER_LANE, "express_queued": False},
+            "express-node": {"in_flight": EXPRESS_LANE, "express_queued": False},
+            "queued-node": {"in_flight": None, "express_queued": True},
+        },
+    })]

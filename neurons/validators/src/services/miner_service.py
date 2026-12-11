@@ -547,11 +547,16 @@ class MinerService:
         self._stop_awaiting_wave_list(payload)
         executors = self._first_entry_per_uuid(executors, default_extra)
         claimed: list[ExecutorSSHInfo] = []
+        skipped_owners = {}
         for executor in executors:
             if (
                 self.in_flight.get(executor.uuid) in (EXPRESS_LANE, SCHEDULER_LANE)
                 or executor.uuid in self.express_queued
             ):
+                if settings.VALIDATION_COMPARISON_ENABLED:
+                    skipped_owners[executor.uuid] = {
+                        "in_flight": self.in_flight.get(executor.uuid), "express_queued": executor.uuid in self.express_queued,
+                    }
                 logger.info(
                     _m(
                         "Executor already owned by another lane this cycle",
@@ -565,6 +570,7 @@ class MinerService:
             queue_observation("wave_due_registrations", {
                 "attempt_id": wave_attempt_id.get(), "miner_hotkey": payload.miner_hotkey,
                 "listed": [executor.uuid for executor in executors], "claimed": [executor.uuid for executor in claimed],
+                "skipped_owners": skipped_owners,
             })
         return claimed
 

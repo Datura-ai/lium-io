@@ -1,3 +1,4 @@
+from math import isfinite
 from typing import Any
 
 from scheduler.checks.machine_load import sampled_machine_fields
@@ -5,6 +6,7 @@ from scheduler.commands.machine_load import MachineLoadReading, ReadMachineLoad
 from scheduler.commands.disk_pressure import ReadDiskPressure
 from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
+from services.task.checks.disk_space import split_disk_sizing
 from services.task.checks.provider_side_load import compute_provider_side_load
 from services.task.result_handler import _canonicalize_published_gpu_names
 
@@ -21,6 +23,40 @@ def raw_readings_by_command(pass_record: dict, raw_exchanges: list[dict]) -> dic
     return raw_by_command
 
 
+def observed_split_disk(record: dict, specs: dict, gpu_count: int) -> tuple[bool, dict | None]:
+    # An idle or fully allocated node has no free split. Only a partial allocation needs the current storage capability.
+    if record.get("rental_unchanged") is not True or type(record.get("is_rented")) is not bool:
+        return False, None
+    pods = record.get("rental_pod_ids")
+    if not isinstance(pods, list) or (not record["is_rented"] and pods):
+        return False, None
+    if not pods:
+        return True, None
+    rented = record.get("owned_rental_gpu_count")
+    free_gpus = gpu_count - rented if type(rented) is int and rented > 0 else None
+    if free_gpus is not None and free_gpus <= 0:
+        return True, None
+    if "gpu_splitting_min_count" not in record:
+        return False, None
+    min_count = record["gpu_splitting_min_count"]
+    if min_count is None:
+        return True, None
+    if type(min_count) is not int or min_count <= 0 or free_gpus is None:
+        return False, None
+    if free_gpus < min_count or specs.get("storage_limit_supported") is False:
+        return True, None
+    floor = record.get("min_free_disk_gb")
+    if specs.get("storage_limit_supported") is not True or type(floor) is not int or floor < 0:
+        return False, None
+    try:
+        free_kb = float(specs["hard_disk"]["free"])
+    except (KeyError, TypeError, ValueError):
+        return False, None
+    if not isfinite(free_kb):
+        return False, None
+    return True, split_disk_sizing(free_gpus, min_count, free_kb, floor)
+
+
 def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) -> dict[str, Any] | None:
     # Only this registration's accepted readings and node decisions from the selected pass contribute.
     if not pass_record["rental_unchanged"]:
@@ -31,7 +67,8 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
         documents = raw_by_command.get(ReadMachineSpecs.name, [])
         if len(documents) != 1:
             raise ValueError("Expected one raw document for the accepted machine reading")
-        specs = _canonicalize_published_gpu_names(MachineSpecsReading.model_validate(documents[0]).specs)
+        machine = MachineSpecsReading.model_validate(documents[0])
+        specs = _canonicalize_published_gpu_names(machine.specs)
         # Plain reads omit CPU sampling and workload attribution. Only the disk component can be measured here.
         measured_load = compute_provider_side_load(specs, core_count=None, lium_container_keys=None)
         if measured_load.is_measured:
@@ -58,6 +95,9 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
             if fields is None:
                 raise ValueError("Accepted load does not match the machine inventory")
             specs = {**specs, **fields}
+        if check["check"] == "split_disk":
+            # The live check can remember an old capability. Rebuild this publication only from the current reading.
+            continue
         if decision["spec_values"]:
             specs = {**(specs or {}), **decision["spec_values"]}
             if check["check"] == "ports" and specs.get("port_verify_first_miss") is False:
@@ -78,6 +118,10 @@ def build_specs_from_observations(pass_record: dict, raw_exchanges: list[dict]) 
             if seconds is not None:
                 measured["syncfs_seconds"] = round(seconds, 2)
             specs = {**(specs or {}), "disk_pressure": measured}
+    if pass_record["specs"] is not None:
+        _, sizing = observed_split_disk(pass_record, specs, machine.gpu_count)
+        if sizing is not None:
+            specs["split_disk"] = sizing
     if specs is not None and pass_record.get("is_spot") is not None:
         specs["is_spot"] = pass_record["is_spot"]
     registrations = [exchange["registration"] for exchange in raw_exchanges if exchange.get("registration")]

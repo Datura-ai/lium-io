@@ -1,13 +1,13 @@
 """Check effects that can be rebuilt from one accepted machine document, conditional on reaching the check."""
 from core.config import settings
-from scheduler.commands.host_capabilities import HostCapabilitiesReading
+from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
 from scheduler.checks.base import Decision, Verdict
 from scheduler.checks.gpu_count import GpuCountCheck as SchedulerGpuCountCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.tdx_host import TdxHostCheck as SchedulerTdxHostCheck
 from scheduler.targets import Node
 from scheduler.commands.machine_specs import MachineSpecsReading, ReadMachineSpecs
-from scheduler.report_specs import raw_readings_by_command
+from scheduler.report_specs import observed_split_disk, raw_readings_by_command
 from services.task.checks.disk_health import DiskHealthCheck, disk_health_message
 from services.task.checks.disk_space import SplitDiskCheck
 from services.task.checks.gpu_count import GpuCountCheck
@@ -35,7 +35,8 @@ def machine_steps_from_observations(record: dict, exchanges: list[dict]) -> dict
     # These checks have no external effects. A new rental or an unanswered command supplies no current-machine result.
     if record.get("rental_unchanged") is not True or record.get("specs") is None:
         return {}
-    documents = raw_readings_by_command(record, exchanges).get(ReadMachineSpecs.name, [])
+    readings = raw_readings_by_command(record, exchanges)
+    documents = readings.get(ReadMachineSpecs.name, [])
     if len(documents) != 1:
         raise ValueError("Expected one raw document for the accepted machine reading")
     machine = MachineSpecsReading.model_validate(documents[0])
@@ -52,11 +53,15 @@ def machine_steps_from_observations(record: dict, exchanges: list[dict]) -> dict
     pods = record.get("rental_pod_ids")
     if type(record.get("is_rented")) is bool and isinstance(pods, list) and (record["is_rented"] or not pods):
         is_rented = record["is_rented"] and bool(pods)
-        rented_gpus = record.get("owned_rental_gpu_count")
-        if not is_rented or (type(rented_gpus) is int and rented_gpus > 0 and rented_gpus >= machine.gpu_count):
-            # Idle and fully rented nodes have no free split to size, regardless of their storage capability.
+        split_specs = dict(specs)
+        if record.get("host_capabilities_read"):
+            capability, = readings[ProbeHostCapabilities.name]
+            split_specs.update(HostCapabilitiesReading.model_validate(capability).specs)
+        known, sizing = observed_split_disk(record, split_specs, machine.gpu_count)
+        if known:
+            applied = {"state.specs.split_disk": sizing} if sizing is not None and specs.get("split_disk") != sizing else {}
             effects[SplitDiskCheck.check_id] = check_effect(
-                SplitDiskCheck.check_id, SplitDiskCheck.fatal, True, DiskSpaceMessages.SPLIT_DISK, {"split_disk": None}, {},
+                SplitDiskCheck.check_id, SplitDiskCheck.fatal, True, DiskSpaceMessages.SPLIT_DISK, {"split_disk": sizing}, applied,
             )
         pid_mode = specs.get("executor_pid_mode")
         template, passed = pid_host_message(pid_mode, is_rented)

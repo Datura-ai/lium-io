@@ -210,6 +210,8 @@ class Scheduler:
                 "rental_pod_ids": sorted(node.rental_pod_ids), "new_renter_pod": new_renter_pod,
                 "rental_containers": {pod.pod_id: pod.container_name for pod in node.rented_pods},
                 "owned_rental_gpu_count": node.owned_rental_gpu_count,
+                "gpu_splitting_min_count": node_backend_data.gpu_splitting_min_count,
+                "min_free_disk_gb": settings.MIN_FREE_DISK_GB,
                 "rental_container_ids": {pod.pod_id: pod.container_id for pod in node.rented_pods},
                 "fleet_ssh_target_count": (
                     node.fleet_ssh_target_count if node_now and node_now.fleet_ssh_target_count == node.fleet_ssh_target_count
