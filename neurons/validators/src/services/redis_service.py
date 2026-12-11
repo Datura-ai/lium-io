@@ -351,8 +351,9 @@ class BackendCommand(BaseModel):
         return self.state == "running" and self.owner == CUT_OFF_OWNER
 
 
-# A kept reset's run a connector start found running: its result is unknown, so it never runs again. Stored as a running
-# claim of this owner, a shape every earlier validator reads (a rollback's start-up clear removes it, as it did any claim).
+# A kept reset's run a connector start found running: its result is unknown, so it is never answered or run again.
+# Stored as a running claim of this owner, a shape every earlier validator reads (a rollback's start-up clear removes it,
+# as it did any claim).
 CUT_OFF_OWNER = "cut-off"
 
 
@@ -1480,7 +1481,8 @@ class RedisService:
 
     async def clear_running_backend_commands(self, lead_key: str, lead_token: bytes | str) -> None:
         """A connector start: a running claim lets its command run again, except a kept reset's. That run may still be
-        going in a frozen process the lead passed from, so it is marked cut off and its resend is answered, not rerun.
+        going in a frozen process the lead passed from, so it is marked cut off: its resend is neither answered nor rerun,
+        and the backend's deadline for the reset ends it.
 
         Each write holds only while lead_key still holds lead_token: a start that lost the lead mid-way (a retry after
         a stall) never touches the claims of the connector leading now. A refused write raises ConnectorLeadLost, so

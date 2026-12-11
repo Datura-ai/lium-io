@@ -15,7 +15,6 @@ from payload_models.payloads import (
     PodGpuResetResult,
     ResetPodGpuRequest,
 )
-from services.docker_service import cut_off_reset_check
 from services.redis_service import BACKEND_COMMAND_PREFIX, BackendCommand, RedisService
 from test_compute_client_command_dedup import LEAD_KEY, LEAD_TOKEN, FakeRedis
 
@@ -301,8 +300,6 @@ async def test_a_connector_taking_the_lead_from_a_frozen_one_never_runs_its_rese
     runs = []
 
     async def handle_container(job):
-        if cut_off_reset_check.get():
-            return PodGpuResetResult(**POD, request_id="reset", ok=True)  # the host shows no reset unit left
         runs.append(job)
         started.set()
         await finish.wait()
@@ -317,45 +314,12 @@ async def test_a_connector_taking_the_lead_from_a_frozen_one_never_runs_its_rese
     await asyncio.sleep(0.01)
     finish.set()  # the frozen leader's run ends; its answer has no claim left to store into
     await asyncio.gather(task, resend)
-    # the frozen run's own result is never published beside the new leader's kept answer
-    assert [(m.ok, m.error_code) for m in client.message_queue] == [(False, GpuResetErrorCode.ExecutorUnreachable)]
-    client.message_queue.clear()
-    await client.miner_driver(reset())  # a later resend replays the one answer
+    await client.miner_driver(reset())  # a later resend
 
     assert len(runs) == 1
-    [unknown] = client.message_queue
-    assert (unknown.ok, unknown.error_code, unknown.pod_stopped) == (False, GpuResetErrorCode.ExecutorUnreachable, None)
-    assert "result is unknown" in unknown.detail
-
-
-@pytest.mark.asyncio
-async def test_a_cut_off_reset_is_answered_only_once_the_host_shows_its_reset_unit_gone(client):
-    service = client.miner_service.redis_service
-    service.redis.values[BACKEND_COMMAND_PREFIX + "reset"] = (
-        BackendCommand(state="running", owner="run-cut-off-by-the-start", kept=True).model_dump_json(),
-        float("inf"),
-    )
-    await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
-    unit_gone, checks = [False], []
-
-    async def handle_container(job):
-        assert cut_off_reset_check.get()  # only the host read, never a second reset
-        checks.append(job)
-        if unit_gone[0]:
-            return PodGpuResetResult(**POD, request_id="reset", ok=True)
-        return PodGpuResetResult(**POD, request_id="reset", ok=False, error_code=GpuResetErrorCode.OperationInProgress)
-
-    client.miner_service.handle_container.side_effect = handle_container
-    await client.miner_driver(reset())  # the unit may still run: no answer, so the backend keeps the pod
+    # its result is unknown: nothing is published, not even the frozen run's own result, until the backend's deadline
     assert client.message_queue == []
     assert BackendCommand.model_validate_json(await kept_answer(client)).cut_off
-
-    unit_gone[0] = True
-    await client.miner_driver(reset())
-    [unknown] = client.message_queue
-    assert (unknown.ok, unknown.error_code) == (False, GpuResetErrorCode.ExecutorUnreachable)
-    assert BackendCommand.model_validate_json(await kept_answer(client)).state == "finished"
-    assert len(checks) == 2
 
 
 @pytest.mark.asyncio

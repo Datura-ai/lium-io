@@ -93,7 +93,7 @@ from websockets.asyncio.client import ClientConnection
 from core.config import settings
 from core.utils import _m, get_extra_info
 from clients.subtensor_client import SubtensorClient
-from services.docker_service import create_steps_after_reply, cut_off_reset_check, executor_key, inflight_creates
+from services.docker_service import create_steps_after_reply, executor_key, inflight_creates
 from services.gpu_reset import renter_gpu_reset_in_progress, renter_gpu_reset_recent, reset_caused
 from services.miner_service import _KEY_REMOVALS_AFTER_STOP_RETRY, MinerService
 from services.task.event_report_fit import MAX_FRAME_BYTES
@@ -1234,51 +1234,12 @@ class ComputeClient:
         async with self.lock:
             self.message_queue.append(reply)
 
-    async def _answer_cut_off_reset(self, job_request: ResetPodGpuRequest, existing: BackendCommand) -> None:
-        """Its run may have reset the GPUs before the connector start cut it off: answered as unknown and kept as that
-        answer, so every resend replays it and none runs the reset again. Any answer ends the backend's hold on the pod,
-        so none is sent until the host shows the run's reset unit gone; until then the resend gets no reply."""
-        extra = get_extra_info({**self.logging_extra, "command_id": job_request.command_id})
-        flag = cut_off_reset_check.set(True)
-        try:
-            check = await self.miner_service.handle_container(job_request)
-        finally:
-            cut_off_reset_check.reset(flag)
-        if not (isinstance(check, PodGpuResetResult) and check.ok):
-            logger.warning(_m(
-                "Cut-off GPU reset not answered: the host does not show it stopped",
-                extra={**extra, "detail": getattr(check, "detail", None) or str(check)},
-            ))
-            return
-        reply = PodGpuResetResult(
-            miner_hotkey=job_request.miner_hotkey,
-            executor_id=job_request.executor_id,
-            pod_id=job_request.pod_id,
-            workload_kind=job_request.workload_kind,
-            request_id=job_request.request_id,
-            ok=False,
-            error_code=GpuResetErrorCode.ExecutorUnreachable,
-            detail="a validator restart cut the GPU reset off, so its result is unknown: the GPUs may have been reset",
-            pod_stopped=None,
-        )
-        answer = BackendCommand(state="finished", responses=[reply.model_dump_json()], kept=True).model_dump_json()
-        # only the resend whose write lands answers: another one, or a receipt, has changed the record since
-        if not await self._until_stored(
-            f"keep the answer of cut-off GPU reset {job_request.command_id}",
-            lambda: self.miner_service.redis_service.update_backend_command(
-                job_request.command_id, existing.model_dump_json(), answer, 0
-            ),
-        ):
-            return
-        async with self.lock:
-            self.message_queue.append(reply)
-
     async def _handle_backend_command_duplicate(
         self, job_request: BaseServerRequest, existing: BackendCommand
     ) -> None:
         command_id = job_request.command_id
-        if existing.cut_off:
-            return await self._answer_cut_off_reset(job_request, existing)
+        # a reset cut off by a connector start is running too: its result is unknown, so it is never answered or run
+        # again, and the backend's own deadline for the reset ends its hold on the pod
         if existing.state == "finished":
             try:
                 replies = [BaseValidatorResponse.parse(raw) for raw in existing.responses]
