@@ -2770,6 +2770,71 @@ async def test_a_node_below_the_minimum_driver_keeps_its_pass_after_the_interval
     assert docker.create_calls == []
 
 
+def _floors_enforced(monkeypatch):
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "on")
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE_FROM", 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("driver", "required"), [
+    ("580.159.03", "580.178.04"),
+    ("590.48.01", "595.91.07"),   # another branch: the remediation names the target's branch, not the node's
+    ("575.57.08", "580.178.04"),  # below the network minimum too: the floor is named, never the lower minimum
+])
+async def test_once_enforced_a_free_node_below_its_branch_floor_is_held_despite_a_recent_pass(
+    monkeypatch, driver, required
+):
+    """A pass inside the probe interval used to keep a node below the floor rentable: it is held, names the version
+    to install, and its probe record is left as it was so the first cycle after the upgrade lists it again."""
+    _floors_enforced(monkeypatch)
+    redis = FakeRedis(last_ok=time.time() - 60)
+    ctx, docker, _ = make_probe_context(redis=redis)
+    ctx.state.specs["gpu"]["driver"] = driver
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is False and result.event.reason_code == Msg.DRIVER_BELOW_MINIMUM.reason
+    assert result.event.what_we_saw["required"] == required
+    assert result.event.remediation == (
+        f"Upgrade the NVIDIA driver from {driver} to {required} or a newer release of the {required[:3]} branch."
+    )
+    assert [e.what_we_saw["failed_reason"] for e in result.extra_events] == [Msg.DRIVER_BELOW_MINIMUM.reason]
+    assert redis.standing_failure() is None and docker.create_calls == []
+
+
+@pytest.mark.asyncio
+async def test_once_enforced_a_rented_node_below_its_branch_floor_is_not_touched(monkeypatch):
+    _floors_enforced(monkeypatch)
+    ctx, docker, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60), rented=rented_data(pods=1))
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True and result.event.reason_code == Msg.SKIPPED.reason
+    assert result.extra_events == [] and docker.create_calls == []
+
+
+@pytest.mark.asyncio
+async def test_before_the_start_time_a_node_below_its_branch_floor_stays_as_it_was(monkeypatch):
+    from core.config import settings
+
+    monkeypatch.setattr(settings, "NVIDIA_DRIVER_BRANCH_FLOOR_ENFORCE", "on")
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60))
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    with probe_settings():
+        result = await RentalProbeCheck().run(ctx)
+    assert result.passed is True and result.event.what_we_saw["reason"] == "within interval"
+
+
+@pytest.mark.asyncio
+async def test_once_enforced_a_run_that_ends_before_the_probe_keeps_the_driver_hold(monkeypatch):
+    _floors_enforced(monkeypatch)
+    ctx, _, _ = make_probe_context(redis=FakeRedis(last_ok=time.time() - 60))
+    ctx.state.specs["gpu"]["driver"] = "580.159.03"
+    errors = await module.with_the_unproven_hold(ctx, [RentalProbeCheck()], _early_failure_run(ctx), [])
+    assert [e["what_we_saw"]["failed_reason"] for e in errors] == [Msg.DRIVER_BELOW_MINIMUM.reason]
+
+
 @pytest.mark.asyncio
 async def test_an_unread_image_list_keeps_an_unproven_nodes_stored_listing():
     """Follow-up of lio#2442: the validator's own image-list read can get no answer (an SSH outage of ours times it

@@ -24,7 +24,7 @@ from payload_models.payloads import (
 )
 
 from core.config import settings
-from core.nvidia_driver import driver_below_minimum, parse_driver_version
+from core.nvidia_driver import branch_floor_enforced, driver_below_minimum, parse_driver_version
 from core.utils import _m, get_extra_info
 from services.container_cleanup import retained_volume_pod_ids
 from services.nvidia_devices import PROC_GPU_INFO_CMD, _parse_uuid_minor_csv
@@ -542,6 +542,11 @@ class RentalProbeCheck:
         skip_reason, skip_what = await _skip_reason(ctx, standing)
         if skip_reason == "rented":
             return self._skipped(ctx, skip_reason, skip_what)
+        driver = _node_driver(ctx)
+        if branch_floor_enforced() and (minimum := driver_below_minimum(driver)):
+            # the node's own driver, the provider's to upgrade: a free node is held before any other skip, whatever
+            # pass it has on record (a rented one was skipped above); the first cycle that finds it upgraded lists it
+            return self._driver_below_minimum(ctx, driver, minimum)
         if skip_reason == _NETWORK_UNUSABLE and (standing is _NEVER_PASSED or standing is _PROOF_UNREADABLE):
             # RentalNetworkCheck already hides the node; no probe failed, so its score stays as it was
             return self._skipped(ctx, skip_reason, skip_what)
@@ -558,10 +563,9 @@ class RentalProbeCheck:
                 ctx, f"validator has no {missing} for this executor", steps=[], standing=standing, validator_side=True
             )
 
-        driver = _node_driver(ctx)
         if minimum := driver_below_minimum(driver):
-            # the node's own driver, the provider's to upgrade: no default renter image runs below the minimum, and
-            # the image lookup's empty answer would read as the validator's side ("nothing to do on the node")
+            # before the floors are enforced: no default renter image runs below the minimum, and the image lookup's
+            # empty answer would read as the validator's side ("nothing to do on the node")
             return self._skipped(
                 ctx, f"NVIDIA driver {driver} is below the network minimum {minimum}", standing=standing
             )
@@ -742,6 +746,16 @@ class RentalProbeCheck:
             what["create_step"] = standing.create_step
         return self._failed(ctx, standing, what=what, ssh_port=None)
 
+    def _driver_below_minimum(self, ctx: Context, driver: str, minimum: str) -> CheckResult:
+        event = _driver_below_minimum_event(ctx, driver, minimum)
+        # nothing failed on the probe, so its record is kept: the hold travels with this result
+        return CheckResult(
+            passed=False,
+            event=event,
+            updates={"score": 0.0, "job_score": 0.0},
+            extra_events=[failed_check_event(False, [event])],
+        )
+
     def _skipped(
         self,
         ctx: Context,
@@ -787,6 +801,17 @@ class RentalProbeCheck:
             },
         )
         return CheckResult(passed=True, event=event)
+
+
+def _driver_below_minimum_event(ctx: Context, driver: str, minimum: str):
+    """The hold of a free node whose NVIDIA driver is below the minimum; the remediation names the version needed."""
+    return render_message(
+        Msg.DRIVER_BELOW_MINIMUM,
+        ctx=ctx,
+        check_id=RentalProbeCheck.check_id,
+        what={"executor_uuid": ctx.executor.uuid, "driver": driver, "required": minimum},
+        remediation=f"Upgrade the NVIDIA driver from {driver} to {minimum} or a newer release of the {minimum.split('.')[0]} branch.",
+    )
 
 
 def _create_deadline_seconds(ctx: Context) -> float:
@@ -1285,8 +1310,9 @@ async def _held_unproven(ctx: Context) -> bool:
 async def with_the_unproven_hold(
     ctx: Context, checks: list, events: list, errors: list[dict] | None
 ) -> list[dict] | None:
-    """A run's availability errors, with the listing hold of a node no probe has passed on when the run ended before
-    the probe (an earlier check failed): its list would otherwise be [], which lifts the hold with no pass. Unchanged
+    """A run's availability errors, with the listing hold of a node no probe has passed on, or of a free node below the
+    minimum NVIDIA driver, when the run ended before the probe (an earlier check failed): its list would otherwise be
+    [], which lifts the hold. Unchanged
     for any other node, a rented one, an unreadable record, a pipeline without the probe, or None (the stored
     listing, and the hold the last run left, are kept)."""
     if errors is None or not any(isinstance(check, RentalProbeCheck) for check in checks):
@@ -1296,6 +1322,11 @@ async def with_the_unproven_hold(
     rented = rental_of_this_node(ctx)
     if rented and rented.pods:
         return errors
+    driver = _node_driver(ctx)
+    if branch_floor_enforced() and (minimum := driver_below_minimum(driver)):
+        # a free node below the minimum driver stays held however early the run ended
+        hold = failed_check_event(False, [_driver_below_minimum_event(ctx, driver, minimum)])
+        return [*errors, hold.model_dump(mode="json")]
     if not await _held_unproven(ctx):
         return errors
     event = render_message(
