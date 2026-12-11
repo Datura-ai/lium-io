@@ -152,8 +152,9 @@ async def test_a_held_cycle_is_the_same_refusal_as_the_read_that_set_it():
 @pytest.mark.asyncio
 async def test_a_clean_read_ends_the_hold_even_when_its_record_was_not_deleted():
     services = _hold_services()
-    assert (await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))).passed is False
-    services.redis.delete = AsyncMock(side_effect=ConnectionError("redis down"))
+    ctx = _ctx(_ssh(0, "4096\n"), services=services)
+    assert (await HostPidMaxCheck().run(ctx)).passed is False
+    services.redis.fail_delete_of.add(host_pid_max.unusable_key(ctx.miner_hotkey, ctx.executor.uuid))
     assert (await HostPidMaxCheck().run(_ctx(_ssh(0, "4194304\n"), services=services))).passed is True
 
     result = await HostPidMaxCheck().run(_ctx(_unread(), services=services))
@@ -179,6 +180,25 @@ async def test_an_answered_read_records_its_value_for_the_create_and_a_refusal_d
     assert services.redis.store[key] == "4194304"
     assert (await HostPidMaxCheck().run(_ctx(_ssh(0, "4096\n"), services=services))).passed is False
     assert key not in services.redis.store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "then"), [("4194304\n", "4096\n"), ("4096\n", "4194304\n")])
+async def test_the_refusal_and_the_answered_value_change_together_or_not_at_all(first, then):
+    """DAH-7721 review: the two records changed in two writes, so a reader between them, or a write lost between
+    them, saw a state no read produced. A failed write now leaves both as the last read recorded them."""
+    from services.host_pid_max import answered_key, unusable_key
+
+    services = _hold_services()
+    ctx = _ctx(_ssh(0, first), services=services)
+    await HostPidMaxCheck().run(ctx)
+    keys = (unusable_key(ctx.miner_hotkey, ctx.executor.uuid), answered_key(ctx.miner_hotkey, ctx.executor.uuid))
+    before = {k: services.redis.store.get(k) for k in keys}
+    services.redis.fail_delete_of.update(keys)
+
+    await HostPidMaxCheck().run(_ctx(_ssh(0, then), services=services))
+
+    assert {k: services.redis.store.get(k) for k in keys} == before
 
 
 def _gated_ssh(exit_status: int, stdout: str):

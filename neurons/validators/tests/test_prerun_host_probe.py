@@ -1194,7 +1194,9 @@ async def test_a_pid_max_read_with_no_answer_takes_the_validations_answered_read
         store[answered_key(payload.miner_hotkey, payload.executor_id)] = "4194304"
     if recorded == "unusable":
         store[unusable_key(payload.miner_hotkey, payload.executor_id)] = "1"
-    svc.redis_service.get = AsyncMock(side_effect=store.get)
+    svc.redis_service.mget = AsyncMock(side_effect=lambda keys: [store.get(key) for key in keys])
+    # two reads could straddle a refusal being published; the record is read in one
+    svc.redis_service.get = AsyncMock(side_effect=AssertionError("pid_max record read in two steps"))
     run = ds_module._run_closing_channel_on_timeout
 
     async def pid_max_read_gets_no_answer(ssh_client, command, timeout, *args, **kwargs):
@@ -1221,13 +1223,14 @@ async def test_an_answered_host_pid_max_read_wins_over_the_validations_record(
     from services.host_pid_max import answered_key
 
     svc = svc_fixture
-    svc.redis_service.get = AsyncMock(side_effect={answered_key("miner", "node"): "4194304"}.get)
+    record = {answered_key("miner", "node"): "4194304"}
+    svc.redis_service.mget = AsyncMock(side_effect=lambda keys: [record.get(key) for key in keys])
     monkeypatch.setattr(
         ds_module, "_run_closing_channel_on_timeout", AsyncMock(return_value=Mock(exit_status=exit_status, stdout=stdout))
     )
 
     assert await svc._read_host_pid_max(Mock(), node=("miner", "node")) == expected
-    svc.redis_service.get.assert_not_awaited()
+    svc.redis_service.mget.assert_not_awaited()
 
 
 @pytest.mark.asyncio

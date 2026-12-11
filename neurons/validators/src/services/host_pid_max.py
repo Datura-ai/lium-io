@@ -5,9 +5,8 @@ safe pids limit a tenant fork bomb starves the host's sshd/dockerd. HostPidMaxCh
 parser and threshold, so a node the create would refuse on every rent is not listed in the first place.
 """
 
-import uuid
-
 from core.config import settings
+from datura.requests.miner_requests import canonical_executor_id
 
 from services.const import SECONDS_PER_BLOCK
 
@@ -39,17 +38,9 @@ def parse_host_pid_max(exit_status: int | None, stdout: str | None) -> tuple[int
     return value, ""
 
 
-def canonical_executor_id(value: str) -> str:
-    # one record per machine: a miner resending the uuid in another case or form must not find no refusal
-    # (lio#2626 canonicalizes it where the miner's answer is parsed; this key does not rely on that)
-    try:
-        return str(uuid.UUID(value))
-    except (ValueError, TypeError, AttributeError):
-        return value
-
-
 def unusable_key(miner_hotkey: str, executor_uuid: str) -> str:
-    # executor uuids are unique only within a miner
+    # executor uuids are unique only within a miner; one record per machine: a miner resending the uuid in another
+    # case or form must not find no refusal
     return f"{UNUSABLE_KEY_PREFIX}:{miner_hotkey}:{canonical_executor_id(executor_uuid)}"
 
 

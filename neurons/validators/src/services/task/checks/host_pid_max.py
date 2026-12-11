@@ -29,6 +29,7 @@ from services.host_pid_max import (
     pid_max_refused,
     unusable_key,
 )
+from services.redis_service import RedisWrites
 
 from core.config import settings
 
@@ -117,16 +118,16 @@ class HostPidMaxCheck:
                 return False
             _LAST_READ_STARTED[key] = read_started
             _LAST_READ_UNUSABLE[key] = unusable
-            # the create's answered value (DAH-7721): written only once the refusal is gone; a refusal is written
-            # first and then drops it, and the create reads the refusal before it, so a failed write refuses
+            # the refusal and the create's answered value (DAH-7721) change in one MULTI, and the create reads both in
+            # one MGET, so it never sees one without the other
             answered = answered_key(ctx.miner_hotkey, ctx.executor.uuid)
+            writes = (
+                RedisWrites().set(key, "1", ex=UNUSABLE_TTL_SECONDS).delete(answered)
+                if unusable
+                else RedisWrites().delete(key).set(answered, str(host_pid_max), ex=ANSWERED_TTL_SECONDS)
+            )
             try:
-                if unusable:
-                    await ctx.services.redis.set(key, "1", ex=UNUSABLE_TTL_SECONDS)
-                    await ctx.services.redis.delete(answered)
-                else:
-                    await ctx.services.redis.delete(key)
-                    await ctx.services.redis.set(answered, str(host_pid_max), ex=ANSWERED_TTL_SECONDS)
+                await ctx.services.redis.write_atomically(writes)
             except Exception:
                 message = "host pid_max refusal not recorded" if unusable else "host pid_max refusal record not cleared"
                 logger.warning(message, exc_info=True, extra=ctx.default_extra)

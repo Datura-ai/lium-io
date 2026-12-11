@@ -5789,11 +5789,14 @@ class DockerService:
 
     async def _answered_host_pid_max(self, miner_hotkey: str, executor_uuid: str) -> int | None:
         """The usable kernel.pid_max HostPidMaxCheck last read answered from this node, or None: no record, a recorded
-        refusal (read first, so a refusal beside a leftover value still refuses), or Redis unavailable."""
+        refusal, or Redis unavailable. Both keys are read in one MGET, as HostPidMaxCheck writes them in one MULTI."""
         try:
-            if await self.redis_service.get(unusable_key(miner_hotkey, executor_uuid)):
+            refused, answered = await self.redis_service.mget(
+                [unusable_key(miner_hotkey, executor_uuid), answered_key(miner_hotkey, executor_uuid)]
+            )
+            if refused:
                 return None
-            value, _ = parse_host_pid_max(0, await self.redis_service.get(answered_key(miner_hotkey, executor_uuid)))
+            value, _ = parse_host_pid_max(0, answered)
         except Exception:
             logger.warning(_m("Host kernel.pid_max record unavailable"), exc_info=True)
             return None
