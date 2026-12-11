@@ -753,9 +753,11 @@ async def test_a_creates_result_is_queued_only_once_it_left_the_in_flight_regist
 
 
 @pytest.mark.asyncio
-async def test_a_command_is_published_finished_only_once_its_held_create_result_is_queued(monkeypatch) -> None:
-    """A duplicate of the create replays the finished state, so it is published once the frame that recorded the
-    dispatch queued the create's result, never while that frame still registers the create."""
+async def test_a_command_is_stored_finished_after_its_create_left_the_registry_and_before_its_result_is_queued(
+    monkeypatch,
+) -> None:
+    """A duplicate of the create replays the finished state, so it is stored only once the create left the registry;
+    and before the result can be sent, so a restart after the send never runs the create again."""
     from services.docker_service import inflight_creates
 
     redis_service = _redis_service()
@@ -776,7 +778,7 @@ async def test_a_command_is_published_finished_only_once_its_held_create_result_
 
     await client._accept_then_drive(request, 1, client.miner_driver(request))
 
-    assert at_finish == [(1, False)]
+    assert at_finish == [(0, False)]
     assert [m.msg for m in client.message_queue] == ["late"]
 
 

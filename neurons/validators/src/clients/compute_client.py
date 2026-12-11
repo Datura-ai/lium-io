@@ -164,8 +164,8 @@ command_responses: ContextVar[list[str] | None] = ContextVar("command_responses"
 _held_create_results: ContextVar[list | None] = ContextVar("held_create_results", default=None)
 # every list of held results, by holder: the reconnect replay's dedup counts these as queued
 _held_create_result_lists: dict[int, list] = {}
-# a command's finished state, published by the frame holding its create's result once that result is queued: a
-# duplicate replays the finished state, so it must not come before the result itself
+# a command's finished state, stored by the frame holding its create's result just before it queues that result:
+# a duplicate replays the finished state, so it must not come while the create is still registered
 _finishes_after_held_results: ContextVar[list | None] = ContextVar("finishes_after_held_results", default=None)
 # a reset's answers kept until the receipt, held until stored (see ComputeClient.miner_driver)
 _held_kept_answers: ContextVar[list | None] = ContextVar("held_kept_answers", default=None)
@@ -1210,7 +1210,7 @@ class ComputeClient:
                         for message in held:
                             self.message_queue.append(message)
 
-            # an outer frame still holds this create's result: finished is published once that frame queued it
+            # an outer frame still holds this create's result: it stores finished once the create left the registry
             if (finishes := _finishes_after_held_results.get()) is not None:
                 finishes.append(finish)
             else:
@@ -1337,6 +1337,10 @@ class ComputeClient:
             _held_create_results.reset(token)
             _finishes_after_held_results.reset(finishes_token)
             try:
+                # finished is stored before the result can be sent, and only now that the create left the registry:
+                # a restart after the send never runs the create again, and a duplicate never replays it while tracked
+                for finish in finishes:
+                    await finish()
                 if held:
                     recorded = command_responses.set(None)  # kept for replay when held
                     try:
@@ -1348,8 +1352,6 @@ class ComputeClient:
             finally:
                 # no await since the lock was released: the dedup always finds the result in the queue or here
                 _held_create_result_lists.pop(id(held), None)
-                for finish in finishes:
-                    await finish()
 
     async def _run_create_job(self, job_request: ContainerCreateRequest, executor):
         with inflight_creates.track(job_request.pod_id, executor):
