@@ -432,6 +432,9 @@ async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(sv
         (True, "readback", False, "running", "UnknownError"),
         # stand 2544-31: the undo's own guard refused too and the pod is down: neutral, as after any other failure
         (True, "readback", "guard", "down", "PodDownNotHostFault"),
+        # an edit that failed on anything, whose undo read the rules back missing: the undo's guard refusal as above
+        (True, "ordinary", "readback", "down", "PodDownNotHostFault"),
+        (True, "ordinary", "readback", "running", "UnknownError"),
     ],
     ids=[
         "absent_guard",
@@ -455,6 +458,8 @@ async def test_a_failed_edit_never_removes_a_same_name_container_its_run_kept(sv
         "readback_refused_absent",
         "readback_refused_restored",
         "readback_refused_undo_guard_refused_down",
+        "ordinary_undo_readback_missing_down",
+        "ordinary_undo_readback_missing_running",
     ],
 )
 @pytest.mark.asyncio
@@ -473,6 +478,7 @@ async def test_a_reboot_the_guard_refused_is_a_host_fault_only_while_no_containe
     restore_error = {
         "guard": RentalEgressGuardRefused("undo not applied"),
         "move": RentalPodNetworkMoveFailed("Docker SDK move of pod_x onto network lium-rentals-pod_x failed"),
+        "readback": _RentalEgressRulesMissing("undo rules missing"),
     }.get(restore_fails, RuntimeError("sshd"))
     monkeypatch.setattr(
         svc, "_bring_up_existing_container", AsyncMock(side_effect=restore_error if restore_fails else None)
