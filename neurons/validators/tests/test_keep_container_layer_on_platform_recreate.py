@@ -27,29 +27,34 @@ from test_dah2740_edit_park_then_swap import (  # noqa: F401 — _parked_at is t
 from test_deploy_optimizations import _patch_happy, _ssh_result
 
 from helpers import no_host_start_lock, shared_pod_start_stop_lock
+from services import docker_service as docker_service_module
 from services import redis_service as redis_service_module
-from services.docker_service import DockerService
+from services.docker_service import DockerService, _neighbours_unwritten_bytes, _read_writable_layers
 
 GIB = 1024**3
 
 
 def _keep_layer_host(ssh, payload, *, labelled=None, run_image="lium-flattened:abc", written=4 * GIB, free=100 * GIB,
-                     history="lium-pod-layer|3221225472\n|77000000\n"):
-    """The host's answers to the checks before the commit and the measure after it: the parked container's
-    request-image label, the image it runs from and its written bytes; the node's free disk; the commit's history."""
+                     earlier="", cards="GPU-test,", driver="overlay2", layers="", layers_exit=0, layers_stderr=""):
+    """The host's answers to the checks before the commit: the parked container's request-image label, the image it
+    runs from, its written bytes, the bytes its image's commits hold (label) and its cards; the node's storage driver,
+    its containers' layers and its free disk."""
     answer = ssh.run.side_effect
 
     def _side(cmd, *args, **kwargs):
         if cmd.startswith("/usr/bin/docker inspect --size -f"):
             ssh.commands.append(cmd)
             label = payload.docker_image if labelled is None else labelled
-            return _ssh_result(stdout=f"{label}|{run_image}|{written}\n")
+            return _ssh_result(stdout=f"{label}|{run_image}|{written}|{earlier}|{cards}\n")
+        if cmd.startswith("ids=$(/usr/bin/docker ps -aq)"):
+            ssh.commands.append(cmd)
+            return _ssh_result(stdout=layers, exit_status=layers_exit, stderr=layers_stderr)
+        if cmd == "/usr/bin/docker info --format '{{.Driver}}'":
+            ssh.commands.append(cmd)
+            return _ssh_result(stdout=f"{driver}\n")
         if "df -P -B1" in cmd:
             ssh.commands.append(cmd)
             return _ssh_result(stdout=f"Filesystem 1-blocks Used Available Capacity Mounted\n/dev/x 1 1 {free} 1% /hostfs\n")
-        if cmd.startswith("/usr/bin/docker history"):
-            ssh.commands.append(cmd)
-            return _ssh_result(stdout=history)
         return answer(cmd, *args, **kwargs)
 
     ssh.run.side_effect = _side
@@ -75,7 +80,7 @@ def _started_image(svc) -> str:
 
 @pytest.mark.asyncio
 async def test_a_platform_recreate_starts_the_replacement_from_a_commit_of_the_parked_container(svc, monkeypatch):
-    payload = _edit_payload(keep_container_layer=True)
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
     ssh = _ssh_recording()
     _keep_layer_host(ssh, payload)
     _patch_happy(svc, monkeypatch, ssh)
@@ -86,7 +91,8 @@ async def test_a_platform_recreate_starts_the_replacement_from_a_commit_of_the_p
     assert isinstance(result, ContainerCreated)
     layer = f"lium-pod-layer-{payload.pod_id}"
     commit = (
-        f"/usr/bin/docker commit -m lium-pod-layer --change 'LABEL lium.pod-layer={payload.pod_id}' id-{name} {layer}"
+        f"/usr/bin/docker commit -m lium-pod-layer --change 'LABEL lium.pod-layer={payload.pod_id}' "
+        f"--change 'LABEL lium.pod-layer-bytes={4 * GIB}' id-{name} {layer}"
     )
     # committed by the parked container's own ID, after it was stopped, before the replacement, labelled with the pod
     assert _docker(ssh.commands, "commit") == [commit]
@@ -244,20 +250,96 @@ async def test_no_commit_without_room_for_it_beside_the_neighbours_grants(svc, m
     # review: no free-space check before the commit; a neighbour may still write 10 GiB of its 30 GiB cap
     payload = _edit_payload(keep_container_layer=True)
     ssh = _ssh_recording()
-    _keep_layer_host(ssh, payload, written=4 * GIB, free=13 * GIB)
-    answer = ssh.run.side_effect
-
-    def _side(cmd, *args, **kwargs):
-        if "xargs -r /usr/bin/docker inspect --size" in cmd:
-            ssh.commands.append(cmd)
-            return _ssh_result(stdout=f"/pod_neighbour 30G {20 * GIB} \n")
-        return answer(cmd, *args, **kwargs)
-
-    ssh.run.side_effect = _side
+    _keep_layer_host(ssh, payload, written=4 * GIB, free=13 * GIB, layers=f"/pod_neighbour 30G {20 * GIB} \n")
 
     result = await _refused(svc, monkeypatch, payload, ssh)
 
     assert "bytes free" in result.detail
+
+
+def test_the_pods_parked_container_and_kept_copies_are_not_counted_as_neighbours():
+    # review (2708, 11 Dec): the parked kept_unmounted_<pod>_<ts> and an older kept copy added their unused cap again
+    pod = "pod_abc"
+    listing = (
+        f"/{pod} 200G {10 * GIB} \n"
+        f"/kept_unmounted_abc_1700000123 200G {10 * GIB} \n"
+        f"/kept_unmounted_abc_1690000000 200G {GIB} \n"
+        f"/kept_unmounted_abcd_1690000000 50G {GIB} \n"
+        f"/pod_b 100G {60 * GIB} \n"
+    )
+
+    # another pod whose id starts the same is a neighbour; only pod_b and that one's unwritten caps count
+    assert _neighbours_unwritten_bytes(listing, pod) == 40 * GIB + 49 * GIB
+
+
+@pytest.mark.asyncio
+async def test_a_container_gone_between_the_listing_and_the_inspect_does_not_fail_the_read():
+    # review: `ps -aq | xargs inspect` exited 123 when the park's own background rm removed a container meanwhile
+    ssh = _ssh_recording()
+    answer = ssh.run.side_effect
+
+    def _side(cmd, *args, **kwargs):
+        if cmd.startswith("ids=$(/usr/bin/docker ps -aq)"):
+            return _ssh_result(stdout="/pod_b 100G 5 \n", exit_status=1, stderr="Error: No such object: 0123abcd\n")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _side
+    assert await _read_writable_layers(ssh) == "/pod_b 100G 5 \n"
+
+    def _down(cmd, *args, **kwargs):
+        if cmd.startswith("ids=$(/usr/bin/docker ps -aq)"):
+            return _ssh_result(exit_status=1, stderr="Cannot connect to the Docker daemon at unix:///var/run/docker.sock\n")
+        return answer(cmd, *args, **kwargs)
+
+    ssh.run.side_effect = _down
+    with pytest.raises(Exception, match="Cannot connect"):
+        await _read_writable_layers(ssh)
+
+
+@pytest.mark.asyncio
+async def test_on_the_containerd_store_the_commit_needs_room_for_twice_its_bytes(svc, monkeypatch):
+    # review: a commit there writes a blob and a snapshot; the check counted it once
+    monkeypatch.setattr(docker_service_module, "containerd_store_refusal", AsyncMock(return_value=None))
+    payload = _edit_payload(keep_container_layer=True)
+    ssh = _ssh_recording()
+    _keep_layer_host(ssh, payload, written=4 * GIB, free=6 * GIB, driver="overlayfs")
+
+    result = await _refused(svc, monkeypatch, payload, ssh)
+
+    assert f"need {8 * GIB}" in result.detail
+
+
+@pytest.mark.asyncio
+async def test_no_commit_where_the_containerd_root_is_not_measured(svc, monkeypatch):
+    monkeypatch.setattr(
+        docker_service_module, "containerd_store_refusal", AsyncMock(return_value="containerd root is not on Docker's disk")
+    )
+    payload = _edit_payload(keep_container_layer=True)
+    ssh = _ssh_recording()
+    _keep_layer_host(ssh, payload, driver="overlayfs")
+
+    result = await _refused(svc, monkeypatch, payload, ssh)
+
+    assert "containerd root is not on Docker's disk" in result.detail
+
+
+@pytest.mark.asyncio
+async def test_a_refused_commit_on_a_card_move_starts_fresh_and_keeps_the_parked_container(svc, monkeypatch):
+    # review: the undo restarts the parked container on cards the node no longer has, so the pod stayed down
+    payload = _edit_payload(keep_container_layer=True)
+    ssh = _ssh_recording()
+    _keep_layer_host(ssh, payload, free=GIB, cards="GPU-old,")
+    _patch_happy(svc, monkeypatch, ssh)
+    name, parked = _pod_name(payload), _kept(payload)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, ContainerCreated)
+    assert _docker(ssh.commands, "commit") == []
+    assert _started_image(svc) == payload.docker_image
+    # the renter's layer stays on the node in the parked container
+    assert f"/usr/bin/docker rm -fv id-{name}" not in ssh.commands
+    assert f"/usr/bin/docker rename {parked} {name}" not in ssh.commands
 
 
 @pytest.mark.asyncio
@@ -265,14 +347,51 @@ async def test_the_replacement_layer_quota_leaves_out_what_the_pods_commits_hold
     # review: the committed layer sits in the image outside --storage-opt, so each recreate could add a full quota
     payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
     ssh = _ssh_recording()
-    # this commit 3 GiB over an earlier one of 1 GiB; the base image's own layer is not the renter's
-    _keep_layer_host(ssh, payload, history=f"lium-pod-layer|{3 * GIB}\nlium-pod-layer|{GIB}\n|{7 * GIB}\n")
+    # this commit 3 GiB over earlier ones of 1 GiB, carried on the image's label (also through a flatten's copy)
+    _keep_layer_host(ssh, payload, written=3 * GIB, earlier=str(GIB))
     _patch_happy(svc, monkeypatch, ssh)
 
     result = await _run(svc, payload)
 
     assert isinstance(result, ContainerCreated)
     assert _storage_limit_gb(svc) == 20 - 4
+    assert f"--change 'LABEL lium.pod-layer-bytes={4 * GIB}'" in _docker(ssh.commands, "commit")[0]
+
+
+@pytest.mark.asyncio
+async def test_a_pod_whose_commits_fill_its_layer_quota_starts_fresh_and_keeps_the_parked_container(svc, monkeypatch):
+    # review: a pod that died of a full layer got a 1 MiB quota and could not come back
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
+    ssh = _ssh_recording()
+    _keep_layer_host(ssh, payload, written=GIB, earlier=str(19 * GIB))
+    _patch_happy(svc, monkeypatch, ssh)
+    name = _pod_name(payload)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, ContainerCreated)
+    assert _started_image(svc) == payload.docker_image
+    assert _storage_limit_gb(svc) == 20
+    assert f"/usr/bin/docker rm -fv id-{name}" not in ssh.commands
+
+
+@pytest.mark.asyncio
+async def test_after_a_fresh_start_the_pods_commits_no_container_uses_are_removed(svc, monkeypatch):
+    # review: after the renter's own reboot the commit chain stayed on disk, outside every quota
+    payload = _edit_payload(keep_container_layer=False)
+    ssh = _ssh_recording()
+    _patch_happy(svc, monkeypatch, ssh)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, ContainerCreated)
+    removal = [c for c in _docker(ssh.commands, "image rm") if f"label=lium.pod-layer={payload.pod_id}" in c]
+    assert removal == [
+        "/usr/bin/docker image rm $(/usr/bin/docker image ls -a -q --no-trunc --filter "
+        f"label=lium.pod-layer={payload.pod_id}) 2>/dev/null || true"
+    ]
+    # after the parked container went, which may have run from one of them
+    assert ssh.commands.index(removal[0]) > ssh.commands.index(f"/usr/bin/docker rm -fv id-{_pod_name(payload)}")
 
 
 @pytest.mark.asyncio

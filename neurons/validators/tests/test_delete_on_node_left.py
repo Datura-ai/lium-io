@@ -179,6 +179,24 @@ async def test_a_layer_commit_left_on_the_node_left_is_never_answered_as_deleted
 
 
 @pytest.mark.asyncio
+async def test_an_unread_layer_commit_listing_on_the_node_left_does_not_fail_the_delete(docker_service, monkeypatch):
+    # review (2708, 11 Dec): any `image ls` failure failed the whole delete, also for a pod with no commits; the
+    # normal delete treats it as non-fatal
+    answers = _layer_commit_answers([], [])
+
+    async def answer(command: str):
+        if "docker image ls" in command and "label=lium.pod-layer=" in command:
+            return _make_ssh_command_result(exit_status=1, stderr="error during connect")
+        return await answers(command)
+
+    _wire_delete(docker_service, monkeypatch, answer)
+
+    result = await _delete(docker_service, _payload())
+
+    assert isinstance(result, ContainerDeleted)
+
+
+@pytest.mark.asyncio
 async def test_the_node_left_is_dialled_through_the_checked_public_address(docker_service, monkeypatch):
     from tests.test_delete_drops_dirty_volume import _executor_info
 

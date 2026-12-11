@@ -181,7 +181,9 @@ from services.image_flatten import (
     FlattenLockTimedOut,
     FlattenMeasureFailed,
     ImageFlattenNoDisk,
+    containerd_store_refusal,
     flatten_copy_bytes,
+    flatten_copy_size,
     flatten_image_on_host,
     flatten_lease_release_command,
     flatten_sized_mark_command,
@@ -1522,27 +1524,45 @@ def _flatten_reserved_bytes(
 # name, --storage-opt size (empty without one), bytes written and the volume at /var/lib/docker (a Sysbox pod's
 # sparse inner-Docker volume; empty without one), for every container on the node
 _WRITABLE_LAYERS_COMMAND = (
-    "/usr/bin/docker ps -aq | xargs -r /usr/bin/docker inspect --size "
+    "ids=$(/usr/bin/docker ps -aq) || exit; [ -z \"$ids\" ] || /usr/bin/docker inspect --size "
     "--format '{{.Name}} {{index .HostConfig.StorageOpt \"size\"}} {{.SizeRw}} "
-    "{{range .Mounts}}{{if eq .Destination \"" + _DEFAULT_DOCKER_ROOT_DIR + "\"}}{{.Name}}{{end}}{{end}}'"
+    "{{range .Mounts}}{{if eq .Destination \"" + _DEFAULT_DOCKER_ROOT_DIR + "\"}}{{.Name}}{{end}}{{end}}' $ids"
 )
+# `docker inspect --size` of every container on a busy node; the same bound the flatten sizing uses
+_WRITABLE_LAYERS_TIMEOUT_SECONDS = 120
+_VANISHED_CONTAINER_RE = re.compile(r"^Error(: No such object| response from daemon: No such container):")
+
+
+async def _read_writable_layers(ssh_client: asyncssh.SSHClientConnection) -> str:
+    """The `_WRITABLE_LAYERS_COMMAND` lines. A container removed between the listing and the inspect (a parked
+    container's rm, a helper's exit) is only missing from them, so its own "No such" error does not fail the read;
+    any other error does."""
+    read = await _run_with_host_timeout(ssh_client, _WRITABLE_LAYERS_COMMAND, _WRITABLE_LAYERS_TIMEOUT_SECONDS)
+    errors = [line for line in (read.stderr or "").splitlines() if line.strip()]
+    if read.exit_status != 0 and not (
+        read.exit_status == 1 and errors and all(_VANISHED_CONTAINER_RE.match(line) for line in errors)
+    ):
+        raise Exception((read.stderr or "").strip() or f"exit {read.exit_status}")
+    return str(read.stdout or "")
 
 
 def _neighbours_unwritten_bytes(inspect_stdout: str, container_name: str) -> int:
     """What the node's other containers may still write: each one's layer cap less what it wrote, plus, for a Sysbox
     pod, its whole sparse inner-Docker volume (sized as its layer cap, the other half of its storage allowance; counted
-    in full, so a partly written one is over-kept). Their preallocated volumes already took their disk. The pod's own
-    container and its parked ones (PARKED_SUFFIXES) are skipped: the pod's reserve holds that allowance. Raises
-    ValueError on a line it cannot read and on a rental container with no layer cap (its writes are unbounded)."""
+    in full, so a partly written one is over-kept). Their preallocated volumes already took their disk. Everything of
+    the pod itself is skipped: its container, the ones an edit or reboot parked (PARKED_SUFFIXES) and its kept copies
+    (stopped, they write nothing more; the pod's reserve holds its allowance). Raises ValueError on a line it cannot
+    read and on a rental container with no layer cap (its writes are unbounded)."""
     own = {container_name, *(container_name + suffix for suffix in PARKED_SUFFIXES)}
+    kept_prefix = _kept_container_prefix(container_name)
     total = 0
     for line in inspect_stdout.splitlines():
         if not line.strip():
             continue
         name, cap, written, *inner_docker = line.split(" ")
         name = name.lstrip("/")
-        if name in own:
-            continue  # the pod's own allowance (its container, or the one an edit or reboot parked) is in its reserve
+        if name in own or name.startswith(kept_prefix):
+            continue  # the pod's own allowance (its container, a parked one, a kept copy) is in its reserve
         if not cap:
             if name.startswith((POD_CONTAINER_PREFIX, FILLER_CONTAINER_PREFIX)):
                 raise ValueError(f"no storage size on {name}")
@@ -1563,8 +1583,7 @@ async def _flatten_sizing_budget(
     if copy is None:
         return None
     try:
-        layers = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=120)
-        return copy + _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name)
+        return copy + _neighbours_unwritten_bytes(await _read_writable_layers(ssh_client), container_name)
     except Exception:  # the copy alone: the flatten's own disk check still guards
         return copy
 
@@ -2113,8 +2132,18 @@ def keep_layer_image(pod_id: str) -> str:
 
 # every commit of the pod carries it: the tag names only the newest, the delete removes them all by this label
 KEEP_LAYER_LABEL = "lium.pod-layer"
-# each commit's history entry carries it, so the bytes all the pod's commits hold can be summed from the newest one
+# each commit's history entry carries it
 _KEEP_LAYER_COMMIT_MESSAGE = "lium-pod-layer"
+# the bytes all the pod's commits hold, set on each commit (earlier ones' plus this one's), so a container started
+# from it or from a flatten of it carries the sum
+KEEP_LAYER_BYTES_LABEL = "lium.pod-layer-bytes"
+# a replacement started from a commit needs this much of its layer quota left to start and run (sshd, logs, caches);
+# a commit that leaves less is not started from: the pod died of a full layer and would die again
+_KEEP_LAYER_MIN_QUOTA_LEFT_BYTES = 1024**3
+
+
+class _KeepLayerRefused(Exception):
+    """The platform recreate's commit of the parked container was refused or failed; nothing else changed."""
 
 
 def _seconds_left(deadline: float) -> int:
@@ -2435,6 +2464,10 @@ class _EditSwap:
         self.keep_parked = False
         # DAH-6226: those files were copied onto the pod's one earlier kept copy, so the parked one goes like a clean one
         self.copied_to_kept = False
+        # commit_parked read the parked container's cards and not all of them are the pod's now: an undo cannot start it
+        self.parked_cards_moved = False
+        # a platform recreate started fresh from the image without the parked layer: the parked container stays
+        self.keep_unused_layer = False
         # the overlay upper dir the last layer read used
         self._upper_dir: str | None = None
         # the plaintext path was mounted when parked (None: unknown); a failed edit restores that, kept or not
@@ -2594,33 +2627,42 @@ class _EditSwap:
         logger.info(_m("Parked current container for edit", extra=get_extra_info({**self.default_extra, "parked": parked})))
         return parked
 
-    async def commit_parked(self, pod_id: str, request_image: str, docker_root_dir: str) -> tuple[str, int]:
+    async def commit_parked(
+        self, pod_id: str, request_image: str, docker_root_dir: str, pod_gpu_uuids: Iterable[str] = ()
+    ) -> tuple[str, int]:
         """Commit the parked container to the pod's layer image and return that tag and the bytes all the pod's
         commits hold, so a platform recreate starts the replacement with everything the renter changed outside the
         volume (mounts are not committed) and a layer quota cut by what the commits already hold. Refused first when
-        the parked container came from another requested image, or when the node has no room for the commit beside
-        its neighbours' unwritten grants. Any refusal or failure (a commit that runs out of time included) fails the
-        edit before anything else changes, and the undo brings the parked container back: a replacement is never
-        started without the renter's layer, nor from another image's."""
+        the parked container came from another requested image, or when the node has no room for the commit (twice
+        its bytes on the containerd store) beside its neighbours' unwritten grants. Any refusal or failure (a commit
+        that runs out of time included) raises _KeepLayerRefused before anything else changes; `parked_cards_moved`
+        then says whether an undo could start the parked container at all (its cards are not all the pod's now)."""
 
         def refused(reason: str) -> Exception:
-            return Exception(f"[keep_container_layer] {reason}; the pod was not recreated")
+            return _KeepLayerRefused(f"[keep_container_layer] {reason}; the pod was not recreated")
 
         parked = shlex.quote(self.parked_id)
-        fmt = shlex.quote(f'{{{{index .Config.Labels "{LIUM_REQUEST_IMAGE_LABEL}"}}}}|{{{{.Config.Image}}}}|{{{{.SizeRw}}}}')
+        fmt = shlex.quote(
+            f'{{{{index .Config.Labels "{LIUM_REQUEST_IMAGE_LABEL}"}}}}|{{{{.Config.Image}}}}|{{{{.SizeRw}}}}|'
+            f'{{{{index .Config.Labels "{KEEP_LAYER_BYTES_LABEL}"}}}}|'
+            '{{range .HostConfig.DeviceRequests}}{{join .DeviceIDs ","}},{{end}}'
+        )
         try:
             read = await self._run(f"/usr/bin/docker inspect --size -f {fmt} {parked}")
             if read.exit_status != 0:
                 raise Exception((read.stderr or "").strip() or f"exit {read.exit_status}")
-            labelled, run_image, written = (read.stdout or "").strip().split("|")
-            layers = await self._run(_WRITABLE_LAYERS_COMMAND)
-            if layers.exit_status != 0:
-                raise Exception((layers.stderr or "").strip() or f"exit {layers.exit_status}")
-            try:
-                neighbours = _neighbours_unwritten_bytes(str(layers.stdout or ""), self.container_name)
-            except ValueError:
-                neighbours = 0  # a node without layer caps grants nothing to keep free: the commit's own bytes decide
-            needed = int(written or 0) + neighbours
+            labelled, run_image, written, earlier, cards = (read.stdout or "").strip().split("|")
+            # an undo starts the parked container on its own cards: once any of them is no longer the pod's, it cannot
+            parked_cards = {card for card in cards.split(",") if card}
+            self.parked_cards_moved = bool(parked_cards) and not parked_cards <= set(pod_gpu_uuids)
+            neighbours = _neighbours_unwritten_bytes(await _read_writable_layers(self.ssh_client), self.container_name)
+            driver = str((await self._run("/usr/bin/docker info --format '{{.Driver}}'")).stdout or "").strip()
+            if driver != "overlay2":
+                # the containerd store writes the commit under containerd's root: measured only on Docker's own disk
+                store = await containerd_store_refusal(self.ssh_client) if driver == "overlayfs" else "not the overlayfs snapshotter"
+                if store:
+                    raise Exception(f"storage driver {driver!r}: {store}")
+            needed = flatten_copy_size(int(written or 0), driver) + neighbours
             free = await df_available_bytes(self.ssh_client, docker_root_dir)
         except Exception as exc:
             raise refused(f"the pod's container could not be checked: {exc!r}") from exc
@@ -2631,12 +2673,18 @@ class _EditSwap:
         if free < needed:
             raise refused(f"the node has {free} bytes free, the commit and the neighbours' grants need {needed}")
         image = keep_layer_image(pod_id)
-        label = shlex.quote(f"LABEL {KEEP_LAYER_LABEL}={pod_id}")
+        # what the pod's commits hold, carried on the image's own label: a flatten's one-layer copy keeps labels, not
+        # the history entries of the commits it folded in
+        layer_bytes = int(earlier or 0) + int(written or 0)
+        changes = " ".join(
+            f"--change {shlex.quote(f'LABEL {key}={value}')}"
+            for key, value in ((KEEP_LAYER_LABEL, pod_id), (KEEP_LAYER_BYTES_LABEL, layer_bytes))
+        )
         started = time.monotonic()
         try:
             async with create_lock_kept_alive():  # the commit may outlast the create lock's TTL
                 committed = await self._run(
-                    f"/usr/bin/docker commit -m {_KEEP_LAYER_COMMIT_MESSAGE} --change {label} {parked} {shlex.quote(image)}",
+                    f"/usr/bin/docker commit -m {_KEEP_LAYER_COMMIT_MESSAGE} {changes} {parked} {shlex.quote(image)}",
                     _KEEP_LAYER_COMMIT_TIMEOUT_SECONDS,
                 )
         except Exception as exc:
@@ -2645,17 +2693,6 @@ class _EditSwap:
             reason = "it ran out of time" if committed.exit_status == 124 else f"exit {committed.exit_status}"
             raise refused(f"the pod's container could not be saved: {(committed.stderr or '').strip() or reason}")
         self.committed_id = (committed.stdout or "").strip() or None
-        # every commit of the pod (this one and those it builds on) is a history entry with the commit message
-        history = await self._run(
-            f"/usr/bin/docker history --no-trunc --human=false --format '{{{{.Comment}}}}|{{{{.Size}}}}' {shlex.quote(image)}"
-        )
-        if history.exit_status != 0:
-            raise refused(f"the pod's commit could not be measured: {(history.stderr or '').strip() or history.exit_status}")
-        layer_bytes = sum(
-            int(size)
-            for comment, _, size in (line.rpartition("|") for line in (history.stdout or "").splitlines())
-            if comment == _KEEP_LAYER_COMMIT_MESSAGE
-        )
         # the commit's real duration on this host, against _KEEP_LAYER_COMMIT_TIMEOUT_SECONDS
         logger.info(
             _m(
@@ -2903,14 +2940,27 @@ class _EditSwap:
                     logger.error(
                         _m("PARKED_CONTAINER_KEPT_VOLUME_UNMOUNTED", extra=get_extra_info({**self.default_extra, "kept_as": self.parked_name}))
                     )
-                    return False
-                removed = await self._run(f"/usr/bin/docker rm -fv {shlex.quote(self.parked_id)}")
-                if removed.exit_status != 0:
-                    logger.warning(
-                        _m(
-                            "Parked container could not be removed after edit; the next edit removes it",
-                            extra=get_extra_info({**self.default_extra, "parked": self.parked_name, "error": (removed.stderr or "").strip()}),
+                elif self.keep_unused_layer:
+                    # the replacement started without the renter's layer: this container is its only copy
+                    logger.error(
+                        _m("PARKED_CONTAINER_KEPT_LAYER_NOT_STARTED", extra=get_extra_info({**self.default_extra, "kept_as": self.parked_name}))
+                    )
+                else:
+                    removed = await self._run(f"/usr/bin/docker rm -fv {shlex.quote(self.parked_id)}")
+                    if removed.exit_status != 0:
+                        logger.warning(
+                            _m(
+                                "Parked container could not be removed after edit; the next edit removes it",
+                                extra=get_extra_info({**self.default_extra, "parked": self.parked_name, "error": (removed.stderr or "").strip()}),
+                            )
                         )
+                if exc is None:
+                    # the pod's commits no container runs from (a fresh start, the renter's own reboot, a commit that
+                    # landed after its timeout) sit outside every quota; Docker refuses to remove one still in use
+                    await self._run(
+                        f"/usr/bin/docker image rm $(/usr/bin/docker image ls -a -q --no-trunc --filter "
+                        f"{shlex.quote(f'label={KEEP_LAYER_LABEL}={self.container_name.removeprefix(POD_CONTAINER_PREFIX)}')}) "
+                        "2>/dev/null || true"
                     )
             else:
                 await self.restore(start=not _pod_gpus_gone(exc))
@@ -5246,8 +5296,7 @@ class DockerService:
             if beside_other_create is not None and beside_other_create():
                 # its grant is not on the node yet, so the copy cannot keep it free
                 raise ImageFlattenNoDisk(FLATTEN_NO_DISK_RENTER_SENTENCE)
-            layers = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=120)
-            reserved_bytes += _neighbours_unwritten_bytes(str(layers.stdout or ""), container_name)
+            reserved_bytes += _neighbours_unwritten_bytes(await _read_writable_layers(ssh_client), container_name)
             flat_image = await flatten_image_on_host(
                 ssh_client, image, lease=lease, reserved_bytes=reserved_bytes, sized_mark=sized_mark.strip()
             )
@@ -12793,12 +12842,26 @@ class DockerService:
                         # shortcut: each such recreate adds one image layer (Docker caps ~125); squash if a pod nears it
                         current_step = "keep_container_layer"
                         # set only once the checks passed and the commit answered 0
-                        layer_image, layer_bytes = await edit_swap.commit_parked(
-                            payload.pod_id,
-                            payload.docker_image,
-                            (host_probe.docker_root_dir if host_probe is not None else "")
-                            or await self.get_docker_root_dir(ssh_client),
-                        )
+                        try:
+                            layer_image, layer_bytes = await edit_swap.commit_parked(
+                                payload.pod_id,
+                                payload.docker_image,
+                                (host_probe.docker_root_dir if host_probe is not None else "")
+                                or await self.get_docker_root_dir(ssh_client),
+                                payload.gpu_uuids or (),
+                            )
+                        except _KeepLayerRefused as exc:
+                            if not edit_swap.parked_cards_moved:
+                                raise  # the undo brings the parked container back as it was
+                            # its cards left the pod, so an undo could not start it and the pod would stay down: start
+                            # fresh from the image instead, and keep the parked container with the renter's layer
+                            edit_swap.keep_unused_layer = True
+                            logger.warning(
+                                _m(
+                                    "KEEP_LAYER_REFUSED_CARDS_MOVED",
+                                    extra=get_extra_info({**default_extra, "parked": parked_name, "error": str(exc)}),
+                                )
+                            )
                     # the park, and the earlier edit's removals waited for above, changed the container listing
                     docker_listing_probe = None
 
@@ -13355,7 +13418,7 @@ class DockerService:
                             )
                 # host_pid_max was read and validated fail-closed before any host side-effect above
                 # (review finding on PR #1531); here it only sizes the container's pids.max.
-                run_spec = self._build_rental_container_run_spec(
+                spec_args = dict(
                     payload=payload,
                     container_name=container_name,
                     custom_options=custom_options,
@@ -13376,9 +13439,26 @@ class DockerService:
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
                     # must not bring it back at boot beside the filler on the same GPUs
                     restart_policy=None if synthetic_probe else "unless-stopped",
-                    image=layer_image,
-                    committed_layer_bytes=layer_bytes,
                 )
+                run_spec = self._build_rental_container_run_spec(
+                    **spec_args, image=layer_image, committed_layer_bytes=layer_bytes
+                )
+                if (
+                    layer_image
+                    and run_spec.storage_limit_gb is not None
+                    and run_spec.storage_limit_gb * 1024**3 < _KEEP_LAYER_MIN_QUOTA_LEFT_BYTES
+                ):
+                    # the commits fill the pod's layer allowance (it died of a full layer) and started from them it
+                    # dies again: a fresh start from the image, the parked container kept with the renter's layer
+                    logger.warning(
+                        _m(
+                            "KEEP_LAYER_LEAVES_NO_QUOTA",
+                            extra=get_extra_info({**default_extra, "layer_bytes": layer_bytes, "parked": edit_swap.parked_name}),
+                        )
+                    )
+                    edit_swap.keep_unused_layer = True
+                    layer_image, layer_bytes = None, 0
+                    run_spec = self._build_rental_container_run_spec(**spec_args)
 
                 logger.info(
                     _m(
@@ -16862,8 +16942,10 @@ class DockerService:
                         try:
                             if layer_images := await _remove_kept_layer_images(ssh_client, payload.pod_id):
                                 log.info("Removed the pod's layer commits on the node it left", image_ids=layer_images)
-                        except Exception as exc:  # noqa: BLE001 — reported below, after the container's own checks
+                        except KeptContainersNotRemoved as exc:  # reported below, after the container's own checks
                             layer_error = exc
+                        except Exception as exc:  # noqa: BLE001 — an unread listing, as on the normal delete
+                            log.warning("Could not list the pod's layer commits on the node it left (non-fatal)", error=str(exc))
         except (AttestationError, RentalDockerConnectionError) as exc:
             log.error("Delete for the node a moved pod left could not connect", error=str(exc))
             return self._failed_delete(payload, msg=f"Could not connect: {exc}")

@@ -248,6 +248,9 @@ async def test_a_successful_edit_runs_the_same_host_commands(svc, monkeypatch):
         # the validator's own collector starter (services.executor_payload), not the executor's reported paths
         DockerService._build_inspector_collector_command(_executor_info(payload), "start"),
         f"/usr/bin/docker rm -fv id-{name}",
+        # the pod's layer commits no container runs from (keep_container_layer); Docker keeps any still in use
+        "/usr/bin/docker image rm $(/usr/bin/docker image ls -a -q --no-trunc --filter "
+        f"label=lium.pod-layer={payload.pod_id}) 2>/dev/null || true",
     ]
 
 
