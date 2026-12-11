@@ -461,7 +461,8 @@ class ResultHandler:
                     prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if reanchor else verified_job_info,
                     success=True,
                     spec=gpu_model_count,
-                    uuids=gpu_uuids,
+                    # a first anchor needs this cycle's identity pass (holders_seen), as a renewed hold does
+                    uuids=gpu_uuids if holders_seen is not None else "",
                     holders_seen=holders_seen,
                     attested=context.gpu_attested_cards,
                     hw=context.gpu_hw_cards,

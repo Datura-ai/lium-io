@@ -1893,7 +1893,9 @@ class RedisService:
         -> attested identity) get the proof (gpu_attested_key: this record and that identity) only where the entry
         names this record after the write, with the card's pins (KEY_UUID, KEY_IDENTITY) in the same transaction, and a
         card the anchor leaves loses the proof that names this record. A card whose pin binds another card (pin_free
-        does not hold) gets no proof, and when that card is new to the anchor the claim is lost. A
+        does not hold) gets no proof, and when that card is new to the anchor the claim is lost; so is the claim of a card
+        new to the anchor that carries a UUID pin this write does not prove, and, under the enforcement setting, of one
+        whose serial names another card. A
         proof holds a card against a claim under another hotkey only when the claim attests that same identity. The
         hardware the check read with no finding (`hw`, UUID -> {"hw", "serial", "pin": the KEY_HW pin the check read}) is
         pinned (KEY_HW where it is still the pin the check read, and KEY_SERIAL where it is free) in the same way: only
@@ -1909,7 +1911,7 @@ class RedisService:
         lists) whose check finished its reads (`holders_seen` set) renews the record's pass mark in the same
         transaction when every card it anchors after the write is listed; a pass listing only some of them renews
         nothing, and the anchor keeps every card (DAH-3457). A write with no holders
-        read (`holders_seen` None: the check could not finish its reads) takes no card that has a holder. Only the
+        read (`holders_seen` None: no identity pass that finished its reads this cycle) takes no card that has a holder. Only the
         records involved are watched (this one and the holders it reads, by their version keys), so a write to any other
         record never aborts it; after WRITE_ATTEMPTS aborts nothing is applied and ReadChanged is raised, which withholds
         the run's verdict (VALIDATOR_REDIS_UNAVAILABLE) instead of scoring it."""
@@ -1982,8 +1984,21 @@ class RedisService:
                             serials_free = {
                                 u for u, v in zip(serials, by_serial) if v is None or gpu_uuid_key(v) == u
                             }
-                    # a card new to the anchor whose pin binds another card is a lost claim too: the old anchor stays
-                    if any(u in proven and u not in pins_free for u in taken) or any(
+                    # a card new to the anchor that this write does not prove must carry no UUID pin: one pinned to an
+                    # attested card is another card's identity
+                    unproven = [u for u in taken if u not in proven]
+                    uuid_bound: set[str] = set()
+                    if unproven:
+                        uuid_keys = [f"{KEY_UUID}:{u}" for u in unproven]
+                        await pipe.watch(*uuid_keys)
+                        uuid_bound = {u for u, v in zip(unproven, await pipe.mget(uuid_keys)) if _decoded(v) is not None}
+                    # a card new to the anchor whose pin binds another card is a lost claim too: the old anchor stays.
+                    # So, under the enforcement setting (a serial is NVML's word, not proof), is one whose serial names
+                    # another card
+                    serial_bound = settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED and any(
+                        u in serials and u not in serials_free for u in taken
+                    )
+                    if uuid_bound or serial_bound or any(u in proven and u not in pins_free for u in taken) or any(
                         holders[u] is not None
                         and holders[u] != field
                         and (

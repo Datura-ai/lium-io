@@ -732,14 +732,30 @@ async def test_a_filler_uuid_is_refused_in_shadow(context_factory, reanchor):
     assert result.event.what_we_saw["refused"]["placeholder_uuids"] == [FILLER]
 
 
+def _cleared_with_finding(result, finding):
+    """A finding NVML alone reports (the host can fake it) is no refusal outside enforcement: the set may be anchored,
+    and nothing it read is pinned."""
+    return (
+        result.passed is True
+        and result.event.reason_code != Msg.REANCHOR_REFUSED.reason
+        and result.updates.get("gpu_reanchor_identity_cleared") is True
+        and "gpu_hw_cards" not in result.updates
+        and finding in result.event.what_we_saw["findings"]
+    )
+
+
 @pytest.mark.asyncio
-async def test_a_reanchor_onto_a_card_known_under_another_uuid_is_refused_in_shadow(context_factory):
+async def test_a_reanchor_onto_a_serial_known_under_another_uuid_is_refused_only_under_enforcement(context_factory):
     ca = FakeCa()
     ctx, first = await _shadow_cycle(context_factory, ca, OLD, "1650000000001", _service(), reanchor=False, anchor=True)
     assert first.passed is True
     _, result = await _shadow_cycle(context_factory, ca, NEW, "1650000000001", ctx.services.redis)
-    assert _refused(result)
-    assert "serial_moved" in result.event.what_we_saw["findings"]
+    assert _cleared_with_finding(result, "serial_moved")
+    again = _ctx(
+        context_factory, ca, lambda n: [_hw(NEW, serial="1650000000001")], gpus=(NEW,), redis=ctx.services.redis
+    )
+    enforced = await _run(_reanchoring(again), ca, enforce=True)
+    assert enforced.passed is False and "gpu_reanchor_identity_cleared" not in enforced.updates
 
 
 HOUR, DAY = 3600, 24 * 3600
@@ -981,7 +997,9 @@ async def test_a_node_already_anchored_keeps_passing_while_its_record_is_unreada
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finding_hw", [{"serial": "1650000000003"}, {"capacity": 40960}], ids=["serial", "memory"])
-async def test_a_reanchor_onto_a_uuid_seen_before_as_other_hardware_is_refused(context_factory, finding_hw):
+async def test_a_reanchor_onto_a_uuid_seen_before_as_other_hardware_is_refused_only_under_enforcement(
+    context_factory, finding_hw
+):
     ca = FakeCa()
     ctx, first = await _shadow_cycle(context_factory, ca, NEW, "1650000000002", _service(), reanchor=False, anchor=True)
     assert first.passed is True
@@ -989,7 +1007,9 @@ async def test_a_reanchor_onto_a_uuid_seen_before_as_other_hardware_is_refused(c
     details = [{"uuid": NEW, "name": "H100", "capacity": finding_hw.get("capacity", 81559)}]
     again = _ctx(context_factory, ca, lambda n: [hw], gpus=(NEW,), redis=ctx.services.redis, details=details)
     result = await _run(_reanchoring(again), ca, enforce=False)
-    assert _refused(result) and "hardware_changed_under_uuid" in result.event.what_we_saw["findings"]
+    assert _cleared_with_finding(result, "hardware_changed_under_uuid")
+    enforced = await _run(_reanchoring(again), ca, enforce=True)
+    assert enforced.passed is False and "gpu_reanchor_identity_cleared" not in enforced.updates
 
 
 @pytest.mark.asyncio

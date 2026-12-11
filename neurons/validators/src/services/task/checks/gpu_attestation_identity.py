@@ -114,10 +114,11 @@ ATTEST_TIMEOUT_SECONDS = 60
 KEY_HOST = "gpu_identity:host"  # executor address:port -> {uuids, slots}
 # a cycle whose decided keys change before every commit is left unread: no pass mark, no attested cards
 IDENTITY_READ_ATTEMPTS = 3
-# A new set of cards becomes the node's anchor (GpuFingerprintCheck) only without these (a card known under another
-# UUID, or a UUID seen before as other hardware) and with no card another node's anchor holds (the GPU anchor index in
-# redis_service). Refused in every mode: shadow must not move the anchor onto them.
-REANCHOR_REFUSING_FINDINGS = {"serial_moved", "identity_moved", "hardware_changed_under_uuid", "identity_changed"}
+# A new set of cards becomes the node's anchor (GpuFingerprintCheck) only without these (an attested card known under
+# another UUID, or a UUID now on another attested card) and with no card another node's anchor holds (the GPU anchor
+# index in redis_service). Refused in every mode: only attestation is evidence the host cannot fake. The NVML-only
+# findings (serial_moved, hardware_changed_under_uuid) fail the node only under the enforcement setting, as any finding.
+REANCHOR_REFUSING_FINDINGS = {"identity_moved", "identity_changed"}
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _UUID_PREFIXES = re.compile(r"^(?:(?:mig|gpu)-)+")
 
@@ -341,34 +342,12 @@ async def new_cards_withheld(ctx: Context) -> str | None:
                 and not failed_on
             )
             fault = None if judged.passed or cleared_only else FAULT_CARDS_WITHHELD
-            refused = what.get("refused") or {}
-            vbios_ok = judged.updates.get("cc_vbios_passed") is not False
-            if fault and refused.get("hold_only") and not failed_on and vbios_ok:
-                ctx.gpu_cards_held[listed] = {gpu_uuid_key(u) for u in refused["listed_by_another_node"]}
     except Exception:  # noqa: BLE001 — no verdict is no clearance
         logger.warning(
             "identity judgement of the new GPU set failed", exc_info=True, extra={**ctx.default_extra, "budget": budget}
         )
     ctx.gpu_cards_judged[listed] = fault
     return fault
-
-
-def hold_failure_shadowed(ctx: Context, failing: list[str], what: str) -> bool:
-    """Shadow (GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED off): a check's failure on `failing` cards is only logged
-    when every one of them is withheld for another node's hold alone, as this cycle's one new_cards_withheld judgement
-    found (read after it, never judged again). Any other card left in `failing` fails the check in both modes."""
-    if settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED or not failing:
-        return False
-    held = ctx.gpu_cards_held.get(_listed(ctx), set())
-    if {gpu_uuid_key(u) for u in failing} - held:
-        return False
-    logger.warning(
-        "shadow, score not changed: %s would fail, %d card(s) held by another node's anchor",
-        what,
-        len(failing),
-        extra=ctx.default_extra,
-    )
-    return True
 
 
 def _pin_keys(prefix: str, gpu_uuid: str) -> list[str]:
@@ -406,8 +385,8 @@ def _reanchor_refused(
     """A filler UUID is refused on any cycle, and so is a card of the node's own anchor that another node's later anchor
     now holds (`elsewhere`: across hotkeys, only a holder whose proof names the card this node attests holds). A set about to be anchored is also refused
     when another node's anchor holds a card of it, or the record
-    could not be read; a new set (ctx.gpu_reanchor) also on a finding that a card of it was seen before under another
-    UUID or as other hardware. `verified` is the node's own record as the check read it."""
+    could not be read; a new set (ctx.gpu_reanchor) also on a finding that an attested card of it was seen before
+    under another UUID, or that a UUID of it is now on another attested card. `verified` is the node's own record as the check read it."""
     anchored = set(anchor_uuids(verified))
     return (
         bool(placeholders)
@@ -441,12 +420,12 @@ class GpuAttestationIdentityCheck:
     provider can fake all of these consistently: this catches inconsistent fakes, it is not proof.
 
     In every mode, a set about to become the node's anchor (a re-anchor by GpuFingerprintCheck, or a first anchor) fails
-    with GPU_REANCHOR_REFUSED and keeps the old anchor when the record cannot be read; a re-anchor also when a card of
-    it was seen before under another UUID or as other hardware; any set with a filler UUID always. When another node's
+    with GPU_REANCHOR_REFUSED and keeps the old anchor when the record cannot be read; a re-anchor also when an attested card
+    of it was seen before under another UUID or a UUID of it is now on another attested card; any set with a filler UUID always. When another node's
     anchor holds a card of it, it fails the same way under GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED; in shadow the
     refusal is logged, the score is kept, and the anchor write still never moves the anchor onto that card. Its
-    judgement for the checks before it (new_cards_withheld) keeps a held card from the backend in every mode; in shadow
-    those checks only log a failure whose every card is held (hold_failure_shadowed). A holder holds while its own pass
+    judgement for the checks before it (new_cards_withheld) keeps a held card from the backend in every mode, and
+    those checks fail on it in every mode. A holder holds while its own pass
     mark lasts (GPU_HOLDER_RELEASE_SECONDS). Against a node under another hotkey a card is held only when the holder
     has the proof its own anchor write recorded for a card it held and attested on a passing cycle with no finding
     (gpu_attested_key), and only against a node attesting that same card. The attestation binds a card, not the UUID

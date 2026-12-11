@@ -368,8 +368,9 @@ class Context(BaseModel):
     gpu_reanchor_identity_cleared: bool = False
     gpu_reanchor_hardware_cleared: bool = False
     # GPU UUID -> the record whose anchor held it when GpuAttestationIdentityCheck read it (None: no holder); an anchor
-    # write keeps the old anchor when a holder changed since (another node took the card in the same cycle)
-    gpu_anchor_holders_seen: dict[str, str | None] = {}
+    # write keeps the old anchor when a holder changed since (another node took the card in the same cycle). Set only
+    # by that check's pass with its reads finished; None (no such pass this cycle) sets no first anchor, renews no hold
+    gpu_anchor_holders_seen: dict[str, str | None] | None = None
     # GPU UUID -> attested identity, for the cards GpuAttestationIdentityCheck attested this cycle with no finding; a
     # passing anchor write records the proof (gpu_attested_key) for those whose index entry it holds
     gpu_attested_cards: dict[str, str] = {}
@@ -379,8 +380,6 @@ class Context(BaseModel):
     # gpu_attestation_identity.new_cards_withheld's verdict per listed GPU set, judged once per cycle: filled in place,
     # so every copy of this cycle's context (they share the dict) reads it
     gpu_cards_judged: dict[str, str | None] = Field(default_factory=dict)
-    # the same judgement's cards withheld for another node's anchor hold alone (gpu_uuid_key), per listed set
-    gpu_cards_held: dict[str, set[str]] = Field(default_factory=dict)
     # Set by SpecChangeCheck: the reset records this cycle's model:count, so the next cycle audits the node as it is now
     gpu_respec: bool = False
     collateral_deposited: bool = False

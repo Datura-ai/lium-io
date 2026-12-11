@@ -13,9 +13,12 @@ import time
 
 import pytest
 
+from core.config import settings
 from services.redis_service import (
     BUILD_PASS_TAG,
     KEY_HW,
+    KEY_SERIAL,
+    KEY_UUID,
     VERIFIED_JOB_COUNT_KEY,
     anchor_uuids,
     entry_taken_after_anchor,
@@ -188,6 +191,33 @@ async def test_the_anchor_write_keeps_a_hardware_pin_written_after_the_checks_re
     )
     assert await _get(service, f"gpu_anchor:holder:{key}") == "hk:e"
     assert await _get(service, f"{KEY_HW}:{key}") == theirs
+
+
+@pytest.mark.asyncio
+async def test_the_anchor_write_takes_no_card_whose_uuid_pin_this_write_does_not_prove():
+    service = _redis_service()
+    key = NEW.lower()
+    await service.redis.set(f"{KEY_UUID}:{key}", "identity-of-another-card")
+    lost = await service._write_record("hk:e", lambda cur: {"count": 1, "uuids": NEW}, {key: None}, passed=True)
+    assert lost is True
+    assert await _get(service, f"gpu_anchor:holder:{key}") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", [False, True])
+async def test_the_anchor_write_takes_no_card_whose_serial_names_another_card_under_enforcement(monkeypatch, enforce):
+    monkeypatch.setattr(settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", enforce)
+    service = _redis_service()
+    key = NEW.lower()
+    await service.redis.set(f"{KEY_SERIAL}:S-MINE", OLD.lower())
+    lost = await service._write_record(
+        "hk:e", lambda cur: {"count": 1, "uuids": NEW}, {key: None}, passed=True,
+        hw={NEW: {"hw": {"name": "mine", "serial": "S-MINE"}, "serial": "S-MINE", "pin": None}},
+    )
+    # a serial is NVML's word, so outside enforcement it never reserves a card; its pin is still never taken over
+    assert lost is enforce
+    assert await _get(service, f"gpu_anchor:holder:{key}") == (None if enforce else "hk:e")
+    assert await _get(service, f"{KEY_SERIAL}:S-MINE") == OLD.lower()
 
 
 @pytest.mark.asyncio

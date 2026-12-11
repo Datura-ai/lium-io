@@ -999,11 +999,13 @@ async def test_a_clean_vm_restart_set_under_a_pod_is_still_pod_gpus_gone(context
 
 
 @pytest.mark.asyncio
-async def test_a_card_known_under_another_uuid_is_withheld(context_factory):
+async def test_a_card_whose_serial_is_known_under_another_uuid_is_withheld_under_enforcement(context_factory):
     redis = FakeRedis()
     await redis.set("gpu_identity:serial:1650000000042", UUIDS[0])
     serials = [f"165000000030{i}" for i in range(3)] + ["1650000000042"]
-    assert _withheld(await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS, serials)))
+    # a serial is NVML data: it withholds only under enforcement, as any finding
+    with patch.object(gpu_loss_hold.settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", True):
+        assert _withheld(await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS, serials)))
 
 
 @pytest.mark.asyncio

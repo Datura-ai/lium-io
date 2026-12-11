@@ -1151,7 +1151,8 @@ async def _unreadable(keys):
     [
         ([*NEW_SET[:7], "GPU-11111111-1111-1111-1111-111111111111"], None, None, False, "cards_withheld"),
         (NEW_SET, None, _unreadable, False, "identity_unread"),
-        (NEW_SET, [*SERIALS[:7], "1650000000042"], "1650000000042", False, "cards_withheld"),
+        # a serial is NVML data: it withholds only under enforcement, as any finding
+        (NEW_SET, [*SERIALS[:7], "1650000000042"], "1650000000042", True, "cards_withheld"),
         # one serial under two UUIDs, enforced: no refusal, a failed verdict
         (NEW_SET, [SERIALS[0], *SERIALS[:7]], None, True, "cards_withheld"),
     ],

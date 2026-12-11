@@ -259,7 +259,7 @@ async def test_a_spoofed_added_card_in_a_partial_swap_is_never_named(context_fac
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enforce", [False, True], ids=["shadow", "enforce"])
 @pytest.mark.parametrize("also_added", [None, SECOND], ids=["only-the-held-card", "and-a-card-not-held"])
-async def test_an_added_card_another_nodes_anchor_holds_fails_the_node_only_when_enforced(
+async def test_an_added_card_another_nodes_anchor_holds_fails_the_node_in_every_mode(
     context_factory, enforce, also_added
 ):
     from tests.helpers import FakeRedis
@@ -270,14 +270,9 @@ async def test_an_added_card_another_nodes_anchor_holds_fails_the_node_only_when
     result = await _partial_swap(context_factory, ADDED, redis, enforce, current=current)
     seen = result.event.what_we_saw
     # never named to the backend and never anchored, in any mode
-    assert ADDED not in seen.get("current", seen.get("gpu_uuids")) and not result.updates.get("gpu_reanchor")
+    assert ADDED not in seen["current"] and not result.updates.get("gpu_reanchor")
     assert seen["faults"] == ["cards_withheld"]
-    if enforce or also_added:
-        assert result.passed is False and result.event.reason_code == Msg.UUID_CHANGED.reason
-        assert "card_hold_shadow" not in seen
-    else:
-        assert result.passed is True and result.event.reason_code == Msg.UUID_OK.reason
-        assert seen["card_hold_shadow"] == 1 and seen["gpu_uuids"] == f"{KEPT},{GONE}"
+    assert result.passed is False and result.event.reason_code == Msg.UUID_CHANGED.reason
 
 
 @pytest.mark.asyncio

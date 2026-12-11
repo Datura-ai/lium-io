@@ -131,6 +131,8 @@ async def _cycle(context_factory, service, *, specs, pod_gpu_count: int | None =
         ok, events, ctx = await Pipeline(
             [MachineSpecScrapeCheck(), GpuLossHoldCheck(), GpuFingerprintCheck(), TenantEnforcementCheck()], _Sink()
         ).run(ctx)
+    # the GPU identity check is not in this pipeline: its pass (the holders it read) is taken as given
+    ctx = ctx.model_copy(update={"gpu_anchor_holders_seen": {}})
     await ResultHandler(redis_service=service, dry_run=False)._persist_verification_data(
         miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, verified_job_info=ctx.verified, context=ctx, success=ok
     )

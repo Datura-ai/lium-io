@@ -20,7 +20,7 @@ from neurons.validators.src.services.task.messages import GpuAttestationIdentity
 from neurons.validators.src.services.task.pipeline import CheckResult, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 from neurons.validators.src.services.task.result_handler import ResultHandler
-from services.redis_service import VERIFIED_JOB_COUNT_KEY, RedisService, queue_record_write
+from services.redis_service import VERIFIED_JOB_COUNT_KEY, RedisService, gpu_identity_pass_key, queue_record_write
 
 from tests.helpers import build_state, default_executor
 
@@ -63,7 +63,10 @@ class _IdentityChecksPass:
     async def run(self, ctx):
         event = render_message(GpuAttestationIdentityMessages.OK, ctx=ctx, check_id=self.check_id, what={})
         cleared = {"gpu_reanchor_identity_cleared": True, "gpu_reanchor_hardware_cleared": True}
-        return CheckResult(passed=True, event=event, updates=cleared if ctx.gpu_reanchor else {})
+        # its pass hands on the holders it read, as the real check's does
+        return CheckResult(
+            passed=True, event=event, updates={"gpu_anchor_holders_seen": {}, **(cleared if ctx.gpu_reanchor else {})}
+        )
 
 
 async def _cycle(
@@ -129,6 +132,32 @@ async def test_a_full_set_of_other_cards_is_re_anchored_and_verified_the_same_cy
 
     ok, _, record = await _cycle(service, handler, context_factory, uuids=swapped)
     assert record["uuids"] == anchored_after and ok is passes
+
+
+@pytest.mark.asyncio
+async def test_a_successful_cycle_without_an_identity_pass_sets_no_first_anchor_and_renews_no_hold(context_factory):
+    """A rented cycle whose identity check refused the set (not fatal while a rental is live) still ends as a success:
+    its write needs that check's pass for a first anchor and for the hold."""
+    service = _redis_service()
+    handler = ResultHandler(redis_service=service, dry_run=False)
+    mark = gpu_identity_pass_key(f"hk:{EXECUTOR}")
+
+    def refused_cycle():
+        return context_factory(state=build_state(gpu_uuids="gpu-001", gpu_model_count="A100:1"), verified={})
+
+    await handler._persist_verification_data(
+        miner_hotkey="hk", executor_id=EXECUTOR, verified_job_info={}, context=refused_cycle(), success=True
+    )
+    assert (await _record(service))["uuids"] == "" and await service.redis.get(mark) is None
+
+    await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={})
+    assert (await _record(service))["uuids"] == "gpu-001"
+    await service.redis.delete(mark)
+    await handler._persist_verification_data(
+        miner_hotkey="hk", executor_id=EXECUTOR, verified_job_info=await _record(service), context=refused_cycle(),
+        success=True,
+    )
+    assert (await _record(service))["uuids"] == "gpu-001" and await service.redis.get(mark) is None
 
 
 @pytest.mark.asyncio
@@ -246,7 +275,8 @@ class _AttestationPasses:
 
     async def run(self, ctx):
         event = render_message(GpuAttestationIdentityMessages.OK, ctx=ctx, check_id=self.check_id, what={})
-        return CheckResult(passed=True, event=event, updates={"gpu_reanchor_identity_cleared": ctx.gpu_reanchor})
+        updates = {"gpu_reanchor_identity_cleared": ctx.gpu_reanchor, "gpu_anchor_holders_seen": {}}
+        return CheckResult(passed=True, event=event, updates=updates)
 
 
 @pytest.mark.asyncio
