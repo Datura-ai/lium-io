@@ -185,7 +185,7 @@ class Validator:
 
     async def initiate_services(self):
         # initiate subtensor client
-        self.subtensor_client = await SubtensorClient.initialize()
+        self.subtensor_client = await SubtensorClient.initialize(chain_reads_in_thread=True)
 
         ssh_service = SSHService()
         self.redis_service = RedisService()
@@ -382,7 +382,7 @@ class Validator:
                         await self.drain_live_weights()
                     else:
                         live_scores, live_cycle_ids = self.miner_scores, self.live_cycle_ids
-                        block_before = self._current_block_or_none()
+                        block_before = await self._current_block_or_none()
                         accepted = await self.subtensor_client.set_weights(
                             miner_scores=live_scores,
                             active_hotkeys=self.active_hotkeys,
@@ -392,7 +392,7 @@ class Validator:
                         self.live_cycle_ids = []
                         if accepted:
                             # the block read after it landed, or before it when that read fails, as for a window
-                            block = self._current_block_or_none()
+                            block = await self._current_block_or_none()
                             block = block if block is not None else block_before
                             if block is not None:
                                 await self.report_live_weights(block, live_cycle_ids)
@@ -419,7 +419,7 @@ class Validator:
                     ),
                 )
 
-            current_block = self.subtensor_client.get_current_block()
+            current_block = await self.subtensor_client.run_chain_read(self.subtensor_client.get_current_block)
             logger.info(
                 _m(
                     "[sync] Current block",
@@ -824,13 +824,9 @@ class Validator:
                     # Defensive: any failure just disables the staleness check (the client still
                     # fails closed on transport/parse/empty), never the cycle.
                     try:
-                        _tempo = self.subtensor_client.get_tempo()
+                        _, _tempo, _block = await self._current_tempo()
                         _netuid = self.subtensor_client.netuid
-                        current_epoch = (
-                            (self.subtensor_client.get_current_block() + _netuid + 1) // (_tempo + 1)
-                            if _tempo
-                            else None
-                        )
+                        current_epoch = (_block + _netuid + 1) // (_tempo + 1) if _tempo else None
                     except Exception:
                         current_epoch = None
 
@@ -1296,14 +1292,14 @@ class Validator:
             return self.backend_client.keypair.ss58_address
         return burner
 
-    def _current_tempo(self) -> tuple[int, int, int]:
-        tempo = int(self.subtensor_client.get_tempo())
-        block = int(self.subtensor_client.get_current_block())
+    async def _current_tempo(self) -> tuple[int, int, int]:
+        client = self.subtensor_client
+        tempo, block = map(int, await client.run_chain_read(lambda: (client.get_tempo(), client.get_current_block())))
         return tempo_index(block, tempo), tempo, block
 
-    def _current_block_or_none(self) -> int | None:
+    async def _current_block_or_none(self) -> int | None:
         try:
-            return self.subtensor_client.get_current_block()
+            return await self.subtensor_client.run_chain_read(self.subtensor_client.get_current_block)
         except Exception:
             return None
 
@@ -1338,7 +1334,7 @@ class Validator:
         (unreachable, or nothing scored in its window) submit nothing: the chain keeps paying the weights already
         in force, and an unreachable backend is asked again on the next tick. Returns whether this tempo is settled
         on chain."""
-        index, tempo, block_before = self._current_tempo()
+        index, tempo, block_before = await self._current_tempo()
         if index == getattr(self, "_settled_tempo_done", None):
             return True
         # a window that landed but is not reported reads as not landed, and the next one would decide its deposits
@@ -1350,7 +1346,7 @@ class Validator:
                     extra=get_extra_info({**self.default_extra, "tempo_index": index}),
                 )
             )
-            self._alert_if_near_activity_cutoff()
+            await self._alert_if_near_activity_cutoff()
             return False
         window = await self._fetch_settled_window(index, tempo)
         if window is None or not any(window.hotkey_scores.values()):  # all zero would land as uniform weights
@@ -1368,17 +1364,17 @@ class Validator:
                     ),
                 )
             )
-            self._alert_if_near_activity_cutoff()
+            await self._alert_if_near_activity_cutoff()
             return False
         accepted = await self._submit_vector(window.hotkey_scores)
         if accepted:
             self._settled_tempo_done = index
-            block = self._current_block_or_none()
+            block = await self._current_block_or_none()
             # the block read before the submission when the read after it fails: the window's deposits are owed
             # back only once its inclusion is reported, so it is never left unreported
             await self._confirm_inclusion(index, block if block is not None else block_before)
         else:
-            self._alert_if_near_activity_cutoff()
+            await self._alert_if_near_activity_cutoff()
         logger.info(
             _m(
                 "[settlement] window submitted" if accepted else "[settlement] window submission failed",
@@ -1462,13 +1458,16 @@ class Validator:
                 return False
         return True
 
-    def _alert_if_near_activity_cutoff(self) -> None:
+    async def _alert_if_near_activity_cutoff(self) -> None:
         """Error-log when no weights of ours were accepted for more than half the subnet's activity cutoff."""
+        client = self.subtensor_client
+
+        def read_activity() -> tuple[int, int]:
+            blocks_since_update = client.get_last_update(client.get_current_block())
+            return blocks_since_update, int(client.subtensor.get_subnet_hyperparameters(client.netuid).activity_cutoff)
+
         try:
-            current_block = self.subtensor_client.get_current_block()
-            blocks_since_update = self.subtensor_client.get_last_update(current_block)
-            hyperparameters = self.subtensor_client.subtensor.get_subnet_hyperparameters(self.subtensor_client.netuid)
-            activity_cutoff = int(hyperparameters.activity_cutoff)
+            blocks_since_update, activity_cutoff = await client.run_chain_read(read_activity)
         except Exception as exc:
             logger.warning(
                 _m("[settlement] could not read activity cutoff", extra=get_extra_info({**self.default_extra, "error": str(exc)}))
@@ -1502,7 +1501,7 @@ class Validator:
             )
 
     async def _log_settled_window_against_live(self, live_scores: dict[str, float]) -> None:
-        index, tempo, _ = self._current_tempo()
+        index, tempo, _ = await self._current_tempo()
         if index == getattr(self, "_settled_tempo_done", None):
             return
         window = await self._fetch_settled_window(index, tempo)

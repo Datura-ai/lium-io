@@ -10,7 +10,6 @@ external services.
 import time
 import logging
 from typing import Optional
-import asyncio
 import aiohttp
 
 from bittensor import AsyncSubtensor  # noqa: F401  # unused here; tests/test_price_provider.py patches it
@@ -144,7 +143,7 @@ class PriceProvider:
         reraise=True,
     )
     async def _get_alpha_rate(self) -> float:
-        return await asyncio.to_thread(self.subtensor_client.get_alpha_rate)
+        return await self.subtensor_client.run_chain_read(self.subtensor_client.get_alpha_rate)
 
     async def get_tao_price(self, redis_service=None) -> Optional[float]:
         """

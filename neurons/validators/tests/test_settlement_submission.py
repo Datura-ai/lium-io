@@ -59,6 +59,8 @@ def _validator(*, window: SettledWeights | None, accepted: bool) -> Validator:
         get_tempo=MagicMock(return_value=360),
         get_last_update=MagicMock(return_value=50),
         get_weights_rate_limit=MagicMock(return_value=100),
+        # the real client runs the read in a thread, one at a time; here it runs inline
+        run_chain_read=AsyncMock(side_effect=lambda chain_read, *args: chain_read(*args)),
         netuid=51,
     )
     validator.subtensor_client.subtensor.get_subnet_hyperparameters.return_value = MagicMock(
