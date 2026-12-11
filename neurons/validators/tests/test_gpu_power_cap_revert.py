@@ -847,3 +847,98 @@ async def test_a_pod_whose_second_gpu_refuses_the_cap_again_stays_a_revert(conte
     assert len(_stored_history(redis).reverts) == 1  # one entry per job
     published = result.updates["state"].specs["gpu"]["details"]
     assert [detail["power_limit"] for detail in published] == [400.0, 400.0]
+
+
+# ---------------------------- a node move under a running filler ----------------------------
+
+MOVED_AWAY = "GPU-old"
+
+
+def host_after_move(*live_uuids: str, failing: bool = False) -> AsyncMock:
+    """SSH to a host whose filler runs on cards it got in a move: each reads 400 W of a 400 W default."""
+    commands: list[str] = []
+
+    async def run(command: str, **_kwargs) -> FakeRun:
+        commands.append(command)
+        if command.startswith("/usr/bin/docker inspect"):
+            return FakeRun(stdout=f"/filler_{POD_ID} true\n")
+        if command.startswith("nvidia-smi --query-gpu=uuid,power.limit"):
+            return FakeRun(stdout="".join(f"{uuid}, 400.00, 400.00, 100.00, 450.00\n" for uuid in live_uuids))
+        if " -pl " in command:
+            return FakeRun(exit_status=1, stderr="not permitted") if failing else FakeRun()
+        if "--query-gpu=power.limit,persistence_mode" in command:
+            return FakeRun(stdout=f"{400 if failing else 280}.00, Enabled\n")
+        return FakeRun()
+
+    ssh = AsyncMock()
+    ssh.run.side_effect = run
+    ssh.commands = commands
+    return ssh
+
+
+async def _check_after_move(context_factory, ssh: AsyncMock, live_uuids: tuple[str, ...], capped_before: list[str]):
+    redis = FakeRedis(
+        {_pod_index_key(POD_ID): json.dumps(capped_before)}
+        | {_restore_key(uuid): _record(gpu_uuid=uuid).model_dump_json() for uuid in capped_before}
+    )
+    state = _running_filler_state(*[(uuid, 400.0) for uuid in live_uuids])
+    state = dataclasses.replace(
+        state,
+        specs={"gpu": {"count": len(live_uuids), "details": state.gpu_details}},
+        rented_data=state.rented_data.model_copy(
+            update={"all_filler_containers_by_executor": {CHECK_EXECUTOR_UUID: [f"filler_{POD_ID}"]}}
+        ),
+    )
+    ctx = context_factory(state=state, services=build_services(redis=redis), ssh=ssh)
+
+    result = await GpuPowerLimitCheck().run(ctx)
+
+    assert result.passed is True
+    return result, redis
+
+
+@pytest.mark.asyncio
+async def test_the_cards_a_node_move_brought_get_the_runs_cap(context_factory) -> None:
+    # 10 of 18 PEARL power-limit stops (4-11 Dec) came 0-5 min after a node move: the run kept going on new cards at
+    # default power, which no restore record covered, so nothing capped them and the backend guard stopped the run
+    ssh = host_after_move("GPU-new")
+
+    result, redis = await _check_after_move(context_factory, ssh, ("GPU-new",), [MOVED_AWAY])
+
+    assert any("GPU-new" in command and " -pl 280" in command for command in ssh.commands)
+    published = result.updates["state"].specs["gpu"]["details"][0]
+    assert published["power_limit"] == 280  # the backend guard judges the capped card, not the scrape before it
+    record = GpuPowerRestoreRecord.model_validate_json(redis.store[_restore_key("GPU-new")])
+    assert (record.watts, record.capped_to_watts, record.pod_id) == (400, 280, POD_ID)
+    assert json.loads(redis.store[_pod_index_key(POD_ID)]) == ["GPU-new"]  # the run's stop restores its new cards
+    assert _revert_key(CHECK_EXECUTOR_UUID) not in redis.store
+
+
+@pytest.mark.asyncio
+async def test_new_cards_that_refuse_the_cap_stay_uncapped_for_the_guard_to_stop(context_factory) -> None:
+    ssh = host_after_move("GPU-new", failing=True)
+
+    result, redis = await _check_after_move(context_factory, ssh, ("GPU-new",), [MOVED_AWAY])
+
+    assert any("GPU-new" in command and " -pl 280" in command for command in ssh.commands)
+    assert "state" not in result.updates  # the scrape's 400 W reading goes out as it was
+    # the undo's restore failed on this host too: the record stays for the safety nets, with no cap of ours on it
+    assert GpuPowerRestoreRecord.model_validate_json(redis.store[_restore_key("GPU-new")]).capped_to_watts is None
+
+
+@pytest.mark.parametrize(
+    ("live_uuids", "capped_before"),
+    [
+        pytest.param(("GPU-a",), ["GPU-a"], id="no move: the run is still on its capped card"),
+        pytest.param(("GPU-new", "GPU-free"), [MOVED_AWAY], id="a one-card run on a two-card node: a renter's card"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_no_card_is_capped_unless_a_move_took_the_runs_whole_node(
+    context_factory, live_uuids, capped_before
+) -> None:
+    ssh = host_after_move(*live_uuids)
+
+    await _check_after_move(context_factory, ssh, live_uuids, capped_before)
+
+    assert not any(" -pl " in command for command in ssh.commands)
