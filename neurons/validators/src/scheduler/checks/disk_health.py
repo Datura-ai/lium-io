@@ -29,6 +29,7 @@ class DiskHealthEvidence:
 
 class DiskHealthCheck(Check):
     name = "disk_health"
+    uses_only_registered_machine_document = True
     family = Family.READS
     target_kind = TargetKind.NODE
 

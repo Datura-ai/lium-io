@@ -225,6 +225,7 @@ class Scheduler:
                     "base_price": shared_client.config.machine_prices.get(reading.gpu_model or "", 0) if reading else None,
                     "max_price_rate": shared_client.config.machine_max_price_rate,
                     "tcb_enforced": settings.ENABLE_TCB_ENFORCEMENT,
+                    "machine_evidence_mode": settings.VALIDATOR_LIUMD_EVIDENCE_MODE,
                 },
                 "specs": reading.specs if reading is not None else None, "checks": comparison_checks,
                 "host_capabilities_read": ProbeHostCapabilities() in readings_by_command,

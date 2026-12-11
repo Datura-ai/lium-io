@@ -2,6 +2,7 @@
 from core.config import settings
 from scheduler.commands.host_capabilities import HostCapabilitiesReading, ProbeHostCapabilities
 from scheduler.checks.base import Decision, Verdict
+from scheduler.checks.disk_health import DiskHealthCheck as SchedulerDiskHealthCheck
 from scheduler.checks.gpu_count import GpuCountCheck as SchedulerGpuCountCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.tdx_host import TdxHostCheck as SchedulerTdxHostCheck
@@ -18,6 +19,7 @@ from services.task.messages import DiskSpaceMessages, GpuCountMessages, GpuVramM
 
 RUN_FIELDS = {"pipeline_id", "trace_id", "when", "context"}
 MACHINE_CHECKS = {
+    SchedulerDiskHealthCheck.name: DiskHealthCheck,
     SchedulerTdxHostCheck.name: TdxHostCheck,
     SchedulerGpuCountCheck.name: GpuCountCheck,
     GpuVramCheck.name: GpuVramPrecheck,
@@ -95,10 +97,15 @@ def accepted_machine_check(name: str, decision: Decision | None, machine: Machin
         return None
     if decision is None:
         return {"check": check.check_id, "outcome": "not_run"}
-    if machine is None or decision.verdict not in (Verdict.OK, Verdict.FAILED):
+    if machine is None or (decision.verdict == Verdict.UNKNOWN and check is not DiskHealthCheck):
         return None
     applied = {}
-    if check is TdxHostCheck:
+    passed = decision.verdict == Verdict.OK
+    if check is DiskHealthCheck:
+        # The wave records an unhealthy or unread disk as a warning and still accepts this observation.
+        template, what = disk_health_message(machine.specs)
+        passed = True
+    elif check is TdxHostCheck:
         supported = decision.spec_values["tdx_host_supported"]
         what = {"cpu_model": decision.evidence.cpu_model, "tdx_host_supported": supported}
         template = TdxHostMessages.TDX_SUPPORTED if supported else TdxHostMessages.TDX_NOT_SUPPORTED
@@ -115,6 +122,6 @@ def accepted_machine_check(name: str, decision: Decision | None, machine: Machin
     event = render_message(template, ctx=None, check_id=check.check_id, what=what)
     event.pipeline_id = pass_id
     event.context.update(event_context or {}, miner_hotkey=node.miner_hotkey, executor_uuid=node.executor_id)
-    return {"check": check.check_id, "outcome": "passed" if decision.verdict == Verdict.OK else "failed",
+    return {"check": check.check_id, "outcome": "passed" if passed else "failed",
             "events": [event.model_dump(mode="json")], "applied_fields": applied, "removed_specs": [],
             "halt": False, "fatal": check.fatal, "held_from_last_read": False}

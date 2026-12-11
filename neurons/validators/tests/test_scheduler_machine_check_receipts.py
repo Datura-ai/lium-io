@@ -5,6 +5,7 @@ from uuid import UUID
 import pytest
 
 from helpers import build_context_config, make_context
+from scheduler.checks.disk_health import DiskHealthCheck as SchedulerDiskHealthCheck
 from scheduler.checks.gpu_count import GpuCountCheck
 from scheduler.checks.gpu_vram import GpuVramCheck
 from scheduler.checks.tdx_host import TdxHostCheck
@@ -26,7 +27,7 @@ from test_scheduler_machine_specs import build_raw_machine_specs
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["normal", "absent", "partial", "missing_cpu", "silent", "first", "rented", "rental_change", "tdx_supported"])
+@pytest.mark.parametrize("case", ["normal", "absent", "partial", "missing_cpu", "silent", "first", "rented", "rental_change", "tdx_supported", "disk_unread", "disk_failed"])
 async def test_due_hardware_checks_record_the_wave_verdict_events_and_writes(case, monkeypatch):
     context = make_context(wave_checks=[], config=build_context_config(max_gpu_count=MAX_GPU_COUNT))
     node = replace(IDLE_NODE, executor_id=context.executor.uuid, miner_hotkey=context.miner_hotkey,
@@ -37,6 +38,10 @@ async def test_due_hardware_checks_record_the_wave_verdict_events_and_writes(cas
     raw = build_raw_machine_specs()
     if case == "missing_cpu":
         del raw["data_cpu"]
+    elif case == "disk_unread":
+        del raw["data_disk_health"]
+    elif case == "disk_failed":
+        raw["data_disk_health"]["dh_write_probe"] = "failed"
     elif case == "tdx_supported":
         raw["data_cpu"]["cpu_model"] = "Intel Xeon 6980P"
     elif case == "absent":
@@ -52,7 +57,7 @@ async def test_due_hardware_checks_record_the_wave_verdict_events_and_writes(cas
     monkeypatch.setattr("services.task.checks.rented_mid_cycle.renter_pod_created_since_cycle_start", read_change)
     wave = Pipeline([MachineSpecScrapeCheck(), WaveTdxHostCheck(), WaveGpuCountCheck(), GpuVramPrecheck(), DiskHealthCheck(),
                      RentedMidCycleCheck()], AsyncMock())
-    checks = [TdxHostCheck(), GpuCountCheck(), GpuVramCheck()]
+    checks = [TdxHostCheck(), GpuCountCheck(), GpuVramCheck(), SchedulerDiskHealthCheck()]
     rows = {} if case == "first" else {(node.target_id, check.name): build_row(next_due_at=0) for check in checks}
     fakes = build_scheduler(checks, [node], rows)
     if case == "rental_change":
@@ -89,7 +94,7 @@ async def test_due_hardware_checks_record_the_wave_verdict_events_and_writes(cas
         assert "sysbox_runtime" not in event["context"]
         assert event["pipeline_id"] == record["pass_id"]
         assert UUID(event["trace_id"]) and event["when"]
-    assert len(record["checks"]) == 3
+    assert len(record["checks"]) == 4
 
 
 @pytest.mark.asyncio

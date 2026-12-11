@@ -15,6 +15,10 @@ def observed_formula_gpu_inputs(record: dict, machine: MachineSpecsReading) -> d
     # Both whole-node formula versions use the same two GPU inputs. A mixed node carries two different nested snapshots.
     if record.get("rental_unchanged") is not True or not machine.gpu_model or not machine.gpu_details:
         return None
+    mode = (record.get("score_policy") or {}).get("machine_evidence_mode")
+    # For older records without a policy, the document must be acceptable in both supported modes.
+    if mode not in {None, "shadow", "enforce"} or not machine.has_accepted_gpu_document("shadow" if mode == "shadow" else "enforce"):
+        return None
     count = machine.gpu_count
     if count <= 0 or len(machine.gpu_details) != count:
         return None
