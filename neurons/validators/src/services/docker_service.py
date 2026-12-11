@@ -2644,17 +2644,22 @@ class _EditSwap:
         parked = shlex.quote(self.parked_id)
         fmt = shlex.quote(
             f'{{{{index .Config.Labels "{LIUM_REQUEST_IMAGE_LABEL}"}}}}|{{{{.Config.Image}}}}|{{{{.SizeRw}}}}|'
-            f'{{{{index .Config.Labels "{KEEP_LAYER_BYTES_LABEL}"}}}}|'
+            f'{{{{index .Config.Labels "{KEEP_LAYER_BYTES_LABEL}"}}}}|{{{{index .Config.Labels "{KEEP_LAYER_LABEL}"}}}}|'
             '{{range .HostConfig.DeviceRequests}}{{join .DeviceIDs ","}},{{end}}'
         )
         try:
             read = await self._run(f"/usr/bin/docker inspect --size -f {fmt} {parked}")
             if read.exit_status != 0:
                 raise Exception((read.stderr or "").strip() or f"exit {read.exit_status}")
-            labelled, run_image, written, earlier, cards = (read.stdout or "").strip().split("|")
+            labelled, run_image, written, earlier, layer_pod, cards = (read.stdout or "").strip().split("|")
             # an undo starts the parked container on its own cards: once any of them is no longer the pod's, it cannot
             parked_cards = {card for card in cards.split(",") if card}
             self.parked_cards_moved = bool(parked_cards) and not parked_cards <= set(pod_gpu_uuids)
+            # the bytes label counts only on this pod's own commit; it must be a whole, non-negative byte count
+            earlier = (earlier if layer_pod == pod_id else "") or "0"
+            if not (earlier.isascii() and earlier.isdigit()):
+                raise Exception(f"label {KEEP_LAYER_BYTES_LABEL}={earlier!r} is not a byte count")
+            layer_bytes = int(earlier) + int(written or 0)
             neighbours = _neighbours_unwritten_bytes(await _read_writable_layers(self.ssh_client), self.container_name)
             driver = str((await self._run("/usr/bin/docker info --format '{{.Driver}}'")).stdout or "").strip()
             if driver != "overlay2":
@@ -2673,9 +2678,8 @@ class _EditSwap:
         if free < needed:
             raise refused(f"the node has {free} bytes free, the commit and the neighbours' grants need {needed}")
         image = keep_layer_image(pod_id)
-        # what the pod's commits hold, carried on the image's own label: a flatten's one-layer copy keeps labels, not
-        # the history entries of the commits it folded in
-        layer_bytes = int(earlier or 0) + int(written or 0)
+        # layer_bytes: what the pod's commits hold, carried on the image's own label: a flatten's one-layer copy keeps
+        # labels, not the history entries of the commits it folded in
         changes = " ".join(
             f"--change {shlex.quote(f'LABEL {key}={value}')}"
             for key, value in ((KEEP_LAYER_LABEL, pod_id), (KEEP_LAYER_BYTES_LABEL, layer_bytes))

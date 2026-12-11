@@ -35,17 +35,19 @@ GIB = 1024**3
 
 
 def _keep_layer_host(ssh, payload, *, labelled=None, run_image="lium-flattened:abc", written=4 * GIB, free=100 * GIB,
-                     earlier="", cards="GPU-test,", driver="overlay2", layers="", layers_exit=0, layers_stderr=""):
+                     earlier="", layer_pod=None, cards="GPU-test,", driver="overlay2", layers="", layers_exit=0,
+                     layers_stderr=""):
     """The host's answers to the checks before the commit: the parked container's request-image label, the image it
-    runs from, its written bytes, the bytes its image's commits hold (label) and its cards; the node's storage driver,
-    its containers' layers and its free disk."""
+    runs from, its written bytes, the bytes its image's commits hold (label), the pod its image's commit is labelled
+    with (this pod by default) and its cards; the node's storage driver, its containers' layers and its free disk."""
     answer = ssh.run.side_effect
 
     def _side(cmd, *args, **kwargs):
         if cmd.startswith("/usr/bin/docker inspect --size -f"):
             ssh.commands.append(cmd)
             label = payload.docker_image if labelled is None else labelled
-            return _ssh_result(stdout=f"{label}|{run_image}|{written}|{earlier}|{cards}\n")
+            pod = payload.pod_id if layer_pod is None else layer_pod
+            return _ssh_result(stdout=f"{label}|{run_image}|{written}|{earlier}|{pod}|{cards}\n")
         if cmd.startswith("ids=$(/usr/bin/docker ps -aq)"):
             ssh.commands.append(cmd)
             return _ssh_result(stdout=layers, exit_status=layers_exit, stderr=layers_stderr)
@@ -356,6 +358,41 @@ async def test_the_replacement_layer_quota_leaves_out_what_the_pods_commits_hold
     assert isinstance(result, ContainerCreated)
     assert _storage_limit_gb(svc) == 20 - 4
     assert f"--change 'LABEL lium.pod-layer-bytes={4 * GIB}'" in _docker(ssh.commands, "commit")[0]
+
+
+@pytest.mark.asyncio
+async def test_the_bytes_label_counts_only_on_the_pods_own_commit(svc, monkeypatch):
+    # review: the parked container's labels include the requested image's own
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
+    ssh = _ssh_recording()
+    _keep_layer_host(ssh, payload, written=GIB, earlier=str(19 * GIB), layer_pod="")
+    _patch_happy(svc, monkeypatch, ssh)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, ContainerCreated)
+    assert _started_image(svc) == f"lium-pod-layer-{payload.pod_id}"
+    assert _storage_limit_gb(svc) == 20 - 1
+    assert f"--change 'LABEL lium.pod-layer-bytes={GIB}'" in _docker(ssh.commands, "commit")[0]
+
+
+@pytest.mark.parametrize("earlier", ["-5000000000000", "4GB", "1e9"])
+@pytest.mark.asyncio
+async def test_a_bytes_label_that_is_not_a_byte_count_refuses_the_commit_and_the_pod_starts_fresh(
+    svc, monkeypatch, earlier
+):
+    # review: the label is read before the quota is cut; on a card move the pod must still come back
+    payload = _edit_payload(keep_container_layer=True, storage_limit_gb=20)
+    ssh = _ssh_recording()
+    _keep_layer_host(ssh, payload, earlier=earlier, cards="GPU-old,")
+    _patch_happy(svc, monkeypatch, ssh)
+
+    result = await _run(svc, payload)
+
+    assert isinstance(result, ContainerCreated)
+    assert _docker(ssh.commands, "commit") == []
+    assert _started_image(svc) == payload.docker_image
+    assert _storage_limit_gb(svc) == 20
 
 
 @pytest.mark.asyncio
