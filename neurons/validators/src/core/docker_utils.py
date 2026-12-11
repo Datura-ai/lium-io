@@ -40,18 +40,20 @@ _DIND_IMAGE_FOR_HOST_CPU = (
 # that container in: system.slice/docker-<id>.scope (systemd driver) or docker/<id> (cgroupfs driver), the same two
 # paths remove_stale_container_cgroup uses, in the v2 tree and in the v1 freezer tree. A cgroup is never looked up by
 # name: a name says nothing about who owns it. cgroup.kill where the kernel has it (v2, 5.14+); otherwise `fk`
-# freezes the cgroup (no process can fork out of it), SIGKILLs every member of it and its sub-cgroups, then thaws it
-# and every sub-cgroup (one the renter froze itself included) so the signals land. A task in uninterruptible sleep
-# never freezes, so the wait for the freeze is bounded and the kill runs whether or not it completed. `killed` only
-# once no live (non-zombie) process is left in the cgroup tree; a process that outlives the kill (one stuck in
-# uninterruptible I/O) or a freeze that cannot be written reads `failed`, and the caller must not count the container
-# as removed. Prints killed, none (no such cgroup: nothing left) or failed
+# freezes the cgroup and, only once the kernel reports it frozen, SIGKILLs every member of it and its sub-cgroups: a
+# frozen task can neither exit nor fork, so each pid read then still names the pod's process when the signal lands. It
+# then thaws the cgroup and every sub-cgroup (one the renter froze itself included) so the signals land. A task in
+# uninterruptible sleep never freezes: the wait is bounded, nothing is signalled and the cgroup reads `failed`.
+# `killed` only once no live (non-zombie) process is left in the cgroup tree; a process that outlives the kill, a
+# freeze that never completes or cannot be written reads `failed`, and the caller must not count the container as
+# removed. Prints killed, none (no such cgroup: nothing left) or failed
 _CGROUP_KILL_SCRIPT = (
     # fk <dir> <freeze file> <freeze value> <state file> <frozen line> <thaw value>
     'fk() { echo "$3" > "$1/$2" || return 1; i=0; '
-    'while [ $i -lt 30 ] && ! grep -qx "$5" "$1/$4" 2>/dev/null; do sleep 0.1; i=$((i+1)); done; '
-    'find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null | xargs -r kill -9 2>/dev/null; '
-    'find "$1" -name "$2" | while read -r t; do echo "$6" > "$t"; done 2>/dev/null; }; '
+    'while [ $i -lt 30 ] && ! grep -qx "$5" "$1/$4" 2>/dev/null; do sleep 0.1; i=$((i+1)); done; r=1; '
+    'if grep -qx "$5" "$1/$4" 2>/dev/null; then r=0; '
+    'find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null | xargs -r kill -9 2>/dev/null; fi; '
+    'find "$1" -name "$2" | while read -r t; do echo "$6" > "$t"; done 2>/dev/null; return $r; }; '
     # gone <dir>: up to 3 s for every member of the tree to have exited (a zombie has; its state is Z)
     'gone() { i=0; while [ $i -lt 30 ]; do n=0; '
     'for p in $(find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null); do '
@@ -67,6 +69,41 @@ _CGROUP_KILL_SCRIPT = (
     'if fk "$d" freezer.state FROZEN freezer.state FROZEN THAWED 2>/dev/null && gone "$d"; '
     'then k=$((k+1)); else f=$((f+1)); fi; done; '
     'if [ $f -gt 0 ]; then echo failed; elif [ $k -gt 0 ]; then echo killed; else echo none; fi'
+)
+
+# The FUSE abort's bound: the tightest caller (an edit's kill wait, _PARK_KILL_WAIT_SECONDS = 30) keeps time for the
+# cgroup kill (up to 6 s per cgroup) and the init check's 3 s sleep
+_FUSE_ABORT_SECONDS = 10
+
+# $1: a container's full id. A task blocked on a FUSE mount whose daemon no longer answers sleeps uninterruptibly and
+# outlives any SIGKILL, so this aborts (fusectl `abort`) each FUSE connection mounted only in mount namespaces whose
+# every task belongs to the container (its thread ids from the cgroups _CGROUP_KILL_SCRIPT kills, sub-cgroups
+# included). A connection any other namespace has (the host's, the executor's, another pod's) is never aborted, and
+# when any other namespace's table cannot be read and confirmed, nothing is. A pod task's table counts only while its
+# cgroup still names the container. Prints the aborted connection ids comma-separated, or none
+_FUSE_ABORT_SCRIPT = (
+    'C=/sys/fs/cgroup; T=$(for r in "$C/system.slice/docker-$1.scope" "$C/docker/$1" '
+    '"$C/freezer/system.slice/docker-$1.scope" "$C/freezer/docker/$1"; do [ -d "$r" ] && '
+    'find "$r" \\( -name cgroup.threads -o -name tasks \\) -exec cat {} +; done 2>/dev/null); '
+    '[ -n "$T" ] || { echo none; exit 0; }; '
+    # one line per mount namespace: P (only the pod's tasks) or O (any other task), its inode, one member's pid and tid
+    'R=$( { printf "%s\\nEND\\n" "$T"; printf "%s\\n" /proc/[0-9]*/task/[0-9]*/ns/mnt '
+    '| xargs -r stat -L -c "%i %n" 2>/dev/null; } | awk \''
+    's == 0 { if ($0 == "END") s = 1; else P[$0] = 1; next } '
+    '{ k = split($2, a, "/"); if (!($1 in M)) M[$1] = a[k-4] " " a[k-2]; if (!(a[k-2] in P)) O[$1] = 1 } '
+    'END { for (n in M) print ((n in O) ? "O" : "P"), n, M[n] }\'); '
+    'printf "%s\\n" "$R" | { own=; shr=; ok=1; while read -r k n p t; do [ -n "$k" ] || continue; '
+    'f=/proc/$p/task/$t; m=$(cat "$f/mountinfo" 2>/dev/null); '
+    # read through the member, then confirm it is still that namespace's (and, for the pod's, still in its cgroup)
+    'if [ -z "$m" ] || [ "$(stat -L -c %i "$f/ns/mnt" 2>/dev/null)" != "$n" ] '
+    '|| { [ "$k" = P ] && ! grep -qF "$1" "$f/cgroup" 2>/dev/null; }; then [ "$k" = O ] && ok=; continue; fi; '
+    # the connection id is the mount's dev_t, major<<20|minor; %d so a large major never prints in exponent form
+    'ids=$(printf "%s\\n" "$m" | awk \'{ for (i = 7; i <= NF; i++) if ($i == "-") { t = $(i+1); '
+    'if (t == "fuse" || t == "fuseblk" || t ~ /^fuse[.]/) { split($3, d, ":"); printf "%d ", d[1] * 1048576 + d[2] } '
+    'break } }\'); if [ "$k" = P ]; then own="$own $ids"; else shr="$shr $ids"; fi; done; '
+    '[ -n "$ok" ] || own=; a=; for c in $own; do case " $shr ,$a" in *" $c "*|*",$c,"*) continue;; esac; '
+    'x=/sys/fs/fuse/connections/$c/abort; [ -e "$x" ] && { echo 1 > "$x"; } 2>/dev/null && a="$a$c,"; done; '
+    'a=${a%,}; echo "${a:-none}"; }'
 )
 
 
@@ -149,7 +186,8 @@ class DockerCommand:
         event": the process is wedged, typically in uninterruptible I/O on a dead mount), `docker rm -f`
         fails forever and the container keeps its published ports. The executor runs `pid: host` and
         privileged, so the host pids are visible: killing the shim makes containerd report the task
-        as exited and dockerd then lets `docker rm -f` through. Then the container's own cgroup (docker's path for
+        as exited and dockerd then lets `docker rm -f` through. Before any kill, the pod's own FUSE connections are
+        aborted (``fuse_aborted=<ids>|none|skipped``, see ``_FUSE_ABORT_SCRIPT``). Then the container's own cgroup (docker's path for
         its full id) is killed (cgroup.kill, or freeze and SIGKILL where the kernel has no cgroup.kill), so none of
         the pod's processes outlives it on the host: ``others=killed|none|failed`` (``killed`` only once no live
         process is left in it; ``failed``: one outlived the kill, or the cgroup could not be frozen, and the caller
@@ -169,6 +207,11 @@ class DockerCommand:
             "case \"$cid\" in *[!0-9a-f]*) cid= ;; esac; [ ${#cid} -eq 64 ] || cid=; pid=; "
             "[ -n \"$cid\" ] && pid=$(/usr/bin/docker inspect -f '{{.State.Pid}}' \"$cid\" 2>/dev/null); "
             "live=; [ -n \"$pid\" ] && [ \"$pid\" != 0 ] && live=1; "
+            # the pod's own FUSE connections are aborted before any kill, whatever Docker reports of the init, so no
+            # task blocked on one outlives the kill; bounded, and a scan cut short aborts nothing new
+            "fuse=skipped; if [ -n \"$cid\" ]; then "
+            f"fuse=$(timeout -s KILL {_FUSE_ABORT_SECONDS} nsenter -t 1 -m -C -- /bin/sh -c "
+            f"{shlex.quote(_FUSE_ABORT_SCRIPT)} sh \"$cid\" 2>/dev/null); [ -n \"$fuse\" ] || fuse=none; fi; "
             "if [ -n \"$live\" ]; then "
             f"started=$({stat} | cut -d' ' -f20); "
             "shim=$(awk '/^PPid:/{print $2}' /proc/$pid/status 2>/dev/null); "
@@ -186,8 +229,8 @@ class DockerCommand:
             # no /proc entry at all: init exited and was reaped before the lookup, Docker just has not caught up
             "if [ -z \"$started\" ]; then [ -e /proc/$pid ] && init=unknown; "
             "elif [ \"${now#* }\" = \"$started\" ] && [ \"${now%% *}\" != Z ]; then init=alive; fi; "
-            "echo \"killed pid=$pid started=$started shim=${shim:-none} others=$others init=$init\"; "
-            "else echo \"killed pid=none others=$others\"; fi; true"
+            "echo \"killed pid=$pid started=$started shim=${shim:-none} fuse_aborted=$fuse others=$others init=$init\"; "
+            "else echo \"killed pid=none fuse_aborted=$fuse others=$others\"; fi; true"
         )
 
     @staticmethod

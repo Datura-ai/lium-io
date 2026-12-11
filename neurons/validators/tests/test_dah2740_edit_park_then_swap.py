@@ -774,7 +774,7 @@ async def test_a_kill_without_an_exit_event_falls_back_to_killing_the_processes(
         if cmd.startswith("/usr/bin/docker kill"):
             ssh.commands.append(cmd)
             return _ssh_result(exit_status=1, stderr="cannot kill container: tried to kill container, but did not receive an exit event")
-        if "{{.State.Pid}}" in cmd and "mountinfo" not in cmd:  # not the layer or mount read
+        if "{{.State.Pid}}" in cmd and "echo \"killed pid=" in cmd:  # the direct kill, not the layer or mount read
             killed_directly.append(cmd)
         if "docker inspect -f '{{.State.Running}}'" in cmd and killed_directly:
             return _ssh_result(stdout="false\n" if direct_kill_stops else "true\n")
@@ -1026,7 +1026,7 @@ def test_the_direct_kill_reads_a_killed_init_as_gone(tmp_path):
     import re
 
     out, _ = _cgroup_kill(tmp_path, CID, {})
-    assert re.fullmatch(r"killed pid=\d+ started=\d+ shim=none others=none init=gone", out.strip()), out
+    assert re.fullmatch(r"killed pid=\d+ started=\d+ shim=none fuse_aborted=none others=none init=gone", out.strip()), out
 
 
 def test_the_direct_kill_reads_an_init_reaped_before_the_lookup_as_gone(tmp_path):
@@ -1092,7 +1092,7 @@ def test_the_cgroup_kill_runs_when_docker_reports_no_init_pid(tmp_path, pid):
     # init already gone (pid 0) does not mean the container's other processes are: its cgroup is still killed
     out, kills = _cgroup_kill(tmp_path, CID, {f"system.slice/docker-{CID}.scope": True}, pid=pid)
     assert kills == {f"system.slice/docker-{CID}.scope": "1\n"}, out
-    assert out.strip() == "killed pid=none others=killed", out
+    assert out.strip() == "killed pid=none fuse_aborted=none others=killed", out
     assert DockerCommand.init_state(out) is None
 
 
@@ -1128,37 +1128,35 @@ def test_a_cgroup_without_cgroup_kill_is_frozen_and_every_member_killed(tmp_path
 
 
 @pytest.mark.parametrize("v1", [True, False])
-def test_a_freeze_that_never_completes_still_kills_within_its_bound(tmp_path, v1):
-    # a task in uninterruptible sleep never freezes (v1 stays FREEZING, v2 frozen stays 0): the wait for the freeze is
-    # bounded and the kill never depends on it
+def test_a_freeze_that_never_completes_signals_nothing_and_reads_failed(tmp_path, monkeypatch, v1):
+    # a task in uninterruptible sleep never freezes (v1 stays FREEZING, v2 frozen stays 0): the wait is bounded, and
+    # since an unfrozen member can exit and its pid be reused, no pid read from the cgroup is signalled
     import subprocess
-    import threading
+
+    from core import docker_utils
 
     cgroup = f"freezer/docker/{CID}" if v1 else f"docker/{CID}"
+    files = {f"{cgroup}/cgroup.freeze": "0\n", f"{cgroup}/cgroup.events": "populated 1\nfrozen 0\n"}
+    if v1:
+        # v1 reads its state back from the file the freeze is written to; the kernel answers FREEZING whatever was
+        # written, which a plain file cannot, so the fake's state is read from a file the script never writes
+        v1_call = "fk \"$d\" freezer.state FROZEN freezer.state FROZEN THAWED"
+        assert v1_call in docker_utils._CGROUP_KILL_SCRIPT
+        monkeypatch.setattr(docker_utils, "_CGROUP_KILL_SCRIPT", docker_utils._CGROUP_KILL_SCRIPT.replace(
+            v1_call, "fk \"$d\" freezer.state FROZEN freezer.kernel FROZEN THAWED"))
+        files = {f"{cgroup}/freezer.state": "THAWED\n", f"{cgroup}/freezer.kernel": "FREEZING\n"}
     member = subprocess.Popen(["sleep", "60"])
-    stop = threading.Event()
-
-    def stays_freezing():   # the kernel's answer for a v1 freezer that cannot finish: FREEZING, whatever was written
-        while not stop.is_set():
-            (tmp_path / cgroup / "freezer.state").write_text("FREEZING\n")
-            stop.wait(0.01)
-
-    files = {f"{cgroup}/cgroup.procs": f"{member.pid}\n"}
-    files.update({f"{cgroup}/freezer.state": "THAWED\n"} if v1 else {f"{cgroup}/cgroup.events": "populated 1\nfrozen 0\n"})
-    writer = threading.Thread(target=stays_freezing) if v1 else None
+    files[f"{cgroup}/cgroup.procs"] = f"{member.pid}\n"
     try:
-        if writer:
-            (tmp_path / cgroup).mkdir(parents=True)
-            writer.start()
         started = time.monotonic()
         out, _ = _cgroup_kill(tmp_path, CID, {}, files=files)
         elapsed = time.monotonic() - started
-        assert member.wait(timeout=5) == -9, out
-        assert "others=killed " in out and elapsed < 12, (out, elapsed)
+        assert member.poll() is None, out
+        assert "others=failed " in out and DockerCommand.processes_left(out) and elapsed < 12, (out, elapsed)
+        # thawed again all the same
+        thawed = (tmp_path / cgroup / ("freezer.state" if v1 else "cgroup.freeze")).read_text()
+        assert thawed == ("THAWED\n" if v1 else "0\n"), thawed
     finally:
-        stop.set()
-        if writer:
-            writer.join()
         member.kill()
         member.wait()
 
@@ -1183,11 +1181,99 @@ def test_no_cgroup_left_reads_as_none(tmp_path):
     assert "others=none " in out, out
 
 
+_ROOT_MOUNT = "22 1 259:1 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+
+
+def _fuse(dev, at):
+    return f"36 25 {dev} / {at} rw,nosuid,nodev - fuse.sshfs h:/ rw,user_id=0,group_id=0\n"
+
+
+def _fuse_abort(tmp_path, tasks, threads, conns=(50, 51, 314572805)):
+    """Run _FUSE_ABORT_SCRIPT for CID against a fake host: tasks maps "pid/tid" to (namespace name, cgroup text,
+    mountinfo text or None for a table that does not read); threads are the container cgroup's thread ids.
+    Returns (stdout, {connection id: abort file text})."""
+    import subprocess
+
+    from core.docker_utils import _FUSE_ABORT_SCRIPT
+
+    (tmp_path / "ns").mkdir()
+    for key, (ns, cgroup, mounts) in tasks.items():
+        pid, tid = key.split("/")
+        task = tmp_path / "proc" / pid / "task" / tid
+        (task / "ns").mkdir(parents=True)
+        (tmp_path / "ns" / ns).touch()
+        (task / "ns" / "mnt").symlink_to(tmp_path / "ns" / ns)   # one inode per namespace, as nsfs gives
+        (task / "cgroup").write_text(cgroup)
+        if mounts is not None:
+            (task / "mountinfo").write_text(mounts)
+    scope = tmp_path / "cg" / "system.slice" / f"docker-{CID}.scope"
+    scope.mkdir(parents=True)
+    (scope / "cgroup.threads").write_text("".join(f"{t}\n" for t in threads))
+    for c in conns:
+        (tmp_path / "conn" / str(c)).mkdir(parents=True)
+        (tmp_path / "conn" / str(c) / "abort").write_text("")
+    script = (_FUSE_ABORT_SCRIPT.replace("/sys/fs/cgroup", str(tmp_path / "cg"))
+              .replace("/sys/fs/fuse/connections", str(tmp_path / "conn")).replace("/proc/", f"{tmp_path}/proc/"))
+    ran = subprocess.run(["sh", "-c", script, "sh", CID], capture_output=True, text=True, timeout=20)
+    return ran.stdout.strip(), {c: (tmp_path / "conn" / str(c) / "abort").read_text() for c in conns}
+
+
+_POD_CGROUP = f"0::/system.slice/docker-{CID}.scope\n"
+_POD_MOUNTS = _ROOT_MOUNT + _fuse("0:50", "/mnt/own") + _fuse("0:51", "/mnt/hosts") + _fuse("300:5", "/mnt/big")
+
+
+def test_the_fuse_abort_aborts_only_the_pods_own_connections(tmp_path):
+    # 0:51 is also in the host's table: never aborted; 300:5 is major 300 (300<<20|5), printed whole
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT + _fuse("0:51", "/srv/shared")),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+        "100/101": ("pod", _POD_CGROUP, _POD_MOUNTS),
+    }, threads=[100, 101])
+    assert sorted(out.split(",")) == ["314572805", "50"], out
+    assert aborts == {50: "1\n", 51: "", 314572805: "1\n"}
+
+
+def test_the_fuse_abort_leaves_a_namespace_another_task_has_joined(tmp_path):
+    # a host process that entered the pod's namespace (nsenter) shares every connection in it
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT),
+        "7/7": ("pod", "0::/system.slice/ssh.service\n", _POD_MOUNTS),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+    }, threads=[100])
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+def test_the_fuse_abort_aborts_nothing_when_another_namespaces_table_does_not_read(tmp_path):
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", None),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+    }, threads=[100])
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+def test_the_fuse_abort_ignores_a_task_whose_cgroup_no_longer_names_the_container(tmp_path):
+    # the thread id was read from the pod's cgroup, but the task now behind it is another's
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT),
+        "100/100": ("other", "0::/system.slice/cron.service\n", _POD_MOUNTS),
+    }, threads=[100])
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
+def test_the_fuse_abort_runs_before_any_kill_whatever_docker_says_of_the_init():
+    from core.docker_utils import _FUSE_ABORT_SCRIPT
+
+    script = DockerCommand.kill_container_processes("pod_x")
+    abort = script.index(shlex.quote(_FUSE_ABORT_SCRIPT))
+    assert abort < script.index("kill -9 $pid") and abort < script.index("cgroup.kill")
+    assert abort < script.index("if [ -n \"$live\" ]")
+
+
 @pytest.mark.parametrize("cid", ["", "ab", CID[:-1], CID.upper(), "x" * 64, f"{CID[:-1]}*"])
 def test_the_direct_kill_touches_nothing_without_a_full_container_id(tmp_path, cid):
     out, kills = _cgroup_kill(tmp_path, cid, {f"docker/{CID}": True, "docker": False})
     assert kills == {f"docker/{CID}": ""}, out
-    assert out.strip() == "killed pid=none others=skipped", out
+    assert out.strip() == "killed pid=none fuse_aborted=skipped others=skipped", out
 
 
 @pytest.mark.asyncio
