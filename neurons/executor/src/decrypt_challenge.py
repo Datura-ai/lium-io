@@ -9,6 +9,9 @@ from ctypes import CDLL, c_longlong, POINTER, c_void_p, c_char_p
 # matrix_check) never set this, so they pay zero benchmark cost.
 os.environ.setdefault("TFLOPS_ENABLE", "1")
 
+# see the GPUs in the order the validator lists them, so identical cards do not fail the check; set before CUDA starts
+os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+
 
 class DMCompVerifyWrapper:
     def __init__(self, lib_name: str):
