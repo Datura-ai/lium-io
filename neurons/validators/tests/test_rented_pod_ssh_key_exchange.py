@@ -39,6 +39,33 @@ async def test_a_banner_whose_key_exchange_never_completes_is_no_banner():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        b"SSH-2.0-\xff\xfe\xfd\r\n",  # identification line that is not valid text
+        SSH2 + b"\x00\x00\x00\x0c\x0a\x14" + b"\xff" * 10,  # a KEXINIT packet that does not decode
+        SSH2 + b"\xff" * 64,  # binary garbage after the identification line
+    ],
+)
+async def test_a_malformed_reply_is_no_banner(reply):
+    async def answer_with(_reader, writer):
+        writer.write(reply)
+        await writer.drain()
+        await asyncio.sleep(0.2)
+        writer.close()
+
+    server = await asyncio.start_server(answer_with, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        assert await tcp_connect_fault("127.0.0.1", port, timeout=2.0) == ConnectOutcome(
+            PodSshResult.NO_BANNER
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_a_server_that_completes_the_key_exchange_is_banner():
     # no login is tried: a server that refuses every key still answers once its host key arrives
     server = await asyncssh.create_server(

@@ -47,7 +47,7 @@ async def tcp_connect_fault(host: str, port: int, timeout: float) -> ConnectOutc
     try:
         async with asyncio.timeout_at(deadline):
             key = await asyncssh.get_server_host_key(host, port, sock=sock, config=None)
-    except (TimeoutError, OSError, asyncssh.Error):
+    except Exception:  # any failed key exchange, a malformed reply's ValueError too, is no answer
         key = None
     finally:
         sock.close()
