@@ -8,7 +8,7 @@ import signal
 import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from typing import Awaitable, Callable, NoReturn
+from typing import Awaitable, Callable, NoReturn, TypeVar
 from uuid import UUID, uuid4
 
 import aiohttp
@@ -117,6 +117,7 @@ from clients.handlers.backup_handler import BackupHandler
 from services.node_host import trusted_session
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 # DAH-2792: the keepalive pong queues behind a scoring-cycle burst and missed the 20 s default;
 # mirrors ws_ping_* in compute-app apps/server/src/core/uvicorn_worker.py, which holds the burst.
@@ -334,10 +335,13 @@ class ComputeClient:
         self.subtensor_client = await SubtensorClient.initialize(chain_reads_in_thread=True)
         await self.take_connector_lead()
 
-        try:
-            await self.miner_service.redis_service.clear_running_backend_commands()
-        except Exception:
-            logger.exception("Failed to clear running backend commands on connector start")
+        # before any command is accepted: a running claim no sweep handled would hold its command for good
+        await self._until_stored(
+            "clear running backend commands on connector start",
+            lambda: self.miner_service.redis_service.clear_running_backend_commands(
+                CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+            ),
+        )
         await self.fail_creates_cut_off_by_restart_until_done()
         asyncio.create_task(self.handle_send_messages())
         asyncio.create_task(self.subscribe_mesages_from_redis())
@@ -1149,7 +1153,7 @@ class ComputeClient:
         redis_service = self.miner_service.redis_service
         # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs
         kept = isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
-        claim = BackendCommand(state="running", owner=uuid4().hex).model_dump_json()
+        claim = BackendCommand(state="running", owner=uuid4().hex, kept=kept).model_dump_json()
         try:
             existing = await redis_service.claim_backend_command(command_id, claim)
         except Exception as exc:
@@ -1167,8 +1171,10 @@ class ComputeClient:
             try:
                 await redis_service.index_kept_reset_answer(job_request.pod_id, command_id)
             except Exception as exc:
-                with suppress(Exception):  # unreleased, the claim lapses after BACKEND_COMMAND_CLAIM_TTL_SECONDS
-                    await redis_service.update_backend_command(command_id, claim, "", 0)
+                await self._until_stored(
+                    f"release backend command {command_id}",
+                    lambda: redis_service.update_backend_command(command_id, claim, "", 0),
+                )
                 return await self._reply_reset_not_kept(job_request, exc)
 
         responses: list[str] = []
@@ -1176,7 +1182,6 @@ class ComputeClient:
         # a kept answer is published only once stored: a receipt for it must never find the claim still running
         held: list | None = [] if kept else None
         held_token = _held_kept_answers.set(held)
-        heartbeat = asyncio.create_task(self._refresh_backend_command(command_id, claim))
         succeeded = False
         try:
             result = await self._run_miner_job(job_request)
@@ -1185,25 +1190,33 @@ class ComputeClient:
         finally:
             _held_kept_answers.reset(held_token)
             command_responses.reset(token)
-            heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat
             # A failure without any answer releases the claim so a retry can run.
             value = (
                 BackendCommand(state="finished", responses=responses).model_dump_json()
                 if succeeded or responses
                 else ""
             )
-            try:
-                await redis_service.update_backend_command(
+            # a claim left running holds its command for good, so the end is stored before the command counts as done
+            stored = await self._until_stored(
+                f"finish backend command {command_id}",
+                lambda: redis_service.update_backend_command(
                     command_id, claim, value, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
-                )
-            except Exception:
-                logger.exception("Failed to finish backend command: %s", command_id)
-            if held:
+                ),
+            )
+            # a claim taken from this run (a connector start cut it off) has its answer from the new leader only
+            if held and stored:
                 async with self.lock:
                     for message in held:
                         self.message_queue.append(message)
+
+    async def _until_stored(self, what: str, store: Callable[[], Awaitable[T]]) -> T:
+        """Retries an owner-checked Redis write until it lands; a repeat after a lost reply changes nothing."""
+        while True:
+            try:
+                return await store()
+            except Exception:
+                logger.exception("Failed to %s; retrying", what)
+                await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
 
     async def _reply_reset_not_kept(self, job_request: ResetPodGpuRequest, exc: Exception) -> None:
         """A reset whose answer cannot be kept until the receipt is never run: a resend after a lost answer would
@@ -1224,6 +1237,8 @@ class ComputeClient:
         self, job_request: BaseServerRequest, existing: BackendCommand
     ) -> None:
         command_id = job_request.command_id
+        # a reset cut off by a connector start is running too: its result is unknown, so it is never answered or run
+        # again, and the backend's own deadline for the reset ends its hold on the pod
         if existing.state == "finished":
             try:
                 replies = [BaseValidatorResponse.parse(raw) for raw in existing.responses]
@@ -1252,18 +1267,6 @@ class ComputeClient:
                     }),
                 )
             )
-
-    async def _refresh_backend_command(self, command_id: str, claim: str) -> None:
-        ttl = settings.BACKEND_COMMAND_CLAIM_TTL_SECONDS
-        interval = min(settings.BACKEND_COMMAND_HEARTBEAT_SECONDS, ttl / 3)
-        while True:
-            await asyncio.sleep(interval)
-            try:
-                await self.miner_service.redis_service.update_backend_command(
-                    command_id, claim, claim, ttl
-                )
-            except Exception:
-                logger.exception("Failed to refresh backend command claim: %s", command_id)
 
     async def _run_miner_job(
         self,
@@ -1632,13 +1635,16 @@ class ComputeClient:
         extra = get_extra_info(self.logging_extra)
         while True:
             await asyncio.sleep(LEAD_RENEWAL_INTERVAL_SECONDS)
+            # one handler for every Redis error, the re-take included: an error escaping it would end this task, and a
+            # start-up write waiting on the lead would then retry for good
             try:
-                await lock.reacquire()
-            except redis.exceptions.LockNotOwnedError:
-                # expired in a Redis outage or a stalled loop: lead on if nobody took over, else stop
-                if not await lock.acquire(blocking=False):
-                    logger.error(_m("Another connector took the lead; exiting", extra=extra))
-                    os._exit(1)
+                try:
+                    await lock.reacquire()
+                except redis.exceptions.LockNotOwnedError:
+                    # expired in a Redis outage or a stalled loop: lead on if nobody took over, else stop
+                    if not await lock.acquire(blocking=False):
+                        logger.error(_m("Another connector took the lead; exiting", extra=extra))
+                        os._exit(1)
             except Exception as exc:
                 logger.warning(_m("Could not renew the connector lead", extra={**extra, "error": str(exc)}))
 

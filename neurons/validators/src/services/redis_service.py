@@ -336,10 +336,25 @@ class _CommandLock:
 
 
 
+class ConnectorLeadLost(Exception):
+    """A start-up write found the lead key no longer holding this connector's token."""
+
+
 class BackendCommand(BaseModel):
     state: Literal["running", "finished"]
     owner: str = ""
     responses: list[str] = []
+    kept: bool = False  # a reset whose answer is kept until the backend's receipt
+
+    @property
+    def cut_off(self) -> bool:
+        return self.state == "running" and self.owner == CUT_OFF_OWNER
+
+
+# A kept reset's run a connector start found running: its result is unknown, so it is never answered or run again.
+# Stored as a running claim of this owner, a shape every earlier validator reads (a rollback's start-up clear removes it,
+# as it did any claim).
+CUT_OFF_OWNER = "cut-off"
 
 
 class InflightBackendCreate(BaseModel):
@@ -1393,9 +1408,9 @@ class RedisService:
     async def claim_backend_command(self, command_id: str, claim: str) -> BackendCommand | None:
         key = f"{BACKEND_COMMAND_PREFIX}{command_id}"
         while True:
-            if await self.redis.set(
-                key, claim, nx=True, ex=settings.BACKEND_COMMAND_CLAIM_TTL_SECONDS
-            ):
+            # no expiry: a run outlasting any TTL (a frozen process) must never let a resend start a second run; a
+            # dead process's claim is cleared on the next connector start
+            if await self.redis.set(key, claim, nx=True):
                 return None
             existing = await self.redis.get(key)
             if existing is not None:
@@ -1405,10 +1420,10 @@ class RedisService:
 
     async def update_backend_command(
         self, command_id: str, claim: str, value: str, ttl: int
-    ) -> None:
-        """ttl 0 keeps the value until it is deleted."""
+    ) -> bool:
+        """ttl 0 keeps the value until it is deleted. False: the claim was no longer this one, nothing was written."""
         # Compare ownership atomically: a stale job must not touch a retry's claim.
-        await self.redis.eval(
+        written = await self.redis.eval(
             """
             if redis.call('GET', KEYS[1]) == ARGV[1] then
                 if ARGV[2] == '' then
@@ -1426,6 +1441,7 @@ class RedisService:
             value,
             ttl,
         )
+        return written is not None  # no match returns nil; a DEL or SET returns its reply
 
     async def index_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
         await self.redis.sadd(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
@@ -1439,7 +1455,8 @@ class RedisService:
         resend of it can never start a second run."""
         value = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
         if value is not None:
-            if BackendCommand.model_validate_json(value).state == "running":
+            command = BackendCommand.model_validate_json(value)
+            if command.state == "running" and not command.cut_off:
                 return
             await self.update_backend_command(command_id, value, "", 0)
         await self.redis.srem(index_key, command_id)
@@ -1462,11 +1479,48 @@ class RedisService:
                 if command_id not in awaited:
                     await self._drop_finished_reset_answer(key, command_id)
 
-    async def clear_running_backend_commands(self) -> None:
+    async def clear_running_backend_commands(self, lead_key: str, lead_token: bytes | str) -> None:
+        """A connector start: a running claim lets its command run again, except a kept reset's. That run may still be
+        going in a frozen process the lead passed from, so it is marked cut off: its resend is neither answered nor rerun,
+        and the backend's deadline for the reset ends it.
+
+        Each write holds only while lead_key still holds lead_token: a start that lost the lead mid-way (a retry after
+        a stall) never touches the claims of the connector leading now. A refused write raises ConnectorLeadLost, so
+        the start is retried under the current lead and never counts as done with claims left behind."""
         async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):
             value = await self.redis.get(key)
-            if value is not None and BackendCommand.model_validate_json(value).state == "running":
-                await self.redis.delete(key)
+            if value is None:
+                continue
+            command = BackendCommand.model_validate_json(value)
+            if command.state != "running":
+                continue
+            command_id = (key.decode() if isinstance(key, bytes) else key).removeprefix(BACKEND_COMMAND_PREFIX)
+            if command.cut_off:
+                continue
+            cut_off = (
+                BackendCommand(state="running", owner=CUT_OFF_OWNER, kept=True).model_dump_json() if command.kept else ""
+            )
+            written = await self.redis.eval(
+                """
+                if redis.call('GET', KEYS[2]) ~= ARGV[3] then
+                    return -1
+                end
+                if redis.call('GET', KEYS[1]) == ARGV[1] then
+                    if ARGV[2] == '' then
+                        return redis.call('DEL', KEYS[1])
+                    end
+                    return redis.call('SET', KEYS[1], ARGV[2])
+                end
+                """,
+                2,
+                f"{BACKEND_COMMAND_PREFIX}{command_id}",
+                lead_key,
+                value,
+                cut_off,
+                lead_token,
+            )
+            if written == -1:
+                raise ConnectorLeadLost(lead_key)
 
     async def add_inflight_backend_create(
         self,

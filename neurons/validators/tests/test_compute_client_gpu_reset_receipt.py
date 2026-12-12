@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from clients.compute_client import ComputeClient, OutgoingMessages
-from core.config import settings
 from payload_models.payloads import (
     AwaitedGpuResets,
     ContainerDeleteOnNodeLeftRequest,
@@ -16,7 +15,7 @@ from payload_models.payloads import (
     ResetPodGpuRequest,
 )
 from services.redis_service import BACKEND_COMMAND_PREFIX, BackendCommand, RedisService
-from test_compute_client_command_dedup import FakeRedis
+from test_compute_client_command_dedup import LEAD_KEY, LEAD_TOKEN, FakeRedis
 
 POD = dict(miner_hotkey="miner", executor_id="executor", pod_id="pod")
 
@@ -24,8 +23,8 @@ POD = dict(miner_hotkey="miner", executor_id="executor", pod_id="pod")
 class KeepingRedis(FakeRedis):
     """FakeRedis plus sets, and a Lua SET with ttl 0 that keeps the value until deleted."""
 
-    async def set(self, key, value, *, nx=False, ex):
-        return await super().set(key, value, nx=nx, ex=float("inf") if ex == 0 else ex)
+    async def set(self, key, value, *, nx=False, ex=None):
+        return await super().set(key, value, nx=nx, ex=None if ex == 0 else ex)
 
     async def sadd(self, key, member):
         self.values.setdefault(key, (set(), float("inf")))[0].add(member)
@@ -38,11 +37,10 @@ class KeepingRedis(FakeRedis):
 
 
 @pytest.fixture
-def client(monkeypatch):
-    monkeypatch.setattr(settings, "BACKEND_COMMAND_CLAIM_TTL_SECONDS", 3)
-    monkeypatch.setattr(settings, "BACKEND_COMMAND_HEARTBEAT_SECONDS", 0.001)
+def client():
     service = RedisService.__new__(RedisService)
     service.redis = KeepingRedis()
+    service.redis.values[LEAD_KEY] = (LEAD_TOKEN, float("inf"))  # this connector leads
     service.lock = asyncio.Lock()
     client = ComputeClient.__new__(ComputeClient)
     client.message_queue = OutgoingMessages()
@@ -169,7 +167,7 @@ async def test_the_answer_is_stored_before_it_is_published(client):
     async def update_backend_command(command_id, claim, value, ttl):
         if value and BackendCommand.model_validate_json(value).state == "finished":
             published_when_stored.append(list(client.message_queue))
-        await store(command_id, claim, value, ttl)
+        return await store(command_id, claim, value, ttl)
 
     service.update_backend_command = update_backend_command
 
@@ -264,6 +262,63 @@ async def test_a_reset_still_running_keeps_its_claim_through_the_list(client):
     await task
 
     assert client.miner_service.handle_container.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_validator_frozen_past_any_claim_window_runs_the_reset_once_and_replays_that_run(client):
+    # DAH-7508 stand: `docker pause` froze the run and its claim refresh, the claim expired, and the backend's resend
+    # on the reconnect started a second reset whose answer was then dropped
+    started, finish = asyncio.Event(), asyncio.Event()
+    first = PodGpuResetResult(**POD, request_id="reset", ok=False, error_code="ExecutorUnreachable")
+
+    async def handle_container(job):
+        started.set()
+        await finish.wait()
+        return first
+
+    client.miner_service.handle_container.side_effect = handle_container
+    redis = client.miner_service.redis_service.redis
+    task = asyncio.create_task(client.miner_driver(reset()))
+    await asyncio.wait_for(started.wait(), 1)
+    redis.now += 10 * 3600  # frozen: no refresh ran in all that time
+    resend = asyncio.create_task(client.miner_driver(reset()))
+    await asyncio.sleep(0.01)
+    finish.set()
+    await asyncio.gather(task, resend)
+    await client.miner_driver(reset())  # the next resend replays the one run's answer
+
+    assert client.miner_service.handle_container.await_count == 1
+    assert client.message_queue == [first, first]
+
+
+@pytest.mark.asyncio
+async def test_a_connector_taking_the_lead_from_a_frozen_one_never_runs_its_reset_again(client):
+    # DAH-7508: a standby took the lead while the leader was frozen mid-reset; its start-up clear let the backend's
+    # resend start a second reset of the same command
+    started, finish = asyncio.Event(), asyncio.Event()
+    runs = []
+
+    async def handle_container(job):
+        runs.append(job)
+        started.set()
+        await finish.wait()
+        return PodGpuResetResult(**POD, request_id="reset", ok=True, container_restarted=True)
+
+    client.miner_service.handle_container.side_effect = handle_container
+    task = asyncio.create_task(client.miner_driver(reset()))
+    await asyncio.wait_for(started.wait(), 1)
+    # the new leader's start
+    await client.miner_service.redis_service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
+    resend = asyncio.create_task(client.miner_driver(reset()))  # the backend's resend to the new leader
+    await asyncio.sleep(0.01)
+    finish.set()  # the frozen leader's run ends; its answer has no claim left to store into
+    await asyncio.gather(task, resend)
+    await client.miner_driver(reset())  # a later resend
+
+    assert len(runs) == 1
+    # its result is unknown: nothing is published, not even the frozen run's own result, until the backend's deadline
+    assert client.message_queue == []
+    assert BackendCommand.model_validate_json(await kept_answer(client)).cut_off
 
 
 @pytest.mark.asyncio
