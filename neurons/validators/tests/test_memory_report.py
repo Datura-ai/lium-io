@@ -29,6 +29,51 @@ def test_a_type_that_grows_between_reports_is_named_first():
     del leak
 
 
+def test_an_untracked_str_cache_shows_as_allocated_blocks_growth_with_flat_tracked_counts():
+    async def in_loop():
+        before = memory_report.count_types()
+        last = memory_report.report(None, before)
+        # one tracked dict, 400k untracked strings
+        cache = {f"key-{i}": f"value-{i}" for i in range(200_000)}
+        summary = memory_report.report(before, memory_report.count_types(), last)
+        return cache, summary
+
+    cache, summary = asyncio.run(in_loop())
+
+    assert summary["allocated_blocks_delta"] >= 400_000
+    assert sum(n for _, n in summary["grew_most"]) < 1000
+    del cache
+
+
+def test_a_failed_report_is_logged_and_the_next_one_still_runs(monkeypatch, caplog):
+    monkeypatch.setattr(memory_report, "REPORT_SECONDS", 0.01)
+    real_count = memory_report.count_types
+    calls = []
+
+    def count_types():
+        calls.append(1)
+        if len(calls) == 1:
+            raise MemoryError
+        return real_count()
+
+    monkeypatch.setattr(memory_report, "count_types", count_types)
+
+    async def run():
+        task = asyncio.create_task(memory_report.run_memory_report())
+        for _ in range(500):
+            if _reports(caplog) >= 1:
+                break
+            await asyncio.sleep(0.02)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    with caplog.at_level(logging.INFO, logger=memory_report.__name__):
+        asyncio.run(run())
+
+    assert any("report failed" in r.getMessage() and r.exc_info for r in caplog.records)
+    assert _reports(caplog) >= 1
+
+
 def test_the_report_task_logs_every_interval_until_cancelled(monkeypatch, caplog):
     monkeypatch.setattr(memory_report, "REPORT_SECONDS", 0.01)
 
