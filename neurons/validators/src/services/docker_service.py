@@ -11262,9 +11262,10 @@ class DockerService:
         """The build volume's size: the disk the renter ordered, cut to what the data root measures free now. At the
         export the same disk holds four things each at most this size: what the build wrote to its own volume (still
         there until the build container is removed), the built image loaded on the host, the build's staged copy and
-        the host's staged copy, plus the flatten margin. So the volume is at most a quarter of the free disk beyond
-        that margin and resolve_volume_sizing's headroom, and any image the build can make is loadable on an
-        otherwise idle node. A failed measure keeps the ordered size: the export's own room check still refuses what
+        the host's staged copy, plus the flatten margin and what the node's other pods were granted but have not
+        written (read as the export's room check reads it). So the volume is at most a quarter of the free disk beyond
+        those and resolve_volume_sizing's headroom, and any image the build can make is loadable unless the node
+        changes meanwhile. A failed measure keeps the ordered size: the export's own room check still refuses what
         does not fit."""
         ordered = min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB)
         try:
@@ -11272,12 +11273,14 @@ class DockerService:
             if not root:
                 raise ValueError("docker data root unreadable")
             avail = await self._get_fs_available_bytes(ssh_client, root)
+            layers_res = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=timeout_s)
+            granted = _neighbours_unwritten_bytes(str(layers_res.stdout or ""), self.get_container_name(payload))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning(_m("custom_build_volume_unmeasured", extra=get_extra_info({**log_extra, "error": str(exc)})))
             return ordered
-        spare = avail - FLATTEN_DISK_MARGIN_BYTES - _FRESH_SIZING_HEADROOM_GB * _FRESH_SIZING_GB_BYTES
+        spare = avail - granted - FLATTEN_DISK_MARGIN_BYTES - _FRESH_SIZING_HEADROOM_GB * _FRESH_SIZING_GB_BYTES
         return max(min(ordered, math.floor(spare / 4 / _FRESH_SIZING_GB_BYTES)), 1)
 
     async def _custom_build_image(
