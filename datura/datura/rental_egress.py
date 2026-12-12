@@ -41,8 +41,11 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# What `/version` lists when the executor applies these rules itself; the validator then only reads them.
-RENTAL_EGRESS_CAPABILITY = "rental_egress/1"
+# What `/version` lists when the executor applies these rules itself; the validator then only reads them. /2: its
+# rules drop every METADATA_CIDRS range; an executor listing only /1 drops link-local alone, so the validator applies.
+RENTAL_EGRESS_CAPABILITY = "rental_egress/2"
+# Still listed by a /2 executor, so a validator not yet updated only reads its fuller set and never rewrites it smaller.
+RENTAL_EGRESS_CAPABILITY_V1 = "rental_egress/1"
 RENTAL_NETWORK_NAME = "lium-rentals"
 # marks a rental's own bridge (``lium-rentals-<pod>``): every one of them is in the rules, its pod started or not
 POD_NETWORK_LABEL = "io.lium.network"
@@ -69,8 +72,8 @@ HELPER_TIMEOUT_SECONDS = 90
 # The IPv4 link-local /16 that holds the cloud metadata address.
 LINK_LOCAL_CIDR = str(ipaddress.ip_network("169.254.169.254/16", strict=False))
 # Every cloud metadata address a rental is kept off: link-local, and the two clouds whose metadata sits outside it
-# (Azure's wire server, also its DNS, so DNS stays open as for link-local; Alibaba's metadata). The read-back still
-# requires only the link-local drops, so an executor whose helper predates these does not read as unguarded.
+# (Azure's wire server, also its DNS, so DNS stays open as for link-local; Alibaba's metadata). Every read-back
+# requires all of them: an executor whose helper predates these lists only RENTAL_EGRESS_CAPABILITY_V1 and is applied to.
 METADATA_CIDRS = (LINK_LOCAL_CIDR, "168.63.129.16/32", "100.100.100.200/32")
 
 
@@ -461,9 +464,10 @@ def boot_restore_read_script(bridges: list[str], host_root: str = HOST_ROOT) -> 
     name = BOOT_UNIT.rsplit("/", 1)[1]
     need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
     lacks = "; ".join(
-        f"grep -qF -- {shlex.quote(drop_rule(bridge, proto))} {script} || "
-        f"echo {shlex.quote(f'boot restore not installed: boot rules lack the {proto} drop of {bridge}')}"
+        f"grep -qF -- {shlex.quote(drop_rule(bridge, proto, cidr))} {script} || "
+        f"echo {shlex.quote(f'boot restore not installed: boot rules lack the {proto} drop of {bridge} to {cidr}')}"
         for bridge in bridges
+        for cidr in METADATA_CIDRS
         for proto in PROTOCOLS
     )
     return (
@@ -667,6 +671,12 @@ def _mark_needed(value: str) -> bool:
 _DROPPED_PROTOCOLS = ("tcp", "udp", "6", "17", "all", "0")
 
 
+def _overlaps_metadata(value: str) -> bool:
+    """Whether the address or range ``value`` overlaps any range our drops drop (ValueError when unparsable)."""
+    net = ipaddress.ip_network(value, strict=False)
+    return any(net.overlaps(ipaddress.ip_network(cidr)) for cidr in METADATA_CIDRS)
+
+
 def _matches(tokens: list[str], bridge: str, out_devs: frozenset[str] | None = None, marked: bool = True) -> bool:
     """Whether a rule's conditions can match traffic our drops for ``bridge`` drop (tcp or udp in from ``bridge`` to
     link-local, other than DNS). Each of these keeps it off that traffic: another in-interface; an out-interface no
@@ -693,7 +703,7 @@ def _matches(tokens: list[str], bridge: str, out_devs: frozenset[str] | None = N
             return False
         if token == "-d":
             try:
-                if not ipaddress.ip_network(value, strict=False).overlaps(ipaddress.ip_network(LINK_LOCAL_CIDR)):
+                if not _overlaps_metadata(value):
                     return False
             except (TypeError, ValueError):  # an IPv6 or unparsable address: taken as able to match
                 pass
@@ -736,9 +746,7 @@ def _route_devs(routes: str) -> frozenset[str]:
         if not line[0].isspace() and tokens[0] != "nexthop":  # a multipath route's next hops are lines of their own
             dst = tokens[1] if tokens[0] in _ROUTE_TYPES and len(tokens) > 1 else tokens[0]
             try:
-                covers = dst == "default" or ipaddress.ip_network(dst, strict=False).overlaps(
-                    ipaddress.ip_network(LINK_LOCAL_CIDR)
-                )
+                covers = dst == "default" or _overlaps_metadata(dst)
             except ValueError:
                 covers = True  # unparsable: taken as covering
         if covers and "dev" in tokens[:-1]:
@@ -818,7 +826,9 @@ def missing_rules(read_stdout: str, bridges: list[str]) -> list[str]:
     return [
         bridge
         for bridge in bridges
-        if any(_chunks(drop_rule(bridge, proto).split()) not in present for proto in PROTOCOLS)
+        if any(
+            _chunks(drop_rule(bridge, proto, cidr).split()) not in present for cidr in METADATA_CIDRS for proto in PROTOCOLS
+        )
         or any(_lets_through_from(rule, bridge, chains, out_devs=out_devs, marked=marked(bridge)) for rule in ahead)
     ]
 

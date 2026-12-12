@@ -930,9 +930,9 @@ def _capable(monkeypatch, capabilities=(rental_egress.RENTAL_EGRESS_CAPABILITY,)
 
 
 # `iptables -S <chain>` as the host prints it: options in its own order, with the -m module the rule loads.
-def _listed(chain, bridge):
+def _listed(chain, bridge, cidrs=METADATA_CIDRS):
     return "".join(
-        f"-A {chain} -d {LINK_LOCAL_CIDR} -i {bridge} -p {p} -m {p} ! --dport 53 -j DROP\n" for p in ("tcp", "udp")
+        f"-A {chain} -d {c} -i {bridge} -p {p} -m {p} ! --dport 53 -j DROP\n" for c in cidrs for p in ("tcp", "udp")
     )
 
 
@@ -957,6 +957,15 @@ async def test_rules_in_place_on_a_capable_executor_are_read_and_never_written(c
     [read, boot] = _helper_calls(ssh)
     assert _read_only(ssh) and rental_egress.HOST_LOCK in read and "boot restore not installed" in boot
     assert check._last_run  # read once per interval while they are in place
+
+
+@pytest.mark.asyncio
+async def test_an_executor_listing_only_the_first_capability_is_applied_to_not_read(context_factory, monkeypatch):
+    # its own helper drops link-local alone, so the validator writes the full set rather than trusting its read
+    _capable(monkeypatch, (rental_egress.RENTAL_EGRESS_CAPABILITY_V1,))
+    ssh = _ssh()
+    result = await RentalEgressGuardCheck(on_completion=False).run(context_factory(ssh=ssh))
+    assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED" and not _read_only(ssh)
 
 
 @_FAIL_CLOSED_READ_OFF
@@ -1377,14 +1386,15 @@ def test_missing_rules_accepts_the_hosts_listing_and_nothing_weaker():
     full = _listed(CHAINS[0], "br-0123456789ab") + _listed(CHAINS[0], "docker0")
     assert rental_egress.missing_rules(full, bridges) == []
     # our own append form, as the test iptables keeps it
-    appended = "".join(f"-A X {rental_egress.drop_rule(b, p)}\n" for b in bridges for p in ("tcp", "udp"))
-    assert rental_egress.missing_rules(appended, bridges) == []
-    # the full set the apply writes now (every metadata range) reads as in place too; `full` above, link-local only,
-    # is what an older helper writes and still reads as in place, so it is never held as unguarded
     applied = "".join(f"-A X {rule}\n" for b in bridges for rule in _drops(b))
     assert rental_egress.missing_rules(applied, bridges) == []
+    # what an older helper writes (link-local only) leaves the other metadata ranges open: missing, so it is applied
+    link_local_only = "".join(_listed(CHAINS[0], b, (LINK_LOCAL_CIDR,)) for b in bridges)
+    assert rental_egress.missing_rules(link_local_only, bridges) == bridges
+    for cidr in METADATA_CIDRS:
+        assert rental_egress.missing_rules(full.replace(f"-d {cidr} -i docker0 -p tcp", "-d 192.0.2.9/32 -i docker0 -p tcp"), bridges) == ["docker0"]
     assert rental_egress.missing_rules(_listed(CHAINS[0], "docker0"), bridges) == ["br-0123456789ab"]
-    udp_only = _listed(CHAINS[0], "docker0").splitlines()[1]
+    udp_only = "".join(line + "\n" for line in _listed(CHAINS[0], "docker0").splitlines() if "-p udp" in line)
     assert rental_egress.missing_rules(udp_only, ["docker0"]) == ["docker0"]
     narrowed = full.replace("-i docker0 -p tcp", "-i docker0 -s 192.0.2.2/32 -p tcp")
     assert rental_egress.missing_rules(narrowed, bridges) == ["docker0"]
@@ -1417,6 +1427,7 @@ def _build_dns_rules(dns_server: str) -> list[str]:
         ("build_dns", []),  # a custom build's DNS rule to a link-local resolver: DNS only, which the drops let through
         ("outside_link_local", []),  # nowhere near link-local
         ("link_local_http", ["br-0123456789ab"]),
+        ("other_metadata_http", ["br-0123456789ab"]),  # a metadata range outside link-local is dropped too
         ("any_but_dns", ["br-0123456789ab"]),
         ("not_a_private_range", ["br-0123456789ab"]),
     ],
@@ -1427,6 +1438,7 @@ def test_a_rule_ahead_of_our_jump_counts_only_if_it_can_pass_what_our_drops_drop
         "build_dns": _build_dns_rules(str(dns)),
         "outside_link_local": ["-s 192.0.2.5/32 -d 192.0.2.80/32 -p tcp -m tcp --dport 443 -j ACCEPT"],
         "link_local_http": [f"-s 192.0.2.5/32 -d {metadata}/32 -p tcp -m tcp --dport 80 -j ACCEPT"],
+        "other_metadata_http": [f"-d {METADATA_CIDRS[2]} -p tcp -m tcp --dport 80 -j ACCEPT"],
         "any_but_dns": ["-p udp -m udp ! --dport 53 -j ACCEPT"],
         "not_a_private_range": ["! -d 192.0.2.0/24 -j ACCEPT"],
     }[case]
@@ -2427,13 +2439,19 @@ def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
     reloads = (state / "reloads").read_text()
     assert boot_read() == []
     assert boot_read([*bridges, "br-fedcba987654"]) == [
-        f"boot restore not installed: boot rules lack the {proto} drop of br-fedcba987654" for proto in ("tcp", "udp")
+        f"boot restore not installed: boot rules lack the {proto} drop of br-fedcba987654 to {cidr}"
+        for cidr in METADATA_CIDRS
+        for proto in ("tcp", "udp")
     ]
     # stand 2544-26 at e855c68: one protocol's drop gone while the bridge is still named elsewhere is not installed
     boot = root / rental_egress_guard.BOOT_SCRIPT.lstrip("/")
     full = boot.read_text()
     boot.write_text(full.replace(rental_egress.drop_rule(bridges[0], "udp"), "", 1))
-    assert boot_read() == [f"boot restore not installed: boot rules lack the udp drop of {bridges[0]}"]
+    assert boot_read() == [f"boot restore not installed: boot rules lack the udp drop of {bridges[0]} to {LINK_LOCAL_CIDR}"]
+    # a boot copy an older helper wrote (link-local only) is not installed either
+    other = METADATA_CIDRS[2]
+    boot.write_text(full.replace(rental_egress.drop_rule(bridges[0], "tcp", other), "", 1))
+    assert boot_read() == [f"boot restore not installed: boot rules lack the tcp drop of {bridges[0]} to {other}"]
     boot.write_text(full)
     (root / rental_egress_guard.BOOT_DROPIN.lstrip("/")).unlink()
     assert boot_read() == ["boot restore not installed: drop-in not written"]

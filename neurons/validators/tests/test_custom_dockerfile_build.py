@@ -1373,7 +1373,7 @@ def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_ho
         assert "src=/var/lib/docker/vloopback-v3,dst=/b" in log.read_text()
 
 
-def _run_export_with_plugin(tmp_path, plugin_answer, free, volume_bytes):
+def _run_export_with_plugin(tmp_path, plugin_answer, free, volume_bytes, image_bytes=_GIB):
     """The export command against a fake docker whose plugin inspect prints `plugin_answer` (the command's template
     output), every path on one filesystem with `free` bytes; returns (exit status, docker's argument log)."""
     import services.docker_service as ds
@@ -1397,7 +1397,7 @@ def _run_export_with_plugin(tmp_path, plugin_answer, free, volume_bytes):
         "exit 0\n"
     )
     docker.chmod(0o755)
-    cmd = ds.custom_build_export_command("dind_x", "img:1", _GIB, 5, 0, "", "vloopback", volume_bytes)
+    cmd = ds.custom_build_export_command("dind_x", "img:1", image_bytes, 5, 0, "", "vloopback", volume_bytes)
     cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
     cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(tmp_path / "sized"))
     result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
@@ -1442,6 +1442,30 @@ def test_the_staged_copies_reserve_the_build_volume_size_not_the_image_size(tmp_
     )
 
     assert status == (0 if loaded else 95)
+
+
+@pytest.mark.asyncio
+async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_fits(svc, tmp_path, monkeypatch):
+    # a whole-node rent orders more than the disk has free: sized from the order, the export's two staged copies
+    # alone outgrew the disk and every build refused (95). Sized from the measured free disk, even an image as big as
+    # the volume loads on that disk; an unreadable measure keeps the ordered size for the export's check to judge.
+    free = 100 * _GIB
+    payload = _base_payload(dockerfile_content="FROM alpine\n")
+    payload.storage_limit_gb, payload.volume_limit_gb = 2000, 2000
+    monkeypatch.setattr(svc, "get_docker_root_dir", AsyncMock(return_value="/var/lib/docker"))
+    monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(return_value=free))
+
+    volume_gb = await svc._custom_build_volume_gb(Mock(), payload, 5, {})
+
+    assert 0 < volume_gb < 2000
+    volume = volume_gb * _GIB
+    for image in (_GIB, volume):  # a small image, and the largest the volume can hold
+        status, _log = _run_export_with_plugin(
+            tmp_path / str(image), "abc\nenv\tDATA_DIR=/srv/x\nmount\t/srv\t/\n", free, volume, image
+        )
+        assert status == 0
+    monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(side_effect=Exception("df failed")))
+    assert await svc._custom_build_volume_gb(Mock(), payload, 5, {}) == 2000 + 2000
 
 
 def test_without_a_build_volume_the_build_staged_copy_counts_on_the_data_root(tmp_path):

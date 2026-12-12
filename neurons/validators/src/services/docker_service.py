@@ -11256,6 +11256,28 @@ class DockerService:
         await self.stream_log(f"Fetched build context ({len(build_context)} bytes)", "success", log_tag)
         return build_context
 
+    async def _custom_build_volume_gb(
+        self, ssh_client: asyncssh.SSHClientConnection, payload: ContainerCreateRequest, timeout_s: int, log_extra: dict
+    ) -> int:
+        """The build volume's size: the disk the renter ordered, cut to what the data root measures free now. The
+        export later needs room for the built image, the build's staged copy and the host's staged copy, each at most
+        this size, plus the flatten margin; so the volume is at most a third of the free disk beyond that margin and
+        resolve_volume_sizing's headroom, and any image the build can make is loadable on an otherwise idle node.
+        A failed measure keeps the ordered size: the export's own room check still refuses what does not fit."""
+        ordered = min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB)
+        try:
+            root = await self.get_docker_root_dir(ssh_client, timeout_s)
+            if not root:
+                raise ValueError("docker data root unreadable")
+            avail = await self._get_fs_available_bytes(ssh_client, root)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(_m("custom_build_volume_unmeasured", extra=get_extra_info({**log_extra, "error": str(exc)})))
+            return ordered
+        spare = avail - FLATTEN_DISK_MARGIN_BYTES - _FRESH_SIZING_HEADROOM_GB * _FRESH_SIZING_GB_BYTES
+        return max(min(ordered, math.floor(spare / 3 / _FRESH_SIZING_GB_BYTES)), 1)
+
     async def _custom_build_image(
         self,
         ssh_client: asyncssh.SSHClientConnection,
@@ -11400,7 +11422,7 @@ class DockerService:
                 build_volume_driver = await self._pick_loopback_driver_for_new_volume(
                     ssh_client, setup_timeout_s, default_extra, None
                 )
-                build_volume_gb = min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB)
+                build_volume_gb = await self._custom_build_volume_gb(ssh_client, payload, setup_timeout_s, default_extra)
                 build_storage = custom_build_storage_mount(build_volume_driver, build_volume_gb)
                 # docker_size's whole MiB: the bytes each of its volumes can grow to
                 build_volume_bytes = int(build_volume_gb * 1024) * 1024**2
