@@ -912,6 +912,8 @@ class InstalledPluginSSHClient(RecordingSSHClient):
         # `docker plugin create` records the name without the registry
         (docker_service_module.S3FS_PLUGIN_IMAGE, True),
         (f"docker.io/{docker_service_module.S3FS_PLUGIN_IMAGE}-old", False),
+        # the build before the growing part size (one file capped at ~97.7 GiB), so its instances are replaced
+        ("docker.io/daturaai/compute-subnet-validator:s3fs-volume-plugin", False),
     ],
 )
 def test_only_our_plugin_build_counts_as_current(reference, current):

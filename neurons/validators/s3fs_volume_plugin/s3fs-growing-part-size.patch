@@ -1,0 +1,236 @@
+diff -ruN a/src/curl.cpp b/src/curl.cpp
+--- a/src/curl.cpp	2024-10-25 17:42:53.000000000 +0000
++++ b/src/curl.cpp	2026-12-02 03:00:44.526813347 +0000
+@@ -42,6 +42,7 @@
+ #include "s3fs_util.h"
+ #include "string_util.h"
+ #include "addhead.h"
++#include "s3fs_partsize.h"
+ 
+ //-------------------------------------------------------------------
+ // Symbols
+@@ -1475,7 +1476,8 @@
+ 
+     // cycle through open fd, pulling off 10MB chunks at a time
+     for(remaining_bytes = st.st_size; 0 < remaining_bytes; ){
+-        off_t chunk = remaining_bytes > S3fsCurl::multipart_size ? S3fsCurl::multipart_size : remaining_bytes;
++        off_t part_size = s3fs_part_size_at(st.st_size - remaining_bytes, S3fsCurl::multipart_size);
++        off_t chunk = remaining_bytes > part_size ? part_size : remaining_bytes;
+ 
+         // s3fscurl sub object
+         std::unique_ptr<S3fsCurl> s3fscurl_para(new S3fsCurl(true));
+@@ -1581,7 +1583,7 @@
+             for(off_t i = 0, bytes = 0; i < iter->bytes; i += bytes){
+                 std::unique_ptr<S3fsCurl> s3fscurl_para(new S3fsCurl(true));
+ 
+-                bytes = std::min(GetMultipartCopySize(), iter->bytes - i);
++                bytes = std::min(std::max(GetMultipartCopySize(), s3fs_part_size_at(iter->offset + i, S3fsCurl::multipart_size)), iter->bytes - i);
+                 /* every part should be larger than MIN_MULTIPART_SIZE and smaller than FIVE_GB */
+                 off_t remain_bytes = iter->bytes - i - bytes;
+ 
+diff -ruN a/src/fdcache_entity.cpp b/src/fdcache_entity.cpp
+--- a/src/fdcache_entity.cpp	2024-10-25 17:42:53.000000000 +0000
++++ b/src/fdcache_entity.cpp	2026-12-02 03:01:26.761778016 +0000
+@@ -40,6 +40,7 @@
+ #include "s3fs_util.h"
+ #include "curl.h"
+ #include "s3fs_cred.h"
++#include "s3fs_partsize.h"
+ 
+ //------------------------------------------------
+ // Symbols
+@@ -1110,7 +1111,7 @@
+         for(off_t oneread = 0, totalread = (iter->offset < start ? start : 0); totalread < iter->bytes; totalread += oneread){
+             int   upload_fd = physical_fd;
+             off_t offset    = iter->offset + totalread;
+-            oneread         = std::min(iter->bytes - totalread, S3fsCurl::GetMultipartSize());
++            oneread         = std::min(iter->bytes - totalread, s3fs_part_size_at(offset, S3fsCurl::GetMultipartSize()));
+ 
+             // check rest size is over minimum part size
+             //
+@@ -1505,7 +1506,7 @@
+                 S3FS_PRN_ERR("fstat is failed by errno(%d), but continue...", errno);
+             }
+ 
+-            if(pagelist.Size() > MAX_MULTIPART_CNT * S3fsCurl::GetMultipartSize()){
++            if(!s3fs_fits_part_count(pagelist.Size(), S3fsCurl::GetMultipartSize(), MAX_MULTIPART_CNT)){
+                 S3FS_PRN_ERR("Part count exceeds %d.  Increase multipart size and try again.", MAX_MULTIPART_CNT);
+                 return -EFBIG;
+ 
+@@ -1602,7 +1603,7 @@
+                 S3FS_PRN_ERR("fstat is failed by errno(%d), but continue...", errno);
+             }
+ 
+-            if(pagelist.Size() > MAX_MULTIPART_CNT * S3fsCurl::GetMultipartSize()){
++            if(!s3fs_fits_part_count(pagelist.Size(), S3fsCurl::GetMultipartSize(), MAX_MULTIPART_CNT)){
+                 S3FS_PRN_ERR("Part count exceeds %d.  Increase multipart size and try again.", MAX_MULTIPART_CNT);
+                 return -EFBIG;
+ 
+@@ -2163,7 +2164,7 @@
+         // get last untreated part(maximum size is multipart size)
+         off_t untreated_start = 0;
+         off_t untreated_size  = 0;
+-        if(untreated_list.GetLastUpdatedPart(untreated_start, untreated_size, S3fsCurl::GetMultipartSize())){
++        if(untreated_list.GetLastUpdatedWholePart(untreated_start, untreated_size, S3fsCurl::GetMultipartSize())){
+             // when multipart max size is reached
+             if(0 != (result = NoCacheMultipartPost(pseudo_obj, physical_fd, untreated_start, untreated_size))){
+                 S3FS_PRN_ERR("failed to multipart post(start=%lld, size=%lld) for file(physical_fd=%d).", static_cast<long long int>(untreated_start), static_cast<long long int>(untreated_size), physical_fd);
+@@ -2238,7 +2239,7 @@
+         // get last untreated part(maximum size is multipart size)
+         off_t untreated_start = 0;
+         off_t untreated_size  = 0;
+-        if(untreated_list.GetLastUpdatedPart(untreated_start, untreated_size, S3fsCurl::GetMultipartSize())){
++        if(untreated_list.GetLastUpdatedWholePart(untreated_start, untreated_size, S3fsCurl::GetMultipartSize())){
+             // when multipart max size is reached
+             if(0 != (result = NoCacheMultipartPost(pseudo_obj, physical_fd, untreated_start, untreated_size))){
+                 S3FS_PRN_ERR("failed to multipart post(start=%lld, size=%lld) for file(physical_fd=%d).", static_cast<long long int>(untreated_start), static_cast<long long int>(untreated_size), physical_fd);
+diff -ruN a/src/fdcache_page.cpp b/src/fdcache_page.cpp
+--- a/src/fdcache_page.cpp	2024-10-25 17:42:53.000000000 +0000
++++ b/src/fdcache_page.cpp	2026-12-02 03:00:51.879083260 +0000
+@@ -31,6 +31,7 @@
+ #include "fdcache_page.h"
+ #include "fdcache_stat.h"
+ #include "string_util.h"
++#include "s3fs_partsize.h"
+ 
+ //------------------------------------------------
+ // Symbols
+@@ -145,14 +146,15 @@
+             // modified page
+             fdpage tmppage = *iter;
+             for(off_t start = iter->offset, rest_bytes = iter->bytes; 0 < rest_bytes; ){
+-                if((max_partsize * 2) < rest_bytes){
++                off_t part_size = s3fs_part_size_at(start, max_partsize);
++                if((part_size * 2) < rest_bytes){
+                     // do parse
+                     tmppage.offset = start;
+-                    tmppage.bytes  = max_partsize;
++                    tmppage.bytes  = part_size;
+                     parsed_pages.push_back(tmppage);
+ 
+-                    start      += max_partsize;
+-                    rest_bytes -= max_partsize;
++                    start      += part_size;
++                    rest_bytes -= part_size;
+                 }else{
+                     // Since the number of remaining bytes is less than twice max_partsize,
+                     // one of the divided areas will be smaller than max_partsize.
+diff -ruN a/src/fdcache_untreated.cpp b/src/fdcache_untreated.cpp
+--- a/src/fdcache_untreated.cpp	2024-10-25 17:42:53.000000000 +0000
++++ b/src/fdcache_untreated.cpp	2026-12-02 03:01:12.144790372 +0000
+@@ -22,6 +22,7 @@
+ 
+ #include "s3fs_logger.h"
+ #include "fdcache_untreated.h"
++#include "s3fs_partsize.h"
+ 
+ //------------------------------------------------
+ // UntreatedParts methods
+@@ -70,10 +71,10 @@
+     return true;
+ }
+ 
+-bool UntreatedParts::RowGetPart(off_t& start, off_t& size, off_t max_size, off_t min_size, bool lastpart) const
++bool UntreatedParts::RowGetPart(off_t& start, off_t& size, off_t base_size, off_t min_size, bool lastpart, bool whole_part) const
+ {
+-    if(max_size <= 0 || min_size < 0 || max_size < min_size){
+-        S3FS_PRN_ERR("Parameter are wrong(max_size=%lld, min_size=%lld).", static_cast<long long int>(max_size), static_cast<long long int>(min_size));
++    if(base_size <= 0 || min_size < 0 || base_size < min_size){
++        S3FS_PRN_ERR("Parameter are wrong(base_size=%lld, min_size=%lld).", static_cast<long long int>(base_size), static_cast<long long int>(min_size));
+         return false;
+     }
+     const std::lock_guard<std::mutex> lock(untreated_list_lock);
+@@ -81,7 +82,8 @@
+     // Check the overlap with the existing part and add the part.
+     for(auto iter = untreated_list.cbegin(); iter != untreated_list.cend(); ++iter){
+         if(!lastpart || iter->untreated_tag == last_tag){
+-            if(min_size <= iter->size){
++            off_t max_size = s3fs_part_size_at(iter->start, base_size);
++            if((whole_part ? max_size : min_size) <= iter->size){
+                 if(iter->size <= max_size){
+                     // whole part( min <= part size <= max )
+                     start = iter->start;
+diff -ruN a/src/fdcache_untreated.h b/src/fdcache_untreated.h
+--- a/src/fdcache_untreated.h	2024-10-25 17:42:53.000000000 +0000
++++ b/src/fdcache_untreated.h	2026-12-02 03:01:06.469795229 +0000
+@@ -38,7 +38,7 @@
+         long             last_tag GUARDED_BY(untreated_list_lock) = 0;  // [NOTE] Use this to identify the latest updated part.
+ 
+     private:
+-        bool RowGetPart(off_t& start, off_t& size, off_t max_size, off_t min_size, bool lastpart) const;
++        bool RowGetPart(off_t& start, off_t& size, off_t base_size, off_t min_size, bool lastpart, bool whole_part = false) const;
+ 
+     public:
+         UntreatedParts() = default;
+@@ -51,7 +51,10 @@
+         bool empty();
+ 
+         bool AddPart(off_t start, off_t size);
+-        bool GetLastUpdatedPart(off_t& start, off_t& size, off_t max_size, off_t min_size = MIN_MULTIPART_SIZE) const { return RowGetPart(start, size, max_size, min_size, true); }
++        // a part is at most s3fs_part_size_at(its start, base_size)
++        bool GetLastUpdatedPart(off_t& start, off_t& size, off_t base_size, off_t min_size = MIN_MULTIPART_SIZE) const { return RowGetPart(start, size, base_size, min_size, true); }
++        // only a part of the full size for its start, so the parts of an upload whose size is not known yet keep to the schedule
++        bool GetLastUpdatedWholePart(off_t& start, off_t& size, off_t base_size) const { return RowGetPart(start, size, base_size, 0, true, true); }
+ 
+         bool ClearParts(off_t start, off_t size);
+         bool ClearAll() { return ClearParts(0, 0); }
+diff -ruN a/src/s3fs_partsize.h b/src/s3fs_partsize.h
+--- a/src/s3fs_partsize.h	1970-01-01 00:00:00.000000000 +0000
++++ b/src/s3fs_partsize.h	2026-12-02 03:02:04.554741363 +0000
+@@ -0,0 +1,56 @@
++/*
++ * s3fs - FUSE-based file system backed by Amazon S3
++ *
++ * Growing multipart part size.
++ *
++ * S3 allows 10,000 parts per object and objects up to 5 TiB. With one fixed part
++ * size (multipart_size, 10 MB by default) the largest file s3fs can write is
++ * 10,000 x multipart_size, about 97.7 GiB at the default. Here the part size
++ * depends on where the part starts: the first 500 parts' worth of bytes use
++ * multipart_size, and each further 500 parts double it, up to a cap. Files up
++ * to 500 x multipart_size are split exactly as before, reads keep sizing by
++ * multipart_size, and 10,000 parts reach past 5 TiB for any multipart_size of
++ * at least 5 MB. The size depends only on the start offset, so
++ * the uploads that do not know the final size (writes without cache) split the
++ * same way as the ones that do.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ */
++
++#ifndef S3FS_PARTSIZE_H_
++#define S3FS_PARTSIZE_H_
++
++#include <algorithm>
++#include <sys/types.h>
++
++static constexpr off_t PARTS_PER_TIER      = 500;
++// the splitters merge a short tail into the part before it, so twice the cap must stay within S3's 5 GiB part limit
++static constexpr off_t MAX_GROWN_PART_SIZE = 5LL * 1024LL * 1024LL * 1024LL / 2;
++
++// Size of the part that starts at byte `start` of an object, for a multipart size of `base`.
++// A base above the cap is used as set.
++inline off_t s3fs_part_size_at(off_t start, off_t base)
++{
++    off_t size = base;
++    for(off_t tier_end = PARTS_PER_TIER * base; start >= tier_end && size < MAX_GROWN_PART_SIZE; tier_end += PARTS_PER_TIER * size){
++        size = std::min(size * 2, MAX_GROWN_PART_SIZE);
++    }
++    return size;
++}
++
++// Whether `size` bytes split by s3fs_part_size_at take at most `max_parts` parts.
++inline bool s3fs_fits_part_count(off_t size, off_t base, int max_parts)
++{
++    int count = 0;
++    for(off_t pos = 0; pos < size; pos += s3fs_part_size_at(pos, base)){
++        if(max_parts < ++count){
++            return false;
++        }
++    }
++    return true;
++}
++
++#endif // S3FS_PARTSIZE_H_
