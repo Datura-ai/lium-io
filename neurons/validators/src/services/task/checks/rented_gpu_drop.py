@@ -111,7 +111,7 @@ RENTED_GPU_DROP_KEY_PREFIX = "rented_gpu_drop"
 # The one pod status that holds a renter's cards; a backend that predates the field sends none.
 POD_STATUS_RUNNING = "RUNNING"
 # A pod whose reboot is pending or failed still holds the renter's cards, so a drop under it is reported too.
-_RENTED_POD_STATUSES = (None, POD_STATUS_RUNNING, "REBOOT_PENDING", "REBOOT_FAILED")
+RENTED_POD_STATUSES = (None, POD_STATUS_RUNNING, "REBOOT_PENDING", "REBOOT_FAILED")
 # What a failing Redis raises through RedisService: the client's errors and the socket errors under them.
 GPU_DROP_REDIS_ERRORS: tuple[type[BaseException], ...] = (redis.exceptions.RedisError, OSError)
 
@@ -566,7 +566,7 @@ class RentedGpuDropCheck:
         if rented_executor is not None and rented_executor.miner_hotkey != ctx.miner_hotkey:
             rented_executor = None
         all_pods = list(rented_executor.pods) if rented_executor else []
-        pods = [pod for pod in all_pods if pod.status in _RENTED_POD_STATUSES]
+        pods = [pod for pod in all_pods if pod.status in RENTED_POD_STATUSES]
         if not pods:
             event = render_message(
                 Msg.NOT_RENTED, ctx=ctx, check_id=self.check_id, what={"listed_pods": len(all_pods)}
@@ -971,7 +971,7 @@ async def report_gpus_lost_on_reset(
         executor = rented.executors.get(executor_id)
         if executor is None or executor.miner_hotkey != miner_hotkey:
             return
-        pod = next((p for p in executor.pods if p.pod_id == pod_id and p.status in _RENTED_POD_STATUSES), None)
+        pod = next((p for p in executor.pods if p.pod_id == pod_id and p.status in RENTED_POD_STATUSES), None)
         if pod is None:
             return
         drop = judge_rented_gpus(

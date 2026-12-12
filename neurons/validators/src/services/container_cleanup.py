@@ -115,6 +115,13 @@ FILLER_IMAGE_REPOSITORIES = tuple(
 )
 
 
+# DAH-6634: Engy forbids any key or login of ours in its container and records each one it finds, so the validator
+# writes no key into these fillers and runs nothing of its own sshd setup in them.
+NO_EXEC_FILLER_IMAGE_REPOSITORIES = tuple(
+    repository for repository, workload in FILLER_WORKLOADS.items() if workload.strategy == "ENGY_TEE"
+)
+
+
 def image_repository(image: str) -> str:
     reference = image.split("@", 1)[0]
     name, _, tag = reference.rpartition(":")

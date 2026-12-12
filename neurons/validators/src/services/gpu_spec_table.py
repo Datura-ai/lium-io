@@ -243,6 +243,9 @@ V100 = "NVIDIA Tesla V100 Tensor Core GPU"
 # "Tesla P100-PCIE-16GB", "Tesla M40 24GB"): its rate key is "NVIDIA Tesla <model>". A name whose key is not in
 # GPU_MODEL_RATES passes through; the VRAM range still judges the card (ticket-1398, P100 refused 25 Nov).
 TESLA_BOARD_NAME_RE = re.compile(r"Tesla ([A-Z]\d+)(?:-[A-Z0-9]+)?(?:[- ]\d+GB)?")
+# The driver can put a board's memory size inside the name ("NVIDIA RTX PRO 5000 72GB Blackwell"): a size variant
+# of a model with its own key is that model, and the VRAM range still judges the card.
+MID_NAME_MEMORY_SIZE_RE = re.compile(r" \d+ ?GB(?= )")
 
 
 def normalize_gpu_model(name: str | None) -> str:
@@ -251,7 +254,8 @@ def normalize_gpu_model(name: str | None) -> str:
     Returns:
         - "" if `name` is empty/None.
         - The mapped canonical name if `name.strip()` is in NORMALIZATION_MAP, names a V100 board, or names
-          another Tesla whose "NVIDIA Tesla <model>" is a GPU_MODEL_RATES key.
+          another Tesla whose "NVIDIA Tesla <model>" is a GPU_MODEL_RATES key, or carries a memory size inside
+          a GPU_MODEL_RATES key's name.
         - Otherwise `name.strip()` unchanged (caller decides what to do).
     """
     if not name:
@@ -264,6 +268,9 @@ def normalize_gpu_model(name: str | None) -> str:
     tesla = TESLA_BOARD_NAME_RE.fullmatch(stripped)
     if tesla and f"NVIDIA Tesla {tesla.group(1)}" in GPU_MODEL_RATES:
         return f"NVIDIA Tesla {tesla.group(1)}"
+    family = MID_NAME_MEMORY_SIZE_RE.sub("", stripped, count=1)
+    if stripped not in GPU_MODEL_RATES and family in GPU_MODEL_RATES:
+        return family
     return stripped
 
 

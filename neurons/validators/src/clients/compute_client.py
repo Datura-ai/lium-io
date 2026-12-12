@@ -44,6 +44,8 @@ from payload_models.payloads import (
     FailedContainerErrorTypes,
     FailedContainerRequest,
     ExecutorRentFinishedRequest,
+    GpuResetResultReceipt,
+    AwaitedGpuResets,
     ForcedValidationCycleRequest,
     RecheckExecutorRequest,
     GetEstimateRequest,
@@ -162,6 +164,8 @@ command_responses: ContextVar[list[str] | None] = ContextVar("command_responses"
 _held_create_results: ContextVar[list | None] = ContextVar("held_create_results", default=None)
 # every list of held results, by holder: the reconnect replay's dedup counts these as queued
 _held_create_result_lists: dict[int, list] = {}
+# a reset's answers kept until the receipt, held until stored (see ComputeClient.miner_driver)
+_held_kept_answers: ContextVar[list | None] = ContextVar("held_kept_answers", default=None)
 
 
 # lium-io#1952: retries of a create's dispatch record that failed in the receive loop, before the create gives up
@@ -176,6 +180,9 @@ class OutgoingMessages(list[DeliveryStamps]):
     def append(self, message: DeliveryStamps) -> None:
         if (responses := command_responses.get()) is not None:
             responses.append(message.model_dump_json())
+        if (held := _held_kept_answers.get()) is not None:
+            held.append(message)
+            return
         super().append(message)
         self.appended.set()
 
@@ -192,7 +199,7 @@ HOST_FAULT_ERROR_CODES = frozenset(
 
 
 # requests the driver handles without calling the miner, so without its axon lookup
-_NO_MINER_CALL_REQUESTS = (ExecutorRentFinishedRequest,)
+_NO_MINER_CALL_REQUESTS = (ExecutorRentFinishedRequest, GpuResetResultReceipt)
 _STORAGE_REQUESTS = (BackupContainerRequest, RestoreContainerRequest, CancelStorageOperationRequest)
 
 
@@ -990,6 +997,15 @@ class ComputeClient:
             return
 
         try:
+            awaited = pydantic.TypeAdapter(AwaitedGpuResets).validate_json(raw_msg)
+        except pydantic.ValidationError:
+            pass
+        else:
+            # awaited here, not in a task: the backend sends it before any reset on this socket, so it never races one
+            await self.miner_service.redis_service.keep_only_awaited_reset_answers(frozenset(awaited.reset_command_ids))
+            return
+
+        try:
             job_request = self.accepted_request_type().parse(raw_msg)
         except Exception as ex:
             error_msg = "Invalid message received from backend"
@@ -1131,10 +1147,14 @@ class ComputeClient:
             return await self._run_miner_job(job_request)
         command_id = job_request.command_id
         redis_service = self.miner_service.redis_service
+        # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs
+        kept = isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
         claim = BackendCommand(state="running", owner=uuid4().hex).model_dump_json()
         try:
             existing = await redis_service.claim_backend_command(command_id, claim)
-        except Exception:
+        except Exception as exc:
+            if kept:
+                return await self._reply_reset_not_kept(job_request, exc)
             logger.exception(_m(
                 "Backend command dedup failed open",
                 extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
@@ -1142,9 +1162,20 @@ class ComputeClient:
             return await self._run_miner_job(job_request)
         if existing is not None:
             return await self._handle_backend_command_duplicate(job_request, existing)
+        if kept:
+            # indexed from the claim on, so a delete during the run drops the claim and the answer is never kept
+            try:
+                await redis_service.index_kept_reset_answer(job_request.pod_id, command_id)
+            except Exception as exc:
+                with suppress(Exception):  # unreleased, the claim lapses after BACKEND_COMMAND_CLAIM_TTL_SECONDS
+                    await redis_service.update_backend_command(command_id, claim, "", 0)
+                return await self._reply_reset_not_kept(job_request, exc)
 
         responses: list[str] = []
         token = command_responses.set(responses)
+        # a kept answer is published only once stored: a receipt for it must never find the claim still running
+        held: list | None = [] if kept else None
+        held_token = _held_kept_answers.set(held)
         heartbeat = asyncio.create_task(self._refresh_backend_command(command_id, claim))
         succeeded = False
         try:
@@ -1152,6 +1183,7 @@ class ComputeClient:
             succeeded = True
             return result
         finally:
+            _held_kept_answers.reset(held_token)
             command_responses.reset(token)
             heartbeat.cancel()
             with suppress(asyncio.CancelledError):
@@ -1164,10 +1196,29 @@ class ComputeClient:
             )
             try:
                 await redis_service.update_backend_command(
-                    command_id, claim, value, settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
+                    command_id, claim, value, 0 if kept else settings.BACKEND_COMMAND_ANSWER_TTL_SECONDS
                 )
             except Exception:
                 logger.exception("Failed to finish backend command: %s", command_id)
+            if held:
+                async with self.lock:
+                    for message in held:
+                        self.message_queue.append(message)
+
+    async def _reply_reset_not_kept(self, job_request: ResetPodGpuRequest, exc: Exception) -> None:
+        """A reset whose answer cannot be kept until the receipt is never run: a resend after a lost answer would
+        run it again. It is answered as not started; nothing on the host changed."""
+        logger.error(
+            _m(
+                "GPU reset not run: its answer could not be kept until the backend's receipt",
+                extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id, "error": str(exc)}),
+            )
+        )
+        reply = self.miner_service._handle_container_error(
+            job_request, "The reset could not start; nothing was changed", FailedContainerErrorCodes.ExceptionError
+        )
+        async with self.lock:
+            self.message_queue.append(reply)
 
     async def _handle_backend_command_duplicate(
         self, job_request: BaseServerRequest, existing: BackendCommand
@@ -1236,6 +1287,12 @@ class ComputeClient:
         # past it and find nothing to cancel — and the create it raced then orphans its container.
         # DAH-6531: a node-left delete may be refused (another host, or a create of the pod running), so it leaves the
         # source create's records alone; that create retires its own record on exit
+        if isinstance(job_request, ContainerDeleteRequest):
+            # deleted or moved off this node: the backend never resends a reset of the pod here again
+            try:
+                await self.miner_service.redis_service.drop_kept_reset_answers_of_pod(job_request.pod_id)
+            except Exception:
+                logger.exception("Failed to drop the kept GPU reset answers of pod %s", job_request.pod_id)
         if isinstance(job_request, ContainerDeleteRequest) and not isinstance(
             job_request, ContainerDeleteOnNodeLeftRequest
         ):
@@ -1910,6 +1967,10 @@ class ComputeClient:
             # DAH-5380: a receipt names the dispatch it answers; a late one for an older create keeps a reboot's state
             await self.miner_service.redis_service.remove_pending_pod(
                 job_request.miner_hotkey, job_request.executor_id, job_request.pod_id, command_id=job_request.create_command_id
+            )
+        elif isinstance(job_request, GpuResetResultReceipt):
+            await self.miner_service.redis_service.drop_kept_reset_answer(
+                job_request.pod_id, job_request.reset_command_id
             )
         elif isinstance(job_request, GetPodLogsRequestFromServer):
             response: (

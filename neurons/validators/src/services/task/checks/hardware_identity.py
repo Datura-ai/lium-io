@@ -265,6 +265,15 @@ class HardwareIdentityCheck:
         kernel_uuids = view.uuids
         kernel = sorted(set(kernel_uuids)) if kernel_uuids is not None else None
         gpus = kernel or reported
+        # the validator's own failed read is no evidence about the node; the overlay is BannedProviderCheck's
+        kernel_missing = kernel is None and bool(reported) and not view.read_failed and not view.foreign_mounts
+        if kernel_missing:
+            logger.warning(
+                "kernel GPU list unreadable: mode=%s reported=%s",
+                settings.VALIDATOR_KERNEL_GPU_UUID_MODE,
+                len(reported),
+                extra={**(ctx.default_extra or {}), "outcome": Msg.KERNEL_GPU_UUIDS_MISSING.reason},
+            )
 
         mountinfo = file_fs = values = boot_id = ""
         if ctx.ssh is not None:
@@ -362,6 +371,13 @@ class HardwareIdentityCheck:
             "findings": findings,
             "alternation_hold": hold,
         }
+        if not findings and kernel_missing and settings.VALIDATOR_KERNEL_GPU_UUID_MODE == "enforce":
+            return CheckResult(
+                passed=False,
+                event=render_message(Msg.KERNEL_GPU_UUIDS_MISSING, ctx=ctx, check_id=self.check_id, what=what),
+                fatal=not has_live_rental(ctx),
+                updates={"hardware_identity_passed": False, "kernel_gpu_uuids_missing": True},
+            )
         if not findings:
             return CheckResult(passed=True, event=render_message(Msg.OK, ctx=ctx, check_id=self.check_id, what=what))
 
