@@ -407,6 +407,10 @@ async def test_the_instructions_name_the_upload_when_only_the_upload_was_slow():
         res = await ContainerDownloadSpeedCheck().run(ctx)
     assert res.event.reason_code == Msg.SLOW_ONCE.reason
     assert "uploads too slowly" in res.event.remediation and "PyPI" not in res.event.remediation
+    # what the provider sees: the upload did not finish, never an unmeasured Mbps figure (ticket 1623)
+    up = res.event.what_we_saw["endpoints"][2]
+    assert up["endpoint"] == "cf_up" and up["mbps"] is None and up["unfinished"]
+    assert up["detail"] == "the upload did not finish in 30 s"
 
 
 async def test_a_slow_upload_fails_unless_the_fleet_uploads_slow_too():
@@ -421,9 +425,12 @@ async def test_a_slow_upload_fails_unless_the_fleet_uploads_slow_too():
         assert res.event.reason_code == Msg.OK.reason
 
 
-def test_parse_an_upload_that_did_not_finish_is_an_upper_bound_reading():
+def test_parse_an_upload_that_did_not_finish_records_no_rate_and_is_judged_by_its_upper_bound():
     up = parse_download_speed(line("cf_up", 0, 30.0, 143))[2]
-    assert up.error is None and up.mbps == pytest.approx(CAP_BYTES * 8 / 30 / 1e6) and "upper bound" in up.detail
+    # no rate was measured, so none is stored or shown; the verdict still judges the best case it could have been
+    assert up.error is None and up.mbps is None and up.unfinished
+    assert up.detail == "the upload did not finish in 30 s"
+    assert up.judged_mbps == pytest.approx(CAP_BYTES * 8 / 30 / 1e6)
     assert parse_download_speed(line("cf_up", CAP_BYTES, 2.0, 0))[2].mbps == pytest.approx(CAP_BYTES * 8 / 2 / 1e6)
     assert parse_download_speed(line("cf_up", 0, 0.1, 1, "wget: bad address 'speed.cloudflare.com'"))[2].error == (
         "dns_failed"
