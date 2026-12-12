@@ -727,7 +727,7 @@ async def test_cleanup_kills_processes_directly_when_docker_rm_cannot_kill():
 
     assert removed_names == [name] and unremovable == []
     rm_idx = [i for i, c in enumerate(calls) if "docker rm -f" in c and name in c]
-    kill_idx = [i for i, c in enumerate(calls) if ".State.Pid" in c and "kill -9" in c and name in c]
+    kill_idx = [i for i, c in enumerate(calls) if ".State.Pid" in c and 'echo "killed pid=' in c and name in c]
     assert len(rm_idx) == 2 and len(kill_idx) == 1
     assert rm_idx[0] < kill_idx[0] < rm_idx[1]
 

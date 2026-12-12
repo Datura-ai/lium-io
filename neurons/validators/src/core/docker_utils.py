@@ -74,7 +74,8 @@ _FUSE_ABORT_SECONDS = 10
 # every task belongs to the container (its thread ids from the cgroups _CGROUP_KILL_SCRIPT kills, sub-cgroups
 # included). A connection any other namespace has (the host's, the executor's, another pod's) is never aborted, and
 # when any other namespace's table cannot be read and confirmed, nothing is. A pod task's table counts only while its
-# cgroup still names the container. Prints the aborted connection ids comma-separated, or none
+# cgroup still names the container, and every task of a pod-only namespace is re-checked before any abort: one no longer
+# in the container's cgroup aborts nothing. Prints the aborted connection ids comma-separated, or none
 _FUSE_ABORT_SCRIPT = (
     'C=/sys/fs/cgroup; T=$(for r in "$C/system.slice/docker-$1.scope" "$C/docker/$1" '
     '"$C/freezer/system.slice/docker-$1.scope" "$C/freezer/docker/$1"; do [ -d "$r" ] && '
@@ -88,12 +89,16 @@ _FUSE_ABORT_SCRIPT = (
     's == 0 { if ($0 == "END") s = 1; else P[$0] = 1; next } '
     '/^XR / { x = $2; next } '
     '/^[0-9]+ \\// { k = split($2, a, "/"); if (!($1 in M)) M[$1] = a[k-4] " " a[k-2]; if (!(a[k-2] in P)) O[$1] = 1; '
-    'next } '
+    'W[$1] = W[$1] " " a[k-4] "/" a[k-2]; next } '
     '/: (No such file or directory|No such process)$/ { next } { bad = 1 } '
     'END { if (bad || (x != "0" && x != "123")) { print "BAD"; exit } '
-    'for (n in M) print ((n in O) ? "O" : "P"), n, M[n] }\'); '
+    'for (n in M) print ((n in O) ? "O" : "P"), n, M[n], W[n] }\'); '
     'case "$R" in *BAD*|"") echo none; exit 0;; esac; '
-    'printf "%s\\n" "$R" | { own=; shr=; ok=1; while read -r k n p t; do [ -n "$k" ] || continue; '
+    'printf "%s\\n" "$R" | { own=; shr=; ok=1; while read -r k n p t w; do [ -n "$k" ] || continue; '
+    # every task the scan put in a pod-only namespace must still be the pod's (a thread id read from its cgroup may
+    # have been reused since by another's task): one that is not, and is not gone, aborts nothing at all
+    'if [ "$k" = P ]; then for e in $w; do c=/proc/${e%/*}/task/${e#*/}/cgroup; '
+    '[ ! -e "$c" ] || grep -qF "$1" "$c" 2>/dev/null || ok=; done; fi; '
     'f=/proc/$p/task/$t; m=$(cat "$f/mountinfo" 2>/dev/null); '
     # read through the member, then confirm it is still that namespace's (and, for the pod's, still in its cgroup)
     'if [ -z "$m" ] || [ "$(stat -L -c %i "$f/ns/mnt" 2>/dev/null)" != "$n" ] '
@@ -301,9 +306,10 @@ class DockerCommand:
 
     @staticmethod
     def processes_left(direct: str) -> bool:
-        """True when a direct kill's output says processes of the container may still run (``others=failed``): the
-        container must then not be counted as removed, even if a later `docker rm -f` succeeds."""
-        return "others=failed" in (direct or "")
+        """True when a direct kill's output says processes of the container may still run (``others=failed``, or
+        ``others=skipped``: no verified full id, so nothing was killed): the container must then not be counted as
+        removed, even if a later `docker rm -f` succeeds."""
+        return "others=failed" in (direct or "") or "others=skipped" in (direct or "")
 
     @staticmethod
     def init_state(direct: str) -> str | None:

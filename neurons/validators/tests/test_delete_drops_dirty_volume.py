@@ -641,7 +641,7 @@ async def test_delete_kills_a_kept_container_whose_exit_event_was_lost_and_remov
     async def answer(command: str):
         if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
             return _make_ssh_command_result(stdout="kept_unmounted_dirty_1700 idkept\n")
-        if "kill -9" in command and "idkept" in command:
+        if 'echo "killed pid=' in command and "idkept" in command:
             killed.append(command)
             return _make_ssh_command_result(stdout="killed pid=7 shim=8 init=gone\n")
         if "docker rm -fv" in command and not killed:
@@ -667,7 +667,7 @@ async def test_delete_answers_in_progress_when_the_rm_after_the_direct_kill_does
     async def answer(command: str):
         if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
             return _make_ssh_command_result(stdout="kept_unmounted_dirty_1700 idkept\n")
-        if "kill -9" in command and "idkept" in command:
+        if 'echo "killed pid=' in command and "idkept" in command:
             killed.append(command)
             return _make_ssh_command_result(stdout="killed pid=7 shim=8 init=gone\n")
         if "docker rm -fv" in command:
@@ -693,7 +693,7 @@ async def test_delete_never_removes_a_kept_container_whose_processes_outlived_th
     async def answer(command: str):
         if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
             return _make_ssh_command_result(stdout="kept_unmounted_dirty_1700 idkept\n")
-        if "kill -9" in command and "idkept" in command:
+        if 'echo "killed pid=' in command and "idkept" in command:
             killed.append(command)
             return _make_ssh_command_result(stdout="killed pid=7 shim=8 others=failed init=gone\n")
         if "docker rm -fv" in command and "idkept" in command:

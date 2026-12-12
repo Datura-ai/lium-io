@@ -981,18 +981,24 @@ async def test_a_kill_without_an_exit_event_falls_back_to_killing_the_processes(
 
 
 @pytest.mark.parametrize(
-    ("init", "docker_catches_up_after", "step"),
+    ("init", "docker_catches_up_after", "step", "others"),
     [
-        ("gone", 3, None),  # a big sysbox pod's teardown: init is dead, dockerd reports the exit a few reads later
-        ("gone", None, "park_current_container"),  # init is dead but dockerd never catches up: not the host's fault
-        ("alive", 2, None),  # a pid-namespace init still reaping its children reads alive, then the container stops
-        ("alive", None, "container_cleanup"),  # init outlived SIGKILL (F-1633) and it never stops: the host's fault
-        ("unknown", None, "container_cleanup"),  # init unreadable and the container never stops
+        ("gone", 3, None, "killed"),  # a big sysbox pod's teardown: init is dead, dockerd reports the exit a few reads later
+        ("gone", None, "park_current_container", "killed"),  # init is dead but dockerd never catches up: not the host's fault
+        ("alive", 2, None, "killed"),  # a pid-namespace init still reaping its children reads alive, then the container stops
+        ("alive", None, "container_cleanup", "killed"),  # init outlived SIGKILL (F-1633) and it never stops: the host's fault
+        ("unknown", None, "container_cleanup", "killed"),  # init unreadable and the container never stops
+        # Docker reports it stopped, but processes of the container outlived the direct kill, or no id was verified
+        ("gone", 1, "park_current_container", "failed"),
+        ("gone", 1, "park_current_container", "skipped"),
     ],
-    ids=["slow_teardown_parks", "dockerd_lags", "reaping_init_parks", "init_survives", "unreadable_and_running"],
+    ids=["slow_teardown_parks", "dockerd_lags", "reaping_init_parks", "init_survives", "unreadable_and_running",
+         "processes_left_fail_the_park", "unverified_id_fails_the_park"],
 )
 @pytest.mark.asyncio
-async def test_only_an_init_that_outlives_sigkill_is_unkillable(svc, monkeypatch, init, docker_catches_up_after, step):
+async def test_only_an_init_that_outlives_sigkill_is_unkillable(
+    svc, monkeypatch, init, docker_catches_up_after, step, others
+):
     # DAH-7025: one State.Running read 3 s after the direct kill called a slow DinD teardown "unkillable"
     monkeypatch.setattr("services.docker_service._PARK_KILL_SETTLE_SECONDS", 0)
     monkeypatch.setattr("services.docker_service._PARK_KILL_WAIT_SECONDS", 10)
@@ -1008,7 +1014,7 @@ async def test_only_an_init_that_outlives_sigkill_is_unkillable(svc, monkeypatch
         if cmd == DockerCommand.kill_container_processes(_kept(payload)):
             ssh.commands.append(cmd)
             reads_after_direct_kill.append(0)
-            return _ssh_result(stdout=f"killed pid=4242 shim=4241 init={init}\n")
+            return _ssh_result(stdout=f"killed pid=4242 shim=4241 others={others} init={init}\n")
         if "docker inspect -f '{{.State.Running}}'" in cmd and reads_after_direct_kill:
             reads_after_direct_kill[0] += 1
             caught_up = docker_catches_up_after is not None and reads_after_direct_kill[0] >= docker_catches_up_after
@@ -1456,6 +1462,16 @@ def test_the_fuse_abort_ignores_a_task_whose_cgroup_no_longer_names_the_containe
     assert out == "none" and set(aborts.values()) == {""}, out
 
 
+def test_the_fuse_abort_aborts_nothing_when_any_task_of_a_pod_only_namespace_is_no_longer_the_pods(tmp_path):
+    # thread 102 was read from the pod's cgroup, but the task now behind it is another's: its namespace is shared
+    out, aborts = _fuse_abort(tmp_path, {
+        "1/1": ("host", "0::/init.scope\n", _ROOT_MOUNT),
+        "100/100": ("pod", _POD_CGROUP, _POD_MOUNTS),
+        "100/102": ("pod", "0::/system.slice/cron.service\n", _POD_MOUNTS),
+    }, threads=[100, 102])
+    assert out == "none" and set(aborts.values()) == {""}, out
+
+
 def test_the_fuse_abort_runs_before_any_kill_whatever_docker_says_of_the_init():
     from core.docker_utils import _FUSE_ABORT_SCRIPT
     from core.docker_utils import _INIT_BIND_SCAN_KILL_CODE as code
@@ -1472,6 +1488,7 @@ def test_the_direct_kill_touches_nothing_without_a_full_container_id(tmp_path, c
     out, kills = _cgroup_kill(tmp_path, cid, {f"docker/{CID}": True, "docker": False})
     assert kills == {f"docker/{CID}": ""}, out
     assert out.strip() == "killed pid=none fuse_aborted=skipped others=skipped", out
+    assert DockerCommand.processes_left(out)   # nothing verified was killed: never counted as removed
 
 
 @pytest.mark.asyncio
