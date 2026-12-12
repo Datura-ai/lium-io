@@ -44,6 +44,7 @@ from datura.rental_egress import (
     HELPER_TIMEOUT_SECONDS,
     NO_BOOT_UNIT,
     RULES_MISSING_STEP_DETAIL,
+    apply_rules,
     verify_rules,
 )
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -3335,26 +3336,34 @@ async def require_rental_egress_rules(
             await own_ssh._make_global_request(b"keepalive@openssh.com")
             return result
 
+    def missing(found, error) -> bool:
+        # a boot copy not in place is a miss too, as the pre-start read-back would refuse it
+        return error is None and found is not None and bool(
+            found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
+        )
+
     try:
         async with contextlib.AsyncExitStack() as stack:
             async with asyncio.timeout(bound):
                 own_ssh = await stack.enter_async_context(connect_ssh())
             try:
                 found, error = await verify_rules(run)
+                missed = missing(found, error)
+                if missed:
+                    # 7 Dec 2026: this read hid about 5% of the nodes on executor 1.212; until it says why, the
+                    # validator writes the rules, here, so a write that does not take refuses before anything changes
+                    logger.warning("rental egress rules read back missing, the validator applies: %r", found)
+                    await apply_rules(run)
+                    found, error = await verify_rules(run)
             finally:
                 own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
-    # a boot copy not in place is refused here too, before anything changes, as the pre-start read-back would
-    if error is None and found is not None and (
-        found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
-    ):
-        # 7 Dec 2026: this read hid about 5% of the nodes on executor 1.212; until it says why, the validator's own
-        # guard writes the rules as for an older executor
-        logger.warning("rental egress rules read back missing, the validator's guard applies: %r", found)
-        return None
-    return executor_apply
+    if missing(found, error):
+        raise _RentalEgressRulesMissing(f"rental egress rules still missing after the validator's write: {found!r}")
+    # the validator's own pre-start guard keeps writing the rules where the executor's did not take
+    return None if missed else executor_apply
 
 
 def _refuse_start_after_delete(payload: ContainerCreateRequest) -> None:

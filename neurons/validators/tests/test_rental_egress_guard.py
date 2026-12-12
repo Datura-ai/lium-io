@@ -977,39 +977,30 @@ async def test_a_capable_executor_without_its_boot_copy_is_hidden_as_its_creates
 
 
 @pytest.mark.asyncio
-async def test_rules_read_back_missing_on_a_capable_executor_are_applied_by_the_validator_and_read_back_clean(
-    context_factory, monkeypatch
+@pytest.mark.parametrize(
+    ("taken", "helper_calls"),
+    # the read that missed, the validator's apply, then its read-back: clean (rules, boot copy) or missing again
+    [(True, 4), (False, 3)],
+    ids=["read-back-clean", "apply-exits-zero-but-still-missing"],
+)
+async def test_rules_read_back_missing_on_a_capable_executor_are_applied_by_the_validator_and_read_back(
+    context_factory, monkeypatch, taken, helper_calls
 ):
     from services.task.availability import availability_errors
 
     _capable(monkeypatch)
     present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
-    ssh = _ssh(helper_stdout=["", "", present])
+    ssh = _ssh(helper_stdout=["", "", present] if taken else "")
     check = RentalEgressGuardCheck(on_completion=False)
 
     result = await check.run(context_factory(ssh=ssh))
 
-    assert result.event.reason_code == "RENTAL_EGRESS_GUARD_PRESENT"
-    assert availability_errors([result.event]) == []
-    assert check._missing == {}
-    # the read that missed, the validator's apply, then its read-back (rules, boot copy)
-    assert len(_helper_calls(ssh)) == 4
-
-
-@pytest.mark.asyncio
-async def test_a_validator_apply_that_exits_zero_but_reads_back_missing_keeps_the_node_held(context_factory, monkeypatch):
-    from services.task.availability import AvailabilityErrorCode, availability_errors
-
-    _capable(monkeypatch)
-    ssh = _ssh(helper_stdout="")  # every read finds the rules missing, the apply between them exits zero
-    check = RentalEgressGuardCheck(on_completion=False)
-
-    result = await check.run(context_factory(ssh=ssh))
-
-    [error] = availability_errors([result.event])
-    assert error.reason_code == AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING
-    assert check._missing  # held until a clean read
-    assert len(_helper_calls(ssh)) == 3  # the read that missed, the apply, the read-back that missed again
+    errors = availability_errors([result.event])
+    if taken:
+        assert result.event.reason_code == "RENTAL_EGRESS_GUARD_PRESENT" and errors == [] and check._missing == {}
+    else:
+        assert [e.reason_code for e in errors] == ["RENTAL_EGRESS_RULES_MISSING"] and check._missing  # held
+    assert len(_helper_calls(ssh)) == helper_calls
 
 
 @_FAIL_CLOSED_READ_OFF
@@ -1840,7 +1831,8 @@ FRESH_NET_ID = "00112233445566778899aabbccddeeff" * 2
 def _reads(events, answer):
     """The read's own SSH connection on a host with the template and one running pod's own bridge: True rules present
     on both, False the pod's bridge missing, None unreadable, "stalled" a rules read that never answers, "unopened" a
-    dial that never answers, "fresh" both present and another create's new bridge with none yet."""
+    dial that never answers, "fresh" both present and another create's new bridge with none yet, "fixed" missing until
+    the validator's write."""
     fresh = answer == "fresh"
 
     class Connection:
@@ -1868,7 +1860,8 @@ def _reads(events, answer):
                 return SimpleNamespace(exit_status=4, stdout="", stderr="DOCKER-USER not readable")
             pod_bridge = f"br-{LEGACY_NET_ID[:12]}"
             listed = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
-            listed += _listed(CHAINS[0], pod_bridge) if answer else ""
+            present = answer is True or answer in ("no-boot", "fresh") or (answer == "fixed" and ("write", True) in events)
+            listed += _listed(CHAINS[0], pod_bridge) if present else ""
             return SimpleNamespace(exit_status=0, stdout=listed, stderr="")
 
         def abort(self):
@@ -1888,18 +1881,22 @@ def _reads(events, answer):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("capable", "answer", "falls_back", "expected"),
+    ("capable", "answer", "outcome", "expected"),
     [
         # the read's own connection is aborted once it is done: nothing more runs on it
-        (True, True, False, ["apply", "read", "aborted"]),
-        (True, False, True, ["apply", "read", "aborted"]),  # missing after the write: the validator's guard writes them
-        (True, None, False, ["apply", "read", "aborted"]),  # unreadable: fail-open, as the guard
-        (True, "stalled", False, ["apply", "read", "aborted"]),  # bounded, its connection aborted
-        (True, "unopened", False, ["apply"]),  # a dial that never answers: bounded, proceeds
-        (False, False, False, []),  # an older executor: the guard writes them, as before, with no wait
-        (True, "no-boot", True, ["apply", "read", "aborted"]),  # live rules, boot copy not in place: the guard writes it
+        (True, True, "executor", ["apply", "read", "aborted"]),
+        # missing after the executor's write and the validator's: refused before anything on the node changes
+        (True, False, "refused", ["apply", "read", "write", "read", "aborted"]),
+        (True, None, "executor", ["apply", "read", "aborted"]),  # unreadable: fail-open, as the guard
+        (True, "stalled", "executor", ["apply", "read", "aborted"]),  # bounded, its connection aborted
+        (True, "unopened", "executor", ["apply"]),  # a dial that never answers: bounded, proceeds
+        (False, False, "validator", []),  # an older executor: the guard writes them, as before, with no wait
+        # live rules, boot copy still not in place after the validator's write: refused, as the pre-start guard would
+        (True, "no-boot", "refused", ["apply", "read", "write", "read", "aborted"]),
         # PR review on lio#2544: another create's new bridge, whose apply has not run yet, is that create's to read
-        (True, "fresh", False, ["apply", "read", "aborted"]),
+        (True, "fresh", "executor", ["apply", "read", "aborted"]),
+        # the validator's write takes: its pre-start guard keeps writing them
+        (True, "fixed", "validator", ["apply", "read", "write", "read", "aborted"]),
     ],
     ids=[
         "written-then-present",
@@ -1910,10 +1907,11 @@ def _reads(events, answer):
         "older-executor",
         "boot-copy-missing",
         "concurrent-create-bridge",
+        "written-by-validator",
     ],
 )
 async def test_a_rental_container_never_starts_before_a_capable_executor_has_written_its_rules(
-    monkeypatch, capable, answer, falls_back, expected
+    monkeypatch, capable, answer, outcome, expected
 ):
     # PR review: the create has the executor write the rules (synchronously) and reads every rental bridge back, a
     # pod's own included, before anything on the node changes; the read has a deadline
@@ -1923,10 +1921,19 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
     monkeypatch.setattr(docker_service, "ExecutorApiClient", _executor(events, capable))
     monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
+
+    async def write(run):
+        events.append(("write", True))
+        return {}, None
+
+    monkeypatch.setattr(docker_service, "apply_rules", write, raising=False)  # the "write" events prove it is used
     call = docker_service.require_rental_egress_rules(_reads(events, answer), SimpleNamespace(), None, "miner-hk")
-    executor_apply = await asyncio.wait_for(call, 5)
-    # 7 Dec 2026: a missed read no longer refuses the create; None hands the rules to the validator's own guard
-    assert (executor_apply is None) == (falls_back or not capable)
+    if outcome == "refused":
+        with pytest.raises(docker_service._RentalEgressRulesMissing):
+            await asyncio.wait_for(call, 5)
+    else:
+        # None hands the rules to the validator's own pre-start guard
+        assert ((await asyncio.wait_for(call, 5)) is None) == (outcome == "validator")
     assert [e[0] for e in events] == expected
     if capable:
         assert events[0] == ("apply", "miner-hk")
