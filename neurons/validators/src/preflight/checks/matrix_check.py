@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import random
 import time
 import uuid
@@ -14,6 +15,9 @@ from services.gpu_precheck import GpuPrecheckError, precheck_gpu_spec
 from services.gpu_spec_table import matmul_memory_mb
 
 logger = logging.getLogger(__name__)
+
+# see the GPUs in the order get_gpu_info lists them, so identical cards do not fail the check (set before CUDA starts)
+os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
 # --- Domain errors -----------------------------------------------------------
 
