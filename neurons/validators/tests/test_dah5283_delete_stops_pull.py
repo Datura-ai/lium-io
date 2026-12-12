@@ -22,6 +22,9 @@ def svc():
     service._read_host_pid_max = AsyncMock(return_value=4_194_304)
     # a capped build reads the host's loopback driver over SSH first; the DinD fake only answers the build steps
     service._pick_loopback_driver_for_new_volume = AsyncMock(return_value="vloopback:v2")
+    # and sizes its volume from the data root's free disk (none measured refuses the build)
+    service.get_docker_root_dir = AsyncMock(return_value="/var/lib/docker")
+    service._get_fs_available_bytes = AsyncMock(return_value=128 * 1024**4)
     return service
 
 

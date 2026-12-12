@@ -48,6 +48,9 @@ from services.rental_docker_sdk import (
     build_gpu_docker_config,
 )
 
+# free disk at which every build volume keeps its ordered size (a quarter of it passes the 16 TiB volume cap)
+_ROOMY_DISK_BYTES = 128 * 1024**4
+
 # ------------------------------------------------------------------
 # Shared fixtures / helpers
 # ------------------------------------------------------------------
@@ -78,6 +81,10 @@ async def svc(deps):
     service._read_host_pid_max = AsyncMock(return_value=4_194_304)
     # the build container's sized /var/lib/docker volume picks a loopback plugin; the doubles here do not model one
     service._pick_loopback_driver_for_new_volume = AsyncMock(return_value="vloopback:v2")
+    # the build volume is sized from the data root's free disk (none measured refuses the build); a roomy disk keeps
+    # the ordered size here, the sizing tests set their own
+    service.get_docker_root_dir = AsyncMock(return_value="/var/lib/docker")
+    service._get_fs_available_bytes = AsyncMock(return_value=_ROOMY_DISK_BYTES)
     return service
 
 
@@ -1069,10 +1076,17 @@ async def test_A20b_a_large_image_gets_a_size_scaled_export_timeout(svc, monkeyp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "size_answer, grants_answer",
-    [("", ""), ("not-a-size", ""), (str(1024**3), "/a-pod bogus-size 0 \n")],  # last: pod grants unreadable
+    "size_answer, grants_answer, step",
+    [
+        ("", "", "build_export"),
+        ("not-a-size", "", "build_export"),
+        # pod grants unreadable: no build volume can be sized, so the build refuses before it starts
+        (str(1024**3), "/a-pod bogus-size 0 \n", "build_volume_unmeasured"),
+    ],
 )
-async def test_an_image_of_unknown_size_is_never_loaded_onto_the_host(svc, monkeypatch, size_answer, grants_answer):
+async def test_an_image_of_unknown_size_is_never_loaded_onto_the_host(
+    svc, monkeypatch, size_answer, grants_answer, step
+):
     ssh_client = _make_dind_ssh()
     inner_run = ssh_client.run
 
@@ -1089,11 +1103,11 @@ async def test_an_image_of_unknown_size_is_never_loaded_onto_the_host(svc, monke
     monkeypatch.setattr(svc, "stream_log", AsyncMock())
     payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
 
-    ok, step, _reason = await svc._custom_build_image(
+    ok, got_step, _reason = await svc._custom_build_image(
         ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
     )
 
-    assert (ok, step) == (False, "build_export")
+    assert (ok, got_step) == (False, step)
     assert not any("docker load" in command for command in esl.seen + ssh_client.calls)
 
 
@@ -1129,6 +1143,9 @@ async def test_a_build_beside_uncapped_pods_loads_only_on_a_node_that_cannot_cap
     assert (ok, len(exports)) == ((True, 1) if loaded else (False, 0))
     if loaded:  # the mark read before the grants is what the export compares under the lock
         assert "= '2026-12-04 10:00:00.000000000 +0000' ]" in exports[0]
+    else:  # refused before the build container exists: no build volume is ever sized on an unreadable node
+        assert step == "build_volume_unmeasured"
+        assert not any("--runtime=sysbox-runc" in c for c in esl.seen + ssh_client.calls)
 
 
 @pytest.mark.asyncio
@@ -1478,11 +1495,17 @@ async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_f
             tmp_path / str(image), "abc\nenv\tDATA_DIR=/srv/x\nmount\t/srv\t/\n", free - volume, volume, image, granted
         )
         assert status == 0
+    # nothing measured is never the ordered size: the build writes its volume before the export's check can refuse,
+    # so a failed df, an inspect error or a neighbour pod with no storage cap (unbounded writes) gives no size at all
     monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(side_effect=Exception("df failed")))
-    assert await svc._custom_build_volume_gb(ssh, payload, 5, {}) == 2000 + 2000
+    assert await svc._custom_build_volume_gb(ssh, payload, 5, {}) is None
     monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(return_value=free))
-    ssh.run = AsyncMock(side_effect=Exception("grants unreadable"))
-    assert await svc._custom_build_volume_gb(ssh, payload, 5, {}) == 2000 + 2000
+    for grants_read in (
+        AsyncMock(side_effect=Exception("grants unreadable")),
+        AsyncMock(return_value=Mock(stdout="/pod_x  0 \n")),
+    ):
+        ssh.run = grants_read
+        assert await svc._custom_build_volume_gb(ssh, payload, 5, {}) is None
 
 
 def test_without_a_build_volume_the_build_staged_copy_counts_on_the_data_root(tmp_path):

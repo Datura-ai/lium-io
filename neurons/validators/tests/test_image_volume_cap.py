@@ -303,6 +303,9 @@ async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_dis
     pick = AsyncMock(side_effect=NoUsableLoopbackPluginError("setup failed", "vloopback:v3", {})) if no_plugin else (
         AsyncMock(return_value="vloopback:v2"))
     monkeypatch.setattr(svc, "_pick_loopback_driver_for_new_volume", pick)
+    # a disk roomy enough that the measured size is the order's (an unmeasured node refuses the build)
+    monkeypatch.setattr(svc, "get_docker_root_dir", AsyncMock(return_value="/var/lib/docker"))
+    monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(return_value=128 * 1024**4))
     payload = _base_payload(dockerfile_content='FROM ubuntu:24.04\nVOLUME ["/lium-fill"]\n')
     payload = payload.model_copy(update={"storage_limit_gb": storage, "volume_limit_gb": volume})
 

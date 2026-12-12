@@ -11258,15 +11258,16 @@ class DockerService:
 
     async def _custom_build_volume_gb(
         self, ssh_client: asyncssh.SSHClientConnection, payload: ContainerCreateRequest, timeout_s: int, log_extra: dict
-    ) -> int:
+    ) -> int | None:
         """The build volume's size: the disk the renter ordered, cut to what the data root measures free now. At the
         export the same disk holds four things each at most this size: what the build wrote to its own volume (still
         there until the build container is removed), the built image loaded on the host, the build's staged copy and
         the host's staged copy, plus the flatten margin and what the node's other pods were granted but have not
         written (read as the export's room check reads it). So the volume is at most a quarter of the free disk beyond
         those and resolve_volume_sizing's headroom, and any image the build can make is loadable unless the node
-        changes meanwhile. A failed measure keeps the ordered size: the export's own room check still refuses what
-        does not fit."""
+        changes meanwhile. None when the free disk or the neighbours' grants cannot be read (an inspect error, or a
+        neighbour pod with no storage cap, whose writes are unbounded): the build writes its volume before the
+        export's room check runs, so no size is safe to give it, and that check would refuse the export anyway."""
         ordered = min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB)
         try:
             root = await self.get_docker_root_dir(ssh_client, timeout_s)
@@ -11279,7 +11280,7 @@ class DockerService:
             raise
         except Exception as exc:
             logger.warning(_m("custom_build_volume_unmeasured", extra=get_extra_info({**log_extra, "error": str(exc)})))
-            return ordered
+            return None
         spare = avail - granted - FLATTEN_DISK_MARGIN_BYTES - _FRESH_SIZING_HEADROOM_GB * _FRESH_SIZING_GB_BYTES
         return max(min(ordered, math.floor(spare / 4 / _FRESH_SIZING_GB_BYTES)), 1)
 
@@ -11428,6 +11429,9 @@ class DockerService:
                     ssh_client, setup_timeout_s, default_extra, None
                 )
                 build_volume_gb = await self._custom_build_volume_gb(ssh_client, payload, setup_timeout_s, default_extra)
+                if build_volume_gb is None:
+                    await self.stream_log("Could not measure the node's free disk for the build", "error", log_tag)
+                    return CustomBuildOutcome(False, "build_volume_unmeasured", "node free disk could not be measured")
                 build_storage = custom_build_storage_mount(build_volume_driver, build_volume_gb)
                 # docker_size's whole MiB: the bytes each of its volumes can grow to
                 build_volume_bytes = int(build_volume_gb * 1024) * 1024**2
