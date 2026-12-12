@@ -11,7 +11,6 @@ import asyncio
 import asyncssh
 import pytest
 from protocol.vc_protocol.validator_requests import PodSshResult
-
 from services.task.checks.rented_pod_ssh import ConnectOutcome, tcp_connect_fault
 
 SSH2 = b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13\r\n"
