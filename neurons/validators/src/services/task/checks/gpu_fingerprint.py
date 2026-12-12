@@ -136,7 +136,12 @@ class GpuFingerprintCheck:
                 check_id=self.check_id,
                 what={"gpu_uuids": current_uuids, "previous": prev_uuids, "reanchored": True, **seen},
             )
-            return CheckResult(passed=True, event=event, updates={"gpu_reanchor": True})
+            updates = {"gpu_reanchor": True}
+            # DAH-7595: set when no card of the anchored set is left (the node moved); a partial change may still be the
+            # same machine
+            if set(anchor).isdisjoint(current):
+                updates["gpu_set_moved"] = {"previous": anchor, "current": current}
+            return CheckResult(passed=True, event=event, updates=updates)
 
         if anchor and current and anchor != current:
             missing = sorted(set(anchor) - set(current))

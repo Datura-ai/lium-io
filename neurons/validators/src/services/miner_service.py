@@ -4,6 +4,7 @@ import logging
 import shlex
 import time
 from collections.abc import Awaitable, Container, Iterator
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -2380,7 +2381,9 @@ class MinerService:
             msg = _parse_miner_response(response_data)
             # DAH-6596: what the miner's answer says is as old as the answer, not as the rows built from it after the run
             answered_at = time.monotonic()
-            
+            # every check below connects to an address from this answer, so it looked at the node no earlier
+            answered_wall_at = datetime.now(UTC)
+
             # Track whether SSH key was successfully accepted
             ssh_key_accepted = False
             
@@ -2437,6 +2440,7 @@ class MinerService:
                             hold_rollout_resets=hold_rollout_resets,
                             # DAH-5933 review: an express recheck's wait ends before JOB_TIME_OUT; the checks budget against it
                             deadline_monotonic=None if job_timeout is None else job_started_at + job_timeout,
+                            check_started_at=answered_wall_at,
                         ),
                         timeout=timeout,
                     )

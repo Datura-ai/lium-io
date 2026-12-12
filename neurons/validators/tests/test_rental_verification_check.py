@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -39,6 +39,7 @@ class DummyBackendClient:
         self.filler_run_active = filler_run_active
         self.filler_run_active_calls: list[str] = []
         self.filler_run_container_missing_flags: list[bool] = []
+        self.filler_run_move_params: list[tuple[bool, datetime | None]] = []
         # the backend's rented list read now (get_rented_executors_now); None: it did not answer
         self.rented_now: RentedExecutorsResponse | None = None
 
@@ -46,10 +47,16 @@ class DummyBackendClient:
         return self.rented_now
 
     async def get_filler_run_active(
-        self, filler_run_id: str, *, container_missing: bool = False
+        self,
+        filler_run_id: str,
+        *,
+        container_missing: bool = False,
+        gpu_set_moved: bool = False,
+        check_started_at: datetime | None = None,
     ) -> FillerRunActiveResponse | None:
         self.filler_run_active_calls.append(filler_run_id)
         self.filler_run_container_missing_flags.append(container_missing)
+        self.filler_run_move_params.append((gpu_set_moved, check_started_at))
         return self.filler_run_active
 
     async def check_executor_health(
@@ -842,6 +849,24 @@ async def test_a_filler_the_validator_removed_itself_is_not_a_kill_and_is_still_
     assert result.passed is True
     assert result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
     assert backend_client.filler_run_container_missing_flags == [True]
+
+
+@pytest.mark.parametrize("moved", [None, {"previous": ["gpu-old"], "current": ["gpu-new"]}])
+@pytest.mark.asyncio
+async def test_the_missing_filler_recheck_carries_the_move_flag_only_in_a_cycle_the_gpu_check_set_it(moved):
+    """A filler missing in a cycle whose GPU set moved is judged as in any other cycle, and the missing report is still
+    sent."""
+    backend_client = _killed_filler_backend()
+    ssh_client = FillerSSHClient(running=False, removed_from_host=True)
+    started = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    ctx = _filler_context(backend_client=backend_client, ssh_client=ssh_client)
+    ctx = ctx.model_copy(update={"gpu_set_moved": moved, "check_started_at": started})
+
+    result = await _run_filler_check(ctx)
+
+    assert (result.passed, result.event.reason_code) == (False, Msg.FILLER_KILLED.reason)
+    assert backend_client.filler_run_container_missing_flags == [True]
+    assert backend_client.filler_run_move_params == [(moved is not None, started)]
 
 
 @pytest.mark.asyncio
