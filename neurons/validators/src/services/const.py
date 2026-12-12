@@ -448,6 +448,9 @@ LIUM_POD_ID_LABEL = "io.lium.pod_id"
 # DAH-6531: the backend's create command id that made a pod container (ContainerCreateRequest.command_id; every
 # placement gets a new one). The delete for the node a moved pod left removes only what that create made.
 LIUM_CREATE_COMMAND_LABEL = "io.lium.create_command_id"
+# DAH-7698: the image name a pod or filler was asked for; a capped create runs the inspected image ID, so
+# .Config.Image shows that ID and guards that look for an image by name read this label too
+LIUM_IMAGE_LABEL = "io.lium.image"
 # Backend ownership lookups (one sequential request each) the stale cleanup makes per node per cycle;
 # the rest of a host's pod_/filler_ candidates wait for a later cycle, so a host cannot flood the backend.
 LIUM_WORKLOAD_LOOKUPS_PER_CYCLE = 10

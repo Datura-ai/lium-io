@@ -22,7 +22,9 @@ Covers (from the plan + DAH-2211 isolated-build flow):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
 import re
 import subprocess
 from unittest.mock import AsyncMock, Mock
@@ -38,12 +40,16 @@ from payload_models.payloads import (
     FailedContainerRequest,
     PayloadPortMapping,
 )
+from services import docker_service
 from services.docker_service import DockerService, custom_build_export_timeout
 from services.rental_docker_sdk import (
     ContainerExecResult,
     ContainerStateSnapshot,
     build_gpu_docker_config,
 )
+
+# free disk at which every build volume keeps its ordered size (a quarter of it passes the 16 TiB volume cap)
+_ROOMY_DISK_BYTES = 128 * 1024**4
 
 # ------------------------------------------------------------------
 # Shared fixtures / helpers
@@ -73,6 +79,12 @@ async def svc(deps):
     )
     # the pre-run kernel.pid_max read is mandatory and the SSH doubles here do not model /proc
     service._read_host_pid_max = AsyncMock(return_value=4_194_304)
+    # the build container's sized /var/lib/docker volume picks a loopback plugin; the doubles here do not model one
+    service._pick_loopback_driver_for_new_volume = AsyncMock(return_value="vloopback:v2")
+    # the build volume is sized from the data root's free disk (none measured refuses the build); a roomy disk keeps
+    # the ordered size here, the sizing tests set their own
+    service.get_docker_root_dir = AsyncMock(return_value="/var/lib/docker")
+    service._get_fs_available_bytes = AsyncMock(return_value=_ROOMY_DISK_BYTES)
     return service
 
 
@@ -94,6 +106,9 @@ class _FakeRentalDockerClient:
         self.pulled_images.append(image)
         if self.pull_error is not None:
             raise self.pull_error
+
+    async def image_volume_targets(self, *, image: str) -> tuple[str, tuple[str, ...]]:
+        return image, ()
 
     async def run_container(self, spec) -> None:
         self.run_specs.append(spec)
@@ -250,6 +265,7 @@ def _make_dind_ssh(
     resolv_conf: str = "nameserver 8.8.8.8\n",
     resolv_exit: int = 0,
     remove_helper_exit: int = 0,
+    host_driver: str = "overlay2",
 ):
     """An ssh client emulating the DAH-2211 DinD build control commands.
 
@@ -285,12 +301,16 @@ def _make_dind_ssh(
                 runtimes += ',"sysbox-runc":{"path":"/usr/bin/sysbox-runc"}'
             runtimes += "}"
             return _ssh_result(stdout=runtimes)
+        if cmd == "/usr/bin/docker info --format '{{.Driver}}'":  # the host's image store, read before the export
+            return _ssh_result(stdout=host_driver)
         if "run -d --runtime=sysbox-runc" in cmd:
             if dind_start_hangs:
                 raise asyncio.TimeoutError()
             return _ssh_result(exit_status=dind_start_exit, stdout="dind-cid")
         if "docker inspect -f" in cmd:
             return _ssh_result(stdout=dind_ip)
+        if "docker image inspect -f" in cmd:  # the built image's size, read before the export
+            return _ssh_result(stdout=str(1024**3))
         if "docker exec" in cmd and cmd.rstrip().endswith("cat /etc/resolv.conf"):
             return _ssh_result(exit_status=resolv_exit, stdout=resolv_conf)
         if "--network=host" in cmd and "-D DOCKER-USER" in cmd:  # the firewall remove helper
@@ -490,6 +510,47 @@ async def test_A12_sysbox_unavailable_aborts_before_build(svc, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("per_cpu", [512, 0])
+async def test_the_build_container_has_the_pods_pids_and_log_caps(svc, monkeypatch, per_cpu):
+    """The renter's RUN steps run in the build container: a fork bomb or a flood on stdout there meets the pod's
+    own pids cap (clamped below the host's kernel.pid_max) and json-file log bounds. RENTAL_PIDS_LIMIT_PER_CPU=0
+    turns the pids cap off for the build as for the pod."""
+    from core.config import settings
+
+    ssh_client = _make_dind_ssh()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", _make_esl())
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    monkeypatch.setattr(settings, "RENTAL_PIDS_LIMIT_PER_CPU", per_cpu)
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n").model_copy(update={"cpu_count": 2})
+
+    await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}, host_pid_max=5000
+    )
+
+    run_dind = next(c for c in ssh_client.calls if "run -d --runtime=sysbox-runc" in c)
+    want = DockerService._rental_pids_limit(2, 5000)
+    if per_cpu:
+        assert want and want <= 5000 and f"--pids-limit={want} " in run_dind
+    else:
+        assert want is None and "--pids-limit" not in run_dind
+    assert (
+        f"--log-opt max-size={settings.RENTAL_LOG_MAX_SIZE} --log-opt max-file={settings.RENTAL_LOG_MAX_FILE} "
+        in run_dind
+    )
+    assert "--log-driver json-file --log-opt max-size=" in run_dind
+
+
+@pytest.mark.parametrize("raw", ["", "10.0.0.0/8,not-a-cidr", "169.254.0.0/16,168.63.129.16/32,100.100.100.200/32"])
+def test_the_build_block_list_always_holds_every_cloud_metadata_range(raw):
+    """Azure's wire server and Alibaba's metadata sit outside link-local: a build is kept off them as a rental is,
+    whatever CUSTOM_DOCKERFILE_EGRESS_BLOCK_CIDRS says, and none is listed twice."""
+    cidrs = DockerService._parse_egress_block_cidrs(raw)
+    assert {"169.254.0.0/16", "168.63.129.16/32", "100.100.100.200/32"} <= set(cidrs)
+    assert len(cidrs) == len(set(cidrs))
+    assert ("10.0.0.0/8" in cidrs) == ("10.0.0.0/8" in raw)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pod_cpus, expected", [(1, "--cpus=1 "), (2, "--cpus=2 "), (16, "--cpus=4 "), (None, "--cpus=4 ")])
 async def test_the_build_container_never_asks_for_more_cpus_than_the_pod_has(svc, monkeypatch, pod_cpus, expected):
     """29 Nov 2026, node a168469a (2 CPUs): a fixed --cpus=4 was refused at start ("range of CPUs is from
@@ -516,7 +577,7 @@ async def test_A6_build_timeout_carries_the_step_that_was_running(svc, monkeypat
     base_run = ssh_client.run
 
     async def _run(cmd, **kw):
-        if "tail -n" in cmd and "/tmp/lium-build.log" in cmd:
+        if "tail -n" in cmd and docker_service.CUSTOM_BUILD_LOG_FILE in cmd:
             ssh_client.calls.append(cmd)
             return _ssh_result(stdout="#5 [2/3] RUN pip install flash-attn\n#5 12.3 Building wheel\n")
         return await base_run(cmd, **kw)
@@ -742,6 +803,28 @@ def _log_record_texts(caplog) -> list[str]:
 
 
 @pytest.mark.asyncio
+async def test_a_node_with_no_usable_loopback_plugin_fails_the_build_as_a_host_volume_fault(svc, monkeypatch):
+    # F-65: filed at volume_creation with the plugin's own diagnostic, as the pod's own volume create files it
+    ssh_client = _make_dind_ssh()
+    _patch_create_container_happy(svc, monkeypatch, ssh_client)
+    monkeypatch.setattr(svc, "_cleanup_custom_build_artifacts", AsyncMock())
+    no_plugin = docker_service.NoUsableLoopbackPluginError("setup failed", "vloopback:v3", {"vloopback": "disabled"})
+    monkeypatch.setattr(svc, "_custom_build_image", AsyncMock(side_effect=no_plugin))
+    payload = _base_payload(dockerfile_content="FROM ubuntu:24.04\n")
+
+    result = await svc.create_container(
+        payload=payload,
+        executor_info=_executor_info_for(payload),
+        keypair=Mock(ss58_address="validator-hotkey"),
+        private_key="encrypted",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "volume_creation" and result.build_log_tail is None
+    assert result.step_detail.startswith("no usable vloopback plugin on host")
+
+
+@pytest.mark.asyncio
 async def test_A16d_a_credential_in_the_build_tail_never_reaches_a_log_record(svc, monkeypatch, caplog):
     """BuildKit's `--progress=plain` echoes `ARG HF_TOKEN=…` and `user:TOKEN@host` lines as the renter
     wrote them. The tail goes to the renter (the secret's owner) in `build_log_tail`; the validator's
@@ -860,7 +943,7 @@ def test_A17e_a_stack_trace_longer_than_the_tail_still_reaches_the_renter_with_i
 
     # Act
     run = subprocess.run(
-        ["sh", "-c", custom_build_inner_command("lium-custom-test:latest", "/build")],
+        ["sh", "-c", custom_build_inner_command("lium-custom-test:latest", "/var/lib/docker/lium-build-context")],
         capture_output=True,
         text=True,
         env={"PATH": f"{bindir}:/usr/bin:/bin"},
@@ -989,3 +1072,480 @@ async def test_A20b_a_large_image_gets_a_size_scaled_export_timeout(svc, monkeyp
     assert ok is True and step is None
     assert any("docker image inspect -f" in c for c in ssh_client.calls)
     assert timeouts["export"] == 2048  # 20 GiB at the default 10 MiB/s, not the 1200 s build timeout
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "size_answer, grants_answer, step",
+    [
+        ("", "", "build_export"),
+        ("not-a-size", "", "build_export"),
+        # pod grants unreadable: no build volume can be sized, so the build refuses before it starts
+        (str(1024**3), "/a-pod bogus-size 0 \n", "build_volume_unmeasured"),
+    ],
+)
+async def test_an_image_of_unknown_size_is_never_loaded_onto_the_host(
+    svc, monkeypatch, size_answer, grants_answer, step
+):
+    ssh_client = _make_dind_ssh()
+    inner_run = ssh_client.run
+
+    async def _run(cmd, **kw):
+        if "docker image inspect -f" in cmd:
+            return _ssh_result(stdout=size_answer)
+        if "inspect --size" in cmd:
+            return _ssh_result(stdout=grants_answer)
+        return await inner_run(cmd, **kw)
+
+    ssh_client.run = _run
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    ok, got_step, _reason = await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    assert (ok, got_step) == (False, step)
+    assert not any("docker load" in command for command in esl.seen + ssh_client.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("storage_limit_gb, loaded", [(None, True), (1, False)])
+async def test_a_build_beside_uncapped_pods_loads_only_on_a_node_that_cannot_cap(
+    svc, monkeypatch, storage_limit_gb, loaded
+):
+    """A node the backend sends no storage limit for cannot cap pod layers, so its pods and fillers carry no cap and
+    there is no grant to keep free; on a capping node an uncapped rental container is unreadable and refuses."""
+    ssh_client = _make_dind_ssh()
+    inner_run = ssh_client.run
+
+    async def _run(cmd, **kw):
+        if "lium-flatten-sized" in cmd:
+            return _ssh_result(stdout="2026-12-04 10:00:00.000000000 +0000\n")
+        if "inspect --size" in cmd:
+            return _ssh_result(stdout="/pod_a  0 \n/filler_b  0 \n")
+        return await inner_run(cmd, **kw)
+
+    ssh_client.run = _run
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    payload.storage_limit_gb = storage_limit_gb
+
+    ok, step, _reason = await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    exports = [c for c in esl.seen if "docker save" in c]
+    assert (ok, len(exports)) == ((True, 1) if loaded else (False, 0))
+    if loaded:  # the mark read before the grants is what the export compares under the lock
+        assert "= '2026-12-04 10:00:00.000000000 +0000' ]" in exports[0]
+    else:  # refused before the build container exists: no build volume is ever sized on an unreadable node
+        assert step == "build_volume_unmeasured"
+        assert not any("--runtime=sysbox-runc" in c for c in esl.seen + ssh_client.calls)
+
+
+@pytest.mark.asyncio
+async def test_a_rebuild_keeps_only_the_neighbours_grants_free_not_the_pods_own(svc, monkeypatch):
+    """A reboot or edit of a custom-build pod builds while the pod's own container (or the one it parked) is still on
+    the node, and replaces it after the load: that container's allowance passes to the replacement, so the export
+    keeps free only what the other containers may write, as the flatten's check does."""
+    from services.const import EDIT_PARKED_SUFFIX
+    from services.docker_service import FLATTEN_DISK_MARGIN_BYTES
+
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    payload.storage_limit_gb = 40
+    own = svc.get_container_name(payload)
+    ssh_client = _make_dind_ssh()
+    inner_run = ssh_client.run
+
+    async def _run(cmd, **kw):
+        if "lium-flatten-sized" in cmd:
+            return _ssh_result(stdout="2026-12-04 10:00:00.000000000 +0000\n")
+        if "inspect --size" in cmd:
+            return _ssh_result(stdout=(
+                f"/{own} 40G 0 volume_dind\n/{own}{EDIT_PARKED_SUFFIX} 40G 0 volume_dind_old\n/pod_neighbour 10G 0 \n"
+            ))
+        return await inner_run(cmd, **kw)
+
+    ssh_client.run = _run
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+
+    outcome = await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    assert outcome.ok
+    [export] = [c for c in esl.seen if "docker save" in c]
+    size = 1024**3  # the built image, as _make_dind_ssh reads it
+    assert f"nr={size + FLATTEN_DISK_MARGIN_BYTES + 10 * 1024**3};" in export
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other_kind", "same_executor", "other_reached", "expected_to_load"),
+    [
+        (None, False, False, True),  # the build's create alone
+        ("CUSTOMER_RENTAL", False, True, True),  # a create inside another executor
+        ("CUSTOMER_RENTAL", True, False, True),  # queued for this executor's create lock, nothing sized yet
+        ("CUSTOMER_RENTAL", True, True, False),  # inside create_container on this executor
+        ("FILLER", True, False, True),
+        ("FILLER", True, True, False),
+    ],
+)
+async def test_a_build_loads_unless_another_create_is_inside_create_container_on_its_node(
+    svc, monkeypatch, other_kind, same_executor, other_reached, expected_to_load
+):
+    """A create inside create_container on the node may have sized its disk before the mark was read and not yet
+    hold its container, so its grant is in neither read: the export refuses before anything is loaded. A create
+    still queued for the node's create lock, or on another executor, has sized nothing here and does not."""
+    from payload_models.payloads import WorkloadKind
+    from services.docker_service import customer_creates
+
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(customer_creates.track(payload))
+        customer_creates.reached_create_container(payload)
+        if other_kind is not None:
+            other = payload.model_copy(update={
+                "pod_id": "another-pod",
+                "workload_kind": WorkloadKind(other_kind),
+                "executor_id": payload.executor_id if same_executor else "another-executor",
+            })
+            stack.enter_context(customer_creates.track(other))
+            if other_reached:
+                customer_creates.reached_create_container(other)
+        outcome = await svc._custom_build_image(
+            ssh_client=_make_dind_ssh(), payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+        )
+
+    assert outcome.ok is expected_to_load
+    assert any("docker save" in command for command in esl.seen) is expected_to_load
+    if not expected_to_load:
+        assert (outcome.failure_step, outcome.log_tail) == (
+            "build_export",
+            docker_service.CUSTOM_BUILD_EXPORT_NODE_BUSY_REASON,
+        )
+
+
+@pytest.mark.asyncio
+async def test_the_export_checks_host_room_before_loading_and_names_a_short_disk(svc, monkeypatch):
+    from services.docker_service import (
+        CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER,
+        CUSTOM_BUILD_EXPORT_NO_ROOM_REASON,
+        FLATTEN_DISK_MARGIN_BYTES,
+        FLATTEN_LOCK_PATH,
+    )
+
+    no_room = (False, f"{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} avail=1 need=2\n")
+    esl = _make_esl(export=no_room)
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    ok, step, reason = await svc._custom_build_image(
+        ssh_client=_make_dind_ssh(), payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    assert (ok, step, reason) == (False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
+    [export] = [c for c in esl.seen if "docker save" in c]
+    # the node disk lock and the room for the staged archive plus the loaded layers come before the load; each
+    # staged copy reserves its staging volume's size (storage 1 + volume 2 GiB), not the image's
+    layers = 1024**3 + FLATTEN_DISK_MARGIN_BYTES
+    assert export.index(FLATTEN_LOCK_PATH) < export.index(f"nr={layers}; ns={3 * 1024**3}; nb={3 * 1024**3};")
+    assert export.index(f"nr={layers};") < export.index('[ "$4" -ge "$nr" ]') < export.index("docker load")
+
+
+@pytest.mark.asyncio
+async def test_an_export_that_never_got_the_node_disk_lock_is_no_built_image(svc, monkeypatch):
+    from services.docker_service import CUSTOM_BUILD_EXPORT_FAILED_REASON
+
+    async def esl(**kwargs):
+        # the lock wait ends silently (exit 96, nothing on stderr); the streamer fails it only on check_exit_status
+        if "docker save" in kwargs.get("command", "") and kwargs.get("check_exit_status"):
+            return (False, "Process exited with status 96\n")
+        return (True, "")
+
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    ok, step, reason = await svc._custom_build_image(
+        ssh_client=_make_dind_ssh(), payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    assert (ok, step, reason) == (False, "build_export", CUSTOM_BUILD_EXPORT_FAILED_REASON)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host_driver, containerd_refusal, loaded",
+    [
+        ("overlayfs", "containerd root /data/containerd is not on Docker's data-root filesystem", False),
+        ("overlayfs", None, True),
+        ("zfs", None, False),
+        ("overlay2", "never asked", True),
+    ],
+)
+async def test_the_export_loads_only_onto_an_image_store_the_room_check_measures(
+    svc, monkeypatch, host_driver, containerd_refusal, loaded
+):
+    import services.image_flatten as image_flatten
+    from services.docker_service import CUSTOM_BUILD_EXPORT_FAILED_REASON
+
+    monkeypatch.setattr(image_flatten, "containerd_store_refusal", AsyncMock(return_value=containerd_refusal))
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    outcome = await svc._custom_build_image(
+        ssh_client=_make_dind_ssh(host_driver=host_driver),
+        payload=payload,
+        log_tag="t",
+        default_extra={"pod_id": payload.pod_id},
+    )
+
+    assert any("docker save" in c for c in esl.seen) is loaded
+    assert tuple(outcome) == ((True, None, None) if loaded else (False, "build_export", CUSTOM_BUILD_EXPORT_FAILED_REASON))
+
+
+_GIB = 1024**3
+
+
+@pytest.mark.parametrize(
+    "devices, root_free, stage_free, build_free, granted, tmpdir, sized_meanwhile, loaded",
+    [
+        # dockerd stages an 8 GiB import on a separate filesystem with 2 GiB free; the data root has 64 GiB
+        ((1, 2, 1), 64 * _GIB, 2 * _GIB, 64 * _GIB, 0, "/stage", False, False),
+        # one filesystem: 44 GiB free, 24 GiB of the build's staged copy, the host's staged copy and the layers,
+        # 21 GiB already granted to pods
+        ((1, 1, 1), 44 * _GIB, 44 * _GIB, 44 * _GIB, 21 * _GIB, None, False, False),
+        ((1, 2, 1), 64 * _GIB, 8 * _GIB, 64 * _GIB, 0, "/stage", False, True),
+        ((1, 1, 1), 45 * _GIB, 45 * _GIB, 45 * _GIB, 21 * _GIB, None, False, True),
+        # the build's volume store on its own filesystem must hold its staged copy
+        ((1, 1, 3), 64 * _GIB, 64 * _GIB, 7 * _GIB, 0, None, False, False),
+        ((1, 1, 3), 64 * _GIB, 64 * _GIB, 8 * _GIB, 0, None, False, True),
+        # the build's volume store shares the host stage's filesystem: it holds both copies
+        ((1, 2, 2), 64 * _GIB, 15 * _GIB, 15 * _GIB, 0, "/stage", False, False),
+        ((1, 2, 2), 64 * _GIB, 16 * _GIB, 16 * _GIB, 0, "/stage", False, True),
+        # room enough, but a create sized its disk after the grants were read: they are stale
+        ((1, 1, 1), 45 * _GIB, 45 * _GIB, 45 * _GIB, 21 * _GIB, None, True, False),
+    ],
+)
+def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_hold_it(
+    tmp_path, monkeypatch, devices, root_free, stage_free, build_free, granted, tmpdir, sized_meanwhile, loaded
+):
+    """The generated command, run by a shell against a fake docker and /proc: the host dockerd (the one in PID 1's
+    mount namespace, not a DinD one) decides where the import stages, the build volume's plugin where the build's
+    own staged copy grows, and every filesystem is checked."""
+    import services.docker_service as ds
+
+    monkeypatch.setattr(ds, "FLATTEN_DISK_MARGIN_BYTES", 0)
+    proc = tmp_path / "proc"
+    for pid, comm, ns, env in (
+        ("1", "systemd", "mnt:[1]", ""),
+        ("77", "dockerd", "mnt:[1]", f"PATH=/bin\0DOCKER_TMPDIR={tmpdir}\0" if tmpdir else "PATH=/bin\0"),
+        ("88", "dockerd", "mnt:[2]", "DOCKER_TMPDIR=/dind-huge\0"),  # a DinD daemon, never the host's
+    ):
+        (proc / pid / "ns").mkdir(parents=True)
+        (proc / pid / "comm").write_text(comm + "\n")
+        (proc / pid / "environ").write_text(env)
+        (proc / pid / "ns" / "mnt").symlink_to(ns)
+    log = tmp_path / "log"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f'#!/bin/sh\necho "$@" >> {log}\n'
+        '[ "$1" = info ] && echo /var/lib/docker\n'
+        f'[ "$1" = run ] && echo {" ".join(map(str, devices))} {root_free} {stage_free} {build_free}\n'
+        "[ \"$1\" = plugin ] && printf 'p3\\nenv\\tPATH=/bin\\nenv\\tDATA_DIR=/srv/var/lib/docker/vloopback-v3\\n"
+        "mount\\t/srv\\t/\\n'\n"
+        '[ "$1" = load ] && echo load-invoked\n'
+        "exit 0\n"
+    )
+    docker.chmod(0o755)
+    sized = tmp_path / "sized"
+    sized.touch()
+    os.utime(sized, (1, 1))
+    mark = subprocess.run(["stat", "-c", "%y", str(sized)], capture_output=True, text=True).stdout.strip()
+    if sized_meanwhile:
+        os.utime(sized, (2, 2))
+    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, granted, mark, "vloopback:v3", 8 * _GIB)
+    cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
+    cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(sized))
+    result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
+
+    assert (result.returncode, "load-invoked" in result.stdout) == ((0, True) if loaded else (95, False))
+    if not sized_meanwhile:
+        assert f"src={tmpdir or '/var/lib/docker/tmp'},dst=/s" in log.read_text()
+        assert "src=/var/lib/docker/vloopback-v3,dst=/b" in log.read_text()
+
+
+def _run_export_with_plugin(tmp_path, plugin_answer, free, volume_bytes, image_bytes=_GIB, granted=0):
+    """The export command against a fake docker whose plugin inspect prints `plugin_answer` (the command's template
+    output), every path on one filesystem with `free` bytes; returns (exit status, docker's argument log)."""
+    import services.docker_service as ds
+
+    proc = tmp_path / "proc"
+    for pid, comm in (("1", "systemd"), ("77", "dockerd")):
+        (proc / pid / "ns").mkdir(parents=True)
+        (proc / pid / "comm").write_text(comm + "\n")
+        (proc / pid / "environ").write_text("PATH=/bin\0")
+        (proc / pid / "ns" / "mnt").symlink_to("mnt:[1]")
+    log = tmp_path / "log"
+    answer = tmp_path / "plugin_answer"
+    answer.write_text(plugin_answer)
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f'#!/bin/sh\necho "$@" >> {log}\n'
+        '[ "$1" = info ] && echo /var/lib/docker\n'
+        f'[ "$1" = run ] && echo 1 1 1 {free} {free} {free}\n'
+        f'[ "$1" = plugin ] && cat {answer}\n'
+        '[ "$1" = load ] && echo load-invoked\n'
+        "exit 0\n"
+    )
+    docker.chmod(0o755)
+    cmd = ds.custom_build_export_command("dind_x", "img:1", image_bytes, 5, granted, "", "vloopback", volume_bytes)
+    cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
+    cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(tmp_path / "sized"))
+    result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
+    return result.returncode, log.read_text()
+
+
+@pytest.mark.parametrize(
+    "plugin_answer, store",
+    [
+        # the legacy plugin: an absolute DATA_DIR under no mount, kept in the plugin's own rootfs
+        ("abc\nenv\tDATA_DIR=/var/lib/docker/loopback\n", "/var/lib/docker/plugins/abc/rootfs/var/lib/docker/loopback"),
+        # the deepest mount holding DATA_DIR wins; a mount with no source is skipped
+        (
+            "abc\nenv\tDATA_DIR=/srv/data/lb\nmount\t/srv\t/\nmount\t/srv/data/\t/mnt/big/\nmount\t/srv/data/lb\t<nil>\n",
+            "/mnt/big/lb",
+        ),
+    ],
+)
+def test_the_export_measures_the_build_volume_store_wherever_the_plugin_keeps_it(tmp_path, plugin_answer, store):
+    status, log = _run_export_with_plugin(tmp_path, plugin_answer, 64 * _GIB, 2 * _GIB)
+
+    assert status == 0
+    assert f"src={store},dst=/b" in log
+
+
+def test_a_plugin_with_no_absolute_data_dir_refuses_the_export(tmp_path):
+    status, log = _run_export_with_plugin(tmp_path, "abc\nenv\tDATA_DIR=loopback\nmount\t/srv\t/\n", 64 * _GIB, 2 * _GIB)
+
+    assert status == 94
+    assert " load" not in log
+
+
+@pytest.mark.parametrize("short_by, loaded", [(1, False), (0, True)])
+def test_the_staged_copies_reserve_the_build_volume_size_not_the_image_size(tmp_path, short_by, loaded):
+    # a 1 GiB image whose archive can grow to its 8 GiB staging volume: the build's staged copy and the host's
+    # unpacked one each reserve 8 GiB beside the 1 GiB of layers and the margin, on the one filesystem
+    import services.docker_service as ds
+
+    need = 17 * _GIB + ds.FLATTEN_DISK_MARGIN_BYTES
+    status, _log = _run_export_with_plugin(
+        tmp_path, "abc\nenv\tDATA_DIR=/srv/x\nmount\t/srv\t/\n", need - short_by, 8 * _GIB
+    )
+
+    assert status == (0 if loaded else 95)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "free, neighbours, granted",
+    [
+        (100 * _GIB, "", 0),
+        (1024 * _GIB, "", 0),
+        # a neighbour pod granted 20 GiB it has not written: the export's check keeps it free, so sizing must too
+        (100 * _GIB, "/neighbour 20G 0 \n", 20 * _GIB),
+    ],
+)
+async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_fits(
+    svc, tmp_path, monkeypatch, free, neighbours, granted
+):
+    # a whole-node rent orders more than the disk has free: sized from the order, the export's two staged copies
+    # alone outgrew the disk and every build refused (95). Sized from the measured free disk, even an image as big as
+    # the volume loads on that disk after the build has filled its own volume (the export reads df after the build,
+    # so the disk then has `free` less what the build wrote); an unreadable measure keeps the ordered size.
+    payload = _base_payload(dockerfile_content="FROM alpine\n")
+    payload.storage_limit_gb, payload.volume_limit_gb = 2000, 2000
+    monkeypatch.setattr(svc, "get_docker_root_dir", AsyncMock(return_value="/var/lib/docker"))
+    monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(return_value=free))
+    ssh = Mock()
+    ssh.run = AsyncMock(return_value=Mock(stdout=neighbours))
+
+    volume_gb = await svc._custom_build_volume_gb(ssh, payload, 5, {})
+
+    assert 0 < volume_gb < 2000
+    volume = volume_gb * _GIB
+    for image in (_GIB, volume):  # a small image, and the largest the volume can hold
+        # worst case: the build wrote its whole volume, which stays on the disk until the build container goes
+        status, _log = _run_export_with_plugin(
+            tmp_path / str(image), "abc\nenv\tDATA_DIR=/srv/x\nmount\t/srv\t/\n", free - volume, volume, image, granted
+        )
+        assert status == 0
+    # nothing measured is never the ordered size: the build writes its volume before the export's check can refuse,
+    # so a failed df, an inspect error or a neighbour pod with no storage cap (unbounded writes) gives no size at all
+    monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(side_effect=Exception("df failed")))
+    assert await svc._custom_build_volume_gb(ssh, payload, 5, {}) is None
+    monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(return_value=free))
+    for grants_read in (
+        AsyncMock(side_effect=Exception("grants unreadable")),
+        AsyncMock(return_value=Mock(stdout="/pod_x  0 \n")),
+    ):
+        ssh.run = grants_read
+        assert await svc._custom_build_volume_gb(ssh, payload, 5, {}) is None
+
+
+def test_without_a_build_volume_the_build_staged_copy_counts_on_the_data_root(tmp_path):
+    # the build container's anonymous volume grows under the data root: one filesystem holds all three needs
+    import services.docker_service as ds
+
+    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, 0, "")
+    assert 'b="$root"; ' in cmd and "plugin inspect" not in cmd
+
+
+def test_the_export_command_refuses_when_the_host_dockerd_cannot_be_found(tmp_path):
+    import services.docker_service as ds
+
+    proc = tmp_path / "proc"
+    (proc / "1" / "ns").mkdir(parents=True)
+    (proc / "1" / "ns" / "mnt").symlink_to("mnt:[1]")
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\n[ "$1" = info ] && echo /var/lib/docker\n[ "$1" = load ] && echo load-invoked\nexit 0\n')
+    docker.chmod(0o755)
+    cmd = ds.custom_build_export_command("dind_x", "img:1", _GIB, 5, 0, "")
+    cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
+    cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(tmp_path / "sized"))  # never sized: an empty mark
+    result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
+
+    assert result.returncode == 94
+    assert "load-invoked" not in result.stdout
+
+
+@pytest.mark.asyncio
+async def test_the_build_context_is_written_inside_the_capped_build_volume(svc, monkeypatch):
+    ssh_client = _make_dind_ssh()
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    commands = esl.seen + ssh_client.calls
+    assert any("cat > /var/lib/docker/lium-build-context/Dockerfile" in c for c in commands)
+    assert not any(" /build" in c for c in commands)

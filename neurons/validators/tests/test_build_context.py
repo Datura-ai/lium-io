@@ -356,7 +356,7 @@ async def test_custom_build_unpacks_the_context_before_the_dockerfile(svc, monke
     # Assert
     assert ok is True and step is None
     untar = next(i for i, c in enumerate(ssh_client.calls) if "tar -xzf -" in c)
-    write = next(i for i, c in enumerate(ssh_client.calls) if "cat > /build/Dockerfile" in c)
+    write = next(i for i, c in enumerate(ssh_client.calls) if "cat > /var/lib/docker/lium-build-context/Dockerfile" in c)
     assert untar < write
     assert ssh_client.call_kwargs[untar]["input"] == data
     assert ssh_client.call_kwargs[untar]["encoding"] is None

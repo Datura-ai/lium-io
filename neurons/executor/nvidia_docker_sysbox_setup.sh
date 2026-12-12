@@ -258,8 +258,10 @@ unattended_upgrade_gate() {
 # Engy's Default Job does not start again after a stop (Docker refuses its model mount), and the stop loses the
 # model it serves. .Config.Image: `docker ps` shows an image id once the tag has moved to a newer image
 engy_default_job_runs() {
+    # a capped create runs the image ID: the requested name is in its io.lium.image label, read as the precheck does
     # shellcheck disable=SC2046  # one id per word
-    docker inspect --format '{{.Config.Image}}' $(docker ps -q) 2>/dev/null | grep -q engy-golden-serve
+    docker inspect --format '{{.Config.Image}} {{json .Config.Labels}}' $(docker ps -q) 2>/dev/null \
+        | grep -q engy-golden-serve
 }
 
 abort_on_active_rentals() {

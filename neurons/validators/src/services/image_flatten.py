@@ -588,6 +588,16 @@ async def containerd_store_refusal(ssh_client: asyncssh.SSHClientConnection) -> 
     return None if same.exit_status == 0 else f"containerd root {root} is not on Docker's data-root filesystem"
 
 
+async def image_store_refusal(ssh_client: asyncssh.SSHClientConnection, driver: str) -> str | None:
+    """None when images on storage driver `driver` land on Docker's data-root filesystem, the one a disk check
+    measures; else why not. The containerd store reports its snapshotter (e.g. overlayfs) and keeps images outside
+    DockerRootDir, so it passes only where containerd_store_refusal confirms its root is on that filesystem."""
+    if driver == "overlay2":
+        return None
+    # only the overlayfs snapshotter's directory is checked; any other snapshotter writes where nothing measures
+    return await containerd_store_refusal(ssh_client) if driver == "overlayfs" else "not the overlayfs snapshotter"
+
+
 async def flatten_image_on_host(
     ssh_client: asyncssh.SSHClientConnection,
     image: str,
@@ -610,16 +620,9 @@ async def flatten_image_on_host(
     driver = await ssh_client.run(
         "/usr/bin/docker info --format '{{.Driver}}'", check=True, timeout=_DOCKER_READ_TIMEOUT_SECONDS
     )
-    # the containerd store reports its snapshotter (e.g. overlayfs) and keeps images outside DockerRootDir
-    if str(driver.stdout).strip() != "overlay2":
-        # only the overlayfs snapshotter's directory is checked; any other snapshotter writes where nothing measures
-        refusal = (
-            await containerd_store_refusal(ssh_client)
-            if str(driver.stdout).strip() == "overlayfs"
-            else "not the overlayfs snapshotter"
-        )
-        if refusal:
-            raise RuntimeError(f"not flattening on storage driver {str(driver.stdout).strip()!r}: {refusal}")
+    refusal = await image_store_refusal(ssh_client, str(driver.stdout).strip())
+    if refusal:
+        raise RuntimeError(f"not flattening on storage driver {str(driver.stdout).strip()!r}: {refusal}")
     inspect = await ssh_client.run(
         f"/usr/bin/docker image inspect --format '{{{{json .}}}}' {shlex.quote(image)}",
         check=True,
