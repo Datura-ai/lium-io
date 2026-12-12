@@ -736,7 +736,15 @@ class GpuAttestationIdentityCheck:
         # holder before the write
         cleared = {
             # a check that could not finish its reads hands on no holders, so its write takes no held card
-            **({} if unread else {"gpu_anchor_holders_seen": holders_seen, "gpu_attested_identities": proof}),
+            **(
+                {}
+                if unread
+                else {
+                    "gpu_anchor_holders_seen": holders_seen,
+                    "gpu_attested_identities": proof,
+                    "gpu_claimed_identities": attested_ids,
+                }
+            ),
             **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor else {}),
         }
         if findings:

@@ -20,7 +20,13 @@ from neurons.validators.src.services.task.messages import GpuAttestationIdentity
 from neurons.validators.src.services.task.pipeline import CheckResult, Pipeline
 from neurons.validators.src.services.task.pipeline_factory import PipelineFactory
 from neurons.validators.src.services.task.result_handler import ResultHandler
-from services.redis_service import VERIFIED_JOB_COUNT_KEY, RedisService, gpu_identity_pass_key, queue_record_write
+from services.redis_service import (
+    VERIFIED_JOB_COUNT_KEY,
+    RedisService,
+    anchor_uuids,
+    gpu_identity_pass_key,
+    queue_record_write,
+)
 
 from tests.helpers import build_state, default_executor
 
@@ -473,7 +479,8 @@ async def test_a_released_holder_seen_by_the_identity_check_is_taken_over_unless
         holders_seen={"gpu-001": f"hk:{EXECUTOR}"},
         attested={"gpu-001": claimed} if claimed else {},
     )
-    assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if holds else f"hk2:{OTHER}")
+    # a claim that coexists with a live holder (its pass mark is back) leaves that holder's index entry in place
+    assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if holder_passes_again else f"hk2:{OTHER}")
     assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == ("gpu-009" if holds else "gpu-001")
     assert (await service.get_verified_job_info("hk", EXECUTOR))["uuids"] == "gpu-001"
     assert bool(lost) is holds  # a lost claim is reported to the result
@@ -496,6 +503,61 @@ async def test_a_committed_reanchor_keeps_proof_for_the_cards_it_now_anchors_and
     )
     assert (await _record(service))["uuids"] == "gpu-002"
     assert json.loads(await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}")) == {"gpu-002": "id-2"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["failed-pass", "reset"])
+async def test_a_reanchor_on_a_failed_cycle_rewrites_the_proof_for_the_cards_it_now_anchors(path):
+    service = _redis_service()
+    await service.set_verified_job_info(
+        "hk", EXECUTOR, uuids="gpu-001,gpu-002", holders_seen={}, attested={"gpu-001": "id-1", "gpu-002": "id-2"}
+    )
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    attested = {"gpu-001": "id-1b", "gpu-003": "id-3"}  # this cycle's identities for the new set {a, c}
+    if path == "failed-pass":
+        await service.set_verified_job_info(
+            "hk",
+            EXECUTOR,
+            prev_info={**record, "uuids": ""},
+            success=False,
+            uuids="gpu-001,gpu-003",
+            holders_seen={"gpu-003": None},
+            attested=attested,
+        )
+    else:
+        await service.clear_verified_job_info(
+            "hk",
+            EXECUTOR,
+            prev_info=record,
+            reanchor_uuids="gpu-001,gpu-003",
+            holders_seen={"gpu-003": None},
+            attested=attested,
+        )
+    assert anchor_uuids(await _record(service)) == ["gpu-001", "gpu-003"]
+    # the pass mark is not renewed, but the proof follows the committed anchor: none for the card it left
+    assert json.loads(await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}")) == attested
+
+
+@pytest.mark.asyncio
+async def test_a_claim_whose_card_has_a_pin_finding_is_still_held_by_the_live_holder_of_that_card():
+    service = _redis_service()
+    await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={}, attested={"gpu-001": "id-1"})
+    await service.set_verified_job_info("hk2", OTHER, uuids="gpu-009", holders_seen={})
+    record = await service.get_verified_job_info("hk2", OTHER)
+    # the claimant's identity check verified id-1 under gpu-001 and saw the hold; a pin finding keeps the card out of
+    # the proof it may store, not out of the identity the write compares the claim with
+    lost = await service.set_verified_job_info(
+        "hk2",
+        OTHER,
+        prev_info={**record, "uuids": ""},
+        uuids="gpu-001",
+        holders_seen={"gpu-001": f"hk:{EXECUTOR}"},
+        attested={},
+        claimed={"gpu-001": "id-1"},
+    )
+    assert lost is True
+    assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == "gpu-009"
+    assert await _holder(service, "gpu-001") == f"hk:{EXECUTOR}"
 
 
 @pytest.mark.asyncio

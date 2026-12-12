@@ -1771,6 +1771,7 @@ class RedisService:
         uuids: str = '',
         holders_seen: dict | None = None,
         attested: dict | None = None,
+        claimed: dict | None = None,
     ):
         count = prev_info.get('count', 0)
         failed = prev_info.get('failed', 0)
@@ -1809,6 +1810,7 @@ class RedisService:
             holders_seen,
             listed=listed if success else None,
             attested=attested,
+            claimed=claimed,
         )
 
     async def _write_record(
@@ -1818,6 +1820,7 @@ class RedisService:
         holders_seen: dict | None,
         listed: frozenset[str] | None = None,
         attested: dict[str, str] | None = None,
+        claimed: dict[str, str] | None = None,
     ) -> bool:
         """Writes the verified record as `after(current)` in one watched transaction, together with the GPU anchor
         index: each card the anchor takes on names this record, a card the anchor leaves is released. An anchor moving
@@ -1828,9 +1831,12 @@ class RedisService:
         renewed before the commit aborts it and the retry sees the renewal. A set anchor carries `anchored_at`, the time
         it took on a card it did not have (the index build ranks by it). A pass (`listed`: the cards it lists) whose
         check finished its reads (`holders_seen` set) renews the record's pass mark in the same transaction when every
-        card it anchors after the write is listed (DAH-3457: the anchor keeps every card), and with it the proof of the
-        cards it anchors then (`attested`: UUID -> identity from this cycle's identity check, which is also what a claim
-        under another hotkey is compared with). Only the records involved are
+        card it anchors after the write is listed (DAH-3457: the anchor keeps every card). That renewal, and any write
+        that moves the anchor, also rewrites the record's proof for the cards it anchors then (`attested`: UUID ->
+        identity from this cycle's identity check, pin findings left out), so a failed cycle's re-anchor leaves no
+        proof for the cards it left. A claim under another hotkey is compared with `claimed` (every identity the check
+        verified; `attested` when not given), the check's own hold test. A card another hotkey's live holder still
+        anchors keeps that holder's index entry. Only the records involved are
         watched (by their version keys); after WRITE_ATTEMPTS aborts nothing is applied and ReadChanged is raised, which
         withholds the run's verdict (VALIDATOR_REDIS_UNAVAILABLE) instead of scoring it."""
         async with self.redis.pipeline(transaction=True) as pipe:
@@ -1848,6 +1854,7 @@ class RedisService:
                         await pipe.watch(*keys)
                         holders = dict(zip(cards, (_decoded(v) for v in await pipe.mget(keys))))
                     seen = holders_seen or {}
+                    claims = claimed if claimed is not None else attested or {}
                     # a card the anchor already had is the node's own: never a claim, never taken from its holder
                     taken = [u for u in new if u not in old]
                     others = sorted(
@@ -1876,7 +1883,7 @@ class RedisService:
                             or (
                                 u in records[holders[u]]
                                 and holder_still_held(
-                                    holders[u], passes[holders[u]], field, u, proofs[holders[u]], (attested or {}).get(u)
+                                    holders[u], passes[holders[u]], field, u, proofs[holders[u]], claims.get(u)
                                 )
                             )
                         )
@@ -1906,17 +1913,14 @@ class RedisService:
                     for u in sorted(set(old) - set(new)):
                         if holders[u] == field:
                             pipe.delete(gpu_anchor_holder_key(u))
-                    if (
-                        listed is not None
-                        and holders_seen is not None
-                        and new
-                        and set(new) <= listed
-                    ):
+                    renew = listed is not None and holders_seen is not None and bool(new) and set(new) <= listed
+                    if renew:
                         pipe.set(
                             gpu_identity_pass_key(field),
                             str(time.time()),
                             ex=GPU_HOLDER_RELEASE_SECONDS,
                         )
+                    if renew or set(new) != set(old):
                         # the proof follows the committed anchor: a re-anchor keeps none for the cards it left
                         pipe.set(
                             gpu_identity_attested_key(field),
@@ -1924,8 +1928,15 @@ class RedisService:
                             ex=GPU_HOLDER_RELEASE_SECONDS,
                         )
                     for u in new:
-                        # a card new to the anchor takes its entry; any other only fills a gap
-                        pipe.set(gpu_anchor_holder_key(u), field, nx=u not in taken)
+                        # a card new to the anchor takes its entry unless another live holder still anchors it (a
+                        # coexisting claim under another hotkey); any other only fills a gap
+                        incumbent = holders.get(u)
+                        live = (
+                            incumbent not in (None, field)
+                            and u in records.get(incumbent, [])
+                            and passes.get(incumbent) is not None
+                        )
+                        pipe.set(gpu_anchor_holder_key(u), field, nx=u not in taken or live)
                     await pipe.execute()
                     return lost
                 except redis.exceptions.WatchError:
@@ -1986,6 +1997,7 @@ class RedisService:
         unrented_only: bool = False,
         holders_seen: dict | None = None,
         attested: dict | None = None,
+        claimed: dict | None = None,
     ):
         # a changed model:count is reset once, then verified from scratch as it is now
         spec = respec or prev_info.get('spec', '')
@@ -2000,9 +2012,11 @@ class RedisService:
         }
         field = _verified_job_field(miner_hotkey, executor_id)
         if held:
-            lost = await self._write_held_reset(field, data, prev_info, holders_seen, attested)
+            lost = await self._write_held_reset(field, data, prev_info, holders_seen, attested, claimed)
         else:
-            lost = await self._write_record(field, lambda current: data, holders_seen, attested=attested)
+            lost = await self._write_record(
+                field, lambda current: data, holders_seen, attested=attested, claimed=claimed
+            )
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the
         # penalty row (lium-platform DAH-3385). Optional on the wire: an older backend ignores the keys.
@@ -2031,6 +2045,7 @@ class RedisService:
         prev_info: dict,
         holders_seen: dict | None = None,
         attested: dict | None = None,
+        claimed: dict | None = None,
     ) -> bool:
         """DAH-6951: a held reset reconciled with the record as it is now, read and written in one watched
         transaction: a pass that writes the record (an express pass's new GPU anchor) between the read and the write
@@ -2040,6 +2055,7 @@ class RedisService:
             lambda current: _after_held_reset(cleared, prev_info, current) if current != prev_info else cleared,
             holders_seen,
             attested=attested,
+            claimed=claimed,
         )
 
     async def get_verified_job_info(self, miner_hotkey: str, executor_id: str, listed_owner_hotkey: str | None = None):

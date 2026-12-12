@@ -254,8 +254,13 @@ async def test_uuid_moved_to_another_card_fails_only_when_enforced(context_facto
     assert result.updates == (
         {"gpu_attestation_identity_passed": False}
         if enforce
-        # in shadow the moved card is no proof of holding: its UUID's pin is on another card
-        else {"gpu_anchor_holders_seen": {"gpu-a": "miner-hotkey:executor-123"}, "gpu_attested_identities": {}}
+        # in shadow the moved card is no proof of holding (its UUID's pin is on another card), yet its verified
+        # identity still goes to the anchor write, which compares a claim on another hotkey's card with it
+        else {
+            "gpu_anchor_holders_seen": {"gpu-a": "miner-hotkey:executor-123"},
+            "gpu_attested_identities": {},
+            "gpu_claimed_identities": {"gpu-a": _identity(ca, second)},
+        }
     )
 
 
@@ -728,7 +733,7 @@ async def test_cc_vbios_at_minimum_passes_under_its_flag(context_factory):
     )
     assert (
         ok.passed is True
-        and set(ok.updates) <= {"gpu_anchor_holders_seen", "gpu_attested_identities"}
+        and set(ok.updates) <= {"gpu_anchor_holders_seen", "gpu_attested_identities", "gpu_claimed_identities"}
         and "cc_vbios" not in ok.event.what_we_saw
     )
 
@@ -903,12 +908,23 @@ def _shadowed(result):
         ("other-hotkey", 70 * 60, None, True),
         # nor does the UUID attested on another physical card: the host picks which UUID it shows with a card
         ("other-hotkey", 70 * 60, "other", True),
+        # nor against a claimant that attests no card under the UUID: no identity to compare
+        ("other-hotkey", 70 * 60, "claim-unattested", True),
         ("miner-hotkey", 10 * 60, None, False),
         ("miner-hotkey", 70 * 60, None, False),  # the holder's own hotkey has no shorter timer
         ("other-hotkey", None, "same", True),  # the pass mark ran out (GPU_HOLDER_RELEASE_SECONDS)
         ("miner-hotkey", None, None, True),
     ],
-    ids=["other-70m", "other-unattested", "other-card", "same-10m", "same-70m", "other-lapsed", "same-lapsed"],
+    ids=[
+        "other-70m",
+        "other-unattested",
+        "other-card",
+        "other-claim-unattested",
+        "same-10m",
+        "same-70m",
+        "other-lapsed",
+        "same-lapsed",
+    ],
 )
 async def test_a_card_is_held_while_its_holders_pass_mark_lasts_and_released_once_it_runs_out(
     context_factory, enforce, reanchor, hotkey, passed_ago, attested, released
@@ -916,25 +932,26 @@ async def test_a_card_is_held_while_its_holders_pass_mark_lasts_and_released_onc
     ca = FakeCa()
     card = ca.card()
     redis = build_services().redis
-    proof = {"same": _identity(ca, card), "other": _identity(ca, ca.card()), None: None}[attested]
+    proof = {
+        "same": _identity(ca, card),
+        "claim-unattested": _identity(ca, card),
+        "other": _identity(ca, ca.card()),
+        None: None,
+    }[attested]
     await _anchored(redis, NEW, hotkey=hotkey, passed_ago=passed_ago, attested=proof)
     result = await _claim(
-        context_factory, ca, NEW, redis, reanchor=reanchor, enforce=enforce, card=card
+        context_factory,
+        ca,
+        NEW,
+        redis,
+        reanchor=reanchor,
+        enforce=enforce,
+        card=None if attested == "claim-unattested" else card,  # NVML only: B attests nothing
     )
     if released:
         assert _released(result) and "card_hold_shadow" not in result.event.what_we_saw
     else:
         assert _refused(result) if enforce else _shadowed(result)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("enforce", [False, True])
-async def test_a_claim_under_another_hotkey_with_no_attestation_for_the_card_is_not_held(context_factory, enforce):
-    ca = FakeCa()
-    redis = build_services().redis
-    await _anchored(redis, NEW, hotkey="other-hotkey", attested=_identity(ca, ca.card()))
-    result = await _claim(context_factory, ca, NEW, redis, enforce=enforce)  # NVML only: no identity to compare
-    assert _released(result) and "card_hold_shadow" not in result.event.what_we_saw
 
 
 @pytest.mark.asyncio
