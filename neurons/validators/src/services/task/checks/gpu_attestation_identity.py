@@ -625,8 +625,11 @@ class GpuAttestationIdentityCheck:
                         ",".join(sorted(gpu_uuid_key(u) for u in verified)),
                         ex=GPU_HOLDER_RELEASE_SECONDS,
                     )
-                # a node under a finding cannot rewrite its per-card pins, nor can a set with a filler UUID
-                if not findings and not placeholders:
+                # a node under a finding cannot rewrite its per-card pins, nor can a set the anchor write refuses (a filler
+                # UUID, or a card another node holds, in shadow too): its pins would land on the holder's card
+                if not findings and not _reanchor_refused(
+                    ctx, placeholders, elsewhere, findings, unread=False, verified=own_record
+                ):
                     for gpu_uuid, v in verified.items():
                         writes.set(
                             f"{KEY_UUID}:{gpu_uuid_key(gpu_uuid)}",

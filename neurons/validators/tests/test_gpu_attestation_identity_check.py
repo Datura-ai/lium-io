@@ -859,6 +859,19 @@ async def test_a_reanchor_onto_a_gpu_another_nodes_anchor_holds_is_refused_but_i
     assert again.passed is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", [False, True])
+async def test_a_refused_claim_on_a_held_card_writes_no_identity_pins(context_factory, enforce):
+    ca = FakeCa()
+    redis = build_services().redis
+    await _anchored(redis, NEW, attested=True)
+    copied = await _claim(context_factory, ca, NEW, redis, enforce=enforce, card=ca.card())
+    if enforce:
+        assert copied.event.what_we_saw["refused"]["listed_by_another_node"] == [NEW]
+    pins = [k for k in redis.store if k.startswith(("gpu_identity:uuid:", "gpu_identity:id:"))]
+    assert pins == []  # in shadow too, the claimant cannot pin its attestation onto the card another node holds
+
+
 def _released(result):
     seen = result.updates.get("gpu_anchor_holders_seen", {})
     return result.passed is True and NEW.lower() in {u.lower() for u in seen}

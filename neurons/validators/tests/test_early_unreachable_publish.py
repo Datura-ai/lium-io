@@ -2,6 +2,7 @@
 miner answers, while the cycle's share so far does not look like our own outage."""
 
 import asyncio
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -13,7 +14,7 @@ from services.task.availability import (
     RunningOutageTally,
     silence_availability_errors_on_our_own_outage,
 )
-from services.task.models import JobResult
+from services.task.models import JobResult, ValidationEvent
 
 BATCH = "2026-11-03 13:20:00"
 SSH = {"reason_code": "EXECUTOR_SSH_UNREACHABLE", "reach_source": "validator"}
@@ -209,6 +210,37 @@ async def test_a_partial_finding_forgets_the_remembered_list_unless_it_is_the_ea
     )
 
     assert bool(service.cycle_published_availability) is kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("remembered", "recorded"),
+    [
+        # the backend keeps the codes a partial report lacks, so the restore must put them back too
+        ([BY_MINER, GPU_LOST], [GPU_LOST, BY_MINER]),
+        # a partial report on a list this process never recorded: the backend's list is unknown
+        (None, None),
+    ],
+    ids=["merged", "unknown"],
+)
+async def test_a_partial_report_records_the_backends_merged_list(monkeypatch, remembered, recorded):
+    service, node = _publisher(monkeypatch, receivers=1, remembered=remembered)
+    if remembered is None:
+        service.cycle_published_availability = {}
+    node.validation_event = ValidationEvent(
+        event="pod unread",
+        reason_code="GPU_LOST_POD_UNREAD",
+        severity="error",
+        impact="x",
+        check_id="x",
+        what_we_saw={},
+        context={},
+        when=datetime(2026, 12, 12, tzinfo=UTC),
+    )
+
+    await service.publish_machine_specs([node], "hk", "ck", is_whole_miner_batch=True)
+
+    assert service.cycle_published_availability.get(("hk", str(node.executor_info.uuid).lower())) == recorded
 
 
 OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64
