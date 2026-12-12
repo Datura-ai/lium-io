@@ -2910,8 +2910,9 @@ class MinerService:
                     error_code=FailedContainerErrorCodes.UnknownError,
                 )
         except Exception as e:
+            # the type name carries no host detail, and the backend's renter-facing errors only see this headline
             log_text = _m(
-                "Resulted in an exception",
+                f"Resulted in an exception: {type(e).__name__}",
                 extra=get_extra_info({**default_extra, "error": _get_error_details(e)}),
             )
             # DAH-7816: a delete whose miner request failed (a timeout, an HTML 502) never reached the node, like one the
@@ -3025,7 +3026,7 @@ class MinerService:
 
         except Exception as e:
             log_text = _m(
-                "Resulted in an exception",
+                f"Resulted in an exception: {type(e).__name__}",
                 extra=get_extra_info({**default_extra, "error": _get_error_details(e)}),
             )
             logger.error(log_text)
@@ -3170,7 +3171,7 @@ class MinerService:
 
         except Exception as e:
             log_text = _m(
-                "Resulted in an exception",
+                f"Resulted in an exception: {type(e).__name__}",
                 extra=get_extra_info({**default_extra, "error": _get_error_details(e)}),
             )
             logger.error(log_text, exc_info=True)
