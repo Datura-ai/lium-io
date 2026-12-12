@@ -990,15 +990,13 @@ class SubtensorClient:
             )
         return result is True
 
+    def get_last_update_block(self) -> int:
+        """The block our weights last landed at; raises when it cannot be read."""
+        return int(self.get_node().query("SubtensorModule", "LastUpdate", [self.netuid]).value[self.get_my_uid()])
+
     def get_last_update(self, block):
         try:
-            node = self.get_node()
-            last_update_blocks = (
-                block
-                - node.query("SubtensorModule", "LastUpdate", [self.netuid]).value[
-                    self.get_my_uid()
-                ]
-            )
+            last_update_blocks = block - self.get_last_update_block()
         except Exception as e:
             logger.error(
                 _m(
