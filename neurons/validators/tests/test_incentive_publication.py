@@ -75,7 +75,7 @@ def _machine(index, **fields):
     return _node(str(UUID(int=index)), spec=_spec(), **fields)
 
 
-async def _score(rows, price=500.0):
+async def _score(rows, price=500.0) -> RentalPriceIncentive:
     redis = AsyncMock()
     redis.get_portion_per_gpu_type.return_value = 0.3
     config = _config(cap=256)
@@ -89,6 +89,7 @@ async def _score(rows, price=500.0):
         for results in rows.values():
             for row in results:
                 row.scored_at = SCORED_AT
+    return incentive
 
 
 async def _publish_examples(service):
@@ -154,7 +155,7 @@ async def test_redis_and_queued_specs_match_the_synthetic_cycle(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cycle_records_handled_ids_and_counts_only_visible_rows_in_the_published_batch(
-    monkeypatch, validator_with_mocks, create_neuron_info
+    monkeypatch, validator_with_mocks, create_neuron_info, caplog
 ):
     validator = validator_with_mocks
     validator.redis_service.hgetall.return_value = {}
@@ -171,20 +172,16 @@ async def test_cycle_records_handled_ids_and_counts_only_visible_rows_in_the_pub
     last = _machine(5)
     placeholder = _node(FAILED_MINER_EXECUTOR_UUID, score=0, job_score=0, gpu_count=0, gpu_model=None)
     jobs = {MINER: [first, reset, changed, duplicate, stale, last, placeholder]}
-    await _score(jobs)
-
-    # Feed the scored rows into the publication stage of the real sync cycle.
-    incentive = SimpleNamespace(
-        job_results=jobs,
-        price_missing=False,
-        calculate_mining_scores=AsyncMock(),
-        get_snapshot=lambda: None,
-        calculate_final_weights=AsyncMock(return_value={}),
-    )
+    incentive = await _score(jobs)
+    # Publish the already scored rows without running a second scoring pass.
+    incentive.calculate_mining_scores = AsyncMock()
+    incentive.get_snapshot = lambda: None
+    incentive.calculate_final_weights = AsyncMock(return_value={})
     miner = create_neuron_info(2, MINER, COLDKEY)
-    with patch("core.validator.IncentiveFactory.create", return_value=incentive):
+    with caplog.at_level("INFO"), patch("core.validator.IncentiveFactory.create", return_value=incentive):
         await _run_sync_with_jobs(validator, [miner], {MINER: []}, job_batch_id=first.job_batch_id)
 
+    assert caplog.messages.count("[sync] All Jobs finished") == 1
     assert reset.incentive > 0 and changed.incentive > 0
     validator.redis_service.mark_executors_validated.assert_awaited_once_with(
         [row.executor_info.uuid for row in [first, reset, changed, duplicate, stale, last]]
