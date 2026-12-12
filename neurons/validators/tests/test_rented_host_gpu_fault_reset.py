@@ -136,6 +136,8 @@ async def _cycle(
         ).run(ctx)
     if not persist:
         return ok, events, ctx
+    # the GPU identity check is not in this pipeline: its pass (the holders it read) is taken as given
+    ctx = ctx.model_copy(update={"gpu_anchor_holders_seen": {}})
     await ResultHandler(redis_service=service, dry_run=False)._persist_verification_data(
         miner_hotkey="hk", executor_id=EXECUTOR, verified_job_info=verified, context=ctx, success=ok
     )

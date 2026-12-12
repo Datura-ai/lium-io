@@ -575,7 +575,9 @@ async def test_a_set_change_under_a_rental_posts_the_renters_incident_and_a_pod_
     assert not hold.passed and _fatal(hold) and _hidden(hold)
     assert hold.event.event == Msg.POD_GPUS_GONE.event
     assert hold.event.what_we_saw["missing_uuids"] == sorted(UUIDS)
-    assert "docker inspect" in ctx.ssh.calls[0] and "exec" not in ctx.ssh.calls[0]
+    # the other reads are the identity check's NVML read of the new cards
+    inspects = [c for c in ctx.ssh.calls if "docker inspect" in c]
+    assert inspects and not any("exec" in c for c in inspects)
     rented_gpu_drop._LOCAL_MARKS.clear()
 
 
@@ -938,3 +940,183 @@ async def test_one_cycle_advances_the_weak_evidence_count_at_most_once(
     assert any(e.reason_code == AvailabilityErrorCode.GPU_LOST for e in availability_errors(events)) is hidden
     if not hidden:
         assert ok and events[-1].reason_code == Msg.PENDING.reason
+
+
+# --- the pod is moved onto the new cards only when the GPU identity check would accept them -----------------------
+
+
+NEW_CARDS = [f"GPU-d0d{i}e5a1-4b2c-4d3e-8f4a-5b6c7d8e9f0{i}" for i in range(4)]
+FILLER = "GPU-11111111-1111-1111-1111-111111111111"
+
+
+class _AttestingDockerHost(_DockerHost):
+    """The docker host above, also answering the GPU identity check's NVML read with these card rows."""
+
+    def __init__(self, gpus, names, rows):
+        super().__init__(gpus, names)
+        self.rows = rows
+
+    async def run(self, cmd, timeout=None):
+        if "--gpu-attest--" in cmd:
+            return SimpleNamespace(exit_status=0, stdout="--gpu-attest--" + json.dumps(self.rows) + "\n", stderr="")
+        return await super().run(cmd, timeout=timeout)
+
+
+def _swapped(context_factory, redis, listed, serials=None):
+    ctx = _ctx(context_factory, redis, listed=listed, pods=(4,), pod_gpus=UUIDS)
+    rows = [{"uuid": u, "cert_rc": 3, "serial": s, "pci": None} for u, s in zip(listed, serials or [None] * 4)]
+    return ctx.model_copy(update={"ssh": _AttestingDockerHost(UUIDS, ["container_pod1"], rows)})
+
+
+def _withheld(result, fault="cards_withheld") -> bool:
+    return (
+        result.event.reason_code == Msg.CARDS_WITHHELD.reason
+        and result.event.what_we_saw["faults"] == [fault]
+        and _fatal(result)
+        and not result.passed
+        and "clear_verified_job_info" not in result.updates
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_placeholder_set_under_a_pod_is_withheld_not_pod_gpus_gone(context_factory):
+    result = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(), [*NEW_CARDS[:3], FILLER]))
+    assert _withheld(result)
+    assert result.event.event != Msg.POD_GPUS_GONE.event and not _hidden(result)
+    # the pod's lost cards still carry GPU_LOST, so the backend never recreates the pod on them; no pod move rides on it
+    (loss,) = availability_errors([*result.extra_events, result.event])
+    assert loss.reason_code == AvailabilityErrorCode.GPU_LOST
+    assert loss.what_we_saw["missing_uuids"] == result.event.what_we_saw["missing_uuids"]
+    assert "pod_gpus_gone" not in loss.what_we_saw["faults"]
+
+
+@pytest.mark.asyncio
+async def test_a_clean_vm_restart_set_under_a_pod_is_still_pod_gpus_gone(context_factory):
+    result = await GpuLossHoldCheck().run(
+        _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    )
+    assert result.event.event == Msg.POD_GPUS_GONE.event and result.event.what_we_saw["faults"] == ["pod_gpus_gone"]
+
+
+@pytest.mark.asyncio
+async def test_a_card_whose_serial_is_known_under_another_uuid_is_withheld_under_enforcement(context_factory):
+    redis = FakeRedis()
+    await redis.set("gpu_identity:serial:1650000000042", UUIDS[0])
+    serials = [f"165000000030{i}" for i in range(3)] + ["1650000000042"]
+    # a serial is NVML data: it withholds only under enforcement, as any finding
+    with patch.object(gpu_loss_hold.settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", True):
+        assert _withheld(await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS, serials)))
+
+
+@pytest.mark.asyncio
+async def test_blank_serials_never_withhold_a_set(context_factory):
+    redis = FakeRedis()
+    await redis.set("gpu_identity:serial:[N/A]", UUIDS[0])
+    result = await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS, ["[N/A]", "n/a", "", " N/A "]))
+    assert result.event.event == Msg.POD_GPUS_GONE.event
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_cycle_keeps_nothing_once_redis_reads_again(context_factory):
+    redis = FakeRedis()
+    mget = redis.mget
+
+    async def down(keys):
+        raise ConnectionError("redis down")
+
+    redis.mget = down
+    first = await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS))
+    assert _withheld(first, "identity_unread")
+    redis.mget = mget
+    again = await GpuLossHoldCheck().run(_swapped(context_factory, redis, NEW_CARDS))
+    assert again.event.event == Msg.POD_GPUS_GONE.event and again.event.what_we_saw["faults"] == ["pod_gpus_gone"]
+
+
+@pytest.mark.asyncio
+async def test_a_node_whose_anchor_another_record_is_indexed_for_still_reports_pod_gpus_gone(context_factory):
+    import time
+
+    # the index build gave this node's anchored cards to another record that anchors them too
+    redis = FakeRedis()
+    redis.store["gpu_anchor:holders_built"] = "1"
+    for key in {*UUIDS, *(u.lower() for u in UUIDS)}:  # the listed and the lower-case spelling
+        await redis.set(f"gpu_anchor:holder:{key}", "other-hotkey:executor-999")
+    await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": ",".join(UUIDS)}))
+    await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
+    own = f"miner-hotkey:{default_executor().uuid}"
+    await redis.hset("verified_job_counts", own, json.dumps({"uuids": ",".join(UUIDS)}))
+    # the new set keeps one of the node's own anchored cards
+    listed = [*NEW_CARDS[:3], UUIDS[0]]
+    result = await GpuLossHoldCheck().run(
+        _swapped(context_factory, redis, listed, [f"165000000030{i}" for i in range(4)])
+    )
+    assert result.event.event == Msg.POD_GPUS_GONE.event and result.event.what_we_saw["faults"] == ["pod_gpus_gone"]
+
+
+@pytest.mark.asyncio
+async def test_the_new_cards_are_judged_once_per_cycle_across_the_drop_report_and_the_loss_hold(context_factory):
+    from neurons.validators.src.services.task.checks.rented_gpu_drop import RentedGpuDropCheck
+
+    ctx = _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    reads = []
+    run = ctx.ssh.run
+
+    async def counted(cmd, timeout=None):
+        if "--gpu-attest--" in cmd:
+            reads.append(cmd)
+        return await run(cmd, timeout=timeout)
+
+    ctx.ssh.run = counted
+    await RentedGpuDropCheck().run(ctx)
+    assert len(reads) == 1  # the drop report judged the set
+    result = await GpuLossHoldCheck().run(ctx.model_copy(update={"gpu_reanchor": False}))
+    assert result.event.event == Msg.POD_GPUS_GONE.event
+    assert len(reads) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unread_record_and_a_refusal_report_different_faults(context_factory):
+    refused = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(), [*NEW_CARDS[:3], FILLER]))
+    unread = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(failing=True), NEW_CARDS))
+    assert _withheld(refused, "cards_withheld") and _withheld(unread, "identity_unread")
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_cycle_keeps_the_stored_restrictions(context_factory):
+    from neurons.validators.src.services.task.availability import run_availability_errors
+
+    result = await GpuLossHoldCheck().run(_swapped(context_factory, FakeRedis(), [*NEW_CARDS[:3], FILLER]))
+    assert _withheld(result)
+    # None, not []: the backend keeps the restrictions it stored, as on any run that stops before they are re-read
+    assert run_availability_errors(False, [result.event]) is None
+
+
+@pytest.mark.asyncio
+async def test_a_set_not_judged_before_the_task_deadline_is_withheld_not_cancelled(context_factory):
+    import time
+
+    ctx = _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    # the cycle is about to reach the task's deadline: no time left to judge the new cards
+    ctx = ctx.model_copy(update={"deadline_monotonic": time.monotonic() + 5})
+    assert _withheld(await GpuLossHoldCheck().run(ctx), "identity_unread")
+
+
+@pytest.mark.asyncio
+async def test_a_judgement_that_would_eat_the_pod_moves_own_kernel_read_reserve_is_withheld(context_factory):
+    import asyncio
+    import time
+
+    ctx = _swapped(context_factory, FakeRedis(), NEW_CARDS, [f"165000000030{i}" for i in range(4)])
+    run = ctx.ssh.run
+
+    async def hangs(cmd, timeout=None):
+        if "--gpu-attest--" in cmd:
+            await asyncio.sleep(3600)
+        return await run(cmd, timeout=timeout)
+
+    ctx.ssh.run = hangs
+    # just past the reserve kept for the pod move's own kernel read and the report
+    ctx = ctx.model_copy(update={"deadline_monotonic": time.monotonic() + 61})
+    started = time.monotonic()
+    assert _withheld(await GpuLossHoldCheck().run(ctx), "identity_unread")
+    assert time.monotonic() - started < 5

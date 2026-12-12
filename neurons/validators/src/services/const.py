@@ -185,6 +185,8 @@ BATCH_HEALTH_CHECK_TIMEOUT = 10  # seconds to wait for batch verifier to become 
 # Rental Price Incentive Constants
 TEMPO = 360  # blocks per epoch (from subtensor)
 SECONDS_PER_BLOCK = 12  # seconds per block
+# the most cycles a rollout may withhold an executor's verdict (why 2: services/executor_rollout.py)
+MAX_ROLLOUT_GRACE_CYCLES = 2
 FIXED_RATIO = 0.50  # miners' share of subnet emission; converts USD pay to emission share
 
 DOCKER_DIND_IMAGE = "daturaai/dind:0.0.3"

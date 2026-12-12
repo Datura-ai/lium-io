@@ -578,6 +578,16 @@ class GpuLossHoldMessages:
         "`docker inspect <container>` on the host for the pods in pods_unread (see inspect_exit_status and "
         "inspect_stderr).",
     )
+    # not GPU_LOST: no pod is moved onto cards the GPU identity check refuses; judged again every cycle
+    CARDS_WITHHELD = MessageTemplate(
+        event="A rented pod's GPUs are gone and the node's new GPUs did not pass the identity check; the pod is not "
+        "moved onto them",
+        reason="GPU_LOST_CARDS_WITHHELD",
+        severity="warning",
+        category="env",
+        impact="This check scores 0 and nothing is re-anchored until the new GPUs pass the identity check",
+        remediation="Report the GPUs the host really has under their real UUIDs (see the GPU identity check's event).",
+    )
     CLEAN_AGAIN = MessageTemplate(
         event="Every GPU is listed again; each card is load-tested before the node is listed",
         reason="GPU_LOST_CLEAN_AGAIN",
@@ -3927,6 +3937,16 @@ class GpuAttestationIdentityMessages:
         category="policy",
         impact="Score set to 0 while the finding stands",
         remediation="Each GPU UUID must keep its model, memory size and serial; a node lists one GPU model.",
+    )
+    # Fails in every mode: the node keeps its anchored cards and does not verify on the new ones.
+    REANCHOR_REFUSED = MessageTemplate(
+        event="GPU set change refused: the new GPUs' identity is not verifiable",
+        reason="GPU_REANCHOR_REFUSED",
+        severity="warning",
+        category="policy",
+        impact="Score set to 0; the node is verified on its own GPUs again",
+        remediation="Report the GPUs the host really has under their real UUIDs. A GPU another node lists, or a card "
+        "already known under another UUID, is not accepted as this node's.",
     )
     # Expected on most hosts: NVML only attests Hopper/Blackwell cards in Confidential Computing mode.
     UNAVAILABLE = MessageTemplate(

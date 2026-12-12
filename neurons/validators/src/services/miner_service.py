@@ -105,6 +105,8 @@ from services.task.availability import (
     availability_errors,
     build_executor_unreachable_by_miner_event,
     build_rented_executor_not_listed_event,
+    is_partial_report,
+    list_after_report,
     RunningOutageTally,
 )
 from services.task.messages import TenantEnforcementMessages
@@ -1577,11 +1579,20 @@ class MinerService:
                 continue
             # review 4510532986: recorded only once published, so a failed publish leaves the backend's list in place
             published_key = (miner_hotkey, str(result.executor_info.uuid).lower())
-            if (is_whole_miner_batch or remember_availability) and result.availability_errors is not None:
-                if receivers:
-                    self.cycle_published_availability[published_key] = list(result.availability_errors)
+            if (
+                is_whole_miner_batch or remember_availability
+            ) and result.availability_errors is not None:
+                after = list_after_report(
+                    result.availability_errors,
+                    self.cycle_published_availability.get(published_key),
+                    is_partial_report(result),
+                )
+                if receivers and after is not None:
+                    # what the backend now holds, not only what was sent: a partial report leaves the codes it lacks
+                    self.cycle_published_availability[published_key] = after
                 else:
-                    # review 4523252153: no connector listening, so the backend's list is unknown
+                    # review 4523252153: no connector listening, or a partial report on a list this process never
+                    # published, so the backend's list is unknown
                     # shortcut: a receiver is not a backend ack; restore from backend state if one is ever exposed
                     self.cycle_published_availability.pop(published_key, None)
             elif result.availability_errors and not published_early:

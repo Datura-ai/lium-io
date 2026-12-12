@@ -15,7 +15,9 @@ fails the cycle. For a rented executor it compares what the scrape listed with:
 - the driver's own count (`gpu.count`),
 - the anchored UUID set of the verified-job record (`missing_uuids` is the anchor minus the listed set),
   so a rented node that came back with a full set of other cards posts `anchored_gpu_missing` on that cycle:
-  the renter's incident for the swap, while the node itself is re-anchored and stays listed (GpuFingerprintCheck),
+  the renter's incident for the swap. The new cards ride along (`gpu_details`) only when the GPU identity check would
+  accept them as the node's anchor (gpu_attestation_identity.new_cards_withheld); otherwise the post carries no cards
+  and the event names the fault (`withheld_fault`: `cards_withheld` refused, `identity_unread` not judged),
 
 and reads the NVML error code out of `gpu_scrape_error`. A GPU-loss code (NVML_GPU_LOSS_CODES) is a fault
 on its own; any other NVML code only rides along with a count fault, and a scrape error with no NVML code
@@ -56,8 +58,8 @@ for is deleted without a post. A backend that is down or older (404) is no answe
 again. A dry run judges and logs only: it
 posts nothing and reads and writes no mark. Every mark is also kept in this process and preferred to
 the Redis copy while Redis is unreadable or missed this process's write (a failed write or delete), so an
-incident that spans a Redis outage is still posted once and recovered; the check's verdict never depends
-on Redis.
+incident that spans a Redis outage is still posted once and recovered; the fault itself never depends on
+Redis, but the new cards are withheld while the identity check cannot read its record.
 """
 
 from __future__ import annotations
@@ -93,6 +95,7 @@ from core.utils import _m, get_extra_info
 from ..messages import RentedGpuDropMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context, ContextState
+from .gpu_attestation_identity import new_cards_withheld
 from .gpu_fingerprint import split_uuids
 from .gpu_memory_health import (
     card_fault_uuids,
@@ -190,6 +193,8 @@ class GpuDrop:
     # the cards named for uncorrected ECC and for a hardware fault: the mark keeps them named while their read is unread
     ecc_uuids: list[str] = field(default_factory=list)
     hw_uuids: list[str] = field(default_factory=list)
+    # the listed cards are not posted as the pod's new ones: the fault new_cards_withheld named (refused or unjudged)
+    withheld_fault: str | None = None
 
     def evidence(self, rented_total: int | None, pod_gpu_count: int | None) -> list[Any]:
         """What the report tells the backend about this pod; a change is reported again."""
@@ -202,6 +207,8 @@ class GpuDrop:
             self.nvml_count,
             rented_total,
             pod_gpu_count,
+            # only when set, so an incident recorded before this field is not posted again; cleared, it posts the cards
+            *([self.withheld_fault] if self.withheld_fault else []),
         ]
 
 
@@ -586,11 +593,16 @@ class RentedGpuDropCheck:
         memory = await _read_broken_uuids(ctx)
         broken_uuids, hw_uuids, updates = memory.uuids, memory.hw_uuids, memory.updates
         reset_uuids = memory.reset_uuids
+        anchor_uuids = split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or "")
+        listed = sorted(set(_listed_uuids(gpu_details)))
+        # the post below hands the listed cards to the backend's pod move before GpuAttestationIdentityCheck's turn:
+        # that check judges them now, as a re-anchor, and cards it would refuse or could not read are not handed over
+        withheld = await new_cards_withheld(ctx) if set(anchor_uuids) - set(listed) else None
 
         def judge(reset: list[str], held_ecc: list[str] | None = None, held_hw: list[str] | None = None) -> GpuDrop | None:
-            return judge_rented_gpus(
+            found = judge_rented_gpus(
                 rented_gpu_count=rented_total,
-                anchor_uuids=split_uuids((ctx.verified or {}).get(GPU_ANCHOR_KEY) or ""),
+                anchor_uuids=anchor_uuids,
                 nvml_count=nvml_count,
                 listed_uuids=_listed_uuids(gpu_details),
                 listed_count=len(gpu_details),
@@ -599,6 +611,7 @@ class RentedGpuDropCheck:
                 hw_fault_uuids=sorted({*(hw_uuids or ()), *(held_hw or ())}),
                 reset_uuids=reset,
             )
+            return replace(found, withheld_fault=withheld) if found else None
 
         drop = judge(reset_uuids)
 
@@ -658,6 +671,7 @@ class RentedGpuDropCheck:
                 if isinstance(scrape_error, str)
                 else None,
                 "faults": drop.faults,
+                "withheld_fault": drop.withheld_fault,
                 "pod_gpu_devices": None if devices is None else {name: asdict(d) for name, d in devices.items()},
                 "pods": outcomes,
             }
@@ -902,7 +916,7 @@ class RentedGpuDropCheck:
         specs = ctx.state.specs or {}
         # the anchored cards are gone: the cards the node lists now, so the pod can move onto them, and the host's
         # counts, so its recreate fits the host it is on now (DAH-7143)
-        swapped = bool(drop and FAULT_ANCHORED_MISSING in drop.faults)
+        swapped = bool(drop and FAULT_ANCHORED_MISSING in drop.faults and not drop.withheld_fault)
         try:
             answer = await ctx.services.backend.report_rented_gpu_drop(
                 pod.pod_id,

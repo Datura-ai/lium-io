@@ -18,7 +18,7 @@ from services.executor_connectivity_service import ExecutorConnectivityService
 from services.executor_image_policy import ExpectedImageSnapshot
 from services.interactive_shell_service import InteractiveShellService
 from services.matrix_validation_service import ValidationService
-from services.redis_service import RedisService
+from services.redis_service import ReadChanged, RedisService
 from services.verifyx_validation_service import VerifyXValidationService
 
 from core.config import settings
@@ -454,8 +454,9 @@ class TaskService:
                 if has_reached_the_node and _is_ssh_transport_failure(e):
                     event = _transport_unreachable_event(executor_uuid=executor_info.uuid, error=e)
                     failure_reason_code = event.reason_code
-                elif isinstance(e, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):
-                    # DAH-5805: the validator's own Redis ended the run; the cycle withholds it instead of scoring 0
+                elif isinstance(e, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, ReadChanged)):
+                    # the validator's own Redis ended the run, also a watched write whose keys kept changing
+                    # past its retries; the cycle withholds it instead of scoring 0
                     failure_reason_code = VALIDATOR_REDIS_UNAVAILABLE
                 log_text = _m(
                     "Pipeline validation error",
