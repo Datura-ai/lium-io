@@ -1837,7 +1837,8 @@ class RedisService:
         proof for the cards it left. A claim under another hotkey is compared with `claimed` (every identity the check
         verified; `attested` when not given), the check's own hold test. A card another hotkey's live holder still
         anchors keeps that holder's index entry; an entry whose holder is released (pass mark lapsed, or its record no
-        longer anchors the card) goes to the anchor that writes the card, in the same commit. Only the records involved are
+        longer anchors the card) goes, in the same commit, to an anchor that takes the card or that already had it and passes this cycle with the
+        identity check having read that holder for the card. Only the records involved are
         watched (by their version keys); after WRITE_ATTEMPTS aborts nothing is applied and ReadChanged is raised, which
         withholds the run's verdict (VALIDATOR_REDIS_UNAVAILABLE) instead of scoring it."""
         async with self.redis.pipeline(transaction=True) as pipe:
@@ -1929,16 +1930,16 @@ class RedisService:
                             ex=GPU_HOLDER_RELEASE_SECONDS,
                         )
                     for u in new:
-                        # the anchor takes the entry of each card it anchors unless another live holder still anchors
-                        # it (a coexisting claim under another hotkey); a released entry (pass lapsed or record moved
-                        # off the card) is reclaimed in this same watched commit, so it never outlasts its holder
+                        # another hotkey's entry moves to this anchor only when it is released (pass lapsed or record
+                        # moved off the card) and this anchor proved the card: a taken card passed the takeover test
+                        # above; a card it already had needs a passing write whose identity check read that holder
                         incumbent = holders.get(u)
-                        live = (
+                        released = (
                             incumbent not in (None, field)
-                            and u in records.get(incumbent, [])
-                            and passes.get(incumbent) is not None
+                            and not (u in records.get(incumbent, []) and passes.get(incumbent) is not None)
                         )
-                        pipe.set(gpu_anchor_holder_key(u), field, nx=live)
+                        proved = u in taken or (renew and seen.get(u) == incumbent)
+                        pipe.set(gpu_anchor_holder_key(u), field, nx=incumbent not in (None, field) and not (released and proved))
                     await pipe.execute()
                     return lost
                 except redis.exceptions.WatchError:
