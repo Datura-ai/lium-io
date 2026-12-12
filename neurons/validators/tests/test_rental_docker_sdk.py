@@ -643,6 +643,37 @@ async def test_registry_digest_failure_names_the_answer_to_the_rents_credentials
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("anonymous_error", "expected_class", "expected_diagnosis"),
+    [
+        # the daemon answered the anonymous ask: the dropped connection was recovered, the registry's refusal stands
+        (APIError("unauthorized", response=Mock(status_code=401)), None, "refused"),
+        # the connection never came back: still the host's transport failure
+        (EOFError(), "transport", "unreachable"),
+    ],
+)
+async def test_registry_digest_dropped_connection_counts_against_the_host_only_when_not_recovered(
+    anonymous_error, expected_class, expected_diagnosis
+):
+    from services.docker_service import registry_failure_class
+
+    api_client = FakeApiClient()
+    client = RentalDockerSdkClient(api_client)
+
+    def inspect_distribution(image, auth_config=None):
+        if auth_config:
+            raise ConnectionResetError("Connection reset by peer")
+        raise anonymous_error
+
+    api_client.inspect_distribution = inspect_distribution
+
+    with pytest.raises(RentalDockerOperationError) as raised:
+        await client.registry_digest(image="ghcr.io/org/app:prod", auth_config={"username": "renter", "password": "x"})
+    assert rental_docker_sdk.rental_docker_error_class(raised.value) == expected_class
+    assert registry_failure_class(raised.value) == expected_diagnosis
+
+
+@pytest.mark.asyncio
 async def test_stop_forwards_grace_as_docker_py_timeout():
     # Arrange: the SIGTERM grace must cross into docker-py as its `timeout` kwarg —
     # every delete test fakes this client, so this seam is the only place it's verified

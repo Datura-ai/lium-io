@@ -681,8 +681,15 @@ class RentalDockerSdkClient:
                 return await digest(auth_config)
             except Exception as exc:
                 credentialed = exc
-            with suppress(Exception):
+            try:
                 return await digest({})
+            except Exception as anonymous:
+                # the daemon answered the anonymous ask over the same connection, so a dropped connection on the
+                # credentialed ask was recovered and is not the host's fault: the registry's answer is the cause
+                if is_rental_docker_transport_error(credentialed) and isinstance(
+                    anonymous, requests.exceptions.HTTPError
+                ):
+                    raise
             # both failed: the registry's answer to this rent's credentials names the cause, never the anonymous one
             raise credentialed
 
