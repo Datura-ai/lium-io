@@ -1225,6 +1225,7 @@ def custom_build_export_command(
     granted_bytes: int,
     sized_mark: str,
     build_volume_driver: str | None = None,
+    build_volume_bytes: int | None = None,
 ) -> str:
     """`docker save | docker load` of the built image onto the host, under the node disk lock image copies take.
     It refuses (exit 95) when a create sized its disk since `sized_mark` (flatten_sized_mark_command, read before
@@ -1233,8 +1234,8 @@ def custom_build_export_command(
     flatten margin and what the node's pods were granted but have not written (`granted_bytes`: their writes take no
     lock), the filesystem the host dockerd stages the import on (its DOCKER_TMPDIR, else <data-root>/tmp) holds
     the staged copy, and the filesystem under the build container's own staging dir holds the copy its `docker save`
-    stages there: the sparse volume of `build_volume_driver` grows in that plugin's data dir as it is written, and
-    without one the build's anonymous volume grows under the data root. Filesystems shared by several of these must
+    stages there: the sparse volume of `build_volume_driver` (`build_volume_bytes` in size) grows in that plugin's data
+    dir as it is written, and without one the build's anonymous volume grows under the data root. Filesystems shared by several of these must
     hold their sum. Anything it cannot read refuses (exit 94)."""
     size = int(size_bytes)
     layers = size + FLATTEN_DISK_MARGIN_BYTES + int(granted_bytes)
@@ -1242,11 +1243,34 @@ def custom_build_export_command(
     def refuse(why: str) -> str:
         return f'{{ echo "export refused: {why}" >&2; exit 94; }}'
 
+    # the bytes the archive stages on the build volume's store and on the host stage: without a plugin the build's
+    # volume (and the node's pods) have no cap, so there is no bound beyond the image's size
+    staged = size
     if build_volume_driver:
-        # the plugin keeps its volume files in DATA_DIR, set as /srv + the host path (loopback_plugin_setup)
+        # each staging volume's backing file grows at most to its size, and the archive the host unpacks is what
+        # fitted in it, so that size bounds both staged copies whatever the archive's per-file overhead
+        staged = max(size, int(build_volume_bytes or 0))
+        # the plugin keeps its volume files in DATA_DIR, a path inside the plugin: under one of its mounts (v2/v3
+        # mount the host's / at /srv) it is that mount's host source, otherwise it is in the plugin's own rootfs
+        # (the legacy plugin's absolute <data-root>/loopback). Same mapping as machine_scrape's.
+        tab = '{{"\\t"}}'
+        template = (
+            "{{.ID}}{{println}}"
+            f"{{{{range .Settings.Env}}}}env{tab}{{{{.}}}}{{{{println}}}}{{{{end}}}}"
+            f"{{{{range .Settings.Mounts}}}}mount{tab}{{{{.Destination}}}}{tab}{{{{.Source}}}}{{{{println}}}}{{{{end}}}}"
+        )
+        resolve = (
+            'NR==1{id=$1; next} $1=="env" && index($2,"DATA_DIR=")==1{d=substr($2,10)} '
+            '$1=="mount" && $3!="" && $3!="<nil>" && $3!="<no value>"{src[$2]=$3} '
+            'END{if (d !~ /^\\//) exit 1; best=-1; '
+            'for (m in src) {x=m; sub(/\\/+$/,"",x); '
+            'if ((d==x || index(d,x "/")==1) && length(x)>best) '
+            '{best=length(x); h=src[m]; sub(/\\/+$/,"",h); h=h substr(d,length(x)+1)}} '
+            'if (best<0) h=root "/plugins/" id "/rootfs" d; print h}'
+        )
         build_store = (
-            f"b=$(/usr/bin/docker plugin inspect --format '{{{{range .Settings.Env}}}}{{{{println .}}}}{{{{end}}}}' "
-            f"{shlex.quote(build_volume_driver)} | sed -n 's|^DATA_DIR=/srv/|/|p'); "
+            f"b=$(/usr/bin/docker plugin inspect --format {shlex.quote(template)} "
+            f"{shlex.quote(build_volume_driver)} | awk -F '\\t' -v root=\"$root\" {shlex.quote(resolve)}); "
             'case "$b" in /?*) ;; *) false;; esac || ' + refuse("build volume store unreadable") + "; "
         )
     else:
@@ -1273,7 +1297,7 @@ def custom_build_export_command(
         f'--mount "type=bind,src=$b,dst=/b,readonly" {ALPINE_HELPER_IMAGE} sh -c {shlex.quote(probe)}); '
         '[ $# = 6 ] && case "$1$2$3$4$5$6" in *[!0-9]*) false;; esac || ' + refuse("unexpected filesystem read") + "; "
         # what each filesystem must hold: a need moves onto the data root's or the stage's when they are one
-        f"nr={layers}; ns={size}; nb={size}; "
+        f"nr={layers}; ns={staged}; nb={staged}; "
         '[ "$2" = "$1" ] && { nr=$((nr+ns)); ns=0; }; '
         'if [ "$3" = "$1" ]; then nr=$((nr+nb)); nb=0; elif [ "$3" = "$2" ]; then ns=$((ns+nb)); nb=0; fi; '
         f'[ "$4" -ge "$nr" ] && [ "$5" -ge "$ns" ] && [ "$6" -ge "$nb" ] || {no_room}; '
@@ -11366,6 +11390,7 @@ class DockerService:
             # in between.
             build_storage = ""
             build_volume_driver = None
+            build_volume_bytes = None
             if payload.storage_limit_gb is not None:
                 # The build writes its layers, its cache and its log under /var/lib/docker: one sparse loopback
                 # volume there, sized to the disk the renter ordered (the backend sends no storage limit only where
@@ -11375,10 +11400,10 @@ class DockerService:
                 build_volume_driver = await self._pick_loopback_driver_for_new_volume(
                     ssh_client, setup_timeout_s, default_extra, None
                 )
-                build_storage = custom_build_storage_mount(
-                    build_volume_driver,
-                    min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB),
-                )
+                build_volume_gb = min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB)
+                build_storage = custom_build_storage_mount(build_volume_driver, build_volume_gb)
+                # docker_size's whole MiB: the bytes each of its volumes can grow to
+                build_volume_bytes = int(build_volume_gb * 1024) * 1024**2
             pids_limit = self._rental_pids_limit(payload.cpu_count, host_pid_max)
             pids_opt = f"--pids-limit={pids_limit} " if pids_limit else ""
             run_dind = (
@@ -11768,7 +11793,14 @@ class DockerService:
                 f"Loading built image {image_tag} onto host", "success", log_tag
             )
             export_cmd = custom_build_export_command(
-                dind_name, image_tag, size_bytes, export_timeout_s, granted_bytes, sized_mark, build_volume_driver
+                dind_name,
+                image_tag,
+                size_bytes,
+                export_timeout_s,
+                granted_bytes,
+                sized_mark,
+                build_volume_driver,
+                build_volume_bytes,
             )
             export_reporter = asyncio.ensure_future(
                 self._report_export_progress(image_tag, size_bytes, log_tag)

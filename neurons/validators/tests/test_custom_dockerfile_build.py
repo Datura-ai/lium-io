@@ -1241,9 +1241,10 @@ async def test_the_export_checks_host_room_before_loading_and_names_a_short_disk
 
     assert (ok, step, reason) == (False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
     [export] = [c for c in esl.seen if "docker save" in c]
-    # the node disk lock and the room for the staged archive plus the loaded layers come before the load
+    # the node disk lock and the room for the staged archive plus the loaded layers come before the load; each
+    # staged copy reserves its staging volume's size (storage 1 + volume 2 GiB), not the image's
     layers = 1024**3 + FLATTEN_DISK_MARGIN_BYTES
-    assert export.index(FLATTEN_LOCK_PATH) < export.index(f"nr={layers}; ns={1024**3}; nb={1024**3};")
+    assert export.index(FLATTEN_LOCK_PATH) < export.index(f"nr={layers}; ns={3 * 1024**3}; nb={3 * 1024**3};")
     assert export.index(f"nr={layers};") < export.index('[ "$4" -ge "$nr" ]') < export.index("docker load")
 
 
@@ -1349,7 +1350,8 @@ def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_ho
         f'#!/bin/sh\necho "$@" >> {log}\n'
         '[ "$1" = info ] && echo /var/lib/docker\n'
         f'[ "$1" = run ] && echo {" ".join(map(str, devices))} {root_free} {stage_free} {build_free}\n'
-        "[ \"$1\" = plugin ] && printf 'PATH=/bin\\nDATA_DIR=/srv/var/lib/docker/vloopback-v3\\n'\n"
+        "[ \"$1\" = plugin ] && printf 'p3\\nenv\\tPATH=/bin\\nenv\\tDATA_DIR=/srv/var/lib/docker/vloopback-v3\\n"
+        "mount\\t/srv\\t/\\n'\n"
         '[ "$1" = load ] && echo load-invoked\n'
         "exit 0\n"
     )
@@ -1360,7 +1362,7 @@ def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_ho
     mark = subprocess.run(["stat", "-c", "%y", str(sized)], capture_output=True, text=True).stdout.strip()
     if sized_meanwhile:
         os.utime(sized, (2, 2))
-    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, granted, mark, "vloopback:v3")
+    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, granted, mark, "vloopback:v3", 8 * _GIB)
     cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
     cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(sized))
     result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
@@ -1369,6 +1371,77 @@ def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_ho
     if not sized_meanwhile:
         assert f"src={tmpdir or '/var/lib/docker/tmp'},dst=/s" in log.read_text()
         assert "src=/var/lib/docker/vloopback-v3,dst=/b" in log.read_text()
+
+
+def _run_export_with_plugin(tmp_path, plugin_answer, free, volume_bytes):
+    """The export command against a fake docker whose plugin inspect prints `plugin_answer` (the command's template
+    output), every path on one filesystem with `free` bytes; returns (exit status, docker's argument log)."""
+    import services.docker_service as ds
+
+    proc = tmp_path / "proc"
+    for pid, comm in (("1", "systemd"), ("77", "dockerd")):
+        (proc / pid / "ns").mkdir(parents=True)
+        (proc / pid / "comm").write_text(comm + "\n")
+        (proc / pid / "environ").write_text("PATH=/bin\0")
+        (proc / pid / "ns" / "mnt").symlink_to("mnt:[1]")
+    log = tmp_path / "log"
+    answer = tmp_path / "plugin_answer"
+    answer.write_text(plugin_answer)
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f'#!/bin/sh\necho "$@" >> {log}\n'
+        '[ "$1" = info ] && echo /var/lib/docker\n'
+        f'[ "$1" = run ] && echo 1 1 1 {free} {free} {free}\n'
+        f'[ "$1" = plugin ] && cat {answer}\n'
+        '[ "$1" = load ] && echo load-invoked\n'
+        "exit 0\n"
+    )
+    docker.chmod(0o755)
+    cmd = ds.custom_build_export_command("dind_x", "img:1", _GIB, 5, 0, "", "vloopback", volume_bytes)
+    cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
+    cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(tmp_path / "sized"))
+    result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
+    return result.returncode, log.read_text()
+
+
+@pytest.mark.parametrize(
+    "plugin_answer, store",
+    [
+        # the legacy plugin: an absolute DATA_DIR under no mount, kept in the plugin's own rootfs
+        ("abc\nenv\tDATA_DIR=/var/lib/docker/loopback\n", "/var/lib/docker/plugins/abc/rootfs/var/lib/docker/loopback"),
+        # the deepest mount holding DATA_DIR wins; a mount with no source is skipped
+        (
+            "abc\nenv\tDATA_DIR=/srv/data/lb\nmount\t/srv\t/\nmount\t/srv/data/\t/mnt/big/\nmount\t/srv/data/lb\t<nil>\n",
+            "/mnt/big/lb",
+        ),
+    ],
+)
+def test_the_export_measures_the_build_volume_store_wherever_the_plugin_keeps_it(tmp_path, plugin_answer, store):
+    status, log = _run_export_with_plugin(tmp_path, plugin_answer, 64 * _GIB, 2 * _GIB)
+
+    assert status == 0
+    assert f"src={store},dst=/b" in log
+
+
+def test_a_plugin_with_no_absolute_data_dir_refuses_the_export(tmp_path):
+    status, log = _run_export_with_plugin(tmp_path, "abc\nenv\tDATA_DIR=loopback\nmount\t/srv\t/\n", 64 * _GIB, 2 * _GIB)
+
+    assert status == 94
+    assert " load" not in log
+
+
+@pytest.mark.parametrize("short_by, loaded", [(1, False), (0, True)])
+def test_the_staged_copies_reserve_the_build_volume_size_not_the_image_size(tmp_path, short_by, loaded):
+    # a 1 GiB image whose archive can grow to its 8 GiB staging volume: the build's staged copy and the host's
+    # unpacked one each reserve 8 GiB beside the 1 GiB of layers and the margin, on the one filesystem
+    import services.docker_service as ds
+
+    need = 17 * _GIB + ds.FLATTEN_DISK_MARGIN_BYTES
+    status, _log = _run_export_with_plugin(
+        tmp_path, "abc\nenv\tDATA_DIR=/srv/x\nmount\t/srv\t/\n", need - short_by, 8 * _GIB
+    )
+
+    assert status == (0 if loaded else 95)
 
 
 def test_without_a_build_volume_the_build_staged_copy_counts_on_the_data_root(tmp_path):
