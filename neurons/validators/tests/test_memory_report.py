@@ -8,8 +8,15 @@ class _Held:
     pass
 
 
+def _is_report(record) -> bool:
+    # a report is the INFO line only; the ERROR line of a failed report carries the same prefix
+    return (
+        record.levelno == logging.INFO and memory_report.MEMORY_REPORT_EVENT in record.getMessage()
+    )
+
+
 def _reports(caplog) -> int:
-    return sum(memory_report.MEMORY_REPORT_EVENT in r.getMessage() for r in caplog.records)
+    return sum(_is_report(r) for r in caplog.records)
 
 
 def test_a_type_that_grows_between_reports_is_named_first():
@@ -70,8 +77,11 @@ def test_a_failed_report_is_logged_and_the_next_one_still_runs(monkeypatch, capl
     with caplog.at_level(logging.INFO, logger=memory_report.__name__):
         asyncio.run(run())
 
-    assert any("report failed" in r.getMessage() and r.exc_info for r in caplog.records)
-    assert _reports(caplog) >= 1
+    records = caplog.records
+    failed = [i for i, r in enumerate(records) if "report failed" in r.getMessage() and r.exc_info]
+    reported = [i for i, r in enumerate(records) if _is_report(r)]
+    assert failed and reported and reported[0] > failed[0]  # a report came after the failure
+    assert len(calls) >= 2
 
 
 def test_the_report_task_logs_every_interval_until_cancelled(monkeypatch, caplog):
