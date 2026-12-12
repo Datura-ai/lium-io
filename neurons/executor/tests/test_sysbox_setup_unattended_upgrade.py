@@ -155,6 +155,18 @@ def test_a_running_default_job_of_engy_is_seen_by_the_image_it_was_created_from(
     assert _engy_default_job_runs("daturaai/dolphin:latest ghcr.io/hanlinai/engy-golden-serve:prod") == 0
 
 
+def test_a_default_job_of_engy_run_by_image_id_is_seen_by_its_label():
+    # a capped create runs the image ID; the requested name is only in its io.lium.image label
+    script = (
+        'docker() { if [ "$1" = ps ]; then echo c1; else case "$3" in'
+        ' *Labels*) echo \'sha256:ab12 {"io.lium.image":"ghcr.io/hanlinai/engy-golden-serve:prod"}\';;'
+        " *) echo sha256:ab12;; esac; fi; }\n"
+        + _function("engy_default_job_runs")
+        + "engy_default_job_runs\n"
+    )
+    assert subprocess.run(["bash", "-c", script]).returncode == 0
+
+
 def test_a_host_with_no_default_job_of_engy_goes_on():
     assert _engy_default_job_runs("daturaai/dolphin:latest daturaai/pearl-miner:1") != 0
 

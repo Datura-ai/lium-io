@@ -202,6 +202,7 @@ from services.image_flatten import (
     flatten_image_on_host,
     flatten_lease_release_command,
     flatten_sized_mark_command,
+    image_store_refusal,
     wait_for_node_flatten,
 )
 from services.loopback_plugin_setup import (
@@ -1217,24 +1218,42 @@ CUSTOM_BUILD_EXPORT_NODE_BUSY_REASON = "Another rental is being prepared on this
 
 
 def custom_build_export_command(
-    dind_name: str, image_tag: str, size_bytes: int, lock_wait_s: int, granted_bytes: int, sized_mark: str
+    dind_name: str,
+    image_tag: str,
+    size_bytes: int,
+    lock_wait_s: int,
+    granted_bytes: int,
+    sized_mark: str,
+    build_volume_driver: str | None = None,
 ) -> str:
     """`docker save | docker load` of the built image onto the host, under the node disk lock image copies take.
     It refuses (exit 95) when a create sized its disk since `sized_mark` (flatten_sized_mark_command, read before
     `granted_bytes`), since that grant is missing from `granted_bytes`.
     Before anything is loaded it refuses (exit 95) unless Docker's data-root filesystem holds the loaded layers, the
     flatten margin and what the node's pods were granted but have not written (`granted_bytes`: their writes take no
-    lock), and the filesystem the host dockerd stages the import on (its DOCKER_TMPDIR, else <data-root>/tmp) holds
-    the staged copy; one filesystem holding both must hold both. Anything it cannot read refuses (exit 94)."""
+    lock), the filesystem the host dockerd stages the import on (its DOCKER_TMPDIR, else <data-root>/tmp) holds
+    the staged copy, and the filesystem under the build container's own staging dir holds the copy its `docker save`
+    stages there: the sparse volume of `build_volume_driver` grows in that plugin's data dir as it is written, and
+    without one the build's anonymous volume grows under the data root. Filesystems shared by several of these must
+    hold their sum. Anything it cannot read refuses (exit 94)."""
     size = int(size_bytes)
     layers = size + FLATTEN_DISK_MARGIN_BYTES + int(granted_bytes)
 
     def refuse(why: str) -> str:
         return f'{{ echo "export refused: {why}" >&2; exit 94; }}'
 
+    if build_volume_driver:
+        # the plugin keeps its volume files in DATA_DIR, set as /srv + the host path (loopback_plugin_setup)
+        build_store = (
+            f"b=$(/usr/bin/docker plugin inspect --format '{{{{range .Settings.Env}}}}{{{{println .}}}}{{{{end}}}}' "
+            f"{shlex.quote(build_volume_driver)} | sed -n 's|^DATA_DIR=/srv/|/|p'); "
+            'case "$b" in /?*) ;; *) false;; esac || ' + refuse("build volume store unreadable") + "; "
+        )
+    else:
+        build_store = 'b="$root"; '
     # device of each path, then free bytes of each, as the host's Docker sees them
-    probe = 'echo $(stat -c %d /r/. /s/.) $(df -P -B1 /r /s | awk "NR>1{print \\$4}")'
-    no_room = f'{{ echo "{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} avail=$3 stage_avail=$4" >&2; exit 95; }}'
+    probe = 'echo $(stat -c %d /r/. /s/. /b/.) $(df -P -B1 /r /s /b | awk "NR>1{print \\$4}")'
+    no_room = f'{{ echo "{CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER} avail=$4 stage_avail=$5 build_avail=$6" >&2; exit 95; }}'
     return (
         f"exec 9>>{FLATTEN_LOCK_PATH}; flock -w {int(lock_wait_s)} 9 || exit 96; "
         f'[ "$(stat -c %y {FLATTEN_SIZED_PATH} 2>/dev/null)" = {shlex.quote(sized_mark)} ] || '
@@ -1248,11 +1267,16 @@ def custom_build_export_command(
         '[ -n "$d" ] && [ -r "$d/environ" ] || ' + refuse("host dockerd not found") + "; "
         "stage=$(tr '\\0' '\\n' < \"$d/environ\" | sed -n 's/^DOCKER_TMPDIR=//p'); "
         '[ -n "$stage" ] || stage="$root/tmp"; '
-        'set -- $(/usr/bin/docker run --rm --mount "type=bind,src=$root,dst=/r,readonly" '
-        f'--mount "type=bind,src=$stage,dst=/s,readonly" {ALPINE_HELPER_IMAGE} sh -c {shlex.quote(probe)}); '
-        '[ $# = 4 ] && case "$1$2$3$4" in *[!0-9]*) false;; esac || ' + refuse("unexpected filesystem read") + "; "
-        f'if [ "$1" = "$2" ]; then [ "$3" -ge {size + layers} ] || {no_room}; '
-        f'else [ "$3" -ge {layers} ] && [ "$4" -ge {size} ] || {no_room}; fi; '
+        + build_store
+        + 'set -- $(/usr/bin/docker run --rm --mount "type=bind,src=$root,dst=/r,readonly" '
+        '--mount "type=bind,src=$stage,dst=/s,readonly" '
+        f'--mount "type=bind,src=$b,dst=/b,readonly" {ALPINE_HELPER_IMAGE} sh -c {shlex.quote(probe)}); '
+        '[ $# = 6 ] && case "$1$2$3$4$5$6" in *[!0-9]*) false;; esac || ' + refuse("unexpected filesystem read") + "; "
+        # what each filesystem must hold: a need moves onto the data root's or the stage's when they are one
+        f"nr={layers}; ns={size}; nb={size}; "
+        '[ "$2" = "$1" ] && { nr=$((nr+ns)); ns=0; }; '
+        'if [ "$3" = "$1" ]; then nr=$((nr+nb)); nb=0; elif [ "$3" = "$2" ]; then ns=$((ns+nb)); nb=0; fi; '
+        f'[ "$4" -ge "$nr" ] && [ "$5" -ge "$ns" ] && [ "$6" -ge "$nb" ] || {no_room}; '
         f"/usr/bin/docker exec {shlex.quote(dind_name)} docker save {shlex.quote(image_tag)} | /usr/bin/docker load"
     )
 # stderr with no BUILD_FAILED_RC= marker: the build script never finished and the text is the host
@@ -11341,17 +11365,18 @@ class DockerService:
             # `docker rm -fv` in the finally removes a container that came up
             # in between.
             build_storage = ""
+            build_volume_driver = None
             if payload.storage_limit_gb is not None:
                 # The build writes its layers, its cache and its log under /var/lib/docker: one sparse loopback
                 # volume there, sized to the disk the renter ordered (the backend sends no storage limit only where
                 # the node cannot cap a pod at all), removed with the build container (`rm -fv`). One sparse file
                 # cannot pass ext4's 16 TiB, the same ceiling the pod's own volume is clamped to. No usable plugin
                 # raises NoUsableLoopbackPluginError to the caller, which reports it as the pod's own volume create does.
-                driver = await self._pick_loopback_driver_for_new_volume(
+                build_volume_driver = await self._pick_loopback_driver_for_new_volume(
                     ssh_client, setup_timeout_s, default_extra, None
                 )
                 build_storage = custom_build_storage_mount(
-                    driver,
+                    build_volume_driver,
                     min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB),
                 )
             pids_limit = self._rental_pids_limit(payload.cpu_count, host_pid_max)
@@ -11672,6 +11697,27 @@ class DockerService:
             # what the node's pods may still write: the load must leave it free. The mark comes first, so a create
             # that sizes after this read makes the export refuse under the lock instead of using stale grants.
             try:
+                # the room check below measures the data root's filesystem: a store that keeps images elsewhere
+                # (containerd's root on another disk) would be filled unmeasured, so the load is refused there
+                host_driver = str(
+                    (
+                        await ssh_client.run(
+                            "/usr/bin/docker info --format '{{.Driver}}'", check=True, timeout=setup_timeout_s
+                        )
+                    ).stdout
+                    or ""
+                ).strip()
+                store_refusal = await image_store_refusal(ssh_client, host_driver)
+                if store_refusal:
+                    logger.error(
+                        _m(
+                            "Custom build export refused: image store not measured",
+                            extra=get_extra_info(
+                                {**default_extra, "build_image_tag": image_tag, "refusal": store_refusal}
+                            ),
+                        )
+                    )
+                    return CustomBuildOutcome(False, "build_export", CUSTOM_BUILD_EXPORT_FAILED_REASON)
                 sized_mark = str(
                     (await ssh_client.run(flatten_sized_mark_command(), check=True, timeout=setup_timeout_s)).stdout
                     or ""
@@ -11722,7 +11768,7 @@ class DockerService:
                 f"Loading built image {image_tag} onto host", "success", log_tag
             )
             export_cmd = custom_build_export_command(
-                dind_name, image_tag, size_bytes, export_timeout_s, granted_bytes, sized_mark
+                dind_name, image_tag, size_bytes, export_timeout_s, granted_bytes, sized_mark, build_volume_driver
             )
             export_reporter = asyncio.ensure_future(
                 self._report_export_progress(image_tag, size_bytes, log_tag)
@@ -11740,6 +11786,8 @@ class DockerService:
                         log_extra={**default_extra, "build_image_tag": image_tag, "image_size_bytes": size_bytes},
                         timeout=export_timeout_s,
                         raise_exception=False,
+                        # the lock wait ends silently (exit 96): only the exit status says nothing was loaded
+                        check_exit_status=True,
                     ),
                 )
             finally:
@@ -13845,69 +13893,82 @@ class DockerService:
                         )
                 image_volume_targets: tuple[str, ...] = ()
                 inspected_image_id: str | None = None
-                if effective_storage_limit_gb:
-                    # read fail-closed: an unread VOLUME would be created uncapped beside the capped pod
-                    current_step = "image_volumes"
-                    inspected_image_id, image_volume_targets = await docker_client.image_volume_targets(
-                        image=payload.docker_image
-                    )
-                if local_volume and not created_local_volume:
-                    # restart/edit reuses the workspace volume: checked for every pod before the run spec binds its name
-                    current_step = "docker_data_volume_driver"
-                    try:
-                        reused_driver = await self._driver_of_reused_volume(ssh_client, local_volume)
-                    except WorkspaceVolumeMissingError:
-                        current_step = WORKSPACE_VOLUME_MISSING_STEP
-                        raise
-                    if payload.is_sysbox and effective_storage_limit_gb:
-                        # inner Docker goes on the same loopback plugin, read from the volume itself
-                        if reused_driver and _is_vloopback_driver(reused_driver):
-                            local_volume_driver = reused_driver
-                        else:
-                            logger.warning(
-                                _m(
-                                    "Reused volume is not on a loopback plugin; sysbox /var/lib/docker stays uncapped",
-                                    extra=get_extra_info(
-                                        {**default_extra, "local_volume": local_volume, "driver": reused_driver}
-                                    ),
+                try:
+                    if effective_storage_limit_gb:
+                        # read fail-closed: an unread VOLUME would be created uncapped beside the capped pod
+                        current_step = "image_volumes"
+                        inspected_image_id, image_volume_targets = await docker_client.image_volume_targets(
+                            image=payload.docker_image
+                        )
+                    if local_volume and not created_local_volume:
+                        # restart/edit reuses the workspace volume: checked for every pod before the run spec binds
+                        # its name
+                        current_step = "docker_data_volume_driver"
+                        try:
+                            reused_driver = await self._driver_of_reused_volume(ssh_client, local_volume)
+                        except WorkspaceVolumeMissingError:
+                            current_step = WORKSPACE_VOLUME_MISSING_STEP
+                            raise
+                        if payload.is_sysbox and effective_storage_limit_gb:
+                            # inner Docker goes on the same loopback plugin, read from the volume itself
+                            if reused_driver and _is_vloopback_driver(reused_driver):
+                                local_volume_driver = reused_driver
+                            else:
+                                logger.warning(
+                                    _m(
+                                        "Reused volume is not on a loopback plugin; sysbox /var/lib/docker stays "
+                                        "uncapped",
+                                        extra=get_extra_info(
+                                            {**default_extra, "local_volume": local_volume, "driver": reused_driver}
+                                        ),
+                                    )
                                 )
-                            )
-                # host_pid_max was read and validated fail-closed before any host side-effect above
-                # (review finding on PR #1531); here it only sizes the container's pids.max.
-                run_spec = self._build_rental_container_run_spec(
-                    payload=payload,
-                    container_name=container_name,
-                    custom_options=custom_options,
-                    port_maps=port_maps,
-                    local_volume=local_volume,
-                    local_volume_path=local_volume_path,
-                    encrypted_local_volume=use_encrypted_volume,
-                    external_volume_name=external_volume_name,
-                    gpu_devices=gpu_config,
-                    effective_storage_limit_gb=effective_storage_limit_gb,
-                    cpu_count=cpu_count,
-                    host_pid_max=host_pid_max,
-                    host_ram_kib=host_ram_kib,
-                    gpu_share=rental_gpu_share,
-                    quote_socket=quote_socket,
-                    image_command_fallback=image_command_fallback,
-                    docker_data_volume_driver=local_volume_driver,
-                    image_volume_targets=image_volume_targets,
-                    volume_subpath=bool(image_volume_targets) and docker_client.supports_volume_subpath(),
-                    # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
-                    # must not bring it back at boot beside the filler on the same GPUs
-                    restart_policy=None if synthetic_probe else "unless-stopped",
-                )
-                if inspected_image_id:
-                    # the create (and its retry adoption and flatten) runs the image whose volumes were planned
-                    run_spec = dataclasses.replace(run_spec, image=inspected_image_id)
-                image_volume_dirs = tuple(volume.subpath for volume in run_spec.volumes if volume.subpath)
-                if image_volume_dirs and not created_local_volume:
-                    # the image's paths share the workspace's cap only if it has one: a workspace made before the
-                    # node capped storage is unsized, so the edit is refused and the workspace kept as it is
-                    current_step = "image_volumes"
-                    if not await self._reused_volume_is_capped(ssh_client, local_volume):
-                        raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
+                    # host_pid_max was read and validated fail-closed before any host side-effect above
+                    # (review finding on PR #1531); here it only sizes the container's pids.max.
+                    run_spec = self._build_rental_container_run_spec(
+                        payload=payload,
+                        container_name=container_name,
+                        custom_options=custom_options,
+                        port_maps=port_maps,
+                        local_volume=local_volume,
+                        local_volume_path=local_volume_path,
+                        encrypted_local_volume=use_encrypted_volume,
+                        external_volume_name=external_volume_name,
+                        gpu_devices=gpu_config,
+                        effective_storage_limit_gb=effective_storage_limit_gb,
+                        cpu_count=cpu_count,
+                        host_pid_max=host_pid_max,
+                        host_ram_kib=host_ram_kib,
+                        gpu_share=rental_gpu_share,
+                        quote_socket=quote_socket,
+                        image_command_fallback=image_command_fallback,
+                        docker_data_volume_driver=local_volume_driver,
+                        image_volume_targets=image_volume_targets,
+                        volume_subpath=bool(image_volume_targets) and docker_client.supports_volume_subpath(),
+                        # the validator's own probe pod lives for one check: a host stop that cuts its teardown
+                        # short must not bring it back at boot beside the filler on the same GPUs
+                        restart_policy=None if synthetic_probe else "unless-stopped",
+                    )
+                    if inspected_image_id:
+                        # the create (and its retry adoption and flatten) runs the image whose volumes were planned
+                        run_spec = dataclasses.replace(run_spec, image=inspected_image_id)
+                    image_volume_dirs = tuple(volume.subpath for volume in run_spec.volumes if volume.subpath)
+                    if image_volume_dirs and not created_local_volume:
+                        # the image's paths share the workspace's cap only if it has one: a workspace made before
+                        # the node capped storage is unsized, so the edit is refused and the workspace kept as it is
+                        current_step = "image_volumes"
+                        if not await self._reused_volume_is_capped(ssh_client, local_volume):
+                            raise RequestedCapabilityUnavailable(IMAGE_VOLUME_WORKSPACE_UNCAPPED_SENTENCE)
+                except Exception:
+                    # a create refused before docker run takes back the volumes it made (a reused one is kept)
+                    if is_fresh_create:
+                        await self._remove_host_volumes_of_refused_create(
+                            ssh_client,
+                            default_extra,
+                            local_volume=local_volume if created_local_volume else None,
+                            external_volume_name=external_volume_name,
+                        )
+                    raise
 
                 logger.info(
                     _m(

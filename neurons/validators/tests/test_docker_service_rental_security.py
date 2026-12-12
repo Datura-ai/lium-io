@@ -704,6 +704,8 @@ async def test_create_container_refuses_an_image_volume_on_a_docker_without_subp
     assert client.run_specs == []
     assert result.msg == IMAGE_VOLUME_UNSUPPORTED_SENTENCE
     assert "/lium-fill" not in result.detail  # the backend classifies host faults on the detail
+    # the refused fresh create takes back the workspace volume it made
+    assert "/usr/bin/docker volume rm volume_00000000-0000-0000-0000-0000000000aa 2>/dev/null || true" in ssh_client.commands
 
 
 @pytest.mark.asyncio

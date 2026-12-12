@@ -258,6 +258,7 @@ def _make_dind_ssh(
     resolv_conf: str = "nameserver 8.8.8.8\n",
     resolv_exit: int = 0,
     remove_helper_exit: int = 0,
+    host_driver: str = "overlay2",
 ):
     """An ssh client emulating the DAH-2211 DinD build control commands.
 
@@ -293,6 +294,8 @@ def _make_dind_ssh(
                 runtimes += ',"sysbox-runc":{"path":"/usr/bin/sysbox-runc"}'
             runtimes += "}"
             return _ssh_result(stdout=runtimes)
+        if cmd == "/usr/bin/docker info --format '{{.Driver}}'":  # the host's image store, read before the export
+            return _ssh_result(stdout=host_driver)
         if "run -d --runtime=sysbox-runc" in cmd:
             if dind_start_hangs:
                 raise asyncio.TimeoutError()
@@ -1163,7 +1166,7 @@ async def test_a_rebuild_keeps_only_the_neighbours_grants_free_not_the_pods_own(
     assert outcome.ok
     [export] = [c for c in esl.seen if "docker save" in c]
     size = 1024**3  # the built image, as _make_dind_ssh reads it
-    assert f"-ge {size + size + FLATTEN_DISK_MARGIN_BYTES + 10 * 1024**3} ]" in export
+    assert f"nr={size + FLATTEN_DISK_MARGIN_BYTES + 10 * 1024**3};" in export
 
 
 @pytest.mark.asyncio
@@ -1239,31 +1242,94 @@ async def test_the_export_checks_host_room_before_loading_and_names_a_short_disk
     assert (ok, step, reason) == (False, "build_export", CUSTOM_BUILD_EXPORT_NO_ROOM_REASON)
     [export] = [c for c in esl.seen if "docker save" in c]
     # the node disk lock and the room for the staged archive plus the loaded layers come before the load
-    need = 2 * 1024**3 + FLATTEN_DISK_MARGIN_BYTES
-    assert export.index(FLATTEN_LOCK_PATH) < export.index(f"-ge {need} ]") < export.index("docker load")
+    layers = 1024**3 + FLATTEN_DISK_MARGIN_BYTES
+    assert export.index(FLATTEN_LOCK_PATH) < export.index(f"nr={layers}; ns={1024**3}; nb={1024**3};")
+    assert export.index(f"nr={layers};") < export.index('[ "$4" -ge "$nr" ]') < export.index("docker load")
+
+
+@pytest.mark.asyncio
+async def test_an_export_that_never_got_the_node_disk_lock_is_no_built_image(svc, monkeypatch):
+    from services.docker_service import CUSTOM_BUILD_EXPORT_FAILED_REASON
+
+    async def esl(**kwargs):
+        # the lock wait ends silently (exit 96, nothing on stderr); the streamer fails it only on check_exit_status
+        if "docker save" in kwargs.get("command", "") and kwargs.get("check_exit_status"):
+            return (False, "Process exited with status 96\n")
+        return (True, "")
+
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    ok, step, reason = await svc._custom_build_image(
+        ssh_client=_make_dind_ssh(), payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+
+    assert (ok, step, reason) == (False, "build_export", CUSTOM_BUILD_EXPORT_FAILED_REASON)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host_driver, containerd_refusal, loaded",
+    [
+        ("overlayfs", "containerd root /data/containerd is not on Docker's data-root filesystem", False),
+        ("overlayfs", None, True),
+        ("zfs", None, False),
+        ("overlay2", "never asked", True),
+    ],
+)
+async def test_the_export_loads_only_onto_an_image_store_the_room_check_measures(
+    svc, monkeypatch, host_driver, containerd_refusal, loaded
+):
+    import services.image_flatten as image_flatten
+    from services.docker_service import CUSTOM_BUILD_EXPORT_FAILED_REASON
+
+    monkeypatch.setattr(image_flatten, "containerd_store_refusal", AsyncMock(return_value=containerd_refusal))
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+
+    outcome = await svc._custom_build_image(
+        ssh_client=_make_dind_ssh(host_driver=host_driver),
+        payload=payload,
+        log_tag="t",
+        default_extra={"pod_id": payload.pod_id},
+    )
+
+    assert any("docker save" in c for c in esl.seen) is loaded
+    assert tuple(outcome) == ((True, None, None) if loaded else (False, "build_export", CUSTOM_BUILD_EXPORT_FAILED_REASON))
 
 
 _GIB = 1024**3
 
 
 @pytest.mark.parametrize(
-    "devices, root_free, stage_free, granted, tmpdir, sized_meanwhile, loaded",
+    "devices, root_free, stage_free, build_free, granted, tmpdir, sized_meanwhile, loaded",
     [
         # dockerd stages an 8 GiB import on a separate filesystem with 2 GiB free; the data root has 64 GiB
-        ((1, 2), 64 * _GIB, 2 * _GIB, 0, "/stage", False, False),
-        # one filesystem: 36 GiB free, 16 GiB of staging and layers, 21 GiB already granted to pods
-        ((1, 1), 36 * _GIB, 36 * _GIB, 21 * _GIB, None, False, False),
-        ((1, 2), 64 * _GIB, 8 * _GIB, 0, "/stage", False, True),
-        ((1, 1), 37 * _GIB, 37 * _GIB, 21 * _GIB, None, False, True),
+        ((1, 2, 1), 64 * _GIB, 2 * _GIB, 64 * _GIB, 0, "/stage", False, False),
+        # one filesystem: 44 GiB free, 24 GiB of the build's staged copy, the host's staged copy and the layers,
+        # 21 GiB already granted to pods
+        ((1, 1, 1), 44 * _GIB, 44 * _GIB, 44 * _GIB, 21 * _GIB, None, False, False),
+        ((1, 2, 1), 64 * _GIB, 8 * _GIB, 64 * _GIB, 0, "/stage", False, True),
+        ((1, 1, 1), 45 * _GIB, 45 * _GIB, 45 * _GIB, 21 * _GIB, None, False, True),
+        # the build's volume store on its own filesystem must hold its staged copy
+        ((1, 1, 3), 64 * _GIB, 64 * _GIB, 7 * _GIB, 0, None, False, False),
+        ((1, 1, 3), 64 * _GIB, 64 * _GIB, 8 * _GIB, 0, None, False, True),
+        # the build's volume store shares the host stage's filesystem: it holds both copies
+        ((1, 2, 2), 64 * _GIB, 15 * _GIB, 15 * _GIB, 0, "/stage", False, False),
+        ((1, 2, 2), 64 * _GIB, 16 * _GIB, 16 * _GIB, 0, "/stage", False, True),
         # room enough, but a create sized its disk after the grants were read: they are stale
-        ((1, 1), 37 * _GIB, 37 * _GIB, 21 * _GIB, None, True, False),
+        ((1, 1, 1), 45 * _GIB, 45 * _GIB, 45 * _GIB, 21 * _GIB, None, True, False),
     ],
 )
 def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_hold_it(
-    tmp_path, monkeypatch, devices, root_free, stage_free, granted, tmpdir, sized_meanwhile, loaded
+    tmp_path, monkeypatch, devices, root_free, stage_free, build_free, granted, tmpdir, sized_meanwhile, loaded
 ):
     """The generated command, run by a shell against a fake docker and /proc: the host dockerd (the one in PID 1's
-    mount namespace, not a DinD one) decides where the import stages, and both filesystems are checked."""
+    mount namespace, not a DinD one) decides where the import stages, the build volume's plugin where the build's
+    own staged copy grows, and every filesystem is checked."""
     import services.docker_service as ds
 
     monkeypatch.setattr(ds, "FLATTEN_DISK_MARGIN_BYTES", 0)
@@ -1282,7 +1348,8 @@ def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_ho
     docker.write_text(
         f'#!/bin/sh\necho "$@" >> {log}\n'
         '[ "$1" = info ] && echo /var/lib/docker\n'
-        f'[ "$1" = run ] && echo {devices[0]} {devices[1]} {root_free} {stage_free}\n'
+        f'[ "$1" = run ] && echo {" ".join(map(str, devices))} {root_free} {stage_free} {build_free}\n'
+        "[ \"$1\" = plugin ] && printf 'PATH=/bin\\nDATA_DIR=/srv/var/lib/docker/vloopback-v3\\n'\n"
         '[ "$1" = load ] && echo load-invoked\n'
         "exit 0\n"
     )
@@ -1293,7 +1360,7 @@ def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_ho
     mark = subprocess.run(["stat", "-c", "%y", str(sized)], capture_output=True, text=True).stdout.strip()
     if sized_meanwhile:
         os.utime(sized, (2, 2))
-    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, granted, mark)
+    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, granted, mark, "vloopback:v3")
     cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
     cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(sized))
     result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
@@ -1301,6 +1368,15 @@ def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_ho
     assert (result.returncode, "load-invoked" in result.stdout) == ((0, True) if loaded else (95, False))
     if not sized_meanwhile:
         assert f"src={tmpdir or '/var/lib/docker/tmp'},dst=/s" in log.read_text()
+        assert "src=/var/lib/docker/vloopback-v3,dst=/b" in log.read_text()
+
+
+def test_without_a_build_volume_the_build_staged_copy_counts_on_the_data_root(tmp_path):
+    # the build container's anonymous volume grows under the data root: one filesystem holds all three needs
+    import services.docker_service as ds
+
+    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, 0, "")
+    assert 'b="$root"; ' in cmd and "plugin inspect" not in cmd
 
 
 def test_the_export_command_refuses_when_the_host_dockerd_cannot_be_found(tmp_path):
