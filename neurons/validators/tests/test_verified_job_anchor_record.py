@@ -443,12 +443,12 @@ async def test_the_node_losing_a_card_taken_in_the_same_cycle_keeps_its_old_anch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("holder_passes_again", "attested"),
-    [(False, True), (True, True), (True, False)],
-    ids=["lapsed", "passed-again", "passed-again-unattested"],
+    ("holder_passes_again", "attested", "claimed"),
+    [(False, True, "id-1"), (True, True, "id-1"), (True, False, "id-1"), (True, True, "id-2"), (True, True, None)],
+    ids=["lapsed", "passed-again", "passed-again-unattested", "passed-again-other-card", "passed-again-claim-unattested"],
 )
 async def test_a_released_holder_seen_by_the_identity_check_is_taken_over_unless_it_passed_again_before_the_write(
-    holder_passes_again, attested
+    holder_passes_again, attested, claimed
 ):
     service = _redis_service()
     await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={})
@@ -457,24 +457,45 @@ async def test_a_released_holder_seen_by_the_identity_check_is_taken_over_unless
         f"gpu_identity:pass:hk:{EXECUTOR}"
     )  # the pass mark its anchor write set has lapsed
     if attested:
-        await service.redis.set(f"gpu_identity:attested:hk:{EXECUTOR}", "gpu-001")
+        await service.redis.set(f"gpu_identity:attested:hk:{EXECUTOR}", json.dumps({"gpu-001": "id-1"}))
     record = await service.get_verified_job_info("hk2", OTHER)
     # the claimant's identity check read the holder's pass mark as expired; the holder passes before the write
     if holder_passes_again:
         await service.redis.set(f"gpu_identity:pass:hk:{EXECUTOR}", str(time.time()))
-    # under another hotkey a pass holds only a card it attested: an unattested holder is taken over all the same
-    holds = holder_passes_again and attested
+    # under another hotkey a pass holds only the physical card it attested: an unattested holder, or one whose
+    # attestation shows another card under the UUID than the claimant's (or the claimant attested none), is taken over
+    holds = holder_passes_again and attested and claimed == "id-1"
     lost = await service.set_verified_job_info(
         "hk2",
         OTHER,
         prev_info={**record, "uuids": ""},
         uuids="gpu-001",
         holders_seen={"gpu-001": f"hk:{EXECUTOR}"},
+        attested={"gpu-001": claimed} if claimed else {},
     )
     assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if holds else f"hk2:{OTHER}")
     assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == ("gpu-009" if holds else "gpu-001")
     assert (await service.get_verified_job_info("hk", EXECUTOR))["uuids"] == "gpu-001"
     assert bool(lost) is holds  # a lost claim is reported to the result
+
+
+@pytest.mark.asyncio
+async def test_a_committed_reanchor_keeps_proof_for_the_cards_it_now_anchors_and_none_for_the_ones_it_left():
+    service = _redis_service()
+    await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={}, attested={"gpu-001": "id-1"})
+    # the identity check of the re-anchoring cycle wrote proof for the whole verified set before the anchor write
+    await service.redis.set(f"gpu_identity:attested:hk:{EXECUTOR}", json.dumps({"gpu-001": "id-1", "gpu-002": "id-2"}))
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    await service.set_verified_job_info(
+        "hk",
+        EXECUTOR,
+        prev_info={**record, "uuids": ""},
+        uuids="gpu-002",
+        holders_seen={"gpu-002": None},
+        attested={"gpu-001": "id-1", "gpu-002": "id-2"},
+    )
+    assert (await _record(service))["uuids"] == "gpu-002"
+    assert json.loads(await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}")) == {"gpu-002": "id-2"}
 
 
 @pytest.mark.asyncio
@@ -658,8 +679,8 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
     await service.redis.set("gpu_anchor:holder:gpu-a", h1)
     await service.redis.set("gpu_anchor:holder:gpu-b", h2)
     # holders under other hotkeys: each attested its card, so a live pass mark holds it
-    await service.redis.set(f"gpu_identity:attested:{h1}", "gpu-a")
-    await service.redis.set(f"gpu_identity:attested:{h2}", "gpu-b")
+    await service.redis.set(f"gpu_identity:attested:{h1}", json.dumps({"gpu-a": "id-a"}))
+    await service.redis.set(f"gpu_identity:attested:{h2}", json.dumps({"gpu-b": "id-b"}))
     if between == "first_holder_mark_expires":
         await service.redis.set(f"gpu_identity:pass:{h1}", str(time.time()))
     await service.set_verified_job_info("hk-3", "e3", uuids="gpu-c", holders_seen={"gpu-c": None})
@@ -690,6 +711,7 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
             prev_info={**record, "uuids": ""},
             uuids="gpu-a,gpu-b",
             holders_seen={"gpu-a": h1, "gpu-b": h2},
+            attested={"gpu-a": "id-a", "gpu-b": "id-b"},
         )
     assert len(pass_reads) == 2  # EXEC aborted once, the retry read again
     after = await service.get_verified_job_info("hk-3", "e3")

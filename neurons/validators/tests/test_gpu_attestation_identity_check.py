@@ -254,7 +254,8 @@ async def test_uuid_moved_to_another_card_fails_only_when_enforced(context_facto
     assert result.updates == (
         {"gpu_attestation_identity_passed": False}
         if enforce
-        else {"gpu_anchor_holders_seen": {"gpu-a": "miner-hotkey:executor-123"}}
+        # in shadow the moved card is no proof of holding: its UUID's pin is on another card
+        else {"gpu_anchor_holders_seen": {"gpu-a": "miner-hotkey:executor-123"}, "gpu_attested_identities": {}}
     )
 
 
@@ -727,7 +728,7 @@ async def test_cc_vbios_at_minimum_passes_under_its_flag(context_factory):
     )
     assert (
         ok.passed is True
-        and set(ok.updates) <= {"gpu_anchor_holders_seen"}
+        and set(ok.updates) <= {"gpu_anchor_holders_seen", "gpu_attested_identities"}
         and "cc_vbios" not in ok.event.what_we_saw
     )
 
@@ -803,11 +804,12 @@ async def _anchored(
     hotkey="miner-hotkey",
     passed_ago=0.0,
     anchored_at=None,
-    attested=False,
+    attested=None,
 ):
     """`gpu_uuid` held by that node's anchor (its record anchors it, set at `anchored_at`, and the GPU anchor index
     names it; hotkey None: a record from before the per-hotkey key), its identity check last passed `passed_ago`
-    seconds ago (None: no pass mark left, i.e. none within the release time), attesting the card when `attested`."""
+    seconds ago (None: no pass mark left, i.e. none within the release time), attesting the card with identity
+    `attested` under the UUID when given."""
     import time
 
     holder = f"{hotkey}:{executor}" if hotkey else executor
@@ -826,7 +828,13 @@ async def _anchored(
     else:
         await redis.set(f"gpu_identity:pass:{holder}", str(time.time() - passed_ago))
     if attested:
-        await redis.set(f"gpu_identity:attested:{holder}", gpu_uuid.lower())
+        await redis.set(f"gpu_identity:attested:{holder}", json.dumps({gpu_uuid.lower(): attested}))
+
+
+def _identity(ca, card):
+    """The identity NVIDIA's chain gives `card`, as the check derives it."""
+    nonce = b"\x00" * 32
+    return verify_gpu_evidence(card.pem, _report(card, nonce), nonce, ca.root)["identity"]
 
 
 def _node_b(ctx):
@@ -864,8 +872,9 @@ async def test_a_reanchor_onto_a_gpu_another_nodes_anchor_holds_is_refused_but_i
 async def test_a_refused_claim_on_a_held_card_writes_no_identity_pins(context_factory, enforce):
     ca = FakeCa()
     redis = build_services().redis
-    await _anchored(redis, NEW, attested=True)
-    copied = await _claim(context_factory, ca, NEW, redis, enforce=enforce, card=ca.card())
+    card = ca.card()
+    await _anchored(redis, NEW, attested=_identity(ca, card))
+    copied = await _claim(context_factory, ca, NEW, redis, enforce=enforce, card=card)
     if enforce:
         assert copied.event.what_we_saw["refused"]["listed_by_another_node"] == [NEW]
     pins = [k for k in redis.store if k.startswith(("gpu_identity:uuid:", "gpu_identity:id:"))]
@@ -889,15 +898,17 @@ def _shadowed(result):
     ("hotkey", "passed_ago", "attested", "released"),
     [
         # a holder rebooting inside the release time: its pass mark is still there, so the card stays held
-        ("other-hotkey", 70 * 60, True, False),
+        ("other-hotkey", 70 * 60, "same", False),
         # under another hotkey a listed UUID alone holds nothing: only a card the holder's last pass attested
-        ("other-hotkey", 70 * 60, False, True),
-        ("miner-hotkey", 10 * 60, False, False),
-        ("miner-hotkey", 70 * 60, False, False),  # the holder's own hotkey has no shorter timer
-        ("other-hotkey", None, True, True),  # the pass mark ran out (GPU_HOLDER_RELEASE_SECONDS)
-        ("miner-hotkey", None, False, True),
+        ("other-hotkey", 70 * 60, None, True),
+        # nor does the UUID attested on another physical card: the host picks which UUID it shows with a card
+        ("other-hotkey", 70 * 60, "other", True),
+        ("miner-hotkey", 10 * 60, None, False),
+        ("miner-hotkey", 70 * 60, None, False),  # the holder's own hotkey has no shorter timer
+        ("other-hotkey", None, "same", True),  # the pass mark ran out (GPU_HOLDER_RELEASE_SECONDS)
+        ("miner-hotkey", None, None, True),
     ],
-    ids=["other-70m", "other-unattested", "same-10m", "same-70m", "other-lapsed", "same-lapsed"],
+    ids=["other-70m", "other-unattested", "other-card", "same-10m", "same-70m", "other-lapsed", "same-lapsed"],
 )
 async def test_a_card_is_held_while_its_holders_pass_mark_lasts_and_released_once_it_runs_out(
     context_factory, enforce, reanchor, hotkey, passed_ago, attested, released
@@ -905,7 +916,8 @@ async def test_a_card_is_held_while_its_holders_pass_mark_lasts_and_released_onc
     ca = FakeCa()
     card = ca.card()
     redis = build_services().redis
-    await _anchored(redis, NEW, hotkey=hotkey, passed_ago=passed_ago, attested=attested)
+    proof = {"same": _identity(ca, card), "other": _identity(ca, ca.card()), None: None}[attested]
+    await _anchored(redis, NEW, hotkey=hotkey, passed_ago=passed_ago, attested=proof)
     result = await _claim(
         context_factory, ca, NEW, redis, reanchor=reanchor, enforce=enforce, card=card
     )
@@ -913,6 +925,16 @@ async def test_a_card_is_held_while_its_holders_pass_mark_lasts_and_released_onc
         assert _released(result) and "card_hold_shadow" not in result.event.what_we_saw
     else:
         assert _refused(result) if enforce else _shadowed(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce", [False, True])
+async def test_a_claim_under_another_hotkey_with_no_attestation_for_the_card_is_not_held(context_factory, enforce):
+    ca = FakeCa()
+    redis = build_services().redis
+    await _anchored(redis, NEW, hotkey="other-hotkey", attested=_identity(ca, ca.card()))
+    result = await _claim(context_factory, ca, NEW, redis, enforce=enforce)  # NVML only: no identity to compare
+    assert _released(result) and "card_hold_shadow" not in result.event.what_we_saw
 
 
 @pytest.mark.asyncio
@@ -928,7 +950,9 @@ async def test_a_passing_check_writes_its_pass_mark_and_attested_cards_for_the_r
     assert redis.ttl["gpu_identity:pass:miner-hotkey:executor-123"] == GPU_HOLDER_RELEASE_SECONDS
     assert redis.ttl["gpu_identity:attested:miner-hotkey:executor-123"] == GPU_HOLDER_RELEASE_SECONDS
     # only the card NVIDIA's chain verified: the NVML-only one holds nothing against another hotkey
-    assert await redis.get("gpu_identity:attested:miner-hotkey:executor-123") == NEW.lower()
+    attested = json.loads(await redis.get("gpu_identity:attested:miner-hotkey:executor-123"))
+    assert attested == {NEW.lower(): _identity(ca, card)}
+    assert result.updates["gpu_attested_identities"] == attested
 
 
 def test_the_release_time_outlasts_an_active_holders_longest_gap_between_passes_and_no_more():
@@ -949,8 +973,8 @@ async def test_two_held_nodes_swapping_cards_are_both_refused_and_stay_refused(c
     ca = FakeCa()
     card_a, card_b = ca.card(), ca.card()
     redis = build_services().redis
-    await _anchored(redis, OLD, hotkey="hotkey-a", passed_ago=0, attested=True)
-    await _anchored(redis, NEW, executor="executor-456", hotkey="hotkey-b", passed_ago=0, attested=True)
+    await _anchored(redis, OLD, hotkey="hotkey-a", passed_ago=0, attested=_identity(ca, card_a))
+    await _anchored(redis, NEW, executor="executor-456", hotkey="hotkey-b", passed_ago=0, attested=_identity(ca, card_b))
     for _ in range(2):
         # each node now attests the other's proven card under the other's UUID
         a = _ctx(context_factory, ca, lambda n: [_row(NEW, card_b, n)], gpus=(NEW,), redis=redis)
@@ -1091,7 +1115,7 @@ async def test_the_same_executor_id_under_another_hotkey_is_another_node_its_hol
     ca = FakeCa()
     card = ca.card()
     redis = build_services().redis
-    await _anchored(redis, NEW, executor="executor-456", hotkey="other-hotkey", passed_ago=0, attested=True)
+    await _anchored(redis, NEW, executor="executor-456", hotkey="other-hotkey", passed_ago=0, attested=_identity(ca, card))
     result = await _claim(
         context_factory, ca, NEW, redis, reanchor=reanchor, hotkey="second-hotkey", enforce=enforce, card=card
     )

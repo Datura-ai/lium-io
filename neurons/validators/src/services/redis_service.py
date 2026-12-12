@@ -493,16 +493,26 @@ def holder_executor(holder: str) -> str:
     return holder.rpartition(":")[2]
 
 
-def holder_still_held(holder: str, last_pass: str | None, claimant: str, card: str, attested: str | None) -> bool:
+def holder_still_held(
+    holder: str, last_pass: str | None, claimant: str, card: str, attested: str | None, claimed_identity: str | None
+) -> bool:
     """Whether another record's anchor still holds `card` against `claimant`'s claim: while its own pass mark is there,
-    and, for a claimant under another hotkey, only when the holder's last pass attested that card (`attested`, the
-    holder's GPU_IDENTITY_ATTESTED_PREFIX value): a listed UUID alone is not proof the holder has the card. Only the
+    and, for a claimant under another hotkey, only when the holder's last pass attested that card as the same physical
+    card the claimant's attestation shows under it (`attested`, the holder's GPU_IDENTITY_ATTESTED_PREFIX value, JSON
+    UUID -> identity; `claimed_identity`, the claimant's): the host picks which UUID it shows with an attested card, so
+    a UUID alone is not proof the two nodes list the same card. Only the
     holder's own passes renew the mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS), so no other node's run
     releases a holder. A bare executor id (a record from before the per-hotkey key) holds none; get_verified_job_info
     moves it to its listed owner."""
     if ":" not in holder or last_pass is None:
         return False
-    return holder.rpartition(":")[0] == claimant.rpartition(":")[0] or card in (attested or "").split(",")
+    if holder.rpartition(":")[0] == claimant.rpartition(":")[0]:
+        return True
+    try:
+        proof = json.loads(attested or "{}")
+    except ValueError:
+        return False
+    return bool(claimed_identity) and isinstance(proof, dict) and proof.get(card) == claimed_identity
 
 
 def gpu_uuid_key(gpu_uuid: str) -> str:
@@ -1760,6 +1770,7 @@ class RedisService:
         spec: str = '',
         uuids: str = '',
         holders_seen: dict | None = None,
+        attested: dict | None = None,
     ):
         count = prev_info.get('count', 0)
         failed = prev_info.get('failed', 0)
@@ -1797,6 +1808,7 @@ class RedisService:
             lambda current: _after_pass(data, prev_info, current),
             holders_seen,
             listed=listed if success else None,
+            attested=attested,
         )
 
     async def _write_record(
@@ -1805,6 +1817,7 @@ class RedisService:
         after: Callable[[dict], dict],
         holders_seen: dict | None,
         listed: frozenset[str] | None = None,
+        attested: dict[str, str] | None = None,
     ) -> bool:
         """Writes the verified record as `after(current)` in one watched transaction, together with the GPU anchor
         index: each card the anchor takes on names this record, a card the anchor leaves is released. An anchor moving
@@ -1815,7 +1828,9 @@ class RedisService:
         renewed before the commit aborts it and the retry sees the renewal. A set anchor carries `anchored_at`, the time
         it took on a card it did not have (the index build ranks by it). A pass (`listed`: the cards it lists) whose
         check finished its reads (`holders_seen` set) renews the record's pass mark in the same transaction when every
-        card it anchors after the write is listed (DAH-3457: the anchor keeps every card). Only the records involved are
+        card it anchors after the write is listed (DAH-3457: the anchor keeps every card), and with it the proof of the
+        cards it anchors then (`attested`: UUID -> identity from this cycle's identity check, which is also what a claim
+        under another hotkey is compared with). Only the records involved are
         watched (by their version keys); after WRITE_ATTEMPTS aborts nothing is applied and ReadChanged is raised, which
         withholds the run's verdict (VALIDATOR_REDIS_UNAVAILABLE) instead of scoring it."""
         async with self.redis.pipeline(transaction=True) as pipe:
@@ -1839,7 +1854,7 @@ class RedisService:
                         {holders[u] for u in taken if holders[u] and holders[u] != field}
                     )
                     passes: dict[str, str | None] = {}
-                    attested: dict[str, str | None] = {}
+                    proofs: dict[str, str | None] = {}
                     records: dict[str, list[str]] = {}
                     if others:
                         pass_keys = [gpu_identity_pass_key(h) for h in others]
@@ -1847,7 +1862,7 @@ class RedisService:
                         await pipe.watch(*pass_keys, *attested_keys, *map(verified_record_version_key, others))
                         marks = [_decoded(v) for v in await pipe.mget(pass_keys + attested_keys)]
                         passes = dict(zip(others, marks[: len(others)]))
-                        attested = dict(zip(others, marks[len(others) :]))
+                        proofs = dict(zip(others, marks[len(others) :]))
                         raw_records = await pipe.hmget(VERIFIED_JOB_COUNT_KEY, others)
                         records = {
                             h: anchor_uuids(json.loads(r) if r else {})
@@ -1861,7 +1876,7 @@ class RedisService:
                             or (
                                 u in records[holders[u]]
                                 and holder_still_held(
-                                    holders[u], passes[holders[u]], field, u, attested[holders[u]]
+                                    holders[u], passes[holders[u]], field, u, proofs[holders[u]], (attested or {}).get(u)
                                 )
                             )
                         )
@@ -1900,6 +1915,12 @@ class RedisService:
                         pipe.set(
                             gpu_identity_pass_key(field),
                             str(time.time()),
+                            ex=GPU_HOLDER_RELEASE_SECONDS,
+                        )
+                        # the proof follows the committed anchor: a re-anchor keeps none for the cards it left
+                        pipe.set(
+                            gpu_identity_attested_key(field),
+                            json.dumps({u: attested[u] for u in new if u in (attested or {})}),
                             ex=GPU_HOLDER_RELEASE_SECONDS,
                         )
                     for u in new:
@@ -1964,6 +1985,7 @@ class RedisService:
         held: bool = False,
         unrented_only: bool = False,
         holders_seen: dict | None = None,
+        attested: dict | None = None,
     ):
         # a changed model:count is reset once, then verified from scratch as it is now
         spec = respec or prev_info.get('spec', '')
@@ -1978,9 +2000,9 @@ class RedisService:
         }
         field = _verified_job_field(miner_hotkey, executor_id)
         if held:
-            lost = await self._write_held_reset(field, data, prev_info, holders_seen)
+            lost = await self._write_held_reset(field, data, prev_info, holders_seen, attested)
         else:
-            lost = await self._write_record(field, lambda current: data, holders_seen)
+            lost = await self._write_record(field, lambda current: data, holders_seen, attested=attested)
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the
         # penalty row (lium-platform DAH-3385). Optional on the wire: an older backend ignores the keys.
@@ -2008,6 +2030,7 @@ class RedisService:
         cleared: dict,
         prev_info: dict,
         holders_seen: dict | None = None,
+        attested: dict | None = None,
     ) -> bool:
         """DAH-6951: a held reset reconciled with the record as it is now, read and written in one watched
         transaction: a pass that writes the record (an express pass's new GPU anchor) between the read and the write
@@ -2016,6 +2039,7 @@ class RedisService:
             field,
             lambda current: _after_held_reset(cleared, prev_info, current) if current != prev_info else cleared,
             holders_seen,
+            attested=attested,
         )
 
     async def get_verified_job_info(self, miner_hotkey: str, executor_id: str, listed_owner_hotkey: str | None = None):

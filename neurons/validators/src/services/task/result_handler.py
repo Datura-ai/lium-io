@@ -470,6 +470,7 @@ class ResultHandler:
                     spec=gpu_model_count,
                     uuids=gpu_uuids if seen is not None else "",
                     holders_seen=seen,
+                    attested=context.gpu_attested_identities,
                 )
         else:
             # On failure, either clear or mark as failed
@@ -493,6 +494,7 @@ class ResultHandler:
                     reanchor_uuids=(context.state.gpu_uuids or '') if reanchor else '',
                     respec=(context.state.gpu_model_count or '') if context.gpu_respec else '',
                     holders_seen=holders_seen,
+                    attested=context.gpu_attested_identities,
                 )
                 if hold_reset is not None and hold_reset(reset):
                     return False
@@ -508,6 +510,7 @@ class ResultHandler:
                     success=False,
                     uuids=reanchor_uuids,
                     holders_seen=holders_seen,
+                    attested=context.gpu_attested_identities,
                 )
         return lost is True
 

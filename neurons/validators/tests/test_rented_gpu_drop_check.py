@@ -1186,18 +1186,16 @@ async def _held_by(redis, holder, *gpu_uuids, attested=True):
     await redis.hset("verified_job_counts", holder, json.dumps({"count": 5, "uuids": ",".join(gpu_uuids)}))
     await redis.set(f"gpu_identity:pass:{holder}", str(time.time()))
     if attested:
-        await redis.set(f"gpu_identity:attested:{holder}", ",".join(u.lower() for u in gpu_uuids))
+        await redis.set(f"gpu_identity:attested:{holder}", json.dumps({u.lower(): f"id-{u.lower()}" for u in gpu_uuids}))
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enforce", [False, True], ids=["shadow", "enforce"])
-@pytest.mark.parametrize("hotkey", ["miner-hotkey", "other-hotkey"])
-async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_lets_it_go(
-    context_factory, enforce, hotkey
-):
+async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_lets_it_go(context_factory, enforce):
+    hotkey = "miner-hotkey"
     redis = FakeRedis()
     services = _services(redis=redis)
-    # another record, under this or another (attested) hotkey: it holds the card against any listing while it passes
+    # another record under the same hotkey: it holds the card against any listing while it passes
     await _held_by(redis, f"{hotkey}:executor-999", NEW_SET[3])
     # withheld in every mode; the check itself never fails the node
     withheld, _ = await _post_new_set(context_factory, services, NEW_SET, enforce=enforce)
@@ -1211,10 +1209,12 @@ async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_
 
 
 @pytest.mark.asyncio
-async def test_a_card_another_hotkeys_holder_never_attested_is_posted_at_once(context_factory):
+@pytest.mark.parametrize("attested", [False, True])
+async def test_a_card_another_hotkeys_holder_never_attested_is_posted_at_once(context_factory, attested):
     redis = FakeRedis()
     services = _services(redis=redis)
-    await _held_by(redis, "other-hotkey:executor-999", NEW_SET[3], attested=False)
+    # nor one the holder attested: this listing attests no card, so nothing shows both list the same physical card
+    await _held_by(redis, "other-hotkey:executor-999", NEW_SET[3], attested=attested)
     call, _ = await _post_new_set(context_factory, services, NEW_SET, enforce=True)
     assert call.kwargs["gpu_details"] == _details(NEW_SET)
 
