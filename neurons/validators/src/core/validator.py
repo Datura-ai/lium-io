@@ -84,6 +84,11 @@ MINER_SCORES_KEY = "miner_scores"
 # accepted submissions whose inclusion the backend has not acknowledged yet, {tempo_index: block}, each retried
 # every cycle until its own acknowledgement, so the attribution has the block every vector went in at
 PENDING_INCLUSION_KEY = "settlement_pending_inclusion"
+# settled windows whose submission was never accepted, {tempo_index: [first_attempt_block, last_attempt_block]}: once
+# the tempo is over, a chain read tells the backend whether the vector landed after all or never did
+UNLANDED_WINDOWS_KEY = "settlement_unlanded_windows"
+# a failed attempt's extrinsic can still land until its era runs out (64 blocks at most): the chain is read after it
+UNLANDED_SETTLE_BLOCKS = 64
 # cycle reports the backend has not acknowledged yet, replayed every cycle until it does
 UNACKED_CYCLE_REPORTS_KEY = "settlement_unacked_cycle_reports"
 # DAH-4001: the cycles summed into miner_scores since the last live submission, and live submissions not yet
@@ -254,6 +259,7 @@ class Validator:
         self._settled_tempo_done: int | None = None
         # inclusions not acknowledged yet, also held here: a Redis down at both keeps must not lose one
         self._unacknowledged_inclusions: dict[str, int] = {}
+        self._unlanded: dict[str, list[int]] = {}
         # init miner_scores: always load from Redis if present so accumulated
         # scores survive an unclean restart (SIGKILL / OOM / liveness preempt).
         try:
@@ -1352,6 +1358,16 @@ class Validator:
             )
             self._alert_if_near_activity_cutoff()
             return False
+        # unreported, a refused window reads as landed and its cycles are never paid: the next one waits for the report
+        if not await self._resolve_unlanded_windows(index, block_before):
+            logger.error(
+                _m(
+                    "[settlement] a window that was never accepted is not reported yet; the next one waits",
+                    extra=get_extra_info({**self.default_extra, "tempo_index": index}),
+                )
+            )
+            self._alert_if_near_activity_cutoff()
+            return False
         window = await self._fetch_settled_window(index, tempo)
         if window is None or not any(window.hotkey_scores.values()):  # all zero would land as uniform weights
             if window is not None:
@@ -1371,13 +1387,16 @@ class Validator:
             self._alert_if_near_activity_cutoff()
             return False
         accepted = await self._submit_vector(window.hotkey_scores)
+        block = self._current_block_or_none()
+        # the block read before the submission when the read after it fails: the window's deposits are owed
+        # back only once its inclusion is reported, so it is never left unreported
+        block = block if block is not None else block_before
         if accepted:
             self._settled_tempo_done = index
-            block = self._current_block_or_none()
-            # the block read before the submission when the read after it fails: the window's deposits are owed
-            # back only once its inclusion is reported, so it is never left unreported
-            await self._confirm_inclusion(index, block if block is not None else block_before)
+            await self._keep_unlanded(index, None)
+            await self._confirm_inclusion(index, block)
         else:
+            await self._keep_unlanded(index, (block_before, block))
             self._alert_if_near_activity_cutoff()
         logger.info(
             _m(
@@ -1461,6 +1480,87 @@ class Validator:
             if not await self._confirm_inclusion(int(index), int(block)):
                 return False
         return True
+
+    async def _unlanded_windows(self) -> dict[str, list[int]] | None:
+        """None when Redis cannot be read: the caller must not write the map back, or it erases older entries."""
+        try:
+            kept = await self.redis_service.get(UNLANDED_WINDOWS_KEY)
+        except Exception:
+            return None
+        return {**(json.loads(kept) if kept else {}), **self._unlanded}
+
+    async def _keep_unlanded(self, index: int, attempt: tuple[int, int] | None) -> None:
+        """Keep the tempo's failed attempt (its first attempt block stays), or drop the tempo with None."""
+        key = str(index)
+        unlanded = await self._unlanded_windows()
+        if attempt is None:
+            self._unlanded.pop(key, None)
+            if unlanded is not None and key not in unlanded:
+                return
+        else:
+            first = (unlanded or self._unlanded).get(key, attempt)[0]
+            self._unlanded[key] = [first, attempt[1]]
+        if unlanded is None:
+            logger.warning(
+                _m(
+                    "[settlement] could not read the unlanded windows; left as they are",
+                    extra=get_extra_info({**self.default_extra, "tempo_index": index}),
+                )
+            )
+            return
+        if attempt is None:
+            unlanded.pop(key, None)
+        else:
+            unlanded[key] = self._unlanded[key]
+        try:
+            await self.redis_service.set(UNLANDED_WINDOWS_KEY, json.dumps(unlanded))
+        except Exception as exc:
+            logger.warning(
+                _m("[settlement] could not keep the unlanded windows", extra=get_extra_info({**self.default_extra, "error": str(exc)}))
+            )
+
+    async def _resolve_unlanded_windows(self, index: int, block: int) -> bool:
+        """Whether every earlier window that was never accepted is reported now: as included at the block our weights
+        last landed at when that is after its first attempt (a failed call's extrinsic can still land), else as
+        refused. Stops at the first one that cannot be read or reported yet."""
+        unlanded = await self._unlanded_windows()
+        if unlanded is None:
+            return False
+        for key, (first, last) in sorted(unlanded.items(), key=lambda item: int(item[0])):
+            if int(key) >= index:
+                continue  # its tempo is not over: it is still retried
+            if block < last + UNLANDED_SETTLE_BLOCKS:
+                return False
+            try:
+                landed_at = self.subtensor_client.get_last_update_block()
+            except Exception as exc:
+                logger.warning(
+                    _m(
+                        "[settlement] could not read where our weights last landed",
+                        extra=get_extra_info({**self.default_extra, "tempo_index": int(key), "error": str(exc)}),
+                    )
+                )
+                return False
+            if landed_at >= first:
+                if not await self._confirm_inclusion(int(key), landed_at):
+                    return False
+            elif not await self._report_refused(int(key)):
+                return False
+            await self._keep_unlanded(int(key), None)
+        return True
+
+    async def _report_refused(self, index: int) -> bool:
+        try:
+            answered = await self.backend_client.report_settled_weights_refused(index)
+        except Exception as exc:
+            logger.warning(
+                _m(
+                    "[settlement] refusal report raised",
+                    extra=get_extra_info({**self.default_extra, "tempo_index": index, "error": str(exc)}),
+                )
+            )
+            answered = None
+        return answered is not None
 
     def _alert_if_near_activity_cutoff(self) -> None:
         """Error-log when no weights of ours were accepted for more than half the subnet's activity cutoff."""

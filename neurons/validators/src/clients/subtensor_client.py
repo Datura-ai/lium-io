@@ -990,6 +990,10 @@ class SubtensorClient:
             )
         return result is True
 
+    def get_last_update_block(self) -> int:
+        """The block this validator's weights last landed at; raises when the chain cannot be read."""
+        return int(self.get_node().query("SubtensorModule", "LastUpdate", [self.netuid]).value[self.get_my_uid()])
+
     def get_last_update(self, block):
         try:
             node = self.get_node()
