@@ -57,6 +57,8 @@ async def _queued_specs(service, messages):
     client.message_queue = []
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(client.subscribe_mesages_from_redis(), timeout=2)
+    service.redis_service.subscribe.assert_awaited_once()
+    assert MACHINE_SPEC_CHANNEL in service.redis_service.subscribe.await_args.args
     assert all(isinstance(spec, ExecutorSpecRequest) for spec in client.message_queue)
     return [spec.model_dump(mode="json") for spec in client.message_queue]
 
@@ -103,19 +105,19 @@ async def _publish_examples(service):
         "outdated": _machine(9, executor_image_report={"status": "OUTDATED", "expected_ref": "example:v2"}),
         "failed": _machine(10, score=0, job_score=0, log_status="error"),
     }
-    excluded = _machine(11)
-    await _score({MINER: list(rows.values()), "excluded": [excluded]})
+    scoring_excluded_node = _machine(11)
+    await _score({MINER: list(rows.values()), "excluded": [scoring_excluded_node]})
     await service.publish_machine_specs(list(rows.values()), MINER, COLDKEY)
-    await service.publish_machine_specs([excluded], "excluded", COLDKEY)
+    await service.publish_machine_specs([scoring_excluded_node], "excluded", COLDKEY)
     no_price = _machine(12)
     await _score({MINER: [no_price]}, price=None)
     await service.publish_machine_specs([no_price], MINER, COLDKEY)
-    early = _machine(13, score=0, job_score=0, availability_errors=[{"reason_code": "EXECUTOR_UNREACHABLE_BY_MINER"}])
-    ssh = _node(str(UUID(int=14)), score=0, job_score=0, gpu_count=0, gpu_model=None,
+    early_unreachable_node = _machine(13, score=0, job_score=0, availability_errors=[{"reason_code": "EXECUTOR_UNREACHABLE_BY_MINER"}])
+    ssh_only_node = _node(str(UUID(int=14)), score=0, job_score=0, gpu_count=0, gpu_model=None,
                 pod_ssh=[PodSshObservation(pod_id=str(UUID(int=15)), result="timeout")])
     placeholder = _node(FAILED_MINER_EXECUTOR_UUID, score=0, job_score=0, gpu_count=0, gpu_model=None)
-    await service.publish_machine_specs([early], MINER, COLDKEY, is_whole_miner_batch=False, published_early=True)
-    await service.publish_machine_specs([ssh], MINER, COLDKEY, is_whole_miner_batch=False)
+    await service.publish_machine_specs([early_unreachable_node], MINER, COLDKEY, is_whole_miner_batch=False, published_early=True)
+    await service.publish_machine_specs([ssh_only_node], MINER, COLDKEY, is_whole_miner_batch=False)
     await service.publish_machine_specs([placeholder], MINER, COLDKEY)
     return [*rows, "excluded", "missing_price", "early", "ssh_only", "placeholder"]
 
@@ -151,7 +153,7 @@ async def test_redis_and_queued_specs_match_the_synthetic_cycle(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_only_visible_rows_count_towards_the_batch_but_carried_nodes_keep_their_credit(
+async def test_cycle_records_handled_ids_and_counts_only_visible_rows_in_the_published_batch(
     monkeypatch, validator_with_mocks, create_neuron_info
 ):
     validator = validator_with_mocks

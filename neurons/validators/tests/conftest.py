@@ -176,10 +176,10 @@ def no_rental_start_record_on_fake_hosts():
     """A customer create records each GPU's power at rental start and fails when the host cannot report
     it; the create tests' fake hosts answer no nvidia-smi. test_gpu_power_limit.py tests the record
     through `neurons.validators.src.services.gpu_power_limit`, a module this patch does not touch."""
-    async def skip_record(*args, **kwargs) -> None:
+    async def skip_rental_start_record(*args, **kwargs) -> None:
         return None
 
-    with patch("services.gpu_power_limit._record_rental_start_ratios", skip_record):
+    with patch("services.gpu_power_limit._record_rental_start_ratios", skip_rental_start_record):
         yield
 
 
