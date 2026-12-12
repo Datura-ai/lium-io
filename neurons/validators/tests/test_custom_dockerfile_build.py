@@ -1426,6 +1426,12 @@ def _run_export_with_plugin(tmp_path, plugin_answer, free, volume_bytes, image_b
     [
         # the legacy plugin: an absolute DATA_DIR under no mount, kept in the plugin's own rootfs
         ("abc\nenv\tDATA_DIR=/var/lib/docker/loopback\n", "/var/lib/docker/plugins/abc/rootfs/var/lib/docker/loopback"),
+        (
+            "abc\npm\t/mnt\nenv\tDATA_DIR=/var/lib/docker/loopback\n",
+            "/var/lib/docker/plugins/abc/rootfs/var/lib/docker/loopback",
+        ),
+        # a DATA_DIR under the plugin's PropagatedMount is in the host's propagated-mount dir, not its rootfs
+        ("abc\npm\t/mnt\nenv\tDATA_DIR=/mnt/loopback\n", "/var/lib/docker/plugins/abc/propagated-mount/loopback"),
         # the deepest mount holding DATA_DIR wins; a mount with no source is skipped
         (
             "abc\nenv\tDATA_DIR=/srv/data/lb\nmount\t/srv\t/\nmount\t/srv/data/\t/mnt/big/\nmount\t/srv/data/lb\t<nil>\n",
@@ -1475,9 +1481,12 @@ async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_f
     svc, tmp_path, monkeypatch, free, neighbours, granted
 ):
     # a whole-node rent orders more than the disk has free: sized from the order, the export's two staged copies
-    # alone outgrew the disk and every build refused (95). Sized from the measured free disk, even an image as big as
-    # the volume loads on that disk after the build has filled its own volume (the export reads df after the build,
-    # so the disk then has `free` less what the build wrote); an unreadable measure keeps the ordered size.
+    # alone outgrew the disk and every build refused (95). The data volume gets the whole measured spare, so a build
+    # with a big builder stage and a small final image still fits; the scratch volume, which bounds the two staged
+    # copies, gets a quarter, so an image as big as it loads after the build wrote that much (the export reads df
+    # after the build, so the disk then has `free` less what the build wrote).
+    import services.docker_service as ds
+
     payload = _base_payload(dockerfile_content="FROM alpine\n")
     payload.storage_limit_gb, payload.volume_limit_gb = 2000, 2000
     monkeypatch.setattr(svc, "get_docker_root_dir", AsyncMock(return_value="/var/lib/docker"))
@@ -1485,14 +1494,18 @@ async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_f
     ssh = Mock()
     ssh.run = AsyncMock(return_value=Mock(stdout=neighbours))
 
-    volume_gb = await svc._custom_build_volume_gb(ssh, payload, 5, {})
+    data_gb, scratch_gb = await svc._custom_build_volume_gb(ssh, payload, 5, {})
 
-    assert 0 < volume_gb < 2000
-    volume = volume_gb * _GIB
-    for image in (_GIB, volume):  # a small image, and the largest the volume can hold
-        # worst case: the build wrote its whole volume, which stays on the disk until the build container goes
+    spare = free - granted - ds.FLATTEN_DISK_MARGIN_BYTES - ds._FRESH_SIZING_HEADROOM_GB * ds._FRESH_SIZING_GB_BYTES
+    assert data_gb == min(2000, spare // ds._FRESH_SIZING_GB_BYTES)
+    assert 0 < scratch_gb < data_gb
+    mount = ds.custom_build_storage_mount("vloopback:v2", data_gb, scratch_gb)
+    assert f"dst=/var/lib/docker,volume-driver=vloopback:v2,volume-opt=size={ds.docker_size(data_gb)}," in mount
+    assert f"dst=/var/lib/docker/tmp,volume-driver=vloopback:v2,volume-opt=size={ds.docker_size(scratch_gb)}," in mount
+    scratch = scratch_gb * _GIB
+    for image in (_GIB, scratch):  # a small image, and the largest the scratch volume can stage
         status, _log = _run_export_with_plugin(
-            tmp_path / str(image), "abc\nenv\tDATA_DIR=/srv/x\nmount\t/srv\t/\n", free - volume, volume, image, granted
+            tmp_path / str(image), "abc\nenv\tDATA_DIR=/srv/x\nmount\t/srv\t/\n", free - scratch, scratch, image, granted
         )
         assert status == 0
     # nothing measured is never the ordered size: the build writes its volume before the export's check can refuse,

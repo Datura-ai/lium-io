@@ -1251,21 +1251,27 @@ def custom_build_export_command(
         # fitted in it, so that size bounds both staged copies whatever the archive's per-file overhead
         staged = max(size, int(build_volume_bytes or 0))
         # the plugin keeps its volume files in DATA_DIR, a path inside the plugin: under one of its mounts (v2/v3
-        # mount the host's / at /srv) it is that mount's host source, otherwise it is in the plugin's own rootfs
-        # (the legacy plugin's absolute <data-root>/loopback). Same mapping as machine_scrape's.
+        # mount the host's / at /srv) it is that mount's host source, under its PropagatedMount it is the host's
+        # <data-root>/plugins/<id>/propagated-mount, otherwise it is in the plugin's own rootfs (the legacy plugin's
+        # absolute <data-root>/loopback).
         tab = '{{"\\t"}}'
         template = (
             "{{.ID}}{{println}}"
+            f"pm{tab}{{{{.Config.PropagatedMount}}}}{{{{println}}}}"
             f"{{{{range .Settings.Env}}}}env{tab}{{{{.}}}}{{{{println}}}}{{{{end}}}}"
             f"{{{{range .Settings.Mounts}}}}mount{tab}{{{{.Destination}}}}{tab}{{{{.Source}}}}{{{{println}}}}{{{{end}}}}"
         )
         resolve = (
             'NR==1{id=$1; next} $1=="env" && index($2,"DATA_DIR=")==1{d=substr($2,10)} '
+            '$1=="pm" && $2 ~ /^\\//{pm=$2} '
             '$1=="mount" && $3!="" && $3!="<nil>" && $3!="<no value>"{src[$2]=$3} '
             'END{if (d !~ /^\\//) exit 1; best=-1; '
             'for (m in src) {x=m; sub(/\\/+$/,"",x); '
             'if ((d==x || index(d,x "/")==1) && length(x)>best) '
             '{best=length(x); h=src[m]; sub(/\\/+$/,"",h); h=h substr(d,length(x)+1)}} '
+            'if (best<0 && pm!="") {x=pm; sub(/\\/+$/,"",x); '
+            'if (x!="" && (d==x || index(d,x "/")==1)) '
+            '{best=0; h=root "/plugins/" id "/propagated-mount" substr(d,length(x)+1)}} '
             'if (best<0) h=root "/plugins/" id "/rootfs" d; print h}'
         )
         build_store = (
@@ -1321,12 +1327,12 @@ CUSTOM_BUILD_LOG_FILE = "/var/lib/docker/lium-build.log"
 CUSTOM_BUILD_RC_FILE = "/var/lib/docker/lium-build.rc"
 
 
-def custom_build_storage_mount(driver: str, size_gb: float) -> str:
-    """The build container's `--mount`s (with a trailing space): a sparse loopback volume of `size_gb` at its
-    /var/lib/docker, the only place its build writes to (the DinD image declares that VOLUME, so without this
-    it is an anonymous host volume with no size), and a second one of the same size at its dockerd's temp dir
-    (<data-root>/tmp), where `docker save` stages its copy of the built image: the image fills at most the first
-    volume, so its staged copy always fits the second, and each write stays under one of the two caps."""
+def custom_build_storage_mount(driver: str, data_gb: float, scratch_gb: float) -> str:
+    """The build container's `--mount`s (with a trailing space): a sparse loopback volume of `data_gb` at its
+    /var/lib/docker, where its build writes its cache, intermediate layers and image (the DinD image declares that
+    VOLUME, so without this it is an anonymous host volume with no size), and one of `scratch_gb` at its dockerd's
+    temp dir (<data-root>/tmp), where `docker save` stages its copy of the built image. Only the scratch volume
+    bounds the staged copies, so the export reserves `scratch_gb` for each; every write stays under one cap."""
     return "".join(
         "--mount "
         + shlex.quote(
@@ -1334,7 +1340,7 @@ def custom_build_storage_mount(driver: str, size_gb: float) -> str:
             f"volume-opt=size={docker_size(size_gb)},volume-opt=sparse=true"
         )
         + " "
-        for target in (_DEFAULT_DOCKER_ROOT_DIR, f"{_DEFAULT_DOCKER_ROOT_DIR}/tmp")
+        for target, size_gb in ((_DEFAULT_DOCKER_ROOT_DIR, data_gb), (f"{_DEFAULT_DOCKER_ROOT_DIR}/tmp", scratch_gb))
     )
 
 
@@ -11258,16 +11264,15 @@ class DockerService:
 
     async def _custom_build_volume_gb(
         self, ssh_client: asyncssh.SSHClientConnection, payload: ContainerCreateRequest, timeout_s: int, log_extra: dict
-    ) -> int | None:
-        """The build volume's size: the disk the renter ordered, cut to what the data root measures free now. At the
-        export the same disk holds four things each at most this size: what the build wrote to its own volume (still
-        there until the build container is removed), the built image loaded on the host, the build's staged copy and
-        the host's staged copy, plus the flatten margin and what the node's other pods were granted but have not
-        written (read as the export's room check reads it). So the volume is at most a quarter of the free disk beyond
-        those and resolve_volume_sizing's headroom, and any image the build can make is loadable unless the node
-        changes meanwhile. None when the free disk or the neighbours' grants cannot be read (an inspect error, or a
-        neighbour pod with no storage cap, whose writes are unbounded): the build writes its volume before the
-        export's room check runs, so no size is safe to give it, and that check would refuse the export anyway."""
+    ) -> tuple[int, int] | None:
+        """The build's (data, scratch) volume sizes: the disk the renter ordered, cut to what the data root measures
+        free now beyond what the node's other pods were granted but have not written (read as the export's room check
+        reads it), the flatten margin and resolve_volume_sizing's headroom. The data volume holds the whole build
+        (cache, intermediate stages, image), so it gets all of that spare and the build stays within free disk. The
+        scratch volume bounds the staged copies the export reserves twice beside the loaded image, so it gets a
+        quarter. None when the free disk or the neighbours' grants cannot be read (an inspect error, or a neighbour
+        pod with no storage cap, whose writes are unbounded): the build writes its volume before the export's room
+        check runs, so no size is safe to give it, and that check would refuse the export anyway."""
         ordered = min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB)
         try:
             root = await self.get_docker_root_dir(ssh_client, timeout_s)
@@ -11282,7 +11287,7 @@ class DockerService:
             logger.warning(_m("custom_build_volume_unmeasured", extra=get_extra_info({**log_extra, "error": str(exc)})))
             return None
         spare = avail - granted - FLATTEN_DISK_MARGIN_BYTES - _FRESH_SIZING_HEADROOM_GB * _FRESH_SIZING_GB_BYTES
-        return max(min(ordered, math.floor(spare / 4 / _FRESH_SIZING_GB_BYTES)), 1)
+        return tuple(max(min(ordered, math.floor(spare / part / _FRESH_SIZING_GB_BYTES)), 1) for part in (1, 4))
 
     async def _custom_build_image(
         self,
@@ -11432,9 +11437,10 @@ class DockerService:
                 if build_volume_gb is None:
                     await self.stream_log("Could not measure the node's free disk for the build", "error", log_tag)
                     return CustomBuildOutcome(False, "build_volume_unmeasured", "node free disk could not be measured")
-                build_storage = custom_build_storage_mount(build_volume_driver, build_volume_gb)
-                # docker_size's whole MiB: the bytes each of its volumes can grow to
-                build_volume_bytes = int(build_volume_gb * 1024) * 1024**2
+                data_gb, scratch_gb = build_volume_gb
+                build_storage = custom_build_storage_mount(build_volume_driver, data_gb, scratch_gb)
+                # docker_size's whole MiB: the bytes the scratch volume, which bounds each staged copy, can grow to
+                build_volume_bytes = int(scratch_gb * 1024) * 1024**2
             pids_limit = self._rental_pids_limit(payload.cpu_count, host_pid_max)
             pids_opt = f"--pids-limit={pids_limit} " if pids_limit else ""
             run_dind = (
