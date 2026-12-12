@@ -357,7 +357,14 @@ async def _query_power_state(
     # (nvidia-smi failed there, or the caller did not ask for it) means the live query below.
     if host_probe is not None and host_probe.power_state_stdout is not None:
         return _parse_power_state_csv(host_probe.power_state_stdout)
-    result = await ssh.run(POWER_STATE_CMD, timeout=NVIDIA_SMI_TIMEOUT_SECONDS)
+    try:
+        result = await ssh.run(POWER_STATE_CMD, timeout=NVIDIA_SMI_TIMEOUT_SECONDS)
+    except Exception as exc:
+        # asyncssh's TimeoutError prints as "": name the type, or every caller logs a blank reason
+        raise RuntimeError(
+            f"nvidia-smi power-state query raised {type(exc).__name__} {exc!r} "
+            f"(timeout {NVIDIA_SMI_TIMEOUT_SECONDS} s)"
+        ) from exc
     if result.exit_status != 0:
         raise RuntimeError(
             f"nvidia-smi power-state query failed: exit_status={result.exit_status}, "
@@ -1087,8 +1094,10 @@ async def raise_low_power_limits_to_default(
     except Exception as exc:
         if redis is not None and pod_id:
             # a rental started without its baseline would be held at 90 % (then marked legacy) for good
-            raise RuntimeError(f"GPU power state could not be read to record the rental start: {exc}") from exc
-        _log(logging.ERROR, f"gpu power raise: state query failed: {exc}; leaving limits as-is", {}, log_extra)
+            raise RuntimeError(
+                f"GPU power state could not be read to record the rental start: {type(exc).__name__} {exc!r}"
+            ) from exc
+        _log(logging.ERROR, f"gpu power raise: state query failed: {exc!r}; leaving limits as-is", {}, log_extra)
         return 0
     raised = await _raise_below_floor(ssh, executor_id, gpu_uuids, state_by_uuid, log_extra, concurrency)
     if redis is not None and pod_id:
