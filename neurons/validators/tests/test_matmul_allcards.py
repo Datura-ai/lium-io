@@ -363,8 +363,9 @@ async def test_a_single_card_host_is_proven_by_the_single_card_run(svc):
 @pytest.mark.parametrize(("cards", "threshold"), [(8, 90), (12, 180), (14, 180)])
 @pytest.mark.parametrize("over", [False, True])
 @pytest.mark.asyncio
-async def test_the_wall_clock_is_the_flat_90_s_per_wave(svc, monkeypatch, cards, threshold, over):
+async def test_the_wall_clock_is_the_wave_bound_times_the_waves(svc, monkeypatch, cards, threshold, over):
     _flags(monkeypatch, enforce=True)
+    monkeypatch.setattr(mvs, "allcards_wall_clock_seconds", lambda *_: 90)  # one wave's bound; its value is tested below
     # over: the first run and its retry are both over the limit
     elapsed = threshold + (1.0 if over else -1.0)
     ticks = iter([0.0, elapsed, 0.0, elapsed])
@@ -374,6 +375,136 @@ async def test_the_wall_clock_is_the_flat_90_s_per_wave(svc, monkeypatch, cards,
 
     assert probe.over_wall_clock is over
     assert probe.passed is not over
+
+
+@pytest.mark.parametrize(
+    ("model", "cards", "elapsed", "over"),
+    [
+        # a model whose margin over its slowest pass is over the fixed bound keeps the fixed bound
+        ("NVIDIA B300 SXM6 AC", 8, 89.9, False),
+        ("NVIDIA B300 SXM6 AC", 8, 90.5, True),
+        ("NVIDIA B300 SXM6 AC", 12, 2 * 89.9, False),  # two waves
+        ("NVIDIA H200", 8, 36.8, False),
+        ("NVIDIA H200", 8, 55.0, False),
+        ("NVIDIA H200", 8, 2 * 29.8, True),
+        ("NVIDIA H100 80GB HBM3", 8, 64.0, False),
+        ("NVIDIA H100 80GB HBM3", 8, 64.5, True),
+        # an uncalibrated model keeps the fixed bound
+        ("NVIDIA H100 PCIe", 8, 89.9, False),
+        ("NVIDIA H100 PCIe", 8, 90.5, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_wall_clock_follows_the_work_a_calibrated_model_is_sized_to(svc, monkeypatch, model, cards, elapsed, over):
+    _flags(monkeypatch, enforce=True)
+    ticks = iter([0.0, elapsed, 0.0, elapsed])
+    monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
+
+    probe = await svc.probe_all_claimed_cards(_ssh(real_cards=cards), _executor(), {}, _spec(cards, model))
+
+    assert probe.over_wall_clock is over
+    assert probe.passed is not over
+
+
+@pytest.mark.parametrize(("elapsed", "over"), [(60.0, False), (90.5, True)])
+@pytest.mark.asyncio
+async def test_without_enforcement_the_fixed_bound_decides_and_the_per_model_bound_is_only_logged(
+    svc, monkeypatch, elapsed, over
+):
+    _flags(monkeypatch, enforce=False)
+    ticks = iter([0.0, elapsed, 0.0, elapsed])
+    monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
+    logged = []
+    monkeypatch.setattr(mvs, "_m", lambda msg, extra=None: logged.append(extra or {}) or msg)
+
+    probe = await svc.probe_all_claimed_cards(_ssh(real_cards=8), _executor(), {}, _spec(8, "NVIDIA H200"))
+
+    assert probe.over_wall_clock is over
+    assert probe.passed is not over
+    assert any(extra.get("over_model_wall_clock") is True for extra in logged)
+
+
+def test_a_wave_bound_is_the_margin_over_the_slowest_pass_never_over_the_fixed_bound():
+    from services.gpu_spec_table import MATMUL_PROOF_SECONDS_PER_GB
+
+    fixed = mvs.MATMUL_ALLCARDS_WALL_CLOCK_SECONDS
+    for model, rate in MATMUL_PROOF_SECONDS_PER_GB.items():
+        sized = mvs.matmul_probe_vram_mb(model)
+        assert mvs.allcards_wall_clock_seconds(model, sized) == min(
+            fixed, round(mvs.MATMUL_ALLCARDS_WALL_CLOCK_MARGIN * rate * sized / 1024, 1)
+        )
+    h100_pcie = "NVIDIA H100 PCIe"
+    assert h100_pcie not in MATMUL_PROOF_SECONDS_PER_GB
+    assert mvs.allcards_wall_clock_seconds(h100_pcie, mvs.matmul_probe_vram_mb(h100_pcie)) == fixed
+
+
+# an uncalibrated model, and a fast calibrated one
+@pytest.mark.parametrize("model", ["NVIDIA H100 PCIe", "NVIDIA H200"])
+@pytest.mark.asyncio
+async def test_every_cards_run_has_the_fixed_transport_timeout_whatever_task_time_is_left(svc, monkeypatch, model):
+    # review: a deadline grown from the task's time took time from the checks after the proof; each card keeps the
+    # same fixed transport timeout as main, and the proof takes no task time at all
+    import inspect
+
+    _flags(monkeypatch, enforce=True)
+    timeouts = []
+
+    async def run(cmd, *args, timeout=None, **kwargs):
+        if "CUDA_VISIBLE_DEVICES=" in cmd:
+            timeouts.append(timeout)
+        return SimpleNamespace(exit_status=0, stdout=ANSWER, stderr="")
+
+    probe = await svc.probe_all_claimed_cards(SimpleNamespace(run=run), _executor(), {}, _spec(8, model))
+
+    assert timeouts == [mvs.MATRIX_VERIFY_TIMEOUT_SECONDS] * 8
+    assert probe.passed is True
+    assert "seconds_left" not in inspect.signature(svc.probe_all_claimed_cards).parameters
+
+
+@pytest.mark.asyncio
+async def test_a_hung_card_costs_at_most_a_run_and_its_retry_at_the_fixed_timeout(svc, monkeypatch):
+    # review QA cases (a hung card in shadow mode, in capability's task, in the post-rental recheck): the proof spends
+    # at most what it does on main, so the rental probe, the fault probe after the recheck's proof and the cycle's
+    # result keep their time
+    _flags(monkeypatch, enforce=False)
+    scripted, _ = _ssh_scripted({0: ["timeout", "timeout"]})
+    card0_timeouts = []
+
+    async def run(cmd, *args, timeout=None, **kwargs):
+        if "CUDA_VISIBLE_DEVICES=" in cmd and _card_index(cmd) == 0:
+            card0_timeouts.append(timeout)
+        return await scripted.run(cmd, *args, timeout=timeout, **kwargs)
+
+    probe = await svc.probe_all_claimed_cards(SimpleNamespace(run=run), _executor(), {}, _spec(8))
+
+    assert card0_timeouts == [mvs.MATRIX_VERIFY_TIMEOUT_SECONDS] * 2
+    assert probe.passed is False
+    assert probe.per_card[0]["reason"] == "timeout_after_retry"
+
+
+@pytest.mark.parametrize(
+    ("reported", "canonical"),
+    [
+        # names as the driver reports them reach their model's rate
+        ("NVIDIA H100 80GB HBM3", "NVIDIA H100 80GB HBM3"),
+        ("Tesla V100-SXM2-32GB", "NVIDIA Tesla V100 Tensor Core GPU"),
+        ("NVIDIA A100-SXM4-80GB", "NVIDIA A100-SXM4-80GB"),
+        ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA RTX PRO 6000 Blackwell Server Edition"),
+    ],
+)
+def test_a_reported_name_gets_its_canonical_models_rate(reported, canonical):
+    from services.gpu_spec_table import MATMUL_PROOF_SECONDS_PER_GB, matmul_proof_seconds_per_gb
+
+    assert matmul_proof_seconds_per_gb(reported) == MATMUL_PROOF_SECONDS_PER_GB[canonical]
+
+
+def test_every_calibrated_model_is_a_scored_model_with_a_work_proof_size():
+    # a rate keyed under a name normalize_gpu_model never returns would silently leave that model on 90 s
+    from services.const import GPU_MODEL_RATES
+    from services.gpu_spec_table import MATMUL_PROOF_SECONDS_PER_GB
+
+    assert [m for m in MATMUL_PROOF_SECONDS_PER_GB if m not in GPU_MODEL_RATES or not mvs.matmul_probe_vram_mb(m)] == []
+    assert mvs.MATMUL_ALLCARDS_WALL_CLOCK_MARGIN < 2
 
 
 def test_both_flags_default_off():
@@ -506,6 +637,7 @@ async def test_a_wrong_answer_anywhere_fails_with_no_retry_even_beside_a_timeout
 @pytest.mark.asyncio
 async def test_the_retry_run_is_timed_on_its_own_against_the_same_wall_clock(svc, monkeypatch):
     _flags(monkeypatch, enforce=True)
+    monkeypatch.setattr(mvs, "allcards_wall_clock_seconds", lambda *_: 90)
     # first run 0 -> 130 s (timed out), retry 130 -> 221 s: 91 s, over the 90 s of one wave
     ticks = iter([0.0, 130.0, 130.0, 221.0])
     monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
@@ -522,6 +654,7 @@ async def test_a_run_over_the_wall_clock_with_every_card_right_is_run_again_and_
     svc, monkeypatch, retry_elapsed, passed
 ):
     _flags(monkeypatch, enforce=True)
+    monkeypatch.setattr(mvs, "allcards_wall_clock_seconds", lambda *_: 90)
     ticks = iter([0.0, 92.0, 0.0, retry_elapsed])
     monkeypatch.setattr(mvs.time, "perf_counter", lambda: next(ticks))
     ssh, calls = _ssh_scripted({0: [ANSWER, ANSWER]})
