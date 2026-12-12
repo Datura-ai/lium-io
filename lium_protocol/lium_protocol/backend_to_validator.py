@@ -191,6 +191,9 @@ class ContainerCreateRequest(ContainerRequest):
     # 1.18.0: False when the backend rents the pod part of its host; the validator then withholds the host-wide
     # devices whatever GPUs the host shows. None from an older backend: the validator's own count decides.
     whole_host: bool | None = None
+    # the backend's measured RAM reserve for this host in KiB; the validator's pod limit leaves it free, as the
+    # listing does. None from an older backend: the validator keeps max(8 GiB, 10%) of host RAM.
+    host_ram_reserve_kib: int | None = None
 
 
 @BACKEND_MESSAGES.register
