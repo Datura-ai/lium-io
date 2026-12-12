@@ -24,6 +24,7 @@ from services.redis_service import (
     VERIFIED_JOB_COUNT_KEY,
     RedisService,
     anchor_uuids,
+    carried_proof,
     gpu_identity_pass_key,
     holder_still_held,
     queue_record_write,
@@ -550,30 +551,43 @@ async def test_a_reanchor_on_a_failed_cycle_rewrites_the_proof_for_the_cards_it_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("expired", [False, True])
-async def test_a_pass_that_cannot_attest_an_anchored_card_keeps_its_last_proof_until_that_proof_expires(expired):
+@pytest.mark.parametrize("case", ["unattested", "expired", "contradicted"])
+async def test_a_pass_that_cannot_attest_an_anchored_card_keeps_its_last_proof_until_that_proof_expires(case):
     service = _redis_service()
     await service.set_verified_job_info(
         "hk", EXECUTOR, uuids="gpu-001,gpu-002", holders_seen={}, attested={"gpu-001": "id-1", "gpu-002": "id-2"}
     )
     before = json.loads(await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}"))
-    if expired:
+    if case == "expired":
         before["gpu-002"][1] = int(time.time()) - 1
         await service.redis.set(f"gpu_identity:attested:hk:{EXECUTOR}", json.dumps(before))
     record = await service.get_verified_job_info("hk", EXECUTOR)
-    # a passing cycle where gpu-002 attested nothing (e.g. CC off for a cycle): no identity for it this time
+    # a passing cycle where gpu-002 attested nothing (e.g. CC off for a cycle): no identity for it this time;
+    # "contradicted": the check verified another card under gpu-002 (a pin finding keeps it out of the proof)
     await service.set_verified_job_info(
         "hk", EXECUTOR, prev_info=record, uuids="gpu-001,gpu-002", holders_seen={"gpu-001": None, "gpu-002": None},
         attested={"gpu-001": "id-1"},
+        claimed={"gpu-001": "id-1", **({"gpu-002": "id-9"} if case == "contradicted" else {})},
     )
     after = json.loads(await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}"))
-    if expired:
+    if case != "unattested":
         assert "gpu-002" not in after
     else:
         # the card keeps its last proof with its original expiry: still held against a claim of the same card
         assert after["gpu-002"] == before["gpu-002"]
         raw = await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}")
         assert holder_still_held(f"hk:{EXECUTOR}", str(time.time()), f"hk2:{OTHER}", "gpu-002", raw.decode(), "id-2")
+
+
+def test_the_identity_check_proof_drops_a_last_proof_its_verified_identity_contradicts():
+    # the check's own proof write (gpu_attestation_identity): gpu-002 verified as another card, left out of `proof`
+    previous = json.dumps({"gpu-001": ["id-1", FAR], "gpu-002": ["id-2", FAR]})
+    seen = {"gpu-001": "id-1", "gpu-002": "id-9"}
+    assert set(json.loads(carried_proof(previous, {"gpu-001": "id-1"}, {"gpu-001", "gpu-002"}, seen))) == {"gpu-001"}
+    # a card with no fresh evidence keeps its last proof
+    assert json.loads(carried_proof(previous, {"gpu-001": "id-1"}, {"gpu-001", "gpu-002"}, {"gpu-001": "id-1"}))[
+        "gpu-002"
+    ] == ["id-2", FAR]
 
 
 @pytest.mark.asyncio

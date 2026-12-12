@@ -637,7 +637,12 @@ class GpuAttestationIdentityCheck:
                     # an anchored card this cycle could not attest keeps its last proof until that proof expires
                     writes.set(
                         gpu_identity_attested_key(own),
-                        carried_proof(stored[gpu_identity_attested_key(own)], proof, {*proof, *anchor_uuids(own_record)}),
+                        carried_proof(
+                            stored[gpu_identity_attested_key(own)],
+                            proof,
+                            {*proof, *anchor_uuids(own_record)},
+                            attested_ids,
+                        ),
                         ex=GPU_HOLDER_RELEASE_SECONDS,
                     )
                 # a node under a finding cannot rewrite its per-card pins, nor can a set the anchor write refuses (a filler

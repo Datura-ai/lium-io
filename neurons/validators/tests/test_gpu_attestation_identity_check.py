@@ -31,6 +31,7 @@ from neurons.validators.src.services.task.messages import GpuAttestationIdentity
 from core.utils import JSONFormatter
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse, RentedPod
 
+from services.redis_service import gpu_anchor_holder_key
 from services.task.score_calculator import calculate_scores
 
 from tests.helpers import build_services, build_state, default_executor
@@ -236,7 +237,7 @@ async def test_verified_cards_pass_and_are_pinned(context_factory):
 
 
 @pytest.mark.asyncio
-async def test_a_pin_changed_since_the_check_read_it_is_not_overwritten_by_the_anchor_write(context_factory):
+async def test_a_pin_changed_since_the_check_read_it_withholds_the_anchor_write(context_factory):
     ca = FakeCa()
     a = ca.card()
     service = _service()
@@ -245,9 +246,17 @@ async def test_a_pin_changed_since_the_check_read_it_is_not_overwritten_by_the_a
     # another node's pass pinned the same identity elsewhere between this check's read and its anchor write
     identity_key = next(k for k in result.updates["gpu_identity_pins"] if k.startswith("gpu_identity:id:"))
     await service.redis.set(identity_key, "gpu-other")
-    await _anchor_write(ctx, result)
+    hotkey, executor = ctx.miner_hotkey, str(ctx.executor.uuid)
+    lost = await service.set_verified_job_info(
+        hotkey, executor, prev_info={}, uuids=ctx.state.gpu_uuids,
+        holders_seen=result.updates["gpu_anchor_holders_seen"], pins=result.updates["gpu_identity_pins"],
+    )
+    # the claim is lost: no pin, no anchor and no index entry for this node
+    assert lost is True
     assert await service.redis.get(identity_key) == b"gpu-other"
     assert not await service.redis.get("gpu_identity:uuid:gpu-a")
+    assert not (await service.get_verified_job_info(hotkey, executor, hotkey) or {}).get("uuids")
+    assert not await service.redis.get(gpu_anchor_holder_key("GPU-a"))
 
 
 @pytest.mark.asyncio

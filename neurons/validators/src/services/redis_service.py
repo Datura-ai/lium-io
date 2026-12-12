@@ -528,15 +528,16 @@ def _proof(raw: str | None, now: float) -> dict[str, str]:
     }
 
 
-def carried_proof(previous: str | None, attested: dict[str, str], cards) -> str:
+def carried_proof(previous: str | None, attested: dict[str, str], cards, seen: dict[str, str] | None = None) -> str:
     """The proof a holder writes for `cards`: a card attested this cycle with a fresh expiry, any other with its last
-    proof until that proof's own expiry, so a cycle that cannot attest a card never ends its hold sooner."""
+    proof until that proof's own expiry, so a cycle that cannot attest a card never ends its hold sooner. A last proof
+    this cycle's verified identity for the card (`seen`: UUID -> identity) contradicts is dropped, not carried."""
     now = time.time()
     try:
         old = json.loads(previous or "{}")
     except ValueError:
         old = {}
-    kept = _proof(previous, now)
+    kept = {u: i for u, i in _proof(previous, now).items() if (seen or {}).get(u, i) == i}
     return json.dumps(
         {
             u: [attested[u], int(now) + GPU_HOLDER_RELEASE_SECONDS] if u in attested else old[u]
@@ -1861,9 +1862,10 @@ class RedisService:
         onto a card another record still holds keeps the old anchor, and the write returns True (the claim was lost): a
         holder other than the one the identity check read this cycle (`holders_seen`; None: no identity pass finished
         its reads, so any holder), or that holder still anchoring the card with its pass mark there. A lost claim adds
-        nothing to the record's count. The holders' records and pass marks are watched with the cards, so a holder
-        renewed before the commit aborts it and the retry sees the renewal. A set anchor carries `anchored_at`, the time
-        it took on a card it did not have (the index build ranks by it). A pass (`listed`: the cards it lists) whose
+        nothing to the record's count. So does a pass whose identity pins (`pins`: key -> [value read, value to write])
+        now hold another value: it keeps the old anchor and renews nothing. The holders' records and pass marks are
+        watched with the cards, so a holder renewed before the commit aborts it and the retry sees the renewal. A set
+        anchor carries `anchored_at`, the time it took on a card it did not have (the index build ranks by it). A pass (`listed`: the cards it lists) whose
         check finished its reads (`holders_seen` set) renews the record's pass mark in the same transaction when every
         card it anchors after the write is listed (DAH-3457: the anchor keeps every card). That renewal, and any write
         that moves the anchor, also rewrites the record's proof for the cards it anchors then (`attested`: UUID ->
@@ -1911,7 +1913,16 @@ class RedisService:
                             h: anchor_uuids(json.loads(r) if r else {})
                             for h, r in zip(others, raw_records)
                         }
-                    if any(
+                    # the identity pass's per-card pins as they are now (watched, so a change before the commit re-runs
+                    # this): one bound to anything but what the pass read or would write means its verdict is stale
+                    pins_moved = False
+                    if pins:
+                        await pipe.watch(*pins)
+                        pins_now = [_decoded(v) for v in await pipe.mget(list(pins))]
+                        pins_moved = any(
+                            v is not None and v not in pair for v, pair in zip(pins_now, pins.values())
+                        )
+                    if pins_moved or any(
                         holders[u] is not None
                         and holders[u] != field
                         and (
@@ -1936,22 +1947,13 @@ class RedisService:
                         new, taken, lost = old, [], True
                     else:
                         lost = False
-                    renew = listed is not None and holders_seen is not None and bool(new) and set(new) <= listed
-                    # the identity pass's per-card pins go with a passing anchor only, and only while each key still
-                    # holds what that pass read (watched from here, so a change before the commit re-runs this)
-                    pin_writes = {}
-                    if pins and renew and not lost:
-                        await pipe.watch(*pins)
-                        now = [_decoded(v) for v in await pipe.mget(list(pins))]
-                        if now == [read for read, _ in pins.values()]:
-                            pin_writes = {k: v for k, (_, v) in pins.items()}
-                        else:
-                            logger.warning(
-                                _m(
-                                    "GPU identity pins not written: a pin key changed since the identity check read it",
-                                    extra={"executor_uuid": holder_executor(field)},
-                                )
-                            )
+                    # a stale identity pass renews nothing: the next pass checks the binding as it is now
+                    renew = (
+                        listed is not None and holders_seen is not None and bool(new) and set(new) <= listed
+                        and not pins_moved
+                    )
+                    # the pins go with a passing anchor only
+                    pin_writes = {k: v for k, (_, v) in pins.items()} if pins and renew and not lost else {}
                     own_proof = None
                     if renew or set(new) != set(old):
                         # the proof is rewritten from the one there now: watched, so a write since re-runs this
@@ -1982,7 +1984,9 @@ class RedisService:
                         # the proof follows the committed anchor: a re-anchor keeps none for the cards it left
                         pipe.set(
                             gpu_identity_attested_key(field),
-                            carried_proof(own_proof, {u: attested[u] for u in new if u in (attested or {})}, new),
+                            carried_proof(
+                                own_proof, {u: attested[u] for u in new if u in (attested or {})}, new, claims
+                            ),
                             ex=GPU_HOLDER_RELEASE_SECONDS,
                         )
                     for u in new:
