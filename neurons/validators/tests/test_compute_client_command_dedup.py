@@ -269,16 +269,45 @@ async def test_a_failed_write_ending_a_command_is_retried_so_its_resend_replays_
 
 
 @pytest.mark.asyncio
-async def test_a_connector_that_lost_the_lead_claims_nothing_and_exits(client, monkeypatch):
+async def test_a_connector_that_lost_the_lead_to_another_claims_and_runs_nothing(client, monkeypatch):
+    # the lead keeper exits this process once it sees the other leader; until then the command only waits
     service = client.miner_service.redis_service
     await service.redis.set(LEAD_KEY, "new-leader")  # the new leader's start sweep has run
-    monkeypatch.setattr("clients.compute_client.os._exit", MagicMock(side_effect=SystemExit(1)))
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0.001)
+    monkeypatch.setattr("clients.compute_client.os._exit", MagicMock(side_effect=RuntimeError("exited")))
 
-    with pytest.raises(SystemExit):
-        await client.miner_driver(request())
+    driver = asyncio.create_task(client.miner_driver(request()))
+    await asyncio.sleep(0.05)
 
+    assert not driver.done()
+    driver.cancel()
     assert await service.redis.get(BACKEND_COMMAND_PREFIX + "command") is None
     client.miner_service.handle_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_command_arriving_after_the_lead_expired_runs_under_the_lead_taken_again(client, monkeypatch):
+    # an expired lead nobody else took must not end the only connector: the keeper re-takes it under a new token
+    service = client.miner_service.redis_service
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    monkeypatch.setattr("clients.compute_client.os._exit", MagicMock(side_effect=RuntimeError("exited")))
+    await service.redis.delete(LEAD_KEY)  # expired in a stall
+    claim, refused = service.claim_backend_command, []
+
+    async def keeper_retakes_after_a_refusal(*args):
+        try:
+            return await claim(*args)
+        except ConnectorLeadLost:
+            refused.append(args[-1])
+            client._lead_lock.local.token = "re-taken"  # the keeper's acquire stores its new token on the lock
+            await service.redis.set(LEAD_KEY, "re-taken")
+            raise
+
+    service.claim_backend_command = keeper_retakes_after_a_refusal
+    await client.miner_driver(request())
+
+    assert refused == [LEAD_TOKEN]
+    client.miner_service.handle_container.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -1155,40 +1155,37 @@ class ComputeClient:
         # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs
         kept = isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
         claim = BackendCommand(state="running", owner=uuid4().hex, kept=kept).model_dump_json()
-        try:
-            existing = await redis_service.claim_backend_command(
-                command_id, claim, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
-            )
-        except ConnectorLeadLost:
-            # another connector leads and its start sweep may have run: nothing is claimed or run here
-            logger.error(_m("Another connector took the lead; exiting", extra=get_extra_info(self.logging_extra)))
-            os._exit(1)
-        except Exception as exc:
-            if kept:
-                # the claim may have landed with its reply lost: released (only if it is this one's) before the reset is
-                # answered as not started, so the backend's resend can run it
-                await self._until_stored(
-                    f"release backend command {command_id}",
-                    lambda: redis_service.update_backend_command(command_id, claim, "", 0),
+        while True:
+            try:
+                # the token is read on each try: the lead keeper re-takes an expired lead under a new one
+                existing = await redis_service.claim_backend_command(
+                    command_id, claim, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
                 )
-                return await self._reply_reset_not_kept(job_request, exc)
-            logger.exception(_m(
-                "Backend command dedup failed open",
-                extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
-            ))
-            return await self._run_miner_job(job_request)
+                break
+            except ConnectorLeadLost:
+                # nothing claimed or run: the keeper re-takes a free lead, or exits once another connector holds it
+                logger.warning(_m(
+                    "Backend command waits for the connector lead",
+                    extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
+                ))
+            except Exception:
+                if not kept:
+                    logger.exception(_m(
+                        "Backend command dedup failed open",
+                        extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
+                    ))
+                    return await self._run_miner_job(job_request)
+                # the claim may have landed with its reply lost: the same claim again finds it this run's
+                logger.exception("Failed to claim backend command %s; retrying", command_id)
+            await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
         if existing is not None:
             return await self._handle_backend_command_duplicate(job_request, existing)
         if kept:
             # indexed from the claim on, so a delete during the run drops the claim and the answer is never kept
-            try:
-                await redis_service.index_kept_reset_answer(job_request.pod_id, command_id)
-            except Exception as exc:
-                await self._until_stored(
-                    f"release backend command {command_id}",
-                    lambda: redis_service.update_backend_command(command_id, claim, "", 0),
-                )
-                return await self._reply_reset_not_kept(job_request, exc)
+            await self._until_stored(
+                f"index kept reset answer {command_id}",
+                lambda: redis_service.index_kept_reset_answer(job_request.pod_id, command_id),
+            )
 
         responses: list[str] = []
         token = command_responses.set(responses)
@@ -1230,21 +1227,6 @@ class ComputeClient:
             except Exception:
                 logger.exception("Failed to %s; retrying", what)
                 await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
-
-    async def _reply_reset_not_kept(self, job_request: ResetPodGpuRequest, exc: Exception) -> None:
-        """A reset whose answer cannot be kept until the receipt is never run: a resend after a lost answer would
-        run it again. It is answered as not started; nothing on the host changed."""
-        logger.error(
-            _m(
-                "GPU reset not run: its answer could not be kept until the backend's receipt",
-                extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id, "error": str(exc)}),
-            )
-        )
-        reply = self.miner_service._handle_container_error(
-            job_request, "The reset could not start; nothing was changed", FailedContainerErrorCodes.ExceptionError
-        )
-        async with self.lock:
-            self.message_queue.append(reply)
 
     async def _handle_backend_command_duplicate(
         self, job_request: BaseServerRequest, existing: BackendCommand

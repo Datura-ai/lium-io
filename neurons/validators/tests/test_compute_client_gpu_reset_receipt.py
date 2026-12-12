@@ -149,33 +149,47 @@ async def test_a_backend_without_receipts_keeps_the_answer_900_seconds_as_before
 
 
 @pytest.mark.asyncio
-async def test_a_reset_whose_answer_cannot_be_kept_is_never_run(client):
+async def test_a_failed_index_write_is_retried_and_the_reset_runs_once_with_its_answer_kept(client, monkeypatch):
+    # answered "not started" with the claim released, a resend meanwhile could start it: the claim is held instead
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
     service = client.miner_service.redis_service
-    service.index_kept_reset_answer = AsyncMock(side_effect=ConnectionError("redis down"))
+    index, failures = service.index_kept_reset_answer, [ConnectionError("redis down")]
 
-    await client.miner_driver(reset())
+    async def index_failing_once(*args):
+        if failures:
+            await client.miner_driver(reset())  # the backend's resend while the index is retried
+            raise failures.pop()
+        return await index(*args)
 
-    client.miner_service.handle_container.assert_not_awaited()
-    assert client.message_queue == [client.miner_service._handle_container_error.return_value]
-    assert await kept_answer(client) is None  # the claim is released: a resend may start it
-
-
-@pytest.mark.asyncio
-async def test_a_reset_whose_claim_write_lost_its_reply_is_released_and_runs_on_the_resend(client):
-    service = client.miner_service.redis_service
-    claim = service.claim_backend_command
-
-    async def claimed_then_reply_lost(*args):
-        await claim(*args)
-        raise ConnectionError("reply lost")
-
-    service.claim_backend_command = claimed_then_reply_lost
-    await client.miner_driver(reset())
-    service.claim_backend_command = claim
-
+    service.index_kept_reset_answer = index_failing_once
     await client.miner_driver(reset())
 
     assert client.miner_service.handle_container.await_count == 1
+    assert client.message_queue == [client.miner_service.handle_container.return_value]
+    assert await service.redis.smembers("kept_reset_answers:pod") == {"reset"}
+
+
+@pytest.mark.asyncio
+async def test_a_reset_whose_claim_reply_was_lost_runs_once_and_a_resend_meanwhile_starts_nothing(
+    client, monkeypatch
+):
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    service = client.miner_service.redis_service
+    claim, lost = service.claim_backend_command, []
+
+    async def claimed_then_reply_lost(*args):
+        held = await claim(*args)
+        if not lost:
+            lost.append(held)
+            await client.miner_driver(reset())  # the backend's resend before the claim is retried
+            raise ConnectionError("reply lost")
+        return held
+
+    service.claim_backend_command = claimed_then_reply_lost
+    await client.miner_driver(reset())
+
+    assert client.miner_service.handle_container.await_count == 1
+    assert client.message_queue == [client.miner_service.handle_container.return_value]
 
 
 @pytest.mark.asyncio
