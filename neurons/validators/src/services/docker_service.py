@@ -1876,6 +1876,9 @@ class DockerLoginFailed(RentalDockerOperationError):
 IMAGE_ACCESS_UNCONFIRMED_SENTENCE = (
     "The image registry did not confirm access to this image; check the template's registry credentials and retry"
 )
+IMAGE_REGISTRY_NO_ANSWER_SENTENCE = (
+    "The image registry did not answer for this image (busy or unreachable); retry in a few minutes"
+)
 # failure_step of a create the image registry did not answer for: the registry's outcome, not the node's
 REGISTRY_ACCESS_UNCONFIRMED_STEP = "registry_access_unconfirmed"
 
@@ -12635,8 +12638,13 @@ class DockerService:
                                 )
                             )
                             current_step = REGISTRY_ACCESS_UNCONFIRMED_STEP
+                            diagnosis = registry_failure_class(exc)
+                            # only a refusal speaks to this rent's access; a busy or unreachable registry did not
+                            # answer at all, and a public image has no credentials to check
+                            refused = diagnosis in ("refused", "not_found") or diagnosis.startswith("http_4")
                             raise RequestedCapabilityUnavailable(
-                                IMAGE_ACCESS_UNCONFIRMED_SENTENCE, diagnosis=registry_failure_class(exc)
+                                IMAGE_ACCESS_UNCONFIRMED_SENTENCE if refused else IMAGE_REGISTRY_NO_ANSWER_SENTENCE,
+                                diagnosis=diagnosis,
                             ) from exc
                         image_present = any(
                             repo_digest.endswith(f"@{registry_digest}") for repo_digest in local_repo_digests or ()

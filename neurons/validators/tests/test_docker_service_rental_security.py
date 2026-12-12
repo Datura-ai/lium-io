@@ -29,6 +29,7 @@ import services.docker_service as docker_service_module
 from helpers import no_host_start_lock, shared_pod_start_stop_lock
 from services.docker_service import (
     IMAGE_ACCESS_UNCONFIRMED_SENTENCE,
+    IMAGE_REGISTRY_NO_ANSWER_SENTENCE,
     LEGACY_S3FS_PLUGIN_ALIAS,
     DockerService,
     _is_vloopback_driver,
@@ -491,7 +492,7 @@ async def test_an_image_on_the_host_is_not_used_for_a_rent_the_registry_did_not_
         payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
         docker_client = docker_service.rental_docker_client_factory.client
         docker_client.existing_images.add(image)
-        docker_client.registry_check_error = RuntimeError("401 Unauthorized")
+        docker_client.registry_check_error = _RegistryAnswer(401)
 
         result = await docker_service.create_container(
             payload=payload,
@@ -514,21 +515,35 @@ class _RegistryAnswer(Exception):
 
 
 @pytest.mark.asyncio
-async def test_a_registry_rate_limit_is_the_registry_step_with_a_sanitized_detail(
+@pytest.mark.parametrize(
+    "error, diagnosis",
+    [
+        (_RegistryAnswer(429), "rate_limited"),
+        (_RegistryAnswer(503), "http_503"),
+        (TimeoutError(), "timeout"),
+        (RuntimeError("connection reset"), "unreachable"),
+        # a refusal: one sentence for refused and not found, so it does not tell a renter whether a private image exists
+        *[(_RegistryAnswer(status), None) for status in (401, 403, 404)],
+    ],
+)
+async def test_a_registry_answer_picks_the_renter_sentence(
     docker_service,
     executor_info,
     keypair,
     monkeypatch,
+    error,
+    diagnosis,
 ):
-    # review on lium-io#2627: a Docker Hub 429 must not read as the node's failure. It gets its own failure_step,
-    # the renter keeps the fixed sentence, and detail names the registry's answer with no URL or credential text
+    # review on lium-io#2627: a registry 429 must not read as the node's failure. It gets its own failure_step, and
+    # detail names the registry's answer with no URL or credential text. A busy or unreachable registry said nothing
+    # about this rent's access, so the renter is told to retry, not to check credentials (a public image has none)
     image = "ghcr.io/team/private-app:prod"
     ssh_client = RecordingSSHClient()
     _patch_create_harness(monkeypatch, docker_service, ssh_client)
     payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
     docker_client = docker_service.rental_docker_client_factory.client
     docker_client.existing_images.add(image)
-    docker_client.registry_check_error = _RegistryAnswer(429)
+    docker_client.registry_check_error = error
 
     result = await docker_service.create_container(
         payload=payload,
@@ -538,10 +553,15 @@ async def test_a_registry_rate_limit_is_the_registry_step_with_a_sanitized_detai
     )
 
     assert isinstance(result, FailedContainerRequest)
-    assert result.failure_step == "registry_access_unconfirmed"
-    assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
-    assert "registry: rate_limited" in result.detail
-    assert "secret-text" not in result.detail and "registry-1.docker.io" not in result.detail
+    if diagnosis is None:
+        assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+    else:
+        assert result.failure_step == "registry_access_unconfirmed"
+        assert result.msg == IMAGE_REGISTRY_NO_ANSWER_SENTENCE
+        assert "credentials" not in result.msg
+        assert f"registry: {diagnosis}" in result.detail
+        assert "secret-text" not in result.detail and "registry-1.docker.io" not in result.detail
+    assert docker_client.pulled_images == []
     assert docker_client.run_specs == []
 
 
@@ -566,7 +586,7 @@ async def test_a_digest_reference_needs_the_registry_answer_whatever_the_local_i
         docker_client.existing_images.add(image)
     if inspect_fails:
         docker_client.inspect_error = RuntimeError("connection lost")
-    docker_client.registry_check_error = RuntimeError("401 Unauthorized")
+    docker_client.registry_check_error = _RegistryAnswer(401)
 
     result = await docker_service.create_container(
         payload=payload,

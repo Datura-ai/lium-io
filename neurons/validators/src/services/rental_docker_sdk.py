@@ -662,18 +662,44 @@ class RentalDockerSdkClient:
         "use the client's own config", so the anonymous ask sends an explicit `{}`.
         """
 
+        credentialed: list[Exception] = []
+
         async def digest(auth: dict[str, str]) -> str:
             distribution = await _in_docker_thread(self._api_client.inspect_distribution, image, auth_config=auth)
             return distribution["Descriptor"]["digest"]
 
         async def ask() -> str:
             if auth_config:
-                with suppress(Exception):
+                try:
                     return await digest(auth_config)
-            return await digest({})
+                except Exception as exc:
+                    credentialed.append(exc)
+            try:
+                return await digest({})
+            except Exception as anonymous:
+                # the daemon answered the anonymous ask over the same connection, so a dropped connection on the
+                # credentialed ask was recovered and is not the host's fault: the registry's answer is the cause.
+                # A connection lost on the anonymous ask is the host's fault whatever the credentialed ask got.
+                if (
+                    not credentialed
+                    or is_rental_docker_transport_error(anonymous)
+                    or (
+                        is_rental_docker_transport_error(credentialed[0])
+                        and isinstance(anonymous, requests.exceptions.HTTPError)
+                    )
+                ):
+                    raise
+            # both failed: the registry's answer to this rent's credentials names the cause, never the anonymous one
+            raise credentialed[0]
 
         try:
-            return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
+            try:
+                return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                # the fallback ran out of time: what the registry said to this rent's credentials still names the cause
+                if credentialed:
+                    raise credentialed[0] from None
+                raise
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK registry digest check failed", exc)

@@ -605,6 +605,55 @@ async def test_registry_digest_raises_when_the_registry_refuses_this_rent():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("credentialed", "anonymous", "expected", "expected_class"),
+    [
+        (429, 401, "rate_limited", None),
+        (503, 401, "http_503", None),
+        (401, 429, "refused", None),
+        (None, 401, "unreachable", None),
+        (401, "hang", "refused", None),  # the fallback running out of the deadline must not hide the refusal
+        ("hang", 401, "timeout", None),
+        # the daemon answered the anonymous ask: the dropped connection was recovered, the registry's refusal stands
+        ("reset", 401, "refused", None),
+        # the connection never came back: still the host's transport failure
+        ("reset", "eof", "unreachable", "transport"),
+        # refused, then the connection was lost on the anonymous ask: the host's transport failure, not the refusal
+        (401, "eof", "unreachable", "transport"),
+    ],
+)
+async def test_registry_digest_failure_names_the_answer_to_the_rents_credentials(
+    credentialed, anonymous, expected, expected_class, monkeypatch
+):
+    # both asks failed: the anonymous fallback's answer must not replace what the registry said to this rent
+    from services.docker_service import registry_failure_class
+
+    monkeypatch.setattr(rental_docker_sdk, "_REGISTRY_DIGEST_TIMEOUT_SECONDS", 0.3)
+    api_client = FakeApiClient()
+    client = RentalDockerSdkClient(api_client)
+
+    def inspect_distribution(image, auth_config=None):
+        status = credentialed if auth_config else anonymous
+        if status == "hang":
+            threading.Event().wait(1)
+            raise ConnectionError("registry answered after the deadline")
+        if status is None:
+            raise ConnectionError("registry unreachable")
+        if status == "reset":
+            raise ConnectionResetError("Connection reset by peer")
+        if status == "eof":
+            raise EOFError()
+        raise APIError(f"registry answered {status}", response=Mock(status_code=status))
+
+    api_client.inspect_distribution = inspect_distribution
+
+    with pytest.raises(RentalDockerOperationError) as raised:
+        await client.registry_digest(image="ghcr.io/org/app:prod", auth_config={"username": "renter", "password": "x"})
+    assert registry_failure_class(raised.value) == expected
+    assert rental_docker_sdk.rental_docker_error_class(raised.value) == expected_class
+
+
+@pytest.mark.asyncio
 async def test_stop_forwards_grace_as_docker_py_timeout():
     # Arrange: the SIGTERM grace must cross into docker-py as its `timeout` kwarg —
     # every delete test fakes this client, so this seam is the only place it's verified
