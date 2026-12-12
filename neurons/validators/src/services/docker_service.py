@@ -4971,6 +4971,9 @@ class DockerService:
                 )
             # the pod's bridge is required in the applied rules, whatever the host's labels say
             _, failed = await apply_rental_egress_guard(ssh, attempts=None, required_network_id=ensured)
+            if not failed:
+                # a write that exits zero is not proof the rules took effect: no start without a passing read-back
+                _, failed = await read_back_rental_egress(ssh, ensured)
             return ensured, failed
 
         own = hold.connect if hold is not None and hold.connect is not None else connect

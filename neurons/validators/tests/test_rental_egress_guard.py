@@ -91,7 +91,10 @@ def _ssh(
             return SimpleNamespace(exit_status=pods_rc, stdout=legacy, stderr=pods_stderr)
         # a list is one exit per helper run; its last value repeats
         rc = (helper_rc.pop(0) if len(helper_rc) > 1 else helper_rc[0]) if isinstance(helper_rc, list) else helper_rc
-        return SimpleNamespace(exit_status=rc, stdout=helper_stdout, stderr="DOCKER-USER chain not found" if rc else "")
+        out = helper_stdout
+        if isinstance(out, list):
+            out = out.pop(0) if len(out) > 1 else out[0]
+        return SimpleNamespace(exit_status=rc, stdout=out, stderr="DOCKER-USER chain not found" if rc else "")
 
     return SimpleNamespace(run=run, calls=calls)
 
@@ -974,21 +977,39 @@ async def test_a_capable_executor_without_its_boot_copy_is_hidden_as_its_creates
 
 
 @pytest.mark.asyncio
-async def test_rules_read_back_missing_on_a_capable_executor_are_applied_by_the_validator_and_the_node_stays_rentable(
+async def test_rules_read_back_missing_on_a_capable_executor_are_applied_by_the_validator_and_read_back_clean(
     context_factory, monkeypatch
 ):
     from services.task.availability import availability_errors
 
     _capable(monkeypatch)
-    ssh = _ssh(helper_stdout="")
+    present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
+    ssh = _ssh(helper_stdout=["", "", present])
     check = RentalEgressGuardCheck(on_completion=False)
 
     result = await check.run(context_factory(ssh=ssh))
 
-    assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
+    assert result.event.reason_code == "RENTAL_EGRESS_GUARD_PRESENT"
     assert availability_errors([result.event]) == []
     assert check._missing == {}
-    assert len(_helper_calls(ssh)) == 2  # the read that missed, then the validator's apply
+    # the read that missed, the validator's apply, then its read-back (rules, boot copy)
+    assert len(_helper_calls(ssh)) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_validator_apply_that_exits_zero_but_reads_back_missing_keeps_the_node_held(context_factory, monkeypatch):
+    from services.task.availability import AvailabilityErrorCode, availability_errors
+
+    _capable(monkeypatch)
+    ssh = _ssh(helper_stdout="")  # every read finds the rules missing, the apply between them exits zero
+    check = RentalEgressGuardCheck(on_completion=False)
+
+    result = await check.run(context_factory(ssh=ssh))
+
+    [error] = availability_errors([result.event])
+    assert error.reason_code == AvailabilityErrorCode.RENTAL_EGRESS_RULES_MISSING
+    assert check._missing  # held until a clean read
+    assert len(_helper_calls(ssh)) == 3  # the read that missed, the apply, the read-back that missed again
 
 
 @_FAIL_CLOSED_READ_OFF

@@ -202,6 +202,10 @@ def pod_bridge_guarded_on_fake_hosts(request):
         # the host-side bridge reservation runs a host script; test_rental_egress_guard.py covers it
         with patch("services.task.checks.rental_egress_guard.reserve_pod_bridge", AsyncMock()), patch(
             "services.task.checks.rental_egress_guard.release_pod_bridge", AsyncMock()
+        ), patch(
+            # the read-back after a write (a test checking the read itself sets its own)
+            "services.task.checks.rental_egress_guard.read_back_rental_egress",
+            AsyncMock(return_value=({}, None)),
         ):
             yield None
         return

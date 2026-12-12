@@ -14279,10 +14279,14 @@ async def test_a_reboot_the_guard_refused_holds_the_node_where_it_refused(docker
 
 @pytest.mark.real_egress_guard
 @pytest.mark.asyncio
-@pytest.mark.parametrize("read_error", [None, "rental egress rules missing on br-pod"])
-async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_back(docker_service, monkeypatch, read_error):
+@pytest.mark.parametrize(
+    "reads",
+    [[None], ["rental egress rules missing on br-pod", None], ["rental egress rules missing on br-pod"] * 2],
+)
+async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_back(docker_service, monkeypatch, reads):
     # DAH-6855: the executor writes the rules, the new bridge included; the validator writes none before the start
     events = []
+    read_errors = list(reads)
 
     async def validator_apply(ssh, attempts=None, required_network_id=None):
         events.append(("validator_apply", required_network_id))
@@ -14290,7 +14294,7 @@ async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_bac
 
     async def read_back(ssh, required_network_id):
         events.append(("read_back", required_network_id))
-        return {}, read_error
+        return {}, read_errors.pop(0)
 
     async def executor_apply():
         events.append(("executor_apply",))
@@ -14308,9 +14312,14 @@ async def test_a_create_on_an_executor_that_writes_its_rules_only_reads_them_bac
         executor_apply=executor_apply,
     )
 
-    assert await guard == "guarded-id"
-    # 7 Dec 2026: rules read back missing no longer stop the start; the validator applies them, as for an older executor
-    fallback = [] if read_error is None else [("validator_apply", "guarded-id")]
+    # 7 Dec 2026: rules read back missing fall back to the validator's apply, which is read back in turn: the pod
+    # starts only on a passing read, a second miss refuses it
+    fallback = [] if len(reads) == 1 else [("validator_apply", "guarded-id"), ("read_back", "guarded-id")]
+    if reads[-1] is None:
+        assert await guard == "guarded-id"
+    else:
+        with pytest.raises(docker_service_module.RentalEgressGuardRefused):
+            await guard
     assert events == [("executor_apply",), ("read_back", "guarded-id"), *fallback]
 
 
@@ -14359,7 +14368,8 @@ async def test_a_restart_learns_whether_the_executor_writes_its_rules(docker_ser
     if capable:
         assert events == [("executor_apply", "exec-1", "miner-hotkey"), ("read_back", "guarded-id")]
     else:
-        assert events == [("validator_apply", "guarded-id")]
+        # the validator's write is read back before the start too
+        assert events == [("validator_apply", "guarded-id"), ("read_back", "guarded-id")]
 
 
 @pytest.mark.real_egress_guard

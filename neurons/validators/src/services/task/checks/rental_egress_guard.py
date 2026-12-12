@@ -260,6 +260,10 @@ class RentalEgressGuardCheck:
                     self._missing[key] = guarded
                     reads_only = False
                     guarded, error = await apply_rules(run)
+                    if error is None:
+                        # an apply that exits zero clears no held miss: only a clean read back (or nothing to guard) does
+                        reads_only = True
+                        guarded, error = await verify_rules(run)
         except InventoryUnknown as exc:
             # Rules stay as they are: an unread host is never taken for an empty one. Not a run.
             self._not_a_run(key, last)
