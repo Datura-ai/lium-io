@@ -606,18 +606,22 @@ async def test_registry_digest_raises_when_the_registry_refuses_this_rent():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("credentialed_status", "anonymous_status", "expected"),
+    ("credentialed", "anonymous", "expected", "expected_class"),
     [
-        (429, 401, "rate_limited"),
-        (503, 401, "http_503"),
-        (401, 429, "refused"),
-        (None, 401, "unreachable"),
-        (401, "hang", "refused"),  # the fallback running out of the deadline must not hide the refusal
-        ("hang", 401, "timeout"),
+        (429, 401, "rate_limited", None),
+        (503, 401, "http_503", None),
+        (401, 429, "refused", None),
+        (None, 401, "unreachable", None),
+        (401, "hang", "refused", None),  # the fallback running out of the deadline must not hide the refusal
+        ("hang", 401, "timeout", None),
+        # the daemon answered the anonymous ask: the dropped connection was recovered, the registry's refusal stands
+        ("reset", 401, "refused", None),
+        # the connection never came back: still the host's transport failure
+        ("reset", "eof", "unreachable", "transport"),
     ],
 )
 async def test_registry_digest_failure_names_the_answer_to_the_rents_credentials(
-    credentialed_status, anonymous_status, expected, monkeypatch
+    credentialed, anonymous, expected, expected_class, monkeypatch
 ):
     # both asks failed: the anonymous fallback's answer must not replace what the registry said to this rent
     from services.docker_service import registry_failure_class
@@ -627,12 +631,16 @@ async def test_registry_digest_failure_names_the_answer_to_the_rents_credentials
     client = RentalDockerSdkClient(api_client)
 
     def inspect_distribution(image, auth_config=None):
-        status = credentialed_status if auth_config else anonymous_status
+        status = credentialed if auth_config else anonymous
         if status == "hang":
             threading.Event().wait(1)
             raise ConnectionError("registry answered after the deadline")
         if status is None:
             raise ConnectionError("registry unreachable")
+        if status == "reset":
+            raise ConnectionResetError("Connection reset by peer")
+        if status == "eof":
+            raise EOFError()
         raise APIError(f"registry answered {status}", response=Mock(status_code=status))
 
     api_client.inspect_distribution = inspect_distribution
@@ -640,37 +648,7 @@ async def test_registry_digest_failure_names_the_answer_to_the_rents_credentials
     with pytest.raises(RentalDockerOperationError) as raised:
         await client.registry_digest(image="ghcr.io/org/app:prod", auth_config={"username": "renter", "password": "x"})
     assert registry_failure_class(raised.value) == expected
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("anonymous_error", "expected_class", "expected_diagnosis"),
-    [
-        # the daemon answered the anonymous ask: the dropped connection was recovered, the registry's refusal stands
-        (APIError("unauthorized", response=Mock(status_code=401)), None, "refused"),
-        # the connection never came back: still the host's transport failure
-        (EOFError(), "transport", "unreachable"),
-    ],
-)
-async def test_registry_digest_dropped_connection_counts_against_the_host_only_when_not_recovered(
-    anonymous_error, expected_class, expected_diagnosis
-):
-    from services.docker_service import registry_failure_class
-
-    api_client = FakeApiClient()
-    client = RentalDockerSdkClient(api_client)
-
-    def inspect_distribution(image, auth_config=None):
-        if auth_config:
-            raise ConnectionResetError("Connection reset by peer")
-        raise anonymous_error
-
-    api_client.inspect_distribution = inspect_distribution
-
-    with pytest.raises(RentalDockerOperationError) as raised:
-        await client.registry_digest(image="ghcr.io/org/app:prod", auth_config={"username": "renter", "password": "x"})
     assert rental_docker_sdk.rental_docker_error_class(raised.value) == expected_class
-    assert registry_failure_class(raised.value) == expected_diagnosis
 
 
 @pytest.mark.asyncio

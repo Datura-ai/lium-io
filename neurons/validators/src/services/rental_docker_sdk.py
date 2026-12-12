@@ -662,39 +662,39 @@ class RentalDockerSdkClient:
         "use the client's own config", so the anonymous ask sends an explicit `{}`.
         """
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _REGISTRY_DIGEST_TIMEOUT_SECONDS
+        credentialed: list[Exception] = []
 
         async def digest(auth: dict[str, str]) -> str:
-            # each ask is bounded by what is left of the one deadline, so a fallback that runs out of time fails
-            # on its own and cannot take the credentialed answer with it
-            distribution = await asyncio.wait_for(
-                _in_docker_thread(self._api_client.inspect_distribution, image, auth_config=auth),
-                timeout=max(0.0, deadline - loop.time()),
-            )
+            distribution = await _in_docker_thread(self._api_client.inspect_distribution, image, auth_config=auth)
             return distribution["Descriptor"]["digest"]
 
         async def ask() -> str:
-            if not auth_config:
-                return await digest({})
-            try:
-                return await digest(auth_config)
-            except Exception as exc:
-                credentialed = exc
+            if auth_config:
+                try:
+                    return await digest(auth_config)
+                except Exception as exc:
+                    credentialed.append(exc)
             try:
                 return await digest({})
             except Exception as anonymous:
                 # the daemon answered the anonymous ask over the same connection, so a dropped connection on the
                 # credentialed ask was recovered and is not the host's fault: the registry's answer is the cause
-                if is_rental_docker_transport_error(credentialed) and isinstance(
-                    anonymous, requests.exceptions.HTTPError
+                if not credentialed or (
+                    is_rental_docker_transport_error(credentialed[0])
+                    and isinstance(anonymous, requests.exceptions.HTTPError)
                 ):
                     raise
             # both failed: the registry's answer to this rent's credentials names the cause, never the anonymous one
-            raise credentialed
+            raise credentialed[0]
 
         try:
-            return await ask()
+            try:
+                return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                # the fallback ran out of time: what the registry said to this rent's credentials still names the cause
+                if credentialed:
+                    raise credentialed[0] from None
+                raise
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK registry digest check failed", exc)
