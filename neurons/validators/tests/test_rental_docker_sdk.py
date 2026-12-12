@@ -618,6 +618,8 @@ async def test_registry_digest_raises_when_the_registry_refuses_this_rent():
         ("reset", 401, "refused", None),
         # the connection never came back: still the host's transport failure
         ("reset", "eof", "unreachable", "transport"),
+        # refused, then the connection was lost on the anonymous ask: the host's transport failure, not the refusal
+        (401, "eof", "unreachable", "transport"),
     ],
 )
 async def test_registry_digest_failure_names_the_answer_to_the_rents_credentials(

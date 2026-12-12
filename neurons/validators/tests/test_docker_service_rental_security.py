@@ -522,9 +522,11 @@ class _RegistryAnswer(Exception):
         (_RegistryAnswer(503), "http_503"),
         (TimeoutError(), "timeout"),
         (RuntimeError("connection reset"), "unreachable"),
+        # a refusal: one sentence for refused and not found, so it does not tell a renter whether a private image exists
+        *[(_RegistryAnswer(status), None) for status in (401, 403, 404)],
     ],
 )
-async def test_a_registry_that_did_not_answer_is_the_registry_step_and_does_not_blame_credentials(
+async def test_a_registry_answer_picks_the_renter_sentence(
     docker_service,
     executor_info,
     keypair,
@@ -551,42 +553,14 @@ async def test_a_registry_that_did_not_answer_is_the_registry_step_and_does_not_
     )
 
     assert isinstance(result, FailedContainerRequest)
-    assert result.failure_step == "registry_access_unconfirmed"
-    assert result.msg == IMAGE_REGISTRY_NO_ANSWER_SENTENCE
-    assert "credentials" not in result.msg
-    assert f"registry: {diagnosis}" in result.detail
-    assert "secret-text" not in result.detail and "registry-1.docker.io" not in result.detail
-    assert docker_client.pulled_images == []
-    assert docker_client.run_specs == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 403, 404])
-async def test_a_registry_refusal_keeps_the_credentials_sentence_whatever_its_status(
-    docker_service,
-    executor_info,
-    keypair,
-    monkeypatch,
-    status,
-):
-    # one sentence for refused and not found, so the answer does not tell a renter whether a private image exists
-    image = "ghcr.io/team/private-app:prod"
-    ssh_client = RecordingSSHClient()
-    _patch_create_harness(monkeypatch, docker_service, ssh_client)
-    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
-    docker_client = docker_service.rental_docker_client_factory.client
-    docker_client.existing_images.add(image)
-    docker_client.registry_check_error = _RegistryAnswer(status)
-
-    result = await docker_service.create_container(
-        payload=payload,
-        executor_info=executor_info,
-        keypair=keypair,
-        private_key="encrypted-private-key",
-    )
-
-    assert isinstance(result, FailedContainerRequest)
-    assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+    if diagnosis is None:
+        assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+    else:
+        assert result.failure_step == "registry_access_unconfirmed"
+        assert result.msg == IMAGE_REGISTRY_NO_ANSWER_SENTENCE
+        assert "credentials" not in result.msg
+        assert f"registry: {diagnosis}" in result.detail
+        assert "secret-text" not in result.detail and "registry-1.docker.io" not in result.detail
     assert docker_client.pulled_images == []
     assert docker_client.run_specs == []
 

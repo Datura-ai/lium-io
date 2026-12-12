@@ -678,10 +678,15 @@ class RentalDockerSdkClient:
                 return await digest({})
             except Exception as anonymous:
                 # the daemon answered the anonymous ask over the same connection, so a dropped connection on the
-                # credentialed ask was recovered and is not the host's fault: the registry's answer is the cause
-                if not credentialed or (
-                    is_rental_docker_transport_error(credentialed[0])
-                    and isinstance(anonymous, requests.exceptions.HTTPError)
+                # credentialed ask was recovered and is not the host's fault: the registry's answer is the cause.
+                # A connection lost on the anonymous ask is the host's fault whatever the credentialed ask got.
+                if (
+                    not credentialed
+                    or is_rental_docker_transport_error(anonymous)
+                    or (
+                        is_rental_docker_transport_error(credentialed[0])
+                        and isinstance(anonymous, requests.exceptions.HTTPError)
+                    )
                 ):
                     raise
             # both failed: the registry's answer to this rent's credentials names the cause, never the anonymous one
