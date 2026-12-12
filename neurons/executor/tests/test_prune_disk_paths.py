@@ -81,3 +81,57 @@ def test_full_disk_with_nothing_removable_is_reported(monkeypatch, tmp_path):
     monkeypatch.setattr(cts.logger, "warning", warnings.append)
     assert _run(monkeypatch, tmp_path, SNAPSHOTTER, remove_ok=False) == 0
     assert len(warnings) == 1 and "var/lib/containerd" in warnings[0] and "stays full" in warnings[0]
+
+
+def _default_switch(monkeypatch, tmp_path, present_tags):
+    """A low disk while the default moved back from :lium5 to :lium1; returns the refs removed."""
+    (tmp_path / "data/docker").mkdir(parents=True)
+    removed = []
+    monkeypatch.setattr(cts, "HOST_ROOT", str(tmp_path))
+    monkeypatch.setattr(cts.psutil, "disk_usage", lambda p: FULL)
+    monkeypatch.setattr(cts, "rental_activity", lambda c: None)
+    monkeypatch.setattr(cts, "_remove_ref", lambda c, ref: removed.append(ref) or True)
+    client = _client([])
+    client.images.list.return_value = [MagicMock(id=f"sha256:{t}", tags=[t]) for t in present_tags]
+    cts._prune_unused_images_when_disk_low(client, {"daturaai/pytorch:lium1"}, {"daturaai/pytorch:lium1"})
+    return removed
+
+
+def test_low_disk_keeps_the_previous_default_until_the_new_one_is_pulled(monkeypatch, tmp_path):
+    # a switch back often shares every layer: removing :lium5 first forces a full re-download
+    assert _default_switch(monkeypatch, tmp_path, ["daturaai/pytorch:lium5", "other:1"]) == ["other:1"]
+
+
+def test_low_disk_removes_the_previous_default_once_the_new_one_is_here(monkeypatch, tmp_path):
+    tags = ["daturaai/pytorch:lium5", "daturaai/pytorch:lium1"]
+    assert _default_switch(monkeypatch, tmp_path, tags) == ["daturaai/pytorch:lium5"]
+
+
+def _ensure(monkeypatch, free_before, free_after):
+    """Run the default-image refresh for :lium1 with :lium5 cached; returns its cleanups and pulls in order."""
+    import asyncio
+
+    steps = []
+    frees = iter([free_before, free_after])
+    monkeypatch.setattr(cts.psutil, "disk_usage", lambda p: Usage(free=next(frees), percent=50))
+
+    async def cleanup(client, repo, keep_tag, keep_tags=frozenset()):
+        steps.append(f"cleanup keeping {keep_tag}")
+
+    monkeypatch.setattr(cts, "_cleanup_old_tags", cleanup)
+    monkeypatch.setattr(cts, "_pull", lambda c, repo, tag: steps.append(f"pull {tag}") or MagicMock())
+    client = MagicMock()
+    client.images.get.side_effect = cts.docker.errors.ImageNotFound("no")
+    data = {"docker_image": "daturaai/pytorch", "docker_image_tag": "lium1",
+            "docker_image_size": 10 * 1024**3, "docker_image_digest": "sha256:aaa"}
+    asyncio.run(cts._ensure_template(client, data))
+    return steps
+
+
+def test_the_previous_default_goes_after_the_pull_when_both_fit(monkeypatch):
+    assert _ensure(monkeypatch, 500 * 1024**3, 500 * 1024**3) == ["pull sha256:aaa", "cleanup keeping lium1"]
+
+
+def test_the_previous_default_goes_first_only_when_the_new_one_cannot_fit_beside_it(monkeypatch):
+    steps = _ensure(monkeypatch, 5 * 1024**3, 500 * 1024**3)
+    assert steps == ["cleanup keeping lium1", "pull sha256:aaa", "cleanup keeping lium1"]

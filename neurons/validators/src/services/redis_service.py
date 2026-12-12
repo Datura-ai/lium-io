@@ -5,7 +5,7 @@ import math
 import time
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from typing import Callable, Literal, NamedTuple
+from typing import Callable, Iterable, Literal, NamedTuple
 
 import redis.asyncio as aioredis
 import redis.exceptions
@@ -200,6 +200,8 @@ CACHED_TEMPLATE_FIRST_UNCACHED_PREFIX = "cached_template_first_uncached"
 # One key per recommended image ref: the target judged against (ref, plus digest when known) and when it
 # became current. Opens CachedTemplateVerificationCheck's pre-pull window for a new or re-pushed image.
 CACHED_TEMPLATE_TARGET_SINCE_PREFIX = "cached_template_target_since"
+# The default image refs of the last job cycle: a ref that leaves the list loses its target_since key.
+CACHED_TEMPLATE_DEFAULT_REFS_KEY = "cached_template_default_refs"
 # One key per (miner hotkey, executor): what the rented GPU health read flagged and when (DAH-4482).
 POST_RENTAL_GPU_RECHECK_PREFIX = "post_rental_gpu_recheck"
 # One scheduled window is 75 blocks, about 15 minutes. A request older than a couple of sync
@@ -969,6 +971,21 @@ class RedisService:
                 since = now
             await self.redis.set(key, f"{since!r} {target}", ex=ttl_seconds)
         return since
+
+    async def note_default_image_refs(self, refs: Iterable[str]) -> None:
+        """Record this cycle's default image refs; a ref no longer among them loses its target_since key, so
+        when the default moves back to it, it is current again from its return and gets a new window."""
+        current = set(refs)
+        if not current:
+            return
+        async with self.lock:
+            previous = {r.decode() if isinstance(r, bytes) else r for r in await self.redis.smembers(CACHED_TEMPLATE_DEFAULT_REFS_KEY)}
+            async with self.redis.pipeline(transaction=True) as pipe:
+                for ref in previous - current:
+                    pipe.delete(f"{CACHED_TEMPLATE_TARGET_SINCE_PREFIX}:{ref}")
+                pipe.delete(CACHED_TEMPLATE_DEFAULT_REFS_KEY)
+                pipe.sadd(CACHED_TEMPLATE_DEFAULT_REFS_KEY, *current)
+                await pipe.execute()
 
     async def _first_seen(self, key: str, now: float, ttl_seconds: int) -> float:
         # SET NX keeps the first sighting, so every later cycle inside the TTL reads the same instant.

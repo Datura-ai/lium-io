@@ -248,6 +248,12 @@ async def _ensure_template(
     if docker_image_size:
         required_space = int(docker_image_size * MIN_DISK_SPACE_MULTIPLIER)
         available_space = psutil.disk_usage("/").free
+        if available_space < required_space:
+            # The previous default normally goes only after the new one is pulled (below), so a
+            # switch back finds it still here; it goes first only when the new one cannot fit beside it.
+            cleanup_error = await _cleanup_old_tags(client, docker_image, docker_image_tag, keep_tags)
+            state.note_cleanup_error(image_ref, cleanup_error)
+            available_space = psutil.disk_usage("/").free
         state.note_disk(image_ref, required_space, available_space)
         if available_space < required_space:
             logger.warning(
@@ -330,11 +336,16 @@ def _containerd_roots() -> list[str]:
     return roots
 
 
-def _prune_unused_images_when_disk_low(client: "docker.DockerClient", keep_refs: set[str]) -> int:
+def _prune_unused_images_when_disk_low(
+    client: "docker.DockerClient", keep_refs: set[str], mandatory_refs: set[str] = frozenset()
+) -> int:
     """Remove every image no container uses, once the disk is under the listing floor.
 
     Blocking; run in a thread. Kept: an image any container uses, running or stopped (this
-    executor's own image included), and the templates this loop keeps warm (``keep_refs``).
+    executor's own image included), the templates this loop keeps warm (``keep_refs``), and,
+    while a default image (``mandatory_refs``) is not here yet, every image of its repository:
+    the previous default goes only after the new one is pulled (``_ensure_template``), since the
+    new one often shares its layers and a switch back must not find the node without either.
     Only while the node is idle, as the pre-pull is: a rental being created pulls its image
     before its container exists. Removal is never forced, so docker itself refuses an image a
     container still holds. Returns how many images were removed.
@@ -361,9 +372,14 @@ def _prune_unused_images_when_disk_low(client: "docker.DockerClient", keep_refs:
     if not low:
         return 0
     in_use = {container.attrs.get("Image") for container in client.containers.list(all=True)}
+    images = client.images.list()
+    present = {tag for image in images for tag in image.tags}
+    waiting_repos = {ref.rpartition(":")[0] for ref in mandatory_refs if ref not in present}
     removed = 0
-    for image in client.images.list():
+    for image in images:
         if image.id in in_use or keep_refs.intersection(image.tags):
+            continue
+        if any(tag.rpartition(":")[0] in waiting_repos for tag in image.tags):
             continue
         # by tag, so an image with several tags goes; an untagged one only has its id
         ok = True
@@ -545,6 +561,7 @@ async def run_cache_template_prefetch(state_path: str | None = STATE_PATH) -> No
                             _prune_unused_images_when_disk_low,
                             client,
                             {f"{d.get('docker_image')}:{d.get('docker_image_tag')}" for d in templates},
+                            {f"{repo}:{tag}" for repo, tag in mandatory_refs if repo and tag},
                         )
                     except Exception as e:
                         # best-effort: a failed prune must not hold the default image's refresh.
