@@ -2,6 +2,7 @@ import asyncio
 import time
 
 from clients.compute_client import ComputeClient, mark_connector_unready
+from core.memory_report import run_memory_report
 
 from core.config import settings
 from core.utils import get_logger, wait_for_services_sync, widen_default_thread_pool
@@ -20,8 +21,12 @@ async def run_forever():
         keypair, f"{settings.COMPUTE_APP_URI}/validator/{keypair.ss58_address}", ioc["MinerService"]
     )
     compute_app_client.exit_on_sigterm(asyncio.get_running_loop())
-    async with compute_app_client:
-        await compute_app_client.run_forever()
+    memory_report = asyncio.create_task(run_memory_report())  # DAH-8165: names what grows until the pod's OOM
+    try:
+        async with compute_app_client:
+            await compute_app_client.run_forever()
+    finally:
+        memory_report.cancel()
 
 
 def start_process():
