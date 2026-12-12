@@ -39,6 +39,7 @@ class DummyBackendClient:
         self.filler_run_active = filler_run_active
         self.filler_run_active_calls: list[str] = []
         self.filler_run_container_missing_flags: list[bool] = []
+        self.filler_run_boot_ids: list[str | None] = []
         # the backend's rented list read now (get_rented_executors_now); None: it did not answer
         self.rented_now: RentedExecutorsResponse | None = None
 
@@ -46,10 +47,11 @@ class DummyBackendClient:
         return self.rented_now
 
     async def get_filler_run_active(
-        self, filler_run_id: str, *, container_missing: bool = False
+        self, filler_run_id: str, *, container_missing: bool = False, boot_id: str | None = None
     ) -> FillerRunActiveResponse | None:
         self.filler_run_active_calls.append(filler_run_id)
         self.filler_run_container_missing_flags.append(container_missing)
+        self.filler_run_boot_ids.append(boot_id)
         return self.filler_run_active
 
     async def check_executor_health(
@@ -842,6 +844,20 @@ async def test_a_filler_the_validator_removed_itself_is_not_a_kill_and_is_still_
     assert result.passed is True
     assert result.event.reason_code == Msg.FILLER_STATE_UNKNOWN.reason
     assert backend_client.filler_run_container_missing_flags == [True]
+
+
+@pytest.mark.asyncio
+async def test_the_missing_container_report_carries_the_boot_id_this_cycle_read():
+    # the backend ends a run at once when the host booted again since the run was seen on it
+    backend_client = _killed_filler_backend()
+    ctx = _filler_context(
+        backend_client=backend_client, ssh_client=FillerSSHClient(running=False, removed_from_host=True)
+    )
+    ctx.state.specs["boot_id"] = "0f3a85d0-b861-4fca-a353-dc374fffa971"
+
+    await _run_filler_check(ctx)
+
+    assert backend_client.filler_run_boot_ids == ["0f3a85d0-b861-4fca-a353-dc374fffa971"]
 
 
 @pytest.mark.asyncio

@@ -116,6 +116,26 @@ async def test_get_filler_run_active_flags_missing_container(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("boot_id", "path"),
+    [
+        (
+            "0f3a85d0-b861-4fca-a353-dc374fffa971",
+            "/internal/filler-runs/run-1/active?container_missing=true&boot_id=0f3a85d0-b861-4fca-a353-dc374fffa971",
+        ),
+        ("not-a-boot-id&x=1", "/internal/filler-runs/run-1/active?container_missing=true"),
+        (None, "/internal/filler-runs/run-1/active?container_missing=true"),
+    ],
+    ids=["boot_id", "malformed_dropped", "none"],
+)
+async def test_get_filler_run_active_sends_only_a_well_formed_boot_id_with_the_missing_report(client, boot_id, path):
+    with patch.object(client, "_signed_request", AsyncMock(return_value=None)) as mock_get:
+        await client.get_filler_run_active("run-1", container_missing=True, boot_id=boot_id)
+
+    mock_get.assert_awaited_once_with("GET", path, FillerRunActiveResponse, timeout=10)
+
+
+@pytest.mark.asyncio
 async def test_get_filler_run_active_without_flag_keeps_plain_path(client):
     with patch.object(client, "_signed_request", AsyncMock(return_value=None)) as mock_get:
         await client.get_filler_run_active("run-1")

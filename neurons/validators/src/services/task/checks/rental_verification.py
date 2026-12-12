@@ -647,8 +647,12 @@ class RentalVerificationCheck:
         # which is what the backend needs to close zombie RUNNING runs (DAH-2471). It is NOT the
         # removal verdict: whether the host removed it or it exited on its own is decided below,
         # from the death diagnostics (DAH-2730).
+        # The host's boot id lets the backend end a run whose host restarted or is another machine
+        # since the run was seen on it.
         filler_run: FillerRunActiveResponse | None = await ctx.services.backend.get_filler_run_active(
-            filler_run_id, container_missing=True
+            filler_run_id,
+            container_missing=True,
+            boot_id=(ctx.state.specs or {}).get("boot_id"),
         )
 
         if filler_run is None:
