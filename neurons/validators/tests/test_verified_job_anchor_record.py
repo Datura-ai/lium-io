@@ -25,6 +25,7 @@ from services.redis_service import (
     RedisService,
     anchor_uuids,
     gpu_identity_pass_key,
+    holder_still_held,
     queue_record_write,
 )
 
@@ -47,6 +48,14 @@ def _redis_service() -> RedisService:
 
 async def _record(service: RedisService) -> dict:
     return json.loads(await service.redis.hget(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}"))
+
+
+FAR = 4102444800  # a proof expiry far ahead
+
+
+async def _proof_ids(service: RedisService, holder: str = f"hk:{EXECUTOR}") -> dict:
+    """The holder's proof as UUID -> identity, expiries dropped."""
+    return {u: e[0] for u, e in json.loads(await service.redis.get(f"gpu_identity:attested:{holder}")).items()}
 
 
 class _AttestationFails:
@@ -463,7 +472,7 @@ async def test_a_released_holder_seen_by_the_identity_check_is_taken_over_unless
         f"gpu_identity:pass:hk:{EXECUTOR}"
     )  # the pass mark its anchor write set has lapsed
     if attested:
-        await service.redis.set(f"gpu_identity:attested:hk:{EXECUTOR}", json.dumps({"gpu-001": "id-1"}))
+        await service.redis.set(f"gpu_identity:attested:hk:{EXECUTOR}", json.dumps({"gpu-001": ["id-1", FAR]}))
     record = await service.get_verified_job_info("hk2", OTHER)
     # the claimant's identity check read the holder's pass mark as expired; the holder passes before the write
     if holder_passes_again:
@@ -491,7 +500,9 @@ async def test_a_committed_reanchor_keeps_proof_for_the_cards_it_now_anchors_and
     service = _redis_service()
     await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={}, attested={"gpu-001": "id-1"})
     # the identity check of the re-anchoring cycle wrote proof for the whole verified set before the anchor write
-    await service.redis.set(f"gpu_identity:attested:hk:{EXECUTOR}", json.dumps({"gpu-001": "id-1", "gpu-002": "id-2"}))
+    await service.redis.set(
+        f"gpu_identity:attested:hk:{EXECUTOR}", json.dumps({"gpu-001": ["id-1", FAR], "gpu-002": ["id-2", FAR]})
+    )
     record = await service.get_verified_job_info("hk", EXECUTOR)
     await service.set_verified_job_info(
         "hk",
@@ -502,7 +513,7 @@ async def test_a_committed_reanchor_keeps_proof_for_the_cards_it_now_anchors_and
         attested={"gpu-001": "id-1", "gpu-002": "id-2"},
     )
     assert (await _record(service))["uuids"] == "gpu-002"
-    assert json.loads(await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}")) == {"gpu-002": "id-2"}
+    assert await _proof_ids(service) == {"gpu-002": "id-2"}
 
 
 @pytest.mark.asyncio
@@ -535,7 +546,34 @@ async def test_a_reanchor_on_a_failed_cycle_rewrites_the_proof_for_the_cards_it_
         )
     assert anchor_uuids(await _record(service)) == ["gpu-001", "gpu-003"]
     # the pass mark is not renewed, but the proof follows the committed anchor: none for the card it left
-    assert json.loads(await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}")) == attested
+    assert await _proof_ids(service) == attested
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True])
+async def test_a_pass_that_cannot_attest_an_anchored_card_keeps_its_last_proof_until_that_proof_expires(expired):
+    service = _redis_service()
+    await service.set_verified_job_info(
+        "hk", EXECUTOR, uuids="gpu-001,gpu-002", holders_seen={}, attested={"gpu-001": "id-1", "gpu-002": "id-2"}
+    )
+    before = json.loads(await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}"))
+    if expired:
+        before["gpu-002"][1] = int(time.time()) - 1
+        await service.redis.set(f"gpu_identity:attested:hk:{EXECUTOR}", json.dumps(before))
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    # a passing cycle where gpu-002 attested nothing (e.g. CC off for a cycle): no identity for it this time
+    await service.set_verified_job_info(
+        "hk", EXECUTOR, prev_info=record, uuids="gpu-001,gpu-002", holders_seen={"gpu-001": None, "gpu-002": None},
+        attested={"gpu-001": "id-1"},
+    )
+    after = json.loads(await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}"))
+    if expired:
+        assert "gpu-002" not in after
+    else:
+        # the card keeps its last proof with its original expiry: still held against a claim of the same card
+        assert after["gpu-002"] == before["gpu-002"]
+        raw = await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}")
+        assert holder_still_held(f"hk:{EXECUTOR}", str(time.time()), f"hk2:{OTHER}", "gpu-002", raw.decode(), "id-2")
 
 
 @pytest.mark.asyncio
@@ -777,8 +815,8 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
     await service.redis.set("gpu_anchor:holder:gpu-a", h1)
     await service.redis.set("gpu_anchor:holder:gpu-b", h2)
     # holders under other hotkeys: each attested its card, so a live pass mark holds it
-    await service.redis.set(f"gpu_identity:attested:{h1}", json.dumps({"gpu-a": "id-a"}))
-    await service.redis.set(f"gpu_identity:attested:{h2}", json.dumps({"gpu-b": "id-b"}))
+    await service.redis.set(f"gpu_identity:attested:{h1}", json.dumps({"gpu-a": ["id-a", FAR]}))
+    await service.redis.set(f"gpu_identity:attested:{h2}", json.dumps({"gpu-b": ["id-b", FAR]}))
     if between == "first_holder_mark_expires":
         await service.redis.set(f"gpu_identity:pass:{h1}", str(time.time()))
     await service.set_verified_job_info("hk-3", "e3", uuids="gpu-c", holders_seen={"gpu-c": None})

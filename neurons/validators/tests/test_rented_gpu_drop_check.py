@@ -1186,7 +1186,7 @@ async def _held_by(redis, holder, *gpu_uuids, attested=True):
     await redis.hset("verified_job_counts", holder, json.dumps({"count": 5, "uuids": ",".join(gpu_uuids)}))
     await redis.set(f"gpu_identity:pass:{holder}", str(time.time()))
     if attested:
-        await redis.set(f"gpu_identity:attested:{holder}", json.dumps({u.lower(): f"id-{u.lower()}" for u in gpu_uuids}))
+        await redis.set(f"gpu_identity:attested:{holder}", json.dumps({u.lower(): [f"id-{u.lower()}", 4102444800] for u in gpu_uuids}))
 
 
 @pytest.mark.asyncio

@@ -863,7 +863,7 @@ async def _anchored(
     else:
         await redis.set(f"gpu_identity:pass:{holder}", str(time.time() - passed_ago))
     if attested:
-        await redis.set(f"gpu_identity:attested:{holder}", json.dumps({gpu_uuid.lower(): attested}))
+        await redis.set(f"gpu_identity:attested:{holder}", json.dumps({gpu_uuid.lower(): [attested, 4102444800]}))
 
 
 def _identity(ca, card):
@@ -997,9 +997,25 @@ async def test_a_passing_check_writes_its_pass_mark_and_attested_cards_for_the_r
     assert redis.ttl["gpu_identity:pass:miner-hotkey:executor-123"] == GPU_HOLDER_RELEASE_SECONDS
     assert redis.ttl["gpu_identity:attested:miner-hotkey:executor-123"] == GPU_HOLDER_RELEASE_SECONDS
     # only the card NVIDIA's chain verified: the NVML-only one holds nothing against another hotkey
-    attested = json.loads(await redis.get("gpu_identity:attested:miner-hotkey:executor-123"))
+    attested = {u: e[0] for u, e in json.loads(await redis.get("gpu_identity:attested:miner-hotkey:executor-123")).items()}
     assert attested == {NEW.lower(): _identity(ca, card)}
     assert result.updates["gpu_attested_identities"] == attested
+
+
+@pytest.mark.asyncio
+async def test_a_cycle_that_cannot_attest_an_anchored_card_keeps_that_cards_last_proof(context_factory):
+    ca = FakeCa()
+    a, b = ca.card(), ca.card()
+    gpus = ("GPU-a", "GPU-b")
+    ctx = _ctx(context_factory, ca, lambda n: [_row("GPU-a", a, n), _row("GPU-b", b, n)], gpus=gpus, redis=_service())
+    assert (await _run(ctx, ca, enforce=False, anchor=True)).passed is True
+    redis = ctx.services.redis.redis
+    key = "gpu_identity:attested:miner-hotkey:executor-123"
+    before = json.loads(await redis.get(key))
+    # the next cycle GPU-b answers NVML only: shadow mode passes it, and its last proof stays with its own expiry
+    ctx = _ctx(context_factory, ca, lambda n: [_row("GPU-a", a, n), _hw("GPU-b")], gpus=gpus, redis=ctx.services.redis)
+    assert (await _run(ctx, ca, enforce=False)).passed is True
+    assert json.loads(await redis.get(key))["gpu-b"] == before["gpu-b"]
 
 
 def test_the_release_time_outlasts_an_active_holders_longest_gap_between_passes_and_no_more():

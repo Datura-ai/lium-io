@@ -510,11 +510,40 @@ def holder_still_held(
         return False
     if holder.rpartition(":")[0] == claimant.rpartition(":")[0]:
         return True
+    return bool(claimed_identity) and _proof(attested, time.time()).get(card) == claimed_identity
+
+
+def _proof(raw: str | None, now: float) -> dict[str, str]:
+    """A holder's proof (JSON UUID -> [identity, expires_at]) as the identities still in force at `now`."""
     try:
-        proof = json.loads(attested or "{}")
+        entries = json.loads(raw or "{}")
     except ValueError:
-        return False
-    return bool(claimed_identity) and isinstance(proof, dict) and proof.get(card) == claimed_identity
+        return {}
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        u: e[0]
+        for u, e in entries.items()
+        if isinstance(e, list) and len(e) == 2 and isinstance(e[0], str) and isinstance(e[1], (int, float)) and e[1] > now
+    }
+
+
+def carried_proof(previous: str | None, attested: dict[str, str], cards) -> str:
+    """The proof a holder writes for `cards`: a card attested this cycle with a fresh expiry, any other with its last
+    proof until that proof's own expiry, so a cycle that cannot attest a card never ends its hold sooner."""
+    now = time.time()
+    try:
+        old = json.loads(previous or "{}")
+    except ValueError:
+        old = {}
+    kept = _proof(previous, now)
+    return json.dumps(
+        {
+            u: [attested[u], int(now) + GPU_HOLDER_RELEASE_SECONDS] if u in attested else old[u]
+            for u in sorted(cards)
+            if u in attested or u in kept
+        }
+    )
 
 
 def gpu_uuid_key(gpu_uuid: str) -> str:
@@ -1923,6 +1952,11 @@ class RedisService:
                                     extra={"executor_uuid": holder_executor(field)},
                                 )
                             )
+                    own_proof = None
+                    if renew or set(new) != set(old):
+                        # the proof is rewritten from the one there now: watched, so a write since re-runs this
+                        await pipe.watch(gpu_identity_attested_key(field))
+                        own_proof = _decoded(await pipe.get(gpu_identity_attested_key(field)))
                     # an anchor that only dropped cards keeps the time it took the rest with
                     added = bool(set(new) - set(old))
                     anchored_at = (
@@ -1948,7 +1982,7 @@ class RedisService:
                         # the proof follows the committed anchor: a re-anchor keeps none for the cards it left
                         pipe.set(
                             gpu_identity_attested_key(field),
-                            json.dumps({u: attested[u] for u in new if u in (attested or {})}),
+                            carried_proof(own_proof, {u: attested[u] for u in new if u in (attested or {})}, new),
                             ex=GPU_HOLDER_RELEASE_SECONDS,
                         )
                     for u in new:

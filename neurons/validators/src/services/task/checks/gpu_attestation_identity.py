@@ -34,6 +34,7 @@ from services.redis_service import (
     pin_spellings,
     anchor_holder,
     anchor_uuids,
+    carried_proof,
     gpu_anchor_holder_key,
     gpu_identity_attested_key,
     gpu_identity_pass_key,
@@ -521,7 +522,12 @@ class GpuAttestationIdentityCheck:
                 # Every read in one MGET: each call holds the validator-wide Redis lock, and one call per key
                 # left a multi-GPU node waiting minutes behind the other jobs (p90 186 s, 20 Oct).
                 # the node's own record decides the pass mark below: its version is read here, before the record
-                keys = [host_key, GPU_ANCHOR_HOLDERS_BUILT_KEY, verified_record_version_key(own)]
+                keys = [
+                    host_key,
+                    GPU_ANCHOR_HOLDERS_BUILT_KEY,
+                    verified_record_version_key(own),
+                    gpu_identity_attested_key(own),
+                ]
                 for gpu_uuid in reported:
                     keys += pin_spellings(KEY_UUID, gpu_uuid)
                     keys.append(gpu_anchor_holder_key(gpu_uuid))
@@ -628,7 +634,12 @@ class GpuAttestationIdentityCheck:
                     writes.set(
                         gpu_identity_pass_key(own), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS
                     )
-                    writes.set(gpu_identity_attested_key(own), json.dumps(proof), ex=GPU_HOLDER_RELEASE_SECONDS)
+                    # an anchored card this cycle could not attest keeps its last proof until that proof expires
+                    writes.set(
+                        gpu_identity_attested_key(own),
+                        carried_proof(stored[gpu_identity_attested_key(own)], proof, {*proof, *anchor_uuids(own_record)}),
+                        ex=GPU_HOLDER_RELEASE_SECONDS,
+                    )
                 # a node under a finding cannot rewrite its per-card pins, nor can a set the anchor write refuses (a filler
                 # UUID, or a card another node holds, in shadow too): its pins would land on the holder's card. The pins
                 # are handed to the anchor write (key -> [as read here, new value]), which commits them only with a
