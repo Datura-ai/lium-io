@@ -1,0 +1,1055 @@
+{
+  "common": {
+    "miner_coldkey": "synthetic-owner",
+    "executor_ip": "192.0.2.1",
+    "executor_port": 8080,
+    "executor_ssh_port": 22,
+    "price_per_gpu": null,
+    "ssh_host_key": null,
+    "job_batch_id": "2026-09-28 00:00:00",
+    "netuid": 51,
+    "validation_event": null,
+    "collateral_deposited": true,
+    "attestation_digest": null,
+    "tee_type": null,
+    "tdx_attestation_passed": false,
+    "gpu_attestation_passed": null,
+    "sent_at": 1790553900,
+    "pod_states": null,
+    "host_runtime_fault": false,
+    "rented_pod_faults": null,
+    "rental_held_failures": [],
+    "idle_checks_passed": null,
+    "check_started_at": null
+  },
+  "cases": {
+    "rented": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-000000000001",
+      "score": 1,
+      "synthetic_job_score": 1,
+      "scored_at": "2026-09-28T00:05:00+00:00",
+      "incentive": 0.08666666666666667,
+      "incentive_rented": 0.08666666666666667,
+      "incentive_idle": 0,
+      "incentive_source": "rented_emission",
+      "node_state_at_cycle": "rented",
+      "incentive_formula_version": "mining_v1",
+      "incentive_formula_inputs": {
+        "score": 1,
+        "mining_share": 0.13,
+        "mining_score": 0.0375,
+        "total_mining_score": 0.05625,
+        "rental_share": 0.006933333333333333,
+        "rental_share_raw": 0.006933333333333333,
+        "total_burn_emission": 0.87,
+        "burn_share": 0.8615413333333333,
+        "gpu_portion": 0.3,
+        "gpu_model": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "total_gpu_count": 64,
+        "sysbox_multiplier": 1,
+        "uptime_multiplier": 1,
+        "driver_multiplier": 1,
+        "validator_tao_price_usd": 500,
+        "validator_alpha_rate_tao_per_block": 0.5,
+        "estimated_epoch_emission_usd": 90000,
+        "tempo_blocks": 360,
+        "seconds_per_block": 12,
+        "fixed_ratio": 0.5
+      },
+      "log_status": "success",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: Mining score is calculated successfully. Formula: score * gpu_portion * gpu_count / total_gpu_count * sysbox_multiplier * uptime_multiplier * driver_multiplier >>> {\"executor_id\": \"00000000-0000-0000-0000-000000000001\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"sysbox_multiplier\": 1, \"driver_multiplier\": 1.0, \"nvidia_driver_version\": \"\", \"uptime_multiplier\": 1, \"mining_score\": 0.0375, \"gpu_portion\": 0.3, \"total_gpu_count\": 64, \"rental_created\": null}\n\nIncentive score is calculated successfully. Formula: mining_share * mining_score / total_mining_score >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-000000000001\", \"mining_score\": 0.0375, \"total_mining_score\": 0.05625, \"mining_share\": 0.13, \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"incentive\": 0.08666666666666667}",
+      "incentive_reasons": [],
+      "ssh_pub_keys": [],
+      "executor_image": null,
+      "batch_total": 10,
+      "availability_errors": [],
+      "pod_ssh": null
+    },
+    "idle": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-000000000002",
+      "score": 1,
+      "synthetic_job_score": 1,
+      "scored_at": "2026-09-28T00:05:00+00:00",
+      "incentive": 0.0021333333333333334,
+      "incentive_rented": 0,
+      "incentive_idle": 0.0021333333333333334,
+      "incentive_source": "idle_incentive",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "rental_price_v2",
+      "incentive_formula_inputs": {
+        "rental_share": 0.006933333333333333,
+        "rental_share_raw": 0.006933333333333333,
+        "total_burn_emission": 0.87,
+        "burn_share": 0.8615413333333333,
+        "gpu_model": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "hourly_rate": 10,
+        "unrented_cap_multiplier": 1,
+        "sysbox_multiplier": 1,
+        "driver_multiplier": 1,
+        "effective_rate": 10,
+        "total_rental_cost": 260,
+        "count_bucket": 8,
+        "bucket_reassigned_from": null,
+        "bucket_reassigned_from_multiplier": null,
+        "max_cap": 256,
+        "total_unrented_by_gpu_type": 24,
+        "cap_dilution_applied": false,
+        "validator_tao_price_usd": 500,
+        "validator_alpha_rate_tao_per_block": 0.5,
+        "estimated_epoch_emission_usd": 90000,
+        "tempo_blocks": 360,
+        "seconds_per_block": 12,
+        "fixed_ratio": 0.5
+      },
+      "log_status": "success",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: Rental price incentive for executor is calculated successfully. Formula: rental_share * gpu_count * effective_rate / total_rental_cost >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-000000000002\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"hourly_rate\": 10.0, \"sysbox_runtime\": true, \"sysbox_multiplier\": 1.0, \"provider_discord_connected\": true, \"nvidia_driver_version\": \"\", \"driver_multiplier\": 1.0, \"unrented_cap_multiplier\": 1.0, \"effective_rate\": 10.0, \"total_unrented_by_gpu_type\": 24, \"count_bucket\": 8, \"max_cap\": 256, \"cap_dilution_applied\": false, \"rental_share\": 0.006933333333333333, \"burn_share\": 0.8615413333333333, \"incentive\": 0.0021333333333333334, \"total_rental_cost\": 260.0}",
+      "incentive_reasons": [],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": 10,
+      "availability_errors": null,
+      "pod_ssh": null
+    },
+    "spot": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-000000000003",
+      "score": 1,
+      "synthetic_job_score": 1,
+      "scored_at": "2026-09-28T00:05:00+00:00",
+      "incentive": 0.000384,
+      "incentive_rented": 0,
+      "incentive_idle": 0.000384,
+      "incentive_source": "idle_incentive",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "rental_price_v2",
+      "incentive_formula_inputs": {
+        "rental_share": 0.006933333333333333,
+        "rental_share_raw": 0.006933333333333333,
+        "total_burn_emission": 0.87,
+        "burn_share": 0.8615413333333333,
+        "gpu_model": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "hourly_rate": 10,
+        "unrented_cap_multiplier": null,
+        "sysbox_multiplier": 1,
+        "driver_multiplier": 1,
+        "effective_rate": 1.8,
+        "total_rental_cost": 260,
+        "count_bucket": 8,
+        "bucket_reassigned_from": null,
+        "bucket_reassigned_from_multiplier": null,
+        "max_cap": null,
+        "total_unrented_by_gpu_type": null,
+        "cap_dilution_applied": null,
+        "validator_tao_price_usd": 500,
+        "validator_alpha_rate_tao_per_block": 0.5,
+        "estimated_epoch_emission_usd": 90000,
+        "tempo_blocks": 360,
+        "seconds_per_block": 12,
+        "fixed_ratio": 0.5,
+        "unbucketed_share": 0.0015253333333333334,
+        "unbucketed_rental_cost": 57.2,
+        "floor_top_up_rate": 1.8,
+        "spot_pay": true
+      },
+      "log_status": "success",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: Spot-tier incentive for executor is calculated successfully. Formula: unbucketed_share * gpu_count * effective_rate / unbucketed_rental_cost, effective_rate = min(0.9 * filler_revenue_per_gpu_hour, secure_rate) (secure_rate = 0.8 * hourly_rate * sysbox_multiplier * driver_multiplier) * spot_cap_multiplier (min(spot GPUs, spot_cap) / spot GPUs: idle Spot GPUs of the GPU model and bucket share the Secure cap, in a pool of their own) * spot_pool_multiplier (below 1 when the GPU model's spot nodes together would be paid more than 0.9 x what its fillers earn per hour, filler_revenue_usd_per_hour); paid on top of the rental share (paid_fraction < 1: the pool had room for only that part of spot pay and floor top-ups) >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-000000000003\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"filler_revenue_per_gpu_hour\": 2.0, \"filler_rate\": 1.8, \"hourly_rate\": 10.0, \"sysbox_multiplier\": 1.0, \"driver_multiplier\": 1.0, \"secure_rate\": 8.0, \"count_bucket\": 8, \"spot_cap\": 256, \"spot_gpus_in_bucket\": 8, \"spot_cap_multiplier\": 1.0, \"filler_revenue_usd_per_hour\": 1000000.0, \"spot_pool_multiplier\": 1.0, \"effective_rate\": 1.8, \"rental_share\": 0.006933333333333333, \"burn_share\": 0.8615413333333333, \"incentive\": 0.000384, \"unbucketed_share\": 0.0015253333333333334, \"unbucketed_rental_cost\": 57.2, \"paid_fraction\": 1.0}",
+      "incentive_reasons": [],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": 10,
+      "availability_errors": null,
+      "pod_ssh": null
+    },
+    "zero": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-000000000004",
+      "score": 1,
+      "synthetic_job_score": 1,
+      "scored_at": "2026-09-28T00:05:00+00:00",
+      "incentive": 0,
+      "incentive_rented": 0,
+      "incentive_idle": 0,
+      "incentive_source": "zero_incentive",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "mining_v1",
+      "incentive_formula_inputs": {
+        "score": 1,
+        "mining_share": 0.13,
+        "mining_score": 0,
+        "total_mining_score": 0.05625,
+        "rental_share": 0.006933333333333333,
+        "rental_share_raw": 0.006933333333333333,
+        "total_burn_emission": 0.87,
+        "burn_share": 0.8615413333333333,
+        "gpu_portion": null,
+        "gpu_model": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "total_gpu_count": null,
+        "sysbox_multiplier": null,
+        "uptime_multiplier": null,
+        "driver_multiplier": null,
+        "validator_tao_price_usd": 500,
+        "validator_alpha_rate_tao_per_block": 0.5,
+        "estimated_epoch_emission_usd": 90000,
+        "tempo_blocks": 360,
+        "seconds_per_block": 12,
+        "fixed_ratio": 0.5
+      },
+      "log_status": "success",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: No subnet incentive: this executor is paused for new rentals and earns nothing while paused. Resume new rentals to start earning again. >>> {\"executor_id\": \"00000000-0000-0000-0000-000000000004\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"reason\": \"new_rentals_paused\", \"incentive\": 0.0}\n\nNo subnet incentive: this executor is in a maintenance window and earns nothing until the window ends or you click I have finished. >>> {\"executor_id\": \"00000000-0000-0000-0000-000000000004\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"reason\": \"provider_maintenance\", \"incentive\": 0.0}\n\nIncentive score is calculated successfully. Formula: mining_share * mining_score / total_mining_score >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-000000000004\", \"mining_score\": 0, \"total_mining_score\": 0.05625, \"mining_share\": 0.13, \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"incentive\": 0.0}",
+      "incentive_reasons": [
+        {
+          "reason": "new_rentals_paused",
+          "message_for_miner": "No subnet incentive: this executor is paused for new rentals and earns nothing while paused. Resume new rentals to start earning again.",
+          "context": {
+            "executor_id": "00000000-0000-0000-0000-000000000004",
+            "gpu_model": "NVIDIA H100 80GB HBM3",
+            "gpu_count": 8,
+            "incentive": 0
+          }
+        },
+        {
+          "reason": "provider_maintenance",
+          "message_for_miner": "No subnet incentive: this executor is in a maintenance window and earns nothing until the window ends or you click I have finished.",
+          "context": {
+            "executor_id": "00000000-0000-0000-0000-000000000004",
+            "gpu_model": "NVIDIA H100 80GB HBM3",
+            "gpu_count": 8,
+            "incentive": 0
+          }
+        }
+      ],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": 10,
+      "availability_errors": null,
+      "pod_ssh": null
+    },
+    "mixed": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-000000000005",
+      "score": 1,
+      "synthetic_job_score": 1,
+      "scored_at": "2026-09-28T00:05:00+00:00",
+      "incentive": 0.023266666666666668,
+      "incentive_rented": 0.021666666666666667,
+      "incentive_idle": 0.0015999999999999999,
+      "incentive_source": "mixed",
+      "node_state_at_cycle": "mixed",
+      "incentive_formula_version": "mixed_v1",
+      "incentive_formula_inputs": {
+        "rented_gpu_count": 2,
+        "free_gpu_count": 6,
+        "mining": {
+          "score": 1,
+          "mining_share": 0.13,
+          "mining_score": 0.009375,
+          "total_mining_score": 0.05625,
+          "rental_share": 0.006933333333333333,
+          "rental_share_raw": 0.006933333333333333,
+          "total_burn_emission": 0.87,
+          "burn_share": 0.8615413333333333,
+          "gpu_portion": 0.3,
+          "gpu_model": "NVIDIA H100 80GB HBM3",
+          "gpu_count": 2,
+          "total_gpu_count": 64,
+          "sysbox_multiplier": 1,
+          "uptime_multiplier": 1,
+          "driver_multiplier": 1,
+          "validator_tao_price_usd": 500,
+          "validator_alpha_rate_tao_per_block": 0.5,
+          "estimated_epoch_emission_usd": 90000,
+          "tempo_blocks": 360,
+          "seconds_per_block": 12,
+          "fixed_ratio": 0.5
+        },
+        "unrented": {
+          "rental_share": 0.006933333333333333,
+          "rental_share_raw": 0.006933333333333333,
+          "total_burn_emission": 0.87,
+          "burn_share": 0.8615413333333333,
+          "gpu_model": "NVIDIA H100 80GB HBM3",
+          "gpu_count": 6,
+          "hourly_rate": 10,
+          "unrented_cap_multiplier": 1,
+          "sysbox_multiplier": 1,
+          "driver_multiplier": 1,
+          "effective_rate": 10,
+          "total_rental_cost": 260,
+          "count_bucket": 1,
+          "bucket_reassigned_from": null,
+          "bucket_reassigned_from_multiplier": null,
+          "max_cap": 256,
+          "total_unrented_by_gpu_type": 6,
+          "cap_dilution_applied": false,
+          "validator_tao_price_usd": 500,
+          "validator_alpha_rate_tao_per_block": 0.5,
+          "estimated_epoch_emission_usd": 90000,
+          "tempo_blocks": 360,
+          "seconds_per_block": 12,
+          "fixed_ratio": 0.5
+        }
+      },
+      "log_status": "success",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: Mining score is calculated successfully. Formula: score * gpu_portion * gpu_count / total_gpu_count * sysbox_multiplier * uptime_multiplier * driver_multiplier >>> {\"executor_id\": \"00000000-0000-0000-0000-000000000005\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 2, \"sysbox_multiplier\": 1, \"driver_multiplier\": 1.0, \"nvidia_driver_version\": \"\", \"uptime_multiplier\": 1, \"mining_score\": 0.009375, \"gpu_portion\": 0.3, \"total_gpu_count\": 64, \"rental_created\": null}\n\nIncentive score is calculated successfully. Formula: mining_share * mining_score / total_mining_score >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-000000000005\", \"mining_score\": 0.009375, \"total_mining_score\": 0.05625, \"mining_share\": 0.13, \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 2, \"incentive\": 0.021666666666666667}\n\nRental price incentive for executor is calculated successfully. Formula: rental_share * gpu_count * effective_rate / total_rental_cost >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-000000000005\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 6, \"hourly_rate\": 10.0, \"sysbox_runtime\": true, \"sysbox_multiplier\": 1.0, \"provider_discord_connected\": true, \"nvidia_driver_version\": \"\", \"driver_multiplier\": 1.0, \"unrented_cap_multiplier\": 1.0, \"effective_rate\": 10.0, \"total_unrented_by_gpu_type\": 6, \"count_bucket\": 1, \"max_cap\": 256, \"cap_dilution_applied\": false, \"rental_share\": 0.006933333333333333, \"burn_share\": 0.8615413333333333, \"incentive\": 0.0015999999999999999, \"total_rental_cost\": 260.0}\n\nPartially rented split node total: rented 0.021666666666666667 + idle 0.0015999999999999999 = 0.023266666666666668",
+      "incentive_reasons": [],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": 10,
+      "availability_errors": null,
+      "pod_ssh": null
+    },
+    "mixed_zero_idle": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-000000000006",
+      "score": 1,
+      "synthetic_job_score": 1,
+      "scored_at": "2026-09-28T00:05:00+00:00",
+      "incentive": 0.021666666666666667,
+      "incentive_rented": 0.021666666666666667,
+      "incentive_idle": 0,
+      "incentive_source": "mixed",
+      "node_state_at_cycle": "mixed",
+      "incentive_formula_version": "mixed_v1",
+      "incentive_formula_inputs": {
+        "rented_gpu_count": 2,
+        "free_gpu_count": 6,
+        "mining": {
+          "score": 1,
+          "mining_share": 0.13,
+          "mining_score": 0.009375,
+          "total_mining_score": 0.05625,
+          "rental_share": 0.006933333333333333,
+          "rental_share_raw": 0.006933333333333333,
+          "total_burn_emission": 0.87,
+          "burn_share": 0.8615413333333333,
+          "gpu_portion": 0.3,
+          "gpu_model": "NVIDIA H100 80GB HBM3",
+          "gpu_count": 2,
+          "total_gpu_count": 64,
+          "sysbox_multiplier": 1,
+          "uptime_multiplier": 1,
+          "driver_multiplier": 1,
+          "validator_tao_price_usd": 500,
+          "validator_alpha_rate_tao_per_block": 0.5,
+          "estimated_epoch_emission_usd": 90000,
+          "tempo_blocks": 360,
+          "seconds_per_block": 12,
+          "fixed_ratio": 0.5
+        },
+        "unrented": {
+          "score": 1,
+          "mining_share": 0.13,
+          "mining_score": 0,
+          "total_mining_score": 0.05625,
+          "rental_share": 0.006933333333333333,
+          "rental_share_raw": 0.006933333333333333,
+          "total_burn_emission": 0.87,
+          "burn_share": 0.8615413333333333,
+          "gpu_portion": null,
+          "gpu_model": "NVIDIA H100 80GB HBM3",
+          "gpu_count": 6,
+          "total_gpu_count": null,
+          "sysbox_multiplier": null,
+          "uptime_multiplier": null,
+          "driver_multiplier": null,
+          "validator_tao_price_usd": 500,
+          "validator_alpha_rate_tao_per_block": 0.5,
+          "estimated_epoch_emission_usd": 90000,
+          "tempo_blocks": 360,
+          "seconds_per_block": 12,
+          "fixed_ratio": 0.5
+        }
+      },
+      "log_status": "success",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: Mining score is calculated successfully. Formula: score * gpu_portion * gpu_count / total_gpu_count * sysbox_multiplier * uptime_multiplier * driver_multiplier >>> {\"executor_id\": \"00000000-0000-0000-0000-000000000006\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 2, \"sysbox_multiplier\": 1, \"driver_multiplier\": 1.0, \"nvidia_driver_version\": \"\", \"uptime_multiplier\": 1, \"mining_score\": 0.009375, \"gpu_portion\": 0.3, \"total_gpu_count\": 64, \"rental_created\": null}\n\nIncentive score is calculated successfully. Formula: mining_share * mining_score / total_mining_score >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-000000000006\", \"mining_score\": 0.009375, \"total_mining_score\": 0.05625, \"mining_share\": 0.13, \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 2, \"incentive\": 0.021666666666666667}\n\nNo subnet incentive: this executor is paused for new rentals and earns nothing while paused. Resume new rentals to start earning again. >>> {\"executor_id\": \"00000000-0000-0000-0000-000000000006\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 6, \"reason\": \"new_rentals_paused\", \"incentive\": 0.0}\n\nIncentive score is calculated successfully. Formula: mining_share * mining_score / total_mining_score >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-000000000006\", \"mining_score\": 0, \"total_mining_score\": 0.05625, \"mining_share\": 0.13, \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 6, \"incentive\": 0.0}\n\nPartially rented split node total: rented 0.021666666666666667 + idle 0.0 = 0.021666666666666667",
+      "incentive_reasons": [
+        {
+          "reason": "new_rentals_paused",
+          "message_for_miner": "No subnet incentive: this executor is paused for new rentals and earns nothing while paused. Resume new rentals to start earning again.",
+          "context": {
+            "executor_id": "00000000-0000-0000-0000-000000000006",
+            "gpu_model": "NVIDIA H100 80GB HBM3",
+            "gpu_count": 6,
+            "incentive": 0
+          }
+        }
+      ],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": 10,
+      "availability_errors": null,
+      "pod_ssh": null
+    },
+    "flex": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-000000000007",
+      "score": 1,
+      "synthetic_job_score": 1,
+      "scored_at": "2026-09-28T00:05:00+00:00",
+      "incentive": 0.0013546666666666668,
+      "incentive_rented": 0,
+      "incentive_idle": 0.0013546666666666668,
+      "incentive_source": "idle_incentive",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "rental_price_v2",
+      "incentive_formula_inputs": {
+        "rental_share": 0.006933333333333333,
+        "rental_share_raw": 0.006933333333333333,
+        "total_burn_emission": 0.87,
+        "burn_share": 0.8615413333333333,
+        "gpu_model": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "hourly_rate": 10,
+        "unrented_cap_multiplier": 1,
+        "sysbox_multiplier": 1,
+        "driver_multiplier": 1,
+        "effective_rate": 5,
+        "total_rental_cost": 260,
+        "count_bucket": 8,
+        "bucket_reassigned_from": null,
+        "bucket_reassigned_from_multiplier": null,
+        "max_cap": 256,
+        "total_unrented_by_gpu_type": 24,
+        "cap_dilution_applied": false,
+        "validator_tao_price_usd": 500,
+        "validator_alpha_rate_tao_per_block": 0.5,
+        "estimated_epoch_emission_usd": 90000,
+        "tempo_blocks": 360,
+        "seconds_per_block": 12,
+        "fixed_ratio": 0.5,
+        "unbucketed_share": 0.0015253333333333334,
+        "unbucketed_rental_cost": 57.2,
+        "floor_top_up_rate": 0,
+        "flex_midpoint_weight": 0.5,
+        "flex_secure_half_rate": 5,
+        "flex_spot_half_rate": 1.35
+      },
+      "log_status": "success",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: Rental price incentive for executor is calculated successfully. Formula: rental_share * gpu_count * effective_rate / total_rental_cost >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-000000000007\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"hourly_rate\": 10.0, \"sysbox_runtime\": true, \"sysbox_multiplier\": 1.0, \"provider_discord_connected\": true, \"nvidia_driver_version\": \"\", \"driver_multiplier\": 1.0, \"unrented_cap_multiplier\": 1.0, \"effective_rate\": 5.0, \"total_unrented_by_gpu_type\": 24, \"count_bucket\": 8, \"max_cap\": 256, \"cap_dilution_applied\": false, \"rental_share\": 0.006933333333333333, \"burn_share\": 0.8615413333333333, \"incentive\": 0.0010666666666666667, \"total_rental_cost\": 260.0, \"flex_midpoint_weight\": 0.5, \"flex_secure_half_rate\": 5.0, \"flex_spot_half_rate\": 1.35}\n\nUnrented incentive: a FLEX executor is paid flex_secure_half_rate + flex_spot_half_rate per GPU. The part above effective_rate in the line above is paid on top of it. Formula: unbucketed_share * gpu_count * (floor_top_up_rate + flex_spot_half_rate) / unbucketed_rental_cost (paid_fraction < 1: the pool had room for only that part of spot pay and floor top-ups). >>> {\"executor_id\": \"00000000-0000-0000-0000-000000000007\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"event\": \"flex_pay_above_bucket_rate_calculated\", \"effective_rate\": 5.0, \"flex_secure_half_rate\": 5.0, \"flex_spot_half_rate\": 1.35, \"floor_top_up_rate\": 0.0, \"unbucketed_share\": 0.0015253333333333334, \"unbucketed_rental_cost\": 57.2, \"paid_fraction\": 1.0, \"incentive_above_bucket_rate\": 0.000288, \"incentive\": 0.0013546666666666668}",
+      "incentive_reasons": [],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": 10,
+      "availability_errors": null,
+      "pod_ssh": null
+    },
+    "floor": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-000000000008",
+      "score": 1,
+      "synthetic_job_score": 1,
+      "scored_at": "2026-09-28T00:05:00+00:00",
+      "incentive": 0.002986666666666667,
+      "incentive_rented": 0,
+      "incentive_idle": 0.002986666666666667,
+      "incentive_source": "idle_incentive",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "rental_price_v2",
+      "incentive_formula_inputs": {
+        "rental_share": 0.006933333333333333,
+        "rental_share_raw": 0.006933333333333333,
+        "total_burn_emission": 0.87,
+        "burn_share": 0.8615413333333333,
+        "gpu_model": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "hourly_rate": 10,
+        "unrented_cap_multiplier": 1,
+        "sysbox_multiplier": 1,
+        "driver_multiplier": 1,
+        "effective_rate": 10,
+        "total_rental_cost": 260,
+        "count_bucket": 8,
+        "bucket_reassigned_from": null,
+        "bucket_reassigned_from_multiplier": null,
+        "max_cap": 256,
+        "total_unrented_by_gpu_type": 24,
+        "cap_dilution_applied": false,
+        "validator_tao_price_usd": 500,
+        "validator_alpha_rate_tao_per_block": 0.5,
+        "estimated_epoch_emission_usd": 90000,
+        "tempo_blocks": 360,
+        "seconds_per_block": 12,
+        "fixed_ratio": 0.5,
+        "unbucketed_share": 0.0015253333333333334,
+        "unbucketed_rental_cost": 57.2,
+        "floor_top_up_rate": 4
+      },
+      "log_status": "success",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: Rental price incentive for executor is calculated successfully. Formula: rental_share * gpu_count * effective_rate / total_rental_cost >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-000000000008\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"hourly_rate\": 10.0, \"sysbox_runtime\": true, \"sysbox_multiplier\": 1.0, \"provider_discord_connected\": true, \"nvidia_driver_version\": \"\", \"driver_multiplier\": 1.0, \"unrented_cap_multiplier\": 1.0, \"effective_rate\": 10.0, \"total_unrented_by_gpu_type\": 24, \"count_bucket\": 8, \"max_cap\": 256, \"cap_dilution_applied\": false, \"rental_share\": 0.006933333333333333, \"burn_share\": 0.8615413333333333, \"incentive\": 0.0021333333333333334, \"total_rental_cost\": 260.0}\n\nUnrented incentive: this executor's listed or diluted rate is below 1 x the average filler revenue for its GPU configuration, so the difference is paid on top of the line above. Formula: unbucketed_share * gpu_count * floor_top_up_rate / unbucketed_rental_cost (paid_fraction < 1: the pool had room for only that part of spot pay and floor top-ups). >>> {\"executor_id\": \"00000000-0000-0000-0000-000000000008\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"event\": \"secure_filler_revenue_floor_applied\", \"hourly_rate\": 10.0, \"unrented_cap_multiplier\": 1.0, \"diluted_rate\": 10.0, \"floored_rate\": 14.0, \"filler_revenue_per_gpu_hour\": 14.0, \"floor_top_up_rate\": 4.0, \"unbucketed_share\": 0.0015253333333333334, \"unbucketed_rental_cost\": 57.2, \"paid_fraction\": 1.0, \"top_up_incentive\": 0.0008533333333333333, \"incentive\": 0.002986666666666667}",
+      "incentive_reasons": [],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": 10,
+      "availability_errors": null,
+      "pod_ssh": null
+    },
+    "outdated": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-000000000009",
+      "score": 1,
+      "synthetic_job_score": 1,
+      "scored_at": "2026-09-28T00:05:00+00:00",
+      "incentive": 0,
+      "incentive_rented": 0,
+      "incentive_idle": 0,
+      "incentive_source": "zero_incentive",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "mining_v1",
+      "incentive_formula_inputs": {
+        "score": 1,
+        "mining_share": 0.13,
+        "mining_score": 0,
+        "total_mining_score": 0.05625,
+        "rental_share": 0.006933333333333333,
+        "rental_share_raw": 0.006933333333333333,
+        "total_burn_emission": 0.87,
+        "burn_share": 0.8615413333333333,
+        "gpu_portion": null,
+        "gpu_model": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "total_gpu_count": null,
+        "sysbox_multiplier": null,
+        "uptime_multiplier": null,
+        "driver_multiplier": null,
+        "validator_tao_price_usd": 500,
+        "validator_alpha_rate_tao_per_block": 0.5,
+        "estimated_epoch_emission_usd": 90000,
+        "tempo_blocks": 360,
+        "seconds_per_block": 12,
+        "fixed_ratio": 0.5
+      },
+      "log_status": "success",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: This node is not running the current example:v2 image. On a standard stack, confirm executor-executor-runner-1 and executor-watchtower-1 are running so Watchtower can pull and redeploy the latest executor automatically. If auto-update stopped, follow https://docs.lium.io/providers/nodes/gpu-power-cap#the-standard-stack-which-stopped-updating. While the node is free it fails validation, earns nothing and is off the rent list until the executor image matches the current release; a rented node keeps its rental and incentive. >>> {\"executor_id\": \"00000000-0000-0000-0000-000000000009\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"reason\": \"outdated_executor_image\", \"incentive\": 0.0, \"executor_image_status\": \"OUTDATED\", \"observed_digest\": null, \"expected_digest\": null, \"expected_ref\": \"example:v2\"}\n\nIncentive score is calculated successfully. Formula: mining_share * mining_score / total_mining_score >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-000000000009\", \"mining_score\": 0, \"total_mining_score\": 0.05625, \"mining_share\": 0.13, \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"incentive\": 0.0}",
+      "incentive_reasons": [
+        {
+          "reason": "outdated_executor_image",
+          "message_for_miner": "This node is not running the current example:v2 image. On a standard stack, confirm executor-executor-runner-1 and executor-watchtower-1 are running so Watchtower can pull and redeploy the latest executor automatically. If auto-update stopped, follow https://docs.lium.io/providers/nodes/gpu-power-cap#the-standard-stack-which-stopped-updating. While the node is free it fails validation, earns nothing and is off the rent list until the executor image matches the current release; a rented node keeps its rental and incentive.",
+          "context": {
+            "executor_id": "00000000-0000-0000-0000-000000000009",
+            "gpu_model": "NVIDIA H100 80GB HBM3",
+            "gpu_count": 8,
+            "incentive": 0,
+            "executor_image_status": "OUTDATED",
+            "observed_digest": null,
+            "expected_digest": null,
+            "expected_ref": "example:v2"
+          }
+        }
+      ],
+      "ssh_pub_keys": null,
+      "executor_image": {
+        "status": "OUTDATED",
+        "expected_ref": "example:v2"
+      },
+      "batch_total": 10,
+      "availability_errors": null,
+      "pod_ssh": null
+    },
+    "failed": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-00000000000a",
+      "score": 0,
+      "synthetic_job_score": 0,
+      "scored_at": "2026-09-28T00:05:00+00:00",
+      "incentive": 0,
+      "incentive_rented": null,
+      "incentive_idle": null,
+      "incentive_source": "unknown",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "mining_v1",
+      "incentive_formula_inputs": {
+        "score": 0,
+        "mining_share": 0.13,
+        "mining_score": null,
+        "total_mining_score": 0.05625,
+        "rental_share": 0.006933333333333333,
+        "rental_share_raw": 0.006933333333333333,
+        "total_burn_emission": 0.87,
+        "burn_share": 0.8615413333333333,
+        "gpu_portion": null,
+        "gpu_model": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "total_gpu_count": null,
+        "sysbox_multiplier": null,
+        "uptime_multiplier": null,
+        "driver_multiplier": null,
+        "validator_tao_price_usd": 500,
+        "validator_alpha_rate_tao_per_block": 0.5,
+        "estimated_epoch_emission_usd": 90000,
+        "tempo_blocks": 360,
+        "seconds_per_block": 12,
+        "fixed_ratio": 0.5
+      },
+      "log_status": "error",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: No subnet incentive: validation did not pass this cycle (PIPELINE_VALIDATION_ERROR). Fix the failed check to earn; the node's validation log names it. >>> {\"executor_id\": \"00000000-0000-0000-0000-00000000000a\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"reason\": \"validation_failed\", \"incentive\": 0.0, \"reason_code\": \"PIPELINE_VALIDATION_ERROR\", \"check_id\": null, \"remediation\": null}\n\nMining score is not set for job result. This should not happen. >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-00000000000a\", \"score\": 0.0, \"job_score\": 0.0, \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8}",
+      "incentive_reasons": [
+        {
+          "reason": "validation_failed",
+          "message_for_miner": "No subnet incentive: validation did not pass this cycle (PIPELINE_VALIDATION_ERROR). Fix the failed check to earn; the node's validation log names it.",
+          "context": {
+            "executor_id": "00000000-0000-0000-0000-00000000000a",
+            "gpu_model": "NVIDIA H100 80GB HBM3",
+            "gpu_count": 8,
+            "incentive": 0,
+            "reason_code": "PIPELINE_VALIDATION_ERROR",
+            "check_id": null,
+            "remediation": null
+          }
+        }
+      ],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": 10,
+      "availability_errors": null,
+      "pod_ssh": null
+    },
+    "excluded": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "excluded",
+      "executor_uuid": "00000000-0000-0000-0000-00000000000b",
+      "score": 1,
+      "synthetic_job_score": 1,
+      "scored_at": "2026-09-28T00:05:00+00:00",
+      "incentive": 0,
+      "incentive_rented": 0,
+      "incentive_idle": 0,
+      "incentive_source": "zero_incentive",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "mining_v1",
+      "incentive_formula_inputs": {
+        "score": 1,
+        "mining_share": 0.13,
+        "mining_score": 0,
+        "total_mining_score": 0.05625,
+        "rental_share": 0.006933333333333333,
+        "rental_share_raw": 0.006933333333333333,
+        "total_burn_emission": 0.87,
+        "burn_share": 0.8615413333333333,
+        "gpu_portion": null,
+        "gpu_model": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "total_gpu_count": null,
+        "sysbox_multiplier": null,
+        "uptime_multiplier": null,
+        "driver_multiplier": null,
+        "validator_tao_price_usd": 500,
+        "validator_alpha_rate_tao_per_block": 0.5,
+        "estimated_epoch_emission_usd": 90000,
+        "tempo_blocks": 360,
+        "seconds_per_block": 12,
+        "fixed_ratio": 0.5
+      },
+      "log_status": "success",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: No subnet incentive: this validator's configuration excludes this hotkey from scoring. The executor is still validated and rentable as usual. >>> {\"executor_id\": \"00000000-0000-0000-0000-00000000000b\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"reason\": \"hotkey_excluded_from_scoring\", \"incentive\": 0.0}\n\nIncentive score is calculated successfully. Formula: mining_share * mining_score / total_mining_score >>> {\"hotkey\": \"excluded\", \"executor_id\": \"00000000-0000-0000-0000-00000000000b\", \"mining_score\": 0, \"total_mining_score\": 0.05625, \"mining_share\": 0.13, \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"incentive\": 0.0}",
+      "incentive_reasons": [
+        {
+          "reason": "hotkey_excluded_from_scoring",
+          "message_for_miner": "No subnet incentive: this validator's configuration excludes this hotkey from scoring. The executor is still validated and rentable as usual.",
+          "context": {
+            "executor_id": "00000000-0000-0000-0000-00000000000b",
+            "gpu_model": "NVIDIA H100 80GB HBM3",
+            "gpu_count": 8,
+            "incentive": 0
+          }
+        }
+      ],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": 1,
+      "availability_errors": null,
+      "pod_ssh": null
+    },
+    "missing_price": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-00000000000c",
+      "score": 1,
+      "synthetic_job_score": 1,
+      "scored_at": null,
+      "incentive": 0,
+      "incentive_rented": 0,
+      "incentive_idle": 0,
+      "incentive_source": "zero_incentive",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "rental_price_v2",
+      "incentive_formula_inputs": {
+        "rental_share": 0,
+        "rental_share_raw": 0,
+        "total_burn_emission": 0.87,
+        "burn_share": 0.87,
+        "gpu_model": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "hourly_rate": 10,
+        "unrented_cap_multiplier": 1,
+        "sysbox_multiplier": 1,
+        "driver_multiplier": 1,
+        "effective_rate": 10,
+        "total_rental_cost": 80,
+        "count_bucket": 8,
+        "bucket_reassigned_from": null,
+        "bucket_reassigned_from_multiplier": null,
+        "max_cap": 256,
+        "total_unrented_by_gpu_type": 8,
+        "cap_dilution_applied": false,
+        "validator_tao_price_usd": null,
+        "validator_alpha_rate_tao_per_block": null,
+        "estimated_epoch_emission_usd": 0,
+        "tempo_blocks": 360,
+        "seconds_per_block": 12,
+        "fixed_ratio": 0.5
+      },
+      "log_status": "success",
+      "log_text": "ok\n\n Incentive Scores Calculation Logs: Rental price incentive for executor is calculated successfully. Formula: rental_share * gpu_count * effective_rate / total_rental_cost >>> {\"hotkey\": \"synthetic-miner\", \"executor_id\": \"00000000-0000-0000-0000-00000000000c\", \"gpu_model\": \"NVIDIA H100 80GB HBM3\", \"gpu_count\": 8, \"hourly_rate\": 10.0, \"sysbox_runtime\": true, \"sysbox_multiplier\": 1.0, \"provider_discord_connected\": true, \"nvidia_driver_version\": \"\", \"driver_multiplier\": 1.0, \"unrented_cap_multiplier\": 1.0, \"effective_rate\": 10.0, \"total_unrented_by_gpu_type\": 8, \"count_bucket\": 8, \"max_cap\": 256, \"cap_dilution_applied\": false, \"rental_share\": 0.0, \"burn_share\": 0.87, \"incentive\": 0.0, \"total_rental_cost\": 80.0}",
+      "incentive_reasons": [],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": 1,
+      "availability_errors": null,
+      "pod_ssh": null
+    },
+    "early": {
+      "specs": {
+        "gpu": {
+          "count": 8,
+          "details": []
+        },
+        "cpu": {
+          "model": "synthetic",
+          "count": 16
+        },
+        "ram": {
+          "total": 128,
+          "used": 64,
+          "free": 64
+        }
+      },
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-00000000000d",
+      "score": 0,
+      "synthetic_job_score": 0,
+      "scored_at": null,
+      "incentive": 0,
+      "incentive_rented": null,
+      "incentive_idle": null,
+      "incentive_source": "unknown",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "mining_v1",
+      "incentive_formula_inputs": {
+        "score": 0,
+        "mining_share": null,
+        "mining_score": null,
+        "total_mining_score": null,
+        "rental_share": null,
+        "rental_share_raw": null,
+        "total_burn_emission": null,
+        "burn_share": null,
+        "gpu_portion": null,
+        "gpu_model": "NVIDIA H100 80GB HBM3",
+        "gpu_count": 8,
+        "total_gpu_count": null,
+        "sysbox_multiplier": null,
+        "uptime_multiplier": null,
+        "driver_multiplier": null,
+        "validator_tao_price_usd": null,
+        "validator_alpha_rate_tao_per_block": null,
+        "estimated_epoch_emission_usd": null,
+        "tempo_blocks": null,
+        "seconds_per_block": null,
+        "fixed_ratio": null
+      },
+      "log_status": "success",
+      "log_text": "ok",
+      "incentive_reasons": [],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": null,
+      "availability_errors": [
+        {
+          "reason_code": "EXECUTOR_UNREACHABLE_BY_MINER"
+        }
+      ],
+      "pod_ssh": null
+    },
+    "ssh_only": {
+      "specs": null,
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "00000000-0000-0000-0000-00000000000e",
+      "score": 0,
+      "synthetic_job_score": 0,
+      "scored_at": null,
+      "incentive": 0,
+      "incentive_rented": null,
+      "incentive_idle": null,
+      "incentive_source": "unknown",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "mining_v1",
+      "incentive_formula_inputs": {
+        "score": 0,
+        "mining_share": null,
+        "mining_score": null,
+        "total_mining_score": null,
+        "rental_share": null,
+        "rental_share_raw": null,
+        "total_burn_emission": null,
+        "burn_share": null,
+        "gpu_portion": null,
+        "gpu_model": null,
+        "gpu_count": 0,
+        "total_gpu_count": null,
+        "sysbox_multiplier": null,
+        "uptime_multiplier": null,
+        "driver_multiplier": null,
+        "validator_tao_price_usd": null,
+        "validator_alpha_rate_tao_per_block": null,
+        "estimated_epoch_emission_usd": null,
+        "tempo_blocks": null,
+        "seconds_per_block": null,
+        "fixed_ratio": null
+      },
+      "log_status": "success",
+      "log_text": "ok",
+      "incentive_reasons": [],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": null,
+      "availability_errors": null,
+      "pod_ssh": [
+        {
+          "pod_id": "00000000-0000-0000-0000-00000000000f",
+          "result": "timeout",
+          "errno": null,
+          "fleet_ok": true
+        }
+      ]
+    },
+    "placeholder": {
+      "specs": null,
+      "miner_hotkey": "synthetic-miner",
+      "executor_uuid": "11111111-1111-1111-1111-111111111111",
+      "score": 0,
+      "synthetic_job_score": 0,
+      "scored_at": null,
+      "incentive": 0,
+      "incentive_rented": null,
+      "incentive_idle": null,
+      "incentive_source": "unknown",
+      "node_state_at_cycle": "idle",
+      "incentive_formula_version": "mining_v1",
+      "incentive_formula_inputs": {
+        "score": 0,
+        "mining_share": null,
+        "mining_score": null,
+        "total_mining_score": null,
+        "rental_share": null,
+        "rental_share_raw": null,
+        "total_burn_emission": null,
+        "burn_share": null,
+        "gpu_portion": null,
+        "gpu_model": null,
+        "gpu_count": 0,
+        "total_gpu_count": null,
+        "sysbox_multiplier": null,
+        "uptime_multiplier": null,
+        "driver_multiplier": null,
+        "validator_tao_price_usd": null,
+        "validator_alpha_rate_tao_per_block": null,
+        "estimated_epoch_emission_usd": null,
+        "tempo_blocks": null,
+        "seconds_per_block": null,
+        "fixed_ratio": null
+      },
+      "log_status": "success",
+      "log_text": "ok",
+      "incentive_reasons": [],
+      "ssh_pub_keys": null,
+      "executor_image": null,
+      "batch_total": 1,
+      "availability_errors": null,
+      "pod_ssh": null
+    }
+  }
+}
