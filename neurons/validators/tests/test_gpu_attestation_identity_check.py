@@ -238,17 +238,19 @@ async def test_verified_cards_pass_and_are_pinned(context_factory):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "prefix, newer, binding",
+    "prefix, newer, binding, read",
     [
         # another node's pass pinned the same identity elsewhere between this check's read and its anchor write
-        ("gpu_identity:id:", "gpu-other", True),
+        ("gpu_identity:id:", "gpu-other", True, False),
+        # handed as read already: the write judges the pin against what it would bind, not against the read
+        ("gpu_identity:id:", "gpu-other", True, True),
         # a newer reading of the same card (a VBIOS update) landed in between: not a binding, so the claim stands
-        ("gpu_identity:hw:", '{"vbios": "newer"}', False),
+        ("gpu_identity:hw:", '{"vbios": "newer"}', False, False),
     ],
 )
 # a re-anchor on a cycle a later check failed (failed write, reset) moves the anchor too: same recheck
 @pytest.mark.parametrize("write", ["pass", "failed", "reset"])
-async def test_a_pin_changed_since_the_check_read_it(context_factory, prefix, newer, binding, write):
+async def test_a_pin_changed_since_the_check_read_it(context_factory, prefix, newer, binding, read, write):
     ca = FakeCa()
     a = ca.card()
     service = _service()
@@ -258,6 +260,8 @@ async def test_a_pin_changed_since_the_check_read_it(context_factory, prefix, ne
     await service.redis.set(changed_key, newer)
     hotkey, executor = ctx.miner_hotkey, str(ctx.executor.uuid)
     seen, pins = result.updates["gpu_anchor_holders_seen"], result.updates["gpu_identity_pins"]
+    if read:
+        pins = {**pins, changed_key: [newer, pins[changed_key][1]]}
     if write == "reset":
         lost = await service.clear_verified_job_info(
             hotkey, executor, reanchor_uuids=ctx.state.gpu_uuids, holders_seen=seen, pins=pins

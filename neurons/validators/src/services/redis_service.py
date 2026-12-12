@@ -1866,7 +1866,7 @@ class RedisService:
         holder other than the one the identity check read this cycle (`holders_seen`; None: no identity pass finished
         its reads, so any holder), or that holder still anchoring the card with its pass mark there. A lost claim adds
         nothing to the record's count. So does a pass whose binding pins (`pins`: key -> [value read, value to write])
-        now hold another value: it keeps the old anchor and renews nothing. A hardware pin that now holds another value
+        now hold a value other than the one it would write: it keeps the old anchor and renews nothing. A hardware pin that now holds another value
         is kept as it is and blocks nothing. The holders' records and pass marks are
         watched with the cards, so a holder renewed before the commit aborts it and the retry sees the renewal. A set
         anchor carries `anchored_at`, the time it took on a card it did not have (the index build ranks by it). A pass (`listed`: the cards it lists) whose
@@ -1918,17 +1918,23 @@ class RedisService:
                             for h, r in zip(others, raw_records)
                         }
                     # the identity pass's per-card pins as they are now (watched, so a change before the commit re-runs
-                    # this): a binding pin (UUID <-> identity, serial -> UUID) bound to anything but what the pass read
-                    # or would write means its verdict is stale. A hardware pin that changed is only a newer reading of
-                    # the card (a VBIOS update): it is kept, not overwritten, and decides nothing
+                    # this): a binding pin (UUID <-> identity, serial -> UUID) bound to anything but what the pass would
+                    # write conflicts, whatever the check read, so the anchor never commits against it. A hardware pin
+                    # moved from both is only a newer reading of the card (a VBIOS update): kept, and decides nothing
                     pins_moved = False
                     newer_hw: set[str] = set()
                     if pins:
                         await pipe.watch(*pins)
                         pins_now = dict(zip(pins, [_decoded(v) for v in await pipe.mget(list(pins))]))
-                        moved_keys = {k for k, v in pins_now.items() if v is not None and v not in pins[k]}
-                        newer_hw = {k for k in moved_keys if k.startswith(f"{GPU_IDENTITY_HW_KEY}:")}
-                        pins_moved = bool(moved_keys - newer_hw)
+                        newer_hw = {
+                            k for k, v in pins_now.items()
+                            if k.startswith(f"{GPU_IDENTITY_HW_KEY}:") and v is not None and v not in pins[k]
+                        }
+                        pins_moved = any(
+                            v is not None and gpu_uuid_key(v) != gpu_uuid_key(pins[k][1])
+                            for k, v in pins_now.items()
+                            if not k.startswith(f"{GPU_IDENTITY_HW_KEY}:")
+                        )
                     if pins_moved or any(
                         holders[u] is not None
                         and holders[u] != field
