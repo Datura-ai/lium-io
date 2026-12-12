@@ -1836,7 +1836,8 @@ class RedisService:
         identity from this cycle's identity check, pin findings left out), so a failed cycle's re-anchor leaves no
         proof for the cards it left. A claim under another hotkey is compared with `claimed` (every identity the check
         verified; `attested` when not given), the check's own hold test. A card another hotkey's live holder still
-        anchors keeps that holder's index entry. Only the records involved are
+        anchors keeps that holder's index entry; an entry whose holder is released (pass mark lapsed, or its record no
+        longer anchors the card) goes to the anchor that writes the card, in the same commit. Only the records involved are
         watched (by their version keys); after WRITE_ATTEMPTS aborts nothing is applied and ReadChanged is raised, which
         withholds the run's verdict (VALIDATOR_REDIS_UNAVAILABLE) instead of scoring it."""
         async with self.redis.pipeline(transaction=True) as pipe:
@@ -1857,9 +1858,9 @@ class RedisService:
                     claims = claimed if claimed is not None else attested or {}
                     # a card the anchor already had is the node's own: never a claim, never taken from its holder
                     taken = [u for u in new if u not in old]
-                    others = sorted(
-                        {holders[u] for u in taken if holders[u] and holders[u] != field}
-                    )
+                    # every other holder of a card in either set: the takeover test reads those of the taken cards, the
+                    # entry write tells a live one (kept) from a released one (reclaimed) for any card it writes
+                    others = sorted({h for h in holders.values() if h and h != field})
                     passes: dict[str, str | None] = {}
                     proofs: dict[str, str | None] = {}
                     records: dict[str, list[str]] = {}
@@ -1928,15 +1929,16 @@ class RedisService:
                             ex=GPU_HOLDER_RELEASE_SECONDS,
                         )
                     for u in new:
-                        # a card new to the anchor takes its entry unless another live holder still anchors it (a
-                        # coexisting claim under another hotkey); any other only fills a gap
+                        # the anchor takes the entry of each card it anchors unless another live holder still anchors
+                        # it (a coexisting claim under another hotkey); a released entry (pass lapsed or record moved
+                        # off the card) is reclaimed in this same watched commit, so it never outlasts its holder
                         incumbent = holders.get(u)
                         live = (
                             incumbent not in (None, field)
                             and u in records.get(incumbent, [])
                             and passes.get(incumbent) is not None
                         )
-                        pipe.set(gpu_anchor_holder_key(u), field, nx=u not in taken or live)
+                        pipe.set(gpu_anchor_holder_key(u), field, nx=live)
                     await pipe.execute()
                     return lost
                 except redis.exceptions.WatchError:

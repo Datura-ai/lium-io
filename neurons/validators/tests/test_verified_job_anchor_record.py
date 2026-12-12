@@ -561,13 +561,25 @@ async def test_a_claim_whose_card_has_a_pin_finding_is_still_held_by_the_live_ho
 
 
 @pytest.mark.asyncio
-async def test_a_node_keeping_its_anchor_never_takes_a_card_another_node_holds():
+@pytest.mark.parametrize(
+    ("other_anchors", "other_passed", "kept"),
+    [(True, True, True), (True, False, False), (False, True, False), (False, False, False)],
+    ids=["live", "pass-lapsed", "record-moved", "gone"],
+)
+async def test_a_node_keeping_its_anchor_keeps_a_live_holders_entry_and_reclaims_a_released_one(
+    other_anchors, other_passed, kept
+):
     service = _redis_service()
     await service.redis.set("gpu_anchor:holder:gpu-001", f"hk2:{OTHER}")
+    if other_anchors:
+        await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk2:{OTHER}", json.dumps({"count": 2, "uuids": "gpu-001"}))
+    if other_passed:
+        await service.redis.set(f"gpu_identity:pass:hk2:{OTHER}", str(time.time()))
     await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 3, "uuids": "gpu-001"}))
     record = await service.get_verified_job_info("hk", EXECUTOR)
     await service.set_verified_job_info("hk", EXECUTOR, prev_info=record, uuids="gpu-001")
-    assert await _holder(service, "gpu-001") == f"hk2:{OTHER}"
+    # a coexisting live holder keeps its entry; a released one never keeps the card from the anchor that still passes
+    assert await _holder(service, "gpu-001") == (f"hk2:{OTHER}" if kept else f"hk:{EXECUTOR}")
     assert (await service.get_verified_job_info("hk", EXECUTOR))["count"] == 4
 
 
