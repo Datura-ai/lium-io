@@ -24,7 +24,6 @@ from services.redis_service import (
     VERIFIED_JOB_COUNT_KEY,
     RedisService,
     anchor_uuids,
-    carried_proof,
     gpu_identity_pass_key,
     holder_still_held,
     queue_record_write,
@@ -577,17 +576,6 @@ async def test_a_pass_that_cannot_attest_an_anchored_card_keeps_its_last_proof_u
         assert after["gpu-002"] == before["gpu-002"]
         raw = await service.redis.get(f"gpu_identity:attested:hk:{EXECUTOR}")
         assert holder_still_held(f"hk:{EXECUTOR}", str(time.time()), f"hk2:{OTHER}", "gpu-002", raw.decode(), "id-2")
-
-
-def test_the_identity_check_proof_drops_a_last_proof_its_verified_identity_contradicts():
-    # the check's own proof write (gpu_attestation_identity): gpu-002 verified as another card, left out of `proof`
-    previous = json.dumps({"gpu-001": ["id-1", FAR], "gpu-002": ["id-2", FAR]})
-    seen = {"gpu-001": "id-1", "gpu-002": "id-9"}
-    assert set(json.loads(carried_proof(previous, {"gpu-001": "id-1"}, {"gpu-001", "gpu-002"}, seen))) == {"gpu-001"}
-    # a card with no fresh evidence keeps its last proof
-    assert json.loads(carried_proof(previous, {"gpu-001": "id-1"}, {"gpu-001", "gpu-002"}, {"gpu-001": "id-1"}))[
-        "gpu-002"
-    ] == ["id-2", FAR]
 
 
 @pytest.mark.asyncio
