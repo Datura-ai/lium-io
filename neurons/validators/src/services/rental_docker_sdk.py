@@ -667,10 +667,16 @@ class RentalDockerSdkClient:
             return distribution["Descriptor"]["digest"]
 
         async def ask() -> str:
-            if auth_config:
-                with suppress(Exception):
-                    return await digest(auth_config)
-            return await digest({})
+            if not auth_config:
+                return await digest({})
+            try:
+                return await digest(auth_config)
+            except Exception as exc:
+                credentialed = exc
+            with suppress(Exception):
+                return await digest({})
+            # both failed: the registry's answer to this rent's credentials names the cause, never the anonymous one
+            raise credentialed
 
         try:
             return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
