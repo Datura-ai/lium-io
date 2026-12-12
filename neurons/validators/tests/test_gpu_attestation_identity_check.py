@@ -324,12 +324,39 @@ async def test_an_anchor_handed_no_pins_still_meets_the_binding(key, value, clai
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "key, value, claimed, taken",
+    [
+        ("gpu_identity:uuid:gpu-a", "card-x", {}, False),  # pinned before, unattested now: identity_changed
+        ("gpu_identity:uuid:gpu-a", "card-x", {"gpu-a": "card-y"}, False),  # an attested UUID pinned to another card
+        ("gpu_identity:uuid:gpu-a", "card-y", {"gpu-a": "card-y"}, True),  # its own binding
+        ("gpu_identity:uuid:gpu-b", "card-x", {}, True),  # another UUID's binding
+    ],
+)
+async def test_a_first_anchor_under_enforcement_meets_the_uuid_pin(key, value, claimed, taken):
+    # under enforcement the check fails a node on identity_changed/identity_moved, so a first anchor's write does too
+    import services.redis_service as redis_service
+
+    service = _service()
+    await service.redis.set(key, value)
+    with patch.object(redis_service.settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", True):
+        lost = await service.set_verified_job_info(
+            "hk", "ex", prev_info={}, success=True, uuids="GPU-a", holders_seen={}, claimed=claimed
+        )
+    assert lost is (not taken)
+    assert bool((await service.get_verified_job_info("hk", "ex", "hk") or {}).get("uuids")) is taken
+    assert await service.redis.get(key) == value.encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "key, value, claimed, moved",
     [
         ("gpu_identity:uuid:gpu-a", "card-x", {"gpu-a": "card-y"}, True),  # an attested UUID pinned to another card
         ("gpu_identity:id:card-y", "gpu-b", {"gpu-a": "card-y"}, True),  # the card is pinned under another UUID
-        ("gpu_identity:uuid:gpu-a", "card-x", {}, False),  # a pinned UUID this pass did not attest
+        # pinned before, unattested now: the check's attested_before_unavailable_now (identity_changed)
+        ("gpu_identity:uuid:gpu-a", "card-x", {}, True),
         ("gpu_identity:uuid:gpu-a", "card-y", {"gpu-a": "card-y"}, False),  # its own binding
+        ("gpu_identity:uuid:gpu-b", "card-x", {}, False),  # another UUID's binding
     ],
 )
 async def test_a_reanchor_handed_no_pins_meets_the_binding_both_ways(key, value, claimed, moved):

@@ -1939,22 +1939,24 @@ class RedisService:
                         )
                     # each card the anchor takes is checked against its binding as it is now, with or without the
                     # check's pins (a pass under a finding hands none), by the identity check's own policy
-                    # (_reanchor_refused): an attested card pinned under another UUID keeps the old anchor, and on a
-                    # re-anchor so does an attested UUID pinned to another card. A UUID string alone proves nothing,
-                    # so a first anchor listing a pinned UUID, or a UUID this pass did not attest, coexists (watched)
+                    # (_reanchor_refused): an attested card pinned under another UUID keeps the old anchor. A UUID pinned
+                    # to a card other than the one this pass attested under it, or pinned while this pass could not
+                    # attest it (attested_before_unavailable_now: identity_changed), keeps it too on a re-anchor, and on
+                    # a first anchor under enforcement, where that finding fails the node. A shadow first anchor listing
+                    # a pinned UUID coexists, as the check lets it (watched)
+                    strict = bool(old) or settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED
                     bound = {}
                     for u in taken:
                         identity = claims.get(u)
-                        if not identity:
-                            continue
-                        bound[f"{GPU_IDENTITY_ID_KEY}:{identity}"] = u
-                        if old:
+                        if identity:
+                            bound[f"{GPU_IDENTITY_ID_KEY}:{identity}"] = u
+                        if strict:
                             bound.update(dict.fromkeys(pin_spellings(GPU_IDENTITY_UUID_KEY, u), identity))
                     if bound:
                         await pipe.watch(*bound)
                         bound_now = [_decoded(v) for v in await pipe.mget(list(bound))]
                         pins_moved = pins_moved or any(
-                            v is not None and gpu_uuid_key(v) != gpu_uuid_key(want)
+                            v is not None and (want is None or gpu_uuid_key(v) != gpu_uuid_key(want))
                             for v, want in zip(bound_now, bound.values())
                         )
                     if pins_moved or any(
