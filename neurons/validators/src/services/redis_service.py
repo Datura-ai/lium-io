@@ -1846,7 +1846,8 @@ class RedisService:
             listed=listed if success else None,
             attested=attested,
             claimed=claimed,
-            pins=pins if success else None,
+            # checked on every write that can move the anchor; written only with a passing renewal (`listed`)
+            pins=pins,
         )
 
     async def _write_record(
@@ -2069,6 +2070,7 @@ class RedisService:
         holders_seen: dict | None = None,
         attested: dict | None = None,
         claimed: dict | None = None,
+        pins: dict | None = None,
     ):
         # a changed model:count is reset once, then verified from scratch as it is now
         spec = respec or prev_info.get('spec', '')
@@ -2083,10 +2085,10 @@ class RedisService:
         }
         field = _verified_job_field(miner_hotkey, executor_id)
         if held:
-            lost = await self._write_held_reset(field, data, prev_info, holders_seen, attested, claimed)
+            lost = await self._write_held_reset(field, data, prev_info, holders_seen, attested, claimed, pins)
         else:
             lost = await self._write_record(
-                field, lambda current: data, holders_seen, attested=attested, claimed=claimed
+                field, lambda current: data, holders_seen, attested=attested, claimed=claimed, pins=pins
             )
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the
@@ -2117,6 +2119,7 @@ class RedisService:
         holders_seen: dict | None = None,
         attested: dict | None = None,
         claimed: dict | None = None,
+        pins: dict | None = None,
     ) -> bool:
         """DAH-6951: a held reset reconciled with the record as it is now, read and written in one watched
         transaction: a pass that writes the record (an express pass's new GPU anchor) between the read and the write
@@ -2127,6 +2130,7 @@ class RedisService:
             holders_seen,
             attested=attested,
             claimed=claimed,
+            pins=pins,
         )
 
     async def get_verified_job_info(self, miner_hotkey: str, executor_id: str, listed_owner_hotkey: str | None = None):

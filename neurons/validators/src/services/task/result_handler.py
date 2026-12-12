@@ -498,6 +498,8 @@ class ResultHandler:
                     holders_seen=holders_seen,
                     attested=context.gpu_attested_identities,
                     claimed=context.gpu_claimed_identities,
+                    # a re-anchor rechecks the binding pins its identity check read, as a passing write does
+                    pins=context.gpu_identity_pins if reanchor else None,
                 )
                 if hold_reset is not None and hold_reset(reset):
                     return False
@@ -515,6 +517,7 @@ class ResultHandler:
                     holders_seen=holders_seen,
                     attested=context.gpu_attested_identities,
                     claimed=context.gpu_claimed_identities,
+                    pins=context.gpu_identity_pins if reanchor_uuids else None,
                 )
         return lost is True
 

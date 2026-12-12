@@ -246,7 +246,9 @@ async def test_verified_cards_pass_and_are_pinned(context_factory):
         ("gpu_identity:hw:", '{"vbios": "newer"}', False),
     ],
 )
-async def test_a_pin_changed_since_the_check_read_it(context_factory, prefix, newer, binding):
+# a re-anchor on a cycle a later check failed (failed write, reset) moves the anchor too: same recheck
+@pytest.mark.parametrize("write", ["pass", "failed", "reset"])
+async def test_a_pin_changed_since_the_check_read_it(context_factory, prefix, newer, binding, write):
     ca = FakeCa()
     a = ca.card()
     service = _service()
@@ -255,12 +257,24 @@ async def test_a_pin_changed_since_the_check_read_it(context_factory, prefix, ne
     changed_key = next(k for k in result.updates["gpu_identity_pins"] if k.startswith(prefix))
     await service.redis.set(changed_key, newer)
     hotkey, executor = ctx.miner_hotkey, str(ctx.executor.uuid)
-    lost = await service.set_verified_job_info(
-        hotkey, executor, prev_info={}, uuids=ctx.state.gpu_uuids,
-        holders_seen=result.updates["gpu_anchor_holders_seen"], pins=result.updates["gpu_identity_pins"],
-    )
+    seen, pins = result.updates["gpu_anchor_holders_seen"], result.updates["gpu_identity_pins"]
+    if write == "reset":
+        lost = await service.clear_verified_job_info(
+            hotkey, executor, reanchor_uuids=ctx.state.gpu_uuids, holders_seen=seen, pins=pins
+        )
+    else:
+        lost = await service.set_verified_job_info(
+            hotkey, executor, prev_info={}, success=write == "pass", uuids=ctx.state.gpu_uuids,
+            holders_seen=seen, pins=pins,
+        )
     # the changed pin is never overwritten
     assert await service.redis.get(changed_key) == newer.encode()
+    if write != "pass":
+        # only a passing write commits pins; the anchor follows the binding recheck
+        assert not await service.redis.get("gpu_identity:uuid:gpu-a")
+        assert lost is binding
+        assert bool((await service.get_verified_job_info(hotkey, executor, hotkey) or {}).get("uuids")) is not binding
+        return
     if binding:
         # the claim is lost: no pin, no anchor and no index entry for this node
         assert lost is True
