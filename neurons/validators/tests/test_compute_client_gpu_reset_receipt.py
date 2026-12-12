@@ -48,6 +48,7 @@ def client():
     client.lock = asyncio.Lock()
     client.logging_extra = {}
     client.miner_service = MagicMock(redis_service=service)
+    client._lead_lock = MagicMock(local=MagicMock(token=LEAD_TOKEN))
     client.deleted_pod_ids = set()
     client.unrecorded_create_acceptances = {}
     client.resume_by_pod_id = {}
@@ -157,6 +158,44 @@ async def test_a_reset_whose_answer_cannot_be_kept_is_never_run(client):
     client.miner_service.handle_container.assert_not_awaited()
     assert client.message_queue == [client.miner_service._handle_container_error.return_value]
     assert await kept_answer(client) is None  # the claim is released: a resend may start it
+
+
+@pytest.mark.asyncio
+async def test_a_reset_whose_claim_write_lost_its_reply_is_released_and_runs_on_the_resend(client):
+    service = client.miner_service.redis_service
+    claim = service.claim_backend_command
+
+    async def claimed_then_reply_lost(*args):
+        await claim(*args)
+        raise ConnectionError("reply lost")
+
+    service.claim_backend_command = claimed_then_reply_lost
+    await client.miner_driver(reset())
+    service.claim_backend_command = claim
+
+    await client.miner_driver(reset())
+
+    assert client.miner_service.handle_container.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_an_end_write_whose_reply_was_lost_still_publishes_the_answer(client, monkeypatch):
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
+    redis = client.miner_service.redis_service.redis
+    run, lost = redis.eval, []
+
+    async def eval_losing_the_end_writes_reply(script, numkeys, *args):
+        written = await run(script, numkeys, *args)
+        if numkeys == 1 and '"finished"' in args[2] and not lost:
+            lost.append(written)
+            raise ConnectionError("reply lost")
+        return written
+
+    redis.eval = eval_losing_the_end_writes_reply
+
+    await client.miner_driver(reset())
+
+    assert lost and client.message_queue == [client.miner_service.handle_container.return_value]
 
 
 @pytest.mark.asyncio

@@ -352,6 +352,20 @@ class BackendCommand(BaseModel):
 # replays it as no frames, so even after a rollback a resend is neither answered nor run again.
 CUT_OFF_OWNER = "cut-off"
 
+# KEYS: the command, the connector lead; ARGV: the claim, the lead token. -1: the lead is another connector's; 0: claimed;
+# else the value already held (this claim itself when an earlier try's reply was lost)
+CLAIM_BACKEND_COMMAND = """
+if redis.call('GET', KEYS[2]) ~= ARGV[2] then
+    return -1
+end
+local held = redis.call('GET', KEYS[1])
+if not held then
+    redis.call('SET', KEYS[1], ARGV[1])
+    return 0
+end
+return held
+"""
+
 
 class InflightBackendCreate(BaseModel):
     miner_hotkey: str
@@ -1401,23 +1415,27 @@ class RedisService:
             return
         await self.remove_unacked_container_created(pod_id, saved)
 
-    async def claim_backend_command(self, command_id: str, claim: str) -> BackendCommand | None:
+    async def claim_backend_command(
+        self, command_id: str, claim: str, lead_key: str, lead_token: bytes | str
+    ) -> BackendCommand | None:
+        """None: claimed (by this call, or by an earlier try of it whose reply was lost). Raises ConnectorLeadLost when
+        lead_key no longer holds lead_token: a superseded connector never leaves a claim after the new leader's sweep."""
+        # no expiry: a run outlasting any TTL (a frozen process) must never let a resend start a second run; a dead
+        # process's claim is cleared on the next connector start
         key = f"{BACKEND_COMMAND_PREFIX}{command_id}"
-        while True:
-            # no expiry: a run outlasting any TTL (a frozen process) must never let a resend start a second run; a
-            # dead process's claim is cleared on the next connector start
-            if await self.redis.set(key, claim, nx=True):
-                return None
-            existing = await self.redis.get(key)
-            if existing is not None:
-                existing = BackendCommand.model_validate_json(existing)
-                # Redis may retry SET NX after storing our claim but losing the reply.
-                return None if existing == BackendCommand.model_validate_json(claim) else existing
+        held = await self.redis.eval(CLAIM_BACKEND_COMMAND, 2, key, lead_key, claim, lead_token)
+        if held == -1:
+            raise ConnectorLeadLost(lead_key)
+        if held == 0:
+            return None
+        existing = BackendCommand.model_validate_json(held)
+        return None if existing == BackendCommand.model_validate_json(claim) else existing
 
     async def update_backend_command(
         self, command_id: str, claim: str, value: str, ttl: int
     ) -> bool:
-        """ttl 0 keeps the value until it is deleted. False: the claim was no longer this one, nothing was written."""
+        """ttl 0 keeps the value until it is deleted. False: the claim was no longer this one, nothing was written. A
+        repeat of a write that landed (its reply lost) finds its own value and counts as written."""
         # Compare ownership atomically: a stale job must not touch a retry's claim.
         written = await self.redis.eval(
             """
@@ -1429,6 +1447,8 @@ class RedisService:
                     return redis.call('SET', KEYS[1], ARGV[2])
                 end
                 return redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+            elseif ARGV[2] ~= '' and redis.call('GET', KEYS[1]) == ARGV[2] then
+                return 1
             end
             """,
             1,

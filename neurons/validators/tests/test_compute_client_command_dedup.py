@@ -20,7 +20,7 @@ from payload_models.payloads import (
     SshPubKeyAdded,
     SshPubKeyRemoved,
 )
-from services.redis_service import BACKEND_COMMAND_PREFIX, ConnectorLeadLost, RedisService
+from services.redis_service import BACKEND_COMMAND_PREFIX, CLAIM_BACKEND_COMMAND, ConnectorLeadLost, RedisService
 
 LEAD_KEY, LEAD_TOKEN = "lock:connector-lead", "this-connector"
 
@@ -44,7 +44,17 @@ class FakeRedis:
         self.values.pop(key, None)
 
     async def eval(self, script, numkeys, *args):
-        """The claim compare-and-write; with 2 keys, only while the lead key (KEYS[2]) holds ARGV[3], no expiry."""
+        """The claim, under the lead; else the compare-and-write, with 2 keys only while the lead key (KEYS[2]) holds
+        ARGV[3], no expiry."""
+        if script == CLAIM_BACKEND_COMMAND:
+            key, lead_key, claim, lead_token = args
+            if await self.get(lead_key) != lead_token:
+                return -1
+            held = await self.get(key)
+            if held is None:
+                await self.set(key, claim)
+                return 0
+            return held
         if numkeys == 2:
             key, lead_key, claim, value, lead_token = args
             ttl = 0
@@ -57,6 +67,8 @@ class FakeRedis:
                 await self.set(key, value, ex=ttl)
                 return "OK"
             await self.delete(key)
+            return 1
+        if value and await self.get(key) == value:
             return 1
 
     async def hset(self, key, field, value):
@@ -86,6 +98,7 @@ def client():
     client.lock = asyncio.Lock()
     client.logging_extra = {}
     client.miner_service = MagicMock(redis_service=service)
+    client._lead_lock = MagicMock(local=MagicMock(token=LEAD_TOKEN))
     client._write_backend_create_record = AsyncMock(return_value=True)
     client.deleted_pod_ids = set()
     client.unrecorded_create_acceptances = {}
@@ -189,7 +202,7 @@ async def test_finished_replies_and_failure_without_answer_retry(client, error, 
 @pytest.mark.asyncio
 async def test_restart_clears_only_running_claims_and_retry_answers(client):
     service = client.miner_service.redis_service
-    await service.claim_backend_command("interrupted", json.dumps({"state": "running"}))
+    await service.claim_backend_command("interrupted", json.dumps({"state": "running"}), LEAD_KEY, LEAD_TOKEN)
     await service.redis.set("unrelated", "keep", ex=900)
     await client.miner_driver(request("finished"))
     await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
@@ -204,19 +217,18 @@ async def test_restart_clears_only_running_claims_and_retry_answers(client):
 @pytest.mark.asyncio
 async def test_a_start_clear_that_lost_the_lead_leaves_the_new_leaders_running_claims(client):
     service = client.miner_service.redis_service
-    await service.claim_backend_command("taken-by-new-leader", json.dumps({"state": "running"}))
+    await service.claim_backend_command("taken-by-new-leader", json.dumps({"state": "running"}), LEAD_KEY, LEAD_TOKEN)
     await service.redis.set(LEAD_KEY, "new-leader")  # the lead passed on while this start stalled
     with pytest.raises(ConnectorLeadLost):
         await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
-    await client.miner_driver(request("taken-by-new-leader"))
-    assert client.miner_service.handle_container.await_count == 0
+    assert json.loads(await service.redis.get(BACKEND_COMMAND_PREFIX + "taken-by-new-leader"))["state"] == "running"
 
 
 @pytest.mark.asyncio
 async def test_a_start_clear_refused_by_an_expired_lead_is_retried_under_the_lead_taken_again(client, monkeypatch):
     service = client.miner_service.redis_service
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
-    await service.claim_backend_command("interrupted", json.dumps({"state": "running"}))
+    await service.claim_backend_command("interrupted", json.dumps({"state": "running"}), LEAD_KEY, LEAD_TOKEN)
     await service.redis.delete(LEAD_KEY)  # the lead expired in a stall; nobody else took it
     lead = {"token": LEAD_TOKEN, "refused": 0}
 
@@ -226,6 +238,7 @@ async def test_a_start_clear_refused_by_an_expired_lead_is_retried_under_the_lea
         except ConnectorLeadLost:
             lead["refused"] += 1
             lead["token"] = "re-taken"  # the lead keeper takes the free lead again under a new token
+            client._lead_lock.local.token = lead["token"]
             await service.redis.set(LEAD_KEY, lead["token"])
             raise
 
@@ -256,10 +269,23 @@ async def test_a_failed_write_ending_a_command_is_retried_so_its_resend_replays_
 
 
 @pytest.mark.asyncio
+async def test_a_connector_that_lost_the_lead_claims_nothing_and_exits(client, monkeypatch):
+    service = client.miner_service.redis_service
+    await service.redis.set(LEAD_KEY, "new-leader")  # the new leader's start sweep has run
+    monkeypatch.setattr("clients.compute_client.os._exit", MagicMock(side_effect=SystemExit(1)))
+
+    with pytest.raises(SystemExit):
+        await client.miner_driver(request())
+
+    assert await service.redis.get(BACKEND_COMMAND_PREFIX + "command") is None
+    client.miner_service.handle_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_failed_start_sweep_is_retried_before_any_command_is_taken(client, monkeypatch):
     service = client.miner_service.redis_service
     monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0)
-    await service.claim_backend_command("interrupted", json.dumps({"state": "running"}))
+    await service.claim_backend_command("interrupted", json.dumps({"state": "running"}), LEAD_KEY, LEAD_TOKEN)
     original = service.clear_running_backend_commands
     failures = [ConnectionError("redis down")]
 
@@ -275,7 +301,7 @@ async def test_a_failed_start_sweep_is_retried_before_any_command_is_taken(clien
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["claim_backend_command", "invalid_reply", "retried_set"])
+@pytest.mark.parametrize("operation", ["claim_backend_command", "invalid_reply", "retried_claim"])
 async def test_redis_failure_fails_open(client, monkeypatch, operation):
     service = client.miner_service.redis_service
     if operation == "invalid_reply":
@@ -284,14 +310,15 @@ async def test_redis_failure_fails_open(client, monkeypatch, operation):
             json.dumps({"state": "finished", "responses": ["{}"]}),
             ex=900,
         )
-    elif operation == "retried_set":
-        original_set = service.redis.set
+    elif operation == "retried_claim":
+        original_eval = service.redis.eval
 
-        async def retried_set(*args, **kwargs):
-            await original_set(*args, **kwargs)
-            return False
+        async def retried_claim(script, *args):
+            if script == CLAIM_BACKEND_COMMAND:
+                await original_eval(script, *args)  # stored, then its reply lost: the client sends it again
+            return await original_eval(script, *args)
 
-        monkeypatch.setattr(service.redis, "set", retried_set)
+        monkeypatch.setattr(service.redis, "eval", retried_claim)
     else:
         monkeypatch.setattr(service, operation, AsyncMock(side_effect=ConnectionError))
     await client.miner_driver(request())

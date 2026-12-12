@@ -99,6 +99,7 @@ from services.task.event_report_fit import MAX_FRAME_BYTES
 from incentive.rental_price import ExecutorEstimateParams, RentalPriceSnapshot, estimate_executor
 from services.redis_service import (
     BackendCommand,
+    ConnectorLeadLost,
     DUPLICATED_MACHINE_SET,
     EXECUTORS_UPTIME_PREFIX,
     GPU_ESTIMATES_CHANNEL,
@@ -1155,9 +1156,21 @@ class ComputeClient:
         kept = isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
         claim = BackendCommand(state="running", owner=uuid4().hex, kept=kept).model_dump_json()
         try:
-            existing = await redis_service.claim_backend_command(command_id, claim)
+            existing = await redis_service.claim_backend_command(
+                command_id, claim, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+            )
+        except ConnectorLeadLost:
+            # another connector leads and its start sweep may have run: nothing is claimed or run here
+            logger.error(_m("Another connector took the lead; exiting", extra=get_extra_info(self.logging_extra)))
+            os._exit(1)
         except Exception as exc:
             if kept:
+                # the claim may have landed with its reply lost: released (only if it is this one's) before the reset is
+                # answered as not started, so the backend's resend can run it
+                await self._until_stored(
+                    f"release backend command {command_id}",
+                    lambda: redis_service.update_backend_command(command_id, claim, "", 0),
+                )
                 return await self._reply_reset_not_kept(job_request, exc)
             logger.exception(_m(
                 "Backend command dedup failed open",
