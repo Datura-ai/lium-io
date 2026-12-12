@@ -1,5 +1,6 @@
 """DAH-6137: the wave checks a rented node once more when its pod was left on the old GPUs."""
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
@@ -92,6 +93,22 @@ async def test_an_express_recheck_waits_for_the_moved_pod_and_returns_its_pass(r
     assert rest_service.task_service.create_task.await_count == 2
     assert [r.score for r in out["results"] if r.executor_info.uuid == LISTED] == [1.0]
     rest_service.publish_machine_specs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_each_wave_check_and_its_rerun_carry_their_own_start(rest_service):  # noqa: F811
+    # the backend dates a check's look at the node by check_started_at; a wave result without it read as the batch start,
+    # older than an express recheck that ran before it in the same batch
+    rest_service.miner_returns(LISTED)
+    first, rerun = _pod_gpus_gone(LISTED), _job_result(LISTED)
+    _runs(rest_service, first, rerun)
+    before = datetime.now(UTC)
+
+    out = await request(rest_service, RentedExecutorsResponse(executors={LISTED: rented()}))
+
+    assert first.check_started_at is not None and rerun.check_started_at is not None
+    assert before <= first.check_started_at <= rerun.check_started_at
+    assert [r.check_started_at for r in out["results"] if r.executor_info.uuid == LISTED] == [rerun.check_started_at]
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ import logging
 import shlex
 import time
 from collections.abc import Awaitable, Container, Iterator
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -2420,8 +2421,11 @@ class MinerService:
                 )
                 # DAH-3019: one start report for the whole miner, as its executors are launched.
                 self.task_service.report_verification_started(payload, executors)
-                def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
-                    return asyncio.wait_for(
+                async def run(executor_info, timeout: float = settings.JOB_TIME_OUT - 120):
+                    # each node check's own start, wave, rerun or express alike: the backend dates the check's look at
+                    # the node by it, not by the batch start, so a later look in the same batch is never judged older
+                    check_started_at = datetime.now(UTC)
+                    result = await asyncio.wait_for(
                         self.task_service.create_task(
                             miner_info=payload,
                             executor_info=executor_info,
@@ -2440,6 +2444,9 @@ class MinerService:
                         ),
                         timeout=timeout,
                     )
+                    if isinstance(result, JobResult):
+                        result.check_started_at = check_started_at
+                    return result
 
                 try:
                     tasks = [asyncio.create_task(run(executor_info)) for executor_info in executors]
