@@ -1910,6 +1910,7 @@ class RequestedCapabilityUnavailable(RuntimeError):
 
     def __init__(self, renter_sentence: str, diagnosis: str | None = None):
         self.renter_sentence = renter_sentence
+        self.diagnosis = diagnosis
         super().__init__(f"{renter_sentence} (registry: {diagnosis})" if diagnosis else renter_sentence)
 
 
@@ -14323,6 +14324,12 @@ class DockerService:
                     "failure_step": current_step,
                     **({"error_class": error_class} if error_class else {}),
                     **({"container_logs_tail": log_tail} if log_tail else {}),
+                    # the registry's one-word answer as its own key, so the backend reads it without parsing `error`
+                    **(
+                        {"registry_diagnosis": last_exc.diagnosis}
+                        if isinstance(last_exc, RequestedCapabilityUnavailable) and last_exc.diagnosis
+                        else {}
+                    ),
                     # a failed edit's undo that did not bring the pod back: the reason never reads as restored
                     **({"undo_error": edit_swap.undo_error} if edit_swap is not None and edit_swap.undo_error else {}),
                 }),

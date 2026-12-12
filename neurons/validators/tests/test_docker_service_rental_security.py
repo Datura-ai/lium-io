@@ -555,6 +555,7 @@ async def test_a_registry_that_did_not_answer_is_the_registry_step_and_does_not_
     assert result.msg == IMAGE_REGISTRY_NO_ANSWER_SENTENCE
     assert "credentials" not in result.msg
     assert f"registry: {diagnosis}" in result.detail
+    assert f'"registry_diagnosis": "{diagnosis}"' in result.detail
     assert "secret-text" not in result.detail and "registry-1.docker.io" not in result.detail
     assert docker_client.pulled_images == []
     assert docker_client.run_specs == []
