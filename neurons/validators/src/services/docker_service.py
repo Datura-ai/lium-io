@@ -11259,11 +11259,13 @@ class DockerService:
     async def _custom_build_volume_gb(
         self, ssh_client: asyncssh.SSHClientConnection, payload: ContainerCreateRequest, timeout_s: int, log_extra: dict
     ) -> int:
-        """The build volume's size: the disk the renter ordered, cut to what the data root measures free now. The
-        export later needs room for the built image, the build's staged copy and the host's staged copy, each at most
-        this size, plus the flatten margin; so the volume is at most a third of the free disk beyond that margin and
-        resolve_volume_sizing's headroom, and any image the build can make is loadable on an otherwise idle node.
-        A failed measure keeps the ordered size: the export's own room check still refuses what does not fit."""
+        """The build volume's size: the disk the renter ordered, cut to what the data root measures free now. At the
+        export the same disk holds four things each at most this size: what the build wrote to its own volume (still
+        there until the build container is removed), the built image loaded on the host, the build's staged copy and
+        the host's staged copy, plus the flatten margin. So the volume is at most a quarter of the free disk beyond
+        that margin and resolve_volume_sizing's headroom, and any image the build can make is loadable on an
+        otherwise idle node. A failed measure keeps the ordered size: the export's own room check still refuses what
+        does not fit."""
         ordered = min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB)
         try:
             root = await self.get_docker_root_dir(ssh_client, timeout_s)
@@ -11276,7 +11278,7 @@ class DockerService:
             logger.warning(_m("custom_build_volume_unmeasured", extra=get_extra_info({**log_extra, "error": str(exc)})))
             return ordered
         spare = avail - FLATTEN_DISK_MARGIN_BYTES - _FRESH_SIZING_HEADROOM_GB * _FRESH_SIZING_GB_BYTES
-        return max(min(ordered, math.floor(spare / 3 / _FRESH_SIZING_GB_BYTES)), 1)
+        return max(min(ordered, math.floor(spare / 4 / _FRESH_SIZING_GB_BYTES)), 1)
 
     async def _custom_build_image(
         self,
@@ -11415,7 +11417,7 @@ class DockerService:
             build_volume_bytes = None
             if payload.storage_limit_gb is not None:
                 # The build writes its layers, its cache and its log under /var/lib/docker: one sparse loopback
-                # volume there, sized to the disk the renter ordered (the backend sends no storage limit only where
+                # volume there, sized by _custom_build_volume_gb (the backend sends no storage limit only where
                 # the node cannot cap a pod at all), removed with the build container (`rm -fv`). One sparse file
                 # cannot pass ext4's 16 TiB, the same ceiling the pod's own volume is clamped to. No usable plugin
                 # raises NoUsableLoopbackPluginError to the caller, which reports it as the pod's own volume create does.

@@ -1445,11 +1445,12 @@ def test_the_staged_copies_reserve_the_build_volume_size_not_the_image_size(tmp_
 
 
 @pytest.mark.asyncio
-async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_fits(svc, tmp_path, monkeypatch):
+@pytest.mark.parametrize("free", [100 * _GIB, 1024 * _GIB])
+async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_fits(svc, tmp_path, monkeypatch, free):
     # a whole-node rent orders more than the disk has free: sized from the order, the export's two staged copies
     # alone outgrew the disk and every build refused (95). Sized from the measured free disk, even an image as big as
-    # the volume loads on that disk; an unreadable measure keeps the ordered size for the export's check to judge.
-    free = 100 * _GIB
+    # the volume loads on that disk after the build has filled its own volume (the export reads df after the build,
+    # so the disk then has `free` less what the build wrote); an unreadable measure keeps the ordered size.
     payload = _base_payload(dockerfile_content="FROM alpine\n")
     payload.storage_limit_gb, payload.volume_limit_gb = 2000, 2000
     monkeypatch.setattr(svc, "get_docker_root_dir", AsyncMock(return_value="/var/lib/docker"))
@@ -1460,8 +1461,9 @@ async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_f
     assert 0 < volume_gb < 2000
     volume = volume_gb * _GIB
     for image in (_GIB, volume):  # a small image, and the largest the volume can hold
+        # worst case: the build wrote its whole volume, which stays on the disk until the build container goes
         status, _log = _run_export_with_plugin(
-            tmp_path / str(image), "abc\nenv\tDATA_DIR=/srv/x\nmount\t/srv\t/\n", free, volume, image
+            tmp_path / str(image), "abc\nenv\tDATA_DIR=/srv/x\nmount\t/srv\t/\n", free - volume, volume, image
         )
         assert status == 0
     monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(side_effect=Exception("df failed")))
