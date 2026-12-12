@@ -2218,10 +2218,15 @@ async def _remove_kept_containers(ssh_client: asyncssh.SSHClientConnection, cont
                 # fails `rm -f` forever: kill its init and shim directly and try once more, as container_cleanup
                 # does (DAH-2991)
                 for container_id in ids:
-                    await _run_with_host_timeout(
+                    killed = await _run_with_host_timeout(
                         ssh_client, DockerCommand.kill_container_processes(container_id), _PARK_COMMAND_TIMEOUT_SECONDS
                     )
+                    if DockerCommand.processes_left(killed.stdout):
+                        # its processes still run: removing the container would hide them from every later delete
+                        raise KeptContainersNotRemoved(f"processes outlived the direct kill: {killed.stdout.strip()}")
                 removed = await _run_with_host_timeout(ssh_client, rm, _PARK_COMMAND_TIMEOUT_SECONDS)
+        except KeptContainersNotRemoved:
+            raise
         except Exception as exc:
             raise KeptContainersNotRemoved(f"docker rm did not answer: {exc!r}") from exc
         if removed.exit_status != 0:
@@ -2720,7 +2725,9 @@ class _EditSwap:
         stopped, init_gone = await self._docker_reports_stopped(parked, deadline, probe)
         if init_gone:
             direct = re.sub(r"init=\w+", "init=gone", direct)
-        return direct, stopped
+        # processes of the container that outlived the direct kill (or a kill that verified no id) fail the park,
+        # whatever Docker reports of the container
+        return direct, stopped and not DockerCommand.processes_left(direct)
 
     async def _unless_deleted(self, work: Awaitable):
         """The work's result, unless the pod's delete cancels this edit first: a delete waits
@@ -16970,6 +16977,9 @@ class DockerService:
             )
         killed = await ssh_client.run(DockerCommand.kill_container_processes(payload.container_name))
         log.info("Killed the container's processes", result=(killed.stdout or "").strip())
+        if DockerCommand.processes_left(killed.stdout):
+            # removing the container now would confirm a delete while its processes still run on the host
+            raise Exception(f"the container's processes outlived the direct kill: {(killed.stdout or '').strip()}")
         return await self._force_remove_container(docker_client, payload, log)
 
     async def _reset_leftover_clock_locks_before_create(

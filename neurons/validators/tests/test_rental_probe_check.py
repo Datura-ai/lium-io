@@ -2229,8 +2229,9 @@ async def test_the_real_redis_service_accepts_the_stamps_lifetime():
     class RecordingRedis:
         calls: list[tuple] = []
 
-        async def set(self, key, value, ex=None):
+        async def set(self, key, value, ex=None, nx=False):
             self.calls.append((key, value, ex))
+            return True
 
     service = RedisService()  # builds pools from settings; nothing connects until a command runs
     service.redis = RecordingRedis()
