@@ -6,6 +6,7 @@ import asyncio
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import redis.exceptions
 from services.docker_service import DockerService
 from services.host_pid_max import pid_max_refused
 from services.task.availability import AvailabilityErrorCode
@@ -241,15 +242,27 @@ async def test_a_refusal_holds_for_the_same_uuid_in_any_case_and_across_a_restar
     assert (await HostPidMaxCheck().run(unread)).passed is False
 
 
+def _refusal_key(ctx) -> str:
+    return f"{host_pid_max.UNUSABLE_KEY_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
+
+
 @pytest.mark.asyncio
-async def test_with_the_record_unreadable_an_unread_cycle_proceeds():
-    services = build_services()
-    services.redis.get = AsyncMock(side_effect=ConnectionError("redis down"))
+@pytest.mark.parametrize("refused", [True, False], ids=["refused-before-a-restart", "never-refused"])
+async def test_with_no_reading_and_the_record_unreadable_the_run_is_withheld_and_nothing_changes(refused):
+    """An unread cycle with the refusal record unreadable passed, so a node refused before a validator restart was
+    listed again. With neither a reading nor the record, the run ends as the validator's own Redis failure, which
+    withholds the cycle: a refused node stays hidden, a listed one stays listed."""
+    services = _hold_services()
+    ctx = _ctx(_unread(), services=services)
+    if refused:
+        services.redis.store[_refusal_key(ctx)] = "1"
+    services.redis.failing = True
 
-    result = await HostPidMaxCheck().run(_ctx(_unread(), services=services))
+    with pytest.raises(redis.exceptions.ConnectionError):
+        await HostPidMaxCheck().run(ctx)
 
-    assert result.passed is True
-    assert result.event.reason_code == "HOST_PID_MAX_NOT_READ"
+    services.redis.failing = False
+    assert (_refusal_key(ctx) in services.redis.store) is refused
 
 
 @pytest.mark.asyncio
