@@ -28,7 +28,9 @@ from services.redis_service import (
     GPU_ANCHOR_KEY,
     GPU_HOLDER_RELEASE_SECONDS,
     GPU_IDENTITY_HW_KEY,
+    GPU_IDENTITY_ID_KEY,
     GPU_IDENTITY_PIN_TTL_SECONDS,
+    GPU_IDENTITY_UUID_KEY,
     VERIFIED_JOB_COUNT_KEY,
     ReadChanged,
     RedisWrites,
@@ -105,8 +107,8 @@ except Exception as e:
 print("{ATTEST_MARKER}" + json.dumps(out))
 """
 ATTEST_TIMEOUT_SECONDS = 60
-KEY_UUID = "gpu_identity:uuid"  # GPU UUID -> device identity
-KEY_IDENTITY = "gpu_identity:id"  # device identity -> GPU UUID, across executors and hotkeys
+KEY_UUID = GPU_IDENTITY_UUID_KEY  # GPU UUID -> device identity
+KEY_IDENTITY = GPU_IDENTITY_ID_KEY  # device identity -> GPU UUID, across executors and hotkeys
 KEY_TTL_SECONDS = GPU_IDENTITY_PIN_TTL_SECONDS
 # Fallback for cards that cannot attest. All of it is NVML text: a root provider who fakes every field
 # consistently passes. It catches the inconsistent fakes (a swap that keeps the serial, one host listing a

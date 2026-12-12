@@ -232,6 +232,8 @@ GPU_HOLDER_RELEASE_SECONDS = (MAX_ROLLOUT_GRACE_CYCLES + 3) * SCHEDULED_WINDOW_S
 GPU_IDENTITY_PIN_TTL_SECONDS = 180 * 24 * 3600
 # GPU UUID -> the card's NVML hardware fields: a description of the card, not a binding between two keys
 GPU_IDENTITY_HW_KEY = "gpu_identity:hw"
+GPU_IDENTITY_UUID_KEY = "gpu_identity:uuid"  # GPU UUID -> device identity
+GPU_IDENTITY_ID_KEY = "gpu_identity:id"  # device identity -> GPU UUID, across executors and hotkeys
 # DAH-2958: every executor uuid this validator has ever published a spec for. The express lane
 # treats anything in the portal snapshot that is NOT here as never validated. Seeded by every
 # cycle's publish, so one completed cycle after deploy is enough to know the whole fleet.
@@ -1934,6 +1936,22 @@ class RedisService:
                             v is not None and gpu_uuid_key(v) != gpu_uuid_key(pins[k][1])
                             for k, v in pins_now.items()
                             if not k.startswith(f"{GPU_IDENTITY_HW_KEY}:")
+                        )
+                    # each card the anchor takes is checked against its binding as it is now, with or without the
+                    # check's pins (a pass under a finding hands none): a UUID pinned to a card this pass did not
+                    # attest under it, or the attested card pinned under another UUID, keeps the old anchor (watched)
+                    bound = {}
+                    for u in taken:
+                        identity = claims.get(u)
+                        bound.update(dict.fromkeys(pin_spellings(GPU_IDENTITY_UUID_KEY, u), identity))
+                        if identity:
+                            bound[f"{GPU_IDENTITY_ID_KEY}:{identity}"] = u
+                    if bound:
+                        await pipe.watch(*bound)
+                        bound_now = [_decoded(v) for v in await pipe.mget(list(bound))]
+                        pins_moved = pins_moved or any(
+                            v is not None and (want is None or gpu_uuid_key(v) != gpu_uuid_key(want))
+                            for v, want in zip(bound_now, bound.values())
                         )
                     if pins_moved or any(
                         holders[u] is not None

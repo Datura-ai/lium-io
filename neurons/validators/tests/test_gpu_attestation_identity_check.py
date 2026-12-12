@@ -294,6 +294,34 @@ async def test_a_pin_changed_since_the_check_read_it(context_factory, prefix, ne
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key, value, claimed, taken",
+    [
+        ("gpu_identity:uuid:gpu-a", "card-x", {"gpu-a": "card-y"}, False),  # the UUID is pinned to another card
+        ("gpu_identity:id:card-y", "gpu-b", {"gpu-a": "card-y"}, False),  # the card is pinned under another UUID
+        ("gpu_identity:uuid:gpu-a", "card-x", {}, False),  # a pinned UUID this pass did not attest
+        ("gpu_identity:uuid:gpu-a", "card-y", {"gpu-a": "card-y"}, True),  # its own binding
+        ("gpu_identity:uuid:gpu-b", "card-x", {"gpu-a": "card-y"}, True),  # another card's binding
+    ],
+)
+@pytest.mark.parametrize("write", ["pass", "failed", "reset"])
+async def test_an_anchor_handed_no_pins_still_meets_the_binding(key, value, claimed, taken, write):
+    # a pass under a finding hands the write no pins: the cards it takes are checked against their binding anyway
+    service = _service()
+    await service.redis.set(key, value)
+    if write == "reset":
+        lost = await service.clear_verified_job_info("hk", "ex", reanchor_uuids="GPU-a", holders_seen={}, claimed=claimed)
+    else:
+        lost = await service.set_verified_job_info(
+            "hk", "ex", prev_info={}, success=write == "pass", uuids="GPU-a", holders_seen={}, claimed=claimed
+        )
+    assert lost is (not taken)
+    assert bool((await service.get_verified_job_info("hk", "ex", "hk") or {}).get("uuids")) is taken
+    assert bool(await service.redis.get(gpu_anchor_holder_key("GPU-a"))) is taken
+    assert await service.redis.get(key) == value.encode()
+
+
+@pytest.mark.asyncio
 async def test_an_eight_gpu_node_reads_and_writes_in_three_redis_round_trips(context_factory):
     # Each Redis call waits on the validator-wide lock; one per key kept multi-GPU nodes minutes in this check.
     # Counted on FakeRedis, where write_atomically is one call; the real write adds its WATCH and re-read, which hold
