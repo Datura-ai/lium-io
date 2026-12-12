@@ -3671,26 +3671,28 @@ class LiumdVerifyMessages:
 
 class RentedPodResourcesMessages:
     """DAH-4564 — a host script `docker update --cpuset-cpus`-pins a rented pod, or cuts its CPU quota,
-    below 95% of the cores rented: RESOURCES_REDUCED zeroes the score. A raised oom_score_adj is recorded
+    below 95% of the cores rented, or cuts its reachable memory below 95% of the memory it was created with:
+    RESOURCES_REDUCED zeroes the score. A raised oom_score_adj is recorded
     in the event and never scored: a renter running as root can raise it himself."""
 
     RESOURCES_OK = MessageTemplate(
-        event="Rented pod CPU resources match the deployment",
+        event="Rented pod CPU and memory resources match the deployment",
         reason="RENTED_POD_RESOURCES_OK",
         severity="info",
         category="policy",
         impact="Proceed",
     )
     RESOURCES_REDUCED = MessageTemplate(
-        event="Host pinned or throttled a rented pod below 95% of its advertised CPUs",
+        event="Host pinned or throttled a rented pod below 95% of its advertised CPUs or memory",
         reason="RENTED_POD_RESOURCES_REDUCED",
         severity="error",
         category="policy",
         impact="Score set to 0",
         remediation=(
             "A host-side script changed the renter's container with `docker update` "
-            "(--cpuset-cpus, --cpus or --cpu-quota). A rental must keep at least 95% of its advertised "
-            "cores in both its cpuset and its CPU quota; remove the script or loosen it to that."
+            "(--cpuset-cpus, --cpus, --cpu-quota, --memory or --cpuset-mems) or in its cgroup. A rental must keep "
+            "at least 95% of its advertised cores in both its cpuset and its CPU quota, and of the memory it was "
+            "created with, counting the RAM of the NUMA nodes it may use; remove the script or loosen it to that."
         ),
     )
     PROC_FUSE_DISCONNECTED = MessageTemplate(
