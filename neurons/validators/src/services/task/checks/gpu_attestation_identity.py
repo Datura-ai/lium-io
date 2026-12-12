@@ -34,6 +34,7 @@ from services.redis_service import (
     anchor_holder,
     anchor_uuids,
     gpu_anchor_holder_key,
+    gpu_identity_attested_key,
     gpu_identity_pass_key,
     gpu_uuid_key,
     holder_executor,
@@ -541,12 +542,14 @@ class GpuAttestationIdentityCheck:
                 else:
                     others = sorted(set(foreign.values()))
                     pass_keys = [gpu_identity_pass_key(h) for h in others]
+                    attested_keys = [gpu_identity_attested_key(h) for h in others]
                     version_keys = [verified_record_version_key(h) for h in others]
-                    marks = [_text(v) for v in await redis.mget(pass_keys + version_keys)]
+                    marks = [_text(v) for v in await redis.mget(pass_keys + attested_keys + version_keys)]
                     # decided on too: a pass or record (by its version key, read before the record, so a write between
                     # the two changes it) changed before the commit re-runs the decision
-                    stored.update(zip(pass_keys + version_keys, marks))
+                    stored.update(zip(pass_keys + attested_keys + version_keys, marks))
                     passes = dict(zip(others, marks[: len(others)]))
+                    attested = dict(zip(others, marks[len(others) : 2 * len(others)]))
                     own_raw, *raw_records = await redis.hmget(
                         VERIFIED_JOB_COUNT_KEY, [own, *others]
                     )
@@ -560,7 +563,7 @@ class GpuAttestationIdentityCheck:
                         if (
                             card in anchor_uuids(records[holder])
                             and card not in anchored
-                            and holder_still_held(holder, passes[holder])
+                            and holder_still_held(holder, passes[holder], own, card, attested[holder])
                         ):
                             elsewhere[gpu_uuid] = holder_executor(holder)
                 for gpu_uuid in reported:
@@ -616,6 +619,11 @@ class GpuAttestationIdentityCheck:
                     # every card the record anchors renews it: a pass on other cards (a set not anchored yet) holds none
                     writes.set(
                         gpu_identity_pass_key(own), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS
+                    )
+                    writes.set(
+                        gpu_identity_attested_key(own),
+                        ",".join(sorted(gpu_uuid_key(u) for u in verified)),
+                        ex=GPU_HOLDER_RELEASE_SECONDS,
                     )
                 # a node under a finding cannot rewrite its per-card pins, nor can a set with a filler UUID
                 if not findings and not placeholders:

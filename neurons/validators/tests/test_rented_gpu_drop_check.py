@@ -1175,8 +1175,9 @@ async def test_a_new_set_the_identity_judgment_does_not_pass_is_reported_without
     assert not [key for key in redis.store if key.startswith("gpu_identity:pass:")]
 
 
-async def _held_by(redis, holder, *gpu_uuids):
-    """`gpu_uuids` anchored by the record `holder`, which passed its identity check just now."""
+async def _held_by(redis, holder, *gpu_uuids, attested=True):
+    """`gpu_uuids` anchored by the record `holder`, which passed its identity check just now (attesting them when
+    `attested`)."""
     import time
 
     redis.store["gpu_anchor:holders_built"] = "1"
@@ -1184,6 +1185,8 @@ async def _held_by(redis, holder, *gpu_uuids):
         await redis.set(f"gpu_anchor:holder:{key}", holder)
     await redis.hset("verified_job_counts", holder, json.dumps({"count": 5, "uuids": ",".join(gpu_uuids)}))
     await redis.set(f"gpu_identity:pass:{holder}", str(time.time()))
+    if attested:
+        await redis.set(f"gpu_identity:attested:{holder}", ",".join(u.lower() for u in gpu_uuids))
 
 
 @pytest.mark.asyncio
@@ -1194,7 +1197,7 @@ async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_
 ):
     redis = FakeRedis()
     services = _services(redis=redis)
-    # another record, under this or another hotkey: it holds the card against any listing while it passes
+    # another record, under this or another (attested) hotkey: it holds the card against any listing while it passes
     await _held_by(redis, f"{hotkey}:executor-999", NEW_SET[3])
     # withheld in every mode; the check itself never fails the node
     withheld, _ = await _post_new_set(context_factory, services, NEW_SET, enforce=enforce)
@@ -1205,6 +1208,15 @@ async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_
     posted, _ = await _post_new_set(context_factory, services, NEW_SET, enforce=enforce)
     assert services.backend.report_rented_gpu_drop.await_count == 2
     assert posted.kwargs["gpu_details"] == _details(NEW_SET)
+
+
+@pytest.mark.asyncio
+async def test_a_card_another_hotkeys_holder_never_attested_is_posted_at_once(context_factory):
+    redis = FakeRedis()
+    services = _services(redis=redis)
+    await _held_by(redis, "other-hotkey:executor-999", NEW_SET[3], attested=False)
+    call, _ = await _post_new_set(context_factory, services, NEW_SET, enforce=True)
+    assert call.kwargs["gpu_details"] == _details(NEW_SET)
 
 
 @pytest.mark.asyncio

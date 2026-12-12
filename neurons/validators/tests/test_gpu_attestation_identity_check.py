@@ -803,10 +803,11 @@ async def _anchored(
     hotkey="miner-hotkey",
     passed_ago=0.0,
     anchored_at=None,
+    attested=False,
 ):
     """`gpu_uuid` held by that node's anchor (its record anchors it, set at `anchored_at`, and the GPU anchor index
     names it; hotkey None: a record from before the per-hotkey key), its identity check last passed `passed_ago`
-    seconds ago (None: no pass mark left, i.e. none within the release time)."""
+    seconds ago (None: no pass mark left, i.e. none within the release time), attesting the card when `attested`."""
     import time
 
     holder = f"{hotkey}:{executor}" if hotkey else executor
@@ -824,6 +825,8 @@ async def _anchored(
         await redis.delete(f"gpu_identity:pass:{holder}")
     else:
         await redis.set(f"gpu_identity:pass:{holder}", str(time.time() - passed_ago))
+    if attested:
+        await redis.set(f"gpu_identity:attested:{holder}", gpu_uuid.lower())
 
 
 def _node_b(ctx):
@@ -870,24 +873,26 @@ def _shadowed(result):
 @pytest.mark.parametrize("enforce", [False, True])
 @pytest.mark.parametrize("reanchor", [True, False], ids=["reanchor", "first-anchor"])
 @pytest.mark.parametrize(
-    ("hotkey", "passed_ago", "released"),
+    ("hotkey", "passed_ago", "attested", "released"),
     [
         # a holder rebooting inside the release time: its pass mark is still there, so the card stays held
-        ("other-hotkey", 70 * 60, False),
-        ("miner-hotkey", 10 * 60, False),
-        ("miner-hotkey", 70 * 60, False),  # the holder's own hotkey has no shorter timer
-        ("other-hotkey", None, True),  # the pass mark ran out (GPU_HOLDER_RELEASE_SECONDS)
-        ("miner-hotkey", None, True),
+        ("other-hotkey", 70 * 60, True, False),
+        # under another hotkey a listed UUID alone holds nothing: only a card the holder's last pass attested
+        ("other-hotkey", 70 * 60, False, True),
+        ("miner-hotkey", 10 * 60, False, False),
+        ("miner-hotkey", 70 * 60, False, False),  # the holder's own hotkey has no shorter timer
+        ("other-hotkey", None, True, True),  # the pass mark ran out (GPU_HOLDER_RELEASE_SECONDS)
+        ("miner-hotkey", None, False, True),
     ],
-    ids=["other-70m", "same-10m", "same-70m", "other-lapsed", "same-lapsed"],
+    ids=["other-70m", "other-unattested", "same-10m", "same-70m", "other-lapsed", "same-lapsed"],
 )
 async def test_a_card_is_held_while_its_holders_pass_mark_lasts_and_released_once_it_runs_out(
-    context_factory, enforce, reanchor, hotkey, passed_ago, released
+    context_factory, enforce, reanchor, hotkey, passed_ago, attested, released
 ):
     ca = FakeCa()
     card = ca.card()
     redis = build_services().redis
-    await _anchored(redis, NEW, hotkey=hotkey, passed_ago=passed_ago)
+    await _anchored(redis, NEW, hotkey=hotkey, passed_ago=passed_ago, attested=attested)
     result = await _claim(
         context_factory, ca, NEW, redis, reanchor=reanchor, enforce=enforce, card=card
     )
@@ -898,12 +903,19 @@ async def test_a_card_is_held_while_its_holders_pass_mark_lasts_and_released_onc
 
 
 @pytest.mark.asyncio
-async def test_a_passing_check_writes_its_pass_mark_for_the_release_time(context_factory):
+async def test_a_passing_check_writes_its_pass_mark_and_attested_cards_for_the_release_time(context_factory):
     from neurons.validators.src.services.redis_service import GPU_HOLDER_RELEASE_SECONDS
 
-    ctx, result = await _shadow_cycle(context_factory, FakeCa(), NEW, "1650000000002", reanchor=False)
+    ca = FakeCa()
+    card = ca.card()
+    ctx = _ctx(context_factory, ca, lambda n: [_row(NEW, card, n), _hw(OLD, serial="1650000000002")], gpus=(NEW, OLD))
+    result = await _run(ctx, ca, enforce=False)
     assert result.passed is True
-    assert ctx.services.redis.ttl["gpu_identity:pass:miner-hotkey:executor-123"] == GPU_HOLDER_RELEASE_SECONDS
+    redis = ctx.services.redis
+    assert redis.ttl["gpu_identity:pass:miner-hotkey:executor-123"] == GPU_HOLDER_RELEASE_SECONDS
+    assert redis.ttl["gpu_identity:attested:miner-hotkey:executor-123"] == GPU_HOLDER_RELEASE_SECONDS
+    # only the card NVIDIA's chain verified: the NVML-only one holds nothing against another hotkey
+    assert await redis.get("gpu_identity:attested:miner-hotkey:executor-123") == NEW.lower()
 
 
 def test_the_release_time_outlasts_an_active_holders_longest_gap_between_passes_and_no_more():
@@ -924,8 +936,8 @@ async def test_two_held_nodes_swapping_cards_are_both_refused_and_stay_refused(c
     ca = FakeCa()
     card_a, card_b = ca.card(), ca.card()
     redis = build_services().redis
-    await _anchored(redis, OLD, hotkey="hotkey-a", passed_ago=0)
-    await _anchored(redis, NEW, executor="executor-456", hotkey="hotkey-b", passed_ago=0)
+    await _anchored(redis, OLD, hotkey="hotkey-a", passed_ago=0, attested=True)
+    await _anchored(redis, NEW, executor="executor-456", hotkey="hotkey-b", passed_ago=0, attested=True)
     for _ in range(2):
         # each node now attests the other's proven card under the other's UUID
         a = _ctx(context_factory, ca, lambda n: [_row(NEW, card_b, n)], gpus=(NEW,), redis=redis)
@@ -1066,7 +1078,7 @@ async def test_the_same_executor_id_under_another_hotkey_is_another_node_its_hol
     ca = FakeCa()
     card = ca.card()
     redis = build_services().redis
-    await _anchored(redis, NEW, executor="executor-456", hotkey="other-hotkey", passed_ago=0)
+    await _anchored(redis, NEW, executor="executor-456", hotkey="other-hotkey", passed_ago=0, attested=True)
     result = await _claim(
         context_factory, ca, NEW, redis, reanchor=reanchor, hotkey="second-hotkey", enforce=enforce, card=card
     )

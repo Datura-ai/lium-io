@@ -178,6 +178,9 @@ GPU_ANCHOR_HOLDERS_BUILT = (
 # "hotkey:executor" -> when its GPU identity check last passed, kept GPU_HOLDER_RELEASE_SECONDS: a holder whose key is
 # gone is released, under any hotkey
 GPU_IDENTITY_PASS_PREFIX = "gpu_identity:pass"
+# "hotkey:executor" -> the cards (comma-separated) its last passing GPU identity check verified by NVIDIA attestation,
+# written with the pass mark: only these hold against a claim under another hotkey
+GPU_IDENTITY_ATTESTED_PREFIX = "gpu_identity:attested"
 
 EXECUTORS_UPTIME_PREFIX = "executors_uptime"
 NORMALIZED_SCORE_CHANNEL = "normalized_score_channel"
@@ -490,12 +493,16 @@ def holder_executor(holder: str) -> str:
     return holder.rpartition(":")[2]
 
 
-def holder_still_held(holder: str, last_pass: str | None) -> bool:
-    """Whether another record's anchor still holds a card: while its own pass mark is there. Only the holder's own
-    passes renew the mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS), so no other node's run releases
-    a holder. A bare executor id (a record from before the per-hotkey key) holds none; get_verified_job_info moves it to
-    its listed owner."""
-    return ":" in holder and last_pass is not None
+def holder_still_held(holder: str, last_pass: str | None, claimant: str, card: str, attested: str | None) -> bool:
+    """Whether another record's anchor still holds `card` against `claimant`'s claim: while its own pass mark is there,
+    and, for a claimant under another hotkey, only when the holder's last pass attested that card (`attested`, the
+    holder's GPU_IDENTITY_ATTESTED_PREFIX value): a listed UUID alone is not proof the holder has the card. Only the
+    holder's own passes renew the mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS), so no other node's run
+    releases a holder. A bare executor id (a record from before the per-hotkey key) holds none; get_verified_job_info
+    moves it to its listed owner."""
+    if ":" not in holder or last_pass is None:
+        return False
+    return holder.rpartition(":")[0] == claimant.rpartition(":")[0] or card in (attested or "").split(",")
 
 
 def gpu_uuid_key(gpu_uuid: str) -> str:
@@ -517,6 +524,10 @@ def gpu_anchor_holder_key(gpu_uuid: str) -> str:
 
 def gpu_identity_pass_key(holder: str) -> str:
     return f"{GPU_IDENTITY_PASS_PREFIX}:{holder}"
+
+
+def gpu_identity_attested_key(holder: str) -> str:
+    return f"{GPU_IDENTITY_ATTESTED_PREFIX}:{holder}"
 
 
 def anchor_uuids(record: dict | None) -> list[str]:
@@ -1828,13 +1839,15 @@ class RedisService:
                         {holders[u] for u in taken if holders[u] and holders[u] != field}
                     )
                     passes: dict[str, str | None] = {}
+                    attested: dict[str, str | None] = {}
                     records: dict[str, list[str]] = {}
                     if others:
                         pass_keys = [gpu_identity_pass_key(h) for h in others]
-                        await pipe.watch(*pass_keys, *map(verified_record_version_key, others))
-                        passes = dict(
-                            zip(others, (_decoded(v) for v in await pipe.mget(pass_keys)))
-                        )
+                        attested_keys = [gpu_identity_attested_key(h) for h in others]
+                        await pipe.watch(*pass_keys, *attested_keys, *map(verified_record_version_key, others))
+                        marks = [_decoded(v) for v in await pipe.mget(pass_keys + attested_keys)]
+                        passes = dict(zip(others, marks[: len(others)]))
+                        attested = dict(zip(others, marks[len(others) :]))
                         raw_records = await pipe.hmget(VERIFIED_JOB_COUNT_KEY, others)
                         records = {
                             h: anchor_uuids(json.loads(r) if r else {})
@@ -1847,7 +1860,9 @@ class RedisService:
                             holders[u] != seen.get(u)
                             or (
                                 u in records[holders[u]]
-                                and holder_still_held(holders[u], passes[holders[u]])
+                                and holder_still_held(
+                                    holders[u], passes[holders[u]], field, u, attested[holders[u]]
+                                )
                             )
                         )
                         for u in taken
