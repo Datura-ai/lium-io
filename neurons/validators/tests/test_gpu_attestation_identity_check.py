@@ -203,6 +203,7 @@ async def _anchor_write(ctx, result):
         hotkey, executor, prev_info={**record, "uuids": ""} if ctx.gpu_reanchor else record,
         uuids=ctx.state.gpu_uuids or "",
         holders_seen=result.updates.get("gpu_anchor_holders_seen"),
+        pins=result.updates.get("gpu_identity_pins"),
     )
 
 
@@ -218,7 +219,35 @@ async def test_verified_cards_pass_and_are_pinned(context_factory):
     assert result.passed is True
     assert result.event.reason_code == Msg.OK.reason
     assert set(result.event.what_we_saw["verified"]) == {"GPU-a", "GPU-b"}
+    # the check pins nothing itself: a cycle a later check fails (failed write, reset) leaves no pin behind
+    assert not await service.redis.get("gpu_identity:uuid:gpu-a")
+    hotkey, executor = ctx.miner_hotkey, str(ctx.executor.uuid)
+    pins = result.updates["gpu_identity_pins"]
+    await service.set_verified_job_info(
+        hotkey, executor, success=False, uuids="GPU-a,GPU-b", holders_seen=result.updates["gpu_anchor_holders_seen"],
+        pins=pins,
+    )
+    await service.clear_verified_job_info(hotkey, executor, holders_seen=result.updates["gpu_anchor_holders_seen"])
+    assert not await service.redis.get("gpu_identity:uuid:gpu-a")
+    # the passing anchor write commits them in its own transaction
+    await _anchor_write(ctx, result)
     assert await service.redis.get("gpu_identity:uuid:gpu-a")
+    assert await service.redis.ttl("gpu_identity:uuid:gpu-a") > 0
+
+
+@pytest.mark.asyncio
+async def test_a_pin_changed_since_the_check_read_it_is_not_overwritten_by_the_anchor_write(context_factory):
+    ca = FakeCa()
+    a = ca.card()
+    service = _service()
+    ctx = _ctx(context_factory, ca, lambda n: [_row("GPU-a", a, n)], redis=service)
+    result = await _run(ctx, ca, enforce=True)
+    # another node's pass pinned the same identity elsewhere between this check's read and its anchor write
+    identity_key = next(k for k in result.updates["gpu_identity_pins"] if k.startswith("gpu_identity:id:"))
+    await service.redis.set(identity_key, "gpu-other")
+    await _anchor_write(ctx, result)
+    assert await service.redis.get(identity_key) == b"gpu-other"
+    assert not await service.redis.get("gpu_identity:uuid:gpu-a")
 
 
 @pytest.mark.asyncio
@@ -733,7 +762,8 @@ async def test_cc_vbios_at_minimum_passes_under_its_flag(context_factory):
     )
     assert (
         ok.passed is True
-        and set(ok.updates) <= {"gpu_anchor_holders_seen", "gpu_attested_identities", "gpu_claimed_identities"}
+        and set(ok.updates)
+        <= {"gpu_anchor_holders_seen", "gpu_attested_identities", "gpu_claimed_identities", "gpu_identity_pins"}
         and "cc_vbios" not in ok.event.what_we_saw
     )
 

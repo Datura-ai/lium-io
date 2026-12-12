@@ -228,6 +228,8 @@ SCHEDULED_WINDOW_SECONDS = settings.BLOCKS_FOR_JOB * SECONDS_PER_BLOCK
 # rollout's withheld cycles plus a cycle each side.
 # shortcut: cycle overrun has not been measured in prod; upgrade once the prod cycle-length line shows a cycle overrunning by more than one window.
 GPU_HOLDER_RELEASE_SECONDS = (MAX_ROLLOUT_GRACE_CYCLES + 3) * SCHEDULED_WINDOW_SECONDS
+# a GPU identity pin (UUID <-> identity, hardware, serial) lasts this long after the last passing anchor write
+GPU_IDENTITY_PIN_TTL_SECONDS = 180 * 24 * 3600
 # DAH-2958: every executor uuid this validator has ever published a spec for. The express lane
 # treats anything in the portal snapshot that is NOT here as never validated. Seeded by every
 # cycle's publish, so one completed cycle after deploy is enough to know the whole fleet.
@@ -1772,6 +1774,7 @@ class RedisService:
         holders_seen: dict | None = None,
         attested: dict | None = None,
         claimed: dict | None = None,
+        pins: dict | None = None,
     ):
         count = prev_info.get('count', 0)
         failed = prev_info.get('failed', 0)
@@ -1811,6 +1814,7 @@ class RedisService:
             listed=listed if success else None,
             attested=attested,
             claimed=claimed,
+            pins=pins if success else None,
         )
 
     async def _write_record(
@@ -1821,6 +1825,7 @@ class RedisService:
         listed: frozenset[str] | None = None,
         attested: dict[str, str] | None = None,
         claimed: dict[str, str] | None = None,
+        pins: dict[str, list] | None = None,
     ) -> bool:
         """Writes the verified record as `after(current)` in one watched transaction, together with the GPU anchor
         index: each card the anchor takes on names this record, a card the anchor leaves is released. An anchor moving
@@ -1902,6 +1907,22 @@ class RedisService:
                         new, taken, lost = old, [], True
                     else:
                         lost = False
+                    renew = listed is not None and holders_seen is not None and bool(new) and set(new) <= listed
+                    # the identity pass's per-card pins go with a passing anchor only, and only while each key still
+                    # holds what that pass read (watched from here, so a change before the commit re-runs this)
+                    pin_writes = {}
+                    if pins and renew and not lost:
+                        await pipe.watch(*pins)
+                        now = [_decoded(v) for v in await pipe.mget(list(pins))]
+                        if now == [read for read, _ in pins.values()]:
+                            pin_writes = {k: v for k, (_, v) in pins.items()}
+                        else:
+                            logger.warning(
+                                _m(
+                                    "GPU identity pins not written: a pin key changed since the identity check read it",
+                                    extra={"executor_uuid": holder_executor(field)},
+                                )
+                            )
                     # an anchor that only dropped cards keeps the time it took the rest with
                     added = bool(set(new) - set(old))
                     anchored_at = (
@@ -1915,7 +1936,8 @@ class RedisService:
                     for u in sorted(set(old) - set(new)):
                         if holders[u] == field:
                             pipe.delete(gpu_anchor_holder_key(u))
-                    renew = listed is not None and holders_seen is not None and bool(new) and set(new) <= listed
+                    for key, value in pin_writes.items():
+                        pipe.set(key, value, ex=GPU_IDENTITY_PIN_TTL_SECONDS)
                     if renew:
                         pipe.set(
                             gpu_identity_pass_key(field),

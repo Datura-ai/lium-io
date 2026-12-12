@@ -377,6 +377,9 @@ class Context(BaseModel):
     # GPU UUID -> every identity that check verified, pin findings included: what the anchor write compares a claim on
     # another hotkey's card with, the same comparison as the check's own hold test
     gpu_claimed_identities: dict[str, str] | None = None
+    # per-card identity pin key -> [its value as that check's pass read it, the value to write]: committed only by a
+    # passing anchor write, in its transaction, and only while each key still holds what was read
+    gpu_identity_pins: dict[str, list] | None = None
     # gpu_attestation_identity.new_cards_withheld's verdict per listed GPU set, judged once per cycle: filled in place,
     # so every copy of this cycle's context (they share the dict) reads it
     gpu_cards_judged: dict[str, str | None] = Field(default_factory=dict)

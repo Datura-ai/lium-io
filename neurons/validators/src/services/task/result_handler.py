@@ -472,6 +472,7 @@ class ResultHandler:
                     holders_seen=seen,
                     attested=context.gpu_attested_identities,
                     claimed=context.gpu_claimed_identities,
+                    pins=context.gpu_identity_pins if seen is not None else None,
                 )
         else:
             # On failure, either clear or mark as failed

@@ -27,6 +27,7 @@ from services.redis_service import (
     GPU_ANCHOR_HOLDERS_BUILT_KEY,
     GPU_ANCHOR_KEY,
     GPU_HOLDER_RELEASE_SECONDS,
+    GPU_IDENTITY_PIN_TTL_SECONDS,
     VERIFIED_JOB_COUNT_KEY,
     ReadChanged,
     RedisWrites,
@@ -104,7 +105,7 @@ print("{ATTEST_MARKER}" + json.dumps(out))
 ATTEST_TIMEOUT_SECONDS = 60
 KEY_UUID = "gpu_identity:uuid"  # GPU UUID -> device identity
 KEY_IDENTITY = "gpu_identity:id"  # device identity -> GPU UUID, across executors and hotkeys
-KEY_TTL_SECONDS = 180 * 24 * 3600
+KEY_TTL_SECONDS = GPU_IDENTITY_PIN_TTL_SECONDS
 # Fallback for cards that cannot attest. All of it is NVML text: a root provider who fakes every field
 # consistently passes. It catches the inconsistent fakes (a swap that keeps the serial, one host listing a
 # model mix); only attestation (CC mode) is an anchor the host cannot fake.
@@ -513,6 +514,7 @@ class GpuAttestationIdentityCheck:
             changed: dict[str, list[str]] = {}
             elsewhere: dict[str, str] = {}  # GPU UUID -> the other executor whose anchor holds it
             holders_seen: dict[str, str | None] = {}  # GPU UUID -> the anchor index's holder as read here
+            pins: dict = {}  # per-card pin key -> [value read here, value to write]
             unread = False  # the record could not be read: nothing above says whether the cards are held elsewhere
             try:
                 redis = ctx.services.redis
@@ -628,29 +630,20 @@ class GpuAttestationIdentityCheck:
                     )
                     writes.set(gpu_identity_attested_key(own), json.dumps(proof), ex=GPU_HOLDER_RELEASE_SECONDS)
                 # a node under a finding cannot rewrite its per-card pins, nor can a set the anchor write refuses (a filler
-                # UUID, or a card another node holds, in shadow too): its pins would land on the holder's card
+                # UUID, or a card another node holds, in shadow too): its pins would land on the holder's card. The pins
+                # are handed to the anchor write (key -> [as read here, new value]), which commits them only with a
+                # passing anchor: a cycle a later check fails leaves none that would refuse another node's valid anchor
                 if not findings and not _reanchor_refused(
                     ctx, placeholders, elsewhere, findings, unread=False, verified=own_record
                 ):
                     for gpu_uuid, v in verified.items():
-                        writes.set(
-                            f"{KEY_UUID}:{gpu_uuid_key(gpu_uuid)}",
-                            v["identity"],
-                            ex=KEY_TTL_SECONDS,
-                        )
-                        writes.set(
-                            f"{KEY_IDENTITY}:{v['identity']}",
-                            gpu_uuid_key(gpu_uuid),
-                            ex=KEY_TTL_SECONDS,
-                        )
+                        pins[f"{KEY_UUID}:{gpu_uuid_key(gpu_uuid)}"] = v["identity"]
+                        pins[f"{KEY_IDENTITY}:{v['identity']}"] = gpu_uuid_key(gpu_uuid)
                     for gpu_uuid, hw in hw_by_uuid.items():
-                        writes.set(
-                            f"{KEY_HW}:{gpu_uuid_key(gpu_uuid)}", json.dumps(hw), ex=KEY_TTL_SECONDS
-                        )
+                        pins[f"{KEY_HW}:{gpu_uuid_key(gpu_uuid)}"] = json.dumps(hw)
                         if serial := _serial(hw):
-                            writes.set(
-                                f"{KEY_SERIAL}:{serial}", gpu_uuid_key(gpu_uuid), ex=KEY_TTL_SECONDS
-                            )
+                            pins[f"{KEY_SERIAL}:{serial}"] = gpu_uuid_key(gpu_uuid)
+                    pins = {k: [stored.get(k), v] for k, v in pins.items()}
                 if (
                     slots
                 ):  # always: a whole-set change is reported once, not on every cycle for the TTL
@@ -743,6 +736,7 @@ class GpuAttestationIdentityCheck:
                     "gpu_anchor_holders_seen": holders_seen,
                     "gpu_attested_identities": proof,
                     "gpu_claimed_identities": attested_ids,
+                    **({"gpu_identity_pins": pins} if self.record and pins else {}),
                 }
             ),
             **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor else {}),
