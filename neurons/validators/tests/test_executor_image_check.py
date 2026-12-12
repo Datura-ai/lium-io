@@ -329,3 +329,64 @@ async def test_a_current_image_in_another_container_never_reads_current(
     assert result.passed is False
     assert result.updates["state"].executor_image_report.status is ImageVerdict.UNOFFICIAL
     assert [e["what_we_saw"]["failed_reason"] for e in hidden] == ["EXECUTOR_IMAGE_UNOFFICIAL"]
+
+
+@pytest.mark.asyncio
+async def test_an_unbound_executor_is_told_its_image_could_not_be_verified(no_registry_lookup_for_executor_build):
+    # same hiding verdict as an unofficial build, but nothing showed a mismatch, so the text says the image was not read
+    no_registry_lookup_for_executor_build.side_effect = real_executor_build_published
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        state=build_state(specs={"docker": {"containers": []}}, rented_data=SimpleNamespace(executors={})),
+    )
+
+    result = await ExecutorImageCheck().run(context)
+
+    assert result.passed is False
+    assert result.event.reason_code == "EXECUTOR_IMAGE_UNOFFICIAL"
+    assert result.event.event == Msg.UNVERIFIED.event
+    assert result.event.remediation == Msg.UNVERIFIED.remediation
+    assert "not running the current" not in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_a_build_the_registry_says_we_never_published_keeps_the_unofficial_text(
+    no_registry_lookup_for_executor_build,
+):
+    no_registry_lookup_for_executor_build.return_value = False
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        state=build_state(specs=specs(executor_digest=STALE_DIGEST), rented_data=SimpleNamespace(executors={})),
+    )
+
+    result = await ExecutorImageCheck().run(context)
+
+    assert result.event.event == Msg.UNOFFICIAL.event
+    assert "not running the current" in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_could_not_read_the_released_image_keeps_a_stored_image_hold():
+    # a registry timeout leaves the image unverified: [] would lift a hold an earlier cycle put on an unofficial image
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=None),
+        state=build_state(specs=specs(), rented_data=SimpleNamespace(executors={})),
+    )
+
+    result = await ExecutorImageCheck().run(context)
+
+    assert result.passed is True
+    assert run_availability_errors(True, [result.event]) is None
+
+
+@pytest.mark.asyncio
+async def test_a_cvm_skip_still_sends_an_empty_list():
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        state=build_state(specs=specs(), rented_data=SimpleNamespace(executors={})),
+        tdx_attestation_passed=True,
+    )
+
+    result = await ExecutorImageCheck().run(context)
+
+    assert run_availability_errors(True, [result.event]) == []

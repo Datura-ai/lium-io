@@ -7,6 +7,7 @@ import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import MinerJobRequestPayload
 from services.task.availability import (
+    EXPECTED_IMAGE_UNREAD,
     REASONS_THAT_HIDE_AT_ONCE,
     AvailabilityErrorCode,
     ReachSource,
@@ -428,6 +429,24 @@ def test_a_reached_node_that_keeps_its_stored_list_counts_in_the_outage_share() 
 
 
 @pytest.mark.asyncio
+async def test_a_reached_node_whose_image_went_unread_still_counts_in_the_outage_share() -> None:
+    # the unread image keeps the stored list (None), but the validator reached the node: five connect failures beside six
+    # such runs are a minority, so they are real failures and stay published, not silenced as our own outage
+    unread = _event("executor.validate.image", "OK", "info").model_copy(
+        update={"what_we_saw": {EXPECTED_IMAGE_UNREAD: True}}
+    )
+    reached = await _create_task(_service(pipeline_run=(True, [unread], MagicMock(success=True))))
+    assert reached.availability_errors is None and reached.reached_the_node is True
+
+    unreachable = build_ssh_unreachable_event(executor_uuid="n", host="192.0.2.10", port=2200, error="refused")
+    failed = _errors_the_service_sends(False, [unreachable])
+    results = [_result(list(failed)) for _ in range(5)] + [reached.model_copy() for _ in range(6)]
+
+    assert silence_availability_errors_on_our_own_outage(results) == 0
+    assert all(r.availability_errors == failed for r in results[:5])
+
+
+@pytest.mark.asyncio
 async def test_create_task_keeps_a_policy_score_zero_listed() -> None:
     run = (True, [_event("score", "SCORING_EXCLUDED", "warning")], MagicMock(success=True))
 
@@ -550,3 +569,30 @@ async def test_a_node_no_probe_has_proven_stays_held_after_a_fatal_failure_befor
     result = await _create_task(service)
 
     assert [e["what_we_saw"]["failed_reason"] for e in result.availability_errors] == ["RENTAL_PROBE_NOT_YET_PROVEN"]
+
+
+@pytest.mark.asyncio
+async def test_an_unread_image_never_sends_none_in_place_of_the_unproven_hold(monkeypatch) -> None:
+    # gateway review at 3d8b846: the image went unread and a fatal failure ended the run before the probe on a node
+    # whose pass is revoked. The image rule keeps the stored list only when nothing is sent, so the hold still goes
+    from services.task.checks import rental_probe
+    from services.task.checks.rental_probe import RentalProbeCheck
+
+    async def held(ctx):
+        return True
+
+    monkeypatch.setattr(rental_probe, "_held_unproven", held)
+    monkeypatch.setattr(rental_probe, "rental_of_this_node", lambda ctx: None)
+    unread = _event("executor.validate.image", "OK", "info").model_copy(
+        update={"what_we_saw": {EXPECTED_IMAGE_UNREAD: True}}
+    )
+    service = _service(pipeline_run=(False, [unread, _event("gpu.validate.verifyx", "VERIFYX_FAILED")], _ctx()))
+    service.pipeline_factory.build_checks.return_value = [RentalProbeCheck()]
+
+    result = await _create_task(service)
+
+    assert [e["what_we_saw"]["failed_reason"] for e in result.availability_errors] == ["RENTAL_PROBE_NOT_YET_PROVEN"]
+    # with no hold to send the unread image still keeps the stored list
+    monkeypatch.setattr(rental_probe, "_held_unproven", AsyncMock(return_value=False))
+    assert (await _create_task(service)).availability_errors is None
+
