@@ -512,15 +512,15 @@ REASONS_THAT_KEEP_STORED = frozenset(
 EXPECTED_IMAGE_UNREAD = "expected_image_unread"
 
 
-def run_availability_errors(ok: bool, events: list[ValidationEvent], image_rule: bool = True) -> list[dict] | None:
+def run_availability_errors(ok: bool, events: list[ValidationEvent]) -> list[dict] | None:
     """The availability errors a run sends: its own, plus the failed check's entry. A run ended by a reason in
-    REASONS_THAT_KEEP_STORED, or (``image_rule``, see ``image_unread_keeps_stored``) one that could not verify the
-    executor image, sends None when it found none, so the backend keeps what it stored."""
+    REASONS_THAT_KEEP_STORED sends None when it found none, so the backend keeps what it stored. The service applies
+    ``image_unread_keeps_stored`` after its own holds."""
     failed = failed_check_event(ok, events)
     errors = [e.model_dump(mode="json") for e in availability_errors([*events, failed] if failed else events)]
     if not ok and events and events[-1].reason_code in REASONS_THAT_KEEP_STORED:
         return errors or None
-    return image_unread_keeps_stored(events, errors) if image_rule else errors
+    return errors
 
 
 def image_unread_keeps_stored(events: list[ValidationEvent], errors: list[dict] | None) -> list[dict] | None:

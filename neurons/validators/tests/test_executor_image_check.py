@@ -13,7 +13,7 @@ from services.executor_image_policy import (
     ImageVerdict,
 )
 from services.default_docker_image_digest_service import executor_build_published as real_executor_build_published
-from services.task.availability import run_availability_errors
+from services.task.availability import image_unread_keeps_stored, run_availability_errors
 from services.task.checks.executor_image import ExecutorImageCheck
 from services.task.messages import ExecutorImageMessages as Msg
 from services.task.score_calculator import calculate_scores
@@ -376,7 +376,7 @@ async def test_a_run_that_could_not_read_the_released_image_keeps_a_stored_image
     result = await ExecutorImageCheck().run(context)
 
     assert result.passed is True
-    assert run_availability_errors(True, [result.event]) is None
+    assert image_unread_keeps_stored([result.event], run_availability_errors(True, [result.event])) is None
 
 
 @pytest.mark.asyncio
@@ -389,4 +389,4 @@ async def test_a_cvm_skip_still_sends_an_empty_list():
 
     result = await ExecutorImageCheck().run(context)
 
-    assert run_availability_errors(True, [result.event]) == []
+    assert image_unread_keeps_stored([result.event], run_availability_errors(True, [result.event])) == []

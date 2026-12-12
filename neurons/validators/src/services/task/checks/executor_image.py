@@ -69,7 +69,7 @@ class ExecutorImageCheck:
         snapshot = ctx.config.executor_image_snapshot
         if snapshot is None or snapshot.executor is None:
             # the released image could not be read (a registry timeout): the node's image is unverified this cycle,
-            # so the run keeps a stored image hold (availability.run_availability_errors)
+            # so the run keeps a stored image hold (availability.image_unread_keeps_stored)
             event = render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id, what={EXPECTED_IMAGE_UNREAD: True})
             return CheckResult(passed=True, event=event)
 
@@ -112,7 +112,7 @@ class ExecutorImageCheck:
                 template = Msg.UNOFFICIAL
                 if report.observed_digest is None:
                     # same verdict, but nothing showed a mismatch: the scrape could not bind the executor's container
-                    template, remediation = Msg.UNVERIFIED, Msg.UNVERIFIED.remediation
+                    template, remediation = Msg.UNVERIFIED, None
                 if is_rented:
                     impact = "Rental can continue, but no incentive until the image is official"
                 else:

@@ -356,7 +356,7 @@ class TaskService:
                 # DAH-2748: any check that could not reach something hides the node. The whole
                 # event list is read, so a new reachability check needs no change here.
                 # DAH-5395: a run ended by a failure in REASONS_THAT_HIDE_AT_ONCE hides the node too
-                result.availability_errors = run_availability_errors(ok, events, image_rule=False)
+                result.availability_errors = run_availability_errors(ok, events)
                 # the executor's session or the filler's, under any check: the pipeline's one list of transport losses
                 session_lost = not ok and last_event.reason_code in TRANSPORT_REASONS
                 if session_lost:
