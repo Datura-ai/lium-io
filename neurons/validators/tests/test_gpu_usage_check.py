@@ -2092,6 +2092,7 @@ async def test_unlisted_process_in_a_filler_on_its_own_image(context_factory, ca
     [
         ("daturaai/pearl-miner", "peakminer --coin pearl --url prl.kryptex.network:7048 --user w.x"),
         ("daturaai/pearl-miner", "/var/lib/pearl/bin/peakminer --coin pearl"),
+        ("daturaai/pearl-miner", "/opt/krig/krig-miner --no-tui --api-port 4068 --coin pearl"),
         ("daturaai/dolphin", "/opt/dolphinpod/dolphinpod-worker start"),
         ("daturaai/dolphin", "/root/.venv/bin/python3 /root/.venv/bin/vllm serve model --uds /tmp/e.sock"),
         ("daturaai/dolphin", "VLLM::EngineCore"),
