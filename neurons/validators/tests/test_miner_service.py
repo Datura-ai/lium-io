@@ -305,7 +305,7 @@ async def test_a_create_that_keeps_timing_out_names_the_exception_type(mocker, m
 
     result = await miner_service._handle_container(_make_create_payload(executor_id))
 
-    assert result.msg == "Resulted in an exception"
+    assert result.msg == "Resulted in an exception: TimeoutError"
     assert "TimeoutError" in result.detail
 
 
@@ -416,7 +416,7 @@ async def test_a_create_gives_up_once_the_miner_stays_unreachable_past_the_wait(
     result = await miner_service._handle_container(_make_create_payload(executor_id))
 
     create_mock.assert_not_awaited()
-    assert result.msg == "Resulted in an exception"
+    assert result.msg.startswith("Resulted in an exception: ")
 
 
 def _passed_result(executor_id: str, gpu_uuid: str):
