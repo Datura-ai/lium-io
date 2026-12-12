@@ -107,6 +107,23 @@ async def _forget_unknown_rental_state(ctx: Context, pod_id: str) -> None:
 
 # cycle time kept after the rented pod reads, to report the result and close the shell
 POD_READ_RESERVE_SECONDS = 30
+# The in-pod authorized_keys read runs under the renter's CPU limit. A host-side `timeout` ends it past this bound,
+# so a renter's own load reads as keys unknown, not as a dead connection (DAH-7906).
+POD_KEYS_READ_TIMEOUT_SECONDS = 20
+_HOST_TIMEOUT_EXITS = (124, 137)  # GNU timeout: 124 after TERM, 128+9 when -k had to KILL
+# kept between the host bound and the caller's deadline: `timeout -k 5` kills 5 s after the bound, plus the reply
+_POD_KEYS_READ_DEADLINE_MARGIN_SECONDS = 8
+_POD_KEYS_READ_MIN_SECONDS = 1
+
+
+def _pod_exec_host_bound(deadline: float | None) -> int:
+    # the host bound for an in-pod command, ending (with the `-k 5` kill and the reply) before the caller's own
+    # bound would cancel it; under _POD_KEYS_READ_MIN_SECONDS means there is no time to start one
+    if deadline is None:
+        return POD_KEYS_READ_TIMEOUT_SECONDS
+    left = deadline - asyncio.get_running_loop().time() - _POD_KEYS_READ_DEADLINE_MARGIN_SECONDS
+    return min(POD_KEYS_READ_TIMEOUT_SECONDS, int(left))
+
 
 def _scraped_container_ids(ctx: Context) -> dict[str, str]:
     return {
@@ -375,10 +392,10 @@ class TenantEnforcementCheck:
             try:
                 # bounded by the cycle time budget: a read hung on a dead shell ends as a TimeoutError (an OSError),
                 # so the cycle reports the node unreachable instead of being dropped without a result
-                async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+                async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)) as bound:
                     recorded_id = pod.container_id
                     pod_read = await _check_pod_running_and_read_authorized_keys(
-                        ctx.ssh, pod_container_name, ctx.default_extra, recorded_id
+                        ctx.ssh, pod_container_name, ctx.default_extra, recorded_id, deadline=bound.when()
                     )
                 if pod_read.running and not _is_the_created_container(recorded_id, pod_read.container_id):
                     first_id = pod_read.container_id
@@ -1587,9 +1604,10 @@ async def _every_listed_pod_stale(
     for other in rented_pods[stale_pod_index + 1 :]:
         try:
             # the main loop's read budget; a hung read counts as live and the loop's own read then reports it
-            async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+            async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)) as bound:
                 other_state = await _check_pod_running_and_read_authorized_keys(
-                    ctx.ssh, other.docker_container_name, ctx.default_extra, other.container_id
+                    ctx.ssh, other.docker_container_name, ctx.default_extra, other.container_id,
+                    deadline=bound.when(),
                 )
         except (asyncssh.Error, OSError):
             return False
@@ -1652,9 +1670,9 @@ async def _reread_pod_identity(
     if current is None or not current.container_id:
         return "deferred", None, ""
     # the second Docker read gets the budget left after the backend read; a hang ends as an OSError (unreachable)
-    async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)):
+    async with asyncio.timeout(max(1.0, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)) as bound:
         pod_read = await _check_pod_running_and_read_authorized_keys(
-            ctx.ssh, container_name, ctx.default_extra, current.container_id
+            ctx.ssh, container_name, ctx.default_extra, current.container_id, deadline=bound.when()
         )
     if pod_read.running and _is_the_created_container(current.container_id, pod_read.container_id):
         return "ok", pod_read, current.container_id
@@ -1669,8 +1687,15 @@ RENTED_POD_RESTARTING = "RENTED_POD_RESTARTING"
 
 
 async def _check_pod_running_and_read_authorized_keys(
-    ssh_client, container_name: str, log_extra: dict | None = None, recorded_id: str | None = None
+    ssh_client,
+    container_name: str,
+    log_extra: dict | None = None,
+    recorded_id: str | None = None,
+    deadline: float | None = None,
 ) -> PodRunningAndAuthorizedKeys:
+    # deadline: the loop time at which the caller's own bound cancels this read. The keys read's host bound ends
+    # before it, so a read the pod's load holds up returns as keys unknown instead of being cancelled into a
+    # transport failure (DAH-7906 review).
     # asyncssh.Error / OSError mean the SSH session itself is dead -> caller must
     # treat this as "pod state unknown", not "pod down". Other exceptions are
     # genuine docker / business failures and keep the legacy fall-through.
@@ -1694,23 +1719,32 @@ async def _check_pod_running_and_read_authorized_keys(
     target = running_ids[0] if pod_running else container_name
 
     restarting = False
+    keys_bound = _pod_exec_host_bound(deadline)
+    refused = False
     try:
-        # Literal path, not ~: injection writes this exact file (DAH-2534).
-        keys_result = await ssh_client.run(
-            DockerCommand.exec_command(target, "cat /root/.ssh/authorized_keys")
-        )
-        # `cat` finding no file exits 1 too: that is the missing-keys case, so only dockerd's own
-        # refusal reads as unknown.
-        if keys_result.exit_status != 0 and _DOCKER_DAEMON_ERROR in str(keys_result.stderr):
+        if keys_bound < _POD_KEYS_READ_MIN_SECONDS:
+            # too little of the caller's time left for the read to end on its own: keys unknown, not a cancelled read
             ssh_keys = None
         else:
-            ssh_keys = keys_result.stdout.strip().split("\n") if keys_result.stdout else []
+            # Literal path, not ~: injection writes this exact file (DAH-2534).
+            # `docker ps` above already answered on this session; the bound is on the host, so the channel closes.
+            keys_result = await ssh_client.run(
+                f"timeout -k 5 {keys_bound} "
+                + DockerCommand.exec_command(target, "cat /root/.ssh/authorized_keys")
+            )
+            refused = keys_result.exit_status != 0 and _DOCKER_DAEMON_ERROR in str(keys_result.stderr)
+            # `cat` finding no file exits 1 too: that is the missing-keys case, so only dockerd's own refusal, or
+            # the host bound ending a read the pod's load held up (124, or 137 once it had to kill), reads as unknown.
+            if refused or keys_result.exit_status in _HOST_TIMEOUT_EXITS:
+                ssh_keys = None
+            else:
+                ssh_keys = keys_result.stdout.strip().split("\n") if keys_result.stdout else []
     except (asyncssh.Error, OSError):
         raise
     except Exception:
         ssh_keys = []
 
-    if pod_running and ssh_keys is None:
+    if pod_running and refused:
         # Docker's own state, not the refusal text: a running container whose read failed is not restarting
         try:
             state = await ssh_client.run(
@@ -1723,7 +1757,7 @@ async def _check_pod_running_and_read_authorized_keys(
             restarting = False
 
     if ssh_keys and any(body in line for line in ssh_keys for body in FOREIGN_POD_KEY_BODIES):
-        ssh_keys = await _strip_foreign_pod_keys(ssh_client, target, ssh_keys, log_extra)
+        ssh_keys = await _strip_foreign_pod_keys(ssh_client, target, ssh_keys, log_extra, deadline)
 
     return PodRunningAndAuthorizedKeys(
         running=pod_running,
@@ -1738,19 +1772,36 @@ FOREIGN_POD_KEY_BODIES = ("AAAAC3NzaC1lZDI1NTE5AAAAIAx9Oh+/tmzVxj8PhhjL3VO4J2SGd
 
 
 async def _strip_foreign_pod_keys(
-    ssh_client, container_name: str, ssh_keys: list[str], log_extra: dict | None = None
+    ssh_client,
+    container_name: str,
+    ssh_keys: list[str],
+    log_extra: dict | None = None,
+    deadline: float | None = None,
 ) -> list[str]:
+    # the strip runs in the pod under the renter's load like the read, so it gets the same host bound: a strip the
+    # load holds up ends as a failed strip (retried next read), never as the caller's cancel read as a dead transport
+    strip_bound = _pod_exec_host_bound(deadline)
+    if strip_bound < _POD_KEYS_READ_MIN_SECONDS:
+        logger.warning(_m("I-78 foreign pod key strip deferred: no time left", extra={**(log_extra or {}), "container_name": container_name}))
+        return ssh_keys
     patterns = " ".join(f"-e {shlex.quote(body)}" for body in FOREIGN_POD_KEY_BODIES)
     # cat into the same file keeps its owner and mode; copy only on grep exit 0 or 1 (1 = every line went), never on
     # an error such as a full disk, which would leave an empty temp file and wipe the renter's keys.
+    # The host's `timeout` ends only the docker exec client, not the script in the pod (DAH-7906 QA): a held grep
+    # would still write later, over keys the renter added since. So the write starts only before the host's own
+    # bound ends (its clock, a second early); past it the strip fails and is retried on the next read.
     script = (
         # DAH-6441: under the add/remove lock, or a key removed between this grep and the cat comes back
         _authorized_keys_lock("/root/.ssh", 1)
         + "f=/root/.ssh/authorized_keys; t=$(mktemp) || exit 1; "
-        f'grep -vF {patterns} "$f" > "$t" || [ $? -eq 1 ] && cat "$t" > "$f"; s=$?; rm -f "$t"; exit $s'
+        f'grep -vF {patterns} "$f" > "$t" || [ $? -eq 1 ] && [ "$(date +%s)" -lt "$LIUM_KEYS_WRITE_BY" ] '
+        '&& cat "$t" > "$f"; s=$?; rm -f "$t"; exit $s'
     )
+    write_by = {"LIUM_KEYS_WRITE_BY": f"$(($(date +%s)+{strip_bound}-1))"}
     try:
-        result = await ssh_client.run(DockerCommand.exec_command(container_name, script))
+        result = await ssh_client.run(
+            f"timeout -k 5 {strip_bound} " + DockerCommand.exec_command(container_name, script, host_env=write_by)
+        )
     except (asyncssh.Error, OSError):
         raise
     except Exception as exc:
