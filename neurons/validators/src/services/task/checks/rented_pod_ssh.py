@@ -10,10 +10,10 @@ from __future__ import annotations
 import asyncio
 from typing import NamedTuple
 
+import asyncssh
 from protocol.vc_protocol.validator_requests import PodSshResult
 
-from ...node_host import open_public_connection
-from .ssh_identification import SSH_ID_LINE_MAX, is_ssh2_identification, read_ssh_identification
+from ...node_host import dial_public
 
 
 class ConnectOutcome(NamedTuple):
@@ -23,37 +23,32 @@ class ConnectOutcome(NamedTuple):
 
 
 async def tcp_connect_fault(host: str, port: int, timeout: float) -> ConnectOutcome:
-    """Connect to ``host:port`` and read the server's identification line.
+    """Connect to ``host:port`` and complete the SSH key exchange on that one connection, without a login.
 
-    ``banner`` is a complete ``SSH-2.0-`` line. The line is required because a mapped port is
-    answered by docker-proxy on the host: it accepts even when nothing listens inside the container,
-    then closes. The whole line is read (up to the LF; the stream buffer is capped at 255 bytes and a
-    longer line is refused) before it is judged, so a prefix split across TCP segments is not a fault.
+    ``banner`` means the server's host key arrived: the identification line was read and the key
+    exchange finished, which is the point a renter's login gets to before it authenticates. The
+    identification line alone is not enough: a mapped port is answered by docker-proxy on the host
+    (it accepts even when nothing listens inside the container, then closes), and a host can send the
+    line and then stall the key exchange, so a renter's login hangs while the line looked fine.
 
-    ``timeout`` is one deadline for the connect and the read together. A connect that does not
+    ``timeout`` is one deadline for the connect and the key exchange together. A connect that does not
     complete by then is ``timeout``; one the host turns away (any ``OSError``) is ``refused`` with its
-    errno; a peer that accepts and then closes, sends something else, or keeps the rest of the
-    deadline without a line is ``no_banner``.
+    errno; a peer that accepts and then closes, sends something other than SSH, or does not finish the
+    key exchange within the rest of the deadline is ``no_banner``.
     """
     deadline = asyncio.get_running_loop().time() + timeout
     try:
         async with asyncio.timeout_at(deadline):
-            reader, writer = await open_public_connection(host, port, limit=SSH_ID_LINE_MAX)
+            sock = await dial_public(host, port)
     except TimeoutError:
         return ConnectOutcome(PodSshResult.TIMEOUT)
     except OSError as exc:
         return ConnectOutcome(PodSshResult.REFUSED, exc.errno)
     try:
         async with asyncio.timeout_at(deadline):
-            line = await read_ssh_identification(reader)
-    except TimeoutError:
-        line = b""
+            key = await asyncssh.get_server_host_key(host, port, sock=sock, config=None)
+    except (TimeoutError, OSError, asyncssh.Error):
+        key = None
     finally:
-        writer.close()
-    try:
-        await writer.wait_closed()
-    except OSError:
-        pass
-    return ConnectOutcome(
-        PodSshResult.BANNER if is_ssh2_identification(line) else PodSshResult.NO_BANNER
-    )
+        sock.close()
+    return ConnectOutcome(PodSshResult.BANNER if key is not None else PodSshResult.NO_BANNER)

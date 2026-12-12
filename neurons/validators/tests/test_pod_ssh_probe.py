@@ -32,8 +32,9 @@ from services.pod_ssh_probe import (
     pod_ssh_only_results,
     probe_rented_pods,
 )
+from services.task.checks import rented_pod_ssh
 from services.task.checks.rented_pod_ssh import ConnectOutcome, tcp_connect_fault
-from services.task.checks.ssh_identification import SSH_PRE_BANNER_LINES_MAX, is_ssh2_identification
+from services.task.checks.ssh_identification import is_ssh2_identification
 from services.task.models import JobResult
 
 from services import pod_ssh_probe
@@ -84,49 +85,29 @@ async def test_an_accept_then_close_is_no_banner():
 
 
 @pytest.mark.asyncio
-async def test_a_banner_split_across_segments_is_read_whole():
-    async def greet_in_two_segments(_reader, writer):
-        writer.write(b"SSH-2")
-        await writer.drain()
-        await asyncio.sleep(0.05)
-        writer.write(b".0-OpenSSH_9.6p1 Ubuntu-3ubuntu13\r\n")
-        await writer.drain()
-        writer.close()
-
-    server, port = await _serve(greet_in_two_segments)
-    try:
-        assert await tcp_connect_fault("127.0.0.1", port, timeout=2.0) == ConnectOutcome(
-            PodSshResult.BANNER
-        )
-    finally:
-        server.close()
-        await server.wait_closed()
-
-
-@pytest.mark.asyncio
 async def test_a_connect_that_never_completes_is_timeout():
     async def hang(*_args, **_kwargs):
         await asyncio.sleep(10)
 
-    with patch("asyncio.open_connection", new=hang):
+    with patch("services.task.checks.rented_pod_ssh.dial_public", new=hang):
         assert await tcp_connect_fault("127.0.0.1", 22, timeout=0.05) == ConnectOutcome(
             PodSshResult.TIMEOUT
         )
 
 
 @pytest.mark.asyncio
-async def test_connect_and_banner_read_share_one_deadline():
+async def test_connect_and_key_exchange_share_one_deadline():
     accepted: list[asyncio.StreamWriter] = []
     silent, port = await _serve(lambda _r, w: accepted.append(w))
-    real_open_connection = asyncio.open_connection
+    real_dial = rented_pod_ssh.dial_public
 
-    async def slow_connect(*args, **kwargs):
+    async def slow_dial(*args, **kwargs):
         await asyncio.sleep(0.2)
-        return await real_open_connection(*args, **kwargs)
+        return await real_dial(*args, **kwargs)
 
     loop = asyncio.get_running_loop()
     try:
-        with patch("asyncio.open_connection", new=slow_connect):
+        with patch("services.task.checks.rented_pod_ssh.dial_public", new=slow_dial):
             started = loop.time()
             outcome = await tcp_connect_fault("127.0.0.1", port, timeout=0.3)
             elapsed = loop.time() - started
@@ -142,36 +123,20 @@ async def test_connect_and_banner_read_share_one_deadline():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("lines", "expected"),
+    "payload",
     [
-        pytest.param(
-            [b"Welcome\r\n", b"\r\n", SSH2], PodSshResult.BANNER, id="pre_banner_lines_skipped"
-        ),
-        pytest.param(
-            [b"x\r\n"] * SSH_PRE_BANNER_LINES_MAX + [SSH2],
-            PodSshResult.BANNER,
-            id="at_the_line_bound",
-        ),
-        pytest.param(
-            [b"x\r\n"] * (SSH_PRE_BANNER_LINES_MAX + 1) + [SSH2],
-            PodSshResult.NO_BANNER,
-            id="past_the_line_bound",
-        ),
-        pytest.param(
-            [b"y" * 300 + b"\r\n", SSH2], PodSshResult.NO_BANNER, id="pre_banner_line_too_long"
-        ),
-        pytest.param([b"SSH-1.99-OpenSSH_3.9p1\r\n"], PodSshResult.NO_BANNER, id="ssh_1.99"),
-        pytest.param([b"HTTP/1.1 400 Bad Request\r\n\r\n"], PodSshResult.NO_BANNER, id="http"),
-        pytest.param([b"SSH-2.0-\r\n"], PodSshResult.NO_BANNER, id="no_softwareversion"),
-        pytest.param(
-            [b"SSH-2.0-OpenSSH_9.6p1"], PodSshResult.NO_BANNER, id="closed_before_the_line_ended"
-        ),
+        pytest.param(SSH2, id="identification_line_then_close"),
+        pytest.param(b"Welcome\r\n" + SSH2, id="pre_banner_line_then_close"),
+        pytest.param(b"SSH-1.99-OpenSSH_3.9p1\r\n", id="ssh_1.99"),
+        pytest.param(b"HTTP/1.1 400 Bad Request\r\n\r\n", id="http"),
+        pytest.param(b"SSH-2.0-OpenSSH_9.6p1", id="closed_before_the_line_ended"),
     ],
 )
-async def test_the_identification_line_decides_banner(lines, expected):
-    server, port = await _serve(_greet(b"".join(lines)))
+async def test_a_peer_that_does_not_finish_the_key_exchange_is_no_banner(payload):
+    # the identification line alone no longer counts: only a received host key does
+    server, port = await _serve(_greet(payload))
     try:
-        assert (await tcp_connect_fault("127.0.0.1", port, timeout=2.0)).result is expected
+        assert (await tcp_connect_fault("127.0.0.1", port, timeout=2.0)).result is PodSshResult.NO_BANNER
     finally:
         server.close()
         await server.wait_closed()
