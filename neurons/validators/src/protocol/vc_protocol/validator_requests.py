@@ -241,7 +241,7 @@ class ExecutorSpecRequest(BaseValidatorRequest):
     rental_held_failures: list[ValidationEvent] | None = None
     # DAH-6784: the check_ids of the idle-only checks this cycle ran in full and passed; None from an older publisher.
     idle_checks_passed: list[str] | None = None
-    # When an express recheck outside the cycle started (lium_protocol 2.11.0); None for a cycle's own report.
+    # When this node check started (lium_protocol 2.11.0): a wave check, a rerun or an express recheck.
     check_started_at: datetime | None = None
 
 

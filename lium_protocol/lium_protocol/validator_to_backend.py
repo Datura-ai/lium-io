@@ -347,8 +347,8 @@ class ExecutorSpecRequest(ValidatorMessage):
     # cycle ran in full on the node and passed; a skipped run, or a pass reached without that check's own probe, is not
     # listed. [] when none did; None from a validator that does not send it.
     idle_checks_passed: list[str] | None = None
-    # When an express recheck outside the cycle started; its `job_batch_id` is still the cycle's. None for a cycle's
-    # own report and from a publisher that predates the field.
+    # When this node check started (a wave check, a rerun or an express recheck); its `job_batch_id` is still the
+    # cycle's. None from a publisher that predates the field, or that stamped only express rechecks.
     check_started_at: datetime | None = None
 
 
