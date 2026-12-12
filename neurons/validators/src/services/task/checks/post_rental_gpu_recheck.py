@@ -11,7 +11,11 @@ clears it. The marker has no expiry (DAH-6355): only a pass ends it.
 A card that falls off the bus (GpuModelValidCheck's GPU_DETAILS_MISMATCH) also sets the marker.
 
 A cycle with a filler removes the node's Lium fillers and probes at once: the probes would compete with a filler
-for VRAM, and waiting for a cycle without one only delays the passing signal that clears the marker.
+for VRAM, and waiting for a cycle without one only delays the passing signal that clears the marker. Under a
+`gpu_loss_hold` marker it removes the provider's own default job too: that node lists only on a pass, so a filler
+left running would keep it off the market forever. The provider's job is removed at most once per
+GPU_MODEL_NO_VERDICT_TTL_SECONDS, as the full GPU check stops a filler, so a test that keeps failing does not take
+the provider's job every cycle.
 
 GpuLossHoldCheck sets the marker too (source `gpu_loss_hold`) on the first clean read after a GPU dropout. For that
 marker only a pass lets the node list: a failure or a cycle with no verdict (a filler that could not be removed) fails the node with a
@@ -21,6 +25,7 @@ do while the row is still active) and keeps the marker, where a post-rental rech
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from dataclasses import asdict, dataclass, field, fields
@@ -37,7 +42,7 @@ from ..availability import ReachSource, ReachTarget
 from ..messages import GpuFaultProbeMessages, render_message
 from ..messages import PostRentalGpuRecheckMessages as Msg
 from ..pipeline import CheckResult, Context
-from .capability import get_filler_only_container, judge_gpu_model
+from .capability import GPU_MODEL_NO_VERDICT_TTL_SECONDS, get_filler_only_container, judge_gpu_model
 from .gpu_fault_probe import GpuFaultProbeCheck
 from .gpu_model_truth import (
     expected_cc_and_sm,
@@ -87,6 +92,10 @@ class RecheckMarker:
 
 def marker_key(miner_hotkey: str, executor_uuid: str) -> str:
     return f"{POST_RENTAL_GPU_RECHECK_PREFIX}:{miner_hotkey}:{executor_uuid}"
+
+
+def _providers_job_removed_key(ctx: Context) -> str:
+    return f"{POST_RENTAL_GPU_RECHECK_PREFIX}:providers_job_removed:{ctx.miner_hotkey}:{ctx.executor.uuid}"
 
 
 async def record_marker(ctx: Context, marker: RecheckMarker) -> None:
@@ -154,7 +163,7 @@ class PostRentalGpuRecheckCheck:
 
         if get_filler_only_container(ctx):
             # both probes would compete with the filler for VRAM
-            what["removed_fillers"] = await self._remove_fillers(ctx)
+            what["removed_fillers"] = await self._remove_fillers(ctx, marker)
             if not what["removed_fillers"]:
                 # the filler still holds VRAM: a probe OOM here would fail a healthy card
                 await self._refresh_marker(ctx, key, what)
@@ -209,14 +218,29 @@ class PostRentalGpuRecheckCheck:
         )
 
     @staticmethod
-    async def _remove_fillers(ctx: Context) -> list[str]:
+    async def _remove_fillers(ctx: Context, marker: RecheckMarker) -> list[str]:
         rented_data = ctx.state.rented_data
-        if (
-            settings.DRY_RUN
-            or rented_data.get_default_job_owner(ctx.executor.uuid) != DEFAULT_JOB_OWNER_LIUM
-        ):
+        if settings.DRY_RUN:
             return []
-        return await remove_lium_fillers(ctx, rented_data.get_filler_containers(ctx.executor.uuid))
+        # A post-rental recheck lets the node proceed on no verdict, so it leaves a provider's own default job running.
+        # A GPU-loss hold lists only on a pass: a filler kept there blocks the test forever, whoever owns it.
+        providers_job = rented_data.get_default_job_owner(ctx.executor.uuid) != DEFAULT_JOB_OWNER_LIUM
+        if providers_job and marker.source != SOURCE_GPU_LOSS_HOLD:
+            return []
+        # review 6224417246: the provider's own job goes once per interval, as the full check stops a filler
+        # (_stop_filler_when_full_check_due), so a failing test does not cost the provider its job every cycle
+        pace_key = _providers_job_removed_key(ctx)
+        if providers_job:
+            try:
+                if await ctx.services.redis.get(pace_key) is not None:
+                    return []
+            except Exception:  # noqa: BLE001 — unreadable pace: leave the provider's job running this cycle
+                return []
+        removed = await remove_lium_fillers(ctx, rented_data.get_filler_containers(ctx.executor.uuid))
+        if providers_job and removed:
+            with contextlib.suppress(Exception):
+                await ctx.services.redis.set(pace_key, "1", ex=GPU_MODEL_NO_VERDICT_TTL_SECONDS)
+        return removed
 
     @staticmethod
     async def _read_marker(ctx: Context, key: str) -> RecheckMarker | None:
@@ -237,7 +261,9 @@ class PostRentalGpuRecheckCheck:
         if settings.DRY_RUN:
             return
         try:
+            # the provider's-job pace belongs to this hold: a later hold starts its own interval (review 6227154358)
             await ctx.services.redis.delete(key)
+            await ctx.services.redis.delete(_providers_job_removed_key(ctx))
         except Exception as exc:  # noqa: BLE001 — the pass stands; the recheck repeats next cycle
             what["marker_clear_error"] = str(exc)
 
