@@ -12,10 +12,10 @@ from protocol.vc_protocol.validator_requests import ContainerState, PodContainer
 
 from core.config import settings
 from core.docker_utils import (
-    ContainerDeathDiagnostics,
     DockerCommand,
     collect_container_death_diagnostics,
     reports_missing_container,
+    stopped_on_the_host,
 )
 from protocol.vc_protocol.compute_requests import (
     CPU_QUOTA_EXCEEDS_HOST_REASON,
@@ -139,26 +139,6 @@ RENTAL_CHECK_MIN_SECONDS = 120
 _DOCKER_STATUS_REMOVING = "removing"
 _DOCKER_STATUS_EXITED = "exited"
 _DOCKER_STATES_PROVING_NO_DEATH = frozenset({"running", "created", "restarting", "paused", "dead"})
-
-# Docker reports 128 + signal number when something outside the container terminated its PID 1:
-# `docker stop` sends SIGTERM (143), `docker kill` sends SIGKILL (137). A job that died on its own
-# exits with the code its own process chose, never with these.
-_EXIT_CODES_FROM_AN_EXTERNAL_SIGNAL = frozenset({137, 143})
-
-
-def stopped_on_the_host(diagnostics: ContainerDeathDiagnostics) -> bool:
-    """Whether someone on the host terminated the filler rather than the job dying by itself.
-
-    Fillers run with `restart: unless-stopped`, so anything that merely killed the process would be
-    back up by the next probe; a container still sitting in `exited` after an external signal was
-    stopped on purpose. An out-of-memory kill carries the same exit code but is the kernel
-    reclaiming memory, not a choice the host made, so it is excluded. So is a container docker tried to
-    restart and could not (State.Error set, e.g. a GPU device gone after a VM reboot): docker never
-    restarts one stopped on purpose.
-    """
-    if diagnostics.exit_code not in _EXIT_CODES_FROM_AN_EXTERNAL_SIGNAL or diagnostics.error:
-        return False
-    return not diagnostics.oom_killed
 
 _FILLER_VERDICT_SEVERITY: dict[str, int] = {
     Msg.FILLER_KILLED.reason: 3,

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from core.config import settings
-from core.docker_utils import ContainerDeathDiagnostics, DockerCommand
+from core.docker_utils import ContainerDeathDiagnostics, DockerCommand, stopped_on_the_host
 from core.utils import _m, get_extra_info
 from services.container_cleanup import NO_EXEC_FILLER_IMAGE_REPOSITORIES
 from services.redis_service import (
@@ -28,7 +28,6 @@ from ..messages import SshdBootstrapMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
 from .rental_owner import rental_of_this_node
-from .rental_verification import stopped_on_the_host
 from .task_time import task_seconds_left
 
 logger = logging.getLogger(__name__)
