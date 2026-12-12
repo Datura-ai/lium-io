@@ -406,6 +406,9 @@ class RentedExecutorsResponse(BaseModel):
         containers = self.get_filler_containers(executor_uuid)
         return containers[0] if containers else None
 
+    def get_filler_gpu_uuids(self, executor_uuid: str) -> list[str]:
+        return self.filler_gpu_uuids_by_executor.get(str(executor_uuid), [])
+
     def get_filler_ports(self, executor_uuid: str) -> list[int]:
         return self.filler_ports_by_executor.get(str(executor_uuid), [])
 

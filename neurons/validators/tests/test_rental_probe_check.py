@@ -782,7 +782,7 @@ async def test_a_probe_that_clears_a_standing_failure_in_a_cycle_without_the_all
     relist the node before every card proved itself (too little time left to run it after the probe)."""
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
-    ctx = _with_too_little_time_for_verifyx(ctx, allcards_skipped_for_standing_probe_failure=True)
+    ctx = _with_too_little_time_for_verifyx(ctx, allcards_not_proven=True)
     # QA on f31938d8 (Scenario 3): 280 s left fits one 120 s run plus the margin, but a timed-out run is retried after
     # a kill, then the single-card matmul runs, and the task's cancel cut that off with no result for the wave. The worst
     # case (2 x 120 s + 10 s kill for the all-cards run, 120 s + 10 s for the single card, 60 s margin = 440 s) does not
@@ -862,7 +862,7 @@ async def test_the_deferred_verifyx_and_all_cards_run_after_the_probe_and_the_cy
             "state": replace(
                 ctx.state,
                 verifyx_skipped_for_standing_probe_failure=True,
-                allcards_skipped_for_standing_probe_failure=True,
+                allcards_not_proven=True,
             )
         }
     )
@@ -876,7 +876,7 @@ async def test_the_deferred_verifyx_and_all_cards_run_after_the_probe_and_the_cy
     # each ran unskipped, on what the checks before it left: VerifyX sees the probe's pass, the all-cards run VerifyX's
     (seen_by_verifyx,), (seen_by_allcards,) = verifyx.contexts, allcards.contexts
     assert not seen_by_verifyx.state.verifyx_skipped_for_standing_probe_failure
-    assert not seen_by_verifyx.state.allcards_skipped_for_standing_probe_failure
+    assert not seen_by_verifyx.state.allcards_not_proven
     assert RentalProbeCheck.check_id in seen_by_verifyx.idle_checks_passed
     assert seen_by_allcards.state.specs == {"v": 1}
     assert result.updates["state"].specs == {"v": 1} and result.updates["job_score"] == 1.0
@@ -947,7 +947,7 @@ async def test_a_renters_create_before_a_deferred_proof_ends_the_run_as_the_pipe
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
     ctx = _with_seconds_left(
-        ctx, 600, verifyx_skipped_for_standing_probe_failure=True, allcards_skipped_for_standing_probe_failure=True
+        ctx, 600, verifyx_skipped_for_standing_probe_failure=True, allcards_not_proven=True
     )
 
     async def verifyx_then_a_rent(self, ctx):
@@ -1061,7 +1061,7 @@ async def test_the_all_cards_run_does_not_start_when_verifyx_left_too_little_tim
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
     ctx = _with_seconds_left(
-        ctx, 400, verifyx_skipped_for_standing_probe_failure=True, allcards_skipped_for_standing_probe_failure=True
+        ctx, 400, verifyx_skipped_for_standing_probe_failure=True, allcards_not_proven=True
     )
     # VerifyX takes 250 s: 150 s left, under the 440 s an 8-card run's worst case needs
     verifyx = _deferred_check(
@@ -1109,7 +1109,7 @@ async def test_the_all_cards_run_starts_only_when_its_single_card_matmul_fits_to
     kill count too: one wave needs 2 x 120 + 10 + 120 + 10 + 60 margin = 440 s. 430 s fit the all-cards run alone."""
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
-    ctx = _with_seconds_left(ctx, seconds_left, allcards_skipped_for_standing_probe_failure=True)
+    ctx = _with_seconds_left(ctx, seconds_left, allcards_not_proven=True)
     verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS)
     allcards = _deferred_check("gpu.validate.capability", CapabilityMessages.VERIFY_OK)
     with probe_settings(), renter_path(), deferred_proofs(verifyx, allcards):
@@ -1125,7 +1125,7 @@ async def test_a_deferred_all_cards_failure_publishes_the_specs_verifyx_measured
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
     ctx = _with_seconds_left(
-        ctx, 700, verifyx_skipped_for_standing_probe_failure=True, allcards_skipped_for_standing_probe_failure=True
+        ctx, 700, verifyx_skipped_for_standing_probe_failure=True, allcards_not_proven=True
     )
     fresh = {**(ctx.state.specs or {}), "ram": {"total": 80000000}}
     verifyx = _deferred_check("gpu.validate.verifyx", VerifyXMessages.VERIFY_SUCCESS, state={"specs": fresh})
@@ -1144,7 +1144,7 @@ async def test_a_deferred_proof_that_skips_again_keeps_todays_cycle_without_a_ve
     redis = FakeRedis(failed_step=STEP_GPU_COUNT)
     ctx, docker, _ = make_probe_context(redis=redis)
     ctx = _with_seconds_left(
-        ctx, 600, verifyx_skipped_for_standing_probe_failure=True, allcards_skipped_for_standing_probe_failure=True
+        ctx, 600, verifyx_skipped_for_standing_probe_failure=True, allcards_not_proven=True
     )
     verifyx = _deferred_check(
         "gpu.validate.verifyx",

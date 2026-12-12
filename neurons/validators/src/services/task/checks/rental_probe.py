@@ -414,8 +414,8 @@ class RentalProbeCheck:
                 ),
                 updates={"score": 0.0, "job_score": 0.0},
             )
-        if result.passed and ctx.state.allcards_skipped_for_standing_probe_failure:
-            # the all-cards work proof did not judge the node this cycle: it relists after the next cycle runs it
+        if result.passed and ctx.state.allcards_not_proven:
+            # the all-cards work proof did not prove every card this cycle: it relists after a cycle that does
             return CheckResult(
                 passed=False,
                 event=render_message(
@@ -989,10 +989,9 @@ async def _log_if_long_unprobed(ctx: Context, reason: str) -> None:
 
 
 def _cycle_skipped_a_work_proof(ctx: Context) -> bool:
-    """VerifyX or the all-cards proof skipped this cycle for a standing probe failure: run() never passes it"""
-    return bool(
-        ctx.state.verifyx_skipped_for_standing_probe_failure or ctx.state.allcards_skipped_for_standing_probe_failure
-    )
+    """VerifyX skipped this cycle for a standing probe failure, or the all-cards proof left a card unproven: run()
+    never passes it"""
+    return bool(ctx.state.verifyx_skipped_for_standing_probe_failure or ctx.state.allcards_not_proven)
 
 
 def _seconds_beyond(ctx: Context, check) -> float:
@@ -1047,13 +1046,11 @@ async def _run_the_deferred_proofs(ctx: Context, probe: CheckResult) -> CheckRes
     owed = []
     if ctx.state.verifyx_skipped_for_standing_probe_failure:
         owed.append(VerifyXCheck())
-    if ctx.state.allcards_skipped_for_standing_probe_failure:
+    if ctx.state.allcards_not_proven:
         owed.append(CapabilityCheck())
     if not await _probe_container_removed(ctx, owed[0]):
         return None
-    state = replace(
-        ctx.state, verifyx_skipped_for_standing_probe_failure=False, allcards_skipped_for_standing_probe_failure=False
-    )
+    state = replace(ctx.state, verifyx_skipped_for_standing_probe_failure=False, allcards_not_proven=False)
     current = ctx.model_copy(
         update={
             **updates_with_clear_verified_job_evidence(probe, RentalProbeCheck.check_id, ctx.idle_checks_passed),

@@ -8,9 +8,9 @@ from unittest.mock import MagicMock
 import pytest
 import services.task.checks.liumd_verify as liumd
 from core.config import settings
-from services.executor_api_client import LiumdAnswer, StepEvidence
+from services.executor_api_client import LiumdAnswer, LiumdUnavailable, StepEvidence
 from services.liumd_exec_client import LiumdRefusal
-from services.matrix_validation_service import AllCardsPlan
+from services.matrix_validation_service import AllCardsPlan, _not_probed
 from services.task.checks.liumd_verify import LiumdVerifyCheck
 
 from tests.helpers import build_context_config, build_services, build_state, make_context
@@ -103,7 +103,6 @@ def _primary_answer(intent) -> LiumdAnswer:
 def _flags(monkeypatch):
     monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "off")
     monkeypatch.setattr(settings, "VALIDATOR_LIUMD_VERIFYX", "off")
-    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", False)
     monkeypatch.setattr(settings, "LIUMD_SHADOW_EVERY_N_CYCLES", 4)
     monkeypatch.setattr(settings, "LIUMD_ENFORCE_VERIFYX_TIMEOUT_SECONDS", 210)
     monkeypatch.setattr(settings, "LIUMD_SHADOW_VERIFYX_TIMEOUT_SECONDS", 210)
@@ -240,7 +239,6 @@ async def test_the_shadow_cadence_holds(monkeypatch):
 @pytest.mark.asyncio
 async def test_enforce_times_the_cards_call_on_the_validator(monkeypatch):
     monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
-    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     validation = _matmul_validation(_two_cards())
     ctx = _context(validation=validation)
     client = _StubClient([_cards_answer, _primary_answer])
@@ -262,7 +260,6 @@ async def test_enforce_times_the_cards_call_on_the_validator(monkeypatch):
 @pytest.mark.parametrize("bad_call", [1, 2])
 async def test_a_chain_problem_on_either_split_call_fails_enforce(monkeypatch, bad_call):
     monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
-    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     calls = {"n": 0}
 
     def chain_problem(**_):
@@ -283,7 +280,6 @@ async def test_a_chain_problem_on_either_split_call_fails_enforce(monkeypatch, b
 @pytest.mark.asyncio
 async def test_shadow_sends_the_same_two_calls_as_enforce(monkeypatch):
     monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "shadow")
-    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(LiumdVerifyCheck, "_due", lambda self, ctx: _ready("matmul"))
     monkeypatch.setattr(liumd, "renter_pod_created_since_cycle_start", _no_renter)
     validation = _matmul_validation(_two_cards())
@@ -304,7 +300,6 @@ async def test_shadow_sends_the_same_two_calls_as_enforce(monkeypatch):
 @pytest.mark.asyncio
 async def test_the_shadow_line_counts_both_calls(monkeypatch):
     monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "shadow")
-    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_CHECK_ENABLED", True)
     monkeypatch.setattr(LiumdVerifyCheck, "_due", lambda self, ctx: _ready("matmul"))
     monkeypatch.setattr(liumd, "renter_pod_created_since_cycle_start", _no_renter)
     ctx = _context(validation=_matmul_validation(_two_cards()))
@@ -347,3 +342,107 @@ async def test_shadow_logs_a_chain_problem_without_failing(monkeypatch):
 
     assert result.passed is True
     assert any(m[1:] == ("fallback", "chain", "bad_chain") for m in metrics)
+
+
+async def _no_skip(ctx) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforced", [False, True])
+async def test_an_unbuildable_cards_plan_fails_only_under_allcards_enforcement(monkeypatch, enforced):
+    # the SSH path's rule: an unprobeable claim is a shadow verdict until all-cards enforcement is on
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforced)
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", _no_skip, raising=False)
+    ctx = _context(validation=_matmul_validation(_not_probed("no work-proof size for GPU model 'X'")))
+    client = _StubClient([_primary_answer])
+    check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="enforce")
+
+    result = await check.run(ctx)
+
+    assert result.passed is (not enforced), result.event
+    if not enforced:
+        assert len(client.intents) == 1
+        assert "devices" not in client.intents[0]["steps"]["matmul"]
+
+
+@pytest.mark.asyncio
+async def test_a_skip_reason_sends_the_primary_card_only(monkeypatch):
+    # rented_at_snapshot / standing_probe_failure skip the all-cards run here as on the SSH path
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+
+    async def rented(ctx):
+        return "rented_at_snapshot"
+
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", rented, raising=False)
+    validation = _matmul_validation(_two_cards())
+    ctx = _context(validation=validation)
+    client = _StubClient([_primary_answer])
+    check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="enforce")
+
+    result = await check.run(ctx)
+
+    assert result.passed is True, result.event
+    assert len(client.intents) == 1
+    assert "devices" not in client.intents[0]["steps"]["matmul"]
+    validation.prepare_all_cards.assert_not_called()
+
+
+def _cards_timeout(intent):
+    raise LiumdUnavailable("timeout", "no exit status within 300s")
+
+
+def _cards_no_evidence(intent) -> LiumdAnswer:
+    return _answer(intent, {"matmul": _step(status="failed", stdout="", data={})})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforced", [False, True])
+@pytest.mark.parametrize(
+    "cards_call, reason",
+    [(_cards_timeout, "timeout"), (_cards_no_evidence, "matmul_cards_failed")],
+    ids=["cards_timeout", "cards_no_evidence"],
+)
+async def test_a_cards_call_miss_fails_the_node_only_under_allcards_enforcement(
+    monkeypatch, cards_call, reason, enforced
+):
+    # the SSH path's rule: off, the all-cards outcome is only logged and the primary card decides
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforced)
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", _no_skip, raising=False)
+    client = _StubClient([cards_call, _primary_answer])
+    check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="enforce")
+
+    result = await check.run(_context(validation=_matmul_validation(_two_cards())))
+
+    assert result.passed is (not enforced), result.event
+    if enforced:
+        assert result.event.what_we_saw["reason"] == reason
+    else:
+        assert len(client.intents) == 2
+        assert "devices" not in client.intents[1]["steps"]["matmul"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforced", [False, True])
+async def test_time_for_the_primary_but_not_the_cards_fails_only_under_allcards_enforcement(
+    monkeypatch, enforced
+):
+    # 100s of budget: above the primary's 60s floor, below the 120s floor with the cards
+    monkeypatch.setattr(settings, "VALIDATOR_LIUMD_MATMUL", "enforce")
+    monkeypatch.setattr(settings, "MATMUL_ALLCARDS_ENFORCEMENT_ENABLED", enforced)
+    monkeypatch.setattr(liumd, "_allcards_skip_reason", _no_skip, raising=False)
+    monkeypatch.setattr(liumd, "task_seconds_left", lambda ctx: 130)
+    client = _StubClient([_primary_answer])
+    check = LiumdVerifyCheck(lambda _ctx, _budget: client, mode="enforce")
+
+    result = await check.run(_context(validation=_matmul_validation(_two_cards())))
+
+    assert result.passed is (not enforced), result.event
+    if enforced:
+        assert result.event.what_we_saw["reason"] == "no_task_time"
+        assert client.intents == []
+    else:
+        assert len(client.intents) == 1
+        assert "devices" not in client.intents[0]["steps"]["matmul"]
