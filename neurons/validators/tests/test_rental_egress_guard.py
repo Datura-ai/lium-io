@@ -112,13 +112,23 @@ def test_script_rebuilds_the_rules_in_a_fresh_chain_and_swaps_it_in():
         for proto in ("tcp", "udp"):
             assert f"$IPT -A $NEW {match} -d {LINK_LOCAL_CIDR} -p {proto} ! --dport 53 -j DROP" in script
     # the new chain is flushed and filled before its jump goes in; then every jump to the old one is removed
-    order = ["$IPT -F $NEW", "$IPT -A $NEW", "$IPT -I DOCKER-USER -j $NEW", "$IPT -D DOCKER-USER -j $OLD", "$IPT -F $OLD"]
+    order = [
+        "$IPT -F $NEW",
+        "$IPT -A $NEW",
+        "$IPT -I DOCKER-USER -j $NEW",
+        '$IPT -I FORWARD "$AT" -j $FNEW',
+        "$IPT -D DOCKER-USER -j $OLD",
+        "$IPT -D FORWARD -j $FOLD",
+        "$IPT -F $OLD",
+    ]
     assert [script.index(step) for step in order] == sorted(script.index(step) for step in order)
-    assert all(chain in script for chain in CHAINS)
+    assert all(chain in script for chain in CHAINS + rental_egress.FORWARD_CHAINS)
     assert " -s " not in script  # never by source: a renter with NET_ADMIN can add another address
     assert "exit 3" in script  # no DOCKER-USER chain is reported, not ignored
     # only link-local DROP rules: private ranges stay reachable
-    assert script.count(" -d ") == 4 and script.count(f"-d {LINK_LOCAL_CIDR} ") == 4
+    # each drop in both guards, and FORWARD's chain going on to DOCKER-USER for link-local
+    assert script.count(" -d ") == 9 and script.count(f"-d {LINK_LOCAL_CIDR} ") == 9
+    assert f"$IPT -A $FNEW {rental_egress._TO_DOCKER_USER}" in script
 
 
 def test_an_ended_legacy_pod_or_a_recreated_network_leaves_no_rule():
@@ -192,7 +202,7 @@ async def test_nothing_left_to_guard_removes_our_rules_pulling_a_pruned_image(co
     assert helper_command(link_local_cleanup_script(), "0").removeprefix("exec ") in helper
     script = link_local_cleanup_script()
     for chain in CHAINS:
-        assert f"$IPT -D DOCKER-USER -j {chain}" in script and f"$IPT -F {chain}" in script
+        assert f"for C in DOCKER-USER FORWARD; do while $IPT -D $C -j {chain}" in script and f"$IPT -F {chain}" in script
     assert "-j DROP" not in script and script.endswith("exit 0")
 
 
@@ -577,19 +587,23 @@ case "$op" in
   -N|-F|-A|-I|-D|-X) mutating=1 ;;
 esac
 [ "$op" = -S ] && [ -z "$chain" ] && { echo "iptables: table \`filter' is incompatible, use 'nft' tool." >&2; exit 1; }
-[ "$op $chain" = "-S FORWARD" ] && { echo "-N FORWARD"; sed 's/^/-A FORWARD -j /' "$STATE/FORWARD" 2>/dev/null; exit 0; }
+[ "$op $chain" = "-S FORWARD" ] && { echo "-N FORWARD"; sed -e '/^-/s/^/-A FORWARD /' -e '/^-A/!s/^/-A FORWARD -j /' "$STATE/FORWARD" 2>/dev/null; exit 0; }
 case "$op" in
   -L) [ -f "$STATE/$chain" ] || { echo "iptables: No chain/target/match by that name." >&2; exit 1; } ;;
   -S) echo "-N DOCKER-USER"; grep -v RETURN "$STATE/DOCKER-USER" | sed 's/^/-A DOCKER-USER -j /' ;;
-  -C) grep -qx "$4" "$STATE/$chain" 2>/dev/null || exit 1 ;;  # 1 is "no such rule", as iptables answers
+  -C) grep -qx "$4" "$STATE/$chain" 2>/dev/null || { shift 2; grep -qxF -- "$*" "$STATE/$chain" 2>/dev/null; } || exit 1 ;;  # 1 is "no such rule", as iptables answers
   -D) grep -qx "$4" "$STATE/$chain" || exit 1
       awk -v c="$4" '$0 == c && !d { d = 1; next } 1' "$STATE/$chain" > "$STATE/t"; mv "$STATE/t" "$STATE/$chain" ;;
   -N) [ -f "$STATE/$chain" ] && exit 1; : > "$STATE/$chain" ;;
-  -F) grep -qx "$chain" "$STATE/DOCKER-USER" && [ -s "$STATE/$chain" ] && touch "$STATE/FLUSHED_ACTIVE"
+  -F) { grep -qx "$chain" "$STATE/DOCKER-USER" || grep -qx "$chain" "$STATE/FORWARD" 2>/dev/null; } && [ -s "$STATE/$chain" ] && touch "$STATE/FLUSHED_ACTIVE"
       [ -f "$STATE/$chain" ] && : > "$STATE/$chain" ;;
   -A) shift 2; echo "$*" >> "$STATE/$chain" ;;
-  -I) { echo "$4"; cat "$STATE/$chain"; } > "$STATE/t"; mv "$STATE/t" "$STATE/$chain" ;;
-  -X) [ -s "$STATE/$chain" ] && exit 1; rm "$STATE/$chain" ;;
+  -I) case "$3" in [0-9]*) cat "$STATE/$chain" 2>/dev/null | awk -v n="$3" -v r="$5" 'NR == n { print r } { print } END { if (NR < n) print r }' > "$STATE/t" ;;
+      *) { echo "$4"; cat "$STATE/$chain" 2>/dev/null; } > "$STATE/t" ;; esac; mv "$STATE/t" "$STATE/$chain" ;;
+  -X) [ -s "$STATE/$chain" ] && exit 1
+      # as iptables does ("Too many links"): a chain another chain still jumps to is not deleted
+      for f in "$STATE"/*; do [ "$f" != "$STATE/$chain" ] && grep -qxE "(.*-[jg] )?$chain" "$f" && exit 1; done
+      rm "$STATE/$chain" ;;
   *) exit 2 ;;
 esac
 rc=$?
@@ -798,7 +812,7 @@ def _probe(tmp_path, monkeypatch, slow=""):
     bin_dir, state = tmp_path / "bin", tmp_path / "state"
     bin_dir.mkdir()
     state.mkdir()
-    for name in ("iptables-nft", "iptables-legacy"):
+    for name in ("iptables-nft", "iptables-legacy", "iptables-nft-restore", "iptables-legacy-restore"):
         (bin_dir / name).write_text(_LOCK_PROBE_STUB)
         (bin_dir / name).chmod(0o755)
     lock = str(tmp_path / "egress.lock")
@@ -1364,28 +1378,28 @@ async def test_the_completion_check_writes_when_the_run_ended_before_the_in_run_
     assert written.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED" and len(_helper_calls(ssh)) == 1
 
 
-def test_missing_rules_accepts_the_hosts_listing_and_nothing_weaker():
+def test_miss_reasons_accepts_the_hosts_listing_and_nothing_weaker():
     bridges = ["br-0123456789ab", "docker0"]
     full = _listed(CHAINS[0], "br-0123456789ab") + _listed(CHAINS[0], "docker0")
-    assert rental_egress.missing_rules(full, bridges) == []
+    assert list(rental_egress.miss_reasons(full, bridges)) == []
     # our own append form, as the test iptables keeps it
     appended = "".join(f"-A X {rental_egress.drop_rule(b, p)}\n" for b in bridges for p in ("tcp", "udp"))
-    assert rental_egress.missing_rules(appended, bridges) == []
-    assert rental_egress.missing_rules(_listed(CHAINS[0], "docker0"), bridges) == ["br-0123456789ab"]
+    assert list(rental_egress.miss_reasons(appended, bridges)) == []
+    assert list(rental_egress.miss_reasons(_listed(CHAINS[0], "docker0"), bridges)) == ["br-0123456789ab"]
     udp_only = _listed(CHAINS[0], "docker0").splitlines()[1]
-    assert rental_egress.missing_rules(udp_only, ["docker0"]) == ["docker0"]
+    assert list(rental_egress.miss_reasons(udp_only, ["docker0"])) == ["docker0"]
     narrowed = full.replace("-i docker0 -p tcp", "-i docker0 -s 192.0.2.2/32 -p tcp")
-    assert rental_egress.missing_rules(narrowed, bridges) == ["docker0"]
+    assert list(rental_egress.miss_reasons(narrowed, bridges)) == ["docker0"]
     wider_dns = full.replace("! --dport 53", "! --dport 443", 1)
-    assert rental_egress.missing_rules(wider_dns, bridges) == ["br-0123456789ab"]
+    assert list(rental_egress.miss_reasons(wider_dns, bridges)) == ["br-0123456789ab"]
     # a rule that lets traffic through ahead of a drop takes it out of force (stand check)
     for shadow in (f"-A {CHAINS[0]} -j ACCEPT\n", f"-A {CHAINS[0]} -s 192.0.2.0/24 -j RETURN\n"):
-        assert rental_egress.missing_rules(shadow + full, bridges) == bridges
+        assert list(rental_egress.miss_reasons(shadow + full, bridges)) == bridges
     between = _listed(CHAINS[0], "br-0123456789ab") + f"-A {CHAINS[0]} -j RETURN\n" + _listed(CHAINS[0], "docker0")
-    assert rental_egress.missing_rules(between, bridges) == ["docker0"]
+    assert list(rental_egress.miss_reasons(between, bridges)) == ["docker0"]
     # a rule that only logs or counts lets nothing past the drops after it (stand check 2544-09 at ffee9f6)
     for logged in ("-j LOG", "-j NFLOG", '-j LOG --log-prefix "egress "', "-i docker0"):
-        assert rental_egress.missing_rules(f"-A {CHAINS[0]} {logged}\n" + full, bridges) == []
+        assert list(rental_egress.miss_reasons(f"-A {CHAINS[0]} {logged}\n" + full, bridges)) == []
 
 
 _LINK_LOCAL = ipaddress.ip_network(rental_egress.LINK_LOCAL_CIDR)
@@ -1425,7 +1439,7 @@ def test_a_rule_ahead_of_our_jump_counts_only_if_it_can_pass_what_our_drops_drop
         + f"-A DOCKER-USER -j {CHAINS[0]}\n{rental_egress._CHAIN_MARK}\n"
         + _listed(CHAINS[0], "br-0123456789ab")
     )
-    assert rental_egress.missing_rules(read, ["br-0123456789ab"]) == missing
+    assert list(rental_egress.miss_reasons(read, ["br-0123456789ab"])) == missing
 
 
 @pytest.mark.parametrize(
@@ -1446,7 +1460,7 @@ def test_a_jump_ahead_of_ours_into_a_host_chain_counts_by_what_that_chain_does(j
         + f"-N DOCKER-USER\n-A DOCKER-USER {jump}\n-A DOCKER-USER -j {CHAINS[0]}\n{rental_egress._CHAIN_MARK}\n"
         + _listed(CHAINS[0], bridge)
     )
-    assert rental_egress.missing_rules(read, [bridge]) == missing
+    assert list(rental_egress.miss_reasons(read, [bridge])) == missing
 
 
 _BR = "br-0123456789ab"
@@ -1545,7 +1559,7 @@ def test_common_host_firewalls_ahead_of_the_docker_user_jump_count_only_what_rea
 ):
     # PR review on lio#2544: Tailscale, ufw and libvirt put rules ahead of the jump that never pass rental traffic to
     # link-local (another out-interface, icmp only, a mark only their own traffic carries); a rule that can still does
-    assert rental_egress.missing_rules(_layout_read(layout, routes, marks), [_BR]) == missing
+    assert list(rental_egress.miss_reasons(_layout_read(layout, routes, marks), [_BR])) == missing
 
 
 def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
@@ -1557,7 +1571,7 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
     def read() -> list[str]:
         done = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
         assert done.returncode == 0, done.stderr
-        return rental_egress.missing_rules(done.stdout, bridges)
+        return list(rental_egress.miss_reasons(done.stdout, bridges))
 
     def apply():
         subprocess.run(["sh", "-c", link_local_drop_script(*bridges[:1], bridges[1:])], env=env, check=True)
@@ -1580,8 +1594,12 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
         ("ACCEPT -m conntrack ! --ctstate RELATED,ESTABLISHED", bridges),
     ):
         (state / "DOCKER-USER").write_text(f"{ahead}\n" + (state / "DOCKER-USER").read_text())
+        assert read() == []  # FORWARD reaches our chain itself: nothing in DOCKER-USER comes first
+        forward = (state / "FORWARD").read_text()
+        (state / "FORWARD").write_text("DOCKER-USER\n")  # an older release's host: our chain only behind DOCKER-USER
         assert read() == missing
-        apply()  # our jump goes back on top
+        (state / "FORWARD").write_text(forward)
+        apply()
         assert read() == []
     # stand 2544-27: with no FORWARD jump to DOCKER-USER no forwarded packet meets our drops, so none is in force
     (state / "FORWARD").write_text("")
@@ -1624,22 +1642,226 @@ def test_the_read_script_sees_exactly_what_the_apply_script_writes(tmp_path):
     assert read() == bridges
 
 
+# the stub with `-S <chain>` listing that chain
+_LISTING_STUB = _IPTABLES_STUB.replace(
+    '  -S) echo "-N DOCKER-USER";',
+    '  -S) [ "$chain" != DOCKER-USER ] && { [ -f "$STATE/$chain" ] || exit 1; echo "-N $chain"; '
+    'sed "s/^/-A $chain /" "$STATE/$chain"; exit 0; }; '
+    'echo "-N DOCKER-USER";',
+)
+
+
 def _stub_host(tmp_path, extra: str = ""):
     """The iptables stub with `-S <chain>` listing that chain; ``extra`` runs first in the stub (a delay, a fault)."""
     bin_dir, state = tmp_path / "bin", tmp_path / "state"
     bin_dir.mkdir()
     state.mkdir()
-    stub = _IPTABLES_STUB.replace(
-        '  -S) echo "-N DOCKER-USER";',
-        '  -S) [ "$chain" != DOCKER-USER ] && { [ -f "$STATE/$chain" ] || exit 1; echo "-N $chain"; '
-        'sed "s/^/-A $chain /" "$STATE/$chain"; exit 0; }; '
-        'echo "-N DOCKER-USER";',
-    ).replace('chain=$2\n', f"chain=$2\n{extra}\n", 1)
+    stub = _LISTING_STUB.replace('chain=$2\n', f"chain=$2\n{extra}\n", 1)
     for name in ("iptables-nft", "iptables-legacy"):
         (bin_dir / name).write_text(stub)
         (bin_dir / name).chmod(0o755)
     (state / "DOCKER-USER").write_text("RETURN\n")
     return {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "STATE": str(state)}, state
+
+
+def test_the_apply_puts_a_jump_to_our_chain_above_a_rule_that_lets_a_bridge_through(tmp_path):
+    """A FORWARD accept for one bridge ahead of our drops (dockerd inserts some of a later network's rules at the top)
+    keeps that bridge's traffic from them: the read names that rule, and the apply puts a jump to our chain just above
+    it, so the next read finds the bridge guarded instead of missing on every cycle. The host's rules keep their order."""
+    env, state = _stub_host(tmp_path)
+    bridges = ["br-0123456789ab", "docker0"]
+
+    def read() -> dict[str, str]:
+        done = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return rental_egress.miss_reasons(done.stdout, bridges)
+
+    def apply():
+        subprocess.run(["sh", "-c", link_local_drop_script(*bridges[:1], bridges[1:])], env=env, check=True)
+
+    (state / "FORWARD").write_text("DOCKER-USER\n")
+    apply()
+    assert read() == {}
+    (state / "FORWARD").write_text("ACCEPT -i br-0123456789ab\nDOCKER-USER\n")  # our own jump gone, an accept on top
+    assert read() == {"br-0123456789ab": "FORWARD rule ahead lets it through: -j ACCEPT -i br-0123456789ab"}
+    apply()
+    ours = (state / "FORWARD").read_text().splitlines()[0]
+    assert ours in rental_egress.FORWARD_CHAINS
+    assert (state / "FORWARD").read_text().splitlines() == [ours, "ACCEPT -i br-0123456789ab", "DOCKER-USER"]
+    assert read() == {}
+    apply()  # the swap: one jump to the other chain, in the same place
+    assert (state / "FORWARD").read_text().splitlines() == [
+        next(chain for chain in rental_egress.FORWARD_CHAINS if chain != ours),
+        "ACCEPT -i br-0123456789ab",
+        "DOCKER-USER",
+    ]
+    assert read() == {}
+
+
+def test_a_failed_forward_jump_keeps_the_previous_chain_in_force(tmp_path):
+    """The old chain is unhooked and flushed only after the jump to the new one is in FORWARD: a failed insert reports
+    the failure and leaves the previous drops where they were."""
+    env, state = _stub_host(tmp_path)
+    bridges = ["br-0123456789ab", "docker0"]
+    script = link_local_drop_script(*bridges[:1], bridges[1:])
+    subprocess.run(["sh", "-c", script], env=env, check=True)
+    first = (state / "FORWARD").read_text().splitlines()
+    (state / "FLUSHED_ACTIVE").unlink(missing_ok=True)
+    stub = (tmp_path / "bin" / "iptables-nft").read_text()
+    for name in ("iptables-nft", "iptables-legacy"):
+        (tmp_path / "bin" / name).write_text(
+            stub.replace("chain=$2\n", 'chain=$2\n[ "$1 $2 $3" = "-I FORWARD 1" ] && exit 1\n', 1)
+        )
+
+    done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+
+    assert done.returncode == 4 and "FORWARD jump not inserted" in done.stderr
+    assert (state / "FORWARD").read_text().splitlines() == first
+    assert not (state / "FLUSHED_ACTIVE").exists()
+    read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
+    assert rental_egress.miss_reasons(read.stdout, bridges) == {}
+
+
+def test_an_older_release_flushing_docker_users_chains_leaves_forwards_own_guard(tmp_path):
+    """Review at 52ab42a: a release that knows only CHAINS swaps and flushes them through DOCKER-USER. FORWARD's own
+    jump goes to a chain of its own, so an accept ahead of DOCKER-USER still meets our drops."""
+    env, state = _stub_host(tmp_path)
+    bridges = ["br-0123456789ab", "docker0"]
+    (state / "FORWARD").write_text("ACCEPT -i br-0123456789ab\nDOCKER-USER\n")
+    subprocess.run(["sh", "-c", link_local_drop_script(*bridges[:1], bridges[1:])], env=env, check=True)
+
+    for chain in CHAINS:
+        (state / chain).write_text("")  # what an older release's swap can leave in them
+
+    read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
+    assert rental_egress.miss_reasons(read.stdout, bridges) == {}
+    ours = (state / "FORWARD").read_text().splitlines()[0]
+    assert ours in rental_egress.FORWARD_CHAINS
+    *drops, on = (state / ours).read_text().splitlines()
+    assert all(line.endswith("-j DROP") for line in drops) and on == rental_egress._TO_DOCKER_USER
+
+
+def _verdict(state, bridge: str, chain: str = "FORWARD") -> str | None:
+    """What the stub's rules do to tcp from ``bridge`` to the metadata address: walked rule by rule from ``chain``,
+    into each chain a rule jumps to, back on its RETURN or end. None: nothing decided (FORWARD's policy)."""
+    for line in (state / chain).read_text().splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        target = rental_egress._target(tokens) if tokens[0].startswith("-") else tokens[0]
+        if not rental_egress._matches(tokens if tokens[0].startswith("-") else tokens[1:], bridge):
+            continue
+        if target in ("ACCEPT", "DROP", "RETURN"):
+            return None if target == "RETURN" else target
+        if (state / target).exists() and (decided := _verdict(state, bridge, target)):
+            return decided
+    return None
+
+
+def _older_swap(state, bridges: list[str]) -> list[str]:
+    """What an older release's apply does: ``bridges``' drops into the idle chain of CHAINS, DOCKER-USER's jump moved
+    to it, the chain it left flushed. Its rules."""
+    active = next(c for c in CHAINS if c in (state / "DOCKER-USER").read_text().split())
+    other = next(c for c in CHAINS if c != active)
+    rules = [rental_egress.drop_rule(b, proto) for b in bridges for proto in rental_egress.PROTOCOLS]
+    (state / other).write_text("".join(f"{rule}\n" for rule in rules))
+    (state / "DOCKER-USER").write_text((state / "DOCKER-USER").read_text().replace(active, other))
+    (state / active).write_text("")
+    return rules
+
+
+def test_a_bridge_an_older_release_adds_after_the_apply_is_dropped_in_forward_with_no_apply_since(tmp_path):
+    """Review at 0ecc1e3: FORWARD's chain never jumps to CHAINS (a release that knows only CHAINS deletes them in its
+    cleanup); it goes on to DOCKER-USER for link-local, so whatever chain DOCKER-USER has in force drops there too. A
+    bridge only that release added after our apply is dropped from FORWARD at once, past an accept ahead of DOCKER-USER."""
+    env, state = _stub_host(tmp_path)
+    bridges = ["br-0123456789ab", "br-fedcba987654"]
+    (state / "FORWARD").write_text("".join(f"ACCEPT -i {bridge}\n" for bridge in bridges) + "DOCKER-USER\n")
+    subprocess.run(["sh", "-c", link_local_drop_script(bridges[0], [])], env=env, check=True)
+    assert _verdict(state, bridges[1]) == "ACCEPT"  # not guarded by anyone yet
+
+    _older_swap(state, bridges)
+
+    assert [_verdict(state, bridge) for bridge in bridges] == ["DROP", "DROP"]
+    read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
+    assert rental_egress.miss_reasons(read.stdout, bridges) == {}
+    # a DOCKER-USER accept ahead of its chain in force still counts against that bridge
+    (state / "DOCKER-USER").write_text(f"ACCEPT -i {bridges[1]}\n" + (state / "DOCKER-USER").read_text())
+    read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
+    assert set(rental_egress.miss_reasons(read.stdout, bridges)) == {bridges[1]}
+
+
+def test_an_older_release_cleanup_deletes_its_chains_while_forwards_chain_goes_on_to_docker_user(tmp_path):
+    """Review at 0ecc1e3: the older release's cleanup (DOCKER-USER's jumps out, then flush and delete each of CHAINS)
+    still deletes them, as no rule of ours names one; FORWARD's chain stays hooked with its own drops."""
+    env, state = _stub_host(tmp_path)
+    (state / "FORWARD").write_text("DOCKER-USER\n")
+    subprocess.run(["sh", "-c", link_local_drop_script("br-0123456789ab", ["docker0"])], env=env, check=True)
+    older = "; ".join(
+        f"while iptables-nft -D DOCKER-USER -j {c} 2>/dev/null; do :; done; iptables-nft -F {c} && iptables-nft -X {c} "
+        "|| exit 1"
+        for c in CHAINS
+    )
+
+    done = subprocess.run(["sh", "-c", older], env=env, capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    assert not set(CHAINS) & {p.name for p in state.iterdir()}
+    ours = (state / "FORWARD").read_text().splitlines()[0]
+    assert ours in rental_egress.FORWARD_CHAINS
+    assert [_verdict(state, bridge) for bridge in ("br-0123456789ab", "docker0")] == ["DROP", "DROP"]
+
+
+def test_forwards_chains_never_name_docker_users_so_an_older_cleanup_can_delete_them():
+    """Review at 5f9767c: iptables refuses to delete a chain another chain jumps to, and a release that knows only
+    CHAINS deletes them in its cleanup. Neither the apply nor the FORWARD boot copy ever writes such a jump."""
+    script = link_local_drop_script("br-0123456789ab", ["docker0"], "/r")
+    for chain in CHAINS:
+        assert f"-j {chain}" not in script.replace(f"DOCKER-USER -j {chain}", "")
+
+
+def test_cleanup_removes_forwards_chains_and_docker_users(tmp_path):
+    env, state = _stub_host(tmp_path)
+    subprocess.run(["sh", "-c", link_local_drop_script("br-0123456789ab", [])], env=env, check=True)
+
+    done = subprocess.run(["sh", "-c", link_local_cleanup_script()], env=env, capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    assert not {*CHAINS, *rental_egress.FORWARD_CHAINS} & {p.name for p in state.iterdir()}
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        # the host's own drop and reject stay ahead; our jump goes just before the accept
+        (
+            ["DROP -d 10.0.0.0/8", "REJECT -d 192.168.0.0/16", "ACCEPT -i br-0123456789ab", "DOCKER-USER"],
+            ["DROP -d 10.0.0.0/8", "REJECT -d 192.168.0.0/16", "OURS", "ACCEPT -i br-0123456789ab", "DOCKER-USER"],
+        ),
+        # a jump into a host chain can accept: ours goes ahead of it
+        (["LOG", "HOST-FWD", "DOCKER-USER"], ["LOG", "OURS", "HOST-FWD", "DOCKER-USER"]),
+        # a goto into a host chain can accept just the same
+        (["-d 10.0.0.0/8 -g HOST-FWD", "DOCKER-USER"], ["OURS", "-d 10.0.0.0/8 -g HOST-FWD", "DOCKER-USER"]),
+        (["DROP -d 10.0.0.0/8", "DOCKER-USER", "ACCEPT"], ["DROP -d 10.0.0.0/8", "OURS", "DOCKER-USER", "ACCEPT"]),
+        # DOCKER-USER is a host chain that can accept too
+        (["DOCKER-USER", "DROP -d 10.0.0.0/8", "ACCEPT"], ["OURS", "DOCKER-USER", "DROP -d 10.0.0.0/8", "ACCEPT"]),
+        # review at e73a380: the host's drop stays ahead of DOCKER-USER's accept; none of the host's rules moves
+        (
+            ["ACCEPT -i eth0", "DROP -d 10.0.0.0/8", "DOCKER-USER"],
+            ["OURS", "ACCEPT -i eth0", "DROP -d 10.0.0.0/8", "DOCKER-USER"],
+        ),
+    ],
+)
+def test_the_forward_jump_goes_just_ahead_of_the_first_rule_that_can_let_traffic_through(tmp_path, before, after):
+    env, state = _stub_host(tmp_path)
+    (state / "FORWARD").write_text("".join(f"{rule}\n" for rule in before))
+    (state / "DOCKER-USER").write_text("ACCEPT -d 10.0.0.0/8\nRETURN\n")
+
+    subprocess.run(["sh", "-c", link_local_drop_script("br-0123456789ab", [])], env=env, check=True)
+
+    ours = rental_egress.FORWARD_CHAINS[0]
+    assert (state / "FORWARD").read_text().splitlines() == [ours if rule == "OURS" else rule for rule in after]
+    assert (state / "DOCKER-USER").read_text().splitlines()[1:] == ["ACCEPT -d 10.0.0.0/8", "RETURN"]
 
 
 def _local_runner(env):
@@ -2381,17 +2603,20 @@ def _modelled_host(tmp_path, *, docker_user: bool, systemd: bool = True):
 
 
 @pytest.mark.parametrize("docker_user", [False, True])
-def test_docker_user_always_has_a_forward_jump_whoever_made_the_chain(tmp_path, docker_user):
-    """No chain: it is created and jumped to. A chain with no FORWARD jump (restored by a host firewall, or left by a
-    dockerd that does not manage iptables) gets the jump too, so the rules never sit where no traffic passes."""
+def test_forward_always_jumps_to_our_chain_whoever_made_docker_user(tmp_path, docker_user):
+    """No DOCKER-USER chain: it is created. With no FORWARD jump to DOCKER-USER (restored by a host firewall, or left
+    by a dockerd that does not manage iptables) FORWARD still jumps to our chain itself, so the rules never sit where
+    no traffic passes, and no jump to the host's DOCKER-USER rules is added."""
     state, root, env = _modelled_host(tmp_path, docker_user=docker_user)
     script = link_local_drop_script("br-0123456789ab", [], str(root))
 
     for _ in range(2):  # a second run keeps the one jump
         done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
         assert done.returncode == 0, done.stderr
-    assert (state / "FORWARD").read_text().split() == ["DOCKER-USER"]
     [(_, rules)] = _jumps_and_rules(state)
+    [ours] = (state / "FORWARD").read_text().split()
+    assert ours in rental_egress.FORWARD_CHAINS
+    assert (state / ours).read_text().splitlines() == [*rules, rental_egress._TO_DOCKER_USER]
     assert rules == [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
 
 
@@ -2407,7 +2632,10 @@ def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
         assert done.returncode == 0, done.stderr
         return done.stdout.splitlines()
 
-    assert boot_read() == ["boot restore not installed: boot rules not written"]
+    assert boot_read() == [
+        "boot restore not installed: boot rules not written",
+        f"boot restore not installed: boot rules not written{rental_egress.FORWARD_COPY}",
+    ]
     applied = subprocess.run(
         ["sh", "-c", link_local_drop_script(bridges[0], bridges[1:], str(root))], env=env, capture_output=True, text=True
     )
@@ -2415,12 +2643,14 @@ def test_the_boot_read_names_exactly_what_the_apply_left_out(tmp_path):
     reloads = (state / "reloads").read_text()
     assert boot_read() == []
     assert boot_read([*bridges, "br-fedcba987654"]) == [
-        f"boot restore not installed: boot rules lack the {proto} drop of br-fedcba987654" for proto in ("tcp", "udp")
+        f"boot restore not installed: boot rules lack the {proto} drop of br-fedcba987654{copy}"
+        for copy in ("", rental_egress.FORWARD_COPY)
+        for proto in ("tcp", "udp")
     ]
     # stand 2544-26 at e855c68: one protocol's drop gone while the bridge is still named elsewhere is not installed
     boot = root / rental_egress_guard.BOOT_SCRIPT.lstrip("/")
     full = boot.read_text()
-    boot.write_text(full.replace(rental_egress.drop_rule(bridges[0], "udp"), "", 1))
+    boot.write_text(full.replace(rental_egress.drop_rule(bridges[0], "udp"), ""))
     assert boot_read() == [f"boot restore not installed: boot rules lack the udp drop of {bridges[0]}"]
     boot.write_text(full)
     (root / rental_egress_guard.BOOT_DROPIN.lstrip("/")).unlink()
@@ -2452,10 +2682,123 @@ def test_the_rules_are_back_before_dockerd_starts_a_container_after_a_reboot(tmp
     restored = subprocess.run(["sh", str(boot)], env=env, capture_output=True, text=True)
 
     assert restored.returncode == 0, restored.stderr
-    assert (state / "FORWARD").read_text().split() == ["DOCKER-USER"]
     [(_, rules)] = _jumps_and_rules(state)
+    [ours] = (state / "FORWARD").read_text().split()
+    assert ours in rental_egress.FORWARD_CHAINS
+    assert (state / ours).read_text().splitlines() == [*rules, rental_egress._TO_DOCKER_USER]
     assert rules == [
         f"-i {i} -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for i in ("br-0123456789ab", "docker0") for p in ("tcp", "udp")
+    ]
+
+
+def test_a_release_without_the_forward_guard_rewriting_the_boot_copy_never_takes_it_out_of_the_reboot(tmp_path):
+    """sergej-bot review at d6c2af8: an older executor rewrites the first boot copy with rules that have no FORWARD
+    guard. The FORWARD copy, under names such a release does not know, runs after it and puts the guard back."""
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    applied = subprocess.run(
+        ["sh", "-c", link_local_drop_script("br-0123456789ab", [], str(root))], env=env, capture_output=True, text=True
+    )
+    assert applied.returncode == 0, applied.stderr
+    assert (state / "reloads").read_text().split() == ["x"]  # both copies installed with one reload
+    first = rental_egress_guard.BOOT_UNIT.rsplit("/", 1)[1]
+    name = rental_egress.BOOT_FORWARD_UNIT.rsplit("/", 1)[1]
+    unit = (root / rental_egress.BOOT_FORWARD_UNIT.lstrip("/")).read_text().splitlines()
+    assert f"ExecStart=/bin/sh {rental_egress.BOOT_FORWARD_SCRIPT}" in unit
+    assert f"After={rental_egress_guard.BOOT_AFTER} {first}" in unit
+    dropin = (root / rental_egress.BOOT_FORWARD_DROPIN.lstrip("/")).read_text().splitlines()
+    assert {f"Wants={name}", f"After={name}"} <= set(dropin)
+
+    (root / rental_egress_guard.BOOT_SCRIPT.lstrip("/")).write_text("exit 0\n")  # the older release's copy
+    for chain in [p for p in state.iterdir() if p.name not in ("FORWARD", "reloads")]:
+        chain.unlink()
+    (state / "FORWARD").write_text("")
+    for script in (rental_egress_guard.BOOT_SCRIPT, rental_egress.BOOT_FORWARD_SCRIPT):  # the units' order
+        booted = subprocess.run(["sh", str(root / script.lstrip("/"))], env=env, capture_output=True, text=True)
+        assert booted.returncode == 0, booted.stderr
+
+    [ours] = (state / "FORWARD").read_text().split()
+    assert ours in rental_egress.FORWARD_CHAINS
+    drops = [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
+    assert (state / ours).read_text().splitlines() == [*drops, rental_egress._TO_DOCKER_USER]
+
+
+def test_a_stale_forward_copy_never_replaces_newer_rules_the_first_copy_put_back(tmp_path):
+    """Review at 5f9767c: a release that knows only CHAINS rewrites the first boot copy with the bridges it guards now;
+    the FORWARD copy, written earlier for fewer bridges, runs after it and rebuilds FORWARD's pair only."""
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    first = root / rental_egress_guard.BOOT_SCRIPT.lstrip("/")
+    newer = ["br-0123456789ab", "br-fedcba987654"]
+    newer_copy = ""
+    for bridges in (newer, newer[:1]):  # the later apply leaves the FORWARD copy with one bridge
+        applied = subprocess.run(
+            ["sh", "-c", link_local_drop_script(bridges[0], bridges[1:], str(root))], env=env, capture_output=True, text=True
+        )
+        assert applied.returncode == 0, applied.stderr
+        newer_copy = newer_copy or first.read_text()  # stands in for the older release's rewrite with both bridges
+    first.write_text(newer_copy)
+    for chain in [p for p in state.iterdir() if p.name not in ("FORWARD", "reloads")]:
+        chain.unlink()
+    (state / "FORWARD").write_text("")
+    for script in (rental_egress_guard.BOOT_SCRIPT, rental_egress.BOOT_FORWARD_SCRIPT):  # the units' order
+        booted = subprocess.run(["sh", str(root / script.lstrip("/"))], env=env, capture_output=True, text=True)
+        assert booted.returncode == 0, booted.stderr
+
+    [(_, rules)] = _jumps_and_rules(state)
+    assert rules == [rental_egress.drop_rule(b, p) for b in newer for p in ("tcp", "udp")]
+
+
+def test_the_forward_copy_drops_every_bridge_the_first_copy_put_back(tmp_path):
+    """Review at beb5ab5: a release that knows only CHAINS rewrote the first boot copy with a bridge the FORWARD copy,
+    written earlier, does not hold. After a reboot FORWARD's chain drops that bridge too, so an accept ahead of
+    DOCKER-USER never lets it through."""
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    (tmp_path / "bin" / "iptables").write_text(_LISTING_STUB)
+    first = root / rental_egress_guard.BOOT_SCRIPT.lstrip("/")
+    newer = ["br-0123456789ab", "br-fedcba987654"]
+    newer_copy = ""
+    for bridges in (newer, newer[:1]):  # the later apply leaves the FORWARD copy with one bridge
+        applied = subprocess.run(
+            ["sh", "-c", link_local_drop_script(bridges[0], bridges[1:], str(root))], env=env, capture_output=True, text=True
+        )
+        assert applied.returncode == 0, applied.stderr
+        newer_copy = newer_copy or first.read_text()  # stands in for the older release's rewrite with both bridges
+    first.write_text(newer_copy)
+    for chain in [p for p in state.iterdir() if p.name not in ("FORWARD", "reloads")]:
+        chain.unlink()
+    (state / "DOCKER-USER").write_text("RETURN\n")
+    (state / "FORWARD").write_text("".join(f"ACCEPT -i {bridge}\n" for bridge in newer) + "DOCKER-USER\n")
+    for script in (rental_egress_guard.BOOT_SCRIPT, rental_egress.BOOT_FORWARD_SCRIPT):  # the units' order
+        booted = subprocess.run(["sh", str(root / script.lstrip("/"))], env=env, capture_output=True, text=True)
+        assert booted.returncode == 0, booted.stderr
+
+    ours = next(line for line in (state / "FORWARD").read_text().splitlines() if line in rental_egress.FORWARD_CHAINS)
+    # its own bridge's drops, then on to DOCKER-USER, whose chain in force the first copy rebuilt with both bridges
+    assert (state / ours).read_text().splitlines() == [
+        *(rental_egress.drop_rule(newer[0], p) for p in ("tcp", "udp")),
+        rental_egress._TO_DOCKER_USER,
+    ]
+    assert [_verdict(state, bridge) for bridge in newer] == ["DROP", "DROP"]
+    read = subprocess.run(["sh", "-c", rental_egress.link_local_read_script()], env=env, capture_output=True, text=True)
+    assert rental_egress.miss_reasons(read.stdout, newer) == {}
+
+
+def test_the_boot_read_reports_a_forward_copy_without_the_forward_guard(tmp_path):
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    bridge = "br-0123456789ab"
+    applied = subprocess.run(["sh", "-c", link_local_drop_script(bridge, [], str(root))], env=env, capture_output=True, text=True)
+    assert applied.returncode == 0, applied.stderr
+    copy = root / rental_egress.BOOT_FORWARD_SCRIPT.lstrip("/")
+    # the drops still named, but only in DOCKER-USER's chain
+    copy.write_text("".join(f"$IPT -A $NEW {rental_egress.drop_rule(bridge, p)}\n" for p in ("tcp", "udp")))
+
+    read = subprocess.run(
+        ["sh", "-c", rental_egress.boot_restore_read_script([bridge], str(root))], env=env, capture_output=True, text=True
+    )
+
+    assert read.returncode == 0, read.stderr
+    assert read.stdout.splitlines() == [
+        f"boot restore not installed: boot rules lack the {p} drop of {bridge}{rental_egress.FORWARD_COPY}"
+        for p in ("tcp", "udp")
     ]
 
 
@@ -2538,12 +2881,12 @@ def test_a_docker_start_after_the_last_rental_ended_restores_no_rules(tmp_path):
 
     cleaned = subprocess.run(["sh", "-c", link_local_cleanup_script(str(root))], env=env, capture_output=True, text=True)
     assert cleaned.returncode == 0, cleaned.stderr
-    replayed = subprocess.run(
-        ["sh", str(root / rental_egress_guard.BOOT_SCRIPT.lstrip("/"))], env=env, capture_output=True, text=True
-    )
+    for script in (rental_egress_guard.BOOT_SCRIPT, rental_egress.BOOT_FORWARD_SCRIPT):
+        replayed = subprocess.run(["sh", str(root / script.lstrip("/"))], env=env, capture_output=True, text=True)
+        assert replayed.returncode == 0, replayed.stderr
 
-    assert replayed.returncode == 0, replayed.stderr
     assert not [rules for _, rules in _jumps_and_rules(state) if rules]
+    assert not [c for c in rental_egress.FORWARD_CHAINS if (state / c).exists() and (state / c).read_text().strip()]
     assert (root / rental_egress_guard.BOOT_DROPIN.lstrip("/")).exists()
 
 
