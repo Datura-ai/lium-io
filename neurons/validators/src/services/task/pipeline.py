@@ -393,6 +393,8 @@ class Context(BaseModel):
     # False only once RentedPodResourcesCheck sees a pinned cpuset or a cut CPU quota under
     # enforcement; the score gate lives in calculate_scores for the same reason as above.
     rented_pod_resources_passed: bool = True
+    # True when that failure is RENTED_POD_HOST_RAM_TAKEN (host memory outside the pods), not a CPU cut.
+    rented_pod_host_ram_taken: bool = False
     # False only once RentedThroughputCheck reads two slow readings among a side's last three on a rented node;
     # non-fatal, so the score gate lives in calculate_scores.
     rented_throughput_passed: bool = True
