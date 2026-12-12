@@ -27,21 +27,13 @@ from services.redis_service import (
     GPU_ANCHOR_HOLDERS_BUILT_KEY,
     GPU_ANCHOR_KEY,
     GPU_HOLDER_RELEASE_SECONDS,
-    KEY_HW,
-    KEY_IDENTITY,
-    KEY_SERIAL,
-    KEY_TTL_SECONDS,
-    KEY_UUID,
     VERIFIED_JOB_COUNT_KEY,
     ReadChanged,
     RedisWrites,
     pin_spellings,
     anchor_holder,
     anchor_uuids,
-    entry_taken_after_anchor,
     gpu_anchor_holder_key,
-    gpu_anchor_since_key,
-    gpu_attested_key,
     gpu_identity_pass_key,
     gpu_uuid_key,
     holder_executor,
@@ -109,11 +101,16 @@ except Exception as e:
 print("{ATTEST_MARKER}" + json.dumps(out))
 """
 ATTEST_TIMEOUT_SECONDS = 60
+KEY_UUID = "gpu_identity:uuid"  # GPU UUID -> device identity
+KEY_IDENTITY = "gpu_identity:id"  # device identity -> GPU UUID, across executors and hotkeys
+KEY_TTL_SECONDS = 180 * 24 * 3600
 # Fallback for cards that cannot attest. All of it is NVML text: a root provider who fakes every field
 # consistently passes. It catches the inconsistent fakes (a swap that keeps the serial, one host listing a
 # model mix); only attestation (CC mode) is an anchor the host cannot fake.
+KEY_HW = "gpu_identity:hw"  # GPU UUID -> {name, capacity, serial, vbios, pci, board_part}
+KEY_SERIAL = "gpu_identity:serial"  # board serial -> GPU UUID, across executors and hotkeys
 KEY_HOST = "gpu_identity:host"  # executor address:port -> {uuids, slots}
-# a cycle whose decided keys change before every commit is left unread: no pass mark, no attested cards
+# a cycle whose decided keys change before every commit is left unread: no pass mark
 IDENTITY_READ_ATTEMPTS = 3
 # A new set of cards becomes the node's anchor (GpuFingerprintCheck) only without these (an attested card known under
 # another UUID, or a UUID now on another attested card) and with no card another node's anchor holds (the GPU anchor
@@ -375,15 +372,12 @@ def _reanchor_refused(
     unread: bool,
     verified: dict | None,
 ) -> bool:
-    """A filler UUID is refused on any cycle, and so is a card of the node's own anchor that another node's later anchor
-    now holds (`elsewhere`: across hotkeys, only a holder whose proof names the card this node attests holds). A set about to be anchored is also refused
-    when another node's anchor holds a card of it, or the record
-    could not be read; a new set (ctx.gpu_reanchor) also on a finding that an attested card of it was seen before
-    under another UUID, or that a UUID of it is now on another attested card, and a first anchor on the former. `verified` is the node's own record as the check read it."""
-    anchored = set(anchor_uuids(verified))
+    """A filler UUID is refused on any cycle. A set about to be anchored is also refused when another node's anchor
+    holds a card of it (`elsewhere`), or the record could not be read; a new set (ctx.gpu_reanchor) also on a finding
+    that an attested card of it was seen before under another UUID, or that a UUID of it is now on another attested
+    card, and a first anchor on the former. `verified` is the node's own record as the check read it."""
     return (
         bool(placeholders)
-        or any(gpu_uuid_key(u) in anchored for u in elsewhere)
         or (_claims_cards(ctx, verified) and bool(elsewhere or unread))
         or (ctx.gpu_reanchor and bool(REANCHOR_REFUSING_FINDINGS & set(findings)))
         # a first anchor too, when the card it attests is pinned under another UUID: the attestation proves it is that
@@ -400,8 +394,7 @@ class GpuAttestationIdentityCheck:
     identity key: the validator sends a fresh nonce, the card signs a report over it, and the validator checks
     the chain to NVIDIA's pinned root and the signature itself. The host can still choose which UUID it pairs
     with a card, so the pairing is pinned both ways in Redis: a UUID may not change identity, an identity may
-    not change UUID (on any executor or hotkey, for a pinned card: a node coexisting under a card's entry holder
-    writes no pin), and two UUIDs of one node may not present the same card.
+    not change UUID (on any executor or hotkey), and two UUIDs of one node may not present the same card.
 
     With Confidential Computing off NVML refuses to attest, so on most bare-metal hosts this logs
     GPU_ATTESTATION_UNAVAILABLE and passes. Shadow by default: findings are warning events and the node
@@ -422,14 +415,8 @@ class GpuAttestationIdentityCheck:
     refusal is logged, the score is kept, and the anchor write still never moves the anchor onto that card. Its
     judgement for the checks before it (new_cards_withheld) keeps a held card from the backend in every mode, and
     those checks fail on it in every mode. A holder holds while its own pass
-    mark lasts (GPU_HOLDER_RELEASE_SECONDS). Against a node under another hotkey a card is held only when the holder
-    has the proof its own anchor write recorded for a card it held and attested on a passing cycle with no finding
-    (gpu_attested_key), and only against a node attesting that same card. The attestation binds a card, not the UUID
-    string the host pairs it with, so the proof only defends an entry the holder already has; a UUID alone,
-    unattested or on another card, is no ownership across hotkeys and coexists with the holder. Such a listing is
-    reported by the card's pin (identity_changed: the UUID on another card, or a card that attested before with no
-    or invalid evidence now), which the anchor write sets with the proof. Pins are keyed by gpu_uuid_key (a pin from
-    before under the listed spelling or under NVML's own is still read). Only this check's pass (with
+    mark lasts (GPU_HOLDER_RELEASE_SECONDS). Pins are keyed by gpu_uuid_key (a pin from before under the listed
+    spelling or under NVML's own is still read). Only this check's pass (with
     HardwareIdentityCheck's) lets ResultHandler save a re-anchor. Shadow observes a node's own cards; it never moves
     the anchor onto cards that fail these.
 
@@ -553,34 +540,27 @@ class GpuAttestationIdentityCheck:
                     own_record = json.loads((await redis.hmget(VERIFIED_JOB_COUNT_KEY, [own]))[0] or "{}")
                 else:
                     others = sorted(set(foreign.values()))
-                    cards = sorted(foreign)
                     pass_keys = [gpu_identity_pass_key(h) for h in others]
-                    proof_keys = [gpu_attested_key(u) for u in cards]
-                    since_keys = [gpu_anchor_since_key(u) for u in cards]
                     version_keys = [verified_record_version_key(h) for h in others]
-                    read_keys = pass_keys + proof_keys + since_keys + version_keys
-                    marks = [_text(v) for v in await redis.mget(read_keys)]
-                    # decided on too: a pass, proof, entry's order or record (by its version key, read before the
-                    # record, so a write between the two changes it) changed before the commit re-runs the decision
-                    stored.update(zip(read_keys, marks))
+                    marks = [_text(v) for v in await redis.mget(pass_keys + version_keys)]
+                    # decided on too: a pass or record (by its version key, read before the record, so a write between
+                    # the two changes it) changed before the commit re-runs the decision
+                    stored.update(zip(pass_keys + version_keys, marks))
                     passes = dict(zip(others, marks[: len(others)]))
-                    attested = dict(zip(cards, marks[len(others) : len(others) + len(cards)]))
-                    since = dict(zip(cards, marks[len(others) + len(cards) : len(others) + 2 * len(cards)]))
-                    own_raw, *raw_records = await redis.hmget(VERIFIED_JOB_COUNT_KEY, [own, *others])
+                    own_raw, *raw_records = await redis.hmget(
+                        VERIFIED_JOB_COUNT_KEY, [own, *others]
+                    )
                     own_record = json.loads(own_raw or "{}")
                     records = {h: json.loads(r or "{}") for h, r in zip(others, raw_records)}
                     anchored = set(anchor_uuids(own_record))
                     for gpu_uuid, holder in foreign.items():
-                        # an entry whose record no longer anchors the card holds nothing; a card of this node's own anchor
-                        # is held against it only by an entry taken after its own anchor was set (the card was released
-                        # and taken), never by one the index build preferred
-                        holds = gpu_uuid_key(gpu_uuid) in anchor_uuids(records[holder]) and (
-                            gpu_uuid_key(gpu_uuid) not in anchored
-                            or entry_taken_after_anchor(since[gpu_uuid], records[holder], own_record)
-                        )
-                        if holds and holder_still_held(
-                            holder, passes[holder], ctx.miner_hotkey, attested[gpu_uuid],
-                            verified.get(gpu_uuid, {}).get("identity"),
+                        # an entry whose record no longer anchors the card holds nothing, and a card of this node's own
+                        # anchor is its own: never a claim (the anchor write never takes it either)
+                        card = gpu_uuid_key(gpu_uuid)
+                        if (
+                            card in anchor_uuids(records[holder])
+                            and card not in anchored
+                            and holder_still_held(holder, passes[holder])
                         ):
                             elsewhere[gpu_uuid] = holder_executor(holder)
                 for gpu_uuid in reported:
@@ -634,11 +614,38 @@ class GpuAttestationIdentityCheck:
                 ) and set(anchor_uuids(own_record)) <= {gpu_uuid_key(u) for u in reported}:
                     # the node keeps holding its anchored cards while this stays fresh, so only a passing verdict over
                     # every card the record anchors renews it: a pass on other cards (a set not anchored yet) holds none
-                    writes.set(gpu_identity_pass_key(own), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS)
-                # the per-card pins (identity, hardware, serial) are written by the anchor write, for the cards whose
-                # entry names this record after it (gpu_attested_cards, gpu_hw_cards): a refused or lost claim pins none
-                if slots:  # always: a whole-set change is reported once, not on every cycle for the TTL
-                    writes.set(host_key, json.dumps({"uuids": reported, "slots": slots}), ex=KEY_TTL_SECONDS)
+                    writes.set(
+                        gpu_identity_pass_key(own), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS
+                    )
+                # a node under a finding cannot rewrite its per-card pins, nor can a set with a filler UUID
+                if not findings and not placeholders:
+                    for gpu_uuid, v in verified.items():
+                        writes.set(
+                            f"{KEY_UUID}:{gpu_uuid_key(gpu_uuid)}",
+                            v["identity"],
+                            ex=KEY_TTL_SECONDS,
+                        )
+                        writes.set(
+                            f"{KEY_IDENTITY}:{v['identity']}",
+                            gpu_uuid_key(gpu_uuid),
+                            ex=KEY_TTL_SECONDS,
+                        )
+                    for gpu_uuid, hw in hw_by_uuid.items():
+                        writes.set(
+                            f"{KEY_HW}:{gpu_uuid_key(gpu_uuid)}", json.dumps(hw), ex=KEY_TTL_SECONDS
+                        )
+                        if serial := _serial(hw):
+                            writes.set(
+                                f"{KEY_SERIAL}:{serial}", gpu_uuid_key(gpu_uuid), ex=KEY_TTL_SECONDS
+                            )
+                if (
+                    slots
+                ):  # always: a whole-set change is reported once, not on every cycle for the TTL
+                    writes.set(
+                        host_key,
+                        json.dumps({"uuids": reported, "slots": slots}),
+                        ex=KEY_TTL_SECONDS,
+                    )
                 # committed only while every key decided on above still holds what was read; a change since (another
                 # node's pin, serial, hardware or holder entry) re-runs the read and the decision. A judgement
                 # (record=False) writes nothing, and its verdict too stands only on a read that still holds
@@ -715,22 +722,8 @@ class GpuAttestationIdentityCheck:
         # this cycle's set may become the anchor (with HardwareIdentityCheck's pass too), unless its cards changed
         # holder before the write
         cleared = {
-            # a check that could not finish its reads hands on no holders, so its write takes no card back
+            # a check that could not finish its reads hands on no holders, so its write takes no held card
             **({} if unread else {"gpu_anchor_holders_seen": holders_seen}),
-            # the cards attested this cycle with no finding, by attested identity: the anchor write proves those whose
-            # entry it holds
-            **({} if unread or findings else {"gpu_attested_cards": {u: v["identity"] for u, v in verified.items()}}),
-            # the hardware read this cycle with no finding: the anchor write pins it (hardware, serial) for its own cards
-            **(
-                {}
-                if unread or findings
-                else {
-                    "gpu_hw_cards": {
-                        u: {"hw": hw, "serial": _serial(hw), "pin": stored[f"{KEY_HW}:{gpu_uuid_key(u)}"]}
-                        for u, hw in hw_by_uuid.items()
-                    }
-                }
-            ),
             **({"gpu_reanchor_identity_cleared": True} if ctx.gpu_reanchor else {}),
         }
         if findings:

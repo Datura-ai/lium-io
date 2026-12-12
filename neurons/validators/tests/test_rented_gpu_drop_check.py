@@ -1188,40 +1188,22 @@ async def _held_by(redis, holder, *gpu_uuids):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enforce", [False, True], ids=["shadow", "enforce"])
-async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_lets_it_go(context_factory, enforce):
+@pytest.mark.parametrize("hotkey", ["miner-hotkey", "other-hotkey"])
+async def test_a_new_set_another_nodes_anchor_holds_is_withheld_until_that_node_lets_it_go(
+    context_factory, enforce, hotkey
+):
     redis = FakeRedis()
     services = _services(redis=redis)
-    # the node's own other record (same hotkey): it holds the card against any listing while it passes
-    await _held_by(redis, "miner-hotkey:executor-999", NEW_SET[3])
+    # another record, under this or another hotkey: it holds the card against any listing while it passes
+    await _held_by(redis, f"{hotkey}:executor-999", NEW_SET[3])
     # withheld in every mode; the check itself never fails the node
     withheld, _ = await _post_new_set(context_factory, services, NEW_SET, enforce=enforce)
     assert FAULT_ANCHORED_MISSING in withheld.kwargs["faults"]
     assert withheld.kwargs["gpu_details"] is None
     # the other node's hold is released (no identity pass within the release time): the next cycle posts the cards
-    await redis.delete("gpu_identity:pass:miner-hotkey:executor-999")
+    await redis.delete(f"gpu_identity:pass:{hotkey}:executor-999")
     posted, _ = await _post_new_set(context_factory, services, NEW_SET, enforce=enforce)
     assert services.backend.report_rented_gpu_drop.await_count == 2
-    assert posted.kwargs["gpu_details"] == _details(NEW_SET)
-
-
-@pytest.mark.asyncio
-async def test_a_new_set_on_a_card_another_hotkeys_holder_attested_is_withheld_by_its_pin(context_factory):
-    redis = FakeRedis()
-    services = _services(redis=redis)
-    # a live holder under another hotkey with its proof: the proof holds nothing against this unattested listing,
-    # and the card's pin (attested before, unavailable now) is what withholds it
-    held = NEW_SET[3].lower()
-    await _held_by(redis, "other-hotkey:executor-999", NEW_SET[3])
-    await redis.set(f"gpu_anchor:attested:{held}", "other-hotkey:executor-999 card-identity")
-    await redis.set(f"gpu_identity:uuid:{held}", "card-identity")
-    await redis.set("gpu_identity:id:card-identity", held)
-    withheld, _ = await _post_new_set(context_factory, services, NEW_SET)
-    assert FAULT_ANCHORED_MISSING in withheld.kwargs["faults"]
-    assert withheld.kwargs["gpu_details"] is None
-    # without the pin nothing withholds it: the listing coexists with the holder and the cards are posted
-    await redis.delete(f"gpu_identity:uuid:{held}")
-    await redis.delete("gpu_identity:id:card-identity")
-    posted, _ = await _post_new_set(context_factory, services, NEW_SET)
     assert posted.kwargs["gpu_details"] == _details(NEW_SET)
 
 
@@ -1240,6 +1222,8 @@ async def test_a_card_of_the_nodes_own_anchor_another_record_is_indexed_for_stil
     redis = FakeRedis()
     services = _services(redis=redis)
     await _held_by(redis, "other-hotkey:executor-999", UUIDS[0])
+    own = f"miner-hotkey:{default_executor().uuid}"
+    await redis.hset("verified_job_counts", own, json.dumps({"uuids": ",".join(UUIDS)}))
     listed = [*NEW_SET[:7], UUIDS[0]]
     call, _ = await _post_new_set(context_factory, services, listed)
     assert FAULT_ANCHORED_MISSING in call.kwargs["faults"]

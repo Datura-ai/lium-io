@@ -288,6 +288,8 @@ async def test_a_partial_swap_names_its_added_cards_while_another_record_is_inde
         await redis.set(f"gpu_anchor:holder:{key}", "other-hotkey:executor-999")
     await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": KEPT}))
     await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
+    own = f"miner-hotkey:{default_executor().uuid}"
+    await redis.hset("verified_job_counts", own, json.dumps({"uuids": f"{KEPT},{GONE}"}))
     seen = (await _partial_swap(context_factory, ADDED, redis)).event.what_we_saw
     assert seen["unexpected"] == sorted([ADDED, SECOND]) and "faults" not in seen
     assert seen["current"] == f"{KEPT},{ADDED},{SECOND}"

@@ -2,7 +2,6 @@
 miner answers, while the cycle's share so far does not look like our own outage."""
 
 import asyncio
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -10,8 +9,11 @@ from uuid import uuid4
 import pytest
 from datura.requests.miner_requests import ExecutorSSHInfo
 from services.miner_service import MinerService
-from services.task.availability import RunningOutageTally, silence_availability_errors_on_our_own_outage
-from services.task.models import JobResult, ValidationEvent
+from services.task.availability import (
+    RunningOutageTally,
+    silence_availability_errors_on_our_own_outage,
+)
+from services.task.models import JobResult
 
 BATCH = "2026-11-03 13:20:00"
 SSH = {"reason_code": "EXECUTOR_SSH_UNREACHABLE", "reach_source": "validator"}
@@ -207,66 +209,6 @@ async def test_a_partial_finding_forgets_the_remembered_list_unless_it_is_the_ea
     )
 
     assert bool(service.cycle_published_availability) is kept
-
-
-NVLINK = {"reason_code": "NVLINK_FAULT", "reach_source": "validator"}
-
-
-def _ended_on(reason_code: str, check_id: str | None = None) -> ValidationEvent:
-    return ValidationEvent(
-        event="x", reason_code=reason_code, severity="warning", impact="x", check_id=check_id,
-        when=datetime(2026, 12, 11, tzinfo=UTC),
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("ended_on", "remembered", "recorded"),
-    [
-        # a run halted before the stored checks: the backend keeps NVLINK_FAULT beside what it sent
-        (_ended_on("GPU_LOST_CARDS_WITHHELD"), [NVLINK], [GPU_LOST, NVLINK]),
-        (_ended_on("EXECUTOR_TRANSPORT_UNREACHABLE", "executor.validate.port_connectivity"), [NVLINK], [GPU_LOST, NVLINK]),
-        # the code it sent replaces the remembered entry of that code
-        (_ended_on("GPU_LOST_CARDS_WITHHELD"), [{**GPU_LOST, "old": True}, NVLINK], [GPU_LOST, NVLINK]),
-        # a partial report on a list this process never published: the backend's list is unknown
-        (_ended_on("GPU_LOST_CARDS_WITHHELD"), None, None),
-        # a full report replaces the backend's list
-        (_ended_on("GPU_LOST"), [NVLINK], [GPU_LOST]),
-        (None, [NVLINK], [GPU_LOST]),
-    ],
-    ids=["halted-keeps-stored", "session-lost-keeps-stored", "same-code-replaced", "partial-unknown", "full", "no-event"],
-)
-async def test_the_cycle_publish_remembers_the_list_the_backend_holds_after_a_partial_report(
-    monkeypatch, ended_on, remembered, recorded
-):
-    service, node = _publisher(monkeypatch, receivers=1, remembered=remembered)
-    if remembered is None:
-        service.cycle_published_availability = {}
-    node.validation_event = ended_on
-
-    await service.publish_machine_specs([node], "hk", "ck", is_whole_miner_batch=True)
-
-    assert service.cycle_published_availability.get(("hk", str(node.executor_info.uuid).lower())) == recorded
-
-
-@pytest.mark.asyncio
-async def test_an_outage_restore_after_a_partial_report_keeps_the_hold_the_backend_kept(monkeypatch):
-    """A halted run sent only GPU_LOST and the backend kept its NVLINK_FAULT; the next cycle is our own outage after
-    the node went out early, and the restore puts back both, so the full report does not lift the NVLink hold."""
-    service, node = _publisher(monkeypatch, receivers=1, remembered=[NVLINK])
-    node.validation_event = _ended_on("GPU_LOST_CARDS_WITHHELD")
-    await service.publish_machine_specs([node], "hk", "ck", is_whole_miner_batch=True)
-
-    tally = RunningOutageTally(BATCH)
-    again = _result([SSH])
-    again.executor_info = node.executor_info
-    tally.published_early = {again.executor_info.uuid}
-    cycle = [again, *[_result([SSH]) for _ in range(9)]]
-    silence_availability_errors_on_our_own_outage(cycle)
-    mine = {uuid: e for (hotkey, uuid), e in service.cycle_published_availability.items() if hotkey == "hk"}
-    tally.restore_published_early(cycle, mine)
-
-    assert again.availability_errors == [GPU_LOST, NVLINK]
 
 
 OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64

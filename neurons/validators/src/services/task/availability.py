@@ -523,32 +523,6 @@ def run_availability_errors(ok: bool, events: list[ValidationEvent]) -> list[dic
     return errors
 
 
-def is_partial_report(result: JobResult) -> bool:
-    """The backend's test for a report whose list replaces only the reason codes it carries (its
-    is_partial_availability_report): a run ended by a reason in REASONS_THAT_KEEP_STORED, or an unscored run whose
-    own session closed in the port check."""
-    event = result.validation_event
-    if event is None:
-        return False
-    return event.reason_code in REASONS_THAT_KEEP_STORED or (
-        result.scored_at is None
-        and event.check_id == "executor.validate.port_connectivity"
-        and event.reason_code == "EXECUTOR_TRANSPORT_UNREACHABLE"
-    )
-
-
-def list_after_report(sent: list[dict], before: list[dict] | None, partial: bool) -> list[dict] | None:
-    """The node's list on the backend after this report, which is what the outage restore puts back. A partial
-    report keeps the last list's entries for every reason code it does not carry; with no last list known, the
-    backend's list is unknown (None)."""
-    if not partial:
-        return list(sent)
-    if before is None:
-        return None
-    codes = {error.get("reason_code") for error in sent}
-    return list(sent) + [error for error in before if error.get("reason_code") not in codes]
-
-
 def failed_check_event(ok: bool, events: list[ValidationEvent]) -> ValidationEvent | None:
     """The availability entry for a run ended by a reason in REASONS_THAT_HIDE_AT_ONCE, else None.
 

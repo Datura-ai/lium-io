@@ -169,28 +169,15 @@ GPU_ANCHOR_KEY = "uuids"
 # GPU UUID -> the verified record ("hotkey:executor") whose anchor holds the card; written with the anchor itself, so
 # a card stays bound to its node for as long as that node keeps it anchored
 GPU_ANCHOR_HOLDER_PREFIX = "gpu_anchor:holder"
-# the order anchors are set and entries taken in: one counter (INCR) gives each anchor write that moves an anchor or
-# takes an entry its number; a record keeps its anchor's (`anchor_seq`) and an entry the one it was taken with
-GPU_ANCHOR_SEQ_KEY = "gpu_anchor:seq"
-GPU_ANCHOR_SINCE_PREFIX = "gpu_anchor:since"  # GPU UUID -> the number its entry was taken with by its holder
-GPU_ANCHOR_HOLDERS_BUILT_KEY = "gpu_anchor:holders_built"  # the anchors recorded before the index are indexed
-GPU_ANCHOR_HOLDERS_BUILT = "1"  # the marker's value once the build is complete ("building" while it runs)
+GPU_ANCHOR_HOLDERS_BUILT_KEY = (
+    "gpu_anchor:holders_built"  # the anchors recorded before the index are indexed
+)
+GPU_ANCHOR_HOLDERS_BUILT = (
+    "1"  # the marker's value once the build is complete ("building" while it runs)
+)
 # "hotkey:executor" -> when its GPU identity check last passed, kept GPU_HOLDER_RELEASE_SECONDS: a holder whose key is
 # gone is released, under any hotkey
 GPU_IDENTITY_PASS_PREFIX = "gpu_identity:pass"
-# GPU UUID -> "<record> <identity>": the record that held the card's index entry when its own passing cycle, with no
-# finding, attested the card listed under that UUID, and that card's attested identity (written by the anchor write,
-# never for a card the record does not hold). The attestation binds a card, not the UUID string the host pairs it with,
-# so the proof holds the entry only against a claim attesting that same card: a UUID alone is no ownership across
-# hotkeys. It never takes an entry. Kept as long as a pass mark.
-GPU_ATTESTED_PREFIX = "gpu_anchor:attested"
-# the card pins GpuAttestationIdentityCheck reads; only the anchor write sets them, for the cards its entry holds
-KEY_UUID = "gpu_identity:uuid"  # GPU UUID -> device identity
-KEY_IDENTITY = "gpu_identity:id"  # device identity -> GPU UUID, across executors and hotkeys
-# Fallback for cards that cannot attest; all of it is NVML text the host reports
-KEY_HW = "gpu_identity:hw"  # GPU UUID -> {name, capacity, serial, vbios, pci, board_part}
-KEY_SERIAL = "gpu_identity:serial"  # board serial -> GPU UUID, across executors and hotkeys
-KEY_TTL_SECONDS = 180 * 24 * 3600
 
 EXECUTORS_UPTIME_PREFIX = "executors_uptime"
 NORMALIZED_SCORE_CHANNEL = "normalized_score_channel"
@@ -503,44 +490,12 @@ def holder_executor(holder: str) -> str:
     return holder.rpartition(":")[2]
 
 
-def holder_hotkey(holder: str) -> str:
-    return holder.rpartition(":")[0]
-
-
-# the pass mark the one-time index build gives each holder carries this tag; a passing identity check writes a bare time
-BUILD_PASS_TAG = "build:"
-
-
-def attested_proof(holder: str, identity: str) -> str:
-    """The proof value (gpu_attested_key): the holding record and the identity its passing cycle attested."""
-    return f"{holder} {identity}"
-
-
-def holder_still_held(
-    holder: str,
-    last_pass: str | None,
-    claimant_hotkey: str,
-    proof: str | None,
-    claimant_identity: str | None = None,
-) -> bool:
-    """Whether another record's anchor still holds a card against a claimant under `claimant_hotkey`: while the holder
-    is live: while its own pass mark is there. Only the holder's own passes renew the mark and it lapses only by its TTL
-    (GPU_HOLDER_RELEASE_SECONDS), so no other node's run releases a holder. The holder is compared as the whole record field. Against another hotkey the card is held
-    only when the holder's proof (`proof`, gpu_attested_key) names the very card the claimant attests this cycle (`claimant_identity`): the attestation
-    authenticates a card, not the UUID the host lists it under, so a UUID alone, unattested or on another card, is no
-    ownership across hotkeys. A bare
-    executor id (a record from before the per-hotkey key) is no hotkey's and never
-    proved a card this way, so it holds none against any claimant; get_verified_job_info moves it to its listed owner."""
-    if holder_hotkey(holder) != claimant_hotkey and not (
-        claimant_identity and proof == attested_proof(holder, claimant_identity)
-    ):
-        return False
-    return last_pass is not None
-
-
-def holds_only_the_build_mark(last_pass: str | None) -> bool:
-    """Whether a holder's pass mark is still the one the index build gave it: its identity check never passed since."""
-    return last_pass is not None and last_pass.startswith(BUILD_PASS_TAG)
+def holder_still_held(holder: str, last_pass: str | None) -> bool:
+    """Whether another record's anchor still holds a card: while its own pass mark is there. Only the holder's own
+    passes renew the mark and it lapses only by its TTL (GPU_HOLDER_RELEASE_SECONDS), so no other node's run releases
+    a holder. A bare executor id (a record from before the per-hotkey key) holds none; get_verified_job_info moves it to
+    its listed owner."""
+    return ":" in holder and last_pass is not None
 
 
 def gpu_uuid_key(gpu_uuid: str) -> str:
@@ -560,28 +515,8 @@ def gpu_anchor_holder_key(gpu_uuid: str) -> str:
     return f"{GPU_ANCHOR_HOLDER_PREFIX}:{gpu_uuid_key(gpu_uuid)}"
 
 
-def gpu_anchor_since_key(gpu_uuid: str) -> str:
-    return f"{GPU_ANCHOR_SINCE_PREFIX}:{gpu_uuid_key(gpu_uuid)}"
-
-
-def entry_taken_after_anchor(since: str | None, holder_record: dict, own_record: dict) -> bool:
-    """Whether a card's entry holder took the entry after the node's own anchor (which also has the card) was set: by
-    the order numbers (`since`, the entry's; `anchor_seq`, the anchor's), which never tie. An entry or anchor from
-    before the numbers is older than any with one; with neither, the two anchors' times decide (`anchored_at`)."""
-    own_seq = own_record.get("anchor_seq")
-    if since is not None and own_seq is not None:
-        return int(since) > int(own_seq)
-    if since is not None or own_seq is not None:
-        return since is not None
-    return float(holder_record.get("anchored_at") or 0) > float(own_record.get("anchored_at") or 0)
-
-
 def gpu_identity_pass_key(holder: str) -> str:
     return f"{GPU_IDENTITY_PASS_PREFIX}:{holder}"
-
-
-def gpu_attested_key(gpu_uuid: str) -> str:
-    return f"{GPU_ATTESTED_PREFIX}:{gpu_uuid_key(gpu_uuid)}"
 
 
 def anchor_uuids(record: dict | None) -> list[str]:
@@ -590,16 +525,6 @@ def anchor_uuids(record: dict | None) -> list[str]:
 
 def _decoded(raw) -> str | None:
     return raw.decode() if isinstance(raw, bytes) else raw
-
-
-def pin_keys(card: str, identity: str) -> tuple[str, str]:
-    return f"{KEY_UUID}:{card}", f"{KEY_IDENTITY}:{identity}"
-
-
-def pin_free(card: str, identity: str, by_uuid: str | None, by_identity: str | None) -> bool:
-    """Whether a card (gpu_uuid_key) may be pinned to `identity`: each pin unset or already this binding, the identity
-    pin's card read as the check reads it (gpu_uuid_key). Never overwrites another binding, nor leaves half of one."""
-    return by_uuid in (None, identity) and (by_identity is None or gpu_uuid_key(by_identity) == card)
 
 
 class VerifiedPortsMemory(NamedTuple):
@@ -1824,8 +1749,6 @@ class RedisService:
         spec: str = '',
         uuids: str = '',
         holders_seen: dict | None = None,
-        attested: dict[str, str] | None = None,
-        hw: dict[str, dict] | None = None,
     ):
         count = prev_info.get('count', 0)
         failed = prev_info.get('failed', 0)
@@ -1862,9 +1785,6 @@ class RedisService:
             field,
             lambda current: _after_pass(data, prev_info, current),
             holders_seen,
-            passed=success,
-            attested=attested,
-            hw=hw,
             listed=listed if success else None,
         )
 
@@ -1873,51 +1793,20 @@ class RedisService:
         field: str,
         after: Callable[[dict], dict],
         holders_seen: dict | None,
-        passed: bool = False,
-        attested: dict[str, str] | None = None,
-        hw: dict[str, dict] | None = None,
         listed: frozenset[str] | None = None,
     ) -> bool:
         """Writes the verified record as `after(current)` in one watched transaction, together with the GPU anchor
-        index: each card of the anchor names this record, a card the anchor leaves is released. An anchor moving onto
-        a card that another record still holds keeps the old anchor, and the write returns True (the claim was lost):
-        a holder other than the one the identity check read this cycle (`holders_seen`), or that holder still
-        anchoring the card and passing again by now. A lost claim adds nothing to the record's count. The holder's
-        record and pass mark are watched with the card, so a holder renewed before the commit aborts it and the retry
-        sees the renewal. A claim under another hotkey that is not lost never takes the entry of a holder whose pass
-        mark is still there and whose record still anchors the card: the two coexist. A pass (`passed`) that is not
-        lost, for cards the identity check read this cycle, takes the entry of a card its anchor already had from a
-        holder that is not live for this node as a claim judges it (its record off the card, or its pass mark has
-        lapsed), and
-        from the node's own other record (same hotkey) that has not passed since the index build; so a node that
-        coexisted, or one moving between executor ids under its hotkey, holds its card from its first pass after the
-        holder lapses. The cards this pass attested (`attested`, UUID
-        -> attested identity) get the proof (gpu_attested_key: this record and that identity) only where the entry
-        names this record after the write, with the card's pins (KEY_UUID, KEY_IDENTITY) in the same transaction, and a
-        card the anchor leaves loses the proof that names this record. A card whose pin binds another card (pin_free
-        does not hold) gets no proof, and when that card is new to the anchor the claim is lost; so is the claim of a card
-        new to the anchor that carries a UUID pin this write does not prove, or whose attested identity
-        pins another card, and, under the enforcement setting, of one
-        whose serial names another card. A
-        proof holds a card against a claim under another hotkey only when the claim attests that same identity. The
-        hardware the check read with no finding (`hw`, UUID -> {"hw", "serial", "pin": the KEY_HW pin the check read}) is
-        pinned (KEY_HW where it is still the pin the check read, and KEY_SERIAL where it is free) in the same way: only
-        for a card whose entry names this record after the write. These pins are the
-        only per-card pins: no card is pinned before the node's first owned anchor. A write that is not a pass pins
-        only cards the record already anchored (renewal), never proves one, and pins nothing when the check handed no
-        `hw` (an identity finding or an unfinished read). A set
-        anchor carries `anchored_at`, the time it was set, and `anchor_seq`, its order number (GPU_ANCHOR_SEQ_KEY), both
-        kept until the anchor takes on a card it did not have; an entry the write takes keeps the same number
-        (gpu_anchor_since_key), so which came first never rests on two times in one second. Records and entries written
-        before the numbers count as older than any with one; only when neither side has a number do the two times
-        still decide, ties included (transitional, until every such anchor has moved). A pass (`listed`: the cards it
-        lists) whose check finished its reads (`holders_seen` set) renews the record's pass mark in the same
-        transaction when every card it anchors after the write is listed; a pass listing only some of them renews
-        nothing, and the anchor keeps every card (DAH-3457). A write with no holders
-        read (`holders_seen` None: no identity pass that finished its reads this cycle) takes no card that has a holder. Only the
-        records involved are watched (this one and the holders it reads, by their version keys), so a write to any other
-        record never aborts it; after WRITE_ATTEMPTS aborts nothing is applied and ReadChanged is raised, which withholds
-        the run's verdict (VALIDATOR_REDIS_UNAVAILABLE) instead of scoring it."""
+        index: each card the anchor takes on names this record, a card the anchor leaves is released. An anchor moving
+        onto a card another record still holds keeps the old anchor, and the write returns True (the claim was lost): a
+        holder other than the one the identity check read this cycle (`holders_seen`; None: no identity pass finished
+        its reads, so any holder), or that holder still anchoring the card with its pass mark there. A lost claim adds
+        nothing to the record's count. The holders' records and pass marks are watched with the cards, so a holder
+        renewed before the commit aborts it and the retry sees the renewal. A set anchor carries `anchored_at`, the time
+        it took on a card it did not have (the index build ranks by it). A pass (`listed`: the cards it lists) whose
+        check finished its reads (`holders_seen` set) renews the record's pass mark in the same transaction when every
+        card it anchors after the write is listed (DAH-3457: the anchor keeps every card). Only the records involved are
+        watched (by their version keys); after WRITE_ATTEMPTS aborts nothing is applied and ReadChanged is raised, which
+        withholds the run's verdict (VALIDATOR_REDIS_UNAVAILABLE) instead of scoring it."""
         async with self.redis.pipeline(transaction=True) as pipe:
             for _ in range(WRITE_ATTEMPTS):
                 try:
@@ -1935,115 +1824,30 @@ class RedisService:
                     seen = holders_seen or {}
                     # a card the anchor already had is the node's own: never a claim, never taken from its holder
                     taken = [u for u in new if u not in old]
-                    kept = [u for u in old if u in new] if passed else []
-                    others = sorted({holders[u] for u in taken + kept if holders[u] and holders[u] != field})
+                    others = sorted(
+                        {holders[u] for u in taken if holders[u] and holders[u] != field}
+                    )
                     passes: dict[str, str | None] = {}
                     records: dict[str, list[str]] = {}
-                    proofs: dict[str, str | None] = {}
                     if others:
                         pass_keys = [gpu_identity_pass_key(h) for h in others]
-                        claimed = [u for u in taken if holders[u] and holders[u] != field]
-                        attested_keys = [gpu_attested_key(u) for u in claimed]
-                        await pipe.watch(*pass_keys, *attested_keys, *map(verified_record_version_key, others))
-                        passes = dict(zip(others, (_decoded(v) for v in await pipe.mget(pass_keys))))
-                        if claimed:
-                            proofs = dict(zip(claimed, (_decoded(v) for v in await pipe.mget(attested_keys))))
+                        await pipe.watch(*pass_keys, *map(verified_record_version_key, others))
+                        passes = dict(
+                            zip(others, (_decoded(v) for v in await pipe.mget(pass_keys)))
+                        )
                         raw_records = await pipe.hmget(VERIFIED_JOB_COUNT_KEY, others)
-                        records = {h: anchor_uuids(json.loads(r) if r else {}) for h, r in zip(others, raw_records)}
-                    # no hw: the check had a finding or did not finish, so nothing is pinned this cycle; a write that is
-                    # not a pass only renews the pins of cards the record already anchored
-                    pinnable = (lambda u: True) if passed else (lambda u: u in old)
-                    renew = passed or hw is not None
-                    proven = {k: i for u, i in (attested or {}).items() if renew and pinnable(k := gpu_uuid_key(u))}
-                    read_hw = {k: v for u, v in (hw or {}).items() if pinnable(k := gpu_uuid_key(u))}
-                    # a pin only where pin_free holds; both pins are watched, so a binding written before the commit
-                    # aborts it and the retry keeps it
-                    pin_cards = [u for u in new if u in proven]
-                    pins_free: set[str] = set()
-                    if pin_cards:
-                        keys = [k for u in pin_cards for k in pin_keys(u, proven[u])]
-                        await pipe.watch(*keys)
-                        pinned = [_decoded(v) for v in await pipe.mget(keys)]
-                        pins_free = {
-                            u
-                            for u, by_uuid, by_identity in zip(pin_cards, pinned[::2], pinned[1::2])
-                            if pin_free(u, proven[u], by_uuid, by_identity)
+                        records = {
+                            h: anchor_uuids(json.loads(r) if r else {})
+                            for h, r in zip(others, raw_records)
                         }
-                    # the hardware pins are watched too; a serial is pinned only where it names no other card
-                    hw_cards = [u for u in new if u in read_hw]
-                    serials = {u: s for u in hw_cards if (s := read_hw[u].get("serial"))}
-                    serials_free: set[str] = set()
-                    hw_free: set[str] = set()
-                    if hw_cards:
-                        serial_keys = [f"{KEY_SERIAL}:{s}" for s in serials.values()]
-                        hw_keys = [f"{KEY_HW}:{u}" for u in hw_cards]
-                        await pipe.watch(*serial_keys, *hw_keys)
-                        # a hardware pin is renewed only while it is what the check read (`pin`): one written since
-                        # is kept, and the node's next check reads it and reports hardware_changed_under_uuid
-                        stored_hw = [_decoded(v) for v in await pipe.mget(hw_keys)]
-                        hw_free = {u for u, v in zip(hw_cards, stored_hw) if v == read_hw[u].get("pin")}
-                        if serial_keys:
-                            by_serial = [_decoded(v) for v in await pipe.mget(serial_keys)]
-                            serials_free = {
-                                u for u, v in zip(serials, by_serial) if v is None or gpu_uuid_key(v) == u
-                            }
-                    # the serial of every card the anchor takes is read and watched whether or not this write is a pass
-                    # (only the pins above are limited to `pinnable`): a write that is not a pass moves the anchor too
-                    hw_serial = {gpu_uuid_key(u): v.get("serial") for u, v in (hw or {}).items()}
-                    claim_serials = {u: s for u in taken if u not in serials and (s := hw_serial.get(u))}
-                    claim_serials_free: set[str] = set()
-                    if claim_serials:
-                        claim_keys = [f"{KEY_SERIAL}:{s}" for s in claim_serials.values()]
-                        await pipe.watch(*claim_keys)
-                        claim_serials_free = {
-                            u
-                            for u, raw in zip(claim_serials, await pipe.mget(claim_keys))
-                            if (v := _decoded(raw)) is None or gpu_uuid_key(v) == u
-                        }
-                    # a card new to the anchor that this write does not prove must carry no UUID pin: one pinned to an
-                    # attested card is another card's identity
-                    unproven = [u for u in taken if u not in proven]
-                    uuid_bound: set[str] = set()
-                    if unproven:
-                        # under every spelling a pin may be under, as the check reads it (a pin written before the
-                        # normalized key is under the listed spelling)
-                        as_listed = {gpu_uuid_key(u): u.strip() for u in (data.get(GPU_ANCHOR_KEY) or "").split(",")}
-                        spellings = {u: pin_spellings(KEY_UUID, as_listed.get(u, u)) for u in unproven}
-                        uuid_keys = [k for u in unproven for k in spellings[u]]
-                        await pipe.watch(*uuid_keys)
-                        stored_uuid = dict(zip(uuid_keys, (_decoded(v) for v in await pipe.mget(uuid_keys))))
-                        uuid_bound = {u for u in unproven if any(stored_uuid[k] is not None for k in spellings[u])}
-                    # and the identity the check attested for such a card must pin no other card: a write that is not a
-                    # pass proves nothing, yet the attested card it takes may already be anchored under another UUID
-                    claimed_ids = {
-                        k: i for u, i in (attested or {}).items() if (k := gpu_uuid_key(u)) in unproven and i
-                    }
-                    identity_bound: set[str] = set()
-                    if claimed_ids:
-                        id_keys = [f"{KEY_IDENTITY}:{i}" for i in claimed_ids.values()]
-                        await pipe.watch(*id_keys)
-                        identity_bound = {
-                            u
-                            for u, raw in zip(claimed_ids, await pipe.mget(id_keys))
-                            if (v := _decoded(raw)) is not None and gpu_uuid_key(v) != u
-                        }
-                    # a card new to the anchor whose pin binds another card is a lost claim too: the old anchor stays.
-                    # So, under the enforcement setting (a serial is NVML's word, not proof), is one whose serial names
-                    # another card
-                    serial_bound = settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED and any(
-                        (u in serials and u not in serials_free) or (u in claim_serials and u not in claim_serials_free)
-                        for u in taken
-                    )
-                    if uuid_bound or identity_bound or serial_bound or any(u in proven and u not in pins_free for u in taken) or any(
+                    if any(
                         holders[u] is not None
                         and holders[u] != field
                         and (
                             holders[u] != seen.get(u)
                             or (
                                 u in records[holders[u]]
-                                and holder_still_held(
-                                    holders[u], passes[holders[u]], holder_hotkey(field), proofs.get(u), proven.get(u)
-                                )
+                                and holder_still_held(holders[u], passes[holders[u]])
                             )
                         )
                         for u in taken
@@ -2059,95 +1863,33 @@ class RedisService:
                         new, taken, lost = old, [], True
                     else:
                         lost = False
-                    # a card the anchor already had whose holder is not live for this node, as a claim judges it (its
-                    # record left the card, or its pass mark lapsed; the proof only matters for claims), or is the
-                    # node's own other record (same hotkey) that has not passed since the index build: this pass takes
-                    # the entry, as a claim of that card would
-                    retaken = set() if lost else {
-                        u
-                        for u in kept
-                        if (h := holders[u]) not in (None, field)
-                        and seen.get(u) == h
-                        and (
-                            u not in records[h]
-                            or passes[h] is None
-                            or (holder_hotkey(h) == holder_hotkey(field) and holds_only_the_build_mark(passes[h]))
-                        )
-                    }
-                    # a live holder under another hotkey keeps its entry, proved or not: the claim only coexists
-                    coexist = {
-                        u
-                        for u in taken
-                        if (h := holders[u]) not in (None, field)
-                        and holder_hotkey(h) != holder_hotkey(field)
-                        and u in records[h]
-                        and passes[h] is not None
-                    }
-                    ours = [
-                        u
-                        for u in new
-                        if holders[u] in (None, field)
-                        or (u in taken and u not in coexist)
-                        or u in retaken
-                    ]
-                    left = sorted(set(old) - set(new))
-                    stale: list[str] = []
-                    if left:
-                        left_keys = [gpu_attested_key(u) for u in left]
-                        await pipe.watch(*left_keys)
-                        stale = [
-                            u
-                            for u, v in zip(left, await pipe.mget(left_keys))
-                            if (_decoded(v) or "").split(" ")[0] == field
-                        ]
-                    # the entries this write takes, and the anchor it sets, get the next order number, set with the
-                    # commit: the counter is watched, so a write that took a number between this read and this commit
-                    # aborts it, and the numbers follow commit order
-                    acquired = [u for u in ours if holders[u] != field]
-                    # an anchor that only dropped cards keeps the time and number it took the rest with
+                    # an anchor that only dropped cards keeps the time it took the rest with
                     added = bool(set(new) - set(old))
-                    seq = None
-                    if acquired or added:
-                        await pipe.watch(GPU_ANCHOR_SEQ_KEY)
-                        seq = int(_decoded(await pipe.get(GPU_ANCHOR_SEQ_KEY)) or 0) + 1
-                    anchored_at = int(time.time()) if added else current.get("anchored_at") if new else None
-                    anchor_seq = seq if added else current.get("anchor_seq") if new else None
-                    data = {k: v for k, v in data.items() if k not in ("anchored_at", "anchor_seq")}
+                    anchored_at = (
+                        int(time.time()) if added else current.get("anchored_at") if new else None
+                    )
+                    data = {k: v for k, v in data.items() if k != "anchored_at"}
                     if anchored_at:
                         data["anchored_at"] = anchored_at
-                    if anchor_seq:
-                        data["anchor_seq"] = anchor_seq
                     pipe.multi()
                     queue_record_write(pipe, field, json.dumps(data))
-                    if seq:
-                        pipe.set(GPU_ANCHOR_SEQ_KEY, seq)
-                    for u in left:
+                    for u in sorted(set(old) - set(new)):
                         if holders[u] == field:
-                            pipe.delete(gpu_anchor_holder_key(u), gpu_anchor_since_key(u))
-                    for u in acquired:
-                        pipe.set(gpu_anchor_since_key(u), seq)
-                    if listed is not None and holders_seen is not None and new and set(new) <= listed:
-                        pipe.set(gpu_identity_pass_key(field), str(time.time()), ex=GPU_HOLDER_RELEASE_SECONDS)
-                    for u in stale:
-                        pipe.delete(gpu_attested_key(u))
+                            pipe.delete(gpu_anchor_holder_key(u))
+                    if (
+                        listed is not None
+                        and holders_seen is not None
+                        and new
+                        and set(new) <= listed
+                    ):
+                        pipe.set(
+                            gpu_identity_pass_key(field),
+                            str(time.time()),
+                            ex=GPU_HOLDER_RELEASE_SECONDS,
+                        )
                     for u in new:
-                        # a card new to the anchor takes its entry, as does one retaken; any other only fills a gap
-                        take = (u in taken and u not in coexist) or u in retaken
-                        pipe.set(gpu_anchor_holder_key(u), field, nx=not take)
-                    for u in ours:
-                        # a card whose pin binds another card gets no proof: the node's next check pass reads the pin
-                        # and reports the conflict. With the proof, a card taken here is pinned from this write
-                        if u in pins_free:
-                            if passed:
-                                proof = attested_proof(field, proven[u])
-                                pipe.set(gpu_attested_key(u), proof, ex=GPU_HOLDER_RELEASE_SECONDS)
-                            uuid_key, identity_key = pin_keys(u, proven[u])
-                            pipe.set(uuid_key, proven[u], ex=KEY_TTL_SECONDS)
-                            pipe.set(identity_key, u, ex=KEY_TTL_SECONDS)
-                        if u in hw_free:
-                            pipe.set(f"{KEY_HW}:{u}", json.dumps(read_hw[u]["hw"]), ex=KEY_TTL_SECONDS)
-                        if u in serials_free:
-                            pipe.set(f"{KEY_SERIAL}:{serials[u]}", u, ex=KEY_TTL_SECONDS)
+                        # a card new to the anchor takes its entry; any other only fills a gap
+                        pipe.set(gpu_anchor_holder_key(u), field, nx=u not in taken)
                     await pipe.execute()
                     return lost
                 except redis.exceptions.WatchError:
@@ -2174,7 +1916,7 @@ class RedisService:
             for gpu_uuid in anchor_uuids(record):
                 candidates.setdefault(gpu_uuid, []).append(rank)
         shared: dict[tuple[str, str], list[str]] = {}
-        now = f"{BUILD_PASS_TAG}{time.time()}"
+        now = str(time.time())
         async with self.redis.pipeline(transaction=False) as pipe:
             for gpu_uuid, held in sorted(candidates.items()):
                 held.sort()
@@ -2207,11 +1949,7 @@ class RedisService:
         held: bool = False,
         unrented_only: bool = False,
         holders_seen: dict | None = None,
-        hw: dict[str, dict] | None = None,
-        attested: dict[str, str] | None = None,
     ):
-        """`hw` and `attested`: the identity check's hardware read and attested identities, for a re-anchor, so the
-        write checks the serials and identity pins of the cards it takes as every anchor write does."""
         # a changed model:count is reset once, then verified from scratch as it is now
         spec = respec or prev_info.get('spec', '')
         # a full set of other cards is anchored now, even on a cycle a later check failed
@@ -2225,9 +1963,9 @@ class RedisService:
         }
         field = _verified_job_field(miner_hotkey, executor_id)
         if held:
-            lost = await self._write_held_reset(field, data, prev_info, holders_seen, hw, attested)
+            lost = await self._write_held_reset(field, data, prev_info, holders_seen)
         else:
-            lost = await self._write_record(field, lambda current: data, holders_seen, attested=attested, hw=hw)
+            lost = await self._write_record(field, lambda current: data, holders_seen)
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the
         # penalty row (lium-platform DAH-3385). Optional on the wire: an older backend ignores the keys.
@@ -2255,8 +1993,6 @@ class RedisService:
         cleared: dict,
         prev_info: dict,
         holders_seen: dict | None = None,
-        hw: dict | None = None,
-        attested: dict | None = None,
     ) -> bool:
         """DAH-6951: a held reset reconciled with the record as it is now, read and written in one watched
         transaction: a pass that writes the record (an express pass's new GPU anchor) between the read and the write
@@ -2265,8 +2001,6 @@ class RedisService:
             field,
             lambda current: _after_held_reset(cleared, prev_info, current) if current != prev_info else cleared,
             holders_seen,
-            attested=attested,
-            hw=hw,
         )
 
     async def get_verified_job_info(self, miner_hotkey: str, executor_id: str, listed_owner_hotkey: str | None = None):
@@ -2283,60 +2017,31 @@ class RedisService:
         return json.loads(data)
 
     async def _move_bare_record(self, executor_id: str, field: str):
-        """`field`'s record, after moving the bare-id record into it in one watched transaction with the GPU anchor
-        index entries and the pass mark that name the bare id. A record `field` already has (a cycle that ran before
-        the backend listed this hotkey) is merged with it: the counts add up, and its own anchor stands unless it has
-        none; a copy identical to it (a move that wrote but never deleted) is dropped, not added. Only the entries of
-        cards the merged anchor holds move to `field`; the others are released. The moved cards keep the bare
-        record's pass mark as it was (value and remaining time) unless `field` has its own."""
+        """`field`'s record; when it has none, the bare-id record moved into it in one watched transaction with the GPU
+        anchor index entries and the pass mark (value and remaining time) that name the bare id."""
         bare_pass, own_pass = gpu_identity_pass_key(executor_id), gpu_identity_pass_key(field)
         async with self.redis.pipeline(transaction=True) as pipe:
             while True:
                 try:
                     await pipe.watch(verified_record_version_key(executor_id), verified_record_version_key(field))
                     bare, own = await pipe.hmget(VERIFIED_JOB_COUNT_KEY, [executor_id, field])
-                    if not bare:
+                    if own or not bare:
                         return own
                     data = bare
-                    if own and json.loads(own) == json.loads(bare):
-                        data = own
-                    elif own:
-                        moved_in, kept = json.loads(bare), json.loads(own)
-                        merged = {**moved_in, **kept}
-                        for key in ("count", "failed"):
-                            merged[key] = int(moved_in.get(key) or 0) + int(kept.get(key) or 0)
-                        merged["spec"] = kept.get("spec") or moved_in.get("spec", "")
-                        # the anchor's order number goes with the anchor it numbers
-                        merged.pop("anchor_seq", None)
-                        if "anchor_seq" in kept and anchor_uuids(kept):
-                            merged["anchor_seq"] = kept["anchor_seq"]
-                        if not anchor_uuids(kept):
-                            merged.pop("anchored_at", None)
-                            merged.update(
-                                {k: moved_in[k] for k in (GPU_ANCHOR_KEY, "anchored_at", "anchor_seq") if k in moved_in}
-                            )
-                        data = json.dumps(merged)
                     cards = anchor_uuids(json.loads(bare))
                     keys = [gpu_anchor_holder_key(u) for u in cards]
-                    await pipe.watch(bare_pass, own_pass, *keys)
+                    await pipe.watch(bare_pass, *keys)
                     holders = [_decoded(v) for v in await pipe.mget(keys)] if keys else []
-                    bare_mark, own_mark = (_decoded(v) for v in await pipe.mget([bare_pass, own_pass]))
+                    bare_mark = _decoded(await pipe.get(bare_pass))
                     bare_ttl = await pipe.pttl(bare_pass)
-                    anchored = set(anchor_uuids(json.loads(data)))
                     pipe.multi()
                     queue_record_write(pipe, field, data)
                     queue_record_write(pipe, executor_id, None)
-                    moved = False
-                    for u, key, holder in zip(cards, keys, holders):
-                        if holder != executor_id:
-                            continue
-                        if u in anchored:
+                    for key, holder in zip(keys, holders):
+                        if holder == executor_id:
                             pipe.set(key, field)
-                            moved = True
-                        else:
-                            pipe.delete(key, gpu_anchor_since_key(u))
                     # PTTL -2 or 0: the mark expired after its value was read, so there is nothing left to carry
-                    if moved and bare_mark and not own_mark and (bare_ttl > 0 or bare_ttl == -1):
+                    if bare_mark and (bare_ttl > 0 or bare_ttl == -1):
                         pipe.set(own_pass, bare_mark, px=bare_ttl if bare_ttl > 0 else None)
                     pipe.delete(bare_pass)
                     await pipe.execute()

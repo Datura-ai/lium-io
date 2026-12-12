@@ -1043,6 +1043,8 @@ async def test_a_node_whose_anchor_another_record_is_indexed_for_still_reports_p
         await redis.set(f"gpu_anchor:holder:{key}", "other-hotkey:executor-999")
     await redis.hset("verified_job_counts", "other-hotkey:executor-999", json.dumps({"uuids": ",".join(UUIDS)}))
     await redis.set("gpu_identity:pass:other-hotkey:executor-999", str(time.time()))
+    own = f"miner-hotkey:{default_executor().uuid}"
+    await redis.hset("verified_job_counts", own, json.dumps({"uuids": ",".join(UUIDS)}))
     # the new set keeps one of the node's own anchored cards
     listed = [*NEW_CARDS[:3], UUIDS[0]]
     result = await GpuLossHoldCheck().run(

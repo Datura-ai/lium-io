@@ -449,15 +449,19 @@ async def test_a_released_holder_seen_by_the_identity_check_is_taken_over_unless
     service = _redis_service()
     await service.set_verified_job_info("hk", EXECUTOR, uuids="gpu-001", holders_seen={})
     await service.set_verified_job_info("hk2", OTHER, uuids="gpu-009", holders_seen={})
-    await service.redis.set("gpu_anchor:attested:gpu-001", f"hk:{EXECUTOR} card-1")  # held across hotkeys: attested
-    await service.redis.delete(f"gpu_identity:pass:hk:{EXECUTOR}")  # the pass mark its anchor write set has lapsed
+    await service.redis.delete(
+        f"gpu_identity:pass:hk:{EXECUTOR}"
+    )  # the pass mark its anchor write set has lapsed
     record = await service.get_verified_job_info("hk2", OTHER)
     # the claimant's identity check read the holder's pass mark as expired; the holder passes before the write
     if holder_passes_again:
         await service.redis.set(f"gpu_identity:pass:hk:{EXECUTOR}", str(time.time()))
     lost = await service.set_verified_job_info(
-        "hk2", OTHER, prev_info={**record, "uuids": ""}, uuids="gpu-001", holders_seen={"gpu-001": f"hk:{EXECUTOR}"},
-        attested={"gpu-001": "card-1"},  # the claim attests the same card
+        "hk2",
+        OTHER,
+        prev_info={**record, "uuids": ""},
+        uuids="gpu-001",
+        holders_seen={"gpu-001": f"hk:{EXECUTOR}"},
     )
     assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if holder_passes_again else f"hk2:{OTHER}")
     assert (await service.get_verified_job_info("hk2", OTHER))["uuids"] == ("gpu-009" if holder_passes_again else "gpu-001")
@@ -544,16 +548,49 @@ async def test_the_same_executor_id_under_another_hotkey_never_takes_the_index()
 
 
 @pytest.mark.asyncio
-async def test_moving_a_record_from_before_the_per_hotkey_key_moves_its_index_entries():
+@pytest.mark.parametrize(
+    ("listed", "own", "moved"),
+    [
+        ("hk", None, True),  # the listed owner gets the record, its index entries and its pass mark
+        (None, None, False),  # a cycle without the listing moves nothing
+        ("other-hk", None, False),  # nor does another hotkey under the same executor id
+        (
+            "hk",
+            {"count": 1, "uuids": "gpu-009"},
+            False,
+        ),  # a record already under the hotkey is kept, never merged
+    ],
+    ids=["listed", "unlisted", "other-hotkey", "own-record-kept"],
+)
+async def test_a_record_from_before_the_per_hotkey_key_moves_only_to_its_listed_owner_without_one(
+    listed, own, moved
+):
+    from services.redis_service import GPU_HOLDER_RELEASE_SECONDS
+
     service = _redis_service()
-    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, EXECUTOR, json.dumps({"count": 5, "uuids": "gpu-001,gpu-002"}))
+    bare = {"count": 5, "uuids": "gpu-001,gpu-002"}
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, EXECUTOR, json.dumps(bare))
+    if own:
+        await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps(own))
     await service.backfill_gpu_anchor_holders()
     assert await _holder(service, "gpu-001") == EXECUTOR
-    record = await service.get_verified_job_info("hk", EXECUTOR, listed_owner_hotkey="hk")
-    assert record["uuids"] == "gpu-001,gpu-002"
-    assert [await _holder(service, u) for u in ("gpu-001", "gpu-002")] == [f"hk:{EXECUTOR}"] * 2
-    assert await service.redis.get(f"gpu_identity:pass:hk:{EXECUTOR}")
-    assert await service.redis.hget(VERIFIED_JOB_COUNT_KEY, EXECUTOR) is None
+    mark = await service.redis.get(f"gpu_identity:pass:{EXECUTOR}")
+    record = await service.get_verified_job_info("hk", EXECUTOR, listed_owner_hotkey=listed)
+    owner = f"hk:{EXECUTOR}" if moved else EXECUTOR
+    assert [await _holder(service, u) for u in ("gpu-001", "gpu-002")] == [owner] * 2
+    assert (await service.redis.hget(VERIFIED_JOB_COUNT_KEY, EXECUTOR) is None) is moved
+    if moved:
+        assert record == bare
+        # the pass mark moves with the time it has left, so a move never extends the hold
+        assert await service.redis.get(f"gpu_identity:pass:{owner}") == mark
+        assert (
+            0
+            < await service.redis.pttl(f"gpu_identity:pass:{owner}")
+            <= GPU_HOLDER_RELEASE_SECONDS * 1000
+        )
+        assert await service.redis.get(f"gpu_identity:pass:{EXECUTOR}") is None
+    else:
+        assert record == (own or {})
 
 
 # --- the index write is one watched transaction with the record
@@ -612,8 +649,6 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
     await service.redis.hset(VERIFIED_JOB_COUNT_KEY, h2, json.dumps({"uuids": "gpu-b"}))
     await service.redis.set("gpu_anchor:holder:gpu-a", h1)
     await service.redis.set("gpu_anchor:holder:gpu-b", h2)
-    await service.redis.set("gpu_anchor:attested:gpu-a", f"{h1} card-a")  # held across hotkeys: attested
-    await service.redis.set("gpu_anchor:attested:gpu-b", f"{h2} card-b")
     if between == "first_holder_mark_expires":
         await service.redis.set(f"gpu_identity:pass:{h1}", str(time.time()))
     await service.set_verified_job_info("hk-3", "e3", uuids="gpu-c", holders_seen={"gpu-c": None})
@@ -639,8 +674,11 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
 
     with patch.object(AioPipeline, "mget", interleaving_mget):
         lost = await service.set_verified_job_info(
-            "hk-3", "e3", prev_info={**record, "uuids": ""}, uuids="gpu-a,gpu-b",
-            holders_seen={"gpu-a": h1, "gpu-b": h2}, attested={"gpu-a": "card-a", "gpu-b": "card-b"},
+            "hk-3",
+            "e3",
+            prev_info={**record, "uuids": ""},
+            uuids="gpu-a,gpu-b",
+            holders_seen={"gpu-a": h1, "gpu-b": h2},
         )
     assert len(pass_reads) == 2  # EXEC aborted once, the retry read again
     after = await service.get_verified_job_info("hk-3", "e3")
@@ -650,63 +688,6 @@ async def test_a_holder_change_between_the_pass_read_and_the_commit_aborts_it_an
     else:  # both released by the retry's read: the whole set moves
         assert lost is False and set(after["uuids"].split(",")) == {"gpu-a", "gpu-b"}
         assert [await _holder(service, u) for u in ("gpu-a", "gpu-b", "gpu-c")] == ["hk-3:e3", "hk-3:e3", None]
-
-
-# --- a card the index build gave to a record nobody runs goes back to the node that still anchors and passes on it
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "case",
-    [
-        "owner_passes",
-        "own_bare_record_listed",
-        "bare_record_on_a_cycle_without_its_listing",
-        "holder_under_another_hotkey",
-        "build_holder_passed_since",
-        "card_not_in_the_old_anchor",
-        "check_did_not_read_the_card",
-        "claim_lost",
-    ],
-)
-async def test_a_card_the_index_build_gave_to_a_record_nobody_runs_is_taken_back_only_by_its_passing_owner(case):
-    service = _redis_service()
-    # the node's record under an executor id it no longer runs (or from before per-hotkey keys), verified longer
-    bare = case in ("own_bare_record_listed", "bare_record_on_a_cycle_without_its_listing")
-    dead = EXECUTOR if bare else {"holder_under_another_hotkey": f"hk-other:{OTHER}"}.get(case, f"hk:{OTHER}")
-    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, dead, json.dumps({"count": 50, "uuids": "gpu-001"}))
-    owned = "gpu-009" if case == "card_not_in_the_old_anchor" else "gpu-001"
-    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 2, "uuids": owned}))
-    await service.backfill_gpu_anchor_holders()
-    assert await _holder(service, "gpu-001") == dead
-    if case == "build_holder_passed_since":
-        await service.redis.set(f"gpu_identity:pass:{dead}", str(time.time()))
-    # a bare record reaches its owner only by the move on a cycle the backend lists that hotkey, never by a take-back
-    listed = "hk" if case == "own_bare_record_listed" else None
-    record = await service.get_verified_job_info("hk", EXECUTOR, listed_owner_hotkey=listed)
-    prev = {**record, "uuids": ""} if case in ("card_not_in_the_old_anchor", "claim_lost") else record
-    uuids, seen = "gpu-001", {"gpu-001": dead}
-    if case == "check_did_not_read_the_card":
-        seen = {}
-    if case == "claim_lost":  # the same pass also claims a card another live node holds
-        await service.set_verified_job_info("hk4", "e4", uuids="gpu-007", holders_seen={"gpu-007": None})
-        await service.redis.set("gpu_identity:pass:hk4:e4", str(time.time()))
-        await service.redis.set("gpu_anchor:attested:gpu-007", "hk4:e4 card-7")
-        uuids, seen = "gpu-001,gpu-007", {"gpu-001": dead, "gpu-007": "hk4:e4"}
-    attested = {"gpu-007": "card-7"} if case == "claim_lost" else None  # the claim attests the held card
-    lost = await service.set_verified_job_info(
-        "hk", EXECUTOR, prev_info=prev, uuids=uuids, holders_seen=seen, attested=attested
-    )
-    assert lost is (case in ("claim_lost", "card_not_in_the_old_anchor"))
-    taken = case in ("owner_passes", "own_bare_record_listed")
-    assert await _holder(service, "gpu-001") == (f"hk:{EXECUTOR}" if taken else dead)
-    if case == "owner_passes":
-        # the build's mark on the record nobody runs expires; the owner keeps passing, and a claim on the card loses
-        await service.redis.delete(f"gpu_identity:pass:{dead}")
-        await service.redis.set(f"gpu_identity:pass:hk:{EXECUTOR}", str(time.time()))
-        third = "33333333-3333-3333-3333-333333333333"
-        assert await service.set_verified_job_info("hk3", third, uuids="gpu-001", holders_seen={"gpu-001": None})
-        assert await _holder(service, "gpu-001") == f"hk:{EXECUTOR}"
 
 
 # --- an index entry written from a snapshot older than its record's move holds nothing
