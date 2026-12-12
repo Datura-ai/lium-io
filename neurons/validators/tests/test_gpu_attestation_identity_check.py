@@ -237,26 +237,42 @@ async def test_verified_cards_pass_and_are_pinned(context_factory):
 
 
 @pytest.mark.asyncio
-async def test_a_pin_changed_since_the_check_read_it_withholds_the_anchor_write(context_factory):
+@pytest.mark.parametrize(
+    "prefix, newer, binding",
+    [
+        # another node's pass pinned the same identity elsewhere between this check's read and its anchor write
+        ("gpu_identity:id:", "gpu-other", True),
+        # a newer reading of the same card (a VBIOS update) landed in between: not a binding, so the claim stands
+        ("gpu_identity:hw:", '{"vbios": "newer"}', False),
+    ],
+)
+async def test_a_pin_changed_since_the_check_read_it(context_factory, prefix, newer, binding):
     ca = FakeCa()
     a = ca.card()
     service = _service()
     ctx = _ctx(context_factory, ca, lambda n: [_row("GPU-a", a, n)], redis=service)
     result = await _run(ctx, ca, enforce=True)
-    # another node's pass pinned the same identity elsewhere between this check's read and its anchor write
-    identity_key = next(k for k in result.updates["gpu_identity_pins"] if k.startswith("gpu_identity:id:"))
-    await service.redis.set(identity_key, "gpu-other")
+    changed_key = next(k for k in result.updates["gpu_identity_pins"] if k.startswith(prefix))
+    await service.redis.set(changed_key, newer)
     hotkey, executor = ctx.miner_hotkey, str(ctx.executor.uuid)
     lost = await service.set_verified_job_info(
         hotkey, executor, prev_info={}, uuids=ctx.state.gpu_uuids,
         holders_seen=result.updates["gpu_anchor_holders_seen"], pins=result.updates["gpu_identity_pins"],
     )
-    # the claim is lost: no pin, no anchor and no index entry for this node
-    assert lost is True
-    assert await service.redis.get(identity_key) == b"gpu-other"
-    assert not await service.redis.get("gpu_identity:uuid:gpu-a")
-    assert not (await service.get_verified_job_info(hotkey, executor, hotkey) or {}).get("uuids")
-    assert not await service.redis.get(gpu_anchor_holder_key("GPU-a"))
+    # the changed pin is never overwritten
+    assert await service.redis.get(changed_key) == newer.encode()
+    if binding:
+        # the claim is lost: no pin, no anchor and no index entry for this node
+        assert lost is True
+        assert not await service.redis.get("gpu_identity:uuid:gpu-a")
+        assert not (await service.get_verified_job_info(hotkey, executor, hotkey) or {}).get("uuids")
+        assert not await service.redis.get(gpu_anchor_holder_key("GPU-a"))
+    else:
+        # the anchor and the binding pins are written as on any pass
+        assert lost is False
+        assert await service.redis.get("gpu_identity:uuid:gpu-a")
+        assert (await service.get_verified_job_info(hotkey, executor, hotkey) or {}).get("uuids")
+        assert await service.redis.get(gpu_anchor_holder_key("GPU-a"))
 
 
 @pytest.mark.asyncio

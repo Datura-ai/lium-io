@@ -27,6 +27,7 @@ from services.redis_service import (
     GPU_ANCHOR_HOLDERS_BUILT_KEY,
     GPU_ANCHOR_KEY,
     GPU_HOLDER_RELEASE_SECONDS,
+    GPU_IDENTITY_HW_KEY,
     GPU_IDENTITY_PIN_TTL_SECONDS,
     VERIFIED_JOB_COUNT_KEY,
     ReadChanged,
@@ -110,7 +111,7 @@ KEY_TTL_SECONDS = GPU_IDENTITY_PIN_TTL_SECONDS
 # Fallback for cards that cannot attest. All of it is NVML text: a root provider who fakes every field
 # consistently passes. It catches the inconsistent fakes (a swap that keeps the serial, one host listing a
 # model mix); only attestation (CC mode) is an anchor the host cannot fake.
-KEY_HW = "gpu_identity:hw"  # GPU UUID -> {name, capacity, serial, vbios, pci, board_part}
+KEY_HW = GPU_IDENTITY_HW_KEY  # GPU UUID -> {name, capacity, serial, vbios, pci, board_part}
 KEY_SERIAL = "gpu_identity:serial"  # board serial -> GPU UUID, across executors and hotkeys
 KEY_HOST = "gpu_identity:host"  # executor address:port -> {uuids, slots}
 # a cycle whose decided keys change before every commit is left unread: no pass mark
