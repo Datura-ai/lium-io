@@ -607,19 +607,30 @@ async def test_registry_digest_raises_when_the_registry_refuses_this_rent():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("credentialed_status", "anonymous_status", "expected"),
-    [(429, 401, "rate_limited"), (503, 401, "http_503"), (401, 429, "refused"), (None, 401, "unreachable")],
+    [
+        (429, 401, "rate_limited"),
+        (503, 401, "http_503"),
+        (401, 429, "refused"),
+        (None, 401, "unreachable"),
+        (401, "hang", "refused"),  # the fallback running out of the deadline must not hide the refusal
+        ("hang", 401, "timeout"),
+    ],
 )
 async def test_registry_digest_failure_names_the_answer_to_the_rents_credentials(
-    credentialed_status, anonymous_status, expected
+    credentialed_status, anonymous_status, expected, monkeypatch
 ):
     # both asks failed: the anonymous fallback's answer must not replace what the registry said to this rent
     from services.docker_service import registry_failure_class
 
+    monkeypatch.setattr(rental_docker_sdk, "_REGISTRY_DIGEST_TIMEOUT_SECONDS", 0.3)
     api_client = FakeApiClient()
     client = RentalDockerSdkClient(api_client)
 
     def inspect_distribution(image, auth_config=None):
         status = credentialed_status if auth_config else anonymous_status
+        if status == "hang":
+            threading.Event().wait(1)
+            raise ConnectionError("registry answered after the deadline")
         if status is None:
             raise ConnectionError("registry unreachable")
         raise APIError(f"registry answered {status}", response=Mock(status_code=status))

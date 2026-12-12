@@ -662,8 +662,16 @@ class RentalDockerSdkClient:
         "use the client's own config", so the anonymous ask sends an explicit `{}`.
         """
 
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _REGISTRY_DIGEST_TIMEOUT_SECONDS
+
         async def digest(auth: dict[str, str]) -> str:
-            distribution = await _in_docker_thread(self._api_client.inspect_distribution, image, auth_config=auth)
+            # each ask is bounded by what is left of the one deadline, so a fallback that runs out of time fails
+            # on its own and cannot take the credentialed answer with it
+            distribution = await asyncio.wait_for(
+                _in_docker_thread(self._api_client.inspect_distribution, image, auth_config=auth),
+                timeout=max(0.0, deadline - loop.time()),
+            )
             return distribution["Descriptor"]["digest"]
 
         async def ask() -> str:
@@ -679,7 +687,7 @@ class RentalDockerSdkClient:
             raise credentialed
 
         try:
-            return await asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS)
+            return await ask()
         except Exception as exc:
             raise RentalDockerOperationError(
                 _wrap_error_message("Docker SDK registry digest check failed", exc)
