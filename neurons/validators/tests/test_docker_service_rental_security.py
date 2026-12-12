@@ -27,13 +27,20 @@ from payload_models.payloads import (
 )
 import services.docker_service as docker_service_module
 from helpers import no_host_start_lock, shared_pod_start_stop_lock
-from services.docker_service import LEGACY_S3FS_PLUGIN_ALIAS, DockerService, _is_vloopback_driver, _s3fs_plugin_alias
+from services.docker_service import (
+    IMAGE_ACCESS_UNCONFIRMED_SENTENCE,
+    LEGACY_S3FS_PLUGIN_ALIAS,
+    DockerService,
+    _is_vloopback_driver,
+    _s3fs_plugin_alias,
+)
 from services.rental_docker_sdk import (
     ContainerExecResult,
     ContainerStateSnapshot,
     RentalDockerOperationError,
     build_gpu_docker_config,
 )
+from services.static_sshd import ENVIRONMENT_SCRIPT
 
 
 HOSTILE_USERNAME = "user'; rm -rf / #"
@@ -98,6 +105,8 @@ class RecordingRentalDockerClient:
         self.removed_volumes = []
         self.removed_untagged_images = []
         self.run_container_error = None
+        self.registry_check_error = None
+        self.inspect_error = None
 
     async def login(self, *, username: str, password: str, image: str) -> None:
         self.login_calls.append({"username": username, "password": password, "image": image})
@@ -107,10 +116,14 @@ class RecordingRentalDockerClient:
         return image in self.existing_images
 
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
-        return () if await self.image_exists(image=image) else None
+        if self.inspect_error is not None:
+            raise self.inspect_error
+        return (f"{image}@sha256:current",) if await self.image_exists(image=image) else None
 
-    async def local_image_is_current(self, *, image: str, auth_config: dict[str, str] | None = None) -> bool:
-        return True
+    async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
+        if self.registry_check_error is not None:
+            raise self.registry_check_error
+        return "sha256:current"
 
     async def pull(self, *, image: str) -> None:
         self.pulled_images.append(image)
@@ -458,8 +471,114 @@ async def test_create_container_keeps_hostile_fields_out_of_host_shell_commands(
     assert HOSTILE_PUBLIC_KEY not in " ".join(key_specs[0].argv)
     assert key_specs[0].stdin == f"{HOSTILE_PUBLIC_KEY}\n"
     assert len(env_specs) == 1
-    assert env_specs[0].argv == ("sh", "-c", "cat >> /etc/environment")
+    assert env_specs[0].argv == ("sh", "-c", ENVIRONMENT_SCRIPT)
     assert "ENV_NEWLINE_MARKER" in env_specs[0].stdin
+
+
+@pytest.mark.asyncio
+async def test_an_image_on_the_host_is_not_used_for_a_rent_the_registry_did_not_answer(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+):
+    # a private image another renter pulled stays on the host; this rent's registry check fails (no or wrong
+    # credentials). A pull would not prove access (the daemon can finish it from its own store), so the create
+    # is refused before any pull or container, for a tag and for a digest reference alike
+    for image in ("ghcr.io/team/private-app:prod", "ghcr.io/team/private-app@sha256:" + "a" * 64):
+        ssh_client = RecordingSSHClient()
+        _patch_create_harness(monkeypatch, docker_service, ssh_client)
+        payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+        docker_client = docker_service.rental_docker_client_factory.client
+        docker_client.existing_images.add(image)
+        docker_client.registry_check_error = RuntimeError("401 Unauthorized")
+
+        result = await docker_service.create_container(
+            payload=payload,
+            executor_info=executor_info,
+            keypair=keypair,
+            private_key="encrypted-private-key",
+        )
+
+        assert isinstance(result, FailedContainerRequest)
+        assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+        assert image not in result.msg
+        assert docker_client.pulled_images == []
+        assert docker_client.run_specs == []
+
+
+class _RegistryAnswer(Exception):
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        super().__init__(f"{status_code} from https://registry-1.docker.io/v2/ token=secret-text")
+
+
+@pytest.mark.asyncio
+async def test_a_registry_rate_limit_is_the_registry_step_with_a_sanitized_detail(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+):
+    # review on lium-io#2627: a Docker Hub 429 must not read as the node's failure. It gets its own failure_step,
+    # the renter keeps the fixed sentence, and detail names the registry's answer with no URL or credential text
+    image = "ghcr.io/team/private-app:prod"
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+    docker_client = docker_service.rental_docker_client_factory.client
+    docker_client.existing_images.add(image)
+    docker_client.registry_check_error = _RegistryAnswer(429)
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.failure_step == "registry_access_unconfirmed"
+    assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+    assert "registry: rate_limited" in result.detail
+    assert "secret-text" not in result.detail and "registry-1.docker.io" not in result.detail
+    assert docker_client.run_specs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_host, inspect_fails", [(True, True), (False, False)])
+async def test_a_digest_reference_needs_the_registry_answer_whatever_the_local_inspect_says(
+    docker_service,
+    executor_info,
+    keypair,
+    monkeypatch,
+    on_host,
+    inspect_fails,
+):
+    # the daemon can finish a digest pull from cached content without asking the registry, so neither a failed
+    # inspect nor an image the inspect did not find lets a digest reference reach the pull without that answer
+    image = "ghcr.io/team/private-app@sha256:" + "b" * 64
+    ssh_client = RecordingSSHClient()
+    _patch_create_harness(monkeypatch, docker_service, ssh_client)
+    payload = _base_create_payload(docker_image=image, docker_username=None, docker_password=None)
+    docker_client = docker_service.rental_docker_client_factory.client
+    if on_host:
+        docker_client.existing_images.add(image)
+    if inspect_fails:
+        docker_client.inspect_error = RuntimeError("connection lost")
+    docker_client.registry_check_error = RuntimeError("401 Unauthorized")
+
+    result = await docker_service.create_container(
+        payload=payload,
+        executor_info=executor_info,
+        keypair=keypair,
+        private_key="encrypted-private-key",
+    )
+
+    assert isinstance(result, FailedContainerRequest)
+    assert result.msg == IMAGE_ACCESS_UNCONFIRMED_SENTENCE
+    assert docker_client.pulled_images == []
+    assert docker_client.run_specs == []
 
 
 @pytest.mark.asyncio

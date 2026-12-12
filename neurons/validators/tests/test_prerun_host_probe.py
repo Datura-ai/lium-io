@@ -113,7 +113,7 @@ def _stdout(
     gpu_minor_map_rc: int = 0,
     gpudev: tuple[str, ...] = ("/dev/nvidia0", "/dev/nvidia1"),
     shared: tuple[str, ...] = ("/dev/nvidiactl", "/dev/nvidia-uvm"),
-    sharedw: tuple[str, ...] = ("/dev/infiniband/uverbs0", "/dev/nvidia-caps/nvidia-cap1"),
+    sharedw: tuple[str, ...] = ("/dev/infiniband/uverbs0", "/dev/nvidia-caps-imex-channels/channel0"),
     power: tuple[str, ...] | None = ("GPU-1, 300.00, 450.00, 100.00, 450.00",),
     power_rc: int = 0,
     label: tuple[str, ...] = ("1",),
@@ -183,10 +183,12 @@ def test_shared_device_nodes_command_whole_host_only_is_the_tail_of_the_whole_ho
     assert "/dev/infiniband" not in partial and "nvidia-caps" not in partial
     assert (
         "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm" in whole
-        and "find /dev/nvidia-caps" in whole
+        and "find /dev/nvidia-caps-imex-channels" in whole
     )
-    assert tail.startswith("for p in /dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm; do")
-    assert "find /dev/nvidia-caps" in tail
+    assert "nvswitch" not in partial and "/dev/nvidia-nvlink" not in partial
+    assert "/dev/nvidia-nvswitchctl" in tail and "/dev/nvidia-nvlink" in tail
+    assert "/dev/infiniband/uverbs[0-9]* /dev/infiniband/rdma_cm; do" in tail
+    assert "find /dev/nvidia-caps-imex-channels" in tail
     assert "/dev/nvidiactl" not in tail
 
 
@@ -211,7 +213,7 @@ def test_parser_device_node_sections_ignore_the_exit_status_like_the_per_command
         "/dev/nvidiactl",
         "/dev/nvidia-uvm",
         "/dev/infiniband/uverbs0",
-        "/dev/nvidia-caps/nvidia-cap1",
+        "/dev/nvidia-caps-imex-channels/channel0",
     )
 
 
@@ -274,6 +276,37 @@ def test_probe_through_sh_multiline_label_cannot_forge_another_section(tmp_path)
 # ------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_a_slow_host_listing_is_ended_on_the_host_and_the_probe_falls_back(svc_fixture):
+    """1-2 Dec 2026 node 66a1903d: the probe ran unbounded on the host, a slow listing kept sshd's only session
+    after the channel close, and the create failed at prerun_host_probe ("channel close not confirmed")."""
+    opened: list[str] = []
+
+    async def create_process(command, *args, **kwargs):
+        opened.append(command)
+        # what the host answers once `timeout` ends the slow listing: exit 124, the sections read so far
+        ended = Mock(exit_status=124, stdout="PS\tpod-a\n", stderr="")
+        return Mock(wait=AsyncMock(return_value=ended), wait_closed=AsyncMock(), close=Mock())
+
+    probe = await svc_fixture.probe_prerun_host(
+        Mock(create_process=create_process),
+        docker_image="img:1",
+        with_power=True,
+        miner_hotkey="hk",
+        log_extra={},
+        with_label=False,
+    )
+
+    assert probe is None
+    timeout_s = ds_module._PRERUN_HOST_PROBE_TIMEOUT_SECONDS
+    assert opened == [
+        ds_module._host_bounded_command(
+            prerun_host_probe_command(docker_image="img:1", image_label=None, with_power=True, miner_hotkey="hk"),
+            timeout_s,
+        )
+    ]
+
+
 # ------------------------------------------------------------------
 # consumers: same result, no listing command
 # ------------------------------------------------------------------
@@ -287,7 +320,7 @@ async def test_gpu_config_with_probe_matches_live_partial_rental():
     probe = _probe(
         gpu_minor_map_stdout=proc,
         shared_nodes=("/dev/nvidiactl", "/dev/nvidia-uvm"),
-        shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps/nvidia-cap1"),
+        shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps-imex-channels/channel0"),
     )
     probed = _ssh()
     from_probe = await build_gpu_docker_config_for_executor(probed, ["GPU-2"], host_probe=probe)
@@ -306,7 +339,7 @@ async def test_gpu_config_with_probe_whole_host_gets_the_whole_host_nodes():
         gpu_minor_map_stdout="GPU-1, 0\nGPU-2, 1\n",
         gpu_device_nodes=("/dev/nvidia0", "/dev/nvidia1"),
         shared_nodes=("/dev/nvidiactl",),
-        shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps/nvidia-cap1"),
+        shared_nodes_whole_host_only=("/dev/infiniband/uverbs0", "/dev/nvidia-caps-imex-channels/channel0"),
     )
     ssh = _ssh()
     by_uuid = await build_gpu_docker_config_for_executor(ssh, ["GPU-1", "GPU-2"], host_probe=probe)
@@ -316,7 +349,7 @@ async def test_gpu_config_with_probe_whole_host_gets_the_whole_host_nodes():
         "/dev/nvidia1",
         "/dev/nvidiactl",
         "/dev/infiniband/uverbs0",
-        "/dev/nvidia-caps/nvidia-cap1",
+        "/dev/nvidia-caps-imex-channels/channel0",
     ]
     assert [d.path_on_host for d in by_uuid.device_mounts] == expected
     assert [d.path_on_host for d in whole_node.device_mounts] == expected
@@ -755,7 +788,7 @@ async def test_the_filler_removed_at_ssh_connect_goes_first_and_only_once(
     svc.probe_prerun_host = AsyncMock(side_effect=recorded("host probed", svc.probe_prerun_host, probes_seconds))
     svc._restore_gpu_power_for_uncapped_pod = recorded("power restore", AsyncMock())
     svc.reclaim_dphn_cache_for_rental = recorded("cache reclaim", AsyncMock(return_value=False))
-    svc._run_rental_docker_create_with_port_retry = recorded("docker run", AsyncMock())
+    svc._run_rental_docker_create_with_port_retry = recorded("docker run", AsyncMock(return_value="cid"))
 
     result = await _run_create_container(svc, _deploy_payload(active_volume_names=["volume_x"]))
 
@@ -1063,7 +1096,7 @@ async def test_the_ordered_share_is_checked_on_the_final_volume_size_only_after_
 
 
 @pytest.mark.parametrize(("switch_pci_addresses", "expected_nvswitch_nodes"), [([], []), (["0000:05:00.0"], ["/dev/nvidia-nvswitchctl"])])
-def test_probe_shared_section_lists_nvswitch_nodes_only_with_a_switch(tmp_path, switch_pci_addresses, expected_nvswitch_nodes):
+def test_probe_whole_host_section_lists_nvswitch_nodes_only_with_a_switch(tmp_path, switch_pci_addresses, expected_nvswitch_nodes):
     # DAH-6184: the NVSwitch check must survive the shlex quoting `t SHARED '...'` wraps it in.
     (tmp_path / "dev").mkdir()
     for node in ("nvidiactl", "nvidia-nvswitchctl"):
@@ -1077,8 +1110,11 @@ def test_probe_shared_section_lists_nvswitch_nodes_only_with_a_switch(tmp_path, 
 
     stdout = subprocess.run(["sh", "-c", command], capture_output=True, text=True).stdout
 
-    shared_nodes = [line.split("\t", 1)[1].removeprefix(str(tmp_path)) for line in stdout.splitlines() if line.startswith("SHARED\t")]
-    assert shared_nodes == ["/dev/nvidiactl", *expected_nvswitch_nodes]
+    def section(tag):
+        return [line.split("\t", 1)[1].removeprefix(str(tmp_path)) for line in stdout.splitlines() if line.startswith(f"{tag}\t")]
+
+    assert section("SHARED") == ["/dev/nvidiactl"]  # a partial rental never gets the fabric's nodes
+    assert section("SHAREDW") == expected_nvswitch_nodes
 
 
 @pytest.mark.asyncio

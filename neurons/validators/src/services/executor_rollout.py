@@ -593,7 +593,7 @@ def withhold_renter_gpu_reset_verdicts(
                 _m(
                     "Verdict withheld: the validator's Redis was unavailable"
                     if redis_fault
-                    else "Verdict withheld: the port check was deferred for disk pressure"
+                    else "Verdict withheld: the port check was deferred (its event names the cause)"
                     if port_check_deferred
                     else "Verdict withheld: the renter is resetting the node's GPUs, its power tier is unknown, or the task had no time left for a check",
                     extra={
@@ -639,6 +639,7 @@ RENTAL_CHANGE_REASONS = frozenset(
     {
         PortCountMessages.INSUFFICIENT_PORTS.reason,
         RentalVerificationMessages.FAILED.reason,
+        RentalVerificationMessages.PROBE_SKIPPED_FOR_AN_UNLISTED_POD.reason,
         GpuUsageMessages.USAGE_HIGH.reason,
         ExecutorImageMessages.OUTDATED.reason,
     }
@@ -696,7 +697,8 @@ async def withhold_rental_change_verdicts(
     redis_service: RedisService,
     published_early: set[str],
 ) -> tuple[dict[str, list[JobResult]], list[WithheldVerdict]]:
-    """DAH-6564: a ports, rental-check, GPU-usage or free-node outdated-image failure on a node whose pods or
+    """DAH-6564: a ports, rental-check (DAH-7586: also a probe skipped for an unlisted pod), GPU-usage or free-node
+    outdated-image failure on a node whose pods or
     fillers changed between the cycle-start list and the cycle-end list gets no verdict, at most
     MAX_RENTAL_CHANGE_WITHHELD_CYCLES cycles since the node's last real pass. No cycle-end list, or Redis not
     answering: every verdict stands."""

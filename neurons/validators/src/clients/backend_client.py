@@ -23,7 +23,9 @@ from protocol.vc_protocol.compute_requests import (
     PodSshReachabilityResponse,
     RentedExecutor,
     StorageOperationActiveResponse,
+    FabricPort,
     RentedExecutorsResponse,
+    RentedFabricPortResponse,
     RentedGpuDropResponse,
     RentedPod,
     RentedPodTargets,
@@ -484,6 +486,36 @@ class BackendClient:
                 **({"cpu_count": cpu_count} if gpu_details and cpu_count else {}),
                 **({"ram_total": ram_total} if gpu_details and ram_total else {}),
                 **({"observed_at": observed_at} if observed_at else {}),
+            },
+            timeout=10,
+            non_200_log_level=logging.WARNING,
+        )
+
+    async def report_rented_fabric_port(
+        self,
+        pod_id: str,
+        *,
+        state: str,
+        executor_id: str,
+        down_ports: list[FabricPort],
+        active_port_count: int,
+        since: str,
+        observed_at: str,
+    ) -> RentedFabricPortResponse | None:
+        """Tell the backend a rented pod's node lost a fabric port it had ACTIVE (``state="down"``) or has every one
+        back (``state="recovered"``); the backend tells a cluster member's renter and Lium. Older backends 404,
+        which is no answer: the caller reports again next cycle."""
+        return await self._signed_request(
+            "POST",
+            f"/internal/pods/{quote(str(pod_id), safe='')}/fabric-port",
+            RentedFabricPortResponse,
+            json_data={
+                "state": state,
+                "executor_id": executor_id,
+                "down_ports": [port.model_dump(exclude_none=True) for port in down_ports],
+                "active_port_count": active_port_count,
+                "since": since,
+                "observed_at": observed_at,
             },
             timeout=10,
             non_200_log_level=logging.WARNING,

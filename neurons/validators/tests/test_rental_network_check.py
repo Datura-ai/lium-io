@@ -15,6 +15,7 @@ from services.task.checks.score import ScoreCheck
 from services.task.pipeline import LoggerSink, Pipeline
 from services.task.pipeline_factory import PipelineFactory
 from services.task.runner import SSHCommandRunner
+from ssh_channel_double import create_process_answering_through
 
 from tests.helpers import build_services, build_state, make_context
 from tests.test_sysbox_required_check import _rented_data
@@ -37,6 +38,8 @@ NOT_FOUND = "Error response from daemon: network lium-rentals not found"
 @pytest.fixture(autouse=True)
 def _fresh_process():
     rental_network._LAST_READ_UNUSABLE.clear()
+    rental_network._LAST_READ_STARTED.clear()
+    rental_network._RECORD_LOCKS.clear()
 
 
 def _ctx(ssh, rented: bool = False, services=None):
@@ -44,10 +47,28 @@ def _ctx(ssh, rented: bool = False, services=None):
     return make_context(ssh=ssh, runner=SSHCommandRunner(ssh), state=state, services=services)
 
 
+def _answering(ssh):
+    ssh.create_process = create_process_answering_through(lambda command: ssh.run(command))
+    return ssh
+
+
 def _ssh(exit_status: int, stdout: str, stderr: str = ""):
     ssh = AsyncMock()
     ssh.run = AsyncMock(return_value=Mock(exit_status=exit_status, stdout=stdout, stderr=stderr))
-    return ssh
+    return _answering(ssh)
+
+
+def _hanging_ssh(close_confirmed: bool):
+    """A host whose inspect never answers, with one SSH session (MaxSessions=1) held until the channel is closed."""
+
+    async def never() -> None:
+        await asyncio.Event().wait()
+
+    process = Mock(wait=AsyncMock(side_effect=never), close=Mock())
+    process.wait_closed = AsyncMock(side_effect=None if close_confirmed else never)
+    ssh = AsyncMock()
+    ssh.create_process = AsyncMock(return_value=process)
+    return ssh, process
 
 
 def _inspect(network: dict):
@@ -142,6 +163,7 @@ async def test_a_refused_network_stays_hidden_until_a_read_clears_it(exit_status
     services = build_services()
     timeout = AsyncMock()
     timeout.run = AsyncMock(side_effect=asyncio.TimeoutError)
+    _answering(timeout)
     steps = [
         (_inspect(REFUSED[0]), False),
         (_ssh(exit_status, stdout, stderr), False),
@@ -219,10 +241,66 @@ async def test_a_read_with_no_answer_passes():
     ssh = AsyncMock()
     ssh.run = AsyncMock(side_effect=asyncio.TimeoutError)
 
-    result = await RentalNetworkCheck().run(_ctx(ssh))
+    result = await RentalNetworkCheck().run(_ctx(_answering(ssh)))
 
     assert result.passed is True
     assert result.event.reason_code == "RENTAL_NETWORK_NOT_READ"
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_inspect_frees_the_only_session_before_the_next_check(monkeypatch):
+    """Follow-up of lio#2529: the runner's timeout left a hung inspect's channel open on a MaxSessions=1 host."""
+    monkeypatch.setattr(rental_network, "READ_TIMEOUT_SECONDS", 0.05)
+    ssh, process = _hanging_ssh(close_confirmed=True)
+
+    result = await asyncio.wait_for(RentalNetworkCheck().run(_ctx(ssh)), timeout=5)
+
+    assert result.passed is True
+    assert result.event.reason_code == "RENTAL_NETWORK_NOT_READ"
+    assert process.close.call_count == 2  # the read and its one retry each free the channel
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_inspect_whose_close_is_not_confirmed_ends_the_run(monkeypatch):
+    monkeypatch.setattr(rental_network, "READ_TIMEOUT_SECONDS", 0.05)
+    ssh, process = _hanging_ssh(close_confirmed=False)
+
+    result = await asyncio.wait_for(RentalNetworkCheck().run(_ctx(ssh)), timeout=5)
+
+    assert result.passed is False
+    assert result.fatal is True
+    assert result.event.reason_code == "EXECUTOR_TRANSPORT_UNREACHABLE"
+    process.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_an_older_clean_read_does_not_delete_a_newer_refusal():
+    """Follow-up of lio#2529: cycle A read an isolated bridge and paused; the network was replaced with an ICC-on
+    bridge, cycle B read it and recorded the refusal, then A's delete removed B's record and the next unreadable cycle
+    listed the node."""
+    services = build_services()
+    a_read = asyncio.Event()
+    a_may_record = asyncio.Event()
+    clean = _inspect(ACCEPTED[0])
+    answer = clean.run.return_value
+
+    async def a_run(command, **kwargs):
+        a_read.set()
+        await a_may_record.wait()
+        return answer
+
+    clean.run = AsyncMock(side_effect=a_run)
+    cycle_a = asyncio.create_task(RentalNetworkCheck().run(_ctx(clean, services=services)))
+    await a_read.wait()
+    assert (await RentalNetworkCheck().run(_ctx(_inspect(REFUSED[0]), services=services))).passed is False
+    a_may_record.set()
+    assert (await cycle_a).passed is True  # A still reports what it read
+
+    rental_network._LAST_READ_UNUSABLE.clear()  # a restarted process: the Redis record alone decides
+    result = await RentalNetworkCheck().run(_ctx(_ssh(1, "", ""), services=services))
+
+    assert result.passed is False
+    assert result.event.what_we_saw["held_from_last_read"] is True
 
 
 @pytest.mark.asyncio

@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import shlex
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import asyncssh
 from clients.backend_client import HealthCheckTimedOut
+from protocol.vc_protocol.validator_requests import ContainerState, PodContainerState
 
 from core.config import settings
 from core.docker_utils import (
     ContainerDeathDiagnostics,
     DockerCommand,
     collect_container_death_diagnostics,
+    reports_missing_container,
 )
 from protocol.vc_protocol.compute_requests import (
     CPU_QUOTA_EXCEEDS_HOST_REASON,
@@ -32,6 +36,7 @@ from ..messages import MessageTemplate, render_message
 from ..messages import RentalVerificationMessages as Msg
 from ..pipeline import CheckResult, Context
 from .cpu_truth import advertised_cpu_count
+from .gpu_loss_hold import _STOPPED_STATUSES, _with_pod_states
 from .rental_owner import rental_of_this_node
 from .task_time import task_seconds_left
 
@@ -55,6 +60,51 @@ _GPU_RUNTIME_QUARANTINE: dict[str, GpuRuntimeQuarantine] = {
     ),
 }
 
+async def _deleting_pod_states(ctx: Context, deleting_pods: list[dict]) -> list[PodContainerState]:
+    """DAH-7816: the container state of the pods the backend is still deleting (its skipped_rented answer names them;
+    the rented list leaves them out, so no other check reads them). A delete whose docker rm outlived its reply finishes
+    on the host later; an absent reading here is what lets the backend close that rental. The host's docker record
+    only, as gpu_loss_hold reads it; a pod this read did not observe is left out, never reported unknown."""
+    names = {str(pod.get("container_name")): str(pod.get("pod_id")) for pod in deleting_pods if pod.get("container_name")}
+    # It runs after the backend's answer, which may come late in the task: the read gets only the task time left
+    # past the probe cleanup's and the result's reserve, so it can never make the task cancel drop the cycle result.
+    seconds = min(_DELETING_READ_TIMEOUT_SECONDS, task_seconds_left(ctx) - _CLEANUP_RESERVE_SECONDS)
+    if not names or seconds < 1:
+        return []
+    try:
+        res = await asyncio.wait_for(
+            ctx.ssh.run(
+                "/usr/bin/docker inspect --format '{{json .Name}} {{json .State.Status}}' "
+                + " ".join(shlex.quote(name) for name in names),
+                timeout=seconds,
+            ),
+            timeout=seconds,
+        )
+    except (asyncssh.Error, OSError, TimeoutError):
+        return []
+    status: dict[str, str] = {}
+    for line in (getattr(res, "stdout", "") or "").splitlines():
+        name, _, state = line.partition(" ")
+        try:
+            status[json.loads(name).lstrip("/")] = json.loads(state)
+        except (ValueError, AttributeError):
+            continue
+    stderr = str(getattr(res, "stderr", "") or "")
+    observed_at = datetime.now(UTC)
+    states = []
+    for name, pod_id in names.items():
+        if status.get(name) == "running":
+            seen = ContainerState.RUNNING
+        elif status.get(name) in _STOPPED_STATUSES:
+            seen = ContainerState.EXITED
+        elif name and reports_missing_container(stderr, name):
+            seen = ContainerState.ABSENT
+        else:
+            continue
+        states.append(PodContainerState(pod_id=pod_id, container_state=seen, observed_at=observed_at))
+    return states
+
+
 # The backend's success=True answers for a node it found rented (its routes/validator.py HEALTH_CHECK_SKIPPED_RENTED,
 # HEALTH_CHECK_RENTED_DURING_CHECK)
 _RENTED_REASON_CODES = frozenset({"skipped_rented", "rented_during_check"})
@@ -66,6 +116,8 @@ _CLEANUP_RESERVE_SECONDS = 30
 # The cleanup's ssh call has no timeout of its own; 10 s of the reserve stay for writing the result.
 _CLEANUP_TIMEOUT_SECONDS = 20
 _RESULT_RESERVE_SECONDS = 10
+# DAH-7816: the most the read of the deleting pods' containers may take, when the task has the time
+_DELETING_READ_TIMEOUT_SECONDS = 30
 # Below this much task time the backend's probe is not sent: it took up to 96 s in prod (21 Nov 2026, 323 runs,
 # p99 66 s), and a wait cut short reads as an API error the backend never made (ad2382f9: 1 s left, 21 Nov).
 RENTAL_CHECK_MIN_SECONDS = 120
@@ -293,7 +345,7 @@ class RentalVerificationCheck:
                 )
 
             # the backend found the node rented: a customer rental the cycle's snapshot did not see stops as rented,
-            # before any further executor work (LocalVerify, VerifyX) loads the renter's pod
+            # before any further executor work (the liumd check, VerifyX) loads the renter's pod
             if response.success and response.reason_code in _RENTED_REASON_CODES:
                 return await self._backend_found_a_rental(ctx, response)
             # Check if verification was successful
@@ -443,8 +495,12 @@ class RentalVerificationCheck:
         except Exception:  # noqa: BLE001  (the event's rented_list_read says the re-read failed)
             fresh = None
         rental = rental_of_this_node(ctx, rented_data=fresh) if fresh is not None else None
+        deleting = await _deleting_pod_states(ctx, (response.details or {}).get("deleting_pods") or [])
         if rental is not None and rental.pods:
-            return self._rented_since_the_snapshot(ctx, response)
+            return _with_pod_states(self._rented_since_the_snapshot(ctx, response), ctx, deleting)
+        return _with_pod_states(self._unlisted_pod_result(ctx, response, fresh), ctx, deleting)
+
+    def _unlisted_pod_result(self, ctx: Context, response, fresh) -> CheckResult:
         return CheckResult(
             passed=False,
             event=render_message(

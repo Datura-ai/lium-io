@@ -24,6 +24,23 @@ docker image inspect "$SYSBOX_INSTALLER" >/dev/null 2>&1 \
     || out=$(docker pull "$SYSBOX_INSTALLER" 2>&1) || sysbox_setup_failed "docker pull $SYSBOX_INSTALLER" "$out"
 out=$(docker run --rm --privileged --pid=host --net=host -v /:/host "$SYSBOX_INSTALLER" bash -c "sed -i -e '/^check_existing() {/,/^}/c\\check_existing() { return 0; }' -e 's#cp /usr/local/bin/rsync /host/usr/bin/#:#' /usr/local/bin/install-sysbox-complete.sh && /usr/local/bin/install-sysbox-complete.sh" 2>&1) || sysbox_setup_failed "installer run" "$out"
 out=$(systemctl restart docker 2>&1) || sysbox_setup_failed "docker restart" "$out"
+# init_script.sh put the VM host drop in place and IPv6 forwarding off before dockerd first started. After the
+# restart the drop must still be there, docker must have no IPv6 network (no daemon.json "ipv6": true: dockerd turns
+# IPv6 forwarding on for one) and forwarding must still be off; otherwise the boot stops.
+host_egress_failed() {
+    echo "pre-launch: host egress rule failed: $1" >&2
+    exit 1
+}
+VM_HOST=$(ip -4 route show default 2>/dev/null | awk '$2 == "via" {print $3; exit}')
+[ -n "$VM_HOST" ] || host_egress_failed "no IPv4 default gateway"
+out=$(iptables -C DOCKER-USER -d "$VM_HOST/32" -m conntrack --ctstate NEW -j DROP 2>&1) \
+    || host_egress_failed "VM host drop missing after docker restart: $out"
+nets=$(docker network ls --format '{{.Name}} {{.IPv6}}' 2>&1) || host_egress_failed "docker network ls: $nets"
+case "$nets" in *" true"*) host_egress_failed "docker network with IPv6: $nets" ;; esac
+if sysctl -n net.ipv6.conf.all.forwarding >/dev/null 2>&1; then
+    out=$(sysctl -w net.ipv6.conf.all.forwarding=0 2>&1) || host_egress_failed "$out"
+    [ "$(sysctl -n net.ipv6.conf.all.forwarding 2>&1)" = 0 ] || host_egress_failed "IPv6 forwarding still on"
+fi
 docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"sysbox-runc"' \
     || sysbox_setup_failed "sysbox-runc missing from docker runtimes" "$(docker info 2>&1)"
 # the same runtime + --gpus pair the validator's sysbox check runs

@@ -704,6 +704,8 @@ class ExpressLane:
             # backend found during the check, a renter's create since cycle start) has no verdict: no failed first
             # pass goes out; asked again within MAX_ATTEMPTS, then the cycle carries or withholds it
             rented = result.failure_reason_code in RENTED_AFTER_START_REASONS
+            # DAH-7816: no verdict, but what it observed of the node's pods still goes out
+            await self.miner_service.publish_pod_states(result, miner.hotkey)
             self._defer(pending, RENTED_DURING_THE_CHECK if rented else NO_TASK_TIME_FOR_THE_RENTAL_PROBE)
             return
         passed = result.score > 0 or result.job_score > 0

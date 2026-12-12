@@ -34,7 +34,8 @@ async def test_foreign_key_is_stripped_and_not_reported():
     ssh = FakeSSH([RENTER, FOREIGN, FOREIGN])
     result = await _check_pod_running_and_read_authorized_keys(ssh, "pod_x")
     assert result.authorized_keys == [RENTER]
-    assert any("grep -vF" in c and "pod_x" in c for c in ssh.commands)
+    # in the container the read found running, by its id
+    assert any("grep -vF" in c and " cid " in c for c in ssh.commands)
 
 
 @pytest.mark.asyncio

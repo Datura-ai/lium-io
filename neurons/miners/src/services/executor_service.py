@@ -587,11 +587,14 @@ class ExecutorService:
                     return None
         return None
 
-    async def remove_pubkey_from_executor(self, executor: Executor, pubkey: str, validator_signature: str):
-        """TODO: Send API request to executor to cleanup pubkey
+    async def remove_pubkey_from_executor(self, executor: Executor, pubkey: str, validator_signature: str) -> bool:
+        """Ask the executor to remove the pubkey.
 
         Args:
             executor (Executor): Executor instance that needs to remove pubkey
+
+        Return:
+            True only when the executor answered 200, i.e. it confirmed the removal.
         """
         timeout = aiohttp.ClientTimeout(total=10)  # 5 seconds timeout
         url = f"http://{executor.address}:{executor.port}/remove_ssh_key"
@@ -625,7 +628,8 @@ class ExecutorService:
                                 extra=get_extra_info({**base_log_extra, "status": response.status}),
                             ),
                         )
-                        return None
+                        return False
+                    return True
             except _UNREACHABLE_ERRORS as e:
                 _unreachable_executor_log.warn(
                     str(executor.uuid),
@@ -640,6 +644,7 @@ class ExecutorService:
                         extra=get_extra_info({**base_log_extra, "error": _describe_error(e)}),
                     ),
                 )
+        return False
 
     async def register_pubkey(
         self,
@@ -739,14 +744,22 @@ class ExecutorService:
         pubkey: bytes,
         validator_signature: str,
         executor_id: Optional[str] = None,
-    ):
+    ) -> list[str]:
         """Deregister pubkey from executors.
 
         Args:
             validator_hotkey (str): Validator hotkey
             pubkey (bytes): validator pubkey
+
+        Return:
+            The ids of the executors that did not confirm the removal (refused, errored or did not answer).
+
+        Raises:
+            LookupError: no executor matched, so nothing could confirm a removal.
         """
         executors = await self.get_executors_for_validator(validator_hotkey, miner_hotkey, executor_id)
+        if not executors:
+            raise LookupError(f"no executor found to remove the key from (executor_id={executor_id})")
         tasks = [
             asyncio.create_task(
                 self.remove_pubkey_from_executor(executor, pubkey.decode("utf-8"), validator_signature),
@@ -754,7 +767,8 @@ class ExecutorService:
             )
             for executor in executors
         ]
-        await asyncio.gather(*tasks, return_exceptions=True)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        return [str(executor.uuid) for executor, removed in zip(executors, results) if removed is not True]
 
     async def get_pod_logs(
         self, validator_hotkey: str, miner_hotkey: str, executor_id: str, container_name: str

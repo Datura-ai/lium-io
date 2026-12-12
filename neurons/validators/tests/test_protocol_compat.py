@@ -134,6 +134,8 @@ def test_what_the_backend_sends_parses_through_the_validators_own_parser(entry: 
         theirs = pydantic.TypeAdapter(payloads.ForcedValidationCycleRequest).validate_json(raw)
     elif entry["expect"] == "RecheckExecutorRequest":
         theirs = pydantic.TypeAdapter(payloads.RecheckExecutorRequest).validate_json(raw)
+    elif entry["expect"] == "AwaitedGpuResets":
+        theirs = pydantic.TypeAdapter(payloads.AwaitedGpuResets).validate_json(raw)
     elif entry["expect"] == "GetEstimateRequest":
         theirs = pydantic.TypeAdapter(payloads.GetEstimateRequest).validate_json(raw)
         # the validator's model has no message_type: it ignores the discriminator, reads the rest
@@ -154,7 +156,13 @@ def test_what_the_backend_sends_parses_through_the_validators_own_parser(entry: 
 def test_validator_preserves_command_id(entry: dict) -> None:
     from lium_protocol.backend_to_validator import ServerRequest
 
-    if isinstance(lium_protocol.BACKEND_MESSAGES.parse_obj(entry["message"]), ServerRequest):
+    ours = lium_protocol.BACKEND_MESSAGES.parse_obj(entry["message"])
+    if getattr(ours, "answer_until_receipt", False):
+        # its answer is kept under the command_id: the validator refuses one without it, as the protocol does
+        with pytest.raises(Exception, match="requires a command_id"):
+            payloads.BaseServerRequest.parse(json.dumps({**entry["message"], "command_id": ""}))
+        assert payloads.BaseServerRequest.parse(json.dumps(entry["message"])).command_id == entry["message"]["command_id"]
+    elif isinstance(ours, ServerRequest):
         for command_id in ("", "retry"):
             message = {**entry["message"], "command_id": command_id}
             assert payloads.BaseServerRequest.parse(json.dumps(message)).command_id == command_id

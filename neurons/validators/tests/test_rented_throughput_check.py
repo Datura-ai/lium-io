@@ -307,17 +307,47 @@ async def test_two_slow_readings_zero_the_score_until_that_side_passes(answer, r
         assert (await check.run(ctx)).passed is True
 
 
-# a failure whose retry never ran (the node was unrented for hours) is not "in a row" with the next rental's first reading
-async def test_a_failure_from_hours_ago_starts_no_streak():
+# a failure older than the window (the node was unrented for hours) counts with no later reading
+async def test_a_failure_older_than_the_window_starts_no_streak():
     with flags() as clock:
         ctx, runner = make_ctx(SLOW_NET, SLOW_NET, SLOW_NET)
         check = RentedThroughputCheck()
         assert (await check.run(ctx)).event.reason_code == Msg.SLOW_ONCE.reason
-        clock.now += 5 * 3600
+        clock.now += module._window_seconds() + 60
         late = await check.run(ctx)
         assert late.passed and late.event.reason_code == Msg.SLOW_ONCE.reason and len(runner.commands) == 2
         clock.now += 31 * 60  # a retry on time still counts
         assert (await check.run(ctx)).event.reason_code == Msg.SLOW.reason
+
+
+# fail, pass, fail on the normal cadence: two of the last three readings failed, so the side is SLOW
+# (two-in-a-row never struck a node that alternated like this)
+async def test_two_failures_in_the_last_three_readings_strike_with_a_pass_between():
+    with flags() as clock:
+        ctx, runner = make_ctx(SLOW_NET, GOOD, SLOW_NET)
+        check = RentedThroughputCheck()
+        assert (await check.run(ctx)).event.reason_code == Msg.SLOW_ONCE.reason
+        clock.now += 31 * 60
+        passed = await check.run(ctx)
+        # the fail is still in the window, but this reading passed: it says so (review at 0be9e973)
+        assert passed.passed and passed.event.reason_code == Msg.OK.reason
+        clock.now += 3 * 3600 + 60
+        third = await check.run(ctx)
+        assert not third.passed and third.event.reason_code == Msg.SLOW.reason and len(runner.commands) == 3
+
+
+# healthy control: one early fail, then passes, then one lone fail later is not two of the last three
+async def test_a_lone_failure_after_passes_does_not_strike():
+    with flags() as clock:
+        ctx, runner = make_ctx(SLOW_NET, GOOD, GOOD, SLOW_NET)
+        check = RentedThroughputCheck()
+        await check.run(ctx)
+        clock.now += 31 * 60
+        for _ in range(2):
+            assert (await check.run(ctx)).passed
+            clock.now += 3 * 3600 + 60
+        last = await check.run(ctx)
+        assert last.passed and last.event.reason_code == Msg.SLOW_ONCE.reason and len(runner.commands) == 4
 
 
 # a confirmed SLOW does not expire when later cycles are too short to measure: only a passing reading clears it
@@ -334,9 +364,9 @@ async def test_a_standing_slow_verdict_does_not_expire_with_time():
         assert not late.passed and late.event.reason_code == Msg.SLOW.reason and len(runner.commands) == 2
 
 
-# a lone strike past STREAK_GAP_SECONDS keeps its 30-min retry: the overdue reading runs (the strike expires only then)
-# and late cycles still count toward NOT_RUN
-@pytest.mark.parametrize("gap_minutes, reason", [(89, Msg.SLOW.reason), (91, Msg.SLOW_ONCE.reason), (300, Msg.SLOW_ONCE.reason)])
+# a lone strike keeps its 30-min retry: the overdue reading runs (the strike expires only past the window, 450 min with
+# the 3 h interval) and late cycles still count toward NOT_RUN
+@pytest.mark.parametrize("gap_minutes, reason", [(89, Msg.SLOW.reason), (300, Msg.SLOW.reason), (451, Msg.SLOW_ONCE.reason)])
 async def test_an_overdue_retry_still_measures_and_expires_the_strike_only_then(gap_minutes, reason):
     with flags() as clock:
         ctx, runner = make_ctx(SLOW_NET, SLOW_NET)
@@ -373,7 +403,7 @@ async def test_stale_strikes_expire_per_side(before, after, counts, reason):
         for _ in before:
             await check.run(ctx)
             clock.now += 31 * 60
-        clock.now += 5 * 3600
+        clock.now += module._window_seconds()
         assert (await check.run(ctx)).event.reason_code == reason
         assert (stored(ctx)["net_failures"], stored(ctx)["disk_strikes"]) == counts
         assert stored(ctx)["failures_in_a_row"] == max(counts)
@@ -400,7 +430,7 @@ async def test_a_busy_renter_is_no_verdict_and_keeps_the_streak(busy):
         await check.run(ctx)
         clock.now += 31 * 60
         busy = await check.run(ctx)
-        assert busy.passed and busy.event.reason_code == Msg.SLOW_ONCE.reason
+        assert busy.passed and busy.event.reason_code == Msg.UNMEASURED.reason  # no verdict, not "slow once"
         clock.now += 31 * 60
         assert (await check.run(ctx)).passed is False
 
@@ -500,9 +530,9 @@ async def never_strikes(answer: str, readings: int = 5) -> None:
         snaps(during_ios=200)
         + disk(secs=30.0)
         + FAST,  # 20 tiny requests/s charged to the pod cgroup
-        snaps(during_rx=7_000_000) + disk() + SLOW,  # ~5.6 Mbps charged to the pod netns
+        snaps(during_rx=40_000_000) + disk() + SLOW,  # ~32 Mbps charged to the pod netns
         snaps(during_ios=200, prov=":") + disk(secs=30.0) + FAST,  # provenance fields empty
-        snaps(during_rx=7_000_000, prov=":") + disk() + SLOW,
+        snaps(during_rx=40_000_000, prov=":") + disk() + SLOW,
     ],
     ids=["cgroup_io", "netns_io", "cgroup_provenance_unreadable", "netns_provenance_unreadable"],
 )
@@ -586,8 +616,9 @@ async def test_an_upload_the_receiver_keeps_refusing_ends_the_network_streak_aft
             await check.run(ctx)
             assert (stored(ctx)["net_failures"], stored(ctx)["reading"]["upload_http_errors_in_a_row"]) == (1, n)
         clock.now += 31 * 60
-        await check.run(ctx)
-    assert stored(ctx)["net_failures"] == 0
+        last = await check.run(ctx)
+    # the pass ends the hold; the earlier fail stays in the window, one short of a verdict
+    assert stored(ctx)["net_failures"] == 1 and last.passed
     assert stored(ctx)["reading"]["network_verdict"] == "pass"
 
 
@@ -695,7 +726,7 @@ async def test_unsure_measurement_wins_over_a_foreign_process(answer, side):
     "answer, side",
     [
         (snaps(during_ios=200, prov="1:1") + disk(secs=30.0) + FAST, "disk"),
-        (snaps(during_rx=7_000_000, prov="1:1") + disk() + SLOW, "net"),
+        (snaps(during_rx=40_000_000, prov="1:1") + disk() + SLOW, "net"),
     ],
     ids=["disk", "network"],
 )
@@ -704,6 +735,35 @@ async def test_a_foreign_process_in_another_pod_does_not_void_renter_load(answer
     with flags():
         _, net, disk_side = await RentedThroughputCheck()._measure_and_judge(make_ctx(answer)[0])
     assert {"net": net, "disk": disk_side}[side] == "none"
+
+
+# Renter traffic excuses a slow probe only when the two together reach the floor: then the link carried the floor and
+# the shortfall is the shared link. A collapsed link with a trickle of renter traffic is judged, whatever the trickle's
+# provenance; a renter moving hundreds of Mbps beside a near-zero probe stays no verdict.
+@pytest.mark.parametrize(
+    "answer, verdict",
+    [
+        (snaps(during_rx=7_000_000, prov="1:1") + disk() + SLOW, "fail"),  # trickle plus probe stays under the floor
+        (snaps(during_rx=7_000_000) + disk() + SLOW, "fail"),  # same trickle, provenance unreadable
+        (snaps(during_rx=430_000_000, prov="1:1") + disk() + SLOW, "none"),  # a busy renter beside the probe
+        (GOOD, "pass"),
+        # every download slow: the best one plus the renter's traffic is what the link carried
+        (
+            snaps(during_rx=7_000_000, prov="1:1")
+            + disk()
+            + RENTALS
+            + line("pypi", 1_800_000, 30.0, 143)
+            + line("hf", 16 * 1024 * 1024, 14.9, 0)
+            + UP,
+            "none",
+        ),
+    ],
+    ids=["trickle_own", "trickle_unattributed", "busy_renter", "healthy", "mixed_downloads"],
+)
+async def test_renter_traffic_excuses_a_slow_probe_only_when_it_explains_the_shortfall(answer, verdict):
+    with flags():
+        _, net, _ = await RentedThroughputCheck()._measure_and_judge(make_ctx(answer)[0])
+    assert net == verdict
 
 
 # A transitional pod's readable counters never stand in for a running pod whose container could not be read.
@@ -834,9 +894,12 @@ def test_pod_counters_come_from_the_pods_netns_and_cgroup(tmp_path):
         module._SNAPSHOT.replace("[ /proc/1/root/ -ef / ] && return; ", "")
         .replace("[ /proc/$p/ns/net -ef /proc/1/ns/net ] || ", "")
         .replace("/proc/$p/net/dev", f"{tmp_path}/net/dev")
+        # the pods' netns is a fixture path too: PIDs 4242/4343 are real on the runner and may sit in a container's netns
+        .replace("[ -e /proc/$p/ns/net ]", f"[ -e {tmp_path}/ns/net ]")
         .replace("/proc/1/root/sys/fs/cgroup", f"{tmp_path}/cg")
         .split("snap() {")[0]
     )
+    assert f"[ -e {tmp_path}/ns/net ]" in script  # the stub took: a renamed check would silently read the runner's /proc again
     out = subprocess.run(
         ["sh", "-c", f"pp='4242/abc 4343/gone'; {script} pods"],
         capture_output=True,
@@ -1083,8 +1146,8 @@ async def test_unrecorded_streaks_grow_for_every_node_until_redis_recovers():
             for ctx in nodes:
                 await check.run(ctx)
             assert [module._UNSAVED[c.executor.uuid].failures_in_a_row for c in nodes] == [
-                streak,
-                streak,
+                min(streak, module.WINDOW_READINGS),
+                min(streak, module.WINDOW_READINGS),
             ]
         redis.down = False
         clock.now += 31 * 60
@@ -1092,7 +1155,7 @@ async def test_unrecorded_streaks_grow_for_every_node_until_redis_recovers():
             assert (await check.run(ctx)).passed is False
         assert module._UNSAVED == {}
         assert all(
-            '"failures_in_a_row": 5' in redis.store[f"rented_throughput:{c.executor.uuid}"]
+            '"failures_in_a_row": 3' in redis.store[f"rented_throughput:{c.executor.uuid}"]
             for c in nodes
         )
 
@@ -1180,7 +1243,7 @@ async def test_enforced_pressure_is_no_verdict_on_both_sides_and_keeps_the_strea
         await check.run(ctx)
         clock.now += 31 * 60
         under_pressure = await check.run(ctx)
-        assert under_pressure.passed and under_pressure.event.reason_code == Msg.SLOW_ONCE.reason
+        assert under_pressure.passed and under_pressure.event.reason_code == Msg.UNMEASURED.reason
         what = under_pressure.event.what_we_saw
         assert what["probe_skipped"] == "disk pressure" and what["disk_verdict"] == what["network_verdict"] == "none"
         assert what["disk_pressure"]["reason"] == "syncfs" and what["endpoints"] == []

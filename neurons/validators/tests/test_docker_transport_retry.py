@@ -75,7 +75,7 @@ class _FakeApiClient:
     def create_container(self, **kwargs):
         self.calls.append("create_container")
         self._pop(self.create_container_errors)
-        self.existing_containers[kwargs["name"]] = {"Config": {"Image": kwargs["image"]}}
+        self.existing_containers[kwargs["name"]] = {"Config": {"Image": kwargs["image"], "Labels": kwargs.get("labels")}}
         return {"Id": "cid"}
 
     def start(self, name):
@@ -209,17 +209,19 @@ async def test_run_container_retry_adopts_the_first_create_however_long_dockerd_
         _name_conflict(),
     ]
     inspects = iter([_not_found(), _not_found()])
+    spec = _run_spec()
 
     def inspect_container(name):
         api.calls.append("inspect_container")
         error = next(inspects, None)
         if error is not None:
             raise error
-        return {"Id": "first", "Config": {"Image": "lium/pod:1"}}
+        # the first create's container, carrying the labels that create stamped
+        return {"Id": "first", "Config": {"Image": "lium/pod:1", "Labels": {sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token}}}
 
     api.inspect_container = inspect_container
 
-    assert await _client(api).run_container(_run_spec()) == "first"
+    assert await _client(api).run_container(spec) == "first"
     assert api.calls == [
         "create_container",
         "inspect_container", "create_container",
@@ -301,7 +303,7 @@ async def test_a_refusal_during_the_resume_wait_is_raised_once_dockerds_containe
         error = next(inspects, None)
         if error is not None:
             raise error
-        return {"Id": "first", "Config": {"Image": "lium/pod:1"}}
+        return {"Id": "first", "Config": {"Image": "lium/pod:1", "Labels": {sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token}}}
 
     api.inspect_container = inspect_container
 

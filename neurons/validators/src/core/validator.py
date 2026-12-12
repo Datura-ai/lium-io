@@ -777,7 +777,8 @@ class Validator:
 
                     snapshot = incentive.get_snapshot()
                     await log_would_credit(would_credit, self.incentive, self.redis_service, snapshot)
-                    if snapshot is not None:
+                    # a cycle with no TAO price has no emission to estimate from: the last published estimates stay
+                    if snapshot is not None and not incentive.price_missing:
                         estimates_started_at = time.perf_counter()
                         try:
                             await self.redis_service.set_incentive_snapshot(snapshot)
@@ -840,26 +841,42 @@ class Validator:
 
                     # A cycle can run across wall-clock boundaries. Stamp every executor
                     # once, after scoring is final, so accounting and UTC day bucketing use
-                    # one stable boundary across all downstream views.
+                    # one stable boundary across all downstream views. A cycle with no TAO price is not scored:
+                    # its specs go out spec-only (scored_at None), so the backend books no emission row or notice
                     scored_at = datetime.now(UTC)
-                    for results in incentive.job_results.values():
-                        for result in results:
-                            result.scored_at = scored_at
+                    if not incentive.price_missing:
+                        for results in incentive.job_results.values():
+                            for result in results:
+                                result.scored_at = scored_at
 
-                    # PHASE 3: Accumulate scores with burning applied
-                    for miner_hotkey, score in cycle_scores.items():
-                        self.miner_scores[miner_hotkey] = self.miner_scores.get(miner_hotkey, 0) + score
-                    self.live_cycle_ids.append(job_batch_id)
-
-                    if settings.SETTLEMENT_MODE != SETTLEMENT_OFF:
-                        await self.report_cycle_scores(
-                            cycle_scores,
-                            cycle_node_shares(incentive.job_results),
-                            self._settlement_burner(miners),
-                            job_batch_id,
-                            job_block,
-                            scored_at,
+                    if incentive.price_missing:
+                        # with no TAO price, live or saved, skip this weight update and keep the previous weights,
+                        # so a made-up price never moves pay
+                        logger.error(
+                            _m(
+                                "[sync] No TAO price: this cycle is not scored into the weights",
+                                extra=get_extra_info({**self.default_extra, "job_batch_id": job_batch_id}),
+                            ),
                         )
+                        if settings.SETTLEMENT_MODE != SETTLEMENT_OFF:
+                            await self.deliver_kept_cycle_reports(
+                                job_batch_id, asyncio.get_running_loop().time() + SETTLEMENT_REPORTING_BUDGET_SECONDS
+                            )
+                    else:
+                        # PHASE 3: Accumulate scores with burning applied
+                        for miner_hotkey, score in cycle_scores.items():
+                            self.miner_scores[miner_hotkey] = self.miner_scores.get(miner_hotkey, 0) + score
+                        self.live_cycle_ids.append(job_batch_id)
+
+                        if settings.SETTLEMENT_MODE != SETTLEMENT_OFF:
+                            await self.report_cycle_scores(
+                                cycle_scores,
+                                cycle_node_shares(incentive.job_results),
+                                self._settlement_burner(miners),
+                                job_batch_id,
+                                job_block,
+                                scored_at,
+                            )
 
                     # DAH-2748: a cycle where most nodes failed at the connect is our own
                     # outage, not theirs; reporting it would empty the market in one cycle.
@@ -917,6 +934,7 @@ class Validator:
                     # the express lane below.
                     await self.publish_result_missing(result_missing, miners, miner_coldkeys, job_batch_id)
                     await self.publish_session_lost_findings(withheld_results, miner_coldkeys, pod_ssh)
+                    await self.publish_withheld_pod_states(withheld_results)
 
                     # DAH-3405: a withheld executor was handled by this cycle too — the express
                     # lane must not treat it as never validated and run a first pass on it.
@@ -1094,6 +1112,12 @@ class Validator:
                         extra=get_extra_info({**self.default_extra, "cycle_id": job_batch_id}),
                     )
                 )
+        await self.deliver_kept_cycle_reports(job_batch_id, deadline)
+
+    async def deliver_kept_cycle_reports(self, job_batch_id: str, deadline: float) -> None:
+        """Send the reports kept from earlier cycles until the loop time `deadline`. Every cycle runs it, also one that
+        reports nothing of its own: a kept report sent only after the backend froze its window counts in none."""
+        loop = asyncio.get_running_loop()
         try:
             await asyncio.wait_for(self._deliver_kept_settlement_reports(), timeout=max(0.0, deadline - loop.time()))
         except TimeoutError:
@@ -1758,7 +1782,7 @@ class Validator:
         when the rollout window withholds its own result (rollout_grace_reason), and sent otherwise. Each result is
         judged on itself, whether or not it reached the cycle end (a miner job cancelled at the wait timeout, a
         session-lost verdict): what would withhold its verdict drops its reset, nothing else does. A run that raised
-        after holding its reset has no result to withhold: sent. A reset Redis cannot take (a connection or timeout
+        after holding its reset is judged on its error result. A reset Redis cannot take (a connection or timeout
         error) makes its run VALIDATOR_REDIS_UNAVAILABLE, as the same error did at base: the next withhold step takes
         that verdict out of the cycle, so the node is neither scored nor published without its reset, and the next
         cycle checks it again. Any other error ends the run as base's generic pipeline error did."""
@@ -1766,11 +1790,9 @@ class Validator:
             if held.result is not None and rollout_grace_reason(held.result, window, job_block) is not None:
                 continue
             try:
-                # the record as it is now: a later pass of the node this cycle may have written it (DAH-6951)
-                current = await self.redis_service.get_verified_job_info(
-                    held.reset["miner_hotkey"], held.reset["executor_id"]
-                )
-                await self.redis_service.clear_verified_job_info(**held.reset, current_info=current)
+                # reconciled with the record as it is now, in one transaction: a later pass of the node this cycle
+                # may have written it, an express pass may write it meanwhile (DAH-6951)
+                await self.redis_service.clear_verified_job_info(**held.reset, held=True)
             except Exception as exc:
                 if held.result is not None:
                     if isinstance(exc, (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError)):
@@ -1789,6 +1811,13 @@ class Validator:
                         ),
                     ),
                 )
+
+    async def publish_withheld_pod_states(self, withheld_results: list[WithheldVerdict]) -> None:
+        """DAH-7816: a withheld verdict still delivers what its run observed of the node's pods (a container the
+        backend is deleting found gone), with no spec and so no verdict. The backend's write is idempotent, so the
+        session-lost publish's copy of the same states changes nothing."""
+        for withheld in withheld_results:
+            await self.miner_service.publish_pod_states(withheld.result, withheld.miner_hotkey)
 
     async def publish_session_lost_findings(
         self,

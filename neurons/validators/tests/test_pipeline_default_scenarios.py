@@ -38,7 +38,7 @@ from neurons.validators.src.services.task.checks import (
 from protocol.vc_protocol.compute_requests import RentedExecutorsResponse, RentedExecutor, RentedPod
 
 from helpers import FERNET_TOKEN, build_context_config, build_services, build_state
-from services.local_verify_client import LocalVerifyAnswer
+from services.executor_api_client import LiumdAnswer
 
 
 
@@ -57,7 +57,7 @@ def _start_liumd_default():
         "sysbox_runtime": True,
         "md5_checksums": {"libnvidia_ml": "expected_digest_for_535.104.05"},
     }
-    answer = LocalVerifyAnswer(
+    answer = LiumdAnswer(
         nonce="nonce",
         executor_uuid="executor-123",
         executor_version="liumd/0.1.0",

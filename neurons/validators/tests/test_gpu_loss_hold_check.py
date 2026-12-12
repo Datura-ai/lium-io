@@ -1,8 +1,9 @@
 """GPU_LOST: a node whose GPU dropped out is hidden and takes no new rentals until its cards stay back (DAH-4457)."""
 
+import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from neurons.validators.src.services.task.availability import (
@@ -18,11 +19,13 @@ from neurons.validators.src.services.task.checks import (
     PostRentalGpuRecheckCheck,
     RentedGpuDropCheck,
     TenantEnforcementCheck,
+    banned_provider,
     gpu_loss_hold,
     machine_spec_scrape,
     post_rental_gpu_recheck,
     rented_gpu_drop,
 )
+from neurons.validators.src.services.nvidia_devices import KernelGpuView
 from neurons.validators.src.services.task.messages import GpuLossHoldMessages as Msg
 from neurons.validators.src.services.task.messages import PostRentalGpuRecheckMessages as RecheckMsg
 from neurons.validators.src.services.task.models import JobResult
@@ -612,6 +615,49 @@ async def test_other_cards_under_a_live_rental_reset_the_verified_job_so_the_ren
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kernel", [OTHER_CARDS, None], ids=["kernel_read", "kernel_unreadable"])
+async def test_other_cards_under_a_live_rental_report_the_kernels_card_list(context_factory, kernel):
+    """The cycle ends here, before the banned-provider step puts the kernel's card list in the specs; the report
+    still carries it. An unreadable kernel list is left out, never guessed."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,), pod_gpus=UUIDS)
+    views = banned_provider.KernelGpuViews(
+        KernelGpuView(uuids=kernel, foreign_mounts=[]), "container", KernelGpuView(uuids=None, foreign_mounts=[]), None
+    )
+
+    with patch.object(banned_provider, "kernel_gpu_view_with_source", AsyncMock(return_value=views)):
+        result = await GpuLossHoldCheck().run(ctx)
+
+    assert result.event.event == Msg.POD_GPUS_GONE.event and _fatal(result)
+    state = result.updates["state"]
+    assert state.specs.get("kernel_gpu_uuids") == kernel
+    assert state.kernel_gpu_uuids_read_attempted is True  # the banned-provider step will not read it again
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds_left", [0.05, 0.0], ids=["read_outruns_the_budget", "no_time_left"])
+async def test_a_kernel_read_that_would_outrun_the_deadline_is_cut_and_the_hold_is_still_reported(
+    context_factory, seconds_left
+):
+    """A slow kernel read near the task deadline must not let the cycle be cancelled before the hold and reset are
+    reported: the read gets only the time left after the reserve, and the report goes out without the list."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,), pod_gpus=UUIDS)
+
+    async def hangs(_ctx):
+        await asyncio.sleep(60)
+
+    left = gpu_loss_hold.KERNEL_READ_RESERVE_SECONDS + seconds_left
+    with (
+        patch.object(banned_provider, "kernel_gpu_view_with_source", hangs),
+        patch.object(gpu_loss_hold, "task_seconds_left", lambda _ctx: left),
+    ):
+        result = await asyncio.wait_for(GpuLossHoldCheck().run(ctx), timeout=5)
+
+    assert result.event.event == Msg.POD_GPUS_GONE.event and _fatal(result)
+    assert result.updates["clear_verified_job_info"] is True  # the reset is still reported
+    assert "kernel_gpu_uuids" not in result.updates["state"].specs
+
+
+@pytest.mark.asyncio
 async def test_a_pod_left_on_the_old_cards_asks_for_a_recheck_once_instead_of_waiting_a_cycle(context_factory):
     """DAH-6137 (d1a7498a, 10 Nov): the backend recreated the pod on the new cards seconds after this cycle failed,
     and the node waited 15 min for the next one. Ask the express lane to check it again, once per window."""
@@ -716,19 +762,30 @@ async def test_a_pod_that_cannot_be_read_after_a_set_change_gives_no_verdict_not
 
 
 @pytest.mark.asyncio
-async def test_a_container_docker_no_longer_has_is_no_verdict_and_keeps_dockers_answer(context_factory):
-    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,))
+@pytest.mark.parametrize(
+    "stderr",
+    ["Error: No such object: container_pod1\n", "error: no such object: container_pod1\n"],  # Docker 29 is lowercase
+)
+async def test_a_container_docker_no_longer_has_does_not_pin_the_node_at_zero(context_factory, stderr):
+    """9 Dec: a REBOOT_FAILED pod whose container is gone failed every cycle on GPU_LOST_POD_UNREAD, and its node
+    scored 0 for hours. A gone container holds no GPU: the node re-anchors, and the pod is reported absent."""
+    redis = FakeRedis()
+    ctx = _ctx(context_factory, redis, listed=OTHER_CARDS, pods=(4,))
 
     async def run(cmd, timeout=None):
-        return SimpleNamespace(stdout="", exit_status=1, stderr="Error: No such object: container_pod1\n")
+        return SimpleNamespace(stdout="", exit_status=1, stderr=stderr)
 
     ctx.ssh.run = run
 
-    unread = await GpuLossHoldCheck().run(ctx)
+    with patch.object(gpu_loss_hold.settings, "DRY_RUN", False):
+        result = await GpuLossHoldCheck().run(ctx)
 
-    assert unread.event.reason_code == Msg.POD_UNREAD.reason and not _hidden(unread)
-    assert unread.event.what_we_saw["inspect_exit_status"] == 1
-    assert "No such object" in unread.event.what_we_saw["inspect_stderr"]
+    assert result.passed and result.event.event == Msg.OK.event
+    assert [(s.pod_id, s.container_state) for s in result.updates["state"].pod_states] == [
+        (_pod(1, 4).pod_id, ContainerState.ABSENT)
+    ]
+    assert redis.recheck_requests == []
+    assert (await GpuFingerprintCheck().run(ctx)).updates == {"gpu_reanchor": True}
 
 
 @pytest.mark.asyncio
@@ -752,18 +809,42 @@ async def test_a_pod_left_on_the_old_cards_reports_its_container_state(context_f
 
 
 @pytest.mark.asyncio
-async def test_a_pod_whose_container_docker_no_longer_has_reports_it_absent(context_factory):
+@pytest.mark.parametrize(
+    "stderr",
+    ["Error: No such object: container_pod1\n", "error: no such object: container_pod1\n"],  # Docker 29 is lowercase
+)
+async def test_a_pod_whose_container_docker_no_longer_has_reports_it_absent(context_factory, stderr):
     ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,))
 
     async def run(cmd, timeout=None):
-        return SimpleNamespace(stdout="", exit_status=1, stderr="Error: No such object: container_pod1\n")
+        return SimpleNamespace(stdout="", exit_status=1, stderr=stderr)
 
     ctx.ssh.run = run
 
     result = await GpuLossHoldCheck().run(ctx)
 
-    assert result.event.reason_code == Msg.POD_UNREAD.reason
+    assert result.passed
     assert [s.container_state for s in result.updates["state"].pod_states] == [ContainerState.ABSENT]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stderr", ["Error: No such object: container_pod10\n", "error: no such object: container_pod10\n"]
+)
+async def test_a_missing_object_line_about_another_container_is_no_absent_reading(context_factory, stderr):
+    """lio#2704 review: "container_pod10" is missing, not "container_pod1"; a prefix match reported the wrong pod
+    absent, and an absent reading is what the REBOOT_FAILED retry reboots on."""
+    ctx = _ctx(context_factory, FakeRedis(), listed=OTHER_CARDS, pods=(4,))
+
+    async def run(cmd, timeout=None):
+        return SimpleNamespace(stdout="", exit_status=1, stderr=stderr)
+
+    ctx.ssh.run = run
+
+    result = await GpuLossHoldCheck().run(ctx)
+
+    states = result.updates["state"].pod_states if "state" in result.updates else []
+    assert ContainerState.ABSENT not in [s.container_state for s in states]
 
 
 @pytest.mark.asyncio
@@ -787,7 +868,7 @@ async def test_a_paused_or_restarting_pod_is_no_exited_reading(context_factory, 
     result = await GpuLossHoldCheck().run(ctx)
 
     assert result.event.event == Msg.POD_GPUS_GONE.event
-    assert "state" not in result.updates
+    assert not result.updates["state"].pod_states  # the cycle's state carries the kernel list, no pod reading
 
 
 @pytest.mark.asyncio

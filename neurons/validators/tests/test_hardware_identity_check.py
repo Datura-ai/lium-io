@@ -80,6 +80,7 @@ def _ctx(
     gpu_identity=None,
     kernel_minors=None,
     kernel_pcis=None,
+    kernel_read_failed=False,
 ):
     async def run(cmd, *args, **kwargs):
         return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
@@ -88,6 +89,7 @@ def _ctx(
         gpu_uuids=reported,
         kernel_gpu_uuids=list(kernel) if kernel is not None else None,
         kernel_gpu_uuids_read_attempted=True,
+        kernel_gpu_read_failed=kernel_read_failed,
         kernel_gpu_minors=kernel_minors,
         kernel_gpu_pcis=kernel_pcis,
         gpu_identity=gpu_identity,
@@ -584,3 +586,48 @@ async def test_an_unknown_block_minor_is_not_a_mismatch(context_factory, monkeyp
 
     assert result.passed is True
     assert result.event.what_we_saw["identity_findings"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "passes"), [("shadow", True), ("enforce", False)])
+async def test_a_node_with_no_kernel_gpu_list_fails_only_when_enforced(context_factory, monkeypatch, mode, passes):
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_KERNEL_GPU_UUID_MODE", mode)
+    result = await _run(_ctx(context_factory, stdout=_stdout(), kernel=None))
+    assert result.passed is passes
+    if not passes:
+        assert result.event.reason_code == Msg.KERNEL_GPU_UUIDS_MISSING.reason
+        assert result.updates == {"hardware_identity_passed": False, "kernel_gpu_uuids_missing": True}
+
+
+@pytest.mark.asyncio
+async def test_an_honest_node_passes_with_the_kernel_gpu_list_enforced(context_factory, monkeypatch):
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_KERNEL_GPU_UUID_MODE", "enforce")
+    result = await _run(_ctx(context_factory, stdout=_stdout()))
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+async def test_the_validators_own_failed_kernel_read_does_not_fail_the_node(context_factory, monkeypatch):
+    """Stand 2687-03: one SSH timeout on our kernel read is no evidence about the node."""
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_KERNEL_GPU_UUID_MODE", "enforce")
+    result = await _run(_ctx(context_factory, stdout=_stdout(), kernel=None, kernel_read_failed=True))
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_kernel_list_still_records_the_identity_and_holds_an_alternating_node(
+    context_factory, monkeypatch, redis
+):
+    """Stand 2687-03: the enforce return skipped the identity write, so a node switching machines during an
+    unreadable cycle passed when it switched back; merge-base held it for 30 days."""
+    monkeypatch.setattr(hardware_identity.settings, "VALIDATOR_KERNEL_GPU_UUID_MODE", "enforce")
+
+    async def seen(dmi):
+        return await _run(_ctx(context_factory, stdout=_stdout(values=dmi, boot=B1), kernel=None, redis=redis))
+
+    assert (await seen(A)).event.reason_code == Msg.KERNEL_GPU_UUIDS_MISSING.reason
+    await seen(B)
+    result = await seen(A)
+    assert result.passed is False
+    assert result.event.reason_code == Msg.SPOOFED.reason
+    assert result.event.what_we_saw["alternation_hold"]["since"] > 0

@@ -8,14 +8,14 @@ import pytest
 from helpers import build_context_config, build_services, make_context
 
 from services.liumd_binary_refresh import LiumdRefresh
-from services.local_verify_client import LocalVerifyAnswer, LocalVerifyUnavailable
+from services.executor_api_client import LiumdAnswer, LiumdUnavailable
 from services.task import liumd_facts
 
 from core.config import settings
 
 
-def _answer() -> LocalVerifyAnswer:
-    return LocalVerifyAnswer(
+def _answer() -> LiumdAnswer:
+    return LiumdAnswer(
         nonce="nonce",
         executor_uuid="executor-123",
         executor_version="liumd/0.1.0",
@@ -87,7 +87,7 @@ async def test_a_failed_binary_refresh_is_unavailable_not_the_stale_answer(monke
 
     answer = await liumd_facts._facts_only(_ctx(), lambda _ctx, _budget: _Client(_answer(), intents))
 
-    assert isinstance(answer, LocalVerifyUnavailable)
+    assert isinstance(answer, LiumdUnavailable)
     assert answer.reason == "binary_refresh_failed"
     assert answer.detail == "curl exit None"
     assert len(intents) == 1
@@ -122,5 +122,5 @@ async def test_a_changed_binary_reruns_the_read(monkeypatch):
 
     answer = await liumd_facts._facts_only(_ctx(), lambda _ctx, _budget: _Client(_answer(), intents))
 
-    assert isinstance(answer, LocalVerifyAnswer)
+    assert isinstance(answer, LiumdAnswer)
     assert len(intents) == 2

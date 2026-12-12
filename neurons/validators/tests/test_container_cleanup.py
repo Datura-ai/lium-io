@@ -894,6 +894,22 @@ def test_listed_container_names_keeps_a_moved_pods_retained_old_container():
     assert rented_list_unknown_reason(data) is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["__prev", "__stopped"])
+async def test_a_retained_pods_parked_container_survives_the_periodic_cleanup(suffix):
+    parked = f"{STRAY_POD}{suffix}"
+    ssh, rm_calls = _make_ssh_mock(containers=[LIVE_POD, parked], ages_by_name={LIVE_POD: 60, parked: 60})
+    rented_data = _real_rented_data("another-node", [ELSEWHERE_POD]).model_copy(
+        update={"retained_container_names": [STRAY_POD]}
+    )
+
+    _, removed_names, _ = await ContainerCleanup(stale_threshold_minutes=15).cleanup(
+        ssh_client=ssh, rented_data=rented_data, executor_uuid=EXECUTOR_UUID, lium_workload_ended=_rental_closed
+    )
+
+    assert removed_names == [LIVE_POD]
+
+
 def test_listed_container_names_reads_a_snapshot_shape_without_the_retained_list():
     from types import SimpleNamespace
 

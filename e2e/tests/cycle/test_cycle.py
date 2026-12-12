@@ -123,8 +123,9 @@ def test_offline_executor_is_dropped_not_scored_and_does_not_stall_the_cycle():
     assert set(r.json()["known_executor_ids"]) == {lib.EXECUTOR_UUID, lib.DEAD_EXECUTOR_UUID}, r.json()
     # the validator gives up on the whole reply after REST_SSH_SUBMIT_TIMEOUT: a slower reply loses the live executor too
     assert took < REST_SSH_SUBMIT_TIMEOUT, f"a dead executor stalled the miner reply for {took:.0f}s"
-    lib.http("POST", f"{lib.MINER_URL}/api/validator/ssh-pubkey-remove", headers=lib.validator_rest_headers(vk), timeout=60,
-             json={"message_type": "SSHPubKeyRemoveRequest", "public_key": pub, "validator_signature": lib.sign(vk, pub), "miner_hotkey": lib.MINER_HOTKEY})
+    r = lib.http("POST", f"{lib.MINER_URL}/api/validator/ssh-pubkey-remove", headers=lib.validator_rest_headers(vk), timeout=60,
+                 json={"message_type": "SSHPubKeyRemoveRequest", "public_key": pub, "validator_signature": lib.sign(vk, lib.ssh_pubkey_removal_blob(pub)), "miner_hotkey": lib.MINER_HOTKEY})
+    assert r.status_code == 200, r.text
 
 
 def test_unreachable_miner_fails_the_job_fast(services):
