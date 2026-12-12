@@ -346,14 +346,10 @@ class BackendCommand(BaseModel):
     responses: list[str] = []
     kept: bool = False  # a reset whose answer is kept until the backend's receipt
 
-    @property
-    def cut_off(self) -> bool:
-        return self.state == "running" and self.owner == CUT_OFF_OWNER
-
 
 # A kept reset's run a connector start found running: its result is unknown, so it is never answered or run again.
-# Stored as a running claim of this owner, a shape every earlier validator reads (a rollback's start-up clear removes it,
-# as it did any claim).
+# Stored as a finished command of this owner with no responses: every earlier validator's start-up clear keeps it and
+# replays it as no frames, so even after a rollback a resend is neither answered nor run again.
 CUT_OFF_OWNER = "cut-off"
 
 
@@ -1456,7 +1452,7 @@ class RedisService:
         value = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
         if value is not None:
             command = BackendCommand.model_validate_json(value)
-            if command.state == "running" and not command.cut_off:
+            if command.state == "running":
                 return
             await self.update_backend_command(command_id, value, "", 0)
         await self.redis.srem(index_key, command_id)
@@ -1481,8 +1477,8 @@ class RedisService:
 
     async def clear_running_backend_commands(self, lead_key: str, lead_token: bytes | str) -> None:
         """A connector start: a running claim lets its command run again, except a kept reset's. That run may still be
-        going in a frozen process the lead passed from, so it is marked cut off: its resend is neither answered nor rerun,
-        and the backend's deadline for the reset ends it.
+        going in a frozen process the lead passed from, so it is marked cut off (finished, no responses): its resend is
+        neither answered nor rerun, and the backend's deadline for the reset ends it.
 
         Each write holds only while lead_key still holds lead_token: a start that lost the lead mid-way (a retry after
         a stall) never touches the claims of the connector leading now. A refused write raises ConnectorLeadLost, so
@@ -1495,10 +1491,8 @@ class RedisService:
             if command.state != "running":
                 continue
             command_id = (key.decode() if isinstance(key, bytes) else key).removeprefix(BACKEND_COMMAND_PREFIX)
-            if command.cut_off:
-                continue
             cut_off = (
-                BackendCommand(state="running", owner=CUT_OFF_OWNER, kept=True).model_dump_json() if command.kept else ""
+                BackendCommand(state="finished", owner=CUT_OFF_OWNER, kept=True).model_dump_json() if command.kept else ""
             )
             written = await self.redis.eval(
                 """

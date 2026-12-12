@@ -1,6 +1,7 @@
 """A GPU reset whose backend acknowledges results keeps its finished answer until the receipt or the pod's delete."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -14,7 +15,7 @@ from payload_models.payloads import (
     PodGpuResetResult,
     ResetPodGpuRequest,
 )
-from services.redis_service import BACKEND_COMMAND_PREFIX, BackendCommand, RedisService
+from services.redis_service import BACKEND_COMMAND_PREFIX, CUT_OFF_OWNER, BackendCommand, RedisService
 from test_compute_client_command_dedup import LEAD_KEY, LEAD_TOKEN, FakeRedis
 
 POD = dict(miner_hotkey="miner", executor_id="executor", pod_id="pod")
@@ -318,7 +319,41 @@ async def test_a_connector_taking_the_lead_from_a_frozen_one_never_runs_its_rese
     assert len(runs) == 1
     # its result is unknown: nothing is published, not even the frozen run's own result, until the backend's deadline
     assert client.message_queue == []
-    assert BackendCommand.model_validate_json(await kept_answer(client)).cut_off
+    marker = BackendCommand.model_validate_json(await kept_answer(client))
+    assert (marker.state, marker.owner, marker.responses) == ("finished", CUT_OFF_OWNER, [])
+
+
+def an_earlier_validators_start_up_clear(redis):
+    """A rolled-back validator's start: it deletes every running claim and keeps every finished command."""
+    for key, (value, _) in list(redis.values.items()):
+        if key.startswith(BACKEND_COMMAND_PREFIX) and json.loads(value)["state"] == "running":
+            del redis.values[key]
+
+
+@pytest.mark.asyncio
+async def test_a_rollback_after_a_takeover_never_runs_the_cut_off_reset_again(client):
+    # the takeover marker must survive an older connector's start, which runs before its socket takes the resend
+    started, finish = asyncio.Event(), asyncio.Event()
+    runs = []
+
+    async def handle_container(job):
+        runs.append(job)
+        started.set()
+        await finish.wait()
+        return PodGpuResetResult(**POD, request_id="reset", ok=True, container_restarted=True)
+
+    client.miner_service.handle_container.side_effect = handle_container
+    task = asyncio.create_task(client.miner_driver(reset()))
+    await asyncio.wait_for(started.wait(), 1)
+    await client.miner_service.redis_service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
+    an_earlier_validators_start_up_clear(client.miner_service.redis_service.redis)  # the rollback's start
+    resend = asyncio.create_task(client.miner_driver(reset()))
+    await asyncio.sleep(0.01)
+    finish.set()
+    await asyncio.gather(task, resend)
+
+    assert len(runs) == 1
+    assert client.message_queue == []
 
 
 @pytest.mark.asyncio

@@ -1237,8 +1237,8 @@ class ComputeClient:
         self, job_request: BaseServerRequest, existing: BackendCommand
     ) -> None:
         command_id = job_request.command_id
-        # a reset cut off by a connector start is running too: its result is unknown, so it is never answered or run
-        # again, and the backend's own deadline for the reset ends its hold on the pod
+        # a reset cut off by a connector start is finished with no responses: its result is unknown, so it is never
+        # answered or run again, and the backend's own deadline for the reset ends its hold on the pod
         if existing.state == "finished":
             try:
                 replies = [BaseValidatorResponse.parse(raw) for raw in existing.responses]
