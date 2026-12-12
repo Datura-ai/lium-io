@@ -297,16 +297,17 @@ async def test_a_pin_changed_since_the_check_read_it(context_factory, prefix, ne
 @pytest.mark.parametrize(
     "key, value, claimed, taken",
     [
-        ("gpu_identity:uuid:gpu-a", "card-x", {"gpu-a": "card-y"}, False),  # the UUID is pinned to another card
         ("gpu_identity:id:card-y", "gpu-b", {"gpu-a": "card-y"}, False),  # the card is pinned under another UUID
-        ("gpu_identity:uuid:gpu-a", "card-x", {}, False),  # a pinned UUID this pass did not attest
+        # a UUID string alone proves nothing: a first anchor listing a pinned UUID coexists (the check's policy)
+        ("gpu_identity:uuid:gpu-a", "card-x", {"gpu-a": "card-y"}, True),
+        ("gpu_identity:uuid:gpu-a", "card-x", {}, True),  # a pinned UUID this pass did not attest
         ("gpu_identity:uuid:gpu-a", "card-y", {"gpu-a": "card-y"}, True),  # its own binding
         ("gpu_identity:uuid:gpu-b", "card-x", {"gpu-a": "card-y"}, True),  # another card's binding
     ],
 )
 @pytest.mark.parametrize("write", ["pass", "failed", "reset"])
 async def test_an_anchor_handed_no_pins_still_meets_the_binding(key, value, claimed, taken, write):
-    # a pass under a finding hands the write no pins: the cards it takes are checked against their binding anyway
+    # a pass under a finding hands the write no pins: a first anchor's cards are checked against their binding anyway
     service = _service()
     await service.redis.set(key, value)
     if write == "reset":
@@ -318,6 +319,28 @@ async def test_an_anchor_handed_no_pins_still_meets_the_binding(key, value, clai
     assert lost is (not taken)
     assert bool((await service.get_verified_job_info("hk", "ex", "hk") or {}).get("uuids")) is taken
     assert bool(await service.redis.get(gpu_anchor_holder_key("GPU-a"))) is taken
+    assert await service.redis.get(key) == value.encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key, value, claimed, moved",
+    [
+        ("gpu_identity:uuid:gpu-a", "card-x", {"gpu-a": "card-y"}, True),  # an attested UUID pinned to another card
+        ("gpu_identity:id:card-y", "gpu-b", {"gpu-a": "card-y"}, True),  # the card is pinned under another UUID
+        ("gpu_identity:uuid:gpu-a", "card-x", {}, False),  # a pinned UUID this pass did not attest
+        ("gpu_identity:uuid:gpu-a", "card-y", {"gpu-a": "card-y"}, False),  # its own binding
+    ],
+)
+async def test_a_reanchor_handed_no_pins_meets_the_binding_both_ways(key, value, claimed, moved):
+    # a re-anchor also keeps the old anchor when an attested UUID is pinned to another card (REANCHOR_REFUSING_FINDINGS)
+    service = _service()
+    assert await service.set_verified_job_info("hk", "ex", prev_info={}, success=True, uuids="GPU-z", holders_seen={}) is False
+    await service.redis.set(key, value)
+    lost = await service.clear_verified_job_info("hk", "ex", reanchor_uuids="GPU-a", holders_seen={}, claimed=claimed)
+    assert lost is moved
+    anchor = (await service.get_verified_job_info("hk", "ex", "hk") or {}).get("uuids")
+    assert anchor == ("GPU-z" if moved else "GPU-a")
     assert await service.redis.get(key) == value.encode()
 
 
