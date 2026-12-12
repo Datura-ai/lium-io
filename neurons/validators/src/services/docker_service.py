@@ -3342,6 +3342,7 @@ async def require_rental_egress_rules(
             found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
         )
 
+    missed = False
     try:
         async with contextlib.AsyncExitStack() as stack:
             async with asyncio.timeout(bound):
@@ -3358,10 +3359,14 @@ async def require_rental_egress_rules(
             finally:
                 own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
+        if missed:  # a confirmed miss stays until a clean read clears it
+            raise _RentalEgressRulesMissing(
+                f"rental egress rules missing, the validator's write did not complete: {exc!r}"
+            ) from exc
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
-    if missing(found, error):
-        raise _RentalEgressRulesMissing(f"rental egress rules still missing after the validator's write: {found!r}")
+    if missing(found, error) or (missed and (error is not None or found is None)):
+        raise _RentalEgressRulesMissing(f"rental egress rules not read back after the validator's write: {found!r}")
     # the validator's own pre-start guard keeps writing the rules where the executor's did not take
     return None if missed else executor_apply
 

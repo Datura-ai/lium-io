@@ -1832,7 +1832,8 @@ def _reads(events, answer):
     """The read's own SSH connection on a host with the template and one running pod's own bridge: True rules present
     on both, False the pod's bridge missing, None unreadable, "stalled" a rules read that never answers, "unopened" a
     dial that never answers, "fresh" both present and another create's new bridge with none yet, "fixed" missing until
-    the validator's write."""
+    the validator's write, "unread-after-write" missing, then unreadable after it, "write-fails" missing, the write
+    raising."""
     fresh = answer == "fresh"
 
     class Connection:
@@ -1856,7 +1857,7 @@ def _reads(events, answer):
             events.append(("read", rental_egress.HOST_LOCK in command))
             if answer == "stalled":
                 await asyncio.Event().wait()
-            if answer is None:
+            if answer is None or (answer == "unread-after-write" and ("write", True) in events):
                 return SimpleNamespace(exit_status=4, stdout="", stderr="DOCKER-USER not readable")
             pod_bridge = f"br-{LEGACY_NET_ID[:12]}"
             listed = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
@@ -1897,6 +1898,9 @@ def _reads(events, answer):
         (True, "fresh", "executor", ["apply", "read", "aborted"]),
         # the validator's write takes: its pre-start guard keeps writing them
         (True, "fixed", "validator", ["apply", "read", "write", "read", "aborted"]),
+        # PR review: a confirmed miss stays refused until a clean read clears it, not dropped by a failed repair
+        (True, "unread-after-write", "refused", ["apply", "read", "write", "read", "aborted"]),
+        (True, "write-fails", "refused", ["apply", "read", "write", "aborted"]),
     ],
     ids=[
         "written-then-present",
@@ -1908,6 +1912,8 @@ def _reads(events, answer):
         "boot-copy-missing",
         "concurrent-create-bridge",
         "written-by-validator",
+        "unread-after-validator-write",
+        "validator-write-fails",
     ],
 )
 async def test_a_rental_container_never_starts_before_a_capable_executor_has_written_its_rules(
@@ -1924,6 +1930,8 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
 
     async def write(run):
         events.append(("write", True))
+        if answer == "write-fails":
+            raise OSError("write did not complete")
         return {}, None
 
     monkeypatch.setattr(docker_service, "apply_rules", write, raising=False)  # the "write" events prove it is used
