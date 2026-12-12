@@ -29,6 +29,12 @@ DAH-5869: a card NVML still lists but that logged a new hardware Xid (the same m
 `gpu_hw_fault`, its UUID named the same way, and stays so until a read proves it healed
 (gpu_memory_health._held_fault_proof). The pod is never touched.
 
+The scrape is the host's view. A host can list every card while the container runtime gave a pod none, so each
+RUNNING pod's GPU device nodes (/dev/nvidiaN in its container) are also counted from the host through the pod's init
+PID's root. A pod holding fewer than its `gpu_count`, two cycles in a row, is its own `below_rented_count` drop, its
+missing cards taken off the node's visible count and named (the cards docker gave it that none of its device nodes
+is). A pod whose devices could not be read gets no verdict, and its open incident is not recovered by that cycle.
+
 The counts are executor-wide, and a fault is posted for every RUNNING pod on the executor; each post
 carries that pod's own `gpu_count` next to the executor totals so the backend can tell which renters of
 a split node are affected.
@@ -60,6 +66,7 @@ import asyncio
 import json
 import logging
 import re
+import shlex
 import time
 import weakref
 from collections.abc import Callable
@@ -68,6 +75,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import asyncssh
 import redis.exceptions
 from protocol.vc_protocol.compute_requests import (
     GPU_DROP_DELIVERY_DISABLED,
@@ -103,7 +111,7 @@ RENTED_GPU_DROP_KEY_PREFIX = "rented_gpu_drop"
 # The one pod status that holds a renter's cards; a backend that predates the field sends none.
 POD_STATUS_RUNNING = "RUNNING"
 # A pod whose reboot is pending or failed still holds the renter's cards, so a drop under it is reported too.
-_RENTED_POD_STATUSES = (None, POD_STATUS_RUNNING, "REBOOT_PENDING", "REBOOT_FAILED")
+RENTED_POD_STATUSES = (None, POD_STATUS_RUNNING, "REBOOT_PENDING", "REBOOT_FAILED")
 # What a failing Redis raises through RedisService: the client's errors and the socket errors under them.
 GPU_DROP_REDIS_ERRORS: tuple[type[BaseException], ...] = (redis.exceptions.RedisError, OSError)
 
@@ -115,6 +123,24 @@ FAULT_ECC_UNCORRECTED = "ecc_uncorrected"
 FAULT_GPU_HW = "gpu_hw_fault"
 # DAH-7421: a card NVML keeps asking to reset, with no uncorrected ECC (the backend gives it its own notice text)
 FAULT_GPU_RESET_REQUIRED = "gpu_reset_required"
+
+# The host can list every card while the container runtime gave the pod none (dogfood 2 Dec 2026: nvidia-smi in the
+# pod listed 0 GPUs and its /dev held no nvidiaN through 8 rented cycles that passed on the host's scrape). Each running
+# pod's GPU device nodes are counted from the host through its init PID's root, never by running anything in the pod;
+# a pod whose root cannot be read prints nothing and gets no verdict. Each line is `name|count|present uuids|requests`:
+# the UUIDs of the cards its device nodes are (the driver's minor -> UUID table) and the GPUs docker was asked to give it,
+# so a pod short on a split node names its own missing cards and the backend credits that renter's share.
+_POD_DEVICES_READ = (
+    "m=$(cat /proc/driver/nvidia/gpus/*/information 2>/dev/null | "
+    "awk '/^GPU UUID/{{u=$NF}} /^Device Minor/{{print $NF\"=\"u}}'); "
+    "for n in {names}; do "
+    'set -- $(/usr/bin/docker inspect --format "{{{{.State.Pid}}}} {{{{json .HostConfig.DeviceRequests}}}}" "$n" '
+    '2>/dev/null); p=$1; r=$2; '
+    '[ "${{p:-0}}" -gt 0 ] 2>/dev/null && [ -d "/proc/$p/root/dev" ] || continue; c=0; u=""; '
+    'for f in /proc/$p/root/dev/nvidia[0-9]*; do [ -c "$f" ] || continue; c=$((c+1)); '
+    'u="$u $(echo "$m" | sed -n "s/^${{f##*nvidia}}=//p")"; done; echo "$n|$c|$u|$r"; done'
+)
+POD_DEVICES_READ_TIMEOUT_SECONDS = 30
 
 # NVML return codes that mean a card is gone or unusable: DRIVER_NOT_LOADED, GPU_IS_LOST, RESET_REQUIRED,
 # GPU_NOT_FOUND, UNKNOWN (what a card that fell off the bus answers). Any other code (NOT_SUPPORTED on
@@ -159,6 +185,8 @@ class GpuDrop:
     # UUID is missing only from a scrape that lists another card twice, while the rows (or the driver)
     # still cover every rented and anchored card
     confirm_first: bool
+    # the GPU device nodes the pod's own container holds, when this drop is that read's and not the scrape's
+    pod_devices: int | None = None
     # the cards named for uncorrected ECC and for a hardware fault: the mark keeps them named while their read is unread
     ecc_uuids: list[str] = field(default_factory=list)
     hw_uuids: list[str] = field(default_factory=list)
@@ -275,6 +303,8 @@ class DropMark:
     ecc: bool = False
     # DAH-5869: the incident named a card with a hardware fault, which only an NVML read can call healed
     hw: bool = False
+    # the incident is a pod short of GPU device nodes, which only a read of that pod's devices can call healed
+    devices: bool = False
     # DAH-7421: the cards NVML asked to reset; each stays reported until a read of its recovery action clears it
     reset_uuids: list[str] = field(default_factory=list)
     # the cards the incident named for uncorrected ECC and for a hardware fault: an unread read keeps them named;
@@ -377,6 +407,85 @@ def _rented_gpu_count(pods: list[RentedPod]) -> int | None:
 
 
 @dataclass(frozen=True)
+class PodDevices:
+    """One running pod's GPU device nodes read from the host, and the cards it was given that are not among them."""
+
+    count: int
+    # empty when docker gave the pod no named cards (`--gpus all`) or a node's card could not be named
+    missing_uuids: list[str]
+
+
+def _pod_devices(fields: list[str]) -> PodDevices | None:
+    """A `count|present uuids|requests` reading; None when the count is unreadable."""
+    if not fields or not fields[0].isdigit():
+        return None
+    count = int(fields[0])
+    present = set(fields[1].split()) if len(fields) > 1 else set()
+    try:
+        requests = json.loads(fields[2]) if len(fields) > 2 and fields[2] else None
+    except ValueError:
+        requests = None
+    given = [
+        uuid
+        for request in (requests if isinstance(requests, list) else [])
+        if isinstance(request, dict)
+        for uuid in (request.get("DeviceIDs") or [])
+        if isinstance(uuid, str) and uuid.startswith("GPU-")
+    ]
+    # only a reading that named every device node it counted can say which given card is not there
+    missing = [uuid for uuid in given if uuid not in present] if len(present) == count else []
+    return PodDevices(count, [uuid[:MAX_UUID_CHARS] for uuid in missing[:MAX_MISSING_UUIDS]])
+
+
+async def read_pod_gpu_devices(ctx: Context, pods: list[RentedPod]) -> dict[str, PodDevices] | None:
+    """container name -> that running pod's GPU device nodes, for the pods whose root was read; None when the read
+    itself failed. A pod missing from the answer has no reading."""
+    names = [pod.container_name for pod in pods if pod.container_name and pod.status in (None, POD_STATUS_RUNNING)]
+    if not names or ctx.ssh is None:
+        return {} if not names else None
+    try:
+        res = await ctx.ssh.run(
+            _POD_DEVICES_READ.format(names=" ".join(shlex.quote(name) for name in names)),
+            timeout=POD_DEVICES_READ_TIMEOUT_SECONDS,
+        )
+    except (asyncssh.Error, OSError):
+        return None
+    stdout = getattr(res, "stdout", None)
+    if not isinstance(stdout, str):
+        return None
+    readings: dict[str, PodDevices] = {}
+    for line in stdout.splitlines():
+        name, *fields = line.strip().split("|")
+        reading = _pod_devices(fields) if name in names else None
+        if reading is not None:
+            readings[name] = reading
+    return readings
+
+
+def pod_devices_short(
+    pod: RentedPod, devices: PodDevices | None, *, rented_total: int | None, nvml_count: int
+) -> GpuDrop | None:
+    """A drop for a pod whose container holds fewer GPU device nodes than the GPUs it rents, else None.
+
+    The counts stay node-wide as the backend reads them: the node serves the pod's missing cards to nobody. The pod's
+    own missing cards are named, so on a split node the backend ties the shortfall to this renter's share."""
+    if devices is None or not pod.gpu_count or devices.count >= pod.gpu_count:
+        return None
+    expected = min(max(rented_total or pod.gpu_count, nvml_count), MAX_REPORTED_GPU_COUNT)
+    return GpuDrop(
+        expected=expected,
+        visible=max(expected - (pod.gpu_count - devices.count), 0),
+        nvml_count=nvml_count,
+        missing_uuids=devices.missing_uuids,
+        nvml_error_code=None,
+        faults=[FAULT_BELOW_RENTED],
+        # a container being restarted right then can read short once
+        confirm_first=True,
+        pod_devices=devices.count,
+    )
+
+
+@dataclass(frozen=True)
 class BrokenCardsRead:
     """The UUIDs of the cards the memory read names broken (None when NVML gave no full reading), and
     the state update that keeps the read for GpuMemoryHealthCheck."""
@@ -457,7 +566,7 @@ class RentedGpuDropCheck:
         if rented_executor is not None and rented_executor.miner_hotkey != ctx.miner_hotkey:
             rented_executor = None
         all_pods = list(rented_executor.pods) if rented_executor else []
-        pods = [pod for pod in all_pods if pod.status in _RENTED_POD_STATUSES]
+        pods = [pod for pod in all_pods if pod.status in RENTED_POD_STATUSES]
         if not pods:
             event = render_message(
                 Msg.NOT_RENTED, ctx=ctx, check_id=self.check_id, what={"listed_pods": len(all_pods)}
@@ -493,6 +602,16 @@ class RentedGpuDropCheck:
 
         drop = judge(reset_uuids)
 
+        devices = await read_pod_gpu_devices(ctx, pods)
+        # a node-wide fault covers every pod; else a pod whose own container lacks its GPUs is its own drop
+        pod_drops = {
+            pod.pod_id: drop
+            or pod_devices_short(
+                pod, (devices or {}).get(pod.container_name), rented_total=rented_total, nvml_count=nvml_count
+            )
+            for pod in pods
+        }
+
         now = datetime.now(UTC)
         now_iso = now.isoformat()
         cycle_started_iso = (now - timedelta(seconds=time.monotonic() - ctx.started_at_monotonic)).isoformat()
@@ -504,13 +623,14 @@ class RentedGpuDropCheck:
                 outcome = await self._track_pod(
                     ctx,
                     pod,
-                    drop,
+                    pod_drops[pod.pod_id],
                     rented_total,
                     nvml_count,
                     now_iso,
                     cycle_started_iso,
                     broken_uuids is None,
                     hw_uuids is None,
+                    devices_unread=devices is None or pod.container_name not in devices,
                     judge=judge,
                     reset_now=reset_uuids,
                     reset_cleared=memory.reset_cleared,
@@ -524,6 +644,7 @@ class RentedGpuDropCheck:
                     outcomes.append(outcome)
         drop = shown
 
+        drop = drop or next((pod_drop for pod_drop in pod_drops.values() if pod_drop), None)
         if drop is not None:
             what = {
                 "executor_uuid": ctx.executor.uuid,
@@ -537,6 +658,7 @@ class RentedGpuDropCheck:
                 if isinstance(scrape_error, str)
                 else None,
                 "faults": drop.faults,
+                "pod_gpu_devices": None if devices is None else {name: asdict(d) for name, d in devices.items()},
                 "pods": outcomes,
             }
             logger.warning(
@@ -579,6 +701,7 @@ class RentedGpuDropCheck:
         memory_unread: bool = False,
         hw_unread: bool = False,
         redis_required: bool = False,
+        devices_unread: bool = False,
         judge: Callable[..., GpuDrop | None] | None = None,
         reset_now: list[str] | None = None,
         reset_cleared: frozenset[str] = frozenset(),
@@ -623,7 +746,8 @@ class RentedGpuDropCheck:
             if judge is not None and (
                 not set(pending) <= set(reset_now or ()) or (drop is not None and (held_ecc or held_hw))
             ):
-                drop = judge(reset_cards, held_ecc, held_hw)
+                # the node-wide re-judge cannot see a pod short of its own GPU devices, so that drop stands
+                drop = judge(reset_cards, held_ecc, held_hw) or (drop if drop and drop.pod_devices is not None else None)
 
             if drop is None:
                 if mark is None:
@@ -634,7 +758,7 @@ class RentedGpuDropCheck:
                 # held per card: only a card this incident named for ECC, unread this cycle, keeps it open; a mark saved
                 # before it kept those cards (ecc_uuids None) still goes by the whole read
                 ecc_open = bool(held_ecc) if mark.ecc_uuids is not None else memory_unread and mark.ecc
-                if ecc_open or (hw_unread and mark.hw):
+                if ecc_open or (hw_unread and mark.hw) or (devices_unread and mark.devices):
                     # no memory reading is no proof the broken card healed: keep the incident open, and its
                     # mark alive past the TTL
                     await self._save(ctx, pod.pod_id, mark, redis_ok)
@@ -653,6 +777,7 @@ class RentedGpuDropCheck:
                 mark,
                 ecc=mark.ecc or FAULT_ECC_UNCORRECTED in drop.faults,
                 hw=mark.hw or FAULT_GPU_HW in drop.faults,
+                devices=mark.devices or drop.pod_devices is not None,
                 reset_uuids=reset_cards,
                 # a cycle with no read (the renter-reset report) keeps the incident's unread ECC and hardware cards
                 ecc_uuids=sorted({*drop.ecc_uuids, *held_ecc}),
@@ -846,7 +971,7 @@ async def report_gpus_lost_on_reset(
         executor = rented.executors.get(executor_id)
         if executor is None or executor.miner_hotkey != miner_hotkey:
             return
-        pod = next((p for p in executor.pods if p.pod_id == pod_id and p.status in _RENTED_POD_STATUSES), None)
+        pod = next((p for p in executor.pods if p.pod_id == pod_id and p.status in RENTED_POD_STATUSES), None)
         if pod is None:
             return
         drop = judge_rented_gpus(

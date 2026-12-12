@@ -59,6 +59,9 @@ class JobResult(BaseModel):
     gpu_splitting_min_count: int | None = None
     ssh_pub_keys: list[str] | None = None
     is_rented: bool = False
+    # set by TaskService when the run reached the node and ended on a check of its own: a result that sends None
+    # (stored list kept) still counts as one of the validator's own readings in the cycle's outage share. Not sent
+    reached_the_node: bool = Field(default=False, exclude=True)
     # GPUs held by rented pods (DAH-2467). None = unknown (old backend or not rented) — the
     # executor is then scored whole-box; set and below gpu_count on a split node, the incentive
     # engine scores the free GPUs in the unrented pool.
@@ -76,6 +79,16 @@ class JobResult(BaseModel):
     # in the backend's provider_spot_executor_ids, the spot pay list: set to Spot by its provider, or
     # force-spot by a penalty demotion; not a banned hotkey, pin or no-incentive rental. Gates spot-node pay.
     is_on_spot_pay_list: bool = False
+    # tier "flex" in the backend's executor_configs, under the rental_price algorithm: paid idle the midpoint of
+    # a secure node's pay and a spot node's, rented FLEX_RENTAL_INCENTIVE_FACTOR of a rented secure node's.
+    # Such a node is neither is_spot nor is_on_spot_pay_list.
+    is_flex: bool = False
+    # an idle is_flex node: the weight of each half of its pay, and the halves in USD/hour per GPU after its
+    # multipliers. flex_secure_half_rate = effective_rate + floor_top_up_rate, both at that weight; the spot
+    # half is paid from the unbucketed share next to floor_top_up_rate.
+    flex_midpoint_weight: float | None = None
+    flex_secure_half_rate: float | None = None
+    flex_spot_half_rate: float | None = None
     is_new_rentals_paused: bool = False
     is_filler_low_output: bool = False  # the backend reports a problem on a filler entry: no unrented incentive
     is_in_maintenance: bool = False  # inside a running provider maintenance window: no incentive, rented or not
@@ -90,6 +103,8 @@ class JobResult(BaseModel):
     has_lium_filler: bool = False  # the backend lists at least one active Lium filler container on the node
     # the node's GPU configuration's average filler USD per GPU-hour; None = no usable sample
     filler_revenue_per_gpu_hour: float | None = None
+    # the same average at the Spot sample size, read for an is_flex node only: the spot half of its pay
+    filler_revenue_per_gpu_hour_at_spot_sample: float | None = None
     # DAH-5128: what Lium's fillers earn per hour in total on the node's GPU model; the most all its
     # idle spot nodes are paid together. None = no usable sample
     filler_revenue_usd_per_hour: float | None = None
@@ -315,6 +330,12 @@ class JobResult(BaseModel):
                 inputs["floor_top_up_rate"] = self.floor_top_up_rate
                 if self.spot_pay_candidate:
                     inputs["spot_pay"] = True
+            if self.flex_midpoint_weight is not None:
+                # effective_rate = flex_midpoint_weight * hourly_rate * unrented_cap_multiplier * the multipliers;
+                # the unbucketed term pays floor_top_up_rate + flex_spot_half_rate
+                inputs["flex_midpoint_weight"] = self.flex_midpoint_weight
+                inputs["flex_secure_half_rate"] = self.flex_secure_half_rate
+                inputs["flex_spot_half_rate"] = self.flex_spot_half_rate
             return inputs
         return {
             "score": self.score,

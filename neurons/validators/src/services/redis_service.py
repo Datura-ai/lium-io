@@ -57,6 +57,8 @@ CREATE_DISPATCH_ORDER_PREFIX = "create_dispatch_order:"
 CREATE_DISPATCH_ORDER_TTL_SECONDS = 24 * 3600
 CREATE_DISPATCH_ORDER_KEPT = 20
 BACKEND_COMMAND_PREFIX = "backend_command:"
+# a pod's GPU reset answers kept until their receipt (command ids), so the pod's delete drops them too
+KEPT_RESET_ANSWERS_PREFIX = "kept_reset_answers:"
 # DAH-5592: a create's replies that failed it for a host fault (the backend stops billing on these), by command id; sent
 # again on every backend socket for HOST_FAULT_FAILURE_RESEND_SECONDS, since one the backend lost (its database and
 # broker down, then a restart) is not otherwise sent again. The backend ignores a copy of one it already has.
@@ -475,6 +477,36 @@ def _parse_pending_pods(data) -> list[dict]:
         logger.warning(f"Unexpected data type in get_pending_pods: {type(data)}")
         return []
     return data
+
+
+def _after_held_reset(cleared: dict, prev_info: dict, current_info: dict) -> dict:
+    """DAH-6951: a reset held to its cycle's end, sent after later runs of the node wrote the record from the same
+    `prev_info`: the reset happened first, so their writes stand on the cleared record, as when it was sent at once.
+    A later run only adds to the counts and sets spec/anchor, so what it added is the difference to `prev_info`."""
+    if any(current_info.get(k, 0) < prev_info.get(k, 0) for k in ("count", "failed")):
+        # a later reset already landed (sent at once): the record is already as it is after both
+        return current_info
+    return {
+        "count": current_info.get("count", 0) - prev_info.get("count", 0),
+        "failed": current_info.get("failed", 0) - prev_info.get("failed", 0),
+        **{
+            k: current_info.get(k, "") if current_info.get(k, "") != prev_info.get(k, "") else cleared[k]
+            for k in ("spec", GPU_ANCHOR_KEY)
+        },
+    }
+
+
+def _after_pass(data: dict, prev_info: dict, current_info: dict) -> dict:
+    """A pass's write, `data` (computed from `prev_info`), applied to the record as it is now: its count increment
+    lands on the current counts and it sets only the spec/anchor it changed, so a write committed after `prev_info`
+    was read (a reset) is never undone by the stale snapshot."""
+    return {
+        **{k: current_info.get(k, 0) + data[k] - prev_info.get(k, 0) for k in ("count", "failed")},
+        **{
+            k: data[k] if data[k] != prev_info.get(k, "") else current_info.get(k, "")
+            for k in ("spec", GPU_ANCHOR_KEY)
+        },
+    }
 
 
 class RedisService:
@@ -972,6 +1004,14 @@ class RedisService:
         """Get a value by key from Redis."""
         return await self.redis.get(key)
 
+    async def incr(self, key: str, ex: int | None = None) -> int:
+        """Increment a counter and return its new value; `ex` is a lifetime in seconds."""
+        async with self.lock:
+            value = await self.redis.incr(key)
+            if ex is not None:
+                await self.redis.expire(key, ex)
+            return int(value)
+
     async def pttl(self, key: str) -> int:
         """Milliseconds `key` has left; -1 with no expiry, -2 when it does not exist."""
         return await self.redis.pttl(key)
@@ -1374,12 +1414,16 @@ class RedisService:
     async def update_backend_command(
         self, command_id: str, claim: str, value: str, ttl: int
     ) -> None:
+        """ttl 0 keeps the value until it is deleted."""
         # Compare ownership atomically: a stale job must not touch a retry's claim.
         await self.redis.eval(
             """
             if redis.call('GET', KEYS[1]) == ARGV[1] then
                 if ARGV[2] == '' then
                     return redis.call('DEL', KEYS[1])
+                end
+                if ARGV[3] == '0' then
+                    return redis.call('SET', KEYS[1], ARGV[2])
                 end
                 return redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
             end
@@ -1390,6 +1434,41 @@ class RedisService:
             value,
             ttl,
         )
+
+    async def index_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
+        await self.redis.sadd(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+
+    async def drop_kept_reset_answer(self, pod_id: str, command_id: str) -> None:
+        """A receipt: the backend has the result, a resend would only replay it."""
+        await self._drop_finished_reset_answer(f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}", command_id)
+
+    async def _drop_finished_reset_answer(self, index_key: str, command_id: str) -> None:
+        """Only a finished answer goes, compared and deleted in one step: a reset still running keeps its claim, so a
+        resend of it can never start a second run."""
+        value = await self.redis.get(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        if value is not None:
+            if BackendCommand.model_validate_json(value).state == "running":
+                return
+            await self.update_backend_command(command_id, value, "", 0)
+        await self.redis.srem(index_key, command_id)
+
+    async def drop_kept_reset_answers_of_pod(self, pod_id: str) -> None:
+        """The pod's delete: no reset of it is resent any more."""
+        key = f"{KEPT_RESET_ANSWERS_PREFIX}{pod_id}"
+        for command_id in await self.redis.smembers(key):
+            if isinstance(command_id, bytes):
+                command_id = command_id.decode()
+            await self.redis.delete(f"{BACKEND_COMMAND_PREFIX}{command_id}")
+        await self.redis.delete(key)
+
+    async def keep_only_awaited_reset_answers(self, awaited: frozenset[str]) -> None:
+        """The backend's list on connect: an answer it no longer awaits is never resent, so it goes."""
+        async for key in self.redis.scan_iter(match=f"{KEPT_RESET_ANSWERS_PREFIX}*", count=100):
+            for command_id in await self.redis.smembers(key):
+                if isinstance(command_id, bytes):
+                    command_id = command_id.decode()
+                if command_id not in awaited:
+                    await self._drop_finished_reset_answer(key, command_id)
 
     async def clear_running_backend_commands(self) -> None:
         async for key in self.redis.scan_iter(match=f"{BACKEND_COMMAND_PREFIX}*", count=100):
@@ -1586,7 +1665,20 @@ class RedisService:
         # DAH-3457: the anchor outlives every write to the record; only a new executor id starts clean.
         # DAH-6645: the retired "anchor_broken" mark of older records is dropped here, not carried.
 
-        await self.hset(VERIFIED_JOB_COUNT_KEY, _verified_job_field(miner_hotkey, executor_id), json.dumps(data))
+        field = _verified_job_field(miner_hotkey, executor_id)
+        # read and written in one watched transaction, so a reset committed after `prev_info` was read is kept
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(VERIFIED_JOB_COUNT_KEY)
+                    raw = await pipe.hget(VERIFIED_JOB_COUNT_KEY, field)
+                    current = json.loads(raw) if raw else {}
+                    pipe.multi()
+                    pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(_after_pass(data, prev_info, current)))
+                    await pipe.execute()
+                    return
+                except redis.exceptions.WatchError:
+                    continue
 
     async def clear_verified_job_info(
         self,
@@ -1597,6 +1689,7 @@ class RedisService:
         evidence: dict | None = None,
         reanchor_uuids: str = '',
         respec: str = '',
+        held: bool = False,
         unrented_only: bool = False,
     ):
         # a changed model:count is reset once, then verified from scratch as it is now
@@ -1610,7 +1703,11 @@ class RedisService:
             "spec": spec,
             GPU_ANCHOR_KEY: uuids,
         }
-        await self.hset(VERIFIED_JOB_COUNT_KEY, _verified_job_field(miner_hotkey, executor_id), json.dumps(data))
+        field = _verified_job_field(miner_hotkey, executor_id)
+        if held:
+            await self._write_held_reset(field, data, prev_info)
+        else:
+            await self.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
 
         # DAH-3386: the check that cleared the job and what it saw ride along; the backend puts them on the
         # penalty row (lium-platform DAH-3385). Optional on the wire: an older backend ignores the keys.
@@ -1630,6 +1727,24 @@ class RedisService:
                 "unrented_only": unrented_only is True,
             },
         )
+
+    async def _write_held_reset(self, field: str, cleared: dict, prev_info: dict) -> None:
+        """DAH-6951: a held reset reconciled with the record as it is now, read and written in one watched
+        transaction: a pass that writes the record (an express pass's new GPU anchor) between the read and the write
+        aborts it, and it is redone on that write, so the pass's write is never lost."""
+        async with self.redis.pipeline(transaction=True) as pipe:
+            while True:
+                try:
+                    await pipe.watch(VERIFIED_JOB_COUNT_KEY)
+                    raw = await pipe.hget(VERIFIED_JOB_COUNT_KEY, field)
+                    current = json.loads(raw) if raw else {}
+                    data = _after_held_reset(cleared, prev_info, current) if current != prev_info else cleared
+                    pipe.multi()
+                    pipe.hset(VERIFIED_JOB_COUNT_KEY, field, json.dumps(data))
+                    await pipe.execute()
+                    return
+                except redis.exceptions.WatchError:
+                    continue
 
     async def get_verified_job_info(self, miner_hotkey: str, executor_id: str, listed_owner_hotkey: str | None = None):
         field = _verified_job_field(miner_hotkey, executor_id)

@@ -7,7 +7,7 @@ and converting the validation context into a JobResult for reporting.
 import logging
 import time
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from datura.requests.miner_requests import ExecutorSSHInfo
 from payload_models.payloads import MinerJobRequestPayload
@@ -79,9 +79,16 @@ def rental_pay_flags(rented_data: RentedExecutorsResponse | None, executor_uuid)
     uuid = str(executor_uuid)
     is_spot = bool(rented_data and executor_uuid in rented_data.spot_executor_ids)
     connected = rented_data.provider_discord_connected_executor_ids if rented_data else None
+    is_on_spot_pay_list = bool(is_spot and executor_uuid in rented_data.provider_spot_executor_ids)
+    executor_config = rented_data.executor_configs.get(uuid) if rented_data else None
+    # the FLEX rule is the rental_price algorithm's; under another one the node stays the Spot node the lists make it
+    is_flex = bool(
+        executor_config and executor_config.tier == "flex" and settings.incentive.algorithm == "rental_price"
+    )
     return {
-        "is_spot": is_spot,
-        "is_on_spot_pay_list": bool(is_spot and executor_uuid in rented_data.provider_spot_executor_ids),
+        "is_spot": is_spot and not is_flex,
+        "is_on_spot_pay_list": is_on_spot_pay_list and not is_flex,
+        "is_flex": is_flex,
         "is_new_rentals_paused": bool(rented_data and executor_uuid in rented_data.new_rentals_paused_executor_ids),
         "is_in_maintenance": bool(rented_data and executor_uuid in rented_data.maintenance_executor_ids),
         "is_provider_email_held": bool(
@@ -120,6 +127,7 @@ class ResultHandler:
         log_text: str,
         success: bool,
         validation_event: ValidationEvent | None = None,
+        hold_reset: Callable[[dict], bool] | None = None,
     ) -> JobResult:
         """Handle task result by persisting verification data and building JobResult.
 
@@ -131,6 +139,8 @@ class ResultHandler:
             log_text: Log message for this result
             success: Whether validation succeeded
             validation_event: Structured final validation outcome
+            hold_reset: given a verified-job reset's clear_verified_job_info arguments, files it for the cycle end
+                and returns True, or returns False and the reset is sent here (DAH-3405)
 
         Returns:
             JobResult containing all validation outcomes
@@ -166,6 +176,7 @@ class ResultHandler:
                 verified_job_info=verified_job_info,
                 context=context,
                 success=success,
+                hold_reset=hold_reset,
             )
         else:
             logger.info("DRY_RUN: Skipping Redis persistence")
@@ -203,6 +214,15 @@ class ResultHandler:
             if rented_data
             else None
         )
+        filler_revenue_per_gpu_hour_at_spot_sample = (
+            rented_data.get_filler_revenue_per_gpu_hour(
+                BASE_GPU_MAP.get(gpu_model or ""),
+                gpu_count,
+                settings.get_filler_revenue_min_gpu_hours(is_spot=True),
+            )
+            if pay_flags["is_flex"]
+            else None
+        )
         filler_revenue_usd_per_hour = (
             rented_data.get_filler_revenue_usd_per_hour(
                 BASE_GPU_MAP.get(gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
@@ -217,7 +237,8 @@ class ResultHandler:
             {
                 **(context.state.specs or {}),
                 "tdx_attestation_passed": context.tdx_attestation_passed,
-                "is_spot": is_spot,
+                # the raw Spot list: FLEX pay does not change the tier the backend stores and shows
+                "is_spot": bool(rented_data and executor_info.uuid in rented_data.spot_executor_ids),
             }
         )
         specs = self._specs_with_verifyx_ema_hold(context, specs, validation_event)
@@ -289,6 +310,7 @@ class ResultHandler:
             is_provider_banned=context.is_provider_banned,
             rental_created_at=self._get_rental_created_at(context),
             filler_revenue_per_gpu_hour=filler_revenue_per_gpu_hour,
+            filler_revenue_per_gpu_hour_at_spot_sample=filler_revenue_per_gpu_hour_at_spot_sample,
             filler_revenue_usd_per_hour=filler_revenue_usd_per_hour,
             tdx_attestation_passed=context.tdx_attestation_passed,
             gpu_attestation_passed=context.gpu_attestation_passed,
@@ -383,6 +405,7 @@ class ResultHandler:
         verified_job_info: dict,
         context: Context,
         success: bool,
+        hold_reset: Callable[[dict], bool] | None = None,
     ) -> None:
         """Persist verification data to Redis based on validation outcome.
 
@@ -392,6 +415,7 @@ class ResultHandler:
             verified_job_info: Previous verification info
             context: Pipeline context with verification state
             success: Whether validation succeeded
+            hold_reset: see handle_result
         """
         if success:
             # On success, update verification data if we have GPU info
@@ -420,7 +444,7 @@ class ResultHandler:
                     "executor_port": context.executor.port,
                     **({"job_batch_id": context.config.job_batch_id} if context.config.job_batch_id else {}),
                 }
-                await self.redis_service.clear_verified_job_info(
+                reset = dict(
                     miner_hotkey=miner_hotkey,
                     executor_id=executor_id,
                     prev_info=verified_job_info,
@@ -430,14 +454,19 @@ class ResultHandler:
                     reanchor_uuids=(context.state.gpu_uuids or '') if context.gpu_reanchor else '',
                     respec=(context.state.gpu_model_count or '') if context.gpu_respec else '',
                 )
+                if hold_reset is not None and hold_reset(reset):
+                    return
+                await self.redis_service.clear_verified_job_info(**reset)
             else:
                 # a full set of other cards stays anchored when a later check failed, or it re-anchors every cycle
                 reanchor_uuids = (context.state.gpu_uuids or '') if context.gpu_reanchor else ''
                 await self.redis_service.set_verified_job_info(
                     miner_hotkey=miner_hotkey,
                     executor_id=executor_id,
-                    prev_info={**verified_job_info, GPU_ANCHOR_KEY: reanchor_uuids} if reanchor_uuids else verified_job_info,
+                    # a cleared anchor marks the re-anchor as this pass's own change (kept over a concurrent write)
+                    prev_info={**verified_job_info, GPU_ANCHOR_KEY: ""} if reanchor_uuids else verified_job_info,
                     success=False,
+                    uuids=reanchor_uuids,
                 )
 
     @staticmethod

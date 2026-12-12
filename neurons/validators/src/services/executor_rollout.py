@@ -111,7 +111,12 @@ ROLLOUT_FAILURE_REASONS = frozenset(
         ExecutorImageMessages.OUTDATED.reason,
     }
 )
+# DAH-6951: the causes of a verified-job reset the rollout window may explain, read off the reset's own evidence: a read
+# that did not finish. A reset a finished finding set (GPU_BANNED, EXECUTOR_DUPLICATE, NVML_DIGEST_MISMATCH,
+# SPEC_CHANGED, GPU_COUNT_ZERO) is sent at once, whatever ended the run after it (a session found closed afterwards).
+ROLLOUT_RESET_CAUSES = ROLLOUT_FAILURE_REASONS | {AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED.value}
 _OUTDATED = ExecutorImageMessages.OUTDATED.reason
+_NODE_ACCOUNT_UNVERIFIED = AvailabilityErrorCode.NODE_ACCOUNT_UNVERIFIED.value
 # The ways a run ends with score 0 and the OUTDATED report attached instead of failing at the
 # image check: a rented executor's image check passes and the tenant-enforcement halt ends the run
 # (RENTED); a run that reaches finalize ends on VALIDATION_COMPLETED.
@@ -231,6 +236,11 @@ class RolloutWindow:
         if self.grace_cycles <= 0 or self.opened_job_block is None:
             return False
         return job_block >= self.opened_job_block and 0 < self.cycles_seen <= self.grace_cycles
+
+    def a_new_window_may_open(self) -> bool:
+        """True when no window was ever opened, or one uncovered cycle has published since: a digest change seen now
+        opens a window (ExecutorRolloutTracker). DAH-6951: read at cycle start, for the early publishes."""
+        return self.opened_job_block is None or self.cycles_seen >= self.grace_cycles + 2
 
     def previous_reads_current(self, job_block: int) -> bool:
         """DAH-6560: a node still on the release just replaced reads CURRENT, not OUTDATED, in this cycle."""
@@ -380,7 +390,7 @@ class ExecutorRolloutTracker:
 
     def _a_new_window_may_open(self, state: RolloutState) -> bool:
         """True when no window was ever opened, or one uncovered cycle has published since."""
-        return state.opened_job_block is None or state.cycles_seen >= self.grace_cycles + 2
+        return self._window(state).a_new_window_may_open()
 
     async def _close_the_window_when_it_is_over(
         self, state: RolloutState, job_block: int
@@ -458,6 +468,27 @@ def _observed_digest(result: JobResult) -> str | None:
     return observed_executor_digest(result.spec or {})
 
 
+def withholdable_reason(score: float, reason: str | None) -> str | None:
+    """The reason a covering window could withhold a run with this score and final reason for (rollout_grace_reason
+    before its window and digest tests), or None when no window ever withholds it."""
+    # DAH-6845: a rented OUTDATED node keeps its score, so a run that ended at 0 without failing got it elsewhere
+    return reason if score <= 0 and reason in ROLLOUT_FAILURE_REASONS else None
+
+
+def a_rollout_may_withhold_the_reset(evidence: dict, score: float, run_reason: str | None) -> bool:
+    """DAH-6951: a verified-job reset waits for the cycle end only when a rollout window could withhold its run
+    (withholdable_reason) and its own cause is a read that did not finish (ROLLOUT_RESET_CAUSES). A finding, the
+    host-confirmed GPU runtime fault of a rented node included, never waits; nor does an account read that timed out
+    (a stall), only one whose session closed under it."""
+    cause = evidence.get("reason_code")
+    return (
+        cause in ROLLOUT_RESET_CAUSES
+        and (cause != _NODE_ACCOUNT_UNVERIFIED or bool(evidence.get("session_closed_under_read")))
+        and not evidence.get("host_gpu_fault_reset")
+        and withholdable_reason(score, run_reason) is not None
+    )
+
+
 def rollout_grace_reason(result: JobResult, window: RolloutWindow, job_block: int) -> str | None:
     """The reason code this result's verdict is withheld for, or None when the verdict stands.
 
@@ -469,10 +500,10 @@ def rollout_grace_reason(result: JobResult, window: RolloutWindow, job_block: in
     later check of its own (pod not running, filler killed) failed for that reason, OUTDATED or not;
     and a result with a score is never touched.
     """
-    if not window.covers(job_block) or result.score > 0:
+    if not window.covers(job_block):
         return None
-    reason = result.failure_reason_code
-    if reason not in ROLLOUT_FAILURE_REASONS:
+    reason = withholdable_reason(result.score, result.failure_reason_code)
+    if reason is None:
         return None
     # OUTDATED is withheld whatever the observed digest says: old = not pulled yet, new = the
     # validator's own snapshot predated the push. Every other reason on an executor that already
@@ -562,7 +593,7 @@ def withhold_renter_gpu_reset_verdicts(
                 _m(
                     "Verdict withheld: the validator's Redis was unavailable"
                     if redis_fault
-                    else "Verdict withheld: the port check was deferred for disk pressure"
+                    else "Verdict withheld: the port check was deferred (its event names the cause)"
                     if port_check_deferred
                     else "Verdict withheld: the renter is resetting the node's GPUs, its power tier is unknown, or the task had no time left for a check",
                     extra={
@@ -608,6 +639,7 @@ RENTAL_CHANGE_REASONS = frozenset(
     {
         PortCountMessages.INSUFFICIENT_PORTS.reason,
         RentalVerificationMessages.FAILED.reason,
+        RentalVerificationMessages.PROBE_SKIPPED_FOR_AN_UNLISTED_POD.reason,
         GpuUsageMessages.USAGE_HIGH.reason,
         ExecutorImageMessages.OUTDATED.reason,
     }
@@ -665,7 +697,8 @@ async def withhold_rental_change_verdicts(
     redis_service: RedisService,
     published_early: set[str],
 ) -> tuple[dict[str, list[JobResult]], list[WithheldVerdict]]:
-    """DAH-6564: a ports, rental-check, GPU-usage or free-node outdated-image failure on a node whose pods or
+    """DAH-6564: a ports, rental-check (DAH-7586: also a probe skipped for an unlisted pod), GPU-usage or free-node
+    outdated-image failure on a node whose pods or
     fillers changed between the cycle-start list and the cycle-end list gets no verdict, at most
     MAX_RENTAL_CHANGE_WITHHELD_CYCLES cycles since the node's last real pass. No cycle-end list, or Redis not
     answering: every verdict stands."""
@@ -777,6 +810,7 @@ def _held_for_renter_gpu_reset(result: JobResult) -> bool:
 _FRESH_PAY_FIELDS = (
     "is_spot",
     "is_on_spot_pay_list",
+    "is_flex",
     "is_provider_email_held",
     "provider_discord_connected",
     "is_new_rentals_paused",
@@ -900,7 +934,14 @@ async def carry_renter_gpu_reset_results(
                     "is_provider_banned": _banned_now(
                         rented_data, miner_hotkey, miner_coldkeys.get(miner_hotkey), previous, held
                     ),
-                    "filler_revenue_per_gpu_hour": _filler_revenue_now(rented_data, previous, previous.is_spot),
+                    # into or out of FLEX the average is read as the held run's tier reads it; any other result
+                    # keeps the read of the tier it was scored on
+                    "filler_revenue_per_gpu_hour": _filler_revenue_now(
+                        rented_data, previous, held.is_spot if held.is_flex or previous.is_flex else previous.is_spot
+                    ),
+                    "filler_revenue_per_gpu_hour_at_spot_sample": _flex_spot_sample_filler_revenue_now(
+                        rented_data, previous, held.is_flex
+                    ),
                     "filler_revenue_usd_per_hour": (
                         rented_data.get_filler_revenue_usd_per_hour(
                             BASE_GPU_MAP.get(previous.gpu_model or ""), settings.FILLER_REVENUE_MIN_GPU_HOURS
@@ -950,6 +991,9 @@ def _carried_row(
             "is_provider_banned": _banned_now(rented_data, miner_hotkey, miner_coldkey, previous, held),
             "filler_revenue_per_gpu_hour": _filler_revenue_now(
                 rented_data, previous, pay_flags.get("is_spot", previous.is_spot)
+            ),
+            "filler_revenue_per_gpu_hour_at_spot_sample": _flex_spot_sample_filler_revenue_now(
+                rented_data, previous, pay_flags.get("is_flex", previous.is_flex)
             ),
             "filler_revenue_usd_per_hour": (
                 rented_data.get_filler_revenue_usd_per_hour(
@@ -1135,6 +1179,17 @@ def _filler_revenue_now(rented_data: RentedExecutorsResponse | None, previous: J
         previous.gpu_count,
         settings.get_filler_revenue_min_gpu_hours(is_spot),
     )
+
+
+def _flex_spot_sample_filler_revenue_now(
+    rented_data: RentedExecutorsResponse | None, previous: JobResult, is_flex: bool
+) -> float | None:
+    """This cycle's filler average at the Spot sample size, which only a FLEX node reads next to its own."""
+    if not is_flex:
+        return None
+    if rented_data is None:
+        return previous.filler_revenue_per_gpu_hour_at_spot_sample
+    return _filler_revenue_now(rented_data, previous, is_spot=True)
 
 
 async def _spend_kept_result(redis_service: RedisService, miner_hotkey: str, held: JobResult) -> bool:

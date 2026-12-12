@@ -23,6 +23,7 @@ def _client(server: FakeServer) -> ComputeClient:
     client.miner_service.redis_service.redis = FakeRedis(server=server)
     client.in_flight_drivers = set()
     client.is_reply_being_sent = False
+    client.draining = False
     client._lead_lock = None
     client._lead_task = None
     client.message_queue = compute_client.OutgoingMessages()
@@ -329,3 +330,32 @@ def test_run_sh_execs_the_connector() -> None:
 def test_the_sigterm_drain_outlasts_a_delete_s_container_stop() -> None:
     # a normal pod delete is the 30 s stop grace plus the volume wipe; a shorter drain cuts it and the node stays DELETING
     assert compute_client.SIGTERM_DRAIN_SECONDS >= CONTAINER_STOP_GRACE_SECONDS + 15
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_type", [compute_client.BackupContainerRequest, compute_client.RestoreContainerRequest])
+async def test_a_storage_operation_received_during_the_drain_is_left_for_the_new_leader(request_type) -> None:
+    """DAH-7696: storage operations sent in the last seconds of a drain were cut mid-dispatch and sat until the stale
+    sweep. The backend sends them again to the new leader, so the draining pod must not start them."""
+    client = _client(FakeServer())
+    client.miner_drivers = asyncio.Queue()
+    client.resumed_creates_report = None
+    client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: request_type.model_construct())
+    client.miner_driver = MagicMock()
+    client.draining = True
+
+    await client.handle_message('{"command": 1}')
+
+    client.miner_driver.assert_not_called()
+    assert not client.in_flight_drivers
+
+
+@pytest.mark.asyncio
+async def test_sigterm_marks_the_connector_draining(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(compute_client, "CONNECTOR_READY_FILE", str(tmp_path / "ready"))
+    exited, _ = _fake_exit(monkeypatch)
+    client = _client(FakeServer())
+
+    await _sigterm(client, exited, 3)
+
+    assert client.draining

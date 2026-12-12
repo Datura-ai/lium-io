@@ -492,9 +492,12 @@ async def test_delete_proceeds_as_before_when_the_wipe_fails(
     result = await asyncio.wait_for(_delete(docker_service, payload), timeout=5)
 
     assert isinstance(result, ContainerDeleted)
-    assert order[0] == ("ssh", _bounded(WIPE_CMD, 0.05))
-    # at most a wipe, the wait and the second wipe stand before the removal
-    assert ("remove", payload.container_name) in order[:4]
+    # a failed first wipe falls back to the SDK stop with its grace, not the own-connection wait
+    assert order[:3] == [
+        ("ssh", _bounded(WIPE_CMD, 0.05)),
+        ("stop", payload.container_name),
+        ("remove", payload.container_name),
+    ]
 
 
 @pytest.mark.asyncio
@@ -504,7 +507,10 @@ async def test_delete_removes_the_pods_kept_edit_containers_before_its_volume(do
     async def answer(command: str):
         if "docker ps -a" in command and "kept_unmounted_dirty_" in command:
             # another pod's kept container is never touched, even if a listing carried it
-            return _make_ssh_command_result(stdout="kept_unmounted_dirty_1700 idkept\nkept_unmounted_dirtyx_1 idother\n")
+            # two copies: an edit whose parked layer was unreadable kept another one next to the earlier one
+            return _make_ssh_command_result(
+                stdout="kept_unmounted_dirty_1700 idkept\nkept_unmounted_dirty_1800 idkept2\nkept_unmounted_dirtyx_1 idother\n"
+            )
         return await _host_answers()(command)
 
     order = _wire_delete(docker_service, monkeypatch, answer)
@@ -521,9 +527,9 @@ async def test_delete_removes_the_pods_kept_edit_containers_before_its_volume(do
 
     assert isinstance(result, ContainerDeleted)
     rm_kept = [i for i, (kind, command) in enumerate(order) if kind == "ssh" and "docker rm -fv" in command]
-    assert len(rm_kept) == 1
-    assert "idkept" in order[rm_kept[0]][1] and "idother" not in order[rm_kept[0]][1]
-    assert rm_kept[0] < order.index(("remove_volume", "volume_dirty"))
+    removed = " ".join(order[i][1] for i in rm_kept)
+    assert "idkept " in f"{removed} " and "idkept2" in removed and "idother" not in removed
+    assert max(rm_kept) < order.index(("remove_volume", "volume_dirty"))
 
 
 @pytest.mark.asyncio
@@ -574,7 +580,8 @@ async def test_delete_skips_the_wipe_while_a_backup_dispatch_holds_the_volume(do
 
     assert isinstance(result, ContainerDeleted)
     assert not any(step == ("ssh", _bounded(WIPE_CMD, _VOLUME_WIPE_TIMEOUT_SEC)) for step in order)
-    assert ("remove", payload.container_name) in order
+    # a skipped wipe keeps the SDK stop with its grace, as a failed one does
+    assert order[:2] == [("stop", payload.container_name), ("remove", payload.container_name)]
 
 
 @pytest.mark.parametrize(

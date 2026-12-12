@@ -250,6 +250,8 @@ def _host_gpu_fault_reset(ctx: Context, failure: ScrapeFailure, check_id: str) -
         "pod_id": pod_ids[0],
         "rented_pod_ids": pod_ids,
         "scrape_error": failure.scrape_error,
+        # DAH-6951: a fault the host confirmed, not a read cut short: the reset is never held for a rollout window
+        "host_gpu_fault_reset": True,
     }
     if failure.gpu_scrape_error is not None:
         evidence["gpu_scrape_error"] = failure.gpu_scrape_error
@@ -378,7 +380,7 @@ class MachineSpecScrapeCheck:
 
     async def _scrape_with_liumd(self, ctx: Context, timeout: int) -> CheckResult:
         """The liumd machine-scrape document; any failure is the check's failure."""
-        from services.local_verify_client import LocalVerifyAnswer
+        from services.executor_api_client import LiumdAnswer
 
         from ..liumd_facts import start_liumd_facts
 
@@ -394,7 +396,7 @@ class MachineSpecScrapeCheck:
             return self._fail_liumd(
                 ctx, None, f"{type(exc).__name__}: {exc}"[:300], reason="error"
             )
-        if not isinstance(answer, LocalVerifyAnswer):
+        if not isinstance(answer, LiumdAnswer):
             return self._fail_liumd(ctx, answer)
         if not answer.specs:
             return self._fail_liumd(ctx, answer, "empty liumd specs")
@@ -553,6 +555,7 @@ class MachineSpecScrapeCheck:
             state_updates.update(
                 kernel_gpu_uuids=view.uuids,
                 kernel_gpu_uuids_read_attempted=True,
+                kernel_gpu_read_failed=view.read_failed,
                 kernel_gpu_foreign_mounts=view.foreign_mounts,
                 kernel_gpu_minors=view.minors,
                 kernel_gpu_pcis=view.pcis,
@@ -577,10 +580,10 @@ class MachineSpecScrapeCheck:
         reason: str | None = None,
     ) -> CheckResult:
         from services.liumd_exec_client import LiumdRefusal
-        from services.local_verify_client import LocalVerifyUnavailable
+        from services.executor_api_client import LiumdUnavailable
 
         if reason is None:
-            if isinstance(answer, LocalVerifyUnavailable):
+            if isinstance(answer, LiumdUnavailable):
                 reason = answer.reason or "unavailable"
                 detail = detail or answer.detail
             elif isinstance(answer, LiumdRefusal):

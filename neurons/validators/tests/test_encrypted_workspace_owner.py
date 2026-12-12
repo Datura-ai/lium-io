@@ -5,8 +5,8 @@ not by assuming the chown was enough."""
 from types import SimpleNamespace
 
 import pytest
-
 from services.docker_service import DockerService
+from ssh_channel_double import create_process_answering_through
 
 
 class _FakeSshClient:
@@ -15,6 +15,8 @@ class _FakeSshClient:
     def __init__(self, results: list[tuple[int, str]]) -> None:
         self._results: list[tuple[int, str]] = results
         self.commands_called: list[str] = []
+        # each command is bounded on the host, so it opens its channel with create_process
+        self.create_process = create_process_answering_through(self.run)
 
     async def run(self, command: str, check: bool = True):
         self.commands_called.append(command)

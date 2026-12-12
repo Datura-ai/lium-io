@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, replace
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from protocol.vc_protocol.compute_requests import RentedExecutor, RentedExecutorsResponse
 from services.const import DEFAULT_JOB_OWNER_LIUM, MIN_PORT_COUNT, PORT_VERIFY_FIRST_MISS_TTL_SECONDS
@@ -22,7 +22,7 @@ from ..host_disk import (
     parse_disk_pressure,
 )
 from ..messages import PortConnectivityMessages as Msg
-from ..messages import TenantEnforcementMessages, render_message
+from ..messages import MessageTemplate, TenantEnforcementMessages, render_message
 from ..pipeline import CheckResult, Context
 from .rental_owner import rental_of_this_node
 from .task_time import task_seconds_left
@@ -90,8 +90,11 @@ class _PressureGate:
     # DAH-5851: an idle node's deferred cycle is withheld, and the backend sweeps a row unpublished for 45 min,
     # so an idle node defers once in a row; a rented one up to DISK_PRESSURE_MAX_DEFERRALS
     max_deferrals: int = DISK_PRESSURE_MAX_DEFERRALS
+    # the disk reading's own verdict; never set for a deferral the reading did not ask for
     would_defer: bool = False
     deferred: bool = False
+    # DAH-7833: why this cycle deferred, so the structured fields name the cause the event text names
+    defer_cause: Literal["disk_pressure", "no_test_container"] = "disk_pressure"
 
     def event_fields(self) -> _PressureGateFields:
         if self.reading is None:
@@ -225,6 +228,20 @@ class PortConnectivityCheck:
                 extra=extra,
             )
             return CheckResult(passed=False, event=event, fatal=True)
+        if result.batch_start_hung and not result.host_runtime_fault:
+            # DAH-7833: Docker started no test container, so no port was measured: the same stuck Docker root the
+            # disk gate defers for, caught after its reading came in under the threshold. Not when DinD's sshd also
+            # never answered: that is the host-down fault, and deferring it would delay the renter's billing stop
+            gate = await self._defer_unmeasured(ctx, gate)
+            if gate.deferred:
+                return await self._deferred(
+                    ctx,
+                    gate,
+                    extra,
+                    busy_ports=set(rented_ports) | set(filler_ports),
+                    cause="no port test container started",
+                    template=Msg.VERIFY_DEFERRED_NO_TEST_CONTAINER,
+                )
         if result.dind_skipped:
             # DAH-6376: no DinD probe ran, so Sysbox is unmeasured, neither a pass nor a miss: it keeps the request
             # (a provider-side scrape timeout is not turned into SYSBOX_REQUIRED_MISSING)
@@ -514,6 +531,18 @@ class PortConnectivityCheck:
                 memory = None
         return replace(gate, memory=memory, sysbox_verified=sysbox_verified, deferrals_in_a_row=deferrals)
 
+    async def _defer_unmeasured(self, ctx: Context, gate: _PressureGate) -> _PressureGate:
+        # the pressured reading's bounds: an eligible node, a memory to republish, deferrals left, a fresh memory
+        if not (
+            settings.DISK_PRESSURE_GATE_ENFORCEMENT_ENABLED
+            and gate.deferral_eligible
+            and gate.memory is not None
+            and gate.deferrals_in_a_row < gate.max_deferrals
+            and _has_fresh_completed_check((ctx.miner_hotkey, ctx.executor.uuid))
+        ):
+            return gate
+        return await self._reserve_pressure_deferral(ctx, replace(gate, defer_cause="no_test_container"))
+
     async def _reserve_pressure_deferral(self, ctx: Context, gate: _PressureGate) -> _PressureGate:
         deferred = True
         deferrals = gate.deferrals_in_a_row
@@ -590,7 +619,14 @@ class PortConnectivityCheck:
             return False
 
     async def _deferred(
-        self, ctx: Context, gate: _PressureGate, extra: dict[str, object], *, busy_ports: set[int]
+        self,
+        ctx: Context,
+        gate: _PressureGate,
+        extra: dict[str, object],
+        *,
+        busy_ports: set[int],
+        cause: str | None = None,
+        template: MessageTemplate = Msg.VERIFY_DEFERRED,
     ) -> CheckResult:
         """No containers on a Docker root whose sync already stalls: the last completed check's ports are
         republished (PortCountCheck withholds an idle node's verdict; a rented node's free GPUs stay listed on them
@@ -605,7 +641,8 @@ class PortConnectivityCheck:
             "sysbox_runtime": sysbox,
             "verified_port_count": len(pairs),
             "probed_port_count": len(pairs),
-            "disk_pressure_deferred": True,
+            "disk_pressure_deferred": gate.defer_cause == "disk_pressure",
+            "port_check_deferred_cause": gate.defer_cause,
             "disk_pressure_deferrals_in_a_row": deferrals,
             "verified_ports_now_busy": len(gate.memory.pairs) - len(pairs),
         }
@@ -623,15 +660,20 @@ class PortConnectivityCheck:
             probed_port_count=len(pairs),
             verified_port_pairs=list(pairs),
             port_check_deferred=True,
+            port_check_deferred_cause=gate.defer_cause,
         )
         event = render_message(
-            Msg.VERIFY_DEFERRED,
+            template,
             ctx=ctx,
             check_id=self.check_id,
             what={
                 "message": (
-                    f"sync -f on the Docker root took {gate.reading.syncfs_seconds} s"
-                    f"{' (timed out)' if gate.reading.syncfs_timed_out else ''}; "
+                    (
+                        cause
+                        or f"sync -f on the Docker root took {gate.reading.syncfs_seconds} s"
+                        f"{' (timed out)' if gate.reading.syncfs_timed_out else ''}"
+                    )
+                    + "; "
                     f"{len(pairs)} ports from the last completed check republished, "
                     f"deferral {deferrals} of {gate.max_deferrals}"
                 ),

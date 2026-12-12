@@ -7,6 +7,7 @@ containers under the validator's SSH sessions, and the cycle read the fleet as 1
 """
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import asyncssh
@@ -212,6 +213,7 @@ def _validator_process(tracker: ExecutorRolloutTracker) -> Validator:
     validator_process = Validator.__new__(Validator)
     validator_process.default_extra = {}
     validator_process.rollout_tracker = tracker
+    validator_process.miner_service = _miner_service({})
     return validator_process
 
 
@@ -262,6 +264,7 @@ def _miner_service(published: dict[tuple[str, str], list[dict]]) -> MinerService
     service = MinerService.__new__(MinerService)
     service.cycle_published_availability = published
     service.publish_machine_specs = AsyncMock()
+    service.task_service = SimpleNamespace(take_held_resets=lambda job_batch_id: [])
     return service
 
 
@@ -343,6 +346,35 @@ async def test_a_session_lost_with_only_a_reaped_pod_state_still_publishes_it():
         [lost], "5Miner", "5Cold", is_whole_miner_batch=False
     )
     assert lost.pod_states == [reaped] and lost.availability_errors is None
+
+
+@pytest.mark.asyncio
+async def test_a_withheld_verdict_still_delivers_its_pod_states_and_no_spec():
+    """DAH-7816 review: a rental probe held for the cycle-end read (a rental since the snapshot) read the containers of
+    the pods the backend is deleting, and the withheld result took those states with it, so the backend never learnt
+    a container was gone. They go out in the PodStatesReport alone; no spec, so the verdict stays withheld."""
+    validator_process = _validator_process(_tracker(_FakeRedis()))
+    validator_process.miner_service = _miner_service({})
+    validator_process.miner_service.redis_service = AsyncMock()
+    held = _scored("node-1")
+    observed_at = datetime.now(UTC)
+    held.pod_states = [
+        PodContainerState(pod_id="pod-gone", container_state=ContainerState.ABSENT, observed_at=observed_at),
+        PodContainerState(pod_id="pod-still", container_state=ContainerState.RUNNING, observed_at=observed_at),
+    ]
+    quiet = _scored("node-2")
+
+    await validator_process.publish_withheld_pod_states(
+        [WithheldVerdict(miner_hotkey="5Miner", result=held), WithheldVerdict(miner_hotkey="5Miner", result=quiet)]
+    )
+
+    publish = validator_process.miner_service.redis_service.publish
+    assert [call.args[0] for call in publish.await_args_list] == ["POD_STATES_CHANNEL"]
+    sent = publish.await_args.args[1]
+    assert sent["miner_hotkey"] == "5Miner" and sent["executor_uuid"] == held.executor_info.uuid
+    states = {s["pod_id"]: s["container_state"] for s in sent["pod_states"]}
+    assert states == {"pod-gone": "absent", "pod-still": "running"}
+    validator_process.miner_service.publish_machine_specs.assert_not_awaited()
 
 
 @pytest.mark.asyncio

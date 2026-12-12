@@ -1,5 +1,6 @@
 import re
 
+# The preflight image copies this file without the datura package: no datura import here.
 MIN_JOB_TAKEN_TIME = 20
 
 # the plugin aliases new rental volumes are created on: v3 with LOOPBACK_PLUGIN_V3_ENABLED, else v2
@@ -158,6 +159,8 @@ GPU_WEDGE_SWEEP_SETTLE_SECONDS = 5  # let GPU state settle after a container is 
 MIN_PORT_COUNT = 3
 # DAH-3698: a pod needs only its SSH port (plus one for Jupyter); generate_portMappings creates it from that many.
 MIN_POD_PORT_COUNT = 1
+# the most port mappings a create may ask for besides SSH and Jupyter; more is refused, not cut
+MAX_POD_PORT_MAPPINGS = 256
 # DAH-6376: a new pod's ports stay out of port checks this long, until the backend's rental list shows them
 POD_PORTS_PENDING_TTL_SECONDS = 900
 # DAH-4961: the disk floor the renter listing used to apply itself; an idle node past it now fails
@@ -358,7 +361,7 @@ DPHN_CACHE_VOLUME_PREFIX = "dphn_cache_"
 # volume is a separate decision nobody has made, so the DPHN-only paths keep using their own prefix.
 ENGY_CACHE_VOLUME_PREFIX = "engy_cache_"
 # DAH-6406: a provider's Custom Docker job keeps one cache volume across launches (job_cache_<N>gb_<job>).
-# It follows the Engy cache's rules, without the Engy exception to the free-disk share.
+# It follows the same rules as the Engy cache.
 JOB_CACHE_VOLUME_PREFIX = "job_cache_"
 FILLER_CACHE_VOLUME_PREFIXES = (DPHN_CACHE_VOLUME_PREFIX, ENGY_CACHE_VOLUME_PREFIX, JOB_CACHE_VOLUME_PREFIX)
 # the backend names a job cache exactly job_cache_<N>gb_<12 hex>: a provider's own job_cache_backup is never ours
@@ -371,27 +374,28 @@ def is_cache_volume(name: str, prefixes: tuple[str, ...]) -> bool:
         JOB_CACHE_VOLUME_NAME.fullmatch(name) if prefix == JOB_CACHE_VOLUME_PREFIX else name.startswith(prefix)
         for prefix in prefixes
     )
-# DAH-2475: what one node's DPHN cache costs on disk, and how much room the node must keep free after
-# downloading it. The floor mirrors the backend's EXECUTORS_FILTER_MIN_GB — below it the node drops out
+# DAH-2475: what a DPHN cache volume costs on disk (the model weights, GiB; the runtime the worker installs), and how
+# much room the node must keep free after downloading it. The sizes mirror the backend's Dolphin free-disk gate
+# (DPHN_MIN_FREE_DISK_GB): a model change moves both. The floor mirrors the backend's EXECUTORS_FILTER_MIN_GB — below it the node drops out
 # of the rental listing, where neither renters nor fillers can reach it — and the margin is headroom
 # above that floor. Duplicated here on purpose: only the host knows whether the cache already exists,
 # so the affordability decision has to live next to that fact. Keep in step with the backend.
-DPHN_CACHE_SIZE_GB = 40
+DPHN_WEIGHTS_CACHE_VOLUME_PREFIX = f"{DPHN_CACHE_VOLUME_PREFIX}hf_"
+DPHN_WEIGHTS_CACHE_SIZE_GB = 476
+DPHN_RUNTIME_CACHE_SIZE_GB = 14
 DPHN_CACHE_LISTING_FLOOR_GB = 100
 DPHN_CACHE_FREE_MARGIN_GB = 50
-# DAH-5014: an Engy checkpoint (up to ~1.6 TB) is downloaded into a persistent cache only when it is at
-# most this share of the node's real free disk. The backend puts its size in the name
-# (engy_cache_hf_<N>gb_...): the wire CacheVolume has no size field.
+# DAH-5014: a cache (an Engy checkpoint is up to ~1.6 TB) is downloaded only when it is at most this share of
+# the node's real free disk, or FILLER_CACHE_MIN_FREE_BESIDE_GB stays free. The backend puts its size in the
+# name (engy_cache_hf_<N>gb_...): the wire CacheVolume has no size field.
 FILLER_CACHE_MAX_FREE_DISK_SHARE = 0.3
 # DAH-5192: a FILLER's run volume (/root, preallocated) when its Engy checkpoint is in the mounted cache
 # (/root/models): the weights are not in it, so it needs room only for kernels, logs and scratch. The
 # backend's size (1900 GB for kimi-k3) still applies when the cache is refused. Tune here.
 FILLER_RUN_VOLUME_GB_BESIDE_ENGY_CACHE = 100
-# DAH-5192: an Engy checkpoint over FILLER_CACHE_MAX_FREE_DISK_SHARE of free disk is cached only when the node
-# still has this much free beside it. The backend gives kimi-k3 only to a node with 1900 + 100 GB free
-# (strategies.py required_free_disk_gb), and the cache stays used: with less beside it, the node never fits
-# the model again and the cache is dead disk. Below it the run re-downloads into its own volume.
-ENGY_CACHE_MIN_FREE_BESIDE_GB = 2000
+# A cache download over FILLER_CACHE_MAX_FREE_DISK_SHARE of free disk is still granted when the node keeps this
+# much free beside it: a node with that room serves a rental or the next filler with the cache on it.
+FILLER_CACHE_MIN_FREE_BESIDE_GB = 2000
 # DAH-5192: an Engy cache volume holding less than this share of its checkpoint (size in its name) is a
 # partial download, e.g. one a rental interrupted. It is kept and remounted, so the next run resumes it file
 # by file, but what is still missing is charged like a download.
@@ -441,14 +445,12 @@ RENTAL_CONTAINER_PREFIXES = ("pod_", "filler_", "container_", "health_check_")
 # the value is the pod id (a filler's run id, a probe's own name). The stale cleanup reaps only a
 # labelled container whose pod is no longer live, so a provider's container is never touched.
 LIUM_POD_ID_LABEL = "io.lium.pod_id"
+# DAH-6531: the backend's create command id that made a pod container (ContainerCreateRequest.command_id; every
+# placement gets a new one). The delete for the node a moved pod left removes only what that create made.
+LIUM_CREATE_COMMAND_LABEL = "io.lium.create_command_id"
 # Backend ownership lookups (one sequential request each) the stale cleanup makes per node per cycle;
 # the rest of a host's pod_/filler_ candidates wait for a later cycle, so a host cannot flood the backend.
 LIUM_WORKLOAD_LOOKUPS_PER_CYCLE = 10
-# A pod or filler container created before the label: reaped only when the backend's record of
-# that pod or filler run confirms it ended.
-LEGACY_LIUM_CONTAINER_NAME = re.compile(
-    r"^(?:pod|filler)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:__prev|__stopped)?$"
-)
 # The backend's own probe, created over SSH and so never labelled: health_check_{uuid4().hex}, or
 # the int(time.time()) suffix it used before (lium-platform orchestrator/executor_health_check.py).
 LIUM_HEALTH_CHECK_CONTAINER_NAME = re.compile(r"^health_check_(?:[0-9a-f]{32}|[0-9]{10})$")
@@ -537,6 +539,10 @@ TDX_WHITELIST = {
             # The same runner digest with pre_launch_script.sh stopping the boot when the sysbox install or its
             # sysbox-runc + --gpus test run fails, the installer pulled only when not cached. Version 9.
             "fa664c7e89ef0dbbf313673b9bb18c642bf404ec0bf6c97d7210d24575f53ebc": 9,
+            # The same runner digest with init_script.sh keeping containers off the VM host before docker starts (no
+            # new connections to the default gateway, no IPv6 forwarding) and pre_launch_script.sh checking it after
+            # its docker restart. Version 10.
+            "bb68bd3ef2965bc425a4611987dd16753c97203622992575f0eb068ccc0c9672": 10,
             # Version 3 (ab4d1433…, July runner sha256:f85b948b…) is gone and its number burned:
             # that runner bakes the STAGING validator hotkey via config_override.py and answers every
             # prod validator with 401. Removed, not demoted: TDX_MINIMUM_COMPOSE_VERSION defaults to 0.

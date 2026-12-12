@@ -545,44 +545,63 @@ async def test_an_image_record_with_no_config_is_not_present_so_the_create_pulls
 
 
 @pytest.mark.asyncio
-async def test_local_image_is_current_when_a_repo_digest_matches_the_registry():
+async def test_registry_digest_asks_with_the_rents_credentials_without_reading_the_local_image():
     api_client = FakeApiClient()
-    api_client.repo_digests = ["ghcr.io/org/app@sha256:old", "ghcr.io/org/app@sha256:remote"]
     client = RentalDockerSdkClient(api_client)
     auth_config = {"username": "renter", "password": "secret"}
 
-    assert await client.local_image_is_current(image="ghcr.io/org/app:prod", auth_config=auth_config) is True
+    digest = await client.registry_digest(image="ghcr.io/org/app@sha256:remote", auth_config=auth_config)
 
-    assert api_client.distribution_calls == [{"image": "ghcr.io/org/app:prod", "auth_config": auth_config}]
+    assert digest == "sha256:remote"
 
-
-@pytest.mark.asyncio
-async def test_local_image_is_stale_when_the_registry_tag_moved():
-    api_client = FakeApiClient()
-    api_client.repo_digests = ["ghcr.io/org/app@sha256:old"]
-    client = RentalDockerSdkClient(api_client)
-
-    assert await client.local_image_is_current(image="ghcr.io/org/app:prod") is False
+    assert api_client.distribution_calls == [{"image": "ghcr.io/org/app@sha256:remote", "auth_config": auth_config}]
 
 
 @pytest.mark.asyncio
-async def test_local_image_is_current_raises_when_the_registry_check_fails():
+async def test_registry_digest_without_credentials_asks_anonymously_never_with_the_clients_own():
+    # docker-py reads auth_config=None as "use the client's configured credentials"
     api_client = FakeApiClient()
-    api_client.inspect_distribution_error = APIError("toomanyrequests")
     client = RentalDockerSdkClient(api_client)
 
-    with pytest.raises(RentalDockerOperationError, match="toomanyrequests"):
-        await client.local_image_is_current(image="ghcr.io/org/app:prod")
+    assert await client.registry_digest(image="ghcr.io/org/app:prod") == "sha256:remote"
+
+    assert api_client.distribution_calls == [{"image": "ghcr.io/org/app:prod", "auth_config": {}}]
 
 
 @pytest.mark.asyncio
-async def test_local_image_is_current_skips_the_registry_for_a_digest_reference():
+async def test_registry_digest_retries_anonymously_when_the_attached_credential_is_refused():
+    # a public image whose attached credential expired is still readable by this rent
     api_client = FakeApiClient()
     client = RentalDockerSdkClient(api_client)
+    auth_config = {"username": "renter", "password": "expired"}
+    answer_anonymous_only = api_client.inspect_distribution
 
-    assert await client.local_image_is_current(image="ghcr.io/org/app@sha256:pinned") is True
+    def inspect_distribution(image, auth_config=None):
+        if auth_config:
+            api_client.distribution_calls.append({"image": image, "auth_config": auth_config})
+            raise APIError("unauthorized")
+        return answer_anonymous_only(image, auth_config=auth_config)
 
-    assert api_client.distribution_calls == []
+    api_client.inspect_distribution = inspect_distribution
+
+    assert await client.registry_digest(image="library/app:prod", auth_config=auth_config) == "sha256:remote"
+    assert [call["auth_config"] for call in api_client.distribution_calls] == [auth_config, {}]
+
+
+@pytest.mark.asyncio
+async def test_registry_digest_raises_when_the_registry_refuses_this_rent():
+    api_client = FakeApiClient()
+    api_client.inspect_distribution_error = APIError("unauthorized")
+    client = RentalDockerSdkClient(api_client)
+
+    with pytest.raises(RentalDockerOperationError, match="unauthorized"):
+        await client.registry_digest(
+            image="ghcr.io/org/app@sha256:remote", auth_config={"username": "renter", "password": "revoked"}
+        )
+    assert [call["auth_config"] for call in api_client.distribution_calls] == [
+        {"username": "renter", "password": "revoked"},
+        {},
+    ]
 
 
 @pytest.mark.asyncio
@@ -790,13 +809,13 @@ async def test_run_container_refuses_a_same_named_network_that_does_not_isolate(
 async def test_run_container_creates_the_container_with_the_spec_labels_and_the_cpu_label():
     api_client = FakeApiClient()
 
-    await RentalDockerSdkClient(api_client).run_container(
-        ContainerRunSpec(image="img", name="pod_t", labels={"io.lium.pod_id": "t"}, cpu_count=4)
-    )
+    spec = ContainerRunSpec(image="img", name="pod_t", labels={"io.lium.pod_id": "t"}, cpu_count=4)
+    await RentalDockerSdkClient(api_client).run_container(spec)
 
     assert api_client.created_container["labels"] == {
         "io.lium.pod_id": "t",
         "io.lium.cpu_count": "4",
+        rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token,
     }
 
 
@@ -2051,9 +2070,34 @@ def test_a_retried_create_never_adopts_a_same_name_container_on_another_bridge()
         RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
     assert api.started == []
 
-    api.container_states = [{"Id": "ours", "Config": {"Image": "img"}, "HostConfig": {"NetworkMode": "guarded-id"}}]
+    ours = {"Image": "img", "Labels": {rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: spec.create_token}}
+    api.container_states = [{"Id": "ours", "Config": ours, "HostConfig": {"NetworkMode": "guarded-id"}}]
     assert RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True) == "ours"
     assert api.started == ["ours"]
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [None, {}, {rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL: "another-create"}],
+    ids=["no-labels", "label-missing", "label-different"],
+)
+def test_a_retried_create_adopts_only_the_container_this_create_labelled(labels):
+    api, spec = _guarded_pod_api()
+    occupant = {"Image": "img", "Labels": labels}
+    api.container_states = [{"Id": "occupant", "Config": occupant, "HostConfig": {"NetworkMode": "guarded-id"}}]
+
+    # its own type: the create's caller keeps a container another create made, never removes it as its own leftover
+    with pytest.raises(rental_docker_sdk.ContainerNameHeldByOtherCreate, match="did not make it"):
+        RentalDockerSdkClient(api)._run_container_sync(spec, adopt_existing=True)
+    assert api.started == []
+
+
+def test_a_create_stamps_its_own_label():
+    api, spec = _guarded_pod_api()
+
+    RentalDockerSdkClient(api)._run_container_sync(spec)
+
+    assert api.created_container["labels"][rental_docker_sdk.RENTAL_CREATE_TOKEN_LABEL] == spec.create_token
 
 
 @pytest.mark.asyncio
