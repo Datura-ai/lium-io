@@ -60,6 +60,9 @@ RENTAL_CONTAINER_NAME = re.compile(
 NO_DOCKER_USER = "no DOCKER-USER chain"
 # What an apply says (exit 3) on a host without any iptables: fail-open, nothing to retry.
 NO_IPTABLES = "no iptables"
+# What an apply reports on stdout when its iptables cannot list FORWARD: the drops are still written, our drop-only
+# FORWARD jump goes first (it lets nothing through), and a missing jump to DOCKER-USER is appended, behind the host's rules.
+FORWARD_UNLISTED = "FORWARD not listed"
 
 Runner = Callable[[str], Awaitable[Any]]
 
@@ -251,8 +254,11 @@ _NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG", "MARK", "CONNMARK")
 # FORWARD's own jump to the new chain goes just ahead of the first rule that can let traffic through: the host's rules
 # that only drop, reject, log or mark stay ahead of it, and none of the host's rules moves. Our chains only drop and
 # otherwise return, so nothing the host's rules block can get through by being reached later.
+# An iptables that cannot list FORWARD (while -C and -I work) never stops the drops: the listing reads as empty, once
+# reported on stdout, and our drop-only jump goes first; Docker's missing jump is appended (see _ENSURE_DOCKER_USER).
+_READ_FORWARD = f'FWD=$($IPT -S FORWARD) || {{ FWD=; [ -n "$FU" ] || echo "{FORWARD_UNLISTED}"; FU=1; }}'
 _FORWARD_AT = (
-    'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; '
+    f"{_READ_FORWARD}; "
     "AT=$(printf '%s\\n' \"$FWD\" | awk '$1 != \"-A\" { next } "
     '{ t = ""; for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") { t = $(i + 1); break } } '
     f't == "" || t ~ /^({"|".join(_NOT_LETTING_THROUGH)})$/ {{ n++; next }} {{ exit }} END {{ print n + 1 }}\')'
@@ -270,7 +276,9 @@ _ENSURE_DOCKER_USER = (
     "$IPT -N DOCKER-USER 2>/dev/null; "
     '$IPT -L DOCKER-USER -n >/dev/null || { echo "DOCKER-USER not created" >&2; exit 4; }; }; '
     "$IPT -C FORWARD -j DOCKER-USER 2>/dev/null; RC=$?; "
-    f'[ $RC -eq 0 ] || {{ [ $RC -eq 1 ] && {{ {_FORWARD_AT}; $IPT -I FORWARD "$AT" -j DOCKER-USER; }}; }} || '
+    f'[ $RC -eq 0 ] || {{ [ $RC -eq 1 ] && {{ {_FORWARD_AT}; '
+    # an unlisted FORWARD (a readable one always has its -P line) hides the host's rules: append, never ahead of them
+    'if [ -z "$FWD" ]; then $IPT -A FORWARD -j DOCKER-USER; else $IPT -I FORWARD "$AT" -j DOCKER-USER; fi; }; } || '
     'fail "FORWARD jump to DOCKER-USER not ensured"'
 )
 # A read changes nothing: no DOCKER-USER chain is reported (exit 3), never created.
@@ -388,7 +396,7 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
     a, b = CHAINS
     fa, fb = FORWARD_CHAINS
     pick_forward = (
-        f'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; FACTIVE=$({_FORWARD_OURS}); '
+        f"{_READ_FORWARD}; FACTIVE=$({_FORWARD_OURS}); "
         f'if [ "$FACTIVE" = {fa} ]; then FNEW={fb}; FOLD={fa}; else FNEW={fa}; FOLD={fb}; fi'
     )
     if forward_only:
@@ -396,8 +404,7 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
             ("probe", _BACKEND_PROBE),
             ("docker-user", _ENSURE_DOCKER_USER),
             ("chains", f"for C in {fa} {fb}; do $IPT -N $C 2>/dev/null; done"),
-            ("read", 'RULES=$($IPT -S DOCKER-USER) || fail "DOCKER-USER not readable"'),
-            ("pick", f"ACTIVE=$({_first_ours('RULES', CHAINS)}); {pick_forward}"),
+            ("pick", pick_forward),
             ("unhook-new", _unhook("FORWARD", "$FNEW")),
             ("flush-new", "$IPT -F $FNEW || fail"),
         ]
@@ -1076,6 +1083,10 @@ async def apply_rules(
         logger.warning("Rental egress: Docker started before the boot copy put the rules back")
         if guarded is not None:
             guarded["boot_late"] = True
+    if FORWARD_UNLISTED in lines:
+        logger.warning("Rental egress: FORWARD could not be listed; our jump went first, Docker's (if missing) last")
+        if guarded is not None:
+            guarded["forward_unlisted"] = True
     if uncounted := [line for line in lines if line.startswith(COUNT_FAILED)]:
         logger.warning(f"Rental egress: SSH counting rules not reconciled: {uncounted}")
     if left := [line for line in lines if line.startswith("old jump")]:

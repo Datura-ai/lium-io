@@ -1846,6 +1846,39 @@ def test_a_forward_without_a_jump_to_docker_user_gets_one_behind_the_hosts_drops
     assert (state / "FORWARD").read_text().splitlines() == ["DROP -d 10.0.0.0/8", ours, "DOCKER-USER", "ACCEPT -i eth0"]
 
 
+_FORWARD_UNLISTABLE = (
+    '[ "$op $chain" = "-S FORWARD" ] && { echo "iptables v1.8.7 (nf_tables): chain \\`FORWARD\' is incompatible, '
+    "use 'nft' tool.\" >&2; exit 1; }"
+)
+
+
+@pytest.mark.parametrize("docker_jump", [True, False], ids=["docker-jump", "no-docker-jump"])
+@pytest.mark.parametrize("copy", ["apply", "forward-boot-copy"])
+def test_a_forward_its_iptables_cannot_list_still_gets_the_drops(tmp_path, docker_jump, copy):
+    """An iptables that cannot list FORWARD while -C and -I work: the drops are written all the same, our drop-only
+    FORWARD jump goes first, a missing jump to DOCKER-USER is appended (never ahead of the host's unseen rules) and the
+    apply says FORWARD was not listed."""
+    env, state = _stub_host(tmp_path, _FORWARD_UNLISTABLE)
+    (state / "FORWARD").write_text("DOCKER-USER\nACCEPT\n" if docker_jump else "ACCEPT\n")
+    script = (
+        link_local_drop_script("br-0123456789ab", ["docker0"])
+        if copy == "apply"
+        else "; ".join(rental_egress._steps(rental_egress._drop_steps("br-0123456789ab", ["docker0"], forward_only=True)))
+    )
+
+    done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines().count(rental_egress.FORWARD_UNLISTED) == 1
+    ours = rental_egress.FORWARD_CHAINS[0]
+    expected = [ours, "DOCKER-USER", "ACCEPT"] if docker_jump else [ours, "ACCEPT", "-j DOCKER-USER"]  # -A: the stub keeps the rule as written
+    assert (state / "FORWARD").read_text().splitlines() == expected
+    bridges = ("br-0123456789ab", "docker0")
+    assert [_verdict(state, bridge) for bridge in bridges] == ["DROP", "DROP"]
+    if copy == "apply":
+        assert [_verdict(state, bridge, "DOCKER-USER") for bridge in bridges] == ["DROP", "DROP"]
+
+
 # iptables-nft 1.8.7 lists a chain that does not exist as an incompatible one
 _LISTS_MISSING_AS_INCOMPATIBLE = (
     'case "$op" in -L|-S) [ -n "$chain" ] && [ "$chain" != FORWARD ] && [ ! -f "$STATE/$chain" ] && '
