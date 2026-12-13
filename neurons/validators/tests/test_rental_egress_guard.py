@@ -1904,8 +1904,8 @@ def _reads(events, answer):
         (True, "fresh", "executor", ["apply", "read", "aborted"]),
         # the executor's apply answered False: not applied, so only a clean read lets the create go on
         ("no-answer", True, "executor", ["apply", "read", "aborted"]),
-        ("no-answer", None, "refused", ["apply", "read", "aborted"]),
-        ("no-answer", "unopened", "refused", ["apply"]),
+        ("no-answer", None, "unread", ["apply", "read", "aborted"]),
+        ("no-answer", "unopened", "unread", ["apply"]),
     ],
     ids=[
         "written-then-present",
@@ -1943,6 +1943,11 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
     if outcome == "refused":
         with pytest.raises(docker_service._RentalEgressRulesMissing):
             await asyncio.wait_for(call, 5)
+    elif outcome == "unread":
+        with pytest.raises(docker_service.RentalEgressGuardRefused) as refused:
+            await asyncio.wait_for(call, 5)
+        assert docker_service.failure_step_detail(refused.value, "rental_egress") is None
+        assert docker_service.is_host_fault_create_failure("rental_egress", refused.value)
     else:
         # None hands the rules to the validator's own pre-start guard
         assert ((await asyncio.wait_for(call, 5)) is None) == (outcome == "validator")

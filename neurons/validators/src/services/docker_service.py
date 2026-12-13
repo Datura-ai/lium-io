@@ -3352,8 +3352,8 @@ async def require_rental_egress_rules(
             finally:
                 own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
-        if not applied or edit:
-            raise _RentalEgressRulesMissing(f"rental egress rules not read: {exc!r}") from exc
+        if not applied or edit:  # unread, not a confirmed miss: the guard's refusal, which holds the node
+            raise RentalEgressGuardRefused(f"rental egress rules not read: {exc!r}") from exc
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
     # a boot copy not in place is a miss too, as the pre-start read-back would refuse it; the first confirmed miss
@@ -3363,7 +3363,7 @@ async def require_rental_egress_rules(
     ):
         raise _RentalEgressRulesMissing(f"rental egress rules missing after the write: {found!r}")
     if error is not None and (not applied or edit):
-        raise _RentalEgressRulesMissing(f"rental egress rules not read: {error}")
+        raise RentalEgressGuardRefused(f"rental egress rules not read: {error}")
     return executor_apply
 
 
