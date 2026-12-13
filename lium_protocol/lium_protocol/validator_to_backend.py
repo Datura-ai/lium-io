@@ -182,6 +182,8 @@ class PodContainerState(pydantic.BaseModel):
     pod_id: str
     container_state: ContainerState
     observed_at: datetime
+    # a running pod whose start command ended (the container stays up); None while it runs or from an older validator
+    start_command_exit_code: int | None = None
 
 
 # The backend bounds `ExecutorSpecRequest.pod_states` and one `PodStatesReport` chunk at this many entries.

@@ -4751,6 +4751,18 @@
         "pod_id": {
           "title": "Pod Id",
           "type": "string"
+        },
+        "start_command_exit_code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Start Command Exit Code"
         }
       },
       "required": [

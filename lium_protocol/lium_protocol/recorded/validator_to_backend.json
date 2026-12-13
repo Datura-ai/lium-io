@@ -93,12 +93,14 @@
           {
             "pod_id": "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e8f",
             "container_state": "running",
-            "observed_at": "2026-09-08T20:32:40Z"
+            "observed_at": "2026-09-08T20:32:40Z",
+            "start_command_exit_code": null
           },
           {
             "pod_id": "9a8b7c6d-5e4f-4302-b1a0-f9e8d7c6b5a4",
             "container_state": "reaped",
-            "observed_at": "2026-09-08T20:31:05Z"
+            "observed_at": "2026-09-08T20:31:05Z",
+            "start_command_exit_code": null
           }
         ]
       }
@@ -358,17 +360,20 @@
           {
             "pod_id": "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e8f",
             "container_state": "running",
-            "observed_at": "2026-09-08T20:32:40Z"
+            "observed_at": "2026-09-08T20:32:40Z",
+            "start_command_exit_code": 1
           },
           {
             "pod_id": "c1d2e3f4-0516-4728-9a3b-4c5d6e7f8091",
             "container_state": "unknown",
-            "observed_at": "2026-09-08T20:32:41Z"
+            "observed_at": "2026-09-08T20:32:41Z",
+            "start_command_exit_code": null
           },
           {
             "pod_id": "9a8b7c6d-5e4f-4302-b1a0-f9e8d7c6b5a4",
             "container_state": "reaped",
-            "observed_at": "2026-09-08T20:31:05Z"
+            "observed_at": "2026-09-08T20:31:05Z",
+            "start_command_exit_code": null
           }
         ]
       }
