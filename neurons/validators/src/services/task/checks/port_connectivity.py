@@ -337,6 +337,11 @@ class PortConnectivityCheck:
                 specs={**updated_state.specs, "sysbox_runtime": True},
                 sysbox_runtime=True,
             )
+        if rented_executor is not None and scrape_measured_sysbox_down(ctx.state.specs):
+            # a measured Sysbox failure on a rented node: the backend reads the report's host runtime fault, so it
+            # can stop a renter's reboot into the same refusal; nothing measured (a timeout, a refused probe) sets none
+            extra_info["sysbox_daemon_down"] = True
+            updated_state = replace(updated_state, host_runtime_fault=True)
         if ports_saved and sysbox_memory.is_saved:
             _record_completed_check_save_time(readiness_key)
 
@@ -812,11 +817,11 @@ class PortConnectivityCheck:
                     await redis.clear_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
                 return _SysboxMemoryUpdate(is_saved=True)
             if not sysbox_now and scrape_measured_sysbox_down(ctx.state.specs):
-                # the scrape's own sysbox-runc run was refused by a dead Sysbox daemon: a failure observed, not
-                # nothing measured, so the earlier pass neither stands in for it nor survives it. No probe is added:
-                # a rented node's probe still runs as the scrape said, without sysbox-runc
-                await redis.clear_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
-                return _SysboxMemoryUpdate(is_saved=True)
+                # the scrape saw Sysbox's daemon refuse it: the node keeps its last verified value whatever this probe
+                # (run without sysbox-runc) did, as a false would start the backend's next rental on it under runc;
+                # the failure goes out as the report's host runtime fault instead (run)
+                use_last_verified = await redis.is_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
+                return _SysboxMemoryUpdate(is_saved=True, use_last_verified=use_last_verified)
             # a probe that reached its container with sysbox-runc but whose Sysbox test timed out measured nothing too
             if sysbox_now or (result.dind_ok and not (sysbox_probed and result.sysbox_measured is None)):
                 return _SysboxMemoryUpdate(is_saved=True)
