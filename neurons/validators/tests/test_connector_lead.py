@@ -239,7 +239,7 @@ async def test_a_running_driver_finishes_and_a_command_received_during_the_drain
     client = _client(FakeServer())
     client.miner_drivers = asyncio.Queue()
     client.resumed_creates_report = None
-    client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: SimpleNamespace())
+    client.accepted_request_type = lambda: SimpleNamespace(parse=lambda raw: SimpleNamespace(command_id=""))
     client.miner_driver = MagicMock()
     client._hand_back_during_drain = AsyncMock()
     ran = []

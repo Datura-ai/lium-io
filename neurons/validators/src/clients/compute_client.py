@@ -1035,6 +1035,11 @@ class ComputeClient:
                 return
             if self.draining and not isinstance(job_request, _NO_MINER_CALL_REQUESTS):
                 # started now, it may outlast the drain and be cut with no reply; the new leader runs it instead
+                existing = await self._backend_command_if_known(job_request)
+                if existing is not None:
+                    # a resend of a command that already ran or is running: its cached answer, never a hand-back
+                    await self._handle_backend_command_duplicate(job_request, existing)
+                    return
                 await self._hand_back_during_drain(job_request)
                 return
             if isinstance(job_request, ContainerCreateRequest) and self.resumed_creates_report is not None:
@@ -1752,36 +1757,55 @@ class ComputeClient:
         # DAH-5437: only a sweep that read the records reports; an empty list is the point (Redis lost them)
         self.resumed_creates_report = ResumedCreatesReport(pod_ids=resumed)
 
+    async def _backend_command_if_known(self, job_request: BaseServerRequest) -> BackendCommand | None:
+        if not job_request.command_id:
+            return None
+        try:
+            return await self.miner_service.redis_service.get_backend_command(job_request.command_id)
+        except Exception:
+            logger.exception(_m(
+                "Backend command read failed during the drain, handed back",
+                extra=get_extra_info({**self.logging_extra, "command_id": job_request.command_id}),
+            ))
+            return None
+
     async def _hand_back_during_drain(self, job_request: BaseServerRequest) -> None:
         """A command received after the rollout SIGTERM is never started here. No backend command claim is taken, so
-        the backend's resend runs on the new leader. A create goes to the in-flight create record, which the new
-        leader's restart sweep asks the backend to send again; anything else is answered as not started (a delete
-        with DeletionInProgress, which keeps the pod DELETING for the backend's delete retry)."""
+        the backend's resend runs on the new leader. A create of a new pod goes to the in-flight create record, which
+        the new leader's restart sweep asks the backend to send again; a reboot of a running pod is answered as not
+        started (that sweep retires a running pod's record with no reply). A delete is left unanswered: the backend
+        re-sends an unanswered delete without counting it as a retry. A key add is refused with NoSshKeys, the code
+        that settles only that unstarted add, so a later removal is not held. Anything else is answered as not
+        started."""
         logger.info(
             _m(
                 "SIGTERM drain: command left for the new leader",
                 extra=get_extra_info({**self.logging_extra, "request": type(job_request).__name__}),
             )
         )
+        if isinstance(job_request, ContainerDeleteRequest):
+            return
         if isinstance(job_request, ContainerCreateRequest):
             pod_id = job_request.pod_id
             # a resent resumed create keeps its count, so restarts never resume it forever
             resumes, create_id = self.resume_by_pod_id.pop(pod_id, (0, uuid4().hex))
             try:
-                await self.miner_service.redis_service.add_inflight_backend_create(
-                    pod_id,
-                    job_request.miner_hotkey,
-                    job_request.executor_id,
-                    job_request.workload_kind,
-                    create_id,
-                    resumes=resumes,
-                )
-                return
+                # a running pod's reboot is not recorded: the sweep would retire its record with no reply
+                if pod_id not in await self.miner_service.redis_service.rented_pod_ids():
+                    await self.miner_service.redis_service.add_inflight_backend_create(
+                        pod_id,
+                        job_request.miner_hotkey,
+                        job_request.executor_id,
+                        job_request.workload_kind,
+                        create_id,
+                        resumes=resumes,
+                    )
+                    return
             except Exception as exc:
                 self._log_backend_create_tracking_error(pod_id, exc)  # unrecorded: answered as not started below
         error_code = (
-            FailedContainerErrorCodes.DeletionInProgress
-            if isinstance(job_request, ContainerDeleteRequest)
+            FailedContainerErrorCodes.NoSshKeys
+            if isinstance(job_request, AddSshPublicKeyRequest)
             else FailedContainerErrorCodes.ExceptionError
         )
         await self._reply_not_started(

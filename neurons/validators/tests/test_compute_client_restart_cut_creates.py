@@ -1698,25 +1698,111 @@ async def test_a_create_received_during_the_drain_is_not_run_and_the_new_leader_
     assert new_leader.resumed_creates_report.pod_ids == ["pod-1"]
 
 
-@pytest.mark.asyncio
-async def test_a_delete_received_during_the_drain_is_answered_deletion_in_progress() -> None:
-    """The backend keeps a pod DELETING on DeletionInProgress and its delete retry sends the delete again, to the new
-    leader; cut mid-run instead, the delete had no reply."""
-    from payload_models.payloads import FailedContainerErrorCodes, FailedContainerErrorTypes
-
-    client = _draining_client(_redis_service())
-    delete = ContainerDeleteRequest(
+def _drain_delete() -> ContainerDeleteRequest:
+    return ContainerDeleteRequest(
         miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1", command_id="cmd-d"
     )
 
-    await client.handle_message(delete.model_dump_json())
+
+@pytest.mark.asyncio
+async def test_a_delete_received_during_the_drain_is_left_unanswered_so_no_retry_is_spent() -> None:
+    """Any delete failure reply counts toward the backend's delete retries, so on its last attempt a delete that
+    never ran would fail the pod. Left unanswered, the backend re-sends it to the new leader without counting it."""
+    redis_service = _redis_service()
+    client = _draining_client(redis_service)
+
+    await client.handle_message(_drain_delete().model_dump_json())
+
+    client.miner_driver.assert_not_called()
+    assert client.message_queue == []
+    assert not await redis_service.redis.keys("*cmd-d*")  # no backend command claim: the resend runs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["finished", "running"])
+async def test_a_resent_delete_that_already_ran_replays_its_answer_during_the_drain(state: str) -> None:
+    """A duplicate of a delete that finished replays its cached success; one still running is left to its run."""
+    from services.redis_service import BACKEND_COMMAND_PREFIX, BackendCommand
+
+    redis_service = _redis_service()
+    deleted = ContainerDeleted(miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1")
+    command = BackendCommand(state=state, owner="run-1", responses=[deleted.model_dump_json()] if state == "finished" else [])
+    await redis_service.redis.set(f"{BACKEND_COMMAND_PREFIX}cmd-d", command.model_dump_json())
+    client = _draining_client(redis_service)
+
+    await client.handle_message(_drain_delete().model_dump_json())
+
+    client.miner_driver.assert_not_called()
+    if state == "finished":
+        [reply] = client.message_queue
+        assert isinstance(reply, ContainerDeleted) and reply.command_id == "cmd-d"
+    else:
+        assert client.message_queue == []
+    assert BackendCommand.model_validate_json(await redis_service.redis.get(f"{BACKEND_COMMAND_PREFIX}cmd-d")) == command
+
+
+@pytest.mark.asyncio
+async def test_a_reboot_of_a_running_pod_during_the_drain_is_answered_not_dropped_by_the_new_leader() -> None:
+    """The new leader's restart sweep retires a running pod's create record with no reply, so a reboot recorded there
+    would never be answered. It is refused as not started instead, and the backend's reboot can be retried."""
+    from payload_models.payloads import FailedContainerErrorCodes, FailedContainerErrorTypes
+
+    redis_service = _redis_service()
+    await redis_service.hset(
+        "rented_machines_prefix", "1.2.3.4:22", json.dumps({"containers": [{"name": "pod_pod-1", "pod_id": "pod-1"}]})
+    )
+    old_leader = _draining_client(redis_service)
+
+    await old_leader.handle_message(_create_request().model_dump_json())
+    new_leader = _client(redis_service)
+    await new_leader.fail_creates_cut_off_by_restart()
+
+    old_leader.miner_driver.assert_not_called()
+    [reply] = old_leader.message_queue + new_leader.message_queue
+    assert isinstance(reply, FailedContainerRequest) and reply.pod_id == "pod-1" and reply.command_id == "cmd-1"
+    assert reply.error_type == FailedContainerErrorTypes.ContainerCreationFailed
+    assert reply.error_code == FailedContainerErrorCodes.ExceptionError
+    assert await redis_service.inflight_backend_creates() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_key_add_during_the_drain_is_refused_unstarted_and_a_later_removal_runs() -> None:
+    """NoSshKeys is the refusal the backend settles for that add only (nothing was run); any other failure holds the
+    pod's key removals. The removal that follows runs on the new leader."""
+    from payload_models.payloads import (
+        AddSshPublicKeyRequest,
+        FailedContainerErrorCodes,
+        FailedContainerErrorTypes,
+        RemoveSshPublicKeysRequest,
+    )
+
+    redis_service = _redis_service()
+    client = _draining_client(redis_service)
+    add = AddSshPublicKeyRequest(
+        miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1",
+        user_public_keys=["k"], command_id="cmd-add",
+    )
+
+    await client.handle_message(add.model_dump_json())
 
     client.miner_driver.assert_not_called()
     [reply] = client.message_queue
-    assert isinstance(reply, FailedContainerRequest)
-    assert reply.error_type == FailedContainerErrorTypes.ContainerDeletionFailed
-    assert reply.error_code == FailedContainerErrorCodes.DeletionInProgress
-    assert reply.command_id == "cmd-d"
+    assert reply.error_type == FailedContainerErrorTypes.AddSSkeyFailed
+    assert reply.error_code == FailedContainerErrorCodes.NoSshKeys
+    assert reply.command_id == "cmd-add"
+    assert not await redis_service.redis.keys("*cmd-add*")
+    remove = RemoveSshPublicKeysRequest(
+        miner_hotkey="miner-hk", executor_id="exec-1", pod_id="pod-1", container_name="c-1",
+        user_public_keys=["k"], command_id="cmd-rm",
+    )
+    new_leader = _draining_client(redis_service)
+    new_leader.draining = False
+    new_leader.miner_driver = AsyncMock()
+
+    await new_leader.handle_message(remove.model_dump_json())
+
+    new_leader.miner_driver.assert_called_once()
+    assert new_leader.miner_driver.call_args.args[0].command_id == "cmd-rm"
 
 
 @pytest.mark.asyncio
