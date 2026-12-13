@@ -89,6 +89,10 @@ class RecordingSSHClient:
             raise AttributeError("create_process")
         return await create_process_answering_through(self.run)(command)
 
+    def abort(self):
+        # the create's rental egress read ends its own connection this way, as on a real asyncssh connection
+        pass
+
 
 class RecordingRentalDockerClient:
     def __init__(self):
