@@ -665,7 +665,14 @@ class RentalDockerSdkClient:
             return await asyncio.wait_for(
                 _in_docker_thread(self._image_runs_shell_sync, image), timeout=IMAGE_SHELL_PROBE_SECONDS + 5
             )
-        except Exception:
+        except Exception as exc:
+            if _is_docker_not_found_error(exc):
+                reason = "probe not found"
+            elif isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__:
+                reason = "timeout"
+            else:
+                reason = f"error {type(exc).__name__}"  # the type only: a message can carry the host
+            _warn_shell_probe_no(image, reason)
             return False
 
     def _image_runs_shell_sync(self, image: str) -> bool:
@@ -684,7 +691,10 @@ class RentalDockerSdkClient:
         try:
             self._api_client.start(created["Id"])
             # any failure to read the code (a vanished probe included) raises, and the caller reads it as no
-            return self._api_client.wait(created["Id"], timeout=IMAGE_SHELL_PROBE_SECONDS)["StatusCode"] == 0
+            status = self._api_client.wait(created["Id"], timeout=IMAGE_SHELL_PROBE_SECONDS)["StatusCode"]
+            if status != 0:
+                _warn_shell_probe_no(image, f"exit code {status}")
+            return status == 0
         finally:
             try:
                 self._api_client.remove_container(created["Id"], force=True, v=True)  # anonymous volumes too
@@ -1860,6 +1870,15 @@ START_COMMAND_WRAPPER_SCRIPT = (
 # (then its pod runs unwrapped, as before, with no exit code: image_runs_shell)
 IMAGE_SHELL_PROBE_SECONDS = 20
 IMAGE_SHELL_PROBE_LABEL = "io.lium.shell-probe"
+
+
+def _warn_shell_probe_no(image: str, reason: str) -> None:
+    logger.warning(
+        _m(
+            "Shell probe answered no: the pod runs its own command without the keep-alive wrapper",
+            extra=get_extra_info({"image": image, "reason": reason}),
+        )
+    )
 START_COMMAND_WRAPPER_ENTRYPOINT = shlex.join(("sh", "-c", START_COMMAND_WRAPPER_SCRIPT, "lium-start"))
 # PID 1 must be these themselves; a sysbox pod's image commonly boots systemd
 _OWN_PID1_COMMANDS = frozenset({"init", "systemd"})

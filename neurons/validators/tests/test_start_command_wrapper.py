@@ -295,6 +295,24 @@ async def test_the_shell_probe_on_an_image_with_a_volume_leaves_no_container_or_
     assert (daemon.containers_, daemon.volumes) == ({}, set())
 
 
+@pytest.mark.parametrize(
+    ("wait", "reason"), [({"StatusCode": 127}, "exit code 127"), (NotFound("gone"), "probe not found")]
+)
+@pytest.mark.asyncio
+async def test_a_shell_probe_no_is_logged_with_the_image_and_the_reason(caplog, wait, reason):
+    # review lio#2768: a pod that loses the keep-alive says so, never silently
+    api_client = Mock()
+    api_client.containers.return_value = []
+    api_client.create_container.return_value = {"Id": "probe"}
+    api_client.wait.side_effect = wait if isinstance(wait, Exception) else None
+    api_client.wait.return_value = wait
+    with caplog.at_level("WARNING", logger="services.rental_docker_sdk"):
+        assert await RentalDockerSdkClient(api_client).image_runs_shell(image="nosh:tag") is False
+    [record] = [r for r in caplog.records if "Shell probe answered no" in r.getMessage()]
+    assert record.levelname == "WARNING"
+    assert (record.msg.extra["image"], record.msg.extra["reason"]) == ("nosh:tag", reason)
+
+
 @pytest.mark.asyncio
 async def test_an_image_without_sh_whose_probe_exits_127_at_once_runs_its_own_command():
     # QA ContainerGoneBeforeExec: docker-init starts, exits 127 at once without sh; the pod must not get the wrapper
