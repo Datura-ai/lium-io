@@ -299,11 +299,11 @@ class GpuLossHoldCheck:
                         check_id=self.check_id,
                         what={"faults": [fault], **stranded},
                     )
-                    # the pod's lost cards still carry their GPU_LOST entry (the backend refuses to recreate the pod on
-                    # them); its fault is not pod_gpus_gone, so it moves no pod onto the withheld cards
+                    # the run's reason is GPU_LOST, which every backend prorates the rental on; its fault is not
+                    # pod_gpus_gone, so it moves no pod onto the withheld cards (the withheld event only explains why)
                     stamp = now.isoformat()
                     loss = self._lost(ctx, DropMark(True, stamp, stamp), {"faults": [fault], **stranded}, fatal=True)
-                    result = CheckResult(passed=False, event=event, fatal=True, extra_events=[loss.event])
+                    result = loss.model_copy(update={"extra_events": [event]})
                     return _with_pod_states(result, ctx, pod_states)
                 stamp = now.isoformat()
                 ctx = await _with_kernel_gpu_uuids(ctx)

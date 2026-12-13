@@ -714,6 +714,8 @@ class GpuAttestationIdentityCheck:
         cc_updates = {"cc_vbios_passed": False} if cc_vbios_fails else {}
         # the judgement for the checks before this one (record=False) withholds held cards in every mode
         held = elsewhere if enforce or not self.record else {}
+        # shadow keeps the score of a set refused only for cards another node holds, but its specs are still withheld
+        shadow_refused = {}
         if (
             elsewhere
             and not held
@@ -726,6 +728,7 @@ class GpuAttestationIdentityCheck:
                 extra=ctx.default_extra,
             )
             what["card_hold_shadow"] = sorted(elsewhere)
+            shadow_refused = {"gpu_set_refused": True}
         if _reanchor_refused(ctx, placeholders, held, findings, unread, own_record):
             if elsewhere:
                 logger.warning("re-anchor refused: GPUs anchored by another node %s", elsewhere, extra=ctx.default_extra)
@@ -786,12 +789,17 @@ class GpuAttestationIdentityCheck:
                 **({"gpu_attestation_identity_passed": False} if enforce else {}),
                 **cc_updates,
                 **(cleared if passed else {}),
+                **shadow_refused,
             }
             return CheckResult(passed=passed, event=event, fatal=not has_live_rental(ctx), updates=updates)
         if cc_vbios_fails:
             event = render_message(Msg.CC_VBIOS_BELOW_MINIMUM, ctx=ctx, check_id=self.check_id, what=what)
-            return CheckResult(passed=False, event=event, fatal=not has_live_rental(ctx), updates=cc_updates)
+            return CheckResult(
+                passed=False, event=event, fatal=not has_live_rental(ctx), updates={**cc_updates, **shadow_refused}
+            )
         template = Msg.OK if verified and not unavailable else Msg.UNAVAILABLE
         return CheckResult(
-            passed=True, event=render_message(template, ctx=ctx, check_id=self.check_id, what=what), updates=cleared
+            passed=True,
+            event=render_message(template, ctx=ctx, check_id=self.check_id, what=what),
+            updates={**cleared, **shadow_refused},
         )

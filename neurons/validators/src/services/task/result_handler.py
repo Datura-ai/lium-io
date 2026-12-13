@@ -188,12 +188,16 @@ class ResultHandler:
             )
         else:
             logger.info("DRY_RUN: Skipping Redis persistence")
-        # a full set of other cards the anchor did not take (an identity check refused it, or the claim was lost): in
-        # every mode the specs are published as None, so the backend's GPU sync never takes the refused set. The
-        # result's own spec stays the scrape, for scoring and the checks that read it.
-        specs_withheld = context.gpu_set_refused or (
-            bool(context.gpu_reanchor)
-            and (claim_lost or not (context.gpu_reanchor_identity_cleared and context.gpu_reanchor_hardware_cleared))
+        # a set the anchor did not take (an identity check refused it, or the write lost the claim, a first anchor's
+        # too): in every mode the specs are published as None, so the backend's GPU sync never takes the refused set.
+        # The result's own spec stays the scrape, for scoring and the checks that read it.
+        specs_withheld = (
+            context.gpu_set_refused
+            or claim_lost
+            or (
+                bool(context.gpu_reanchor)
+                and not (context.gpu_reanchor_identity_cleared and context.gpu_reanchor_hardware_cleared)
+            )
         )
         if claim_lost and not settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED:
             # shadow: the anchor stayed on its old cards; the refusal is only logged

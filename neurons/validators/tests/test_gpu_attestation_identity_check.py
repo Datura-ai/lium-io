@@ -1044,8 +1044,13 @@ def _released(result):
 
 
 def _shadowed(result):
-    """Shadow: the refusal a held card would make is logged, the check passes and hands its holders on."""
-    return _released(result) and result.event.what_we_saw.get("card_hold_shadow") == [NEW]
+    """Shadow: the refusal a held card would make is logged, the check passes and hands its holders on, and the set's
+    specs are withheld (gpu_set_refused) as in enforcement."""
+    return (
+        _released(result)
+        and result.event.what_we_saw.get("card_hold_shadow") == [NEW]
+        and result.updates.get("gpu_set_refused") is True
+    )
 
 
 @pytest.mark.asyncio
@@ -1102,6 +1107,7 @@ async def test_a_card_is_held_while_its_holders_pass_mark_lasts_and_released_onc
     )
     if released:
         assert _released(result) and "card_hold_shadow" not in result.event.what_we_saw
+        assert "gpu_set_refused" not in result.updates
     else:
         assert _refused(result) if enforce else _shadowed(result)
 

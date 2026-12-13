@@ -367,8 +367,8 @@ class Context(BaseModel):
     # that stops before either, or fails either, keeps the old anchor.
     gpu_reanchor_identity_cleared: bool = False
     gpu_reanchor_hardware_cleared: bool = False
-    # Set by GpuAttestationIdentityCheck's refusal, which also turns gpu_reanchor off: the scraped set is not
-    # published to the backend, in every mode and whether or not the cycle passes.
+    # Set by GpuAttestationIdentityCheck's refusal, which also turns gpu_reanchor off, and by its shadow card hold: the
+    # scraped set is not published to the backend, in every mode and whether or not the cycle passes.
     gpu_set_refused: bool = False
     # GPU UUID -> the record whose anchor held it when GpuAttestationIdentityCheck read it (None: no holder); an anchor
     # write keeps the old anchor when a holder changed since (another node took the card in the same cycle). Set only

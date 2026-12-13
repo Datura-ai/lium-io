@@ -490,9 +490,48 @@ async def test_a_reanchor_the_identity_check_refused_keeps_its_score_and_publish
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reanchor", [True, False], ids=["re-anchor", "first-anchor"])
+async def test_a_first_anchor_that_loses_its_claim_in_shadow_keeps_its_score_and_publishes_no_specs(
+    context_factory, monkeypatch
+):
+    """A node with no anchor yet lists a card another node's write took in the same cycle: the write keeps no anchor
+    for it. Shadow keeps the score, and the set's specs still never reach the backend's sync."""
+    from core.config import settings
+    from services.miner_service import published_spec
+
+    monkeypatch.setattr(settings, "GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED", False)
+    service = _redis_service()
+    service.publish = AsyncMock()
+    await service.set_verified_job_info("hk2", OTHER, uuids="gpu-005", holders_seen={"gpu-005": None})
+    ctx = context_factory(
+        executor=default_executor().model_copy(update={"uuid": EXECUTOR}),
+        miner_hotkey="hk",
+        state=build_state(
+            gpu_uuids="gpu-005",
+            gpu_model_count="A100:1",
+            specs={"gpu": {"count": 1, "details": [{"uuid": "gpu-005"}]}},
+        ),
+        score=5.0,
+        job_score=3.0,
+        gpu_anchor_holders_seen={"gpu-005": None},
+    )
+
+    result = await ResultHandler(redis_service=service, dry_run=False).handle_result(
+        context=ctx,
+        miner_info=SimpleNamespace(miner_hotkey="hk", job_batch_id="batch-1"),
+        executor_info=ctx.executor,
+        verified_job_info={},
+        log_text="x",
+        success=True,
+    )
+
+    assert await _holder(service, "gpu-005") == f"hk2:{OTHER}"
+    assert (result.score, result.job_score) == (5.0, 3.0)
+    assert published_spec(result) is None
+
+
+@pytest.mark.asyncio
 async def test_a_set_the_identity_check_refused_on_a_live_rental_keeps_its_score_and_publishes_no_specs(
-    context_factory, reanchor
+    context_factory,
 ):
     """The refusal is not fatal on a live rental and turns gpu_reanchor off; the score stays, and the refused set's
     specs still never reach the backend's sync."""
@@ -510,7 +549,6 @@ async def test_a_set_the_identity_check_refused_on_a_live_rental_keeps_its_score
         ),
         score=5.0,
         job_score=3.0,
-        gpu_reanchor=reanchor,
     )
     # the updates GpuAttestationIdentityCheck's refusal applies (test_gpu_attestation_identity_check._refused)
     ctx = ctx.model_copy(
