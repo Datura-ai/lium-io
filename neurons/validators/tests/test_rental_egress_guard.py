@@ -34,6 +34,8 @@ from services.task.pipeline_factory import (
     PipelineFactory,
 )
 
+pytestmark = pytest.mark.real_first_rules_read
+
 
 @pytest.fixture(autouse=True)
 def _an_executor_without_the_capability(monkeypatch):
