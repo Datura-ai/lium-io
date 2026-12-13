@@ -78,9 +78,7 @@ LINK_LOCAL_CIDR = str(ipaddress.ip_network("169.254.169.254/16", strict=False))
 CHAINS = ("LIUM-EGRESS-HOST-A", "LIUM-EGRESS-HOST-B")
 # The same rules again, reached by FORWARD's own jump ahead of the host's rules that can let traffic through. A pair of
 # its own: a release that knows only CHAINS swaps and flushes those through DOCKER-USER, and must never flush the chain
-# FORWARD jumps to. DOCKER-USER's chain stays as that release keeps it until no writer of that release is left. Each
-# chain ends with a link-local jump to DOCKER-USER, so a bridge such a release adds there, at any time, is dropped from
-# FORWARD as well.
+# FORWARD jumps to. DOCKER-USER's chain stays as that release keeps it until no writer of that release is left.
 FORWARD_CHAINS = ("LIUM-EGRESS-FWD-A", "LIUM-EGRESS-FWD-B")
 # Counting only (no target): each pod-own bridge's SSH bytes, read by liumd for the node scrape. Never flushed or
 # swapped, so its counters live as long as the bridge's rules do; reconciled rule by rule by ``ssh_count_step``
@@ -374,18 +372,11 @@ def ssh_count_step(bridges: list[str]) -> str:
     )
 
 
-# The last rule of FORWARD's chain, behind its own drops: link-local traffic goes on to DOCKER-USER, so whatever chain of
-# CHAINS is in force there now, whichever release wrote or swapped it since, drops from FORWARD too. DOCKER-USER, never a
-# chain of CHAINS: a release that knows only CHAINS deletes those in its cleanup, which iptables refuses while a jump
-# names one, and it never deletes DOCKER-USER. Link-local only: SSH counting there never sees a packet twice.
-_TO_DOCKER_USER = f"-d {LINK_LOCAL_CIDR} -j DOCKER-USER"
-
-
 def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: bool = False) -> list[tuple[str, str]]:
     """The apply's steps: DOCKER-USER's pair and FORWARD's, or FORWARD's alone (``forward_only``). FORWARD's pair holds
-    its own drops, then goes on to DOCKER-USER for link-local (``_TO_DOCKER_USER``), so it drops whatever DOCKER-USER's
-    chain in force drops at the time; it never jumps to CHAINS: a release that knows only CHAINS deletes them in its
-    cleanup, and iptables refuses to delete a chain another one still jumps to."""
+    its own drops only. It never jumps to DOCKER-USER, whose rules ahead of ours a provider may set to accept, nor to
+    CHAINS: a release that knows only CHAINS deletes them in its cleanup, and iptables refuses to delete a chain another
+    one still jumps to."""
     a, b = CHAINS
     fa, fb = FORWARD_CHAINS
     pick_forward = (
@@ -422,7 +413,6 @@ def _drop_steps(bridge: str | None, legacy_bridges: list[str], forward_only: boo
         for proto in PROTOCOLS:
             for chain in chains:
                 steps.append(("rule", f"$IPT -A {chain} {drop_rule(match, proto)} || fail"))
-    steps.append(("forward-on", f"$IPT -A $FNEW {_TO_DOCKER_USER} || fail"))
     if forward_only:
         return steps + [
             ("forward-jump", _FORWARD_JUMP),
@@ -679,8 +669,10 @@ def _helper(script: str, generation: str | None = None) -> str:
     # No helper container on the shipped executor, so no image pull that a registry (Docker Hub's anonymous rate limit)
     # can refuse. The shell, flock and timeout are the executor image's; only iptables resolves in the host root, the one
     # binary dockerd itself needs there
-    inner = f"HOST_NS={shlex.quote(HOST_NS)} {helper_command(script, generation)}"
-    in_helper = _reporting_exit(f"{NON_ROOT_HELPER} /bin/sh -c {shlex.quote(inner)}", "helper container")
+    # the script once, in a variable both routes run: written out twice it doubled the command, and the shell gets the
+    # whole command as one argument, which the kernel caps at 128 KiB (E2BIG, nothing applied)
+    inner = f"INNER={shlex.quote(f'HOST_NS={shlex.quote(HOST_NS)} {helper_command(script, generation)}')}"
+    in_helper = _reporting_exit(f'{NON_ROOT_HELPER} /bin/sh -c "$INNER"', "helper container")
     # the lock directory in the host's /run through PID 1
     lock_dir = shlex.quote(HOST_LOCK.rsplit("/", 1)[0])
     tools = " && ".join(f"command -v {tool} >/dev/null" for tool in ("nsenter", "flock", "timeout"))
@@ -692,7 +684,7 @@ def _helper(script: str, generation: str | None = None) -> str:
     # (or a host iptables without the chain yet, which the script creates)
     reach = f"{{ HOST_NS={shlex.quote(HOST_NS)}; {_BACKEND_PROBE}; [ -n \"$IPT\" ] || [ -z \"$ERRS\" -a -n \"$FOUND\" ]; }}"
     direct = f'[ "$(id -u)" = 0 ] && {host_pid1} && mkdir -p {lock_dir} 2>/dev/null && {tools} && {reach}'
-    return f"if ! {{ {direct}; }}; then {in_helper}; fi; {inner}"
+    return f'{inner}; if ! {{ {direct}; }}; then {in_helper}; fi; eval "$INNER"'
 
 
 # An executor that cannot run the script on the host itself (another user than root, a PID 1 that is not the host's,
@@ -718,7 +710,6 @@ def link_local_read_script() -> str:
             # rules no forwarded packet reaches are not in force: DOCKER-USER's chain only behind FORWARD's jump there
             "printf '%s\\n' \"$FWD\" | grep -qx -- '-A FORWARD -j DOCKER-USER' || ACTIVE=",
             f"OWN=$({_FORWARD_OURS})",
-            '[ -n "$ACTIVE$OWN" ] || exit 0',
             # what a rule ahead is judged by: where the host routes link-local (an -o match), and the rules that can
             # set a mark (a --mark match); either one unread counts as matching anything
             f"echo '{_ROUTES_MARK}'; $HOST_NS ip -4 route show table all 2>/dev/null || echo '{_UNREAD}'",
@@ -892,8 +883,7 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
     through, and every bridge when FORWARD has no such jump. With the host's routes and raw/mangle rules ahead of all
     three, a rule ahead is judged by where link-local is routed and by which marks this traffic can carry. FORWARD's own
     jump to a chain of ours (``FORWARD_CHAINS``, listed last) is a second guard, judged by the FORWARD rules ahead of
-    that jump only: a bridge either guard keeps is not missing. Its chain going on to DOCKER-USER (``_TO_DOCKER_USER``)
-    keeps the drops of DOCKER-USER's chain in force too, judged by the FORWARD rules ahead of its jump and DOCKER-USER's."""
+    that jump only: a bridge either guard keeps is not missing."""
     host, mark, rest = (read_stdout or "").partition(_HOST_MARK)
     if not mark:
         host, rest = "", host
@@ -915,14 +905,6 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
     ahead: list[list[str]] = []
     if forward and _ahead_of(forward, "FORWARD", FORWARD_CHAINS, ahead):
         guards.append((ahead, len(ahead), forward_chain))
-        # its chain going on to DOCKER-USER behind drops only: DOCKER-USER's chain in force, past DOCKER-USER's rules ahead
-        own = [line.split()[2:] for line in forward_chain.splitlines() if line.split()[:1] == ["-A"]]
-        if _TO_DOCKER_USER.split() in own and all(
-            _target(rule) in (None, *_NOT_LETTING_THROUGH) for rule in own[: own.index(_TO_DOCKER_USER.split())]
-        ):
-            via = list(ahead)
-            if _ahead_of(listing, "DOCKER-USER", CHAINS, via):
-                guards.append((via, len(ahead), chain))
     ahead = []
     if not forward or _ahead_of(forward, "FORWARD", ("DOCKER-USER",), ahead):
         in_forward = len(ahead)
@@ -953,9 +935,7 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
                 return f"{where} rule ahead lets it through: {' '.join(rule)[:200]}"
         return None
 
-    in_force = next((line.split()[1] for line in chain.splitlines() if line.split()[:1] in (["-N"], ["-A"])), None)
-    followed = {in_force: chain} if in_force in CHAINS else {}
-    found = [(ahead, in_forward, _present_drops(listing, followed)) for ahead, in_forward, listing in guards]
+    found = [(ahead, in_forward, _present_drops(listing)) for ahead, in_forward, listing in guards]
     missing = {}
     for bridge in bridges:
         whys = [reason(bridge, *guard) for guard in found]
@@ -964,16 +944,11 @@ def miss_reasons(read_stdout: str, bridges: list[str]) -> dict[str, str]:
     return missing
 
 
-def _present_drops(chain: str, followed: dict[str, str] | None = None) -> set:
-    """The drops of a chain's ``-S`` listing that are in force: none after a rule that can let traffic through. An
-    unconditional jump to one of ``CHAINS`` adds that chain's drops when ``followed`` has its listing; those chains only
-    ever hold drops, so the rules after such a jump still count."""
+def _present_drops(chain: str) -> set:
+    """The drops of a chain's ``-S`` listing that are in force: none after a rule that can let traffic through."""
     present = set()
     for line in chain.splitlines():
         tokens = line.split()
-        if len(tokens) == 4 and tokens[0] == "-A" and tokens[2] == "-j" and tokens[3] in CHAINS:
-            present |= _present_drops((followed or {}).get(tokens[3], ""))
-            continue
         if len(tokens) > 2 and tokens[0] == "-A":
             if _target(tokens) != "DROP":
                 if _target(tokens) in (None, *_NOT_LETTING_THROUGH):
