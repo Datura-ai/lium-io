@@ -211,6 +211,35 @@ async def test_a_broken_card_under_a_live_rental_fails_without_stopping_verifica
     assert entry.what_we_saw["flags"] == FLAGS
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rented, gpus, flags, reset",
+    [
+        # a working card under a rental: no reset (it would set the node inactive and stop the rental's billing)
+        (True, [HEALTHY, BROKEN], FLAGS, False),
+        # every listed card broken: the whole workload stopped, so the reset stands
+        (True, [BROKEN], FLAGS, True),
+        # a failure that names no card proves no card works
+        (True, [HEALTHY, BROKEN], ["1 uncorrected ECC error(s) since the driver loaded"], True),
+        # an idle node is reset as before
+        (False, [HEALTHY, BROKEN], FLAGS, True),
+    ],
+)
+async def test_under_a_live_rental_a_broken_card_resets_only_when_no_card_works(
+    context_factory, rented, gpus, flags, reset
+):
+    stdout = _report("flagged", flags=flags, nvml={"available": True, "gpus": gpus})
+    ctx = make_ctx(context_factory, FakeRunner(stdout), **({"rented_data": _live_rental()} if rented else {}))
+
+    result = await GpuMemoryHealthCheck().run(ctx)
+
+    assert (result.passed, result.fatal) == (False, not rented)
+    assert result.updates == ({"clear_verified_job_info": True} if reset else {})
+    # the node stays hidden from new rentals either way; the renter pays for the working cards (share credit)
+    [entry] = availability_errors([result.event])
+    assert entry.reason_code == AvailabilityErrorCode.GPU_MEMORY_HEALTH_FAILED
+
+
 def test_broken_gpu_memory_entries_do_not_count_toward_our_own_outage():
     broken = [{"reason_code": "GPU_MEMORY_HEALTH_FAILED", "reach_source": "validator"}]
     results = [JobResult.model_construct(availability_errors=list(broken)) for _ in range(6)]
