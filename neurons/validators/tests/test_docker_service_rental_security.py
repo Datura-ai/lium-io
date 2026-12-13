@@ -83,6 +83,10 @@ class RecordingSSHClient:
             exit_status=self.exit_status,
         )
 
+    def abort(self):
+        # the create's rental egress read ends its own connection this way, as on a real asyncssh connection
+        pass
+
     async def create_process(self, command, *args, **kwargs):
         # only the bounded host reads open a channel here; other channel users stay unmodelled, as before
         if not command.startswith(("cat /proc/", "ls -1d /dev/nvidia")):
