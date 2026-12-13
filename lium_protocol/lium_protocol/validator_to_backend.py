@@ -334,6 +334,9 @@ class ExecutorSpecRequest(ValidatorMessage):
     # This cycle's DinD test container started on the host and its sshd never answered (a failing container
     # runtime). None from a publisher that predates the field.
     host_runtime_fault: bool | None = None
+    # The GPU UUIDs this cycle's own kernel read (/proc/driver/nvidia) found for the node, set only from that read,
+    # never copied from `specs`. None when no read was made or it failed, or from a publisher that predates the field.
+    kernel_gpu_uuids_read: list[str] | None = None
     # 2.17.0: the rented pods this cycle's pod checks judged, by pod id, each with the host-side fault codes found on
     # it (`RENTED_POD_PROC_FUSE_DISCONNECTED`); [] = judged and clean. A pod not listed was not judged. None = no check
     # judged a pod, or a publisher that predates the field.

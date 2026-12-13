@@ -576,6 +576,7 @@ class ComputeClient:
                             pod_states=data.get("pod_states"),
                             pod_ssh=data.get("pod_ssh"),
                             host_runtime_fault=data.get("host_runtime_fault"),
+                            kernel_gpu_uuids_read=data.get("kernel_gpu_uuids_read"),
                             rented_pod_faults=data.get("rented_pod_faults"),
                             rental_held_failures=data.get("rental_held_failures"),
                             idle_checks_passed=data.get("idle_checks_passed"),

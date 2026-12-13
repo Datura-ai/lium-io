@@ -124,6 +124,8 @@ class JobResult(BaseModel):
     pod_ssh: list[PodSshObservation] | None = None
     # DAH-5651: ContextState.host_runtime_fault, this cycle's DinD test container on the host never answered
     host_runtime_fault: bool = False
+    # ContextState.kernel_gpu_uuids: this cycle's own kernel GPU read, None when none was made or it failed
+    kernel_gpu_uuids_read: list[str] | None = None
     # ContextState.rented_pod_faults: {pod_id: [host-side fault codes]} for the rented pods this cycle judged
     rented_pod_faults: dict[str, list[str]] | None = None
     # DAH-7358: ContextState.rental_held_failures, a rented node's check failures this cycle

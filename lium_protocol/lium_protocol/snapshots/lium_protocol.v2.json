@@ -2654,6 +2654,21 @@
           "title": "Job Batch Id",
           "type": "string"
         },
+        "kernel_gpu_uuids_read": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kernel Gpu Uuids Read"
+        },
         "log_status": {
           "anyOf": [
             {

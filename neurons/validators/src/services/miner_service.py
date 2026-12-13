@@ -1557,6 +1557,7 @@ class MinerService:
                             else None
                         ),
                         "host_runtime_fault": result.host_runtime_fault,
+                        "kernel_gpu_uuids_read": result.kernel_gpu_uuids_read,
                         "rented_pod_faults": result.rented_pod_faults,
                         "rental_held_failures": [
                             event.model_dump(mode="json") for event in result.rental_held_failures
