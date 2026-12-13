@@ -160,7 +160,7 @@ def roce_fabric_host_of(result: JobResult) -> RoceFabricHost | None:
 
 
 def pairs_to_measure(results: list[JobResult]) -> list[tuple[JobResult, JobResult]]:
-    """EVERY pair of free hosts on one segment, in the order they will be measured.
+    """EVERY pair of free hosts on one segment; `least_recently_measured_first` sets the run order.
 
     Every pair, because the backend sells the whole segment as one cluster — proving a-b and c-d
     says nothing about a-c, and each run costs well under a second. Free hosts only: a rented host
@@ -185,6 +185,25 @@ def pairs_to_measure(results: list[JobResult]) -> list[tuple[JobResult, JobResul
             for client, _ in addressed[index + 1 :]:
                 pairs.append((server, client))
     return pairs
+
+
+# When this validator last finished measuring each pair (monotonic seconds), keyed by the two executor uuids. The
+# sweep's budget does not fit a large segment, so pairs go least recently measured first: with room for k pairs a
+# cycle, every one of n pairs is reached within ceil(n/k) cycles instead of the first k every time.
+# shortcut: in-process only, so a restart starts the order over and pairs of gone hosts stay; fine at fleet size.
+_last_measured: dict[tuple[str, str], float] = {}
+
+
+def _pair_key(server: JobResult, client: JobResult) -> tuple[str, str]:
+    first, second = sorted((str(server.executor_info.uuid), str(client.executor_info.uuid)))
+    return first, second
+
+
+def least_recently_measured_first(
+    pairs: list[tuple[JobResult, JobResult]],
+) -> list[tuple[JobResult, JobResult]]:
+    """Never-measured pairs first, then the oldest; ties keep `pairs_to_measure`'s order."""
+    return sorted(pairs, key=lambda pair: _last_measured.get(_pair_key(*pair), float("-inf")))
 
 
 def _without_addresses_claimed_twice(
@@ -337,7 +356,7 @@ async def measure_and_attach(
     # Nothing in here may reach the caller: an exception in the probe would abort the miner's whole
     # job and score it zero for the cycle, which is a far worse outcome than an unmeasured pair.
     try:
-        pairs = pairs_to_measure(results)
+        pairs = least_recently_measured_first(pairs_to_measure(results))
         if not pairs:
             return
 
@@ -407,6 +426,7 @@ async def _measure_every_pair(
             )
 
         measured_at: str = datetime.now(timezone.utc).isoformat()
+        _last_measured[_pair_key(server, client)] = time.monotonic()
         attach_measurement(
             server,
             RoceLinkMeasurement(
