@@ -23,6 +23,11 @@ IN_CONTAINER_DIR = "/opt/lium/ssh"
 HOST_CACHE_DIR = "/var/lib/lium/static_sshd"
 # host_install_command's exit status when the host has no verified copy of the build yet
 HOST_CACHE_MISSING = 7
+# host_claim_command's exit status when another create holds the build's upload lock
+HOST_UPLOAD_BUSY = 8
+# an upload takes seconds; a lock this old was left by a create killed mid-upload
+HOST_LOCK_STALE_MIN = 15
+HOST_LOCK_WAIT_S = 120
 FILES = ("sshd", "sshd-session", "sshd-auth", "sftp-server", "ssh-keygen")
 _ARCHES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
 # in IN_CONTAINER_DIR while a pushed build is installed but its sshd is not yet reloaded onto it (INSTALL_SCRIPT)
@@ -133,12 +138,40 @@ class StaticSshdBuild:
             )
         return "\n".join(lines)
 
+    def host_staging_dir(self, token: str) -> str:
+        return f"{self.host_dir}.up-{token}"
+
+    def host_claim_command(self, token: str) -> str:
+        """Takes the build's upload lock (an atomic mkdir), so one create uploads and the others wait for its copy.
+        Exits 0 when taken, HOST_UPLOAD_BUSY when another create holds it or the cache dir cannot be made. A lock
+        older than HOST_LOCK_STALE_MIN is one whose holder died mid-upload; it is taken over."""
+        lock = shlex.quote(f"{self.host_dir}.lock")
+        return (
+            f"find {lock} -maxdepth 0 -mmin +{HOST_LOCK_STALE_MIN} -exec rm -rf {{}} + 2>/dev/null; "
+            f"mkdir -p {shlex.quote(HOST_CACHE_DIR)} 2>/dev/null && mkdir {lock} 2>/dev/null "
+            f"&& echo {shlex.quote(token)} > {lock}/owner || exit {HOST_UPLOAD_BUSY}"
+        )
+
+    def host_wait_command(self) -> str:
+        """Returns once no create holds the build's upload lock, or after HOST_LOCK_WAIT_S."""
+        lock = shlex.quote(f"{self.host_dir}.lock")
+        return f"i=0; while [ -d {lock} ] && [ $i -lt {HOST_LOCK_WAIT_S} ]; do sleep 1; i=$((i+1)); done"
+
+    def host_release_command(self, token: str) -> str:
+        """Drops the upload lock if this create still holds it (a stale takeover may have replaced it)."""
+        lock = shlex.quote(f"{self.host_dir}.lock")
+        return f'[ "$(cat {lock}/owner 2>/dev/null)" = {shlex.quote(token)} ] && rm -rf {lock}; true'
+
+    def host_discard_command(self, token: str) -> str:
+        """Removes this upload's own staging dir, left when host_upload_steps stopped before its rename."""
+        return f"rm -rf {shlex.quote(self.host_staging_dir(token))}"
+
     def host_upload_steps(self, token: str) -> list[tuple[str, bytes | None]]:
         """(command, stdin) that put this build on the host once: each file into a private staging dir, then a check
         of the whole set against SHA256SUMS before the dir is renamed into place. A host that already holds a good
         copy (another create got there first) keeps it."""
         d = shlex.quote(self.host_dir)
-        t = shlex.quote(f"{self.host_dir}.up-{token}")
+        t = shlex.quote(self.host_staging_dir(token))
         steps: list[tuple[str, bytes | None]] = [(f"rm -rf {t} && mkdir -p {t}", None)]
         steps += [(f"cat > {t}/{name}", data) for name, data in self.files.items()]
         steps.append((f"cat > {t}/SHA256SUMS", self.sums.encode()))

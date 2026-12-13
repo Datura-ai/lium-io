@@ -9424,15 +9424,35 @@ class DockerService:
         try:
             result = await ssh_client.run(command, check=False, timeout=120)
             if result.exit_status == static_sshd.HOST_CACHE_MISSING:
-                for step, data in build.host_upload_steps(uuid4().hex[:12]):
-                    uploaded = await ssh_client.run(step, input=data, encoding=None, check=False, timeout=300)
-                    if uploaded.exit_status != 0:
-                        unavailable = f"upload exit {uploaded.exit_status}: {uploaded.stderr!r}"
-                        break
+                token = uuid4().hex[:12]
+                claim = await ssh_client.run(build.host_claim_command(token), check=False, timeout=60)
+                if claim.exit_status != 0:
+                    # another create is uploading this build: use its copy once it is published
+                    await ssh_client.run(
+                        build.host_wait_command(), check=False, timeout=static_sshd.HOST_LOCK_WAIT_S + 30
+                    )
                 else:
+                    renamed = False
+                    try:
+                        for step, data in build.host_upload_steps(token):
+                            uploaded = await ssh_client.run(step, input=data, encoding=None, check=False, timeout=300)
+                            if uploaded.exit_status != 0:
+                                unavailable = f"upload exit {uploaded.exit_status}: {uploaded.stderr!r}"
+                                break
+                        else:
+                            renamed = True
+                    finally:
+                        if not renamed:
+                            # a step failed (disk full, a corrupt file) or raised: drop this upload's own staging
+                            # dir, so the host keeps nothing but the one verified copy per build
+                            with contextlib.suppress(asyncssh.Error, OSError, TimeoutError):
+                                await ssh_client.run(build.host_discard_command(token), check=False, timeout=60)
+                        with contextlib.suppress(asyncssh.Error, OSError, TimeoutError):
+                            await ssh_client.run(build.host_release_command(token), check=False, timeout=60)
+                if unavailable is None:
                     result = await ssh_client.run(command, check=False, timeout=120)
                     if result.exit_status == static_sshd.HOST_CACHE_MISSING:
-                        unavailable = "the uploaded copy did not verify"
+                        unavailable = "no verified copy on the executor after the upload"
         except (asyncssh.Error, OSError, TimeoutError) as exc:
             error = str(exc)
         else:

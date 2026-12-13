@@ -3,6 +3,7 @@ gets it at create (no package mirror), and a CRITICAL pin is pushed into running
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import shlex
@@ -263,8 +264,12 @@ class _Host:
                 command = command.replace(f"/usr/bin/docker exec -u 0 -i {pod} ", "").replace(
                     static_sshd.IN_CONTAINER_DIR, str(self.pods / pod)
                 )
-        result = subprocess.run(["sh", "-c", command], input=input, capture_output=True, timeout=30)
-        return SimpleNamespace(exit_status=result.returncode, stdout=result.stdout.decode(), stderr=result.stderr.decode())
+        # async, so concurrent creates interleave as they do over real SSH sessions
+        proc = await asyncio.create_subprocess_exec(
+            "sh", "-c", command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(input), timeout=30)
+        return SimpleNamespace(exit_status=proc.returncode, stdout=stdout.decode(), stderr=stderr.decode())
 
 
 @pytest.mark.asyncio
@@ -315,6 +320,89 @@ async def test_an_executor_where_no_copy_can_be_kept_still_gets_the_build_stream
     assert ok is True
     assert [op for op, _ in calls].count("exec_copy_static_sshd") == 6
     assert calls[-1][1].argv[-2:] == ("--static-dir", static_sshd.IN_CONTAINER_DIR)
+
+
+class _FailingUploadHost(_Host):
+    """A host whose upload breaks part way: "disk_full" writes the file then fails the step (as cat does on ENOSPC);
+    "corrupt" alters one file in transit, so the staged set fails its SHA256SUMS check."""
+
+    def __init__(self, pods, mode):
+        super().__init__(pods)
+        self.mode = mode
+
+    async def run(self, command, *, input=None, encoding="utf-8", check=False, timeout=None):
+        is_sshd_upload = command.startswith("cat > ") and command.endswith("/sshd")
+        if is_sshd_upload and self.mode == "corrupt":
+            input = b"x" + input[1:]
+        result = await super().run(command, input=input, encoding=encoding, check=check, timeout=timeout)
+        if is_sshd_upload and self.mode == "disk_full":
+            return SimpleNamespace(exit_status=1, stdout="", stderr="cat: write error: No space left on device")
+        return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["disk_full", "corrupt"])
+async def test_failed_uploads_leave_nothing_on_the_host(tmp_path, mode):
+    # each failed upload left its staging dir behind: the host's disk grew by one build per create
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    host = _FailingUploadHost(tmp_path / "pods", mode)
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")):
+        for n in range(3):
+            ok, calls = await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host, container_name=f"pod_{n}")
+            # the pod still gets the build, streamed as before
+            assert ok is True
+            assert [op for op, _ in calls].count("exec_copy_static_sshd") == 6
+
+    assert list((tmp_path / "host").iterdir()) == []
+
+
+class _SlowUploadHost(_Host):
+    """Each file upload takes a moment, so a second create arrives while the first is still uploading."""
+
+    async def run(self, command, **kwargs):
+        if command.startswith("cat > "):
+            await asyncio.sleep(0.2)
+        return await super().run(command, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_creates_upload_the_build_once_and_leave_one_copy(tmp_path):
+    # both creates saw no copy and both uploaded the whole build; the later publish failed and left its staging dir
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    host = _SlowUploadHost(tmp_path / "pods")
+    build_size = sum(map(len, build.files.values())) + len(build.sums.encode())
+
+    operations = []
+
+    async def exec_op(*, docker_client, operation, exec_spec, log_extra):
+        operations.append(operation)
+        stdout = "arch=x86_64\nimage_sshd=0\n" if operation == "exec_probe_static_sshd" else ""
+        return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
+
+    service = DockerService(ssh_service=Mock(), redis_service=Mock(), attestation_service=Mock())
+    service.stream_log = AsyncMock()
+    service._record_sshd_verdict = AsyncMock()
+    # one patch scope for both creates: two overlapping patch scopes would undo each other mid-run
+    with (
+        patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "host")),
+        patch("services.docker_service.exec_logged_rental_docker_sdk_operation", exec_op),
+        patch("services.docker_service.settings.STATIC_SSHD_ENABLED", True),
+        patch("services.docker_service.static_sshd.load_build", lambda arch: build),
+    ):
+        results = await asyncio.gather(*(
+            service.install_open_ssh_server_and_start_ssh_service_with_rental_docker(
+                Mock(), container_name=f"pod_{n}", log_tag="t", log_extra={}, ssh_client=host
+            )
+            for n in range(2)
+        ))
+
+    assert results == [True, True]
+    assert "exec_copy_static_sshd" not in operations
+    assert host.bytes_sent == build_size
+    assert [p.name for p in (tmp_path / "host").iterdir()] == [os.path.basename(build.host_dir)]
+    for n in range(2):
+        assert _live_build_is_whole(tmp_path / "pods" / f"pod_{n}")
 
 
 @pytest.mark.asyncio
