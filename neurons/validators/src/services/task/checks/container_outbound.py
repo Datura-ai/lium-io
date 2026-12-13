@@ -146,13 +146,16 @@ class ContainerOutboundCheck:
                 logger.error(
                     _m("CONTAINER_OUTBOUND_FLEET_WIDE", extra=get_extra_info({**ctx.default_extra, **what}))
                 )
-        # per network: another pod's failure never extends this one's streak; no reading keeps every count
-        failures = before
-        if counted != "unmeasured":
-            failures = {}
+        # per network: another pod's failure never extends this one's streak; a network with no reading keeps its count.
+        # Each network's own reading counts even when another network gave none; only a cycle where nobody is judged
+        # (the validator reaches nothing, or many nodes fail at once) leaves every count as it was.
+        judged = not (verdict == "no_egress" and counted == "unmeasured")
+        failures = dict(before)
+        if judged:
             for name, reading in readings.items():
                 verdict_here = reading["verdict"]
                 n = 0 if verdict_here == "ok" else before.get(name, 0) + (verdict_here == "no_egress")
+                failures.pop(name, None)
                 if n:
                     failures[name] = n
                 if verdict_here == "no_egress":
@@ -164,7 +167,7 @@ class ContainerOutboundCheck:
         ]
         what["failures_in_a_row"] = failures
         logger.info(_m("CONTAINER_OUTBOUND", extra=get_extra_info({**ctx.default_extra, **what})))
-        if counted != "unmeasured" or not state:
+        if judged or not state:
             seen = {name: seen.get(name, at) for name in failures}
             await self._save(ctx, key, {"at": now, "networks": failures, "seen": seen})
 

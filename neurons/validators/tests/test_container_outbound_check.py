@@ -287,6 +287,7 @@ _B_DOWN = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_b", py
 _A_UNREAD_B_DOWN = "lium_net i=0 name=lium-rentals-pod_a\n" + network(
     1, "lium-rentals-pod_b", pypi="dns", hf="000", cf="000"
 )
+_A_UP_B_UNREAD = network(0, "lium-rentals-pod_a") + "lium_net i=1 name=lium-rentals-pod_b\n"
 _ONCE, _FAIL = Msg.NO_OUTBOUND_ONCE.reason, NO_OUTBOUND_INTERNET
 
 
@@ -297,6 +298,8 @@ _ONCE, _FAIL = Msg.NO_OUTBOUND_ONCE.reason, NO_OUTBOUND_INTERNET
         ([_A_DOWN, _B_DOWN, _B_DOWN], [_ONCE, _ONCE, _FAIL]),
         # pod b's readings never keep pod a's old single failure alive past the gap
         ([_A_DOWN, *[_A_UNREAD_B_DOWN] * 5, _A_DOWN], [_ONCE, _ONCE, _FAIL, _FAIL, _FAIL, _FAIL, _ONCE]),
+        # pod a's own pass counts even when pod b gave no reading that cycle
+        ([_A_DOWN, _A_UP_B_UNREAD, _A_DOWN], [_ONCE, Msg.UNMEASURED.reason, _ONCE]),
     ],
 )
 async def test_two_pods_each_failing_once_are_not_two_failures_in_a_row(answers, expected):
