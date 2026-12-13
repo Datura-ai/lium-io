@@ -86,15 +86,15 @@ async def _score(job_results: dict[str, list[JobResult]]) -> RentalPriceIncentiv
 
 @pytest.mark.asyncio
 async def test_an_executor_listed_twice_is_one_gpu_in_its_idle_tier(rest_miner_service):
-    """End to end: the 23-25 Sep shape (a repeated 1x B300 beside three distinct ones, cap 4)
-    fills the tier with 4 GPUs, not 5, so every node is paid in full."""
+    """End to end: the 23-25 Sep shape (a repeated 1x B300 beside three distinct ones)
+    fills the tier with 4 GPUs, not 5, so the cap of 2 is shared by 4 cards, not by 5."""
     rest_miner_service.miner_returns("exec-twin", "exec-twin", "exec-b", "exec-c", "exec-d")
 
     job = await _request(rest_miner_service)
     incentive = await _score({"miner-a": job["results"]})
 
     assert incentive.unrented_count_by_bucket[("B300", 1)] == 4
-    assert incentive.cap_multiplier_by_bucket[("B300", 1)] == pytest.approx(1.0)
+    assert incentive.cap_multiplier_by_bucket[("B300", 1)] == pytest.approx(2 / 4)
 
 
 def test_a_list_without_repeats_is_handed_on_unchanged(rest_miner_service):

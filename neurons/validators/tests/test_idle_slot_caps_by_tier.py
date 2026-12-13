@@ -113,14 +113,39 @@ async def test_idle_v100_earns_no_idle_pay():
 H200 = "NVIDIA H200"
 
 
-def test_h200_idle_caps_are_halved():
-    """The H200 idle caps are half the default tier: 5 single cards and 4 full 8-card chassis."""
-    assert MAX_UNRENTED_GPUS_BY_TYPE["H200"] == {1: 5, 8: 32}
-    assert IncentiveConfig().max_unrented_gpus["H200"] == {1: 5, 8: 32}
+B300 = "NVIDIA B300 SXM6 AC"
+B200 = "NVIDIA B200"
+
+
+@pytest.mark.parametrize("base_model", ["B300", "B200", "H200"])
+def test_b300_b200_h200_idle_caps_are_two_cards_and_two_chassis(base_model: str):
+    """Two single cards and two full 8-card chassis (Rustam, 11 Dec 2026)."""
+    assert MAX_UNRENTED_GPUS_BY_TYPE[base_model] == {1: 2, 8: 16}
+    assert IncentiveConfig().max_unrented_gpus[base_model] == {1: 2, 8: 16}
 
 
 @pytest.mark.asyncio
-async def test_idle_h200_nodes_over_the_halved_caps_share_the_capped_pay():
+@pytest.mark.parametrize(("gpu_model", "base_model"), [(B300, "B300"), (B200, "B200"), (H200, "H200")])
+async def test_three_idle_nodes_per_bucket_share_the_pay_of_two_slots(gpu_model: str, base_model: str):
+    """Three idle 8-card nodes share the pay of two chassis and three idle single cards the pay of two cards."""
+    jobs = {f"miner_8x_{i}": [_make_pcc_job(f"node-8x-{i}", gpu_model, 8)] for i in range(3)}
+    jobs.update({f"miner_1x_{i}": [_make_pcc_job(f"node-1x-{i}", gpu_model, 1)] for i in range(3)})
+
+    incentive = await _run_with_production_config(jobs)
+
+    assert incentive.cap_multiplier_by_bucket[(base_model, 8)] == pytest.approx(16 / 24)
+    assert incentive.cap_multiplier_by_bucket[(base_model, 1)] == pytest.approx(2 / 3)
+    for i in range(3):
+        chassis = jobs[f"miner_8x_{i}"][0]
+        assert chassis.max_cap == 16
+        assert chassis.effective_rate == pytest.approx(chassis.hourly_rate * 16 / 24)
+        single = jobs[f"miner_1x_{i}"][0]
+        assert single.max_cap == 2
+        assert single.effective_rate == pytest.approx(single.hourly_rate * 2 / 3)
+
+
+@pytest.mark.asyncio
+async def test_idle_h200_nodes_over_the_caps_share_the_capped_pay():
     """Five idle 8-card and six idle 1-card H200 nodes exceed the caps; a rented H200 stays out of the idle pool."""
     jobs = {f"miner_8x_{i}": [_make_pcc_job(f"h200-8x-{i}", H200, 8)] for i in range(5)}
     jobs.update({f"miner_1x_{i}": [_make_pcc_job(f"h200-1x-{i}", H200, 1)] for i in range(6)})
@@ -129,18 +154,18 @@ async def test_idle_h200_nodes_over_the_halved_caps_share_the_capped_pay():
     incentive = await _run_with_production_config(jobs)
 
     assert incentive.unrented_count_by_bucket[("H200", 8)] == 40
-    assert incentive.cap_multiplier_by_bucket[("H200", 8)] == pytest.approx(32 / 40)
+    assert incentive.cap_multiplier_by_bucket[("H200", 8)] == pytest.approx(16 / 40)
     assert incentive.unrented_count_by_bucket[("H200", 1)] == 6
-    assert incentive.cap_multiplier_by_bucket[("H200", 1)] == pytest.approx(5 / 6)
+    assert incentive.cap_multiplier_by_bucket[("H200", 1)] == pytest.approx(2 / 6)
     for i in range(5):
         result = jobs[f"miner_8x_{i}"][0]
-        assert result.max_cap == 32
+        assert result.max_cap == 16
         assert result.cap_dilution_applied is True
-        assert result.effective_rate == pytest.approx(result.hourly_rate * 32 / 40)
+        assert result.effective_rate == pytest.approx(result.hourly_rate * 16 / 40)
     for i in range(6):
         result = jobs[f"miner_1x_{i}"][0]
-        assert result.max_cap == 5
-        assert result.effective_rate == pytest.approx(result.hourly_rate * 5 / 6)
+        assert result.max_cap == 2
+        assert result.effective_rate == pytest.approx(result.hourly_rate * 2 / 6)
 
     rented = jobs["miner_rented"][0]
     assert rented.eligible_for_rental_share is False
@@ -148,8 +173,8 @@ async def test_idle_h200_nodes_over_the_halved_caps_share_the_capped_pay():
 
 
 @pytest.mark.asyncio
-async def test_idle_h200_spot_nodes_over_the_halved_cap_share_the_capped_spot_pay():
-    """Five idle 8-card Spot H200 nodes exceed the halved cap in their own Spot pool."""
+async def test_idle_h200_spot_nodes_over_the_cap_share_the_capped_spot_pay():
+    """Five idle 8-card Spot H200 nodes exceed the cap in their own Spot pool."""
     jobs = {}
     for i in range(5):
         job = _make_pcc_job(f"h200-spot-8x-{i}", H200, 8)
@@ -164,8 +189,8 @@ async def test_idle_h200_spot_nodes_over_the_halved_cap_share_the_capped_spot_pa
     assert incentive.spot_count_by_bucket[("H200", 8)] == 40
     for i in range(5):
         result = jobs[f"miner_spot_{i}"][0]
-        assert result.spot_cap == 32
-        assert result.spot_cap_multiplier == pytest.approx(32 / 40)
+        assert result.spot_cap == 16
+        assert result.spot_cap_multiplier == pytest.approx(16 / 40)
 
 
 RTX_6000_ADA = "NVIDIA RTX 6000 Ada Generation"

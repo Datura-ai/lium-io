@@ -150,7 +150,7 @@ async def test_applies_the_drop_in_the_hosts_namespaces_without_any_image(contex
     assert result.passed is True
     assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
     [helper] = _helper_calls(ssh)
-    root = f"HOST_NS={shlex.quote(rental_egress_guard.HOST_NS)} " + helper_command(link_local_drop_script("br-0123456789ab", []), "0")
+    root = f"HOST_NS={shlex.quote(rental_egress_guard.HOST_NS)} " + helper_command(link_local_drop_script("br-0123456789ab", [], counted=[]), "0")
     assert helper.startswith('if ! { [ "$(id -u)" = 0 ] && { [ "$(readlink /proc/1/ns/mnt)" ') and helper.endswith(
         f"; fi; {root}"
     )
@@ -380,7 +380,7 @@ async def test_the_guard_runs_once_per_cycle_however_the_pipeline_ends(context_f
     assert [event.check_id for event in events] == ["login", *ran]
     assert sink.emit.await_args_list[-1].args[0].check_id == RentalEgressGuardCheck.check_id
     [helper] = _helper_calls(ssh)
-    assert helper_command(link_local_drop_script("br-0123456789ab", []), "0").removeprefix("exec ") in helper
+    assert helper_command(link_local_drop_script("br-0123456789ab", [], counted=[]), "0").removeprefix("exec ") in helper
     assert len(last_run) == 1
 
 
@@ -451,7 +451,7 @@ async def test_a_running_legacy_rental_off_the_rental_network_is_guarded(context
     assert inspect.endswith(f"{POD_A} filler_00000000-0000-4000-8000-00000000000c {POD_B}__prev")
     assert ".State.Running" in inspect
     [helper] = _helper_calls(ssh)
-    assert helper_command(link_local_drop_script(None, ["docker0"]), "0").removeprefix("exec ") in helper
+    assert helper_command(link_local_drop_script(None, ["docker0"], counted=[]), "0").removeprefix("exec ") in helper
     assert result.event.reason_code == "RENTAL_EGRESS_GUARD_APPLIED"
 
 
@@ -478,7 +478,7 @@ async def test_apply_and_cleanup_take_the_same_host_lock(context_factory):
     await RentalEgressGuardCheck().run(context_factory(ssh=cleaned))
 
     [apply_cmd], [cleanup_cmd] = _helper_calls(applied), _helper_calls(cleaned)
-    assert helper_command(link_local_drop_script("br-0123456789ab", []), "0").removeprefix("exec ") in apply_cmd
+    assert helper_command(link_local_drop_script("br-0123456789ab", [], counted=[]), "0").removeprefix("exec ") in apply_cmd
     assert helper_command(link_local_cleanup_script(), "0").removeprefix("exec ") in cleanup_cmd
     # the host file the previous release locked too, reached through PID 1's root
     assert rental_egress.HOST_LOCK == "/proc/1/root/run/lock/lium-rental-egress/apply.lock"
@@ -514,7 +514,7 @@ async def test_two_registrations_of_one_host_reconcile_the_same_host_wide_set(
     for ctx, rented_only in order:
         await RentalEgressGuardCheck(rented_only=rented_only).run(ctx)
 
-    expected = helper_command(link_local_drop_script("br-0123456789ab" if network_present else None, ["docker0"]), "0").removeprefix("exec ")
+    expected = helper_command(link_local_drop_script("br-0123456789ab" if network_present else None, ["docker0"], counted=[]), "0").removeprefix("exec ")
     assert [expected in helper for helper in _helper_calls(ssh)] == [True, True]
 
 
