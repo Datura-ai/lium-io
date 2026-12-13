@@ -634,14 +634,22 @@ class RentalDockerSdkClient:
         window moved under PULL_STALL_MIN_BYTES and advanced no step (see _track_pull_progress)."""
         pull_task = asyncio.ensure_future(pull_call)
         try:
-            seen, (moved, steps) = self.pull_progress, _pull_moved(self.pull_progress)
+            # progress exists only once the registry answered and _pull_sync made a fresh map; until then the
+            # attempt is judged by the 1 h deadline alone, so a late-starting docker thread is never a stall
+            before = self.pull_progress
+            seen, (moved, steps) = before, _pull_moved(before)
             while True:
                 finished, _ = await asyncio.wait({pull_task}, timeout=self._pull_stall_window_seconds)
                 if finished:
                     return pull_task.result()
                 now = _pull_moved(self.pull_progress)
                 # a transport retry starts a fresh progress map: judge the new attempt from its own start
-                if self.pull_progress is seen and now[0] - moved < PULL_STALL_MIN_BYTES and now[1] <= steps:
+                if (
+                    self.pull_progress is seen
+                    and seen is not before
+                    and now[0] - moved < PULL_STALL_MIN_BYTES
+                    and now[1] <= steps
+                ):
                     raise RentalDockerPullStalled(
                         f"Docker image pull stalled: under {PULL_STALL_MIN_BYTES // (1024 * 1024)} MB moved in "
                         f"{int(self._pull_stall_window_seconds)} s "

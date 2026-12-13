@@ -87,7 +87,26 @@ async def test_a_pull_that_trickles_under_the_floor_fails_as_stalled():
     ],
 )
 async def test_a_pull_that_keeps_moving_is_left_to_finish(steps):
-    api_client = SteppedPullApiClient([*steps, [{"status": "Pull complete", "id": "l1"}]], gap=0.1)
+    # events come 5x faster than the window, so a loaded test box cannot stretch one gap past a window
+    api_client = SteppedPullApiClient([*steps, [{"status": "Pull complete", "id": "l1"}]], gap=0.04)
+
+    await _client(api_client).pull(image="registry.example/big:1")
+
+    assert not api_client.closed.is_set()
+
+
+class SlowStartPullApiClient(SteppedPullApiClient):
+    """The registry answers only after several stall windows (or the docker thread starts late)."""
+
+    def _post(self, *args, **kwargs):
+        time.sleep(1.0)
+        return object()
+
+
+@pytest.mark.asyncio
+async def test_windows_before_the_pull_starts_are_not_judged_as_a_stall():
+    steps = [[{"status": "Pulling fs layer", "id": "l1"}, _downloading("l1", 300 * MB)], [_downloading("l1", 400 * MB)]]
+    api_client = SlowStartPullApiClient([*steps, [{"status": "Pull complete", "id": "l1"}]], gap=0.05)
 
     await _client(api_client).pull(image="registry.example/big:1")
 
@@ -108,8 +127,8 @@ _DOWNLOADED = [
 
 @pytest.mark.asyncio
 async def test_an_unpack_reporting_seconds_is_progress_not_a_stall():
-    steps = [_DOWNLOADED] + [[_extracting_seconds("l1", n)] for n in range(1, 10)]
-    api_client = SteppedPullApiClient([*steps, [{"status": "Pull complete", "id": "l1"}]], gap=0.1)
+    steps = [_DOWNLOADED] + [[_extracting_seconds("l1", n)] for n in range(1, 30)]  # unpack spans several windows
+    api_client = SteppedPullApiClient([*steps, [{"status": "Pull complete", "id": "l1"}]], gap=0.04)
 
     await _client(api_client).pull(image="registry.example/big:1")
 
