@@ -10,11 +10,17 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets" / "static_sshd"
 IN_CONTAINER_DIR = "/opt/lium/ssh"
+# the host keeps one verified copy per build, so a create hands the files over from the host instead of streaming
+# ~26 MB through the validator each time (as the starts dir in docker_service, on the host's own root)
+HOST_CACHE_DIR = "/proc/1/root/var/lib/lium_static_sshd"
+# host_install_command's exit status when the host has no verified copy of the build yet
+HOST_CACHE_MISSING = 7
 FILES = ("sshd", "sshd-session", "sshd-auth", "sftp-server", "ssh-keygen")
 _ARCHES = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}
 # in IN_CONTAINER_DIR while a pushed build is installed but its sshd is not yet reloaded onto it (INSTALL_SCRIPT)
@@ -104,6 +110,41 @@ class StaticSshdBuild:
         ]
         install = ("sh", "-c", INSTALL_SCRIPT, "lium-static-sshd", IN_CONTAINER_DIR)
         steps.append(((*install, "pending") if reload_pending else install, self.sums.encode()))
+        return steps
+
+    @property
+    def host_dir(self) -> str:
+        return f"{HOST_CACHE_DIR}/{self.arch}-{hashlib.sha256(self.sums.encode()).hexdigest()[:16]}"
+
+    def host_install_command(self, container_name: str) -> str:
+        """One host command that runs copy_steps() into the container from the host's copy of this build: the same
+        in-container staging, hash checks and install, with stdin read on the host. Exits HOST_CACHE_MISSING when
+        the host's copy is absent or does not match its SHA256SUMS (upload it with host_upload_steps), 1 when a
+        copy step fails."""
+        lines = [f"d={shlex.quote(self.host_dir)}",
+                 f'(cd "$d" && sha256sum -c SHA256SUMS) >/dev/null 2>&1 || exit {HOST_CACHE_MISSING}']
+        for argv, _ in self.copy_steps():
+            source = argv[5] if argv[2] == COPY_SCRIPT else "SHA256SUMS"
+            lines.append(
+                f'/usr/bin/docker exec -i {shlex.quote(container_name)} {shlex.join(argv)} < "$d/{source}" || exit 1'
+            )
+        return "\n".join(lines)
+
+    def host_upload_steps(self, token: str) -> list[tuple[str, bytes | None]]:
+        """(command, stdin) that put this build on the host once: each file into a private staging dir, then a check
+        of the whole set against SHA256SUMS before the dir is renamed into place. A host that already holds a good
+        copy (another create got there first) keeps it."""
+        d = shlex.quote(self.host_dir)
+        t = shlex.quote(f"{self.host_dir}.up-{token}")
+        steps: list[tuple[str, bytes | None]] = [(f"rm -rf {t} && mkdir -p {t}", None)]
+        steps += [(f"cat > {t}/{name}", data) for name, data in self.files.items()]
+        steps.append((f"cat > {t}/SHA256SUMS", self.sums.encode()))
+        steps.append((
+            f"set -e; cd {t}; sha256sum -c SHA256SUMS >/dev/null; chmod 755 {' '.join(FILES)}; cd /; "
+            f'if (cd {d} && sha256sum -c SHA256SUMS) >/dev/null 2>&1; then rm -rf {t}; exit 0; fi; '
+            f"rm -rf {d}; mv -T {t} {d}",
+            None,
+        ))
         return steps
 
 
