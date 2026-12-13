@@ -255,9 +255,12 @@ class _Host:
     async def run(self, command, *, input=None, encoding="utf-8", check=False, timeout=None):
         self.bytes_sent += len(input or b"")
         for line in command.splitlines():
-            if line.startswith("/usr/bin/docker exec -i "):
-                pod = line.split()[3]
-                command = command.replace(f"/usr/bin/docker exec -i {pod} ", "").replace(
+            if "docker" in line:
+                # every exec into the pod runs as root, as the streamed copy's do: an image USER cannot write /opt
+                argv = shlex.split(line)
+                assert argv[:5] == ["/usr/bin/docker", "exec", "-u", "0", "-i"], line
+                pod = argv[5]
+                command = command.replace(f"/usr/bin/docker exec -u 0 -i {pod} ", "").replace(
                     static_sshd.IN_CONTAINER_DIR, str(self.pods / pod)
                 )
         result = subprocess.run(["sh", "-c", command], input=input, capture_output=True, timeout=30)

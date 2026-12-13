@@ -127,8 +127,9 @@ class StaticSshdBuild:
                  f'(cd "$d" && sha256sum -c SHA256SUMS) >/dev/null 2>&1 || exit {HOST_CACHE_MISSING}']
         for argv, _ in self.copy_steps():
             source = argv[5] if argv[2] == COPY_SCRIPT else "SHA256SUMS"
+            # as root like the streamed copy's execs (DAH-2534): an image USER cannot create IN_CONTAINER_DIR
             lines.append(
-                f'/usr/bin/docker exec -i {shlex.quote(container_name)} {shlex.join(argv)} < "$d/{source}" || exit 1'
+                f'/usr/bin/docker exec -u 0 -i {shlex.quote(container_name)} {shlex.join(argv)} < "$d/{source}" || exit 1'
             )
         return "\n".join(lines)
 
