@@ -3,16 +3,15 @@
 The rental probe's egress step (outbound_internet.py) reads it only when a probe rental runs, and the throughput
 checks only once per interval, so an outage between two of their readings went unseen. This check runs the same
 egress probe every cycle in a throwaway container of ours (never inside a customer's container) on each running pod's
-own network (``lium-rentals`` on an idle node, or the default bridge before its first rental).
-
-Shadow only: the check always passes, never touches the score, idle pay or rentability, and has no setting that
-turns it on (the IdleDiskWriteCheck pattern). Going live is its own change after the shadow readings are read.
+own network (``lium-rentals`` on an idle node, or the default bridge before its first rental), and fails the node under
+the same NO_OUTBOUND_INTERNET reason and flag.
 
 A network fails when it reaches none of OUTBOUND_TARGETS. That is a failed reading only when the validator itself
 reaches a target and the fleet comparison does not show many nodes failing at once (then no verdict for anyone, and an
-error log alerts us). READINGS_BEFORE_VERDICT failed readings in a row are a would-fail verdict until a reading passes:
-the event CONTAINER_NO_OUTBOUND_WOULD_FAIL, one per node per cycle, so it can be counted per node. A probe that cannot
-start is no reading.
+error log alerts us). Failures are counted per network: READINGS_BEFORE_VERDICT failed readings in a row on the same
+network fail the node in the cycle that reads that network failing: an idle node fails the cycle; a rented node gets
+RentedThroughputCheck's failure (score 0) and its rental runs on. A probe that cannot start, or a cycle whose command
+returns no probe output (a dropped session), is no reading: it keeps each network's count and judges nothing.
 """
 
 from __future__ import annotations
@@ -29,7 +28,7 @@ from core.utils import _m, get_extra_info
 from services.rental_docker_sdk import RENTAL_NETWORK_NAME, rental_network_for
 
 from ..messages import ContainerOutboundMessages as Msg
-from ..messages import render_message
+from ..messages import OutboundInternetMessages, render_message
 from ..pipeline import CheckResult, Context
 from .container_download_speed import FLEET_WINDOW_SECONDS, _fleet_reads_slow, validator_reaches
 from .outbound_internet import EGRESS_NETWORK_MARKER, egress_probe_script, parse_egress_networks
@@ -105,7 +104,7 @@ class ContainerOutboundCheck:
     check_id = "host.validate.container_outbound"
     # a replay would start another probe container in the same cycle
     replays_after_session_drop = False
-    # shadow: never fails a cycle
+    # a rented node keeps running (RentedThroughputCheck's score gate); an idle node's failure is made fatal per run
     fatal = False
 
     async def run(self, ctx: Context) -> CheckResult:
@@ -119,9 +118,12 @@ class ContainerOutboundCheck:
         key = f"{_REDIS_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         state = await self._load(ctx, key)
         now = time.time()
-        failures = int(state.get("failures_in_a_row", 0))
-        if failures < READINGS_BEFORE_VERDICT and now - float(state.get("at", now)) > STREAK_GAP_SECONDS:
-            failures = 0
+        stale = now - float(state.get("at", now)) > STREAK_GAP_SECONDS
+        before = {
+            name: int(n)
+            for name, n in (state.get("networks") or {}).items()
+            if not (stale and int(n) < READINGS_BEFORE_VERDICT)
+        }
 
         result = await ctx.runner.run(
             outbound_command(bool(ctx.state.sysbox_runtime), networks), timeout=timeout, retryable=False
@@ -142,22 +144,44 @@ class ContainerOutboundCheck:
                 logger.error(
                     _m("CONTAINER_OUTBOUND_FLEET_WIDE", extra=get_extra_info({**ctx.default_extra, **what}))
                 )
-        if counted == "ok":
-            failures = 0
-        elif counted == "no_egress":
-            failures += 1
+        # per network: another pod's failure never extends this one's streak; no reading keeps every count
+        failures = before
+        if counted != "unmeasured":
+            failures = {}
+            for name, reading in readings.items():
+                verdict_here = reading["verdict"]
+                n = 0 if verdict_here == "ok" else before.get(name, 0) + (verdict_here == "no_egress")
+                if n:
+                    failures[name] = n
+        failing = [
+            name
+            for name, n in failures.items()
+            if counted == "no_egress" and n >= READINGS_BEFORE_VERDICT and readings[name]["verdict"] == "no_egress"
+        ]
         what["failures_in_a_row"] = failures
-        what["shadow_verdict"] = "would_fail" if failures >= READINGS_BEFORE_VERDICT else None
-        what["enforced"] = False
         logger.info(_m("CONTAINER_OUTBOUND", extra=get_extra_info({**ctx.default_extra, **what})))
         if counted != "unmeasured" or not state:
-            await self._save(ctx, key, {"at": now, "failures_in_a_row": failures})
+            await self._save(ctx, key, {"at": now, "networks": failures})
 
-        if failures >= READINGS_BEFORE_VERDICT:
-            return self._result(ctx, Msg.WOULD_FAIL, what)
+        if failing:
+            return self._failed(ctx, what)
         if counted == "no_egress":
             return self._result(ctx, Msg.NO_OUTBOUND_ONCE, what)
         return self._result(ctx, Msg.OK if counted == "ok" else Msg.UNMEASURED, what)
+
+    def _failed(self, ctx: Context, what: dict[str, Any]) -> CheckResult:
+        # the rental probe's egress failure: one reason code and one fix for providers, whichever check found it
+        event = render_message(OutboundInternetMessages.NO_OUTBOUND_INTERNET, ctx=ctx, check_id=self.check_id, what=what)
+        rental = rental_of_this_node(ctx)
+        if rental is not None and rental.pods:
+            # exactly RentedThroughputCheck's failure: score 0 in calculate_scores, the rental keeps running
+            detail = "network: no outbound internet from a container on the pod's network"
+            return CheckResult(
+                passed=False,
+                event=event,
+                updates={"rented_throughput_passed": False, "rented_throughput_slow_detail": detail},
+            )
+        return CheckResult(passed=False, event=event, fatal=True)
 
     async def _record_fleet(self, ctx: Context, *, bad: bool, now: float) -> None:
         member = json.dumps([ctx.miner_hotkey, str(ctx.executor.uuid), round(now, 3), int(bad)])
