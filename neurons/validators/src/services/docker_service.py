@@ -44,6 +44,7 @@ from datura.rental_egress import (
     HELPER_TIMEOUT_SECONDS,
     NO_BOOT_UNIT,
     RULES_MISSING_STEP_DETAIL,
+    apply_rules,
     verify_rules,
 )
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -3307,19 +3308,21 @@ async def require_rental_egress_rules(
     """DAH-6855: no rental is placed on a host whose rental bridges lack the rental egress rules. On an executor that
     writes the rules itself, the create has the executor write them now (synchronously) and reads them back once for
     every rental bridge the host has (the template, every pod's own, a legacy pod's): a read that finds any missing
-    refuses the create before anything on the node changes. A read that cannot run proceeds (fail-open, as the guard),
-    and an older executor's rules are written by the validator's guard as before. The pod's own bridge is made and
-    guarded right before its start (``_guard_pod_network_before_start``), which binds the container to it by ID.
-    Returns the executor's own apply when it writes the rules, for that pre-start guard to call then read back; None
-    for an older executor, whose rules the guard writes."""
+    refuses the create before anything on the node changes. On an older executor the validator writes them on the same
+    connection, then reads them back the same way. A read that cannot run proceeds (fail-open, as the guard) only after
+    a write that answered as applied. The pod's own bridge is made and guarded right before its start
+    (``_guard_pod_network_before_start``), which binds the container to it by ID. Returns the executor's own apply when
+    it writes the rules, for that pre-start guard to call then read back; None for an older executor, whose rules the
+    guard writes."""
     client = ExecutorApiClient(
         keypair,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
     )
-    if not await applies_rental_egress(client, executor_info):
-        return None
-    executor_apply = partial(client.apply_rental_egress, executor_info, miner_hotkey)
-    await executor_apply()
+    executor_apply = None
+    applied = False
+    if await applies_rental_egress(client, executor_info):
+        executor_apply = partial(client.apply_rental_egress, executor_info, miner_hotkey)
+        applied = await executor_apply()  # False: a timeout or a non-200 answer, so not applied
 
     # one connection of its own for the whole read, not one per command (each dial and key exchange cost the create
     # about a second, five times over): an unanswered read still never holds the session the create and its cleanup
@@ -3340,10 +3343,14 @@ async def require_rental_egress_rules(
             async with asyncio.timeout(bound):
                 own_ssh = await stack.enter_async_context(connect_ssh())
             try:
+                if executor_apply is None:  # an older executor: the validator writes them here, before anything changes
+                    applied = (await apply_rules(run))[1] is None
                 found, error = await verify_rules(run)
             finally:
                 own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
+        if not applied:
+            raise _RentalEgressRulesMissing(f"rental egress rules neither applied nor read: {exc!r}") from exc
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
     # a boot copy not in place is a miss too, as the pre-start read-back would refuse it; the first confirmed miss
@@ -3351,7 +3358,9 @@ async def require_rental_egress_rules(
     if error is None and found is not None and (
         found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
     ):
-        raise _RentalEgressRulesMissing(f"rental egress rules missing after the executor's write: {found!r}")
+        raise _RentalEgressRulesMissing(f"rental egress rules missing after the write: {found!r}")
+    if error is not None and not applied:
+        raise _RentalEgressRulesMissing(f"rental egress rules neither applied nor read: {error}")
     return executor_apply
 
 

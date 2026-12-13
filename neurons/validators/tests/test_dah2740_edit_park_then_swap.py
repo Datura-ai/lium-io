@@ -72,6 +72,12 @@ def _parked_at(monkeypatch):
     monkeypatch.setattr("services.docker_service.time", SimpleNamespace(time=lambda: _PARKED_AT, monotonic=time.monotonic))
 
 
+@pytest.fixture(autouse=True)
+def _rules_in_place_before_the_park(monkeypatch):
+    # the create's first rules check runs on its own connection before the park; test_rental_egress_guard.py covers it
+    monkeypatch.setattr("services.docker_service.require_rental_egress_rules", AsyncMock(return_value=None))
+
+
 def _kept(payload) -> str:
     return f"kept_unmounted_{payload.pod_id}_{_PARKED_AT}"
 

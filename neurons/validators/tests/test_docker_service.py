@@ -2724,7 +2724,12 @@ async def test_create_customer_rental_starts_inspector_collector(docker_service,
     )
 
     ssh_session = RecordingSSHConnectionManager(ssh_client)
-    monkeypatch.setattr("services.docker_service.asyncssh.connect", Mock(return_value=ssh_session))
+    # the create's session is the first dial; any later dial (the rules read's own connection) is a connection of its own
+    dials = iter([ssh_session])
+    monkeypatch.setattr(
+        "services.docker_service.asyncssh.connect",
+        Mock(side_effect=lambda *a, **k: next(dials, None) or RecordingSSHConnectionManager(ssh_client)),
+    )
 
     result = await docker_service.create_container(
         payload=payload,
@@ -5995,8 +6000,9 @@ async def test_create_container_uses_keepalives_and_sdk_pull(
         private_key="encrypted",
     )
 
-    assert connect_mock.call_args.kwargs["keepalive_interval"] == 30
-    assert connect_mock.call_args.kwargs["keepalive_count_max"] == 4
+    # the create's own session (the first dial); the rules read's short own connection comes after it
+    assert connect_mock.call_args_list[0].kwargs["keepalive_interval"] == 30
+    assert connect_mock.call_args_list[0].kwargs["keepalive_count_max"] == 4
 
     assert docker_service.rental_docker_client_factory.client.pulled_images == [
         payload.docker_image

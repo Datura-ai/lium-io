@@ -1807,7 +1807,8 @@ async def test_a_held_miss_leaves_a_run_whose_own_end_decides_its_publication(
 
 
 def _executor(events, capable):
-    """The executor's /version and its signed apply endpoint, as the create sees them."""
+    """The executor's /version and its signed apply endpoint, as the create sees them; capable "no-answer" advertises
+    the capability and its apply answers False (a timeout or a non-200)."""
 
     class Client:
         def __init__(self, keypair, **kwargs):
@@ -1818,7 +1819,7 @@ def _executor(events, capable):
 
         async def apply_rental_egress(self, executor_info, miner_hotkey):
             events.append(("apply", miner_hotkey))
-            return True
+            return capable != "no-answer"
 
     return Client
 
@@ -1891,11 +1892,18 @@ def _reads(events, answer):
         (True, None, "executor", ["apply", "read", "aborted"]),  # unreadable: fail-open, as the guard
         (True, "stalled", "executor", ["apply", "read", "aborted"]),  # bounded, its connection aborted
         (True, "unopened", "executor", ["apply"]),  # a dial that never answers: bounded, proceeds
-        (False, False, "validator", []),  # an older executor: the guard writes them, as before, with no wait
+        # an older executor: the validator writes them on the read's own connection and reads them back, before
+        # anything on the node changes (an edit's park included); a confirmed miss refuses
+        (False, False, "refused", ["write", "read", "aborted"]),
+        (False, True, "validator", ["write", "read", "aborted"]),
         # live rules, boot copy not in place: refused, as the pre-start guard would
         (True, "no-boot", "refused", ["apply", "read", "aborted"]),
         # PR review on lio#2544: another create's new bridge, whose apply has not run yet, is that create's to read
         (True, "fresh", "executor", ["apply", "read", "aborted"]),
+        # the executor's apply answered False: not applied, so only a clean read lets the create go on
+        ("no-answer", True, "executor", ["apply", "read", "aborted"]),
+        ("no-answer", None, "refused", ["apply", "read", "aborted"]),
+        ("no-answer", "unopened", "refused", ["apply"]),
     ],
     ids=[
         "written-then-present",
@@ -1903,9 +1911,13 @@ def _reads(events, answer):
         "unreadable",
         "stalled-read",
         "unopened-channel",
-        "older-executor",
+        "older-executor-still-missing",
+        "older-executor-written",
         "boot-copy-missing",
         "concurrent-create-bridge",
+        "apply-unanswered-then-present",
+        "apply-unanswered-then-unreadable",
+        "apply-unanswered-then-unopened",
     ],
 )
 async def test_a_rental_container_never_starts_before_a_capable_executor_has_written_its_rules(
@@ -1920,6 +1932,11 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
     monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
 
+    async def write(run):
+        events.append(("write", True))
+        return {}, None
+
+    monkeypatch.setattr(docker_service, "apply_rules", write, raising=False)  # the "write" events prove it is used
     call = docker_service.require_rental_egress_rules(_reads(events, answer), SimpleNamespace(), None, "miner-hk")
     if outcome == "refused":
         with pytest.raises(docker_service._RentalEgressRulesMissing):
@@ -2041,8 +2058,16 @@ async def test_a_capable_executor_whose_version_is_briefly_unreadable_still_has_
             await asyncio.wait_for(create(), 5)
     assert [e[0] for e in events] == ["apply", "read"] * 2
     events.clear()
-    await asyncio.wait_for(create(), 5)  # the downgrade: the guard writes them over SSH, as for any older executor
-    assert events == []
+
+    async def write(run):
+        events.append(("write", True))
+        return {}, None
+
+    monkeypatch.setattr(docker_service, "apply_rules", write, raising=False)
+    # the downgrade: the validator writes them over SSH and reads them back, as for any older executor
+    with pytest.raises(ContainerCreateRefused):
+        await asyncio.wait_for(create(), 5)
+    assert [e[0] for e in events] == ["write", "read"]
 
 
 @pytest.mark.asyncio
