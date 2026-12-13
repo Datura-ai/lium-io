@@ -100,19 +100,25 @@ async def test_rented_outdated_executor_passes_and_keeps_its_incentive():
 @pytest.mark.asyncio
 async def test_unobservable_executor_digest_is_unofficial(no_registry_lookup_for_executor_build):
     no_registry_lookup_for_executor_build.side_effect = real_executor_build_published
-    context = make_context(
+    ctx = make_context(
         config=build_context_config(executor_image_snapshot=policy()),
-        state=build_state(
-            specs={"docker": {"containers": []}},
-            rented_data=rented_data(),
-        ),
+        services=build_services(score_calculator=calculate_scores),
+        state=build_state(gpu_model="NVIDIA H200", specs={"docker": {"containers": []}}, rented_data=rented_data()),
+        collateral_deposited=True,
+        rented=True,
     )
 
-    result = await ExecutorImageCheck().run(context)
+    result = await ExecutorImageCheck().run(ctx)
 
     assert result.passed is True  # rented: the rental stays, the score path zeroes the incentive
     assert result.updates["state"].executor_image_report.status is ImageVerdict.UNOFFICIAL
     assert result.event.reason_code == "EXECUTOR_IMAGE_UNOFFICIAL"
+    # the final result tells the provider the image was unverified, never outdated
+    for check in (ScoreCheck(), FinalizeCheck()):
+        ctx = ctx.model_copy(update=result.updates)
+        result = await check.run(ctx)
+    assert "could not be verified" in result.event.remediation
+    assert "outdated" not in result.event.remediation
 
 
 def test_score_calculator_zeroes_an_outdated_free_node():
@@ -136,27 +142,6 @@ def test_score_calculator_leaves_an_outdated_rented_node_its_score():
 
     assert calculate_scores(outdated_read_while_rented, True) == calculate_scores(current, True)
     assert calculate_scores(outdated_read_while_rented, True)[0] > 0
-
-
-@pytest.mark.asyncio
-async def test_a_rented_node_whose_image_was_not_read_is_told_unverified_in_its_final_result(
-    no_registry_lookup_for_executor_build,
-):
-    no_registry_lookup_for_executor_build.side_effect = real_executor_build_published
-    ctx = make_context(
-        config=build_context_config(executor_image_snapshot=policy()),
-        services=build_services(score_calculator=calculate_scores),
-        state=build_state(gpu_model="NVIDIA H200", specs={"docker": {"containers": []}}, rented_data=rented_data()),
-        collateral_deposited=True,
-        rented=True,
-    )
-
-    for check in (ExecutorImageCheck(), ScoreCheck(), FinalizeCheck()):
-        result = await check.run(ctx)
-        ctx = ctx.model_copy(update=result.updates)
-
-    assert "could not be verified" in result.event.remediation
-    assert "outdated" not in result.event.remediation
 
 
 @pytest.mark.asyncio
