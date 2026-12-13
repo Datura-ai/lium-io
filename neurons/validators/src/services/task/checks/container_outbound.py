@@ -80,11 +80,12 @@ def command_timeout_seconds(networks: int) -> int:
     return networks * (PROBE_TIMEOUT_SECONDS + 10) + 15
 
 
-def read_networks(stdout: str, count: int) -> tuple[str, dict[str, Any]]:
-    """``no_egress`` when any network reached no target, ``ok`` when every network reached one, else ``unmeasured``."""
+def read_networks(stdout: str, count: int) -> tuple[str, list[tuple[str, dict[str, Any]]]]:
+    """``no_egress`` when any network reached no target, ``ok`` when every network reached one, else ``unmeasured``.
+    One reading per probe, in probe order: several probes can land on the same fallback network."""
     readings = parse_egress_networks(stdout, count, len(OUTBOUND_TARGETS))
     verdicts = [probe.verdict for _, probe in readings]
-    networks = {name: probe.as_record() for name, probe in readings}
+    networks = [(name, probe.as_record()) for name, probe in readings]
     if "no_egress" in verdicts:
         return "no_egress", networks
     if verdicts and all(v == "ok" for v in verdicts):
@@ -151,8 +152,14 @@ class ContainerOutboundCheck:
         # (the validator reaches nothing, or many nodes fail at once) adds no failure, but a pass still clears its own.
         judged = not (verdict == "no_egress" and counted == "unmeasured")
         failures = dict(before)
-        for name, reading in readings.items():
-            verdict_here = reading["verdict"]
+        # several probes can land on one fallback network: that network's cycle reading is ok if any probe passed,
+        # else no_egress if any failed (one failure per cycle, never one per probe)
+        per_network: dict[str, str] = {}
+        for name, reading in readings:
+            here, prior = reading["verdict"], per_network.get(name)
+            if prior != "ok" and (here == "ok" or prior is None or here == "no_egress"):
+                per_network[name] = here
+        for name, verdict_here in per_network.items():
             if not judged and verdict_here != "ok":
                 continue  # a pass is that network's own reading even in a cycle that judges no failure
             n = 0 if verdict_here == "ok" else before.get(name, 0) + (verdict_here == "no_egress")
@@ -166,7 +173,7 @@ class ContainerOutboundCheck:
             for name, n in failures.items()
             if counted == "no_egress"
             and n >= READINGS_BEFORE_VERDICT
-            and readings.get(name, {}).get("verdict") == "no_egress"  # a stored count with no reading now is no verdict
+            and per_network.get(name) == "no_egress"  # a stored count with no reading now is no verdict
         ]
         what["failures_in_a_row"] = failures
         logger.info(_m("CONTAINER_OUTBOUND", extra=get_extra_info({**ctx.default_extra, **what})))

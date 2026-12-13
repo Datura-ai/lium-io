@@ -187,7 +187,7 @@ def test_parse_needs_every_target_to_fail_on_a_network():
     # one of two pod networks down fails the node
     two = UP + network(1, "lium-rentals-pod_b", pypi="dns", hf="dns", cf="dns")
     verdict, networks = read_networks(two, 2)
-    assert verdict == "no_egress" and networks["lium-rentals-pod_b"]["reason"] == "dns_failed"
+    assert verdict == "no_egress" and dict(networks)["lium-rentals-pod_b"]["reason"] == "dns_failed"
 
 
 def test_the_shared_script_runs_in_a_real_shell_and_names_each_target(tmp_path):
@@ -308,6 +308,32 @@ async def test_two_pods_each_failing_once_are_not_two_failures_in_a_row(answers,
         ctx = make_ctx(FakeRunner(*answers), FleetRedis(), rented_data=rented(*pods))
         results = await cycles(clock, ctx, len(answers))
     assert [r.event.reason_code for r in results] == expected
+
+
+# two pods whose own networks are gone: both probes fall back to lium-rentals
+_SHARED_UP_THEN_DOWN = network(0, "lium-rentals") + network(1, "lium-rentals", pypi="dns", hf="000", cf="000")
+_SHARED_DOWN_TWICE = network(0, "lium-rentals", pypi="dns", hf="000", cf="000") + network(
+    1, "lium-rentals", pypi="dns", hf="000", cf="000"
+)
+
+
+@pytest.mark.parametrize(
+    "answers, expected",
+    [
+        # a pass on the shared network is that network's reading: the later probe's failure never discards it
+        ([_SHARED_UP_THEN_DOWN, _SHARED_UP_THEN_DOWN], [_ONCE, _ONCE]),
+        # two failed probes in one cycle are one failure, never two in a row
+        ([_SHARED_DOWN_TWICE], [_ONCE]),
+    ],
+    ids=["pass-on-a-shared-network-is-kept", "one-failure-per-cycle"],
+)
+async def test_probes_on_one_fallback_network_give_one_reading(answers, expected):
+    pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in ("a", "b")]
+    with flags() as clock:
+        ctx = make_ctx(FakeRunner(*answers), FleetRedis(), rented_data=rented(*pods))
+        results = await cycles(clock, ctx, len(answers))
+    assert [r.event.reason_code for r in results] == expected
+    assert all(r.passed for r in results)
 
 
 _C_DOWN = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_c", pypi="dns", hf="000", cf="000")
