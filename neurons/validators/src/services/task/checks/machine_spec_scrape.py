@@ -84,7 +84,10 @@ def _deobfuscate(spec: dict[str, Any], obfuscation_keys: dict[str, str] | None) 
 
 
 def _normalize_liumd_document(raw: dict[str, Any]) -> dict[str, Any]:
-    return _update_keys(_deobfuscate(raw, None), ORIGINAL_KEYS)
+    specs = _update_keys(_deobfuscate(raw, None), ORIGINAL_KEYS)
+    # only the validator's own kernel read fills this key; a host-sent list would stand in for a failed read
+    specs.pop("kernel_gpu_uuids", None)
+    return specs
 
 
 def normalize_liumd_specs(raw: dict[str, Any]) -> dict[str, Any]:

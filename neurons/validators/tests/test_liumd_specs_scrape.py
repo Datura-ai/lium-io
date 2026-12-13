@@ -238,6 +238,20 @@ async def test_a_provider_reported_split_disk_is_dropped(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_provider_reported_kernel_gpu_list_is_dropped(monkeypatch):
+    # the kernel GPU list is the validator's own read; when that read fails, a host-sent one must not reach the backend
+    _liumd_on(monkeypatch)
+    specs = {**copy.deepcopy(LIUMD_SPECS), "kernel_gpu_uuids": ["GPU-other-provider"]}
+    _start_reading(monkeypatch, _answer(specs))
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    assert "kernel_gpu_uuids" not in result.updates["state"].specs
+
+
+@pytest.mark.asyncio
 async def test_a_provider_reported_host_power_limit_is_dropped(monkeypatch):
     # DAH-5302: power_host_limit is GpuPowerLimitCheck's, written only under our Pearl cap
     _liumd_on(monkeypatch)
