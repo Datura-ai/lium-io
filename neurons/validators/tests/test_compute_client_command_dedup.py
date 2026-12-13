@@ -440,22 +440,45 @@ async def test_a_command_not_run_after_its_lead_was_taken_leaves_no_running_clai
     assert await service.redis.get(BACKEND_COMMAND_PREFIX + "command") is None
 
 
-@pytest.mark.asyncio
-async def test_an_ownership_reply_arriving_after_the_lead_could_expire_runs_nothing(client):
-    service = client.miner_service.redis_service
-    original_eval = service.redis.eval
+def first_ownership_reply_stale(service, then_held: bool):
+    """The first ownership reply arrives after the lead it read could lapse (1 ms left); later ones are fresh: the lead
+    renewed, or (then_held False) the command no longer this run's."""
+    original_eval, replies = service.redis.eval, []
 
-    async def reply_delayed_past_the_lead(script, *args):
+    async def eval(script, *args):
         reply = await original_eval(script, *args)
-        if script == HOLDS_BACKEND_COMMAND:
-            await asyncio.sleep(0.02)  # the lead had 1 ms left when Redis answered
+        if script != HOLDS_BACKEND_COMMAND:
+            return reply
+        replies.append(script)
+        if len(replies) == 1:
+            await asyncio.sleep(0.02)
             return 1
-        return reply
+        return 60_000 if then_held else 0
 
-    service.redis.eval = reply_delayed_past_the_lead
+    service.redis.eval = eval
+    return replies
+
+
+@pytest.mark.asyncio
+async def test_a_stale_ownership_reply_is_asked_again_and_runs_once_a_fresh_one_holds(client):
+    replies = first_ownership_reply_stale(client.miner_service.redis_service, then_held=True)
+
     await client.miner_driver(request())
 
+    assert len(replies) == 2
+    client.miner_service.handle_container.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_stale_ownership_reply_is_asked_again_and_releases_the_claim_once_a_fresh_one_does_not_hold(client):
+    service = client.miner_service.redis_service
+    replies = first_ownership_reply_stale(service, then_held=False)
+
+    await client.miner_driver(request())
+
+    assert len(replies) == 2
     client.miner_service.handle_container.assert_not_awaited()
+    assert await service.redis.get(BACKEND_COMMAND_PREFIX + "command") is None
 
 
 @pytest.mark.asyncio

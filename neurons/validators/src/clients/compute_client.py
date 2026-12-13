@@ -1191,13 +1191,18 @@ class ComputeClient:
             )
         # a connector that lost the lead, or a claim a new leader's start cut off, runs nothing: the run is the new
         # leader's to answer
-        lead_lasts_until = await self._until_stored(
-            f"check the claim of backend command {command_id}",
-            lambda: redis_service.holds_backend_command(
-                command_id, claim, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
-            ),
-        )
-        if lead_lasts_until is None or time.monotonic() >= lead_lasts_until:
+        while True:
+            lead_lasts_until = await self._until_stored(
+                f"check the claim of backend command {command_id}",
+                lambda: redis_service.holds_backend_command(
+                    command_id, claim, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+                ),
+            )
+            if lead_lasts_until is None or time.monotonic() < lead_lasts_until:
+                break
+            # a held reply that arrived after the lead it read could lapse proves neither: the keeper may have renewed
+            # the lead meanwhile, so only a fresh answer runs or releases the command
+        if lead_lasts_until is None:
             logger.warning(_m(
                 "Backend command superseded before its run: not run",
                 extra=get_extra_info({**self.logging_extra, "command_id": command_id}),

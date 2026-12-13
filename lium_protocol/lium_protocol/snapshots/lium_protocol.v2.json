@@ -131,6 +131,11 @@
     },
     "AuthenticateRequest": {
       "properties": {
+        "answers_until_receipt": {
+          "default": false,
+          "title": "Answers Until Receipt",
+          "type": "boolean"
+        },
         "forwarded_at": {
           "anyOf": [
             {

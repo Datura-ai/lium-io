@@ -47,6 +47,8 @@ class AuthenticateRequest(BaseValidatorRequest):
     message_type: RequestType = RequestType.AuthenticateRequest
     payload: AuthenticationPayload
     signature: str
+    # this validator keeps a reset's answer until its receipt (lium_protocol AuthenticateRequest); unsigned
+    answers_until_receipt: bool = False
 
     def blob_for_signing(self):
         return self.payload.blob_for_signing()
@@ -57,7 +59,11 @@ class AuthenticateRequest(BaseValidatorRequest):
             validator_hotkey=keypair.ss58_address,
             timestamp=int(time.time()),
         )
-        return cls(payload=payload, signature=f"0x{keypair.sign(payload.blob_for_signing()).hex()}")
+        return cls(
+            payload=payload,
+            signature=f"0x{keypair.sign(payload.blob_for_signing()).hex()}",
+            answers_until_receipt=True,
+        )
 
 
 AVAILABILITY_CATEGORY = "availability"

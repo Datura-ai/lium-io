@@ -13,7 +13,8 @@
           "validator_hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
           "timestamp": 1757363580
         },
-        "signature": "0x8c2d5b7e1a4f3c6d9e0b2a1c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70"
+        "signature": "0x8c2d5b7e1a4f3c6d9e0b2a1c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+        "answers_until_receipt": true
       }
     },
     {

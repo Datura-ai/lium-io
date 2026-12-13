@@ -39,6 +39,7 @@ from payload_models.payloads import (
     RestoreContainerRequest,
     ContainerBaseRequest,
     ContainerCreateRequest,
+    ContainerRequestType,
     ContainerDeleteOnNodeLeftRequest,
     ContainerDeleteRequest,
     ContainerStartRequest,
@@ -132,6 +133,10 @@ _KEY_REMOVALS_AFTER_STOP_RETRY: set[asyncio.Task] = set()
 class InterruptedResetCheck(ResetPodGpuRequest):
     """The validator's own host check of a kept reset a connector start cut off (never sent or received): reads the
     host only, answered by a ResetRunCheck, or None while a step of that run may still be active."""
+
+    # no default type: BaseServerRequest.parse maps a wire type to the last subclass carrying it as default, so with
+    # one a backend's ResetPodGpuRequest would parse as this check and never reset
+    message_type: ContainerRequestType | None = None
 
 
 async def _remove_ssh_key_after_stop_retry(stop_retry: asyncio.Task, remove_ssh_key: Awaitable[bool]) -> bool:
