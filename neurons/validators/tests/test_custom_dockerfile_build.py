@@ -1205,6 +1205,53 @@ async def test_a_capped_build_is_admitted_only_while_no_other_build_container_is
 
 
 @pytest.mark.asyncio
+async def test_a_build_volume_left_after_its_container_is_removed_keeps_the_next_capped_build_out(svc, monkeypatch):
+    """`docker rm -fv` exits 0 even when a plugin volume's remove fails: the build container is gone, its volume, full of
+    the build's data, is not. The next capped build, sized to all of the spare, is refused while that labelled volume
+    is on the node (the teardown's own retry of the remove failed too), and admitted once it is gone."""
+    first = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    second = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    third = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    second.executor_id = third.executor_id = first.executor_id
+    containers: set[str] = set()
+    volumes: set[str] = set()
+    ssh_client = _make_dind_ssh()
+    inner_run = ssh_client.run
+
+    async def _run(cmd, **kw):
+        if "run -d --runtime=sysbox-runc" in cmd:
+            name = cmd.split("--name ", 1)[1].split()[0]
+            containers.add(name)
+            volumes.add(f"vol-{name}")  # its build volume, whatever the mount says
+        elif "docker rm -fv" in cmd:
+            containers.discard(cmd.split("docker rm -fv ", 1)[1].split()[0])  # the volume stays: its remove fails
+        elif cmd.startswith("/usr/bin/docker ps -aq --filter"):  # the admission's read of the host
+            prefix = cmd.split("name=^/", 1)[1].split("'")[0]
+            listed = [f"id-{n}" for n in containers if n.startswith(prefix)]
+            if "docker volume ls -q --filter label=" in cmd:
+                listed += sorted(volumes)
+            return _ssh_result(stdout="".join(f"{line}\n" for line in listed))
+        return await inner_run(cmd, **kw)
+
+    ssh_client.run = _run
+    monkeypatch.setattr(svc, "execute_and_stream_logs", _make_esl())
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+
+    def build(payload):
+        return svc._custom_build_image(
+            ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+        )
+
+    assert (await asyncio.wait_for(build(first), 5))[0] is True
+    assert not containers and volumes  # container gone, its volume left
+    ok, step, _reason = await asyncio.wait_for(build(second), 5)
+    assert (ok, step) == (False, "build_node_busy")
+
+    volumes.clear()  # the leftover volume removed
+    assert (await asyncio.wait_for(build(third), 5))[0] is True
+
+
+@pytest.mark.asyncio
 async def test_a_rebuild_keeps_only_the_neighbours_grants_free_not_the_pods_own(svc, monkeypatch):
     """A reboot or edit of a custom-build pod builds while the pod's own container (or the one it parked) is still on
     the node, and replaces it after the load: that container's allowance passes to the replacement, so the export
@@ -1555,9 +1602,10 @@ async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_f
     spare = free - granted - ds.FLATTEN_DISK_MARGIN_BYTES - ds._FRESH_SIZING_HEADROOM_GB * ds._FRESH_SIZING_GB_BYTES
     assert data_gb == min(2000, spare // ds._FRESH_SIZING_GB_BYTES)
     assert 0 < scratch_gb < data_gb
-    mount = ds.custom_build_storage_mount("vloopback:v2", data_gb, scratch_gb)
+    mount = ds.custom_build_storage_mount("vloopback:v2", data_gb, scratch_gb, "lium-build-x")
     assert f"dst=/var/lib/docker,volume-driver=vloopback:v2,volume-opt=size={ds.docker_size(data_gb)}," in mount
     assert f"dst=/var/lib/docker/tmp,volume-driver=vloopback:v2,volume-opt=size={ds.docker_size(scratch_gb)}," in mount
+    assert mount.count(f"volume-label={ds.CUSTOM_BUILD_VOLUME_LABEL}=lium-build-x") == 2
     scratch = scratch_gb * _GIB
     for image in (_GIB, scratch):  # a small image, and the largest the scratch volume can stage
         status, _log = _run_export_with_plugin(

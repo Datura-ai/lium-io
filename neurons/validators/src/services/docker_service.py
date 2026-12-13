@@ -1325,19 +1325,23 @@ CUSTOM_BUILD_RC_UNREADABLE_REASON = (
 # volume (the log is as long as the renter's build makes it), beside the build context, never inside it.
 CUSTOM_BUILD_LOG_FILE = "/var/lib/docker/lium-build.log"
 CUSTOM_BUILD_RC_FILE = "/var/lib/docker/lium-build.rc"
+# label on every capped build volume (value: its build container's name)
+CUSTOM_BUILD_VOLUME_LABEL = "lium-custom-build"
 
 
-def custom_build_storage_mount(driver: str, data_gb: float, scratch_gb: float) -> str:
+def custom_build_storage_mount(driver: str, data_gb: float, scratch_gb: float, dind_name: str) -> str:
     """The build container's `--mount`s (with a trailing space): a sparse loopback volume of `data_gb` at its
     /var/lib/docker, where its build writes its cache, intermediate layers and image (the DinD image declares that
     VOLUME, so without this it is an anonymous host volume with no size), and one of `scratch_gb` at its dockerd's
     temp dir (<data-root>/tmp), where `docker save` stages its copy of the built image. Only the scratch volume
-    bounds the staged copies, so the export reserves `scratch_gb` for each; every write stays under one cap."""
+    bounds the staged copies, so the export reserves `scratch_gb` for each; every write stays under one cap. Both carry
+    the build's label, so a volume its container's removal left behind still counts against the next build."""
     return "".join(
         "--mount "
         + shlex.quote(
             f"type=volume,dst={target},volume-driver={driver},"
-            f"volume-opt=size={docker_size(size_gb)},volume-opt=sparse=true"
+            f"volume-opt=size={docker_size(size_gb)},volume-opt=sparse=true,"
+            f"volume-label={CUSTOM_BUILD_VOLUME_LABEL}={dind_name}"
         )
         + " "
         for target, size_gb in ((_DEFAULT_DOCKER_ROOT_DIR, data_gb), (f"{_DEFAULT_DOCKER_ROOT_DIR}/tmp", scratch_gb))
@@ -3794,7 +3798,7 @@ class _PodGpuOperationLocks:
 pod_gpu_operation_locks = _PodGpuOperationLocks()
 
 # One capped build per executor, from its free-disk read to its build container's start; from then on the host's own
-# build container, removed with its volumes (`rm -fv`), keeps the next one out, also across a validator restart
+# build container and its labelled volumes keep the next one out until both are gone, also across a validator restart
 _capped_build_admission: defaultdict[ExecutorKey, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 # In-process like inflight_creates: the backend re-asks the validator that owns the executor. A
@@ -11439,10 +11443,11 @@ class DockerService:
                     ssh_client, setup_timeout_s, default_extra, None
                 )
                 # each build is sized to all of the spare it measures, so a second one beside it would be given the
-                # same disk: admitted only while no other build container (and so no other build volume) is on the host
+                # same disk: admitted only while no other build container and no other build volume is on the host
                 await admission.enter_async_context(_capped_build_admission[executor_key(payload)])
                 others = await ssh_client.run(
-                    f"/usr/bin/docker ps -aq --filter {shlex.quote('name=^/' + self._dind_container_name(''))}",
+                    f"/usr/bin/docker ps -aq --filter {shlex.quote('name=^/' + self._dind_container_name(''))} && "
+                    f"/usr/bin/docker volume ls -q --filter label={CUSTOM_BUILD_VOLUME_LABEL}",
                     check=False,
                     timeout=setup_timeout_s,
                 )
@@ -11456,7 +11461,7 @@ class DockerService:
                     await self.stream_log("Could not measure the node's free disk for the build", "error", log_tag)
                     return CustomBuildOutcome(False, "build_volume_unmeasured", "node free disk could not be measured")
                 data_gb, scratch_gb = build_volume_gb
-                build_storage = custom_build_storage_mount(build_volume_driver, data_gb, scratch_gb)
+                build_storage = custom_build_storage_mount(build_volume_driver, data_gb, scratch_gb, dind_name)
                 # docker_size's whole MiB: the bytes the scratch volume, which bounds each staged copy, can grow to
                 build_volume_bytes = int(scratch_gb * 1024) * 1024**2
             pids_limit = self._rental_pids_limit(payload.cpu_count, host_pid_max)
@@ -12056,8 +12061,12 @@ class DockerService:
                 )
             )
         try:
+            # `rm -fv` exits 0 even when a plugin volume's remove fails: this build's labelled volumes are removed
+            # again by label, and one still left keeps the next capped build out (its admission lists them)
             await ssh_client.run(
-                f"/usr/bin/docker rm -fv {shlex.quote(dind_name)} 2>/dev/null || true",
+                f"/usr/bin/docker rm -fv {shlex.quote(dind_name)} 2>/dev/null; "
+                f"/usr/bin/docker volume ls -q --filter {shlex.quote(f'label={CUSTOM_BUILD_VOLUME_LABEL}={dind_name}')} "
+                "| xargs -r /usr/bin/docker volume rm 2>/dev/null || true",
                 check=False,
                 timeout=setup_timeout_s,
             )
