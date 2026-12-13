@@ -862,7 +862,7 @@ async def test_a_container_that_did_not_start_goes_with_no_code():
     )
 
 
-async def _check_interrupted(state, **connect):
+async def _check_interrupted(state, mount=0, **connect):
     payload = ResetPodGpuRequest(
         miner_hotkey=RENTAL_OWNER, executor_id=EXECUTOR, pod_id=POD_ID, container_name="c", gpu_uuids=["GPU-1"], request_id="r1"
     )
@@ -873,6 +873,7 @@ async def _check_interrupted(state, **connect):
             patch("services.node_host.public_host_sock", AsyncMock(return_value={})), \
             patch("services.docker_service.asyncssh.connect", **connect), \
             patch("services.docker_service.interrupted_reset_state", state), \
+            patch.object(DockerService, "_holds_its_encrypted_mount", AsyncMock(return_value=mount)), \
             patch("services.docker_service.reset_pod_gpus", reset):
         result = await _reset_service(_redis_service()).check_interrupted_reset(
             payload, executor_info, MagicMock(), "encrypted"
@@ -883,12 +884,23 @@ async def _check_interrupted(state, **connect):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("running", [True, False])
-async def test_an_interrupted_reset_check_answers_the_container_state_the_host_shows(running):
+@pytest.mark.parametrize("mount", [0, 2])  # its encrypted mount held, or no encrypted volume
+async def test_an_interrupted_reset_check_answers_the_container_state_the_host_shows(running, mount):
     connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
 
-    result = await _check_interrupted(AsyncMock(return_value=running), return_value=connection)
+    result = await _check_interrupted(AsyncMock(return_value=running), mount=mount, return_value=connection)
 
     assert result == ResetRunCheck(container_running=running)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mount", [1, 3, None])  # not mounted, or not known
+async def test_an_interrupted_reset_check_answers_nothing_while_the_running_pod_lacks_its_encrypted_mount(mount):
+    connection = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+
+    result = await _check_interrupted(AsyncMock(return_value=True), mount=mount, return_value=connection)
+
+    assert result is None
 
 
 @pytest.mark.asyncio

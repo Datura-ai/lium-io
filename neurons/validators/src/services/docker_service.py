@@ -17813,6 +17813,12 @@ class DockerService:
             running = await interrupted_reset_state(runner, payload.container_name)
             if running is None:
                 return GpuResetReport(ok=False, detail="a step of the interrupted reset may still be active")
+            # a run cut off between its start and its remount leaves the pod up without its encrypted mount: never
+            # answered as restarted; the start's pending half-started stop puts it down and the next check reads that
+            if running and await self._holds_its_encrypted_mount(
+                executor_info, private_key, payload.container_name, payload.local_volume_path or ""
+            ) not in (0, 2):
+                return GpuResetReport(ok=False, detail="the container runs without its encrypted mount verified")
             return GpuResetReport(ok=True, container_restarted=running)
 
         report: GpuResetReport = await self._pod_gpu_operation(
