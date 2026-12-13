@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import TYPE_CHECKING, Any
 
+from services.executor_image_policy import UNVERIFIED_IMAGE_REMEDIATION
+
 from .models import AVAILABILITY_CATEGORY, build_msg
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -986,11 +988,7 @@ class ExecutorImageMessages:
         severity="error",
         category="policy",
         impact="Score set to 0 until the executor's image can be verified",
-        remediation=(
-            "The machine scrape could not identify the executor's own container, so its image was not read. "
-            "Check that the executor container is running and that `docker ps` works on the host; the image "
-            "is read again on the next cycle."
-        ),
+        remediation=UNVERIFIED_IMAGE_REMEDIATION,
     )
 
 

@@ -349,6 +349,24 @@ async def test_an_unbound_executor_is_told_its_image_could_not_be_verified(no_re
     assert "not running the current" not in result.event.remediation
 
 
+def test_an_unbound_executors_incentive_line_says_its_image_could_not_be_verified():
+    # the no-pay line carries the event's text: an unread image is unverified, not shown to be another build
+    from incentive.miner_incentive_log import MinerLogLine
+
+    report = {"status": "UNOFFICIAL", "observed_digest": None, "expected_ref": "executor:latest"}
+    result = SimpleNamespace(
+        executor_info=SimpleNamespace(uuid="node"), gpu_model="NVIDIA H200", gpu_count=1, executor_image_report=report
+    )
+
+    line = MinerLogLine.no_payout_because_outdated_executor_image(result)
+
+    assert "not running the current" not in line.message
+    assert Msg.UNVERIFIED.remediation in line.message
+    # a digest that was read and is not ours keeps the unofficial text
+    report["observed_digest"] = STALE_DIGEST
+    assert "not running the current" in MinerLogLine.no_payout_because_outdated_executor_image(result).message
+
+
 @pytest.mark.asyncio
 async def test_a_build_the_registry_says_we_never_published_keeps_the_unofficial_text(
     no_registry_lookup_for_executor_build,

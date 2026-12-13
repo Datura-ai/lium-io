@@ -430,13 +430,13 @@ def test_a_reached_node_that_keeps_its_stored_list_counts_in_the_outage_share() 
 
 @pytest.mark.asyncio
 async def test_a_reached_node_whose_image_went_unread_still_counts_in_the_outage_share() -> None:
-    # a completed run whose image went unread still sends [] (an earlier recovered hold clears) and counts as reached:
+    # a completed run whose image went unread keeps the stored list (None) and still counts as reached:
     # five connect failures beside six such runs are a minority, so they stay published, not silenced as our own outage
     unread = _event("executor.validate.image", "OK", "info").model_copy(
         update={"what_we_saw": {EXPECTED_IMAGE_UNREAD: True}}
     )
     reached = await _create_task(_service(pipeline_run=(True, [unread], MagicMock(success=True))))
-    assert reached.availability_errors == [] and reached.reached_the_node is True
+    assert reached.availability_errors is None and reached.reached_the_node is True
 
     unreachable = build_ssh_unreachable_event(executor_uuid="n", host="192.0.2.10", port=2200, error="refused")
     failed = _errors_the_service_sends(False, [unreachable])
@@ -444,6 +444,31 @@ async def test_a_reached_node_whose_image_went_unread_still_counts_in_the_outage
 
     assert silence_availability_errors_on_our_own_outage(results) == 0
     assert all(r.availability_errors == failed for r in results[:5])
+
+
+@pytest.mark.parametrize("snapshot", ["none", "no-digest"])
+@pytest.mark.asyncio
+async def test_a_completed_run_that_could_not_read_the_released_image_keeps_the_stored_list(snapshot) -> None:
+    # the image check's own skip, through the service: only a run that read the image may lift an image hold
+    from types import SimpleNamespace
+
+    from services.executor_image_policy import build_expected_image_snapshot
+    from services.task.checks.executor_image import ExecutorImageCheck
+
+    from tests.helpers import build_context_config, build_state, make_context
+
+    context = make_context(
+        config=build_context_config(
+            executor_image_snapshot=None if snapshot == "none" else build_expected_image_snapshot(None)
+        ),
+        state=build_state(specs={"docker": {"containers": []}}, rented_data=SimpleNamespace(executors={})),
+    )
+    check = await ExecutorImageCheck().run(context)
+    assert check.passed is True and check.event.reason_code == "EXECUTOR_IMAGE_SKIPPED"
+
+    result = await _create_task(_service(pipeline_run=(True, [check.event], _ctx())))
+
+    assert result.availability_errors is None
 
 
 @pytest.mark.asyncio
