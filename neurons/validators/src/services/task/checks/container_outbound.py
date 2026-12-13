@@ -118,11 +118,13 @@ class ContainerOutboundCheck:
         key = f"{_REDIS_PREFIX}:{ctx.miner_hotkey}:{ctx.executor.uuid}"
         state = await self._load(ctx, key)
         now = time.time()
-        stale = now - float(state.get("at", now)) > STREAK_GAP_SECONDS
+        # each network's streak ages by its own last reading, never by another network's
+        seen = {name: float(t) for name, t in (state.get("seen") or {}).items()}
+        at = float(state.get("at", now))
         before = {
             name: int(n)
             for name, n in (state.get("networks") or {}).items()
-            if not (stale and int(n) < READINGS_BEFORE_VERDICT)
+            if not (now - seen.get(name, at) > STREAK_GAP_SECONDS and int(n) < READINGS_BEFORE_VERDICT)
         }
 
         result = await ctx.runner.run(
@@ -153,6 +155,8 @@ class ContainerOutboundCheck:
                 n = 0 if verdict_here == "ok" else before.get(name, 0) + (verdict_here == "no_egress")
                 if n:
                     failures[name] = n
+                if verdict_here == "no_egress":
+                    seen[name] = now
         failing = [
             name
             for name, n in failures.items()
@@ -161,7 +165,8 @@ class ContainerOutboundCheck:
         what["failures_in_a_row"] = failures
         logger.info(_m("CONTAINER_OUTBOUND", extra=get_extra_info({**ctx.default_extra, **what})))
         if counted != "unmeasured" or not state:
-            await self._save(ctx, key, {"at": now, "networks": failures})
+            seen = {name: seen.get(name, at) for name in failures}
+            await self._save(ctx, key, {"at": now, "networks": failures, "seen": seen})
 
         if failing:
             return self._failed(ctx, what)

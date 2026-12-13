@@ -282,19 +282,29 @@ async def test_rented_outage_zeroes_the_score_like_rented_throughput_and_never_s
     assert "no outbound" in second.updates["rented_throughput_slow_detail"]
 
 
-async def test_two_pods_each_failing_once_are_not_two_failures_in_a_row():
+_A_DOWN = network(0, "lium-rentals-pod_a", pypi="dns", hf="000", cf="000") + network(1, "lium-rentals-pod_b")
+_B_DOWN = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_b", pypi="dns", hf="000", cf="000")
+_A_UNREAD_B_DOWN = "lium_net i=0 name=lium-rentals-pod_a\n" + network(
+    1, "lium-rentals-pod_b", pypi="dns", hf="000", cf="000"
+)
+_ONCE, _FAIL = Msg.NO_OUTBOUND_ONCE.reason, NO_OUTBOUND_INTERNET
+
+
+@pytest.mark.parametrize(
+    "answers, expected",
+    [
+        # each network failed once, then pod b's twice in a row: only then is it a verdict
+        ([_A_DOWN, _B_DOWN, _B_DOWN], [_ONCE, _ONCE, _FAIL]),
+        # pod b's readings never keep pod a's old single failure alive past the gap
+        ([_A_DOWN, *[_A_UNREAD_B_DOWN] * 5, _A_DOWN], [_ONCE, _ONCE, _FAIL, _FAIL, _FAIL, _FAIL, _ONCE]),
+    ],
+)
+async def test_two_pods_each_failing_once_are_not_two_failures_in_a_row(answers, expected):
     pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in ("a", "b")]
-    a_down = network(0, "lium-rentals-pod_a", pypi="dns", hf="000", cf="000") + network(1, "lium-rentals-pod_b")
-    b_down = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_b", pypi="dns", hf="000", cf="000")
     with flags() as clock:
-        ctx = make_ctx(FakeRunner(a_down, b_down, b_down), FleetRedis(), rented_data=rented(*pods))
-        results = await cycles(clock, ctx, 3)
-    # each network failed once, then pod b's twice in a row: only then is it a verdict
-    assert [r.event.reason_code for r in results] == [
-        Msg.NO_OUTBOUND_ONCE.reason,
-        Msg.NO_OUTBOUND_ONCE.reason,
-        NO_OUTBOUND_INTERNET,
-    ]
+        ctx = make_ctx(FakeRunner(*answers), FleetRedis(), rented_data=rented(*pods))
+        results = await cycles(clock, ctx, len(answers))
+    assert [r.event.reason_code for r in results] == expected
 
 
 @pytest.mark.parametrize(
