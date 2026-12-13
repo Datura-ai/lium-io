@@ -18,7 +18,13 @@ from services.gpu_spec_table import (
     list_sxm_on_pcie_adapter_as_pcie,
     reference_gpu_model,
 )
-from services.redis_service import GPU_ANCHOR_KEY, INSPECTOR_EVENT_CHANNEL, RedisService
+from services.redis_service import (
+    GPU_ANCHOR_KEY,
+    INSPECTOR_EVENT_CHANNEL,
+    RedisService,
+    anchor_uuids,
+    gpu_uuid_key,
+)
 
 from core.config import settings
 from core.utils import _m, get_extra_info
@@ -184,6 +190,9 @@ class ResultHandler:
             )
         else:
             logger.info("DRY_RUN: Skipping Redis persistence")
+        # a lost claim kept the old anchor: in every mode the published GPU list is the cards that anchor still holds,
+        # so the backend's GPU sync never takes the refused set
+        gpu_kept = {gpu_uuid_key(u) for u in anchor_uuids(verified_job_info)} if claim_lost else None
         if claim_lost and not settings.GPU_ATTESTATION_IDENTITY_ENFORCEMENT_ENABLED:
             # shadow: the anchor stayed on its old cards; the refusal is only logged
             logger.warning(
@@ -264,6 +273,13 @@ class ResultHandler:
             }
         )
         specs = self._specs_with_verifyx_ema_hold(context, specs, validation_event)
+        if gpu_kept is not None and isinstance(specs.get("gpu"), dict):
+            details = [
+                d
+                for d in specs["gpu"].get("details") or []
+                if isinstance(d, dict) and gpu_uuid_key(str(d.get("uuid") or "")) in gpu_kept
+            ]
+            specs = {**specs, "gpu": {**specs["gpu"], "count": len(details), "details": details}}
         # G1 — NVIDIA CC GPU attestation outcome. Only added when a verification
         # was actually performed (None → key omitted), mirroring gpu_metrics.
         # Rides executor.specs to the backend like tdx_attestation_passed.

@@ -564,6 +564,15 @@ def pin_spellings(prefix: str, gpu_uuid: str) -> list[str]:
     return list(dict.fromkeys([f"{prefix}:{key}", f"{prefix}:{gpu_uuid}", f"{prefix}:{nvml}"]))
 
 
+def pin_card(key: str, value: str) -> str:
+    """The card (gpu_uuid_key) a binding pin is about: the key's UUID for a UUID or hardware pin, the value for an
+    identity or serial pin (those map onto a UUID)."""
+    for prefix in (GPU_IDENTITY_UUID_KEY, GPU_IDENTITY_HW_KEY):
+        if key.startswith(f"{prefix}:"):
+            return gpu_uuid_key(key[len(prefix) + 1 :])
+    return gpu_uuid_key(value)
+
+
 def gpu_anchor_holder_key(gpu_uuid: str) -> str:
     return f"{GPU_ANCHOR_HOLDER_PREFIX}:{gpu_uuid_key(gpu_uuid)}"
 
@@ -1989,9 +1998,27 @@ class RedisService:
                         listed is not None and holders_seen is not None and bool(new) and set(new) <= listed
                         and not pins_moved
                     )
-                    # the pins go with a passing anchor only
+                    # each card's holder entry after this commit: another hotkey's live entry is kept (nx), a free,
+                    # own or released-and-proved card names this record
+                    holder_nx: dict[str, bool] = {}
+                    for u in new:
+                        # another hotkey's entry moves to this anchor only when it is released (pass lapsed or record
+                        # moved off the card) and this anchor proved the card: a taken card passed the takeover test
+                        # above; a card it already had needs a passing write whose identity check read that holder
+                        incumbent = holders.get(u)
+                        released = (
+                            incumbent not in (None, field)
+                            and not (u in records.get(incumbent, []) and passes.get(incumbent) is not None)
+                        )
+                        proved = u in taken or (renew and seen.get(u) == incumbent)
+                        holder_nx[u] = incumbent not in (None, field) and not (released and proved)
+                    held_after = {gpu_uuid_key(u) for u, nx in holder_nx.items() if not nx}
+                    # the pins go with a passing anchor only, and only for the cards this record holds after the commit:
+                    # a coexisting card's pins stay its holder's
                     pin_writes = (
-                        {k: v for k, (_, v) in pins.items() if k not in newer_hw} if pins and renew and not lost else {}
+                        {k: v for k, (_, v) in pins.items() if k not in newer_hw and pin_card(k, v) in held_after}
+                        if pins and renew and not lost
+                        else {}
                     )
                     own_proof = None
                     if renew or set(new) != set(old):
@@ -2028,17 +2055,8 @@ class RedisService:
                             ),
                             ex=GPU_HOLDER_RELEASE_SECONDS,
                         )
-                    for u in new:
-                        # another hotkey's entry moves to this anchor only when it is released (pass lapsed or record
-                        # moved off the card) and this anchor proved the card: a taken card passed the takeover test
-                        # above; a card it already had needs a passing write whose identity check read that holder
-                        incumbent = holders.get(u)
-                        released = (
-                            incumbent not in (None, field)
-                            and not (u in records.get(incumbent, []) and passes.get(incumbent) is not None)
-                        )
-                        proved = u in taken or (renew and seen.get(u) == incumbent)
-                        pipe.set(gpu_anchor_holder_key(u), field, nx=incumbent not in (None, field) and not (released and proved))
+                    for u, nx in holder_nx.items():
+                        pipe.set(gpu_anchor_holder_key(u), field, nx=nx)
                     await pipe.execute()
                     return lost
                 except redis.exceptions.WatchError:

@@ -406,7 +406,11 @@ async def _reanchor_result(service, context_factory, hotkey, executor_id, uuids,
     ctx = context_factory(
         executor=default_executor().model_copy(update={"uuid": executor_id}),
         miner_hotkey=hotkey,
-        state=build_state(gpu_uuids=uuids, gpu_model_count=f"A100:{len(uuids.split(','))}"),
+        state=build_state(
+            gpu_uuids=uuids,
+            gpu_model_count=f"A100:{len(uuids.split(','))}",
+            specs={"gpu": {"count": len(uuids.split(",")), "details": [{"uuid": u} for u in uuids.split(",")]}},
+        ),
         verified=record,
         score=5.0,
         job_score=3.0,
@@ -449,6 +453,10 @@ async def test_the_node_losing_a_card_taken_in_the_same_cycle_keeps_its_old_anch
         assert losing.score == 0 and losing.job_score == 0 and losing.log_status == "warning"
     else:
         assert (losing.score, losing.job_score) == (5.0, 3.0)
+    # in every mode the published spec lists only the cards the record still anchors: the backend's GPU sync of a
+    # scored result never moves a pod onto the refused set
+    assert [d["uuid"] for d in winning.spec["gpu"]["details"]] == ["gpu-005"]
+    assert losing.spec["gpu"] == {"count": 0, "details": []}
     # in every mode the lost write keeps the old anchor and adds nothing to the count the index build ranks records by
     after = await service.get_verified_job_info("hk2", OTHER)
     assert (after["uuids"], after["count"]) == (second["uuids"], second["count"])
@@ -645,6 +653,39 @@ async def test_a_node_keeping_its_anchor_reclaims_only_a_released_entry_on_a_pas
         )
     # a live holder keeps its entry; a released one moves only to an anchor that passed with the check reading it
     assert await _holder(service, "gpu-001") == (f"hk2:{OTHER}" if kept else f"hk:{EXECUTOR}")
+
+
+@pytest.mark.asyncio
+async def test_a_passing_anchor_writes_pins_only_for_the_cards_it_holds_after_the_write():
+    service = _redis_service()
+    # gpu-001 coexists: this record anchors it, the index names another live holder; gpu-002 is free
+    await service.redis.set("gpu_anchor:holder:gpu-001", f"hk2:{OTHER}")
+    await service.redis.hset(VERIFIED_JOB_COUNT_KEY, f"hk2:{OTHER}", json.dumps({"count": 2, "uuids": "gpu-001"}))
+    await service.redis.set(f"gpu_identity:pass:hk2:{OTHER}", str(time.time()))
+    await service.redis.hset(
+        VERIFIED_JOB_COUNT_KEY, f"hk:{EXECUTOR}", json.dumps({"count": 3, "uuids": "gpu-001,gpu-002"})
+    )
+    record = await service.get_verified_job_info("hk", EXECUTOR)
+    pins = {
+        "gpu_identity:uuid:gpu-001": [None, "id-1"],
+        "gpu_identity:id:id-1": [None, "gpu-001"],
+        "gpu_identity:hw:gpu-001": [None, '{"serial": "S1"}'],
+        "gpu_identity:serial:S1": [None, "gpu-001"],
+        "gpu_identity:uuid:gpu-002": [None, "id-2"],
+        "gpu_identity:id:id-2": [None, "gpu-002"],
+    }
+    await service.set_verified_job_info(
+        "hk",
+        EXECUTOR,
+        prev_info=record,
+        uuids="gpu-001,gpu-002",
+        holders_seen={"gpu-001": f"hk2:{OTHER}", "gpu-002": None},
+        pins=pins,
+    )
+    assert await _holder(service, "gpu-001") == f"hk2:{OTHER}"
+    # the live holder's card gets none of this record's pins; the card this record holds gets its own
+    written = {k for k in pins if await service.redis.get(k) is not None}
+    assert written == {"gpu_identity:uuid:gpu-002", "gpu_identity:id:id-2"}
 
 
 @pytest.mark.asyncio
