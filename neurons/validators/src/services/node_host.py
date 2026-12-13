@@ -28,7 +28,6 @@ from aiohttp.abc import AbstractResolver, ResolveResult
 from datura.public_address import carried_ipv4, is_public_ip as _is_public_ip
 
 from core.utils import _m, get_extra_info
-from services.reset_fence import RESET_FENCE, FencedSSHConnection
 
 logger = logging.getLogger(__name__)
 
@@ -466,12 +465,6 @@ def node_session(connector_kwargs: dict | None = None, **kwargs) -> aiohttp.Clie
     )
 
 
-def _fenced(conn):
-    """DAH-7508: a connection opened by a kept GPU reset run runs every command under the run's host fence."""
-    fence = RESET_FENCE.get()
-    return conn if fence is None else FencedSSHConnection(conn, fence)
-
-
 class node_ssh_connect:
     """``asyncssh.connect`` to a node's address, dialled only at an address checked to be public (``public_host_sock``;
     known_hosts is still matched against ``host``). Used like ``asyncssh.connect``: awaited for a connection, or as
@@ -487,13 +480,13 @@ class node_ssh_connect:
 
     def __await__(self):
         async def connected() -> asyncssh.SSHClientConnection:
-            return _fenced(await (await self._open()))
+            return await (await self._open())
 
         return connected().__await__()
 
     async def __aenter__(self) -> asyncssh.SSHClientConnection:
         self._connect = await self._open()
-        return _fenced(await self._connect.__aenter__())
+        return await self._connect.__aenter__()
 
     async def __aexit__(self, *exc_info):
         return await self._connect.__aexit__(*exc_info)

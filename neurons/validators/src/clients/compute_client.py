@@ -96,7 +96,6 @@ from clients.subtensor_client import SubtensorClient
 from services.docker_service import create_steps_after_reply, executor_key, inflight_creates
 from services.gpu_reset import ResetRunCheck, renter_gpu_reset_in_progress, renter_gpu_reset_recent, reset_caused
 from services.miner_service import _KEY_REMOVALS_AFTER_STOP_RETRY, InterruptedResetCheck, MinerService
-from services.reset_fence import RESET_FENCE, ResetFence, fence_epoch_key
 from services.task.event_report_fit import MAX_FRAME_BYTES
 from incentive.rental_price import ExecutorEstimateParams, RentalPriceSnapshot, estimate_executor
 from services.redis_service import (
@@ -1203,20 +1202,6 @@ class ComputeClient:
                 break
             # a held reply that arrived after the lead it read could lapse proves neither: the keeper may have renewed
             # the lead meanwhile, so only a fresh answer runs or releases the command
-        fence = None
-        if kept and lead_lasts_until is not None:
-            # its host fence epoch, taken while the claim still holds: a run cut off before this point gets none
-            fence_key = fence_epoch_key(job_request.miner_hotkey, job_request.executor_id, job_request.container_name)
-            epoch = await self._until_stored(
-                f"take the reset fence of backend command {command_id}",
-                lambda: redis_service.take_reset_fence_epoch(
-                    fence_key, command_id, claim, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
-                ),
-            )
-            if epoch is None:
-                lead_lasts_until = None
-            else:
-                fence = ResetFence(job_request.container_name, epoch)
         if lead_lasts_until is None:
             logger.warning(_m(
                 "Backend command superseded before its run: not run",
@@ -1234,14 +1219,12 @@ class ComputeClient:
         # a kept answer is published only once stored: a receipt for it must never find the claim still running
         held: list | None = [] if kept else None
         held_token = _held_kept_answers.set(held)
-        fence_token = RESET_FENCE.set(fence)  # every SSH command and Docker channel of the run is fenced on the host
         succeeded = False
         try:
             result = await self._run_miner_job(job_request)
             succeeded = True
             return result
         finally:
-            RESET_FENCE.reset(fence_token)
             _held_kept_answers.reset(held_token)
             command_responses.reset(token)
             # A failure without any answer releases the claim so a retry can run.
@@ -1292,28 +1275,13 @@ class ComputeClient:
             )
             if held is None or held.owner != CUT_OFF_OWNER or held.responses:
                 return  # answered, or dropped by its receipt or the pod's delete
-            result = None
-            fence_token = None
             try:
-                # a newer epoch than the cut-off run's: the check raises it on the host before it reads, so that run
-                # can take no step after the reads (None: the lead moved; checked again under the current one)
-                epoch = await redis_service.take_reset_fence_epoch(
-                    fence_epoch_key(check.miner_hotkey, check.executor_id, check.container_name),
-                    command_id,
-                    "",
-                    CONNECTOR_LEAD_LOCK_KEY,
-                    self._lead_lock.local.token,
-                )
-                if epoch is not None:
-                    fence_token = RESET_FENCE.set(ResetFence(check.container_name, epoch))
-                    miner = await self.get_miner_axon_info(check.miner_hotkey)
-                    check.miner_address, check.miner_port = miner.ip, miner.port
-                    result = await self.miner_service.handle_container(check)
+                miner = await self.get_miner_axon_info(check.miner_hotkey)
+                check.miner_address, check.miner_port = miner.ip, miner.port
+                result = await self.miner_service.handle_container(check)
             except Exception:
                 logger.exception(_m("Interrupted GPU reset check failed", extra=extra))
-            finally:
-                if fence_token is not None:
-                    RESET_FENCE.reset(fence_token)
+                result = None
             if isinstance(result, ResetRunCheck):
                 break
             logger.info(_m("Interrupted GPU reset not confirmed ended on the host: checked again", extra=extra))

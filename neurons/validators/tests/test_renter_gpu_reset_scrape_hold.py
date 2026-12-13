@@ -35,7 +35,6 @@ from services.gpu_reset import (
     renter_gpu_reset_recent,
 )
 from services.docker_service import POD_GPU_SSH_CONNECT_TIMEOUT_SECONDS
-from services.reset_fence import FENCE_REFUSED_EXIT, RESET_FENCE, ResetFence, raise_fence_command
 from services.redis_service import (
     GPU_RESET_PENDING_KIND,
     LAST_SCORED_RESULT_TTL_SECONDS,
@@ -906,45 +905,6 @@ async def test_an_interrupted_reset_check_answers_nothing_when_the_host_is_not_r
     result = await _check_interrupted(AsyncMock(), side_effect=OSError("unreachable"))
 
     assert result is None
-
-
-def _host_fence_answering(exit_status):
-    """A node connection whose every command exits exit_status, under a kept run's fence (epoch 2)."""
-    connection = MagicMock(run=AsyncMock(return_value=MagicMock(exit_status=exit_status, stdout="", stderr="")))
-    connection.__aenter__ = AsyncMock(return_value=connection)
-    connection.__aexit__ = AsyncMock(return_value=False)
-    return connection, RESET_FENCE.set(ResetFence("c", 2))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("raised", [True, False], ids=["raised", "fenced-out"])
-async def test_a_fenced_reset_raises_the_host_fence_before_its_first_step(raised):
-    connection, token = _host_fence_answering(0 if raised else FENCE_REFUSED_EXIT)
-    reset = AsyncMock(return_value=GpuResetReport(ok=True, container_restarted=True))
-    try:
-        with patch("services.docker_service.reset_pod_gpus", reset):
-            result = await _run_reset(_redis_service(), return_value=connection)
-    finally:
-        RESET_FENCE.reset(token)
-
-    assert connection.run.await_args_list[0].args[0] == raise_fence_command(ResetFence("c", 2))
-    assert reset.await_count == int(raised)
-    assert result.ok is raised
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("raised", [True, False], ids=["raised", "fenced-out"])
-async def test_the_interrupted_reset_check_raises_its_host_fence_before_it_reads(raised):
-    connection, token = _host_fence_answering(0 if raised else FENCE_REFUSED_EXIT)
-    state = AsyncMock(return_value=True)
-    try:
-        result = await _check_interrupted(state, return_value=connection)
-    finally:
-        RESET_FENCE.reset(token)
-
-    assert connection.run.await_args_list[0].args[0] == raise_fence_command(ResetFence("c", 2))
-    assert state.await_count == int(raised)
-    assert result == (ResetRunCheck(container_running=True) if raised else None)
 
 
 @pytest.mark.asyncio
