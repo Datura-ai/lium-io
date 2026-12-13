@@ -152,28 +152,29 @@ class ContainerOutboundCheck:
         # (the validator reaches nothing, or many nodes fail at once) adds no failure, but a pass still clears its own.
         judged = not (verdict == "no_egress" and counted == "unmeasured")
         failures = dict(before)
-        # several probes can land on one fallback network: that network's cycle reading is ok if any probe passed,
-        # else no_egress if any failed (one failure per cycle, never one per probe)
-        per_network: dict[str, str] = {}
+        # in probe order, since several probes can land on one fallback network: a pass clears that network's count,
+        # and a failure adds one, at most once per cycle after the network's last pass (one cycle is one reading)
+        last: dict[str, str] = {}  # each network's last pass or judged failure this cycle
+        added: set[str] = set()
         for name, reading in readings:
-            here, prior = reading["verdict"], per_network.get(name)
-            if prior != "ok" and (here == "ok" or prior is None or here == "no_egress"):
-                per_network[name] = here
-        for name, verdict_here in per_network.items():
-            if not judged and verdict_here != "ok":
-                continue  # a pass is that network's own reading even in a cycle that judges no failure
-            n = 0 if verdict_here == "ok" else before.get(name, 0) + (verdict_here == "no_egress")
-            failures.pop(name, None)
-            if n:
-                failures[name] = n
-            if verdict_here == "no_egress":
+            here = reading["verdict"]
+            if here == "ok":
+                failures.pop(name, None)
+                added.discard(name)
+            elif here == "no_egress" and judged:  # a cycle that judges no failure still takes each pass
+                if name not in added:
+                    failures[name] = failures.get(name, 0) + 1
+                    added.add(name)
                 seen[name] = now
+            else:
+                continue  # no reading: the count stays
+            last[name] = here
         failing = [
             name
             for name, n in failures.items()
             if counted == "no_egress"
             and n >= READINGS_BEFORE_VERDICT
-            and per_network.get(name) == "no_egress"  # a stored count with no reading now is no verdict
+            and last.get(name) == "no_egress"  # a stored count with no reading now is no verdict
         ]
         what["failures_in_a_row"] = failures
         logger.info(_m("CONTAINER_OUTBOUND", extra=get_extra_info({**ctx.default_extra, **what})))

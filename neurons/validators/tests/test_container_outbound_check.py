@@ -312,6 +312,7 @@ async def test_two_pods_each_failing_once_are_not_two_failures_in_a_row(answers,
 
 # two pods whose own networks are gone: both probes fall back to lium-rentals
 _SHARED_UP_THEN_DOWN = network(0, "lium-rentals") + network(1, "lium-rentals", pypi="dns", hf="000", cf="000")
+_SHARED_DOWN_THEN_UP = network(0, "lium-rentals", pypi="dns", hf="000", cf="000") + network(1, "lium-rentals")
 _SHARED_DOWN_TWICE = network(0, "lium-rentals", pypi="dns", hf="000", cf="000") + network(
     1, "lium-rentals", pypi="dns", hf="000", cf="000"
 )
@@ -320,12 +321,16 @@ _SHARED_DOWN_TWICE = network(0, "lium-rentals", pypi="dns", hf="000", cf="000") 
 @pytest.mark.parametrize(
     "answers, expected",
     [
-        # a pass on the shared network is that network's reading: the later probe's failure never discards it
+        # each cycle the pass clears the count and the later failure starts it again: never two in a row
         ([_SHARED_UP_THEN_DOWN, _SHARED_UP_THEN_DOWN], [_ONCE, _ONCE]),
         # two failed probes in one cycle are one failure, never two in a row
         ([_SHARED_DOWN_TWICE], [_ONCE]),
+        # a failure after a pass still counts: the next cycle's failure confirms the outage
+        ([_SHARED_UP_THEN_DOWN, _SHARED_DOWN_TWICE], [_ONCE, _FAIL]),
+        # a pass after a failure is the network's latest reading: the next failure is the first in a row
+        ([_SHARED_DOWN_THEN_UP, _SHARED_DOWN_TWICE], [_ONCE, _ONCE]),
     ],
-    ids=["pass-on-a-shared-network-is-kept", "one-failure-per-cycle"],
+    ids=["pass-then-failure-each-cycle", "one-failure-per-cycle", "failure-after-a-pass-counts", "pass-after-failure-clears"],
 )
 async def test_probes_on_one_fallback_network_give_one_reading(answers, expected):
     pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in ("a", "b")]
@@ -333,7 +338,7 @@ async def test_probes_on_one_fallback_network_give_one_reading(answers, expected
         ctx = make_ctx(FakeRunner(*answers), FleetRedis(), rented_data=rented(*pods))
         results = await cycles(clock, ctx, len(answers))
     assert [r.event.reason_code for r in results] == expected
-    assert all(r.passed for r in results)
+    assert [r.passed for r in results] == [code != _FAIL for code in expected]
 
 
 _C_DOWN = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_c", pypi="dns", hf="000", cf="000")
