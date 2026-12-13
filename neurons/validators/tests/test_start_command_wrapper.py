@@ -5,6 +5,7 @@ import shlex
 import signal
 import subprocess
 import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -35,11 +36,25 @@ from services.rental_docker_sdk import (
 from tests.test_gpu_usage_check import _scored_ctx, _snapshot_with_pod
 
 
+_WRAPPERS: list[subprocess.Popen] = []
+
+
+@pytest.fixture(autouse=True)
+def _kill_wrapper_process_groups():
+    # killing only the wrapper orphans its keep-alive `sleep 86400` (in a pod, docker-init reaps it); kill the group
+    yield
+    while _WRAPPERS:
+        with suppress(ProcessLookupError):
+            os.killpg(_WRAPPERS.pop().pid, signal.SIGKILL)
+
+
 def _wrapper(tmp_path, *command):
     code_file = tmp_path / "code"
     script = START_COMMAND_WRAPPER_SCRIPT.replace(START_COMMAND_EXIT_CODE_FILE, str(code_file))
     entrypoint = shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT)
-    return code_file, subprocess.Popen([*entrypoint[:2], script, *entrypoint[3:], *command])
+    proc = subprocess.Popen([*entrypoint[:2], script, *entrypoint[3:], *command], start_new_session=True)
+    _WRAPPERS.append(proc)
+    return code_file, proc
 
 
 def _wait_for(predicate, seconds=5.0):
@@ -221,24 +236,25 @@ class NotFound(Exception):
 
 
 @pytest.mark.asyncio
-async def test_the_shell_probe_is_auto_removed_and_labelled_so_a_dead_validator_leaves_nothing():
+async def test_a_vanished_shell_probe_reads_no_and_the_probe_starts_labelled_with_init():
     api_client = Mock()
     api_client.containers.return_value = []
     api_client.create_container.return_value = {"Id": "probe"}
-    api_client.wait.side_effect = NotFound("gone")  # exited and auto-removed before the wait
+    api_client.wait.side_effect = NotFound("gone")  # its exit code cannot be read: never a yes
     api_client.remove_container.side_effect = NotFound("gone")
-    assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is True
-    # init as the wrapped pod runs (init=bool(start_argv)), so a host with no docker-init answers no, not a failed pod
-    api_client.create_host_config.assert_called_once_with(network_mode="none", auto_remove=True, init=True)
+    assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is False
+    # init as the wrapped pod runs (init=bool(start_argv)), so a host with no docker-init answers no, not a failed pod;
+    # no auto-remove, so a fast exit's code is still there to read
+    api_client.create_host_config.assert_called_once_with(network_mode="none", init=True)
     assert api_client.create_container.call_args.kwargs["labels"] == {IMAGE_SHELL_PROBE_LABEL: "1"}
-    assert api_client.wait.call_args.kwargs["condition"] == "removed"
 
 
 class _FakeDaemon:
-    """QA lio#2768 at b2295ec: a daemon whose image has a VOLUME, with or without a working docker-init."""
+    """QA lio#2768: a daemon whose image has a VOLUME, with or without a working docker-init and `sh`. An image
+    without `sh` still starts under docker-init, which exits 127 at once; auto-remove takes it before any wait."""
 
-    def __init__(self, *, has_init: bool):
-        self.has_init, self.containers_, self.volumes = has_init, {}, set()
+    def __init__(self, *, has_init: bool, has_sh: bool = True):
+        self.has_init, self.has_sh, self.containers_, self.volumes = has_init, has_sh, {}, set()
 
     def create_host_config(self, **kwargs):
         return kwargs
@@ -254,12 +270,14 @@ class _FakeDaemon:
     def start(self, cid):
         if self.containers_[cid].get("init") and not self.has_init:
             raise RuntimeError("docker-init binary not found")
+        if self.containers_[cid].get("auto_remove"):  # the probe ends at once and dockerd removes it
+            del self.containers_[cid]
+            self.volumes.discard("anon-probe")
 
     def wait(self, cid, **_):
-        if self.containers_[cid].get("auto_remove"):
-            del self.containers_[cid]
-            self.volumes.discard("anon-probe")  # dockerd's auto-remove takes anonymous volumes with it
-        return {"StatusCode": 0}
+        if cid not in self.containers_:
+            raise NotFound(cid)
+        return {"StatusCode": 0 if self.has_sh else 127}
 
     def remove_container(self, cid, *, force=False, v=False):
         if cid not in self.containers_:
@@ -269,12 +287,22 @@ class _FakeDaemon:
             self.volumes.discard("anon-probe")
 
 
-@pytest.mark.parametrize("has_init", [True, False])
+@pytest.mark.parametrize(("has_init", "has_sh"), [(True, True), (False, True), (True, False)])
 @pytest.mark.asyncio
-async def test_the_shell_probe_on_an_image_with_a_volume_leaves_no_container_or_volume(has_init):
-    daemon = _FakeDaemon(has_init=has_init)
-    assert await RentalDockerSdkClient(daemon).image_runs_shell(image="vol:tag") is has_init
+async def test_the_shell_probe_on_an_image_with_a_volume_leaves_no_container_or_volume(has_init, has_sh):
+    daemon = _FakeDaemon(has_init=has_init, has_sh=has_sh)
+    assert await RentalDockerSdkClient(daemon).image_runs_shell(image="vol:tag") is (has_init and has_sh)
     assert (daemon.containers_, daemon.volumes) == ({}, set())
+
+
+@pytest.mark.asyncio
+async def test_an_image_without_sh_whose_probe_exits_127_at_once_runs_its_own_command():
+    # QA ContainerGoneBeforeExec: docker-init starts, exits 127 at once without sh; the pod must not get the wrapper
+    image_runs_shell = await RentalDockerSdkClient(_FakeDaemon(has_init=True, has_sh=False)).image_runs_shell(
+        image="nosh:tag"
+    )
+    spec = _run_spec(image_default_command=(("/bin/sleep",), ("120",)), image_runs_shell=image_runs_shell)
+    assert (spec.entrypoint, spec.command, spec.init) == (None, (), False)
 
 
 @pytest.mark.asyncio

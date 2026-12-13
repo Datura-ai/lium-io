@@ -671,35 +671,30 @@ class RentalDockerSdkClient:
     def _image_runs_shell_sync(self, image: str) -> bool:
         with suppress(Exception):  # a failed sweep must not decide this probe
             self._remove_leftover_shell_probes_sync()
-        created =self._api_client.create_container(
+        created = self._api_client.create_container(
             image=image,
             entrypoint=["sh", "-c", ":"],
             environment={"NVIDIA_VISIBLE_DEVICES": "void"},  # no GPUs, even under a default nvidia runtime
             network_disabled=True,
             labels={IMAGE_SHELL_PROBE_LABEL: "1"},
-            # init as the wrapped pod starts (a host whose docker-init is missing answers no, as the pod would fail);
-            # dockerd removes it, anonymous volumes included, on exit, even when this validator dies before the remove
-            host_config=self._api_client.create_host_config(network_mode="none", auto_remove=True, init=True),
+            # init as the wrapped pod starts (a host whose docker-init is missing answers no, as the pod would fail).
+            # No auto-remove: docker-init exits 127 at once without sh, and a removed probe's code cannot be read
+            host_config=self._api_client.create_host_config(network_mode="none", init=True),
         )
         try:
-            self._api_client.start(created["Id"])  # a missing or unrunnable sh fails here
-            try:
-                result = self._api_client.wait(created["Id"], timeout=IMAGE_SHELL_PROBE_SECONDS, condition="removed")
-            except Exception as exc:
-                if _is_docker_not_found_error(exc):
-                    return True  # started, exited and auto-removed before the wait: sh ran and ended
-                raise
-            return result.get("StatusCode") == 0
+            self._api_client.start(created["Id"])
+            # any failure to read the code (a vanished probe included) raises, and the caller reads it as no
+            return self._api_client.wait(created["Id"], timeout=IMAGE_SHELL_PROBE_SECONDS)["StatusCode"] == 0
         finally:
             try:
-                self._api_client.remove_container(created["Id"], force=True, v=True)  # the timeout case: still running
+                self._api_client.remove_container(created["Id"], force=True, v=True)  # anonymous volumes too
             except Exception as exc:
                 if not _is_docker_not_found_error(exc):
                     raise
 
     def _remove_leftover_shell_probes_sync(self) -> None:
-        """Removes probes a dead validator left running (auto-remove covers the exited ones); the next probe on the
-        host runs this, and only probes older than the probe deadline go, so a concurrent create's probe is kept."""
+        """Removes probes a validator that died mid-probe left behind, running or exited; the next probe on the host
+        runs this, and only probes older than the probe deadline go, so a concurrent create's probe is kept."""
         cutoff = time.time() - IMAGE_SHELL_PROBE_SECONDS - 10
         for container in self._api_client.containers(all=True, filters={"label": IMAGE_SHELL_PROBE_LABEL}):
             if container.get("Created", cutoff) < cutoff:
