@@ -559,6 +559,43 @@ async def test_an_interrupted_reset_check_only_reads_the_host_and_never_resets(m
     assert check.await_args.args[0] is payload
 
 
+@pytest.mark.parametrize(
+    "mark_kind, is_check, answered",
+    [
+        ("gpu_reset", True, True),  # the interrupted run's own mark, left by a frozen leader or a pod that died
+        (None, True, False),  # a create of the pod
+        ("gpu_clocks", True, False),
+        ("gpu_reset", False, False),  # a reset is still declined beside another reset
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_interrupted_reset_check_gets_past_only_the_runs_own_gpu_reset_mark(
+    mocker, miner_service, mark_kind, is_check, answered
+):
+    import time
+
+    from payload_models.payloads import ResetPodGpuRequest
+    from services.miner_service import InterruptedResetCheck
+    from services.redis_service import RedisService
+
+    executor_id, pod_id = str(uuid4()), str(uuid4())
+    _wire_common_mocks(mocker, miner_service, executor_id)
+    mark = {"time": int(time.time()), "pod_id": pod_id, **({"kind": mark_kind} if mark_kind else {})}
+    redis_service = miner_service.redis_service
+    redis_service.get_pending_pods = AsyncMock(return_value=[mark])
+    redis_service.renting_in_progress = lambda *a, **k: RedisService.renting_in_progress(redis_service, *a, **k)
+    check = mocker.patch("services.miner_service.DockerService.check_interrupted_reset", AsyncMock(return_value=Mock()))
+    reset = mocker.patch("services.miner_service.DockerService.reset_pod_gpus", AsyncMock(return_value=Mock()))
+    payload = (InterruptedResetCheck if is_check else ResetPodGpuRequest)(
+        miner_hotkey="5TestMiner", executor_id=executor_id, miner_address="192.0.2.1", miner_port=8000,
+        pod_id=pod_id, container_name="pod_x", gpu_uuids=["GPU-1"], request_id="r1",
+    )
+
+    await miner_service._handle_container(payload)
+
+    assert (check if is_check else reset).await_count == (1 if answered else 0)
+
+
 def _start_leaving_a_stop_retry(mocker, miner_service, retry_done: asyncio.Event):
     """A start request whose start failed and left a background stop retry, which reconnects with the request's key."""
     import services.docker_service as docker_service_module

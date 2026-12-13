@@ -95,7 +95,7 @@ from services.node_host import (
     resolve_node_host,
     trusted_session,
 )
-from services.redis_service import MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService
+from services.redis_service import GPU_RESET_PENDING_KIND, MACHINE_SPEC_CHANNEL, POD_STATES_CHANNEL, RedisService
 from services.efa_link_probe import measure_and_attach as measure_and_attach_efa
 from services.roce_link_probe import CYCLE_JOB_WAIT_SECONDS, PROBE_TAIL_MARGIN_SECONDS, measure_and_attach
 from services.ssh_service import SSHService
@@ -2746,7 +2746,15 @@ class MinerService:
                         error_code=error_code,
                     )
 
-                renting_in_progress = await self.redis_service.renting_in_progress(payload.miner_hotkey, payload.executor_id, payload.pod_id)
+                if isinstance(payload, InterruptedResetCheck):
+                    # the interrupted run's own gpu_reset mark outlives it (another process, or a pod that died): never
+                    # counted, else the check is never answered. A live reset here is excluded by the check's pod lock,
+                    # one elsewhere by the host's steps it reads; any other mark of the pod still declines it
+                    renting_in_progress = await self.redis_service.renting_in_progress(
+                        payload.miner_hotkey, payload.executor_id, payload.pod_id, except_kind=GPU_RESET_PENDING_KIND
+                    )
+                else:
+                    renting_in_progress = await self.redis_service.renting_in_progress(payload.miner_hotkey, payload.executor_id, payload.pod_id)
                 if renting_in_progress and not _bypasses_renting_in_progress(payload):
                     log_text = _m(
                         "Decline renting pod request. Renting is still in progress",
