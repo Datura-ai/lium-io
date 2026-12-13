@@ -1832,8 +1832,9 @@ def wrapped_start_argv(
     elif image_default is None:
         return ()
     else:
-        # a given Cmd replaces the image's; the image Entrypoint stays
-        argv = image_default[0] + (custom_command or image_default[1])
+        # a given Cmd replaces the image's; the image Entrypoint stays. An image Cmd that exits at start (a bare
+        # shell) runs the keep-alive under the wrapper instead, so a healthy pod reports no exit code
+        argv = image_default[0] + (custom_command or keep_alive_command_for(*image_default) or image_default[1])
     if not argv or argv[0].rsplit("/", 1)[-1] in _OWN_PID1_COMMANDS:
         return ()
     return argv

@@ -96,7 +96,14 @@ def test_a_restart_clears_the_previous_exit_code(tmp_path):
         ("/run.sh", ("x",), None, ("/run.sh", "x")),
         # image not read: Docker's own merge is unknown, so no wrapper
         (None, ("python", "train.py"), None, ()),
-        (None, (), ((), ()), ()),
+        # an image command that exits at start runs the keep-alive under the wrapper (keep_alive_command_for)
+        (None, (), ((), ()), ("sleep", "infinity")),
+        (None, (), ((), ("/bin/bash",)), ("sleep", "infinity")),
+        (None, (), (("/opt/nvidia/nvidia_entrypoint.sh",), ("/bin/bash",)),
+         ("/opt/nvidia/nvidia_entrypoint.sh", "sleep", "infinity")),
+        (None, (), (("/opt/nvidia/nvidia_entrypoint.sh",), ()), ("/opt/nvidia/nvidia_entrypoint.sh", "sleep", "infinity")),
+        # a renter's own command is never replaced
+        (None, ("bash",), ((), ("/bin/bash",)), ("bash",)),
         # these must be PID 1 themselves
         (None, (), ((), ("/sbin/init",)), ()),
         (None, (), (("/lib/systemd/systemd",), ()), ()),
@@ -106,7 +113,13 @@ def test_wrapped_start_argv(entrypoint, command, image, expected):
     assert wrapped_start_argv(entrypoint, command, image) == expected
 
 
-def _run_spec(*, is_sysbox=None, workload_kind=WorkloadKind.CUSTOMER_RENTAL, startup_commands=None):
+def _run_spec(
+    *,
+    is_sysbox=None,
+    workload_kind=WorkloadKind.CUSTOMER_RENTAL,
+    startup_commands=None,
+    image_default_command=(("/start.sh",), ("serve",)),
+):
     docker_service = DockerService(
         ssh_service=Mock(), redis_service=Mock(), attestation_service=Mock(), rental_docker_client_factory=Mock()
     )
@@ -130,7 +143,7 @@ def _run_spec(*, is_sysbox=None, workload_kind=WorkloadKind.CUSTOMER_RENTAL, sta
         gpu_devices=GpuDockerConfig(),
         effective_storage_limit_gb=None,
         cpu_count=None,
-        image_default_command=(("/start.sh",), ("serve",)),
+        image_default_command=image_default_command,
     )
 
 
@@ -142,6 +155,20 @@ def test_customer_pod_runs_its_command_under_the_wrapper_and_docker_init():
         True,
     )
     assert _build_host_config_kwargs(spec)["init"] is True
+
+
+@pytest.mark.parametrize("shell", ["/bin/bash", "sh"])
+def test_a_bare_shell_image_keeps_the_keep_alive_and_reports_no_exit_code(tmp_path, shell):
+    # review lio#2768: pytorch/pytorch, nvidia/cuda (CMD ["/bin/bash"]) must not report exit code 0 on a healthy pod
+    spec = _run_spec(image_default_command=((), (shell,)))
+    assert (spec.entrypoint, spec.command, spec.init) == (START_COMMAND_WRAPPER_ENTRYPOINT, ("sleep", "infinity"), True)
+    code_file, proc = _wrapper(tmp_path, *spec.command)
+    try:
+        time.sleep(0.5)
+        assert proc.poll() is None and not code_file.exists()
+    finally:
+        os.kill(proc.pid, signal.SIGTERM)
+        assert proc.wait(timeout=5) == 0
 
 
 @pytest.mark.parametrize("spec_kwargs", [{"is_sysbox": True}, {"workload_kind": WorkloadKind.FILLER}])
@@ -178,6 +205,9 @@ class _CodeSSH:
         (_CodeSSH("0\n"), 0),
         (_CodeSSH("", status=1), None),  # no file: the command still runs
         (_CodeSSH("garbage"), None),
+        # review lio#2768: '²'.isdigit() is True but int('²') raises; a renter-written file must not raise
+        (_CodeSSH("²\n"), None),
+        (_CodeSSH("1²"), None),
         (_CodeSSH("99999"), None),
         (_CodeSSH(error=OSError("transport gone")), None),
     ],

@@ -1632,7 +1632,7 @@ class PodRunningAndAuthorizedKeys(NamedTuple):
 def _start_command_exit_code(stdout: object) -> int | None:
     # read from inside the renter's container: anything but a small integer is no answer
     text = stdout.strip() if isinstance(stdout, str) else ""
-    return int(text) if text.isdigit() and len(text) <= 3 else None
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 3 else None
 
 
 def _is_the_created_container(recorded_id: str | None, running_id: str) -> bool:
@@ -1763,9 +1763,10 @@ async def _read_start_command_exit_code(ctx: Context, container_id: str) -> int 
         result = await asyncio.wait_for(
             ctx.ssh.run(DockerCommand.exec_command(container_id, f"cat {START_COMMAND_EXIT_CODE_FILE}")), seconds
         )
+        # parsed inside the guard: the file is renter-written, so no content of it may raise into the node check
+        return _start_command_exit_code(result.stdout) if result.exit_status == 0 else None
     except Exception:  # noqa: BLE001 - a dead transport is judged by the next pod's own read
         return None
-    return _start_command_exit_code(result.stdout) if result.exit_status == 0 else None
 
 
 # I-78: keys no renter, platform service or team member owns; removed from a rented pod on every read.
