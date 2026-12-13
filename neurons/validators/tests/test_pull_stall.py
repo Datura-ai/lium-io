@@ -92,3 +92,35 @@ async def test_a_pull_that_keeps_moving_is_left_to_finish(steps):
     await _client(api_client).pull(image="registry.example/big:1")
 
     assert not api_client.closed.is_set()
+
+
+def _extracting_seconds(layer, seconds):
+    # containerd image store: unpack progress is elapsed seconds, not bytes
+    return {"status": "Extracting", "id": layer, "progressDetail": {"current": seconds, "units": "s"}}
+
+
+_DOWNLOADED = [
+    {"status": "Pulling fs layer", "id": "l1"},
+    _downloading("l1", 500 * MB),
+    {"status": "Download complete", "id": "l1"},
+]
+
+
+@pytest.mark.asyncio
+async def test_an_unpack_reporting_seconds_is_progress_not_a_stall():
+    steps = [_DOWNLOADED] + [[_extracting_seconds("l1", n)] for n in range(1, 10)]
+    api_client = SteppedPullApiClient([*steps, [{"status": "Pull complete", "id": "l1"}]], gap=0.1)
+
+    await _client(api_client).pull(image="registry.example/big:1")
+
+    assert not api_client.closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_an_unpack_whose_seconds_stop_still_fails_as_stalled():
+    api_client = SteppedPullApiClient([_DOWNLOADED + [_extracting_seconds("l1", 1)]], hang=True)
+
+    with pytest.raises(RentalDockerOperationError, match="pull stalled"):
+        await _client(api_client).pull(image="registry.example/big:1")
+
+    assert api_client.closed.is_set()
