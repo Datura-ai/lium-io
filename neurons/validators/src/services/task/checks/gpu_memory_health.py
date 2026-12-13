@@ -479,8 +479,10 @@ class GpuMemoryHealthCheck:
                 # the reset makes the backend set the node inactive, which stops a live rental's billing: under a
                 # rental it is sent only when no listed card still works (or a failure names no card), else the
                 # node stays hidden (the availability entry) and the renter pays for the working cards
-                # (rented_gpu_drop share credit)
-                broken = {m.group(1) if (m := _FLAG_UUID.match(str(f))) else "None" for f in what["flags"]} | set(failing)
+                # (rented_gpu_drop share credit). Decided from the report's full flags: what["flags"] is display-capped
+                # (MAX_FAULT_LINES), so a capped list would count faulty cards past the cap as working
+                full = report.get("flags") if status == "flagged" and isinstance(report.get("flags"), list) else []
+                broken = {m.group(1) if (m := _FLAG_UUID.match(str(f))) else "None" for f in full} | set(failing)
                 listed = {g.get("uuid") for g in (report.get("nvml") or {}).get("gpus") or [] if isinstance(g, dict)}
                 working = set() if "None" in broken else listed - {None} - broken
                 if rented and working:

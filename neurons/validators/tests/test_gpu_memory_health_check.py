@@ -155,6 +155,16 @@ def test_nvml_only_runs_no_cuda_and_always_prints_a_report():
 
 
 FLAGS = ["gpu 2 (GPU-2): 1 uncorrected ECC error(s) since the driver loaded"]
+CARDS8 = [{**BROKEN, "index": i, "uuid": f"GPU-{i}"} for i in range(8)]
+
+
+def _flags8(faulty) -> list[str]:
+    # three standing faults per card, as nvml_health names them
+    return [
+        f"gpu {i} (GPU-{i}): {what}"
+        for i in faulty
+        for what in ("1 uncorrected ECC error(s) since the driver loaded", "row remap failed", "recovery action 4")
+    ]
 
 
 def _live_rental() -> RentedExecutorsResponse:
@@ -223,6 +233,11 @@ async def test_a_broken_card_under_a_live_rental_fails_without_stopping_verifica
         (True, [HEALTHY, BROKEN], ["1 uncorrected ECC error(s) since the driver loaded"], True),
         # an idle node is reset as before
         (False, [HEALTHY, BROKEN], FLAGS, True),
+        # 8 cards all faulty, 3 flag lines each (24 lines, past the 16-line display cap): no card works, so the reset
+        # stands; the decision reads the full flags, not the capped evidence
+        (True, CARDS8, _flags8(range(8)), True),
+        # 7 of 8 faulty (21 lines, past the cap): card 7 still works, so no reset
+        (True, CARDS8, _flags8(range(7)), False),
     ],
 )
 async def test_under_a_live_rental_a_broken_card_resets_only_when_no_card_works(
