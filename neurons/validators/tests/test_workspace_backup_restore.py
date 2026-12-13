@@ -415,6 +415,19 @@ def test_restic_backup_spec_carries_the_exclude_patterns():
     assert spec["workspace"]["exclude_patterns"] == [".cache", ".ssh"]
 
 
+def test_restic_restore_spec_carries_the_bytes_the_restore_needs():
+    """DAH-7716: the executor checks the volume's free space against it before restic starts"""
+    payload = _restore_payload()
+    payload.backup_engine = "restic"
+    payload.repository_password = "repository-password"
+    payload.snapshot_id = "a" * 64
+    payload.restore_needed_bytes = 22 * 1024**3
+
+    spec = MinerService._restic_restore_operation_spec(payload)
+
+    assert spec["restore_needed_bytes"] == 22 * 1024**3
+
+
 def _walk_json(value, path=""):
     if isinstance(value, dict):
         for key, item in value.items():

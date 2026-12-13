@@ -168,6 +168,7 @@ class StorageOperationSpec:
     snapshot_id: str | None = None
     legacy_object_key: str | None = None
     legacy_object_size_bytes: int | None = None
+    restore_needed_bytes: int | None = None
     reporter: ReporterSpec | None = None
     progress_interval_seconds: float = 10.0
     heartbeat_interval_seconds: float = 30.0
@@ -199,6 +200,7 @@ class StorageOperationSpec:
         snapshot_id = _optional_nullable_string(value, "snapshot_id")
         legacy_object_key = _optional_nullable_string(value, "legacy_object_key")
         legacy_object_size_bytes = _optional_nullable_nonnegative_integer(value, "legacy_object_size_bytes")
+        restore_needed_bytes = _optional_nullable_nonnegative_integer(value, "restore_needed_bytes")
         if workspace.bootstrap and action is not StorageAction.RESTORE:
             raise OperationSpecError("workspace.bootstrap is only meaningful for restore")
         if engine is StorageEngine.RESTIC and not repository.password:
@@ -236,6 +238,7 @@ class StorageOperationSpec:
             snapshot_id=snapshot_id,
             legacy_object_key=legacy_object_key,
             legacy_object_size_bytes=legacy_object_size_bytes,
+            restore_needed_bytes=restore_needed_bytes,
             reporter=ReporterSpec.from_mapping(_required_mapping(value, "reporter"))
             if value.get("reporter") is not None
             else None,

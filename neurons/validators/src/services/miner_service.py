@@ -2026,6 +2026,7 @@ class MinerService:
             "action": "restore",
             "engine": "restic",
             "snapshot_id": payload.snapshot_id,
+            "restore_needed_bytes": payload.restore_needed_bytes,
             "repository": _storage_repository_spec(
                 payload.backup_volume_info,
                 payload.repository_password,

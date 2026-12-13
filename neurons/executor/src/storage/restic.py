@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -623,6 +624,7 @@ class ResticStorageRunner:
         snapshot_id = self._operation.snapshot_id
         if not snapshot_id:
             raise ResticOperationError("restore requires a snapshot ID")
+        self._refuse_restore_larger_than_free_space()
         command, cwd = self._restore_execution_command(snapshot_id)
         exit_code, summary = self._stream_command(command, cwd)
         if exit_code == SIGKILL_EXIT:
@@ -647,6 +649,30 @@ class ResticStorageRunner:
             raise ResticOperationError(f"restic restore failed with exit {exit_code}")
         self._events.stage("FINALIZING")
         return ResticResult("COMPLETED", OperationResultQuality.FULL, snapshot_id, exit_code)
+
+    def _refuse_restore_larger_than_free_space(self) -> None:
+        """DAH-7716: an online restore writes a full copy into a new or empty folder, so it fails up front when the
+        volume's free space, read here at restore time, is below what the backend says it needs. Otherwise it would
+        fill the volume partway and stop with only restic's exit code."""
+        needed = self._operation.restore_needed_bytes
+        if not needed:
+            return
+        if isinstance(self._workspace, LocalWorkspace):
+            mount = self._volume_root()
+        else:
+            # the encrypted volume's mount point in the rental's root, which the resolver checked is a live mount
+            volume_path = self._operation.workspace.volume_path.relative_to("/")
+            mount = str(PurePosixPath("/proc", str(self._workspace.pid), "root") / volume_path)
+        try:
+            stats = os.statvfs(mount)
+        except OSError:
+            return  # unreadable: restic's own error stays the report, as before
+        free = stats.f_bavail * stats.f_frsize
+        if needed > free:
+            raise ResticOperationError(
+                f"the restore needs {math.ceil(needed / 1024**3)} GB but the volume has "
+                f"{free // 1024**3} GB free; free space on the volume or restore into a larger one"
+            )
 
     def _restore_legacy_archive(self) -> ResticResult:
         object_key = self._operation.legacy_object_key
