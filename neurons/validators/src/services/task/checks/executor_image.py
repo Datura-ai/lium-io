@@ -69,7 +69,7 @@ class ExecutorImageCheck:
         snapshot = ctx.config.executor_image_snapshot
         if snapshot is None or snapshot.executor is None:
             # the released image could not be read (a registry timeout): the node's image is unverified this cycle,
-            # so the run keeps a stored image hold (availability.image_unread_keeps_stored)
+            # so its publish keeps the stored image hold (availability.with_stored_image_hold)
             event = render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id, what={EXPECTED_IMAGE_UNREAD: True})
             return CheckResult(passed=True, event=event)
 

@@ -36,7 +36,7 @@ from .availability import (
     ReachTarget,
     availability_errors,
     build_ssh_unreachable_event,
-    image_unread_keeps_stored,
+    image_unread,
     run_availability_errors,
 )
 from .messages import (
@@ -367,10 +367,9 @@ class TaskService:
                     result.availability_errors = await with_the_unproven_hold(
                         last_context, checks, events, result.availability_errors
                     )
-                # after the unproven hold: a run that could not read the image keeps the stored list only when it
-                # has nothing to send, never in place of that hold; completed or not, as only a run that read the image
-                # may clear an image hold
-                result.availability_errors = image_unread_keeps_stored(events, result.availability_errors)
+                # its list still goes out, so a reason it found recovered clears; the publish adds back the stored image
+                # hold, as only a run that read the image may lift it (availability.with_stored_image_hold)
+                result.image_unread = image_unread(events)
                 # every pipeline ends its hold re-reads (model mismatch, GPU-loss load test, NVLink) with this check
                 stopped_before_the_rereads = not ok and not any(
                     event.check_id == NvlinkFaultCheck.check_id for event in events

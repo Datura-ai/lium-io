@@ -208,6 +208,20 @@ async def test_a_partial_finding_forgets_the_remembered_list_unless_it_is_the_ea
     assert bool(service.cycle_published_availability) is kept
 
 
+@pytest.mark.asyncio
+async def test_an_unread_image_run_clears_a_recovered_ssh_failure_and_keeps_the_image_hold(monkeypatch):
+    # review 4902594598: the completed run's list goes out, so the backend clears the SSH hold, and the image hold is
+    # kept, as only a run that read the image may lift it
+    image_hold = {"reason_code": "VERIFICATION_FAILED", "what_we_saw": {"failed_reason": "EXECUTOR_IMAGE_UNOFFICIAL"}}
+    service, node = _publisher(monkeypatch, receivers=1, remembered=[SSH, image_hold])
+    node.availability_errors, node.image_unread = [], True
+
+    await service.publish_machine_specs([node], "hk", "ck", is_whole_miner_batch=True)
+
+    sent = service.redis_service.publish.await_args[0][1]["availability_errors"]
+    assert sent == [image_hold]
+
+
 
 OLD, NEW = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 

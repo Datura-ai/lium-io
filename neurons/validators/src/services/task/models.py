@@ -166,6 +166,8 @@ class JobResult(BaseModel):
     # DAH-5718: the validator's own SSH session died in the port check; no verdict this cycle (withheld at cycle end),
     # only the findings of the checks that finished are published
     session_lost_in_port_check: bool = Field(default=False, exclude=True)
+    # the run could not verify the executor image: its publish keeps the stored image hold (with_stored_image_hold)
+    image_unread: bool = Field(default=False, exclude=True)
 
     # Incentive relevant fields
     mining_score: float | None = None                   # Score for mining pool for scoring logic
