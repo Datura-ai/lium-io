@@ -23,6 +23,7 @@ from services.rental_docker_sdk import (
     RentalDockerSdkClient,
     RentalDockerSdkClientFactory,
     RentalDockerTransportNotReopened,
+    is_rental_docker_transport_drop,
 )
 
 # The three error texts of the cluster, as the validator logged them.
@@ -366,6 +367,48 @@ async def test_pull_refused_by_the_registry_is_not_retried():
         await client.pull(image="nope/nope:1")
 
     assert len(pulls) == 1 and adapter.reopen_calls == 0
+
+
+# ---------------------------------------------------------------------------
+# registry digest: a dropped session is no registry answer
+# ---------------------------------------------------------------------------
+
+_RENT_AUTH = {"username": "renter", "password": "pw"}
+
+
+def _distribution_api(drops: int) -> tuple[_FakeApiClient, _FakeAdapter, list]:
+    adapter = _FakeAdapter()
+    api = _FakeApiClient(adapter=adapter)
+    asks: list = []
+
+    def inspect_distribution(image, auth_config=None):
+        asks.append(auth_config)
+        if len(asks) <= drops:
+            raise EOFError()
+        return {"Descriptor": {"digest": "sha256:remote"}}
+
+    api.inspect_distribution = inspect_distribution
+    return api, adapter, asks
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_registry_digest_ask_is_retried_with_the_rents_credentials_never_anonymously():
+    api, adapter, asks = _distribution_api(drops=1)
+
+    assert await _client(api).registry_digest(image="ghcr.io/org/app:prod", auth_config=_RENT_AUTH) == "sha256:remote"
+
+    assert asks == [_RENT_AUTH, _RENT_AUTH] and adapter.reopen_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_registry_digest_ask_dropped_twice_is_a_transport_failure_not_a_registry_answer():
+    api, adapter, asks = _distribution_api(drops=2)
+
+    with pytest.raises(RentalDockerOperationError) as raised:
+        await _client(api).registry_digest(image="ghcr.io/org/app:prod", auth_config=_RENT_AUTH)
+
+    assert is_rental_docker_transport_drop(raised.value)
+    assert asks == [_RENT_AUTH, _RENT_AUTH] and adapter.reopen_calls == 1
 
 
 # ---------------------------------------------------------------------------
