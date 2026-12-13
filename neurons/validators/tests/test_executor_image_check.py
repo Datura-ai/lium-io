@@ -15,10 +15,12 @@ from services.executor_image_policy import (
 from services.default_docker_image_digest_service import executor_build_published as real_executor_build_published
 from services.task.availability import run_availability_errors
 from services.task.checks.executor_image import ExecutorImageCheck
+from services.task.checks.finalize import FinalizeCheck
+from services.task.checks.score import ScoreCheck
 from services.task.messages import ExecutorImageMessages as Msg
 from services.task.score_calculator import calculate_scores
 
-from tests.helpers import build_context_config, build_state, make_context
+from tests.helpers import build_context_config, build_services, build_state, make_context
 
 EXECUTOR_DIGEST = f"sha256:{'a' * 64}"
 STALE_DIGEST = f"sha256:{'c' * 64}"
@@ -134,6 +136,27 @@ def test_score_calculator_leaves_an_outdated_rented_node_its_score():
 
     assert calculate_scores(outdated_read_while_rented, True) == calculate_scores(current, True)
     assert calculate_scores(outdated_read_while_rented, True)[0] > 0
+
+
+@pytest.mark.asyncio
+async def test_a_rented_node_whose_image_was_not_read_is_told_unverified_in_its_final_result(
+    no_registry_lookup_for_executor_build,
+):
+    no_registry_lookup_for_executor_build.side_effect = real_executor_build_published
+    ctx = make_context(
+        config=build_context_config(executor_image_snapshot=policy()),
+        services=build_services(score_calculator=calculate_scores),
+        state=build_state(gpu_model="NVIDIA H200", specs={"docker": {"containers": []}}, rented_data=rented_data()),
+        collateral_deposited=True,
+        rented=True,
+    )
+
+    for check in (ExecutorImageCheck(), ScoreCheck(), FinalizeCheck()):
+        result = await check.run(ctx)
+        ctx = ctx.model_copy(update=result.updates)
+
+    assert "could not be verified" in result.event.remediation
+    assert "outdated" not in result.event.remediation
 
 
 @pytest.mark.asyncio
