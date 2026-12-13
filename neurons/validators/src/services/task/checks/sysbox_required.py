@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from services.executor_connectivity.dind_probe import DIND_SSHD_NOT_READY
+from services.executor_connectivity.dind_probe import DIND_SSHD_NOT_READY, diagnose_docker_run_error
 from services.executor_connectivity.models import DIND_INNER_DOCKERD_CODES
 
 from core.config import settings
@@ -123,6 +123,9 @@ class SysboxRequiredCheck:
         cause = ctx.state.dind_probe_error
         template = Msg.SYSBOX_MISSING
         nvidia_template = _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE.get(cause.code) if cause else None
+        # the node's own GPU test can be refused by the same hook: one matcher reads both errors
+        scrape_cause = diagnose_docker_run_error(scrape_error) if scrape_error else None
+        scrape_template = _NVIDIA_HOOK_TEMPLATE_BY_REASON_CODE.get(scrape_cause.code) if scrape_cause else None
         if nvidia_template is not None:
             # DAH-3634: the probe's `docker run` was refused by the NVIDIA container hook, so
             # no sysbox verdict was measured and the node cannot start any GPU container;
@@ -130,6 +133,10 @@ class SysboxRequiredCheck:
             template = nvidia_template
             what["dind_probe_error"] = cause.text
             remediation = f"The sysbox check could not run: {cause.text}. {template.remediation}"
+        elif scrape_template is not None:
+            # sysbox is there; the hook refused the node's sysbox GPU container, so "install sysbox" is wrong
+            template = scrape_template
+            remediation = f"The node's sysbox GPU test failed: {scrape_cause.text}. {template.remediation}"
         elif cause is not None:
             # DAH-2856: the probe's container came up but its sshd never answered, so no sysbox
             # verdict was measured at all; the cause read from the container's logs replaces

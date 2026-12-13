@@ -97,7 +97,14 @@ _HOOK_LINE_START = "nvidia-container-cli:"
 _SYSBOX_HOOK_ERROR = "nvidia-container-cli: mount error:"
 # The toolkit's CDI mode refuses `--gpus`; that line has no `nvidia-container-cli:` prefix.
 _CDI_HOOK_ERROR = "invoking the NVIDIA Container Runtime Hook directly"
-_HOOK_LINE_MARKERS = (_HOOK_LINE_START, _CDI_HOOK_ERROR)
+# nvidia-container-runtime-hook's own refusal before it calls nvidia-container-cli: it cannot read the
+# container's config.json (a logrus `level=error msg=` line, so it has no `nvidia-container-cli:` prefix).
+_OCI_SPEC_HOOK_ERROR = "failed to open OCI spec file"
+_HOOK_LINE_MARKERS = (_HOOK_LINE_START, _CDI_HOOK_ERROR, _OCI_SPEC_HOOK_ERROR)
+_HOOK_FAILED = DindLogCause(
+    "NVIDIA_CONTAINER_HOOK_FAILED",
+    "the NVIDIA container hook cannot start a GPU container on the host",
+)
 
 # /proc/self/uid_map inside the sysbox probe container (G21), logged as `uid_map` on "Sysbox check ok"
 UID_MAP_USER_NAMESPACE = "user_namespace"
@@ -120,13 +127,8 @@ DOCKER_RUN_CAUSES: tuple[tuple[str, DindLogCause], ...] = (
             "NVIDIA library are different versions (a driver update without a reboot)",
         ),
     ),
-    (
-        _HOOK_LINE_START,
-        DindLogCause(
-            "NVIDIA_CONTAINER_HOOK_FAILED",
-            "the NVIDIA container hook cannot start a GPU container on the host",
-        ),
-    ),
+    (_HOOK_LINE_START, _HOOK_FAILED),
+    (_OCI_SPEC_HOOK_ERROR, _HOOK_FAILED),
 )
 DOCKER_RUN_ERROR_LINE_MAX_CHARS = 400
 

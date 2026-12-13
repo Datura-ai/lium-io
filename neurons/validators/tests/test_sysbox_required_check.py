@@ -177,6 +177,29 @@ async def test_no_sysbox_event_carries_the_nodes_own_sysbox_test_error(context_f
     assert error in result.event.remediation and Msg.SYSBOX_MISSING.remediation in result.event.remediation
 
 
+@pytest.mark.asyncio
+async def test_hook_refusal_in_the_nodes_own_sysbox_test_gets_the_hook_code_not_sysbox_missing(context_factory):
+    """The node's own sysbox GPU test was refused by the NVIDIA hook (it cannot read config.json): sysbox is
+    installed, so the event names the hook, as it does when the same refusal comes from the probe."""
+    error = (
+        "Sysbox runtime does not support GPU access. docker: Error response from daemon: failed to create task for "
+        "container: failed to create shim task: OCI runtime create failed: container_linux.go:439: starting container "
+        "process caused: process_linux.go:608: container init caused: Running hook #0:: error running hook: exit "
+        'status 1, stdout: , stderr: time="2026-01-01T00:00:00Z" level=error msg="failed to determined container '
+        'root: failed to open OCI spec file: open /run/example/task/0000/config.json: permission denied"\n\n'
+        "Run 'docker run --help' for more information"
+    )
+    ctx = context_factory(state=build_state(sysbox_runtime=False, specs={"sysbox_runtime_scrape_error": error}))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.passed is False
+    assert result.event.reason_code == "NVIDIA_CONTAINER_HOOK_FAILED"
+    assert result.event.what_we_saw["sysbox_scrape_error"] == error
+    assert "failed to open OCI spec file" in result.event.remediation
+    assert "Install the sysbox runtime" not in result.event.remediation
+
+
 # DAH-3634 — the probe's `docker run` was refused by the NVIDIA container hook.
 
 # the hook's stderr verbatim from the validator log (`DinD creation failed`, 10 to 17 Sep 2026)
