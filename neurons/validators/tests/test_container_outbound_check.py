@@ -310,40 +310,35 @@ async def test_two_pods_each_failing_once_are_not_two_failures_in_a_row(answers,
     assert [r.event.reason_code for r in results] == expected
 
 
-async def test_a_pass_clears_its_network_even_when_another_networks_failure_is_not_judged():
-    pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in ("a", "b")]
-    reachable = [True, False, True]  # the middle cycle: the validator reaches none of the targets either
+_C_DOWN = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_c", pypi="dns", hf="000", cf="000")
+_A_ONLY_DOWN = network(0, "lium-rentals-pod_a", pypi="dns", hf="000", cf="000")
+
+
+@pytest.mark.parametrize(
+    "steps, expected",
+    [
+        # pod a failed, passed while pod b's failure was not judged (the validator reached none of the targets
+        # either), then failed: one failure in a row, not two
+        ([(_A_DOWN, "ab", True), (_B_DOWN, "ab", False), (_A_DOWN, "ab", True)], [_ONCE, Msg.UNMEASURED.reason, _ONCE]),
+        # pod c is gone; its stored count stays, but only pod a was read: the check answers, with no verdict
+        ([(_C_DOWN, "ac", True), (_C_DOWN, "ac", True), (_A_ONLY_DOWN, "a", True)], [_ONCE, _FAIL, _ONCE]),
+    ],
+    ids=["pass-clears-own-network-when-another-is-not-judged", "stored-count-of-an-unread-network-is-no-verdict"],
+)
+async def test_each_network_is_judged_on_its_own_reading_this_cycle(steps, expected):
+    redis, reachable = FleetRedis(), [reaches for _, _, reaches in steps]
 
     async def reaches(url):
         return reachable[0]
 
+    results = []
     with flags() as clock, patch.object(module, "validator_reaches", reaches):
-        ctx = make_ctx(FakeRunner(_A_DOWN, _B_DOWN, _A_DOWN), FleetRedis(), rented_data=rented(*pods))
-        results = []
-        for _ in range(3):
-            results.append(await ContainerOutboundCheck().run(ctx))
+        for answer, pod_ids, _ in steps:
+            pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in pod_ids]
+            results += await cycles(clock, make_ctx(FakeRunner(answer), redis, rented_data=rented(*pods)), 1)
             reachable.pop(0)
-            clock.now += 900
-    # pod a failed, passed while pod b's failure was not judged, then failed: one failure in a row, not two
-    assert [r.event.reason_code for r in results] == [_ONCE, Msg.UNMEASURED.reason, _ONCE]
-
-
-async def test_a_stored_count_for_a_network_not_read_this_cycle_is_no_verdict():
-    redis = FleetRedis()
-    a_and_c = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in ("a", "c")]
-    c_down = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_c", pypi="dns", hf="000", cf="000")
-    a_down = network(0, "lium-rentals-pod_a", pypi="dns", hf="000", cf="000")
-    with flags() as clock:
-        first = await cycles(clock, make_ctx(FakeRunner(c_down, c_down), redis, rented_data=rented(*a_and_c)), 2)
-        # pod c is gone; its stored count stays, but only pod a was read
-        a_only = rented(RentedPod(pod_id="a", container_name="pod_a", status="RUNNING"))
-        try:
-            (last,) = await cycles(clock, make_ctx(FakeRunner(a_down), redis, rented_data=a_only), 1)
-        except KeyError as exc:  # the check must answer, never abort the validation run
-            last = exc
-    assert [r.event.reason_code for r in first] == [_ONCE, _FAIL]
-    assert not isinstance(last, KeyError), last
-    assert last.passed and last.event.reason_code == _ONCE
+    assert [r.event.reason_code for r in results] == expected
+    assert results[-1].passed
 
 
 @pytest.mark.parametrize(
