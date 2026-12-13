@@ -358,7 +358,7 @@ class TenantEnforcementCheck:
         # pods whose container dockerd reported restarting this cycle
         restarting_pod_ids: set[str] = set()
         # DAH-7429: running pods whose start command has ended, with its exit code
-        exit_code_by_pod_id: dict[str, int] = {}
+        start_run_by_pod_id: dict[str, StartCommandRun] = {}
 
         def with_pod_states(result: CheckResult) -> CheckResult:
             if result.updates.get("rented") is not False:
@@ -366,7 +366,7 @@ class TenantEnforcementCheck:
                 # and after it are not in a row. A stale-pod run goes on as idle (rented=False) and is probed: no reset.
                 forget_unknown_streak(ctx)
             return _with_pod_states(
-                result, ctx, rented_pods, state_by_pod_id, restarting_pod_ids, deleting_states, exit_code_by_pod_id
+                result, ctx, rented_pods, state_by_pod_id, restarting_pod_ids, deleting_states, start_run_by_pod_id
             )
 
         # DAH-4709: inside the window every pod's state is still read for the backend, but a pod that is down
@@ -466,9 +466,9 @@ class TenantEnforcementCheck:
             if pod_running:
                 state_by_pod_id[pod_id] = ContainerState.RUNNING
                 if ssh_pub_keys is not None:
-                    exit_code = await _read_start_command_exit_code(ctx, pod_read.container_id)
-                    if exit_code is not None:
-                        exit_code_by_pod_id[pod_id] = exit_code
+                    start_run = await _read_start_command_run(ctx, pod_read.container_id)
+                    if start_run is not None:
+                        start_run_by_pod_id[pod_id] = start_run
                 if self.recover_stale_pods:
                     await _clear_leftover_recovery_mark(ctx, pod_container_name, pod_id, pod.status, recorded_id=recorded_id)
                     await _forget_unknown_rental_state(ctx, pod_id)
@@ -1062,12 +1062,14 @@ def _with_pod_states(
     state_by_pod_id: dict[str, ContainerState],
     restarting_pod_ids: set[str] = frozenset(),
     deleting_states: list[PodContainerState] = (),
-    exit_code_by_pod_id: dict[str, int] | None = None,
+    start_run_by_pod_id: dict[str, "StartCommandRun"] | None = None,
 ) -> CheckResult:
     # DAH-3338: every verdict of the check carries one state per rented pod into ctx.state, on top
     # of what StaleContainerCleanupCheck reaped earlier in the cycle. A pod without an observation
     # is unknown — the check returned before reaching it, or the SSH transport died.
     observed_at = datetime.now(UTC)
+    no_run = StartCommandRun(None, None, None)
+    runs = start_run_by_pod_id or {}
     pod_states = [
         *ctx.state.pod_states,
         *(
@@ -1075,7 +1077,9 @@ def _with_pod_states(
                 pod_id=pod.pod_id,
                 container_state=state_by_pod_id.get(pod.pod_id, ContainerState.UNKNOWN),
                 observed_at=observed_at,
-                start_command_exit_code=(exit_code_by_pod_id or {}).get(pod.pod_id),
+                start_command_exit_code=runs.get(pod.pod_id, no_run).exit_code,
+                container_id=runs.get(pod.pod_id, no_run).container_id,
+                container_started_at=runs.get(pod.pod_id, no_run).started_at,
             )
             for pod in rented_pods
         ),
@@ -1629,10 +1633,32 @@ class PodRunningAndAuthorizedKeys(NamedTuple):
     container_id: str = ""
 
 
+class StartCommandRun(NamedTuple):
+    """DAH-7429: one run of a pod's container (its id and Docker's StartedAt) and the code its start command ended
+    with, None while it runs. The backend applies the code only to the pod's current container and run, so a late
+    report from a replaced container or an earlier run cannot bring an old code back."""
+
+    container_id: str | None
+    started_at: datetime | None
+    exit_code: int | None
+
+
 def _start_command_exit_code(stdout: object) -> int | None:
     # read from inside the renter's container: anything but a small integer is no answer
     text = stdout.strip() if isinstance(stdout, str) else ""
     return int(text) if text.isascii() and text.isdigit() and len(text) <= 3 else None
+
+
+_DOCKER_STARTED_AT = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z")
+
+
+def _docker_started_at(text: str) -> datetime | None:
+    """Docker's `.State.StartedAt` (UTC, up to nanoseconds); None for anything else or a never-started container."""
+    match = _DOCKER_STARTED_AT.fullmatch(text.strip())
+    if match is None or match.group(1).startswith("0001-"):
+        return None
+    micros = (match.group(2) or "").ljust(6, "0")[:6]
+    return datetime.fromisoformat(f"{match.group(1)}.{micros}").replace(tzinfo=UTC)
 
 
 def _is_the_created_container(recorded_id: str | None, running_id: str) -> bool:
@@ -1753,18 +1779,26 @@ async def _check_pod_running_and_read_authorized_keys(
 START_COMMAND_EXIT_CODE_READ_SECONDS = 2.0
 
 
-async def _read_start_command_exit_code(ctx: Context, container_id: str) -> int | None:
-    """The code the start-command wrapper (rental_docker_sdk.START_COMMAND_WRAPPER_SCRIPT) wrote; None while the
-    command runs, and None on any failure or timeout: the read decides no verdict."""
+async def _read_start_command_run(ctx: Context, container_id: str) -> StartCommandRun | None:
+    """The container's run (StartedAt, read on the host) and the code the start-command wrapper
+    (rental_docker_sdk.START_COMMAND_WRAPPER_SCRIPT) wrote in it, the code None while the command runs. None on any
+    failure or timeout, or when the run cannot be read: a report without its run is never applied. Decides no
+    verdict."""
     seconds = min(START_COMMAND_EXIT_CODE_READ_SECONDS, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)
     if not container_id or seconds <= 0:
         return None
+    read_code = DockerCommand.exec_command(container_id, f"cat {START_COMMAND_EXIT_CODE_FILE}")
+    command = (
+        f"/usr/bin/docker inspect -f '{{{{.State.StartedAt}}}}' {shlex.quote(container_id)} && {{ {read_code} || true; }}"
+    )
     try:
-        result = await asyncio.wait_for(
-            ctx.ssh.run(DockerCommand.exec_command(container_id, f"cat {START_COMMAND_EXIT_CODE_FILE}")), seconds
-        )
-        # parsed inside the guard: the file is renter-written, so no content of it may raise into the node check
-        return _start_command_exit_code(result.stdout) if result.exit_status == 0 else None
+        result = await asyncio.wait_for(ctx.ssh.run(command), seconds)
+        # parsed inside the guard: the code file is renter-written, so no content of it may raise into the node check
+        started_line, _, code_text = (result.stdout or "").partition("\n") if result.exit_status == 0 else ("", "", "")
+        started_at = _docker_started_at(started_line)
+        if started_at is None:
+            return None
+        return StartCommandRun(container_id, started_at, _start_command_exit_code(code_text))
     except Exception:  # noqa: BLE001 - a dead transport is judged by the next pod's own read
         return None
 

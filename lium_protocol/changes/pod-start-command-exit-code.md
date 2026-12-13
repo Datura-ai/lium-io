@@ -1,2 +1,2 @@
 minor
-`PodContainerState.start_command_exit_code` (optional): a running customer pod whose start command ended, with the code it ended with; the pod's container stays up. None while the command runs or from an older validator; an older backend ignores it.
+`PodContainerState.start_command_exit_code` (optional): a running customer pod whose start command ended, with the code it ended with; the pod's container stays up. None while the command runs or from an older validator; an older backend ignores it. `PodContainerState.container_id` and `container_started_at` (optional): the container and run (Docker's StartedAt) the code was read from, so a backend applies it only to the pod's current container and run.

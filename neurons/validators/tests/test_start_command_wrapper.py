@@ -4,14 +4,16 @@ import os
 import signal
 import subprocess
 import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from neurons.validators.src.services.task.checks.rented_machine import (
     PodRunningAndAuthorizedKeys,
+    StartCommandRun,
     TenantEnforcementCheck,
-    _read_start_command_exit_code,
+    _read_start_command_run,
 )
 from payload_models.payloads import ContainerCreateRequest, CustomOptions, WorkloadKind
 from services.docker_service import DockerService
@@ -185,12 +187,16 @@ def test_plain_spec_sets_no_init():
 RENTED_MACHINE = "neurons.validators.src.services.task.checks.rented_machine"
 
 
+STARTED = "2026-12-13T09:58:12.123456789Z"
+STARTED_AT = datetime(2026, 12, 13, 9, 58, 12, 123456, tzinfo=UTC)
+
+
 class _CodeSSH:
     def __init__(self, stdout="", status=0, delay=0.0, error=None):
         self.stdout, self.status, self.delay, self.error = stdout, status, delay, error
 
     async def run(self, command):
-        assert START_COMMAND_EXIT_CODE_FILE in command
+        assert START_COMMAND_EXIT_CODE_FILE in command and ".State.StartedAt" in command
         await asyncio.sleep(self.delay)
         if self.error:
             raise self.error
@@ -201,58 +207,77 @@ class _CodeSSH:
 @pytest.mark.parametrize(
     ("ssh", "expected"),
     [
-        (_CodeSSH("137\n"), 137),
-        (_CodeSSH("0\n"), 0),
-        (_CodeSSH("", status=1), None),  # no file: the command still runs
-        (_CodeSSH("garbage"), None),
+        (_CodeSSH(f"{STARTED}\n137\n"), StartCommandRun("cid", STARTED_AT, 137)),
+        (_CodeSSH(f"{STARTED}\n0\n"), StartCommandRun("cid", STARTED_AT, 0)),
+        # no file yet: the command still runs; the run is still reported, so a restart clears the old code
+        (_CodeSSH(f"{STARTED}\n"), StartCommandRun("cid", STARTED_AT, None)),
+        (_CodeSSH("2026-12-13T09:58:12Z\n1"), StartCommandRun("cid", datetime(2026, 12, 13, 9, 58, 12, tzinfo=UTC), 1)),
+        (_CodeSSH(f"{STARTED}\ngarbage"), StartCommandRun("cid", STARTED_AT, None)),
         # review lio#2768: '²'.isdigit() is True but int('²') raises; a renter-written file must not raise
-        (_CodeSSH("²\n"), None),
-        (_CodeSSH("1²"), None),
-        (_CodeSSH("99999"), None),
+        (_CodeSSH(f"{STARTED}\n²\n"), StartCommandRun("cid", STARTED_AT, None)),
+        (_CodeSSH(f"{STARTED}\n1²"), StartCommandRun("cid", STARTED_AT, None)),
+        (_CodeSSH(f"{STARTED}\n99999"), StartCommandRun("cid", STARTED_AT, None)),
+        # no run read (container gone, inspect failed, never started): nothing is reported
+        (_CodeSSH("", status=1), None),
+        (_CodeSSH("0001-01-01T00:00:00Z\n1"), None),
+        (_CodeSSH("137\n"), None),
         (_CodeSSH(error=OSError("transport gone")), None),
     ],
 )
-async def test_exit_code_read(ssh, expected):
+async def test_start_command_run_read(ssh, expected):
     ctx = SimpleNamespace(ssh=ssh)
     with patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=600.0):
-        assert await _read_start_command_exit_code(ctx, "cid") == expected
+        assert await _read_start_command_run(ctx, "cid") == expected
+
+
+@pytest.mark.asyncio
+async def test_the_run_read_is_one_valid_host_shell_command():
+    sent = []
+    ssh = SimpleNamespace(run=AsyncMock(side_effect=lambda command: sent.append(command) or SimpleNamespace(
+        stdout=f"{STARTED}\n", stderr="", exit_status=0)))
+    with patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=600.0):
+        await _read_start_command_run(SimpleNamespace(ssh=ssh), "cid")
+    (command,) = sent
+    assert command.startswith("/usr/bin/docker inspect -f '{{.State.StartedAt}}' cid && {")
+    assert subprocess.run(["/bin/sh", "-n", "-c", command]).returncode == 0
 
 
 @pytest.mark.asyncio
 async def test_a_slow_exit_code_read_ends_on_its_own_bound_without_raising():
-    ctx = SimpleNamespace(ssh=_CodeSSH("1\n", delay=5.0))
+    ctx = SimpleNamespace(ssh=_CodeSSH(f"{STARTED}\n1\n", delay=5.0))
     started = time.monotonic()
     with (
         patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=600.0),
         patch(f"{RENTED_MACHINE}.START_COMMAND_EXIT_CODE_READ_SECONDS", 0.05),
     ):
-        assert await _read_start_command_exit_code(ctx, "cid") is None
+        assert await _read_start_command_run(ctx, "cid") is None
     assert time.monotonic() - started < 1.0
 
 
 @pytest.mark.asyncio
 async def test_no_budget_left_skips_the_read():
-    ctx = SimpleNamespace(ssh=_CodeSSH("1\n"))
+    ctx = SimpleNamespace(ssh=_CodeSSH(f"{STARTED}\n1\n"))
     with patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=10.0):  # under the result's reserve
-        assert await _read_start_command_exit_code(ctx, "cid") is None
+        assert await _read_start_command_run(ctx, "cid") is None
 
 
-async def _cycle(context_factory, exit_code_read):
+async def _cycle(context_factory, run_read):
     ctx = _scored_ctx(context_factory, rented_data=_snapshot_with_pod(last_verifyx_download_speed=800.0))
     read = PodRunningAndAuthorizedKeys(running=True, authorized_keys=[], container_id="cid")
     with (
         patch(f"{RENTED_MACHINE}._check_pod_running_and_read_authorized_keys", AsyncMock(return_value=read)),
         patch(f"{RENTED_MACHINE}._restore_missing_volume_mount", AsyncMock(return_value=True)),
-        patch(f"{RENTED_MACHINE}._read_start_command_exit_code", exit_code_read),
+        patch(f"{RENTED_MACHINE}._read_start_command_run", run_read),
     ):
         return await TenantEnforcementCheck().run(ctx)
 
 
 @pytest.mark.asyncio
-async def test_a_pod_whose_command_ended_is_running_with_its_exit_code(context_factory):
-    result = await _cycle(context_factory, AsyncMock(return_value=1))
+async def test_a_pod_whose_command_ended_is_running_with_its_exit_code_and_run(context_factory):
+    result = await _cycle(context_factory, AsyncMock(return_value=StartCommandRun("cid", STARTED_AT, 1)))
     (state,) = result.updates["state"].pod_states
     assert (state.container_state.value, state.start_command_exit_code) == ("running", 1)
+    assert (state.container_id, state.container_started_at) == ("cid", STARTED_AT)
     assert result.updates["rented"] is True
 
 
@@ -296,7 +321,7 @@ class _TwoPodHost:
         if START_COMMAND_EXIT_CODE_FILE in command:
             if "slowcid" in command:
                 await asyncio.sleep(3)
-            return SimpleNamespace(stdout="0\n", stderr="", exit_status=0)
+            return SimpleNamespace(stdout=f"{STARTED}\n0\n", stderr="", exit_status=0)
         return SimpleNamespace(stdout="", stderr="", exit_status=0)
 
 
@@ -316,6 +341,7 @@ async def test_a_slow_exit_code_read_on_one_pod_keeps_both_pods_rented_and_reads
     assert result.updates["rented"] is True
     assert {p: s.container_state.value for p, s in states.items()} == {first.pod_id: "running", SECOND_POD_ID: "running"}
     assert (states[first.pod_id].start_command_exit_code, states[SECOND_POD_ID].start_command_exit_code) == (None, 0)
+    assert (states[first.pod_id].container_id, states[SECOND_POD_ID].container_id) == (None, "fastcid")
 
 
 @pytest.mark.asyncio
@@ -323,5 +349,5 @@ async def test_an_unanswered_exit_code_read_keeps_the_running_verdict(context_fa
     # review lio#2768: a slow optional read must not turn a healthy pod's cycle into an unreachable node
     plain = await _cycle(context_factory, AsyncMock(return_value=None))
     (state,) = plain.updates["state"].pod_states
-    assert (state.container_state.value, state.start_command_exit_code) == ("running", None)
+    assert (state.container_state.value, state.start_command_exit_code, state.container_id) == ("running", None, None)
     assert plain.updates["rented"] is True
