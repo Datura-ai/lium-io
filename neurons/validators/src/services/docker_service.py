@@ -274,6 +274,7 @@ from services.rental_docker_sdk import (
     build_container_command_argv,
     keep_alive_command_for,
     START_COMMAND_WRAPPER_ENTRYPOINT,
+    START_COMMAND_WRAPPER_ENVIRONMENT,
     wrapped_start_argv,
     is_docker_container_not_running_error,
     is_docker_not_found_error,
@@ -5673,6 +5674,8 @@ class DockerService:
             if _wraps_start_command(payload) and image_runs_shell
             else ()
         )
+        if start_argv:
+            environment.update(START_COMMAND_WRAPPER_ENVIRONMENT)
 
         return ContainerRunSpec(
             image=payload.docker_image,

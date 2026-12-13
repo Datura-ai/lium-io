@@ -59,6 +59,11 @@ def _wrapper(tmp_path, *command):
     return code_file, proc
 
 
+def _docker_stop(proc):
+    # docker-init with TINI_KILL_PROCESS_GROUP=1 sends docker stop's TERM to the wrapper's whole process group
+    os.killpg(proc.pid, signal.SIGTERM)
+
+
 def _wait_for(predicate, seconds=5.0):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -79,13 +84,31 @@ def test_wrapper_outlives_the_command_and_records_its_exit_code(tmp_path):
         proc.wait()
 
 
+def test_the_command_keeps_the_default_sigint_handler(tmp_path):
+    # review lio#2768: a background job of a non-interactive sh starts with SIGINT ignored, so `kill -INT` stopped
+    # interrupting a training run; the command must run as it would without the wrapper
+    out = tmp_path / "sigint"
+    _, proc = _wrapper(
+        tmp_path, sys.executable, "-c",
+        f"import signal; open({str(out)!r}, 'w').write(str(signal.getsignal(signal.SIGINT) is signal.default_int_handler))",
+    )
+    assert _wait_for(lambda: out.exists() and out.read_text())
+    assert out.read_text() == "True"
+
+
+def test_a_wrapped_pod_has_docker_init_stop_its_whole_process_group():
+    # docker-init forwards docker stop's TERM to the wrapper only; the foreground command must get it too
+    assert _run_spec(startup_commands="python train.py").environment["TINI_KILL_PROCESS_GROUP"] == "1"
+    assert "TINI_KILL_PROCESS_GROUP" not in _run_spec(startup_commands="python train.py", image_runs_shell=False).environment
+
+
 def test_docker_stop_term_ends_the_command_and_the_wrapper_promptly(tmp_path):
     marker, ready = tmp_path / "termed", tmp_path / "ready"
     code_file, proc = _wrapper(
         tmp_path, "sh", "-c", f"trap 'touch {marker}; exit 0' TERM; touch {ready}; sleep 30 & wait"
     )
     assert _wait_for(ready.exists)
-    proc.send_signal(signal.SIGTERM)
+    _docker_stop(proc)
     assert proc.wait(timeout=5) == 0
     assert marker.exists()
     assert not code_file.exists()
@@ -94,7 +117,7 @@ def test_docker_stop_term_ends_the_command_and_the_wrapper_promptly(tmp_path):
 def test_term_after_the_command_ended_exits_promptly(tmp_path):
     code_file, proc = _wrapper(tmp_path, "true")
     assert _wait_for(code_file.exists)
-    proc.send_signal(signal.SIGTERM)
+    _docker_stop(proc)
     assert proc.wait(timeout=5) == 0
 
 
@@ -105,7 +128,7 @@ def test_a_restart_clears_the_previous_exit_code(tmp_path):
     try:
         assert _wait_for(lambda: not code_file.exists())
     finally:
-        os.kill(proc.pid, signal.SIGTERM)
+        _docker_stop(proc)
         proc.wait(timeout=5)
 
 
@@ -240,7 +263,7 @@ def test_a_bare_shell_image_keeps_the_keep_alive_and_reports_no_exit_code(tmp_pa
         time.sleep(0.5)
         assert proc.poll() is None and not code_file.exists()
     finally:
-        os.kill(proc.pid, signal.SIGTERM)
+        _docker_stop(proc)
         assert proc.wait(timeout=5) == 0
 
 

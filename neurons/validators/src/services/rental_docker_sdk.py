@@ -1858,14 +1858,17 @@ def keep_alive_command_for(entrypoint: tuple[str, ...], cmd: tuple[str, ...]) ->
 # DAH-7429: a pod whose start command ends (a training run that finished, a crash) used to stop the
 # container, which read as POD_NOT_RUNNING against the provider. The start command now runs as a child
 # of this shell, under docker-init as PID 1 (reaps orphans): its exit code goes to the file below and the
-# shell stays up; docker stop TERMs the command, waits for it, then exits 0.
+# shell stays up. The command runs in the foreground, as a background job of a non-interactive sh starts with
+# SIGINT/SIGQUIT ignored; docker stop reaches it through docker-init's process-group kill
+# (START_COMMAND_WRAPPER_ENVIRONMENT), and the shell then exits 0.
 START_COMMAND_EXIT_CODE_FILE = "/tmp/.lium_start_command_exit_code"
 START_COMMAND_WRAPPER_SCRIPT = (
     f'f={START_COMMAND_EXIT_CODE_FILE}; rm -f "$f"; '
-    """trap 'kill -TERM "$c" 2>/dev/null; wait "$c"; exit 0' TERM INT; """
-    '"$@" & c=$!; wait "$c"; echo "$?" > "$f"; '
-    'while :; do sleep 86400 & c=$!; wait "$c"; done'
+    "trap 'exit 0' TERM INT; "
+    '"$@"; echo "$?" > "$f"; '
+    "while :; do sleep 86400; done"
 )
+START_COMMAND_WRAPPER_ENVIRONMENT = {"TINI_KILL_PROCESS_GROUP": "1"}
 # `sh` from the image's PATH, as the key-setup exec finds it: an image may keep its shell outside /bin, or have none
 # (then its pod runs unwrapped, as before, with no exit code: image_runs_shell)
 IMAGE_SHELL_PROBE_SECONDS = 20
