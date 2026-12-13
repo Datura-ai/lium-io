@@ -111,6 +111,23 @@ def _missing_redis_key(key: tuple) -> str:
     return ":".join([_MISSING_REDIS_PREFIX, *(str(part) for part in key)])
 
 
+# the confirmed misses held per node, shared by every guard position (pipeline_factory) and the create path
+HELD_MISSES: dict[tuple, dict] = {}
+
+
+async def hold_create_miss(redis_service, key: tuple, read: dict) -> None:
+    """A create refused on a confirmed miss: held as the guard's own, so the node's next cycle reports the miss and it
+    leaves the rent list (no probe hold, no score penalty) until the executor's own rules read back, never cleared by a
+    read right after the validator's write. ``key`` is the guard's (miner hotkey, executor uuid, address, SSH port)."""
+    held = {**read, "create": True}
+    HELD_MISSES[key] = held
+    try:
+        async with asyncio.timeout(_REDIS_TIMEOUT_SECONDS):
+            await redis_service.set(_missing_redis_key(key), json.dumps(held))
+    except Exception as exc:  # noqa: BLE001 - held in memory still; the guard writes it again on its next check
+        logger.warning(_m("Rental egress guard: create miss not written to Redis", extra={"error": repr(exc)[:300]}))
+
+
 async def advertised_capabilities(ctx: Context) -> set[str]:
     """``RENTAL_EGRESS_CAPABILITY`` when the executor applies the rules itself (its last readable ``/version`` said
     so), else nothing, which keeps the SSH write path."""
@@ -236,6 +253,7 @@ class RentalEgressGuardCheck:
         self._last_run[key] = now
 
         reads_only = False
+        held_by_create = bool(self._missing.get(key, {}).get("create"))
         try:
             # Every remote call shares one deadline that ends BUDGET_MARGIN_SECONDS before the task is
             # cancelled, so a stalled SSH call can never cost the cycle its validation result.
@@ -247,7 +265,9 @@ class RentalEgressGuardCheck:
                 # 7 Dec 2026: on about 5% of the nodes on executor 1.212 the read came back missing every cycle and
                 # hid a node this apply had guarded until then. Until the read says why, a miss is logged and the
                 # validator applies as for an older executor.
-                if reads_only and error is None and guarded and (
+                # a miss a create found after the executor's own write is not repaired here: the executor rewrites
+                # them, so only its own rules reading back clear it
+                if reads_only and not held_by_create and error is None and guarded and (
                     guarded["missing"] or [b for b in guarded.get("boot", []) if b != NO_BOOT_UNIT]
                 ):
                     logger.warning(
@@ -264,6 +284,10 @@ class RentalEgressGuardCheck:
                         # an apply that exits zero clears no held miss: only a clean read back (or nothing to guard) does
                         reads_only = True
                         guarded, error = await verify_rules(run)
+                elif not reads_only and held_by_create and error is None and guarded is not None:
+                    # an older executor's create miss: its write clears it only once a read finds the rules back
+                    reads_only = True
+                    guarded, error = await verify_rules(run)
         except InventoryUnknown as exc:
             # Rules stay as they are: an unread host is never taken for an empty one. Not a run.
             self._not_a_run(key, last)
@@ -338,8 +362,9 @@ class RentalEgressGuardCheck:
             return self._skip(ctx, "no rental network")
         # a boot copy not in place refuses every create's read-back (read_back_rental_egress): the node is hidden too
         if read["missing"] or [b for b in read.get("boot", []) if b != NO_BOOT_UNIT]:
-            # the in-run instance reads again every cycle until they are back (the cadence lets a held miss through)
-            self._missing[key] = read
+            # the in-run instance reads again every cycle until they are back (the cadence lets a held miss through);
+            # a create's miss stays one
+            self._missing[key] = {**read, "create": True} if self._missing.get(key, {}).get("create") else read
             return self._missing_result(ctx, read)
         await self._clear_miss(ctx, key)
         return CheckResult(

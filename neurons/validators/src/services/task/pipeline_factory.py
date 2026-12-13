@@ -29,6 +29,7 @@ from services.redis_service import RENTAL_SUCCEED_MACHINE_SET, RedisService
 from services.ssh_service import SSHService
 from services.verifyx_validation_service import VerifyXValidationService
 
+from .checks.rental_egress_guard import HELD_MISSES
 from .checks import (
     BannedGpuCheck,
     BannedProviderCheck,
@@ -154,8 +155,9 @@ _CUSTOM_BUILD_ORPHAN_SWEEP_SINGLETON = CustomBuildOrphanSweepCheck()
 # Same reason: per-executor cadence state, shared by the two positions. Never before a scored step:
 # a rented node is guarded inside TenantEnforcementCheck's rented halt, an idle node after ScoreCheck.
 _RENTAL_EGRESS_GUARD_LAST_RUN: dict[tuple, float] = {}
-# DAH-6855: and the confirmed misses, so the error stands whichever position reads the node next
-_RENTAL_EGRESS_GUARD_MISSING: dict[tuple, dict] = {}
+# DAH-6855: and the confirmed misses, so the error stands whichever position reads the node next (and a create's
+# confirmed miss, held by the create path into the same dict)
+_RENTAL_EGRESS_GUARD_MISSING: dict[tuple, dict] = HELD_MISSES
 _RENTAL_EGRESS_GUARD_STATE = {
     "last_run": _RENTAL_EGRESS_GUARD_LAST_RUN,
     "missing": _RENTAL_EGRESS_GUARD_MISSING,
