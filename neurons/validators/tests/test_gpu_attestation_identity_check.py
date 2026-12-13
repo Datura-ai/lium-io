@@ -914,6 +914,7 @@ def _refused(result):
         and result.event.reason_code == Msg.REANCHOR_REFUSED.reason
         and result.updates["gpu_reanchor"] is False
         and result.updates["gpu_attestation_identity_passed"] is False
+        and result.updates["gpu_set_refused"] is True
     )
 
 

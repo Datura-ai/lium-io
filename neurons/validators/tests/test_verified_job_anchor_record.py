@@ -490,6 +490,47 @@ async def test_a_reanchor_the_identity_check_refused_keeps_its_score_and_publish
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reanchor", [True, False], ids=["re-anchor", "first-anchor"])
+async def test_a_set_the_identity_check_refused_on_a_live_rental_keeps_its_score_and_publishes_no_specs(
+    context_factory, reanchor
+):
+    """The refusal is not fatal on a live rental and turns gpu_reanchor off; the score stays, and the refused set's
+    specs still never reach the backend's sync."""
+    from services.miner_service import published_spec
+
+    service = _redis_service()
+    service.publish = AsyncMock()
+    ctx = context_factory(
+        executor=default_executor().model_copy(update={"uuid": EXECUTOR}),
+        miner_hotkey="hk",
+        state=build_state(
+            gpu_uuids="gpu-007",
+            gpu_model_count="A100:1",
+            specs={"gpu": {"count": 1, "details": [{"uuid": "gpu-007"}]}},
+        ),
+        score=5.0,
+        job_score=3.0,
+        gpu_reanchor=reanchor,
+    )
+    # the updates GpuAttestationIdentityCheck's refusal applies (test_gpu_attestation_identity_check._refused)
+    ctx = ctx.model_copy(
+        update={"gpu_reanchor": False, "gpu_attestation_identity_passed": False, "gpu_set_refused": True}
+    )
+
+    result = await ResultHandler(redis_service=service, dry_run=False).handle_result(
+        context=ctx,
+        miner_info=SimpleNamespace(miner_hotkey="hk", job_batch_id="batch-1"),
+        executor_info=ctx.executor,
+        verified_job_info={},
+        log_text="x",
+        success=False,
+    )
+
+    assert (result.score, result.job_score) == (5.0, 3.0)
+    assert published_spec(result) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("holder_passes_again", "attested", "claimed"),
     [(False, True, "id-1"), (True, True, "id-1"), (True, False, "id-1"), (True, True, "id-2"), (True, True, None)],

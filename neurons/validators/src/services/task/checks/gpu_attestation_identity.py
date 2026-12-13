@@ -742,7 +742,12 @@ class GpuAttestationIdentityCheck:
                 passed=False,
                 event=event,
                 fatal=not has_live_rental(ctx),
-                updates={"gpu_reanchor": False, "gpu_attestation_identity_passed": False, **cc_updates},
+                updates={
+                    "gpu_reanchor": False,
+                    "gpu_attestation_identity_passed": False,
+                    "gpu_set_refused": True,
+                    **cc_updates,
+                },
             )
         # this cycle's set may become the anchor (with HardwareIdentityCheck's pass too), unless its cards changed
         # holder before the write
