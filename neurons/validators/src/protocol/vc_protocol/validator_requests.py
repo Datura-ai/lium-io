@@ -104,6 +104,8 @@ class PodContainerState(pydantic.BaseModel):
     pod_id: str
     container_state: ContainerState
     observed_at: datetime
+    # DAH-7429: a running pod whose start command ended (the container stays up); an older backend ignores it
+    start_command_exit_code: int | None = None
 
 
 class PodSshResult(str, enum.Enum):

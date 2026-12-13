@@ -273,6 +273,8 @@ from services.rental_docker_sdk import (
     build_authorized_keys_exec_spec,
     build_container_command_argv,
     keep_alive_command_for,
+    START_COMMAND_WRAPPER_ENTRYPOINT,
+    wrapped_start_argv,
     is_docker_container_not_running_error,
     is_docker_not_found_error,
     is_transport_not_reopened,
@@ -5592,6 +5594,7 @@ class DockerService:
         image_command_fallback: tuple[str, ...] = (),
         docker_data_volume_driver: str | None = None,
         restart_policy: str | None = "unless-stopped",
+        image_default_command: tuple[tuple[str, ...], tuple[str, ...]] | None = None,
     ) -> ContainerRunSpec:
         # A sysbox pod's inner dockerd writes /var/lib/docker; without a mount there it lands in an
         # uncapped host volume (the image's VOLUME, or sysbox's own) that can fill the host disk. It
@@ -5656,13 +5659,19 @@ class DockerService:
         device_mounts.extend(gpu_devices.device_mounts)
         devices = tuple(device_mounts)
 
+        custom_command = build_container_command_argv(custom_options.startup_commands)
+        # DAH-7429: a customer pod outlives its start command (sysbox keeps its own init as PID 1)
+        start_argv = (
+            ()
+            if payload.is_sysbox or payload.workload_kind != WorkloadKind.CUSTOMER_RENTAL
+            else wrapped_start_argv(custom_options.entrypoint, custom_command, image_default_command)
+        )
+
         return ContainerRunSpec(
             image=payload.docker_image,
             name=container_name,
-            command=(
-                build_container_command_argv(custom_options.startup_commands)
-                or image_command_fallback
-            ),
+            command=start_argv or custom_command or image_command_fallback,
+            init=bool(start_argv),
             environment=environment,
             ports=_published_ports(port_maps, cluster_udp_ports),
             volumes=tuple(volumes),
@@ -5701,7 +5710,7 @@ class DockerService:
             # Docker's json-file log is unbounded by default and sits outside --storage-opt, so a
             # pod printing to stdout could fill the host disk under the Docker root
             log_opts={"max-size": settings.RENTAL_LOG_MAX_SIZE, "max-file": str(settings.RENTAL_LOG_MAX_FILE)},
-            entrypoint=custom_options.entrypoint,
+            entrypoint=START_COMMAND_WRAPPER_ENTRYPOINT if start_argv else custom_options.entrypoint,
             network=rental_network_for(container_name),
             labels={LIUM_POD_ID_LABEL: payload.pod_id, LIUM_CREATE_COMMAND_LABEL: payload.command_id},
             before_create=lambda: _refuse_filler_during_customer_create(payload),
@@ -13483,13 +13492,13 @@ class DockerService:
                     # the broker cold start (image pull, socket wait) must not read as port-check wait
                     prev_timestamp = now_ms()
                 image_command_fallback: tuple[str, ...] = ()
-                if not build_container_command_argv(custom_options.startup_commands) and not (
-                    custom_options.entrypoint and custom_options.entrypoint.strip()
-                ):
+                image_default_command = None
+                if not (custom_options.entrypoint and custom_options.entrypoint.strip()):
                     try:
-                        image_command_fallback = keep_alive_command_for(
-                            *await docker_client.image_default_command(image=payload.docker_image)
-                        )
+                        # DAH-7429: the start-command wrapper runs the image's Entrypoint, so it is read for a given Cmd too
+                        image_default_command = await docker_client.image_default_command(image=payload.docker_image)
+                        if not build_container_command_argv(custom_options.startup_commands):
+                            image_command_fallback = keep_alive_command_for(*image_default_command)
                     except Exception as exc:
                         logger.warning(
                             _m(
@@ -13544,6 +13553,7 @@ class DockerService:
                     gpu_share=rental_gpu_share,
                     quote_socket=quote_socket,
                     image_command_fallback=image_command_fallback,
+                    image_default_command=image_default_command,
                     docker_data_volume_driver=local_volume_driver,
                     # the validator's own probe pod lives for one check: a host stop that cuts its teardown short
                     # must not bring it back at boot beside the filler on the same GPUs

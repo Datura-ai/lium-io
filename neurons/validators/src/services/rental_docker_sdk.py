@@ -4,6 +4,7 @@ import asyncio
 import http.client
 import ipaddress
 import logging
+import shlex
 import socket as socket_module
 import tempfile
 import threading
@@ -448,6 +449,8 @@ class ContainerRunSpec:
     # json-file log options (max-size, max-file); empty keeps the daemon's log driver
     log_opts: dict[str, str] = field(default_factory=dict)
     entrypoint: str | None = None
+    # --init: docker-init as PID 1, reaping orphaned processes
+    init: bool = False
     # None keeps the daemon's default bridge (the CVM quote broker talks over unix sockets only)
     network: str | None = None
     # the ID of the pod's own bridge its egress drop was applied to (DAH-6737): the container is bound to this ID, so
@@ -1798,6 +1801,44 @@ def keep_alive_command_for(entrypoint: tuple[str, ...], cmd: tuple[str, ...]) ->
     return ()
 
 
+# DAH-7429: a pod whose start command ends (a training run that finished, a crash) used to stop the
+# container, which read as POD_NOT_RUNNING against the provider. The start command now runs as a child
+# of this shell, under docker-init as PID 1 (reaps orphans): its exit code goes to the file below and the
+# shell stays up; docker stop TERMs the command, waits for it, then exits 0.
+START_COMMAND_EXIT_CODE_FILE = "/tmp/.lium_start_command_exit_code"
+START_COMMAND_WRAPPER_SCRIPT = (
+    f'f={START_COMMAND_EXIT_CODE_FILE}; rm -f "$f"; '
+    """trap 'kill -TERM "$c" 2>/dev/null; wait "$c"; exit 0' TERM INT; """
+    '"$@" & c=$!; wait "$c"; echo "$?" > "$f"; '
+    'while :; do sleep 86400 & c=$!; wait "$c"; done'
+)
+START_COMMAND_WRAPPER_ENTRYPOINT = shlex.join(("/bin/sh", "-c", START_COMMAND_WRAPPER_SCRIPT, "lium-start"))
+# PID 1 must be these themselves; a sysbox pod's image commonly boots systemd
+_OWN_PID1_COMMANDS = frozenset({"init", "systemd"})
+
+
+def wrapped_start_argv(
+    custom_entrypoint: str | None,
+    custom_command: tuple[str, ...],
+    image_default: tuple[tuple[str, ...], tuple[str, ...]] | None,
+) -> tuple[str, ...]:
+    """The argv Docker would run for the pod (Entrypoint + Cmd, as the daemon merges them), to run under the
+    start-command wrapper; () when it is not known (image not read) or must stay PID 1."""
+    if custom_entrypoint and custom_entrypoint.strip():
+        try:
+            argv = tuple(shlex.split(custom_entrypoint)) + custom_command
+        except ValueError:
+            return ()
+    elif image_default is None:
+        return ()
+    else:
+        # a given Cmd replaces the image's; the image Entrypoint stays
+        argv = image_default[0] + (custom_command or image_default[1])
+    if not argv or argv[0].rsplit("/", 1)[-1] in _OWN_PID1_COMMANDS:
+        return ()
+    return argv
+
+
 def build_container_command_argv(startup_commands: str | None) -> tuple[str, ...]:
     if not startup_commands or not startup_commands.strip():
         return ()
@@ -2207,6 +2248,7 @@ def _build_host_config_kwargs(spec: ContainerRunSpec) -> dict:
         "shm_size": spec.shm_size,
         "log_config": {"type": "json-file", "config": spec.log_opts} if spec.log_opts else None,
         "network_mode": spec.network_id or spec.network,
+        "init": True if spec.init else None,
     }
     return {key: value for key, value in kwargs.items() if value is not None}
 
