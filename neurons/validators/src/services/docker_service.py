@@ -3260,7 +3260,7 @@ def _is_filler_create_beside_customer_create(payload: ContainerCreateRequest) ->
 class _RentalEgressRulesMissing(ContainerCreateRefused):
     """The rental network's isolation rules were read back missing on the node: the container is never created, or
     an existing one never started; ``pod_running`` as on :class:`RentalEgressGuardRefused`. ``read`` is the
-    confirmed read that found them missing (None when they were never read)."""
+    confirmed read that found them missing."""
 
     pod_running = False
     read: dict | None = None
@@ -3354,8 +3354,8 @@ async def require_rental_egress_rules(
             finally:
                 own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
-        if not applied or edit:
-            raise _RentalEgressRulesMissing(f"rental egress rules not read: {exc!r}") from exc
+        if not applied or edit:  # unread, not a confirmed miss: the guard's refusal, which holds the node
+            raise RentalEgressGuardRefused(f"rental egress rules not read: {exc!r}") from exc
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
     # a boot copy not in place is a miss too, as the pre-start read-back would refuse it; the first confirmed miss
@@ -3367,7 +3367,7 @@ async def require_rental_egress_rules(
         missing.read = found
         raise missing
     if error is not None and (not applied or edit):
-        raise _RentalEgressRulesMissing(f"rental egress rules not read: {error}")
+        raise RentalEgressGuardRefused(f"rental egress rules not read: {error}")
     return executor_apply
 
 
@@ -12569,14 +12569,14 @@ class DockerService:
                         edit=bool(local_volume),
                     )
                 except _RentalEgressRulesMissing as missing:
-                    if missing.read is not None:  # confirmed, not unread: off the rent list until they read back
-                        from services.task.checks.rental_egress_guard import hold_create_miss
+                    # confirmed miss (an unread one is the guard's own refusal): off the rent list until a clean read
+                    from services.task.checks.rental_egress_guard import hold_create_miss
 
-                        await hold_create_miss(
-                            self.redis_service,
-                            (payload.miner_hotkey, executor_info.uuid, executor_info.address, executor_info.ssh_port),
-                            missing.read,
-                        )
+                    await hold_create_miss(
+                        self.redis_service,
+                        (payload.miner_hotkey, executor_info.uuid, executor_info.address, executor_info.ssh_port),
+                        missing.read,
+                    )
                     raise
                 _PROBE_CREATES_IN_RENTAL_EGRESS.discard(payload.pod_id)
                 profilers.append(ProfilerStep.since(ProfilerStepName.RENTAL_EGRESS, prev_timestamp))
