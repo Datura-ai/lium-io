@@ -178,9 +178,9 @@ async def test_no_sysbox_event_carries_the_nodes_own_sysbox_test_error(context_f
 
 
 @pytest.mark.asyncio
-async def test_hook_refusal_in_the_nodes_own_sysbox_test_gets_the_hook_code_not_sysbox_missing(context_factory):
-    """The node's own sysbox GPU test was refused by the NVIDIA hook (it cannot read config.json): sysbox is
-    installed, so the event names the hook, as it does when the same refusal comes from the probe."""
+async def test_unreadable_spec_in_the_nodes_own_sysbox_test_gets_its_own_code_not_sysbox_missing(context_factory):
+    """The node's own sysbox GPU test was refused by the NVIDIA hook because it cannot read config.json: sysbox
+    and the GPUs are there, so the event names the spec read, not "install sysbox" nor "make nvidia-smi work"."""
     error = (
         "Sysbox runtime does not support GPU access. docker: Error response from daemon: failed to create task for "
         "container: failed to create shim task: OCI runtime create failed: container_linux.go:439: starting container "
@@ -194,10 +194,26 @@ async def test_hook_refusal_in_the_nodes_own_sysbox_test_gets_the_hook_code_not_
     result = await SysboxRequiredCheck().run(ctx)
 
     assert result.passed is False
-    assert result.event.reason_code == "NVIDIA_CONTAINER_HOOK_FAILED"
+    assert result.event.reason_code == "NVIDIA_HOOK_SPEC_UNREADABLE"
     assert result.event.what_we_saw["sysbox_scrape_error"] == error
     assert "failed to open OCI spec file" in result.event.remediation
     assert "Install the sysbox runtime" not in result.event.remediation
+    assert "nvidia-smi" not in result.event.remediation
+
+
+@pytest.mark.asyncio
+async def test_other_hook_line_in_the_nodes_own_sysbox_test_keeps_the_hook_failed_code(context_factory):
+    error = (
+        "Sysbox runtime does not support GPU access. docker: Error response from daemon: OCI runtime create failed: "
+        "error running prestart hook #0: exit status 1, stdout: , stderr: nvidia-container-cli: initialization "
+        "error: load library failed: libnvidia-ml.so.1: cannot open shared object file: no such file or directory"
+    )
+    ctx = context_factory(state=build_state(sysbox_runtime=False, specs={"sysbox_runtime_scrape_error": error}))
+
+    result = await SysboxRequiredCheck().run(ctx)
+
+    assert result.event.reason_code == "NVIDIA_CONTAINER_HOOK_FAILED"
+    assert "load library failed" in result.event.remediation
 
 
 # DAH-3634 — the probe's `docker run` was refused by the NVIDIA container hook.

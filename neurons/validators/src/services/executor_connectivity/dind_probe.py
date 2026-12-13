@@ -101,10 +101,6 @@ _CDI_HOOK_ERROR = "invoking the NVIDIA Container Runtime Hook directly"
 # container's config.json (a logrus `level=error msg=` line, so it has no `nvidia-container-cli:` prefix).
 _OCI_SPEC_HOOK_ERROR = "failed to open OCI spec file"
 _HOOK_LINE_MARKERS = (_HOOK_LINE_START, _CDI_HOOK_ERROR, _OCI_SPEC_HOOK_ERROR)
-_HOOK_FAILED = DindLogCause(
-    "NVIDIA_CONTAINER_HOOK_FAILED",
-    "the NVIDIA container hook cannot start a GPU container on the host",
-)
 
 # /proc/self/uid_map inside the sysbox probe container (G21), logged as `uid_map` on "Sysbox check ok"
 UID_MAP_USER_NAMESPACE = "user_namespace"
@@ -127,8 +123,22 @@ DOCKER_RUN_CAUSES: tuple[tuple[str, DindLogCause], ...] = (
             "NVIDIA library are different versions (a driver update without a reboot)",
         ),
     ),
-    (_HOOK_LINE_START, _HOOK_FAILED),
-    (_OCI_SPEC_HOOK_ERROR, _HOOK_FAILED),
+    (
+        # the GPUs work; the hook cannot read the container spec under sysbox (setup or permissions,
+        # for example after a Docker root change), so "make nvidia-smi work" would be the wrong advice
+        _OCI_SPEC_HOOK_ERROR,
+        DindLogCause(
+            "NVIDIA_HOOK_SPEC_UNREADABLE",
+            "the NVIDIA container hook cannot read the container's spec under sysbox",
+        ),
+    ),
+    (
+        _HOOK_LINE_START,
+        DindLogCause(
+            "NVIDIA_CONTAINER_HOOK_FAILED",
+            "the NVIDIA container hook cannot start a GPU container on the host",
+        ),
+    ),
 )
 DOCKER_RUN_ERROR_LINE_MAX_CHARS = 400
 
