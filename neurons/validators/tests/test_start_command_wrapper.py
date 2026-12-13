@@ -384,6 +384,21 @@ async def test_a_shell_probe_no_is_logged_with_the_image_and_the_reason(caplog, 
     assert (record.msg.extra["image"], record.msg.extra["reason"]) == ("nosh:tag", reason)
 
 
+@pytest.mark.parametrize(("wait", "answer"), [({"StatusCode": 0}, True), ({"StatusCode": 127}, False)])
+@pytest.mark.asyncio
+async def test_every_shell_probe_logs_how_long_it_held_the_create(caplog, wait, answer):
+    # review lio#2768: the probe runs before every wrapped customer create, so its time on real hosts must be readable
+    api_client = Mock()
+    api_client.containers.return_value = []
+    api_client.create_container.return_value = {"Id": "probe"}
+    api_client.wait.return_value = wait
+    with caplog.at_level("INFO", logger="services.rental_docker_sdk"):
+        assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is answer
+    [record] = [r for r in caplog.records if "Shell probe took" in r.getMessage()]
+    assert (record.msg.extra["image"], record.msg.extra["answer"]) == ("img:tag", answer)
+    assert 0 <= record.msg.extra["seconds"] < IMAGE_SHELL_PROBE_SECONDS + 5
+
+
 @pytest.mark.asyncio
 async def test_an_image_without_sh_whose_probe_exits_127_at_once_runs_its_own_command():
     # QA ContainerGoneBeforeExec: docker-init starts, exits 127 at once without sh; the pod must not get the wrapper

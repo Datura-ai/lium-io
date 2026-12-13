@@ -661,10 +661,13 @@ class RentalDockerSdkClient:
         """Whether the local image runs `sh` from its own PATH, as the start-command wrapper needs; False when unknown.
 
         Asked of a throwaway container, so the lookup is the runtime's own (a shell outside /bin, a symlink)."""
+        started = time.monotonic()
+        answer = False
         try:
-            return await asyncio.wait_for(
+            answer = await asyncio.wait_for(
                 _in_docker_thread(self._image_runs_shell_sync, image), timeout=IMAGE_SHELL_PROBE_SECONDS + 5
             )
+            return answer
         except Exception as exc:
             if _is_docker_not_found_error(exc):
                 reason = "probe not found"
@@ -674,6 +677,16 @@ class RentalDockerSdkClient:
                 reason = f"error {type(exc).__name__}"  # the type only: a message can carry the host
             _warn_shell_probe_no(image, reason)
             return False
+        finally:
+            # the probe holds every wrapped customer create; this is its real cost on provider hosts
+            logger.info(
+                _m(
+                    "Shell probe took",
+                    extra=get_extra_info(
+                        {"image": image, "answer": answer, "seconds": round(time.monotonic() - started, 3)}
+                    ),
+                )
+            )
 
     def _image_runs_shell_sync(self, image: str) -> bool:
         with suppress(Exception):  # a failed sweep must not decide this probe
