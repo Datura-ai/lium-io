@@ -2867,7 +2867,6 @@ async def test_a_node_whose_create_was_refused_on_missing_rules_is_not_rentable_
     # node's next guard cycle must keep it off the rent list, even though the validator's own write reads clean
     from helpers import build_services
     from services.task.checks.rental_egress_guard import RentalEgressGuardCheck
-    from services.task.pipeline_factory import _RENTAL_EGRESS_GUARD_MISSING
     from test_rental_egress_guard import _capable, _executor, _listed, _missing_codes, _reads, _reported, _ssh
     from datura.rental_egress import CHAINS
 
@@ -2881,8 +2880,12 @@ async def test_a_node_whose_create_was_refused_on_missing_rules_is_not_rentable_
     monkeypatch.setattr(docker_service_module, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
     missing_rules = _reads([], False)  # the pod's own bridge has no rules after the executor's write
     monkeypatch.setattr(docker_service_module, "_connect_own_ssh", lambda *args: missing_rules())
-    saved = dict(_RENTAL_EGRESS_GUARD_MISSING)
-    _RENTAL_EGRESS_GUARD_MISSING.clear()
+    # the validation process: its own guard and memory, one Redis with the create's process; it read the node already
+    services = build_services()
+    docker_service.redis_service.set = services.redis.set
+    _capable(monkeypatch)
+    present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
+    guard = RentalEgressGuardCheck(on_completion=False)
 
     payload = ContainerCreateRequest(
         miner_hotkey="miner",
@@ -2911,31 +2914,26 @@ async def test_a_node_whose_create_was_refused_on_missing_rules_is_not_rentable_
         root_dir="/root/app",
         ssh_host_key=FAKE_SSH_HOST_KEY,
     )
-    try:
-        result = await asyncio.wait_for(
-            docker_service.create_container(
-                payload=payload, executor_info=executor_info, keypair=Mock(ss58_address="validator-hotkey"),
-                private_key="encrypted",
-            ),
-            10,
-        )
-        await _drain_create_steps_after_reply(payload)
-        assert isinstance(result, FailedContainerRequest)  # the create was refused
+    def cycle(stdout):
+        return guard.run(context_factory(
+            executor=executor_info, miner_hotkey=payload.miner_hotkey, ssh=_ssh(helper_stdout=stdout), services=services,
+        ))
 
-        # the node's next cycle: its rules still missing on the read, then present once the validator writes them
-        _capable(monkeypatch)
-        services = build_services()
-        present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
-        ctx = context_factory(
-            executor=executor_info, miner_hotkey=payload.miner_hotkey, ssh=_ssh(helper_stdout=["", "", present]),
-            services=services,
-        )
-        next_cycle = await RentalEgressGuardCheck(on_completion=False, missing=_RENTAL_EGRESS_GUARD_MISSING).run(ctx)
+    assert _reported(await cycle(present)) == []
+    result = await asyncio.wait_for(
+        docker_service.create_container(
+            payload=payload, executor_info=executor_info, keypair=Mock(ss58_address="validator-hotkey"),
+            private_key="encrypted",
+        ),
+        10,
+    )
+    await _drain_create_steps_after_reply(payload)
+    assert isinstance(result, FailedContainerRequest)  # the create was refused
 
-        assert _reported(next_cycle) == _missing_codes(), "node still rentable after the refused create"
-    finally:
-        _RENTAL_EGRESS_GUARD_MISSING.clear()
-        _RENTAL_EGRESS_GUARD_MISSING.update(saved)
+    # the node's next cycle: its rules still missing on the read, then present once the validator writes them
+    next_cycle = await cycle(["", "", present])
+
+    assert _reported(next_cycle) == _missing_codes(), "node still rentable after the refused create"
 
 
 @pytest.mark.asyncio

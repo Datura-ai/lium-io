@@ -1939,8 +1939,10 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
     monkeypatch.setattr(docker_service, "apply_rules", write, raising=False)  # the "write" events prove it is used
     call = docker_service.require_rental_egress_rules(_reads(events, answer), SimpleNamespace(), None, "miner-hk")
     if outcome == "refused":
-        with pytest.raises(docker_service._RentalEgressRulesMissing):
+        with pytest.raises(docker_service._RentalEgressRulesMissing) as refused:
             await asyncio.wait_for(call, 5)
+        # DAH-8207: a confirmed read is attached for the node's hold; a refusal never read holds nothing
+        assert (refused.value.read is not None) == (capable != "no-answer")
     else:
         # None hands the rules to the validator's own pre-start guard
         assert ((await asyncio.wait_for(call, 5)) is None) == (outcome == "validator")
@@ -2893,57 +2895,26 @@ async def test_a_create_refused_on_a_confirmed_miss_keeps_the_node_off_the_rent_
     context_factory, monkeypatch, capable
 ):
     # DAH-8207: the create's confirmed miss is held as the guard's own, so the node's next cycle reports it (no probe
-    # hold, no score penalty); the guard's own write and read right after it never clear it, a clean read does
+    # hold, no score penalty), whichever process refused the create and after this guard already read the node; the
+    # guard's own write and read right after it never clear it, a clean read does
     from helpers import build_services
-
-    from services import docker_service
-
-    monkeypatch.setattr(rental_egress_guard, "HELD_MISSES", {})
-    monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
-    monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
-
-    async def write(run):
-        return {}, None
-
-    monkeypatch.setattr(docker_service, "apply_rules", write, raising=False)
-
-    async def create(executor, answer):
-        monkeypatch.setattr(docker_service, "ExecutorApiClient", _executor([], executor))
-        with pytest.raises(docker_service._RentalEgressRulesMissing) as refused:
-            await asyncio.wait_for(
-                docker_service.require_rental_egress_rules(_reads([], answer), SimpleNamespace(), None, "miner-hk"), 5
-            )
-        return refused.value.read
-
-    read = await create(capable, False)
-    assert read is not None and read["missing"]
-    assert await create("no-answer", None) is None  # neither applied nor read: nothing confirmed to hold
 
     if capable:
         _capable(monkeypatch)
     services = build_services()
+    present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
+    check = RentalEgressGuardCheck(on_completion=False)
+    first = await check.run(context_factory(ssh=_ssh(helper_stdout=present), services=services))
     ctx = context_factory(ssh=_ssh(), services=services)
     key = (ctx.miner_hotkey, ctx.executor.uuid, ctx.executor.address, ctx.executor.ssh_port)
-    await rental_egress_guard.hold_create_miss(services.redis, key, read)
-    assert await services.redis.get(rental_egress_guard._missing_redis_key(key))  # outlives a restart
-    check = RentalEgressGuardCheck(on_completion=False, missing=rental_egress_guard.HELD_MISSES)
+    read = {"bridge": "br-0123456789ab", "legacy_bridges": [], "missing": ["br-0123456789ab"]}
+    await rental_egress_guard.hold_create_miss(services.redis, key, read)  # the create's process, not this guard's
 
     # the executor's rules still missing; the guard's own repair (an older executor's write) would read clean after it
-    present = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
     stdout = ["", "", present] if capable else ["", ""]
     still = await check.run(context_factory(ssh=_ssh(helper_stdout=stdout), services=services))
     back = await check.run(context_factory(ssh=_ssh(helper_stdout=present), services=services))
 
-    assert [_reported(r) for r in (still, back)] == [_missing_codes(), []]
-    assert rental_egress_guard.HELD_MISSES == {}
+    assert [_reported(r) for r in (first, still, back)] == [[], _missing_codes(), []]
+    assert check._missing == {}
     assert await services.redis.get(rental_egress_guard._missing_redis_key(key)) is None
-
-
-def test_the_create_path_and_every_guard_position_share_one_held_miss_store():
-    assert rental_egress_guard.HELD_MISSES is pipeline_factory._RENTAL_EGRESS_GUARD_MISSING
-    for guard in (
-        pipeline_factory._RENTAL_EGRESS_GUARD_RENTED,
-        pipeline_factory._RENTAL_EGRESS_GUARD_IDLE,
-        pipeline_factory._RENTAL_EGRESS_GUARD_IDLE_READ,
-    ):
-        assert guard._missing is rental_egress_guard.HELD_MISSES

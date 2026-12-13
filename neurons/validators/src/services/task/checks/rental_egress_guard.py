@@ -111,20 +111,15 @@ def _missing_redis_key(key: tuple) -> str:
     return ":".join([_MISSING_REDIS_PREFIX, *(str(part) for part in key)])
 
 
-# the confirmed misses held per node, shared by every guard position (pipeline_factory) and the create path
-HELD_MISSES: dict[tuple, dict] = {}
-
-
 async def hold_create_miss(redis_service, key: tuple, read: dict) -> None:
-    """A create refused on a confirmed miss: held as the guard's own, so the node's next cycle reports the miss and it
-    leaves the rent list (no probe hold, no score penalty) until the executor's own rules read back, never cleared by a
-    read right after the validator's write. ``key`` is the guard's (miner hotkey, executor uuid, address, SSH port)."""
-    held = {**read, "create": True}
-    HELD_MISSES[key] = held
+    """A create refused on a confirmed miss: stored as the guard's own, which every guard check reads, so the node's
+    next cycle reports the miss and it leaves the rent list (no probe hold, no score penalty) until the executor's own
+    rules read back, never cleared by a read right after the validator's write. ``key`` is the guard's (miner hotkey,
+    executor uuid, address, SSH port)."""
     try:
         async with asyncio.timeout(_REDIS_TIMEOUT_SECONDS):
-            await redis_service.set(_missing_redis_key(key), json.dumps(held))
-    except Exception as exc:  # noqa: BLE001 - held in memory still; the guard writes it again on its next check
+            await redis_service.set(_missing_redis_key(key), json.dumps({**read, "create": True}))
+    except Exception as exc:  # noqa: BLE001 - the create is refused anyway; the guard's own read finds the miss
         logger.warning(_m("Rental egress guard: create miss not written to Redis", extra={"error": repr(exc)[:300]}))
 
 
@@ -153,7 +148,6 @@ class RentalEgressGuardCheck:
         on_completion: bool | None = None,
         last_run: dict[tuple, float] | None = None,
         missing: dict[tuple, dict] | None = None,
-        restored: set[tuple] | None = None,
     ) -> None:
         self._interval = interval_seconds
         # rented_only: the instance before TenantEnforcementCheck, rented nodes only. The completion instance runs
@@ -170,9 +164,6 @@ class RentalEgressGuardCheck:
         # the last read that found rules missing, per node, shared too: its error stands on every cycle until a
         # definitive read finds them present or nothing to guard; an unread or skipped cycle never clears it
         self._missing: dict[tuple, dict] = {} if missing is None else missing
-        # nodes whose stored miss this process has read: from then on its memory is the store's copy, so Redis is read
-        # once per node per process, not on every check of every node
-        self._restored: set[tuple] = set() if restored is None else restored
 
     def _skip(self, ctx: Context, reason: str) -> CheckResult:
         return CheckResult(
@@ -186,17 +177,18 @@ class RentalEgressGuardCheck:
         return asyncio.timeout(max(1, min(_REDIS_TIMEOUT_SECONDS, task_seconds_left(ctx) - BUDGET_MARGIN_SECONDS)))
 
     async def _restore_miss(self, ctx: Context, key: tuple) -> None:
-        """A miss this process does not hold but Redis does: one confirmed before a validator restart. An unread Redis
-        ends the run as the validator's own Redis failure, which withholds the cycle's availability: the stored miss
-        may be there, so the cycle never sends a list without it."""
+        """The stored miss, read on every check: one confirmed before a validator restart, or by a refused create in
+        another process. An unread Redis with no miss held here ends the run as the validator's own Redis failure,
+        which withholds the cycle's availability: the stored miss may be there, so the cycle never sends a list without
+        it. With a miss held here, that one is reported."""
         try:
             async with self._redis_timeout(ctx):
                 stored = await ctx.services.redis.get(_missing_redis_key(key))
-        except TimeoutError as exc:
-            raise redis.exceptions.TimeoutError("held rental egress miss not read from Redis") from exc
         except Exception as exc:  # noqa: BLE001 - whatever left it unread, the stored miss is not known
-            raise redis.exceptions.ConnectionError("held rental egress miss not read from Redis") from exc
-        self._restored.add(key)
+            if key in self._missing:
+                return
+            error = redis.exceptions.TimeoutError if isinstance(exc, TimeoutError) else redis.exceptions.ConnectionError
+            raise error("held rental egress miss not read from Redis") from exc
         if stored:
             self._missing[key] = json.loads(stored)
 
@@ -213,7 +205,7 @@ class RentalEgressGuardCheck:
         try:
             async with self._redis_timeout(ctx):
                 await ctx.services.redis.delete(_missing_redis_key(key))
-        except Exception as exc:  # noqa: BLE001 - a stale entry is restored once and cleared by the next definite read
+        except Exception as exc:  # noqa: BLE001 - a stale entry is read again and cleared by the next definite read
             logger.warning(_m("Rental egress guard: held miss not cleared in Redis", extra={"error": repr(exc)[:300]}))
 
     def _not_a_run(self, key: tuple, last: float | None) -> None:
@@ -228,8 +220,7 @@ class RentalEgressGuardCheck:
         rental = rental_of_this_node(ctx)
         if self._rented_only and not (rental and rental.pods):
             return self._skip(ctx, "guarded at the other position")
-        if key not in self._missing and key not in self._restored:
-            await self._restore_miss(ctx, key)
+        await self._restore_miss(ctx, key)
         result = await self._run(ctx, key)
         held = self._missing.get(key)
         # a confirmed miss stands until cleared, at completion too: a run that ended before the in-run read still
