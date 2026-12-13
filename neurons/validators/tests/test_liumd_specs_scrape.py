@@ -224,6 +224,27 @@ async def test_a_provider_reported_port_grace_marker_is_dropped(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_provider_reported_kernel_gpu_list_and_its_mark_are_dropped(monkeypatch):
+    # the kernel list and its mark are the validator's own read: a document that carries them would stand in for that
+    # read whenever it fails or is skipped
+    _liumd_on(monkeypatch)
+    specs = {
+        **copy.deepcopy(LIUMD_SPECS),
+        "kernel_gpu_uuids": ["GPU-forged"],
+        "kernel_gpu_uuids_last_seen": ["GPU-forged"],
+        "kernel_gpu_uuids_validator_read": True,
+    }
+    _start_reading(monkeypatch, _answer(specs))
+    runner = DummySSHCommandRunner(result=make_command_result(success=False))
+
+    result = await MachineSpecScrapeCheck().run(_ctx(runner))
+
+    assert result.passed is True
+    stored = result.updates["state"].specs
+    assert not {"kernel_gpu_uuids", "kernel_gpu_uuids_last_seen", "kernel_gpu_uuids_validator_read"} & set(stored)
+
+
+@pytest.mark.asyncio
 async def test_a_provider_reported_split_disk_is_dropped(monkeypatch):
     # the split disk sizing is the disk check's; a provider-sent one must not reach the listing
     _liumd_on(monkeypatch)
@@ -235,20 +256,6 @@ async def test_a_provider_reported_split_disk_is_dropped(monkeypatch):
 
     assert result.passed is True
     assert "split_disk" not in result.updates["state"].specs
-
-
-@pytest.mark.asyncio
-async def test_a_provider_reported_kernel_gpu_list_is_dropped(monkeypatch):
-    # the kernel GPU list is the validator's own read; when that read fails, a host-sent one must not reach the backend
-    _liumd_on(monkeypatch)
-    specs = {**copy.deepcopy(LIUMD_SPECS), "kernel_gpu_uuids": ["GPU-other-provider"]}
-    _start_reading(monkeypatch, _answer(specs))
-    runner = DummySSHCommandRunner(result=make_command_result(success=False))
-
-    result = await MachineSpecScrapeCheck().run(_ctx(runner))
-
-    assert result.passed is True
-    assert "kernel_gpu_uuids" not in result.updates["state"].specs
 
 
 @pytest.mark.asyncio

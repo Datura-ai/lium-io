@@ -142,7 +142,8 @@ class BannedProviderCheck:
         }
         specs = ctx.state.specs
         if kernel_uuids is not None:
-            specs = {**specs, "kernel_gpu_uuids": kernel_uuids}
+            # the mark: this list is the validator's own read, not one the executor's document carried
+            specs = {**specs, "kernel_gpu_uuids": kernel_uuids, "kernel_gpu_uuids_validator_read": True}
         updates: dict[str, object] = {
             "state": replace(
                 ctx.state,
