@@ -1260,7 +1260,7 @@ async def test_an_unread_held_miss_store_never_sends_a_list_without_it(context_f
 
 
 @pytest.mark.asyncio
-async def test_the_store_is_read_once_per_node_per_process_after_a_read_that_answers(context_factory, monkeypatch):
+async def test_the_store_is_read_on_every_check_and_an_unread_one_never_drops_a_held_miss(context_factory, monkeypatch):
     import redis.exceptions
 
     from helpers import FakeRedis, build_services
@@ -1287,8 +1287,15 @@ async def test_the_store_is_read_once_per_node_per_process_after_a_read_that_ans
     for _ in range(3):
         assert _reported(await check.run(context_factory(ssh=_ssh(helper_rc=4), services=services))) == []
 
-    # the failed read is retried by the next check; once one answers, memory is the store's copy
-    assert redis_.gets == 2
+    # DAH-8207: every check reads the store (a miss another process stored is seen on the node's next check)
+    assert redis_.gets == 4
+
+    # a miss held here stands when the store cannot be read
+    ctx = context_factory(ssh=_ssh(helper_rc=4), services=services)
+    key = (ctx.miner_hotkey, ctx.executor.uuid, ctx.executor.address, ctx.executor.ssh_port)
+    check._missing[key] = {"bridge": "br-0123456789ab", "legacy_bridges": [], "missing": ["br-0123456789ab"]}
+    redis_.fail_next = True
+    assert _reported(await check.run(ctx)) == _missing_codes()
 
 
 
