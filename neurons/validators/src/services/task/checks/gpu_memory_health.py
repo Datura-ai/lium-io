@@ -484,7 +484,12 @@ class GpuMemoryHealthCheck:
                 full = report.get("flags") if status == "flagged" and isinstance(report.get("flags"), list) else []
                 broken = {m.group(1) if (m := _FLAG_UUID.match(str(f))) else "None" for f in full} | set(failing)
                 listed = {g.get("uuid") for g in (report.get("nvml") or {}).get("gpus") or [] if isinstance(g, dict)}
-                working = set() if "None" in broken else listed - {None} - broken
+                # the share credit only credits the cards reset_required_uuids reports (a CARD_RECOVERY_ACTIONS run
+                # at the limit, counted above): a failing card asking any other action is never credited, so it keeps
+                # the reset, or the renter would pay for it
+                credited = {c for c, n in _card_recovery_runs.get(key, {}).items() if n >= RESET_REQUIRED_STREAK_LIMIT}
+                uncredited = set(failing) - credited
+                working = set() if "None" in broken or uncredited else listed - {None} - broken
                 if rented and working:
                     what["working_cards"] = len(working)
                 event = render_message(failure_message, ctx=ctx, check_id=self.check_id, what=what)

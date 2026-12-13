@@ -348,6 +348,39 @@ async def test_a_recovery_action_still_required_cycles_in_a_row_fails_the_rented
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action, reset",
+    [
+        # a CARD_RECOVERY_ACTIONS run is credited by the share credit (reset_required_uuids): the working card keeps
+        # the rental running, so no reset
+        ("GPU_RESET", False),
+        # review on lio#2765: any other action is never credited, so the reset stands or the renter pays for the card
+        ("BUS_RESET", True),
+        ("DRAIN_P2P", True),
+    ],
+)
+async def test_under_a_live_rental_a_reset_required_card_the_share_credit_skips_keeps_the_reset(
+    context_factory, action, reset
+):
+    from neurons.validators.src.services.task.checks import gpu_memory_health
+
+    gpu_memory_health._reset_required_streak.clear()
+    gpu_memory_health._card_recovery_runs.clear()
+    gpus = [HEALTHY, {"index": 4, "uuid": "GPU-4", "recovery_action": 1}]
+    stdout = _report(
+        "ok", flags=[], warnings=[f"gpu 4 (GPU-4): NVML recovery action {action} required"],
+        nvml={"available": True, "gpus": gpus},
+    )
+    check = GpuMemoryHealthCheck()
+    for _ in range(gpu_memory_health.RESET_REQUIRED_STREAK_LIMIT - 1):
+        await check.run(make_ctx(context_factory, FakeRunner(stdout), rented_data=_live_rental()))
+    result = await check.run(make_ctx(context_factory, FakeRunner(stdout), rented_data=_live_rental()))
+
+    assert (result.passed, result.fatal) == (False, False)
+    assert result.updates == ({"clear_verified_job_info": True} if reset else {})
+
+
+@pytest.mark.asyncio
 async def test_a_reset_run_of_a_card_no_longer_listed_ends(context_factory):
     # review on lio#2548: after the GPU set is re-anchored the old card is gone, so its run must not stand forever
     from neurons.validators.src.services.task.checks import gpu_memory_health
