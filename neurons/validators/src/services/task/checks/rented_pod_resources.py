@@ -22,10 +22,13 @@ _INSPECT_FORMAT = (
     '{"name":{{json .Name}},"cpuset":{{json .HostConfig.CpusetCpus}},'
     '"nano":{{json .HostConfig.NanoCpus}},"quota":{{json .HostConfig.CpuQuota}},'
     '"period":{{json .HostConfig.CpuPeriod}},"oom":{{json .HostConfig.OomScoreAdj}},'
-    '"pid":{{json .State.Pid}},"labels":{{json .Config.Labels}}}'
+    '"pid":{{json .State.Pid}},"labels":{{json .Config.Labels}},'
+    '"mem":{{json .HostConfig.Memory}},"memswap":{{json .HostConfig.MemorySwap}}}'
 )
 # The failing findings; oom_priority_raised is recorded only, a root renter can raise it themselves.
 SCORED_FINDINGS = ("cpuset_pinned", "cpu_quota_reduced")
+# Also failing: a rental created with no swap whose cgroup chain allows swap (the host raised it after create).
+SWAP_FINDING = "swap_allowed"
 # A host fault the renter cannot fix; reported with its own warning, never scored.
 PROC_FUSE_FINDING = "proc_fuse_disconnected"
 
@@ -34,7 +37,8 @@ PROC_FUSE_FINDING = "proc_fuse_disconnected"
 MIN_RENTAL_CPU_SHARE = 0.95
 _DEFAULT_CPU_PERIOD_US = 100_000
 # Per init PID: oom_score_adj, then (cgroup v2) the effective cpuset and every cpu.max from the pod's
-# cgroup up to the root, so a host that writes the cgroup directly (not via docker update) is seen too.
+# cgroup up to the root, so a host that writes the cgroup directly (not via docker update) is seen too,
+# and every memory.swap.max on that same path (swap is charged up the tree: any level above 0 lets the pod swap).
 # Then 1 when the host's newest sysbox-fs is gone or younger than the pod's init (it died or restarted under the pod;
 # the newest, as an old one left running beside a restarted one would read as older than the pod),
 # and last the error of one read of the pod's own /proc/sys, which a dead sysbox-fs FUSE mount answers with
@@ -45,16 +49,17 @@ _INIT_READ_SCRIPT = (
     # the script runs in the executor container: the host's binary is seen through PID 1's root
     "sb=$([ -x /proc/1/root/usr/bin/sysbox-fs ] && echo 1); "
     "for p in {pids}; do "
-    "o=$(cat /proc/$p/oom_score_adj 2>/dev/null); cs=; cm=; "
+    "o=$(cat /proc/$p/oom_score_adj 2>/dev/null); cs=; cm=; sw=; "
     "g=$(awk -F: '$1==\"0\"{{print $3}}' /proc/$p/cgroup 2>/dev/null); "
     'if [ -n "$g" ] && [ -f /sys/fs/cgroup/cgroup.controllers ]; then '
     'd="/sys/fs/cgroup$g"; cs=$(cat "$d/cpuset.cpus.effective" 2>/dev/null); '
     'while [ "$d" != /sys/fs/cgroup ] && [ -n "$d" ]; do '
-    'm=$(cat "$d/cpu.max" 2>/dev/null) && cm="$cm;$m"; d="${{d%/*}}"; done; fi; '
+    'm=$(cat "$d/cpu.max" 2>/dev/null) && cm="$cm;$m"; '
+    's=$(cat "$d/memory.swap.max" 2>/dev/null) && sw="$sw;$s"; d="${{d%/*}}"; done; fi; '
     "pe=$(ps -o etimes= -p $p 2>/dev/null | tr -d ' '); fr=0; "
     'if [ -n "$se" ]; then [ -n "$pe" ] && [ "$se" -lt "$pe" ] && fr=1; elif [ -n "$sb" ]; then fr=1; fi; '
     "pf=$(cat /proc/$p/root/proc/sys/kernel/hostname 2>&1 >/dev/null | head -c 200); "
-    'echo "$p|$o|$cs|$cm|$fr|$pf"; done'
+    'echo "$p|$o|$cs|$cm|$sw|$fr|$pf"; done'
 )
 
 
@@ -74,6 +79,9 @@ class InspectedPod:
     cgroup_cpuset: str = ""
     cgroup_quota_cpus: float | None = None
     proc_fuse_disconnected: bool = False
+    memory: int = 0
+    memory_swap: int = 0
+    swap_max_chain: str = ""
 
 
 @dataclass(frozen=True)
@@ -85,6 +93,7 @@ class InitReading:
     # the pod's /proc/sys read gave an answer: no error, or "not connected" (a host fault only if sysbox-fs restarted
     # under the pod). Any other error, or no read, is no verdict on the pod
     proc_sys_answered: bool = False
+    swap_max_chain: str = ""
 
 
 @dataclass(frozen=True)
@@ -103,6 +112,7 @@ class PodVerdict:
     oom_score_adj_deployed: int | None
     oom_score_adj_init: int | None
     findings: list[str]
+    swap_max_chain: str = ""
 
 
 def _rented_pods(ctx: Context) -> list:
@@ -197,6 +207,11 @@ class RentedPodResourcesCheck:
             return CheckResult(
                 passed=False, event=event, updates={"rented_pod_resources_passed": False, **verdicts}
             )
+        if any(SWAP_FINDING in o.findings for o in outcomes):
+            event = render_message(Msg.SWAP_ALLOWED, ctx=ctx, check_id=self.check_id, what=what)
+            return CheckResult(
+                passed=False, event=event, updates={"rented_pod_resources_passed": False, **verdicts}
+            )
         if any(PROC_FUSE_FINDING in o.findings for o in outcomes):
             event = render_message(
                 Msg.PROC_FUSE_DISCONNECTED, ctx=ctx, check_id=self.check_id, what=what
@@ -232,14 +247,16 @@ class RentedPodResourcesCheck:
         )
         reads = {}
         for line in (getattr(res, "stdout", "") or "").splitlines():
-            parts = line.strip().split("|", 5)
+            parts = line.strip().split("|", 6)
             if len(parts) < 4 or not parts[0].isdigit():
                 continue
             oom = int(parts[1]) if parts[1].lstrip("-").isdigit() else None
-            fuse_dead = len(parts) == 6 and parts[4] == "1" and "not connected" in parts[5]
+            full = len(parts) == 7
+            fuse_dead = full and parts[5] == "1" and "not connected" in parts[6]
             reads[int(parts[0])] = InitReading(
                 oom, parts[2].strip(), _cpu_max_cpus(parts[3]), fuse_dead,
-                len(parts) == 6 and (not parts[5].strip() or "not connected" in parts[5]),
+                full and (not parts[6].strip() or "not connected" in parts[6]),
+                parts[4] if full else "",
             )
         return reads
 
@@ -268,6 +285,8 @@ def _inspected(raw: dict) -> InspectedPod:
         oom_score_adj_deployed=_int(raw.get("oom")),
         pid=raw["pid"],
         labels=raw.get("labels") or {},
+        memory=_int(raw.get("mem")) or 0,
+        memory_swap=_int(raw.get("memswap")) or 0,
     )
 
 
@@ -281,8 +300,14 @@ def _with_init(pod: InspectedPod, read: InitReading | None) -> InspectedPod:
             "cgroup_cpuset": read.cgroup_cpuset,
             "cgroup_quota_cpus": read.cgroup_quota_cpus,
             "proc_fuse_disconnected": read.proc_fuse_disconnected,
+            "swap_max_chain": read.swap_max_chain,
         }
     )
+
+
+def _swap_allowed(chain: str) -> bool:
+    """Any memory.swap.max on the pod's cgroup path above 0 ("max" or a byte count); unreadable levels are skipped."""
+    return any(e == "max" or (e.isdigit() and int(e) > 0) for e in (x.strip() for x in chain.split(";")))
 
 
 def _cpu_max_cpus(chain: str) -> float | None:
@@ -331,6 +356,9 @@ def judge_pod(pod: InspectedPod, host_cpus: int | None) -> PodVerdict:
         and init_oom > pod.oom_score_adj_deployed
     ):
         findings.append("oom_priority_raised")
+    # created with no swap (Memory == MemorySwap) yet the kernel lets it swap: the host raised the limit after create
+    if pod.memory > 0 and pod.memory_swap == pod.memory and _swap_allowed(pod.swap_max_chain):
+        findings.append(SWAP_FINDING)
     if pod.proc_fuse_disconnected:
         findings.append(PROC_FUSE_FINDING)
     return PodVerdict(
@@ -348,4 +376,5 @@ def judge_pod(pod: InspectedPod, host_cpus: int | None) -> PodVerdict:
         oom_score_adj_deployed=pod.oom_score_adj_deployed,
         oom_score_adj_init=init_oom,
         findings=findings,
+        swap_max_chain=pod.swap_max_chain,
     )

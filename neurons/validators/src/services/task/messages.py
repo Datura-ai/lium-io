@@ -3693,6 +3693,18 @@ class RentedPodResourcesMessages:
             "cores in both its cpuset and its CPU quota; remove the script or loosen it to that."
         ),
     )
+    SWAP_ALLOWED = MessageTemplate(
+        event="Host lets a rented pod that was created without swap use swap",
+        reason="RENTED_POD_SWAP_ALLOWED",
+        severity="error",
+        category="policy",
+        impact="Score set to 0",
+        remediation=(
+            "The rental was created with no swap (memory equal to memory+swap), but memory.swap.max on the "
+            "pod's cgroup or one of its parents is above 0 or max, so the host changed it after create. "
+            "Set memory.swap.max back to 0 and remove whatever raised it."
+        ),
+    )
     PROC_FUSE_DISCONNECTED = MessageTemplate(
         event="A rented pod's /proc is disconnected on the host",
         reason="RENTED_POD_PROC_FUSE_DISCONNECTED",
