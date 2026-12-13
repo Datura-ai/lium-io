@@ -1831,9 +1831,8 @@ FRESH_NET_ID = "00112233445566778899aabbccddeeff" * 2
 def _reads(events, answer):
     """The read's own SSH connection on a host with the template and one running pod's own bridge: True rules present
     on both, False the pod's bridge missing, None unreadable, "stalled" a rules read that never answers, "unopened" a
-    dial that never answers, "fresh" both present and another create's new bridge with none yet, "fixed" missing until
-    the validator's write, "unread-after-write" missing, then unreadable after it, "write-fails" missing, the write
-    raising."""
+    dial that never answers, "fresh" both present and another create's new bridge with none yet, "no-boot" both present
+    and the boot copy not loaded."""
     fresh = answer == "fresh"
 
     class Connection:
@@ -1857,11 +1856,11 @@ def _reads(events, answer):
             events.append(("read", rental_egress.HOST_LOCK in command))
             if answer == "stalled":
                 await asyncio.Event().wait()
-            if answer is None or (answer == "unread-after-write" and ("write", True) in events):
+            if answer is None:
                 return SimpleNamespace(exit_status=4, stdout="", stderr="DOCKER-USER not readable")
             pod_bridge = f"br-{LEGACY_NET_ID[:12]}"
             listed = f"-N {CHAINS[0]}\n" + _listed(CHAINS[0], "br-0123456789ab")
-            present = answer is True or answer in ("no-boot", "fresh") or (answer == "fixed" and ("write", True) in events)
+            present = answer is True or answer in ("no-boot", "fresh")
             listed += _listed(CHAINS[0], pod_bridge) if present else ""
             return SimpleNamespace(exit_status=0, stdout=listed, stderr="")
 
@@ -1886,21 +1885,17 @@ def _reads(events, answer):
     [
         # the read's own connection is aborted once it is done: nothing more runs on it
         (True, True, "executor", ["apply", "read", "aborted"]),
-        # missing after the executor's write and the validator's: refused before anything on the node changes
-        (True, False, "refused", ["apply", "read", "write", "read", "aborted"]),
+        # missing after the executor's write: the first confirmed miss refuses before anything on the node changes,
+        # with no second write and read of the validator's own
+        (True, False, "refused", ["apply", "read", "aborted"]),
         (True, None, "executor", ["apply", "read", "aborted"]),  # unreadable: fail-open, as the guard
         (True, "stalled", "executor", ["apply", "read", "aborted"]),  # bounded, its connection aborted
         (True, "unopened", "executor", ["apply"]),  # a dial that never answers: bounded, proceeds
         (False, False, "validator", []),  # an older executor: the guard writes them, as before, with no wait
-        # live rules, boot copy still not in place after the validator's write: refused, as the pre-start guard would
-        (True, "no-boot", "refused", ["apply", "read", "write", "read", "aborted"]),
+        # live rules, boot copy not in place: refused, as the pre-start guard would
+        (True, "no-boot", "refused", ["apply", "read", "aborted"]),
         # PR review on lio#2544: another create's new bridge, whose apply has not run yet, is that create's to read
         (True, "fresh", "executor", ["apply", "read", "aborted"]),
-        # the validator's write takes: its pre-start guard keeps writing them
-        (True, "fixed", "validator", ["apply", "read", "write", "read", "aborted"]),
-        # PR review: a confirmed miss stays refused until a clean read clears it, not dropped by a failed repair
-        (True, "unread-after-write", "refused", ["apply", "read", "write", "read", "aborted"]),
-        (True, "write-fails", "refused", ["apply", "read", "write", "aborted"]),
     ],
     ids=[
         "written-then-present",
@@ -1911,9 +1906,6 @@ def _reads(events, answer):
         "older-executor",
         "boot-copy-missing",
         "concurrent-create-bridge",
-        "written-by-validator",
-        "unread-after-validator-write",
-        "validator-write-fails",
     ],
 )
 async def test_a_rental_container_never_starts_before_a_capable_executor_has_written_its_rules(
@@ -1928,13 +1920,6 @@ async def test_a_rental_container_never_starts_before_a_capable_executor_has_wri
     monkeypatch.setattr(docker_service, "HELPER_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(docker_service, "_OWN_SSH_CONNECTION_MARGIN_SEC", 0)
 
-    async def write(run):
-        events.append(("write", True))
-        if answer == "write-fails":
-            raise OSError("write did not complete")
-        return {}, None
-
-    monkeypatch.setattr(docker_service, "apply_rules", write, raising=False)  # the "write" events prove it is used
     call = docker_service.require_rental_egress_rules(_reads(events, answer), SimpleNamespace(), None, "miner-hk")
     if outcome == "refused":
         with pytest.raises(docker_service._RentalEgressRulesMissing):

@@ -44,7 +44,6 @@ from datura.rental_egress import (
     HELPER_TIMEOUT_SECONDS,
     NO_BOOT_UNIT,
     RULES_MISSING_STEP_DETAIL,
-    apply_rules,
     verify_rules,
 )
 from datura.requests.miner_requests import ExecutorSSHInfo
@@ -3311,8 +3310,8 @@ async def require_rental_egress_rules(
     refuses the create before anything on the node changes. A read that cannot run proceeds (fail-open, as the guard),
     and an older executor's rules are written by the validator's guard as before. The pod's own bridge is made and
     guarded right before its start (``_guard_pod_network_before_start``), which binds the container to it by ID.
-    Returns the executor's own apply when it writes the rules, for that pre-start guard to call then read back (the
-    validator writes no rule there); None for an older executor, whose rules the guard writes."""
+    Returns the executor's own apply when it writes the rules, for that pre-start guard to call then read back; None
+    for an older executor, whose rules the guard writes."""
     client = ExecutorApiClient(
         keypair,
         connect_timeout_s=settings.LOCAL_VERIFY_CONNECT_TIMEOUT_SECONDS,
@@ -3336,39 +3335,24 @@ async def require_rental_egress_rules(
             await own_ssh._make_global_request(b"keepalive@openssh.com")
             return result
 
-    def missing(found, error) -> bool:
-        # a boot copy not in place is a miss too, as the pre-start read-back would refuse it
-        return error is None and found is not None and bool(
-            found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
-        )
-
-    missed = False
     try:
         async with contextlib.AsyncExitStack() as stack:
             async with asyncio.timeout(bound):
                 own_ssh = await stack.enter_async_context(connect_ssh())
             try:
                 found, error = await verify_rules(run)
-                missed = missing(found, error)
-                if missed:
-                    # 7 Dec 2026: this read hid about 5% of the nodes on executor 1.212; until it says why, the
-                    # validator writes the rules, here, so a write that does not take refuses before anything changes
-                    logger.warning("rental egress rules read back missing, the validator applies: %r", found)
-                    await apply_rules(run)
-                    found, error = await verify_rules(run)
             finally:
                 own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
-        if missed:  # a confirmed miss stays until a clean read clears it
-            raise _RentalEgressRulesMissing(
-                f"rental egress rules missing, the validator's write did not complete: {exc!r}"
-            ) from exc
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
-    if missing(found, error) or (missed and (error is not None or found is None)):
-        raise _RentalEgressRulesMissing(f"rental egress rules not read back after the validator's write: {found!r}")
-    # the validator's own pre-start guard keeps writing the rules where the executor's did not take
-    return None if missed else executor_apply
+    # a boot copy not in place is a miss too, as the pre-start read-back would refuse it; the first confirmed miss
+    # refuses, with no second write and read here (the pre-start guard is the one place that writes and reads back)
+    if error is None and found is not None and (
+        found["missing"] or [b for b in found.get("boot", []) if b != NO_BOOT_UNIT]
+    ):
+        raise _RentalEgressRulesMissing(f"rental egress rules missing after the executor's write: {found!r}")
+    return executor_apply
 
 
 def _refuse_start_after_delete(payload: ContainerCreateRequest) -> None:

@@ -14374,6 +14374,82 @@ async def test_a_restart_learns_whether_the_executor_writes_its_rules(docker_ser
 
 @pytest.mark.real_egress_guard
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rules_read", ["present", "missing"])
+async def test_an_older_executors_own_version_answer_puts_it_on_the_validators_write_and_read_back(
+    docker_service, monkeypatch, rules_read
+):
+    # lio#2759 review: an executor from before the rental egress capability answers /version with its local verify
+    # capability only (its exact body before #2544). It is never asked to apply: the validator writes the rules over
+    # SSH and reads them back itself, so the pod starts where they took; where they stay missing the start is refused
+    # with the guard's own refusal, the node is held for its probe, and nothing else on the node is touched
+    from services import executor_api_client
+    from datura.requests.validator_requests import LOCAL_VERIFY_CAPABILITY
+
+    old_body = json.dumps(
+        {"version": "1.211.0", "capabilities": [LOCAL_VERIFY_CAPABILITY], "local_verify_port": 8001}
+    ).encode()
+
+    class Response:
+        status = 200
+
+        class content:
+            @staticmethod
+            async def iter_chunked(size):
+                yield old_body
+
+    class Session:
+        @contextlib.asynccontextmanager
+        async def get(self, url, allow_redirects):
+            assert url.endswith("/version")
+            yield Response()
+
+        def post(self, *args, **kwargs):
+            raise AssertionError("an older executor is never asked to apply")
+
+    @contextlib.asynccontextmanager
+    async def node_session(timeout=None):
+        yield Session()
+
+    events = []
+
+    async def validator_apply(ssh, attempts=None, required_network_id=None):
+        events.append(("validator_apply", required_network_id))
+        return {}, None
+
+    async def read_back(ssh, required_network_id):
+        events.append(("read_back", required_network_id))
+        return ({}, None) if rules_read == "present" else ({"missing": ["br-guarded-id"]}, "rental egress rules missing")
+
+    monkeypatch.setattr(executor_api_client, "node_session", node_session)
+    monkeypatch.setattr(executor_api_client, "_APPLIES_RENTAL_EGRESS", set())
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.apply_rental_egress_guard", validator_apply)
+    monkeypatch.setattr("services.task.checks.rental_egress_guard.read_back_rental_egress", read_back)
+    held = AsyncMock()
+    monkeypatch.setattr(docker_service, "hold_node_until_probe_passes", held)
+    client = Mock(ensure_network=AsyncMock(return_value="guarded-id"))
+    guard = docker_service._guard_pod_network_before_start(
+        docker_client=client,
+        ssh_client=Mock(),
+        network=rental_network_for("pod_a"),
+        default_extra={},
+        executor_uuid="exec-1",
+        executor_info=Mock(uuid="exec-1", address="203.0.113.7", port=8080),
+        miner_hotkey="miner-hotkey",
+    )
+
+    if rules_read == "present":
+        assert await guard == "guarded-id"
+        held.assert_not_awaited()
+    else:
+        with pytest.raises(docker_service_module.RentalEgressGuardRefused):
+            await guard
+        held.assert_awaited_once()
+    assert events[:2] == [("validator_apply", "guarded-id"), ("read_back", "guarded-id")]
+    assert [c[0] for c in client.method_calls] == ["ensure_network"]
+
+
+@pytest.mark.real_egress_guard
+@pytest.mark.asyncio
 async def test_a_stalled_executor_apply_still_leaves_the_read_back_its_time(docker_service, monkeypatch):
     # stand 2544-29: an executor that never answers its apply does not use up the guard's deadline; rules already in
     # place are read back and the pod starts
