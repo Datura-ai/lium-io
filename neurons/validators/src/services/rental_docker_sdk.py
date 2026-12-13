@@ -678,9 +678,10 @@ class RentalDockerSdkClient:
             return await digest({})
 
         try:
-            return await asyncio.wait_for(
-                self._retry_once_on_transport_drop(operation="registry digest", attempt=ask),
-                timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS,
+            # the deadline bounds each attempt, never the re-open between them: a cut re-open would read as the registry's
+            return await self._retry_once_on_transport_drop(
+                operation="registry digest",
+                attempt=lambda: asyncio.wait_for(ask(), timeout=_REGISTRY_DIGEST_TIMEOUT_SECONDS),
             )
         except Exception as exc:
             raise RentalDockerOperationError(
