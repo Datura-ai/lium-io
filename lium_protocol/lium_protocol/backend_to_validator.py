@@ -308,6 +308,8 @@ class RestoreContainerRequest(ContainerRequest):
     repository_password: str | None = pydantic.Field(default=None, repr=False)
     snapshot_id: str | None = None
     legacy_object_size_bytes: int | None = None
+    # bytes the restore writes; the executor refuses it up front when the volume has less free (an older peer omits it)
+    restore_needed_bytes: int | None = None
     failure_timeout_seconds: int = pydantic.Field(default=STORAGE_OPERATION_REPORTING_FAILURE_TIMEOUT_SECONDS, gt=0)
     # a reconnect re-dispatch of a restore that may already be running; its dispatch failure is not reported
     recovery: bool = False
