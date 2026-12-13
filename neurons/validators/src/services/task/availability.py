@@ -508,42 +508,14 @@ REASONS_THAT_KEEP_STORED = frozenset(
 )
 
 
-# what_we_saw key of the image check's skip when the released image could not be read: the node's image is unverified
-EXPECTED_IMAGE_UNREAD = "expected_image_unread"
-
-
 def run_availability_errors(ok: bool, events: list[ValidationEvent]) -> list[dict] | None:
     """The availability errors a run sends: its own, plus the failed check's entry. A run ended by a reason in
-    REASONS_THAT_KEEP_STORED sends None when it found none, so the backend keeps what it stored. A run whose image went
-    unread is marked (``image_unread``) and its publish keeps the stored image hold (``with_stored_image_hold``)."""
+    REASONS_THAT_KEEP_STORED sends None when it found none, so the backend keeps what it stored."""
     failed = failed_check_event(ok, events)
     errors = [e.model_dump(mode="json") for e in availability_errors([*events, failed] if failed else events)]
     if not ok and events and events[-1].reason_code in REASONS_THAT_KEEP_STORED:
         return errors or None
     return errors
-
-
-def image_unread(events: list[ValidationEvent]) -> bool:
-    """The run could not verify the executor image (the image check's skip on an unread released image)."""
-    return any(event.what_we_saw.get(EXPECTED_IMAGE_UNREAD) for event in events)
-
-
-def _is_image_hold(error: dict) -> bool:
-    return (error.get("what_we_saw") or {}).get("failed_reason") == "EXECUTOR_IMAGE_UNOFFICIAL"
-
-
-def with_stored_image_hold(errors: list[dict] | None, published: list[dict] | None) -> list[dict] | None:
-    """What a run whose image went unread publishes: its own list, so a reason it found recovered (an SSH failure)
-    clears, plus the image hold from the list last published for the node, as only a run that read the image may lift
-    it. None stays None. With no list published by this process the image hold cannot be told apart, so a run that
-    found nothing sends None and the backend keeps what it stored."""
-    if errors is None:
-        return None
-    if published is None:
-        # shortcut: after a restart nothing is known of the stored list, so a recovered reason clears only on the next
-        # cycle that reads the image; publish from the backend's stored list if the validator ever reads it
-        return errors or None
-    return errors + [error for error in published if _is_image_hold(error) and error not in errors]
 
 
 def failed_check_event(ok: bool, events: list[ValidationEvent]) -> ValidationEvent | None:

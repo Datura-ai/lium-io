@@ -12,7 +12,6 @@ from services.executor_image_policy import (
     outdated_image_remediation,
 )
 
-from ..availability import EXPECTED_IMAGE_UNREAD
 from ..messages import ExecutorImageMessages as Msg
 from ..messages import render_message
 from ..pipeline import CheckResult, Context
@@ -68,9 +67,7 @@ class ExecutorImageCheck:
 
         snapshot = ctx.config.executor_image_snapshot
         if snapshot is None or snapshot.executor is None:
-            # the released image could not be read (a registry timeout): the node's image is unverified this cycle,
-            # so its publish keeps the stored image hold (availability.with_stored_image_hold)
-            event = render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id, what={EXPECTED_IMAGE_UNREAD: True})
+            event = render_message(Msg.SKIPPED, ctx=ctx, check_id=self.check_id)
             return CheckResult(passed=True, event=event)
 
         report = snapshot.report(observed_executor_digest(ctx.state.specs))

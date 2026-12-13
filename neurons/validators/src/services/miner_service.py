@@ -106,7 +106,6 @@ from services.task.availability import (
     build_executor_unreachable_by_miner_event,
     build_rented_executor_not_listed_event,
     RunningOutageTally,
-    with_stored_image_hold,
 )
 from services.task.messages import TenantEnforcementMessages
 from services.task.result_handler import rental_pay_flags
@@ -1500,11 +1499,6 @@ class MinerService:
         )
         batch_total = len(results) if is_whole_miner_batch else None
         for result in results:
-            if result.image_unread:
-                result.availability_errors = with_stored_image_hold(
-                    result.availability_errors,
-                    self.cycle_published_availability.get((miner_hotkey, str(result.executor_info.uuid).lower())),
-                )
             try:
                 receivers = await self.redis_service.publish(
                     MACHINE_SPEC_CHANNEL,

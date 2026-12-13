@@ -209,17 +209,24 @@ async def test_a_partial_finding_forgets_the_remembered_list_unless_it_is_the_ea
 
 
 @pytest.mark.asyncio
-async def test_an_unread_image_run_clears_a_recovered_ssh_failure_and_keeps_the_image_hold(monkeypatch):
-    # review 4902594598: the completed run's list goes out, so the backend clears the SSH hold, and the image hold is
-    # kept, as only a run that read the image may lift it
-    image_hold = {"reason_code": "VERIFICATION_FAILED", "what_we_saw": {"failed_reason": "EXECUTOR_IMAGE_UNOFFICIAL"}}
-    service, node = _publisher(monkeypatch, receivers=1, remembered=[SSH, image_hold])
-    node.availability_errors, node.image_unread = [], True
+async def test_a_run_that_could_not_read_the_released_image_publishes_its_empty_list_after_a_restart(monkeypatch):
+    # the backend keeps the image hold itself, so the run's own list goes out and a recovered SSH failure clears
+    from services.task.checks.executor_image import ExecutorImageCheck
+    from tests.helpers import build_context_config, build_state, make_context
+    from tests.test_failed_check_availability import _create_task, _service as _task_service
+
+    context = make_context(
+        config=build_context_config(executor_image_snapshot=None),
+        state=build_state(specs={}, rented_data=SimpleNamespace(executors={})),
+    )
+    skipped = (await ExecutorImageCheck().run(context)).event
+    node = await _create_task(_task_service(pipeline_run=(True, [skipped], MagicMock(success=True))))
+    service, _ = _publisher(monkeypatch, receivers=1, remembered=[SSH])
+    service.cycle_published_availability = {}  # a validator just restarted
 
     await service.publish_machine_specs([node], "hk", "ck", is_whole_miner_batch=True)
 
-    sent = service.redis_service.publish.await_args[0][1]["availability_errors"]
-    assert sent == [image_hold]
+    assert service.redis_service.publish.await_args[0][1]["availability_errors"] == []
 
 
 

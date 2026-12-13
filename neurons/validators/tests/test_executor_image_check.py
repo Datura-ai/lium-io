@@ -11,10 +11,9 @@ from services.executor_image_policy import (
     ExpectedImage,
     ExpectedImageSnapshot,
     ImageVerdict,
-    build_expected_image_snapshot,
 )
 from services.default_docker_image_digest_service import executor_build_published as real_executor_build_published
-from services.task.availability import image_unread, run_availability_errors, with_stored_image_hold
+from services.task.availability import run_availability_errors
 from services.task.checks.executor_image import ExecutorImageCheck
 from services.task.messages import ExecutorImageMessages as Msg
 from services.task.score_calculator import calculate_scores
@@ -384,32 +383,6 @@ async def test_a_build_the_registry_says_we_never_published_keeps_the_unofficial
     assert "not running the current" in result.event.remediation
 
 
-@pytest.mark.parametrize("snapshot", ["none", "no-digest"])
-@pytest.mark.asyncio
-async def test_a_run_that_could_not_read_the_released_image_keeps_a_stored_image_hold(snapshot):
-    # a registry timeout leaves the image unverified: the run's own list goes out, so a recovered SSH failure clears,
-    # and the image hold an earlier cycle put on an unofficial image is kept
-    context = make_context(
-        config=build_context_config(
-            executor_image_snapshot=None if snapshot == "none" else build_expected_image_snapshot(None)
-        ),
-        state=build_state(specs=specs(), rented_data=SimpleNamespace(executors={})),
-    )
-
-    result = await ExecutorImageCheck().run(context)
-
-    assert result.passed is True and result.event.reason_code == "EXECUTOR_IMAGE_SKIPPED"
-    assert image_unread([result.event])
-    sent = run_availability_errors(True, [result.event])
-    ssh = {"reason_code": "EXECUTOR_SSH_UNREACHABLE"}
-    image_hold = {"reason_code": "VERIFICATION_FAILED", "what_we_saw": {"failed_reason": "EXECUTOR_IMAGE_UNOFFICIAL"}}
-    assert with_stored_image_hold(sent, [ssh, image_hold]) == [image_hold]
-    assert with_stored_image_hold(sent, [ssh]) == []
-    # nothing published by this process: the stored list is kept whole
-    assert with_stored_image_hold(sent, None) is None
-    assert with_stored_image_hold(None, [image_hold]) is None
-
-
 @pytest.mark.asyncio
 async def test_a_cvm_skip_still_sends_an_empty_list():
     context = make_context(
@@ -420,4 +393,4 @@ async def test_a_cvm_skip_still_sends_an_empty_list():
 
     result = await ExecutorImageCheck().run(context)
 
-    assert not image_unread([result.event]) and run_availability_errors(True, [result.event]) == []
+    assert run_availability_errors(True, [result.event]) == []
