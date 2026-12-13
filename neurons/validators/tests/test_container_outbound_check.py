@@ -27,6 +27,7 @@ from services.task.checks.outbound_internet import (
     egress_probe_script,
     parse_egress_probe,
 )
+from services.task.availability import availability_errors
 from services.task.messages import ContainerOutboundMessages as Msg
 from services.task.messages import OutboundInternetMessages
 from services.task.runner import SSHCommandResult
@@ -250,6 +251,7 @@ async def test_idle_outage_fails_the_cycle_only_when_the_next_reading_confirms_i
     assert first.passed and first.event.reason_code == Msg.NO_OUTBOUND_ONCE.reason
     assert not second.passed and second.event.reason_code == NO_OUTBOUND_INTERNET
     assert second.fatal is True  # idle: the cycle fails, so no score and no new rental
+    assert [e.reason_code for e in availability_errors([first.event, second.event])] == [NO_OUTBOUND_INTERNET]
 
 
 async def test_recovery_passes_and_clears_the_streak():
@@ -272,7 +274,8 @@ async def test_a_lasting_outage_fails_every_cycle():
 async def test_rented_outage_zeroes_the_score_like_rented_throughput_and_never_stops_the_rental():
     pod = RentedPod(pod_id="p1", container_name="pod_p1", status="RUNNING")
     with flags() as clock:
-        runner = FakeRunner(DOWN, DOWN)
+        down_on_own = network(0, "lium-rentals-pod_p1", pypi="dns", hf="000", cf="000")
+        runner = FakeRunner(down_on_own, down_on_own)
         ctx = make_ctx(runner, FleetRedis(), rented_data=rented(pod))
         _, second = await cycles(clock, ctx, 2)
     assert "for n in lium-rentals-pod_p1 lium-rentals;" in runner.commands[0]  # the pod's own network, in our container
@@ -280,6 +283,9 @@ async def test_rented_outage_zeroes_the_score_like_rented_throughput_and_never_s
     assert second.event.reason_code == NO_OUTBOUND_INTERNET
     assert second.updates["rented_throughput_passed"] is False
     assert "no outbound" in second.updates["rented_throughput_slow_detail"]
+    # hidden from new rentals too, while the running rental is kept
+    errors = availability_errors([second.event])
+    assert [(e.reason_code, e.reach_target) for e in errors] == [(NO_OUTBOUND_INTERNET, "internet")]
 
 
 _A_DOWN = network(0, "lium-rentals-pod_a", pypi="dns", hf="000", cf="000") + network(1, "lium-rentals-pod_b")
@@ -310,35 +316,25 @@ async def test_two_pods_each_failing_once_are_not_two_failures_in_a_row(answers,
     assert [r.event.reason_code for r in results] == expected
 
 
-# two pods whose own networks are gone: both probes fall back to lium-rentals
-_SHARED_UP_THEN_DOWN = network(0, "lium-rentals") + network(1, "lium-rentals", pypi="dns", hf="000", cf="000")
-_SHARED_DOWN_THEN_UP = network(0, "lium-rentals", pypi="dns", hf="000", cf="000") + network(1, "lium-rentals")
-_SHARED_DOWN_TWICE = network(0, "lium-rentals", pypi="dns", hf="000", cf="000") + network(
-    1, "lium-rentals", pypi="dns", hf="000", cf="000"
-)
+_DOWN_ON = {name: network(0, name, pypi="dns", hf="000", cf="000") for name in ("lium-rentals", "bridge")}
 
 
 @pytest.mark.parametrize(
-    "answers, expected",
+    "pod_ids, ran_on",
     [
-        # each cycle the pass clears the count and the later failure starts it again: never two in a row
-        ([_SHARED_UP_THEN_DOWN, _SHARED_UP_THEN_DOWN], [_ONCE, _ONCE]),
-        # two failed probes in one cycle are one failure, never two in a row
-        ([_SHARED_DOWN_TWICE], [_ONCE]),
-        # a failure after a pass still counts: the next cycle's failure confirms the outage
-        ([_SHARED_UP_THEN_DOWN, _SHARED_DOWN_TWICE], [_ONCE, _FAIL]),
-        # a pass after a failure is the network's latest reading: the next failure is the first in a row
-        ([_SHARED_DOWN_THEN_UP, _SHARED_DOWN_TWICE], [_ONCE, _ONCE]),
+        ("a", "lium-rentals"),  # the pod's own bridge is gone: the probe ran on the rentals template
+        ("a", "bridge"),
+        ("", "bridge"),  # an idle node without lium-rentals: a new rental gets its own bridge, never this one
     ],
-    ids=["pass-then-failure-each-cycle", "one-failure-per-cycle", "failure-after-a-pass-counts", "pass-after-failure-clears"],
+    ids=["rented-on-rentals-template", "rented-on-default-bridge", "idle-on-default-bridge"],
 )
-async def test_probes_on_one_fallback_network_give_one_reading(answers, expected):
-    pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in ("a", "b")]
+async def test_a_probe_on_another_network_than_asked_judges_nothing(pod_ids, ran_on):
+    pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in pod_ids]
     with flags() as clock:
-        ctx = make_ctx(FakeRunner(*answers), FleetRedis(), rented_data=rented(*pods))
-        results = await cycles(clock, ctx, len(answers))
-    assert [r.event.reason_code for r in results] == expected
-    assert [r.passed for r in results] == [code != _FAIL for code in expected]
+        ctx = make_ctx(FakeRunner(*[_DOWN_ON[ran_on]] * 3), FleetRedis(), rented_data=rented(*pods))
+        results = await cycles(clock, ctx, 3)
+    assert [r.event.reason_code for r in results] == [Msg.UNMEASURED.reason] * 3
+    assert all(r.passed for r in results)
 
 
 _C_DOWN = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_c", pypi="dns", hf="000", cf="000")

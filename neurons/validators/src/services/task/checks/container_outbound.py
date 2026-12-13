@@ -3,8 +3,9 @@
 The rental probe's egress step (outbound_internet.py) reads it only when a probe rental runs, and the throughput
 checks only once per interval, so an outage between two of their readings went unseen. This check runs the same
 egress probe every cycle in a throwaway container of ours (never inside a customer's container) on each running pod's
-own network (``lium-rentals`` on an idle node, or the default bridge before its first rental), and fails the node under
-the same NO_OUTBOUND_INTERNET reason and flag.
+own network (``lium-rentals`` on an idle node), and fails the node under the same NO_OUTBOUND_INTERNET reason and flag,
+as an availability error that hides it from new rentals. A probe that had to run on another network (the pod's or
+``lium-rentals`` missing) is logged and judges nothing.
 
 A network fails when it reaches none of OUTBOUND_TARGETS. That is a failed reading only when the validator itself
 reaches a target and the fleet comparison does not show many nodes failing at once (then no verdict for anyone, and an
@@ -27,8 +28,10 @@ from core.docker_utils import ALPINE_HELPER_IMAGE
 from core.utils import _m, get_extra_info
 from services.rental_docker_sdk import RENTAL_NETWORK_NAME, rental_network_for
 
+from ..availability import ReachSource, ReachTarget
 from ..messages import ContainerOutboundMessages as Msg
 from ..messages import OutboundInternetMessages, render_message
+from ..models import AVAILABILITY_CATEGORY
 from ..pipeline import CheckResult, Context
 from .container_download_speed import FLEET_WINDOW_SECONDS, _fleet_reads_slow, validator_reaches
 from .outbound_internet import EGRESS_NETWORK_MARKER, egress_probe_script, parse_egress_networks
@@ -55,12 +58,14 @@ _REDIS_TTL_SECONDS = 7 * 24 * 3600
 # cycle time kept for the checks after this one and the Redis save
 _RESERVE_SECONDS = 30
 _PROBE_SCRIPT = egress_probe_script(OUTBOUND_TARGETS)
+_RENTED_IMPACT = "Score set to 0 and the node hidden from new rentals until a reading passes; the rental runs on"
+_IDLE_IMPACT = "Verification failed; the node is hidden and takes no new rental until a reading passes"
 
 
 def outbound_command(sysbox: bool, networks: list[str]) -> str:
     """One container per network, each under a hard timeout and removed by name whatever happened to it. The first
-    network Docker has of the pod's own, lium-rentals and the default bridge: an idle node has no lium-rentals until
-    its first rental creates it, so the default bridge is read then (as the download check does)."""
+    network Docker has of the pod's own, lium-rentals and the default bridge; the marker names the one it ran on, and
+    only a probe on the network asked for is judged (a new rental never gets the default bridge)."""
     runtime = "--runtime=sysbox-runc " if sysbox else ""
     probes = []
     for i, network in enumerate(networks):
@@ -84,13 +89,16 @@ def read_networks(stdout: str, count: int) -> tuple[str, list[tuple[str, dict[st
     """``no_egress`` when any network reached no target, ``ok`` when every network reached one, else ``unmeasured``.
     One reading per probe, in probe order: several probes can land on the same fallback network."""
     readings = parse_egress_networks(stdout, count, len(OUTBOUND_TARGETS))
-    verdicts = [probe.verdict for _, probe in readings]
     networks = [(name, probe.as_record()) for name, probe in readings]
+    return verdict_of([probe.verdict for _, probe in readings]), networks
+
+
+def verdict_of(verdicts: list[str]) -> str:
     if "no_egress" in verdicts:
-        return "no_egress", networks
+        return "no_egress"
     if verdicts and all(v == "ok" for v in verdicts):
-        return "ok", networks
-    return "unmeasured", networks
+        return "ok"
+    return "unmeasured"
 
 
 def probed_networks(ctx: Context) -> list[str]:
@@ -131,8 +139,14 @@ class ContainerOutboundCheck:
         result = await ctx.runner.run(
             outbound_command(bool(ctx.state.sysbox_runtime), networks), timeout=timeout, retryable=False
         )
-        verdict, readings = read_networks("" if result.error_type else result.stdout or "", len(networks))
-        what: dict[str, Any] = {"networks": readings, "verdict": verdict}
+        _, probes = read_networks("" if result.error_type else result.stdout or "", len(networks))
+        # a probe whose network was missing ran on another one: it is logged, but says nothing about the pod's own
+        # network or the one a new rental gets (its own bridge, made from lium-rentals), so it is no reading here
+        readings = [(name, reading) for (name, reading), asked in zip(probes, networks) if name == asked]
+        verdict = verdict_of([reading["verdict"] for _, reading in readings])
+        what: dict[str, Any] = {"networks": probes, "verdict": verdict}
+        if fell_back := [name for (name, _), asked in zip(probes, networks) if name != asked]:
+            what["not_on_asked_network"] = fell_back
         if result.error_type:
             what["error"] = f"{result.error_type}: {(result.error_message or '')[-200:]}"
 
@@ -189,10 +203,20 @@ class ContainerOutboundCheck:
         return self._result(ctx, Msg.OK if counted == "ok" else Msg.UNMEASURED, what)
 
     def _failed(self, ctx: Context, what: dict[str, Any]) -> CheckResult:
-        # the rental probe's egress failure: one reason code and one fix for providers, whichever check found it
-        event = render_message(OutboundInternetMessages.NO_OUTBOUND_INTERNET, ctx=ctx, check_id=self.check_id, what=what)
+        # the rental probe's egress failure: one reason code and one fix for providers, whichever check found it. Here
+        # it is also an availability error, so the backend hides the node from new rentals, rented or idle
+        what = {**what, "reach_source": str(ReachSource.CONTAINER), "reach_target": str(ReachTarget.INTERNET)}
         rental = rental_of_this_node(ctx)
-        if rental is not None and rental.pods:
+        rented = rental is not None and bool(rental.pods)
+        event = render_message(
+            OutboundInternetMessages.NO_OUTBOUND_INTERNET,
+            ctx=ctx,
+            check_id=self.check_id,
+            what=what,
+            category=AVAILABILITY_CATEGORY,
+            impact=_RENTED_IMPACT if rented else _IDLE_IMPACT,
+        )
+        if rented:
             # exactly RentedThroughputCheck's failure: score 0 in calculate_scores, the rental keeps running
             detail = "network: no outbound internet from a container on the pod's network"
             return CheckResult(
