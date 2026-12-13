@@ -300,6 +300,21 @@ async def test_a_host_copy_that_no_longer_matches_its_sums_is_replaced_not_used(
 
 
 @pytest.mark.asyncio
+async def test_an_executor_where_no_copy_can_be_kept_still_gets_the_build_streamed(tmp_path):
+    # the copy dir cannot be made (under a file: refused even for root); the create used to work and must still
+    build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
+    host = _Host(tmp_path / "pods")
+    (tmp_path / "not_a_dir").write_text("")
+
+    with patch.object(static_sshd, "HOST_CACHE_DIR", str(tmp_path / "not_a_dir" / "static_sshd")):
+        ok, calls = await _install("arch=x86_64\nimage_sshd=0\n", build, ssh_client=host)
+
+    assert ok is True
+    assert [op for op, _ in calls].count("exec_copy_static_sshd") == 6
+    assert calls[-1][1].argv[-2:] == ("--static-dir", static_sshd.IN_CONTAINER_DIR)
+
+
+@pytest.mark.asyncio
 async def test_a_failed_host_copy_fails_the_install_and_starts_nothing(tmp_path):
     build = static_sshd.load_build.__wrapped__("x86_64", _assets(tmp_path / "assets"))
     host = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_status=1, stdout="", stderr="gone")))

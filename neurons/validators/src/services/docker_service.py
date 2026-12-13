@@ -9414,25 +9414,37 @@ class DockerService:
         *,
         container_name: str,
         log_extra: dict,
-    ) -> None:
-        """Install the build in the container from the host's copy; the files cross the SSH link once per host and
-        build (the upload), not on every create. Raises static_sshd.CopyFailed as the streamed copy does."""
+    ) -> bool:
+        """Install the build in the container from the executor's copy; the files cross the SSH link once per
+        executor and build (the upload), not on every create. False when no copy could be kept there (the caller
+        streams the files instead, as before); a failed copy step raises static_sshd.CopyFailed as the streamed copy
+        does."""
         command = build.host_install_command(container_name)
+        unavailable = None
         try:
             result = await ssh_client.run(command, check=False, timeout=120)
             if result.exit_status == static_sshd.HOST_CACHE_MISSING:
                 for step, data in build.host_upload_steps(uuid4().hex[:12]):
                     uploaded = await ssh_client.run(step, input=data, encoding=None, check=False, timeout=300)
                     if uploaded.exit_status != 0:
-                        raise static_sshd.CopyFailed(f"host copy: {uploaded.stderr!r}")
-                result = await ssh_client.run(command, check=False, timeout=120)
-        except static_sshd.CopyFailed as exc:
-            error = str(exc)
+                        unavailable = f"upload exit {uploaded.exit_status}: {uploaded.stderr!r}"
+                        break
+                else:
+                    result = await ssh_client.run(command, check=False, timeout=120)
+                    if result.exit_status == static_sshd.HOST_CACHE_MISSING:
+                        unavailable = "the uploaded copy did not verify"
         except (asyncssh.Error, OSError, TimeoutError) as exc:
             error = str(exc)
         else:
+            if unavailable is not None:
+                # e.g. no space or a read-only dir: the pod still gets the build, streamed as before
+                logger.warning(_m(
+                    "No copy of the pinned static sshd could be kept on the executor; streaming it into the pod",
+                    extra=get_extra_info({**log_extra, "reason": unavailable}),
+                ))
+                return False
             if result.exit_status == 0:
-                return
+                return True
             error = f"exit {result.exit_status}: {result.stderr}"
         logger.warning(_m(
             "Copying the pinned static sshd from the host failed",
@@ -9451,7 +9463,7 @@ class DockerService:
         """Copy the pinned static sshd into an image that has none, so no package mirror is needed at rent.
         Returns the in-container dir for the bootstrap's --static-dir; None leaves the image's own sshd (or, with no
         committed build for its arch, the package install). With ``ssh_client`` (the host) the files come from the
-        host's copy of the build instead of through the exec socket. A failed copy step raises static_sshd.CopyFailed: the
+        executor's copy of the build instead of through the exec socket, unless no copy can be kept there. A failed copy step raises static_sshd.CopyFailed: the
         files left may be an older build or a mix of two, so the bootstrap must not start them, nor fall back to the
         mirrors."""
         try:
@@ -9480,10 +9492,9 @@ class DockerService:
         if probe.stamp == build.sums.strip():
             # a restarted container keeps the copy it got at create
             return static_sshd.IN_CONTAINER_DIR
-        if ssh_client is not None:
-            await self._copy_static_sshd_from_host(
-                ssh_client, build, container_name=container_name, log_extra=log_extra
-            )
+        if ssh_client is not None and await self._copy_static_sshd_from_host(
+            ssh_client, build, container_name=container_name, log_extra=log_extra
+        ):
             return static_sshd.IN_CONTAINER_DIR
         for argv, data in build.copy_steps():
             try:
