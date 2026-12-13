@@ -2926,9 +2926,12 @@ async def test_a_create_refused_on_a_confirmed_miss_keeps_the_node_off_the_rent_
 
     # the executor's rules still missing; the guard's own repair (an older executor's write) would read clean after it
     stdout = ["", "", present] if capable else ["", ""]
-    still = await check.run(context_factory(ssh=_ssh(helper_stdout=stdout), services=services))
+    still_ssh = _ssh(helper_stdout=stdout)
+    still = await check.run(context_factory(ssh=still_ssh, services=services))
     back = await check.run(context_factory(ssh=_ssh(helper_stdout=present), services=services))
 
     assert [_reported(r) for r in (first, still, back)] == [[], _missing_codes(), []]
+    # the running rentals still get the validator's write while the node stays held
+    assert any("$IPT -F $NEW" in c for c in _helper_calls(still_ssh))
     assert check._missing == {}
     assert await services.redis.get(rental_egress_guard._missing_redis_key(key)) is None

@@ -256,9 +256,7 @@ class RentalEgressGuardCheck:
                 # 7 Dec 2026: on about 5% of the nodes on executor 1.212 the read came back missing every cycle and
                 # hid a node this apply had guarded until then. Until the read says why, a miss is logged and the
                 # validator applies as for an older executor.
-                # a miss a create found after the executor's own write is not repaired here: the executor rewrites
-                # them, so only its own rules reading back clear it
-                if reads_only and not held_by_create and error is None and guarded and (
+                if reads_only and error is None and guarded and (
                     guarded["missing"] or [b for b in guarded.get("boot", []) if b != NO_BOOT_UNIT]
                 ):
                     logger.warning(
@@ -268,10 +266,13 @@ class RentalEgressGuardCheck:
                         )
                     )
                     # held from this read on: a repair that fails, errs or runs out of time leaves the miss standing
-                    self._missing[key] = guarded
+                    if not held_by_create:
+                        self._missing[key] = guarded
                     reads_only = False
                     guarded, error = await apply_rules(run)
-                    if error is None:
+                    # a miss a create found after the executor's own write is repaired for the running rentals but
+                    # stays held: the executor rewrites them, so only a later read of its own rules clears it
+                    if error is None and not held_by_create:
                         # an apply that exits zero clears no held miss: only a clean read back (or nothing to guard) does
                         reads_only = True
                         guarded, error = await verify_rules(run)
@@ -327,7 +328,8 @@ class RentalEgressGuardCheck:
                 passed=True,
                 event=render_message(Msg.NOT_APPLIED, ctx=ctx, check_id=self.check_id, what={"error": error}),
             )
-        await self._clear_miss(ctx, key)
+        if not held_by_create:  # the create's held miss is cleared only by a read
+            await self._clear_miss(ctx, key)
         return CheckResult(
             passed=True,
             event=render_message(Msg.APPLIED, ctx=ctx, check_id=self.check_id, what=guarded),
