@@ -1149,15 +1149,17 @@ async def test_a_build_beside_uncapped_pods_loads_only_on_a_node_that_cannot_cap
 
 
 @pytest.mark.asyncio
-async def test_a_capped_build_is_admitted_only_while_no_other_build_container_is_on_the_node(svc, monkeypatch):
-    """Each capped build is sized to all of the spare it measures: a second build on the same node, beside one still
-    running, would be given the same disk. It is refused until the first build's container, and so its volumes, are
-    gone; once they are, the next build is admitted."""
-    first = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
-    second = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
-    third = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+@pytest.mark.parametrize("case", ["visible-builder", "leftover-volume", "empty-host-listing"])
+async def test_a_capped_build_is_admitted_only_once_the_last_build_and_its_volumes_are_gone(svc, monkeypatch, case):
+    """Each capped build is sized to all of the spare it measures, so a second build on the same executor is refused
+    (never given a build container or volume) while the first one counts, and the next is admitted once it is gone:
+    visible-builder: the first build's container is on the host's list while it runs;
+    leftover-volume: `docker rm -fv` exits 0 though a plugin volume's remove failed, leaving the labelled volume;
+    empty-host-listing: the host's list shows nothing, and the admission held until the first teardown still refuses."""
+    first, second, third = (_base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n") for _ in range(3))
     second.executor_id = third.executor_id = first.executor_id
-    on_host: set[str] = set()
+    containers: set[str] = set()
+    volumes: set[str] = set()
     started: list[str] = []
     ssh_client = _make_dind_ssh()
     inner_run = ssh_client.run
@@ -1165,67 +1167,15 @@ async def test_a_capped_build_is_admitted_only_while_no_other_build_container_is
     async def _run(cmd, **kw):
         if "run -d --runtime=sysbox-runc" in cmd:
             name = cmd.split("--name ", 1)[1].split()[0]
-            on_host.add(name)
-            started.append(name)
-        elif "docker rm -fv" in cmd:
-            on_host.discard(cmd.split("docker rm -fv ", 1)[1].split()[0])
-        elif cmd.startswith("/usr/bin/docker ps -aq --filter"):  # the admission's read of the host
-            prefix = cmd.split("name=^/", 1)[1].split("'")[0]
-            return _ssh_result(stdout="".join(f"id-{n}\n" for n in on_host if n.startswith(prefix)))
-        return await inner_run(cmd, **kw)
-
-    ssh_client.run = _run
-    building, release = asyncio.Event(), asyncio.Event()
-    esl = _make_esl()
-
-    async def _esl(**kwargs):
-        if "docker build" in kwargs["command"] and svc._dind_container_name(first.pod_id) in kwargs["command"]:
-            building.set()
-            await release.wait()
-        return await esl(**kwargs)
-
-    monkeypatch.setattr(svc, "execute_and_stream_logs", _esl)
-    monkeypatch.setattr(svc, "stream_log", AsyncMock())
-
-    def build(payload):
-        return svc._custom_build_image(
-            ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
-        )
-
-    running = asyncio.create_task(build(first))
-    await asyncio.wait_for(building.wait(), 5)
-    ok, step, _reason = await asyncio.wait_for(build(second), 5)
-    assert (ok, step) == (False, "build_node_busy")
-    assert svc._dind_container_name(second.pod_id) not in started  # never given a build container or volume
-
-    release.set()
-    assert (await asyncio.wait_for(running, 5))[0] is True
-    assert not on_host  # the first build's container went with its volumes
-    assert (await asyncio.wait_for(build(third), 5))[0] is True
-
-
-@pytest.mark.asyncio
-async def test_a_build_volume_left_after_its_container_is_removed_keeps_the_next_capped_build_out(svc, monkeypatch):
-    """`docker rm -fv` exits 0 even when a plugin volume's remove fails: the build container is gone, its volume, full of
-    the build's data, is not. The next capped build, sized to all of the spare, is refused while that labelled volume
-    is on the node (the teardown's own retry of the remove failed too), and admitted once it is gone."""
-    first = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
-    second = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
-    third = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
-    second.executor_id = third.executor_id = first.executor_id
-    containers: set[str] = set()
-    volumes: set[str] = set()
-    ssh_client = _make_dind_ssh()
-    inner_run = ssh_client.run
-
-    async def _run(cmd, **kw):
-        if "run -d --runtime=sysbox-runc" in cmd:
-            name = cmd.split("--name ", 1)[1].split()[0]
             containers.add(name)
-            volumes.add(f"vol-{name}")  # its build volume, whatever the mount says
+            started.append(name)
+            if case == "leftover-volume":
+                volumes.add(f"vol-{name}")  # its build volume, whatever the mount says
         elif "docker rm -fv" in cmd:
-            containers.discard(cmd.split("docker rm -fv ", 1)[1].split()[0])  # the volume stays: its remove fails
+            containers.discard(cmd.split("docker rm -fv ", 1)[1].split()[0])  # a volume left stays
         elif cmd.startswith("/usr/bin/docker ps -aq --filter"):  # the admission's read of the host
+            if case == "empty-host-listing":
+                return _ssh_result(stdout="")
             prefix = cmd.split("name=^/", 1)[1].split("'")[0]
             listed = [f"id-{n}" for n in containers if n.startswith(prefix)]
             if "docker volume ls -q --filter label=" in cmd:
@@ -1234,49 +1184,16 @@ async def test_a_build_volume_left_after_its_container_is_removed_keeps_the_next
         return await inner_run(cmd, **kw)
 
     ssh_client.run = _run
-    monkeypatch.setattr(svc, "execute_and_stream_logs", _make_esl())
-    monkeypatch.setattr(svc, "stream_log", AsyncMock())
-
-    def build(payload):
-        return svc._custom_build_image(
-            ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
-        )
-
-    assert (await asyncio.wait_for(build(first), 5))[0] is True
-    assert not containers and volumes  # container gone, its volume left
-    ok, step, _reason = await asyncio.wait_for(build(second), 5)
-    assert (ok, step) == (False, "build_node_busy")
-
-    volumes.clear()  # the leftover volume removed
-    assert (await asyncio.wait_for(build(third), 5))[0] is True
-
-
-@pytest.mark.asyncio
-async def test_a_capped_build_holds_its_admission_until_its_teardown_even_when_the_host_list_misses_it(svc, monkeypatch):
-    """The admission is held from the first build's measure until its teardown has removed its volumes, so a second
-    build on the same executor is refused even when the host's list does not show the first build's container or
-    volumes; once the first build's teardown is done, the next build is admitted."""
-    first = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
-    second = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
-    third = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
-    second.executor_id = third.executor_id = first.executor_id
-    started: list[str] = []
-    ssh_client = _make_dind_ssh()
-    inner_run = ssh_client.run
-
-    async def _run(cmd, **kw):
-        if "run -d --runtime=sysbox-runc" in cmd:
-            started.append(cmd.split("--name ", 1)[1].split()[0])
-        elif cmd.startswith("/usr/bin/docker ps -aq --filter"):  # the host's list shows nothing
-            return _ssh_result(stdout="")
-        return await inner_run(cmd, **kw)
-
-    ssh_client.run = _run
     building, release = asyncio.Event(), asyncio.Event()
     esl = _make_esl()
 
     async def _esl(**kwargs):
-        if "docker build" in kwargs["command"] and svc._dind_container_name(first.pod_id) in kwargs["command"]:
+        # the first build stays in its build step until released, except where it must finish to leave its volume
+        if (
+            case != "leftover-volume"
+            and "docker build" in kwargs["command"]
+            and svc._dind_container_name(first.pod_id) in kwargs["command"]
+        ):
             building.set()
             await release.wait()
         return await esl(**kwargs)
@@ -1290,13 +1207,20 @@ async def test_a_capped_build_holds_its_admission_until_its_teardown_even_when_t
         )
 
     running = asyncio.create_task(build(first))
-    await asyncio.wait_for(building.wait(), 5)
+    if case == "leftover-volume":
+        assert (await asyncio.wait_for(running, 5))[0] is True
+        assert not containers and volumes  # container gone, its volume left
+    else:
+        await asyncio.wait_for(building.wait(), 5)
     ok, step, _reason = await asyncio.wait_for(build(second), 5)
     assert (ok, step) == (False, "build_node_busy")
-    assert svc._dind_container_name(second.pod_id) not in started
+    assert svc._dind_container_name(second.pod_id) not in started  # never given a build container or volume
 
     release.set()
-    assert (await asyncio.wait_for(running, 5))[0] is True
+    volumes.clear()  # the leftover volume removed
+    if case != "leftover-volume":
+        assert (await asyncio.wait_for(running, 5))[0] is True
+    assert not containers  # the first build's container went with its volumes
     assert (await asyncio.wait_for(build(third), 5))[0] is True
 
 
