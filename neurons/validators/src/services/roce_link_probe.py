@@ -188,10 +188,14 @@ def pairs_to_measure(results: list[JobResult]) -> list[tuple[JobResult, JobResul
 
 
 # When this validator last finished measuring each pair (monotonic seconds), keyed by the two executor uuids. The
-# sweep's budget does not fit a large segment, so pairs go least recently measured first: with room for k pairs a
-# cycle, every one of n pairs is reached within ceil(n/k) cycles instead of the first k every time.
+# sweep's budget does not fit a large segment, so pairs go least recently tried first: with room for k pairs a
+# cycle, every one of n pairs is reached within ceil(n/k) cycles instead of the first k every time. A pair whose
+# probe outlasts a whole budget takes at most one more cycle per round, so the others stay within ceil(n/k)+1.
 # shortcut: in-process only, so a restart starts the order over and pairs of gone hosts stay; fine at fleet size.
 _last_measured: dict[tuple[str, str], float] = {}
+# When a pair was last cancelled after getting the sweep's whole budget. Kept apart from `_last_measured` (it is no
+# measurement) so that pair moves behind the others instead of leading, and taking, every sweep.
+_last_attempted: dict[tuple[str, str], float] = {}
 
 
 def _pair_key(server: JobResult, client: JobResult) -> tuple[str, str]:
@@ -202,8 +206,13 @@ def _pair_key(server: JobResult, client: JobResult) -> tuple[str, str]:
 def least_recently_measured_first(
     pairs: list[tuple[JobResult, JobResult]],
 ) -> list[tuple[JobResult, JobResult]]:
-    """Never-measured pairs first, then the oldest; ties keep `pairs_to_measure`'s order."""
-    return sorted(pairs, key=lambda pair: _last_measured.get(_pair_key(*pair), float("-inf")))
+    """Never-tried pairs first, then the oldest try; ties keep `pairs_to_measure`'s order."""
+
+    def last_tried(pair: tuple[JobResult, JobResult]) -> float:
+        key = _pair_key(*pair)
+        return max(_last_measured.get(key, float("-inf")), _last_attempted.get(key, float("-inf")))
+
+    return sorted(pairs, key=last_tried)
 
 
 def _without_addresses_claimed_twice(
@@ -399,6 +408,7 @@ async def _measure_every_pair(
     pairs: list[tuple[JobResult, JobResult]], decrypted_private_key: str, log_extra: dict
 ) -> None:
     """Run each pair in turn, recording the answer — including a failure — on both hosts."""
+    had_whole_budget = True
     for server, client in pairs:
         server_host = roce_fabric_host_of(server)
         client_host = roce_fabric_host_of(client)
@@ -409,6 +419,11 @@ async def _measure_every_pair(
             gigabits: float | None = await _measure_pair(
                 server, client, decrypted_private_key, log_extra
             )
+        except asyncio.CancelledError:
+            # Only a pair that had the whole budget moves back; one cut short after others ran keeps its place.
+            if had_whole_budget:
+                _last_attempted[_pair_key(server, client)] = time.monotonic()
+            raise
         except Exception as error:
             gigabits = None
             logger.warning(
@@ -426,6 +441,7 @@ async def _measure_every_pair(
             )
 
         measured_at: str = datetime.now(timezone.utc).isoformat()
+        had_whole_budget = False
         _last_measured[_pair_key(server, client)] = time.monotonic()
         attach_measurement(
             server,
