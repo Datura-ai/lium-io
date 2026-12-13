@@ -202,6 +202,7 @@ from services.image_flatten import (
     flatten_image_on_host,
     flatten_lease_release_command,
     flatten_sized_mark_command,
+    image_copy_bytes,
     image_store_refusal,
     wait_for_node_flatten,
 )
@@ -1215,6 +1216,43 @@ CUSTOM_BUILD_EXPORT_FAILED_REASON = "built image could not be loaded onto the ex
 CUSTOM_BUILD_EXPORT_NO_ROOM_MARKER = "CUSTOM_BUILD_EXPORT_NO_ROOM"
 CUSTOM_BUILD_EXPORT_NO_ROOM_REASON = "not enough free disk on the executor to load the built image"
 CUSTOM_BUILD_EXPORT_NODE_BUSY_REASON = "Another rental is being prepared on this node. Retry shortly."
+# admission refused: the free disk left beside the node's pods cannot hold even the smallest build volumes
+CUSTOM_BUILD_NO_ROOM_REASON = "not enough free disk on the executor for the build"
+
+
+def loopback_store_dir_command(driver: str) -> str:
+    """Sets b to the host directory the loopback plugin `driver` keeps its sparse volume files in (`$root` must hold
+    Docker's data root); exits false when it cannot be told. The build's sizing and its export's room check both
+    measure this directory, the disk the build volumes grow on."""
+    # the plugin keeps its volume files in DATA_DIR, a path inside the plugin: under one of its mounts (v2/v3
+    # mount the host's / at /srv) it is that mount's host source, under its PropagatedMount it is the host's
+    # <data-root>/plugins/<id>/propagated-mount, otherwise it is in the plugin's own rootfs (the legacy plugin's
+    # absolute <data-root>/loopback).
+    tab = '{{"\\t"}}'
+    template = (
+        "{{.ID}}{{println}}"
+        f"pm{tab}{{{{.Config.PropagatedMount}}}}{{{{println}}}}"
+        f"{{{{range .Settings.Env}}}}env{tab}{{{{.}}}}{{{{println}}}}{{{{end}}}}"
+        f"{{{{range .Settings.Mounts}}}}mount{tab}{{{{.Destination}}}}{tab}{{{{.Source}}}}{{{{println}}}}{{{{end}}}}"
+    )
+    resolve = (
+        'NR==1{id=$1; next} $1=="env" && index($2,"DATA_DIR=")==1{d=substr($2,10)} '
+        '$1=="pm" && $2 ~ /^\\//{pm=$2} '
+        '$1=="mount" && $3!="" && $3!="<nil>" && $3!="<no value>"{src[$2]=$3} '
+        'END{if (d !~ /^\\//) exit 1; best=-1; '
+        'for (m in src) {x=m; sub(/\\/+$/,"",x); '
+        'if ((d==x || index(d,x "/")==1) && length(x)>best) '
+        '{best=length(x); h=src[m]; sub(/\\/+$/,"",h); h=h substr(d,length(x)+1)}} '
+        'if (best<0 && pm!="") {x=pm; sub(/\\/+$/,"",x); '
+        'if (x!="" && (d==x || index(d,x "/")==1)) '
+        '{best=0; h=root "/plugins/" id "/propagated-mount" substr(d,length(x)+1)}} '
+        'if (best<0) h=root "/plugins/" id "/rootfs" d; print h}'
+    )
+    return (
+        f"b=$(/usr/bin/docker plugin inspect --format {shlex.quote(template)} "
+        f"{shlex.quote(driver)} | awk -F '\\t' -v root=\"$root\" {shlex.quote(resolve)}); "
+        'case "$b" in /?*) ;; *) false;; esac'
+    )
 
 
 def custom_build_export_command(
@@ -1226,6 +1264,8 @@ def custom_build_export_command(
     sized_mark: str,
     build_volume_driver: str | None = None,
     build_volume_bytes: int | None = None,
+    *,
+    image_store_driver: str,
 ) -> str:
     """`docker save | docker load` of the built image onto the host, under the node disk lock image copies take.
     It refuses (exit 95) when a create sized its disk since `sized_mark` (flatten_sized_mark_command, read before
@@ -1236,9 +1276,11 @@ def custom_build_export_command(
     the staged copy, and the filesystem under the build container's own staging dir holds the copy its `docker save`
     stages there: the sparse volume of `build_volume_driver` (`build_volume_bytes` in size) grows in that plugin's data
     dir as it is written, and without one the build's anonymous volume grows under the data root. Filesystems shared by several of these must
-    hold their sum. Anything it cannot read refuses (exit 94)."""
+    hold their sum. On the host's containerd image store (`image_store_driver` other than overlay2, whose root
+    image_store_refusal confirmed is on the data root's filesystem) the load keeps the content blobs beside the
+    unpacked snapshots, so the loaded layers take twice the image's size. Anything it cannot read refuses (exit 94)."""
     size = int(size_bytes)
-    layers = size + FLATTEN_DISK_MARGIN_BYTES + int(granted_bytes)
+    layers = image_copy_bytes(size, image_store_driver) + FLATTEN_DISK_MARGIN_BYTES + int(granted_bytes)
 
     def refuse(why: str) -> str:
         return f'{{ echo "export refused: {why}" >&2; exit 94; }}'
@@ -1250,34 +1292,8 @@ def custom_build_export_command(
         # each staging volume's backing file grows at most to its size, and the archive the host unpacks is what
         # fitted in it, so that size bounds both staged copies whatever the archive's per-file overhead
         staged = max(size, int(build_volume_bytes or 0))
-        # the plugin keeps its volume files in DATA_DIR, a path inside the plugin: under one of its mounts (v2/v3
-        # mount the host's / at /srv) it is that mount's host source, under its PropagatedMount it is the host's
-        # <data-root>/plugins/<id>/propagated-mount, otherwise it is in the plugin's own rootfs (the legacy plugin's
-        # absolute <data-root>/loopback).
-        tab = '{{"\\t"}}'
-        template = (
-            "{{.ID}}{{println}}"
-            f"pm{tab}{{{{.Config.PropagatedMount}}}}{{{{println}}}}"
-            f"{{{{range .Settings.Env}}}}env{tab}{{{{.}}}}{{{{println}}}}{{{{end}}}}"
-            f"{{{{range .Settings.Mounts}}}}mount{tab}{{{{.Destination}}}}{tab}{{{{.Source}}}}{{{{println}}}}{{{{end}}}}"
-        )
-        resolve = (
-            'NR==1{id=$1; next} $1=="env" && index($2,"DATA_DIR=")==1{d=substr($2,10)} '
-            '$1=="pm" && $2 ~ /^\\//{pm=$2} '
-            '$1=="mount" && $3!="" && $3!="<nil>" && $3!="<no value>"{src[$2]=$3} '
-            'END{if (d !~ /^\\//) exit 1; best=-1; '
-            'for (m in src) {x=m; sub(/\\/+$/,"",x); '
-            'if ((d==x || index(d,x "/")==1) && length(x)>best) '
-            '{best=length(x); h=src[m]; sub(/\\/+$/,"",h); h=h substr(d,length(x)+1)}} '
-            'if (best<0 && pm!="") {x=pm; sub(/\\/+$/,"",x); '
-            'if (x!="" && (d==x || index(d,x "/")==1)) '
-            '{best=0; h=root "/plugins/" id "/propagated-mount" substr(d,length(x)+1)}} '
-            'if (best<0) h=root "/plugins/" id "/rootfs" d; print h}'
-        )
         build_store = (
-            f"b=$(/usr/bin/docker plugin inspect --format {shlex.quote(template)} "
-            f"{shlex.quote(build_volume_driver)} | awk -F '\\t' -v root=\"$root\" {shlex.quote(resolve)}); "
-            'case "$b" in /?*) ;; *) false;; esac || ' + refuse("build volume store unreadable") + "; "
+            loopback_store_dir_command(build_volume_driver) + " || " + refuse("build volume store unreadable") + "; "
         )
     else:
         build_store = 'b="$root"; '
@@ -11270,23 +11286,42 @@ class DockerService:
         await self.stream_log(f"Fetched build context ({len(build_context)} bytes)", "success", log_tag)
         return build_context
 
+    async def _loopback_store_dir(self, ssh_client: asyncssh.SSHClientConnection, driver: str, timeout_s: int) -> str:
+        """The host directory the loopback plugin `driver` keeps its volume files in; raises when it cannot be told."""
+        res = await ssh_client.run(
+            "root=$(/usr/bin/docker info --format '{{.DockerRootDir}}') && [ -n \"$root\" ] || exit 1; "
+            + loopback_store_dir_command(driver)
+            + ' || exit 1; printf "%s" "$b"',
+            check=True,
+            timeout=timeout_s,
+        )
+        return str(res.stdout or "").strip()
+
     async def _custom_build_volume_gb(
-        self, ssh_client: asyncssh.SSHClientConnection, payload: ContainerCreateRequest, timeout_s: int, log_extra: dict
+        self,
+        ssh_client: asyncssh.SSHClientConnection,
+        payload: ContainerCreateRequest,
+        timeout_s: int,
+        log_extra: dict,
+        driver: str,
     ) -> tuple[int, int] | None:
-        """The build's (data, scratch) volume sizes: the disk the renter ordered, cut to what the data root measures
-        free now beyond what the node's other pods were granted but have not written (read as the export's room check
-        reads it), the flatten margin and resolve_volume_sizing's headroom. The data volume holds the whole build
-        (cache, intermediate stages, image), so it gets all of that spare and the build stays within free disk. The
-        scratch volume bounds the staged copies the export reserves twice beside the loaded image, so it gets a
-        quarter. None when the free disk or the neighbours' grants cannot be read (an inspect error, or a neighbour
-        pod with no storage cap, whose writes are unbounded): the build writes its volume before the export's room
-        check runs, so no size is safe to give it, and that check would refuse the export anyway."""
+        """The build's (data, scratch) volume sizes: the disk the renter ordered, cut to what the filesystem the
+        volumes of the loopback plugin `driver` grow on measures free now beyond what the node's other pods were
+        granted but have not written (read as the export's room check reads it), the flatten margin and
+        resolve_volume_sizing's headroom. The data volume holds the whole build (cache, intermediate stages, image),
+        so it gets all of that spare and the build stays within free disk. The scratch volume bounds the staged copies
+        the export reserves twice beside the loaded image, so it gets a quarter. A size under 1 GiB means that spare
+        cannot hold even the smallest build volumes: the caller refuses the build. None when the free disk or the
+        neighbours' grants cannot be read (an inspect error, or a neighbour pod with no storage cap, whose writes are
+        unbounded): the build writes its volume before the export's room check runs, so no size is safe to give it,
+        and that check would refuse the export anyway."""
         ordered = min(payload.storage_limit_gb + (payload.volume_limit_gb or 0), _FRESH_SIZING_MAX_VOLUME_GB)
         try:
-            root = await self.get_docker_root_dir(ssh_client, timeout_s)
-            if not root:
-                raise ValueError("docker data root unreadable")
-            avail = await self._get_fs_available_bytes(ssh_client, root)
+            store = await self._loopback_store_dir(ssh_client, driver, timeout_s)
+            if not store.startswith("/"):
+                raise ValueError("build volume store unreadable")
+            # every grant is kept free even where the plugin's store is not the data root's disk: over-kept, never short
+            avail = await self._get_fs_available_bytes(ssh_client, store)
             layers_res = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=timeout_s)
             granted = _neighbours_unwritten_bytes(str(layers_res.stdout or ""), self.get_container_name(payload))
         except asyncio.CancelledError:
@@ -11295,7 +11330,7 @@ class DockerService:
             logger.warning(_m("custom_build_volume_unmeasured", extra=get_extra_info({**log_extra, "error": str(exc)})))
             return None
         spare = avail - granted - FLATTEN_DISK_MARGIN_BYTES - _FRESH_SIZING_HEADROOM_GB * _FRESH_SIZING_GB_BYTES
-        return tuple(max(min(ordered, math.floor(spare / part / _FRESH_SIZING_GB_BYTES)), 1) for part in (1, 4))
+        return tuple(min(ordered, math.floor(spare / part / _FRESH_SIZING_GB_BYTES)) for part in (1, 4))
 
     async def _custom_build_image(
         self,
@@ -11460,11 +11495,16 @@ class DockerService:
                 if (others.stdout or "").strip():
                     await self.stream_log("Another build is in progress on this node", "error", log_tag)
                     return CustomBuildOutcome(False, "build_node_busy", "another build is in progress on this node")
-                build_volume_gb = await self._custom_build_volume_gb(ssh_client, payload, setup_timeout_s, default_extra)
+                build_volume_gb = await self._custom_build_volume_gb(
+                    ssh_client, payload, setup_timeout_s, default_extra, build_volume_driver
+                )
                 if build_volume_gb is None:
                     await self.stream_log("Could not measure the node's free disk for the build", "error", log_tag)
                     return CustomBuildOutcome(False, "build_volume_unmeasured", "node free disk could not be measured")
                 data_gb, scratch_gb = build_volume_gb
+                if min(data_gb, scratch_gb) < 1:
+                    await self.stream_log(CUSTOM_BUILD_NO_ROOM_REASON, "error", log_tag)
+                    return CustomBuildOutcome(False, "build_no_room", CUSTOM_BUILD_NO_ROOM_REASON)
                 build_storage = custom_build_storage_mount(build_volume_driver, data_gb, scratch_gb, dind_name)
                 # docker_size's whole MiB: the bytes the scratch volume, which bounds each staged copy, can grow to
                 build_volume_bytes = int(scratch_gb * 1024) * 1024**2
@@ -11865,6 +11905,7 @@ class DockerService:
                 sized_mark,
                 build_volume_driver,
                 build_volume_bytes,
+                image_store_driver=host_driver,
             )
             export_reporter = asyncio.ensure_future(
                 self._report_export_progress(image_tag, size_bytes, log_tag)

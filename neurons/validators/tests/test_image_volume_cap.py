@@ -280,15 +280,11 @@ def test_volume_subpath_needs_api_1_45(version, supported):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("storage", "volume", "mount"), [
-    (1, 2, "--mount type=volume,dst=/var/lib/docker,volume-driver=vloopback:v2,volume-opt=size=3g,volume-opt=sparse=true "
-        # `docker save` stages its copy in the inner dockerd's temp dir: a second volume of the same size, so a built
-        # image that fills the first still exports
-        "--mount type=volume,dst=/var/lib/docker/tmp,volume-driver=vloopback:v2,volume-opt=size=3g,"
-        "volume-opt=sparse=true "),
+    # `docker save` stages its copy in the inner dockerd's temp dir: a second volume, so a built image that fills the
+    # first still exports (data, scratch GiB)
+    (1, 2, (3, 3)),
     # one sparse file stops at ext4's 16 TiB: the build volume is clamped like the pod's own volume
-    (8191, 16383, "--mount type=volume,dst=/var/lib/docker,volume-driver=vloopback:v2,volume-opt=size=16383g,"
-        "volume-opt=sparse=true --mount type=volume,dst=/var/lib/docker/tmp,volume-driver=vloopback:v2,"
-        "volume-opt=size=16383g,volume-opt=sparse=true "),
+    (8191, 16383, (16383, 16383)),
     (None, 2, None),
     # no usable loopback plugin on the node: a host fault at volume_creation, not the renter's build
     (1, 2, NoUsableLoopbackPluginError),
@@ -305,6 +301,7 @@ async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_dis
     monkeypatch.setattr(svc, "_pick_loopback_driver_for_new_volume", pick)
     # a disk roomy enough that the measured size is the order's (an unmeasured node refuses the build)
     monkeypatch.setattr(svc, "get_docker_root_dir", AsyncMock(return_value="/var/lib/docker"))
+    monkeypatch.setattr(svc, "_loopback_store_dir", AsyncMock(return_value="/var/lib/docker/plugins/p/rootfs/loopback"))
     monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(return_value=128 * 1024**4))
     payload = _base_payload(dockerfile_content='FROM ubuntu:24.04\nVOLUME ["/lium-fill"]\n')
     payload = payload.model_copy(update={"storage_limit_gb": storage, "volume_limit_gb": volume})
@@ -319,7 +316,8 @@ async def test_a_custom_dockerfile_build_writes_only_inside_the_pods_ordered_dis
 
     run_dind = next(c for c in ssh_client.calls if "run -d --runtime=sysbox-runc" in c)
     if mount:
-        assert mount in run_dind
+        dind_name = svc._dind_container_name(payload.pod_id)
+        assert docker_service_module.custom_build_storage_mount("vloopback:v2", *mount, dind_name) in run_dind
     else:  # the node caps no pod at all: nothing to size it to
         assert "--mount" not in run_dind
 

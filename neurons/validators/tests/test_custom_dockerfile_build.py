@@ -50,6 +50,8 @@ from services.rental_docker_sdk import (
 
 # free disk at which every build volume keeps its ordered size (a quarter of it passes the 16 TiB volume cap)
 _ROOMY_DISK_BYTES = 128 * 1024**4
+# where the doubles' loopback plugin keeps its volume files: not the data root, so a sizing that measures the data root shows
+_PLUGIN_STORE = "/mnt/plugin-store/vloopback"
 
 # ------------------------------------------------------------------
 # Shared fixtures / helpers
@@ -81,9 +83,10 @@ async def svc(deps):
     service._read_host_pid_max = AsyncMock(return_value=4_194_304)
     # the build container's sized /var/lib/docker volume picks a loopback plugin; the doubles here do not model one
     service._pick_loopback_driver_for_new_volume = AsyncMock(return_value="vloopback:v2")
-    # the build volume is sized from the data root's free disk (none measured refuses the build); a roomy disk keeps
-    # the ordered size here, the sizing tests set their own
+    # the build volume is sized from the free disk of the plugin's store (none measured refuses the build); a roomy
+    # disk keeps the ordered size here, the sizing tests set their own
     service.get_docker_root_dir = AsyncMock(return_value="/var/lib/docker")
+    service._loopback_store_dir = AsyncMock(return_value=_PLUGIN_STORE)
     service._get_fs_available_bytes = AsyncMock(return_value=_ROOMY_DISK_BYTES)
     return service
 
@@ -1455,7 +1458,9 @@ def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_ho
     mark = subprocess.run(["stat", "-c", "%y", str(sized)], capture_output=True, text=True).stdout.strip()
     if sized_meanwhile:
         os.utime(sized, (2, 2))
-    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, granted, mark, "vloopback:v3", 8 * _GIB)
+    cmd = ds.custom_build_export_command(
+        "dind_x", "img:1", 8 * _GIB, 5, granted, mark, "vloopback:v3", 8 * _GIB, image_store_driver="overlay2"
+    )
     cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
     cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(sized))
     result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
@@ -1466,7 +1471,9 @@ def test_the_export_command_loads_only_when_the_staging_and_layer_filesystems_ho
         assert "src=/var/lib/docker/vloopback-v3,dst=/b" in log.read_text()
 
 
-def _run_export_with_plugin(tmp_path, plugin_answer, free, volume_bytes, image_bytes=_GIB, granted=0):
+def _run_export_with_plugin(
+    tmp_path, plugin_answer, free, volume_bytes, image_bytes=_GIB, granted=0, image_store_driver="overlay2"
+):
     """The export command against a fake docker whose plugin inspect prints `plugin_answer` (the command's template
     output), every path on one filesystem with `free` bytes; returns (exit status, docker's argument log)."""
     import services.docker_service as ds
@@ -1490,7 +1497,9 @@ def _run_export_with_plugin(tmp_path, plugin_answer, free, volume_bytes, image_b
         "exit 0\n"
     )
     docker.chmod(0o755)
-    cmd = ds.custom_build_export_command("dind_x", "img:1", image_bytes, 5, granted, "", "vloopback", volume_bytes)
+    cmd = ds.custom_build_export_command(
+        "dind_x", "img:1", image_bytes, 5, granted, "", "vloopback", volume_bytes, image_store_driver=image_store_driver
+    )
     cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
     cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(tmp_path / "sized"))
     result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
@@ -1570,7 +1579,7 @@ async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_f
     ssh = Mock()
     ssh.run = AsyncMock(return_value=Mock(stdout=neighbours))
 
-    data_gb, scratch_gb = await svc._custom_build_volume_gb(ssh, payload, 5, {})
+    data_gb, scratch_gb = await svc._custom_build_volume_gb(ssh, payload, 5, {}, "vloopback:v2")
 
     spare = free - granted - ds.FLATTEN_DISK_MARGIN_BYTES - ds._FRESH_SIZING_HEADROOM_GB * ds._FRESH_SIZING_GB_BYTES
     assert data_gb == min(2000, spare // ds._FRESH_SIZING_GB_BYTES)
@@ -1588,21 +1597,96 @@ async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_f
     # nothing measured is never the ordered size: the build writes its volume before the export's check can refuse,
     # so a failed df, an inspect error or a neighbour pod with no storage cap (unbounded writes) gives no size at all
     monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(side_effect=Exception("df failed")))
-    assert await svc._custom_build_volume_gb(ssh, payload, 5, {}) is None
+    assert await svc._custom_build_volume_gb(ssh, payload, 5, {}, "vloopback:v2") is None
     monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(return_value=free))
     for grants_read in (
         AsyncMock(side_effect=Exception("grants unreadable")),
         AsyncMock(return_value=Mock(stdout="/pod_x  0 \n")),
     ):
         ssh.run = grants_read
-        assert await svc._custom_build_volume_gb(ssh, payload, 5, {}) is None
+        assert await svc._custom_build_volume_gb(ssh, payload, 5, {}, "vloopback:v2") is None
+
+
+async def _capped_build(svc, monkeypatch, free_at, host_driver="overlay2"):
+    """A capped build whose free-disk read answers `free_at(path)`; returns (outcome, every command it ran)."""
+    ssh_client = _make_dind_ssh(host_driver=host_driver)
+    esl = _make_esl()
+    monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+    monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(side_effect=lambda _ssh, path: free_at(path)))
+    payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    outcome = await svc._custom_build_image(
+        ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+    )
+    return outcome, esl.seen + ssh_client.calls
+
+
+@pytest.mark.asyncio
+async def test_the_build_volumes_are_sized_from_the_disk_the_plugin_keeps_them_on(svc, monkeypatch):
+    # the plugin's store has room for the order while the data root is nearly full: the volumes grow on the store
+    import services.docker_service as ds
+
+    outcome, commands = await _capped_build(
+        svc, monkeypatch, lambda path: 200 * _GIB if path == _PLUGIN_STORE else _GIB
+    )
+
+    assert outcome[0] is True
+    run = next(c for c in commands if "run -d --runtime=sysbox-runc" in c)
+    ordered = 1 + 2  # the payload's storage and volume limits
+    assert f"dst=/var/lib/docker,volume-driver=vloopback:v2,volume-opt=size={ds.docker_size(ordered)}," in run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("free_gib", [1, 22])  # no spare at all; 2 GiB of spare, under the scratch volume's 1 GiB quarter
+async def test_a_build_is_refused_when_the_spare_cannot_hold_the_smallest_build_volumes(svc, monkeypatch, free_gib):
+    outcome, commands = await _capped_build(svc, monkeypatch, lambda _path: free_gib * _GIB)
+
+    assert (outcome[0], outcome[1]) == (False, "build_no_room")
+    assert not any("--runtime=sysbox-runc" in c for c in commands)  # never given a build container or volume
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_driver, copies", [("overlay2", 1), ("overlayfs", 2)])
+async def test_the_export_reserves_blobs_and_snapshots_on_the_containerd_store(svc, monkeypatch, host_driver, copies):
+    # on the containerd store the load keeps the content blobs beside the unpacked snapshots: twice the 1 GiB image
+    import services.docker_service as ds
+
+    monkeypatch.setattr(ds, "image_store_refusal", AsyncMock(return_value=None))
+    outcome, commands = await _capped_build(svc, monkeypatch, lambda _path: _ROOMY_DISK_BYTES, host_driver)
+
+    assert outcome[0] is True
+    export = next(c for c in commands if "docker save" in c)
+    assert f"nr={copies * _GIB + ds.FLATTEN_DISK_MARGIN_BYTES}; " in export
+
+
+@pytest.mark.asyncio
+async def test_the_plugin_store_read_resolves_the_plugins_data_dir_on_the_host(tmp_path):
+    import services.docker_service as ds
+
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = info ] && echo /var/lib/docker\n'
+        "[ \"$1\" = plugin ] && printf 'p3\\nenv\\tDATA_DIR=/srv/var/lib/docker/vloopback-v3\\nmount\\t/srv\\t/\\n'\n"
+        "exit 0\n"
+    )
+    docker.chmod(0o755)
+
+    async def _run(cmd, **_kw):
+        done = subprocess.run(["sh", "-c", cmd.replace("/usr/bin/docker", str(docker))], capture_output=True, text=True)
+        assert done.returncode == 0
+        return Mock(stdout=done.stdout)
+
+    store = await ds.DockerService._loopback_store_dir(Mock(), Mock(run=_run), "vloopback:v3", 5)
+
+    assert store == "/var/lib/docker/vloopback-v3"
 
 
 def test_without_a_build_volume_the_build_staged_copy_counts_on_the_data_root(tmp_path):
     # the build container's anonymous volume grows under the data root: one filesystem holds all three needs
     import services.docker_service as ds
 
-    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, 0, "")
+    cmd = ds.custom_build_export_command("dind_x", "img:1", 8 * _GIB, 5, 0, "", image_store_driver="overlay2")
     assert 'b="$root"; ' in cmd and "plugin inspect" not in cmd
 
 
@@ -1615,7 +1699,7 @@ def test_the_export_command_refuses_when_the_host_dockerd_cannot_be_found(tmp_pa
     docker = tmp_path / "docker"
     docker.write_text('#!/bin/sh\n[ "$1" = info ] && echo /var/lib/docker\n[ "$1" = load ] && echo load-invoked\nexit 0\n')
     docker.chmod(0o755)
-    cmd = ds.custom_build_export_command("dind_x", "img:1", _GIB, 5, 0, "")
+    cmd = ds.custom_build_export_command("dind_x", "img:1", _GIB, 5, 0, "", image_store_driver="overlay2")
     cmd = cmd.replace(ds.FLATTEN_LOCK_PATH, str(tmp_path / "lock")).replace("/usr/bin/docker", str(docker))
     cmd = cmd.replace(ds.FLATTEN_SIZED_PATH, str(tmp_path / "sized"))  # never sized: an empty mark
     result = subprocess.run(["sh", "-c", cmd.replace("/proc", str(proc))], capture_output=True, text=True)
