@@ -650,6 +650,9 @@ class Settings(BaseSettings):
     # verifies sshd again. Enforcing by default: a listed node renters cannot reach. Off = logged as
     # SSHD_BOOTSTRAP_FAILED_OBSERVED, score unchanged.
     SSHD_BOOTSTRAP_ENFORCEMENT_ENABLED: bool = Field(env="SSHD_BOOTSTRAP_ENFORCEMENT_ENABLED", default=True)
+    # DAH-6634: Engy forbids keys and logins of ours in its container. On = an Engy filler gets no key, no sshd
+    # bootstrap and no host key of ours at create, and no periodic sshd probe. Off until one prod start is tested.
+    ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED: bool = Field(env="ENGY_FILLER_NO_KEYS_NO_SSHD_ENABLED", default=False)
     REGISTRY_PULL_CHECK_ENABLED: bool = Field(env="REGISTRY_PULL_CHECK_ENABLED", default=True)
     REGISTRY_PULL_PROBE_INTERVAL_HOURS: float = Field(
         env="REGISTRY_PULL_PROBE_INTERVAL_HOURS", default=6.0, gt=0

@@ -4,6 +4,7 @@ import logging
 import shlex
 import time
 from collections.abc import Awaitable, Container, Iterator
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -2380,7 +2381,9 @@ class MinerService:
             msg = _parse_miner_response(response_data)
             # DAH-6596: what the miner's answer says is as old as the answer, not as the rows built from it after the run
             answered_at = time.monotonic()
-            
+            # every check below connects to an address from this answer, so it looked at the node no earlier
+            answered_wall_at = datetime.now(UTC)
+
             # Track whether SSH key was successfully accepted
             ssh_key_accepted = False
             
@@ -2437,6 +2440,7 @@ class MinerService:
                             hold_rollout_resets=hold_rollout_resets,
                             # DAH-5933 review: an express recheck's wait ends before JOB_TIME_OUT; the checks budget against it
                             deadline_monotonic=None if job_timeout is None else job_started_at + job_timeout,
+                            check_started_at=answered_wall_at,
                         ),
                         timeout=timeout,
                     )
@@ -2615,6 +2619,7 @@ class MinerService:
             backend_client=self.task_service.backend_client,
         )
 
+        asking_miner = False
         try:
             base_url = _miner_base_url(payload.miner_address, payload.miner_port)
             # Generate SSH key and send it to miner
@@ -2645,6 +2650,7 @@ class MinerService:
             # failing (a create the renter's pod, a backup its hourly slot); a resubmitted key is harmless, the
             # removal drops every copy.
             deadline = time.monotonic() + MINER_RESTART_WAIT_S
+            asking_miner = True
             while True:
                 # The miner accepts a signed timestamp for 10 s only, so each attempt signs anew.
                 headers = self._generate_auth_headers(my_key, payload.miner_hotkey)
@@ -2672,6 +2678,7 @@ class MinerService:
                     if isinstance(getattr(exc, "os_error", None), NonPublicAddressError) or time.monotonic() >= deadline:
                         raise
                 await asyncio.sleep(MINER_RESTART_RETRY_S)
+            asking_miner = False
 
             if status != 200 or response_data is None:
                 error_msg = "Failed to submit SSH key"
@@ -2911,11 +2918,12 @@ class MinerService:
                 "Resulted in an exception",
                 extra=get_extra_info({**default_extra, "error": _get_error_details(e)}),
             )
-            return self._handle_container_error(
-                payload=payload,
-                msg=log_text,
-                error_code=FailedContainerErrorCodes.ExceptionError,
-            )
+            # DAH-7816: a delete whose miner request failed (a timeout, an HTML 502) never reached the node, like one the
+            # miner refused. Creates keep ExceptionError.
+            error_code = FailedContainerErrorCodes.ExceptionError
+            if asking_miner and isinstance(payload, ContainerDeleteRequest):
+                error_code = FailedContainerErrorCodes.FailedMsgFromMiner
+            return self._handle_container_error(payload=payload, msg=log_text, error_code=error_code)
 
     async def _get_pod_logs(self, payload: GetPodLogsRequestFromServer) -> PodLogsResponseToServer:
         """REST API version of get_pod_logs."""

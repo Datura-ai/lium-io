@@ -103,7 +103,7 @@ class RoceFabricHost:
     segment: str
 
 
-def _is_active(port: dict) -> bool:
+def is_active(port: dict) -> bool:
     return str(port.get("state") or "").split(":")[-1].strip().upper() == "ACTIVE"
 
 
@@ -139,7 +139,7 @@ def roce_fabric_host_of(result: JobResult) -> RoceFabricHost | None:
     which one a job would run on is ambiguous, so the backend refuses to sell it either way.
     """
     live_ports: list[dict] = [
-        port for port in (result.spec or {}).get("infiniband_ports") or [] if _is_active(port)
+        port for port in (result.spec or {}).get("infiniband_ports") or [] if is_active(port)
     ]
     if any(not _is_roce(port) for port in live_ports):
         return None

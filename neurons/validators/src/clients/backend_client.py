@@ -23,7 +23,9 @@ from protocol.vc_protocol.compute_requests import (
     PodSshReachabilityResponse,
     RentedExecutor,
     StorageOperationActiveResponse,
+    FabricPort,
     RentedExecutorsResponse,
+    RentedFabricPortResponse,
     RentedGpuDropResponse,
     RentedPod,
     RentedPodTargets,
@@ -492,6 +494,36 @@ class BackendClient:
             non_200_log_level=logging.WARNING,
         )
 
+    async def report_rented_fabric_port(
+        self,
+        pod_id: str,
+        *,
+        state: str,
+        executor_id: str,
+        down_ports: list[FabricPort],
+        active_port_count: int,
+        since: str,
+        observed_at: str,
+    ) -> RentedFabricPortResponse | None:
+        """Tell the backend a rented pod's node lost a fabric port it had ACTIVE (``state="down"``) or has every one
+        back (``state="recovered"``); the backend tells a cluster member's renter and Lium. Older backends 404,
+        which is no answer: the caller reports again next cycle."""
+        return await self._signed_request(
+            "POST",
+            f"/internal/pods/{quote(str(pod_id), safe='')}/fabric-port",
+            RentedFabricPortResponse,
+            json_data={
+                "state": state,
+                "executor_id": executor_id,
+                "down_ports": [port.model_dump(exclude_none=True) for port in down_ports],
+                "active_port_count": active_port_count,
+                "since": since,
+                "observed_at": observed_at,
+            },
+            timeout=10,
+            non_200_log_level=logging.WARNING,
+        )
+
     async def get_rented_pod_targets(self) -> RentedExecutorsResponse | None:
         """The watch's per-minute read: only pod_id, ip, miner_hotkey, port and status
         (`?light=true`), shaped as the rented list the probe takes. A 4xx (a backend without the
@@ -554,7 +586,13 @@ class BackendClient:
         )
 
     async def get_filler_run_active(
-        self, filler_run_id: str, *, container_missing: bool = False, boot_id: str | None = None
+        self,
+        filler_run_id: str,
+        *,
+        container_missing: bool = False,
+        boot_id: str | None = None,
+        gpu_set_moved: bool = False,
+        check_started_at: datetime | None = None,
     ) -> FillerRunActiveResponse | None:
         """Fetch whether the backend still considers a Lium filler run active.
 
@@ -563,12 +601,23 @@ class BackendClient:
         run the validator keeps seeing containerless (DAH-2471 zombie reconciliation). Older
         backends simply ignore the query param. boot_id is the host's kernel boot id
         this cycle read; it rides along only on such a report and only in the form a boot id has.
+        gpu_set_moved=True: this cycle's GPU check found no card of the node's anchored GPU set.
+        check_started_at: when this node's check started; sent only together with gpu_set_moved,
+        so a re-check without the flag is the same call as before.
         """
-        path = f"/internal/filler-runs/{filler_run_id}/active"
+        params: dict[str, str] = {}
         if container_missing:
-            path += "?container_missing=true"
+            params["container_missing"] = "true"
             if boot_id and _BOOT_ID.fullmatch(boot_id):
-                path += f"&boot_id={boot_id}"
+                params["boot_id"] = boot_id
+        if gpu_set_moved:
+            params["gpu_set_moved"] = "true"
+            if check_started_at is not None:
+                params["check_started_at"] = check_started_at.isoformat()
+        path = f"/internal/filler-runs/{filler_run_id}/active"
+        if params:
+            # ":" stays literal: aiohttp sends %3A as ":", and the signature must cover the target as sent
+            path += f"?{urlencode(params, safe=':')}"
         return await self._signed_request("GET", path, FillerRunActiveResponse, timeout=10)
 
     async def get_storage_operation_active(

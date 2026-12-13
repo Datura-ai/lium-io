@@ -263,6 +263,9 @@ class RentedExecutorsResponse(BaseModel):
     # DAH-3333: pod ids whose volume_<pod_id> the reapers keep while still removing the container (a balance stop
     # keeps the renter's disk, never the running container). An older backend names none.
     retained_volume_pod_ids: list[str] = []
+    # executor_id -> [{pod_id, container_name}] of its pods being deleted. The executors map leaves them out, so the
+    # rented halt reads their containers from here. An older backend names none.
+    deleting_pods_by_executor: dict[str, list[dict[str, str]]] = {}
 
     def get_filler_revenue_per_gpu_hour(
         self, base_model: str | None, gpu_count: int, min_gpu_hours: float
@@ -458,6 +461,23 @@ class RentedGpuDropResponse(BaseModel):
     # "notified" (every due notice went out), "recorded" (the incident was already known and told),
     # "notify_failed" (a notice was refused; report again next cycle), "disabled" (the platform side
     # has the alert switched off; nothing written), "not_rented" (no open rental).
+    delivery: str | None = None
+
+
+class FabricPort(BaseModel):
+    """One down fabric port of a `POST /internal/pods/{pod_id}/fabric-port` report; the backend's `FabricPort`."""
+    device: str
+    port: str
+    state: str  # "1: DOWN", or "gone" when the scrape lost the port
+    link_layer: str | None = None
+    phys_state: str | None = None
+    driver: str | None = None
+
+
+class RentedFabricPortResponse(BaseModel):
+    # False when nothing was written: the pod is no cluster member, not in an open rental, or nothing changed.
+    recorded: bool
+    # "notify_failed": a notice was refused; report again next cycle.
     delivery: str | None = None
 
 

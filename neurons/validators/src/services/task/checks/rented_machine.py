@@ -48,6 +48,7 @@ from .gpu_usage import _fillers_off_their_image
 from .port_connectivity import PortConnectivityCheck
 from .provider_maintenance import maintenance_failure, maintenance_window_at_cycle_start
 from .rental_owner import rental_of_this_node
+from .rental_verification import _deleting_pod_states
 from .task_time import task_seconds_left
 from .port_count import (
     port_count_below_listing_floor,
@@ -343,6 +344,12 @@ class TenantEnforcementCheck:
         if rented_pods and len(known_pod_gpu_counts) == len(rented_pods):
             extra["rented_gpu_count"] = sum(known_pod_gpu_counts)
 
+        # the node's pods being deleted are off the rented list, and this halt ends the cycle before the rental check
+        # that would read them: read here, an absent container lets the backend close that rental
+        deleting_states = await _deleting_pod_states(
+            ctx, rented_data.deleting_pods_by_executor.get(ctx.executor.uuid, []) if rented_data else []
+        )
+
         # DAH-3338: pod_id -> what this cycle saw of its container. A pod the loop never reached
         # (an earlier pod's verdict returned first, or the transport died) is reported unknown.
         state_by_pod_id: dict[str, ContainerState] = {}
@@ -356,7 +363,7 @@ class TenantEnforcementCheck:
                 # the run ends here as rented and never reaches the kernel-fault probe, so the no-verdicts before
                 # and after it are not in a row. A stale-pod run goes on as idle (rented=False) and is probed: no reset.
                 forget_unknown_streak(ctx)
-            return _with_pod_states(result, ctx, rented_pods, state_by_pod_id, restarting_pod_ids)
+            return _with_pod_states(result, ctx, rented_pods, state_by_pod_id, restarting_pod_ids, deleting_states)
 
         # DAH-4709: inside the window every pod's state is still read for the backend, but a pod that is down
         # is the provider's work, not POD_NOT_RUNNING, and is not recovered.
@@ -1046,6 +1053,7 @@ def _with_pod_states(
     rented_pods: list[RentedPod],
     state_by_pod_id: dict[str, ContainerState],
     restarting_pod_ids: set[str] = frozenset(),
+    deleting_states: list[PodContainerState] = (),
 ) -> CheckResult:
     # DAH-3338: every verdict of the check carries one state per rented pod into ctx.state, on top
     # of what StaleContainerCleanupCheck reaped earlier in the cycle. A pod without an observation
@@ -1061,6 +1069,7 @@ def _with_pod_states(
             )
             for pod in rented_pods
         ),
+        *deleting_states,
     ]
     # a re-probe's state (DAH-3698) is carried, not the one the check started from
     state = replace(result.updates.get("state", ctx.state), pod_states=pod_states)

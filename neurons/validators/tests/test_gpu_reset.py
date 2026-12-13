@@ -116,6 +116,8 @@ class FakeHost:
         self.reset_raises = False
         self.reset_hangs = False
         self.reset_unit_stuck = False
+        # the session drops while the validator reads a unit that outlived its wait: the real runner returns -1, never raises
+        self.unit_read_drops = False
         self.reset_unit_state, self.reset_unit_procs = "inactive", 0
         # processes of an earlier reset's unit, still there when this reset begins
         self.prior_unit_procs = 0
@@ -204,6 +206,8 @@ class FakeHost:
         if cmd == gpu_reset.HOST_SYSTEMD_PROBE:
             return make_command_result(True, "" if self.systemd else "no-systemd\n")
         if cmd == gpu_reset.FABRIC_RESET_UNIT_PROCS:
+            if self.unit_read_drops:
+                return make_command_result(False, stderr="connection lost", exit_code=-1)
             if not self.hung_units and not self.reset_unit_stuck:
                 if isinstance(self.prior_unit_procs, int):
                     return make_command_result(True, f"{self.prior_unit_procs}\n")
@@ -217,6 +221,8 @@ class FakeHost:
             verb, unit = shlex.split(cmd)[-2:]
             self.fm_log.append((verb, unit))
             if unit == gpu_reset.FABRIC_RESET_UNIT:
+                if self.unit_read_drops:
+                    return make_command_result(False, stderr="connection lost", exit_code=-1)
                 if self.hung_units and not self.reset_unit_stuck and self.reset_unit_procs == 0:
                     # the unit finished late: its own loop started the fabric again before it was gone
                     for u in reversed(self.hung_units):
@@ -469,14 +475,15 @@ async def test_fabric_manager_is_started_again_when_the_reset_fails():
 
 
 @pytest.mark.asyncio
-async def test_a_hung_reset_waits_for_its_unit_to_restore_the_fabric_before_the_fallback_and_the_container():
+async def test_a_hung_reset_waits_for_its_unit_to_restore_the_fabric_before_the_container():
     host = FakeHost(device_ids=(), count=-1, fabric_manager=True, nvlsm=True)
     host.reset_hangs = True
     active_at_start = {}
     start = AsyncMock(side_effect=lambda: active_at_start.update(host.active))
     report, _ = await _reset(host, backend=U, start=start)
-    up = {FM: True, NVLSM: True}
-    assert host.active_during_cure == up and active_at_start == up
+    assert active_at_start == {FM: True, NVLSM: True}
+    # its result is unknown, so no latch cure runs on GPUs the unit may have reset
+    assert host.active_during_cure is None and report.error_code == GpuResetErrorCode.ExecutorUnreachable
     # never stopped: the unit started the fabric itself, so the validator only checks it
     i = host.fm_log.index(("is-active", gpu_reset.FABRIC_RESET_UNIT))
     assert host.fm_log[i:] == [
@@ -512,6 +519,119 @@ async def test_a_hung_reset_whose_unit_will_not_stop_skips_the_fallback_and_the_
     assert ("stop", gpu_reset.FABRIC_RESET_UNIT) not in host.fm_log and ("start", FM) not in host.fm_log
     assert host.active[FM] is False and host.active_during_cure is None
     start.assert_not_awaited()
+
+
+def _unit_ends_after(host: FakeHost, reads: int, monkeypatch):
+    """keep_waiting for a unit that ends after `reads` more answers (a slow stop and slow starts)"""
+    monkeypatch.setattr(gpu_reset, "UNIT_POLL_SECONDS", 0)
+    calls = []
+
+    def keep_waiting() -> bool:
+        calls.append(1)
+        if len(calls) >= reads:
+            host.reset_unit_stuck = False
+        return True
+
+    return keep_waiting, calls
+
+
+@pytest.mark.asyncio
+async def test_a_unit_that_outlives_the_wait_still_gets_the_pod_started_once_it_ends(monkeypatch):
+    host = FakeHost(device_ids=(), count=-1, fabric_manager=True, nvlsm=True)
+    host.reset_hangs = host.reset_unit_stuck = True
+    keep_waiting, calls = _unit_ends_after(host, 3, monkeypatch)
+    report, start = await _reset(host, backend=U, keep_waiting=keep_waiting)
+    assert len(calls) == 4  # three while the unit runs, one more once it ended, before the start
+    assert "still running on the host" not in (report.detail or "")
+    # the reset may have succeeded on the host: the SSH timeout is never reported as the driver's refusal
+    assert report.error_code == GpuResetErrorCode.ExecutorUnreachable and "refused" not in report.detail
+    assert host.active_during_cure is None
+    assert host.active[FM] is True and report.container_restarted
+    start.assert_awaited_once()
+    # never stopped: the validator only waits for the unit
+    assert ("stop", gpu_reset.FABRIC_RESET_UNIT) not in host.fm_log
+
+
+@pytest.mark.asyncio
+async def test_a_unit_that_outlives_the_wait_is_left_once_something_else_waits_on_the_pod(monkeypatch):
+    monkeypatch.setattr(gpu_reset, "UNIT_POLL_SECONDS", 0)
+    host = FakeHost(device_ids=(), count=-1, fabric_manager=True)
+    host.reset_hangs = host.reset_unit_stuck = True
+    waits = iter([True, True, False])
+    report, start = await _reset(host, backend=U, keep_waiting=lambda: next(waits))
+    assert "still running on the host" in report.detail and not report.container_restarted
+    start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_unit_that_outlives_the_wait_is_left_when_the_host_stops_answering(monkeypatch):
+    host = FakeHost(device_ids=(), count=-1, fabric_manager=True)
+    host.reset_hangs = host.reset_unit_stuck = True
+    keep_waiting, calls = _unit_ends_after(host, 99, monkeypatch)
+
+    def drop_on_the_second_read() -> bool:
+        host.unit_read_drops = len(calls) >= 1
+        return keep_waiting()
+
+    report, start = await _reset(host, backend=U, keep_waiting=drop_on_the_second_read)
+    assert len(calls) == 2
+    assert "still running on the host" in report.detail and not report.container_restarted
+    start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_unit_that_ends_after_a_delete_began_waiting_on_the_pod_does_not_start_it(monkeypatch):
+    monkeypatch.setattr(gpu_reset, "UNIT_POLL_SECONDS", 0)
+    host = FakeHost(device_ids=(), count=-1, fabric_manager=True)
+    host.reset_hangs = host.reset_unit_stuck = True
+    waits = iter([True, False])  # the delete starts waiting while the validator sleeps before its last read
+
+    def keep_waiting() -> bool:
+        host.reset_unit_stuck = False
+        return next(waits)
+
+    report, start = await _reset(host, backend=U, keep_waiting=keep_waiting)
+    start.assert_not_awaited()
+    assert not report.container_restarted and "its delete" in report.detail
+    assert host.active[FM] is True  # the host's own services still come back
+
+
+@pytest.mark.asyncio
+async def test_the_pod_lock_keeps_telling_its_holder_after_a_waiter_gave_up():
+    from services.docker_service import _PodGpuOperationLocks
+
+    locks, node = _PodGpuOperationLocks(), ("hotkey", "node")
+    async with locks.hold("pod", node, 0):
+        async with locks.hold("pod", node, 0.01) as delete:  # the delete's own wait times out
+            assert not delete
+        assert locks.waited_on("pod", node)
+    assert not locks.waited_on("pod", node)
+    async with locks.hold("pod", node, 0):
+        assert not locks.waited_on("pod", node)
+
+
+@pytest.mark.asyncio
+async def test_the_pod_lock_tells_its_holder_only_while_another_caller_waits_for_it():
+    import asyncio
+
+    from services.docker_service import _PodGpuOperationLocks
+
+    locks, node = _PodGpuOperationLocks(), ("hotkey", "node")
+
+    async def delete():
+        async with locks.hold("pod", node, 5):
+            pass
+
+    async with locks.hold("pod", node, 0) as held:
+        assert held and not locks.waited_on("pod", node)
+        async with locks.hold("pod", node, 0) as second:  # a second renter operation is declined, no waiter
+            assert not second
+        assert not locks.waited_on("pod", node)
+        waiting = asyncio.create_task(delete())
+        await asyncio.sleep(0)
+        assert locks.waited_on("pod", node) and not locks.waited_on("pod", ("hotkey", "other"))
+    await waiting
+    assert not locks.waited_on("pod", node)
 
 
 @pytest.mark.asyncio

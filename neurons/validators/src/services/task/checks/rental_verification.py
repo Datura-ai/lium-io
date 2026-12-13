@@ -653,6 +653,8 @@ class RentalVerificationCheck:
             filler_run_id,
             container_missing=True,
             boot_id=(ctx.state.specs or {}).get("boot_id"),
+            gpu_set_moved=ctx.gpu_set_moved is not None,
+            check_started_at=ctx.check_started_at,
         )
 
         if filler_run is None:
