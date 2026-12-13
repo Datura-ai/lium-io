@@ -1607,13 +1607,15 @@ async def test_a_whole_node_build_volume_is_sized_from_free_disk_so_its_export_f
         assert await svc._custom_build_volume_gb(ssh, payload, 5, {}, "vloopback:v2") is None
 
 
-async def _capped_build(svc, monkeypatch, free_at, host_driver="overlay2"):
-    """A capped build whose free-disk read answers `free_at(path)`; returns (outcome, every command it ran)."""
+async def _capped_build(svc, monkeypatch, free_at, host_driver="overlay2", fs_read=None):
+    """A capped build whose free-disk read answers `free_at(path)` (or is `fs_read`); returns (outcome, every command
+    it ran)."""
     ssh_client = _make_dind_ssh(host_driver=host_driver)
     esl = _make_esl()
     monkeypatch.setattr(svc, "execute_and_stream_logs", esl)
     monkeypatch.setattr(svc, "stream_log", AsyncMock())
-    monkeypatch.setattr(svc, "_get_fs_available_bytes", AsyncMock(side_effect=lambda _ssh, path: free_at(path)))
+    fs_read = fs_read or AsyncMock(side_effect=lambda _ssh, path: free_at(path))
+    monkeypatch.setattr(svc, "_get_fs_available_bytes", fs_read)
     payload = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
     outcome = await svc._custom_build_image(
         ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
@@ -1643,6 +1645,27 @@ async def test_a_build_is_refused_when_the_spare_cannot_hold_the_smallest_build_
 
     assert (outcome[0], outcome[1]) == (False, "build_no_room")
     assert not any("--runtime=sysbox-runc" in c for c in commands)  # never given a build container or volume
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_free_disk_read_is_refused_within_the_setup_bound_and_frees_the_node(svc, monkeypatch):
+    # the free-disk read runs inside the node's build admission lock: a hung one must not hold it past the setup bound
+    import services.docker_service as ds
+
+    monkeypatch.setattr("core.config.settings.CUSTOM_DOCKERFILE_SETUP_STEP_TIMEOUT_SECONDS", 1)
+
+    async def _hangs(*_a):
+        await asyncio.Event().wait()
+
+    build = asyncio.ensure_future(_capped_build(svc, monkeypatch, None, fs_read=_hangs))
+    done, _ = await asyncio.wait({build}, timeout=5)
+    if not done:
+        build.cancel()
+    assert done, "the stalled read held the build admission past the setup bound"
+    outcome, commands = build.result()
+    assert (outcome[0], outcome[1]) == (False, "build_volume_unmeasured")
+    assert not any("--runtime=sysbox-runc" in c for c in commands)
+    assert not any(lock.locked() for lock in ds._capped_build_admission.values())
 
 
 @pytest.mark.asyncio

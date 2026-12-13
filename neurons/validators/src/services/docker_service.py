@@ -11321,7 +11321,8 @@ class DockerService:
             if not store.startswith("/"):
                 raise ValueError("build volume store unreadable")
             # every grant is kept free even where the plugin's store is not the data root's disk: over-kept, never short
-            avail = await self._get_fs_available_bytes(ssh_client, store)
+            # under the setup bound like every probe here: this runs inside the node's build admission lock
+            avail = await asyncio.wait_for(self._get_fs_available_bytes(ssh_client, store), timeout_s)
             layers_res = await ssh_client.run(_WRITABLE_LAYERS_COMMAND, check=True, timeout=timeout_s)
             granted = _neighbours_unwritten_bytes(str(layers_res.stdout or ""), self.get_container_name(payload))
         except asyncio.CancelledError:
