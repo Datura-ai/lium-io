@@ -1661,7 +1661,8 @@ def _stub_host(tmp_path, extra: str = ""):
     bin_dir.mkdir()
     state.mkdir()
     stub = _LISTING_STUB.replace('chain=$2\n', f"chain=$2\n{extra}\n", 1)
-    for name in ("iptables-nft", "iptables-legacy"):
+    # plain iptables too: the probes fall back to it, and a runner's own (non-root) must never answer for the host
+    for name in ("iptables-nft", "iptables-legacy", "iptables"):
         (bin_dir / name).write_text(stub)
         (bin_dir / name).chmod(0o755)
     (state / "DOCKER-USER").write_text("RETURN\n")
