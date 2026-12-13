@@ -13435,7 +13435,13 @@ class _SysboxFailingRentalClient:
 
 
 def _node_ssh(writable_layers=""):
-    return Mock(run=AsyncMock(return_value=Mock(stdout=writable_layers)))
+    # cases are written "name size written [inner]"; the listing's 2nd field, the full ID, is "id_" + the name
+    stdout = "".join(
+        f"{name} id_{name.lstrip('/')} {rest}" if rest else line
+        for line in writable_layers.splitlines(keepends=True)
+        for name, _, rest in [line.partition(" ")]
+    )
+    return Mock(run=AsyncMock(return_value=Mock(stdout=stdout)))
 
 
 async def _create_with_flatten(
@@ -13572,6 +13578,31 @@ async def test_the_flatten_keeps_every_granted_allowance_free(
             await create
         flatten.assert_not_awaited()
     assert client.events == ["run sglang"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("killed, outcome", [(True, "flattened"), (False, "sysbox_error")], ids=["killed", "live"])
+async def test_a_filler_this_create_killed_does_not_stop_the_flatten(docker_service, killed, outcome):
+    # prod 13 Dec: the create's rm of an unsized filler timed out, every process of it was killed and exiting, and
+    # the create went on (DAH-5012); the flatten then counted it as a neighbour that writes without bound
+    client = _SysboxFailingRentalClient({"sglang"})
+    flatten = _flatten_on_disk(1000 * _GIB, 24 * _GIB)
+    exiting = {"id_filler_old"} if killed else set()
+    with patch.object(docker_service_module, "fillers_exiting_after_kill", exiting):
+        create = _create_with_flatten(
+            docker_service,
+            client,
+            flatten,
+            reserved_bytes=docker_service_module._flatten_reserved_bytes(26, 53, 1.0),
+            ssh=_node_ssh("/filler_old  0\n/pod_x 26g 0\n"),
+        )
+        if outcome == "flattened":
+            assert await create == "cid"
+            assert client.events[-1] == "run lium-flattened:abc"
+        else:
+            with pytest.raises(Exception, match="ID-mapped mount"):
+                await create
+            flatten.assert_not_awaited()
 
 
 _COPY = 24 * _GIB + image_flatten_module.FLATTEN_DISK_MARGIN_BYTES
