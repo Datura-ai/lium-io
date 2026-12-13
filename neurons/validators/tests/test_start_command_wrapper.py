@@ -234,6 +234,57 @@ async def test_the_shell_probe_is_auto_removed_and_labelled_so_a_dead_validator_
     assert api_client.wait.call_args.kwargs["condition"] == "removed"
 
 
+class _FakeDaemon:
+    """QA lio#2768 at b2295ec: a daemon whose image has a VOLUME, with or without a working docker-init."""
+
+    def __init__(self, *, has_init: bool):
+        self.has_init, self.containers_, self.volumes = has_init, {}, set()
+
+    def create_host_config(self, **kwargs):
+        return kwargs
+
+    def containers(self, **_):
+        return []
+
+    def create_container(self, *, host_config, **_):
+        self.containers_["probe"] = host_config
+        self.volumes.add("anon-probe")  # the image's VOLUME
+        return {"Id": "probe"}
+
+    def start(self, cid):
+        if self.containers_[cid].get("init") and not self.has_init:
+            raise RuntimeError("docker-init binary not found")
+
+    def wait(self, cid, **_):
+        if self.containers_[cid].get("auto_remove"):
+            del self.containers_[cid]
+            self.volumes.discard("anon-probe")  # dockerd's auto-remove takes anonymous volumes with it
+        return {"StatusCode": 0}
+
+    def remove_container(self, cid, *, force=False, v=False):
+        if cid not in self.containers_:
+            raise NotFound(cid)
+        self.containers_.pop(cid)
+        if v:
+            self.volumes.discard("anon-probe")
+
+
+@pytest.mark.parametrize("has_init", [True, False])
+@pytest.mark.asyncio
+async def test_the_shell_probe_on_an_image_with_a_volume_leaves_no_container_or_volume(has_init):
+    daemon = _FakeDaemon(has_init=has_init)
+    assert await RentalDockerSdkClient(daemon).image_runs_shell(image="vol:tag") is has_init
+    assert (daemon.containers_, daemon.volumes) == ({}, set())
+
+
+@pytest.mark.asyncio
+async def test_a_daemon_without_docker_init_still_starts_the_pod_as_on_main():
+    # the probe starts like the wrapped pod (init), so it answers no here and the pod keeps its own command, no init
+    image_runs_shell = await RentalDockerSdkClient(_FakeDaemon(has_init=False)).image_runs_shell(image="vol:tag")
+    spec = _run_spec(startup_commands="python train.py", image_runs_shell=image_runs_shell)
+    assert (spec.entrypoint, spec.command, spec.init) == (None, ("python", "train.py"), False)
+
+
 @pytest.mark.asyncio
 async def test_the_next_probe_removes_only_leftover_probes_older_than_the_probe_deadline():
     api_client = Mock()
