@@ -1834,6 +1834,50 @@ def test_the_forward_jump_goes_just_ahead_of_the_first_rule_that_can_let_traffic
     assert (state / "DOCKER-USER").read_text().splitlines()[1:] == ["ACCEPT -d 10.0.0.0/8", "RETURN"]
 
 
+def test_a_forward_without_a_jump_to_docker_user_gets_one_behind_the_hosts_drops(tmp_path):
+    """Stand 2678-04: the rules living in DOCKER-USER see forwarded traffic only through FORWARD's jump to it."""
+    env, state = _stub_host(tmp_path)
+    (state / "FORWARD").write_text("DROP -d 10.0.0.0/8\nACCEPT -i eth0\n")
+
+    subprocess.run(["sh", "-c", link_local_drop_script("br-0123456789ab", [])], env=env, check=True)
+
+    ours = rental_egress.FORWARD_CHAINS[0]
+    assert (state / "FORWARD").read_text().splitlines() == ["DROP -d 10.0.0.0/8", ours, "DOCKER-USER", "ACCEPT -i eth0"]
+
+
+# iptables-nft 1.8.7 lists a chain that does not exist as an incompatible one
+_LISTS_MISSING_AS_INCOMPATIBLE = (
+    'case "$op" in -L|-S) [ -n "$chain" ] && [ "$chain" != FORWARD ] && [ ! -f "$STATE/$chain" ] && '
+    "{ echo \"iptables v1.8.7 (nf_tables): chain \\`$chain' in table \\`filter' is incompatible, use 'nft' tool.\" >&2; "
+    "exit 1; };; esac"
+)
+
+
+@pytest.mark.parametrize("docker_user", [True, False], ids=["chains-missing", "docker-user-missing"])
+def test_cleanup_on_an_iptables_that_lists_a_missing_chain_as_incompatible_exits_clean(tmp_path, docker_user):
+    """Stand 2678-03: a chain that is not there is done, whatever the listing error says."""
+    env, state = _stub_host(tmp_path, _LISTS_MISSING_AS_INCOMPATIBLE)
+    if not docker_user:
+        (state / "DOCKER-USER").unlink()
+    (state / "FORWARD").write_text("ACCEPT\n")
+
+    done = subprocess.run(["sh", "-c", link_local_cleanup_script()], env=env, capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    assert not {*CHAINS, *rental_egress.FORWARD_CHAINS} & {p.name for p in state.iterdir()}
+
+
+def test_cleanup_still_reports_a_chain_that_exists_but_cannot_be_listed(tmp_path):
+    env, state = _stub_host(tmp_path, '[ "$op $chain" = "-L LIUM-EGRESS-HOST-A" ] && { echo "incompatible" >&2; exit 1; }')
+    (state / "FORWARD").write_text("")
+    (state / CHAINS[0]).write_text("-j DROP\n")
+
+    done = subprocess.run(["sh", "-c", link_local_cleanup_script()], env=env, capture_output=True, text=True)
+
+    assert done.returncode == 4 and "incompatible" in done.stderr
+    assert (state / CHAINS[0]).exists()
+
+
 def _local_runner(env):
     """Runs the helper commands here, with iptables resolved on PATH (the stub) instead of in the host root."""
 
@@ -2586,7 +2630,7 @@ def _modelled_host(tmp_path, *, docker_user: bool, systemd: bool = True):
 def test_forward_always_jumps_to_our_chain_whoever_made_docker_user(tmp_path, docker_user):
     """No DOCKER-USER chain: it is created. With no FORWARD jump to DOCKER-USER (restored by a host firewall, or left
     by a dockerd that does not manage iptables) FORWARD still jumps to our chain itself, so the rules never sit where
-    no traffic passes, and no jump to the host's DOCKER-USER rules is added."""
+    no traffic passes; the jump to DOCKER-USER is put back behind ours, as main did, and kept single."""
     state, root, env = _modelled_host(tmp_path, docker_user=docker_user)
     script = link_local_drop_script("br-0123456789ab", [], str(root))
 
@@ -2594,8 +2638,8 @@ def test_forward_always_jumps_to_our_chain_whoever_made_docker_user(tmp_path, do
         done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
         assert done.returncode == 0, done.stderr
     [(_, rules)] = _jumps_and_rules(state)
-    [ours] = (state / "FORWARD").read_text().split()
-    assert ours in rental_egress.FORWARD_CHAINS
+    [ours, docker_user] = (state / "FORWARD").read_text().split()  # stand 2678-04: DOCKER-USER's own rules see traffic
+    assert ours in rental_egress.FORWARD_CHAINS and docker_user == "DOCKER-USER"
     assert (state / ours).read_text().splitlines() == rules
     assert rules == [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
 
@@ -2663,8 +2707,8 @@ def test_the_rules_are_back_before_dockerd_starts_a_container_after_a_reboot(tmp
 
     assert restored.returncode == 0, restored.stderr
     [(_, rules)] = _jumps_and_rules(state)
-    [ours] = (state / "FORWARD").read_text().split()
-    assert ours in rental_egress.FORWARD_CHAINS
+    [ours, docker_user] = (state / "FORWARD").read_text().split()
+    assert ours in rental_egress.FORWARD_CHAINS and docker_user == "DOCKER-USER"
     assert (state / ours).read_text().splitlines() == rules
     assert rules == [
         f"-i {i} -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for i in ("br-0123456789ab", "docker0") for p in ("tcp", "udp")
@@ -2696,8 +2740,8 @@ def test_a_release_without_the_forward_guard_rewriting_the_boot_copy_never_takes
         booted = subprocess.run(["sh", str(root / script.lstrip("/"))], env=env, capture_output=True, text=True)
         assert booted.returncode == 0, booted.stderr
 
-    [ours] = (state / "FORWARD").read_text().split()
-    assert ours in rental_egress.FORWARD_CHAINS
+    [ours, docker_user] = (state / "FORWARD").read_text().split()
+    assert ours in rental_egress.FORWARD_CHAINS and docker_user == "DOCKER-USER"
     drops = [f"-i br-0123456789ab -d {LINK_LOCAL_CIDR} -p {p} ! --dport 53 -j DROP" for p in ("tcp", "udp")]
     assert (state / ours).read_text().splitlines() == drops
 

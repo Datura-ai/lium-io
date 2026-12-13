@@ -216,7 +216,10 @@ def is_rental_network(name: str) -> bool:
 _BACKEND_PROBE = (
     "IPT=; ERRS=; FOUND=; for B in iptables-nft iptables-legacy iptables; do "
     'ERR=$($HOST_NS $B -L DOCKER-USER -n 2>&1 >/dev/null) && { IPT="$HOST_NS $B"; break; }; '
-    '[ $? -eq 127 ] || { FOUND=1; case "$ERR" in *"No chain"*|*"does not exist"*) ;; *) ERRS="$ERRS$B: $ERR; ";; esac; }; '
+    '[ $? -eq 127 ] || { FOUND=1; case "$ERR" in *"No chain"*|*"does not exist"*) ;; '
+    # some builds list a missing chain as incompatible: absent only while FORWARD reads and jumps to no DOCKER-USER
+    "*ncompatible*) F=$($HOST_NS $B -S FORWARD 2>&1) && ! printf '%s\\n' \"$F\" | grep -qE -- ' -[jg] DOCKER-USER( |$)' "
+    '|| ERRS="$ERRS$B: $ERR; ";; *) ERRS="$ERRS$B: $ERR; ";; esac; }; '
     "done"
 )
 
@@ -243,24 +246,38 @@ _DETACH_OLD_JUMPS = (
 )
 
 
+# Targets a DOCKER-USER rule ahead of our jump may have without letting link-local traffic past it.
+_NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG", "MARK", "CONNMARK")
+# FORWARD's own jump to the new chain goes just ahead of the first rule that can let traffic through: the host's rules
+# that only drop, reject, log or mark stay ahead of it, and none of the host's rules moves. Our chains only drop and
+# otherwise return, so nothing the host's rules block can get through by being reached later.
+_FORWARD_AT = (
+    'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; '
+    "AT=$(printf '%s\\n' \"$FWD\" | awk '$1 != \"-A\" { next } "
+    '{ t = ""; for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") { t = $(i + 1); break } } '
+    f't == "" || t ~ /^({"|".join(_NOT_LETTING_THROUGH)})$/ {{ n++; next }} {{ exit }} END {{ print n + 1 }}\')'
+)
+
 # No DOCKER-USER in any backend while an iptables answers: create it with the host's own ``iptables`` (the one dockerd
-# uses). A failed probe stays an error (4); only a host without any iptables is 3. FORWARD's jump to DOCKER-USER is the
-# host's: our drops are reached by FORWARD's own jump to our chain, so the host's rules are never reordered.
+# uses). A failed probe stays an error (4); only a host without any iptables is 3. A FORWARD without a jump to
+# DOCKER-USER gets one (the rules there see no forwarded traffic otherwise), placed like our own FORWARD jump: behind
+# the host's leading drop-only rules, so nothing DOCKER-USER accepts takes effect ahead of them; the host's jump stays.
 _ENSURE_DOCKER_USER = (
     '[ -n "$IPT" ] || { [ -n "$ERRS" ] && { printf %s "$ERRS" >&2; exit 4; }; '
     'for B in iptables iptables-nft iptables-legacy; do $HOST_NS $B -L FORWARD -n >/dev/null 2>&1 && '
     '{ IPT="$HOST_NS $B"; break; }; done; '
     f'[ -n "$IPT" ] || {{ echo "{NO_IPTABLES}" >&2; exit 3; }}; '
     "$IPT -N DOCKER-USER 2>/dev/null; "
-    '$IPT -L DOCKER-USER -n >/dev/null || { echo "DOCKER-USER not created" >&2; exit 4; }; }'
+    '$IPT -L DOCKER-USER -n >/dev/null || { echo "DOCKER-USER not created" >&2; exit 4; }; }; '
+    "$IPT -C FORWARD -j DOCKER-USER 2>/dev/null; RC=$?; "
+    f'[ $RC -eq 0 ] || {{ [ $RC -eq 1 ] && {{ {_FORWARD_AT}; $IPT -I FORWARD "$AT" -j DOCKER-USER; }}; }} || '
+    'fail "FORWARD jump to DOCKER-USER not ensured"'
 )
 # A read changes nothing: no DOCKER-USER chain is reported (exit 3), never created.
 _NEED_DOCKER_USER = (
     '[ -n "$IPT" ] || { [ -n "$ERRS" ] && { printf %s "$ERRS" >&2; exit 4; }; '
     f'echo "{NO_DOCKER_USER}" >&2; exit 3; }}'
 )
-# Targets a DOCKER-USER rule ahead of our jump may have without letting link-local traffic past it.
-_NOT_LETTING_THROUGH = ("DROP", "REJECT", "LOG", "NFLOG", "MARK", "CONNMARK")
 
 
 def _first_ours(listing: str, chains: tuple[str, str]) -> str:
@@ -281,16 +298,7 @@ def _unhook(hook: str, var: str) -> str:
 
 
 _FORWARD_OURS = _first_ours("FWD", FORWARD_CHAINS)
-# FORWARD's own jump to the new chain goes just ahead of the first rule that can let traffic through: the host's rules
-# that only drop, reject, log or mark stay ahead of it, and none of the host's rules moves. Our chains only drop and
-# otherwise return, so nothing the host's rules block can get through by being reached later.
-_FORWARD_JUMP = (
-    'FWD=$($IPT -S FORWARD) || fail "FORWARD not readable"; '
-    "AT=$(printf '%s\\n' \"$FWD\" | awk '$1 != \"-A\" { next } "
-    '{ t = ""; for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") { t = $(i + 1); break } } '
-    f't == "" || t ~ /^({"|".join(_NOT_LETTING_THROUGH)})$/ {{ n++; next }} {{ exit }} END {{ print n + 1 }}\'); '
-    '$IPT -I FORWARD "$AT" -j $FNEW || fail "FORWARD jump not inserted"'
-)
+_FORWARD_JUMP = f'{_FORWARD_AT}; $IPT -I FORWARD "$AT" -j $FNEW || fail "FORWARD jump not inserted"'
 # targets that set the mark a rule ahead may match
 _SETS_MARK = ("MARK", "CONNMARK", "TPROXY")
 # The chain in force: the first of our two that DOCKER-USER jumps to unconditionally, whatever is ahead of it. The swap
@@ -605,14 +613,18 @@ def link_local_cleanup_script(host_root: str = HOST_ROOT) -> str:
     ]
     # FORWARD's pair first: its jump goes ahead of the host's rules, so it must not outlive DOCKER-USER's drops
     for chain in FORWARD_CHAINS + CHAINS:
-        # a chain iptables says does not exist is done; one that exists must lose its jumps, rules and itself
+        # a chain iptables says does not exist is done; one that exists must lose its jumps, rules and itself. Some
+        # builds list a missing chain with another error: a chain that can then be created did not exist (it is removed
+        # again); one that cannot is a real failed read.
         steps.append((
             f"remove-{chain}",
             f"if ERR=$($IPT -n -L {chain} 2>&1 >/dev/null); then "
             f"for C in DOCKER-USER FORWARD; do while $IPT -D $C -j {chain} 2>/dev/null; do :; done; "
             f"if $IPT -C $C -j {chain} 2>/dev/null; then echo 'jump to {chain} not removed' >&2; exit 4; fi; done; "
             f"$IPT -F {chain} || fail; $IPT -X {chain} || fail; "
-            f'else case "$ERR" in *"No chain"*|*"does not exist"*) ;; *) echo "$ERR" >&2; exit 4;; esac; fi'
+            f'else case "$ERR" in *"No chain"*|*"does not exist"*) ;; '
+            f'*) if $IPT -N {chain} 2>/dev/null; then $IPT -X {chain} || fail; '
+            f'else echo "$ERR" >&2; exit 4; fi;; esac; fi'
         ))
     # the counting chain goes with them; one iptables cannot list is left (measurement only, never an error here)
     steps.append((
