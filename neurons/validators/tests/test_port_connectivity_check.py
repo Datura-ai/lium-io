@@ -672,6 +672,38 @@ async def test_rented_node_keeps_verified_sysbox_when_the_sysbox_test_timed_out(
     assert ("miner-hotkey", "executor-123") in redis_service.sysbox_verified
 
 
+SYSBOX_FS_DOWN_SPECS = {
+    "sysbox_runtime": False,
+    "sysbox_runtime_scrape_error": (
+        "Sysbox runtime does not support GPU access. docker: Error response from daemon: failed to create task for "
+        "container: failed to create shim task: OCI runtime create failed: failed to get config from sysbox-fs: rpc "
+        "error: code = Unavailable desc = connection error: dial unix /run/sysbox/sysfs.sock: connect: connection "
+        "refused"
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dind_ok", [False, True])
+async def test_rented_node_whose_scrape_saw_sysbox_fs_down_publishes_no_sysbox_over_its_last_pass(
+    context_factory, dind_ok
+):
+    """The scrape's sysbox-runc run was refused by a dead sysbox-fs: a failure observed, not nothing measured. Before,
+    a refused probe brought back the earlier pass, so the node was published with Sysbox while every create failed."""
+    redis_service = DummyRedis()
+    redis_service.sysbox_verified[("miner-hotkey", "executor-123")] = 86400
+    state = replace(_rented_state(), specs=SYSBOX_FS_DOWN_SPECS)
+    ctx = _verified_ctx(context_factory, redis_service=redis_service, state=state, dind_ok=dind_ok, sysbox_measured=None)
+
+    result = await PortConnectivityCheck().run(ctx)
+
+    assert result.updates["state"].sysbox_runtime is False
+    assert result.updates["state"].specs["sysbox_runtime"] is False
+    assert "sysbox-fs" in result.updates["state"].specs["sysbox_runtime_scrape_error"]
+    assert "sysbox_from_last_verified" not in result.updates["default_extra"]
+    assert redis_service.sysbox_verified == {}
+
+
 @pytest.mark.asyncio
 async def test_rented_node_without_a_verified_sysbox_keeps_the_current_behaviour(context_factory):
     """No pass on record: a refused probe on a rented node still records no sysbox."""

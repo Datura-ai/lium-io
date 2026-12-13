@@ -32,6 +32,15 @@ logger = logging.getLogger(__name__)
 # machine_scrape.py check_sysbox_gpu_compatibility's message when its 30 s `docker run --runtime=sysbox-runc` timed
 # out: a busy host, not a verdict on Sysbox
 SYSBOX_TEST_TIMED_OUT = "Test command timed out."
+# docker's stderr in that message when Sysbox's own daemons refused the create ("failed to get config from sysbox-fs:
+# ... connection refused"): the test ran and measured Sysbox down, unlike a timeout or a refused DinD probe
+SYSBOX_DAEMON_DOWN_MARKERS = ("sysbox-fs", "sysbox-mgr")
+
+
+def scrape_measured_sysbox_down(specs: dict | None) -> bool:
+    error = (specs or {}).get("sysbox_runtime_scrape_error")
+    return isinstance(error, str) and any(marker in error for marker in SYSBOX_DAEMON_DOWN_MARKERS)
+
 
 VERIFIED_PORTS_MEMORY_TTL_SECONDS = 24 * 3600
 # cycle time the DinD create leaves for the checks after it (a rented node's reads take up to ~4 min), so a slow
@@ -801,6 +810,12 @@ class PortConnectivityCheck:
                     # DAH-5244: a deferred cycle republishes this memory, so a cycle an unrented node ends
                     # without sysbox forgets it - the next deferral may not pass SysboxRequired on it
                     await redis.clear_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
+                return _SysboxMemoryUpdate(is_saved=True)
+            if not sysbox_now and scrape_measured_sysbox_down(ctx.state.specs):
+                # the scrape's own sysbox-runc run was refused by a dead Sysbox daemon: a failure observed, not
+                # nothing measured, so the earlier pass neither stands in for it nor survives it. No probe is added:
+                # a rented node's probe still runs as the scrape said, without sysbox-runc
+                await redis.clear_sysbox_verified(ctx.miner_hotkey, ctx.executor.uuid)
                 return _SysboxMemoryUpdate(is_saved=True)
             # a probe that reached its container with sysbox-runc but whose Sysbox test timed out measured nothing too
             if sysbox_now or (result.dind_ok and not (sysbox_probed and result.sysbox_measured is None)):
