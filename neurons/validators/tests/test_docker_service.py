@@ -14856,6 +14856,7 @@ def test_a_start_holding_the_host_start_lock_fails_the_fence_whatever_the_redis_
         ("read_back", True, False, False),  # a customer create is no probe
         ("ensure_network", True, True, False),  # 2544-39: the bridge set-up fails the probe as on main
         ("validator_write", False, True, False),  # 2544-39: an older executor's validator-side write, as on main
+        ("read_back", False, True, True),  # the read-back after an older executor's validator-side write
     ],
 )
 async def test_only_a_probe_cut_inside_the_executors_pre_start_guard_is_marked_as_in_rental_egress(
