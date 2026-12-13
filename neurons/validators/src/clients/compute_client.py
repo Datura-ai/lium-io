@@ -44,6 +44,7 @@ from payload_models.payloads import (
     FailedContainerErrorTypes,
     FailedContainerRequest,
     ExecutorRentFinishedRequest,
+    GpuResetErrorCode,
     GpuResetResultReceipt,
     AwaitedGpuResets,
     ForcedValidationCycleRequest,
@@ -93,13 +94,21 @@ from core.config import settings
 from core.utils import _m, get_extra_info
 from clients.subtensor_client import SubtensorClient
 from services.docker_service import create_steps_after_reply, executor_key, inflight_creates
-from services.gpu_reset import renter_gpu_reset_in_progress, renter_gpu_reset_recent, reset_caused
+from services.gpu_reset import (
+    RESET_RUN_BOUND_SECONDS,
+    RESET_RUN_ENDED_AFTER_SECONDS,
+    renter_gpu_reset_in_progress,
+    renter_gpu_reset_recent,
+    reset_caused,
+    reset_run_deadline,
+)
 from services.miner_service import _KEY_REMOVALS_AFTER_STOP_RETRY, MinerService
 from services.task.event_report_fit import MAX_FRAME_BYTES
 from incentive.rental_price import ExecutorEstimateParams, RentalPriceSnapshot, estimate_executor
 from services.redis_service import (
     BackendCommand,
     ConnectorLeadLost,
+    CUT_OFF_OWNER,
     DUPLICATED_MACHINE_SET,
     EXECUTORS_UPTIME_PREFIX,
     GPU_ESTIMATES_CHANNEL,
@@ -1154,8 +1163,8 @@ class ComputeClient:
         redis_service = self.miner_service.redis_service
         # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs
         kept = isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
-        claim = BackendCommand(state="running", owner=uuid4().hex, kept=kept).model_dump_json()
-        lead_refused = False
+        started_at = time.time() if kept else None
+        claim = BackendCommand(state="running", owner=uuid4().hex, kept=kept, started_at=started_at).model_dump_json()
         while True:
             try:
                 # the token is read on each try: the lead keeper re-takes an expired lead under a new one
@@ -1165,21 +1174,13 @@ class ComputeClient:
                 break
             except ConnectorLeadLost:
                 # nothing claimed or run: the keeper re-takes a free lead, or exits once another connector holds it
-                lead_refused = True
                 logger.warning(_m(
                     "Backend command waits for the connector lead",
                     extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
                 ))
             except Exception:
-                # once the lead was refused, running without the fenced claim could run under a superseded connector
-                if not kept and not lead_refused:
-                    logger.exception(_m(
-                        "Backend command dedup failed open",
-                        extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
-                    ))
-                    return await self._run_miner_job(job_request)
-                # the claim may have landed with its reply lost: the same claim again finds it this run's (kept), or a
-                # command refused the lead keeps waiting for it
+                # never run unclaimed: the claim may have landed with its reply lost, and the same claim again finds it
+                # this run's, so its answer is stored for a resend to replay
                 logger.exception("Failed to claim backend command %s; retrying", command_id)
             await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
         if existing is not None:
@@ -1190,18 +1191,33 @@ class ComputeClient:
                 f"index kept reset answer {command_id}",
                 lambda: redis_service.index_kept_reset_answer(job_request.pod_id, command_id),
             )
+        # a connector that lost the lead, or a claim a new leader's start cut off, runs nothing: the run is the new
+        # leader's to answer. A freeze after this check is closed by the reset run's deadline on every host step
+        if not await self._until_stored(
+            f"check the claim of backend command {command_id}",
+            lambda: redis_service.holds_backend_command(
+                command_id, claim, CONNECTOR_LEAD_LOCK_KEY, self._lead_lock.local.token
+            ),
+        ):
+            logger.warning(_m(
+                "Backend command superseded before its run: not run",
+                extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
+            ))
+            return None
 
         responses: list[str] = []
         token = command_responses.set(responses)
         # a kept answer is published only once stored: a receipt for it must never find the claim still running
         held: list | None = [] if kept else None
         held_token = _held_kept_answers.set(held)
+        deadline_token = reset_run_deadline.set(started_at + RESET_RUN_BOUND_SECONDS if kept else None)
         succeeded = False
         try:
             result = await self._run_miner_job(job_request)
             succeeded = True
             return result
         finally:
+            reset_run_deadline.reset(deadline_token)
             _held_kept_answers.reset(held_token)
             command_responses.reset(token)
             # A failure without any answer releases the claim so a retry can run.
@@ -1236,8 +1252,33 @@ class ComputeClient:
         self, job_request: BaseServerRequest, existing: BackendCommand
     ) -> None:
         command_id = job_request.command_id
-        # a reset cut off by a connector start is finished with no responses: its result is unknown, so it is never
-        # answered or run again, and the backend's own deadline for the reset ends its hold on the pod
+        if existing.owner == CUT_OFF_OWNER and not existing.responses:
+            # a reset cut off by a connector start is never run again; once its run has surely ended on the host, the
+            # resend gets a failed "outcome unknown", stored so every later resend replays the same answer
+            if existing.started_at is not None and time.time() < existing.started_at + RESET_RUN_ENDED_AFTER_SECONDS:
+                logger.info(_m(
+                    "Cut-off GPU reset may still run on the host: not answered yet",
+                    extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
+                ))
+                return
+            answer = PodGpuResetResult(
+                miner_hotkey=job_request.miner_hotkey,
+                executor_id=job_request.executor_id,
+                pod_id=job_request.pod_id,
+                workload_kind=job_request.workload_kind,
+                request_id=job_request.request_id,
+                ok=False,
+                error_code=GpuResetErrorCode.OutcomeUnknown,
+                detail="a validator restart cut this reset off: it was not run again, and its effect on the pod is unknown",
+                pod_stopped=None,
+            ).model_dump_json()
+            stored = await self._until_stored(
+                f"answer cut-off reset {command_id}",
+                lambda: self.miner_service.redis_service.answer_cut_off_reset(command_id, answer),
+            )
+            if stored is None:
+                return  # its receipt or the pod's delete dropped it meanwhile
+            existing = stored
         if existing.state == "finished":
             try:
                 replies = [BaseValidatorResponse.parse(raw) for raw in existing.responses]

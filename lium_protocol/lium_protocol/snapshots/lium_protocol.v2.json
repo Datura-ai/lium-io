@@ -3762,7 +3762,8 @@
         "ExecutorUnreachable",
         "ClockLockNotSupported",
         "GpusLostOnHost",
-        "ResetUnconfirmed"
+        "ResetUnconfirmed",
+        "OutcomeUnknown"
       ],
       "title": "GpuResetErrorCode",
       "type": "string"

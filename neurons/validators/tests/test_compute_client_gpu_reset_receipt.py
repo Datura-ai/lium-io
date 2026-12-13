@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -11,6 +12,7 @@ from payload_models.payloads import (
     AwaitedGpuResets,
     ContainerDeleteOnNodeLeftRequest,
     ContainerDeleteRequest,
+    GpuResetErrorCode,
     GpuResetResultReceipt,
     PodGpuResetResult,
     ResetPodGpuRequest,
@@ -370,10 +372,92 @@ async def test_a_connector_taking_the_lead_from_a_frozen_one_never_runs_its_rese
     await client.miner_driver(reset())  # a later resend
 
     assert len(runs) == 1
-    # its result is unknown: nothing is published, not even the frozen run's own result, until the backend's deadline
+    # its result is unknown: nothing is published, not even the frozen run's own result, while it may still run
     assert client.message_queue == []
     marker = BackendCommand.model_validate_json(await kept_answer(client))
     assert (marker.state, marker.owner, marker.responses) == ("finished", CUT_OFF_OWNER, [])
+
+
+A_DAY = 24 * 3600  # far past any reset run's bound
+
+
+async def cut_off(client, started_at):
+    marker = BackendCommand(state="finished", owner=CUT_OFF_OWNER, kept=True, started_at=started_at)
+    await client.miner_service.redis_service.redis.set(BACKEND_COMMAND_PREFIX + "reset", marker.model_dump_json())
+
+
+@pytest.mark.asyncio
+async def test_the_cut_off_keeps_the_runs_start_time(client):
+    service = client.miner_service.redis_service
+    claim = BackendCommand(state="running", owner="run", kept=True, started_at=123.0).model_dump_json()
+    await service.claim_backend_command("reset", claim, LEAD_KEY, LEAD_TOKEN)
+
+    await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
+
+    marker = BackendCommand.model_validate_json(await kept_answer(client))
+    assert (marker.owner, marker.started_at) == (CUT_OFF_OWNER, 123.0)
+
+
+@pytest.mark.asyncio
+async def test_a_resend_of_a_cut_off_reset_that_may_still_run_gets_no_answer(client):
+    await cut_off(client, time.time())
+
+    await client.miner_driver(reset())
+
+    assert client.message_queue == []
+    client.miner_service.handle_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_resend_of_a_cut_off_reset_past_its_bound_gets_one_outcome_unknown_and_no_run(client):
+    await cut_off(client, time.time() - A_DAY)
+
+    await client.miner_driver(reset())
+
+    [answer] = client.message_queue
+    assert (answer.ok, answer.error_code, answer.pod_stopped) == (False, GpuResetErrorCode.OutcomeUnknown, None)
+    client.miner_service.handle_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_later_resend_of_a_cut_off_reset_replays_the_stored_outcome_unknown(client):
+    await cut_off(client, time.time() - A_DAY)
+    await client.miner_driver(reset())
+
+    await client.miner_driver(reset())
+
+    first, second = client.message_queue
+    assert first == second and first.error_code == GpuResetErrorCode.OutcomeUnknown
+    assert len(BackendCommand.model_validate_json(await kept_answer(client)).responses) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_reset_stored_without_a_start_time_is_answered_at_once(client):
+    # written by a validator from before the start time existed
+    old = json.dumps({"state": "finished", "owner": CUT_OFF_OWNER, "responses": [], "kept": True})
+    await client.miner_service.redis_service.redis.set(BACKEND_COMMAND_PREFIX + "reset", old)
+
+    await client.miner_driver(reset())
+
+    [answer] = client.message_queue
+    assert answer.error_code == GpuResetErrorCode.OutcomeUnknown
+
+
+@pytest.mark.asyncio
+async def test_a_reset_whose_claim_a_new_leaders_start_cut_off_before_its_run_runs_nothing(client):
+    service = client.miner_service.redis_service
+    claim = service.claim_backend_command
+
+    async def cut_off_after_the_claim(*args):
+        held = await claim(*args)
+        await service.clear_running_backend_commands(LEAD_KEY, LEAD_TOKEN)
+        return held
+
+    service.claim_backend_command = cut_off_after_the_claim
+    await client.miner_driver(reset())
+
+    client.miner_service.handle_container.assert_not_awaited()
+    assert client.message_queue == []
 
 
 def an_earlier_validators_start_up_clear(redis):

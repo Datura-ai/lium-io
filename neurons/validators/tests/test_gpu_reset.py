@@ -297,6 +297,79 @@ async def test_resets_the_pods_gpus_and_starts_the_container_again():
     start.assert_awaited_once()
 
 
+_DEADLINE_PREFIX = re.compile(r'\[ "\$\(date \+%s\)" -lt (\d+) \] \|\| exit 124; exec timeout -k 2 (\d+) /bin/sh -c ')
+
+
+class HostWithClock(FakeHost):
+    """A host whose clock reads clock_offset seconds ahead; a step carrying the host deadline runs its own command."""
+
+    def __init__(self, clock_offset=0, **kwargs):
+        super().__init__(**kwargs)
+        self.clock_offset = clock_offset
+        self.sent: list[str] = []
+
+    async def run(self, cmd: str, *, timeout: int = 60, retryable: bool = True, **_):
+        if cmd == "date +%s":
+            return make_command_result(True, f"{int(time.time() + self.clock_offset)}\n")
+        self.sent.append(cmd)
+        prefix = _DEADLINE_PREFIX.match(cmd)
+        assert prefix, f"a host step without the host deadline: {cmd}"
+        return await super().run(shlex.split(cmd[prefix.end():])[0], timeout=timeout, retryable=retryable)
+
+
+async def _kept_reset(host: FakeHost, deadline: float, **kwargs):
+    token = gpu_reset.reset_run_deadline.set(deadline)
+    try:
+        return await _reset(host, **kwargs)
+    finally:
+        gpu_reset.reset_run_deadline.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_every_host_step_of_a_kept_reset_carries_the_hosts_deadline_and_its_own_limit():
+    host = HostWithClock(clock_offset=1000, apps=[(4242, U[1])])
+    deadline = time.time() + 600
+
+    report, start = await _kept_reset(host, deadline)
+
+    assert report.ok and report.container_restarted
+    host_deadline = int(deadline + 1000)
+    assert host.sent and all(host_deadline - 2 <= int(_DEADLINE_PREFIX.match(c).group(1)) <= host_deadline for c in host.sent)
+    stop = next(c for c in host.sent if "docker stop" in c)
+    assert _DEADLINE_PREFIX.match(stop).group(2) == str(gpu_reset._STOP_TIMEOUT_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_a_kept_reset_past_its_deadline_sends_no_host_step_and_starts_nothing():
+    host = HostWithClock()
+
+    report, start = await _kept_reset(host, time.time() - 1)
+
+    assert host.sent == [] and not report.ok
+    start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_kept_reset_frozen_past_its_deadline_after_its_stop_takes_no_further_host_step(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(gpu_reset.time, "time", lambda: now[0])
+
+    class FreezesAfterTheStop(HostWithClock):
+        async def run(self, cmd: str, **kwargs):
+            result = await super().run(cmd, **kwargs)
+            if "docker stop" in cmd:
+                now[0] += 3600
+            return result
+
+    host = FreezesAfterTheStop(apps=[(4242, U[1])])
+
+    report, start = await _kept_reset(host, 1600.0)
+
+    assert host.commands[-1] == f"/usr/bin/docker stop -t 10 {NAME}"
+    assert not report.ok and not report.container_restarted
+    start.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_one_index_resets_only_that_gpu():
     host = FakeHost()

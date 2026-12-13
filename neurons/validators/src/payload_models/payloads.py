@@ -968,6 +968,8 @@ class GpuResetErrorCode(enum.Enum):
     ExecutorUnreachable = "ExecutorUnreachable"
     ClockLockNotSupported = "ClockLockNotSupported"
     GpusLostOnHost = "GpusLostOnHost"
+    # a reset a connector restart cut off: never run again, its effect on the host unknown (lium_protocol)
+    OutcomeUnknown = "OutcomeUnknown"
 
 
 class GpuResetOutcome(BaseModel):

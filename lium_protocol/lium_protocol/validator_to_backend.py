@@ -603,6 +603,8 @@ class GpuResetErrorCode(enum.Enum):
     GpusLostOnHost = "GpusLostOnHost"
     # a clock reset (-rac/-rmc after a successful -rgc) gave no answer, so it could not be confirmed
     ResetUnconfirmed = "ResetUnconfirmed"
+    # a reset whose run a connector restart cut off: it is never run again, and what it did on the host is not known
+    OutcomeUnknown = "OutcomeUnknown"
 
 
 class GpuResetOutcome(pydantic.BaseModel):
