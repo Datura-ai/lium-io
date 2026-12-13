@@ -100,7 +100,7 @@ async def _with_kernel_gpu_uuids(ctx: Context) -> Context:
         return ctx
     specs = ctx.state.specs
     if views.view.uuids is not None:
-        specs = {**specs, "kernel_gpu_uuids": views.view.uuids, "kernel_gpu_uuids_validator_read": True}
+        specs = {**specs, "kernel_gpu_uuids": views.view.uuids}
     state = replace(
         ctx.state,
         kernel_gpu_uuids=views.view.uuids,

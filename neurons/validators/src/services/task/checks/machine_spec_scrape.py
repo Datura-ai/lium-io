@@ -85,7 +85,7 @@ def _deobfuscate(spec: dict[str, Any], obfuscation_keys: dict[str, str] | None) 
 
 # Spec keys only the validator's own kernel read writes (BannedProviderCheck, the GPU loss hold): the executor's
 # document never supplies them, so a read that fails or is skipped sends no kernel list instead of the host's.
-VALIDATOR_KERNEL_KEYS = ("kernel_gpu_uuids", "kernel_gpu_uuids_last_seen", "kernel_gpu_uuids_validator_read")
+VALIDATOR_KERNEL_KEYS = ("kernel_gpu_uuids", "kernel_gpu_uuids_last_seen")
 
 
 def _normalize_liumd_document(raw: dict[str, Any]) -> dict[str, Any]:

@@ -82,9 +82,6 @@ async def test_provider_ban_catches_spoofed_uuid_through_the_kernel_view(context
     assert result.event.what_we_saw["kernel_gpu_uuids"] == [REAL]
     assert result.event.what_we_saw["reported_uuids_differ_from_kernel"] is True
     assert result.updates["is_provider_banned"] is True
-    # the list in the specs is marked as the validator's own read
-    assert result.updates["state"].specs["kernel_gpu_uuids"] == [REAL]
-    assert result.updates["state"].specs["kernel_gpu_uuids_validator_read"] is True
 
 
 @pytest.mark.asyncio
@@ -105,7 +102,6 @@ async def test_kernel_list_read_through_an_overlay_is_not_trusted_and_fails(cont
         "/proc/driver/nvidia/gpus/0001:00:00.0 tmpfs"
     ]
     assert "kernel_gpu_uuids" not in result.updates["state"].specs
-    assert "kernel_gpu_uuids_validator_read" not in result.updates["state"].specs
     assert "is_provider_banned" not in result.updates
     assert result.fatal is True
 
