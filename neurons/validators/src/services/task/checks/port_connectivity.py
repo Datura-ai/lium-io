@@ -338,10 +338,10 @@ class PortConnectivityCheck:
                 sysbox_runtime=True,
             )
         if rented_executor is not None and scrape_measured_sysbox_down(ctx.state.specs):
-            # a measured Sysbox failure on a rented node: the backend reads the report's host runtime fault, so it
-            # can stop a renter's reboot into the same refusal; nothing measured (a timeout, a refused probe) sets none
+            # a measured Sysbox failure on a rented node gets its own field, so the backend can refuse a renter's reboot
+            # into the same refusal; not host_runtime_fault, which stops billing. Nothing measured sets none.
             extra_info["sysbox_daemon_down"] = True
-            updated_state = replace(updated_state, host_runtime_fault=True)
+            updated_state = replace(updated_state, sysbox_daemon_down=True)
         if ports_saved and sysbox_memory.is_saved:
             _record_completed_check_save_time(readiness_key)
 

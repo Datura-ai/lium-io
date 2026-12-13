@@ -685,12 +685,13 @@ SYSBOX_FS_DOWN_SPECS = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dind_ok", [False, True])
-async def test_rented_node_whose_scrape_saw_sysbox_fs_down_keeps_its_pass_and_reports_a_runtime_fault(
+async def test_rented_node_whose_scrape_saw_sysbox_fs_down_keeps_its_pass_and_reports_the_daemon_down(
     context_factory, dind_ok
 ):
     """The scrape's sysbox-runc run was refused by a dead sysbox-fs: a failure observed, not nothing measured. The node
     keeps its last verified Sysbox, as a false would start the backend's next rental on it under runc, and the failure
-    reaches the backend as the report's host runtime fault. Before, it was dropped: the report looked healthy."""
+    reaches the backend as sysbox_daemon_down on a passing report, never as host_runtime_fault (which stops billing).
+    Before, it was dropped: the report looked healthy."""
     redis_service = DummyRedis()
     redis_service.sysbox_verified[("miner-hotkey", "executor-123")] = 86400
     state = replace(_rented_state(), specs=SYSBOX_FS_DOWN_SPECS)
@@ -700,13 +701,15 @@ async def test_rented_node_whose_scrape_saw_sysbox_fs_down_keeps_its_pass_and_re
 
     assert result.updates["state"].sysbox_runtime is True
     assert result.updates["state"].specs["sysbox_runtime"] is True
-    assert result.updates["state"].host_runtime_fault is True
+    assert result.passed is True
+    assert result.updates["state"].sysbox_daemon_down is True
+    assert result.updates["state"].host_runtime_fault is False
     assert "sysbox-fs" in result.updates["state"].specs["sysbox_runtime_scrape_error"]
 
 
 @pytest.mark.asyncio
-async def test_rented_node_with_nothing_measured_reports_no_runtime_fault(context_factory):
-    # a refused probe after a plain scrape miss keeps the last verified Sysbox, as before, and is no runtime fault
+async def test_rented_node_with_nothing_measured_reports_no_daemon_down(context_factory):
+    # a refused probe after a plain scrape miss keeps the last verified Sysbox, as before, and reports no daemon down
     redis_service = DummyRedis()
     redis_service.sysbox_verified[("miner-hotkey", "executor-123")] = 86400
     ctx = _verified_ctx(
@@ -716,11 +719,12 @@ async def test_rented_node_with_nothing_measured_reports_no_runtime_fault(contex
     result = await PortConnectivityCheck().run(ctx)
 
     assert result.updates["state"].sysbox_runtime is True
+    assert result.updates["state"].sysbox_daemon_down is False
     assert result.updates["state"].host_runtime_fault is False
 
 
 @pytest.mark.asyncio
-async def test_rented_node_with_an_unconfirmed_timeout_reports_no_runtime_fault(context_factory):
+async def test_rented_node_with_an_unconfirmed_timeout_reports_no_daemon_down(context_factory):
     redis_service = DummyRedis()
     redis_service.sysbox_verified[("miner-hotkey", "executor-123")] = 86400
     state = replace(_rented_state(), specs=TIMED_OUT_SPECS)
@@ -729,6 +733,7 @@ async def test_rented_node_with_an_unconfirmed_timeout_reports_no_runtime_fault(
     result = await PortConnectivityCheck().run(ctx)
 
     assert result.updates["state"].sysbox_runtime is True
+    assert result.updates["state"].sysbox_daemon_down is False
     assert result.updates["state"].host_runtime_fault is False
 
 
