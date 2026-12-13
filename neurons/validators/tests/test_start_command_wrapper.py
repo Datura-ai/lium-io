@@ -1,9 +1,11 @@
 """DAH-7429: a customer pod outlives its start command; the code it ended with is reported, not POD_NOT_RUNNING."""
 import asyncio
+import ctypes
 import os
 import shlex
 import signal
 import subprocess
+import sys
 import time
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -180,6 +182,52 @@ def test_customer_pod_runs_its_command_under_the_wrapper_and_docker_init():
         True,
     )
     assert _build_host_config_kwargs(spec)["init"] is True
+
+
+# What `docker run --init` puts at PID 1 (docker-init): run the command, reap every child it inherits.
+# shortcut: a model of docker-init's reap loop, since the test host has no docker daemon; a daemon test would use its own
+_DOCKER_INIT = (
+    "import os, sys\n"
+    "if os.fork() == 0:\n"
+    "    os.execvp(sys.argv[1], sys.argv[1:])\n"
+    "while True:\n"
+    "    try:\n"
+    "        os.waitpid(-1, 0)\n"
+    "    except ChildProcessError:\n"
+    "        break\n"
+)
+
+
+def _as_pid1():
+    # PR_SET_CHILD_SUBREAPER: orphans in this tree reparent to its root, as they do to PID 1 in a container
+    os.setsid()
+    assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0
+
+
+def _zombies(sid):
+    found = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        with suppress(OSError):
+            fields = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+            if fields[0] == "Z" and int(fields[3]) == sid:
+                found.append(int(pid))
+    return found
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="needs Linux /proc and prctl")
+def test_an_orphan_of_the_customer_command_is_reaped_under_the_pod_spec(tmp_path):
+    # DAH-7429: the command leaves a child that outlives its parent; once it exits nothing may stay a zombie
+    # base (no wrapper, no init) runs this command as PID 1; it never waits, so the orphan stays a zombie there
+    spec = _run_spec(startup_commands="sh -c '(sleep 0.2 &); exec sleep 30'", image_default_command=((), ()))
+    entrypoint = shlex.split(spec.entrypoint) if spec.entrypoint else []
+    script = START_COMMAND_WRAPPER_SCRIPT.replace(START_COMMAND_EXIT_CODE_FILE, str(tmp_path / "code"))
+    argv = [script if arg == START_COMMAND_WRAPPER_SCRIPT else arg for arg in [*entrypoint, *spec.command]]
+    if spec.init:
+        argv = [sys.executable, "-c", _DOCKER_INIT, *argv]
+    proc = subprocess.Popen(argv, preexec_fn=_as_pid1)
+    _WRAPPERS.append(proc)
+    time.sleep(1.0)
+    assert _zombies(proc.pid) == []
 
 
 @pytest.mark.parametrize("shell", ["/bin/bash", "sh"])
