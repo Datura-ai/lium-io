@@ -147,27 +147,30 @@ class ContainerOutboundCheck:
                     _m("CONTAINER_OUTBOUND_FLEET_WIDE", extra=get_extra_info({**ctx.default_extra, **what}))
                 )
         # per network: another pod's failure never extends this one's streak; a network with no reading keeps its count.
-        # Each network's own reading counts even when another network gave none; only a cycle where nobody is judged
-        # (the validator reaches nothing, or many nodes fail at once) leaves every count as it was.
+        # Each network's own reading counts even when another network gave none; a cycle where nobody is judged
+        # (the validator reaches nothing, or many nodes fail at once) adds no failure, but a pass still clears its own.
         judged = not (verdict == "no_egress" and counted == "unmeasured")
         failures = dict(before)
-        if judged:
-            for name, reading in readings.items():
-                verdict_here = reading["verdict"]
-                n = 0 if verdict_here == "ok" else before.get(name, 0) + (verdict_here == "no_egress")
-                failures.pop(name, None)
-                if n:
-                    failures[name] = n
-                if verdict_here == "no_egress":
-                    seen[name] = now
+        for name, reading in readings.items():
+            verdict_here = reading["verdict"]
+            if not judged and verdict_here != "ok":
+                continue  # a pass is that network's own reading even in a cycle that judges no failure
+            n = 0 if verdict_here == "ok" else before.get(name, 0) + (verdict_here == "no_egress")
+            failures.pop(name, None)
+            if n:
+                failures[name] = n
+            if verdict_here == "no_egress":
+                seen[name] = now
         failing = [
             name
             for name, n in failures.items()
-            if counted == "no_egress" and n >= READINGS_BEFORE_VERDICT and readings[name]["verdict"] == "no_egress"
+            if counted == "no_egress"
+            and n >= READINGS_BEFORE_VERDICT
+            and readings.get(name, {}).get("verdict") == "no_egress"  # a stored count with no reading now is no verdict
         ]
         what["failures_in_a_row"] = failures
         logger.info(_m("CONTAINER_OUTBOUND", extra=get_extra_info({**ctx.default_extra, **what})))
-        if judged or not state:
+        if judged or not state or failures != before:
             seen = {name: seen.get(name, at) for name in failures}
             await self._save(ctx, key, {"at": now, "networks": failures, "seen": seen})
 

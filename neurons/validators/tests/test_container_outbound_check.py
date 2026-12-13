@@ -310,6 +310,42 @@ async def test_two_pods_each_failing_once_are_not_two_failures_in_a_row(answers,
     assert [r.event.reason_code for r in results] == expected
 
 
+async def test_a_pass_clears_its_network_even_when_another_networks_failure_is_not_judged():
+    pods = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in ("a", "b")]
+    reachable = [True, False, True]  # the middle cycle: the validator reaches none of the targets either
+
+    async def reaches(url):
+        return reachable[0]
+
+    with flags() as clock, patch.object(module, "validator_reaches", reaches):
+        ctx = make_ctx(FakeRunner(_A_DOWN, _B_DOWN, _A_DOWN), FleetRedis(), rented_data=rented(*pods))
+        results = []
+        for _ in range(3):
+            results.append(await ContainerOutboundCheck().run(ctx))
+            reachable.pop(0)
+            clock.now += 900
+    # pod a failed, passed while pod b's failure was not judged, then failed: one failure in a row, not two
+    assert [r.event.reason_code for r in results] == [_ONCE, Msg.UNMEASURED.reason, _ONCE]
+
+
+async def test_a_stored_count_for_a_network_not_read_this_cycle_is_no_verdict():
+    redis = FleetRedis()
+    a_and_c = [RentedPod(pod_id=p, container_name=f"pod_{p}", status="RUNNING") for p in ("a", "c")]
+    c_down = network(0, "lium-rentals-pod_a") + network(1, "lium-rentals-pod_c", pypi="dns", hf="000", cf="000")
+    a_down = network(0, "lium-rentals-pod_a", pypi="dns", hf="000", cf="000")
+    with flags() as clock:
+        first = await cycles(clock, make_ctx(FakeRunner(c_down, c_down), redis, rented_data=rented(*a_and_c)), 2)
+        # pod c is gone; its stored count stays, but only pod a was read
+        a_only = rented(RentedPod(pod_id="a", container_name="pod_a", status="RUNNING"))
+        try:
+            (last,) = await cycles(clock, make_ctx(FakeRunner(a_down), redis, rented_data=a_only), 1)
+        except KeyError as exc:  # the check must answer, never abort the validation run
+            last = exc
+    assert [r.event.reason_code for r in first] == [_ONCE, _FAIL]
+    assert not isinstance(last, KeyError), last
+    assert last.passed and last.event.reason_code == _ONCE
+
+
 @pytest.mark.parametrize(
     "dropped",
     [
