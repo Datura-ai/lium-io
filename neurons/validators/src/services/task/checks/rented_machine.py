@@ -407,8 +407,6 @@ class TenantEnforcementCheck:
                         continue
                     pod_read, recorded_id = reread, current_id
                 pod_running, ssh_pub_keys = pod_read.running, pod_read.authorized_keys
-                if pod_read.start_command_exit_code is not None:
-                    exit_code_by_pod_id[pod_id] = pod_read.start_command_exit_code
                 if pod_read.restarting:
                     restarting_pod_ids.add(pod_id)
             except (asyncssh.Error, OSError) as exc:
@@ -467,6 +465,10 @@ class TenantEnforcementCheck:
                     continue
             if pod_running:
                 state_by_pod_id[pod_id] = ContainerState.RUNNING
+                if ssh_pub_keys is not None:
+                    exit_code = await _read_start_command_exit_code(ctx, pod_read.container_id)
+                    if exit_code is not None:
+                        exit_code_by_pod_id[pod_id] = exit_code
                 if self.recover_stale_pods:
                     await _clear_leftover_recovery_mark(ctx, pod_container_name, pod_id, pod.status, recorded_id=recorded_id)
                     await _forget_unknown_rental_state(ctx, pod_id)
@@ -1625,8 +1627,6 @@ class PodRunningAndAuthorizedKeys(NamedTuple):
     restarting: bool = False
     # the running container's full id; "" when none runs
     container_id: str = ""
-    # DAH-7429: the pod's start command ended with this code and the container stays up; None while it runs
-    start_command_exit_code: int | None = None
 
 
 def _start_command_exit_code(stdout: object) -> int | None:
@@ -1741,27 +1741,31 @@ async def _check_pod_running_and_read_authorized_keys(
     if ssh_keys and any(body in line for line in ssh_keys for body in FOREIGN_POD_KEY_BODIES):
         ssh_keys = await _strip_foreign_pod_keys(ssh_client, target, ssh_keys, log_extra)
 
-    start_command_exit_code = None
-    if pod_running and ssh_keys is not None:
-        try:
-            # written by the start-command wrapper (rental_docker_sdk.START_COMMAND_WRAPPER_SCRIPT); no file: still running
-            code_result = await ssh_client.run(
-                DockerCommand.exec_command(target, f"cat {START_COMMAND_EXIT_CODE_FILE}")
-            )
-            if code_result.exit_status == 0:
-                start_command_exit_code = _start_command_exit_code(code_result.stdout)
-        except (asyncssh.Error, OSError):
-            raise
-        except Exception:
-            start_command_exit_code = None
-
     return PodRunningAndAuthorizedKeys(
         running=pod_running,
         authorized_keys=ssh_keys,
         restarting=restarting,
         container_id=running_ids[0] if running_ids else "",
-        start_command_exit_code=start_command_exit_code,
     )
+
+
+# DAH-7429: the exit-code read is report-only, so it gets its own short bound and never spends the pod reads' budget
+START_COMMAND_EXIT_CODE_READ_SECONDS = 2.0
+
+
+async def _read_start_command_exit_code(ctx: Context, container_id: str) -> int | None:
+    """The code the start-command wrapper (rental_docker_sdk.START_COMMAND_WRAPPER_SCRIPT) wrote; None while the
+    command runs, and None on any failure or timeout: the read decides no verdict."""
+    seconds = min(START_COMMAND_EXIT_CODE_READ_SECONDS, task_seconds_left(ctx) - POD_READ_RESERVE_SECONDS)
+    if not container_id or seconds <= 0:
+        return None
+    try:
+        result = await asyncio.wait_for(
+            ctx.ssh.run(DockerCommand.exec_command(container_id, f"cat {START_COMMAND_EXIT_CODE_FILE}")), seconds
+        )
+    except Exception:  # noqa: BLE001 - a dead transport is judged by the next pod's own read
+        return None
+    return _start_command_exit_code(result.stdout) if result.exit_status == 0 else None
 
 
 # I-78: keys no renter, platform service or team member owns; removed from a rented pod on every read.
