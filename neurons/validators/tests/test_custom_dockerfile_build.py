@@ -1149,6 +1149,62 @@ async def test_a_build_beside_uncapped_pods_loads_only_on_a_node_that_cannot_cap
 
 
 @pytest.mark.asyncio
+async def test_a_capped_build_is_admitted_only_while_no_other_build_container_is_on_the_node(svc, monkeypatch):
+    """Each capped build is sized to all of the spare it measures: a second build on the same node, beside one still
+    running, would be given the same disk. It is refused until the first build's container, and so its volumes, are
+    gone; once they are, the next build is admitted."""
+    first = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    second = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    third = _base_payload(dockerfile_content="FROM alpine\nRUN echo hi\n")
+    second.executor_id = third.executor_id = first.executor_id
+    on_host: set[str] = set()
+    started: list[str] = []
+    ssh_client = _make_dind_ssh()
+    inner_run = ssh_client.run
+
+    async def _run(cmd, **kw):
+        if "run -d --runtime=sysbox-runc" in cmd:
+            name = cmd.split("--name ", 1)[1].split()[0]
+            on_host.add(name)
+            started.append(name)
+        elif "docker rm -fv" in cmd:
+            on_host.discard(cmd.split("docker rm -fv ", 1)[1].split()[0])
+        elif cmd.startswith("/usr/bin/docker ps -aq --filter"):  # the admission's read of the host
+            prefix = cmd.split("name=^/", 1)[1].split("'")[0]
+            return _ssh_result(stdout="".join(f"id-{n}\n" for n in on_host if n.startswith(prefix)))
+        return await inner_run(cmd, **kw)
+
+    ssh_client.run = _run
+    building, release = asyncio.Event(), asyncio.Event()
+    esl = _make_esl()
+
+    async def _esl(**kwargs):
+        if "docker build" in kwargs["command"] and svc._dind_container_name(first.pod_id) in kwargs["command"]:
+            building.set()
+            await release.wait()
+        return await esl(**kwargs)
+
+    monkeypatch.setattr(svc, "execute_and_stream_logs", _esl)
+    monkeypatch.setattr(svc, "stream_log", AsyncMock())
+
+    def build(payload):
+        return svc._custom_build_image(
+            ssh_client=ssh_client, payload=payload, log_tag="t", default_extra={"pod_id": payload.pod_id}
+        )
+
+    running = asyncio.create_task(build(first))
+    await asyncio.wait_for(building.wait(), 5)
+    ok, step, _reason = await asyncio.wait_for(build(second), 5)
+    assert (ok, step) == (False, "build_node_busy")
+    assert svc._dind_container_name(second.pod_id) not in started  # never given a build container or volume
+
+    release.set()
+    assert (await asyncio.wait_for(running, 5))[0] is True
+    assert not on_host  # the first build's container went with its volumes
+    assert (await asyncio.wait_for(build(third), 5))[0] is True
+
+
+@pytest.mark.asyncio
 async def test_a_rebuild_keeps_only_the_neighbours_grants_free_not_the_pods_own(svc, monkeypatch):
     """A reboot or edit of a custom-build pod builds while the pod's own container (or the one it parked) is still on
     the node, and replaces it after the load: that container's allowance passes to the replacement, so the export

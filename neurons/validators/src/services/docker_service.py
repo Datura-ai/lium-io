@@ -16,7 +16,7 @@ import secrets
 import shlex
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
@@ -3792,6 +3792,10 @@ class _PodGpuOperationLocks:
 
 
 pod_gpu_operation_locks = _PodGpuOperationLocks()
+
+# One capped build per executor, from its free-disk read to its build container's start; from then on the host's own
+# build container, removed with its volumes (`rm -fv`), keeps the next one out, also across a validator restart
+_capped_build_admission: defaultdict[ExecutorKey, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 # In-process like inflight_creates: the backend re-asks the validator that owns the executor. A
 # validator restart forgets the marker, and the re-ask then runs the plain best-effort volume remove.
@@ -11380,6 +11384,7 @@ class DockerService:
 
         dind_ip: str | None = None
         dns_servers: list[str] = []
+        admission = contextlib.AsyncExitStack()
         try:
             # 2. Launch the throwaway DinD build container under sysbox-runc.
             await self.stream_log(
@@ -11433,6 +11438,19 @@ class DockerService:
                 build_volume_driver = await self._pick_loopback_driver_for_new_volume(
                     ssh_client, setup_timeout_s, default_extra, None
                 )
+                # each build is sized to all of the spare it measures, so a second one beside it would be given the
+                # same disk: admitted only while no other build container (and so no other build volume) is on the host
+                await admission.enter_async_context(_capped_build_admission[executor_key(payload)])
+                others = await ssh_client.run(
+                    f"/usr/bin/docker ps -aq --filter {shlex.quote('name=^/' + self._dind_container_name(''))}",
+                    check=False,
+                    timeout=setup_timeout_s,
+                )
+                if others.exit_status != 0:
+                    return CustomBuildOutcome(False, "build_volume_unmeasured", "node free disk could not be measured")
+                if (others.stdout or "").strip():
+                    await self.stream_log("Another build is in progress on this node", "error", log_tag)
+                    return CustomBuildOutcome(False, "build_node_busy", "another build is in progress on this node")
                 build_volume_gb = await self._custom_build_volume_gb(ssh_client, payload, setup_timeout_s, default_extra)
                 if build_volume_gb is None:
                     await self.stream_log("Could not measure the node's free disk for the build", "error", log_tag)
@@ -11477,6 +11495,7 @@ class DockerService:
                     )
                 )
                 return CustomBuildOutcome(False, "build_dind_start", "isolated build container failed to start")
+            await admission.aclose()  # the build container now on the host is what the next admission reads
             if start_res.exit_status == 124:
                 # coreutils `timeout` exit code: the start (usually its image pull) outlived the bound.
                 await self.stream_log(
@@ -11893,6 +11912,7 @@ class DockerService:
                 cidrs=cidrs,
                 default_extra=default_extra,
             )
+            await admission.aclose()
 
     async def _stop_dind_until_confirmed(
         self,
