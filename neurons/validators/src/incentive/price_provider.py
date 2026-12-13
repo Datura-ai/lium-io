@@ -11,7 +11,6 @@ import time
 import logging
 import statistics
 from typing import Optional
-import asyncio
 import aiohttp
 
 from bittensor import AsyncSubtensor  # noqa: F401  # unused here; tests/test_price_provider.py patches it
@@ -180,7 +179,7 @@ class PriceProvider:
         reraise=True,
     )
     async def _get_alpha_rate(self) -> float:
-        return await asyncio.to_thread(self.subtensor_client.get_alpha_rate)
+        return await self.subtensor_client.run_chain_read(self.subtensor_client.get_alpha_rate)
 
     async def get_tao_price(self, redis_service=None) -> Optional[float]:
         """
@@ -334,7 +333,7 @@ class PriceProvider:
         if self._is_cache_valid(self._miner_pool_timestamp):
             return self._cached_miner_pool_ratio
         try:
-            metagraph = await asyncio.to_thread(self.subtensor_client.get_metagraph)
+            metagraph = await self.subtensor_client.run_chain_read(self.subtensor_client.get_metagraph)
             ratio = miner_pool_ratio(metagraph.E, metagraph.I, metagraph.D)
         except Exception as e:
             age = time.time() - self._miner_pool_timestamp if self._miner_pool_timestamp else None

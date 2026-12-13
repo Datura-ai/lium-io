@@ -1,11 +1,15 @@
 """USD pay converts to weight through the miner pool the chain really pays, read from the metagraph, never a constant."""
 
+import asyncio
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 import incentive.price_provider as price_provider_module
+from clients.subtensor_client import SubtensorClient
 from incentive.config import IncentiveConfig
 from incentive.price_provider import PriceProvider
 from incentive.rental_price import RentalPriceIncentive
@@ -33,8 +37,10 @@ def _metagraph(pool_per_epoch=POOL_PER_EPOCH, second_miner_pool=None):
 
 @pytest.fixture
 def provider():
+    client = MagicMock()
+    client.run_chain_read = AsyncMock(side_effect=lambda read, *args, **_: read(*args))
     with patch("incentive.price_provider.SubtensorClient") as client_cls:
-        client_cls.get_instance.return_value = MagicMock()
+        client_cls.get_instance.return_value = client
         provider = PriceProvider()
     provider.get_tao_price = AsyncMock(return_value=TAO_PRICE)
     provider.get_alpha_rate = AsyncMock(return_value=ALPHA_RATE)
@@ -102,3 +108,73 @@ async def test_a_refused_read_with_no_earlier_value_scores_nothing(provider):
     assert await incentive._calculate_rental_share(10.0) == 0.0
     assert incentive.price_missing
     assert incentive.miner_pool_ratio is None
+
+
+class _SyncWebsocket:
+    """The one sync substrate websocket: a second reader while a read is in recv breaks both reads, as websockets'
+    ConcurrencyError ("cannot call recv while another thread is already running recv") does."""
+
+    def __init__(self):
+        self._state = threading.Lock()
+        self._busy = False
+        self._broken = False
+
+    def read(self, value, seconds=0.0):
+        with self._state:
+            if self._busy:
+                self._broken = True
+                raise RuntimeError("cannot call recv while another thread is already running recv")
+            self._busy, self._broken = True, False
+        try:
+            time.sleep(seconds)
+            if self._broken:
+                raise RuntimeError("recv interrupted by a concurrent reader")
+            return value
+        finally:
+            with self._state:
+                self._busy = False
+
+
+def _validator_side_provider(socket):
+    # the main validator's client: chain reads run on the event loop (not the connector's thread mode)
+    client = SubtensorClient.__new__(SubtensorClient)
+    client._chain_reads_in_thread = False
+    client._chain_read_lock = asyncio.Lock()
+    client.get_metagraph = lambda: socket.read(_metagraph(), seconds=0.2)
+    with patch("incentive.price_provider.SubtensorClient") as client_cls:
+        client_cls.get_instance.return_value = client
+        provider = PriceProvider()
+    provider.get_tao_price = AsyncMock(return_value=TAO_PRICE)
+    provider.get_alpha_rate = AsyncMock(return_value=ALPHA_RATE)
+    return provider
+
+
+async def _scored_cycle(overlap: bool):
+    socket = _SyncWebsocket()
+    incentive = _incentive(_validator_side_provider(socket))
+
+    async def background_refresh():
+        # the warm-up's miner refresh, a sync read on the loop, starting while the pool read is in flight
+        await asyncio.sleep(0.05)
+        return socket.read("miners")
+
+    if overlap:
+        share, _ = await asyncio.gather(
+            incentive._calculate_rental_share(10.0), background_refresh(), return_exceptions=True
+        )
+    else:
+        share = await incentive._calculate_rental_share(10.0)
+        await background_refresh()
+    return share, incentive
+
+
+@pytest.mark.asyncio
+async def test_a_pool_read_overlapping_the_background_refresh_still_scores_the_cycle():
+    sequential_share, sequential = await _scored_cycle(overlap=False)
+    overlap_share, overlapped = await _scored_cycle(overlap=True)
+
+    assert not sequential.price_missing
+    # the overlap scores the same cycle with the same weights: no ConcurrencyError, no price_missing
+    assert not overlapped.price_missing
+    assert overlap_share == pytest.approx(sequential_share)
+    assert overlapped.miner_pool_ratio == pytest.approx(0.455)
