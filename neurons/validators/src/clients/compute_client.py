@@ -1155,6 +1155,7 @@ class ComputeClient:
         # kept until the backend's receipt or the pod's delete: a resend after any outage replays, never re-runs
         kept = isinstance(job_request, ResetPodGpuRequest) and job_request.answer_until_receipt
         claim = BackendCommand(state="running", owner=uuid4().hex, kept=kept).model_dump_json()
+        lead_refused = False
         while True:
             try:
                 # the token is read on each try: the lead keeper re-takes an expired lead under a new one
@@ -1164,18 +1165,21 @@ class ComputeClient:
                 break
             except ConnectorLeadLost:
                 # nothing claimed or run: the keeper re-takes a free lead, or exits once another connector holds it
+                lead_refused = True
                 logger.warning(_m(
                     "Backend command waits for the connector lead",
                     extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
                 ))
             except Exception:
-                if not kept:
+                # once the lead was refused, running without the fenced claim could run under a superseded connector
+                if not kept and not lead_refused:
                     logger.exception(_m(
                         "Backend command dedup failed open",
                         extra=get_extra_info({**self.logging_extra, "command_id": command_id}),
                     ))
                     return await self._run_miner_job(job_request)
-                # the claim may have landed with its reply lost: the same claim again finds it this run's
+                # the claim may have landed with its reply lost: the same claim again finds it this run's (kept), or a
+                # command refused the lead keeps waiting for it
                 logger.exception("Failed to claim backend command %s; retrying", command_id)
             await asyncio.sleep(BACKEND_CREATE_TRACKING_RETRY_SECONDS)
         if existing is not None:

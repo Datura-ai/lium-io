@@ -286,6 +286,30 @@ async def test_a_connector_that_lost_the_lead_to_another_claims_and_runs_nothing
 
 
 @pytest.mark.asyncio
+async def test_a_redis_error_after_the_lead_was_refused_never_runs_the_command(client, monkeypatch):
+    # failing open is only for a connector never refused the lead: a refused one may already be superseded
+    service = client.miner_service.redis_service
+    await service.redis.set(LEAD_KEY, "new-leader")
+    monkeypatch.setattr("clients.compute_client.BACKEND_CREATE_TRACKING_RETRY_SECONDS", 0.001)
+    monkeypatch.setattr("clients.compute_client.os._exit", MagicMock(side_effect=RuntimeError("exited")))
+    claim, calls = service.claim_backend_command, []
+
+    async def redis_fails_after_the_refusal(*args):
+        calls.append(args)
+        if len(calls) == 2:
+            raise ConnectionError("redis down")
+        return await claim(*args)
+
+    service.claim_backend_command = redis_fails_after_the_refusal
+    driver = asyncio.create_task(client.miner_driver(request()))
+    await asyncio.sleep(0.05)
+
+    assert len(calls) > 2 and not driver.done()
+    driver.cancel()
+    client.miner_service.handle_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_command_arriving_after_the_lead_expired_runs_under_the_lead_taken_again(client, monkeypatch):
     # an expired lead nobody else took must not end the only connector: the keeper re-takes it under a new token
     service = client.miner_service.redis_service
