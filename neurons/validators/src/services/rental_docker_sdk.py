@@ -657,6 +657,31 @@ class RentalDockerSdkClient:
             ) from exc
         return tuple(config.get("Entrypoint") or ()), tuple(config.get("Cmd") or ())
 
+    async def image_runs_shell(self, *, image: str) -> bool:
+        """Whether the local image runs `sh` from its own PATH, as the start-command wrapper needs; False when unknown.
+
+        Asked of a throwaway container, so the lookup is the runtime's own (a shell outside /bin, a symlink)."""
+        try:
+            return await asyncio.wait_for(
+                _in_docker_thread(self._image_runs_shell_sync, image), timeout=IMAGE_SHELL_PROBE_SECONDS + 5
+            )
+        except Exception:
+            return False
+
+    def _image_runs_shell_sync(self, image: str) -> bool:
+        created = self._api_client.create_container(
+            image=image,
+            entrypoint=["sh", "-c", ":"],
+            environment={"NVIDIA_VISIBLE_DEVICES": "void"},  # no GPUs, even under a default nvidia runtime
+            network_disabled=True,
+            host_config=self._api_client.create_host_config(network_mode="none"),
+        )
+        try:
+            self._api_client.start(created["Id"])
+            return self._api_client.wait(created["Id"], timeout=IMAGE_SHELL_PROBE_SECONDS).get("StatusCode") == 0
+        finally:
+            self._api_client.remove_container(created["Id"], force=True)
+
     async def registry_digest(self, *, image: str, auth_config: dict[str, str] | None = None) -> str:
         """The digest the registry gives this rent for the image; raises when the registry does not answer it.
 
@@ -1812,7 +1837,10 @@ START_COMMAND_WRAPPER_SCRIPT = (
     '"$@" & c=$!; wait "$c"; echo "$?" > "$f"; '
     'while :; do sleep 86400 & c=$!; wait "$c"; done'
 )
-START_COMMAND_WRAPPER_ENTRYPOINT = shlex.join(("/bin/sh", "-c", START_COMMAND_WRAPPER_SCRIPT, "lium-start"))
+# `sh` from the image's PATH, as the key-setup exec finds it: an image may keep its shell outside /bin, or have none
+# (then its pod runs unwrapped, as before, with no exit code: image_runs_shell)
+IMAGE_SHELL_PROBE_SECONDS = 20
+START_COMMAND_WRAPPER_ENTRYPOINT = shlex.join(("sh", "-c", START_COMMAND_WRAPPER_SCRIPT, "lium-start"))
 # PID 1 must be these themselves; a sysbox pod's image commonly boots systemd
 _OWN_PID1_COMMANDS = frozenset({"init", "systemd"})
 

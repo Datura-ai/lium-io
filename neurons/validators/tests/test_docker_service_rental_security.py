@@ -115,6 +115,9 @@ class RecordingRentalDockerClient:
         self.inspected_images.append(image)
         return image in self.existing_images
 
+    async def image_runs_shell(self, *, image: str) -> bool:
+        return True
+
     async def local_image_repo_digests(self, *, image: str) -> tuple[str, ...] | None:
         if self.inspect_error is not None:
             raise self.inspect_error

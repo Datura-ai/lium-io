@@ -1,6 +1,7 @@
 """DAH-7429: a customer pod outlives its start command; the code it ended with is reported, not POD_NOT_RUNNING."""
 import asyncio
 import os
+import shlex
 import signal
 import subprocess
 import time
@@ -23,7 +24,9 @@ from services.rental_docker_sdk import (
     START_COMMAND_WRAPPER_SCRIPT,
     ContainerRunSpec,
     GpuDockerConfig,
+    RentalDockerSdkClient,
     _build_host_config_kwargs,
+    build_authorized_keys_exec_spec,
     wrapped_start_argv,
 )
 
@@ -33,7 +36,8 @@ from tests.test_gpu_usage_check import _scored_ctx, _snapshot_with_pod
 def _wrapper(tmp_path, *command):
     code_file = tmp_path / "code"
     script = START_COMMAND_WRAPPER_SCRIPT.replace(START_COMMAND_EXIT_CODE_FILE, str(code_file))
-    return code_file, subprocess.Popen(["/bin/sh", "-c", script, "lium-start", *command])
+    entrypoint = shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT)
+    return code_file, subprocess.Popen([*entrypoint[:2], script, *entrypoint[3:], *command])
 
 
 def _wait_for(predicate, seconds=5.0):
@@ -121,6 +125,7 @@ def _run_spec(
     workload_kind=WorkloadKind.CUSTOMER_RENTAL,
     startup_commands=None,
     image_default_command=(("/start.sh",), ("serve",)),
+    image_runs_shell=True,
 ):
     docker_service = DockerService(
         ssh_service=Mock(), redis_service=Mock(), attestation_service=Mock(), rental_docker_client_factory=Mock()
@@ -146,6 +151,7 @@ def _run_spec(
         effective_storage_limit_gb=None,
         cpu_count=None,
         image_default_command=image_default_command,
+        image_runs_shell=image_runs_shell,
     )
 
 
@@ -171,6 +177,48 @@ def test_a_bare_shell_image_keeps_the_keep_alive_and_reports_no_exit_code(tmp_pa
     finally:
         os.kill(proc.pid, signal.SIGTERM)
         assert proc.wait(timeout=5) == 0
+
+
+def test_the_wrapper_finds_its_shell_on_the_image_path_like_key_setup():
+    # review lio#2768 scenario 2: an image with sh only in /usr/local/bin ran before the wrapper; a fixed /bin/sh
+    # exited 127 at start. Key setup already runs `sh` from PATH, so every pod that took keys has this shell.
+    key_setup = build_authorized_keys_exec_spec(container_name="c", public_keys=["k"])
+    assert shlex.split(START_COMMAND_WRAPPER_ENTRYPOINT)[0] == key_setup.argv[0] == "sh"
+
+
+def test_an_image_without_a_shell_on_its_path_runs_its_own_entrypoint_as_before():
+    # review lio#2768 scenario 2: ENTRYPOINT ["/bin/sleep"], CMD ["120"], no usable sh: the pod keeps its own
+    # command (no wrapper, no docker-init) and reports no exit code, rather than exiting 127 at start
+    spec = _run_spec(image_default_command=(("/bin/sleep",), ("120",)), image_runs_shell=False)
+    assert (spec.entrypoint, spec.command, spec.init) == (None, (), False)
+    spec = _run_spec(startup_commands="python train.py", image_runs_shell=False)
+    assert (spec.entrypoint, spec.command, spec.init) == (None, ("python", "train.py"), False)
+
+
+@pytest.mark.parametrize(
+    ("start", "wait", "expected"),
+    [
+        (None, {"StatusCode": 0}, True),
+        (None, {"StatusCode": 127}, False),
+        (RuntimeError('exec: "sh": executable file not found in $PATH'), None, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_shell_probe_runs_sh_from_the_image_path_and_removes_its_container(start, wait, expected):
+    api_client = Mock()
+    api_client.create_container.return_value = {"Id": "probe"}
+    api_client.start.side_effect = start
+    api_client.wait.return_value = wait
+    assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is expected
+    assert api_client.create_container.call_args.kwargs["entrypoint"] == ["sh", "-c", ":"]
+    api_client.remove_container.assert_called_once_with("probe", force=True)
+
+
+@pytest.mark.asyncio
+async def test_the_shell_probe_reads_an_unanswered_docker_as_no_shell():
+    api_client = Mock()
+    api_client.create_container.side_effect = RuntimeError("daemon gone")
+    assert await RentalDockerSdkClient(api_client).image_runs_shell(image="img:tag") is False
 
 
 @pytest.mark.parametrize("spec_kwargs", [{"is_sysbox": True}, {"workload_kind": WorkloadKind.FILLER}])
