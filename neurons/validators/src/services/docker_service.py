@@ -3306,13 +3306,16 @@ async def require_rental_egress_rules(
     executor_info: ExecutorSSHInfo,
     keypair,
     miner_hotkey: str,
+    *,
+    edit: bool = False,
 ) -> Callable[[], Awaitable[bool]] | None:
     """DAH-6855: no rental is placed on a host whose rental bridges lack the rental egress rules. On an executor that
     writes the rules itself, the create has the executor write them now (synchronously) and reads them back once for
     every rental bridge the host has (the template, every pod's own, a legacy pod's): a read that finds any missing
     refuses the create before anything on the node changes. On an older executor the validator writes them on the same
     connection, then reads them back the same way. A read that cannot run proceeds (fail-open, as the guard) only after
-    a write that answered as applied. The pod's own bridge is made and guarded right before its start
+    a write that answered as applied, and never for an edit: its pod is parked next, and only a read-back can start it
+    again, so an unread host refuses before the running pod is touched. The pod's own bridge is made and guarded right before its start
     (``_guard_pod_network_before_start``), which binds the container to it by ID. Returns the executor's own apply when
     it writes the rules, for that pre-start guard to call then read back; None for an older executor, whose rules the
     guard writes."""
@@ -3351,8 +3354,8 @@ async def require_rental_egress_rules(
             finally:
                 own_ssh.abort()  # read or not, nothing more runs on it: no close to wait on
     except Exception as exc:  # noqa: BLE001 - an unanswered or failed read is an unread one, as a read error
-        if not applied:
-            raise _RentalEgressRulesMissing(f"rental egress rules neither applied nor read: {exc!r}") from exc
+        if not applied or edit:
+            raise _RentalEgressRulesMissing(f"rental egress rules not read: {exc!r}") from exc
         logger.warning("rental egress read did not complete, the create proceeds: %r", exc)
         return executor_apply
     # a boot copy not in place is a miss too, as the pre-start read-back would refuse it; the first confirmed miss
@@ -3363,8 +3366,8 @@ async def require_rental_egress_rules(
         missing = _RentalEgressRulesMissing(f"rental egress rules missing after the write: {found!r}")
         missing.read = found
         raise missing
-    if error is not None and not applied:
-        raise _RentalEgressRulesMissing(f"rental egress rules neither applied nor read: {error}")
+    if error is not None and (not applied or edit):
+        raise _RentalEgressRulesMissing(f"rental egress rules not read: {error}")
     return executor_apply
 
 
@@ -12563,6 +12566,7 @@ class DockerService:
                         executor_info,
                         keypair,
                         payload.miner_hotkey,
+                        edit=bool(local_volume),
                     )
                 except _RentalEgressRulesMissing as missing:
                     if missing.read is not None:  # confirmed, not unread: off the rent list until they read back

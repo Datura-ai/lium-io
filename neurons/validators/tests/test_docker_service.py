@@ -2860,6 +2860,7 @@ async def test_an_unanswered_rental_egress_read_never_holds_up_the_create(docker
 
 
 @pytest.mark.asyncio
+@pytest.mark.real_first_rules_read
 async def test_a_node_whose_create_was_refused_on_missing_rules_is_not_rentable_on_its_next_cycle(
     docker_service, monkeypatch, context_factory
 ):
