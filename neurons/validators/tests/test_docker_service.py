@@ -13605,7 +13605,14 @@ async def test_a_filler_this_create_killed_does_not_stop_the_flatten(docker_serv
             flatten.assert_not_awaited()
 
 
-_COPY = 24 * _GIB + image_flatten_module.FLATTEN_DISK_MARGIN_BYTES
+def test_the_writable_layers_listing_uses_only_typed_container_fields():
+    # the CLI runs an inspect template on its typed container first; a JSON-only key such as `.Id` sends the whole
+    # template to the raw-JSON fallback, where `index` of a null StorageOpt fails and SizeRw prints as a float
+    fields = set(re.findall(r"\{\{(?:index )?\.(\w+)", docker_service_module._WRITABLE_LAYERS_COMMAND))
+    assert fields == {"Name", "ID", "HostConfig", "SizeRw"}
+
+
+_COPY =24 * _GIB + image_flatten_module.FLATTEN_DISK_MARGIN_BYTES
 
 
 @pytest.mark.asyncio

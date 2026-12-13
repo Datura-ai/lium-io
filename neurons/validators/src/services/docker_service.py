@@ -1537,10 +1537,12 @@ def _flatten_reserved_bytes(
 
 
 # name, full ID, --storage-opt size (empty without one), bytes written and the volume at /var/lib/docker (a Sysbox
-# pod's sparse inner-Docker volume; empty without one), for every container on the node
+# pod's sparse inner-Docker volume; empty without one), for every container on the node. Every field is a Go field of
+# the CLI's typed container (`.ID`, not the JSON key `.Id`): one unknown field makes the CLI re-run the whole template
+# on the raw JSON, where `index` of a null StorageOpt fails and SizeRw prints as a float.
 _WRITABLE_LAYERS_COMMAND = (
     "/usr/bin/docker ps -aq | xargs -r /usr/bin/docker inspect --size "
-    "--format '{{.Name}} {{.Id}} {{index .HostConfig.StorageOpt \"size\"}} {{.SizeRw}} "
+    "--format '{{.Name}} {{.ID}} {{index .HostConfig.StorageOpt \"size\"}} {{.SizeRw}} "
     "{{range .Mounts}}{{if eq .Destination \"" + _DEFAULT_DOCKER_ROOT_DIR + "\"}}{{.Name}}{{end}}{{end}}'"
 )
 
