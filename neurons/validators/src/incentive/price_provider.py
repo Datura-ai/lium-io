@@ -39,14 +39,15 @@ logger = get_logger(__name__)
 def miner_pool_ratio(emission, incentive, dividends) -> float:
     """Alpha per block the chain pays the whole miner pool, read from one metagraph.
 
-    A pure miner (no dividends) earns its incentive share of the miner pool each epoch, so its emission over its
+    A paid pure miner (emission, no dividends) earns its incentive share of the miner pool each epoch, so its emission over its
     incentive is the pool per epoch, the same for every miner; over TEMPO blocks it is the pool per block. Raises when
     no miner qualifies, the miners disagree by more than 2%, or the value is outside 0.2-0.8: never a guess.
     """
     pools = [
         float(e) / float(i)
         for e, i, d in zip(emission, incentive, dividends)
-        if float(i) >= MINER_POOL_MIN_INCENTIVE and float(d) == 0
+        # a uid with incentive that drew no emission this epoch says nothing about the per-unit rate paid miners get
+        if float(i) >= MINER_POOL_MIN_INCENTIVE and float(d) == 0 and float(e) > 0
     ]
     if not pools:
         raise ValueError("no miner in the metagraph has enough incentive to read the miner pool")

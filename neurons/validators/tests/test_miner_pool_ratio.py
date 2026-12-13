@@ -22,11 +22,12 @@ def miner_pool_ratio(metagraph):
 
 
 def _metagraph(pool_per_epoch=POOL_PER_EPOCH, second_miner_pool=None):
-    incentive = [0.6, 0.3, 0.1, 0.0, 0.001]
-    dividends = [0.0, 0.0, 0.0, 0.7, 0.0]
+    incentive = [0.6, 0.3, 0.1, 0.0, 0.001, 0.05]
+    dividends = [0.0, 0.0, 0.0, 0.7, 0.0, 0.0]
     pools = [pool_per_epoch, second_miner_pool or pool_per_epoch, pool_per_epoch]
-    # uid 3 is a validator (dividends only), uid 4 has too little incentive for its u16 rounding to be trusted
-    emission = [i * p for i, p in zip(incentive, pools)] + [163.8, 0.5]
+    # uid 3 is a validator (dividends only), uid 4 has too little incentive for its u16 rounding to be trusted,
+    # uid 5 has incentive but drew no emission this epoch (its E/I of 0 must not trip the spread check)
+    emission = [i * p for i, p in zip(incentive, pools)] + [163.8, 0.5, 0.0]
     return SimpleNamespace(E=emission, I=incentive, D=dividends)
 
 
