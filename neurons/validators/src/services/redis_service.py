@@ -354,10 +354,11 @@ class BackendCommand(BaseModel):
 # host; a resend after that stores a failed "outcome unknown" answer here and replays it (compute_client).
 CUT_OFF_OWNER = "cut-off"
 
-# KEYS: the command, the connector lead; ARGV: the claim, the lead token. 1 only while both still hold
+# KEYS: the command, the connector lead; ARGV: the claim, the lead token. The lead's remaining ms while both still hold,
+# else 0
 HOLDS_BACKEND_COMMAND = """
 if redis.call('GET', KEYS[2]) == ARGV[2] and redis.call('GET', KEYS[1]) == ARGV[1] then
-    return 1
+    return redis.call('PTTL', KEYS[2])
 end
 return 0
 """
@@ -1443,13 +1444,15 @@ class RedisService:
 
     async def holds_backend_command(
         self, command_id: str, claim: str, lead_key: str, lead_token: bytes | str
-    ) -> bool:
-        """Right before a run: this connector still leads and the command still holds this run's claim (a new leader's
-        start may have cut it off)."""
-        held = await self.redis.eval(
+    ) -> float | None:
+        """Right before a run: while this connector still leads and the command still holds this run's claim (a new
+        leader's start may have cut it off), the time.monotonic() until which that lead surely lasts, else None."""
+        # taken before the call: a reply delayed past the lead's expiry then reads as expired, never as still held
+        asked_at = time.monotonic()
+        lead_ms = await self.redis.eval(
             HOLDS_BACKEND_COMMAND, 2, f"{BACKEND_COMMAND_PREFIX}{command_id}", lead_key, claim, lead_token
         )
-        return held == 1
+        return asked_at + lead_ms / 1000 if lead_ms > 0 else None
 
     async def answer_cut_off_reset(self, command_id: str, answer: str) -> BackendCommand | None:
         """Stores answer as the only response of a cut-off reset that has none; the command as stored afterwards (None:

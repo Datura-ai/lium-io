@@ -20,7 +20,13 @@ from payload_models.payloads import (
     SshPubKeyAdded,
     SshPubKeyRemoved,
 )
-from services.redis_service import BACKEND_COMMAND_PREFIX, CLAIM_BACKEND_COMMAND, ConnectorLeadLost, RedisService
+from services.redis_service import (
+    BACKEND_COMMAND_PREFIX,
+    CLAIM_BACKEND_COMMAND,
+    HOLDS_BACKEND_COMMAND,
+    ConnectorLeadLost,
+    RedisService,
+)
 
 LEAD_KEY, LEAD_TOKEN = "lock:connector-lead", "this-connector"
 
@@ -412,6 +418,41 @@ async def test_a_connector_whose_lead_was_taken_after_its_claim_runs_nothing(cli
         return held
 
     service.claim_backend_command = lead_taken_after_the_claim
+    await client.miner_driver(request())
+
+    client.miner_service.handle_container.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_command_not_run_after_its_lead_was_taken_leaves_no_running_claim_behind(client):
+    # the new leader's resend must find nothing holding the command, or it is ignored as running for good
+    service = client.miner_service.redis_service
+    claim = service.claim_backend_command
+
+    async def lead_taken_after_the_claim(*args):
+        held = await claim(*args)
+        await service.redis.set(LEAD_KEY, "new-leader")
+        return held
+
+    service.claim_backend_command = lead_taken_after_the_claim
+    await client.miner_driver(request())
+
+    assert await service.redis.get(BACKEND_COMMAND_PREFIX + "command") is None
+
+
+@pytest.mark.asyncio
+async def test_an_ownership_reply_arriving_after_the_lead_could_expire_runs_nothing(client):
+    service = client.miner_service.redis_service
+    original_eval = service.redis.eval
+
+    async def reply_delayed_past_the_lead(script, *args):
+        reply = await original_eval(script, *args)
+        if script == HOLDS_BACKEND_COMMAND:
+            await asyncio.sleep(0.02)  # the lead had 1 ms left when Redis answered
+            return 1
+        return reply
+
+    service.redis.eval = reply_delayed_past_the_lead
     await client.miner_driver(request())
 
     client.miner_service.handle_container.assert_not_awaited()
