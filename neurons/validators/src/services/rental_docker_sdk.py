@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import io
 import ipaddress
 import logging
 import socket as socket_module
+import tarfile
 import tempfile
 import threading
 import time
@@ -739,6 +741,40 @@ class RentalDockerSdkClient:
             operation="exec",
             attempt=lambda: self._exec_in_container_once(spec),
         )
+
+    async def read_container_file(self, container_name: str, path: str, *, max_bytes: int) -> bytes | None:
+        """A regular file's bytes, read by the Docker daemon (no program runs in the container); b"" when the file is
+        missing; None when the path is not a regular file or holds more than max_bytes."""
+        return await _in_docker_thread(self._read_container_file_sync, container_name, path, max_bytes)
+
+    def _read_container_file_sync(self, container_name: str, path: str, max_bytes: int) -> bytes | None:
+        try:
+            stream, stat = self._api_client.get_archive(container_name, path)
+        except Exception as exc:
+            if _is_docker_not_found_error(exc):
+                return b""
+            raise
+        try:
+            if int(stat.get("mode", 0)) & _GO_FILE_MODE_TYPE or int(stat.get("size", 0)) > max_bytes:
+                return None
+            limit = max_bytes + 64 * 1024  # the tar headers (a PAX one for xattrs), padding and end blocks
+            # a trickling stream holds this pool's thread at most this long past one socket read's timeout
+            deadline = time.monotonic() + CONTAINER_FILE_READ_DEADLINE_SECONDS
+            data = bytearray()
+            for chunk in stream:
+                data += chunk
+                if len(data) > limit or time.monotonic() > deadline:
+                    return None
+        finally:
+            close = getattr(stream, "close", None)
+            if close is not None:
+                close()
+        with tarfile.open(fileobj=io.BytesIO(bytes(data))) as archive:
+            member = archive.next()
+            if member is None or not member.isreg() or member.size > max_bytes:
+                return None
+            extracted = archive.extractfile(member)
+            return extracted.read() if extracted is not None else None
 
     async def _exec_in_container_once(self, spec: ContainerExecSpec) -> ContainerExecResult:
         last_restart_error: Exception | None = None
@@ -1832,6 +1868,11 @@ def build_gpu_docker_config(
 # The backend's add fence (lium-platform DAH-6441) expires after an hour; this bound is what makes that expiry safe.
 AUTHORIZED_KEYS_APPEND_DEADLINE_SECONDS = 60
 AUTHORIZED_KEYS_LOCK_WAIT_SECONDS = 30
+# a failed add's check of the keys reads at most this much; a bigger file reads as unknown
+AUTHORIZED_KEYS_READ_MAX_BYTES = 256 * 1024
+CONTAINER_FILE_READ_DEADLINE_SECONDS = 20
+# Go's os.ModeType (dir, symlink, device, named pipe, socket, char device, irregular) in a Docker path stat's mode
+_GO_FILE_MODE_TYPE = (1 << 31) | (1 << 27) | (1 << 26) | (1 << 25) | (1 << 24) | (1 << 21) | (1 << 19)
 # the lium CLI's transfer-key lock (TRANSFER_KEY_LOCK, ~/.ssh/.lium-cp.lock): its cp grant and revoke wait for these edits
 AUTHORIZED_KEYS_LOCK_FILE = ".lium-cp.lock"
 
@@ -1878,22 +1919,6 @@ def build_authorized_keys_exec_spec(
         container_name=container_name,
         argv=("sh", "-c", script),
         stdin=key_data,
-    )
-
-
-def build_read_authorized_keys_exec_spec(
-    *,
-    container_name: str,
-    target_path: str = "/root/.ssh/authorized_keys",
-) -> ContainerExecSpec:
-    import shlex
-
-    # a missing file holds no key: empty output, exit 0
-    quoted_path = shlex.quote(target_path)
-    return ContainerExecSpec(
-        container_name=container_name,
-        argv=("sh", "-c", f"if [ -e {quoted_path} ]; then cat {quoted_path}; fi"),
-        idempotent=True,
     )
 
 

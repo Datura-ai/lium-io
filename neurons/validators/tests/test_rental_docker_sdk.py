@@ -2115,3 +2115,73 @@ async def test_a_failed_start_carries_the_created_id_so_its_cleanup_never_remove
 
     assert api.started == ["container-id"]  # by ID, not by the name a successor may hold
     assert created_container_id(failed.value) == "container-id"
+
+
+def _file_archive(content: bytes, name: str = "authorized_keys") -> bytes:
+    import io
+    import tarfile
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        info = tarfile.TarInfo(name)
+        info.size = len(content)
+        archive.addfile(info, io.BytesIO(content))
+    return buffer.getvalue()
+
+
+def _archive_api(chunks, stat):
+    api = Mock()
+    api.get_archive = Mock(return_value=(iter(chunks), stat))
+    return api
+
+
+def test_read_container_file_returns_a_regular_file_read_by_the_daemon():
+    data = _file_archive(b"ssh-ed25519 AAAAKEY renter\n")
+    api = _archive_api([data[:700], data[700:]], {"mode": 0o600, "size": 27})
+
+    content = RentalDockerSdkClient(api)._read_container_file_sync("pod", "/root/.ssh/authorized_keys", 1024)
+
+    assert content == b"ssh-ed25519 AAAAKEY renter\n"
+    api.exec_create.assert_not_called()  # nothing runs in the container
+
+
+def test_read_container_file_stops_reading_past_max_bytes():
+    def endless():
+        while True:
+            yield b"\0" * 4096
+
+    api = Mock()
+    api.get_archive = Mock(return_value=(endless(), {"mode": 0o600, "size": 10}))  # a stat that lies about the size
+
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [1 << 25, 1 << 27, 1 << 31, (1 << 26) | (1 << 21)],  # named pipe, symlink, dir, char device
+)
+def test_read_container_file_refuses_anything_but_a_regular_file(mode):
+    api = _archive_api([_file_archive(b"x")], {"mode": mode | 0o644, "size": 0})
+
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
+
+
+def test_read_container_file_refuses_a_file_over_max_bytes_unread():
+    api = _archive_api([], {"mode": 0o600, "size": 2048})
+
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
+
+
+def test_read_container_file_stops_at_its_deadline(monkeypatch):
+    clock = iter([0.0, 0.0, 1000.0])
+    monkeypatch.setattr(rental_docker_sdk.time, "monotonic", lambda: next(clock))
+    api = _archive_api([b"a" * 10, b"b" * 10], {"mode": 0o600, "size": 20})
+
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) is None
+
+
+def test_read_container_file_missing_holds_nothing():
+    api = Mock()
+    api.get_archive = Mock(side_effect=NotFound("no such file"))
+
+    assert RentalDockerSdkClient(api)._read_container_file_sync("pod", "/k", 1024) == b""
