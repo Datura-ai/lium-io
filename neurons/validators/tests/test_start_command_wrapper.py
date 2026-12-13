@@ -226,6 +226,33 @@ async def test_a_pod_whose_command_ended_is_running_with_its_exit_code(context_f
     assert result.updates["rented"] is True
 
 
+class _SlowExitCodeHost:
+    """A healthy pod whose exit-code read hangs (review lio#2768, scenario 3)."""
+
+    async def run(self, command, *args, **kwargs):
+        if "docker ps" in command:
+            return SimpleNamespace(stdout="cid\n", stderr="", exit_status=0)
+        if START_COMMAND_EXIT_CODE_FILE in command:
+            await asyncio.sleep(3)
+        return SimpleNamespace(stdout="", stderr="", exit_status=0)
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_exit_code_read_does_not_make_a_healthy_pod_unreachable(context_factory):
+    ctx = _scored_ctx(
+        lambda **kw: context_factory(ssh=_SlowExitCodeHost(), **kw),
+        rented_data=_snapshot_with_pod(last_verifyx_download_speed=800.0),
+    )
+    # the pod reads' budget starts near 1.5 s, as in the review's run
+    with (
+        patch(f"{RENTED_MACHINE}.task_seconds_left", return_value=31.5),
+        patch(f"{RENTED_MACHINE}._restore_missing_volume_mount", AsyncMock(return_value=True)),
+    ):
+        result = await TenantEnforcementCheck().run(ctx)
+    (state,) = result.updates["state"].pod_states
+    assert (state.container_state.value, result.updates["rented"]) == ("running", True)
+
+
 @pytest.mark.asyncio
 async def test_an_unanswered_exit_code_read_keeps_the_running_verdict(context_factory):
     # review lio#2768: a slow optional read must not turn a healthy pod's cycle into an unreachable node
