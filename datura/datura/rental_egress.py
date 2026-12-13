@@ -402,15 +402,30 @@ def link_local_drop_script(
     )
 
 
-NO_BOOT_UNIT = "boot restore not installed: no systemd docker.service"
+NO_BOOT_UNIT = "boot restore not installed: no systemd unit runs dockerd"
 BOOT_AFTER = "firewalld.service nftables.service iptables.service netfilter-persistent.service"
 
 
+def _dockerd_unit(host_root: str) -> str:
+    """Set ``DU`` to the systemd unit dockerd runs in, read from dockerd's own cgroup (``docker.service``, a snap's
+    ``snap.docker.dockerd.service``, ...), else ``docker.service``; ``D`` to the boot drop-in for that unit."""
+    units = shlex.quote(host_root + BOOT_DROPIN.split("docker.service.d/")[0])
+    cgroup = shlex.quote(host_root + "/proc/") + '"$p"/cgroup'
+    return (
+        "DU=; for p in $(pidof dockerd 2>/dev/null); do "
+        f"DU=$(sed -n 's|^[0-9]*:[^:]*:.*/\\([A-Za-z0-9:_.@-]*\\.service\\)$|\\1|p' {cgroup} 2>/dev/null | head -n 1); "
+        '[ -z "$DU" ] || break; done; DU=${DU:-docker.service}; '
+        f'D={units}"$DU".d/{BOOT_DROPIN.rsplit("/", 1)[1]}'
+    )
+
+
 def _boot_restore(boot: str, host_root: str) -> str:
-    """Install ``boot`` as a unit of its own that ``docker.service`` requires and starts after; daemon-reload when
-    either file is new or systemd has not loaded it yet. Nothing of Docker's own start settings is changed."""
-    script, dropin, own = (shlex.quote(host_root + p) for p in (BOOT_SCRIPT, BOOT_DROPIN, BOOT_UNIT))
-    dirs = " ".join(shlex.quote(host_root + path.rsplit("/", 1)[0]) for path in (BOOT_SCRIPT, BOOT_DROPIN))
+    """Install ``boot`` as a unit of its own that dockerd's unit (``_dockerd_unit``) requires and starts after;
+    daemon-reload when either file is new or systemd has not loaded it yet. Nothing of Docker's own start settings is
+    changed."""
+    script, own = (shlex.quote(host_root + p) for p in (BOOT_SCRIPT, BOOT_UNIT))
+    dropin = '"$D"'
+    dirs = shlex.quote(host_root + BOOT_SCRIPT.rsplit("/", 1)[0]) + ' "${D%/*}"'
     name = BOOT_UNIT.rsplit("/", 1)[1]
     # printf makes the newlines, so the command stays on one line
     # dockerd restarts rental containers itself (unless-stopped), past the validator's pre-start guard: After= keeps
@@ -426,13 +441,14 @@ def _boot_restore(boot: str, host_root: str) -> str:
     hook = shlex.quote(f"[Unit]\\nWants={name}\\nAfter={name}\\n")
     need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
     return (
+        f"{_dockerd_unit(host_root)}; "
         f"if [ ! -d {shlex.quote(host_root + '/run/systemd/system')} ]; then echo '{NO_BOOT_UNIT}'; "
-        # a state that cannot be read is not taken for "no docker.service": the pod start refuses on it
-        "elif ! boot_unit_state=$($HOST_NS systemctl show -p LoadState --value docker.service 2>/dev/null) || "
+        # a state that cannot be read is not taken for "no unit": the pod start refuses on it as on every line here
+        'elif ! boot_unit_state=$($HOST_NS systemctl show -p LoadState --value "$DU" 2>/dev/null) || '
         '[ -z "$boot_unit_state" ]; then echo \'boot restore not installed: docker.service state not read\'; '
         f'elif [ "$boot_unit_state" != loaded ]; then echo \'{NO_BOOT_UNIT}\'; '
-        # reported here; a pod start refuses on it (apply_rules with a required network), so no pod Docker would
-        # restart at boot is started without the boot copy
+        # reported here; a pod start refuses on any of these lines (apply_rules with a required network), so no pod
+        # Docker would restart at boot is started without the boot copy
         f"elif ! mkdir -p {dirs}; then echo 'boot restore not installed: directories not created'; "
         f"elif ! {{ printf '%s\\n' {shlex.quote(boot)} > {script}.tmp && mv -f {script}.tmp {script}; }}; then "
         "echo 'boot restore not installed: boot rules not written'; "
@@ -442,7 +458,7 @@ def _boot_restore(boot: str, host_root: str) -> str:
         # when both queries succeed and answer exactly "no", so a query that failed never passes for loaded
         f"elif cmp {own}.tmp {own} >/dev/null 2>&1 && cmp {dropin}.tmp {dropin} >/dev/null 2>&1 && "
         f"rm -f {own}.tmp {dropin}.tmp && R=$({need} {name} 2>/dev/null) && [ \"$R\" = no ] && "
-        f'R=$({need} docker.service 2>/dev/null) && [ "$R" = no ]; then :; '
+        f'R=$({need} "$DU" 2>/dev/null) && [ "$R" = no ]; then :; '
         f"elif ! {{ {{ [ ! -e {own}.tmp ] || mv -f {own}.tmp {own}; }} && {{ [ ! -e {dropin}.tmp ] || "
         f"mv -f {dropin}.tmp {dropin}; }} && $HOST_NS systemctl daemon-reload; }}; then "
         "echo 'boot restore not installed: docker.service drop-in not loaded'; fi"
@@ -451,8 +467,9 @@ def _boot_restore(boot: str, host_root: str) -> str:
 
 def boot_restore_read_script(bridges: list[str], host_root: str = HOST_ROOT) -> str:
     """Read only: one ``boot restore not installed: ...`` line for each way the boot copy ``_boot_restore`` installs is
-    not in place for ``bridges`` (``NO_BOOT_UNIT`` on a host without a systemd docker.service), nothing when it is."""
-    script, dropin, own = (shlex.quote(host_root + p) for p in (BOOT_SCRIPT, BOOT_DROPIN, BOOT_UNIT))
+    not in place for ``bridges`` (``NO_BOOT_UNIT`` where no systemd unit runs dockerd), nothing when it is."""
+    script, own = (shlex.quote(host_root + p) for p in (BOOT_SCRIPT, BOOT_UNIT))
+    dropin = '"$D"'
     name = BOOT_UNIT.rsplit("/", 1)[1]
     need = "$HOST_NS systemctl show -p NeedDaemonReload --value"
     lacks = "; ".join(
@@ -462,13 +479,14 @@ def boot_restore_read_script(bridges: list[str], host_root: str = HOST_ROOT) -> 
         for proto in PROTOCOLS
     )
     return (
+        f"{_dockerd_unit(host_root)}; "
         f"if [ ! -d {shlex.quote(host_root + '/run/systemd/system')} ]; then echo '{NO_BOOT_UNIT}'; "
-        "elif ! boot_unit_state=$($HOST_NS systemctl show -p LoadState --value docker.service 2>/dev/null) || "
+        'elif ! boot_unit_state=$($HOST_NS systemctl show -p LoadState --value "$DU" 2>/dev/null) || '
         '[ -z "$boot_unit_state" ]; then echo \'boot restore not installed: docker.service state not read\'; '
         f'elif [ "$boot_unit_state" != loaded ]; then echo \'{NO_BOOT_UNIT}\'; '
         f"elif [ ! -f {script} ]; then echo 'boot restore not installed: boot rules not written'; "
         f"elif [ ! -f {own} ] || [ ! -f {dropin} ]; then echo 'boot restore not installed: drop-in not written'; "
-        f'elif ! R=$({need} {name} 2>/dev/null) || [ "$R" != no ] || ! R=$({need} docker.service 2>/dev/null) || '
+        f'elif ! R=$({need} {name} 2>/dev/null) || [ "$R" != no ] || ! R=$({need} "$DU" 2>/dev/null) || '
         "[ \"$R\" != no ]; then echo 'boot restore not installed: docker.service drop-in not loaded'; "
         f"else {lacks or ':'}; fi"
     )
@@ -932,8 +950,8 @@ async def apply_rules(
     if error is None and required_missing:
         error = f"the pod's bridge {required_network_id[:12]} is not in the applied rules"
     # Docker restarts a started pod at boot on its own (unless-stopped): never start one where the boot copy is missing
-    if error is None and required_network_id is not None and (not_installed := [b for b in boot if b != NO_BOOT_UNIT]):
-        error = not_installed[0]
+    if error is None and required_network_id is not None and boot:
+        error = boot[0]
     return guarded, error
 
 

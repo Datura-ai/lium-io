@@ -248,7 +248,7 @@ class RentalEgressGuardCheck:
                 # hid a node this apply had guarded until then. Until the read says why, a miss is logged and the
                 # validator applies as for an older executor.
                 if reads_only and error is None and guarded and (
-                    guarded["missing"] or [b for b in guarded.get("boot", []) if b != NO_BOOT_UNIT]
+                    guarded["missing"] or guarded.get("boot")
                 ):
                     logger.warning(
                         _m(
@@ -293,7 +293,7 @@ class RentalEgressGuardCheck:
             )
             return self._skip(ctx, "cleanup failed")
 
-        if error is None and (not_installed := [b for b in guarded.get("boot_restore", []) if b != NO_BOOT_UNIT]):
+        if error is None and (not_installed := guarded.get("boot_restore", [])):
             # the live rules are written but the boot copy is not: a pre-start read-back refuses every create there,
             # so this apply clears no held miss (the shared apply errs on it only for a pod's own start)
             error = not_installed[0]
@@ -333,7 +333,7 @@ class RentalEgressGuardCheck:
             await self._clear_miss(ctx, key)
             return self._skip(ctx, "no rental network")
         # a boot copy not in place refuses every create's read-back (read_back_rental_egress): the node is hidden too
-        if read["missing"] or [b for b in read.get("boot", []) if b != NO_BOOT_UNIT]:
+        if read["missing"] or read.get("boot"):
             # the in-run instance reads again every cycle until they are back (the cadence lets a held miss through)
             self._missing[key] = read
             return self._missing_result(ctx, read)
@@ -387,8 +387,8 @@ async def read_back_rental_egress(ssh, required_network_id: str) -> tuple[dict |
     if error is None and found["missing"]:
         error = f"rental egress rules missing on {', '.join(found['missing'])}"
     # Docker restarts a started pod at boot on its own (unless-stopped), past this check: as apply_rules
-    if error is None and (not_installed := [b for b in found.get("boot", []) if b != rental_egress.NO_BOOT_UNIT]):
-        error = not_installed[0]
+    if error is None and found.get("boot"):
+        error = found["boot"][0]
     return found, error
 
 

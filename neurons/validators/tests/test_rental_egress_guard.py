@@ -958,8 +958,8 @@ async def test_rules_in_place_on_a_capable_executor_are_read_and_never_written(c
     [
         # PR review: live rules in place, boot copy not installable: every create's read-back refuses, so it is hidden
         ("boot restore not installed: docker.service drop-in not loaded", "RENTAL_EGRESS_RULES_MISSING"),
-        # no systemd docker.service: nothing to install the boot copy into, as the pre-start read-back
-        (rental_egress.NO_BOOT_UNIT, "RENTAL_EGRESS_GUARD_PRESENT"),
+        # DAH-7499: no systemd unit runs dockerd, so nothing orders the boot copy before it: refused and hidden too
+        (rental_egress.NO_BOOT_UNIT, "RENTAL_EGRESS_RULES_MISSING"),
     ],
 )
 async def test_a_capable_executor_without_its_boot_copy_is_hidden_as_its_creates_are_refused(
@@ -2366,6 +2366,8 @@ def _modelled_host(tmp_path, *, docker_user: bool, systemd: bool = True):
         (bin_dir / name).chmod(0o755)
     (bin_dir / "iptables").write_text(_IPTABLES_STUB)
     (bin_dir / "iptables").chmod(0o755)
+    (bin_dir / "pidof").write_text("#!/bin/sh\nexit 1\n")  # no dockerd found: docker.service, as before DAH-7499
+    (bin_dir / "pidof").chmod(0o755)
     (bin_dir / "systemctl").write_text(
         '#!/bin/sh\ncase "$1 $3" in "show NeedDaemonReload") echo no ;; show*) echo loaded ;; '
         'daemon-reload*) echo x >> "$STATE/reloads" ;; esac\n'
@@ -2566,6 +2568,37 @@ def test_a_host_without_a_systemd_docker_service_is_reported_not_failed(tmp_path
         assert not (root / "etc").exists()
 
 
+def test_the_boot_copy_hooks_the_unit_dockerd_actually_runs_in(tmp_path):
+    # DAH-7499: a dockerd run by another unit (a snap's) got no boot copy, so a reboot restarted rentals without rules
+    state, root, env = _modelled_host(tmp_path, docker_user=True)
+    unit = "snap.docker.dockerd.service"
+    (tmp_path / "bin" / "pidof").write_text('#!/bin/sh\n[ "$1" = dockerd ] && echo 4242\n')
+    (root / "proc" / "4242").mkdir(parents=True)
+    (root / "proc" / "4242" / "cgroup").write_text(f"0::/system.slice/{unit}\n")
+    (tmp_path / "bin" / "systemctl").write_text(
+        '#!/bin/sh\ncase "$1 $3" in "show NeedDaemonReload") echo no ;; '
+        f'"show LoadState") case "$5" in {unit}|lium-*) echo loaded ;; *) echo not-found ;; esac ;; '
+        'daemon-reload*) echo x >> "$STATE/reloads" ;; esac\n'
+    )
+
+    done = subprocess.run(
+        ["sh", "-c", link_local_drop_script("br-0123456789ab", [], str(root))], env=env, capture_output=True, text=True
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert "boot restore not installed" not in done.stdout
+    hook = root / "etc" / "systemd" / "system" / f"{unit}.d" / "lium-rental-egress.conf"
+    assert "After=lium-rental-egress-boot.service" in hook.read_text()
+    assert not (root / rental_egress_guard.BOOT_DROPIN.lstrip("/")).exists()
+    read = subprocess.run(
+        ["sh", "-c", rental_egress.boot_restore_read_script(["br-0123456789ab"], str(root))],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert read.returncode == 0 and read.stdout == "", read.stdout + read.stderr
+
+
 def test_a_docker_service_state_that_cannot_be_read_is_not_taken_for_no_docker_service(tmp_path):
     # sergej-bot review at 957d8e3: a failed systemctl query must not pass as "no systemd docker.service", which a pod
     # start accepts; it is reported as not installed, so the pod start refuses
@@ -2608,7 +2641,7 @@ async def test_the_pre_start_guard_requires_the_pods_own_bridge_in_the_applied_r
         ("boot restore not installed: directories not created", True, True),
         ("boot restore not installed: docker.service drop-in not loaded", True, True),
         ("boot restore not installed: docker.service state not read", True, True),
-        (rental_egress_guard.NO_BOOT_UNIT, True, False),
+        (rental_egress_guard.NO_BOOT_UNIT, True, True),  # DAH-7499: Docker would restart it at boot past the guard
         ("boot restore not installed: directories not created", False, False),
     ],
 )
@@ -2824,7 +2857,10 @@ def test_the_shared_helper_image_is_the_validators():
             ({"bridge": "br-t", "legacy_bridges": [], "missing": [], "boot": ["boot restore not installed: drop-in not written"]}, None),
             "boot restore not installed: drop-in not written",
         ),
-        (({"bridge": "br-t", "legacy_bridges": [], "missing": [], "boot": [rental_egress.NO_BOOT_UNIT]}, None), None),
+        (
+            ({"bridge": "br-t", "legacy_bridges": [], "missing": [], "boot": [rental_egress.NO_BOOT_UNIT]}, None),
+            rental_egress.NO_BOOT_UNIT,
+        ),
     ],
 )
 async def test_the_pre_start_read_back_passes_only_a_full_read_naming_the_pods_bridge(monkeypatch, read, expected):
